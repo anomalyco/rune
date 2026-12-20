@@ -11,12 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_font::{
-    BufferClusterLevel, Direction, F2Dot14, Feature as FontFeature, FontRef,
-    Language as FontLanguage, ShapeOptions, ShapePlan, ShaperData, ShaperInstance, Tag,
-    UnicodeBuffer, tags,
+    BufferClusterLevel, Direction, Feature as FontFeature, FontRef, Language as FontLanguage,
+    ShapeOptions, ShapePlan, ShaperData, ShaperInstance, Tag, UnicodeBuffer, tags,
 };
 
-use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection};
 use crate::fonts::locale::{Language, Script};
 
@@ -41,11 +39,12 @@ mod segmented_tests;
 mod window;
 
 pub(crate) use cache::note_ascii_exact_masks_init;
+pub(super) use face_select::FirstFaceCache;
 pub(crate) use window::AsciiCert;
 
 use cache::{
-    DataKey, InstanceKey, InstanceKeyRef, MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey,
-    PlanKeyRef, SmallLru,
+    AsciiHotCache, AsciiHotKey, DataKey, InstanceKey, InstanceKeyRef, MetricsKey, NormalizedCoords,
+    PlanKey, PlanKeyRef, SmallLru, intern_selected_face, resolve_metrics_in,
 };
 
 use cluster_map::{
@@ -87,6 +86,7 @@ pub struct Shaper {
     plan_cache: SmallLru<PlanKey, ShapePlan>,
     metrics_cache: SmallLru<MetricsKey, (FontMetrics, f32)>,
     ascii_cache: SmallLru<PlanKey, AsciiTableState>,
+    ascii_hot: AsciiHotCache,
     pub(super) face_audit_cache: FaceAuditCache,
     buffer: Option<UnicodeBuffer>,
     seg_scratch: segmented::SegmentedAsciiScratch,
@@ -108,6 +108,7 @@ pub struct Shaper {
     pub ascii_font_hint: Option<AsciiFontHint>,
     pub ascii_hits: u64,
     last_ascii_table: Option<(Arc<AsciiShapeTable>, f32)>,
+    capture_last_ascii_table: bool,
     last_certified_ascii_table: Option<NonZeroU64>,
     cached_lru_bytes: usize,
     exact_masks_epoch: usize,
@@ -132,6 +133,7 @@ impl Shaper {
             plan_cache: SmallLru::new(PLAN_CACHE_CAP),
             metrics_cache: SmallLru::new(METRICS_CACHE_CAP),
             ascii_cache: SmallLru::new(ASCII_CACHE_CAP),
+            ascii_hot: AsciiHotCache::default(),
             face_audit_cache: FaceAuditCache::new(),
             buffer: Some(UnicodeBuffer::new()),
             seg_scratch: segmented::SegmentedAsciiScratch::new(),
@@ -152,6 +154,7 @@ impl Shaper {
             ascii_font_hint: None,
             ascii_hits: 0,
             last_ascii_table: None,
+            capture_last_ascii_table: false,
             last_certified_ascii_table: None,
             cached_lru_bytes: 0,
             exact_masks_epoch: 0,
@@ -162,10 +165,12 @@ impl Shaper {
     #[inline]
     pub(crate) fn clear_last_ascii_table(&mut self) {
         self.last_ascii_table = None;
+        self.capture_last_ascii_table = true;
     }
 
     #[inline]
     pub(crate) fn take_last_ascii_table(&mut self) -> Option<(Arc<AsciiShapeTable>, f32)> {
+        self.capture_last_ascii_table = false;
         self.last_ascii_table.take()
     }
 
@@ -207,8 +212,10 @@ impl Shaper {
         self.plan_cache.clear();
         self.metrics_cache.clear();
         self.ascii_cache.clear();
+        self.ascii_hot.clear();
         self.face_audit_cache.clear();
         self.last_ascii_table = None;
+        self.capture_last_ascii_table = false;
         self.last_certified_ascii_table = None;
         self.seg_scratch.clear_and_shrink();
         self.buffer = Some(UnicodeBuffer::new());
@@ -301,7 +308,7 @@ impl Shaper {
                         byte_range, char_range, script, bidi_level, matched, Some(used_mask), builder, grew, allow_segmented_ascii, req_ascii,
                     );
                 }
-            } else if byte_range.len() == char_range.len() {
+            } else {
                 return self.shape_ascii_font_runs(
                     text, analysis, flattened, byte_range, char_range, script, bidi_level,
                     collection, builder, grew, allow_segmented_ascii, win_policy,
@@ -369,7 +376,7 @@ impl Shaper {
     }
 
     fn select_ascii_face(&mut self, collection: &FontCollection, style: &SpanInput<'_>, used_mask: u128) -> Option<SelectedFace> {
-        let matched = collection.first_matching_face(&style.families, style.attributes())?;
+        let matched = self.face_buckets.first_matching_face_cached(collection, &style.families, style.attributes())?;
         let hint_hit = self.ascii_font_hint.is_some_and(|h| {
             matched.face.blob().id() == h.blob_id && matched.face.index() == h.index
         });
@@ -403,10 +410,24 @@ impl Shaper {
         self.last_certified_ascii_table = None;
         let direction = if bidi_level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
         let hb_script = script_to_opentype(script);
-        let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
-        let (blob, face_index, synthesis, is_emoji) = (selected.face.blob().clone(), selected.face.index(), selected.synthesis, selected.is_emoji);
-        build_shaper_features(style, blob.data(), face_index, &mut self.features_scratch);
+        let (blob, face_index, synthesis, is_emoji) = (selected.face.blob(), selected.face.index(), selected.synthesis, selected.is_emoji);
         let synth = synthesis.variation_settings();
+        let run_text = &text[byte_range.clone()];
+        let run_ascii_mask = (self.ascii_fast_path && direction == Direction::LeftToRight && hb_script == tags::LATN)
+            .then(|| known_ascii_mask.or_else(|| scan_run_ascii(run_text.as_bytes(), byte_range.len() == char_range.len(), !require_ascii_table))).flatten();
+        let whole_text = byte_range.start == 0 && byte_range.end == text.len();
+        let hot_key = (run_ascii_mask.is_some() && !self.capture_last_ascii_table && script == Script::from_bytes(*b"Latn") && style.locale.is_none())
+            .then(|| AsciiHotKey::try_new(blob.id(), face_index, style.font_size.to_bits(), style.letter_spacing.abs() > 1e-6, synth, style.variations, style.features))
+            .flatten();
+        if let (Some(hk), Some(used_mask)) = (&hot_key, run_ascii_mask)
+            && self.try_shape_ascii_hot(
+                hk, text, analysis, flattened, style, run_style_idx, &byte_range, &char_range,
+                bidi_level, &selected, used_mask, whole_text, require_ascii_table, builder,
+            )
+        {
+            return true;
+        }
+        build_shaper_features(style, blob.data(), face_index, &mut self.features_scratch);
         let font_ref = (!synth.is_empty() || !style.variations.is_empty())
             .then(|| FontRef::from_index(blob.data(), face_index).ok())
             .flatten();
@@ -419,27 +440,23 @@ impl Shaper {
             lang: style.locale.as_ref().map(Language::as_str),
             features: &self.features_scratch,
         };
-
-        let run_text = &text[byte_range.clone()];
-        let run_ascii_mask = (self.ascii_fast_path && direction == Direction::LeftToRight && hb_script == tags::LATN)
-            .then(|| known_ascii_mask.or_else(|| scan_run_ascii(run_text.as_bytes(), byte_range.len() == char_range.len(), !require_ascii_table))).flatten();
-        let whole_text = byte_range.start == 0 && byte_range.end == text.len();
-        let face_id = builder.intern_face(selected.into_shaped_face());
+        let face_id = intern_selected_face(builder, &selected);
 
         let mut build_ascii = false;
         let mut ensure_punct = false;
         let mut seg_plan = None;
         if let Some(used_mask) = run_ascii_mask {
             let large = run_text.len() >= ASCII_WARMUP_BYTES;
-            match self.ascii_cache.get_mut(plan_key) {
-                Some(AsciiTableState::Ready(table, punct_seed)) => {
+            match self.ascii_cache.get_mut_with_slot(plan_key) {
+                Some((ascii_slot, AsciiTableState::Ready(table, punct_seed))) => {
                     if (used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() {
                         ensure_punct = true;
                     } else if table.can_shape_or_punct_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
-                        let (metrics, upem) = resolve_metrics_in(
-                            &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
+                        let (metrics_slot, metrics, upem) = resolve_metrics_in(
+                            &mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, table.normalized_coords(), grew,
                         );
-                        self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
+                        if let Some(hk) = hot_key { self.ascii_hot.insert(hk, ascii_slot, metrics_slot); }
+                        if self.capture_last_ascii_table { self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem)); }
                         if whole_text && analysis.is_plain_ascii && !bidi_level.is_rtl() && script == Script::from_bytes(*b"Latn") && !require_ascii_table {
                             self.last_certified_ascii_table = table.id();
                         }
@@ -463,13 +480,13 @@ impl Shaper {
                         seg_plan = table.plan_segments_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii);
                     }
                 }
-                Some(AsciiTableState::Cold(runs)) => {
+                Some((_, AsciiTableState::Cold(runs))) => {
                     *runs = runs.saturating_add(1);
                     if *runs >= ASCII_WARMUP_RUNS || large { build_ascii = true; }
                 }
-                Some(AsciiTableState::Ineligible) => {}
+                Some((_, AsciiTableState::Ineligible)) => {}
                 None => {
-                    self.ascii_cache.insert(plan_key, AsciiTableState::Cold(1));
+                    if self.ascii_cache.insert(plan_key, AsciiTableState::Cold(1)) { self.ascii_hot.clear(); }
                     *grew = true;
                     if large { build_ascii = true; }
                 }
@@ -479,7 +496,7 @@ impl Shaper {
         if require_ascii_table && !build_ascii { return false; }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         if crate::fonts::platform_face::is_blob(blob.id()) {
-            let (metrics, _) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, &[], grew);
+            let (_, metrics, _) = resolve_metrics_in(&mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, &[], grew);
             let metrics_index = builder.intern_metrics(metrics);
             if require_ascii_table { return false; }
             emit_platform_run(
@@ -489,6 +506,7 @@ impl Shaper {
             return true;
         }
         let Some(font_ref) = font_ref.or_else(|| FontRef::from_index(blob.data(), face_index).ok()) else { return !require_ascii_table };
+        let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
         let (shaper_data, d_new) = self.data_cache.get_or_insert_with(
             DataKey { blob_id: blob.id(), index: face_index },
             || ShaperData::new(&font_ref),
@@ -513,10 +531,10 @@ impl Shaper {
                 blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, include_punct, Some((blob.id(), &mut self.face_audit_cache)), buffer,
             );
             buffer = returned;
-            self.ascii_cache.insert(
+            if self.ascii_cache.insert(
                 plan_key,
                 built.map_or(AsciiTableState::Ineligible, |(t, seed)| AsciiTableState::Ready(Arc::from(t), seed)),
-            );
+            ) { self.ascii_hot.clear(); }
             *grew = true;
         } else if ensure_punct
             && let Some(AsciiTableState::Ready(table, punct_seed)) = self.ascii_cache.get_mut(plan_key)
@@ -530,12 +548,13 @@ impl Shaper {
         }
         if build_ascii || ensure_punct {
             if let Some(used_mask) = run_ascii_mask {
-                if let Some(AsciiTableState::Ready(t, _)) = self.ascii_cache.get_mut(plan_key) {
+                if let Some((ascii_slot, AsciiTableState::Ready(t, _))) = self.ascii_cache.get_mut_with_slot(plan_key) {
                     if t.can_shape_or_punct_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
-                        let (metrics, upem) = resolve_metrics_in(
-                            &mut self.metrics_cache, &blob, face_index, style.font_size, t.normalized_coords(), grew,
+                        let (metrics_slot, metrics, upem) = resolve_metrics_in(
+                            &mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, t.normalized_coords(), grew,
                         );
-                        self.last_ascii_table = Some((Arc::clone(t), style.font_size / upem));
+                        if let Some(hk) = hot_key { self.ascii_hot.insert(hk, ascii_slot, metrics_slot); }
+                        if self.capture_last_ascii_table { self.last_ascii_table = Some((Arc::clone(t), style.font_size / upem)); }
                         if whole_text && analysis.is_plain_ascii && !bidi_level.is_rtl() && script == Script::from_bytes(*b"Latn") && !require_ascii_table {
                             self.last_certified_ascii_table = t.id();
                         }
@@ -582,10 +601,10 @@ impl Shaper {
             );
             buffer = returned_buf;
             if !matches!(result, segmented::SegmentedShapeResult::Fallback) {
-                let (metrics, upem) = resolve_metrics_in(
-                    &mut self.metrics_cache, &blob, face_index, style.font_size, table.normalized_coords(), grew,
+                let (_, metrics, upem) = resolve_metrics_in(
+                    &mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, table.normalized_coords(), grew,
                 );
-                self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
+                if self.capture_last_ascii_table { self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem)); }
                 let metrics_index = builder.intern_metrics(metrics);
                 let (sg, gi, gp) = match &result {
                     segmented::SegmentedShapeResult::Retained => self.seg_scratch.output(),
@@ -635,8 +654,9 @@ impl Shaper {
                 .point_size(Some(style.font_size)),
         );
         let coords = harf_shaper.coords();
-        let (metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &blob, face_index, style.font_size, coords, grew);
-        if run_ascii_mask.is_some()
+        let (_, metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, coords, grew);
+        if self.capture_last_ascii_table
+            && run_ascii_mask.is_some()
             && let Some(AsciiTableState::Ready(table, _)) = self.ascii_cache.get_mut(plan_key)
         {
             self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
@@ -654,23 +674,6 @@ impl Shaper {
 
 }
 
-fn resolve_metrics_in(
-    cache: &mut SmallLru<MetricsKey, (FontMetrics, f32)>,
-    blob: &FontBlob,
-    index: u32,
-    font_size: f32,
-    coords: &[F2Dot14],
-    grew: &mut bool,
-) -> (FontMetrics, f32) {
-    let key = MetricsKeyRef { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords };
-    let (val, inserted) = cache.get_or_insert_with(key, || {
-        let Ok(fr) = FontRef::from_index(blob.data(), index) else { return (FontMetrics::fallback(font_size), 1000.0); };
-        let m = fr.scaled_metrics(Some(font_size), coords);
-        (super::font_metrics_from_scaled(&m, font_size), f32::from(m.units_per_em).max(1.0))
-    });
-    *grew |= inserted;
-    *val
-}
 
 #[inline]
 fn face_has_stat_trak(blob_data: &[u8], face_index: u32) -> bool {

@@ -115,26 +115,35 @@ pub(super) fn emit_clean_ascii_punct_slice(
         };
         let next_i = i + len;
         if has_kern && !is_hidden && next_i < bytes.len() {
-            let mut probe_i = next_i;
-            let mut next_tok = 0_u8;
-            while probe_i < bytes.len() {
-                let nb = bytes[probe_i];
-                if nb < 0x80 {
-                    next_tok = nb;
+            let nb = bytes[next_i];
+            if nb < 0x80 {
+                if b < 0x80 {
+                    x_adv += table.pair_delta(b, nb);
+                } else {
+                    x_adv += table.pair_delta_or_punct(tok, nb);
+                }
+            } else {
+                let mut probe_i = next_i;
+                let mut next_tok = 0_u8;
+                while probe_i < bytes.len() {
+                    let pb = bytes[probe_i];
+                    if pb < 0x80 {
+                        next_tok = pb;
+                        break;
+                    }
+                    let Some((ns, nlen)) = decode_punct_at(bytes, probe_i) else {
+                        break;
+                    };
+                    if (hidden_ign_mask & (1_u16 << ns)) != 0 {
+                        probe_i += nlen;
+                        continue;
+                    }
+                    next_tok = punct_tok(ns);
                     break;
                 }
-                let Some((ns, nlen)) = decode_punct_at(bytes, probe_i) else {
-                    break;
-                };
-                if (hidden_ign_mask & (1_u16 << ns)) != 0 {
-                    probe_i += nlen;
-                    continue;
+                if next_tok != 0 {
+                    x_adv += table.pair_delta_or_punct(tok, next_tok);
                 }
-                next_tok = punct_tok(ns);
-                break;
-            }
-            if next_tok != 0 {
-                x_adv += table.pair_delta_or_punct(tok, next_tok);
             }
         }
         let mut extra = 0.0_f32;

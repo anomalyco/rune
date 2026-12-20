@@ -167,6 +167,7 @@ pub struct AsciiShapeTable {
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
+    kern_dense: Option<Box<[i16; ASCII_COUNT * ASCII_COUNT]>>,
     punct: OnceLock<Option<Box<punct::UiPunctTable>>>,
     normalized_coords: Box<[F2Dot14]>,
     pub(crate) segment_guard: u8,
@@ -216,7 +217,7 @@ impl AsciiShapeTable {
                 && self.punct.get().and_then(Option::as_deref).is_some_and(|p| p.has_kerning_for(used_mask)))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pair_delta_or_punct(&self, t1: u8, t2: u8) -> i32 {
         if t1 >= ASCII_START && t2 >= ASCII_START {
             self.pair_delta(t1, t2)
@@ -272,14 +273,27 @@ impl AsciiShapeTable {
         (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pair_delta(&self, b1: u8, b2: u8) -> i32 {
         #[cfg(test)]
         PAIR_DELTA_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
-        if b1 < ASCII_START || b2 < ASCII_START || !has_byte(self.kern_first_mask, b1) {
+        let s1 = b1.wrapping_sub(ASCII_START) as usize;
+        let s2 = b2.wrapping_sub(ASCII_START) as usize;
+        if s1 >= ASCII_COUNT || s2 >= ASCII_COUNT {
             return 0;
         }
-        let s1 = usize::from(b1 - ASCII_START);
+        if let Some(dense) = self.kern_dense.as_deref() {
+            return i32::from(dense[s1 * ASCII_COUNT + s2]);
+        }
+        if !has_byte(self.kern_first_mask, b1) {
+            return 0;
+        }
+        self.pair_delta_csr(s1, b2)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pair_delta_csr(&self, s1: usize, b2: u8) -> i32 {
         let lo = usize::from(self.kern_offsets[s1]);
         let hi = usize::from(self.kern_offsets[s1 + 1]);
         match self.kern_right[lo..hi].binary_search(&b2) {
@@ -313,6 +327,7 @@ impl AsciiShapeTable {
         std::mem::size_of::<Self>()
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
+            + self.kern_dense.as_deref().map_or(0, std::mem::size_of_val)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
@@ -383,6 +398,7 @@ impl AsciiShapeTable {
             glyph_id: self.glyph_id,
             base_x_advance,
             advance_bounds: None,
+            kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
@@ -1077,6 +1093,7 @@ fn build_inner(
         glyph_id,
         base_x_advance,
         advance_bounds,
+        kern_dense: build_kern_dense(&kern_offsets, &kern_right, &kern_delta),
         kern_offsets,
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
@@ -1085,6 +1102,30 @@ fn build_inner(
         segment_guard,
         segment_pad,
     }), punct_seed))
+}
+
+fn build_kern_dense(
+    kern_offsets: &[u16; ASCII_COUNT + 1],
+    kern_right: &[u8],
+    kern_delta: &[i32],
+) -> Option<Box<[i16; ASCII_COUNT * ASCII_COUNT]>> {
+    if kern_right.is_empty() || kern_delta.iter().any(|&d| i16::try_from(d).is_err()) {
+        return None;
+    }
+    let mut dense = vec![0_i16; ASCII_COUNT * ASCII_COUNT];
+    for s1 in 0..ASCII_COUNT {
+        let lo = usize::from(kern_offsets[s1]);
+        let hi = usize::from(kern_offsets[s1 + 1]);
+        let row = s1 * ASCII_COUNT;
+        for (&b2, &d) in kern_right[lo..hi].iter().zip(&kern_delta[lo..hi]) {
+            let s2 = b2.wrapping_sub(ASCII_START) as usize;
+            if s2 >= ASCII_COUNT {
+                return None;
+            }
+            dense[row + s2] = d as i16;
+        }
+    }
+    dense.into_boxed_slice().try_into().ok()
 }
 
 /// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.

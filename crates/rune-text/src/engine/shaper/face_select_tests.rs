@@ -611,3 +611,259 @@ fn multi_span_markdown_and_context_parity_0ulp() {
         "InterVariable variation override on 2x3",
     );
 }
+
+#[test]
+fn shape_ascii_font_runs_handles_mixed_font_isolates_and_nnbsp_0ulp() {
+    let mut col = FontCollection::new();
+    for bytes in [INTER_REG, INTER_SEMI, IBM_MONO] {
+        col.register_fonts(FontBlob::from_static(bytes), None);
+    }
+    let inter = col.family_id("Inter").expect("Inter");
+    let mono = col.family_id("IBM Plex Mono").expect("IBM Plex Mono");
+    col.set_generic_families(GenericFamily::SansSerif, [inter]);
+    col.set_generic_families(GenericFamily::Monospace, [mono]);
+
+    let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut bold = base.clone();
+    bold.weight = FontWeight::new(600.0);
+    bold.span_id = 1;
+    let mut italic = base.clone();
+    italic.font_style = FontStyle::Italic;
+    italic.span_id = 2;
+    let mut code = base.clone();
+    code.families = FamilyStack::from_slice(&[mono]);
+    code.span_id = 3;
+
+    let mut ref_eng = EngineScratch::new();
+    ref_eng.shaper.ascii_fast_path = false;
+    let mut fast_eng = EngineScratch::new();
+    for s in [&base, &bold, &italic, &code] {
+        warm_span(&mut fast_eng, &col, s);
+        let _ = shape_with(&mut fast_eng, &col, "a\u{202f}b", s, &[], BaseDirection::Ltr);
+    }
+
+    let para = "Paragraph 1.0 describes the key invariants for \u{2066}\u{202f}\u{202f}\u{2066}subsystem_1\u{2069}\u{202f}\u{202f}\u{2069} including incremental layout\u{202f}and bounded caches.";
+    let range_of = |needle: &str| {
+        let start = para.find(needle).unwrap();
+        start..start + needle.len()
+    };
+    let mut ov_b = bold.clone();
+    ov_b.range = range_of("key invariants");
+    let mut ov_c = code.clone();
+    ov_c.range = range_of("subsystem_1");
+    let mut ov_i = italic.clone();
+    ov_i.range = range_of("incremental layout");
+    let calls0 = fast_eng.shaper.face_buckets.cluster_select_calls();
+    let harf0 = fast_eng.shaper.harf_bytes_submitted();
+    let (hits, _) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        para,
+        &base,
+        &[ov_b, ov_c, ov_i],
+        BaseDirection::Ltr,
+        "mixed-font segment with isolates and NNBSP",
+    );
+    assert!(hits >= 6, "expected fast ASCII/punct hits, got {hits}");
+    assert_eq!(fast_eng.shaper.harf_bytes_submitted(), harf0);
+    assert_eq!(
+        fast_eng.shaper.face_buckets.cluster_select_calls(),
+        calls0,
+        "mixed-font ASCII+punct segment must stay on shape_ascii_font_runs"
+    );
+
+    // Adjacent CRLF across a font-query change alongside NNBSP and UI punctuation.
+    let crlf = "alpha \u{2014} bold\r\n\u{202f}tail";
+    let mut ov_crlf = bold.clone();
+    ov_crlf.range = crlf.find("bold").unwrap()..crlf.find("bold").unwrap() + 5;
+    let calls1 = fast_eng.shaper.face_buckets.cluster_select_calls();
+    let (_, _) = check_parity(
+        &mut ref_eng,
+        &mut fast_eng,
+        &col,
+        crlf,
+        &base,
+        &[ov_crlf],
+        BaseDirection::Ltr,
+        "mixed-font CRLF + em-dash + NNBSP",
+    );
+    assert_eq!(fast_eng.shaper.face_buckets.cluster_select_calls(), calls1);
+}
+
+#[test]
+fn first_face_cache_prefix_match_epoch_invalidation_clear_and_finalize_metrics() {
+    use super::face_select::{FIRST_FACE_CACHE_SLOTS, FirstFaceCache};
+    use crate::engine::BidiLevel;
+    use crate::engine::shaped::ShapedParagraphBuilder;
+    use crate::engine::spans::{
+        SpanScratch, finalize_span_metrics, finalize_span_metrics_cached, flatten_spans,
+    };
+
+    let mut col = FontCollection::new();
+    let inter = col.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    let mono = col.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    col.set_generic_families(GenericFamily::SansSerif, [inter]);
+    let (m0, m1, m2, m3, m4) = (
+        FamilyId::new(9000),
+        FamilyId::new(9001),
+        FamilyId::new(9002),
+        FamilyId::new(9003),
+        FamilyId::new(9004),
+    );
+    let attrs = Attributes::default();
+    let mut cache = FirstFaceCache::default();
+
+    assert!(cache.get_or_insert(&col, &[], attrs).is_none());
+    assert_eq!(cache.misses(), 0);
+
+    // Winning family at index 1 in a 5-family stack caches the 2-family prefix [m0, inter].
+    let got = cache.get_or_insert(&col, &[m0, inter, mono, m1, m2], attrs).expect("inter");
+    assert_eq!(got.family, inter);
+    assert_eq!(cache.misses(), 1);
+    assert_eq!(cache.get_or_insert(&col, &[m0, inter], attrs).unwrap().family, inter);
+    assert_eq!(cache.get_or_insert(&col, &[m0, inter, m4], attrs).unwrap().family, inter);
+    assert_eq!(cache.misses(), 1);
+
+    // Negative entry matches only the exact family slice, never a longer stack that adds a match.
+    assert!(cache.get_or_insert(&col, &[m0], attrs).is_none());
+    assert_eq!(cache.misses(), 2);
+    assert!(cache.get_or_insert(&col, &[m0], attrs).is_none());
+    assert_eq!(cache.misses(), 2);
+    assert_eq!(cache.get_or_insert(&col, &[m0, mono], attrs).unwrap().family, mono);
+    assert_eq!(cache.misses(), 3);
+
+    // Entries past the 4-family inline prefix cap are not cached.
+    assert!(cache.get_or_insert(&col, &[m0, m1, m2, m3, m4], attrs).is_none());
+    assert!(cache.get_or_insert(&col, &[m0, m1, m2, m3, m4], attrs).is_none());
+    assert_eq!(cache.misses(), 5);
+    assert_eq!(cache.get_or_insert(&col, &[m0, m1, m2, m3, inter], attrs).unwrap().family, inter);
+    assert_eq!(cache.get_or_insert(&col, &[m0, m1, m2, m3, inter], attrs).unwrap().family, inter);
+    assert_eq!(cache.misses(), 7);
+
+    // Sanitized attributes collapse NaN / out-of-range values onto the same entry.
+    let clamped = Attributes::new(
+        FontWidth::from_ratio(999.0),
+        FontStyle::Oblique(Some(120.0)),
+        FontWeight::new(9999.0),
+    );
+    let exact_max = Attributes::new(
+        FontWidth::from_ratio(100.0),
+        FontStyle::Oblique(Some(90.0)),
+        FontWeight::new(1000.0),
+    );
+    let m_before = cache.misses();
+    assert!(cache.get_or_insert(&col, &[inter], clamped).is_some());
+    assert!(cache.get_or_insert(&col, &[inter], exact_max).is_some());
+    assert_eq!(cache.misses(), m_before + 1);
+
+    // Epoch bump invalidates cached faces so newly registered SemiBold wins immediately.
+    let bold_attrs = Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0));
+    let before_blob = cache.get_or_insert(&col, &[inter], bold_attrs).unwrap().face.blob().id();
+    let m_pre_add = cache.misses();
+    col.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let after_blob = cache.get_or_insert(&col, &[inter], bold_attrs).unwrap().face.blob().id();
+    assert_ne!(after_blob, before_blob);
+    assert_eq!(cache.misses(), m_pre_add + 1);
+    assert_eq!(cache.len(), 1);
+
+    // Capacity stays bounded at FIRST_FACE_CACHE_SLOTS.
+    for i in 0..=FIRST_FACE_CACHE_SLOTS {
+        let _ = cache.get_or_insert(&col, &[FamilyId::new(10_000 + i as u32)], attrs);
+    }
+    assert_eq!(cache.len(), FIRST_FACE_CACHE_SLOTS);
+
+    // finalize_span_metrics_cached matches finalize_span_metrics and reserves exact capacity.
+    let base = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut scratch = SpanScratch::default();
+    let flat = flatten_spans("hello", &base, &[], &mut scratch);
+    let mut b_ref = ShapedParagraphBuilder::new(5, BidiLevel::new(0), true);
+    let mut b_cached = ShapedParagraphBuilder::new(5, BidiLevel::new(0), true);
+    finalize_span_metrics(&flat, &col, &mut b_ref, true);
+    let mut ff = FirstFaceCache::default();
+    finalize_span_metrics_cached(&flat, &col, &mut b_cached, true, Some(&mut ff));
+    assert_eq!(b_cached.span_metrics, b_ref.span_metrics);
+    assert_eq!(b_cached.span_flags, b_ref.span_flags);
+    assert_eq!(b_cached.style_span_ids, b_ref.style_span_ids);
+    assert_eq!(b_cached.span_metrics.capacity(), flat.styles.len());
+    assert_eq!(b_cached.span_flags.capacity(), flat.styles.len());
+    assert_eq!(b_cached.style_span_ids.capacity(), flat.styles.len());
+    let ff_m = ff.misses();
+    finalize_span_metrics_cached(&flat, &col, &mut b_cached, true, Some(&mut ff));
+    assert_eq!(ff.misses(), ff_m);
+
+    // Shaper::clear_caches clears FirstFaceCache and zeros retained_bytes.
+    let mut eng = EngineScratch::new();
+    let _ = shape_with(&mut eng, &col, "hello world", &base, &[], BaseDirection::Ltr);
+    let m1 = eng.shaper.face_buckets.first_face_misses();
+    assert!(m1 >= 1 && eng.shaper.face_buckets.first_face_len() >= 1);
+    let _ = shape_with(&mut eng, &col, "second para", &base, &[], BaseDirection::Ltr);
+    assert_eq!(eng.shaper.face_buckets.first_face_misses(), m1);
+    eng.shaper.clear_caches();
+    assert_eq!(eng.shaper.face_buckets.first_face_len(), 0);
+    assert_eq!(eng.shaper.retained_bytes(), 0);
+}
+
+#[test]
+fn first_face_cache_isolates_distinct_collections_and_cow_clones_at_same_epoch() {
+    let mut c1 = FontCollection::new();
+    let f1 = c1.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    let mut c2 = FontCollection::new();
+    let f2 = c2.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    assert_eq!(f1, f2);
+    assert_eq!(c1.mutation_epoch(), c2.mutation_epoch());
+    assert_ne!(c1.cache_identity().0, c2.cache_identity().0);
+
+    let span = SpanInput::plain(FamilyStack::from_slice(&[f1]), 14.0);
+    let mut eng = EngineScratch::new();
+    let s1 = shape_with(&mut eng, &c1, "hello", &span, &[], BaseDirection::Ltr);
+    let s2 = shape_with(&mut eng, &c2, "hello", &span, &[], BaseDirection::Ltr);
+    let b1 = s1.faces[s1.runs[0].face_id as usize].blob.id();
+    let b2 = s2.faces[s2.runs[0].face_id as usize].blob.id();
+    assert_ne!(b1, b2, "distinct collections sharing FamilyId and epoch must not alias");
+
+    // Diverged COW clones brought back to the same mutation_epoch must stay isolated (including None).
+    let mut base_col = FontCollection::new();
+    let base_fam = base_col.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    let mut fork_a = base_col.clone();
+    assert_eq!(base_col.cache_identity(), fork_a.cache_identity());
+    let attrs = Attributes::default();
+    let bold_attrs = Attributes::new(FontWidth::NORMAL, FontStyle::Normal, FontWeight::new(600.0));
+    let mut cache = super::face_select::FirstFaceCache::default();
+    let _ = cache.get_or_insert(&base_col, &[base_fam], attrs);
+    assert_eq!(cache.misses(), 1);
+    // Un-diverged COW clone shares the same immutable identity and hits.
+    let _ = cache.get_or_insert(&fork_a, &[base_fam], attrs);
+    assert_eq!(cache.misses(), 1);
+
+    // Mutate both to the same mutation_epoch with different faces (regular vs SemiBold).
+    let _ = fork_a.register_fonts(FontBlob::from_static(INTER_SEMI), None);
+    let mono_fam = base_col.register_fonts(FontBlob::from_static(IBM_MONO), None)[0].0;
+    assert_eq!(base_col.mutation_epoch(), fork_a.mutation_epoch());
+    assert_ne!(base_col.cache_identity().0, fork_a.cache_identity().0);
+
+    let orig_bold = cache.get_or_insert(&base_col, &[base_fam], bold_attrs).unwrap().face.blob().id();
+    let fork_bold = cache.get_or_insert(&fork_a, &[base_fam], bold_attrs).unwrap().face.blob().id();
+    assert_ne!(orig_bold, fork_bold, "diverged COW clones at matching epoch must not alias");
+
+    // A cached None for `mono_fam` on `fork_a` must not shadow `mono_fam` on `base_col`.
+    assert!(cache.get_or_insert(&fork_a, &[mono_fam], attrs).is_none());
+    let found_mono = cache.get_or_insert(&base_col, &[mono_fam], attrs).expect("mono present on base_col");
+    assert_eq!(found_mono.family, mono_fam);
+
+    // Distinct empty collections also avoid stale None shadowing after matching-epoch mutation.
+    let mut empty_a = FontCollection::new();
+    let mut empty_b = empty_a.clone();
+    let fid = empty_b.register_fonts(FontBlob::from_static(INTER_REG), None)[0].0;
+    empty_a.set_generic_families(GenericFamily::SansSerif, [fid]);
+    assert_eq!(empty_a.mutation_epoch(), empty_b.mutation_epoch());
+    assert!(cache.get_or_insert(&empty_a, &[fid], attrs).is_none());
+    assert!(cache.get_or_insert(&empty_b, &[fid], attrs).is_some());
+
+    // `make_shared()` forks a fresh collection_id away from any retained private sibling.
+    let mut shared_col = base_col.clone();
+    shared_col.make_shared();
+    assert_ne!(shared_col.cache_identity().0, base_col.cache_identity().0);
+    let shared_twin = shared_col.clone();
+    assert_eq!(shared_col.cache_identity(), shared_twin.cache_identity());
+}

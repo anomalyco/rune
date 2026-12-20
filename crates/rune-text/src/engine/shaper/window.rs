@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use rune_font::{Direction, FontRef, Language as FontLanguage, ShapePlan, ShaperData, ShaperInstance};
+use rune_unicode::Script as UnicodeScript;
 
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
@@ -429,12 +430,14 @@ impl Shaper {
             }
             _ => AsciiCert::Rejected,
         };
-        self.ascii_cache.insert(
+        if self.ascii_cache.insert(
             plan_key,
             built.map_or(AsciiTableState::Ineligible, |(t, seed)| {
                 AsciiTableState::Ready(std::sync::Arc::from(t), seed)
             }),
-        );
+        ) {
+            self.ascii_hot.clear();
+        }
         self.sync_retained_bytes();
         certified
     }
@@ -465,12 +468,22 @@ fn new_check_slice<'a>(
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct ItemizedSegment {
     pub(super) byte_range: Range<usize>,
     pub(super) char_range: Range<usize>,
     pub(super) style_index: u32,
     pub(super) script: Script,
     pub(super) bidi_level: BidiLevel,
+}
+
+#[inline(always)]
+fn resolved_iso_script(resolved_script: UnicodeScript, cjk_common_seen: bool) -> Script {
+    if is_neutral_script(resolved_script) {
+        if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
+    } else {
+        script_to_iso15924(resolved_script)
+    }
 }
 
 pub(super) fn itemize_segments_into(
@@ -514,8 +527,9 @@ pub(super) fn itemize_segments_into(
         box_splits.retain(|&b| b > byte_range.start && b < byte_range.end);
         box_splits.dedup();
     }
+    let levels = analysis.bidi_levels();
     if analysis.is_plain_ascii_or_ui_punct
-        && analysis.bidi_levels().is_empty()
+        && levels.is_empty()
         && analysis.paragraph_level().is_ltr()
         && !flattened.has_multiple_styles
         && box_splits.is_empty()
@@ -530,6 +544,195 @@ pub(super) fn itemize_segments_into(
         });
         return;
     }
+    if byte_range.start == 0
+        && byte_range.end == text.len()
+        && box_splits.is_empty()
+        && !flattened.runs.is_empty()
+        && (levels.is_empty() || levels.len() >= char_count)
+    {
+        itemize_segments_by_runs(text, analysis, flattened, out);
+        return;
+    }
+    itemize_segments_scalar(text, byte_range, analysis, flattened, box_splits, out);
+}
+
+fn itemize_segments_by_runs(
+    text: &str,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    out: &mut Vec<ItemizedSegment>,
+) {
+    let infos = analysis.char_info();
+    let levels = analysis.bidi_levels();
+    let para_lvl = analysis.paragraph_level();
+    let bytes = text.as_bytes();
+    let has_levels = !levels.is_empty();
+    let (mut has_seg, mut seg_start_c, mut seg_start_b) = (false, 0_usize, 0_usize);
+    let (mut start_si, mut start_lvl) = (0_u32, para_lvl);
+    let (mut resolved_script, mut cjk_common_seen) = (UnicodeScript::Common, false);
+
+    for run in flattened.runs {
+        let run_c_end = run.char_range.end;
+        let (mut ci, mut bi) = (run.char_range.start, run.byte_range.start);
+        if ci >= run_c_end { continue; }
+        let run_si = run.style_index;
+        let is_ascii = run.byte_range.len() == run.char_range.len();
+        let mut check_style = has_seg
+            && run_si != start_si
+            && !flattened.styles[run_si as usize].same_shaping_as(&flattened.styles[start_si as usize]);
+
+        while ci < run_c_end {
+            let lvl = if has_levels { levels[ci] } else { para_lvl };
+            if !has_seg {
+                let b = bytes[bi];
+                let sc = infos[ci].script;
+                let (ch_len, cjk) = if b < 0x80 {
+                    (1, false)
+                } else {
+                    let ch = text[bi..].chars().next().expect("valid UTF-8 char");
+                    (ch.len_utf8(), is_cjk_common_char(ch, sc))
+                };
+                has_seg = true;
+                seg_start_c = ci;
+                seg_start_b = bi;
+                start_si = run_si;
+                start_lvl = lvl;
+                resolved_script = sc;
+                cjk_common_seen = cjk;
+                check_style = false;
+                ci += 1;
+                bi += ch_len;
+                continue;
+            }
+            if is_ascii
+                && !check_style
+                && !cjk_common_seen
+                && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin)
+                && infos[ci].is_grapheme_start()
+            {
+                let seg_end_c = if !has_levels {
+                    run_c_end
+                } else {
+                    match levels[ci..run_c_end].iter().position(|&l| l != start_lvl) {
+                        Some(0) => {
+                            out.push(ItemizedSegment {
+                                byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
+                                style_index: start_si, bidi_level: start_lvl,
+                                script: resolved_iso_script(resolved_script, cjk_common_seen),
+                            });
+                            has_seg = false;
+                            continue;
+                        }
+                        Some(rel) => ci + rel,
+                        None => run_c_end,
+                    }
+                };
+                let seg_end_b = bi + (seg_end_c - ci);
+                if is_neutral_script(resolved_script)
+                    && bytes[bi..seg_end_b].iter().any(u8::is_ascii_alphabetic)
+                {
+                    resolved_script = UnicodeScript::Latin;
+                }
+                ci = seg_end_c;
+                bi = seg_end_b;
+                continue;
+            }
+            if lvl != start_lvl {
+                out.push(ItemizedSegment {
+                    byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
+                    style_index: start_si, bidi_level: start_lvl,
+                    script: resolved_iso_script(resolved_script, cjk_common_seen),
+                });
+                has_seg = false;
+                continue;
+            }
+            let b = bytes[bi];
+            if !infos[ci].is_grapheme_start() {
+                bi += if b < 0x80 { 1 } else { text[bi..].chars().next().expect("valid UTF-8 char").len_utf8() };
+                ci += 1;
+                continue;
+            }
+            if check_style {
+                out.push(ItemizedSegment {
+                    byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
+                    style_index: start_si, bidi_level: start_lvl,
+                    script: resolved_iso_script(resolved_script, cjk_common_seen),
+                });
+                has_seg = false;
+                continue;
+            }
+            if b < 0x80 {
+                if b.is_ascii_alphabetic() {
+                    if cjk_common_seen
+                        || (!is_neutral_script(resolved_script) && resolved_script != UnicodeScript::Latin)
+                    {
+                        out.push(ItemizedSegment {
+                            byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
+                            style_index: start_si, bidi_level: start_lvl,
+                            script: resolved_iso_script(resolved_script, cjk_common_seen),
+                        });
+                        has_seg = false;
+                        continue;
+                    }
+                    resolved_script = UnicodeScript::Latin;
+                }
+                ci += 1;
+                bi += 1;
+            } else {
+                let ch = text[bi..].chars().next().expect("valid UTF-8 char");
+                let sc = infos[ci].script;
+                let must_split = if is_cjk_common_char(ch, sc) {
+                    if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
+                        true
+                    } else {
+                        cjk_common_seen = true;
+                        false
+                    }
+                } else if !is_neutral_script(sc) {
+                    if cjk_common_seen && !is_cjk_script(sc) {
+                        true
+                    } else if is_neutral_script(resolved_script) {
+                        resolved_script = sc;
+                        false
+                    } else {
+                        sc != resolved_script
+                    }
+                } else {
+                    false
+                };
+                if must_split {
+                    out.push(ItemizedSegment {
+                        byte_range: seg_start_b..bi, char_range: seg_start_c..ci,
+                        style_index: start_si, bidi_level: start_lvl,
+                        script: resolved_iso_script(resolved_script, cjk_common_seen),
+                    });
+                    has_seg = false;
+                    continue;
+                }
+                ci += 1;
+                bi += ch.len_utf8();
+            }
+        }
+    }
+    if has_seg {
+        out.push(ItemizedSegment {
+            byte_range: seg_start_b..text.len(), char_range: seg_start_c..infos.len(),
+            style_index: start_si, bidi_level: start_lvl,
+            script: resolved_iso_script(resolved_script, cjk_common_seen),
+        });
+    }
+}
+
+fn itemize_segments_scalar(
+    text: &str,
+    byte_range: Range<usize>,
+    analysis: &Analysis,
+    flattened: &FlattenedSpans<'_, '_>,
+    box_splits: &[usize],
+    out: &mut Vec<ItemizedSegment>,
+) {
+    let infos = analysis.char_info();
+    let char_count = infos.len();
     let slice = &text[byte_range.clone()];
     let mut box_idx = 0_usize;
     let mut chars = slice.char_indices().enumerate().peekable();
@@ -579,16 +782,11 @@ pub(super) fn itemize_segments_into(
             }
             chars.next();
         };
-        let iso = if is_neutral_script(resolved_script) {
-            if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
-        } else {
-            script_to_iso15924(resolved_script)
-        };
         out.push(ItemizedSegment {
             byte_range: seg_start_b..end_b,
             char_range: seg_start_c..end_c,
             style_index: start_si,
-            script: iso,
+            script: resolved_iso_script(resolved_script, cjk_common_seen),
             bidi_level: start_lvl,
         });
         seg_start_c = end_c;
@@ -867,5 +1065,71 @@ mod tests {
         let _a8 = ts.layout_rich(&clean6, &[], style, 1.0, Some(300.0));
         assert!(take_incremental_hits().0 >= 1, "edit after removing -> must hit incremental again");
         assert_eq!(take_old_certify_scan_bytes(), 0, "re-certified text after removing -> must skip old_text scan");
+    }
+
+    #[test]
+    fn itemize_segments_by_runs_matches_scalar_reference() {
+        use super::{ItemizedSegment, itemize_segments_into, itemize_segments_scalar};
+        use crate::engine::spans::{FlattenedSpans, FlattenedStyles, SpanScratch, flatten_spans};
+        use crate::engine::{Analysis, AnalysisMode, Analyzer, BaseDirection, LineBreakConfig};
+        use crate::fonts::locale::{FontStyle, FontWeight};
+
+        let base = SpanInput::plain(FamilyStack::from_slice(&[]), 14.0);
+        let mut bold = base.clone();
+        bold.weight = FontWeight::new(600.0);
+        let mut italic = base.clone();
+        italic.font_style = FontStyle::Italic;
+        let mut big = base.clone();
+        big.font_size = 20.0;
+        let ov = |tpl: &SpanInput<'static>, r: std::ops::Range<usize>| {
+            let mut s = tpl.clone();
+            s.range = r;
+            s
+        };
+
+        let cases: &[(&str, BaseDirection, Vec<SpanInput<'static>>)] = &[
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Ltr, vec![]),
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Rtl, vec![]),
+            ("Hello Привет Γειά שלום مرحبا 日本語 123", BaseDirection::Auto, vec![]),
+            ("abc\r\ndef", BaseDirection::Ltr, vec![ov(&big, 4..8)]),
+            ("abc\r\ndef", BaseDirection::Ltr, vec![ov(&big, 3..8), ov(&bold, 5..7)]),
+            ("e\u{0301}\u{0302}a", BaseDirection::Ltr, vec![ov(&big, 1..6)]),
+            ("e\u{0301}a", BaseDirection::Ltr, vec![ov(&big, 1..3), ov(&bold, 3..4)]),
+            ("a、123b", BaseDirection::Ltr, vec![]),
+            ("、123a", BaseDirection::Ltr, vec![ov(&bold, 3..7)]),
+            ("あ、123a", BaseDirection::Ltr, vec![]),
+            ("\u{0600}abc", BaseDirection::Ltr, vec![ov(&big, 2..5)]),
+            ("\u{2066}1.0\u{2069} \u{2066}\u{202f}\u{202f}\u{2066}code\u{2069}\u{202f}\u{202f}\u{2069} tail", BaseDirection::Ltr, vec![ov(&big, 10..20), ov(&italic, 20..30)]),
+            ("plain bold italic big", BaseDirection::Ltr, vec![ov(&bold, 6..10), ov(&italic, 11..17), ov(&big, 18..21)]),
+            ("   123   ", BaseDirection::Rtl, vec![ov(&big, 3..6)]),
+        ];
+        let mut analyzer = Analyzer::new();
+        let mut analysis = Analysis::default();
+        let mut scratch = SpanScratch::default();
+        let (mut splits, mut got, mut exp) = (Vec::new(), Vec::<ItemizedSegment>::new(), Vec::new());
+
+        for (idx, (text, dir, overrides)) in cases.iter().enumerate() {
+            analyzer.analyze(text, *dir, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+            let flat = flatten_spans(text, &base, overrides, &mut scratch);
+            itemize_segments_into(text, 0..text.len(), &analysis, &flat, &[], &mut splits, &mut got);
+            exp.clear();
+            itemize_segments_scalar(text, 0..text.len(), &analysis, &flat, &[], &mut exp);
+            assert_eq!(got, exp, "case {idx}: {text:?} ({dir:?})");
+        }
+
+        // Empty `flattened.runs` (as used by `shape_window_into` on full-text windows) still falls back safely.
+        let win_text = "abc \u{2066}def\u{2069}";
+        analyzer.analyze(win_text, BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+        let empty_runs = FlattenedSpans {
+            styles: FlattenedStyles::Single([base]),
+            runs: &[],
+            char_style_indices: &[],
+            has_multiple_styles: false,
+        };
+        itemize_segments_into(win_text, 0..win_text.len(), &analysis, &empty_runs, &[], &mut splits, &mut got);
+        exp.clear();
+        itemize_segments_scalar(win_text, 0..win_text.len(), &analysis, &empty_runs, &[], &mut exp);
+        assert_eq!(got, exp);
+        assert!(!got.is_empty());
     }
 }
