@@ -558,22 +558,36 @@ fn cff_scratch_cache_matches_fresh_scratch_across_interleaved_and_evicted_faces(
         &[440, 545],
     );
 
-    let faces = [face0, face1, face2, face3, face4];
+    // Face 5: > 4096 B padded CID CFF1 cached via `with_font_id` alongside unkeyed Digest entries.
+    let s4 = cff_hline_subr(31);
+    let s5 = cff_hline_subr(67);
+    let mut big_cff = build_cff1_cid(&[&call, &call, &call], &[&s4], &[&s5], &fds3);
+    assert!(big_cff.len() < 4097);
+    big_cff.resize(4097, 0);
+    let face5 = wrap_cff_sfnt(big_cff, 3, &[460, 565, 665]);
+
+    let faces = [face0, face1, face2, face3, face4, face5];
     let schedule = [
-        (0, 1), (1, 3), (2, 0), (3, 2), // fill 4 slots
-        (4, 1),                         // evict face 0
-        (2, 2), (3, 0), (1, 1),         // warm hits across remaining slots
-        (0, 2),                         // evict oldest and re-cache face 0
-        (0, 1), (1, 3), (2, 1), (3, 1), (4, 0),
+        (0, 1, None), (1, 3, None), (2, 0, None), (5, 2, Some((900, 0))), // fill 4 slots
+        (4, 1, None),                                                     // evict face 0
+        (2, 2, None), (5, 0, Some((900, 0))), (1, 1, None),               // warm Digest & Face hits
+        (3, 2, None),                                                     // evict face 4
+        (0, 2, None),                                                     // evict face 2, re-cache 0
+        (0, 1, None), (1, 3, None), (2, 1, None), (3, 1, None), (4, 0, None),
+        (5, 1, Some((900, 0))),                                           // re-cache evicted Face
     ];
 
     let mut shared = GlyphScratch::new();
     let mut cached_sink = Sink::default();
-    for (face_idx, gid) in schedule {
+    for (face_idx, gid, face_id) in schedule {
         let font = FontRef::from_data(&faces[face_idx]).unwrap();
         cached_sink.cmds.clear();
-        let cached_metrics =
-            outline_glyph(&font, GlyphId(gid), &[], &mut shared, &mut cached_sink).unwrap();
+        let cached_metrics = match face_id {
+            Some((id, index)) => shared
+                .with_font_id(id, index, |s| outline_glyph(&font, GlyphId(gid), &[], s, &mut cached_sink))
+                .unwrap(),
+            None => outline_glyph(&font, GlyphId(gid), &[], &mut shared, &mut cached_sink).unwrap(),
+        };
 
         let mut fresh = GlyphScratch::new();
         let mut fresh_sink = Sink::default();
@@ -628,23 +642,22 @@ fn cff_scratch_cache_does_not_cache_partial_fd_corruption() {
     );
 }
 
-#[test]
-fn cff_scratch_cache_rejects_same_length_zero_checksum_mutation() {
+fn build_simple_pair(padded_len: usize) -> (Vec<u8>, Vec<u8>) {
     let g0 = vec![14u8];
     let g1 = cff_line_glyph(10, 0);
     let g2 = cff_line_glyph(20, 0);
-    let cff = build_cff1_simple(&[&g0, &g1, &g2], &[], &[]);
+    let mut cff = build_cff1_simple(&[&g0, &g1, &g2], &[], &[]);
+    if padded_len > cff.len() {
+        cff.resize(padded_len, 0);
+    }
     let sfnt = wrap_cff_sfnt(cff, 3, &[500, 500, 500]);
-
     let rec = FontRef::from_data(&sfnt).unwrap().table_record(tags::CFF).unwrap();
     assert_eq!(rec.checksum, 0);
-
     let cs_off = 4
         + cff_index(&[b"Test"], false).len()
         + cff_index(&[&[0u8; 17]], false).len()
         + cff_index(&[], false).len() * 2;
     let off1_pos = rec.offset as usize + cs_off + 7;
-
     let mut mutated = sfnt.clone();
     assert_eq!(&mutated[off1_pos..off1_pos + 4], &2u32.to_be_bytes());
     assert_eq!(&mutated[off1_pos + 4..off1_pos + 8], &(2 + g1.len() as u32).to_be_bytes());
@@ -652,6 +665,12 @@ fn cff_scratch_cache_rejects_same_length_zero_checksum_mutation() {
     let (left, right) = mutated[off1_pos..off1_pos + 8].split_at_mut(4);
     left.swap_with_slice(right);
     assert_eq!(mutated.len(), sfnt.len());
+    (sfnt, mutated)
+}
+
+#[test]
+fn cff_scratch_cache_rejects_same_length_zero_checksum_mutation() {
+    let (sfnt, mutated) = build_simple_pair(0);
 
     let mut scratch = GlyphScratch::new();
     let mut sink = Sink::default();
@@ -708,4 +727,121 @@ fn cff_scratch_cache_zero_initial_and_steady_state_allocated_bytes() {
         assert_eq!(sink.cmds[1], Cmd::Line(expected_x, 0.0));
         assert_eq!(scratch.allocated_bytes(), steady);
     }
+}
+
+#[test]
+fn cff_scratch_cache_rejects_oversized_interior_mutation() {
+    let (sfnt, mutated) = build_simple_pair(4097);
+    let rec = FontRef::from_data(&sfnt).unwrap().table_record(tags::CFF).unwrap();
+    assert_eq!(rec.length, 4097);
+
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+    let mut buf = sfnt.clone();
+    let addr = buf.as_ptr() as usize;
+    outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut scratch, &mut sink)
+        .unwrap();
+    // Unkeyed tables above 4096 bytes bypass the cache completely.
+    assert_eq!(scratch.allocated_bytes(), 0);
+
+    // Mutate interior CharStrings offsets in place (same address, length, offset, zero checksum).
+    buf.copy_from_slice(&mutated);
+    assert_eq!(buf.as_ptr() as usize, addr);
+    assert_eq!(
+        outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut scratch, &mut sink)
+            .unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
+    let mut fresh = GlyphScratch::new();
+    assert_eq!(
+        outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut fresh, &mut sink)
+            .unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
+}
+
+#[test]
+fn cff_scratch_cache_with_font_id_caches_large_face_and_restores_scope() {
+    let g0 = vec![14u8];
+    let call = cff_call_subr0();
+    let s0 = cff_hline_subr(15);
+    let s1 = cff_hline_subr(45);
+    let mut cff = build_cff1_cid(&[&g0, &call, &call], &[&s0], &[&s1], &[0, 0, 0, 1]);
+    assert!(cff.len() < 4097);
+    cff.resize(4097, 0);
+    let sfnt = wrap_cff_sfnt(cff, 3, &[500, 500, 500]);
+    let rec = FontRef::from_data(&sfnt).unwrap().table_record(tags::CFF).unwrap();
+    assert_eq!((rec.length, rec.checksum), (4097, 0));
+
+    let cs_off = 4
+        + cff_index(&[b"Cid"], false).len()
+        + cff_index(&[&[0u8; 25]], false).len()
+        + cff_index(&[], false).len() * 2;
+    let off1_pos = rec.offset as usize + cs_off + 7;
+    let mut mutated = sfnt.clone();
+    assert_eq!(&mutated[off1_pos..off1_pos + 4], &2u32.to_be_bytes());
+    assert_eq!(&mutated[off1_pos + 4..off1_pos + 8], &(2 + call.len() as u32).to_be_bytes());
+    let (left, right) = mutated[off1_pos..off1_pos + 8].split_at_mut(4);
+    left.swap_with_slice(right);
+
+    let mut scratch = GlyphScratch::new();
+    let mut sink = Sink::default();
+    let mut buf = sfnt.clone();
+    let addr = buf.as_ptr() as usize;
+
+    let mut cloned = scratch.with_font_id(42, 0, |s| {
+        outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(1), &[], s, &mut sink).unwrap();
+        assert_eq!(sink.cmds[1], Cmd::Line(15.0, 0.0));
+        s.clone()
+    });
+    let steady = scratch.allocated_bytes();
+    assert!(steady > 0);
+
+    for (gid, expected_x) in [(2, Some(45.0)), (0, None), (1, Some(15.0))] {
+        sink.cmds.clear();
+        scratch.with_font_id(42, 0, |s| {
+            outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(gid), &[], s, &mut sink)
+                .unwrap();
+        });
+        match expected_x {
+            Some(x) => assert_eq!(sink.cmds[1], Cmd::Line(x, 0.0)),
+            None => assert!(sink.cmds.is_empty()),
+        }
+        assert_eq!(scratch.allocated_bytes(), steady);
+    }
+
+    // Swap in corrupted bytes at the exact same address/length/offset/checksum.
+    buf.copy_from_slice(&mutated);
+    assert_eq!(buf.as_ptr() as usize, addr);
+    // Scope restored to None on normal return, and clones made inside do not inherit it.
+    for s in [&mut scratch, &mut cloned] {
+        assert_eq!(
+            outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], s, &mut sink)
+                .unwrap_err(),
+            FontError::InvalidTable(tags::CFF)
+        );
+    }
+    // Distinct (id, index) pairs miss the cached (42, 0) slot and re-parse.
+    for (id, index) in [(43, 0), (42, 1)] {
+        assert_eq!(
+            scratch
+                .with_font_id(id, index, |s| {
+                    outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], s, &mut sink)
+                })
+                .unwrap_err(),
+            FontError::InvalidTable(tags::CFF)
+        );
+    }
+    // Nested scopes restore cleanly across unwind.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scratch.with_font_id(42, 0, |s| {
+            s.with_font_id(99, 3, |_| panic!("unwind scope"));
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        outline_glyph(&FontRef::from_data(&buf).unwrap(), GlyphId(0), &[], &mut scratch, &mut sink)
+            .unwrap_err(),
+        FontError::InvalidTable(tags::CFF)
+    );
 }

@@ -443,45 +443,48 @@ const CFF_SIG_SEED_LO: u64 = 0x9E37_79B9_7F4A_7C15;
 const CFF_SIG_SEED_HI: u64 = 0xBF58_476D_1CE4_E5B9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CffCacheKey {
-    table_addr: usize,
-    table_len: usize,
-    table_offset: u32,
-    checksum: u32,
-    sig_lo: u64,
-    sig_hi: u64,
+enum CffCacheKey {
+    /// Caller-scoped immutable font-face identity paired with `O(1)` directory metadata checks.
+    Face {
+        id: u64,
+        index: u32,
+        table_offset: u32,
+        table_len: u32,
+        checksum: u32,
+    },
+    /// Full-table 128-bit digest for unkeyed `CFF ` tables up to [`CFF_SIG_FULL_MAX`] bytes.
+    Digest {
+        table_len: u32,
+        table_offset: u32,
+        checksum: u32,
+        sig_lo: u64,
+        sig_hi: u64,
+    },
 }
 
 impl CffCacheKey {
     #[inline]
-    fn new(record: TableRecord, data: &[u8]) -> Self {
-        let (sig_lo, sig_hi) = if data.len() <= CFF_SIG_FULL_MAX {
-            (
-                hash_bytes_with_seed(data, CFF_SIG_SEED_LO),
-                hash_bytes_with_seed(data, CFF_SIG_SEED_HI),
-            )
-        } else {
-            let len = data.len();
-            let q = len / 4;
-            let mut sample = [0u8; 80];
-            sample[0..16].copy_from_slice(&data[0..16]);
-            sample[16..32].copy_from_slice(&data[q..q + 16]);
-            sample[32..48].copy_from_slice(&data[len / 2..len / 2 + 16]);
-            sample[48..64].copy_from_slice(&data[3 * q..3 * q + 16]);
-            sample[64..80].copy_from_slice(&data[len - 16..len]);
-            (
-                hash_bytes_with_seed(&sample, CFF_SIG_SEED_LO),
-                hash_bytes_with_seed(&sample, CFF_SIG_SEED_HI),
-            )
-        };
-        Self {
-            table_addr: data.as_ptr() as usize,
-            table_len: data.len(),
+    fn new(active_font: Option<(u64, u32)>, record: TableRecord, data: &[u8]) -> Option<Self> {
+        let table_len = u32::try_from(data.len()).ok()?;
+        if let Some((id, index)) = active_font {
+            return Some(Self::Face {
+                id,
+                index,
+                table_offset: record.offset,
+                table_len,
+                checksum: record.checksum,
+            });
+        }
+        if data.len() > CFF_SIG_FULL_MAX {
+            return None;
+        }
+        Some(Self::Digest {
+            table_len,
             table_offset: record.offset,
             checksum: record.checksum,
-            sig_lo,
-            sig_hi,
-        }
+            sig_lo: hash_bytes_with_seed(data, CFF_SIG_SEED_LO),
+            sig_hi: hash_bytes_with_seed(data, CFF_SIG_SEED_HI),
+        })
     }
 }
 
@@ -635,15 +638,17 @@ pub(crate) fn outline_cff_from_font<S: OutlineSink + ?Sized>(
         .ok_or(FontError::MissingTable(tags::CFF))?;
     let cff_data = slice_at(font.data(), record.offset as usize, record.length as usize)
         .ok_or(FontError::InvalidTable(tags::CFF))?;
-    let key = CffCacheKey::new(record, cff_data);
-
-    let (cff, cached_local_subrs) = if let Some(hit) = lookup_cached_cff(scratch, key, cff_data, gid)
-    {
-        hit
-    } else {
-        let cff = Cff::parse(cff_data)?;
-        let cached_subrs = insert_cached_cff(scratch, key, cff_data, &cff, gid);
-        (cff, cached_subrs)
+    let (cff, cached_local_subrs) = match CffCacheKey::new(scratch.active_font, record, cff_data) {
+        Some(key) => {
+            if let Some(hit) = lookup_cached_cff(scratch, key, cff_data, gid) {
+                hit
+            } else {
+                let cff = Cff::parse(cff_data)?;
+                let cached_subrs = insert_cached_cff(scratch, key, cff_data, &cff, gid);
+                (cff, cached_subrs)
+            }
+        }
+        None => (Cff::parse(cff_data)?, None),
     };
 
     let (advance_width, lsb) = resolve_h_metrics(font, gid, coords)?;

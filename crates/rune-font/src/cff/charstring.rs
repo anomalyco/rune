@@ -16,11 +16,24 @@ const CFF1_MAX_STACK: usize = 48;
 const CFF2_MAX_STACK: usize = 513;
 
 /// Reusable scratch storage for CFF/CFF2 CharString execution (zero allocations after warmup).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct CffScratch {
     pub stack: Vec<f32>,
     pub scalars: Vec<f32>,
     pub(crate) cache: Vec<CachedCff>,
+    pub(crate) active_font: Option<(u64, u32)>,
+}
+
+impl Clone for CffScratch {
+    fn clone(&self) -> Self {
+        Self {
+            stack: self.stack.clone(),
+            scalars: self.scalars.clone(),
+            cache: self.cache.clone(),
+            // Never inherit an active `with_font_id` scope into a clone that may outlive it.
+            active_font: None,
+        }
+    }
 }
 
 impl CffScratch {
@@ -30,12 +43,13 @@ impl CffScratch {
             stack: Vec::new(),
             scalars: Vec::new(),
             cache: Vec::new(),
+            active_font: None,
         }
     }
 
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let Self { stack, scalars, cache } = self;
+        let Self { stack, scalars, cache, active_font: _ } = self;
         let cache_bytes = cache
             .iter()
             .fold(vec_bytes(cache), |acc, entry| acc.saturating_add(entry.allocated_bytes()));

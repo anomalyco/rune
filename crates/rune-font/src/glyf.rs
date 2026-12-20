@@ -97,6 +97,30 @@ impl GlyphScratch {
         }
     }
 
+    /// Runs `f` with this buffer's CFF1 descriptor cache scoped to immutable font-face identity
+    /// `(id, index)`, restoring the previous identity on return or unwind.
+    ///
+    /// Callers must guarantee that `(id, index)` uniquely identifies immutable font bytes (for
+    /// example a monotonic blob ID and TTC face index); distinct or mutated font data must use a
+    /// distinct identity or call outline APIs outside this scope. Clones made inside `f` do not
+    /// inherit the active scope.
+    #[inline]
+    pub fn with_font_id<R>(&mut self, id: u64, index: u32, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct FontIdGuard<'a> {
+            scratch: &'a mut GlyphScratch,
+            prev: Option<(u64, u32)>,
+        }
+        impl Drop for FontIdGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.scratch.cff.active_font = self.prev;
+            }
+        }
+        let prev = core::mem::replace(&mut self.cff.active_font, Some((id, index)));
+        let mut guard = FontIdGuard { scratch: self, prev };
+        f(guard.scratch)
+    }
+
     /// Returns the total heap capacity in bytes retained by this scratch buffer's internal `Vec`s.
     #[inline]
     pub fn allocated_bytes(&self) -> usize {

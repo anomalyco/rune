@@ -140,33 +140,36 @@ impl AutoHintMetrics {
         let mut raw = [BlueZone::default(); MAX_BLUE_ZONES];
         let mut count = 0usize;
         let min_sep = upem * 0.01;
-        for (flat, round, fallback, top) in specs {
-            let sampled = cmap
-                .as_ref()
-                .filter(|_| !flat.is_empty())
-                .and_then(|c| sample_median_y(font, c, coords, flat, top, &mut scratch))
-                .filter(|&v| if top { v > 0.0 } else { v < 0.0 });
-            let Some(ref_y) = sampled.or(fallback) else {
-                continue;
-            };
-            let os = cmap
-                .as_ref()
-                .filter(|_| !round.is_empty())
-                .and_then(|c| sample_median_y(font, c, coords, round, top, &mut scratch));
-            let shoot_y = clamp_overshoot(ref_y, os, top, max_os);
-            let dup = raw[..count]
-                .iter()
-                .any(|z| z.top == top && (z.ref_y - ref_y).abs() <= min_sep);
-            if ref_y.is_finite() && shoot_y.is_finite() && count < MAX_BLUE_ZONES && !dup {
-                raw[count] = BlueZone {
-                    ref_y,
-                    shoot_y,
-                    top,
-                    ..BlueZone::default()
+        // Local scratch is dropped here and `font` stays immutably borrowed for the whole scope.
+        scratch.with_font_id(1, 0, |scratch| {
+            for (flat, round, fallback, top) in specs {
+                let sampled = cmap
+                    .as_ref()
+                    .filter(|_| !flat.is_empty())
+                    .and_then(|c| sample_median_y(font, c, coords, flat, top, scratch))
+                    .filter(|&v| if top { v > 0.0 } else { v < 0.0 });
+                let Some(ref_y) = sampled.or(fallback) else {
+                    continue;
                 };
-                count += 1;
+                let os = cmap
+                    .as_ref()
+                    .filter(|_| !round.is_empty())
+                    .and_then(|c| sample_median_y(font, c, coords, round, top, scratch));
+                let shoot_y = clamp_overshoot(ref_y, os, top, max_os);
+                let dup = raw[..count]
+                    .iter()
+                    .any(|z| z.top == top && (z.ref_y - ref_y).abs() <= min_sep);
+                if ref_y.is_finite() && shoot_y.is_finite() && count < MAX_BLUE_ZONES && !dup {
+                    raw[count] = BlueZone {
+                        ref_y,
+                        shoot_y,
+                        top,
+                        ..BlueZone::default()
+                    };
+                    count += 1;
+                }
             }
-        }
+        });
         Self::finalize(raw, count, upem, ppem)
     }
 
