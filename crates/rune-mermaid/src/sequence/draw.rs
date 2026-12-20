@@ -74,14 +74,44 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
             _ => {}
         }
     }
+    // Bucket constraints by right endpoint `b` via a stable counting sort so the DP runs in
+    // O(participants + events) instead of O(participants * events) while preserving exact input
+    // order (and therefore identical `f32::max` updates) within every bucket.
+    let (bucket_ends, by_end) = if n > 1 && !need.is_empty() {
+        let mut ends = vec![0usize; n];
+        for &(_, b, _) in &need {
+            if (1..n).contains(&b) {
+                ends[b] += 1;
+            }
+        }
+        let mut total = 0usize;
+        for count in &mut ends[1..n] {
+            let c = *count;
+            *count = total;
+            total += c;
+        }
+        let mut flat = vec![(0usize, 0.0f32); total];
+        for (a, b, d) in need {
+            if (1..n).contains(&b) {
+                let slot = ends[b];
+                flat[slot] = (a, d);
+                ends[b] = slot + 1;
+            }
+        }
+        (ends, flat)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut cx = vec![boxes[0][0] / 2.0 + if s.participants[0].group.is_some() { 10.0 } else { 0.0 }; n];
+    let mut start = 0;
     for j in 1..n {
         let boundary_gap = if s.participants[j - 1].group != s.participants[j].group { 20.0 } else { 0.0 };
         cx[j] = cx[j - 1] + (boxes[j - 1][0] + boxes[j][0]) / 2.0 + 24.0 + boundary_gap;
-        for &(a, b, d) in &need {
-            if b == j {
+        if let Some(&bucket_end) = bucket_ends.get(j) {
+            for &(a, d) in &by_end[start..bucket_end] {
                 cx[j] = cx[j].max(cx[a] + d);
             }
+            start = bucket_end;
         }
     }
 
@@ -133,8 +163,8 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                     let x = edge_x(&active, m.from, true);
                     front.label_at(t, [x + 8.0, y], small, paint.muted, Align::Start);
                     let line_y = y + t.size[1] + 6.0;
-                    let pts = vec![[x, line_y], [x + 30.0, line_y], [x + 30.0, line_y + 18.0], [x + 2.0 + tip_len(m.tip), line_y + 18.0]];
-                    stroke(&mut front, pts, m.dotted, paint);
+                    let pts = [[x, line_y], [x + 30.0, line_y], [x + 30.0, line_y + 18.0], [x + 2.0 + tip_len(m.tip), line_y + 18.0]];
+                    stroke(&mut front, &pts, m.dotted, paint);
                     tip(&mut front, m.tip, [x, line_y + 18.0], [-1.0, 0.0], paint);
                     touch(&mut frames, cx[m.from] - BAR, (x + 30.0).max(x + 8.0 + t.size[0]));
                     y = line_y + 18.0 + 16.0;
@@ -149,7 +179,7 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                     front.label(t, [mid, y + t.size[1] / 2.0], small, paint.muted, Align::Center);
                     let line_y = y + if has_text { t.size[1] + 6.0 } else { 4.0 };
                     let a = if m.both { sx + dir * tip_len(m.tip) } else { sx };
-                    stroke(&mut front, vec![[a, line_y], [ex - dir * tip_len(m.tip), line_y]], m.dotted, paint);
+                    stroke(&mut front, &[[a, line_y], [ex - dir * tip_len(m.tip), line_y]], m.dotted, paint);
                     tip(&mut front, m.tip, [ex, line_y], [dir, 0.0], paint);
                     if m.both {
                         tip(&mut front, m.tip, [sx, line_y], [-dir, 0.0], paint);
@@ -160,7 +190,8 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                     (sx, line_y)
                 };
                 if let Some((k, step)) = &mut number {
-                    let m = measure(&k.to_string(), num_font);
+                    let mut num_buf = [0u8; 16];
+                    let m = measure(fmt_u32(*k, &mut num_buf), num_font);
                     front.shape(rounded_rect(sx - (m.size[0] / 2.0 + 4.0).max(8.0), line_y - 8.0, sx + (m.size[0] / 2.0 + 4.0).max(8.0), line_y + 8.0, 8.0), paint.line, paint.line, 1.0);
                     front.label(&m, [sx, line_y], num_font, paint.surface, Align::Center);
                     *k = k.saturating_add(*step);
@@ -328,11 +359,24 @@ fn tip_len(t: Tip) -> f32 {
     }
 }
 
-fn stroke(c: &mut Canvas, pts: Vec<[f32; 2]>, dotted: bool, paint: &DiagramStyle) {
+fn fmt_u32(mut n: u32, buf: &mut [u8; 16]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII digits are valid UTF-8")
+}
+
+fn stroke(c: &mut Canvas, pts: &[[f32; 2]], dotted: bool, paint: &DiagramStyle) {
     if dotted {
-        c.dashed(&pts, 1.25, paint.line, 4.0, 3.0);
+        c.dashed(pts, 1.25, paint.line, 4.0, 3.0);
     } else {
-        c.stroke(pts, false, 1.25, paint.line);
+        c.stroke(pts.to_vec(), false, 1.25, paint.line);
     }
 }
 
