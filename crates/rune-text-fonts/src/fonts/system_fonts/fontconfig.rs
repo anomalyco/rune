@@ -15,7 +15,6 @@ use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script};
 
-use super::blobs;
 use super::coverage::{canonical_script_cache_key, script_tags};
 use super::fontconfig_ffi::FontconfigSystem;
 use super::warm::WarmSlot;
@@ -132,49 +131,50 @@ pub fn prewarm() {
     );
 }
 
+const COMMON_FALLBACK_SAMPLES: [(char, Option<&'static str>); 9] = [
+    ('\u{6F22}', Some("zh-CN")),
+    ('\u{6F22}', None),
+    ('\u{6F22}', Some("zh-TW")),
+    ('\u{6F22}', Some("zh-HK")),
+    ('\u{6F22}', Some("ja")),
+    ('\u{6F22}', Some("ko")),
+    ('\u{3042}', Some("ja")),
+    ('\u{30A2}', Some("ja")),
+    ('\u{D55C}', Some("ko")),
+];
+
+/// Warms the lightweight in-memory path caches (`family_cache`, `script_cache`, `EMOJI_CACHE`,
+/// `MONO_CACHE`) without eagerly `mmap`ing fallback font blobs via `blobs::preload_paths`.
+/// Multi-megabyte CJK `.ttc` and colour-emoji files would otherwise be mapped on startup and
+/// evicted as soon as `blobs::trim_idle()` trims unreferenced entries back to `IDLE_BLOB_BYTES`
+/// (4 MiB). Font files instead load lazily on first cache miss via `blobs::load_blob` using these
+/// cached paths.
 fn preload_common_fallbacks() {
     for &name in super::LINUX_SYMBOL_FAMILIES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = family_files(&[name]);
-        let _ = blobs::preload_paths(files);
+        let _ = family_files(&[name]);
     }
     if !super::system_fonts_enabled() {
         return;
     }
-    if let Some((_, files)) = emoji() {
-        let _ = blobs::preload_paths(files);
-    }
-    for (sample, locale) in [
-        ('\u{6F22}', Some("zh-CN")),
-        ('\u{6F22}', None),
-        ('\u{6F22}', Some("zh-TW")),
-        ('\u{6F22}', Some("zh-HK")),
-        ('\u{6F22}', Some("ja")),
-        ('\u{6F22}', Some("ko")),
-        ('\u{3042}', Some("ja")),
-        ('\u{30A2}', Some("ja")),
-        ('\u{D55C}', Some("ko")),
-    ] {
+    let _ = emoji();
+    for (sample, locale) in COMMON_FALLBACK_SAMPLES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = fallback_family_files(&[sample], locale);
-        let _ = blobs::preload_paths(files.into_iter().take(16));
+        let _ = fallback_family_files(&[sample], locale);
     }
     if !super::system_fonts_enabled() {
         return;
     }
-    if let Some((_, files)) = monospace() {
-        let _ = blobs::preload_paths(files);
-    }
+    let _ = monospace();
     for &name in super::SYSTEM_MONO_FAMILIES {
         if !super::system_fonts_enabled() {
             return;
         }
-        let files = family_files(&[name]);
-        let _ = blobs::preload_paths(files.into_iter().take(12));
+        let _ = family_files(&[name]);
     }
 }
 
@@ -344,3 +344,7 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
     }
     out
 }
+
+#[cfg(test)]
+#[path = "fontconfig_tests.rs"]
+mod tests;
