@@ -1,7 +1,12 @@
 //! Recover pixel coverage from filled atlas masks or retained outlines.
 
-use super::{Fill, Residency};
-use crate::{ATLAS_SIZE, Atlas, AtlasGlyph, GlyphKey, GlyphQuad};
+use rune_paint::{Instance, Kind, shader_consts};
+
+use super::{Fill, OutlineEpochEvent, Residency};
+use crate::atlas::MAX_OVERFLOW_PAGES;
+use crate::{
+    ATLAS_SIZE, Atlas, AtlasBacking, AtlasGlyph, FxHashMap, FxHashSet, GlyphKey, GlyphQuad,
+};
 
 impl Atlas {
     /// Finds the `(GlyphKey, AtlasGlyph)` for a settled `Residency::GpuMask` sampled by `quad`.
@@ -273,5 +278,324 @@ impl crate::raster::RasterState {
             }
         }
         (fills, unavailable)
+    }
+}
+
+struct MaterializedSlot {
+    key: GlyphKey,
+    page: usize,
+    rect: [u32; 4],
+    glyph: AtlasGlyph,
+    bytes: Vec<u8>,
+    was_pending: bool,
+}
+
+fn commit_bitmap_slots(atlas: &mut Atlas, to_write: Vec<MaterializedSlot>) {
+    if to_write.is_empty() {
+        return;
+    }
+    let mut pending_removed: Option<FxHashSet<GlyphKey>> = None;
+    for slot in to_write {
+        atlas.write_cpu_fill(slot.page, slot.rect, &slot.bytes);
+        if let Some(entry) = atlas.map.get_mut(&slot.key) {
+            *entry = Residency::Uploaded(slot.glyph);
+        }
+        atlas.dec_gpu_only(slot.page);
+        if slot.was_pending {
+            pending_removed
+                .get_or_insert_with(FxHashSet::default)
+                .insert(slot.key);
+        }
+    }
+    if let Some(removed) = pending_removed {
+        for queue in &mut atlas.fills {
+            if !queue.is_empty() {
+                queue.retain(|k| !removed.contains(k));
+            }
+        }
+        if !atlas.has_pending_fills() {
+            atlas.fills.clear();
+            atlas.step_outline_epoch(OutlineEpochEvent::FillsDrained {
+                has_records: atlas.outlines.has_records(),
+            });
+        }
+    }
+}
+
+impl crate::raster::RasterState {
+    /// Materializes CPU-readable glyph masks solely for the `Kind::Glyph` entries referenced by
+    /// `instances` (such as a Win32 layered tooltip slice), leaving unrelated GPU-only entries
+    /// untouched and never calling `Atlas::put` or `Atlas::reset` on the shared atlas.
+    ///
+    /// When any direct-outline quad references a `(record, hint)` pair whose CPU texels were
+    /// dropped in [`crate::outline::OutlineBacking::Gpu`], every direct-outline record referenced
+    /// by `instances` is populated into the caller-owned `scratch_outlines` store and its
+    /// `(record, hint)` indices are rewritten in place inside `instances` without mutating
+    /// `atlas.outlines`.
+    ///
+    /// Returns `true` only when every referenced bitmap and direct-outline glyph is CPU-readable.
+    /// Returns `false` (leaving `atlas`, `instances`, and `scratch_outlines` clean/unmodified) if
+    /// any reconstruction fails, a glyph slot is missing, `OUTLINE_MODE_SLUG` is encountered, or
+    /// `scratch_outlines` reaches its row limit.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn materialize_cpu_glyphs(
+        &self,
+        atlas: &mut Atlas,
+        fonts: &crate::fonts::collection::FontCollection,
+        instances: &mut [Instance],
+        scratch_outlines: &mut crate::outline::OutlineStore,
+    ) -> bool {
+        if scratch_outlines.has_records() {
+            scratch_outlines.clear_records();
+        }
+        let mut missing_slots: Option<FxHashSet<(usize, u16, u16)>> = None;
+        let mut outline_quads: Vec<(usize, u32, u32)> = Vec::new();
+        let mut has_dropped_outline = false;
+        let page_count = atlas.page_count();
+        let gpu_backing = atlas.backing() == AtlasBacking::Gpu;
+        let check_bitmap = atlas.outline_fills;
+
+        for (idx, inst) in instances.iter().enumerate() {
+            if inst.kind() != Some(Kind::Glyph) {
+                continue;
+            }
+            if inst.radii[3] > 0.0 {
+                let mode_f = inst.border[3];
+                if !mode_f.is_finite()
+                    || mode_f < 0.0
+                    || mode_f == shader_consts::OUTLINE_MODE_SLUG as f32
+                    || (mode_f + 0.5) as u32 == shader_consts::OUTLINE_MODE_SLUG
+                {
+                    return false;
+                }
+                if !inst.rect.iter().all(|v| v.is_finite())
+                    || inst.rect[2] <= 0.0
+                    || inst.rect[3] <= 0.0
+                {
+                    continue;
+                }
+                if !inst.radii[3].is_finite()
+                    || !inst.border[0].is_finite()
+                    || !inst.border[1].is_finite()
+                    || !inst.border[2].is_finite()
+                    || inst.border[0] <= 0.0
+                    || inst.border[1] < 0.0
+                {
+                    return false;
+                }
+                let rec = inst.border[0] as u32;
+                let hint = inst.border[1] as u32;
+                if rec == 0 {
+                    return false;
+                }
+                if !atlas.outlines.has_cpu_record(rec, hint) {
+                    has_dropped_outline = true;
+                }
+                outline_quads.push((idx, rec, hint));
+                continue;
+            }
+            if !inst.rect.iter().all(|v| v.is_finite())
+                || inst.rect[2] <= 0.0
+                || inst.rect[3] <= 0.0
+            {
+                continue;
+            }
+            let page_f = inst.params[2];
+            if !page_f.is_finite() || page_f < 0.0 {
+                return false;
+            }
+            let page = page_f as usize;
+            if page >= page_count {
+                return false;
+            }
+            let (uxf, uyf) = (inst.uv[0], inst.uv[1]);
+            if !uxf.is_finite() || !uyf.is_finite() || uxf < 0.0 || uyf < 0.0 {
+                return false;
+            }
+            let (ux_u32, uy_u32) = (uxf as u32, uyf as u32);
+            if ux_u32 >= ATLAS_SIZE || uy_u32 >= ATLAS_SIZE {
+                return false;
+            }
+            let (ux, uy) = (ux_u32 as u16, uy_u32 as u16);
+            let allow_apron = inst.uv[2] > 0.0 || inst.params[0] != 0.0;
+            let cpu_backed = if let Some(data) = atlas.page_data(page).filter(|d| !d.is_empty()) {
+                let max_rows = data.len() / ATLAS_SIZE as usize;
+                atlas
+                    .sparse(page)
+                    .is_some_and(|s| s.contains_cpu_slot(ux, uy, allow_apron, max_rows))
+            } else {
+                gpu_backing
+                    && atlas
+                        .sparse(page)
+                        .is_some_and(|s| s.contains_mask(ux, uy, allow_apron))
+            };
+            if cpu_backed {
+                continue;
+            }
+            let page_has_gpu_only =
+                check_bitmap && !(page < MAX_OVERFLOW_PAGES && atlas.gpu_only_counts[page] == 0);
+            if !page_has_gpu_only {
+                return false;
+            }
+            missing_slots
+                .get_or_insert_with(FxHashSet::default)
+                .insert((page, ux, uy));
+        }
+
+        let to_write = if let Some(mut missing) = missing_slots {
+            let Some(slots) = self.collect_bitmap_slots(atlas, fonts, &mut missing) else {
+                return false;
+            };
+            slots
+        } else {
+            Vec::new()
+        };
+
+        let outline_rewrites = if has_dropped_outline {
+            let Some(rewrites) =
+                self.populate_scratch_outlines(atlas, fonts, &outline_quads, scratch_outlines)
+            else {
+                return false;
+            };
+            rewrites
+        } else {
+            Vec::new()
+        };
+
+        commit_bitmap_slots(atlas, to_write);
+        for (idx, new_rec, new_hint) in outline_rewrites {
+            instances[idx].border[0] = new_rec as f32;
+            instances[idx].border[1] = new_hint as f32;
+        }
+        true
+    }
+
+    fn collect_bitmap_slots(
+        &self,
+        atlas: &Atlas,
+        fonts: &crate::fonts::collection::FontCollection,
+        missing: &mut FxHashSet<(usize, u16, u16)>,
+    ) -> Option<Vec<MaterializedSlot>> {
+        let mut to_write = Vec::with_capacity(missing.len());
+        for (&key, r) in &atlas.map {
+            let (g, fill_opt, was_pending) = match *r {
+                Residency::Pending(g, fill) => (g, Some(fill), true),
+                Residency::Filled(g, fill) => (g, Some(fill), false),
+                Residency::GpuMask(g) => (g, None, false),
+                Residency::Blank | Residency::Uploaded(_) => continue,
+            };
+            let page = usize::from(g.page);
+            if !missing.remove(&(page, g.x, g.y)) {
+                continue;
+            }
+            let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+            if x == 0 || y == 0 || w == 0 || h == 0 {
+                return None;
+            }
+            let need = (w as usize).checked_mul(h as usize)?;
+            let bytes = if let Some(fill) = fill_opt {
+                let mut buf = Vec::with_capacity(need);
+                if atlas.outlines.has_cpu_record(fill.record, fill.hint) {
+                    crate::outline::fill_mask(&atlas.outlines, &fill, [x, y], w, h, &mut buf);
+                } else {
+                    let (local_store, local_fill) = self.rebuild_outline_fill(atlas, fonts, &fill)?;
+                    crate::outline::fill_mask(&local_store, &local_fill, [x, y], w, h, &mut buf);
+                }
+                buf
+            } else {
+                self.reconstruct_gpu_mask_at(atlas, fonts, &key, g, [x, y])?
+            };
+            if bytes.len() != need {
+                return None;
+            }
+            to_write.push(MaterializedSlot {
+                key,
+                page,
+                rect: [x, y, w, h],
+                glyph: g,
+                bytes,
+                was_pending,
+            });
+            if missing.is_empty() {
+                break;
+            }
+        }
+        if !missing.is_empty() {
+            return None;
+        }
+        Some(to_write)
+    }
+
+    fn populate_scratch_outlines(
+        &self,
+        atlas: &Atlas,
+        fonts: &crate::fonts::collection::FontCollection,
+        quads: &[(usize, u32, u32)],
+        scratch: &mut crate::outline::OutlineStore,
+    ) -> Option<Vec<(usize, u32, u32)>> {
+        let result = (|| {
+            let mut wanted_records = FxHashSet::default();
+            let mut wanted_hints = FxHashSet::default();
+            for &(_, rec, hint) in quads {
+                wanted_records.insert(rec);
+                if hint != 0 {
+                    wanted_hints.insert(hint);
+                }
+            }
+            let keys = atlas.outlines.collect_keys_for_records(&wanted_records);
+            if keys.len() != wanted_records.len() {
+                return None;
+            }
+            let mut rec_map =
+                FxHashMap::with_capacity_and_hasher(wanted_records.len(), Default::default());
+            for rec in wanted_records {
+                let key = keys.get(&rec).copied()?;
+                let blob = self.mask_font_blob(fonts, key.font)?;
+                let font_ref = rune_font::FontRef::from_index(blob.as_ref(), key.index).ok()?;
+                let coords: &[i16] = self
+                    .outline_coords
+                    .get(&(key.font, key.index, key.coords))
+                    .map_or(&[], |c| c.as_ref());
+                let hinting = crate::outline::Hinting::from_key(key.hinted);
+                let new_rec = match crate::outline::extract_into_store(
+                    scratch,
+                    key,
+                    &font_ref,
+                    key.font,
+                    key.index,
+                    coords,
+                    key.glyph as u16,
+                    key.skew,
+                    hinting,
+                    || (),
+                ) {
+                    crate::outline::Found::Outline(g) => g.record,
+                    crate::outline::Found::Empty | crate::outline::Found::Full => return None,
+                };
+                rec_map.insert(rec, new_rec);
+            }
+            let mut hint_map =
+                FxHashMap::with_capacity_and_hasher(wanted_hints.len(), Default::default());
+            for hint in wanted_hints {
+                let bits = atlas.outlines.hint_bits_for_record(hint)?;
+                let new_hint = scratch.push_hint_bits(bits);
+                if new_hint == 0 {
+                    return None;
+                }
+                hint_map.insert(hint, new_hint);
+            }
+            let mut rewrites = Vec::with_capacity(quads.len());
+            for &(idx, rec, hint) in quads {
+                let new_rec = rec_map.get(&rec).copied()?;
+                let new_hint = if hint == 0 { 0 } else { hint_map.get(&hint).copied()? };
+                rewrites.push((idx, new_rec, new_hint));
+            }
+            Some(rewrites)
+        })();
+        if result.is_none() {
+            scratch.clear_records();
+        }
+        result
     }
 }
