@@ -136,56 +136,36 @@ impl<S: 'static> Shared<S> {
         // ordered here; a minimize a handler or nested callback latched is already in the machine.
         let mut minimize = None;
         for f in self.take_updates() {
-            let (changed, ordered) = {
-                let mut f = Some(f);
-                rt.update_if_ordered_dyn(&mut |s, tx| f.take().expect("update invoked once")(s, tx))
-            };
+            let (changed, ordered) = rt.update_if_ordered_dyn(OrderedDrainOp::Update(f));
             drain_window_step(&mut minimize, after, changed, ordered);
         }
         if let Some(hook) = on_open_args {
             for launch in self.core.take_open_args() {
-                let (changed, ordered) = {
-                    let mut launch = Some(launch);
-                    rt.update_if_ordered_dyn(&mut |s, tx| {
-                        hook(s, launch.take().expect("open args invoked once"), tx);
-                        true
-                    })
-                };
+                let (changed, ordered) =
+                    rt.update_if_ordered_dyn(OrderedDrainOp::OpenArgs { hook, launch });
                 drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
         if let Some(hook) = on_spotlight_open {
             for id in self.core.take_spotlight_opens() {
-                let (changed, ordered) = {
-                    let mut id = Some(id);
-                    rt.update_if_ordered_dyn(&mut |s, tx| {
-                        hook(s, id.take().expect("spotlight id invoked once"), tx);
-                        true
-                    })
-                };
+                let (changed, ordered) =
+                    rt.update_if_ordered_dyn(OrderedDrainOp::SpotlightOpen { hook, id });
                 drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
         if let Some(handlers) = on_services && !handlers.is_empty() {
             for req in self.core.take_services() {
                 if handlers.has(&req.message) {
-                    let (changed, ordered) = rt.update_if_ordered_dyn(&mut |s, tx| {
-                        handlers.dispatch(&req.message, s, &req.input, tx);
-                        true
-                    });
+                    let (changed, ordered) =
+                        rt.update_if_ordered_dyn(OrderedDrainOp::Service { handlers, req: &req });
                     drain_window_step(&mut minimize, after, changed, ordered);
                 }
             }
         }
         if let Some(hook) = on_share {
             for content in self.core.take_shares() {
-                let (changed, ordered) = {
-                    let mut content = Some(content);
-                    rt.update_if_ordered_dyn(&mut |s, tx| {
-                        hook(s, content.take().expect("share content invoked once"), tx);
-                        true
-                    })
-                };
+                let (changed, ordered) =
+                    rt.update_if_ordered_dyn(OrderedDrainOp::Share { hook, content });
                 drain_window_step(&mut minimize, after, changed, ordered);
             }
         }
@@ -470,13 +450,60 @@ impl<S: 'static> Shared<S> {
     }
 }
 
+/// By-value ordered drain operation passed across [`DynDrainRuntime`] so uninvoked payloads drop
+/// inside [`DrainRuntime::update_if_ordered_drain`] before any enclosing turn-scope `leave` runs.
+#[cfg(not(target_arch = "wasm32"))]
+enum OrderedDrainOp<'a, S: 'static> {
+    Update(Update<S>),
+    OpenArgs {
+        hook: &'a crate::app::shell_hooks::OnOpenArgs<S>,
+        launch: crate::app::shell_hooks::LaunchArgs,
+    },
+    SpotlightOpen {
+        hook: &'a crate::app::OnSpotlightOpen<S>,
+        id: String,
+    },
+    Service {
+        handlers: &'a mut super::super::service::ServiceHandlers<S>,
+        req: &'a super::super::service::ServiceRequest,
+    },
+    Share {
+        hook: &'a crate::app::shell_hooks::OnShare<S>,
+        content: crate::app::shell_hooks::SharedContent,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn run_drain_op<S: 'static>(op: OrderedDrainOp<'_, S>, s: &mut S, tx: &mut crate::el::Tx) -> bool {
+    match op {
+        OrderedDrainOp::Update(f) => f(s, tx),
+        OrderedDrainOp::OpenArgs { hook, launch } => {
+            hook(s, launch, tx);
+            true
+        }
+        OrderedDrainOp::SpotlightOpen { hook, id } => {
+            hook(s, id, tx);
+            true
+        }
+        OrderedDrainOp::Service { handlers, req } => {
+            handlers.dispatch(&req.message, s, &req.input, tx);
+            true
+        }
+        OrderedDrainOp::Share { hook, content } => {
+            hook(s, content, tx);
+            true
+        }
+    }
+}
+
 /// Dyn-compatible adapter over [`DrainRuntime<S>`] (whose `update_if_ordered_drain` takes a
 /// generic `impl FnOnce` and cannot be used directly as a trait object).
 #[cfg(not(target_arch = "wasm32"))]
 trait DynDrainRuntime<S: 'static> {
     fn update_if_ordered_dyn(
         &mut self,
-        f: &mut dyn FnMut(&mut S, &mut crate::el::Tx) -> bool,
+        op: OrderedDrainOp<'_, S>,
     ) -> (bool, Option<std::num::NonZeroU64>);
     fn core_mut_dyn(&mut self) -> &mut crate::runtime::RuntimeCore;
 }
@@ -489,9 +516,9 @@ impl<S: 'static, R: DrainRuntime<S>> DynDrainRuntime<S> for R {
     #[inline(never)]
     fn update_if_ordered_dyn(
         &mut self,
-        f: &mut dyn FnMut(&mut S, &mut crate::el::Tx) -> bool,
+        op: OrderedDrainOp<'_, S>,
     ) -> (bool, Option<std::num::NonZeroU64>) {
-        self.update_if_ordered_drain(f)
+        self.update_if_ordered_drain(move |s, tx| run_drain_op(op, s, tx))
     }
 
     #[inline]
@@ -572,5 +599,78 @@ impl SharedCore {
 
     #[doc(hidden)] pub fn set_gpu_adapter_info(&self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
         *crate::sync::lock_unpoisoned(&self.gpu_adapter_info) = info;
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, Mutex};
+
+    use super::Shared;
+    use super::super::DrainRuntime;
+    use crate::el::Tx;
+    use crate::runtime::{Env, RuntimeCore};
+    use crate::text::TextSystem;
+
+    struct DropLog {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        label: &'static str,
+    }
+
+    impl Drop for DropLog {
+        fn drop(&mut self) {
+            crate::sync::lock_unpoisoned(&self.events).push(self.label);
+        }
+    }
+
+    struct RecordingDrainRuntime {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        unwind_before_invoke: bool,
+        core: Box<RuntimeCore>,
+    }
+
+    impl DrainRuntime<()> for RecordingDrainRuntime {
+        fn update_if_ordered_drain(
+            &mut self,
+            f: impl FnOnce(&mut (), &mut Tx) -> bool,
+        ) -> (bool, Option<NonZeroU64>) {
+            let _leave = DropLog { events: Arc::clone(&self.events), label: "leave" };
+            let callback = f;
+            if self.unwind_before_invoke {
+                panic!("pre-invocation unwind");
+            }
+            drop(callback);
+            (false, None)
+        }
+
+        fn core_mut_drain(&mut self) -> &mut RuntimeCore {
+            &mut self.core
+        }
+    }
+
+    #[test]
+    fn drain_window_drops_uninvoked_payload_before_leave() {
+        for unwind_before_invoke in [true, false] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let payload = DropLog { events: Arc::clone(&events), label: "payload_dropped" };
+            let shared = Shared::<()>::default();
+            shared.queue_update(Box::new(move |_, _| {
+                drop(payload);
+                true
+            }));
+            let mut rt = RecordingDrainRuntime {
+                events: Arc::clone(&events),
+                unwind_before_invoke,
+                core: Box::new(RuntimeCore::new((64.0, 48.0), Env::default(), TextSystem::default())),
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                drop(shared.drain_window(&mut rt, |_| {}));
+            }));
+            assert_eq!(result.is_err(), unwind_before_invoke);
+            assert_eq!(*crate::sync::lock_unpoisoned(&events), ["payload_dropped", "leave"]);
+        }
     }
 }
