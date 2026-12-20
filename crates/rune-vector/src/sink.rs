@@ -6,7 +6,10 @@ use rune_shape::{
     Area, FillRule, Gradient as ShapeGradient, LineCap, Op, Path, Shape, StrokeStyle,
 };
 
-use super::clip::{clip_poly_against_convex, clip_segment_against_convex, dist_sq};
+use super::clip::{
+    clip_poly_against_convex_in_place, clip_poly_against_convex_with, clip_segment_against_convex,
+    dist_sq,
+};
 use super::transform::Affine2;
 
 mod shape_sink;
@@ -16,6 +19,73 @@ const ALPHA_EPS: f32 = 1e-4;
 #[inline]
 fn clamp_alpha(a: f32) -> f32 {
     if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[inline]
+fn map_point(p: [f32; 2], transform: Option<Affine2>) -> [f32; 2] {
+    match transform {
+        Some(t) => t.transform_point(p),
+        None => p,
+    }
+}
+
+fn transform_points(points: &[[f32; 2]], transform: Option<Affine2>) -> Vec<[f32; 2]> {
+    match transform {
+        Some(t) => points.iter().map(|&p| t.transform_point(p)).collect(),
+        None => points.to_vec(),
+    }
+}
+
+/// Streams contiguous clipped polyline runs through `emit` while reusing `run` across segments
+/// and transforming each input vertex on the fly.
+fn clip_polyline_into(
+    clips: &[Option<Vec<[f32; 2]>>],
+    points: &[[f32; 2]],
+    closed: bool,
+    transform: Option<Affine2>,
+    run: &mut Vec<[f32; 2]>,
+    mut emit: impl FnMut(&[[f32; 2]]),
+) {
+    run.clear();
+    if points.len() < 2 {
+        return;
+    }
+    let seg_count = if closed && points.len() >= 3 { points.len() } else { points.len() - 1 };
+    let first = map_point(points[0], transform);
+    let mut p0 = first;
+    for next in 1..=seg_count {
+        let p1 = if next < points.len() { map_point(points[next], transform) } else { first };
+        let mut seg = (p0, p1);
+        p0 = p1;
+        let mut alive = true;
+        for ring in clips.iter().flatten() {
+            if let Some(clipped) = clip_segment_against_convex(seg.0, seg.1, ring) {
+                seg = clipped;
+            } else {
+                alive = false;
+                break;
+            }
+        }
+        if !alive {
+            continue;
+        }
+        if let Some(&end) = run.last()
+            && dist_sq(end, seg.0) <= 1e-6
+        {
+            run.push(seg.1);
+        } else {
+            if !run.is_empty() {
+                emit(run.as_slice());
+                run.clear();
+            }
+            run.push(seg.0);
+            run.push(seg.1);
+        }
+    }
+    if !run.is_empty() {
+        emit(run.as_slice());
+        run.clear();
+    }
 }
 
 /// Compositing mode for a [`VectorMatte`](super::VectorMatte) track matte.
@@ -176,20 +246,37 @@ pub struct ShapeSink<'a> {
     out: &'a mut Shape,
     apply_view_box: bool,
     clips: Vec<Option<Vec<[f32; 2]>>>,
+    clip_a: Vec<[f32; 2]>,
+    clip_b: Vec<[f32; 2]>,
+    run_scratch: Vec<[f32; 2]>,
 }
 
 impl<'a> ShapeSink<'a> {
     /// Creates a sink writing into `out` and populating `out.view_box` from the scene's view box.
     #[inline]
     pub fn new(out: &'a mut Shape) -> Self {
-        Self { out, apply_view_box: true, clips: Vec::new() }
+        Self {
+            out,
+            apply_view_box: true,
+            clips: Vec::new(),
+            clip_a: Vec::new(),
+            clip_b: Vec::new(),
+            run_scratch: Vec::new(),
+        }
     }
 
     /// Creates a sink writing into `out` without overwriting `out.view_box` (used when an
     /// explicit viewport placement transform already maps coordinates into element points).
     #[inline]
     pub fn without_view_box(out: &'a mut Shape) -> Self {
-        Self { out, apply_view_box: false, clips: Vec::new() }
+        Self {
+            out,
+            apply_view_box: false,
+            clips: Vec::new(),
+            clip_a: Vec::new(),
+            clip_b: Vec::new(),
+            run_scratch: Vec::new(),
+        }
     }
 
     /// Borrows the underlying [`Shape`].
@@ -203,46 +290,34 @@ impl<'a> ShapeSink<'a> {
         self.clips.iter().any(Option::is_some)
     }
 
-    fn clip_polygon(&self, mut poly: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
-        for ring in self.clips.iter().flatten() {
-            poly = clip_poly_against_convex(poly, ring);
-            if poly.len() < 3 {
-                return Vec::new();
+    fn clip_polygon(
+        &mut self,
+        points: &[[f32; 2]],
+        transform: Option<Affine2>,
+    ) -> Option<Vec<[f32; 2]>> {
+        if points.len() < 3 {
+            return None;
+        }
+        let mut rings = self.clips.iter().flatten();
+        match transform {
+            Some(t) => {
+                self.clip_a.clear();
+                self.clip_a.extend(points.iter().map(|&p| t.transform_point(p)));
+            }
+            None => {
+                let Some(first) = rings.next() else {
+                    return Some(points.to_vec());
+                };
+                clip_poly_against_convex_with(points, first, &mut self.clip_a, &mut self.clip_b);
             }
         }
-        poly
-    }
-
-    fn clip_polyline(&self, points: &[[f32; 2]], closed: bool) -> Vec<Vec<[f32; 2]>> {
-        if points.len() < 2 {
-            return Vec::new();
+        for ring in rings {
+            if self.clip_a.len() < 3 {
+                return None;
+            }
+            clip_poly_against_convex_in_place(&mut self.clip_a, ring, &mut self.clip_b);
         }
-        let seg_count = if closed && points.len() >= 3 { points.len() } else { points.len() - 1 };
-        let mut out: Vec<Vec<[f32; 2]>> = Vec::new();
-        for i in 0..seg_count {
-            let mut seg = (points[i], points[(i + 1) % points.len()]);
-            let mut alive = true;
-            for ring in self.clips.iter().flatten() {
-                if let Some(clipped) = clip_segment_against_convex(seg.0, seg.1, ring) {
-                    seg = clipped;
-                } else {
-                    alive = false;
-                    break;
-                }
-            }
-            if !alive {
-                continue;
-            }
-            if let Some(last) = out.last_mut()
-                && let Some(&end) = last.last()
-                && dist_sq(end, seg.0) <= 1e-6
-            {
-                last.push(seg.1);
-            } else {
-                out.push(vec![seg.0, seg.1]);
-            }
-        }
-        out
+        (self.clip_a.len() >= 3).then(|| self.clip_a.clone())
     }
 
     fn emit_contours(

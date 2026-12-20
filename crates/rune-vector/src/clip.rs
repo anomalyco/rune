@@ -66,51 +66,93 @@ pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Opti
     Some(pts)
 }
 
-pub(super) fn clip_poly_against_convex(mut poly: Vec<[f32; 2]>, clip: &[[f32; 2]]) -> Vec<[f32; 2]> {
+#[inline]
+fn push_intersection(
+    prev: [f32; 2],
+    curr: [f32; 2],
+    prev_d: f64,
+    curr_d: f64,
+    out: &mut Vec<[f32; 2]>,
+) {
+    let denom = prev_d - curr_d;
+    if denom.abs() > 1e-12 {
+        let t = (prev_d / denom).clamp(0.0, 1.0) as f32;
+        out.push([prev[0] + (curr[0] - prev[0]) * t, prev[1] + (curr[1] - prev[1]) * t]);
+    }
+}
+
+#[inline]
+fn clip_poly_edge(src: &[[f32; 2]], a: [f32; 2], b: [f32; 2], out: &mut Vec<[f32; 2]>) {
+    out.clear();
+    out.reserve(src.len() + 2);
+    let mut prev = src[src.len() - 1];
+    let mut prev_d = cross2(a, b, prev);
+    for &curr in src {
+        let curr_d = cross2(a, b, curr);
+        let prev_in = prev_d >= -CLIP_EPS;
+        let curr_in = curr_d >= -CLIP_EPS;
+        if curr_in {
+            if !prev_in {
+                push_intersection(prev, curr, prev_d, curr_d, out);
+            }
+            out.push(curr);
+        } else if prev_in {
+            push_intersection(prev, curr, prev_d, curr_d, out);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+}
+
+/// Clips `poly` against CCW convex polygon `clip` into `out`, reusing `tmp` as ping-pong scratch.
+pub(crate) fn clip_poly_against_convex_with(
+    poly: &[[f32; 2]],
+    clip: &[[f32; 2]],
+    out: &mut Vec<[f32; 2]>,
+    tmp: &mut Vec<[f32; 2]>,
+) {
+    out.clear();
+    if poly.len() < 3 {
+        return;
+    }
     let cn = clip.len();
-    // Two buffers trade places after each clip edge instead of allocating one per edge.
-    let mut out = Vec::with_capacity(poly.len() + 2);
+    if cn == 0 {
+        out.extend_from_slice(poly);
+        return;
+    }
+    // Seed `out` directly from `poly` on the first edge, then ping-pong with `tmp`.
+    clip_poly_edge(poly, clip[0], clip[1 % cn], out);
+    for i in 1..cn {
+        if out.len() < 3 {
+            out.clear();
+            return;
+        }
+        std::mem::swap(out, tmp);
+        clip_poly_edge(tmp, clip[i], clip[(i + 1) % cn], out);
+    }
+    if out.len() < 3 {
+        out.clear();
+    }
+}
+
+/// Clips `poly` in place against CCW convex polygon `clip`, ping-ponging with `scratch`.
+pub(crate) fn clip_poly_against_convex_in_place(
+    poly: &mut Vec<[f32; 2]>,
+    clip: &[[f32; 2]],
+    scratch: &mut Vec<[f32; 2]>,
+) {
+    let cn = clip.len();
     for i in 0..cn {
         if poly.len() < 3 {
-            return Vec::new();
+            poly.clear();
+            return;
         }
-        let a = clip[i];
-        let b = clip[(i + 1) % cn];
-        out.clear();
-        let mut prev = poly[poly.len() - 1];
-        let mut prev_d = cross2(a, b, prev);
-        for &curr in &poly {
-            let curr_d = cross2(a, b, curr);
-            let prev_in = prev_d >= -CLIP_EPS;
-            let curr_in = curr_d >= -CLIP_EPS;
-            if curr_in {
-                if !prev_in {
-                    let denom = prev_d - curr_d;
-                    if denom.abs() > 1e-12 {
-                        let t = (prev_d / denom).clamp(0.0, 1.0) as f32;
-                        out.push([
-                            prev[0] + (curr[0] - prev[0]) * t,
-                            prev[1] + (curr[1] - prev[1]) * t,
-                        ]);
-                    }
-                }
-                out.push(curr);
-            } else if prev_in {
-                let denom = prev_d - curr_d;
-                if denom.abs() > 1e-12 {
-                    let t = (prev_d / denom).clamp(0.0, 1.0) as f32;
-                    out.push([
-                        prev[0] + (curr[0] - prev[0]) * t,
-                        prev[1] + (curr[1] - prev[1]) * t,
-                    ]);
-                }
-            }
-            prev = curr;
-            prev_d = curr_d;
-        }
-        std::mem::swap(&mut poly, &mut out);
+        clip_poly_edge(poly, clip[i], clip[(i + 1) % cn], scratch);
+        std::mem::swap(poly, scratch);
     }
-    if poly.len() < 3 { Vec::new() } else { poly }
+    if poly.len() < 3 {
+        poly.clear();
+    }
 }
 
 pub(super) fn clip_segment_against_convex(
