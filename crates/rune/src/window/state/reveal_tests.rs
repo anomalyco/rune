@@ -282,7 +282,6 @@ fn host_show_and_vendored_winit_wire_wayland_suspended_occlusion() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn found_for_window_treats_natively_hidden_shown_window_as_hidden() {
     use super::found_for_window;
