@@ -6,7 +6,10 @@ use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
+use rune::{
+    Anim, BoolHandler, Color, Drag, DragHandler, El, GrowthSpec, KeyEvent, KeyHandler, PointerEvent, PointerHandler,
+    PointerPress, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col,
+};
 use rune_core::SmallVec;
 
 use super::fit::{FitDoubleClick, FitMeasureFn, FitTarget, FitWithFn, ResizeEndFn};
@@ -14,7 +17,10 @@ use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve
 use super::state::KeyOutcome;
 use super::tree::{self, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
-use super::{Cell, ColumnResizeMode, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, Width};
+use super::{
+    Cell, ColumnResizeMode, SortDir, TableColumn, TableRole, TableRowNesting, TableState, TableStyle,
+    ViewportScrollBar, Width,
+};
 use crate::Kit;
 
 pub(super) type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
@@ -159,39 +165,17 @@ impl<S: 'static> TableBind for TableHandlers<S> {
 
     fn bind_header_reorder(
         &self,
-        mut cell: El,
+        cell: El,
         col_id: String,
         columns: Rc<[TableColumn]>,
         declared_id: u64,
         held: bool,
     ) -> El {
-        let (Some(f), Some(get_mut)) = (self.on_reorder.clone(), self.get_mut.clone()) else {
+        let (Some(on_reorder), Some(get_mut)) = (self.on_reorder.clone(), self.get_mut.clone()) else {
             return cell;
         };
-        // While a header is held, every header hears where the pointer goes: a move its drag
-        // never hears means the release was lost (the header unmounted, or a modal took it).
-        if held {
-            let gm = get_mut.clone();
-            cell = cell.on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
-                let Some(st) = gm(s) else {
-                    return;
-                };
-                if !st.column_pointer([p.window_x, p.window_y]) {
-                    tx.live_only();
-                }
-            });
-        }
-        cell.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let Some(st) = get_mut(s) else {
-                return;
-            };
-            let (moved, visual_changed) = st.reorder_drag(&columns, declared_id, &col_id, d);
-            if let Some((from, to)) = moved {
-                f(s, from, to, tx);
-            } else if !visual_changed {
-                tx.live_only();
-            }
-        })
+        let ops: Rc<dyn ReorderOps> = Rc::new(TypedReorder { get_mut, on_reorder });
+        bind_header_reorder_inner(cell, col_id, columns, declared_id, held, ops)
     }
 
     fn needs_fit_measure(&self) -> bool {
@@ -210,163 +194,34 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let Some(get_mut) = self.get_mut.clone() else {
             return handle;
         };
+        let cols = Rc::clone(&columns);
         let run_fit: Rc<dyn Fn(&mut S, &mut Tx)> = if self.needs_fit_measure()
             && let Some(fit_dc) = FitDoubleClick::from_handlers(self)
         {
-            let cols = Rc::clone(&columns);
+            Rc::new(move |s: &mut S, tx: &mut Tx| fit_dc.clone().run(s, cols[left_idx].clone(), fit.clone(), tx))
+        } else if let Some(on_fit) = self.on_column_fit.clone() {
+            let gm = get_mut.clone();
             Rc::new(move |s: &mut S, tx: &mut Tx| {
-                fit_dc
-                    .clone()
-                    .run(s, cols[left_idx].clone(), fit.clone(), tx);
+                if gm(s).is_some() { on_fit(s, &cols[left_idx].id, tx); }
             })
         } else {
-            let cols = Rc::clone(&columns);
-            let on_fit = self.on_column_fit.clone();
-            let get_mut = get_mut.clone();
-            Rc::new(move |s: &mut S, tx: &mut Tx| {
-                let left_id = &cols[left_idx].id;
-                let right_id = right_idx.map(|ri| cols[ri].id.as_str());
-                if let Some(f) = &on_fit {
-                    if get_mut(s).is_some() {
-                        f(s, left_id, tx);
-                    }
-                } else if let Some(st) = get_mut(s) {
-                    st.reset_divider_widths(left_id, right_id);
-                }
-            })
+            let gm = get_mut.clone();
+            Rc::new(move |s: &mut S, _: &mut Tx| reset_divider_at(&cols, left_idx, right_idx, gm(s)))
         };
         super::resize::bind_resize_handle(
-            handle,
-            columns,
-            left_idx,
-            right_idx,
-            keyboard_resize,
-            get_mut,
-            self.on_column_resize_end.clone(),
-            run_fit,
+            handle, columns, left_idx, right_idx, keyboard_resize, get_mut, self.on_column_resize_end.clone(), run_fit,
         )
     }
 
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El {
-        let (get, get_mut, len, row_id) = (self.get.clone(), self.get_mut.clone(), self.len.clone(), self.row_id.clone());
-        let (cell, row_hook, sel, open) = (self.cell.clone(), self.row.clone(), self.on_select.clone(), self.on_open.clone());
-        let (row_nesting, on_toggle) = (self.row_nesting.clone(), self.on_toggle.clone());
-        let (row_heights, row_heights_version) = (self.row_heights.clone(), self.row_heights_version);
-        let row_heights_build = row_heights.clone();
-        let row_height = spec.style.row_height;
-        let auto_row_height = spec.auto_row_height;
-        let fallback = TableState::new();
-        let build_row = move |s: &S, i: usize| -> El {
-            let st = match &get {
-                Some(g) => match g(s) {
-                    Some(st) => {
-                        st.note_built_row(spec.built_gen, i);
-                        st
-                    }
-                    None => return rune::row().h(row_height),
-                },
-                None => &fallback,
-            };
-            let id = row_id(s, i);
-            let resolved_h = resolve_row_height(row_heights_build.as_ref().map(|f| f(s, i)), auto_row_height, row_height);
-            let focus_gm = get_mut.clone();
-            let bind_toggle = |chev: El| match &row_nesting {
-                Some(nf) => tree::bind_chevron_toggle(chev, i, get_mut.clone(), len.clone(), row_id.clone(), nf.clone(), on_toggle.clone()),
-                None => chev,
-            };
-            let row_tree = row_nesting.as_ref().map(|nf| RowTreeBind { nesting: nf(s, i), bind_toggle: &bind_toggle });
-            let mut r = build_row_el(
-                st,
-                &id,
-                i,
-                resolved_h,
-                &spec,
-                &|col| cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s, i, col)),
-                &|el, col_id, in_base| {
-                    let Some(gm) = focus_gm.clone() else {
-                        return el;
-                    };
-                    let cid = col_id.to_owned();
-                    el.on_focus_within_change(move |s: &mut S, within, tx: &mut Tx| {
-                        if let Some(st) = gm(s) {
-                            st.set_focused_column(&cid, within, in_base, tx);
-                        }
-                    })
-                },
-                row_tree,
-            );
-            if spec.interactive_grid
-                && let (Some(get), Some(get_mut)) = (get.clone(), get_mut.clone())
-            {
-                let sel = sel.clone();
-                let (len_at, id_at) = (len.clone(), row_id.clone());
-                r = r.on_press(move |s: &mut S, tx: &mut Tx| {
-                    let mods = tx.mods();
-                    let plan = {
-                        let s_ref: &S = &*s;
-                        let Some(st) = get(s_ref) else {
-                            return;
-                        };
-                        let n = len_at(s_ref);
-                        if i >= n {
-                            return;
-                        }
-                        st.plan_click(i, n, mods, &|j| id_at(s_ref, j))
-                    };
-                    let Some(slot) = get_mut(s) else {
-                        return;
-                    };
-                    let id = slot.apply_click(i, mods, plan);
-                    if let Some(f) = &sel {
-                        f(s, &id, tx);
-                    }
-                });
-            }
-            if let Some(f) = open.clone() {
-                let (get_mut, len, row_id) = (get_mut.clone(), len.clone(), row_id.clone());
-                r = r.on_double_press(move |s: &mut S, tx: &mut Tx| {
-                    if get_mut.as_ref().is_some_and(|gm| gm(s).is_none()) {
-                        return;
-                    }
-                    if i < len(s) {
-                        let id = row_id(s, i).into_owned();
-                        f(s, &id, tx);
-                    }
-                });
-            }
-            if let Some(f) = &row_hook {
-                r = f(s, i, r);
-            }
-            r
-        };
-        let key_get = self.get.clone();
-        let key = self.row_id.clone();
-        let mut rows = rows.virtual_rows(
-            count,
-            row_height,
-            move |s: &S, i| {
-                if key_get.as_ref().is_some_and(|g| g(s).is_none()) {
-                    Cow::Borrowed("")
-                } else {
-                    key(s, i)
-                }
-            },
-            build_row,
-        );
-        if let Some(heights) = row_heights {
-            let heights_get = self.get.clone();
-            rows = rows.virtual_row_heights(move |s: &S, i| {
-                if heights_get.as_ref().is_some_and(|g| g(s).is_none()) {
-                    None
-                } else {
-                    heights(s, i)
-                }
-            });
-            if let Some(version) = row_heights_version {
-                rows = rows.virtual_row_heights_version(version);
-            }
-        }
-        rows
+        let has_heights = self.row_heights.is_some();
+        let ops: Rc<dyn TableRowOps> = Rc::new(TypedTableRows {
+            get: self.get.clone(), get_mut: self.get_mut.clone(), len: self.len.clone(), row_id: self.row_id.clone(),
+            cell: self.cell.clone(), row: self.row.clone(), on_select: self.on_select.clone(),
+            on_open: self.on_open.clone(), row_nesting: self.row_nesting.clone(), on_toggle: self.on_toggle.clone(),
+            row_heights: self.row_heights.clone(),
+        });
+        bind_virtual_rows_inner(rows, count, spec, has_heights, self.row_heights_version, ops)
     }
 
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
@@ -397,58 +252,266 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let (Some(get), Some(get_mut)) = (self.get.clone(), self.get_mut.clone()) else {
             return root;
         };
-        let (len, row_id) = (self.len.clone(), self.row_id.clone());
-        let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
+        let (len, row_id, on_select, on_open) =
+            (self.len.clone(), self.row_id.clone(), self.on_select.clone(), self.on_open.clone());
         let tree_ctx = self.row_nesting.clone().map(|nesting| TreeKeyCtx {
             get: get.clone(), get_mut: get_mut.clone(), len: len.clone(), row_id: row_id.clone(),
             table_key: table_key.clone(), nesting, on_select: on_select.clone(), on_toggle: self.on_toggle.clone(),
         });
-        root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            if let Some(ctx) = &tree_ctx && tree::handle_tree_key(s, ev, ctx, tx) {
-                return true;
-            }
-            if let Some((vp, total_w)) = &wide_scroll {
-                let Some(st) = get_mut(s) else {
-                    return false;
-                };
-                if st.handle_horizontal_key(ev, vp, *total_w, tx) {
-                    return true;
-                }
-            }
-            let key_repeat = tx.key_repeat();
-            let plan = {
-                let s_ref: &S = &*s;
-                let Some(st) = get(s_ref) else {
-                    return false;
-                };
-                let n = len(s_ref);
-                st.plan_key(ev, n, key_repeat, &|j| row_id(s_ref, j))
-            };
-            let Some(slot) = get_mut(s) else {
-                return false;
-            };
-            let (out, scroll_id) = slot.apply_key(plan);
-            if let Some(id) = scroll_id {
-                tx.scroll_into_view_in(table_key.clone(), id);
-            }
-            match out {
-                KeyOutcome::Ignored => false,
-                KeyOutcome::Handled => true,
-                KeyOutcome::Moved(id) => {
-                    if let Some(f) = &on_select {
-                        f(s, &id, tx);
-                    }
-                    true
-                }
-                KeyOutcome::Open(id) => {
-                    if let Some(f) = &on_open {
-                        f(s, &id, tx);
-                    }
-                    true
-                }
-            }
-        })
+        let ops: Rc<dyn RootKeyOps> = Rc::new(TypedRootKey { get, get_mut, len, row_id, on_select, on_open, tree_ctx });
+        bind_root_key_inner(root, table_key, wide_scroll, ops)
     }
+}
+
+trait ReorderOps: 'static {
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState>;
+    fn on_reorder(&self, s: StateAccess<'_>, from: usize, to: usize, tx: &mut Tx);
+}
+
+const _: Option<&dyn ReorderOps> = None;
+
+struct TypedReorder<S> { get_mut: GetMutFn<S>, on_reorder: ReorderFn<S> }
+
+impl<S: 'static> ReorderOps for TypedReorder<S> {
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState> { (self.get_mut)(s.downcast::<S>()) }
+    fn on_reorder(&self, s: StateAccess<'_>, from: usize, to: usize, tx: &mut Tx) { (self.on_reorder)(s.downcast::<S>(), from, to, tx); }
+}
+
+#[inline(never)]
+fn bind_header_reorder_inner(
+    mut cell: El, col_id: String, columns: Rc<[TableColumn]>, declared_id: u64, held: bool, ops: Rc<dyn ReorderOps>,
+) -> El {
+    // While a header is held, every header hears where the pointer goes: a move its drag
+    // never hears means the release was lost (the header unmounted, or a modal took it).
+    if held {
+        let move_ops = Rc::clone(&ops);
+        cell = cell.on_pointer_move_local_handler(PointerHandler::from_erased(move |s, p: PointerEvent, tx| {
+            let Some(st) = move_ops.get_mut(s) else { return };
+            if !st.column_pointer([p.window_x, p.window_y]) { tx.live_only(); }
+        }));
+    }
+    cell.on_drag_handler(DragHandler::from_erased(move |mut s, d: &mut Drag, tx| {
+        let (moved, visual_changed) = {
+            let Some(st) = ops.get_mut(s.reborrow()) else { return };
+            st.reorder_drag(&columns, declared_id, &col_id, d)
+        };
+        if let Some((from, to)) = moved { ops.on_reorder(s, from, to, tx); } else if !visual_changed { tx.live_only(); }
+    }))
+}
+
+#[inline(never)]
+fn reset_divider_at(cols: &[TableColumn], left_idx: usize, right_idx: Option<usize>, st: Option<&mut TableState>) {
+    if let Some(st) = st {
+        st.reset_divider_widths(&cols[left_idx].id, right_idx.map(|ri| cols[ri].id.as_str()));
+    }
+}
+
+enum TableStateSlot<'a> { Present(&'a TableState), Missing, Static }
+
+trait TableRowOps: 'static {
+    fn has_get_mut(&self) -> bool;
+    fn has_state(&self) -> bool;
+    fn has_on_open(&self) -> bool;
+    fn state_ref<'a>(&self, s: StateRef<'a>) -> TableStateSlot<'a>;
+    fn state_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState>;
+    fn is_live_or_static(&self, s: StateAccess<'_>) -> bool;
+    fn len(&self, s: StateRef<'_>) -> usize;
+    fn row_id<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
+    fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
+    fn row_height_override(&self, s: StateRef<'_>, i: usize) -> Option<Option<f32>>;
+    fn row_nesting(&self, s: StateRef<'_>, i: usize) -> Option<TableRowNesting>;
+    fn bind_chevron_toggle(&self, chev: El, i: usize) -> El;
+    fn cell(&self, s: StateRef<'_>, i: usize, col: &str) -> Cell;
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn decorate_row(&self, s: StateRef<'_>, i: usize, r: El) -> El;
+}
+
+const _: Option<&dyn TableRowOps> = None;
+
+struct TypedTableRows<S> {
+    get: Option<GetFn<S>>, get_mut: Option<GetMutFn<S>>, len: LenFn<S>, row_id: RowIdFn<S>,
+    cell: Option<CellFn<S>>, row: Option<RowFn<S>>, on_select: Option<RowActFn<S>>, on_open: Option<RowActFn<S>>,
+    row_nesting: Option<NestingFn<S>>, on_toggle: Option<ToggleFn<S>>, row_heights: Option<RowHeightFn<S>>,
+}
+
+impl<S: 'static> TableRowOps for TypedTableRows<S> {
+    fn has_get_mut(&self) -> bool { self.get_mut.is_some() }
+    fn has_state(&self) -> bool { self.get.is_some() && self.get_mut.is_some() }
+    fn has_on_open(&self) -> bool { self.on_open.is_some() }
+    fn state_ref<'a>(&self, s: StateRef<'a>) -> TableStateSlot<'a> {
+        let st = s.downcast::<S>();
+        match &self.get { Some(g) => g(st).map_or(TableStateSlot::Missing, TableStateSlot::Present), None => TableStateSlot::Static }
+    }
+    fn state_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState> {
+        let st = s.downcast::<S>();
+        self.get_mut.as_ref().and_then(|gm| gm(st))
+    }
+    fn is_live_or_static(&self, s: StateAccess<'_>) -> bool {
+        let st = s.downcast::<S>();
+        self.get_mut.as_ref().is_none_or(|gm| gm(st).is_some())
+    }
+    fn len(&self, s: StateRef<'_>) -> usize { (self.len)(s.downcast::<S>()) }
+    fn row_id<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> { (self.row_id)(s.downcast::<S>(), i) }
+    fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> {
+        let st = s.downcast::<S>();
+        if self.get.as_ref().is_some_and(|g| g(st).is_none()) { Cow::Borrowed("") } else { (self.row_id)(st, i) }
+    }
+    fn row_height_override(&self, s: StateRef<'_>, i: usize) -> Option<Option<f32>> { self.row_heights.as_ref().map(|f| f(s.downcast::<S>(), i)) }
+    fn row_nesting(&self, s: StateRef<'_>, i: usize) -> Option<TableRowNesting> { self.row_nesting.as_ref().map(|f| f(s.downcast::<S>(), i)) }
+    fn bind_chevron_toggle(&self, chev: El, i: usize) -> El {
+        match &self.row_nesting {
+            Some(nf) => tree::bind_chevron_toggle(chev, i, self.get_mut.clone(), self.len.clone(), self.row_id.clone(), nf.clone(), self.on_toggle.clone()),
+            None => chev,
+        }
+    }
+    fn cell(&self, s: StateRef<'_>, i: usize, col: &str) -> Cell { self.cell.as_ref().map_or_else(|| Cell::text(""), |f| f(s.downcast::<S>(), i, col)) }
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) { if let Some(f) = &self.on_select { f(s.downcast::<S>(), id, tx); } }
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) { if let Some(f) = &self.on_open { f(s.downcast::<S>(), id, tx); } }
+    fn decorate_row(&self, s: StateRef<'_>, i: usize, r: El) -> El { match &self.row { Some(f) => f(s.downcast::<S>(), i, r), None => r } }
+}
+
+fn pin_row_key<F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static>(f: F) -> F { f }
+
+#[inline(never)]
+fn handle_row_press(ops: &dyn TableRowOps, mut s: StateAccess<'_>, i: usize, tx: &mut Tx) {
+    let mods = tx.mods();
+    let plan = {
+        let s_ref = s.as_state_ref();
+        let TableStateSlot::Present(st) = ops.state_ref(s_ref) else { return };
+        let n = ops.len(s_ref);
+        if i >= n { return; }
+        st.plan_click(i, n, mods, &|j| ops.row_id(s_ref, j))
+    };
+    let Some(slot) = ops.state_mut(s.reborrow()) else { return };
+    let id = slot.apply_click(i, mods, plan);
+    ops.on_select(s, &id, tx);
+}
+
+#[inline(never)]
+fn build_table_row(ops: &Rc<dyn TableRowOps>, s: StateRef<'_>, i: usize, spec: &RowSpec, fallback: &TableState) -> El {
+    let st = match ops.state_ref(s) {
+        TableStateSlot::Present(st) => { st.note_built_row(spec.built_gen, i); st }
+        TableStateSlot::Missing => return rune::row().h(spec.style.row_height),
+        TableStateSlot::Static => fallback,
+    };
+    let id = ops.row_id(s, i);
+    let resolved_h = resolve_row_height(ops.row_height_override(s, i), spec.auto_row_height, spec.style.row_height);
+    let bind_toggle = |chev: El| ops.bind_chevron_toggle(chev, i);
+    let row_tree = ops.row_nesting(s, i).map(|nesting| RowTreeBind { nesting, bind_toggle: &bind_toggle });
+    let mut r = build_row_el(
+        st, &id, i, resolved_h, spec,
+        &|col| ops.cell(s, i, col),
+        &|el, col_id, in_base| {
+            if !ops.has_get_mut() { return el; }
+            let (focus_ops, cid) = (Rc::clone(ops), col_id.to_owned());
+            el.on_focus_within_change_handler(BoolHandler::from_erased(move |s, within, tx| {
+                if let Some(st) = focus_ops.state_mut(s) { st.set_focused_column(&cid, within, in_base, tx); }
+            }))
+        },
+        row_tree,
+    );
+    if spec.interactive_grid && ops.has_state() {
+        let press_ops = Rc::clone(ops);
+        r = r.on_press(TxHandler::from_erased(move |s, tx| handle_row_press(press_ops.as_ref(), s, i, tx)));
+    }
+    if ops.has_on_open() {
+        let open_ops = Rc::clone(ops);
+        r = r.on_double_press(TxHandler::from_erased(move |mut s, tx| {
+            if !open_ops.is_live_or_static(s.reborrow()) { return; }
+            let s_ref = s.as_state_ref();
+            if i < open_ops.len(s_ref) {
+                let id = open_ops.row_id(s_ref, i).into_owned();
+                open_ops.on_open(s, &id, tx);
+            }
+        }));
+    }
+    ops.decorate_row(s, i, r)
+}
+
+#[inline(never)]
+fn bind_virtual_rows_inner(
+    rows: El, count: usize, spec: RowSpec, has_heights: bool, row_heights_version: Option<u64>, ops: Rc<dyn TableRowOps>,
+) -> El {
+    let (row_height, fallback) = (spec.style.row_height, TableState::new());
+    let (key_ops, build_ops) = (Rc::clone(&ops), Rc::clone(&ops));
+    let mut rows = rows.virtual_rows_erased(
+        count,
+        row_height,
+        pin_row_key(move |s, i| key_ops.row_key(s, i)),
+        move |s, i| build_table_row(&build_ops, s, i, &spec, &fallback),
+    );
+    if has_heights {
+        rows = rows.virtual_row_heights_erased(move |s, i| {
+            if matches!(ops.state_ref(s), TableStateSlot::Missing) { None } else { ops.row_height_override(s, i).flatten() }
+        });
+        if let Some(version) = row_heights_version { rows = rows.virtual_row_heights_version(version); }
+    }
+    rows
+}
+
+trait RootKeyOps: 'static {
+    fn handle_tree_key(&self, s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx) -> bool;
+    fn state_ref<'a>(&self, s: StateRef<'a>) -> Option<&'a TableState>;
+    fn state_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState>;
+    fn len(&self, s: StateRef<'_>) -> usize;
+    fn row_id<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+}
+
+const _: Option<&dyn RootKeyOps> = None;
+
+struct TypedRootKey<S> {
+    get: GetFn<S>, get_mut: GetMutFn<S>, len: LenFn<S>, row_id: RowIdFn<S>,
+    on_select: Option<RowActFn<S>>, on_open: Option<RowActFn<S>>, tree_ctx: Option<TreeKeyCtx<S>>,
+}
+
+impl<S: 'static> RootKeyOps for TypedRootKey<S> {
+    fn handle_tree_key(&self, s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.tree_ctx.as_ref().is_some_and(|ctx| tree::handle_tree_key(s.downcast::<S>(), ev, ctx, tx))
+    }
+    fn state_ref<'a>(&self, s: StateRef<'a>) -> Option<&'a TableState> { (self.get)(s.downcast::<S>()) }
+    fn state_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState> { (self.get_mut)(s.downcast::<S>()) }
+    fn len(&self, s: StateRef<'_>) -> usize { (self.len)(s.downcast::<S>()) }
+    fn row_id<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> { (self.row_id)(s.downcast::<S>(), i) }
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) { if let Some(f) = &self.on_select { f(s.downcast::<S>(), id, tx); } }
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) { if let Some(f) = &self.on_open { f(s.downcast::<S>(), id, tx); } }
+}
+
+#[inline(never)]
+fn handle_table_root_key(
+    ops: &dyn RootKeyOps, mut s: StateAccess<'_>, table_key: &str, wide_scroll: Option<&(String, f32)>,
+    ev: &KeyEvent, tx: &mut Tx,
+) -> bool {
+    if ops.handle_tree_key(s.reborrow(), ev, tx) { return true; }
+    if let Some((vp, total_w)) = wide_scroll {
+        let Some(st) = ops.state_mut(s.reborrow()) else { return false };
+        if st.handle_horizontal_key(ev, vp, *total_w, tx) { return true; }
+    }
+    let key_repeat = tx.key_repeat();
+    let plan = {
+        let s_ref = s.as_state_ref();
+        let Some(st) = ops.state_ref(s_ref) else { return false };
+        let n = ops.len(s_ref);
+        st.plan_key(ev, n, key_repeat, &|j| ops.row_id(s_ref, j))
+    };
+    let Some(slot) = ops.state_mut(s.reborrow()) else { return false };
+    let (out, scroll_id) = slot.apply_key(plan);
+    if let Some(id) = scroll_id { tx.scroll_into_view_in(table_key.to_owned(), id); }
+    match out {
+        KeyOutcome::Ignored => false,
+        KeyOutcome::Handled => true,
+        KeyOutcome::Moved(id) => { ops.on_select(s, &id, tx); true }
+        KeyOutcome::Open(id) => { ops.on_open(s, &id, tx); true }
+    }
+}
+
+#[inline(never)]
+fn bind_root_key_inner(root: El, table_key: String, wide_scroll: Option<(String, f32)>, ops: Rc<dyn RootKeyOps>) -> El {
+    root.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+        handle_table_root_key(ops.as_ref(), s, &table_key, wide_scroll.as_ref(), ev, tx)
+    }))
 }
 
 pub(super) struct TableCore {

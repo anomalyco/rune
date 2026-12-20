@@ -1,4 +1,5 @@
 use rune::{El, Key, KeyEvent, Mods, TextEdit, Tx};
+use rune_headless::tree::TreeState;
 
 use crate::{Kit, TextInput};
 
@@ -28,25 +29,134 @@ pub(super) fn editor_key(tree_key: &str) -> String {
     format!("{tree_key}-edit")
 }
 
+trait TreeEditOps {
+    fn meta_mut(&mut self) -> &mut TreeState;
+    fn on_rename(&mut self, id: &str, draft: &str, tx: &mut Tx);
+    fn on_rename_cancel(&mut self, id: &str, tx: &mut Tx);
+}
+
+const _: Option<&dyn TreeEditOps> = None;
+
+struct DirectEdit<'a, S, T> {
+    hooks: &'a EditHooks<S, T>,
+    state: &'a mut S,
+}
+
+impl<S, T> TreeEditOps for DirectEdit<'_, S, T> {
+    fn meta_mut(&mut self) -> &mut TreeState {
+        &mut (self.hooks.get_mut)(self.state).meta
+    }
+    fn on_rename(&mut self, id: &str, draft: &str, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_rename {
+            f(self.state, id, draft, tx);
+        }
+    }
+    fn on_rename_cancel(&mut self, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_rename_cancel {
+            f(self.state, id, tx);
+        }
+    }
+}
+
 /// Restores focus to the tree when editing ends (if requested), or scrolls to and focuses a newly
 /// reopened or chained inline-rename row (including an offscreen virtualized row).
-fn sync_post_edit_focus<S: 'static, T: 'static>(
-    get_mut: &GetMutFn<S, T>,
-    s: &mut S,
-    tree_key: &str,
-    ed_key: &str,
-    return_to_tree: bool,
-    tx: &mut Tx,
-) {
-    let m = get_mut(s);
-    let active_id = m.editing().map(str::to_owned);
+fn sync_post_edit_focus(meta: &mut TreeState, tree_key: &str, ed_key: &str, return_to_tree: bool, tx: &mut Tx) {
+    let active_id = meta.editing().map(str::to_owned);
     match active_id {
         None if return_to_tree => tx.focus(tree_key, true),
-        Some(active_id) if m.take_edit_focus_request() => {
+        Some(active_id) if meta.take_edit_focus_request() => {
             tx.scroll_into_view_in(tree_key, active_id);
             tx.focus_when_shown_in(tree_key, ed_key, false);
         }
         _ => {}
+    }
+}
+
+#[inline(never)]
+fn new_inline_input(edit_snapshot: &TextEdit, item_label: &str, style: &TreeStyle) -> TextInput {
+    TextInput::new(edit_snapshot)
+        .plain()
+        .width(None)
+        .height((style.row_height - 2.0).max(1.0))
+        .text_style(style.label)
+        .label(format!("Rename {item_label}"))
+}
+
+#[inline(never)]
+fn finish_inline_input(input: TextInput, ed_key: String, style: &TreeStyle, kit: &Kit) -> El {
+    input
+        .build(kit)
+        .key(ed_key)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .radius(style.radius)
+        .outline(1.0, -1.0, kit.c.border_focus)
+}
+
+#[inline(never)]
+fn active_editor_mut<'a>(meta: &'a mut TreeState, row_id: &str) -> Option<&'a mut TextEdit> {
+    if meta.is_editing(row_id) { meta.editor_mut() } else { None }
+}
+
+// Plain Escape cancels (never firing on_rename) and returns focus to the tree;
+// plain Enter commits once via on_rename and returns focus only when the app did not re-open
+// editing (for example after rejecting an invalid draft or chaining to another row).
+#[inline(never)]
+fn handle_editor_key(
+    ops: &mut dyn TreeEditOps,
+    row_id: &str,
+    tree_key: &str,
+    ed_key: &str,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if ev.mods != Mods::NONE {
+        return false;
+    }
+    let meta = ops.meta_mut();
+    if !meta.is_editing(row_id) || meta.editor().is_some_and(|e| e.preedit().is_some()) {
+        return false;
+    }
+    match ev.key {
+        Key::Escape => {
+            let Some(id) = meta.cancel_edit() else { return false };
+            ops.on_rename_cancel(&id, tx);
+            sync_post_edit_focus(ops.meta_mut(), tree_key, ed_key, true, tx);
+            true
+        }
+        Key::Enter => {
+            let Some((id, draft)) = meta.take_edit() else { return false };
+            ops.on_rename(&id, &draft, tx);
+            sync_post_edit_focus(ops.meta_mut(), tree_key, ed_key, true, tx);
+            true
+        }
+        _ => false,
+    }
+}
+
+// Losing focus commits once if still editing without stealing focus from the new target.
+#[inline(never)]
+fn handle_editor_blur(ops: &mut dyn TreeEditOps, row_id: &str, tree_key: &str, ed_key: &str, tx: &mut Tx) {
+    let meta = ops.meta_mut();
+    if !meta.is_editing(row_id) {
+        tx.live_only();
+        return;
+    }
+    let Some((id, draft)) = meta.take_edit() else {
+        tx.live_only();
+        return;
+    };
+    ops.on_rename(&id, &draft, tx);
+    sync_post_edit_focus(ops.meta_mut(), tree_key, ed_key, false, tx);
+}
+
+#[inline(never)]
+fn handle_editor_mount(meta: &mut TreeState, row_id: &str, tree_key: &str, ed_key: &str, tx: &mut Tx) {
+    if meta.is_editing(row_id) && meta.take_edit_focus_request() {
+        tx.focus_in(tree_key.to_owned(), ed_key.to_owned(), false);
+    } else {
+        tx.live_only();
     }
 }
 
@@ -61,102 +171,20 @@ pub(super) fn build_inline_editor<S: 'static, T: 'static>(
     hooks: EditHooks<S, T>,
 ) -> El {
     let ed_key = editor_key(&hooks.tree_key);
-    let mut input = TextInput::new(edit_snapshot)
-        .plain()
-        .width(None)
-        .height((style.row_height - 2.0).max(1.0))
-        .text_style(style.label)
-        .label(format!("Rename {item_label}"));
-
-    let get_mut_edit = hooks.get_mut.clone();
-    let edit_id = row_id.to_owned();
-    input = input.on_edit_opt(move |s: &mut S| {
-        let m = get_mut_edit(s);
-        if m.is_editing(&edit_id) { m.editor_mut() } else { None }
-    });
-
-    // Plain Escape cancels (never firing on_rename) and returns focus to the tree;
-    // plain Enter commits once via on_rename and returns focus only when the app did not re-open
-    // editing (for example after rejecting an invalid draft or chaining to another row).
-    let kp_get_mut = hooks.get_mut.clone();
-    let kp_rename = hooks.on_rename.clone();
-    let kp_cancel = hooks.on_rename_cancel.clone();
-    let kp_row_id = row_id.to_owned();
-    let kp_tree_key = hooks.tree_key.clone();
-    let kp_ed_key = ed_key.clone();
-    input = input.on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-        if ev.mods != Mods::NONE {
-            return false;
-        }
-        let m = kp_get_mut(s);
-        if !m.is_editing(&kp_row_id) || m.editor().is_some_and(|e| e.preedit().is_some()) {
-            return false;
-        }
-        match ev.key {
-            Key::Escape => {
-                let Some(id) = m.cancel_edit() else {
-                    return false;
-                };
-                if let Some(f) = &kp_cancel {
-                    f(s, &id, tx);
-                }
-                sync_post_edit_focus(&kp_get_mut, s, &kp_tree_key, &kp_ed_key, true, tx);
-                true
-            }
-            Key::Enter => {
-                let Some((id, draft)) = m.take_edit() else {
-                    return false;
-                };
-                if let Some(f) = &kp_rename {
-                    f(s, &id, &draft, tx);
-                }
-                sync_post_edit_focus(&kp_get_mut, s, &kp_tree_key, &kp_ed_key, true, tx);
-                true
-            }
-            _ => false,
-        }
-    });
-
-    // Losing focus commits once if still editing without stealing focus from the new target.
-    let blur_get_mut = hooks.get_mut.clone();
-    let blur_rename = hooks.on_rename.clone();
-    let blur_row_id = row_id.to_owned();
-    let blur_tree_key = hooks.tree_key.clone();
-    let blur_ed_key = ed_key.clone();
-    input = input.on_blur(move |s: &mut S, tx: &mut Tx| {
-        let m = blur_get_mut(s);
-        if !m.is_editing(&blur_row_id) {
-            tx.live_only();
-            return;
-        }
-        let Some((id, draft)) = m.take_edit() else {
-            tx.live_only();
-            return;
-        };
-        if let Some(f) = &blur_rename {
-            f(s, &id, &draft, tx);
-        }
-        sync_post_edit_focus(&blur_get_mut, s, &blur_tree_key, &blur_ed_key, false, tx);
-    });
-
-    let mount_get_mut = hooks.get_mut;
-    let mount_row_id = row_id.to_owned();
-    let mount_tree_key = hooks.tree_key;
-    let mount_ed_key = ed_key.clone();
-    input
-        .build(kit)
-        .key(ed_key)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .radius(style.radius)
-        .outline(1.0, -1.0, kit.c.border_focus)
-        .on_mount(move |s: &mut S, tx: &mut Tx| {
-            let m = mount_get_mut(s);
-            if m.is_editing(&mount_row_id) && m.take_edit_focus_request() {
-                tx.focus_in(mount_tree_key.clone(), mount_ed_key.clone(), false);
-            } else {
-                tx.live_only();
-            }
+    let (get_mut_edit, edit_id) = (hooks.get_mut.clone(), row_id.to_owned());
+    let (kp_hooks, kp_row_id, kp_ed_key) = (hooks.clone(), row_id.to_owned(), ed_key.clone());
+    let (blur_hooks, blur_row_id, blur_ed_key) = (hooks.clone(), row_id.to_owned(), ed_key.clone());
+    let input = new_inline_input(edit_snapshot, item_label, style)
+        .on_edit_opt(move |s: &mut S| active_editor_mut(&mut get_mut_edit(s).meta, &edit_id))
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            handle_editor_key(&mut DirectEdit { hooks: &kp_hooks, state: s }, &kp_row_id, &kp_hooks.tree_key, &kp_ed_key, ev, tx)
         })
+        .on_blur(move |s: &mut S, tx: &mut Tx| {
+            handle_editor_blur(&mut DirectEdit { hooks: &blur_hooks, state: s }, &blur_row_id, &blur_hooks.tree_key, &blur_ed_key, tx);
+        });
+    let (mount_get_mut, mount_row_id, mount_tree_key, mount_ed_key) =
+        (hooks.get_mut, row_id.to_owned(), hooks.tree_key, ed_key.clone());
+    finish_inline_input(input, ed_key, style, kit).on_mount(move |s: &mut S, tx: &mut Tx| {
+        handle_editor_mount(&mut mount_get_mut(s).meta, &mount_row_id, &mount_tree_key, &mount_ed_key, tx);
+    })
 }
