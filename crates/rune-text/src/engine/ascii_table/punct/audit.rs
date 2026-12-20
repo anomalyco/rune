@@ -16,7 +16,7 @@ use super::super::context::{
 use super::super::{ASCII_COUNT, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte};
 use super::{
     ALL_AUDITED_AND_PUNCT_MASK, PRINTABLE_AND_PUNCT_MASK, PUNCT_BIT_BASE, PUNCT_COUNT,
-    PUNCT_VIRTUAL_MASK, all_slot_tok, scan_punct_bits,
+    PUNCT_VIRTUAL_MASK, all_slot_tok, is_format_ignorable_punct, scan_punct_bits,
 };
 
 pub(super) const ALL_SLOTS: usize = TOTAL_SLOTS + PUNCT_COUNT;
@@ -24,6 +24,7 @@ pub(super) const ALL_SLOTS: usize = TOTAL_SLOTS + PUNCT_COUNT;
 pub(super) struct PunctAudit {
     pub ascii_eligible: u128,
     pub punct_eligible: u16,
+    pub multi_reach_mask: u16,
     pub ctx_unsafe: u128,
     pub edge_unsafe: u128,
     pub fallback_next_ascii: [u16; ASCII_COUNT],
@@ -36,6 +37,7 @@ impl PunctAudit {
         Self {
             ascii_eligible,
             punct_eligible,
+            multi_reach_mask: 0,
             ctx_unsafe: 0,
             edge_unsafe: 0,
             fallback_next_ascii: [0; ASCII_COUNT],
@@ -568,12 +570,13 @@ fn audit_gsub_punct_inner(
                         let slot = TOTAL_SLOTS + p;
                         for i in 0..reach[slot].len() {
                             if let Some(next) = sub.apply(reach[slot][i]).ok()? {
-                                if is_mark(next) {
+                                if is_format_ignorable_punct(p) || is_mark(next) {
                                     st.punct_eligible &= !(1_u16 << p);
                                     break;
                                 }
                                 if !reach[slot].contains(&next) {
                                     reach[slot].push(next);
+                                    st.multi_reach_mask |= 1_u16 << p;
                                     grew = true;
                                 }
                             }

@@ -451,6 +451,14 @@ impl Shaper {
                         );
                         self.ascii_hits += 1;
                         return true;
+                    } else if !whole_text
+                        && !require_ascii_table
+                        && !analysis.is_plain_ascii
+                        && (used_mask & PUNCT_VIRTUAL_MASK) == 0
+                        && punct_seed.is_some()
+                        && (used_mask & (table.edge_context_unsafe_mask | table.non_ascii_context_unsafe_mask)) != 0
+                    {
+                        ensure_punct = true;
                     } else if allow_segmented_ascii && byte_range.len() == char_range.len() {
                         seg_plan = table.plan_segments_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii);
                     }

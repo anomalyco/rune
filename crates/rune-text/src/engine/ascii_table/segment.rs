@@ -74,7 +74,9 @@ impl AsciiShapeTable {
     ) -> Option<SegmentPlan> {
         let run_bytes = full_bytes.get(run_range.clone())?;
         let whole_text = run_range.start == 0 && run_range.end == full_bytes.len();
-        if whole_text || (used_mask & self.edge_context_unsafe_mask) == 0 {
+        let needs_non_ascii =
+            !text_is_plain_ascii && (used_mask & self.non_ascii_context_unsafe_mask) != 0;
+        if whole_text || (!needs_non_ascii && (used_mask & self.edge_context_unsafe_mask) == 0) {
             return self.plan_segments(run_bytes, used_mask, text_is_plain_ascii, whole_text);
         }
         let n = run_bytes.len();
@@ -84,11 +86,7 @@ impl AsciiShapeTable {
         {
             return None;
         }
-        let mut allowed = self.eligible_mask;
-        if !text_is_plain_ascii {
-            allowed &= !self.non_ascii_context_unsafe_mask;
-        }
-        if (used_mask & !allowed) != 0 {
+        if (used_mask & !self.eligible_mask) != 0 {
             return None;
         }
         let win = self.outer_context_window(full_bytes, run_range, used_mask)?;

@@ -42,8 +42,8 @@ pub(crate) use context::ContextRuleSet;
 pub(crate) use face_cache::FaceAuditCache;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
-    PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, decode_ui_punct_at, punct_tok,
-    scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
+    PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at,
+    is_format_ignorable_punct, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
 };
 pub use segment::SegmentPlan;
 
@@ -203,11 +203,11 @@ impl AsciiShapeTable {
     pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
         self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").glyph_id(slot)
     }
-
     #[inline]
     pub(crate) fn punct_base_x_advance(&self, slot: usize) -> i32 {
         self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").base_x_advance(slot)
     }
+    #[inline] pub(crate) fn punct_hidden_ignorable_mask(&self) -> u16 { self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::hidden_ignorable_mask) }
 
     #[inline]
     pub(crate) fn has_kerning_for_or_punct(&self, used_mask: u128) -> bool {

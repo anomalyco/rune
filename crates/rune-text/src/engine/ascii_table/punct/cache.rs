@@ -3,43 +3,22 @@
 
 #![forbid(unsafe_code)]
 
+use rune_font::GlyphId;
 use rune_font::audit::{Gpos, Gsub};
-use rune_font::{
-    BufferClusterLevel, Direction, Feature, FontRef, GlyphId, Language, ShapeOptions, ShapePlan,
-    Shaper, UnicodeBuffer, tags,
-};
 
 use super::audit::{ALL_SLOTS, PunctAudit, audit_gsub_punct};
 use super::gpos::{PairState, audit_gpos_punct, ctrl_pair_bits};
-use super::super::audit::{GposVar, collect_plan_probe_key, probe_gpos_reprobe_mask};
+use super::probe::{PunctProbe, PunctProbeSnapshot};
+use super::super::audit::GposVar;
 use super::super::context::{ContextRule, MAX_CONTEXT_RULES, push_or_merge_rule};
 use super::super::face_cache::{
     FaceAuditCache, MAX_ENTRIES, PairRecorder, PairStep, ProbeKey, fnv_mix, resolve_step_delta,
 };
-use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, direct_advance, gpos_var_mode, has_byte};
-use super::{
-    AsciiAuditView, AsciiReach, PUNCT_ALL_MASK, PUNCT_CHARS, PUNCT_COUNT, PUNCT_VIRTUAL_MASK,
-    punct_tok, scan_punct_bits,
-};
+use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, gpos_var_mode, has_byte};
+use super::{AsciiAuditView, AsciiReach, PUNCT_COUNT, scan_punct_bits};
 
 const _: () = assert!(ALL_SLOTS <= (u8::MAX as usize) + 1);
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-#[derive(Clone, Copy)]
-struct PunctProbeSnapshot {
-    init_eligible: u16,
-    reprobe_mask: u16,
-    cmap_gids: [GlyphId; PUNCT_COUNT],
-    punct_gid: [GlyphId; PUNCT_COUNT],
-}
-
-pub(super) struct PunctProbe {
-    pub glyph_id: [u16; PUNCT_COUNT],
-    pub base_x_advance: [i32; PUNCT_COUNT],
-    pub cmap_gids: [GlyphId; PUNCT_COUNT],
-    pub punct_gid: [GlyphId; PUNCT_COUNT],
-    pub punct_eligible: u16,
-}
 
 #[derive(Clone, Copy)]
 struct PunctGsubKeyRef<'a> {
@@ -47,6 +26,7 @@ struct PunctGsubKeyRef<'a> {
     face_index: u32,
     ascii_eligible: u128,
     punct_eligible: u16,
+    hidden_ignorable_mask: u16,
     cmap_gids: &'a [GlyphId; PUNCT_COUNT],
     punct_gid: &'a [GlyphId; PUNCT_COUNT],
     ascii_reach: AsciiReach<'a>,
@@ -56,7 +36,12 @@ struct PunctGsubKeyRef<'a> {
 impl PunctGsubKeyRef<'_> {
     fn hash(&self) -> u64 {
         let mut h = fnv_mix(FNV_OFFSET, self.blob_id);
-        h = fnv_mix(h, (u64::from(self.face_index) << 16) | u64::from(self.punct_eligible));
+        h = fnv_mix(
+            h,
+            (u64::from(self.face_index) << 32)
+                | (u64::from(self.hidden_ignorable_mask) << 16)
+                | u64::from(self.punct_eligible),
+        );
         h = fnv_mix(h, self.ascii_eligible as u64);
         h = fnv_mix(h, (self.ascii_eligible >> 64) as u64);
         h = fnv_mix(h, self.active.len() as u64);
@@ -90,6 +75,7 @@ impl PunctGsubKeyRef<'_> {
             blob_id: self.blob_id,
             face_index: self.face_index,
             punct_eligible: self.punct_eligible,
+            hidden_ignorable_mask: self.hidden_ignorable_mask,
             ascii_eligible: self.ascii_eligible,
             cmap_gids: *self.cmap_gids,
             punct_gid: *self.punct_gid,
@@ -105,6 +91,7 @@ struct PunctGsubKey {
     blob_id: u64,
     face_index: u32,
     punct_eligible: u16,
+    hidden_ignorable_mask: u16,
     ascii_eligible: u128,
     cmap_gids: [GlyphId; PUNCT_COUNT],
     punct_gid: [GlyphId; PUNCT_COUNT],
@@ -120,6 +107,7 @@ impl PunctGsubKey {
             && self.blob_id == k.blob_id
             && self.face_index == k.face_index
             && self.punct_eligible == k.punct_eligible
+            && self.hidden_ignorable_mask == k.hidden_ignorable_mask
             && self.ascii_eligible == k.ascii_eligible
             && &*self.active == k.active
             && &self.cmap_gids == k.cmap_gids
@@ -138,6 +126,7 @@ impl PunctGsubKey {
 
 struct PunctGsubSnapshot {
     punct_eligible: u16,
+    multi_reach_mask: u16,
     ctx_unsafe: u128,
     edge_unsafe: u128,
     fallback_next_ascii: [u16; ASCII_COUNT],
@@ -149,6 +138,7 @@ impl PunctGsubSnapshot {
     fn capture(st: &PunctAudit) -> Self {
         Self {
             punct_eligible: st.punct_eligible,
+            multi_reach_mask: st.multi_reach_mask,
             ctx_unsafe: st.ctx_unsafe,
             edge_unsafe: st.edge_unsafe,
             fallback_next_ascii: st.fallback_next_ascii,
@@ -159,6 +149,7 @@ impl PunctGsubSnapshot {
 
     fn apply_into(&self, st: &mut PunctAudit) {
         st.punct_eligible = self.punct_eligible;
+        st.multi_reach_mask = self.multi_reach_mask;
         st.ctx_unsafe = self.ctx_unsafe;
         st.edge_unsafe = self.edge_unsafe;
         st.fallback_next_ascii = self.fallback_next_ascii;
@@ -347,6 +338,12 @@ impl PunctGposSnapshot {
     }
 }
 
+enum PunctGposEntry {
+    Ok(PunctGposSnapshot),
+    Empty { ctx_unsafe: u128, edge_unsafe: u128 },
+    Invalid,
+}
+
 enum PunctGposHit {
     Ok(Option<PairState>),
     Invalid,
@@ -367,7 +364,7 @@ fn mru_insert<K, V>(entries: &mut Vec<(K, V)>, pos: Option<usize>, key: K, val: 
 pub(in super::super) struct PunctAuditCache {
     probes: Vec<(ProbeKey, PunctProbeSnapshot)>,
     gsub: Vec<(PunctGsubKey, Option<PunctGsubSnapshot>)>,
-    gpos: Vec<(PunctGposKey, Option<PunctGposSnapshot>)>,
+    gpos: Vec<(PunctGposKey, PunctGposEntry)>,
     #[cfg(test)]
     pub(in super::super) probe_hits: usize,
     #[cfg(test)]
@@ -399,12 +396,14 @@ impl PunctAuditCache {
             + self.probes.iter().map(|(k, _)| k.heap_bytes()).sum::<usize>();
         let gsub_b = self.gsub.capacity() * std::mem::size_of::<(PunctGsubKey, Option<PunctGsubSnapshot>)>()
             + self.gsub.iter().map(|(k, v)| k.heap_bytes() + v.as_ref().map_or(0, PunctGsubSnapshot::heap_bytes)).sum::<usize>();
-        let gpos_b = self.gpos.capacity() * std::mem::size_of::<(PunctGposKey, Option<PunctGposSnapshot>)>()
-            + self.gpos.iter().map(|(k, v)| k.heap_bytes() + v.as_ref().map_or(0, PunctGposSnapshot::heap_bytes)).sum::<usize>();
+        let gpos_b = self.gpos.capacity() * std::mem::size_of::<(PunctGposKey, PunctGposEntry)>()
+            + self.gpos.iter().map(|(k, v)| {
+                k.heap_bytes() + match v { PunctGposEntry::Ok(s) => s.heap_bytes(), _ => 0 }
+            }).sum::<usize>();
         probes_b + gsub_b + gpos_b
     }
 
-    fn get_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64]) -> Option<PunctProbeSnapshot> {
+    pub(super) fn get_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64]) -> Option<PunctProbeSnapshot> {
         let hash = ProbeKey::hash_of(blob_id, face_index, words);
         let pos = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words))?;
         if pos > 0 {
@@ -414,7 +413,7 @@ impl PunctAuditCache {
         Some(self.probes[0].1)
     }
 
-    fn insert_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64], snap: PunctProbeSnapshot, dirty: &mut bool) {
+    pub(super) fn insert_probe(&mut self, blob_id: u64, face_index: u32, words: &[u64], snap: PunctProbeSnapshot, dirty: &mut bool) {
         let hash = ProbeKey::hash_of(blob_id, face_index, words);
         let pos = self.probes.iter().position(|(k, _)| k.matches(hash, blob_id, face_index, words));
         mru_insert(&mut self.probes, pos, ProbeKey::new(hash, blob_id, face_index, words), snap, dirty);
@@ -442,12 +441,14 @@ impl PunctAuditCache {
         mru_insert(&mut self.gsub, pos, key.into_key(hash), ok.map(PunctGsubSnapshot::capture), dirty);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_gpos(
         &mut self,
         key: PunctGposKeyRef<'_>,
         var: GposVar<'_>,
         ascii_base: &[i32; ASCII_COUNT],
         punct_base: &[i32; PUNCT_COUNT],
+        preserve_empty: bool,
         st: &mut PunctAudit,
     ) -> Option<PunctGposHit> {
         let hash = key.hash();
@@ -456,190 +457,41 @@ impl PunctAuditCache {
             self.gpos[..=pos].rotate_right(1);
         }
         match &self.gpos[0].1 {
-            Some(snap) => {
+            PunctGposEntry::Ok(snap) => {
                 let ps = snap.replay_into(var, ascii_base, punct_base, st)?;
                 #[cfg(test)] { self.gpos_hits += 1; }
                 Some(PunctGposHit::Ok(ps))
             }
-            None => {
+            &PunctGposEntry::Empty { ctx_unsafe, edge_unsafe } => {
+                #[cfg(test)] { self.gpos_hits += 1; }
+                if preserve_empty {
+                    st.punct_eligible = 0;
+                    st.ctx_unsafe |= ctx_unsafe;
+                    st.edge_unsafe |= edge_unsafe;
+                    Some(PunctGposHit::Ok(None))
+                } else {
+                    Some(PunctGposHit::Invalid)
+                }
+            }
+            PunctGposEntry::Invalid => {
                 #[cfg(test)] { self.gpos_hits += 1; }
                 Some(PunctGposHit::Invalid)
             }
         }
     }
 
-    fn insert_gpos(&mut self, key: PunctGposKeyRef<'_>, snap: Option<PunctGposSnapshot>, dirty: &mut bool) {
+    fn insert_gpos(&mut self, key: PunctGposKeyRef<'_>, snap: PunctGposEntry, dirty: &mut bool) {
         let hash = key.hash();
         let pos = self.gpos.iter().position(|(k, _)| k.matches(hash, &key));
         mru_insert(&mut self.gpos, pos, key.into_key(hash), snap, dirty);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn probe_punct(
-    font: &FontRef<'_>,
-    font_index: u32,
-    harf_shaper: &Shaper<'_>,
-    shaper_plan: &ShapePlan,
-    language: Option<&Language>,
-    features: &[Feature],
-    gsub: Option<&Gsub<'_>>,
-    gpos: Option<&Gpos<'_>>,
-    has_nonzero_coords: bool,
-    ascii: &AsciiAuditView<'_>,
-    is_mark: &impl Fn(GlyphId) -> bool,
-    mut audit_cache: Option<(u64, &mut FaceAuditCache)>,
-    buffer: &mut UnicodeBuffer,
-) -> Option<PunctProbe> {
-    let coords = harf_shaper.coords();
-    let (hmtx, hvar, metrics_direct) = if audit_cache.is_some() {
-        let hmtx = font.hmtx().ok();
-        let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
-        let direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
-        (hmtx, hvar, direct)
-    } else {
-        (None, None, false)
-    };
-    let can_cache_probe = metrics_direct
-        && !ascii.gpos_has_alt_rvrn
-        && (ascii.has_gdef || gpos.is_some())
-        && features.iter().all(Feature::is_global)
-        && shaper_plan.matches_single_glyph_plan(tags::LATN, Direction::LeftToRight, features);
-    let mut probe_key: Option<(Vec<u64>, usize, bool)> = None;
-    let cached_probe = if can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
-        let mut scratch = std::mem::take(&mut cache.probe_scratch);
-        let prev_cap = scratch.capacity();
-        if let Some(has_single_gpos) = collect_plan_probe_key(shaper_plan, gsub, gpos, &mut scratch) {
-            let hit = cache.punct_mut().0.get_probe(*blob_id, font_index, &scratch);
-            if hit.is_some() {
-                cache.restore_probe_scratch(scratch, prev_cap);
-            } else {
-                probe_key = Some((scratch, prev_cap, has_single_gpos));
-            }
-            hit
-        } else {
-            cache.restore_probe_scratch(scratch, prev_cap);
-            None
-        }
-    } else {
-        None
-    };
-
-    let (mut glyph_id, mut base_x_advance) = ([0_u16; PUNCT_COUNT], [0_i32; PUNCT_COUNT]);
-    let (mut cmap_gids, mut punct_gid) = ([GlyphId::NOTDEF; PUNCT_COUNT], [GlyphId::NOTDEF; PUNCT_COUNT]);
-    let (mut punct_eligible, mut valid_cmap_mask, mut probe_mismatch_mask) = (0_u16, 0_u16, 0_u16);
-    let probe_one = |ch: char, buffer: &mut UnicodeBuffer| -> Option<(GlyphId, i32)> {
-        let mut probe = std::mem::take(buffer);
-        probe.clear();
-        probe.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
-        probe.add(ch, 0);
-        probe.set_direction(Direction::LeftToRight);
-        probe.set_script(tags::LATN);
-        if let Some(&lang) = language {
-            probe.set_language(lang);
-        }
-        let gbuf = harf_shaper.shape(probe, ShapeOptions::new().plan(Some(shaper_plan)).features(features));
-        let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
-        let out = if infos.len() == 1
-            && positions.len() == 1
-            && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
-            && gid16 != 0
-        {
-            let (sg, pos) = (GlyphId::new(gid16), positions[0]);
-            (pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(sg))
-                .then_some((sg, pos.x_advance))
-        } else {
-            None
-        };
-        *buffer = gbuf.clear();
-        out
-    };
-
-    let mut cmap_ok = true;
-    if let (Some(snap), Some(hmtx_ref)) = (cached_probe, hmtx.as_ref()) {
-        cmap_gids = snap.cmap_gids;
-        punct_gid = snap.punct_gid;
-        punct_eligible = snap.init_eligible & !snap.reprobe_mask;
-        for (p, &ch) in PUNCT_CHARS.iter().enumerate() {
-            if cmap_gids[p] == GlyphId::NOTDEF {
-                continue;
-            }
-            let bit = 1_u16 << p;
-            if (snap.reprobe_mask & bit) != 0 {
-                punct_gid[p] = GlyphId::NOTDEF;
-                if let Some((sg, adv)) = probe_one(ch, buffer) {
-                    punct_eligible |= bit;
-                    glyph_id[p] = sg.0;
-                    base_x_advance[p] = adv;
-                    punct_gid[p] = sg;
-                }
-            } else if (punct_eligible & bit) != 0 {
-                let sg = punct_gid[p];
-                glyph_id[p] = sg.0;
-                base_x_advance[p] = direct_advance(hmtx_ref, hvar, coords, sg);
-            }
-        }
-    } else if let Ok(charmap) = font.cmap() {
-        for (p, &ch) in PUNCT_CHARS.iter().enumerate() {
-            let Some(cg) = charmap.map(ch) else {
-                continue;
-            };
-            if cg == GlyphId::NOTDEF || is_mark(cg) {
-                continue;
-            }
-            let bit = 1_u16 << p;
-            cmap_gids[p] = cg;
-            valid_cmap_mask |= bit;
-            if let Some((sg, adv)) = probe_one(ch, buffer) {
-                punct_eligible |= bit;
-                glyph_id[p] = sg.0;
-                base_x_advance[p] = adv;
-                punct_gid[p] = sg;
-                if can_cache_probe
-                    && let Some(hmtx_ref) = hmtx.as_ref()
-                    && direct_advance(hmtx_ref, hvar, coords, sg) != adv
-                {
-                    probe_mismatch_mask |= bit;
-                }
-            }
-        }
-    } else {
-        cmap_ok = false;
-    }
-
-    if let (Some((scratch, prev_cap, has_single_gpos)), Some((blob_id, cache))) =
-        (probe_key, audit_cache.as_mut())
-    {
-        if cmap_ok && punct_eligible != 0 {
-            let gpos_mask = if has_single_gpos && let Some(gr) = gpos {
-                let mut plan_gpos: Vec<u16> = shaper_plan.gpos_plan_entries().map(|e| e.0).collect();
-                rune_core::sort::small_sort_unstable_by(&mut plan_gpos, |a, b| a < b);
-                plan_gpos.dedup();
-                probe_gpos_reprobe_mask(gr, &plan_gpos, &punct_gid, punct_tok, PUNCT_VIRTUAL_MASK)
-                    .map_or(PUNCT_ALL_MASK, scan_punct_bits)
-            } else {
-                0
-            };
-            let snap = PunctProbeSnapshot {
-                init_eligible: punct_eligible,
-                reprobe_mask: (probe_mismatch_mask | gpos_mask | !punct_eligible) & valid_cmap_mask,
-                cmap_gids,
-                punct_gid,
-            };
-            let (pc, dirty) = cache.punct_mut();
-            pc.insert_probe(*blob_id, font_index, &scratch, snap, dirty);
-        }
-        cache.restore_probe_scratch(scratch, prev_cap);
-    }
-
-    (cmap_ok && punct_eligible != 0)
-        .then_some(PunctProbe { glyph_id, base_x_advance, cmap_gids, punct_gid, punct_eligible })
-}
-
 fn build_punct_reach(
     ascii_reach: AsciiReach<'_>,
     cmap_gids: &[GlyphId; PUNCT_COUNT],
     punct_gid: &[GlyphId; PUNCT_COUNT],
+    hidden_ignorable_mask: u16,
 ) -> Vec<Vec<GlyphId>> {
     let mut reach = Vec::with_capacity(ALL_SLOTS);
     for slot in 0..TOTAL_SLOTS {
@@ -648,7 +500,10 @@ fn build_punct_reach(
     for p in 0..PUNCT_COUNT {
         let mut slot_reach = Vec::new();
         let cg = cmap_gids[p];
-        if cg != GlyphId::NOTDEF {
+        if (hidden_ignorable_mask & (1_u16 << p)) != 0 {
+            // `GSUB` observes the raw `cmap` glyph (including `.notdef`), never `space_gid`.
+            slot_reach.push(cg);
+        } else if cg != GlyphId::NOTDEF {
             slot_reach.push(cg);
             let sg = punct_gid[p];
             if sg != GlyphId::NOTDEF && sg != cg {
@@ -675,7 +530,12 @@ pub(super) fn audit_gsub_cached(
         return Some(());
     }
     let Some((blob_id, cache)) = audit_cache else {
-        let mut reach = build_punct_reach(ascii.reachable, &probed.cmap_gids, &probed.punct_gid);
+        let mut reach = build_punct_reach(
+            ascii.reachable,
+            &probed.cmap_gids,
+            &probed.punct_gid,
+            probed.hidden_ignorable_mask,
+        );
         return audit_gsub_punct(gsub, ascii.gsub_active, is_mark, &mut reach, st);
     };
     let key = PunctGsubKeyRef {
@@ -683,6 +543,7 @@ pub(super) fn audit_gsub_cached(
         face_index: font_index,
         ascii_eligible: ascii.eligible,
         punct_eligible: st.punct_eligible,
+        hidden_ignorable_mask: probed.hidden_ignorable_mask,
         cmap_gids: &probed.cmap_gids,
         punct_gid: &probed.punct_gid,
         ascii_reach: ascii.reachable,
@@ -691,7 +552,12 @@ pub(super) fn audit_gsub_cached(
     if let Some(hit) = cache.punct_mut().0.apply_gsub(key, st) {
         return hit.then_some(());
     }
-    let mut reach = build_punct_reach(ascii.reachable, &probed.cmap_gids, &probed.punct_gid);
+    let mut reach = build_punct_reach(
+        ascii.reachable,
+        &probed.cmap_gids,
+        &probed.punct_gid,
+        probed.hidden_ignorable_mask,
+    );
     let ok = audit_gsub_punct(gsub, ascii.gsub_active, is_mark, &mut reach, st).is_some();
     let (pc, dirty) = cache.punct_mut();
     pc.insert_gsub(key, ok.then_some(&*st), dirty);
@@ -707,6 +573,7 @@ pub(super) fn audit_gpos_cached(
     ascii: &AsciiAuditView<'_>,
     punct_base: &[i32; PUNCT_COUNT],
     audit_cache: Option<(u64, &mut FaceAuditCache)>,
+    preserve_empty: bool,
     st: &mut PunctAudit,
 ) -> Option<Option<PairState>> {
     if ascii.gpos_active.is_empty() {
@@ -728,7 +595,7 @@ pub(super) fn audit_gpos_cached(
         all_gids,
         active: ascii.gpos_active,
     };
-    match cache.punct_mut().0.apply_gpos(key, gpos_var, ascii.base_x_advance, punct_base, st) {
+    match cache.punct_mut().0.apply_gpos(key, gpos_var, ascii.base_x_advance, punct_base, preserve_empty, st) {
         Some(PunctGposHit::Ok(ps)) => return Some(ps),
         Some(PunctGposHit::Invalid) => return None,
         None => {}
@@ -759,10 +626,17 @@ pub(super) fn audit_gpos_cached(
                     pair_steps: recorder.steps.into_boxed_slice(),
                 };
                 let (pc, dirty) = cache.punct_mut();
-                pc.insert_gpos(key, Some(snap), dirty);
+                pc.insert_gpos(key, PunctGposEntry::Ok(snap), dirty);
             } else if out.eligible_after_loop == 0 && can_store_negative {
                 let (pc, dirty) = cache.punct_mut();
-                pc.insert_gpos(key, None, dirty);
+                pc.insert_gpos(
+                    key,
+                    PunctGposEntry::Empty {
+                        ctx_unsafe: gpos_st.ctx_unsafe,
+                        edge_unsafe: gpos_st.edge_unsafe,
+                    },
+                    dirty,
+                );
             }
             if fits_rules {
                 st.merge_gpos(gpos_st);
@@ -774,7 +648,7 @@ pub(super) fn audit_gpos_cached(
         None => {
             if can_store_negative {
                 let (pc, dirty) = cache.punct_mut();
-                pc.insert_gpos(key, None, dirty);
+                pc.insert_gpos(key, PunctGposEntry::Invalid, dirty);
             }
             if fits_rules { None } else { run_direct(st, None).map(|out| out.pair_state) }
         }
@@ -825,7 +699,7 @@ pub(in super::super) fn audit_gpos_for_test(
         assert!(push_or_merge_rule(&mut st.context_rules, rule), "prefill rule {k} must fit");
     }
     let var = GposVar { has_nonzero_coords: false, ivs: None, coords: &[] };
-    drop(audit_gpos_cached(gpos, 0, var, all_gids, &ascii, &base_punct, audit_cache, &mut st)?);
+    drop(audit_gpos_cached(gpos, 0, var, all_gids, &ascii, &base_punct, audit_cache, false, &mut st)?);
     Some((
         st.punct_eligible,
         st.ctx_unsafe,
