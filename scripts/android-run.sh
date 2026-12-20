@@ -295,6 +295,10 @@ export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Cargo.toml")"
 LIB_STEM="${PKG//-/_}"
 
+if [ -n "${CARGO_TARGET_DIR+x}" ] && [ -z "$CARGO_TARGET_DIR" ]; then
+  unset CARGO_TARGET_DIR
+fi
+
 echo "Building $PKG ($TARGET, $PROFILE)..."
 if [ "$PROFILE" = "release" ] && [ "$STRIP_MODE" = "none" ]; then
   CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
@@ -428,9 +432,9 @@ else
   if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
     UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
     if [ "$WAS_STRIPPED" -eq 1 ]; then
-      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in the Cargo target directory for lldb/ndk-stack). To cut Cargo target directory disk usage and link time while keeping app file:line host symbolication"
     else
-      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both the Cargo target directory and the packaged APK while keeping app file:line host symbolication"
     fi
     cat >&2 <<EOF
 note: $SO_PATH is ${UNSTRIPPED_MIB} MiB ${OVERSIZED_SUMMARY}, add to Cargo.toml:
