@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_alloc::SmallBuf;
 use rune_objc::NSRange;
-use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
+use rune_objc::metal::MTLEvent;
 
 use crate::types::{
     BindGroupLayoutEntry, BufferAddress, BufferAsyncError, BufferSize, BufferTransition, Color,
@@ -679,33 +679,16 @@ impl RenderPass<'_> {
         if let Some(p) = &mut self.raw { p.set_immediates_raw(offset, data); }
     }
     pub fn set_blend_constant(&mut self, c: Color) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_blend_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_blend_constant_raw(c); }
     }
     pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_scissor_rect_raw(x, y, width, height); }
     }
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw {
-                enc.set_viewport(MTLViewport {
-                    originX: x.into(), originY: y.into(), width: width.into(), height: height.into(),
-                    znear: min_depth.into(), zfar: max_depth.into(),
-                });
-            }
-        }
+        if let Some(p) = &mut self.raw { p.set_viewport_raw(x, y, width, height, min_depth, max_depth); }
     }
     pub fn set_stencil_reference(&mut self, reference: u32) {
-        if let Some(p) = &mut self.raw {
-            if let Some(enc) = &p.raw { enc.set_stencil_reference_value(reference); }
-        }
+        if let Some(p) = &mut self.raw { p.set_stencil_reference_raw(reference); }
     }
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         if let Some(p) = &mut self.raw { p.draw_raw(vertices, instances); }
@@ -768,9 +751,7 @@ impl ComputePass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        if let (Some(p), Some(pl)) = (&mut self.raw, &pipeline.raw) {
-            p.set_pipeline_direct(pl);
-        }
+        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_direct() } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());

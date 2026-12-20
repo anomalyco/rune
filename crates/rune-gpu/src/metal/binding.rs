@@ -286,30 +286,113 @@ pub(super) fn recycle_pass_keep(rec: &Mutex<Rec>, keep: &mut Keep) {
 }
 
 
+/// Returns a bitmask covering bind-group slots `0..group_count.min(GROUPS)`.
+#[inline]
+pub(super) fn active_group_mask(group_count: usize) -> u8 {
+    const { assert!(GROUPS <= u8::BITS as usize) };
+    ((1u16 << group_count.min(GROUPS)) - 1) as u8
+}
+
+/// Evaluates the pass clean-state gate (`graphics_clean` / `compute_clean`).
+///
+/// Returns `true` immediately when `*clean && swaps_unchanged`. Otherwise clears `*clean` before
+/// invoking `validate` and sets `*clean = true` only when validation succeeds so a subsequent draw
+/// or dispatch retries after a failure.
+#[inline]
+pub(super) fn run_clean_check(
+    clean: &mut bool,
+    swaps_unchanged: bool,
+    validate: impl FnOnce() -> bool,
+) -> bool {
+    if *clean && swaps_unchanged {
+        return true;
+    }
+    *clean = false;
+    let ok = validate();
+    *clean = ok;
+    ok
+}
+
+/// Clears bind-group slot `index`, returning `true` if a bound group, dirty bit, or invalid bit
+/// changed.
+#[inline]
+pub(super) fn clear_bind_group_slot(
+    groups: &mut [BoundGroup; GROUPS],
+    dirty: &mut u32,
+    invalid_mask: &mut u8,
+    index: usize,
+) -> bool {
+    let bit = 1u8 << index;
+    let dirty_bit = 1u32 << index;
+    let changed = groups[index].group.is_some()
+        || (*dirty & dirty_bit) != 0
+        || (*invalid_mask & bit) != 0;
+    groups[index].clear();
+    *dirty &= !dirty_bit;
+    *invalid_mask &= !bit;
+    changed
+}
+
+/// Commits `group` and `offsets` into slot `index` after equality and lazy-init checks complete.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_bind_group_slot(
+    groups: &mut [BoundGroup; GROUPS],
+    keep: &mut Keep,
+    dirty: &mut u32,
+    invalid_mask: &mut u8,
+    index: usize,
+    same_group: bool,
+    group: &Arc<GroupRaw>,
+    offsets: &[crate::types::DynamicOffset],
+) {
+    if same_group {
+        groups[index].offsets.set_slice(offsets);
+        *dirty |= 1u32 << index;
+        return;
+    }
+    keep.retain(group);
+    for uses in &group.texture_uses {
+        keep.use_texture(uses);
+    }
+    groups[index].group = Some(Arc::clone(group));
+    groups[index].invalidate_buffers();
+    groups[index].offsets.set_slice(offsets);
+    let bit = 1u8 << index;
+    if group.invalid {
+        *invalid_mask |= bit;
+    } else {
+        *invalid_mask &= !bit;
+    }
+    *dirty |= 1u32 << index;
+}
+
+/// Stages a bind group and dynamic offsets in slot `index`, returning `true` when the slot's
+/// binding, dynamic offsets, or dirty/invalid state changed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bind_group_raw(
     rec: &Mutex<Rec>,
     groups: &mut [BoundGroup; GROUPS],
     keep: &mut Keep,
     dirty: &mut u32,
+    invalid_mask: &mut u8,
     index: u32,
     group: Option<&Arc<GroupRaw>>,
     offsets: &[crate::types::DynamicOffset],
-) {
+) -> bool {
     let index = index as usize;
     if index >= GROUPS {
         super::unsupported_call!(rec.lock().shared_arc(), "bind group {index}");
-        return;
+        return false;
     }
     let Some(group) = group else {
-        groups[index].clear();
-        return;
+        return clear_bind_group_slot(groups, dirty, invalid_mask, index);
     };
     let same_group = groups[index]
         .group
         .as_ref()
         .is_some_and(|bound| Arc::ptr_eq(bound, group));
     if same_group && groups[index].offsets.as_slice() == offsets {
-        return;
+        return false;
     }
     for (tex, range) in &group.lazy_views {
         let Some(lazy) = &tex.lazy_init else { continue };
@@ -338,32 +421,31 @@ pub(super) fn bind_group_raw(
             shared.lazy_clear_subresources(tex, &needed);
         }
     }
-    if same_group {
-        groups[index].offsets.set_slice(offsets);
-        *dirty |= 1 << index;
-        return;
-    }
-    keep.retain(group);
-    for uses in &group.texture_uses {
-        keep.use_texture(uses);
-    }
-    groups[index].group = Some(Arc::clone(group));
-    groups[index].invalidate_buffers();
-    groups[index].offsets.set_slice(offsets);
-    *dirty |= 1 << index;
+    commit_bind_group_slot(groups, keep, dirty, invalid_mask, index, same_group, group, offsets);
+    true
 }
 
-pub(super) fn set_immediates(immediates: &mut Vec<u8>, dirty: &mut bool, offset: u32, data: &[u8]) {
+/// Writes `data` into `immediates[offset..]`, returning `true` only when the buffer grew or at
+/// least one byte changed.
+pub(super) fn set_immediates(
+    immediates: &mut Vec<u8>,
+    dirty: &mut bool,
+    offset: u32,
+    data: &[u8],
+) -> bool {
     let at = offset as usize;
     let Some(end) = at
         .checked_add(data.len())
         .filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize)
     else {
-        return;
+        return false;
     };
     if immediates.len() < end {
         immediates.resize(end, 0);
+    } else if immediates[at..end] == *data {
+        return false;
     }
     immediates[at..end].copy_from_slice(data);
     *dirty = true;
+    true
 }

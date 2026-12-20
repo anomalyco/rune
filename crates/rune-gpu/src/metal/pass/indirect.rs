@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::indirect::{
@@ -67,6 +68,26 @@ pub(in crate::metal) fn check_vertex_slots(
             missing.trailing_zeros()
         ))
     }
+}
+
+/// Validates that `indices` fits within the bound index-buffer slice and backing buffer, returning
+/// the byte offset of `indices.start` relative to the bound slice.
+pub(in crate::metal) fn check_index_range(
+    indices: &Range<u32>,
+    offset: BufferAddress,
+    size: BufferAddress,
+    stride: BufferAddress,
+    buffer_size: BufferAddress,
+) -> Result<BufferAddress, String> {
+    let byte_start = u64::from(indices.start).saturating_mul(stride);
+    let byte_end = u64::from(indices.end).saturating_mul(stride);
+    if byte_end > size || offset.checked_add(byte_end).is_none_or(|end| end > buffer_size) {
+        return Err(format!(
+            "RenderPass::draw_indexed: range {}..{} exceeds bound index buffer limit of {} indices",
+            indices.start, indices.end, size / stride,
+        ));
+    }
+    Ok(byte_start)
 }
 
 /// Validates that a vertex buffer includes [`BufferUsages::VERTEX`].
@@ -167,23 +188,21 @@ impl MetalPass {
             Err(err) => return shared.report(ErrorFilter::Validation, err),
         };
         let Some(raw) = raw else { return };
-        match check_draw_state(
-            call_name,
-            kind == IndirectDrawKind::DrawIndexed,
-            self.pipeline.is_some(),
-            self.pipeline_invalid,
-            self.index.is_some(),
-            self.index_invalid,
-        ) {
-            DrawCheck::Ready => {}
-            DrawCheck::Skip => return,
-            DrawCheck::Error(err) => return shared.report(ErrorFilter::Validation, *err),
+        if !self.graphics_clean || kind != IndirectDrawKind::Draw {
+            match check_draw_state(
+                call_name,
+                kind == IndirectDrawKind::DrawIndexed,
+                self.pipeline.is_some(),
+                self.pipeline_invalid,
+                self.index.is_some(),
+                self.index_invalid,
+            ) {
+                DrawCheck::Ready => {}
+                DrawCheck::Skip => return,
+                DrawCheck::Error(err) => return shared.report(ErrorFilter::Validation, *err),
+            }
         }
-        if count == 0
-            || self.vertex_invalid != 0
-            || !self.check_vertex_buffers(call_name)
-            || !self.flush()
-        {
+        if count == 0 || !self.ensure_draw_ready(call_name) {
             return;
         }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else {
