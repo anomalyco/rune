@@ -252,7 +252,7 @@ fn build(dark: bool) -> Kit {
     let blend = c("v2-background-bg-base");
     let solve = |x: Color| rune::theme::for_blend(x, blend);
     let mode = if dark { "dark" } else { "light" };
-    let shadows = scan_shadows(THEME_STATIC, mode).unwrap_or_else(invalid_theme_json);
+    let shadows = scan_shadows(THEME_STATIC, mode).unwrap_or_else(|err| invalid_theme_json(err));
     let opaque = |n: &str| t.color(n).alpha(1.0);
     // Tokens some components read but the kit never defines resolve as CSS does: no colour
     // (transparent backgrounds) or the inherited text colour.
