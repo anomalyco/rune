@@ -15012,7 +15012,7 @@ test('clamped hidden textarea mirror intercepts copy/cut via syncFieldCopy, forw
 });
 
 test('clamped hidden textarea mirror preserves selection bounds on repeating-char replacement and IME cancel', async () => {
-    const { canvas, h: initialH } = setup();
+    const { doc, canvas, h: initialH } = setup();
     bridge.destroy(initialH);
     const events = [];
     const applyClamped = (doc, ev, clampedStart, clampedEnd, selA, selB) => {
@@ -15140,6 +15140,31 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
             assert.equal(h.clamped, false);
             assert.equal(applyClamped(full, ev, true, false, 0, 20_000).length, 512);
         }
+
+        // 7. Pre-preedit collapsed selectionchange after compositionstart must not overwrite the
+        //    clamped selection or compRange before an identical 512-char commit.
+        bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = tail;
+        h.textarea.setSelectionRange(512, 512);
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0, 'pre-preedit selectionchange must not emit selection on clamped range');
+        assert.deepEqual(h.selection, [0, 512, 'forward']);
+        assert.equal(h.compRange, null);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: tail });
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: tail });
+        const clampedCommit = events.find(e => e.kind === 'edit');
+        assert.ok(clampedCommit, 'clamped commit after pre-preedit selectionchange must emit edit');
+        assert.equal(clampedCommit.cancel, undefined);
+        assert.equal(clampedCommit.start, 0);
+        assert.equal(clampedCommit.end, 512);
+        assert.equal(clampedCommit.text, tail);
+        assert.equal(h.clamped, false);
+        assert.equal(applyClamped(full, clampedCommit, true, false, 0, 20_000).length, 512);
     } finally {
         bridge.destroy(h);
     }
@@ -17041,12 +17066,24 @@ test('collapsed selectionchange forwards space-bar cursor swipes and suppresses 
         assert.equal(events.length, 0);
         doc.dispatchEvent({ type: 'selectionchange' });
         assert.equal(events.length, 0);
+
+        // Mid-surrogate selectionchange snaps to UTF-16 boundary in both h.selection and emitted event.
+        bridge.sync(h, 'field', 'a😀b', 0, 4, 4, false);
+        events.length = 0;
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [1, 1, 'forward']);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'a😀b', anchor: 1, focus: 1 },
+        ]);
     } finally {
         bridge.destroy(h);
     }
 });
 
-test('hard cancelIme resets DOM value without blur and drops stale compositionend while soft reset stays silent', () => {
+test('hard cancelIme resets DOM value without blur and drops stale compositionend while soft reset stays silent', async () => {
     const { doc, events, h } = setup();
     try {
         bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
@@ -17054,12 +17091,18 @@ test('hard cancelIme resets DOM value without blur and drops stale compositionen
 
         const valueDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h.textarea), 'value');
         const valueWrites = [];
+        let fireSyncEndOnEmpty = false;
         Object.defineProperty(h.textarea, 'value', {
             configurable: true,
             get() { return valueDesc.get.call(this); },
             set(next) {
-                valueWrites.push(String(next));
-                return valueDesc.set.call(this, next);
+                const str = String(next);
+                valueWrites.push(str);
+                const res = valueDesc.set.call(this, next);
+                if (fireSyncEndOnEmpty && str === '') {
+                    h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+                }
+                return res;
             },
         });
         let blurCalls = 0;
@@ -17097,17 +17140,99 @@ test('hard cancelIme resets DOM value without blur and drops stale compositionen
         assert.equal(h.textarea.selectionStart, 2);
         assert.equal(h.textarea.selectionEnd, 2);
 
-        // Subsequent stale compositionend is ignored and reselects the synced caret.
+        // Stale selectionchange before compositionend is suppressed and reselects 2.
         h.textarea.selectionStart = 12;
         h.textarea.selectionEnd = 12;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.deepEqual(h.selection, [2, 2, 'forward']);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // First and duplicate stale compositionend events are both ignored and reselect 2.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
         h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
         assert.equal(events.length, 0);
         assert.equal(h.textarea.selectionStart, 2);
         assert.equal(h.textarea.selectionEnd, 2);
 
+        // A genuine subsequent space-bar selectionchange swipe after compositionend is emitted.
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello worldx', anchor: 5, focus: 5 },
+        ]);
+
+        // Caret-only tap while mid-word recomposing (text unchanged, 2 -> 8) still runs hard DOM reset.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.equal(h.preeditDomValue, 'hello world');
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(blurCalls, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+
+        // Same-offset tap (2 -> 2) during active recomposition with synchronous compositionend inside
+        // setValue('') still suppresses queued stale selectionchange and duplicate async compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        events.length = 0;
+        valueWrites.length = 0;
+        fireSyncEndOnEmpty = true;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        fireSyncEndOnEmpty = false;
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(events.length, 0);
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+
+        // Timeout fallback releases pending suppression when Blink never fires compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        await new Promise(r => setTimeout(r, 0));
+        h.textarea.selectionStart = 6;
+        h.textarea.selectionEnd = 6;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello world', anchor: 6, focus: 6 },
+        ]);
+
         // A later sync with no cancelIme does not re-trigger the DOM reset.
         valueWrites.length = 0;
-        bridge.sync(h, 'prompt', 'hello worldx', 0, 4, 4, false);
+        bridge.sync(h, 'prompt', 'hello world', 0, 4, 4, false);
         assert.deepEqual(valueWrites, []);
     } finally {
         bridge.destroy(h);
