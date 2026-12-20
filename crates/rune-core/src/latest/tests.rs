@@ -918,3 +918,68 @@ fn is_busy_never_flickers_false_across_worker_landing_or_supersede() {
         assert!(!search.is_busy());
     }
 }
+
+#[test]
+fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
+    type Log = (&'static str, std::thread::ThreadId);
+    struct Tracked { tag: &'static str, hold: bool, log: mpsc::SyncSender<Log> }
+    impl Drop for Tracked {
+        fn drop(&mut self) { drop(self.log.send((self.tag, std::thread::current().id()))); }
+    }
+    struct Reap { inner: Option<Tracked>, tx: mpsc::SyncSender<Tracked> }
+    impl Drop for Reap {
+        fn drop(&mut self) { if let Some(v) = self.inner.take() { drop(self.tx.try_send(v)); } }
+    }
+
+    let (main_tid, t) = (std::thread::current().id(), Duration::from_secs(5));
+    let ((reap_tx, reap_rx), (drop_tx, drop_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(8));
+    let ((ent_tx, ent_rx), (rel_tx, rel_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(1));
+    crate::task::serve("latest-reap-test", reap_rx, move |item: Tracked| {
+        if item.hold { drop(ent_tx.send(())); drop(rel_rx.recv()); }
+        drop(item);
+        std::ops::ControlFlow::Continue(())
+    }).expect("spawn reaper");
+    let mk = |tag, hold| Reap { inner: Some(Tracked { tag, hold, log: drop_tx.clone() }), tx: reap_tx.clone() };
+    let off_main = |expected| {
+        let (tag, tid) = drop_rx.recv_timeout(t).expect(expected);
+        assert_eq!((tag, tid != main_tid), (expected, true), "{expected} dropped on caller");
+    };
+    let (wake_tx, wake_rx) = mpsc::sync_channel(8);
+    let search = Latest::<Reap>::on(pool(), Some(Arc::new(move || drop(wake_tx.try_send(())))));
+
+    // 1. Cancelling an unread landed answer drops off the calling thread.
+    search.request(mk("unread", false), |r| r);
+    wake_rx.recv_timeout(t).expect("unread lands");
+    assert!(search.has_ready());
+    search.cancel();
+    off_main("unread");
+
+    // 2. Superseding an already-running job drops its stale answer off the calling thread.
+    let ((started_tx, started_rx), (go_tx, go_rx)) = (mpsc::sync_channel(0), mpsc::sync_channel(0));
+    let stale = mk("stale", false);
+    search.request((), move |_| { drop(started_tx.send(())); drop(go_rx.recv()); stale });
+    started_rx.recv_timeout(t).expect("stale starts");
+    search.request(mk("fresh", false), |r| r);
+    wake_rx.recv_timeout(t).expect("fresh lands");
+    drop(go_tx.send(()));
+    off_main("stale");
+
+    // 3. Replacing a taken wrapped answer drops the old value off the calling thread.
+    let mut active = search.take().expect("fresh ready");
+    assert_eq!(active.inner.as_ref().unwrap().tag, "fresh");
+    active = mk("next", false);
+    off_main("fresh");
+
+    // 4. When blocked and the cap-1 buffer is full, cancel drops inline without deadlocking.
+    drop(mk("hold", true));
+    ent_rx.recv_timeout(t).expect("reaper blocked");
+    drop(mk("queued", false));
+    search.request(mk("overflow", false), |r| r);
+    wake_rx.recv_timeout(t).expect("overflow lands");
+    search.cancel();
+    assert_eq!(drop_rx.try_recv(), Ok(("overflow", main_tid)));
+    drop(rel_tx.send(()));
+    for tag in ["hold", "queued"] { off_main(tag); }
+    drop((active, search));
+    off_main("next");
+}
