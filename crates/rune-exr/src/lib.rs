@@ -36,8 +36,13 @@ mod decode;
 mod encode;
 mod error;
 pub mod f16;
+mod gather;
+#[cfg(test)]
+mod gather_tests;
 mod header;
 mod piz;
+#[cfg(test)]
+mod piz_tests;
 mod tiled;
 mod types;
 

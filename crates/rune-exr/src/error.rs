@@ -319,24 +319,48 @@ pub(crate) fn try_alloc_filled<T: Copy>(
     Ok(v)
 }
 
-/// Ensures `buf` can hold `len` bytes without exceeding `max_bytes`, leaving its contents reset to
-/// `len` bytes (`0` when grown).
+/// Ensures `buf` holds at least `len` initialized bytes without exceeding `max_bytes`, returning
+/// `&mut buf[..len]`.
+///
+/// Existing length is never shrunk, avoiding repeated zero-fills when alternating between full and
+/// partial edge chunks on a reused scratch buffer.
 #[inline]
-pub(crate) fn resize_scratch(
+pub(crate) fn grow_scratch(
     buf: &mut Vec<u8>,
     len: usize,
     max_bytes: usize,
-) -> Result<(), ExrError> {
+) -> Result<&mut [u8], ExrError> {
     if len > (isize::MAX as usize) {
         return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes });
     }
     if len > max_bytes {
         return Err(ExrError::MemoryLimitExceeded { needed: Some(len), max: max_bytes });
     }
-    if let Some(additional) = len.checked_sub(buf.len()) {
-        buf.try_reserve_exact(additional).map_err(|_| oom())?;
+    if len > buf.len() {
+        buf.try_reserve_exact(len - buf.len()).map_err(|_| oom())?;
+        buf.resize(len, 0);
     }
-    buf.resize(len, 0);
+    Ok(&mut buf[..len])
+}
+
+/// Clears `buf` and ensures capacity for at least `cap` bytes without exceeding `max_bytes`,
+/// skipping zero-initialization when the caller immediately appends decoded bytes.
+#[inline]
+pub(crate) fn reserve_scratch_clear(
+    buf: &mut Vec<u8>,
+    cap: usize,
+    max_bytes: usize,
+) -> Result<(), ExrError> {
+    if cap > (isize::MAX as usize) {
+        return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes });
+    }
+    if cap > max_bytes {
+        return Err(ExrError::MemoryLimitExceeded { needed: Some(cap), max: max_bytes });
+    }
+    buf.clear();
+    if cap > buf.capacity() {
+        buf.try_reserve_exact(cap).map_err(|_| oom())?;
+    }
     Ok(())
 }
 

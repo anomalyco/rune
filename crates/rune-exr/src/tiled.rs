@@ -1,6 +1,6 @@
 //! Single-resolution (`ONE_LEVEL`) tiled OpenEXR v2 descriptor parsing and tile-chunk decoding.
 
-use crate::compress::{DecodeScratch, decompress_chunk};
+use crate::compress::{ChunkLayout, DecodeScratch, decompress_chunk};
 use crate::decode::{
     ColorMapping, build_channel_mapping, read_chunk_header, slice_offset_table, validate_packed_len,
 };
@@ -212,13 +212,13 @@ pub(crate) fn prepare_tiles<'a>(
 pub(crate) fn decode_tiles(
     bytes: &[u8],
     info: &ExrInfo,
-    data_w: usize,
-    data_h: usize,
     plan: &TiledPlan<'_>,
     max_bytes: usize,
     scratch: &mut DecodeScratch,
     mut on_span: impl FnMut(usize, usize, usize, ColorMapping, &[u8]),
 ) -> Result<(), ExrError> {
+    let data_w = info.width() as usize;
+    let data_h = info.height() as usize;
     let max_tw = plan.tile_w.min(data_w);
     let (full_mapping, _, _) = build_channel_mapping(&info.channels, max_tw)?;
     let edge_tw = data_w % plan.tile_w;
@@ -232,12 +232,10 @@ pub(crate) fn decode_tiles(
         let chunk =
             read_tile_chunk(bytes, info.compression, data_w, data_h, plan, chunk_idx, None)?;
 
-        decompress_chunk(
+        let raw = decompress_chunk(
             info.compression,
             chunk.packed,
-            chunk.chunk_raw_bytes,
-            chunk.tw,
-            chunk.th,
+            ChunkLayout { expected_len: chunk.chunk_raw_bytes, width: chunk.tw, lines: chunk.th },
             &info.channels,
             max_bytes,
             scratch,
@@ -255,7 +253,7 @@ pub(crate) fn decode_tiles(
                 chunk.y0 + rel_y,
                 chunk.tw,
                 mapping,
-                &scratch.raw[start..start + chunk.tile_row_bytes],
+                &raw[start..start + chunk.tile_row_bytes],
             );
         }
     }
