@@ -1,0 +1,1 @@
+- Web: exclude the canonical Cargo `target_directory` from `scripts/web-build.sh --watch` polling so custom `CARGO_TARGET_DIR` or `build.target-dir` paths inside a workspace member no longer trigger unnecessary rebuilds (Closes #10622)
