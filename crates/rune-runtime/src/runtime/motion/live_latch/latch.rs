@@ -346,8 +346,17 @@ impl timer_wake::FrameState {
                             };
                             let active_v = decode(active);
                             let leave_s = leave.unwrap_or(enter_s);
-                            scene.animate(id, prop, active_v, anchor_delay(enter_s, lead));
-                            scene.animate(id, prop, rest_v, anchor_delay(rune_motion::Anim { delay: (hold as f32).max(1e-4), ..leave_s }, lead));
+                            scene.pulse(
+                                id,
+                                prop,
+                                active_v,
+                                anchor_delay(enter_s, lead),
+                                rest_v,
+                                anchor_delay(
+                                    rune_motion::Anim { delay: (hold as f32).max(1e-4), ..leave_s },
+                                    lead,
+                                ),
+                            );
                         }
                     }
                 }

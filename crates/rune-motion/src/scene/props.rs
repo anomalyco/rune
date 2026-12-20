@@ -38,6 +38,30 @@ impl Scene {
         self.intent(id, bits, anim.curve.logical_duration());
     }
 
+    /// Pulses one of the node's properties toward `active` with `enter`, then schedules `rest`
+    /// with `leave`.
+    ///
+    /// Due delayed segments are applied first; any still-future pending segments (such as a prior
+    /// pulse's delayed return to `rest`) are cancelled before `enter` runs, so re-pulsing while
+    /// already moving toward or holding `active` preserves the in-flight `enter` trajectory
+    /// instead of restarting it.
+    pub fn pulse<T: Animatable>(
+        &mut self,
+        id: NodeId,
+        prop: Prop<T>,
+        active: T,
+        enter: impl Into<Anim>,
+        rest: T,
+        leave: impl Into<Anim>,
+    ) {
+        if self.slot_ref(id).is_none() {
+            return;
+        }
+        self.store.cancel_pending_for(id, prop);
+        self.animate(id, prop, active, enter);
+        self.animate(id, prop, rest, leave);
+    }
+
     /// [`Self::animate`] from the property's current value at `velocity` (units per second)
     /// rather than the velocity it has.
     pub fn animate_with_velocity<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, velocity: T, anim: impl Into<Anim>) {
