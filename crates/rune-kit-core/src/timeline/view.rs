@@ -76,18 +76,74 @@ struct SharedCtx<S: 'static> {
     read_only: bool,
 }
 
+struct TimelineSpec {
+    key: String,
+    label: Option<String>,
+    header_width: f32,
+    ruler_height: f32,
+    show_timecode: bool,
+    track_header: Option<TrackHeaderFn>,
+}
+
+trait TimelineBind {
+    fn bind_ruler(&self, ruler: El) -> El;
+    fn bind_lanes(&self, lanes: El) -> El;
+    fn bind_root(&self, root: El) -> El;
+}
+
+const _: Option<&dyn TimelineBind> = None;
+
+impl<S: 'static> TimelineBind for Rc<SharedCtx<S>> {
+    fn bind_ruler(&self, ruler: El) -> El {
+        let (drag, wheel, magnify) = (Rc::clone(self), Rc::clone(self), Rc::clone(self));
+        ruler
+            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                if let Some(after) = handle_ruler_drag((drag.lens)(s), &drag.key, d, tx) {
+                    drag.emit_playhead(s, after, tx);
+                }
+            })
+            .on_wheel(move |s: &mut S, ev, tx| (wheel.lens)(s).handle_wheel(ev, tx))
+            .on_magnify(move |s: &mut S, ev, tx| (magnify.lens)(s).handle_magnify(ev, tx))
+    }
+
+    fn bind_lanes(&self, lanes: El) -> El {
+        let (drag, wheel, magnify) = (Rc::clone(self), Rc::clone(self), Rc::clone(self));
+        let (pointer_move, hover) = (Rc::clone(self), Rc::clone(self));
+        lanes
+            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                let txs = handle_lanes_drag(
+                    (drag.lens)(s),
+                    &drag.key,
+                    drag.read_only,
+                    drag.validator.as_ref(),
+                    d,
+                    tx,
+                );
+                drag.emit_transactions(s, txs, tx);
+            })
+            .on_wheel(move |s: &mut S, ev, tx| (wheel.lens)(s).handle_wheel(ev, tx))
+            .on_magnify(move |s: &mut S, ev, tx| (magnify.lens)(s).handle_magnify(ev, tx))
+            .on_pointer_move_local(move |s: &mut S, ev, tx| {
+                if !ev.pressing {
+                    update_lanes_hover((pointer_move.lens)(s), ev.x, ev.y, tx);
+                }
+            })
+            .on_hover_change(move |s: &mut S, hovered, tx| {
+                if !hovered && (hover.lens)(s).clear_hover() {
+                    tx.live_only();
+                }
+            })
+    }
+
+    fn bind_root(&self, root: El) -> El {
+        let root_key = Rc::clone(self);
+        root.on_key(move |s: &mut S, ev, tx| root_key.handle_key(s, ev, tx))
+    }
+}
+
 impl<S: 'static> Timeline<S> {
     /// Builds the interactive timeline surface at `viewport` (`[width, height]` in logical points).
     pub fn build(self, state: &TimelineState, viewport: [f32; 2], k: &Kit) -> El {
-        let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
-        let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
-        let header_w = self.header_width.min(vw * 0.5).max(40.0);
-        let lane_w = (vw - header_w).max(1.0);
-        let ruler_h = self.ruler_height.min(vh * 0.5).max(16.0);
-        let lane_h = (vh - ruler_h).max(1.0);
-
-        state.prepare_build(k, [lane_w, lane_h], ruler_h);
-
         let shared = Rc::new(SharedCtx {
             key: self.key.clone(),
             lens: self.lens,
@@ -96,306 +152,319 @@ impl<S: 'static> Timeline<S> {
             on_playhead: self.on_playhead,
             read_only: self.read_only,
         });
-
-        let theme = TimelineTheme::from_kit(k);
-
-        // Fixed left column: timecode / live Δ frames corner + vertically culled track headers.
-        let mut corner = row()
-            .key([self.key.as_str(), ":corner"].concat())
-            .w(header_w)
-            .h(ruler_h)
-            .px(8.0)
-            .gap(6.0)
-            .items_center()
-            .justify_between()
-            .fill(k.c.layer_01)
-            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
-        if self.show_timecode {
-            corner = corner
-                .child(
-                    text(format_timecode(state.playhead(), state.fps()))
-                        .key([self.key.as_str(), ":playhead-readout"].concat())
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .h(16.0)
-                        .font(k.ty.mono)
-                        .color(k.c.text_base)
-                        .live_text(state.playhead_text()),
-                )
-                .child(
-                    text(state.active_delta_readout().unwrap_or_default())
-                        .key([self.key.as_str(), ":delta-readout"].concat())
-                        .w(60.0)
-                        .h(16.0)
-                        .shrink()
-                        .font(k.ty.mono)
-                        .color(k.c.text_accent)
-                        .live_text(state.readout_text()),
-                );
-        }
-
-        let visible_bands = visible_track_bands(state.tracks(), state.scroll_y(), lane_h);
-        let mut header_els = Vec::with_capacity(visible_bands.len());
-        for band in visible_bands {
-            let track = &state.tracks()[band.track_index];
-            let content = match &self.track_header {
-                Some(custom) => custom(track, band.track_index, k),
-                None => default_track_header(track, theme, k),
-            };
-            header_els.push(
-                el().key(track_header_el_key(&self.key, &track.id))
-                    .role("rowheader")
-                    .label(track.name.clone())
-                    .absolute(0.0, band.y)
-                    .size(header_w, band.height)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-                    .child(content),
-            );
-        }
-
-        let headers_pane = el()
-            .key([self.key.as_str(), ":headers"].concat())
-            .w(header_w)
-            .h(lane_h)
-            .fill(k.c.layer_01)
-            .clip_soft(0.0)
-            .children(header_els);
-
-        let left_column = col()
-            .key([self.key.as_str(), ":header-col"].concat())
-            .w(header_w)
-            .h(vh)
-            .shrink()
-            .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
-            .clip_soft(0.0)
-            .child(corner)
-            .child(headers_pane);
-
-        // Right column: virtualized GPU-painted ruler + bounded major tick labels + GPU lanes.
-        let ruler_canvas = canvas_live(state.ruler_shape())
-            .key([self.key.as_str(), ":ruler-canvas"].concat())
-            .absolute(0.0, 0.0)
-            .size(lane_w, ruler_h)
-            .a11y_hidden();
-
-        let ticks = state.visible_ruler_ticks();
-        let major_count = ticks.iter().filter(|t| t.major).count();
-        let mut ruler_children = Vec::with_capacity(1 + major_count);
-        ruler_children.push(ruler_canvas);
-        for tick in ticks {
-            if !tick.major || tick.x < -8.0 || tick.x > lane_w - 12.0 {
-                continue;
-            }
-            ruler_children.push(
-                text(format!("{}f", tick.frame))
-                    .key(format!("{}:tick:{}", self.key, tick.frame))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .absolute(tick.x.round() + 4.0, 2.0)
-                    .a11y_hidden(),
-            );
-        }
-
-        let ruler_drag = shared.clone();
-        let ruler_wheel = shared.clone();
-        let ruler_magnify = shared.clone();
-
-        let ruler_pane = el()
-            .key([self.key.as_str(), ":ruler"].concat())
-            .role("slider")
-            .role_description("time ruler")
-            .label("Timeline ruler")
-            .w(lane_w)
-            .h(ruler_h)
-            .clip_soft(0.0)
-            .cursor(Cursor::Pointer)
-            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let tl = (ruler_drag.lens)(s);
-                let before = tl.playhead();
-                let event = match d.phase {
-                    Phase::Down => {
-                        tx.focus(ruler_drag.key.clone(), false);
-                        let target_frame = tl.x_to_frame(d.start_x);
-                        TimelineEvent::RulerDown { initial_frame: before, target_frame }
-                    }
-                    Phase::Move => {
-                        let target_frame = tl.x_to_frame(d.start_x + d.dx);
-                        TimelineEvent::RulerMove { target_frame }
-                    }
-                    Phase::Up if d.cancelled() => TimelineEvent::RulerCancel,
-                    Phase::Up => TimelineEvent::RulerUp,
-                };
-                tl.step_interaction(event, tx, None);
-                let after = tl.playhead();
-                if after != before {
-                    ruler_drag.emit_playhead(s, after, tx);
-                }
-            })
-            .on_wheel(move |s: &mut S, ev, tx| (ruler_wheel.lens)(s).handle_wheel(ev, tx))
-            .on_magnify(move |s: &mut S, ev, tx| (ruler_magnify.lens)(s).handle_magnify(ev, tx))
-            .children(ruler_children);
-
-        let lanes_canvas = canvas_live(state.lanes_shape())
-            .key([self.key.as_str(), ":lanes-canvas"].concat())
-            .absolute(0.0, 0.0)
-            .size(lane_w, lane_h)
-            .a11y_hidden();
-
-        let overlay_canvas = canvas_live(state.overlay_shape())
-            .key([self.key.as_str(), ":overlay-canvas"].concat())
-            .absolute(0.0, 0.0)
-            .size(lane_w, lane_h)
-            .paint_order(100)
-            .a11y_hidden();
-
-        let lanes_cursor = match state.phase() {
-            TimelinePhase::Panning { moved: true, .. } => Cursor::Grabbing,
-            TimelinePhase::DraggingClip { kind, .. } => match kind {
-                TimelineDragKind::Move { .. } => Cursor::Grabbing,
-                TimelineDragKind::TrimStart { .. } | TimelineDragKind::TrimEnd { .. } => {
-                    Cursor::ResizeEw
-                }
-            },
-            _ if state.hovered_clip().is_some() => Cursor::Grab,
-            _ => Cursor::Default,
+        let spec = TimelineSpec {
+            key: self.key,
+            label: self.label,
+            header_width: self.header_width,
+            ruler_height: self.ruler_height,
+            show_timecode: self.show_timecode,
+            track_header: self.track_header,
         };
+        build_timeline_el(spec, state, viewport, k, &shared)
+    }
+}
 
-        let lane_drag = shared.clone();
-        let lane_wheel = shared.clone();
-        let lane_magnify = shared.clone();
-        let lane_move = shared.clone();
-        let lane_hover = shared.clone();
+#[inline(never)]
+fn handle_ruler_drag(tl: &mut TimelineState, key: &str, d: &Drag, tx: &mut Tx) -> Option<Frame> {
+    let before = tl.playhead();
+    let event = match d.phase {
+        Phase::Down => {
+            tx.focus(key.to_owned(), false);
+            let target_frame = tl.x_to_frame(d.start_x);
+            TimelineEvent::RulerDown { initial_frame: before, target_frame }
+        }
+        Phase::Move => {
+            let target_frame = tl.x_to_frame(d.start_x + d.dx);
+            TimelineEvent::RulerMove { target_frame }
+        }
+        Phase::Up if d.cancelled() => TimelineEvent::RulerCancel,
+        Phase::Up => TimelineEvent::RulerUp,
+    };
+    tl.step_interaction(event, tx, None);
+    let after = tl.playhead();
+    (after != before).then_some(after)
+}
 
-        let lanes_pane = el()
-            .key([self.key.as_str(), ":lanes"].concat())
-            .role("group")
-            .role_description("timeline lanes")
-            .label("Timeline lanes")
-            .w(lane_w)
-            .h(lane_h)
-            .clip_soft(0.0)
-            .cursor(lanes_cursor)
-            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let tl = (lane_drag.lens)(s);
-                let event = match d.phase {
-                    Phase::Down => {
-                        tx.focus(lane_drag.key.clone(), false);
-                        let mods = d.press_mods();
-                        let hit = tl.hit_test(d.start_x, d.start_y);
-                        if !lane_drag.read_only {
-                            let ripple = tl.ripple_mode() || mods.shift;
-                            let drag_kind = match hit {
-                                TimelineHit::ClipTrimStart { clip_id, .. } => {
-                                    Some((clip_id.clone(), TimelineDragKind::TrimStart { clip_id, ripple }))
-                                }
-                                TimelineHit::ClipTrimEnd { clip_id, .. } => {
-                                    Some((clip_id.clone(), TimelineDragKind::TrimEnd { clip_id, ripple }))
-                                }
-                                TimelineHit::ClipBody { track_id, clip_id, .. } => Some((
-                                    clip_id.clone(),
-                                    TimelineDragKind::Move { clip_id, target_track_id: track_id },
-                                )),
-                                TimelineHit::TrackEmpty { .. } | TimelineHit::Empty { .. } => None,
-                            };
-                            if let Some((cid, kind)) = drag_kind {
-                                tl.select_clip(&cid, mods.cmd || mods.ctrl);
-                                let tx_id = tl.allocate_tx_id();
-                                let snapshot = tl.capture_snapshot(&kind);
-                                TimelineEvent::ClipDown {
-                                    tx_id,
-                                    kind,
-                                    anchor_frame: tl.x_to_frame(d.start_x),
-                                    anchor_px: [d.start_x, d.start_y],
-                                    snapshot,
-                                }
-                            } else {
-                                if !mods.cmd && !mods.ctrl {
-                                    tl.clear_selection();
-                                }
-                                TimelineEvent::BgDown {
-                                    scroll_frame: tl.scroll_frame(),
-                                    scroll_y: tl.scroll_y(),
-                                }
-                            }
-                        } else {
-                            TimelineEvent::BgDown {
-                                scroll_frame: tl.scroll_frame(),
-                                scroll_y: tl.scroll_y(),
-                            }
-                        }
+#[inline(never)]
+fn handle_lanes_drag(
+    tl: &mut TimelineState,
+    key: &str,
+    read_only: bool,
+    validator: Option<&ValidatorRc>,
+    d: &Drag,
+    tx: &mut Tx,
+) -> Vec<TimelineDragTransaction> {
+    let event = match d.phase {
+        Phase::Down => {
+            tx.focus(key.to_owned(), false);
+            let mods = d.press_mods();
+            let hit = tl.hit_test(d.start_x, d.start_y);
+            if !read_only {
+                let ripple = tl.ripple_mode() || mods.shift;
+                let drag_kind = match hit {
+                    TimelineHit::ClipTrimStart { clip_id, .. } => {
+                        Some((clip_id.clone(), TimelineDragKind::TrimStart { clip_id, ripple }))
                     }
-                    Phase::Move => {
-                        if tl.phase().is_dragging_clip() {
-                            let raw_delta_f64 = f64::from(d.dx) / tl.px_per_frame().max(1e-6);
-                            let target_track_id =
-                                tl.track_at_y(d.start_y + d.dy).map(|t| t.id.clone());
-                            TimelineEvent::ClipMove {
-                                travel_px: [d.dx, d.dy],
-                                raw_delta_f64,
-                                target_track_id,
-                                alt_bypass: tx.mods().alt,
-                            }
-                        } else {
-                            TimelineEvent::BgMove { travel: [d.dx, d.dy] }
-                        }
+                    TimelineHit::ClipTrimEnd { clip_id, .. } => {
+                        Some((clip_id.clone(), TimelineDragKind::TrimEnd { clip_id, ripple }))
                     }
-                    Phase::Up if d.cancelled() => {
-                        if tl.phase().is_dragging_clip() {
-                            TimelineEvent::ClipCancel { reason: TimelineRejectReason::Cancelled }
-                        } else {
-                            TimelineEvent::BgCancel
-                        }
-                    }
-                    Phase::Up => {
-                        if tl.phase().is_dragging_clip() {
-                            TimelineEvent::ClipUp
-                        } else {
-                            TimelineEvent::BgUp
-                        }
-                    }
+                    TimelineHit::ClipBody { track_id, clip_id, .. } => Some((
+                        clip_id.clone(),
+                        TimelineDragKind::Move { clip_id, target_track_id: track_id },
+                    )),
+                    TimelineHit::TrackEmpty { .. } | TimelineHit::Empty { .. } => None,
                 };
-                let validator_ref = lane_drag.validator.as_ref().map(Rc::as_ref);
-                let txs = tl.step_interaction(event, tx, validator_ref);
-                lane_drag.emit_transactions(s, txs, tx);
-            })
-            .on_wheel(move |s: &mut S, ev, tx| (lane_wheel.lens)(s).handle_wheel(ev, tx))
-            .on_magnify(move |s: &mut S, ev, tx| (lane_magnify.lens)(s).handle_magnify(ev, tx))
-            .on_pointer_move_local(move |s: &mut S, ev, tx| {
-                if ev.pressing {
-                    return;
-                }
-                let tl = (lane_move.lens)(s);
-                if matches!(tl.phase(), TimelinePhase::Idle) && tl.update_hover(ev.x, ev.y) {
-                    tx.live_only();
-                }
-            })
-            .on_hover_change(move |s: &mut S, hovered, tx| {
-                if !hovered {
-                    let tl = (lane_hover.lens)(s);
-                    if tl.clear_hover() {
-                        tx.live_only();
+                if let Some((cid, kind)) = drag_kind {
+                    tl.select_clip(&cid, mods.cmd || mods.ctrl);
+                    let tx_id = tl.allocate_tx_id();
+                    let snapshot = tl.capture_snapshot(&kind);
+                    TimelineEvent::ClipDown {
+                        tx_id,
+                        kind,
+                        anchor_frame: tl.x_to_frame(d.start_x),
+                        anchor_px: [d.start_x, d.start_y],
+                        snapshot,
+                    }
+                } else {
+                    if !mods.cmd && !mods.ctrl {
+                        tl.clear_selection();
+                    }
+                    TimelineEvent::BgDown {
+                        scroll_frame: tl.scroll_frame(),
+                        scroll_y: tl.scroll_y(),
                     }
                 }
-            })
-            .child(lanes_canvas)
-            .child(overlay_canvas);
+            } else {
+                TimelineEvent::BgDown {
+                    scroll_frame: tl.scroll_frame(),
+                    scroll_y: tl.scroll_y(),
+                }
+            }
+        }
+        Phase::Move => {
+            if tl.phase().is_dragging_clip() {
+                let raw_delta_f64 = f64::from(d.dx) / tl.px_per_frame().max(1e-6);
+                let target_track_id = tl.track_at_y(d.start_y + d.dy).map(|t| t.id.clone());
+                TimelineEvent::ClipMove {
+                    travel_px: [d.dx, d.dy],
+                    raw_delta_f64,
+                    target_track_id,
+                    alt_bypass: tx.mods().alt,
+                }
+            } else {
+                TimelineEvent::BgMove { travel: [d.dx, d.dy] }
+            }
+        }
+        Phase::Up if d.cancelled() => {
+            if tl.phase().is_dragging_clip() {
+                TimelineEvent::ClipCancel { reason: TimelineRejectReason::Cancelled }
+            } else {
+                TimelineEvent::BgCancel
+            }
+        }
+        Phase::Up => {
+            if tl.phase().is_dragging_clip() {
+                TimelineEvent::ClipUp
+            } else {
+                TimelineEvent::BgUp
+            }
+        }
+    };
+    let validator_ref = validator.map(Rc::as_ref);
+    tl.step_interaction(event, tx, validator_ref)
+}
 
-        let right_column = col()
-            .key([self.key.as_str(), ":lane-col"].concat())
-            .w(lane_w)
-            .h(vh)
-            .grow(1.0)
-            .min_w(0.0)
-            .clip_soft(0.0)
-            .child(ruler_pane)
-            .child(lanes_pane);
+#[inline(never)]
+fn update_lanes_hover(tl: &mut TimelineState, x: f32, y: f32, tx: &mut Tx) {
+    if matches!(tl.phase(), TimelinePhase::Idle) && tl.update_hover(x, y) {
+        tx.live_only();
+    }
+}
 
-        let root_key = shared.clone();
+#[inline(never)]
+fn build_timeline_el(
+    spec: TimelineSpec,
+    state: &TimelineState,
+    viewport: [f32; 2],
+    k: &Kit,
+    bind: &dyn TimelineBind,
+) -> El {
+    let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
+    let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
+    let header_w = spec.header_width.min(vw * 0.5).max(40.0);
+    let lane_w = (vw - header_w).max(1.0);
+    let ruler_h = spec.ruler_height.min(vh * 0.5).max(16.0);
+    let lane_h = (vh - ruler_h).max(1.0);
+
+    state.prepare_build(k, [lane_w, lane_h], ruler_h);
+
+    let theme = TimelineTheme::from_kit(k);
+
+    // Fixed left column: timecode / live Δ frames corner + vertically culled track headers.
+    let mut corner = row()
+        .key([spec.key.as_str(), ":corner"].concat())
+        .w(header_w)
+        .h(ruler_h)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+    if spec.show_timecode {
+        corner = corner
+            .child(
+                text(format_timecode(state.playhead(), state.fps()))
+                    .key([spec.key.as_str(), ":playhead-readout"].concat())
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .h(16.0)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .live_text(state.playhead_text()),
+            )
+            .child(
+                text(state.active_delta_readout().unwrap_or_default())
+                    .key([spec.key.as_str(), ":delta-readout"].concat())
+                    .w(60.0)
+                    .h(16.0)
+                    .shrink()
+                    .font(k.ty.mono)
+                    .color(k.c.text_accent)
+                    .live_text(state.readout_text()),
+            );
+    }
+
+    let visible_bands = visible_track_bands(state.tracks(), state.scroll_y(), lane_h);
+    let mut header_els = Vec::with_capacity(visible_bands.len());
+    for band in visible_bands {
+        let track = &state.tracks()[band.track_index];
+        let content = match &spec.track_header {
+            Some(custom) => custom(track, band.track_index, k),
+            None => default_track_header(track, theme, k),
+        };
+        header_els.push(
+            el().key(track_header_el_key(&spec.key, &track.id))
+                .role("rowheader")
+                .label(track.name.clone())
+                .absolute(0.0, band.y)
+                .size(header_w, band.height)
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+                .child(content),
+        );
+    }
+
+    let headers_pane = el()
+        .key([spec.key.as_str(), ":headers"].concat())
+        .w(header_w)
+        .h(lane_h)
+        .fill(k.c.layer_01)
+        .clip_soft(0.0)
+        .children(header_els);
+
+    let left_column = col()
+        .key([spec.key.as_str(), ":header-col"].concat())
+        .w(header_w)
+        .h(vh)
+        .shrink()
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_base)
+        .clip_soft(0.0)
+        .child(corner)
+        .child(headers_pane);
+
+    // Right column: virtualized GPU-painted ruler + bounded major tick labels + GPU lanes.
+    let ruler_canvas = canvas_live(state.ruler_shape())
+        .key([spec.key.as_str(), ":ruler-canvas"].concat())
+        .absolute(0.0, 0.0)
+        .size(lane_w, ruler_h)
+        .a11y_hidden();
+
+    let ticks = state.visible_ruler_ticks();
+    let major_count = ticks.iter().filter(|t| t.major).count();
+    let mut ruler_children = Vec::with_capacity(1 + major_count);
+    ruler_children.push(ruler_canvas);
+    for tick in ticks {
+        if !tick.major || tick.x < -8.0 || tick.x > lane_w - 12.0 {
+            continue;
+        }
+        ruler_children.push(
+            text(format!("{}f", tick.frame))
+                .key(format!("{}:tick:{}", spec.key, tick.frame))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .absolute(tick.x.round() + 4.0, 2.0)
+                .a11y_hidden(),
+        );
+    }
+
+    let ruler_pane = bind
+        .bind_ruler(
+            el().key([spec.key.as_str(), ":ruler"].concat())
+                .role("slider")
+                .role_description("time ruler")
+                .label("Timeline ruler")
+                .w(lane_w)
+                .h(ruler_h)
+                .clip_soft(0.0)
+                .cursor(Cursor::Pointer),
+        )
+        .children(ruler_children);
+
+    let lanes_canvas = canvas_live(state.lanes_shape())
+        .key([spec.key.as_str(), ":lanes-canvas"].concat())
+        .absolute(0.0, 0.0)
+        .size(lane_w, lane_h)
+        .a11y_hidden();
+
+    let overlay_canvas = canvas_live(state.overlay_shape())
+        .key([spec.key.as_str(), ":overlay-canvas"].concat())
+        .absolute(0.0, 0.0)
+        .size(lane_w, lane_h)
+        .paint_order(100)
+        .a11y_hidden();
+
+    let lanes_cursor = match state.phase() {
+        TimelinePhase::Panning { moved: true, .. } => Cursor::Grabbing,
+        TimelinePhase::DraggingClip { kind, .. } => match kind {
+            TimelineDragKind::Move { .. } => Cursor::Grabbing,
+            TimelineDragKind::TrimStart { .. } | TimelineDragKind::TrimEnd { .. } => {
+                Cursor::ResizeEw
+            }
+        },
+        _ if state.hovered_clip().is_some() => Cursor::Grab,
+        _ => Cursor::Default,
+    };
+
+    let lanes_pane = bind
+        .bind_lanes(
+            el().key([spec.key.as_str(), ":lanes"].concat())
+                .role("group")
+                .role_description("timeline lanes")
+                .label("Timeline lanes")
+                .w(lane_w)
+                .h(lane_h)
+                .clip_soft(0.0)
+                .cursor(lanes_cursor),
+        )
+        .child(lanes_canvas)
+        .child(overlay_canvas);
+
+    let right_column = col()
+        .key([spec.key.as_str(), ":lane-col"].concat())
+        .w(lane_w)
+        .h(vh)
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_soft(0.0)
+        .child(ruler_pane)
+        .child(lanes_pane);
+
+    bind.bind_root(
         row()
-            .key(self.key)
+            .key(spec.key)
             .role("group")
             .role_description("timeline")
-            .label(self.label.unwrap_or_else(|| "Timeline".into()))
+            .label(spec.label.unwrap_or_else(|| "Timeline".into()))
             .description(format!(
                 "{} tracks, {} clips. Ctrl/Cmd+scroll to zoom about cursor, drag clips or edges to edit, hold Alt to bypass snap, Shift to ripple trim.",
                 state.tracks().len(),
@@ -404,9 +473,8 @@ impl<S: 'static> Timeline<S> {
             .size(vw, vh)
             .fill(k.c.bg_base)
             .clip_soft(0.0)
-            .focusable(true)
-            .on_key(move |s: &mut S, ev, tx| root_key.handle_key(s, ev, tx))
-            .child(left_column)
-            .child(right_column)
-    }
+            .focusable(true),
+    )
+    .child(left_column)
+    .child(right_column)
 }

@@ -67,137 +67,156 @@ struct SharedCtx<S: 'static> {
     on_annotation_change: Option<AnnotationCallback<S>>,
 }
 
+enum MediaKeyEffect {
+    Handled,
+    Playhead { frame: Frame, annotations: bool },
+    Mode { mode: ViewerMode, annotations: bool },
+    Wipe(f32),
+    Annotations,
+}
+
+#[inline(never)]
+fn plan_media_viewer_key(
+    mv: &mut MediaViewerState,
+    action: MediaViewerKeyAction,
+    read_only: bool,
+    tx: &mut Tx,
+) -> Option<MediaKeyEffect> {
+    match action {
+        MediaViewerKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
+            if mv.zoom_at(ZOOM_STEP, mv.layout().primary.stage.center()) {
+                tx.instant();
+            }
+            Some(MediaKeyEffect::Handled)
+        }
+        MediaViewerKeyAction::Zoom(ZoomPanKeyAction::ZoomOut) => {
+            if mv.zoom_at(1.0 / ZOOM_STEP, mv.layout().primary.stage.center()) {
+                tx.instant();
+            }
+            Some(MediaKeyEffect::Handled)
+        }
+        MediaViewerKeyAction::Zoom(ZoomPanKeyAction::Fit) => {
+            if mv.reset_camera() {
+                tx.instant();
+            }
+            Some(MediaKeyEffect::Handled)
+        }
+        MediaViewerKeyAction::StepFrames(delta) => {
+            let prev_frame = mv.playhead();
+            let next_frame = prev_frame.saturating_add(delta).max(0);
+            let annotations = next_frame != prev_frame && mv.settle_active_annotation_gesture();
+            let frame = mv.step_playhead(delta);
+            tx.live_only();
+            Some(MediaKeyEffect::Playhead { frame, annotations })
+        }
+        MediaViewerKeyAction::SetMode(mode) => {
+            if mv.mode() == mode {
+                return Some(MediaKeyEffect::Handled);
+            }
+            let annotations = mv.settle_active_annotation_gesture();
+            mv.set_mode(mode);
+            tx.instant();
+            Some(MediaKeyEffect::Mode { mode, annotations })
+        }
+        MediaViewerKeyAction::ToggleGhosting => {
+            let next = !mv.ghost_config().enabled;
+            mv.set_ghost_enabled(next);
+            tx.live_only();
+            tx.announce(
+                if next { "Frame ghosting enabled" } else { "Frame ghosting disabled" },
+                LiveRegion::Polite,
+            );
+            Some(MediaKeyEffect::Handled)
+        }
+        MediaViewerKeyAction::NudgeWipe(delta) => {
+            if mv.mode() != ViewerMode::SplitWipe {
+                return None;
+            }
+            let next = (mv.wipe_position() + delta).clamp(0.0, 1.0);
+            if mv.set_wipe_position(next) {
+                tx.instant();
+                return Some(MediaKeyEffect::Wipe(next));
+            }
+            Some(MediaKeyEffect::Handled)
+        }
+        MediaViewerKeyAction::Undo | MediaViewerKeyAction::Redo => {
+            if read_only {
+                return None;
+            }
+            let had_gesture = mv.phase().is_drawing() || mv.phase().is_erasing();
+            let settled = mv.settle_active_annotation_gesture();
+            let changed =
+                if matches!(action, MediaViewerKeyAction::Undo) { mv.undo() } else { mv.redo() };
+            if !changed && had_gesture {
+                mv.sync_live_shapes();
+            }
+            if settled || changed || had_gesture {
+                tx.live_only();
+            }
+            Some(if settled || changed {
+                MediaKeyEffect::Annotations
+            } else {
+                MediaKeyEffect::Handled
+            })
+        }
+        MediaViewerKeyAction::Escape => {
+            if !matches!(mv.phase(), MediaViewerPhase::Idle) {
+                let prev_wipe = mv.wipe_position();
+                let cancelled = mv.cancel_interaction(tx);
+                let next_wipe = mv.wipe_position();
+                if cancelled {
+                    tx.announce("Cancelled viewer gesture", LiveRegion::Polite);
+                    if (next_wipe - prev_wipe).abs() > f32::EPSILON {
+                        return Some(MediaKeyEffect::Wipe(next_wipe));
+                    }
+                }
+                Some(MediaKeyEffect::Handled)
+            } else if mv.camera().zoom > 1.0 {
+                if mv.reset_camera() {
+                    tx.instant();
+                }
+                Some(MediaKeyEffect::Handled)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 impl<S: 'static> SharedCtx<S> {
     fn handle_key(&self, state: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(action) = decode_media_viewer_key(ev) else {
             return false;
         };
-        let mv = (self.lens)(state);
-        match action {
-            MediaViewerKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
-                let centre = mv.layout().primary.stage.center();
-                if mv.zoom_at(ZOOM_STEP, centre) {
-                    tx.instant();
-                }
-                true
-            }
-            MediaViewerKeyAction::Zoom(ZoomPanKeyAction::ZoomOut) => {
-                let centre = mv.layout().primary.stage.center();
-                if mv.zoom_at(1.0 / ZOOM_STEP, centre) {
-                    tx.instant();
-                }
-                true
-            }
-            MediaViewerKeyAction::Zoom(ZoomPanKeyAction::Fit) => {
-                if mv.reset_camera() {
-                    tx.instant();
-                }
-                true
-            }
-            MediaViewerKeyAction::StepFrames(delta) => {
-                let prev_frame = mv.playhead();
-                let next_frame = prev_frame.saturating_add(delta).max(0);
-                let settled_erase =
-                    next_frame != prev_frame && mv.settle_active_annotation_gesture();
-                let next = mv.step_playhead(delta);
-                tx.live_only();
+        let Some(effect) = plan_media_viewer_key((self.lens)(state), action, self.read_only, tx) else {
+            return false;
+        };
+        let annotations = match effect {
+            MediaKeyEffect::Handled => false,
+            MediaKeyEffect::Playhead { frame, annotations } => {
                 if let Some(cb) = &self.on_playhead {
-                    cb(state, next, tx);
+                    cb(state, frame, tx);
                 }
-                if settled_erase
-                    && let Some(cb) = &self.on_annotation_change
-                {
-                    cb(state, tx);
-                }
-                true
+                annotations
             }
-            MediaViewerKeyAction::SetMode(mode) => {
-                if mv.mode() != mode {
-                    let settled_erase = mv.settle_active_annotation_gesture();
-                    mv.set_mode(mode);
-                    tx.instant();
-                    if let Some(cb) = &self.on_mode_change {
-                        cb(state, mode, tx);
-                    }
-                    if settled_erase
-                        && let Some(cb) = &self.on_annotation_change
-                    {
-                        cb(state, tx);
-                    }
+            MediaKeyEffect::Mode { mode, annotations } => {
+                if let Some(cb) = &self.on_mode_change {
+                    cb(state, mode, tx);
                 }
-                true
+                annotations
             }
-            MediaViewerKeyAction::ToggleGhosting => {
-                let next = !mv.ghost_config().enabled;
-                mv.set_ghost_enabled(next);
-                tx.live_only();
-                tx.announce(
-                    if next { "Frame ghosting enabled" } else { "Frame ghosting disabled" },
-                    LiveRegion::Polite,
-                );
-                true
+            MediaKeyEffect::Wipe(pos) => {
+                if let Some(cb) = &self.on_wipe_change {
+                    cb(state, pos, tx);
+                }
+                false
             }
-            MediaViewerKeyAction::NudgeWipe(delta) => {
-                if mv.mode() != ViewerMode::SplitWipe {
-                    return false;
-                }
-                let next = (mv.wipe_position() + delta).clamp(0.0, 1.0);
-                if mv.set_wipe_position(next) {
-                    tx.instant();
-                    if let Some(cb) = &self.on_wipe_change {
-                        cb(state, next, tx);
-                    }
-                }
-                true
-            }
-            MediaViewerKeyAction::Undo | MediaViewerKeyAction::Redo => {
-                if self.read_only {
-                    return false;
-                }
-                let had_gesture = mv.phase().is_drawing() || mv.phase().is_erasing();
-                let settled = mv.settle_active_annotation_gesture();
-                let changed = if matches!(action, MediaViewerKeyAction::Undo) {
-                    mv.undo()
-                } else {
-                    mv.redo()
-                };
-                if !changed && had_gesture {
-                    mv.sync_live_shapes();
-                }
-                if settled || changed || had_gesture {
-                    tx.live_only();
-                }
-                if (settled || changed)
-                    && let Some(cb) = &self.on_annotation_change
-                {
-                    cb(state, tx);
-                }
-                true
-            }
-            MediaViewerKeyAction::Escape => {
-                if !matches!(mv.phase(), MediaViewerPhase::Idle) {
-                    let prev_wipe = mv.wipe_position();
-                    let cancelled = mv.cancel_interaction(tx);
-                    let next_wipe = mv.wipe_position();
-                    if cancelled {
-                        tx.announce("Cancelled viewer gesture", LiveRegion::Polite);
-                        if (next_wipe - prev_wipe).abs() > f32::EPSILON
-                            && let Some(cb) = &self.on_wipe_change
-                        {
-                            cb(state, next_wipe, tx);
-                        }
-                    }
-                    true
-                } else if mv.camera().zoom > 1.0 {
-                    if mv.reset_camera() {
-                        tx.instant();
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
+            MediaKeyEffect::Annotations => true,
+        };
+        if annotations && let Some(cb) = &self.on_annotation_change {
+            cb(state, tx);
         }
+        true
     }
 }
 
@@ -307,11 +326,6 @@ impl<S: 'static> MediaViewer<S> {
 
     /// Builds the interactive media viewer element at `viewport` (`[width, height]` logical points).
     pub fn build(self, state: &MediaViewerState, viewport: [f32; 2], k: &Kit) -> El {
-        let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
-        let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
-        state.prepare_build(k, [vw, vh]);
-
-        let layout = state.layout();
         let shared = Rc::new(SharedCtx {
             key: self.key.clone(),
             lens: self.lens,
@@ -321,100 +335,169 @@ impl<S: 'static> MediaViewer<S> {
             on_wipe_change: self.on_wipe_change,
             on_annotation_change: self.on_annotation_change,
         });
+        let spec = MediaViewerSpec {
+            primary: self.primary,
+            secondary: self.secondary,
+            ghost_frames: self.ghost_frames,
+            key: self.key,
+            label: self.label,
+            primary_badge: self.primary_badge,
+            secondary_badge: self.secondary_badge,
+            show_badges: self.show_badges,
+            read_only: self.read_only,
+        };
+        build_media_viewer_el(spec, state, viewport, k, &shared)
+    }
+}
 
-        let mut children = Vec::with_capacity(4);
-        match layout.mode {
-            ViewerMode::Single => {
-                let stage = build_single_stage(
-                    &self.key,
-                    "primary",
-                    layout.primary,
-                    self.primary,
-                    self.ghost_frames,
-                    state.overlay_primary(),
-                    None,
-                    k,
-                );
-                children.push(stage);
+struct MediaViewerSpec {
+    primary: El,
+    secondary: Option<El>,
+    ghost_frames: Vec<GhostFrameLayer>,
+    key: String,
+    label: Option<String>,
+    primary_badge: Option<String>,
+    secondary_badge: Option<String>,
+    show_badges: bool,
+    read_only: bool,
+}
+
+trait MediaViewerBind {
+    fn bind_root(&self, root: El) -> El;
+}
+
+const _: Option<&dyn MediaViewerBind> = None;
+
+impl<S: 'static> MediaViewerBind for Rc<SharedCtx<S>> {
+    fn bind_root(&self, root: El) -> El {
+        let (drag_ctx, wheel_ctx, mag_ctx) = (Rc::clone(self), Rc::clone(self), Rc::clone(self));
+        let (move_ctx, hover_ctx, key_ctx) = (Rc::clone(self), Rc::clone(self), Rc::clone(self));
+        root.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let flags = (drag_ctx.lens)(s).handle_drag(d, drag_ctx.read_only, &drag_ctx.key, tx);
+            if flags.wipe_changed && let Some(cb) = &drag_ctx.on_wipe_change {
+                let pos = (drag_ctx.lens)(s).wipe_position();
+                cb(s, pos, tx);
             }
-            ViewerMode::TwoUp => {
-                let badge_a = if self.show_badges { self.primary_badge.as_deref() } else { None };
-                let badge_b = if self.show_badges { self.secondary_badge.as_deref() } else { None };
+            if flags.annotations_changed && let Some(cb) = &drag_ctx.on_annotation_change {
+                cb(s, tx);
+            }
+        })
+        .on_wheel(move |s: &mut S, ev, tx| (wheel_ctx.lens)(s).handle_wheel(ev, tx))
+        .on_magnify(move |s: &mut S, ev, tx| (mag_ctx.lens)(s).handle_magnify(ev, tx))
+        .on_pointer_move_local(move |s: &mut S, ev, tx| {
+            if !ev.pressing {
+                update_viewer_hover((move_ctx.lens)(s), ev.x, ev.y, tx);
+            }
+        })
+        .on_hover_change(move |s: &mut S, hovered, tx| {
+            if !hovered && (hover_ctx.lens)(s).clear_hover() {
+                tx.live_only();
+            }
+        })
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| key_ctx.handle_key(s, ev, tx))
+    }
+}
+
+#[inline(never)]
+fn update_viewer_hover(mv: &mut MediaViewerState, x: f32, y: f32, tx: &mut Tx) {
+    if matches!(mv.phase(), MediaViewerPhase::Idle) && mv.update_hover(x, y) {
+        tx.live_only();
+    }
+}
+
+#[inline(never)]
+fn build_media_viewer_el(
+    spec: MediaViewerSpec,
+    state: &MediaViewerState,
+    viewport: [f32; 2],
+    k: &Kit,
+    bind: &dyn MediaViewerBind,
+) -> El {
+    let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
+    let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
+    state.prepare_build(k, [vw, vh]);
+
+    let layout = state.layout();
+    let badge_a = if spec.show_badges { spec.primary_badge.as_deref() } else { None };
+    let badge_b = if spec.show_badges { spec.secondary_badge.as_deref() } else { None };
+    let mut children = Vec::with_capacity(4);
+    match layout.mode {
+        ViewerMode::Single => {
+            children.push(build_single_stage(
+                &spec.key,
+                "primary",
+                layout.primary,
+                spec.primary,
+                spec.ghost_frames,
+                state.overlay_primary(),
+                None,
+                k,
+            ));
+        }
+        ViewerMode::TwoUp => {
+            children.push(build_single_stage(
+                &spec.key,
+                "primary",
+                layout.primary,
+                spec.primary,
+                spec.ghost_frames,
+                state.overlay_primary(),
+                badge_a,
+                k,
+            ));
+            if let Some(sec_layout) = layout.secondary {
+                let sec_media = spec.secondary.unwrap_or_else(|| el().w_full().h_full().fill(k.c.layer_01));
                 children.push(build_single_stage(
-                    &self.key,
-                    "primary",
-                    layout.primary,
-                    self.primary,
-                    self.ghost_frames,
-                    state.overlay_primary(),
-                    badge_a,
-                    k,
-                ));
-                if let Some(sec_layout) = layout.secondary {
-                    let sec_media = self.secondary.unwrap_or_else(|| {
-                        el().w_full().h_full().fill(k.c.layer_01)
-                    });
-                    children.push(build_single_stage(
-                        &self.key,
-                        "secondary",
-                        sec_layout,
-                        sec_media,
-                        Vec::new(),
-                        state.overlay_secondary(),
-                        badge_b,
-                        k,
-                    ));
-                }
-            }
-            ViewerMode::SplitWipe => {
-                let badge_a = if self.show_badges { self.primary_badge.as_deref() } else { None };
-                let badge_b = if self.show_badges { self.secondary_badge.as_deref() } else { None };
-                let sec_layout = layout.secondary.unwrap_or(layout.primary);
-                let sec_media = self.secondary.unwrap_or_else(|| {
-                    el().w_full().h_full().fill(k.c.layer_01)
-                });
-                children.push(build_wipe_stage(
-                    &self.key,
-                    layout.primary,
+                    &spec.key,
+                    "secondary",
                     sec_layout,
-                    self.primary,
                     sec_media,
-                    self.ghost_frames,
-                    state,
-                    badge_a,
+                    Vec::new(),
+                    state.overlay_secondary(),
                     badge_b,
                     k,
                 ));
             }
         }
+        ViewerMode::SplitWipe => {
+            let sec_layout = layout.secondary.unwrap_or(layout.primary);
+            let sec_media = spec.secondary.unwrap_or_else(|| el().w_full().h_full().fill(k.c.layer_01));
+            children.push(build_wipe_stage(
+                &spec.key,
+                layout.primary,
+                sec_layout,
+                spec.primary,
+                sec_media,
+                spec.ghost_frames,
+                state,
+                badge_a,
+                badge_b,
+                k,
+            ));
+        }
+    }
 
-        // Top-level GPU chrome layer (stage borders + interactive A/B wipe divider & handle).
-        let chrome = canvas_live(state.chrome_shape())
-            .key([self.key.as_str(), ":chrome"].concat())
+    // Top-level GPU chrome layer (stage borders + interactive A/B wipe divider & handle).
+    children.push(
+        canvas_live(state.chrome_shape())
+            .key([spec.key.as_str(), ":chrome"].concat())
             .absolute(0.0, 0.0)
             .size(vw, vh)
             .paint_order(200)
-            .a11y_hidden();
-        children.push(chrome);
+            .a11y_hidden(),
+    );
 
-        let cursor = resolve_cursor(state, self.read_only);
-        let drag_ctx = shared.clone();
-        let wheel_ctx = shared.clone();
-        let mag_ctx = shared.clone();
-        let move_ctx = shared.clone();
-        let hover_ctx = shared.clone();
-        let key_ctx = shared;
+    let mode_desc = match state.mode() {
+        ViewerMode::Single => "Single view",
+        ViewerMode::TwoUp => "Side-by-side two-up comparison",
+        ViewerMode::SplitWipe => "A/B split wipe comparison",
+    };
 
-        let mode_desc = match state.mode() {
-            ViewerMode::Single => "Single view",
-            ViewerMode::TwoUp => "Side-by-side two-up comparison",
-            ViewerMode::SplitWipe => "A/B split wipe comparison",
-        };
-
-        el().key(self.key)
+    bind.bind_root(
+        el().key(spec.key)
             .role("group")
             .role_description("media viewer")
-            .label(self.label.unwrap_or_else(|| "Media viewer".into()))
+            .label(spec.label.unwrap_or_else(|| "Media viewer".into()))
             .description(format!(
                 "{mode_desc}, frame {}, aspect {:.2}:1. Scroll+Cmd/Ctrl to zoom, Left/Right to step frames, 1/2/3 to switch mode, G to toggle frame ghosting.",
                 state.playhead(),
@@ -424,40 +507,9 @@ impl<S: 'static> MediaViewer<S> {
             .fill(k.c.bg_deep)
             .clip_soft(0.0)
             .focusable(true)
-            .cursor(cursor)
-            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let flags = (drag_ctx.lens)(s).handle_drag(d, drag_ctx.read_only, &drag_ctx.key, tx);
-                if flags.wipe_changed
-                    && let Some(cb) = &drag_ctx.on_wipe_change
-                {
-                    let pos = (drag_ctx.lens)(s).wipe_position();
-                    cb(s, pos, tx);
-                }
-                if flags.annotations_changed
-                    && let Some(cb) = &drag_ctx.on_annotation_change
-                {
-                    cb(s, tx);
-                }
-            })
-            .on_wheel(move |s: &mut S, ev, tx| (wheel_ctx.lens)(s).handle_wheel(ev, tx))
-            .on_magnify(move |s: &mut S, ev, tx| (mag_ctx.lens)(s).handle_magnify(ev, tx))
-            .on_pointer_move_local(move |s: &mut S, ev, tx| {
-                if ev.pressing {
-                    return;
-                }
-                let mv = (move_ctx.lens)(s);
-                if matches!(mv.phase(), MediaViewerPhase::Idle) && mv.update_hover(ev.x, ev.y) {
-                    tx.live_only();
-                }
-            })
-            .on_hover_change(move |s: &mut S, hovered, tx| {
-                if !hovered && (hover_ctx.lens)(s).clear_hover() {
-                    tx.live_only();
-                }
-            })
-            .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| key_ctx.handle_key(s, ev, tx))
-            .children(children)
-    }
+            .cursor(resolve_cursor(state, spec.read_only)),
+    )
+    .children(children)
 }
 
 #[allow(clippy::too_many_arguments)]
