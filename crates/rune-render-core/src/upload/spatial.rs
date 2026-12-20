@@ -225,6 +225,28 @@ impl Uploads {
             .is_none_or(|sp| (sp.meta[idx] & SPATIAL_UNFADED_UNSAFE_MASK) == 0)
     }
 
+    /// Downgrades a compact glyph segment from `glyph_compact*_unfaded` to `glyph_compact*` when
+    /// any active [`SpatialNode`] blocks unfaded shaders (`unfaded_unsafe`) and either the CPU
+    /// `glyphs` payload was released on idle (`SyncedIdle`) or any glyph in `compact` references a
+    /// disqualifying spatial slot.
+    #[inline]
+    pub(crate) fn resolve_compact_unfaded(
+        &self,
+        unfaded: bool,
+        unfaded_unsafe: bool,
+        glyphs: &[crate::draw::compact_glyph::CompactGlyphInstance],
+        compact: Range<u32>,
+    ) -> bool {
+        unfaded
+            && (!unfaded_unsafe
+                || glyphs
+                    .get(compact.start as usize..compact.end as usize)
+                    .is_some_and(|gs| {
+                        gs.iter()
+                            .all(|g| self.spatial_slot_allows_unfaded((g.style_index >> 8) as u16))
+                    }))
+    }
+
     #[cfg(any(feature = "uber-shaders", test))]
     #[inline]
     fn spatial_slot_opaque_unsafe(&self, sid: u16) -> bool {
@@ -491,5 +513,53 @@ mod tests {
 
         sp.update(&[SpatialNode::IDENTITY, huge]);
         assert!(sp.any_opaque_unsafe);
+    }
+
+    #[test]
+    fn resolve_compact_unfaded_handles_idle_payload_and_spatial_slots() {
+        use crate::draw::compact_glyph::CompactGlyphInstance;
+
+        let glyph = |sid: u16| CompactGlyphInstance {
+            style_index: u32::from(sid) << 8,
+            ..CompactGlyphInstance::default()
+        };
+        let mut uploads = Uploads::default();
+        let mut sp = SpatialUploadState::new();
+        let safe = SpatialNode {
+            offset: [10.0, 0.0],
+            ..SpatialNode::IDENTITY
+        };
+        let faded = SpatialNode {
+            fade: [0x4000, 0, 0, 0],
+            ..SpatialNode::IDENTITY
+        };
+        let translucent = SpatialNode {
+            opacity: 0.5,
+            ..SpatialNode::IDENTITY
+        };
+        sp.update(&[SpatialNode::IDENTITY, safe, faded, translucent]);
+        uploads.spatial = Some(Box::new(sp));
+        assert!(uploads.spatial_fast_path_blocks().1);
+
+        let all_safe = [glyph(0), glyph(1), glyph(0), glyph(1)];
+        let mixed_fade = [glyph(0), glyph(1), glyph(2), glyph(1)];
+        let mixed_opacity = [glyph(1), glyph(3), glyph(0), glyph(1)];
+
+        assert!(!uploads.resolve_compact_unfaded(false, false, &all_safe, 0..4));
+        assert!(!uploads.resolve_compact_unfaded(false, true, &all_safe, 0..4));
+        // Fast path stays unfaded when no spatial slot blocks it, even with empty `glyphs`.
+        assert!(uploads.resolve_compact_unfaded(true, false, &[], 0..8));
+        // `SyncedIdle` (released CPU payload), truncated, and inverted ranges fail safe.
+        assert!(!uploads.resolve_compact_unfaded(true, true, &[], 0..8));
+        assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, 0..10));
+        #[allow(clippy::reversed_empty_ranges)]
+        let inverted = 4..2;
+        assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, inverted));
+        // Live CPU payload permits unfaded only when every glyph in range uses a safe slot.
+        assert!(uploads.resolve_compact_unfaded(true, true, &all_safe, 0..4));
+        assert!(!uploads.resolve_compact_unfaded(true, true, &mixed_fade, 0..4));
+        assert!(!uploads.resolve_compact_unfaded(true, true, &mixed_opacity, 0..4));
+        // Subrange excluding the disqualifying slot stays unfaded.
+        assert!(uploads.resolve_compact_unfaded(true, true, &mixed_fade, 0..2));
     }
 }

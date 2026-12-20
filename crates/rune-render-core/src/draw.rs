@@ -512,15 +512,10 @@ impl Renderer {
                         compact_start, compact_end, style_block, is_lcd, unfaded, ..
                     } => {
                         let Some(cg) = compact_active else { return };
-                        let run_unfaded = unfaded
-                            && (!sp_blocks.1
-                                || cg.plan.glyphs[compact_start as usize..compact_end as usize]
-                                    .iter()
-                                    .all(|g| self.uploads.spatial_slot_allows_unfaded((g.style_index >> 8) as u16)));
                         let compact_pipe = if is_lcd {
-                            if is_lcd_pass { cg.lcd_pipeline_for_run(format, run_unfaded) } else { cg.lcd_gray_pipeline_for(format) }
+                            if is_lcd_pass { cg.lcd_pipeline_for_run(format, unfaded) } else { cg.lcd_gray_pipeline_for(format) }
                         } else {
-                            cg.pipeline_for_run(format, run_unfaded)
+                            cg.pipeline_for_run(format, unfaded)
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(compact_pipe).addr()) {
@@ -617,8 +612,9 @@ impl Renderer {
                         });
                     }
                     compact_glyph::DrawSegment::Compact { wide, compact, style_block, is_lcd, unfaded } => {
-                        if compact_active.is_none() { return; }
+                        let Some(cg) = compact_active else { return };
                         is_split = true;
+                        let unfaded = self.uploads.resolve_compact_unfaded(unfaded, sp_blocks.1, &cg.plan.glyphs, compact.clone());
                         let payload = runs::ScheduledDrawPayload::Compact {
                             wide_start: wide.start,
                             wide_end: wide.end,

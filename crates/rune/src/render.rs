@@ -61,6 +61,9 @@ mod residency_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "uber-shaders", feature = "layer-effects", feature = "icons"))]
 #[path = "render/chunk_arena_tests.rs"]
 mod chunk_arena_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "uber-shaders", feature = "icons"))]
+#[path = "render/spatial_idle_compact_tests.rs"]
+mod spatial_idle_compact_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "uber-shaders", feature = "layer-effects", feature = "icons"))]
 #[path = "render/spatial_node_tests.rs"]
 mod spatial_node_tests;
