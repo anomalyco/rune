@@ -304,7 +304,7 @@ impl El {
         self,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_at_bottom_inner(Rc::new(move |s, at| f(downcast::<S>(s), at)))
+        self.set_on_at_bottom_inner(super::handlers::zst_cache::cached_on_at_bottom::<S, _>(f))
     }
 
     /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
@@ -318,7 +318,7 @@ impl El {
         self,
         f: impl Fn(&mut S, &mut crate::Tx) + 'static,
     ) -> Self {
-        self.set_on_growth_settled_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        self.set_on_growth_settled_inner(super::handlers::zst_cache::cached_on_growth_settled::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether it stands more than its own height, and at
@@ -366,7 +366,7 @@ impl El {
         frame: Option<&str>,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_far_from_bottom_inner(min, frame, Rc::new(move |s, far| f(downcast::<S>(s), far)))
+        self.set_on_far_from_bottom_inner(min, frame, super::handlers::zst_cache::cached_on_far_from_bottom::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether its scroll offset stands strictly more than
@@ -423,7 +423,7 @@ impl El {
         margin: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_scroll_tail_gap_inner(margin, Rc::new(move |s, far| f(downcast::<S>(s), far)))
+        self.set_on_scroll_tail_gap_inner(margin, super::handlers::zst_cache::cached_on_scroll_tail_gap::<S, _>(f))
     }
 
     /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
@@ -448,7 +448,7 @@ impl El {
         threshold: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
-        self.set_on_near_top_inner(threshold, Rc::new(move |s, near| f(downcast::<S>(s), near)))
+        self.set_on_near_top_inner(threshold, super::handlers::zst_cache::cached_on_near_top::<S, _>(f))
     }
 
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),

@@ -7,8 +7,8 @@ use std::rc::Rc;
 use rune_core::rest_hooks::run_thread_rest_hooks;
 
 use super::zst_cache::{
-    MAX_CACHE_LEN, MRU_LEN, PressStateOnly, PressTryTx, PressTx, cached_press, clear_caches,
-    layout_tx_cache_stats, press_cache_stats, with_press_cache_borrowed,
+    MAX_CACHE_LEN, MRU_LEN, PressStateOnly, PressTryTx, PressTx, all_slot_stats, cached_press,
+    clear_caches, layout_tx_cache_stats, press_cache_stats, with_press_cache_borrowed,
 };
 use crate::el::{LayoutTxFn, PressFn};
 use crate::states::{States, downcast};
@@ -317,4 +317,351 @@ fn reentrant_borrow_falls_back_without_panicking() {
     assert!(!Rc::ptr_eq(press_of(&a), press_of(&b)));
     assert_eq!(press_cache_stats(), (0, 0));
     clear_caches();
+}
+
+#[test]
+fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
+    use std::ops::Range;
+
+    use super::{
+        A11yActionHandler, ActionHandler, AnyPressHandler, BackGestureHandler, BoolHandler,
+        ButtonHandler, DragEndHandler, FieldMenuBuildHandler, FieldMenuPickHandler,
+        GestureArenaHandler, HoverOffsetHandler, InputCopyHandler, InputPasteHandler,
+        InputPressHandler, KeyHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
+        LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
+        PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerLockHandler,
+        PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler,
+        SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, ValueHandler,
+        VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
+    };
+    use crate::edit::TextEdit;
+    use crate::el::{InputPress, VisibleRows, text_input};
+    use crate::states::StateAccess;
+    use crate::tok::TextStyle;
+    use crate::{
+        ArenaOutput, BackGestureEvent, ClipboardContent, DragOutcome, FieldMenuContext,
+        GestureArena, Key, KeyEvent, MagnifyEvent, PhysicalInput, PointerButton, PopupMenu,
+        RotateEvent, SelectionChange, TouchEvent, WheelEvent, a11y,
+    };
+
+    fn assert_distinct<T: ?Sized>(items: &[&Rc<T>]) {
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                assert!(!Rc::ptr_eq(items[i], items[j]), "entries {i} and {j} aliased");
+            }
+        }
+    }
+
+    fn s_step(s: &mut App, d: i32, _: &mut Tx) { s.hits = s.hits.wrapping_add(d as usize); }
+    fn s_val(s: &mut App, _: f64, _: &mut Tx) { s.hits += 1; }
+    fn s_mag(_: &mut App, _: MagnifyEvent, _: &mut Tx) -> bool { false }
+    fn s_a11y(_: &mut App, _: &str, _: a11y::Action, _: &mut Tx) -> bool { false }
+    fn s_magic(s: &mut App, _: &mut Tx) -> bool { s.hits += 1; true }
+    fn s_back(_: &mut App, _: BackGestureEvent, _: &mut Tx) -> bool { false }
+    fn s_lock(s: &mut App, _: [f32; 2], _: &mut Tx) { s.hits += 1; }
+    fn s_phys(_: &mut App, _: &PhysicalInput, _: &mut Tx) -> bool { false }
+    fn a_phys(_: &PhysicalInput, _: &mut Tx) -> bool { false }
+    fn e_phys(_: StateAccess<'_>, _: &PhysicalInput, _: &mut Tx) -> bool { false }
+    fn s_vis_rows(_: &mut App, _: Range<usize>) -> bool { true }
+    fn s_vis_detail(_: &mut App, _: VisibleRows) -> bool { true }
+    fn s_scroll_bool(_: &mut App, _: bool) -> bool { true }
+    fn s_snap(_: &mut App, _: Option<&str>) -> bool { true }
+    fn s_sel(_: &mut App, _: &SelectionChange, _: &mut Tx) {}
+    fn s_rot(_: &mut App, _: RotateEvent, _: &mut Tx) -> bool { false }
+    fn s_smart(_: &mut App, _: f32, _: f32, _: &mut Tx) -> bool { false }
+    fn s_btn(_: &mut App, _: PointerButton, _: &mut Tx) -> bool { false }
+    fn s_drag_end(_: &mut App, _: DragOutcome, _: &mut Tx) {}
+    fn s_any_press(_: &mut App, _: PointerButton, _: PointerEvent, _: &mut Tx) {}
+    fn s_langs(_: &mut App, _: Vec<String>, _: &mut Tx) {}
+    fn s_touch(_: &mut App, _: TouchEvent, _: &mut Tx) -> bool { false }
+    fn s_arena(_: &mut App, _: ArenaOutput, _: &mut Tx) {}
+    fn a_arena(_: ArenaOutput, _: &mut Tx) {}
+    fn g_setup(_: &mut GestureArena) {}
+    fn s_paste(_: &mut App, _: &ClipboardContent, _: &mut Tx) -> bool { false }
+    fn s_copy(_: &mut App, _: bool, _: &mut Tx) -> Option<ClipboardContent> { None }
+    fn s_ipress(_: &mut App, _: &InputPress, _: &mut Tx) -> bool { false }
+    fn s_link(_: &mut App, _: &str, _: &mut Tx) {}
+    fn s_link_sec(_: &mut App, _: &str, _: PointerPress, _: &mut Tx) {}
+    fn s_link_hf(_: &mut App, _: Option<&str>, _: Option<[f32; 4]>, _: &mut Tx) {}
+    fn s_hover_off(_: &mut App, _: Option<usize>, _: &mut Tx) {}
+    fn s_pill(_: &mut App, _: &str, _: PointerPress, _: &mut Tx) -> bool { false }
+    fn s_fm_build(_: &mut App, _: &FieldMenuContext, m: PopupMenu) -> PopupMenu { m }
+    fn s_fm_pick(_: &mut App, _: &str, _: &FieldMenuContext, _: &mut Tx) {}
+    fn s_paste_txt(s: &mut App, txt: &str, _: &mut Tx) { s.hits += txt.len(); }
+    fn s_paste_raw(s: &mut App, c: &ClipboardContent, _: &mut Tx) { s.hits += c.text().len(); }
+    fn s_ptr_win(_: &mut App, _: PointerPress) {}
+    fn s_ptr(_: &mut App, _: PointerEvent, _: &mut Tx) {}
+    fn a_ptr(_: PointerEvent, _: &mut Tx) {}
+    fn s_hover(s: &mut App) { s.hits += 1; }
+    fn s_bool(_: &mut App, _: bool, _: &mut Tx) {}
+    fn a_bool(_: bool, _: &mut Tx) {}
+    fn s_key(s: &mut App, _: &KeyEvent, _: &mut Tx) -> bool { s.hits += 1; true }
+    fn s_wheel(_: &mut App, _: WheelEvent, _: &mut Tx) -> bool { false }
+    fn a_wheel(_: WheelEvent, _: &mut Tx) -> bool { false }
+    fn a_mag(_: MagnifyEvent, _: &mut Tx) -> bool { false }
+    fn a_touch(_: TouchEvent, _: &mut Tx) -> bool { false }
+    fn a_action(_: &mut Tx) -> bool { true }
+    fn e_action(_: StateAccess<'_>, _: &mut Tx) -> bool { true }
+
+    clear_caches();
+    assert_eq!(all_slot_stats().len(), 40);
+    assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
+
+    // Populate the remaining 8 handles from handles.rs
+    let st = StepHandler::new(s_step);
+    assert!(st.ptr_eq(&StepHandler::new(s_step)));
+    assert!(ValueHandler::new(s_val).ptr_eq(&ValueHandler::new(s_val)));
+    assert!(MagnifyHandler::new(s_mag).ptr_eq(&MagnifyHandler::new(s_mag)));
+    assert!(A11yActionHandler::new(s_a11y).ptr_eq(&A11yActionHandler::new(s_a11y)));
+    let mt = MagicTapHandler::new(s_magic);
+    assert!(mt.ptr_eq(&MagicTapHandler::new(s_magic)));
+    assert!(BackGestureHandler::new(s_back).ptr_eq(&BackGestureHandler::new(s_back)));
+    assert!(PointerLockHandler::new(s_lock).ptr_eq(&PointerLockHandler::new(s_lock)));
+    let ph_n = PhysicalInputHandler::new(s_phys);
+    let ph_a = PhysicalInputHandler::any(a_phys);
+    let ph_e = PhysicalInputHandler::from_erased(e_phys);
+    assert!(ph_n.ptr_eq(&PhysicalInputHandler::new(s_phys)));
+    assert!(ph_a.ptr_eq(&PhysicalInputHandler::any(a_phys)));
+    assert!(ph_e.ptr_eq(&PhysicalInputHandler::from_erased(e_phys)));
+    assert_distinct(&[&ph_n.0, &ph_a.0, &ph_e.0]);
+
+    // ActionHandler / El::on_action_* share MagicTapFn's slot with disjoint tags
+    let ac_n = ActionHandler::new(s_magic);
+    let ac_t = ActionHandler::try_new(s_magic);
+    let ac_a = ActionHandler::any(a_action);
+    let ac_e = ActionHandler::from_erased(e_action);
+    assert!(ac_n.ptr_eq(&ActionHandler::new(s_magic)));
+    assert!(ac_t.ptr_eq(&ActionHandler::try_new(s_magic)));
+    assert!(ac_a.ptr_eq(&ActionHandler::any(a_action)));
+    assert!(ac_e.ptr_eq(&ActionHandler::from_erased(e_action)));
+    let ae1 = el().on_action_id("save", s_magic);
+    let ae2 = el().on_action_id("save", s_magic);
+    let aa1 = el().on_action_any("quit", a_action);
+    let aa2 = el().on_action_any("quit", a_action);
+    let r_ae = &ae1.handlers.keymap.as_ref().unwrap().actions[0].handler;
+    let r_aa = &aa1.handlers.keymap.as_ref().unwrap().actions[0].handler;
+    assert!(Rc::ptr_eq(r_ae, &ae2.handlers.keymap.as_ref().unwrap().actions[0].handler));
+    assert!(Rc::ptr_eq(r_aa, &aa2.handlers.keymap.as_ref().unwrap().actions[0].handler));
+    assert_distinct(&[&mt.0, &ac_n.0, &ac_t.0, &ac_a.0, &ac_e.0, r_ae, r_aa]);
+
+    // observers.rs handles + on_gesture_arena_handler setup
+    assert!(VisibleRowsHandler::new(s_vis_rows).ptr_eq(&VisibleRowsHandler::new(s_vis_rows)));
+    assert!(VisibleRowsDetailHandler::new(s_vis_detail).ptr_eq(&VisibleRowsDetailHandler::new(s_vis_detail)));
+    assert!(ScrollBoolHandler::new(s_scroll_bool).ptr_eq(&ScrollBoolHandler::new(s_scroll_bool)));
+    assert!(ScrollSnapHandler::new(s_snap).ptr_eq(&ScrollSnapHandler::new(s_snap)));
+    assert!(SelectionChangeHandler::new(s_sel).ptr_eq(&SelectionChangeHandler::new(s_sel)));
+    assert!(RotateHandler::new(s_rot).ptr_eq(&RotateHandler::new(s_rot)));
+    assert!(SmartMagnifyHandler::new(s_smart).ptr_eq(&SmartMagnifyHandler::new(s_smart)));
+    assert!(ButtonHandler::new(s_btn).ptr_eq(&ButtonHandler::new(s_btn)));
+    assert!(DragEndHandler::new(s_drag_end).ptr_eq(&DragEndHandler::new(s_drag_end)));
+    assert!(AnyPressHandler::new(s_any_press).ptr_eq(&AnyPressHandler::new(s_any_press)));
+    assert!(SpellcheckLanguagesHandler::new(s_langs).ptr_eq(&SpellcheckLanguagesHandler::new(s_langs)));
+    assert!(TouchHandler::new(s_touch).ptr_eq(&TouchHandler::new(s_touch)));
+    let ga_h = GestureArenaHandler::new(s_arena);
+    assert!(ga_h.ptr_eq(&GestureArenaHandler::new(s_arena)));
+    let gah1 = el().on_gesture_arena_handler(g_setup, ga_h.clone());
+    let gah2 = el().on_gesture_arena_handler(g_setup, ga_h);
+    let r_gah_s = &gah1.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup;
+    assert!(Rc::ptr_eq(r_gah_s, &gah2.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup));
+
+    // text.rs handles (including LinkHover/LinkFocus alias split and PasteHandler/PasteContentHandler)
+    assert!(InputPressHandler::new(s_ipress).ptr_eq(&InputPressHandler::new(s_ipress)));
+    assert!(LinkHandler::new(s_link).ptr_eq(&LinkHandler::new(s_link)));
+    assert!(LinkSecondaryHandler::new(s_link_sec).ptr_eq(&LinkSecondaryHandler::new(s_link_sec)));
+    let lh = LinkHoverHandler::new(s_link_hf);
+    let lf = LinkFocusHandler::new(s_link_hf);
+    assert!(lh.ptr_eq(&LinkHoverHandler::new(s_link_hf)));
+    assert!(lf.ptr_eq(&LinkFocusHandler::new(s_link_hf)));
+    assert!(!lh.ptr_eq(&lf));
+    assert!(HoverOffsetHandler::new(s_hover_off).ptr_eq(&HoverOffsetHandler::new(s_hover_off)));
+    let ip_h = InputPasteHandler::new(s_paste);
+    assert!(ip_h.ptr_eq(&InputPasteHandler::new(s_paste)));
+    assert!(InputCopyHandler::new(s_copy).ptr_eq(&InputCopyHandler::new(s_copy)));
+    assert!(PillPressHandler::new(s_pill).ptr_eq(&PillPressHandler::new(s_pill)));
+    assert!(FieldMenuBuildHandler::new(s_fm_build).ptr_eq(&FieldMenuBuildHandler::new(s_fm_build)));
+    assert!(FieldMenuPickHandler::new(s_fm_pick).ptr_eq(&FieldMenuPickHandler::new(s_fm_pick)));
+    let pt_h = PasteHandler::new(s_paste_txt);
+    let pc_h = PasteContentHandler::new(s_paste_raw);
+    assert!(pt_h.ptr_eq(&PasteHandler::new(s_paste_txt)));
+    assert!(pc_h.ptr_eq(&PasteContentHandler::new(s_paste_raw)));
+    assert_distinct(&[&ip_h.0, &pt_h.0, &pc_h.0]);
+
+    // layout/pointer.rs setters stay cached and pairwise disjoint
+    let pm1 = el().on_pointer_move(s_ptr_win);
+    let pm2 = el().on_pointer_move(s_ptr_win);
+    let pml1 = el().on_pointer_move_local(s_ptr);
+    let pml2 = el().on_pointer_move_local(s_ptr);
+    let pma1 = el().on_pointer_move_any(a_ptr);
+    let pma2 = el().on_pointer_move_any(a_ptr);
+    let hv1 = el().on_hover(s_hover).on_hover_change(s_bool).on_pressing_change(s_bool);
+    let hv2 = el().on_hover(s_hover).on_hover_change(s_bool).on_pressing_change(s_bool);
+    let hva1 = el().on_hover_change_any(a_bool).on_pressing_change_any(a_bool);
+    let hva2 = el().on_hover_change_any(a_bool).on_pressing_change_any(a_bool);
+    let r_pm = pm1.handlers.on_pointer_move.as_ref().unwrap();
+    let r_pml = pml1.handlers.on_pointer_move.as_ref().unwrap();
+    let r_pma = pma1.handlers.on_pointer_move.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_pm, pm2.handlers.on_pointer_move.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_pml, pml2.handlers.on_pointer_move.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_pma, pma2.handlers.on_pointer_move.as_ref().unwrap()));
+    assert_distinct(&[r_pm, r_pml, r_pma, &PointerHandler::new(s_ptr).0]);
+    let r_hv = hv1.handlers.on_hover.as_ref().unwrap();
+    let r_hc = hv1.handlers.on_hover_change.as_ref().unwrap();
+    let r_pc = hv1.handlers.on_pressing_change.as_ref().unwrap();
+    let r_hca = hva1.handlers.on_hover_change.as_ref().unwrap();
+    let r_pca = hva1.handlers.on_pressing_change.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_hv, hv2.handlers.on_hover.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_hc, hv2.handlers.on_hover_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_pc, hv2.handlers.on_pressing_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_hca, hva2.handlers.on_hover_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_pca, hva2.handlers.on_pressing_change.as_ref().unwrap()));
+
+    // focus/modal.rs setters
+    let md1 = el().modal(true, s_hover).on_escape(shared_tx_item).key_layer(s_key).key_layer_up(s_key);
+    let md2 = el().modal(true, s_hover).on_escape(shared_tx_item).key_layer(s_key).key_layer_up(s_key);
+    let mdt1 = el().modal_tx(false, shared_tx_item).chain_on_escape(shared_tx_item);
+    let mdt2 = el().modal_tx(false, shared_tx_item).chain_on_escape(shared_tx_item);
+    let r_md = md1.handlers.modal.as_ref().unwrap().dismiss.as_ref().unwrap();
+    let r_mdt = mdt1.handlers.modal.as_ref().unwrap().dismiss.as_ref().unwrap();
+    let r_esc = md1.handlers.on_escape.as_ref().unwrap();
+    let r_cesc = mdt1.handlers.on_escape.as_ref().unwrap();
+    let r_kl = md1.handlers.key_layer.as_ref().unwrap();
+    let r_klu = md1.handlers.key_layer_up.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_md, md2.handlers.modal.as_ref().unwrap().dismiss.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_mdt, mdt2.handlers.modal.as_ref().unwrap().dismiss.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_esc, md2.handlers.on_escape.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_cesc, mdt2.handlers.on_escape.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_kl, md2.handlers.key_layer.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_klu, md2.handlers.key_layer_up.as_ref().unwrap()));
+
+    // layout.rs el_cold_setters! (focus_cb1, handlers_cb1, handlers_any1, input_cb0, input_cb1)
+    let fc1 = el().on_key(s_key).on_key_preview(s_key).on_step_limit(s_bool).on_set_value(s_val)
+        .on_focus_change(s_bool).on_focus_within_change(s_bool).on_spellcheck_languages(s_langs);
+    let fc2 = el().on_key(s_key).on_key_preview(s_key).on_step_limit(s_bool).on_set_value(s_val)
+        .on_focus_change(s_bool).on_focus_within_change(s_bool).on_spellcheck_languages(s_langs);
+    let fca1 = el().on_focus_change_any(a_bool).on_focus_within_change_any(a_bool);
+    let fca2 = el().on_focus_change_any(a_bool).on_focus_within_change_any(a_bool);
+    let r_k = fc1.cold.focus.key.as_ref().unwrap();
+    let r_kp = fc1.cold.focus.key_preview.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_k, fc2.cold.focus.key.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_kp, fc2.cold.focus.key_preview.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fc1.cold.focus.step_limit.as_ref().unwrap(), fc2.cold.focus.step_limit.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fc1.cold.focus.set_value.as_ref().unwrap(), fc2.cold.focus.set_value.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fc1.handlers.on_focus_change.as_ref().unwrap(), fc2.handlers.on_focus_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fc1.handlers.on_focus_within_change.as_ref().unwrap(), fc2.handlers.on_focus_within_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fc1.handlers.on_spellcheck_languages.as_ref().unwrap(), fc2.handlers.on_spellcheck_languages.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fca1.handlers.on_focus_change.as_ref().unwrap(), fca2.handlers.on_focus_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(fca1.handlers.on_focus_within_change.as_ref().unwrap(), fca2.handlers.on_focus_within_change.as_ref().unwrap()));
+    assert_distinct(&[
+        r_hc, r_pc, r_hca, r_pca,
+        fc1.cold.focus.step_limit.as_ref().unwrap(),
+        fc1.handlers.on_focus_change.as_ref().unwrap(),
+        fc1.handlers.on_focus_within_change.as_ref().unwrap(),
+        fca1.handlers.on_focus_change.as_ref().unwrap(),
+        fca1.handlers.on_focus_within_change.as_ref().unwrap(),
+        &BoolHandler::new(s_bool).0,
+    ]);
+
+    let edit = TextEdit::new("");
+    let style = TextStyle::new(14.0, 400.0);
+    let in1 = text_input(&edit, style).on_input_change(shared_tx_item).on_input_selection(shared_tx_item)
+        .on_input_paste(s_paste).on_input_copy(s_copy).on_input_key(s_key);
+    let in2 = text_input(&edit, style).on_input_change(shared_tx_item).on_input_selection(shared_tx_item)
+        .on_input_paste(s_paste).on_input_copy(s_copy).on_input_key(s_key);
+    let is1 = in1.cold.input.as_deref().unwrap();
+    let is2 = in2.cold.input.as_deref().unwrap();
+    assert!(Rc::ptr_eq(is1.change.as_ref().unwrap(), is2.change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(is1.selection_change.as_ref().unwrap(), is2.selection_change.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(is1.paste.as_ref().unwrap(), is2.paste.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(is1.copy.as_ref().unwrap(), is2.copy.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(is1.key.as_ref().unwrap(), is2.key.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(is1.paste.as_ref().unwrap(), &ip_h.0));
+
+    // input/canvas_input.rs setters
+    let cv1 = el().on_wheel(s_wheel).on_magnify(s_mag).on_rotate(s_rot).on_smart_magnify(s_smart)
+        .on_button(s_btn).on_touch(s_touch).on_gesture_arena(g_setup, s_arena).on_key_up(s_key);
+    let cv2 = el().on_wheel(s_wheel).on_magnify(s_mag).on_rotate(s_rot).on_smart_magnify(s_smart)
+        .on_button(s_btn).on_touch(s_touch).on_gesture_arena(g_setup, s_arena).on_key_up(s_key);
+    let cva1 = el().on_wheel_any(a_wheel).on_magnify_any(a_mag).on_touch_any(a_touch).on_gesture_arena_any(g_setup, a_arena);
+    let cva2 = el().on_wheel_any(a_wheel).on_magnify_any(a_mag).on_touch_any(a_touch).on_gesture_arena_any(g_setup, a_arena);
+    let g1 = cv1.handlers.gestures.as_ref().unwrap();
+    let g2 = cv2.handlers.gestures.as_ref().unwrap();
+    let ga1 = cva1.handlers.gestures.as_ref().unwrap();
+    let ga2 = cva2.handlers.gestures.as_ref().unwrap();
+    assert!(Rc::ptr_eq(g1.wheel.as_ref().unwrap(), g2.wheel.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(g1.wheel.as_ref().unwrap(), &WheelHandler::new(s_wheel).0));
+    assert!(Rc::ptr_eq(g1.magnify.as_ref().unwrap(), g2.magnify.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(g1.rotate.as_ref().unwrap(), g2.rotate.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(g1.smart_magnify.as_ref().unwrap(), g2.smart_magnify.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(g1.button.as_ref().unwrap(), g2.button.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(g1.touch.as_ref().unwrap(), g2.touch.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(&g1.gesture_arena.as_ref().unwrap().setup, &g2.gesture_arena.as_ref().unwrap().setup));
+    assert!(Rc::ptr_eq(&g1.gesture_arena.as_ref().unwrap().handler, &g2.gesture_arena.as_ref().unwrap().handler));
+    assert!(!Rc::ptr_eq(&g1.gesture_arena.as_ref().unwrap().setup, r_gah_s));
+    assert!(Rc::ptr_eq(ga1.wheel.as_ref().unwrap(), ga2.wheel.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(ga1.magnify.as_ref().unwrap(), ga2.magnify.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(ga1.touch.as_ref().unwrap(), ga2.touch.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(&ga1.gesture_arena.as_ref().unwrap().handler, &ga2.gesture_arena.as_ref().unwrap().handler));
+    let r_ku = cv1.cold.focus.key_up.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_ku, cv2.cold.focus.key_up.as_ref().unwrap()));
+    assert_distinct(&[r_kl, r_klu, r_k, r_kp, is1.key.as_ref().unwrap(), r_ku, &KeyHandler::new(s_key).0]);
+
+    // scroll.rs setters
+    let sc1 = el().on_at_bottom_if(s_scroll_bool).on_growth_settled_tx(shared_tx_item)
+        .on_far_from_bottom_if(10.0, None, s_scroll_bool).on_near_top_if(10.0, s_scroll_bool);
+    let sc2 = el().on_at_bottom_if(s_scroll_bool).on_growth_settled_tx(shared_tx_item)
+        .on_far_from_bottom_if(10.0, None, s_scroll_bool).on_near_top_if(10.0, s_scroll_bool);
+    let tg1 = el().on_scroll_tail_gap_if(10.0, s_scroll_bool);
+    let tg2 = el().on_scroll_tail_gap_if(10.0, s_scroll_bool);
+    let r_ab = sc1.handlers.on_at_bottom.as_ref().unwrap();
+    let r_gs = sc1.handlers.on_growth_settled.as_ref().unwrap();
+    let r_fb = &sc1.handlers.on_far_from_bottom.as_ref().unwrap().2;
+    let r_tg = &tg1.handlers.on_far_from_bottom.as_ref().unwrap().2;
+    let r_nt = &sc1.handlers.on_near_top.as_ref().unwrap().1;
+    assert!(Rc::ptr_eq(r_ab, sc2.handlers.on_at_bottom.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_gs, sc2.handlers.on_growth_settled.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_fb, &sc2.handlers.on_far_from_bottom.as_ref().unwrap().2));
+    assert!(Rc::ptr_eq(r_tg, &tg2.handlers.on_far_from_bottom.as_ref().unwrap().2));
+    assert!(Rc::ptr_eq(r_nt, &sc2.handlers.on_near_top.as_ref().unwrap().1));
+    assert_distinct(&[r_ab, r_fb, r_tg, r_nt]);
+    assert_distinct(&[
+        r_hv, r_md, r_mdt, r_esc, r_cesc, r_gs,
+        is1.change.as_ref().unwrap(), is1.selection_change.as_ref().unwrap(),
+    ]);
+
+    // Sanity-invoke cached handlers
+    let mut app = App::default();
+    let mut tx = Tx::default();
+    st.call(StateAccess::new(States::one(&mut app)), 3, &mut tx);
+    assert!(ac_n.call(StateAccess::new(States::one(&mut app)), &mut tx));
+    pt_h.call(StateAccess::new(States::one(&mut app)), "ab", &mut tx);
+    pc_h.call(StateAccess::new(States::one(&mut app)), &ClipboardContent::new("cde"), &mut tx);
+    (r_hv)(States::one(&mut app), &mut tx);
+    assert!((r_ku)(States::one(&mut app), &KeyEvent::from(Key::Enter), &mut tx));
+    assert_eq!(app.hits, 3 + 1 + 2 + 3 + 1 + 1);
+
+    // Capturing closures bypass caches
+    let cap_hover = |d: usize| el().on_hover(move |s: &mut App| s.hits += d);
+    let cap_action = |d: usize| ActionHandler::new(move |s: &mut App, _| { s.hits += d; true });
+    let cap_step = |d: usize| StepHandler::new(move |s: &mut App, _, _| s.hits += d);
+    assert!(!Rc::ptr_eq(cap_hover(1).handlers.on_hover.as_ref().unwrap(), cap_hover(1).handlers.on_hover.as_ref().unwrap()));
+    assert!(!cap_action(1).ptr_eq(&cap_action(1)));
+    assert!(!cap_step(1).ptr_eq(&cap_step(1)));
+
+    // Drop ZSTs bypass caches and drop immediately
+    let drop_hover = || { let g = DropZst; el().on_hover(move |_: &mut App| { let _ = &g; }) };
+    let drop_action = || { let g = DropZst; ActionHandler::new(move |_: &mut App, _| { let _ = &g; false }) };
+    let drop_paste = || { let g = DropZst; PasteHandler::new(move |_: &mut App, _, _| { let _ = &g; }) };
+    ZST_DROPS.with(|c| c.set(0));
+    {
+        let (a, b) = (drop_hover(), drop_hover());
+        assert!(!Rc::ptr_eq(a.handlers.on_hover.as_ref().unwrap(), b.handlers.on_hover.as_ref().unwrap()));
+        assert!(!drop_action().ptr_eq(&drop_action()));
+        assert!(!drop_paste().ptr_eq(&drop_paste()));
+    }
+    assert_eq!(ZST_DROPS.with(Cell::get), 6);
+
+    // rest() drains all 40 caches (including overflow capacity) back to (0, 0)
+    assert!(all_slot_stats().iter().filter(|&&(len, _)| len > 0).count() >= 37);
+    run_thread_rest_hooks();
+    assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
 }

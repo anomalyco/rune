@@ -157,8 +157,8 @@ macro_rules! define_erased_ref_handler {
 }
 
 pub(crate) use {
-    define_erased, define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
-    impl_erased_handler_tail,
+    define_erased, define_erased_cached_handler, define_erased_handler, define_erased_ref_handler,
+    impl_erased_handler_debug, impl_erased_handler_tail,
 };
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.
@@ -451,12 +451,16 @@ impl PhysicalInputHandler {
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, event, tx| {
-            s.cast::<S>().is_some_and(|s| f(s, event, tx))
+        Self(<PhysicalInputFn as super::zst_cache::CachedHandler>::get_or_init::<
+            (Self, super::zst_cache::HandleNew),
+            S,
+            _,
+        >(f, |f| -> PhysicalInputFn {
+            Rc::new(move |s, event, tx| s.cast::<S>().is_some_and(|s| f(s, event, tx)))
         }))
     }
 
-    impl_erased_handler_tail!("a" PhysicalInputHandler: fn(event: &PhysicalInput, tx: &mut Tx) -> bool);
+    impl_erased_handler_tail!(@cached(PhysicalInputFn) "a" PhysicalInputHandler: fn(event: &PhysicalInput, tx: &mut Tx) -> bool);
 }
 
 impl_erased_handler_debug!(PhysicalInputHandler);
@@ -505,7 +509,7 @@ define_erased_cached_handler! {
     "a" WheelHandler(WheelFn): fn(event: WheelEvent, tx: &mut Tx) -> bool;
 }
 
-define_erased_handler! {
+define_erased_cached_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, i32, &mut Tx)`.
     ///
     /// Fits `on_step_handler`.

@@ -6,6 +6,9 @@ use std::rc::Rc;
 
 use crate::el::{El, Tx, TxHandler};
 use crate::input::keymap::{Action, KeyContext};
+use super::zst_cache::{
+    CachedHandler, HandleAny, HandleFromErased, HandleNew, HandleTryNew, OnActionAny, OnActionId,
+};
 use crate::states::{StateAccess, States, downcast};
 
 #[doc(hidden)] pub type ActionFn = Rc<dyn Fn(States<'_>, &mut Tx) -> bool>;
@@ -25,7 +28,10 @@ impl ActionHandler {
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+        Self(<ActionFn as CachedHandler>::get_or_init::<(Self, HandleNew), S, _>(
+            f,
+            |f| -> ActionFn { Rc::new(move |s, tx| f(downcast::<S>(s), tx)) },
+        ))
     }
 
     /// Creates an `ActionHandler` using a checked cast to `&mut S`, returning `false` when no
@@ -33,21 +39,30 @@ impl ActionHandler {
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| s.cast::<S>().is_some_and(|s| f(s, tx))))
+        Self(<ActionFn as CachedHandler>::get_or_init::<(Self, HandleTryNew), S, _>(
+            f,
+            |f| -> ActionFn { Rc::new(move |s, tx| s.cast::<S>().is_some_and(|s| f(s, tx))) },
+        ))
     }
 
     /// Creates a state-independent `ActionHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |_, tx| f(tx)))
+        Self(<ActionFn as CachedHandler>::get_or_init::<(Self, HandleAny), (), _>(
+            f,
+            |f| -> ActionFn { Rc::new(move |_, tx| f(tx)) },
+        ))
     }
 
     /// Creates an `ActionHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &mut Tx) -> bool + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self(Rc::new(move |s, tx| f(StateAccess::new(s), tx)))
+        Self(<ActionFn as CachedHandler>::get_or_init::<(Self, HandleFromErased), (), _>(
+            f,
+            |f| -> ActionFn { Rc::new(move |s, tx| f(StateAccess::new(s), tx)) },
+        ))
     }
 
     /// Invokes this handler using an active [`StateAccess`].
@@ -215,7 +230,7 @@ impl El {
             return self;
         }
         rune_core::render_used::mark_layer_isolation();
-        let handler: ActionFn = Rc::new(move |s, tx| f(downcast::<S>(s), tx));
+        let handler: ActionFn = <ActionFn as CachedHandler>::get_or_init::<OnActionId, S, _>(f, |f| -> ActionFn { Rc::new(move |s, tx| f(downcast::<S>(s), tx)) });
         self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
         self
     }
@@ -231,7 +246,7 @@ impl El {
             return self;
         }
         rune_core::render_used::mark_layer_isolation();
-        let handler: ActionFn = Rc::new(move |_, tx| f(tx));
+        let handler: ActionFn = <ActionFn as CachedHandler>::get_or_init::<OnActionAny, (), _>(f, |f| -> ActionFn { Rc::new(move |_, tx| f(tx)) });
         self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
         self
     }
