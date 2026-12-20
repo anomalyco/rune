@@ -276,7 +276,7 @@ impl El {
     /// [`El::field_menu`] accepting pre-erased [`FieldMenuBuildHandler`] and
     /// [`FieldMenuPickHandler`] handles without extra `Rc` allocations. No-op when this element is
     /// not a [`text_input`](crate::text_input).
-    #[inline]
+    #[inline(never)]
     pub fn field_menu_handler(
         mut self,
         build: FieldMenuBuildHandler,
@@ -312,7 +312,7 @@ impl El {
     }
 
     /// [`El::on_paste`] accepting a pre-erased [`PasteHandler`] without an extra `Rc` allocation.
-    #[inline]
+    #[inline(never)]
     pub fn on_paste_handler(mut self, handler: PasteHandler) -> Self {
         rune_core::render_used::mark_layer_isolation(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {
@@ -324,7 +324,7 @@ impl El {
 
     /// [`El::on_paste_content`] accepting a pre-erased [`PasteContentHandler`] without an extra
     /// `Rc` allocation. Replaces any prior `on_paste` / `on_paste_handler` on the same element.
-    #[inline]
+    #[inline(never)]
     pub fn on_paste_content_handler(mut self, handler: PasteContentHandler) -> Self {
         rune_core::render_used::mark_layer_isolation(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {

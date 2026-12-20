@@ -15,10 +15,10 @@ use super::{
     A11yActionHandler, AnimCompleteFn, BackGestureHandler, BoolHandler, DragHandler, EditLens,
     KeyHandler, LayoutHandler, MagicTapHandler, MagnifyHandler, PhysicalInputHandler,
     PointerHandler, PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler,
-    WheelHandler, merge_chain_flags, take_chain_flags,
+    WheelHandler, merge_chain_flags, take_chain_flags, zst_cache::CachedHandler,
 };
 
-#[doc(hidden)] pub fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
+#[inline(never)] #[doc(hidden)] pub fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
     match slot.take() {
         Some(prev) => {
             *slot = Some(Rc::new(move |mut s, tx| {
@@ -39,7 +39,7 @@ use super::{
 macro_rules! define_void_chain_fns {
     ($($(#[$m:meta])* $vis:vis fn $fn_name:ident($FnTy:ty; $($arg:ident),+);)*) => {
         $(
-            $(#[$m])* $vis fn $fn_name(slot: &mut Option<$FnTy>, next: $FnTy) {
+            $(#[$m])* #[inline(never)] $vis fn $fn_name(slot: &mut Option<$FnTy>, next: $FnTy) {
                 *slot = Some(match slot.take() {
                     Some(prev) => Rc::new(move |mut s, $($arg,)+ tx| {
                         prev(s.reborrow(), $($arg,)+ tx);
@@ -57,7 +57,7 @@ macro_rules! define_void_chain_fns {
 macro_rules! define_took_chain_fns {
     ($($(#[$m:meta])* $vis:vis fn $fn_name:ident($FnTy:ty; $($arg:ident),*);)*) => {
         $(
-            $(#[$m])* $vis fn $fn_name(slot: &mut Option<$FnTy>, next: $FnTy) {
+            $(#[$m])* #[inline(never)] $vis fn $fn_name(slot: &mut Option<$FnTy>, next: $FnTy) {
                 *slot = Some(match slot.take() {
                     Some(prev) => Rc::new(move |mut s, $($arg,)* tx| {
                         Tx::took(prev(s.reborrow(), $($arg,)* tx), tx)
@@ -87,7 +87,7 @@ define_took_chain_fns! {
     #[doc(hidden)] pub fn chain_touch_fn(TouchFn; ev);
 }
 
-fn chain_key_bubble_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
+#[inline(never)] fn chain_key_bubble_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
             Tx::took(prev(s.reborrow(), key, tx), tx) || next(s, key, tx)
@@ -96,7 +96,7 @@ fn chain_key_bubble_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     });
 }
 
-fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
+#[inline(never)] fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
     *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
             Tx::took(next(s.reborrow(), key, tx), tx) || prev(s, key, tx)
@@ -108,7 +108,7 @@ fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
 macro_rules! el_handler_setters {
     (@mark iso) => { rune_core::render_used::mark_layer_isolation() };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? handlers] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.handlers.$slot = Some($p.0);
@@ -116,7 +116,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? handlers_tracked($site:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[track_caller] #[inline]
+        $(#[$m])* #[track_caller] #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.handlers.$slot = Some($p.0);
@@ -126,7 +126,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? focus] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.cold_mut().focus.$slot = Some($p.0);
@@ -134,7 +134,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? input] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { inp.$slot = Some($p.0); }
@@ -142,7 +142,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? boxed($sub:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.handlers.$sub.get_or_insert_default().$slot = Some($p.0);
@@ -150,14 +150,14 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [text_cold($Wrap:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             if let Some(t) = &mut self.text { t.cold.$slot = Some($Wrap($p.0)); }
             self
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_handlers($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])*
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             $cf(&mut self.handlers.$slot, $p.0);
@@ -165,7 +165,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_handlers_tracked($site:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[track_caller]
+        $(#[$m])* #[track_caller] #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             let h = &mut *self.handlers;
@@ -176,7 +176,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_focus($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])*
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             $cf(&mut self.cold_mut().focus.$slot, $p.0);
@@ -184,7 +184,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_input($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])*
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { $cf(&mut inp.$slot, $p.0); }
@@ -192,7 +192,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_boxed($sub:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])*
+        $(#[$m])* #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             $cf(&mut self.handlers.$sub.get_or_insert_default().$slot, $p.0);
@@ -459,7 +459,7 @@ impl El {
     }
 
     /// [`El::modal_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-    #[inline]
+    #[inline(never)]
     pub fn modal_handler(mut self, click_outside: bool, dismiss: TxHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.modal = Some(ModalSpec {
@@ -483,7 +483,7 @@ impl El {
         self.a11y_action_handler_inner(id.into(), label.into(), handler)
     }
 
-    #[doc(hidden)] pub fn a11y_action_handler_inner(
+    #[inline(never)] #[doc(hidden)] pub fn a11y_action_handler_inner(
         mut self,
         id: String,
         label: String,
@@ -507,7 +507,7 @@ impl El {
     }
 
     /// [`El::on_spellcheck`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-    #[inline]
+    #[inline(never)]
     pub fn on_spellcheck_handler(mut self, on: bool, handler: BoolHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_spellcheck = Some((on, handler.0));
@@ -515,7 +515,7 @@ impl El {
     }
 
     /// [`El::on_edge_drag`] accepting a pre-erased [`DragHandler`] without an extra `Rc`.
-    #[inline]
+    #[inline(never)]
     pub fn on_edge_drag_handler(
         mut self,
         edge: SwipeEdge,
@@ -538,7 +538,7 @@ impl El {
     ///
     /// Preserves automatic focus opt-in (unless `focusable(false)` or `disabled(true)` was set)
     /// and default `"group"` to `"slider"` role promotion.
-    #[inline]
+    #[inline(never)]
     pub fn on_step_handler(mut self, handler: StepHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         let focus = &mut self.cold_mut().focus;
@@ -582,12 +582,12 @@ impl El {
     /// state mutations commit and wake follow-up `poll` just like any other handler. Animations
     /// without a completion token (`token == 0`) incur zero overhead, and unmounting this element
     /// drops the handler cleanly.
-    pub fn on_anim_complete<S: 'static>(
+    #[inline] pub fn on_anim_complete<S: 'static>(
         self,
         f: impl Fn(&mut S, u64, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.set_on_anim_complete_inner(Rc::new(move |s, token, finished, tx| {
-            f(crate::el::downcast::<S>(s), token, finished, tx);
+        self.set_on_anim_complete_inner(<AnimCompleteFn as CachedHandler>::get_or_init::<OnAnimComplete, S, _>(f, |f| -> AnimCompleteFn {
+            Rc::new(move |s, token, finished, tx| f(crate::el::downcast::<S>(s), token, finished, tx))
         }))
     }
 
@@ -597,23 +597,23 @@ impl El {
     ///
     /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped, or
     /// [`StateAccess::downcast`] when `S` is required.
-    pub fn on_anim_complete_handler(
+    #[inline] pub fn on_anim_complete_handler(
         self,
         f: impl Fn(StateAccess<'_>, u64, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.set_on_anim_complete_inner(Rc::new(move |s, token, finished, tx| {
-            f(StateAccess::new(s), token, finished, tx);
+        self.set_on_anim_complete_inner(<AnimCompleteFn as CachedHandler>::get_or_init::<OnAnimCompleteHandler, (), _>(f, |f| -> AnimCompleteFn {
+            Rc::new(move |s, token, finished, tx| f(StateAccess::new(s), token, finished, tx))
         }))
     }
 
     /// [`El::on_anim_complete`] for a component that doesn't read the app's state, so it works in
     /// any app.
-    pub fn on_anim_complete_any(
+    #[inline] pub fn on_anim_complete_any(
         self,
         f: impl Fn(u64, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.set_on_anim_complete_inner(Rc::new(move |_, token, finished, tx| {
-            f(token, finished, tx);
+        self.set_on_anim_complete_inner(<AnimCompleteFn as CachedHandler>::get_or_init::<OnAnimCompleteAny, (), _>(f, |f| -> AnimCompleteFn {
+            Rc::new(move |_, token, finished, tx| f(token, finished, tx))
         }))
     }
 
@@ -623,3 +623,7 @@ impl El {
         self
     }
 }
+
+struct OnAnimComplete;
+struct OnAnimCompleteHandler;
+struct OnAnimCompleteAny;

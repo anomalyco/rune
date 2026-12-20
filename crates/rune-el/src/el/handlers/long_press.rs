@@ -20,20 +20,20 @@ impl El {
     ///
     /// Replacing an existing handler overwrites it; use [`El::on_long_press_handler`] to attach a
     /// pre-erased [`PointerHandler`] without an extra `Rc`.
-    pub fn on_long_press<S: 'static>(
-        mut self,
+    #[inline] pub fn on_long_press<S: 'static>(
+        self,
         f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_isolation();
-        self.handlers
-            .long_press
-            .get_or_insert_with(Default::default)
-            .on_press = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
-        self
+        let handler = <PointerFn as super::zst_cache::CachedHandler>::get_or_init::<
+            OnLongPress, S, _,
+        >(f, |f| -> PointerFn {
+            Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx))
+        });
+        self.on_long_press_handler(PointerHandler(handler))
     }
 
     /// [`El::on_long_press`] accepting a pre-erased [`PointerHandler`] without an extra `Rc`.
-    #[inline]
+    #[inline(never)]
     pub fn on_long_press_handler(mut self, handler: PointerHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers
@@ -89,15 +89,15 @@ impl El {
     /// exclude that pointer's [`PointerKind`] (for example a `[PointerKind::Touch]` image link
     /// held with a mouse or pen), long-press resolution stops at that element without arming or
     /// bubbling to ancestor long-press handlers, keeping the press an ordinary click or drag.
-    pub fn long_press_pointer_kinds(
-        mut self,
-        kinds: impl IntoIterator<Item = PointerKind>,
-    ) -> Self {
-        let mask = LongPressSpec::pointer_kinds_mask(kinds);
+    #[inline] pub fn long_press_pointer_kinds(self, kinds: impl IntoIterator<Item = PointerKind>) -> Self {
+        self.long_press_pointer_kinds_inner(LongPressSpec::pointer_kinds_mask(kinds))
+    }
+
+    #[inline(never)]
+    fn long_press_pointer_kinds_inner(mut self, mask: u8) -> Self {
         let mut updated = false;
         if let Some(rare) = self
-            .handlers
-            .get_mut_if_some()
+            .handlers.get_mut_if_some()
             .and_then(|h| h.rare_mut_if_some())
         {
             if let Some(spec) = rare.long_press.as_deref_mut() {
@@ -127,20 +127,20 @@ impl El {
     /// window focus loss, modal open, or `cancel_pointer`, matching [`El::on_drag`] and
     /// [`El::on_edge_drag`]. When combined with [`El::on_long_press`] on the same element,
     /// `on_long_press` fires first at the threshold, followed immediately by `Phase::Down`.
-    pub fn on_long_press_drag<S: 'static>(
-        mut self,
+    #[inline] pub fn on_long_press_drag<S: 'static>(
+        self,
         f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_isolation();
-        self.handlers
-            .long_press
-            .get_or_insert_with(Default::default)
-            .on_drag = Some(Rc::new(move |s, d, tx| f(downcast::<S>(s), d, tx)));
-        self
+        let handler = <DragFn as super::zst_cache::CachedHandler>::get_or_init::<
+            OnLongPressDrag, S, _,
+        >(f, |f| -> DragFn {
+            Rc::new(move |s, d, tx| f(downcast::<S>(s), d, tx))
+        });
+        self.on_long_press_drag_handler(DragHandler(handler))
     }
 
     /// [`El::on_long_press_drag`] accepting a pre-erased [`DragHandler`] without an extra `Rc`.
-    #[inline]
+    #[inline(never)]
     pub fn on_long_press_drag_handler(mut self, handler: DragHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers
@@ -150,3 +150,6 @@ impl El {
         self
     }
 }
+
+struct OnLongPress;
+struct OnLongPressDrag;

@@ -156,9 +156,16 @@ macro_rules! define_erased_ref_handler {
     };
 }
 
+macro_rules! define_erased_cached_ref_handler {
+    ($($body:tt)*) => {
+        crate::el::handlers::handles::define_erased!(cached (&S) readonly downcast_ref "&S" StateRef "read-only " $($body)*);
+    };
+}
+
 pub(crate) use {
-    define_erased, define_erased_cached_handler, define_erased_handler, define_erased_ref_handler,
-    impl_erased_handler_debug, impl_erased_handler_tail,
+    define_erased, define_erased_cached_handler, define_erased_cached_ref_handler,
+    define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
+    impl_erased_handler_tail,
 };
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.

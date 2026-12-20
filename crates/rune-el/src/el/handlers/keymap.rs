@@ -156,24 +156,24 @@ impl El {
     /// Context tags accumulate along the active focus path from the focused element to the root
     /// (stopping at active modal / `El::key_layer` boundaries). Empty or whitespace-only tags are
     /// ignored.
-    pub fn key_context(mut self, tag: impl Into<String>) -> Self {
-        let tag = tag.into();
-        if tag.trim().is_empty() {
-            return self;
-        }
+    #[inline] pub fn key_context(self, tag: impl Into<String>) -> Self {
+        self.key_context_inner(tag.into())
+    }
+    #[inline(never)] fn key_context_inner(mut self, tag: String) -> Self {
+        if tag.trim().is_empty() { return self; }
         self.handlers.keymap.get_or_insert_with(Default::default).context.insert_tag(tag);
         self
     }
 
     /// Sets a key-value keymap context entry (e.g. `("mode", "normal")`) on this element,
     /// shadowing any ancestor value for the same key. Empty or whitespace-only keys are ignored.
-    pub fn key_context_kv(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+    #[inline] pub fn key_context_kv(self, key: impl Into<String>, value: impl Into<String>) -> Self {
         let key = key.into();
-        if key.trim().is_empty() {
-            return self;
-        }
-        self.handlers
-            .keymap
+        if key.trim().is_empty() { return self; }
+        self.key_context_kv_inner(key, value.into())
+    }
+    #[inline(never)] fn key_context_kv_inner(mut self, key: String, value: String) -> Self {
+        self.handlers.keymap
             .get_or_insert_with(Default::default)
             .context
             .insert_kv(key, value);
@@ -184,11 +184,11 @@ impl El {
     ///
     /// For example, an inline search field inside an `"Editor"` pane can call
     /// `.unset_key_context("Editor")` so editor-only shortcuts do not match while it holds focus.
-    pub fn unset_key_context(mut self, tag: impl Into<String>) -> Self {
-        let tag = tag.into();
-        if tag.trim().is_empty() {
-            return self;
-        }
+    #[inline] pub fn unset_key_context(self, tag: impl Into<String>) -> Self {
+        self.unset_key_context_inner(tag.into())
+    }
+    #[inline(never)] fn unset_key_context_inner(mut self, tag: String) -> Self {
+        if tag.trim().is_empty() { return self; }
         self.handlers.keymap.get_or_insert_with(Default::default).context.unset_tag(tag);
         self
     }
@@ -208,7 +208,7 @@ impl El {
     /// `El::key_layer` boundaries and skipping disabled nodes). Return `true` to consume the
     /// action, or `false` to decline and continue bubbling to ancestors. Replaces any prior
     /// handler for `A::ID` on the same element.
-    pub fn on_action<S: 'static, A: Action>(
+    #[inline] pub fn on_action<S: 'static, A: Action>(
         self,
         f: impl Fn(&mut S, &mut Tx) -> bool + 'static,
     ) -> Self {
@@ -220,52 +220,59 @@ impl El {
     ///
     /// Return `true` to consume the action, or `false` to bubble to ancestors. Empty IDs are
     /// ignored; registering the same `id` twice on one element replaces the previous handler.
-    pub fn on_action_id<S: 'static>(
-        mut self,
+    #[inline] pub fn on_action_id<S: 'static>(
+        self,
         id: impl Into<String>,
         f: impl Fn(&mut S, &mut Tx) -> bool + 'static,
     ) -> Self {
         let id = id.into();
-        if id.is_empty() {
-            return self;
-        }
-        rune_core::render_used::mark_layer_isolation();
-        let handler: ActionFn = <ActionFn as CachedHandler>::get_or_init::<OnActionId, S, _>(f, |f| -> ActionFn { Rc::new(move |s, tx| f(downcast::<S>(s), tx)) });
-        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
-        self
+        if id.is_empty() { return self; }
+        let handler: ActionFn =
+            <ActionFn as CachedHandler>::get_or_init::<OnActionId, S, _>(
+                f,
+                |f| -> ActionFn { Rc::new(move |s, tx| f(downcast::<S>(s), tx)) },
+            );
+        self.set_action_inner(id, handler)
     }
 
     /// State-independent counterpart to [`El::on_action_id`] for reusable components.
-    pub fn on_action_any(
-        mut self,
+    #[inline] pub fn on_action_any(
+        self,
         id: impl Into<String>,
         f: impl Fn(&mut Tx) -> bool + 'static,
     ) -> Self {
         let id = id.into();
-        if id.is_empty() {
-            return self;
-        }
-        rune_core::render_used::mark_layer_isolation();
-        let handler: ActionFn = <ActionFn as CachedHandler>::get_or_init::<OnActionAny, (), _>(f, |f| -> ActionFn { Rc::new(move |_, tx| f(tx)) });
-        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
-        self
+        if id.is_empty() { return self; }
+        let handler: ActionFn =
+            <ActionFn as CachedHandler>::get_or_init::<OnActionAny, (), _>(
+                f,
+                |f| -> ActionFn { Rc::new(move |_, tx| f(tx)) },
+            );
+        self.set_action_inner(id, handler)
     }
 
     /// [`El::on_action_id`] accepting a pre-erased [`ActionHandler`] without an extra `Rc`.
     #[inline]
-    pub fn on_action_handler(mut self, id: impl Into<String>, handler: ActionHandler) -> Self {
+    pub fn on_action_handler(
+        self,
+        id: impl Into<String>,
+        handler: ActionHandler,
+    ) -> Self {
         let id = id.into();
-        if id.is_empty() {
-            return self;
-        }
-        rune_core::render_used::mark_layer_isolation();
-        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler.0);
-        self
+        if id.is_empty() { return self; }
+        self.set_action_inner(id, handler.0)
     }
 
     /// [`El::on_action`] accepting a pre-erased [`ActionHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_typed_action_handler<A: Action>(self, handler: ActionHandler) -> Self {
         self.on_action_handler(A::ID, handler)
+    }
+
+    #[inline(never)]
+    fn set_action_inner(mut self, id: String, handler: ActionFn) -> Self {
+        rune_core::render_used::mark_layer_isolation();
+        self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler);
+        self
     }
 }
