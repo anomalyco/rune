@@ -51,6 +51,7 @@ impl Dx12PipelineRef for MockPipeline {
     fn immediates_root(&self) -> Option<(u32, u32)> { self.immediates_root }
     fn sampler_heap_root(&self) -> Option<u32> { self.sampler_heap_root }
     fn special_constants_root(&self) -> u32 { self.special_constants_root }
+    fn same_layout(&self, other: &Self) -> bool { self.sig == other.sig }
 }
 
 impl Dx12GraphicsPipelineRef for MockPipeline {
@@ -994,4 +995,171 @@ fn reset_rejects_unrebound_required_vertex_slot() {
     state.set_vertex_buffer(0, 0x3000, 96).unwrap();
     state.clear_vertex_buffer(0);
     assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
+}
+
+#[test]
+fn validated_groups_cache_skips_steady_draws_and_invalidates_cleanly() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const FULL: u32 = (1u32 << MAX_BIND_GROUPS) - 1;
+    struct TrackedLayout {
+        sig: usize,
+        bind_groups: [Option<BindGroupRootInfo>; MAX_BIND_GROUPS],
+        layout_tags: [Option<u32>; MAX_BIND_GROUPS],
+    }
+    #[derive(Clone)]
+    struct TrackedPipeline {
+        layout: Arc<TrackedLayout>,
+        pso: usize,
+        strides: Vec<u32>,
+        compat_checks: Rc<Cell<usize>>,
+        info_checks: Rc<Cell<usize>>,
+    }
+    impl Dx12PipelineRef for TrackedPipeline {
+        type Group = MockGroup;
+        fn signature_ptr(&self) -> usize { self.layout.sig }
+        fn pso_ptr(&self) -> usize { self.pso }
+        fn bind_group_info(&self, slot: usize) -> Option<BindGroupRootInfo> {
+            self.info_checks.set(self.info_checks.get() + 1);
+            self.layout.bind_groups.get(slot).copied().flatten()
+        }
+        fn is_group_compatible(&self, slot: usize, group: &MockGroup) -> bool {
+            self.compat_checks.set(self.compat_checks.get() + 1);
+            self.layout.layout_tags.get(slot).copied().flatten() == Some(group.layout_tag)
+        }
+        fn immediates_root(&self) -> Option<(u32, u32)> { None }
+        fn sampler_heap_root(&self) -> Option<u32> { Some(2) }
+        fn special_constants_root(&self) -> u32 { 3 }
+        fn same_layout(&self, other: &Self) -> bool { Arc::ptr_eq(&self.layout, &other.layout) }
+    }
+    impl Dx12GraphicsPipelineRef for TrackedPipeline {
+        type Topology = u32;
+        fn topology(&self) -> u32 { 5 }
+        fn vertex_strides(&self) -> &[u32] { &self.strides }
+    }
+    struct NullSink;
+    impl RootCommandSink<TrackedPipeline, MockGroup> for NullSink {
+        fn set_root_signature(&mut self, _: &TrackedPipeline) {}
+        fn set_pipeline_state(&mut self, _: &TrackedPipeline) {}
+        fn set_sampler_heap(&mut self, _: u32) {}
+        fn prepare_bind_group(&mut self, _: &MockGroup) -> Result<(), crate::dx12::Dx12Error> { Ok(()) }
+        fn flush_barriers(&mut self) {}
+        fn set_descriptor_table(&mut self, _: u32, _: u64) {}
+        fn set_root_cbv(&mut self, _: u32, _: u64) {}
+        fn set_root_constants(&mut self, _: u32, _: u32, _: &[u32]) {}
+    }
+    impl GraphicsCommandSink<TrackedPipeline, MockGroup> for NullSink {
+        fn set_primitive_topology(&mut self, _: u32) {}
+        fn set_vertex_buffer(&mut self, _: u32, _: u64, _: u32, _: u32) {}
+    }
+
+    let (compat, info) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let make_layout = |sig, t1| Arc::new(TrackedLayout {
+        sig,
+        bind_groups: [Some(info_table(0)), Some(info_dyn_ubo(1)), None, None],
+        layout_tags: [Some(1), Some(t1), None, None],
+    });
+    let la = make_layout(0x1000, 2);
+    let lb_same_sig = make_layout(0x1000, 2);
+    let lc = make_layout(0x2000, 9);
+    let mk_pipe = |layout, pso| TrackedPipeline {
+        layout, pso, strides: vec![24], compat_checks: Rc::clone(&compat), info_checks: Rc::clone(&info),
+    };
+    let (p1, p2) = (mk_pipe(Arc::clone(&la), 1), mk_pipe(Arc::clone(&la), 2));
+    let p_dup_sig = mk_pipe(lb_same_sig, 3);
+    let p_other = mk_pipe(lc, 4);
+    let g0 = MockGroup { id: 1, layout_tag: 1, view_table: Some(0xA000), dynamic_buffers: Vec::new() };
+    let g1 = MockGroup { id: 2, layout_tag: 2, view_table: None, dynamic_buffers: vec![dyn_ubo(0xB000, 0, 256, 1024)] };
+    let g_bad = MockGroup { id: 3, layout_tag: 99, view_table: None, dynamic_buffers: Vec::new() };
+
+    let mut state = GraphicsPassState::new();
+    let mut sink = NullSink;
+    assert_eq!(state.validated_groups(), 0);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err());
+    state.set_pipeline(&p1);
+    state.set_bind_group(0, &g0, &[]).unwrap();
+    state.set_vertex_buffer(0, 0x1000, 96).unwrap();
+
+    // Missing / incompatible / poisoned slot 1 must never set any validated bit on failure.
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && state.validated_groups() == 0);
+    state.set_bind_group(1, &g_bad, &[]).unwrap();
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && state.validated_groups() == 0);
+    state.poison_bind_group(1).unwrap();
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && state.validated_groups() == 0);
+
+    // First valid draw validates each active slot once (no double validation across draw + dispatch).
+    compat.set(0);
+    state.set_bind_group(1, &g1, &[0]).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get()), (FULL, 2));
+
+    // Steady draw and identical re-bind skip `validate_state` and `bind_group_info` completely.
+    compat.set(0);
+    info.set(0);
+    state.flush_before_draw([0, 1, 0], &mut sink).unwrap();
+    state.set_bind_group(0, &g0, &[]).unwrap();
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get(), info.get()), (FULL, 0, 0));
+
+    // Same `Arc` layout with a new PSO keeps all validated bits; cleared VBO still fails without re-validating groups.
+    state.set_pipeline(&p2);
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    state.clear_vertex_buffer(0);
+    assert!(state.flush_before_draw([0, 2, 0], &mut sink).is_err());
+    state.set_vertex_buffer(0, 0x1000, 96).unwrap();
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get(), info.get()), (FULL, 0, 0));
+
+    // Changing only slot 1's dynamic offset clears only bit 1 and re-validates only slot 1.
+    state.set_bind_group(1, &g1, &[256]).unwrap();
+    assert_eq!(state.validated_groups(), FULL & !(1u32 << 1));
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get()), (FULL, 1));
+
+    // Clear and poison invalidate only the targeted slot and stay clear across failed draws.
+    compat.set(0);
+    state.clear_bind_group(1, &[]).unwrap();
+    assert_eq!(state.validated_groups(), FULL & !(1u32 << 1));
+    assert!(state.flush_before_draw([0, 2, 0], &mut sink).is_err());
+    assert_eq!(state.validated_groups(), FULL & !(1u32 << 1));
+    state.poison_bind_group(1).unwrap();
+    assert!(state.flush_before_draw([0, 2, 0], &mut sink).is_err());
+    assert_eq!(state.validated_groups(), FULL & !(1u32 << 1));
+    state.set_bind_group(1, &g1, &[256]).unwrap();
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get()), (FULL, 1));
+
+    // Distinct `Arc` layout with identical `signature_ptr` clears all bits (zero ABA), and different layout rejects.
+    compat.set(0);
+    state.set_pipeline(&p_dup_sig);
+    assert_eq!(state.validated_groups(), 0);
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    assert_eq!((state.validated_groups(), compat.get()), (FULL, 2));
+    state.set_pipeline(&p_other);
+    assert_eq!(state.validated_groups(), 0);
+    assert!(state.flush_before_draw([0, 2, 0], &mut sink).is_err() && state.validated_groups() == 0);
+
+    // `clear_pipeline` and `reset` clear all validated bits.
+    state.set_pipeline(&p1);
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    state.clear_pipeline();
+    assert_eq!(state.validated_groups(), 0);
+    state.set_pipeline(&p1);
+    state.set_vertex_buffer(0, 0x1000, 96).unwrap();
+    state.flush_before_draw([0, 2, 0], &mut sink).unwrap();
+    state.reset();
+    assert_eq!(state.validated_groups(), 0);
+
+    // Steady compute dispatch skips both `validate_ready` and `flush_before_dispatch` slot checks.
+    let mut cs = ComputePassState::new();
+    cs.set_pipeline(&p1);
+    cs.set_bind_group(0, &g0, &[]).unwrap();
+    cs.set_bind_group(1, &g1, &[0]).unwrap();
+    cs.flush_before_dispatch([1, 1, 1], &mut sink).unwrap();
+    compat.set(0);
+    info.set(0);
+    cs.validate_ready().unwrap();
+    cs.flush_before_dispatch([2, 1, 1], &mut sink).unwrap();
+    assert_eq!((cs.validated_groups(), compat.get(), info.get()), (FULL, 0, 0));
 }
