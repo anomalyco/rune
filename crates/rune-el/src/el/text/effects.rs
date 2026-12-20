@@ -177,12 +177,13 @@ impl El {
     #[inline]
     pub fn clear_text_shadows(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text
-            && let Some(rare) = t
+            && let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
         {
-            rare.text_shadows.clear();
+            extra.text_shadows.clear();
         }
         self
     }
@@ -211,12 +212,13 @@ impl El {
                 // Latch before storing so Thin LTO strips gradient glyph shading when unused.
                 crate::el::used::mark_text_gradient();
                 if t.cold.text_gradient != next { t.cold.text_gradient = next; }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_gradient = None;
+                extra.text_gradient = None;
             }
         }
         self
@@ -254,12 +256,13 @@ impl El {
                 if changed {
                     t.cold.text_path = next;
                 }
-            } else if let Some(rare) = t
+            } else if let Some(extra) = t
                 .cold
                 .get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
             {
-                rare.text_path = None;
+                extra.text_path = None;
             }
         }
         self

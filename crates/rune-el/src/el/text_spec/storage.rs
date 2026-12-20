@@ -24,7 +24,7 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
 }
 
 /// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
-/// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating the ~1.2 KiB [`TextRare`] tables.
+/// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating [`TextRare`] (`<= 160 B`).
 /// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.
 #[derive(Clone)]
 #[doc(hidden)] pub struct TextCold {
@@ -67,21 +67,47 @@ impl std::ops::DerefMut for TextCold {
     fn deref_mut(&mut self) -> &mut TextRare { &mut self.rare }
 }
 
-/// Rarely set vectors, closures, and rich-editor palettes stored behind `TextCold::rare`.
+/// Common inline-code, highlight, and link tables (`<= 160 B` on 64-bit) kept behind
+/// `TextCold::rare` so Markdown paragraphs with inline code padding, span styles, non-breaking
+/// ranges, find highlights, or primary/secondary link handlers avoid allocating the ~1.2 KiB
+/// [`TextExtra`] tail. Extra fields auto-deref through `extra: Cold<TextExtra>` with zero
+/// allocation on reads.
 #[derive(Clone)]
 #[doc(hidden)] pub struct TextRare {
+    pub extra: Cold<TextExtra>,
+    #[doc(hidden)] pub links: Vec<Link>,
+    #[doc(hidden)] pub on_link: Option<LinkFn>,
+    pub on_link_secondary: Option<LinkSecondaryFn>,
+    pub uncopied: Vec<(u32, u32)>,
+    #[doc(hidden)] pub no_wrap_ranges: Vec<(u32, u32)>,
+    pub span_styles: Vec<crate::text::SpanStyle>,
+    pub highlights: Vec<crate::text::TextHighlight>,
+}
+
+impl std::ops::Deref for TextRare {
+    type Target = TextExtra;
+    #[inline(always)]
+    fn deref(&self) -> &TextExtra { &self.extra }
+}
+
+impl std::ops::DerefMut for TextRare {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut TextExtra { &mut self.extra }
+}
+
+/// Rarely set vectors, auxiliary closures, and rich-editor palettes stored behind
+/// `TextRare::extra`.
+#[derive(Clone)]
+#[doc(hidden)] pub struct TextExtra {
     pub source: Option<Box<crate::text::CaseSource>>,
     #[doc(hidden)] pub live: Option<crate::LiveText>,
     pub live_reflow: bool,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub live_source: Option<&'static std::panic::Location<'static>>,
     pub positioned: Option<crate::text::PositionedText>,
-    #[doc(hidden)] pub links: Vec<Link>,
     /// See [`El::link_cursor`](crate::El::link_cursor).
     #[doc(hidden)] pub link_cursor: Option<crate::el::Cursor>,
     pub helps: Vec<crate::el::TextHelp>,
-    #[doc(hidden)] pub on_link: Option<LinkFn>,
-    pub on_link_secondary: Option<LinkSecondaryFn>,
     #[doc(hidden)] pub on_link_hover: Option<LinkHoverFn>,
     pub on_link_focus: Option<LinkFocusFn>,
     #[doc(hidden)] pub on_hover_offset: Option<HoverOffsetFn>,
@@ -89,7 +115,6 @@ impl std::ops::DerefMut for TextCold {
     #[doc(hidden)] pub caret: Option<Color>,
     pub caret_style: Option<crate::CaretStyle>,
     #[doc(hidden)] pub selection_style: Option<crate::SelectionStyle>,
-    pub uncopied: Vec<(u32, u32)>,
     #[doc(hidden)] pub rings: Vec<(u32, u32, Color, f32)>,
     pub hanging_indent: crate::text::HangingIndent,
     #[doc(hidden)] pub line_layouts: Vec<crate::text::LineLayout>,
@@ -101,14 +126,12 @@ impl std::ops::DerefMut for TextCold {
     pub overlines: Vec<(u32, u32, Option<Color>)>,
     #[doc(hidden)] pub text_decorations: Vec<crate::text::TextDecoration>,
     pub span_boxes: Vec<crate::text::SpanBoxRun>,
-    #[doc(hidden)] pub no_wrap_ranges: Vec<(u32, u32)>,
     pub case_ranges: Vec<(u32, u32, crate::TextCase)>,
     #[doc(hidden)] pub concealed: Vec<(u32, u32)>,
     pub replacements: Vec<(u32, u32, String)>,
     #[doc(hidden)] pub source_uncopied: Vec<(u32, u32)>,
     pub a11y_replacements: Vec<(u32, u32, String)>,
     #[doc(hidden)] pub source_a11y_replacements: Vec<(u32, u32, String)>,
-    pub span_styles: Vec<crate::text::SpanStyle>,
     #[doc(hidden)] pub font_features: Vec<([u8; 4], u16)>,
     pub line_height_mode: crate::text::LineHeightMode,
     #[doc(hidden)] pub text_columns: crate::text::TextColumns,
@@ -116,7 +139,6 @@ impl std::ops::DerefMut for TextCold {
     #[doc(hidden)] pub inline_anchors: Vec<InlineAnchor>,
     pub trailing_last_line: Option<TrailingLastLine>,
     #[doc(hidden)] pub line_widgets: Vec<crate::text::LineWidgetRun>,
-    pub highlights: Vec<crate::text::TextHighlight>,
     #[doc(hidden)] pub line_fills: Vec<LineFill>,
     pub blocks: Vec<crate::edit::Block>,
     #[doc(hidden)] pub soft_breaks: Vec<u32>,
@@ -181,24 +203,49 @@ impl Empty for TextCold {
 
 impl Empty for TextRare {
     const EMPTY: &'static Self = &TextRare {
+        extra: Cold::NONE,
+        links: Vec::new(),
+        on_link: None,
+        on_link_secondary: None,
+        uncopied: Vec::new(),
+        no_wrap_ranges: Vec::new(),
+        span_styles: Vec::new(),
+        highlights: Vec::new(),
+    };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: std::rc::Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut std::rc::Rc<Self>) -> &mut Self {
+        std::rc::Rc::make_mut(rc)
+    }
+}
+
+impl Empty for TextExtra {
+    const EMPTY: &'static Self = &TextExtra {
         source: None, live: None, live_reflow: false,
         #[cfg(debug_assertions)]
         live_source: None,
-        positioned: None, links: Vec::new(), link_cursor: None, helps: Vec::new(),
-        on_link: None, on_link_secondary: None, on_link_hover: None, on_link_focus: None, on_hover_offset: None,
+        positioned: None, link_cursor: None, helps: Vec::new(),
+        on_link_hover: None, on_link_focus: None, on_hover_offset: None,
         advance_in: None, caret: None, caret_style: None, selection_style: None,
-        uncopied: Vec::new(), rings: Vec::new(),
+        rings: Vec::new(),
         hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),
         middle_truncate: None, middle_truncate_options: None, strikes: Vec::new(), double_strikes: Vec::new(),
         double_underlines: Vec::new(), overlines: Vec::new(), text_decorations: Vec::new(), span_boxes: Vec::new(),
-        no_wrap_ranges: Vec::new(), case_ranges: Vec::new(), concealed: Vec::new(),
+        case_ranges: Vec::new(), concealed: Vec::new(),
         replacements: Vec::new(), source_uncopied: Vec::new(),
         a11y_replacements: Vec::new(), source_a11y_replacements: Vec::new(),
-        span_styles: Vec::new(), font_features: Vec::new(),
+        font_features: Vec::new(),
         line_height_mode: crate::text::LineHeightMode::Relative,
         text_columns: crate::text::TextColumns::SINGLE,
         inline_boxes: Vec::new(), inline_anchors: Vec::new(),
-        trailing_last_line: None, line_widgets: Vec::new(), highlights: Vec::new(),
+        trailing_last_line: None, line_widgets: Vec::new(),
         line_fills: Vec::new(), blocks: Vec::new(), soft_breaks: Vec::new(),
         pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
@@ -224,17 +271,54 @@ impl Empty for TextRare {
 #[inline] fn cow_cap_bytes(c: &std::borrow::Cow<'_, str>) -> usize { match c { std::borrow::Cow::Owned(s) => s.capacity(), std::borrow::Cow::Borrowed(_) => 0 } }
 
 impl TextRare {
-    /// Retained heap bytes owned by this `TextRare` box (excluding the enclosing `Rc` header).
+    /// Retained heap bytes owned directly by this `TextRare` box (excluding its `Rc` header and
+    /// any `TextExtra` tail), used when callers deduplicate shared `Rc<TextExtra>` separately.
+    pub(crate) fn own_retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + vec_cap_bytes(&self.links)
+            + vec_cap_bytes(&self.uncopied)
+            + vec_cap_bytes(&self.no_wrap_ranges)
+            + vec_cap_bytes(&self.span_styles)
+            + vec_cap_bytes(&self.highlights);
+        for h in &self.highlights {
+            bytes = bytes.saturating_add(h.key.as_ref().map_or(0, crate::text::HighlightKey::heap_bytes));
+        }
+        for l in &self.links {
+            bytes = bytes.saturating_add(l.id.capacity())
+                .saturating_add(l.href.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.label.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.help.as_ref().map_or(0, String::capacity));
+        }
+        for s in &self.span_styles {
+            bytes = bytes.saturating_add(s.heap_bytes());
+        }
+        bytes
+    }
+
+    /// Retained heap bytes owned by this `TextRare` box and any populated `TextExtra` tail
+    /// (excluding `TextRare`'s enclosing `Rc` header, including `TextExtra`'s `Rc` header).
+    #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        let mut bytes = self.own_retained_bytes();
+        if let Some(ex) = self.extra.get() {
+            let rc_hdr = 2 * std::mem::size_of::<usize>();
+            bytes = bytes.saturating_add(rc_hdr).saturating_add(ex.retained_bytes());
+        }
+        bytes
+    }
+}
+
+impl TextExtra {
+    /// Retained heap bytes owned by this `TextExtra` box (excluding the enclosing `Rc` header).
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
-            + vec_cap_bytes(&self.links) + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.uncopied) + vec_cap_bytes(&self.rings)
+            + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.rings)
             + vec_cap_bytes(&self.line_layouts) + vec_cap_bytes(&self.strikes) + vec_cap_bytes(&self.double_strikes)
             + vec_cap_bytes(&self.double_underlines) + vec_cap_bytes(&self.overlines) + vec_cap_bytes(&self.text_decorations)
-            + vec_cap_bytes(&self.span_boxes) + vec_cap_bytes(&self.no_wrap_ranges) + vec_cap_bytes(&self.case_ranges)
+            + vec_cap_bytes(&self.span_boxes) + vec_cap_bytes(&self.case_ranges)
             + vec_cap_bytes(&self.concealed) + vec_cap_bytes(&self.replacements) + vec_cap_bytes(&self.source_uncopied)
-            + vec_cap_bytes(&self.a11y_replacements) + vec_cap_bytes(&self.source_a11y_replacements) + vec_cap_bytes(&self.span_styles)
+            + vec_cap_bytes(&self.a11y_replacements) + vec_cap_bytes(&self.source_a11y_replacements)
             + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
-            + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
+            + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.line_fills)
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
             + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows)
             + self.middle_truncate.as_ref().map_or(0, |m| cow_cap_bytes(&m.ellipsis))
@@ -250,18 +334,10 @@ impl TextRare {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }
         for h in &self.helps { bytes = bytes.saturating_add(h.text.capacity()); }
-        for h in &self.highlights { bytes = bytes.saturating_add(h.key.as_ref().map_or(0, crate::text::HighlightKey::heap_bytes)); }
-        for l in &self.links {
-            bytes = bytes.saturating_add(l.id.capacity())
-                .saturating_add(l.href.as_ref().map_or(0, String::capacity))
-                .saturating_add(l.label.as_ref().map_or(0, String::capacity))
-                .saturating_add(l.help.as_ref().map_or(0, String::capacity));
-        }
         for (_, _, s) in self.replacements.iter().chain(&self.a11y_replacements).chain(&self.source_a11y_replacements) {
             bytes = bytes.saturating_add(s.capacity());
         }
         for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
-        for s in &self.span_styles { bytes = bytes.saturating_add(s.heap_bytes()); }
         for extra in &self.grid_cell_extras {
             bytes = bytes
                 .saturating_add(vec_cap_bytes(&extra.spans))
@@ -273,8 +349,8 @@ impl TextRare {
 
 impl TextSpec {
     /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc`
-    /// header), deduplicating shared `TextCold`, `TextRare`, and `copy_prefix` `Rc` boxes via
-    /// `seen` only when `strong_count() > 1`.
+    /// header), deduplicating shared `TextCold`, `TextRare`, `TextExtra`, and `copy_prefix` `Rc`
+    /// boxes via `seen` only when `strong_count() > 1`.
     #[doc(hidden)] pub fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>()
@@ -293,9 +369,99 @@ impl TextSpec {
             if let Some(tr) = tc.rare.get()
                 && (tc.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(tr).addr()))
             {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.retained_bytes());
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.own_retained_bytes());
+                if let Some(ex) = tr.extra.get()
+                    && (tr.extra.strong_count() == 1 || seen.insert(std::ptr::from_ref(ex).addr()))
+                {
+                    bytes = bytes.saturating_add(rc_hdr).saturating_add(ex.retained_bytes());
+                }
             }
         }
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::el::{TextStr, text};
+    use crate::text::{SpanStyle, TextHighlight};
+
+    #[test]
+    fn text_rare_tiers_keep_inline_code_and_links_out_of_text_extra() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+            assert!(std::mem::size_of::<TextCold>() <= 96);
+            assert!(std::mem::size_of::<TextRare>() <= 160);
+            assert_eq!(std::mem::size_of::<Cold<TextExtra>>(), 8);
+        }
+        assert!(std::mem::size_of::<TextRare>() < std::mem::size_of::<TextExtra>());
+        assert!(Cold::<TextRare>::NONE.is_empty());
+        assert!(Cold::<TextExtra>::NONE.is_empty());
+        assert!(TextRare::EMPTY.extra.is_empty());
+
+        let plain = TextSpec::new(TextStr::from_static("hello world"));
+        assert!(plain.cold.is_empty());
+        assert!(plain.cold.live.is_none());
+        assert!(plain.cold.strikes.is_empty());
+        assert!(plain.cold.grid_cell_extras.is_empty());
+        assert!(plain.cold.is_empty(), "reading TextExtra fields must not allocate");
+
+        let mut inline = text("hello")
+            .uncopied(0..1)
+            .span_style(SpanStyle::new(0, 1).letter_spacing(0.5))
+            .no_wrap_range(0..1)
+            .text_highlight(TextHighlight::new(0..1, Color::WHITE))
+            .link(Link::new(0..1, "https://example.com"))
+            .on_link(|_: &mut (), _, _| {})
+            .on_link_secondary(|_: &mut (), _, _, _| {});
+        inline.clear_text_shadows();
+        inline.set_text_gradient(None);
+        inline.set_text_path(None);
+
+        let mut spec = (**inline.text.as_ref().unwrap()).clone();
+        assert!(!spec.cold.rare.is_empty());
+        assert!(spec.cold.rare.extra.is_empty(), "inline-code/highlight/link writes must keep TextExtra empty");
+
+        spec.remap_byte_ranges(|s, e| (s, e), |p| p);
+        assert!(spec.cold.rare.extra.is_empty(), "remap_byte_ranges must not allocate TextExtra");
+
+        spec.cold.get_mut_if_some().unwrap().clear_content_ranges(false);
+        assert!(spec.cold.rare.extra.is_empty(), "clear_content_ranges must not allocate TextExtra");
+
+        let mut redacted = spec.clone();
+        redacted.redacted = true;
+        redacted.apply_case();
+        redacted.conceal();
+        assert!(redacted.cold.rare.extra.is_empty(), "redacted apply_case/conceal must not allocate TextExtra");
+        drop(redacted);
+
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut seen = rune_core::HashSet::default();
+        let rare_only_bytes = spec.retained_bytes(&mut seen);
+
+        spec.cold.line_fills.push(LineFill::new(0, 1).bg(Color::WHITE));
+        assert!(!spec.cold.rare.extra.is_empty(), "line_fills must allocate TextExtra");
+
+        // CoW-clone `TextRare` while keeping the underlying `Rc<TextExtra>` shared.
+        let mut shared_extra = spec.clone();
+        shared_extra.cold.uncopied.push((1, 2));
+        assert_eq!(spec.cold.rare.strong_count(), 1);
+        assert_eq!(spec.cold.rare.extra.strong_count(), 2);
+
+        let mut seen = rune_core::HashSet::default();
+        let with_extra_bytes = spec.retained_bytes(&mut seen);
+        assert!(with_extra_bytes >= rare_only_bytes + rc_hdr + std::mem::size_of::<TextExtra>());
+        let second_bytes = shared_extra.retained_bytes(&mut seen);
+        let expected_second = std::mem::size_of::<TextSpec>()
+            + rc_hdr
+            + std::mem::size_of::<TextCold>()
+            + rc_hdr
+            + shared_extra.cold.rare.own_retained_bytes();
+        assert_eq!(
+            second_bytes, expected_second,
+            "shared Rc<TextExtra> must be deduplicated across CoW-cloned TextRare boxes",
+        );
     }
 }

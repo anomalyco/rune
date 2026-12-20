@@ -75,7 +75,7 @@ impl std::fmt::Debug for GridCell {
 }
 
 /// Optional spans and styled line decorations attached to a pinned [`GridCell`], stored
-/// out-of-line in [`GridRow::line`]'s cold text storage (`TextRare`) so [`GridRow`] and
+/// out-of-line in [`GridRow::line`]'s cold text storage (`TextExtra`) so [`GridRow`] and
 /// [`GridCell`] keep their exact layouts and plain rows/cells allocate nothing.
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct GridCellExtra {

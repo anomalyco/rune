@@ -81,14 +81,49 @@ impl SealFlags {
     #[doc(hidden)] pub max_sub: usize,
 }
 
-fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
-    let link_closures = usize::from(tr.on_link.is_some())
-        + usize::from(tr.on_link_secondary.is_some())
-        + usize::from(tr.on_link_hover.is_some())
-        + usize::from(tr.on_link_focus.is_some())
-        + usize::from(tr.on_hover_offset.is_some());
-    tr.retained_bytes()
+#[inline]
+fn may_share_text_extra(
+    ts: &crate::cold::SharedBox<crate::el::TextSpec>,
+    tc: &crate::el::TextCold,
+    tr: &crate::el::TextRare,
+) -> bool {
+    tr.extra.strong_count() > 1
+        || tc.rare.strong_count() > 1
+        || ts.cold.strong_count() > 1
+        || ts.strong_count() > 1
+}
+
+fn text_extra_heap_bytes(ex: &crate::el::TextExtra) -> usize {
+    let link_closures = usize::from(ex.on_link_hover.is_some())
+        + usize::from(ex.on_link_focus.is_some())
+        + usize::from(ex.on_hover_offset.is_some());
+    (2 * std::mem::size_of::<usize>())
+        .saturating_add(ex.retained_bytes())
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
+}
+
+fn text_rare_heap_bytes(
+    tr: &crate::el::TextRare,
+    may_share_extra: bool,
+    text_extra_seen: &mut rune_core::HashMap<usize, usize>,
+) -> usize {
+    let link_closures =
+        usize::from(tr.on_link.is_some()) + usize::from(tr.on_link_secondary.is_some());
+    let mut bytes = tr
+        .own_retained_bytes()
+        .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES));
+    if let Some(ex) = tr.extra.get() {
+        if may_share_extra {
+            // Defer shared tails until `Built::new` sums `text_extra_seen` so a later wrapped or
+            // nested memo overwriting the entry with `0` cancels the charge regardless of order.
+            text_extra_seen
+                .entry(std::ptr::from_ref(ex).addr())
+                .or_insert_with(|| text_extra_heap_bytes(ex));
+        } else {
+            bytes = bytes.saturating_add(text_extra_heap_bytes(ex));
+        }
+    }
+    bytes
 }
 
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
@@ -225,13 +260,17 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
 /// or `Built`) and skips root allocations shared by pointer identity with an inner memo
 /// placeholder (`shared_root` or `el.cold.memo_ref()`) so totals across `MemoCache::entries` never
 /// double-count; nested `Built::max_subtree_bytes` propagates upward so enclosing cold parents
-/// of an oversized memo drop alongside it.
+/// of an oversized memo drop alongside it. `text_extra_seen` deduplicates potentially shared
+/// `Rc<TextExtra>` tails order-independently (`addr -> charged_bytes`, overwritten with `0` when
+/// owned by a wrapped or nested inner memo); callers sum its values once after sealing the whole
+/// `Built`. Uniquely owned `TextExtra` tails are charged directly without touching `text_extra_seen`.
 #[doc(hidden)] pub fn seal_memo_el(
     el: &mut El,
     scale: f32,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
+    text_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     if el.cold.input.is_none()
@@ -295,7 +334,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
                     p.portals.shrink_to_fit();
                 }
                 for entry in &mut p.portals {
-                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen);
+                    let ps = seal_memo_el(&mut entry.content, scale, None, hashes, closure_seen, text_extra_seen);
                     flags = flags.union(ps.flags.intersect(SealFlags::PORTAL_PROPAGATE));
                     portal_bytes = portal_bytes.saturating_add(ps.own_bytes);
                     closure_extra = closure_extra.saturating_add(ps.closure_extra);
@@ -327,7 +366,17 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
         flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
         flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
     }
-    if let Some(t) = el.text.as_deref() {
+    if let Some(st) = shared.and_then(|r| r.text.as_ref())
+        && let Some(stc) = st.cold.get()
+        && let Some(str_rare) = stc.rare.get()
+        && let Some(sex) = str_rare.extra.get()
+        && may_share_text_extra(st, stc, str_rare)
+    {
+        // Mark wrapped/nested-memo tails as `0` so sibling order cannot double-count or double-refund.
+        text_extra_seen.insert(std::ptr::from_ref(sex).addr(), 0);
+    }
+    if let Some(ts) = el.text.as_ref() {
+        let t = &**ts;
         if t.redacted {
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
@@ -337,7 +386,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
             flags.insert_if(SealFlags::HAS_PIXELS, true);
         }
         let text_shared = shared.is_some_and(|r| {
-            matches!((&el.text, &r.text), (Some(a), Some(b)) if crate::cold::SharedBox::ptr_eq(a, b))
+            r.text.as_ref().is_some_and(|st| crate::cold::SharedBox::ptr_eq(ts, st))
         });
         if !text_shared {
             bytes = bytes
@@ -350,7 +399,12 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
                     bytes = bytes.saturating_add(prefix.len());
                 }
                 if let Some(tr) = tc.rare.get() {
-                    bytes = bytes.saturating_add(text_rare_heap_bytes(tr));
+                    let may_share = tr.extra.get().is_some() && may_share_text_extra(ts, tc, tr);
+                    bytes = bytes.saturating_add(text_rare_heap_bytes(
+                        tr,
+                        may_share,
+                        text_extra_seen,
+                    ));
                 }
             }
         }
@@ -470,7 +524,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
     }
 
     for child in &mut el.children {
-        let cs = seal_memo_el(child, scale, None, hashes, closure_seen);
+        let cs = seal_memo_el(child, scale, None, hashes, closure_seen, text_extra_seen);
         flags = flags.union(cs.flags);
         bytes = bytes.saturating_add(cs.own_bytes);
         closure_extra = closure_extra.saturating_add(cs.closure_extra);
@@ -482,5 +536,162 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
         own_bytes: bytes,
         closure_extra,
         max_sub,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::el::{LineFill, TextCold, TextExtra, TextRare, col, text};
+
+    #[test]
+    fn seal_memo_deduplicates_shared_text_extra_across_siblings_and_wrappers() {
+        let make_base = || {
+            let mut t = text("hello world");
+            for _ in 0..32u32 {
+                t = t.line_fill(LineFill::new(0, 5).bg(crate::Color::WHITE));
+            }
+            t.text_help(0..5, "x".repeat(4096))
+                .on_link_hover(|_: &mut (), _, _, _| {})
+        };
+        let base = make_base();
+        let expected_extra = 2 * std::mem::size_of::<usize>()
+            + base
+                .text
+                .as_deref()
+                .unwrap()
+                .cold
+                .rare
+                .extra
+                .get()
+                .unwrap()
+                .retained_bytes()
+            + CLOSURE_BOX_BYTES;
+        assert!(expected_extra > 4096 + std::mem::size_of::<TextExtra>());
+
+        let a_shared = base.clone().key("a").uncopied(0..1);
+        let b_shared = base.key("b").uncopied(2..3);
+        assert_eq!(a_shared.text.as_deref().unwrap().cold.rare.strong_count(), 1);
+        assert_eq!(a_shared.text.as_deref().unwrap().cold.rare.extra.strong_count(), 2);
+        let (shared_built, _) =
+            super::super::Built::new(col().child(a_shared).child(b_shared), 1.0, false, None);
+
+        let a_distinct = make_base().key("a").uncopied(0..1);
+        let b_distinct = make_base().key("b").uncopied(2..3);
+        let (distinct_built, _) =
+            super::super::Built::new(col().child(a_distinct).child(b_distinct), 1.0, false, None);
+
+        assert_eq!(
+            distinct_built.own_bytes - shared_built.own_bytes,
+            expected_extra,
+            "two siblings sharing Rc<TextExtra> must charge TextExtra once, not twice",
+        );
+
+        let inner_root = make_base();
+        let mut outer_root = inner_root.clone().uncopied(0..1);
+        let mut hashes = Vec::new();
+        let mut seen = rune_core::HashSet::default();
+        let mut extra_seen = rune_core::HashMap::default();
+        let wrapped_seal = seal_memo_el(
+            &mut outer_root,
+            1.0,
+            Some(&inner_root),
+            &mut hashes,
+            &mut seen,
+            &mut extra_seen,
+        );
+        assert_eq!(extra_seen.values().copied().sum::<usize>(), 0);
+        let mut unshared_outer = make_base().uncopied(0..1);
+        let mut hashes = Vec::new();
+        let mut seen = rune_core::HashSet::default();
+        let mut extra_seen = rune_core::HashMap::default();
+        let unshared_seal = seal_memo_el(
+            &mut unshared_outer,
+            1.0,
+            None,
+            &mut hashes,
+            &mut seen,
+            &mut extra_seen,
+        );
+        assert_eq!(
+            unshared_seal.own_bytes - wrapped_seal.own_bytes,
+            expected_extra,
+            "wrapped memo sharing Rc<TextExtra> must skip counting TextExtra",
+        );
+        assert!(
+            wrapped_seal.own_bytes
+                >= std::mem::size_of::<TextCold>() + std::mem::size_of::<TextRare>()
+        );
+
+        // Sibling ordering against a nested inner memo placeholder must not affect `own_bytes`,
+        // and multiple inner memos referencing the same `Rc<TextExtra>` must not double-subtract.
+        let (inner_built, _) = super::super::Built::new(make_base(), 1.0, false, None);
+        let (clone_first, _) = super::super::Built::new(
+            col()
+                .child(inner_built.root.clone().key("c").uncopied(0..1))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m")))),
+            1.0,
+            false,
+            None,
+        );
+        let (memo_first, _) = super::super::Built::new(
+            col()
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m"))))
+                .child(inner_built.root.clone().key("c").uncopied(0..1)),
+            1.0,
+            false,
+            None,
+        );
+        let (distinct_sib, _) = super::super::Built::new(
+            col()
+                .child(make_base().key("c").uncopied(0..1))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m")))),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(
+            clone_first.own_bytes, memo_first.own_bytes,
+            "sibling order between CoW-cloned text and nested memo must match exactly",
+        );
+        assert_eq!(
+            distinct_sib.own_bytes - clone_first.own_bytes,
+            expected_extra,
+            "nested memo must suppress charging shared TextExtra on preceding sibling",
+        );
+        let (two_memos, _) = super::super::Built::new(
+            col()
+                .child(inner_built.root.clone().key("c").uncopied(0..1))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m1"))))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m2")))),
+            1.0,
+            false,
+            None,
+        );
+        let (two_memos_distinct, _) = super::super::Built::new(
+            col()
+                .child(make_base().key("c").uncopied(0..1))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m1"))))
+                .child(inner_built.placeholder(Some(std::rc::Rc::from("m2")))),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(
+            two_memos_distinct.own_bytes - two_memos.own_bytes,
+            expected_extra,
+            "two inner memos referencing the same TextExtra must not double-subtract",
+        );
+
+        // Unique TextExtra leaves `text_extra_seen` unallocated (zero map overhead).
+        let mut unique = make_base();
+        let mut hashes = Vec::new();
+        let mut seen = rune_core::HashSet::default();
+        let mut extra_seen = rune_core::HashMap::default();
+        let unique_seal =
+            seal_memo_el(&mut unique, 1.0, None, &mut hashes, &mut seen, &mut extra_seen);
+        assert!(unique_seal.own_bytes >= expected_extra);
+        assert_eq!(seen.capacity(), 0);
+        assert_eq!(extra_seen.capacity(), 0);
     }
 }
