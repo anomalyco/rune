@@ -867,3 +867,64 @@ fn pretagged_range_skips_matching_glyphs_and_falls_back_on_mismatch_or_spill() {
     core.paint.spatial.clear();
     assert_eq!(core.paint.spatial.pretagged, (0, 0..0));
 }
+
+#[test]
+fn drag_preview_and_carry_paint_ignore_stale_spatial_scope() {
+    use rune_paint::Kind;
+    use crate::app_drag::reset_global_for_test;
+    use crate::runtime::paint_ext::PaintBuildDragPreviewPaintCarryCoreExt as _;
+    use crate::text;
+    struct DragReset;
+    impl Drop for DragReset { fn drop(&mut self) { reset_global_for_test(); } }
+    reset_global_for_test();
+    let _reset = DragReset;
+
+    // Scrollport is the last child so the final visited node sits inside sid != 0 when build() exits.
+    let mut rt = with_spatial_nodes_enabled(true, || {
+        let mut r = Runtime::new((), |_: &(), _: &mut Cx<()>| -> El {
+            let drag = el()
+                .key("drag-src").size(120.0, 28.0).shrink_by(0.0).fill(palette(0))
+                .drag_payload(7u32).drag_threshold(4.0)
+                .child(text("Drag").color(Color::WHITE));
+            col().size(200.0, 140.0).child(drag).child(
+                col().key("sc").size(160.0, 50.0).shrink_by(0.0).scroll(ScrollSpec::default())
+                    .child(el().key("leaf").size(120.0, 120.0).shrink_by(0.0).fill(palette(1))),
+            )
+        }, (200.0, 140.0), Env::new(true, 1.0));
+        r.frame(0.0); r.frame(1.0 / 60.0); r
+    });
+    assert!(rt.core().paint.spatial.entries.len() >= 2);
+    assert!(rt.core().paint.spatial.active_stack.is_empty());
+    assert_eq!(rt.core().paint.spatial.pretagged, (0, 0..0));
+    let base_glyphs = rt.core().instances.iter().filter(|q| q.kind() == Some(Kind::Glyph)).count();
+
+    // PaintCarry isolates active_stack and pretagged across nested passes and restores them on drop.
+    let sc_idx = rt.core().paint.spatial.entries[1].node_idx;
+    rt.core_mut().paint.spatial.active_stack.push((sc_idx, 1));
+    rt.core_mut().paint.spatial.pretagged = (1, 0..2);
+    {
+        let mut carry = rt.core_mut().carry_paint(true);
+        assert!(carry.paint.spatial.active_stack.is_empty() && carry.paint.spatial.pretagged == (0, 0..0));
+        carry.paint.spatial.active_stack.push((sc_idx, 2));
+        carry.paint.spatial.pretagged = (2, 1..3);
+    }
+    assert_eq!(rt.core().paint.spatial.active_stack, vec![(sc_idx, 1)]);
+    assert_eq!(rt.core().paint.spatial.pretagged, (1, 0..2));
+
+    // finish_spatial_frame clears both active_stack and pretagged.
+    rt.core_mut().finish_spatial_frame(1.0, [0.0, 0.0, 200.0, 140.0], false);
+    assert!(rt.core().paint.spatial.active_stack.is_empty() && rt.core().paint.spatial.pretagged == (0, 0..0));
+
+    // Active drag preview rendered in finish_paint_frame must keep all preview glyphs at spatial_id == 0.
+    with_spatial_nodes_enabled(true, || {
+        rt.pointer_down(20.0, 14.0);
+        rt.pointer_move(80.0, 60.0);
+        rt.frame(2.0 / 60.0);
+    });
+    assert!(rt.is_app_dragging() && rt.app_drag_preview_rect().is_some());
+    assert!(rt.core().paint.spatial.active_stack.is_empty() && rt.core().paint.spatial.pretagged == (0, 0..0));
+    let glyphs: Vec<_> = rt.core().instances.iter().filter(|q| q.kind() == Some(Kind::Glyph)).collect();
+    assert!(glyphs.len() > base_glyphs || !cfg!(feature = "embedded-fonts"), "expected drag-preview glyphs");
+    assert!(glyphs.iter().all(|q| q.spatial_id() == 0), "drag-preview glyphs leaked spatial_id: {:?}", glyphs.iter().map(|q| q.spatial_id()).collect::<Vec<_>>());
+    rt.pointer_up(80.0, 60.0);
+}

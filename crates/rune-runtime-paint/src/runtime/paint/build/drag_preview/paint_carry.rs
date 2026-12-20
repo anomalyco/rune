@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::cache_layer::AnotherFrame;
@@ -90,6 +90,8 @@ struct SavedFast {
     offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     unturned_drawn: Vec<([f32; 4], [f32; 4])>,
     self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    spatial_active_stack: Vec<(usize, u16)>,
+    spatial_pretagged: (u16, Range<usize>),
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     pixel_probes: Option<Box<dyn crate::runtime::paint::state::PaintEngineSlot>>,
 }
@@ -172,6 +174,8 @@ impl Drop for PaintCarry<'_> {
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
+        paint.spatial.active_stack = std::mem::take(&mut self.spatial_active_stack);
+        paint.spatial.pretagged = std::mem::take(&mut self.spatial_pretagged);
         if let Some(saved) = self.saved_keep.take() {
             let k = paint.keep.or_insert();
             k.recording = saved.recording;
@@ -302,6 +306,8 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),
             unturned_drawn: std::mem::take(&mut self.paint.unturned_drawn),
             self_origin_delta: std::mem::take(&mut self.paint.self_origin_delta),
+            spatial_active_stack: std::mem::take(&mut self.paint.spatial.active_stack),
+            spatial_pretagged: std::mem::take(&mut self.paint.spatial.pretagged),
             #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
             pixel_probes: std::mem::take(&mut self.paint.pixel_probes),
             core: self,
