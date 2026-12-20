@@ -265,7 +265,7 @@ fn finish_exit_slots(
                                     .child_exit
                                     .as_deref()
                                     .copied()
-                                    .or_else(|| old.transition.as_deref().copied())
+                                    .or_else(|| old.transition())
                                     .unwrap_or_else(Transition::opacity);
                                 Anim::from(t.springs.enter)
                             },
@@ -286,7 +286,7 @@ fn finish_exit_slots(
                                         .child_exit
                                         .as_deref()
                                         .copied()
-                                        .or_else(|| old.transition.as_deref().copied())
+                                        .or_else(|| old.transition())
                                         .unwrap_or_else(Transition::opacity);
                                     Anim::from(t.springs.enter)
                                 },

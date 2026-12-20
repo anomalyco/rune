@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune_motion::{Anim, Spring, Transition};
+use rune_motion::{Anim, Effect, Reveal, Spring, SpringPair, Transition, Vec2};
 
 use crate::cold::{Cold, Empty};
 use crate::el::visuals::slot::{
@@ -233,11 +233,164 @@ const MAX_EL_COLD_POOL_LEN: usize = 1_024;
 /// idle `rest()`).
 const MAX_EL_COLD_SLOT_POOL_LEN: usize = 512;
 
+const SHARED_TRANSITION_COUNT: usize = 3;
+
+struct SharedTransitionCache {
+    slots: [Option<Rc<ElColdSlotInner>>; SHARED_TRANSITION_COUNT],
+    hook_registered: bool,
+}
+
+impl SharedTransitionCache {
+    const fn new() -> Self {
+        Self { slots: [None, None, None], hook_registered: false }
+    }
+}
+
 rune_core::tls::thread_local! {
     static EL_COLD_POOL: RefCell<ColdRcPool<ElCold>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static EL_COLD_SLOT_POOL: RefCell<ColdRcPool<ElColdSlotInner>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static SHARED_TRANSITION_CACHE: RefCell<SharedTransitionCache> =
+        const { RefCell::new(SharedTransitionCache::new()) };
+}
+
+#[inline]
+const fn effect_eq_bits(a: &Effect, b: &Effect) -> bool {
+    let Effect {
+        opacity: ao,
+        scale: as_,
+        anchor: Vec2 { x: aax, y: aay },
+        offset: Vec2 { x: aox, y: aoy },
+        offset_fraction: Vec2 { x: afx, y: afy },
+        blur: ab,
+        reveal: ar,
+        small_scale: ass,
+        draw: ad,
+        opacity_window: (aw0, aw1),
+    } = *a;
+    let Effect {
+        opacity: bo,
+        scale: bs,
+        anchor: Vec2 { x: bax, y: bay },
+        offset: Vec2 { x: box_, y: boy },
+        offset_fraction: Vec2 { x: bfx, y: bfy },
+        blur: bb,
+        reveal: br,
+        small_scale: bss,
+        draw: bd,
+        opacity_window: (bw0, bw1),
+    } = *b;
+    let reveal_eq = match (ar, br) {
+        (None, None) => true,
+        (Some(Reveal { edge: ae, feather: af }), Some(Reveal { edge: be, feather: bf })) => {
+            (ae as u8) == (be as u8) && af.to_bits() == bf.to_bits()
+        }
+        _ => false,
+    };
+    ao.to_bits() == bo.to_bits()
+        && as_.to_bits() == bs.to_bits()
+        && aax.to_bits() == bax.to_bits()
+        && aay.to_bits() == bay.to_bits()
+        && aox.to_bits() == box_.to_bits()
+        && aoy.to_bits() == boy.to_bits()
+        && afx.to_bits() == bfx.to_bits()
+        && afy.to_bits() == bfy.to_bits()
+        && ab.to_bits() == bb.to_bits()
+        && reveal_eq
+        && ass == bss
+        && ad.to_bits() == bd.to_bits()
+        && aw0.to_bits() == bw0.to_bits()
+        && aw1.to_bits() == bw1.to_bits()
+}
+
+#[inline]
+fn transition_preset_index(t: &Transition) -> Option<usize> {
+    ElColdSlot::transition_preset_tag(t).checked_sub(1).map(usize::from)
+}
+
+fn clear_shared_transition_slots() {
+    let drained = SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.try_borrow_mut().ok()?;
+            Some(std::mem::take(&mut cache.slots))
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+#[cold]
+#[inline(never)]
+fn register_shared_transition_hook_cold() {
+    rune_core::rest_hooks::register_thread_rest_hook(clear_shared_transition_slots);
+}
+
+#[cold]
+#[inline(never)]
+fn build_shared_transition_slot(idx: usize) -> Rc<ElColdSlotInner> {
+    let t = match idx {
+        0 => Transition::none(),
+        1 => Transition::identity(),
+        _ => Transition::opacity(),
+    };
+    let mut cold = ElCold::EMPTY.clone();
+    cold.rare.transition = Some(Box::new(t));
+    Rc::new(ElColdSlotInner::Cold(cold))
+}
+
+fn shared_transition_slot(idx: usize) -> Option<Rc<ElColdSlotInner>> {
+    let existing = SHARED_TRANSITION_CACHE
+        .try_with(|cell| cell.try_borrow().ok()?.slots[idx].as_ref().map(Rc::clone))
+        .ok()
+        .flatten();
+    if existing.is_some() {
+        return existing;
+    }
+    let built = build_shared_transition_slot(idx);
+    let mut need_hook = false;
+    let mut installed = None;
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if !cache.hook_registered {
+                    cache.hook_registered = true;
+                    need_hook = true;
+                }
+                let entry = cache.slots[idx].get_or_insert_with(|| Rc::clone(&built));
+                installed = Some(Rc::clone(entry));
+            }
+        })
+        .ok();
+    if need_hook {
+        register_shared_transition_hook_cold();
+    }
+    installed
+}
+
+fn is_shared_transition_slot(rc: &Rc<ElColdSlotInner>) -> bool {
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|cache| {
+                cache.slots.iter().any(|s| s.as_ref().is_some_and(|e| Rc::ptr_eq(e, rc)))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn is_shared_transition_rare(rare: &Cold<ElRare>) -> bool {
+    SHARED_TRANSITION_CACHE
+        .try_with(|cell| {
+            cell.try_borrow().is_ok_and(|cache| {
+                cache.slots.iter().any(|s| {
+                    matches!(
+                        s.as_deref(),
+                        Some(ElColdSlotInner::Cold(c)) if Cold::ptr_eq(&c.rare, rare)
+                    )
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn clear_el_cold_pool() {
@@ -499,6 +652,93 @@ impl ElColdSlot {
     #[inline(always)]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.get().is_none()
+    }
+
+    /// Bit-exact equality for [`Transition`], matching `rune-motion`'s `TransitionKey` so signed
+    /// zero (`-0.0` vs `0.0`) and `NaN` payloads never collapse into canonical presets or skip
+    /// overwrites. Every field is destructured exhaustively so new fields cannot be skipped.
+    #[inline]
+    #[doc(hidden)] pub const fn transition_eq_bits(a: &Transition, b: &Transition) -> bool {
+        let Transition {
+            insertion: ai,
+            removal: ar,
+            pop_layout: ap,
+            springs: SpringPair {
+                enter: Spring { duration: aed, bounce: aeb },
+                exit: Spring { duration: axd, bounce: axb },
+            },
+        } = *a;
+        let Transition {
+            insertion: bi,
+            removal: br,
+            pop_layout: bp,
+            springs: SpringPair {
+                enter: Spring { duration: bed, bounce: beb },
+                exit: Spring { duration: bxd, bounce: bxb },
+            },
+        } = *b;
+        effect_eq_bits(&ai, &bi)
+            && effect_eq_bits(&ar, &br)
+            && ap == bp
+            && aed.to_bits() == bed.to_bits()
+            && aeb.to_bits() == beb.to_bits()
+            && axd.to_bits() == bxd.to_bits()
+            && axb.to_bits() == bxb.to_bits()
+    }
+
+    /// Returns `1` (`none`), `2` (`identity`), `3` (`opacity`), or `0` (custom) using bit-exact
+    /// [`Self::transition_eq_bits`] comparison.
+    #[inline]
+    #[doc(hidden)] pub fn transition_preset_tag(t: &Transition) -> u8 {
+        if Self::transition_eq_bits(t, &Transition::none()) {
+            1
+        } else if Self::transition_eq_bits(t, &Transition::identity()) {
+            2
+        } else if Self::transition_eq_bits(t, &Transition::opacity()) {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// Stores `t`, sharing a per-thread singleton slot/rare payload for the zero-argument presets
+    /// (`Transition::none`, `Transition::identity`, `Transition::opacity`) so repeated builders
+    /// allocate `0 B` after warmup while preserving exact `ElCold`/`ElRare` visibility.
+    #[inline]
+    #[doc(hidden)] pub fn set_transition(&mut self, t: Transition) {
+        if self
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.transition.as_deref())
+            .is_some_and(|cur| Self::transition_eq_bits(cur, &t))
+        {
+            return;
+        }
+        if let Some(idx) = transition_preset_index(&t) {
+            self.set_shared_transition_preset(idx, t);
+            return;
+        }
+        self.get_mut().transition = Some(Box::new(t));
+    }
+
+    #[inline(never)]
+    fn set_shared_transition_preset(&mut self, idx: usize, t: Transition) {
+        let Some(shared) = shared_transition_slot(idx) else {
+            self.get_mut().transition = Some(Box::new(t));
+            return;
+        };
+        if self.0.as_ref().is_none_or(is_shared_transition_slot) {
+            self.0 = Some(shared);
+            return;
+        }
+        let c = self.get_mut();
+        if (c.rare.is_empty() || is_shared_transition_rare(&c.rare))
+            && let ElColdSlotInner::Cold(sc) = shared.as_ref()
+        {
+            c.rare = sc.rare.clone();
+            return;
+        }
+        c.transition = Some(Box::new(t));
     }
 
     #[inline] pub(crate) fn is_secure_cold(&self) -> bool { self.get().is_some_and(ElCold::is_secure) }
@@ -1256,5 +1496,81 @@ mod pool_tests {
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0));
         assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+    }
+
+    #[test]
+    fn shared_transition_presets_reuse_slots_and_drain_on_rest() {
+        clear_el_cold_slot_pool();
+        clear_shared_transition_slots();
+
+        for preset in [Transition::none(), Transition::identity(), Transition::opacity()] {
+            let mut a = ElColdSlot::NONE;
+            let mut b = ElColdSlot::NONE;
+            a.set_transition(preset);
+            b.set_transition(preset);
+            assert!(ElColdSlot::cold_ptr_eq(&a, &b));
+            assert_eq!(a.transition.as_deref(), Some(&preset));
+
+            // CoW-mutating `ElCold` keeps the shared `ElRare` singleton intact.
+            a.get_mut().help_cut = true;
+            assert!(!ElColdSlot::cold_ptr_eq(&a, &b));
+            assert!(Cold::ptr_eq(&a.rare, &b.rare));
+            assert!(!b.help_cut);
+
+            // Setting a preset on an existing `ElCold` with empty `rare` shares `ElRare`.
+            let mut c = ElColdSlot::NONE;
+            c.get_mut().help_open = true;
+            c.set_transition(preset);
+            assert!(Cold::ptr_eq(&c.rare, &b.rare));
+        }
+
+        // Swapping presets on a bare slot stays on the shared singleton and never populates the pool.
+        clear_el_cold_slot_pool();
+        let mut s = ElColdSlot::NONE;
+        s.set_transition(Transition::none());
+        let none_slot = s.clone();
+        s.set_transition(Transition::identity());
+        assert!(!ElColdSlot::cold_ptr_eq(&s, &none_slot));
+        assert_eq!(s.transition.as_deref(), Some(&Transition::identity()));
+        drop(none_slot);
+        drop(s);
+
+        // Shared singletons never enter `EL_COLD_SLOT_POOL` while cached.
+        assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL).0, 0);
+
+        // Signed zero (`-0.0`) must not match canonical `identity` or be skipped on overwrite.
+        let neg_zero = Transition::offset(-0.0, 0.0);
+        assert_eq!(neg_zero, Transition::identity());
+        assert_eq!(ElColdSlot::transition_preset_tag(&neg_zero), 0);
+        assert_eq!(ElColdSlot::transition_preset_tag(&Transition::offset(f32::NAN, 0.0)), 0);
+        let mut ident = ElColdSlot::NONE;
+        ident.set_transition(Transition::identity());
+        let mut neg = ElColdSlot::NONE;
+        neg.set_transition(neg_zero);
+        assert!(!ElColdSlot::cold_ptr_eq(&ident, &neg));
+        assert_eq!(neg.transition.as_deref().unwrap().insertion.offset.x.to_bits(), (-0.0f32).to_bits());
+        let mut overwrite = ident.clone();
+        overwrite.set_transition(neg_zero);
+        assert!(!ElColdSlot::cold_ptr_eq(&ident, &overwrite));
+        assert_eq!(overwrite.transition.as_deref().unwrap().insertion.offset.x.to_bits(), (-0.0f32).to_bits());
+        assert_eq!(ident.transition.as_deref().unwrap().insertion.offset.x.to_bits(), 0.0f32.to_bits());
+        overwrite.set_transition(Transition::identity());
+        assert_eq!(overwrite.transition.as_deref().unwrap().insertion.offset.x.to_bits(), 0.0f32.to_bits());
+
+        // Overwriting a preset with a custom transition detaches from the shared singleton.
+        let mut custom = ElColdSlot::NONE;
+        custom.set_transition(Transition::none());
+        let shared_none = custom.clone();
+        custom.set_transition(Transition::scale(0.9));
+        assert!(!ElColdSlot::cold_ptr_eq(&custom, &shared_none));
+        assert_eq!(custom.transition.as_deref(), Some(&Transition::scale(0.9)));
+        assert_eq!(shared_none.transition.as_deref(), Some(&Transition::none()));
+
+        drop((ident, neg, overwrite, custom, shared_none));
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        let live_slots = SHARED_TRANSITION_CACHE
+            .try_with(|cell| cell.borrow().slots.iter().filter(|s| s.is_some()).count())
+            .unwrap();
+        assert_eq!(live_slots, 0, "rest hooks must drain shared transition singletons");
     }
 }

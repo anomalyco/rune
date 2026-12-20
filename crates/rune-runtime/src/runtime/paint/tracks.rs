@@ -565,8 +565,9 @@ impl LiveColors {
         return false;
     }
     let plain_cold = |nd: &Node| {
-        nd.cold.get().is_none_or(|c| {
-            c.transition.is_none()
+        !nd.has_inline_transition()
+            && nd.cold.get().is_none_or(|c| {
+                c.transition.is_none()
                 && c.rare.get().is_none_or(|r| {
                     r.matched.is_none()
                         && r.matched_motion.is_none()
@@ -579,7 +580,7 @@ impl LiveColors {
                         && r.frame_motion.is_none()
                         && r.opacity_motion.is_none()
                 })
-        })
+            })
     };
     new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
         && n.hidden() == o.hidden()

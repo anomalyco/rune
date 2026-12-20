@@ -428,7 +428,7 @@ impl RuntimeCore {
                 }
                 let rides_row = row_like || (nodes[i].in_row() == RowLayout::Horizontal && nodes[i].parent().is_some_and(|p| mounted.get(p).copied().unwrap_or(false)));
                 let quiet_row = rides_row
-                    && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
+                    && nodes[i].transition().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting && !self.reduced_motion;
                 let already_initial = enters_at_once || nodes[i].instant_entrances() || mount_whole_now || nodes[i].virtual_mount() || quiet_row;
                 let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
@@ -447,7 +447,7 @@ impl RuntimeCore {
                 }
                 // Presence belongs to the transition. Layout tuning must not replace
                 // the caller's enter/exit springs when this node mounts or revives.
-                let tr = nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity);
+                let tr = nodes[i].transition().unwrap_or_else(Transition::opacity);
                 let mount_rect = if was_exiting { self.scene.store().target(id, prop::FRAME).unwrap_or(scene_rect) } else { scene_rect };
                 let mut spec = NodeSpec::new(mount_rect).opacity(nodes[i].vis.opacity).radius(Corners(nodes[i].vis.radii())).transition(tr);
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
@@ -491,7 +491,7 @@ impl RuntimeCore {
             if was_present {
                 // As in SwiftUI, a node leaves with the transition of its last render.
                 if !was_exiting {
-                    self.scene.set_transition(id, nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity));
+                    self.scene.set_transition(id, nodes[i].transition().unwrap_or_else(Transition::opacity));
                     exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 }
                 let stack_row = (nodes[i].parent().is_some_and(|p| nodes[p].growth.is_some()) && parent_uses_growth)

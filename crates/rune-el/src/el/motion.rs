@@ -458,7 +458,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [cold(transition)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } Some(Box::new(t)) };
+        [el(e)] transition(t: Transition) => { if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else if t != Transition::none() { rune_core::render_used::mark_layer_isolation(); } e.cold.set_transition(t); };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.

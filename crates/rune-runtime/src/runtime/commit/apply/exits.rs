@@ -300,7 +300,7 @@ fn plan_hold_layout_collapses(
                 .child_exit
                 .as_deref()
                 .copied()
-                .or_else(|| old.transition.as_deref().copied())
+                .or_else(|| old.transition())
                 .unwrap_or_else(Transition::opacity);
             !tr.pop_layout
         };

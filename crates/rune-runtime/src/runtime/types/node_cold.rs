@@ -24,6 +24,7 @@ use super::*;
     /// `El::help`.
     #[doc(hidden)] pub help: Option<Box<str>>,
     #[doc(hidden)] pub focus: crate::cold::Cold<crate::el::FocusSpec>,
+    /// Non-preset `El::transition` (zero-argument presets live inline in `Node::layout_flags`).
     #[doc(hidden)] pub transition: Option<Box<Transition>>,
     /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
     #[doc(hidden)] pub static_scale: f32,
