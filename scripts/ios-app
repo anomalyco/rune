@@ -36,7 +36,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST_PATH="$ROOT/Cargo.toml"
+MANIFEST_PATH_SET=0
 PKG=""
+PKG_SET=0
 CRATE_DIR=""
 BIN_NAME=""
 APP_NAME=""
@@ -44,6 +46,7 @@ DISPLAY_NAME=""
 BUNDLE_ID=""
 BUNDLE_ID_SET=0
 APP_VERSION=""
+APP_VERSION_SET=0
 BUILD_NUMBER="1"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 TARGET_MODE="sim"
@@ -159,12 +162,133 @@ PY
   return 1
 }
 
+resolve_app_cargo_metadata() {
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect Cargo metadata"
+  python3 - "$CARGO_BIN" "$MANIFEST_PATH" "$PKG" "$CRATE_DIR" "$ROOT/Cargo.toml" "$ROOT/target" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+cargo_bin, manifest_path, pkg_arg, crate_dir_arg, default_root_manifest, default_target_dir = sys.argv[1:7]
+
+
+def fail(msg, code=1):
+    sys.stderr.write(f"ios-app: {msg}\n")
+    sys.exit(code)
+
+
+if not os.path.isfile(manifest_path):
+    fail(f"manifest not found: {manifest_path}")
+
+try:
+    proc = subprocess.run(
+        [cargo_bin, "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest_path],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+except FileNotFoundError:
+    fail(f"cargo not found: {cargo_bin}")
+except OSError as exc:
+    fail(f"failed to run cargo ({cargo_bin}): {exc}")
+
+if proc.returncode != 0:
+    sys.exit(proc.returncode or 1)
+
+try:
+    meta = json.loads(proc.stdout)
+except ValueError as exc:
+    fail(f"failed to parse cargo metadata for {manifest_path}: {exc}")
+
+if not isinstance(meta, dict) or not isinstance(meta.get("packages"), list):
+    fail(f"unexpected cargo metadata format for {manifest_path}")
+
+packages = [pkg for pkg in meta["packages"] if isinstance(pkg, dict)]
+
+
+def same_path(left, right):
+    return os.path.realpath(left) == os.path.realpath(right)
+
+
+selected = None
+if pkg_arg:
+    for pkg in packages:
+        if pkg.get("name") == pkg_arg:
+            selected = pkg
+            break
+    if selected is None:
+        fail(f"package '{pkg_arg}' not found in {manifest_path}")
+elif crate_dir_arg:
+    crate_manifest = os.path.join(crate_dir_arg, "Cargo.toml")
+    for pkg in packages:
+        pkg_manifest = pkg.get("manifest_path")
+        if isinstance(pkg_manifest, str) and same_path(pkg_manifest, crate_manifest):
+            selected = pkg
+            break
+    if selected is None:
+        fail(f"no package found for {crate_dir_arg}")
+else:
+    for pkg in packages:
+        pkg_manifest = pkg.get("manifest_path")
+        if isinstance(pkg_manifest, str) and same_path(pkg_manifest, manifest_path):
+            selected = pkg
+            break
+    if selected is None and len(packages) == 1:
+        selected = packages[0]
+    if selected is None:
+        defaults = meta.get("workspace_default_members") or []
+        if isinstance(defaults, list) and len(defaults) == 1:
+            default_id = defaults[0]
+            for pkg in packages:
+                if pkg.get("id") == default_id:
+                    selected = pkg
+                    break
+    if selected is None and same_path(manifest_path, default_root_manifest):
+        for pkg in packages:
+            if pkg.get("name") == "ios-hello":
+                selected = pkg
+                break
+        if selected is None:
+            fail(f"package 'ios-hello' not found in {manifest_path}")
+    if selected is None:
+        fail(f"--package is required when --manifest-path points to a workspace with multiple packages: {manifest_path}")
+
+name = selected.get("name")
+sel_manifest = selected.get("manifest_path")
+if not isinstance(name, str) or not name:
+    fail(f"selected package is missing a valid name in {manifest_path}")
+if not isinstance(sel_manifest, str) or not sel_manifest:
+    fail(f"package '{name}' is missing a valid manifest_path in {manifest_path}")
+
+crate_dir = os.path.dirname(os.path.abspath(sel_manifest))
+env_target_dir = os.environ.get("CARGO_TARGET_DIR")
+if env_target_dir:
+    target_dir = os.path.abspath(env_target_dir)
+else:
+    meta_target_dir = meta.get("target_directory")
+    target_dir = os.path.abspath(meta_target_dir) if isinstance(meta_target_dir, str) and meta_target_dir else default_target_dir
+
+version = selected.get("version")
+if not isinstance(version, str) or not version:
+    version = "0.1.0"
+
+for field_name, value in (("name", name), ("crate_dir", crate_dir), ("target_dir", target_dir), ("version", version)):
+    if "\n" in value or "\r" in value:
+        fail(f"package metadata {field_name} contains a newline")
+
+sys.stdout.write(f"{name}\n{crate_dir}\n{target_dir}\n{version}\n")
+PY
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -p|--package)
       shift
       [ "$#" -gt 0 ] || die "--package requires a value"
+      [ -n "$1" ] || die "--package must not be empty"
       PKG="$1"
+      PKG_SET=1
       ;;
     --bin)
       shift
@@ -174,7 +298,9 @@ while [ "$#" -gt 0 ]; do
     --manifest-path)
       shift
       [ "$#" -gt 0 ] || die "--manifest-path requires a value"
+      [ -n "$1" ] || die "--manifest-path must not be empty"
       MANIFEST_PATH="$1"
+      MANIFEST_PATH_SET=1
       ;;
     --name)
       shift
@@ -200,6 +326,11 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || die "--version requires a value"
       APP_VERSION="$1"
+      if [ -n "$APP_VERSION" ]; then
+        APP_VERSION_SET=1
+      else
+        APP_VERSION_SET=0
+      fi
       ;;
     --build-number)
       shift
@@ -300,40 +431,12 @@ while [ "$#" -gt 0 ]; do
         CRATE_DIR="$(cd "$ROOT/$1" && pwd)"
       else
         PKG="$1"
+        PKG_SET=1
       fi
       ;;
   esac
   shift
 done
-
-if [ -z "$PKG" ]; then
-  if [ -n "$CRATE_DIR" ]; then
-    PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
-  else
-    PKG="ios-hello"
-    CRATE_DIR="$ROOT/examples/ios-hello"
-  fi
-fi
-
-if [ -z "$CRATE_DIR" ] && [ "$PKG" = "ios-hello" ] && [ -d "$ROOT/examples/ios-hello" ]; then
-  CRATE_DIR="$ROOT/examples/ios-hello"
-fi
-
-[ -n "$BIN_NAME" ] || BIN_NAME="$PKG"
-[ -n "$APP_NAME" ] || APP_NAME="$BIN_NAME"
-[ -n "$DISPLAY_NAME" ] || DISPLAY_NAME="$APP_NAME"
-
-if [ -z "$BUNDLE_ID" ]; then
-  SANITIZED_PKG="$(printf '%s' "$PKG" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9.-')"
-  BUNDLE_ID="dev.rune.${SANITIZED_PKG:-app}"
-fi
-
-if [ -z "$APP_VERSION" ]; then
-  if [ -n "$CRATE_DIR" ] && [ -f "$CRATE_DIR/Cargo.toml" ]; then
-    APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
-  fi
-  [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
-fi
 
 IS_SIM=0
 case "$TARGET_MODE" in
@@ -362,8 +465,45 @@ if [ "$(uname -s)" != "Darwin" ]; then
   die "macOS with Xcode is required to build and bundle iOS apps"
 fi
 
+if [ -n "${CARGO_TARGET_DIR+x}" ] && [ -z "$CARGO_TARGET_DIR" ]; then
+  unset CARGO_TARGET_DIR
+fi
 CARGO_BIN="${CARGO:-cargo}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+if [ -n "$CRATE_DIR" ] && [ "$MANIFEST_PATH_SET" -eq 0 ]; then
+  MANIFEST_PATH="$CRATE_DIR/Cargo.toml"
+fi
+
+if [ "$PKG_SET" -eq 0 ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -z "$CRATE_DIR" ] && [ -n "$PREBUILT_BIN" ] && { [ "$APP_VERSION_SET" -eq 1 ] || [ -n "$CUSTOM_INFO_PLIST" ]; }; then
+  PKG="ios-hello"
+  CRATE_DIR="$ROOT/examples/ios-hello"
+  [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
+else
+  if [ "$PKG_SET" -eq 0 ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -z "$CRATE_DIR" ]; then
+    PKG="ios-hello"
+  fi
+  META_OUT="$(resolve_app_cargo_metadata)"
+  {
+    IFS= read -r PKG
+    IFS= read -r CRATE_DIR
+    IFS= read -r TARGET_DIR
+    IFS= read -r RESOLVED_VERSION
+  } <<<"$META_OUT"
+  if [ "$APP_VERSION_SET" -eq 0 ]; then
+    APP_VERSION="$RESOLVED_VERSION"
+  fi
+  [ -n "$APP_VERSION" ] || APP_VERSION="0.1.0"
+fi
+
+[ -n "$BIN_NAME" ] || BIN_NAME="$PKG"
+[ -n "$APP_NAME" ] || APP_NAME="$BIN_NAME"
+[ -n "$DISPLAY_NAME" ] || DISPLAY_NAME="$APP_NAME"
+
+if [ -z "$BUNDLE_ID" ]; then
+  SANITIZED_PKG="$(printf '%s' "$PKG" | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9.-')"
+  BUNDLE_ID="dev.rune.${SANITIZED_PKG:-app}"
+fi
 
 if [ -n "$PREBUILT_BIN" ]; then
   [ -f "$PREBUILT_BIN" ] || die "prebuilt binary not found: $PREBUILT_BIN"
