@@ -25,7 +25,7 @@ pub trait PaintEngineSlot: Any {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct PaintFastSlot {
-    inner: OnceCell<Box<dyn PaintEngineSlot>>,
+    inner: OnceCell<Box<dyn Any>>,
 }
 
 impl PaintFastSlot {
@@ -41,34 +41,28 @@ impl PaintFastSlot {
     /// Returns the initialized slot value without allocating, or `None` if untouched.
     #[inline]
     #[doc(hidden)]
-    pub fn as_slot(&self) -> Option<&dyn PaintEngineSlot> {
+    pub fn as_slot(&self) -> Option<&dyn Any> {
         self.inner.get().map(Box::as_ref)
     }
 
     /// Returns the initialized slot value mutably without allocating, or `None` if untouched.
     #[inline]
     #[doc(hidden)]
-    pub fn as_slot_mut(&mut self) -> Option<&mut dyn PaintEngineSlot> {
+    pub fn as_slot_mut(&mut self) -> Option<&mut dyn Any> {
         self.inner.get_mut().map(Box::as_mut)
     }
 
     /// Returns the slot value, initializing it once with `make` if empty.
     #[inline]
     #[doc(hidden)]
-    pub fn get_or_init_slot(
-        &self,
-        make: impl FnOnce() -> Box<dyn PaintEngineSlot>,
-    ) -> &dyn PaintEngineSlot {
+    pub fn get_or_init_slot(&self, make: impl FnOnce() -> Box<dyn Any>) -> &dyn Any {
         self.inner.get_or_init(make).as_ref()
     }
 
     /// Returns the slot value mutably, initializing it once with `make` if empty.
     #[inline]
     #[doc(hidden)]
-    pub fn get_or_init_slot_mut(
-        &mut self,
-        make: impl FnOnce() -> Box<dyn PaintEngineSlot>,
-    ) -> &mut dyn PaintEngineSlot {
+    pub fn get_or_init_slot_mut(&mut self, make: impl FnOnce() -> Box<dyn Any>) -> &mut dyn Any {
         if self.inner.get().is_none() {
             assert!(
                 self.inner.set(make()).is_ok(),
@@ -85,13 +79,13 @@ impl PaintFastSlot {
 impl PaintState {
     #[inline]
     #[doc(hidden)]
-    pub fn fast_slot(&self) -> Option<&dyn PaintEngineSlot> {
+    pub fn fast_slot(&self) -> Option<&dyn Any> {
         self.fast.as_slot()
     }
 
     #[inline]
     #[doc(hidden)]
-    pub fn fast_slot_mut(&mut self) -> Option<&mut dyn PaintEngineSlot> {
+    pub fn fast_slot_mut(&mut self) -> Option<&mut dyn Any> {
         self.fast.as_slot_mut()
     }
 
@@ -99,8 +93,8 @@ impl PaintState {
     #[doc(hidden)]
     pub fn fast_slot_or_insert_with(
         &mut self,
-        make: impl FnOnce() -> Box<dyn PaintEngineSlot>,
-    ) -> &mut dyn PaintEngineSlot {
+        make: impl FnOnce() -> Box<dyn Any>,
+    ) -> &mut dyn Any {
         self.fast.get_or_init_slot_mut(make)
     }
 
@@ -148,7 +142,7 @@ macro_rules! define_paint_engine_slot {
         #[repr(transparent)]
         #[doc(hidden)]
         pub struct $name {
-            inner: OnceCell<Box<dyn PaintEngineSlot>>,
+            inner: OnceCell<Box<dyn Any>>,
         }
 
         impl $name {
@@ -164,24 +158,21 @@ macro_rules! define_paint_engine_slot {
             /// Returns the initialized slot value without allocating, or `None` if untouched.
             #[inline]
             #[doc(hidden)]
-            pub fn as_slot(&self) -> Option<&dyn PaintEngineSlot> {
+            pub fn as_slot(&self) -> Option<&dyn Any> {
                 self.inner.get().map(Box::as_ref)
             }
 
             /// Returns the initialized slot value mutably without allocating, or `None` if untouched.
             #[inline]
             #[doc(hidden)]
-            pub fn as_slot_mut(&mut self) -> Option<&mut dyn PaintEngineSlot> {
+            pub fn as_slot_mut(&mut self) -> Option<&mut dyn Any> {
                 self.inner.get_mut().map(Box::as_mut)
             }
 
             /// Returns the slot value, initializing it once with `make` if empty.
             #[inline]
             #[doc(hidden)]
-            pub fn get_or_init_slot(
-                &self,
-                make: impl FnOnce() -> Box<dyn PaintEngineSlot>,
-            ) -> &dyn PaintEngineSlot {
+            pub fn get_or_init_slot(&self, make: impl FnOnce() -> Box<dyn Any>) -> &dyn Any {
                 self.inner.get_or_init(make).as_ref()
             }
 
@@ -190,8 +181,8 @@ macro_rules! define_paint_engine_slot {
             #[doc(hidden)]
             pub fn get_or_init_slot_mut(
                 &mut self,
-                make: impl FnOnce() -> Box<dyn PaintEngineSlot>,
-            ) -> &mut dyn PaintEngineSlot {
+                make: impl FnOnce() -> Box<dyn Any>,
+            ) -> &mut dyn Any {
                 if self.inner.get().is_none() {
                     assert!(
                         self.inner.set(make()).is_ok(),

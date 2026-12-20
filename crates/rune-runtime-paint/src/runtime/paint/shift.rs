@@ -200,7 +200,7 @@ impl Default for ShiftRec {
 
 /// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
-#[doc(hidden)] pub fn reach(q: &Instance) -> [f32; 4] {
+#[inline] #[doc(hidden)] pub fn reach(q: &Instance) -> [f32; 4] {
     let pad = if q.kind() == Some(crate::render::Kind::Shadow) { q.params[2] * 3.0 + 2.0 } else { 2.0 };
     let padded = inset_edge([q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]], [-pad; 4]);
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))

@@ -870,3 +870,60 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     assert!(buf.is_empty());
     assert_eq!(buf.as_ptr(), ptr, "painted_selection_ranges_into must retain capacity when empty");
 }
+
+#[test]
+fn paint_engine_slots_downcast_lazily_and_preserve_identity() {
+    use std::any::Any;
+
+    use crate::runtime::paint::PaintSlotExt;
+
+    fn check_slot<S, T>(slot: &mut S)
+    where
+        S: PaintSlotExt<Target = T>,
+    {
+        assert!(slot.get().is_none());
+        assert!(slot.get_mut().is_none());
+        let first = std::ptr::from_ref(slot.or_init());
+        assert_eq!(slot.get().map(std::ptr::from_ref), Some(first));
+        assert_eq!(slot.get_mut().map(|v| std::ptr::from_mut(v).cast_const()), Some(first));
+        assert_eq!(std::ptr::from_ref(slot.or_init()), first);
+        assert_eq!(std::ptr::from_mut(slot.or_insert()).cast_const(), first);
+    }
+
+    let mut ps = PaintState::new();
+    assert!(ps.fast_slot().is_none());
+    assert!(ps.fast_slot_mut().is_none());
+    assert!(ps.keep.as_slot().is_none());
+    assert!(ps.keep.as_slot_mut().is_none());
+
+    check_slot(&mut ps.fast);
+    check_slot(&mut ps.pixel_snap);
+    check_slot(&mut ps.static_scales);
+    check_slot(&mut ps.keep);
+    check_slot(&mut ps.node_caches);
+    check_slot(&mut ps.text_quads);
+    check_slot(&mut ps.isolated_text_quads);
+    check_slot(&mut ps.gradient_glyphs);
+
+    assert!(ps.fast_slot().is_some());
+    assert!(ps.fast_slot_mut().is_some());
+    let fast_any: &dyn Any = ps.fast_slot().expect("initialized fast slot");
+    let keep_any: &dyn Any = ps.keep.as_slot().expect("initialized keep slot");
+    assert!(fast_any.downcast_ref::<u32>().is_none());
+    assert!(keep_any.downcast_ref::<u32>().is_none());
+
+    ps.keep.or_insert().off_once = true;
+    ps.fast.or_insert().had_unkeepable_image = true;
+    assert!(ps.keep.or_init().off_once);
+    assert!(ps.fast.or_init().had_unkeepable_image);
+
+    assert_ne!(
+        std::ptr::from_ref(ps.text_quads.or_init()),
+        std::ptr::from_ref(ps.isolated_text_quads.or_init()),
+    );
+
+    let mut ps2 = PaintState::new();
+    let inserted = std::ptr::from_mut(ps2.keep.or_insert()).cast_const();
+    assert_eq!(std::ptr::from_ref(ps2.keep.or_init()), inserted);
+    assert_eq!(ps2.keep.get().map(std::ptr::from_ref), Some(inserted));
+}

@@ -1,4 +1,4 @@
-//! Typed `PaintEngineSlot` storage and extension-trait accessors for the seven lazy paint slots on
+//! Typed lazy `Any` slot storage and extension-trait accessors for the seven lazy paint slots on
 //! [`PaintState`] (`fast`, `pixel_snap`, `static_scales`, `keep`, `node_caches`, `text_quads` /
 //! `isolated_text_quads`, and `gradient_glyphs`).
 //!
@@ -26,12 +26,11 @@ use super::quads::TextQuads;
 #[cfg(debug_assertions)]
 use super::state::BitVec;
 use super::state::{
-    GradientGlyphsSlot, NodeCachesSlot, PaintEngineSlot, PaintFastSlot, PaintKeepSlot, PaintState,
-    PixelSnapSlot,
+    GradientGlyphsSlot, NodeCachesSlot, PaintFastSlot, PaintKeepSlot, PaintState, PixelSnapSlot,
     StaticScalesSlot, TextQuadsSlot, scratch,
 };
 
-/// Typed downcast accessors for a lazily initialized [`PaintEngineSlot`] wrapper.
+/// Typed downcast accessors for a lazily initialized type-erased paint slot wrapper.
 ///
 /// Cold read, clear, and invalidation paths should call [`Self::get`] / [`Self::get_mut`] so
 /// untouched slots stay unallocated.
@@ -58,32 +57,20 @@ macro_rules! impl_paint_slot {
         #[repr(transparent)]
         struct $box_ty($target);
 
-        impl PaintEngineSlot for $box_ty {
-            #[inline(always)]
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-
-            #[inline(always)]
-            fn as_any_mut(&mut self) -> &mut dyn Any {
-                self
-            }
-        }
-
         impl PaintSlotExt for $slot {
             type Target = $target;
 
             #[inline]
             fn get(&self) -> Option<&$target> {
                 self.as_slot()
-                    .and_then(|slot| slot.as_any().downcast_ref::<$box_ty>())
+                    .and_then(|slot| slot.downcast_ref::<$box_ty>())
                     .map(|boxed| &boxed.0)
             }
 
             #[inline]
             fn get_mut(&mut self) -> Option<&mut $target> {
                 self.as_slot_mut()
-                    .and_then(|slot| slot.as_any_mut().downcast_mut::<$box_ty>())
+                    .and_then(|slot| slot.downcast_mut::<$box_ty>())
                     .map(|boxed| &mut boxed.0)
             }
 
@@ -91,12 +78,11 @@ macro_rules! impl_paint_slot {
             fn or_init(&self) -> &$target {
                 #[cold]
                 #[inline(never)]
-                fn init() -> Box<dyn PaintEngineSlot> {
+                fn init() -> Box<dyn Any> {
                     Box::new($box_ty($init))
                 }
                 &self
                     .get_or_init_slot(init)
-                    .as_any()
                     .downcast_ref::<$box_ty>()
                     .expect(concat!(
                         "PaintState ",
@@ -111,12 +97,11 @@ macro_rules! impl_paint_slot {
             fn or_insert(&mut self) -> &mut $target {
                 #[cold]
                 #[inline(never)]
-                fn init() -> Box<dyn PaintEngineSlot> {
+                fn init() -> Box<dyn Any> {
                     Box::new($box_ty($init))
                 }
                 &mut self
                     .get_or_init_slot_mut(init)
-                    .as_any_mut()
                     .downcast_mut::<$box_ty>()
                     .expect(concat!(
                         "PaintState ",

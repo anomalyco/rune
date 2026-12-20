@@ -823,15 +823,15 @@ impl PaintKeepCoreExt for RuntimeCore {
 
     /// Opens node `i`'s record, before it paints anything.
     fn keep_open(&mut self, i: usize, glyphs: usize) {
-        self.paint.keep.or_insert().node_unquantized_tri = false;
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
-        if !self.paint.keep.or_init().recording { return; }
-        if self.paint.keep.or_init().has_lifted && !self.paint.keep.or_init().in_lifted && self.is_lifted_root(i) {
-            debug_assert!(self.paint.keep.or_init().open.is_empty(), "keep_close(None) closed Pass 0 before Pass 1");
-            self.paint.keep.or_insert().in_lifted = true;
+        let k = self.paint.keep.or_insert();
+        k.node_unquantized_tri = false;
+        if !k.recording { return; }
+        if k.has_lifted && !k.in_lifted && (self.tree.node(i).vis_flags.raise() || u32::try_from(i).is_ok_and(|idx| self.paint.lifted_anchors.binary_search(&idx).is_ok())) {
+            debug_assert!(k.open.is_empty(), "keep_close(None) closed Pass 0 before Pass 1");
+            k.in_lifted = true;
         }
-        if self.paint.keep.or_init().in_lifted {
-            let k = self.paint.keep.or_insert();
+        if k.in_lifted {
             let mut rec = PaintRec::default();
             rec.id = self.tree.node(i).id;
             rec.epoch = self.tree.node(i).epoch;
@@ -840,7 +840,6 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.shift[i] = shift::ShiftRec::default();
             return;
         }
-        let k = self.paint.keep.or_insert();
         if k.page_track.has_mid_frame_reset(&self.text.atlas) {
             if k.on {
                 k.page_track.sync_mid_frame(&self.text.atlas, &k.prev, &k.prev_rec_extras, &k.prev_pages, &k.old, &mut k.scan_flags);
@@ -852,14 +851,15 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.node_missed = self.text.atlas.missed();
         let (own, keep) = scan::own_and_keep(self, i);
         let (keep, capture_slot) = self.retained_keep_open_state(i, keep);
+        let k = self.paint.keep.or_insert();
         let starts = OpenRanges {
             hits: self.hit.hits.len() as u32,
             wheel: self.hit.wheel_hits.len() as u32,
             overlay: self.hit.overlay_hits.len() as u32,
             help: self.hit.help_hits.len() as u32,
             drop: self.hit.drop_hits.len() as u32,
-            pages: self.paint.keep.or_init().pages.len() as u32,
-            images: self.paint.keep.or_init().images.len() as u32,
+            pages: k.pages.len() as u32,
+            images: k.images.len() as u32,
             glyphs: glyphs as u32,
         };
         let rec = PaintRec {
@@ -873,10 +873,9 @@ impl PaintKeepCoreExt for RuntimeCore {
             extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
             inst_len: 0,
             range_mask: 0,
-            flags: (if (self.paint.keep.or_init().scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
+            flags: (if (k.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
                 | (if keep { REC_FLAG_KEEP } else { 0 }),
         };
-        let k = self.paint.keep.or_insert();
         k.recs[i] = rec;
         k.shift[i] = shift::ShiftRec::default();
         k.open.push(i);

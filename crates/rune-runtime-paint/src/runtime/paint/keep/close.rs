@@ -8,11 +8,16 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// found, say whether it can be copied.
     fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
-        let node_unquantized_tri = std::mem::take(&mut self.paint.keep.or_insert().node_unquantized_tri);
         let node_unshiftable_shape = self.paint.fast.get_mut().is_some_and(|fast| std::mem::take(&mut fast.node_unshiftable_shape));
-        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted { return; }
-        debug_assert_eq!(self.paint.keep.or_init().open.last().copied(), Some(i));
-        let Some(&open_start) = self.paint.keep.or_init().open_starts.last() else { return; };
+        let (node_unquantized_tri, open_start, inst_start, capture_slot) = {
+            let k = self.paint.keep.or_insert();
+            let node_unquantized_tri = std::mem::take(&mut k.node_unquantized_tri);
+            if !k.recording || k.in_lifted { return; }
+            debug_assert_eq!(k.open.last().copied(), Some(i));
+            let Some(&open_start) = k.open_starts.last() else { return; };
+            let rec = k.recs[i];
+            (node_unquantized_tri, open_start, rec.inst_start as usize, rec.capture_slot())
+        };
         let noted = match shift_node {
             Some(info) => shift::note_painted(
                 self,
@@ -23,6 +28,8 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     unshiftable: node_unshiftable_shape,
                 },
                 open_start.pages as usize,
+                inst_start,
+                capture_slot,
             ),
             None => shift::NotePainted::EMPTY,
         };
@@ -69,8 +76,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
     /// for None), with the layers they opened.
     fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) {
-        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted { return; }
-        while let Some(&r) = self.paint.keep.or_init().open.last() {
+        let k = self.paint.keep.or_init();
+        if !k.recording || k.in_lifted { return; }
+        let mut next_r = k.open.last().copied();
+        while let Some(r) = next_r {
             if let Some(Some(p)) = parent && r <= p { break; }
             while let Some(&(owner, start, surface_start)) = layers.last() {
                 if owner < r { break; }
@@ -100,9 +109,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     k.recs[owner].set_keep(false);
                 }
             }
-            self.paint.keep.or_insert().open.pop();
-            let open_start = self.paint.keep.or_insert().open_starts.pop().expect("open_starts matches open");
             let k = self.paint.keep.or_insert();
+            k.open.pop();
+            let open_start = k.open_starts.pop().expect("open_starts matches open");
             let (pages_end, images_end) = (k.pages.len() as u32, k.images.len() as u32);
             let rec = &mut k.recs[r];
             let inst_end = self.instances.len() as u32;
@@ -127,10 +136,13 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 if closed.has_marker() { k.recs[p].set_has_marker(true); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
+            next_r = k.open.last().copied();
+            #[cfg(debug_assertions)]
+            let should_verify = k.verify.get(r).is_some_and(|&o| o != NONE);
             if self.retained_stationary_span_active() { self.close_retained_stationary_span_if_node(r); }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
-            if self.paint.keep.or_init().verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }
+            if should_verify { self.keep_check(r); }
         }
     }
 

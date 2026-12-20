@@ -224,3 +224,159 @@ fn scroll_paint_keep_fractional_scales_zero_mismatches() {
         assert_eq!(*mismatches, 0, "scale={scale}: mismatches={mismatches} (all={results:?})");
     }
 }
+
+#[test]
+fn note_painted_glyph_fast_path_and_page_cache_match_reach() {
+    use crate::{Cx, El, Env, Runtime, el};
+    use rune_paint::{Kind, pack_kind_spatial};
+    use rune_runtime_paint::runtime::paint::shape::ShapeEmitFlags;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(200.0, 100.0)
+    }
+
+    let glyph = |rect: [f32; 4], angle: f32, page: u16, radii0: f32, radii3: f32, sid: u16| {
+        Instance {
+            rect,
+            params: [angle, pack_kind_spatial(Kind::Glyph, sid), f32::from(page), 1.0],
+            radii: [radii0, 0.0, 0.0, radii3],
+            clip: [0.0, 0.0, 400.0, 300.0],
+            ..bytemuck::Zeroable::zeroed()
+        }
+    };
+    let info = ShiftNode {
+        screen_r: [10.0, 20.0, 100.0, 80.0],
+        r: [10.0, 20.0, 100.0, 80.0],
+        rect_pt: [10.0, 20.0, 100.0, 80.0],
+        m: 0.0,
+        visible: true,
+        can_snap: true,
+        gliding: false,
+        isolate: false,
+        unmasked: true,
+        hover_owner: false,
+        group_hidden: false,
+        effective_opacity: 1.0,
+        unclamped_r3: 80.0,
+        sc: 1.0,
+    };
+
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let core = rt.core_mut();
+    assert!(!core.paint.keep.or_init().recs.is_empty());
+
+    for sid in [0u16, 7u16] {
+        for capture_slot in [0u8, 2u8] {
+            let insts = vec![
+                // Prefix instance before `start = 1`: must be ignored.
+                Instance {
+                    rect: [10_000.0, 10_000.0, 10.0, 10.0],
+                    params: [0.0, pack_kind_spatial(Kind::Rect, sid), 0.0, 1.0],
+                    ..bytemuck::Zeroable::zeroed()
+                },
+                // Consecutive page 2 (normal + LCD).
+                glyph([12.0, 24.0, 10.0, 20.0], 0.0, 2, 0.0, 0.0, sid),
+                glyph([24.0, 24.0, 4.0, 5.0], 0.0, 2, 1.0, 0.0, sid),
+                // Switch 2 -> 5 (including zero-texel glyph).
+                glyph([30.0, 18.0, 6.0, 7.0], 0.0, 5, 0.0, 0.0, sid),
+                glyph([36.0, 18.0, 0.0, 10.0], 0.0, 5, 0.0, 0.0, sid),
+                // Sentinel-adjacent `u16::MAX` page.
+                glyph([40.0, 75.0, 3.0, 4.0], 0.0, u16::MAX, 0.0, 0.0, sid),
+                // Back-and-forth switch back to page 2 (fast path + mismatched `spatial_id`).
+                glyph([44.0, 75.0, 5.0, 6.0], 0.0, 2, 0.0, 0.0, sid),
+                glyph([5.0, 22.0, 2.0, 3.0], 0.0, 2, 0.0, 0.0, sid ^ 1),
+                // Rotated atlas glyph falls through to `reach` while sharing page 5 accumulation.
+                glyph([80.0, 50.0, 40.0, 10.0], std::f32::consts::FRAC_PI_2, 5, 0.0, 0.0, sid),
+                // Negative-size unturned glyph and `NaN` x-lane unturned glyph.
+                glyph([50.0, 60.0, -4.0, -2.0], 0.0, 5, 0.0, 0.0, sid),
+                glyph([f32::NAN, 40.0, 10.0, 10.0], 0.0, 5, 0.0, 0.0, sid),
+                // True outline glyph: must not enter `pages`.
+                glyph([92.0, 20.0, 8.0, 12.0], 0.0, 9, 0.0, 1.0, sid),
+                // Mixed soft rect, effect marker, and skipped layer-end sentinel.
+                Instance {
+                    rect: [10.0, 20.0, 20.0, 15.0],
+                    params: [0.0, pack_kind_spatial(Kind::Rect, sid), 8.0, 1.0],
+                    ..bytemuck::Zeroable::zeroed()
+                },
+                Instance {
+                    rect: [15.0, 25.0, 10.0, 10.0],
+                    params: [0.0, pack_kind_spatial(Kind::Effect, 0), 6.0, 0.0],
+                    ..bytemuck::Zeroable::zeroed()
+                },
+                Instance {
+                    rect: [-9_000.0, -9_000.0, 5.0, 5.0],
+                    params: [0.0, pack_kind_spatial(Kind::LayerEnd, 0), 0.0, 0.0],
+                    ..bytemuck::Zeroable::zeroed()
+                },
+            ];
+            let end = insts.len();
+            core.instances = insts.clone();
+            core.paint.spatial.active_stack.clear();
+            if sid != 0 {
+                core.paint.spatial.active_stack.push((0, sid));
+            }
+            core.paint.keep.or_insert().pages = vec![(2, 999)];
+
+            let empty = note_painted(core, 0, info, ShapeEmitFlags::default(), 1, end, capture_slot);
+            assert!(empty.inst_keep_ok);
+            assert!(!empty.has_marker);
+            assert_eq!(core.paint.keep.or_init().pages, vec![(2, 999)]);
+            let base_bounds = core.paint.keep.or_init().shift[0].bounds;
+
+            let mut expected_bounds = base_bounds;
+            let mut expected_pages = vec![(2u16, 999u32)];
+            for q in &insts[1..] {
+                let kind = q.kind();
+                if kind == Some(Kind::LayerEnd) {
+                    continue;
+                }
+                if kind == Some(Kind::Glyph) && (q.radii[3] <= 0.0 || q.radii[3].is_nan()) {
+                    let page = q.params[2] as u16;
+                    let texels = (q.rect[2]
+                        * if q.radii[0] == 1.0 { 3.0 } else { 1.0 }
+                        * q.rect[3]) as u32;
+                    match expected_pages[1..].iter_mut().find(|p| p.0 == page) {
+                        Some(p) => p.1 += texels,
+                        None => expected_pages.push((page, texels)),
+                    }
+                }
+                expected_bounds = union_bounds(expected_bounds, reach(q));
+            }
+            assert_eq!(expected_pages, vec![(2, 999), (2, 296), (5, 550), (u16::MAX, 12)]);
+
+            let noted = note_painted(core, 0, info, ShapeEmitFlags::default(), 1, 1, capture_slot);
+            let sr = core.paint.keep.or_init().shift[0];
+            assert_eq!(
+                sr.bounds.map(f32::to_bits),
+                expected_bounds.map(f32::to_bits),
+                "sid={sid} capture_slot={capture_slot}: got={:?} expected={:?}",
+                sr.bounds,
+                expected_bounds,
+            );
+            assert_eq!(core.paint.keep.or_init().pages, expected_pages, "sid={sid}");
+            assert!(noted.has_outlines);
+            assert!(noted.has_marker);
+            assert_eq!(noted.inst_keep_ok, capture_slot == 0);
+            assert_ne!(sr.flags & HAS_ATLAS_GLYPH, 0);
+            assert_ne!(sr.flags & HAS_OUTLINE_GLYPH, 0);
+            assert_ne!(sr.extra_flags & HAS_TRUE_OUTLINE, 0);
+        }
+    }
+
+    // All-`NaN` base bounds stay `NaN` when folding 0 glyphs or only an all-`NaN` unturned glyph.
+    core.paint.spatial.active_stack.clear();
+    let nan_info = ShiftNode {
+        screen_r: [f32::NAN; 4],
+        r: [f32::NAN; 4],
+        rect_pt: [f32::NAN; 4],
+        unclamped_r3: f32::NAN,
+        ..info
+    };
+    core.instances = vec![glyph([f32::NAN; 4], 0.0, 1, 0.0, 0.0, 0)];
+    for start in [1usize, 0usize] {
+        core.paint.keep.or_insert().pages.clear();
+        note_painted(core, 0, nan_info, ShapeEmitFlags::default(), 0, start, 0);
+        assert!(core.paint.keep.or_init().shift[0].bounds.iter().all(|v| v.is_nan()));
+    }
+}
