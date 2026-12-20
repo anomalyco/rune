@@ -269,11 +269,18 @@ impl Renderer {
         });
         let mut reused_blur_epoch = None;
         if partial {
+            let size = [dst.width(), dst.height()];
+            // Fail closed to unculled draws if the target viewport changed into a scaled or offset
+            // projection while spatial nodes are active (matching `draw_chunks_inner`).
+            let runs_active = runs.as_deref().filter(|_| {
+                !(self.uploads.has_active_spatial_nodes()
+                    && self.target_frame(None) != ([0.0, 0.0], size))
+            });
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            let layers_wrote_begin = if runs.as_ref().is_none_or(|r| r.is_empty())
+            let layers_wrote_begin = if runs_active.is_none_or(|r| r.is_empty())
                 || layers_reached
                 || self.layers.has_pending_cache_renders()
             {
@@ -347,7 +354,6 @@ impl Renderer {
                 );
                 self.frame_draw_counters.add_draws(draws);
             }
-            let size = [dst.width(), dst.height()];
             // frame-profile, `RUNE_LOOP_CHECK_SPOIL=1`: a loop-only frame skips its redraw, so the kept
             // picture goes stale and `RUNE_LOOP_CHECK=2` must find it (its failing row).
             #[cfg(all(not(target_arch = "wasm32"), feature = "frame-profile"))]
@@ -378,7 +384,7 @@ impl Renderer {
                     .with_cached_blur_epoch(cached_blur_epoch)
                     .with_tracked_encoder(true);
                 active.set_scissor(None, size);
-                match runs.as_deref().and_then(|r| r.get(n)) {
+                match runs_active.and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
                     Some(runs) => self.draw_culled_layer_runs(&mut active, self.format, runs, hook, &mut open_layers),
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),

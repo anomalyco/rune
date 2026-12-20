@@ -1,7 +1,11 @@
 //! Pixel bounds and culling units of an instance stream.
 
+use super::spatial::{
+    SpatialCache, has_active_spatial, rect_shader_finite, rect_within_safe_local,
+    spatial_layer_bounds_pair, spatial_layer_marker_bounds, spatial_unit_bounds,
+};
 use super::{Cull, Instance, Kind, cull_runs, gather_bounds, rect_empty, rect_union};
-use crate::NO_CLIP;
+use crate::{NO_CLIP, SpatialNode};
 
 /// What a frame draws, in units: an instance, or a layer's whole scope (its own bounds and all it
 /// holds), which `draw_layer_range` draws as one, each with its pixel bounds.
@@ -115,26 +119,56 @@ struct LayerUnitFrame {
     float_edges: Option<[f32; 4]>,
     has_spatial: bool,
     full_viewport: bool,
+    spatial_id: u16,
 }
 
 impl LayerUnitFrame {
     #[inline]
-    fn open(idx: usize, inst: &Instance, w: i32, h: i32) -> Self {
+    fn open(
+        idx: usize,
+        inst: &Instance,
+        parent_sid: u16,
+        w: i32,
+        h: i32,
+        spatial_nodes: &[SpatialNode],
+        spatial_cache: &mut SpatialCache,
+    ) -> Self {
+        let has_spatial = has_active_spatial(spatial_nodes);
+        let raw_sid = inst.spatial_id();
+        let spatial_id = if has_spatial {
+            if raw_sid != 0 { raw_sid } else { parent_sid }
+        } else {
+            0
+        };
         let finite = inst.rect.iter().all(|v| v.is_finite())
             && inst.clip.iter().all(|v| v.is_finite())
-            && inst.params[2].is_finite();
-        let float_edges = (finite && inst.rect[2] > 0.0 && inst.rect[3] > 0.0).then_some([
+            && inst.params[2].is_finite()
+            && (!has_spatial || (rect_within_safe_local(inst.rect) && rect_shader_finite(inst.clip)));
+        let mut local_b = inst.pixel_bounds(w, h);
+        let mut float_edges = (finite && inst.rect[2] > 0.0 && inst.rect[3] > 0.0).then_some([
             inst.rect[0],
             inst.rect[1],
             inst.rect[0] + inst.rect[2],
             inst.rect[1] + inst.rect[3],
         ]);
+        let mut full_viewport = !finite;
+        if has_spatial && finite && spatial_id != 0 {
+            let (sp_b, sp_edges) =
+                spatial_layer_marker_bounds(inst, spatial_id, w, h, spatial_nodes, spatial_cache);
+            local_b = rect_union(local_b, sp_b);
+            match sp_edges {
+                Ok(Some(e)) => float_edges = union_f32_edges(float_edges, e),
+                Ok(None) => {}
+                Err(()) => full_viewport = true,
+            }
+        }
         Self {
             idx,
-            local_b: inst.pixel_bounds(w, h),
+            local_b,
             float_edges,
             has_spatial: false,
-            full_viewport: !finite,
+            full_viewport,
+            spatial_id,
         }
     }
 }
@@ -143,7 +177,7 @@ impl LayerUnitFrame {
 /// drop-shadow spread, `layer_transform().forward_bounds(...)`, and `layer.clip` in unclamped
 /// float space (without viewport clamping, so an enclosing parent can still transform off-viewport
 /// geometry back into the viewport). Returns `(out_edges, any_spatial, full_viewport)`.
-fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame) -> (Option<[f32; 4]>, bool, bool) {
+fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame, has_spatial_nodes: bool) -> (Option<[f32; 4]>, bool, bool) {
     let mut full_vp = frame.full_viewport;
     let sigma = if layer.params[2].is_finite() {
         rune_paint::layer_blur_sigma(layer.params[2])
@@ -169,7 +203,7 @@ fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame) -> (Option<[f32;
     }
     // Drop-shadow offsets live outside `Instance`; fail closed to the layer's clip or full viewport.
     if is_drop_shadow {
-        if layer.clip == NO_CLIP {
+        if layer.clip == NO_CLIP || has_spatial_nodes {
             return (None, true, true);
         }
         let clip_padded = [
@@ -234,19 +268,32 @@ pub(super) fn collapsed_layer_scope_bounds(
     w: i32,
     h: i32,
 ) -> Option<(usize, [i32; 4])> {
+    collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, &[])
+}
+
+pub(super) fn collapsed_layer_scope_bounds_with_spatial(
+    instances: &[Instance],
+    start: usize,
+    w: i32,
+    h: i32,
+    spatial_nodes: &[SpatialNode],
+) -> Option<(usize, [i32; 4])> {
     let first = instances.get(start)?;
     if first.kind() != Some(Kind::Layer) {
         return None;
     }
+    let has_spatial = has_active_spatial(spatial_nodes);
+    let mut spatial_cache = None;
     let empty_frame = LayerUnitFrame {
         idx: 0,
         local_b: [0; 4],
         float_edges: None,
         has_spatial: false,
         full_viewport: false,
+        spatial_id: 0,
     };
     let mut inline = [empty_frame; 64];
-    inline[0] = LayerUnitFrame::open(start, first, w, h);
+    inline[0] = LayerUnitFrame::open(start, first, 0, w, h, spatial_nodes, &mut spatial_cache);
     let mut len = 1usize;
     let mut overflow: Vec<LayerUnitFrame> = Vec::new();
     let mut n = start;
@@ -255,7 +302,10 @@ pub(super) fn collapsed_layer_scope_bounds(
         let i = instances.get(n)?;
         match i.kind() {
             Some(Kind::Layer) => {
-                let entry = LayerUnitFrame::open(n, i, w, h);
+                let parent_sid = overflow
+                    .last()
+                    .map_or_else(|| inline[len - 1].spatial_id, |f| f.spatial_id);
+                let entry = LayerUnitFrame::open(n, i, parent_sid, w, h, spatial_nodes, &mut spatial_cache);
                 if overflow.is_empty() && len < inline.len() {
                     inline[len] = entry;
                     len += 1;
@@ -271,7 +321,7 @@ pub(super) fn collapsed_layer_scope_bounds(
                     inline[len]
                 };
                 let (out_edges, any_spatial, full_vp) =
-                    project_layer_frame(&instances[frame.idx], frame);
+                    project_layer_frame(&instances[frame.idx], frame, has_spatial);
                 if let Some(parent) = overflow.last_mut() {
                     parent.local_b = rect_union(parent.local_b, frame.local_b);
                     parent.has_spatial |= any_spatial;
@@ -302,14 +352,18 @@ pub(super) fn collapsed_layer_scope_bounds(
                 }
             }
             _ => {
-                let ub = unit_bounds(i, w, h);
                 let top = if let Some(parent) = overflow.last_mut() {
                     parent
                 } else {
                     &mut inline[len - 1]
                 };
+                let (ub, edges) = if has_spatial {
+                    spatial_layer_bounds_pair(i, top.spatial_id, w, h, spatial_nodes, &mut spatial_cache)
+                } else {
+                    (unit_bounds(i, w, h), inst_unclamped_edges(i))
+                };
                 top.local_b = rect_union(top.local_b, ub);
-                match inst_unclamped_edges(i) {
+                match edges {
                     Ok(Some(e)) => top.float_edges = union_f32_edges(top.float_edges, e),
                     Ok(None) => {}
                     Err(()) => top.full_viewport = true,
@@ -336,7 +390,8 @@ pub fn patched_bounds(instances: &[Instance], at: usize, w: i32, h: i32) -> [i32
     let mut b = if let Some((_, scoped)) = collapsed_layer_scope_bounds(instances, at, w, h) {
         scoped
     } else {
-        let mut frame = LayerUnitFrame::open(at, inst, w, h);
+        let mut spatial_cache = None;
+        let mut frame = LayerUnitFrame::open(at, inst, 0, w, h, &[], &mut spatial_cache);
         let mut depth = 1u32;
         let mut n = at;
         while depth > 0 {
@@ -354,7 +409,7 @@ pub fn patched_bounds(instances: &[Instance], at: usize, w: i32, h: i32) -> [i32
                 _ => {}
             }
         }
-        let (out_edges, any_spatial, full_vp) = project_layer_frame(inst, frame);
+        let (out_edges, any_spatial, full_vp) = project_layer_frame(inst, frame, false);
         if w <= 0 || h <= 0 {
             [0; 4]
         } else if full_vp {
@@ -428,8 +483,19 @@ pub fn is_plain_inline_layer(inst: &Instance) -> bool {
 /// unit (expanded to cover any spatial blur, shadow, or composite transform). Clears `out` on
 /// `Err("open layer")` while retaining its allocation.
 pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> Result<(), &'static str> {
+    units_into_with_spatial(instances, size, &[], out)
+}
+
+pub(super) fn units_into_with_spatial(
+    instances: &[Instance],
+    size: (u32, u32),
+    spatial_nodes: &[SpatialNode],
+    out: &mut Units,
+) -> Result<(), &'static str> {
     out.clear();
     let (w, h) = (size.0 as i32, size.1 as i32);
+    let has_spatial = has_active_spatial(spatial_nodes);
+    let mut spatial_cache = None;
     let mut n = 0;
     // Stack of open plain-inline layers: `(out_index_of_open, open_inst_index)`.
     // Up to 64 nested plain layers stay strictly on the stack (zero heap allocation, preserving
@@ -454,7 +520,7 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
         let inst = &instances[n];
         let kind = inst.kind();
         if kind == Some(Kind::Layer) {
-            if is_plain_inline_layer(inst) {
+            if is_plain_inline_layer(inst) && (!has_spatial || inst.spatial_id() == 0) {
                 let entry = (out.len(), start);
                 if plain_len < plain_inline.len() {
                     plain_inline[plain_len] = entry;
@@ -477,7 +543,7 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
             } else {
                 start
             };
-            let Some((end_exclusive, b)) = collapsed_layer_scope_bounds(instances, collapse_start, w, h) else {
+            let Some((end_exclusive, b)) = collapsed_layer_scope_bounds_with_spatial(instances, collapse_start, w, h, spatial_nodes) else {
                 out.clear();
                 return Err("open layer");
             };
@@ -486,14 +552,21 @@ pub fn units_into(instances: &[Instance], size: (u32, u32), out: &mut Units) -> 
             continue;
         }
         if kind == Some(Kind::LayerEnd) {
-            let _ = pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow);
+            if pop_plain(&mut plain_len, &plain_inline, &mut plain_overflow).is_none() && has_spatial {
+                out.clear();
+                return Err("open layer");
+            }
             n += 1;
             out.push((start as u32..n as u32, [0; 4]));
             continue;
         }
-        let b = match kind {
-            Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
-            _ => inst.pixel_bounds(w, h),
+        let b = if has_spatial {
+            spatial_unit_bounds(inst, w, h, spatial_nodes, &mut spatial_cache)
+        } else {
+            match kind {
+                Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
+                _ => inst.pixel_bounds(w, h),
+            }
         };
         n += 1;
         out.push((start as u32..n as u32, b));

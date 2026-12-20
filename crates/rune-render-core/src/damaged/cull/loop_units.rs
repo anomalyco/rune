@@ -1,7 +1,9 @@
 //! In-place patching of cached units for loop-stepped frames.
 
-use super::bounds::{collapsed_layer_scope_bounds, is_plain_inline_layer};
+use super::bounds::{collapsed_layer_scope_bounds, collapsed_layer_scope_bounds_with_spatial, is_plain_inline_layer};
+use super::spatial::has_active_spatial;
 use super::{Instance, Kind, Units, rect_union, unit_bounds, units, units_into};
+use crate::SpatialNode;
 
 #[inline]
 pub(in crate::damaged) fn is_layer_marker(inst: &Instance) -> bool {
@@ -24,11 +26,22 @@ pub fn loop_instance_geom_changed(a: &Instance, b: &Instance) -> bool {
             || is_plain_inline_layer(a) != is_plain_inline_layer(b))
 }
 
-pub(super) fn layer_scope_bounds(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> [i32; 4] {
-    if let Some((matched_end, b)) = collapsed_layer_scope_bounds(instances, start, w, h)
+pub(super) fn layer_scope_bounds_with_spatial(
+    instances: &[Instance],
+    start: usize,
+    end: usize,
+    w: i32,
+    h: i32,
+    spatial_nodes: &[SpatialNode],
+) -> [i32; 4] {
+    if let Some((matched_end, b)) =
+        collapsed_layer_scope_bounds_with_spatial(instances, start, w, h, spatial_nodes)
         && matched_end == end
     {
         return b;
+    }
+    if has_active_spatial(spatial_nodes) {
+        return if w > 0 && h > 0 { [0, 0, w, h] } else { [0; 4] };
     }
     let mut b = [0; 4];
     for inst in &instances[start..end] {

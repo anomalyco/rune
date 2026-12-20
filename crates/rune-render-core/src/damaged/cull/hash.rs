@@ -2,6 +2,7 @@
 
 use super::bounds::is_plain_inline_layer;
 use super::{Instance, Kind};
+use crate::{MAX_SPATIAL_NODES, SpatialNode};
 
 /// 128-bit digest of the `Instance` fields affecting `units_into` (`rect`, `params`, `uv`, `clip`,
 /// plus `fill`, `border`, and `is_plain_inline_layer` classification on actual `Kind::Layer`
@@ -61,4 +62,30 @@ pub(super) fn hash_block_layers(block: &[Instance]) -> u64 {
         }
     }
     if !found { 0 } else { mix(h, K[2]) | 1 }
+}
+
+/// Returns a 128-bit digest of the active `1..len.min(MAX_SPATIAL_NODES)` [`SpatialNode`] slots,
+/// or `None` when no non-identity slot is active (`nodes.len() <= 1`, matching `base_vs` and
+/// `Uploads::active_spatial_nodes` where slot `0` and slots `>= len` are always `IDENTITY`).
+pub(super) fn hash_spatial_nodes(nodes: &[SpatialNode]) -> Option<[u64; 2]> {
+    if nodes.len() <= 1 {
+        return None;
+    }
+    const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB, 0xA076_1D64_78BD_642F];
+    let mix = |mut x: u64, k: u64| { x = x.wrapping_mul(k); x ^ (x >> 31) };
+    let active = &nodes[1..nodes.len().min(MAX_SPATIAL_NODES)];
+    let len = active.len() as u64;
+    let mut h0 = len.wrapping_mul(K[0]) ^ 0x243F_6A88_85A3_08D3;
+    let mut h1 = len.wrapping_mul(K[1]) ^ 0x1319_8A2E_0370_7344;
+    for sn in active {
+        let w0 = u64::from(sn.offset[0].to_bits()) | (u64::from(sn.offset[1].to_bits()) << 32);
+        let w1 = u64::from(sn.opacity.to_bits()) | (u64::from(sn.meta) << 32);
+        let w2 = u64::from(sn.clip[0].to_bits()) | (u64::from(sn.clip[1].to_bits()) << 32);
+        let w3 = u64::from(sn.clip[2].to_bits()) | (u64::from(sn.clip[3].to_bits()) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K[0]).rotate_left(27).wrapping_add(w1);
+        h1 = (h1 ^ w2).wrapping_mul(K[1]).rotate_left(31).wrapping_add(w3);
+    }
+    let a = mix(h0 ^ h1.rotate_left(17), K[2]);
+    let b = mix(h1 ^ h0.rotate_left(23), K[3]);
+    Some([mix(a ^ b.rotate_left(29), K[0]), mix(b ^ a.rotate_left(33), K[1])])
 }
