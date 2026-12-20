@@ -15,6 +15,10 @@ use super::{MountEffect, MountEvent, MountPhase, NEXT_REGION_ID, RegionSubscript
     pub seq: u64,
 }
 
+/// Leaf lock: `RegionHub::state -> IngressQueue::entries`.
+///
+/// Methods here never acquire `RegionHub::state` or invoke user callbacks; predicates passed to
+/// `has_live` and `prune_and_has_live` must stay lock-free (reading only atomic generations).
 #[doc(hidden)] pub struct IngressQueue {
     next_seq: AtomicU64,
     entries: Mutex<Vec<IngressEntry>>,
@@ -45,6 +49,23 @@ impl IngressQueue {
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         entries.push(IngressEntry { id, generation, seq });
+    }
+
+    /// Rebinds any queued invalidation for `(id, from_gen)` to `to_gen` in place while preserving
+    /// its original `seq` ingress order, and drops stale entries strictly older than `from_gen`.
+    pub(crate) fn rebind_generation(&self, id: u64, from_gen: u64, to_gen: u64) {
+        let mut entries = lock_unpoisoned(&self.entries);
+        entries.retain_mut(|e| {
+            if e.id != id {
+                return true;
+            }
+            if e.generation == from_gen {
+                e.generation = to_gen;
+                true
+            } else {
+                e.generation > from_gen
+            }
+        });
     }
 
     #[doc(hidden)] pub fn purge(&self, id: u64) {
@@ -161,25 +182,28 @@ impl RegionHub {
         if fast & 1 == 0 || pinned_gen.is_some_and(|p| p != fast) {
             return false;
         }
-        let target = {
+        // Follow strict leaf lock order `RegionHub::state -> IngressQueue::entries` so a
+        // concurrent `mount` or `disconnect` cannot rebind or purge between check and push.
+        let (queue, wake) = {
             let state = lock_unpoisoned(&self.state);
             match state.phase {
                 MountPhase::Mounted { generation }
                     if pinned_gen.is_none_or(|p| p == generation) =>
                 {
-                    state.sink.as_ref().and_then(|sink| {
-                        let queue = sink.queue.upgrade()?;
-                        Some((generation, queue, sink.wake.upgrade()))
-                    })
+                    let Some(sink) = state.sink.as_ref() else {
+                        return false;
+                    };
+                    let Some(queue) = sink.queue.upgrade() else {
+                        return false;
+                    };
+                    queue.push(self.id, generation);
+                    (queue, sink.wake.upgrade())
                 }
-                _ => None,
+                _ => return false,
             }
         };
-        // Release `self.state` before touching `IngressQueue` or firing the host `Wake`.
-        let Some((generation, queue, wake)) = target else {
-            return false;
-        };
-        queue.push(self.id, generation);
+        // Drop `self.state` and the upgraded queue `Arc` before firing the host `Wake`.
+        drop(queue);
         if let Some(wake) = wake {
             wake.notify();
         }
@@ -197,6 +221,7 @@ impl RegionHub {
         wake: &Arc<crate::live::Wake>,
     ) -> Option<u64> {
         let mut old_sink: Option<MountedSink> = None;
+        let mut old_queue: Option<Arc<IngressQueue>> = None;
         let mut cleanups: Vec<CleanupEntry> = Vec::new();
         let active_gen = {
             let mut state = lock_unpoisoned(&self.state);
@@ -216,6 +241,10 @@ impl RegionHub {
                 }
                 return None;
             }
+            let prev_gen = match state.phase {
+                MountPhase::Mounted { generation } => Some(generation),
+                MountPhase::Unmounted { .. } => None,
+            };
             let same_window = state.sink.as_ref().is_some_and(|s| s.window_id == window_id);
             let event = if same_window && same_path {
                 MountEvent::MountSamePath
@@ -249,16 +278,29 @@ impl RegionHub {
                     }
                 }
             }
-            match state.phase {
+            let active_gen = match state.phase {
                 MountPhase::Mounted { generation } => Some(generation),
                 MountPhase::Unmounted { .. } => None,
+            };
+            // Strict leaf lock order `RegionHub::state -> IngressQueue::entries`. On a same-window
+            // move on the same queue, rebind `(id, from_gen) -> (id, to_gen)` instead of purging so
+            // an already-accepted invalidation survives with its `seq` order intact.
+            if let Some(sink) = old_sink.as_ref()
+                && let Some(upgraded) = sink.queue.upgrade()
+            {
+                if same_window
+                    && Arc::ptr_eq(&upgraded, queue)
+                    && let (Some(from_gen), Some(to_gen)) = (prev_gen, active_gen)
+                {
+                    upgraded.rebind_generation(self.id, from_gen, to_gen);
+                } else {
+                    upgraded.purge(self.id);
+                }
+                old_queue = Some(upgraded);
             }
+            active_gen
         };
-        if let Some(sink) = old_sink
-            && let Some(old_queue) = sink.queue.upgrade()
-        {
-            old_queue.purge(self.id);
-        }
+        drop((old_sink, old_queue));
         for entry in cleanups {
             (entry.callback)();
         }
@@ -283,7 +325,10 @@ impl RegionHub {
     /// Disconnects this mount only if it is currently owned by `window_id` (or unconditionally when
     /// `window_id` is `None`, e.g. on [`RetainedRegion::drop`]). Safe to call repeatedly.
     #[doc(hidden)] pub fn disconnect(&self, window_id: Option<u64>) {
-        let (old_sink, cleanups) = {
+        let mut old_sink: Option<MountedSink> = None;
+        let mut old_queue: Option<Arc<IngressQueue>> = None;
+        let mut cleanups: Vec<CleanupEntry> = Vec::new();
+        {
             let mut state = lock_unpoisoned(&self.state);
             if let Some(wid) = window_id
                 && state.sink.as_ref().is_some_and(|s| s.window_id != wid)
@@ -291,8 +336,6 @@ impl RegionHub {
                 return;
             }
             let effects = step_mount(&mut state.phase, MountEvent::Unmount);
-            let mut old_sink = None;
-            let mut cleanups = Vec::new();
             for effect in effects {
                 if let MountEffect::Disconnect { dead_gen } = effect {
                     self.generation.store(dead_gen, Ordering::Release);
@@ -300,13 +343,14 @@ impl RegionHub {
                     cleanups = std::mem::take(&mut state.cleanups);
                 }
             }
-            (old_sink, cleanups)
-        };
-        if let Some(sink) = old_sink
-            && let Some(queue) = sink.queue.upgrade()
-        {
-            queue.purge(self.id);
+            if let Some(sink) = old_sink.as_ref()
+                && let Some(queue) = sink.queue.upgrade()
+            {
+                queue.purge(self.id);
+                old_queue = Some(queue);
+            }
         }
+        drop((old_sink, old_queue));
         for entry in cleanups {
             (entry.callback)();
         }

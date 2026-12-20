@@ -17,6 +17,8 @@ mod regression_tests;
 #[cfg(test)]
 mod key_digest_tests;
 #[cfg(test)]
+mod retained_move_tests;
+#[cfg(test)]
 mod retained_regression_tests;
 #[cfg(test)]
 mod retained_tests;
