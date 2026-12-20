@@ -603,6 +603,12 @@ impl TextSystem {
         if spec.redacted {
             target.redacted.set(true);
         }
+        // `split_moved_stage1` checked `old.cost >= l_base + s_cost` against pre-drop `l_base`;
+        // in-place re-break drops `Box<InlineGlyphStorage>` via `invalidate_inline_glyphs`, so
+        // exclude its bytes from `stage2_floor` to prevent a `+k * I` ratchet across resize+paint.
+        if let Source::Moved(_, _, stage2_floor, _, _) = &mut source {
+            *stage2_floor = stage2_floor.saturating_sub(target.inline_glyphs_heap_bytes());
+        }
         let eligible_for_rebreak = !fit
             && !pretty
             && !indented

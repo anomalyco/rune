@@ -182,3 +182,61 @@ fn boxed_inline_glyph_storage_starts_none_populates_and_drops_on_clear() {
     assert!(bp.inline_glyphs.borrow().is_none());
     assert_eq!(bp.heap_bytes(), base_bytes);
 }
+
+#[test]
+fn moved_rebreak_after_paint_does_not_ratchet_layout_cache_bytes() {
+    use std::rc::Rc;
+
+    use crate::layout::cache::{LAYOUTS_GAUGE, layout_heap_bytes};
+
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Repeatedly resizing a painted paragraph must not ratchet inline glyph bytes. ".repeat(4);
+    let mut quads = Vec::new();
+    let mut prev_ptr: Option<usize> = None;
+    let mut prev_rebroken = ts.rebroken;
+    let mut steady_a: Option<u64> = None;
+
+    for (step, width) in [240.0_f32, 360.0, 240.0, 360.0, 240.0, 360.0, 240.0].into_iter().enumerate() {
+        ts.begin_frame();
+        let layout = ts.layout_rich(&text, &[], style, 1.0, Some(width));
+        assert!(layout.len() >= 2, "step {step}: width {width} must wrap to multiple lines");
+        assert!(!layout.has_inline_glyphs(), "step {step}: rebroken layout must drop inline_glyphs");
+        assert_eq!(ts.layouts.len(), 1, "step {step}: must move single cache entry in place");
+        let ptr = Rc::as_ptr(&layout).addr();
+        if let Some(p) = prev_ptr {
+            assert_eq!(ptr, p, "step {step}: Source::Moved must reuse RcBox allocation");
+            assert_eq!(ts.rebroken, prev_rebroken + 1, "step {step}: must rebreak once");
+        }
+        prev_ptr = Some(ptr);
+        prev_rebroken = ts.rebroken;
+
+        let expected_unpainted = layout_heap_bytes(&layout);
+        assert_eq!(ts.layouts.total_bytes() as usize, expected_unpainted, "step {step}: unpainted total_bytes");
+        assert_eq!(ts.layouts.values().next().unwrap().cost as usize, expected_unpainted, "step {step}: unpainted cost");
+
+        quads.clear();
+        ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut quads);
+        assert!(layout.has_inline_glyphs());
+        let inline_bytes = layout.inline_glyphs_heap_bytes();
+        assert!(inline_bytes > 0);
+        let expected_painted = layout_heap_bytes(&layout);
+        assert_eq!(expected_painted, expected_unpainted + inline_bytes);
+        assert_eq!(ts.layouts.total_bytes() as usize, expected_painted, "step {step}: painted total_bytes");
+        assert_eq!(ts.layouts.values().next().unwrap().cost as usize, expected_painted, "step {step}: painted cost");
+        if procwatch::gauges_enabled() {
+            assert_eq!(ts.layouts.tracked_active_bytes(), expected_painted, "step {step}: tracked_active_bytes");
+            assert!(LAYOUTS_GAUGE.get() >= expected_painted as i64, "step {step}: LAYOUTS_GAUGE");
+        }
+        if step >= 2 && width == 240.0 {
+            let total = ts.layouts.total_bytes();
+            if let Some(prev_a) = steady_a {
+                assert_eq!(total, prev_a, "step {step}: width-A total_bytes must not ratchet across cycles");
+            } else {
+                steady_a = Some(total);
+            }
+        }
+        drop(layout);
+        ts.end_commit();
+    }
+}

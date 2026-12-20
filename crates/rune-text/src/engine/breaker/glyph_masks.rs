@@ -396,6 +396,7 @@ impl BrokenParagraph {
         start..(start + len)
     }
 
+    #[inline] pub(crate) fn inline_glyphs_heap_bytes(&self) -> usize { self.inline_glyphs.borrow().as_deref().map_or(0, InlineGlyphStorage::heap_bytes) }
     pub fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.lines.capacity() * std::mem::size_of::<LineRecord>()
@@ -403,7 +404,7 @@ impl BrokenParagraph {
             + self.glyph_slices.capacity() * std::mem::size_of::<GlyphSliceRecord>()
             + self.line_extras.capacity() * std::mem::size_of::<LineExtra>()
             + self.large_line_item_lens.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.inline_glyphs.borrow().as_deref().map_or(0, InlineGlyphStorage::heap_bytes)
+            + self.inline_glyphs_heap_bytes()
     }
 
     /// Whether this paragraph currently holds populated inline glyph-emission geometry
