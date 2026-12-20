@@ -1,0 +1,590 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rune_deflate::{Crc32, compress_zlib};
+
+use crate::{AlphaMode, CodecError, DecodeLimits, premultiply_channel};
+
+use super::super::filter::{
+    RowFilter, filter_row, paeth_predictor, unfilter_row, unfilter_row_shifted,
+};
+use super::super::{
+    BitDepth, ColorType, EncodeOptions, FilterStrategy, PNG_SIGNATURE, PngStreamReader, encode_raw,
+    encode_rgb8_with_options, encode_rgba8_with_options,
+};
+use super::{
+    PngRowReader, decode_premultiplied_rgba8, decode_raw, decode_rgb8, decode_rgba8,
+    unfilter_in_place_rows,
+};
+
+const ALL_FILTERS: [RowFilter; 5] = [
+    RowFilter::None,
+    RowFilter::Sub,
+    RowFilter::Up,
+    RowFilter::Average,
+    RowFilter::Paeth,
+];
+
+const ALL_STRATEGIES: [FilterStrategy; 5] = [
+    FilterStrategy::None,
+    FilterStrategy::Sub,
+    FilterStrategy::Up,
+    FilterStrategy::Average,
+    FilterStrategy::Paeth,
+];
+
+fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut s = seed;
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        })
+        .collect()
+}
+
+fn ref_unfilter_row(filter: u8, bpp: usize, prev: &[u8], src: &[u8]) -> Vec<u8> {
+    let len = src.len();
+    let mut dst = vec![0u8; len];
+    for i in 0..len {
+        let a = if i >= bpp { dst[i - bpp] } else { 0 };
+        let b = if prev.is_empty() { 0 } else { prev[i] };
+        let c = if i >= bpp && !prev.is_empty() { prev[i - bpp] } else { 0 };
+        let pred = match filter {
+            0 => 0,
+            1 => a,
+            2 => b,
+            3 => ((u16::from(a) + u16::from(b)) >> 1) as u8,
+            4 => paeth_predictor(a, b, c),
+            _ => panic!("unexpected filter {filter}"),
+        };
+        dst[i] = src[i].wrapping_add(pred);
+    }
+    dst
+}
+
+fn make_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let mut crc = Crc32::new();
+    crc.update(&kind);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+    out
+}
+
+fn build_png(
+    w: u32,
+    h: u32,
+    depth: BitDepth,
+    ct: ColorType,
+    interlace: u8,
+    palette: Option<&[[u8; 3]]>,
+    trns: Option<&[u8]>,
+    filtered: &[u8],
+) -> Vec<u8> {
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = depth.bits();
+    ihdr[9] = ct as u8;
+    ihdr[12] = interlace;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&PNG_SIGNATURE);
+    out.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+    if let Some(pal) = palette {
+        let mut flat = Vec::with_capacity(pal.len() * 3);
+        for rgb in pal {
+            flat.extend_from_slice(rgb);
+        }
+        out.extend_from_slice(&make_chunk(*b"PLTE", &flat));
+    }
+    if let Some(t) = trns {
+        out.extend_from_slice(&make_chunk(*b"tRNS", t));
+    }
+    let z = compress_zlib(filtered, 1);
+    out.extend_from_slice(&make_chunk(*b"IDAT", &z));
+    out.extend_from_slice(&make_chunk(*b"IEND", &[]));
+    out
+}
+
+fn build_adam7_filtered(
+    w: u32,
+    h: u32,
+    ct: ColorType,
+    depth: BitDepth,
+    native: &[u8],
+) -> Vec<u8> {
+    const X0: [u32; 7] = [0, 4, 0, 2, 0, 1, 0];
+    const Y0: [u32; 7] = [0, 0, 4, 0, 2, 0, 1];
+    const DX: [u32; 7] = [8, 8, 4, 4, 2, 2, 1];
+    const DY: [u32; 7] = [8, 8, 8, 4, 4, 2, 2];
+    let bpp = (ct.channels() * usize::from(depth.bits())).div_ceil(8);
+    let full_rb = (w as usize) * bpp;
+    let mut filtered = Vec::new();
+    let mut row_idx = 0usize;
+    for pass in 0..7 {
+        if w <= X0[pass] || h <= Y0[pass] {
+            continue;
+        }
+        let pw = ((w - 1 - X0[pass]) / DX[pass] + 1) as usize;
+        let ph = ((h - 1 - Y0[pass]) / DY[pass] + 1) as usize;
+        let prb = pw * bpp;
+        let mut prev = Vec::new();
+        for py in 0..ph {
+            let y = (Y0[pass] as usize) + py * (DY[pass] as usize);
+            let src_row = &native[y * full_rb..(y + 1) * full_rb];
+            let mut cur = vec![0u8; prb];
+            for px in 0..pw {
+                let x = (X0[pass] as usize) + px * (DX[pass] as usize);
+                cur[px * bpp..(px + 1) * bpp].copy_from_slice(&src_row[x * bpp..(x + 1) * bpp]);
+            }
+            let rf = ALL_FILTERS[row_idx % 5];
+            filtered.push(rf as u8);
+            let mut frow = vec![0u8; prb];
+            filter_row(rf, bpp, &prev, &cur, &mut frow);
+            filtered.extend_from_slice(&frow);
+            prev = cur;
+            row_idx += 1;
+        }
+    }
+    filtered
+}
+
+#[test]
+fn unfilter_row_and_shifted_match_scalar_reference() {
+    let mut seed = 0x51a7_2026_c0de_cafeu64;
+    for bpp in [1usize, 2, 3, 4, 6, 8] {
+        for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 17, 31, 32, 33, 64, 97] {
+            seed = seed.wrapping_add(1);
+            let src = prng_bytes(seed, len);
+            let prev = prng_bytes(seed.wrapping_mul(3), len);
+            for f in 0u8..=4 {
+                for use_prev in [false, true] {
+                    let p: &[u8] = if use_prev { &prev } else { &[] };
+                    let expected = ref_unfilter_row(f, bpp, p, &src);
+
+                    let mut dst = vec![0xeeu8; len];
+                    unfilter_row(f, bpp, p, &src, &mut dst).unwrap();
+                    assert_eq!(dst, expected, "row f={f} bpp={bpp} len={len} prev={use_prev}");
+
+                    for shift in [1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 32, len.max(1) + 2] {
+                        let mut buf = vec![0xaau8; shift + len];
+                        buf[shift..].copy_from_slice(&src);
+                        unfilter_row_shifted(f, bpp, p, &mut buf, len, shift).unwrap();
+                        assert_eq!(
+                            &buf[..len],
+                            expected.as_slice(),
+                            "shifted f={f} bpp={bpp} len={len} shift={shift} prev={use_prev}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                unfilter_row(5, bpp, &[], &src, &mut vec![0u8; len]),
+                Err(CodecError::InvalidFilter(5))
+            );
+            let mut bad = vec![0u8; len + 1];
+            assert_eq!(
+                unfilter_row_shifted(255, bpp, &prev, &mut bad, len, 1),
+                Err(CodecError::InvalidFilter(255))
+            );
+        }
+    }
+}
+
+#[test]
+fn unfilter_in_place_rows_covers_overlap_and_disjoint_shapes() {
+    let mut seed = 0x9988_7766_5544_3322u64;
+    for bpp in [1usize, 2, 3, 4, 6, 8] {
+        // Exercises row_bytes < height (disjoint tail), row_bytes == height, and row_bytes > height.
+        for &(row_bytes, height) in &[
+            (0usize, 0usize),
+            (0, 4),
+            (1, 0),
+            (1, 1),
+            (1, 12),
+            (3, 10),
+            (4, 1),
+            (4, 12),
+            (5, 20),
+            (6, 15),
+            (8, 18),
+            (12, 4),
+            (16, 20),
+            (17, 3),
+            (37, 25),
+        ] {
+            seed = seed.wrapping_add(17);
+            let raw = prng_bytes(seed, row_bytes * height);
+            for mode in 0..=5usize {
+                let mut inflated = Vec::with_capacity(height * (row_bytes + 1));
+                for y in 0..height {
+                    let rf = if mode < 5 {
+                        ALL_FILTERS[mode]
+                    } else {
+                        ALL_FILTERS[(y * 3 + mode + bpp) % 5]
+                    };
+                    let cur = &raw[y * row_bytes..(y + 1) * row_bytes];
+                    let prev: &[u8] =
+                        if y == 0 { &[] } else { &raw[(y - 1) * row_bytes..y * row_bytes] };
+                    inflated.push(rf as u8);
+                    let mut frow = vec![0u8; row_bytes];
+                    filter_row(rf, bpp, prev, cur, &mut frow);
+                    inflated.extend_from_slice(&frow);
+                }
+                unfilter_in_place_rows(&mut inflated, height, row_bytes, bpp).unwrap();
+                assert_eq!(
+                    &inflated[..row_bytes * height],
+                    raw.as_slice(),
+                    "bpp={bpp} rb={row_bytes} h={height} mode={mode}"
+                );
+            }
+        }
+    }
+
+    let mut short = vec![0u8; 4];
+    assert_eq!(
+        unfilter_in_place_rows(&mut short, 2, 2, 1),
+        Err(CodecError::InvalidBufferLength { expected: 6, actual: 4 })
+    );
+    let mut bad_first = vec![9u8, 1, 2, 3, 4];
+    assert_eq!(unfilter_in_place_rows(&mut bad_first, 1, 4, 4), Err(CodecError::InvalidFilter(9)));
+    let mut bad_empty_row = vec![0u8, 7u8];
+    assert_eq!(
+        unfilter_in_place_rows(&mut bad_empty_row, 2, 0, 1),
+        Err(CodecError::InvalidFilter(7))
+    );
+    let mut bad_disjoint = vec![0u8; 10 * 2];
+    bad_disjoint[9 * 2] = 12;
+    assert_eq!(
+        unfilter_in_place_rows(&mut bad_disjoint, 10, 1, 1),
+        Err(CodecError::InvalidFilter(12))
+    );
+}
+
+#[test]
+fn identity_rgba8_rgb8_and_raw_match_row_readers_and_alpha_modes() {
+    let limits = DecodeLimits::default();
+    for &(w, h) in &[(1u32, 1u32), (1, 12), (2, 20), (3, 19), (7, 5), (65, 3), (70, 22)] {
+        let rgba = prng_bytes(u64::from(w) * 101 + u64::from(h), (w * h * 4) as usize);
+        let expected_premul: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|p| {
+                if p[3] == 0 {
+                    [0, 0, 0, 0]
+                } else if p[3] == 255 {
+                    [p[0], p[1], p[2], 255]
+                } else {
+                    [
+                        premultiply_channel(p[0], p[3]),
+                        premultiply_channel(p[1], p[3]),
+                        premultiply_channel(p[2], p[3]),
+                        p[3],
+                    ]
+                }
+            })
+            .collect();
+
+        for filter in ALL_STRATEGIES {
+            let opts = EncodeOptions { compression: 1, filter, ..EncodeOptions::default() };
+            let png = encode_rgba8_with_options(w, h, &rgba, &opts).unwrap();
+            assert_eq!(decode_rgba8(&png, limits).unwrap().pixels, rgba);
+            assert_eq!(decode_raw(&png, limits).unwrap().pixels, rgba);
+            assert_eq!(decode_premultiplied_rgba8(&png, limits).unwrap().pixels, expected_premul);
+
+            let mut row_reader = PngRowReader::new(&png, limits).unwrap();
+            let mut stream_reader = PngStreamReader::new(&png, limits).unwrap();
+            let mut rr_buf = Vec::new();
+            let mut sr_buf = Vec::new();
+            let mut row = vec![0u8; (w * 4) as usize];
+            while row_reader.next_row_rgba8(AlphaMode::Straight, &mut row).unwrap() {
+                rr_buf.extend_from_slice(&row);
+            }
+            while stream_reader.next_row_rgba8(AlphaMode::Straight, &mut row).unwrap() {
+                sr_buf.extend_from_slice(&row);
+            }
+            assert_eq!(rr_buf, rgba);
+            assert_eq!(sr_buf, rgba);
+        }
+
+        let rgb = prng_bytes(u64::from(w) * 211 + u64::from(h), (w * h * 3) as usize);
+        for filter in ALL_STRATEGIES {
+            let opts = EncodeOptions { compression: 1, filter, ..EncodeOptions::default() };
+            let png = encode_rgb8_with_options(w, h, &rgb, &opts).unwrap();
+            assert_eq!(decode_rgb8(&png, limits).unwrap().pixels, rgb);
+            assert_eq!(decode_raw(&png, limits).unwrap().pixels, rgb);
+
+            let mut row_reader = PngRowReader::new(&png, limits).unwrap();
+            let mut stream_reader = PngStreamReader::new(&png, limits).unwrap();
+            let mut raw_reader = PngRowReader::new(&png, limits).unwrap();
+            let mut rr_buf = Vec::new();
+            let mut sr_buf = Vec::new();
+            let mut raw_buf = Vec::new();
+            let mut row = vec![0u8; (w * 3) as usize];
+            while row_reader.next_row_rgb8(&mut row).unwrap() {
+                rr_buf.extend_from_slice(&row);
+            }
+            while stream_reader.next_row_rgb8(&mut row).unwrap() {
+                sr_buf.extend_from_slice(&row);
+            }
+            while raw_reader.next_row_raw(&mut row).unwrap() {
+                raw_buf.extend_from_slice(&row);
+            }
+            assert_eq!(rr_buf, rgb);
+            assert_eq!(sr_buf, rgb);
+            assert_eq!(raw_buf, rgb);
+        }
+    }
+}
+
+#[test]
+fn expanding_formats_trns_and_sub_byte_match_row_reader() {
+    let limits = DecodeLimits::default();
+    let opts = EncodeOptions { compression: 1, ..EncodeOptions::default() };
+    let palette: [[u8; 3]; 5] =
+        [[10, 20, 30], [200, 100, 50], [0, 255, 128], [77, 88, 99], [250, 240, 230]];
+    let pal_trns = [0u8, 128, 255];
+
+    // Widths span < 64, == 64, > 64, == 256, and > 256 to hit tile and remainder boundaries.
+    for &(w, h) in &[(1u32, 3u32), (13, 5), (64, 2), (67, 4), (256, 2), (259, 2)] {
+        let rgb = prng_bytes(u64::from(w) * 31 + u64::from(h), (w * h * 3) as usize);
+        let rgb_png = encode_rgb8_with_options(w, h, &rgb, &opts).unwrap();
+        let expected_rgb_rgba: Vec<u8> =
+            rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        assert_eq!(decode_rgba8(&rgb_png, limits).unwrap().pixels, expected_rgb_rgba);
+        assert_eq!(decode_premultiplied_rgba8(&rgb_png, limits).unwrap().pixels, expected_rgb_rgba);
+
+        let trns_rgb = [0u8, rgb[0], 0, rgb[1], 0, rgb[2]];
+        let rgb_trns_png = encode_raw(
+            w,
+            h,
+            ColorType::Rgb,
+            BitDepth::Eight,
+            &rgb,
+            None,
+            Some(&trns_rgb),
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&rgb_trns_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgba8(&rgb_trns_png, w, AlphaMode::Premultiplied);
+
+        let gray = prng_bytes(u64::from(w) * 43 + u64::from(h), (w * h) as usize);
+        let gray_png = encode_raw(
+            w,
+            h,
+            ColorType::Grayscale,
+            BitDepth::Eight,
+            &gray,
+            None,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&gray_png, w, AlphaMode::Straight);
+        let expected_gray_rgb: Vec<u8> = gray.iter().flat_map(|&g| [g, g, g]).collect();
+        assert_eq!(decode_rgb8(&gray_png, limits).unwrap().pixels, expected_gray_rgb);
+
+        let trns_gray = [0u8, gray[0]];
+        let gray_trns_png = encode_raw(
+            w,
+            h,
+            ColorType::Grayscale,
+            BitDepth::Eight,
+            &gray,
+            None,
+            Some(&trns_gray),
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&gray_trns_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgba8(&gray_trns_png, w, AlphaMode::Premultiplied);
+
+        let idx: Vec<u8> =
+            prng_bytes(u64::from(w) * 59 + u64::from(h), (w * h) as usize).into_iter().map(|b| b % 5).collect();
+        let idx_png = encode_raw(
+            w,
+            h,
+            ColorType::Indexed,
+            BitDepth::Eight,
+            &idx,
+            Some(&palette),
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&idx_png, w, AlphaMode::Straight);
+        let expected_idx_rgb: Vec<u8> = idx.iter().flat_map(|&i| palette[usize::from(i)]).collect();
+        assert_eq!(decode_rgb8(&idx_png, limits).unwrap().pixels, expected_idx_rgb);
+
+        let idx_trns_png = encode_raw(
+            w,
+            h,
+            ColorType::Indexed,
+            BitDepth::Eight,
+            &idx,
+            Some(&palette),
+            Some(&pal_trns),
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&idx_trns_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgba8(&idx_trns_png, w, AlphaMode::Premultiplied);
+
+        for (depth, seed_mul) in [(BitDepth::One, 71u64), (BitDepth::Two, 73), (BitDepth::Four, 79)] {
+            let rb = ((w as usize) * usize::from(depth.bits())).div_ceil(8);
+            let g = prng_bytes(u64::from(w) * seed_mul + u64::from(h), rb * (h as usize));
+            let g_png = encode_raw(w, h, ColorType::Grayscale, depth, &g, None, None, &opts).unwrap();
+            assert_matches_row_reader_rgba8(&g_png, w, AlphaMode::Straight);
+            assert_matches_row_reader_rgb8(&g_png, w);
+        }
+        let i4_rb = (w as usize).div_ceil(2);
+        let i4: Vec<u8> = prng_bytes(u64::from(w) * 89 + u64::from(h), i4_rb * (h as usize))
+            .into_iter()
+            .map(|b| ((b & 0x03) << 4) | ((b >> 4) & 0x03))
+            .collect();
+        let i4_png = encode_raw(
+            w,
+            h,
+            ColorType::Indexed,
+            BitDepth::Four,
+            &i4,
+            Some(&palette[..4]),
+            Some(&pal_trns),
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&i4_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgba8(&i4_png, w, AlphaMode::Premultiplied);
+
+        let ga8 = prng_bytes(u64::from(w) * 83 + u64::from(h), (w * h * 2) as usize);
+        let ga8_png = encode_raw(
+            w,
+            h,
+            ColorType::GrayscaleAlpha,
+            BitDepth::Eight,
+            &ga8,
+            None,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&ga8_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgba8(&ga8_png, w, AlphaMode::Premultiplied);
+
+        let g16 = prng_bytes(u64::from(w) * 97 + u64::from(h), (w * h * 2) as usize);
+        let g16_png = encode_raw(
+            w,
+            h,
+            ColorType::Grayscale,
+            BitDepth::Sixteen,
+            &g16,
+            None,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_matches_row_reader_rgba8(&g16_png, w, AlphaMode::Straight);
+        assert_matches_row_reader_rgb8(&g16_png, w);
+    }
+}
+
+fn assert_matches_row_reader_rgba8(png: &[u8], w: u32, alpha: AlphaMode) {
+    let limits = DecodeLimits::default();
+    let decoded = match alpha {
+        AlphaMode::Straight => decode_rgba8(png, limits).unwrap().pixels,
+        AlphaMode::Premultiplied => decode_premultiplied_rgba8(png, limits).unwrap().pixels,
+    };
+    let mut reader = PngRowReader::new(png, limits).unwrap();
+    let mut expected = Vec::with_capacity(decoded.len());
+    let mut row = vec![0u8; (w * 4) as usize];
+    while reader.next_row_rgba8(alpha, &mut row).unwrap() {
+        expected.extend_from_slice(&row);
+    }
+    assert_eq!(decoded, expected);
+}
+
+fn assert_matches_row_reader_rgb8(png: &[u8], w: u32) {
+    let limits = DecodeLimits::default();
+    let decoded = decode_rgb8(png, limits).unwrap().pixels;
+    let mut reader = PngRowReader::new(png, limits).unwrap();
+    let mut expected = Vec::with_capacity(decoded.len());
+    let mut row = vec![0u8; (w * 3) as usize];
+    while reader.next_row_rgb8(&mut row).unwrap() {
+        expected.extend_from_slice(&row);
+    }
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn adam7_interlaced_and_limits_and_invalid_filters() {
+    let limits = DecodeLimits::default();
+    for &(w, h) in &[(1u32, 1u32), (5, 7), (17, 13)] {
+        let rgba = prng_bytes(u64::from(w) * 131 + u64::from(h), (w * h * 4) as usize);
+        let filtered = build_adam7_filtered(w, h, ColorType::Rgba, BitDepth::Eight, &rgba);
+        let png = build_png(w, h, BitDepth::Eight, ColorType::Rgba, 1, None, None, &filtered);
+        assert_eq!(decode_rgba8(&png, limits).unwrap().pixels, rgba);
+        assert_eq!(decode_raw(&png, limits).unwrap().pixels, rgba);
+
+        let rgb = prng_bytes(u64::from(w) * 149 + u64::from(h), (w * h * 3) as usize);
+        let filtered_rgb = build_adam7_filtered(w, h, ColorType::Rgb, BitDepth::Eight, &rgb);
+        let png_rgb = build_png(w, h, BitDepth::Eight, ColorType::Rgb, 1, None, None, &filtered_rgb);
+        assert_eq!(decode_rgb8(&png_rgb, limits).unwrap().pixels, rgb);
+    }
+
+    // Invalid filter byte in RGBA8, RGB8, and expanding Gray8 -> RGBA8 streams.
+    let bad_rgba = build_png(2, 2, BitDepth::Eight, ColorType::Rgba, 0, None, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(decode_rgba8(&bad_rgba, limits), Err(CodecError::InvalidFilter(9)));
+
+    let bad_rgb = build_png(1, 2, BitDepth::Eight, ColorType::Rgb, 0, None, None, &[0, 1, 2, 3, 6, 4, 5, 6]);
+    assert_eq!(decode_rgb8(&bad_rgb, limits), Err(CodecError::InvalidFilter(6)));
+
+    // Adam7 indexed with tRNS exercises palette + interlaced expansion.
+    let pal = [[10u8, 20, 30], [40, 50, 60]];
+    let idx_native = [0u8, 1, 1, 0, 1, 0, 0, 1, 0];
+    let idx_a7 = build_adam7_filtered(3, 3, ColorType::Indexed, BitDepth::Eight, &idx_native);
+    let idx_a7_png = build_png(3, 3, BitDepth::Eight, ColorType::Indexed, 1, Some(&pal), Some(&[0]), &idx_a7);
+    let expected_a7: Vec<u8> = idx_native
+        .iter()
+        .flat_map(|&i| if i == 0 { [10, 20, 30, 0] } else { [40, 50, 60, 255] })
+        .collect();
+    assert_eq!(decode_rgba8(&idx_a7_png, limits).unwrap().pixels, expected_a7);
+
+    // Out-of-range palette index rejected on both expanding RGBA8 and RGB8 paths.
+    let bad_pal_png = build_png(2, 1, BitDepth::Eight, ColorType::Indexed, 0, Some(&pal), None, &[0, 0, 2]);
+    assert_eq!(decode_rgba8(&bad_pal_png, limits), Err(CodecError::InvalidPalette));
+    assert_eq!(decode_rgb8(&bad_pal_png, limits), Err(CodecError::InvalidPalette));
+
+    // RGBA with tRNS must still be rejected by chunk parsing.
+    let rgba_trns = build_png(1, 1, BitDepth::Eight, ColorType::Rgba, 0, None, Some(&[0]), &[0, 1, 2, 3, 4]);
+    assert_eq!(decode_rgba8(&rgba_trns, limits), Err(CodecError::InvalidTransparency));
+
+    // 16-bit RGB/RGBA decode_raw exercises bpp == 6 and bpp == 8 in-place unfiltering.
+    let opts = EncodeOptions { compression: 1, ..EncodeOptions::default() };
+    for (ct, bpp) in [(ColorType::Rgb, 6usize), (ColorType::Rgba, 8)] {
+        let raw16 = prng_bytes(bpp as u64 * 999, 5 * 19 * bpp);
+        let png16 = encode_raw(5, 19, ct, BitDepth::Sixteen, &raw16, None, None, &opts).unwrap();
+        assert_eq!(decode_raw(&png16, limits).unwrap().pixels, raw16);
+    }
+
+    // DecodeLimits enforced on both identity and expanding paths.
+    let tight_rgb = encode_rgb8_with_options(4, 4, &[0u8; 48], &EncodeOptions::default()).unwrap();
+    // Filtered size is 4 * (12 + 1) = 52; RGBA8 output is 64.
+    assert!(matches!(
+        decode_rgba8(&tight_rgb, DecodeLimits::new(16, 16, 256, 63)),
+        Err(CodecError::MemoryLimitExceeded { .. })
+    ));
+    assert!(decode_rgba8(&tight_rgb, DecodeLimits::new(16, 16, 256, 64)).is_ok());
+
+    let tight_rgba = encode_rgba8_with_options(4, 4, &[0u8; 64], &EncodeOptions::default()).unwrap();
+    // Filtered size is 4 * (16 + 1) = 68.
+    assert!(matches!(
+        decode_rgba8(&tight_rgba, DecodeLimits::new(16, 16, 256, 67)),
+        Err(CodecError::MemoryLimitExceeded { .. })
+    ));
+    assert!(decode_rgba8(&tight_rgba, DecodeLimits::new(16, 16, 256, 68)).is_ok());
+}
