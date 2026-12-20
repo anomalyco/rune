@@ -7,7 +7,8 @@ use std::sync::Arc;
 use crate::El;
 use crate::cold::{Cold, SharedBox};
 use crate::el::{
-    ElCold, ElColdSlot, ElFlags, ElPortalCold, TextFlags, TextSpec, Visual, VisualColdSlot,
+    ElCold, ElColdSlot, ElFlags, ElPortalCold, Flow, TextDir, TextFlags, TextSpec, Visual,
+    VisualColdSlot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,10 +139,16 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
         Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
-    diff_el_at(reused, fresh, &root_path, secure)
+    diff_el_at(reused, fresh, &root_path, secure, None)
 }
 
-fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<MemoDiff> {
+fn diff_el_at(
+    a: &El,
+    b: &El,
+    path: &str,
+    inherited_secure: bool,
+    inherited_flow: Option<Flow>,
+) -> Option<MemoDiff> {
     let secure = inherited_secure || is_secure_el(a, b);
     if a.key.as_deref() != b.key.as_deref() {
         let detail = if secure {
@@ -182,7 +189,8 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
     if let Some(d) = diff_visual(&a.vis, &b.vis, secure, path) {
         return Some(d);
     }
-    if let Some(d) = diff_text(a, b, secure, path) {
+    let flow = crate::memo::built::explicit_child_flow(a, inherited_flow);
+    if let Some(d) = diff_text(a, b, secure, flow, path) {
         return Some(d);
     }
     if !ElColdSlot::cold_ptr_eq(&a.cold, &b.cold)
@@ -209,7 +217,7 @@ fn diff_el_at(a: &El, b: &El, path: &str, inherited_secure: bool) -> Option<Memo
                     Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
-                if let Some(d) = diff_el_at(ea, eb, &child_path, child_secure) {
+                if let Some(d) = diff_el_at(ea, eb, &child_path, child_secure, flow) {
                     return Some(d);
                 }
                 idx += 1;
@@ -285,7 +293,7 @@ fn child_key_label(el: &El, idx: usize, parent_secure: bool) -> String {
     }
 }
 
-fn diff_text(a: &El, b: &El, secure: bool, path: &str) -> Option<MemoDiff> {
+fn diff_text(a: &El, b: &El, secure: bool, flow: Option<Flow>, path: &str) -> Option<MemoDiff> {
     let (ta, tb) = match (&a.text, &b.text) {
         (None, None) => return None,
         (Some(_), None) => return Some(diff(path, "text", Some("present -> none".to_owned()))),
@@ -337,6 +345,20 @@ fn diff_text(a: &El, b: &El, secure: bool, path: &str) -> Option<MemoDiff> {
     let (mut tfa, mut tfb) = (ta.flags, tb.flags);
     tfa.set(ignored_text_flags, false);
     tfb.set(ignored_text_flags, false);
+    if let Some(f) = flow
+        && !ta.redacted
+        && !tb.redacted
+        && a.cold.input.is_none()
+        && b.cold.input.is_none()
+    {
+        let fixed = TextDir::Fixed(f);
+        if tfa.dir() == TextDir::Auto {
+            tfa.set_dir(fixed);
+        }
+        if tfb.dir() == TextDir::Auto {
+            tfb.set_dir(fixed);
+        }
+    }
     if tfa != tfb
         || !f32_eq(ta.reveal, tb.reveal)
         || ta.max_lines != tb.max_lines
@@ -533,7 +555,7 @@ fn diff_portal(
                     return Some(diff(path, "portal target", None));
                 }
                 if let Some(d) =
-                    diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"), secure)
+                    diff_el_at(&ea.content, &eb.content, &format!("{path}/portal#{i}"), secure, None)
                 {
                     return Some(d);
                 }
@@ -616,3 +638,86 @@ use a11y::diff_a11y;
 use handlers::{diff_handlers, diff_input, same_focus_semantic};
 use props::diff_el_cold_other;
 use visuals::diff_visual_cold;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+    use crate::el::{OverlayTarget, col, text, text_input};
+    use crate::memo::Built;
+
+    #[test]
+    fn diff_el_accepts_sealed_explicit_dir_and_rejects_real_dir_changes() {
+        const POPOVERS: OverlayTarget = OverlayTarget::new("verify-dir-popovers");
+        let build = || {
+            col()
+                .dir(Direction::Ltr)
+                .portal(POPOVERS, text("portal"))
+                .child(text("plain").key("p"))
+                .child(text("rtl").dir(Direction::Rtl).key("r"))
+                .child(text("auto").dir(Direction::Auto).key("a"))
+        };
+        let (built, _) = Built::new(build(), 1.0, false, None);
+        assert_eq!(built.children.children[0].text.as_deref().unwrap().dir(), TextDir::Fixed(Flow::Ltr));
+        let reused = built.placeholder(Some(Rc::from("m")));
+        super::super::verify_memo_hit(&reused, &built, "m", true, std::panic::Location::caller(), &mut || build());
+
+        // Explicit-dir memo root and shared (unsealed) `TextSpec` both match unsealed `fresh`.
+        let (rb, _) = Built::new(text("root").dir(Direction::Rtl), 1.0, false, None);
+        assert_eq!(diff_el(&rb.placeholder(None), &text("root").dir(Direction::Rtl)), None);
+
+        let mut shared_el = text("shared");
+        shared_el.text.as_mut().unwrap().key_shape(1.0);
+        let _keep = shared_el.text.as_ref().unwrap().clone();
+        let (sb, _) = Built::new(col().dir(Direction::Ltr).child(shared_el), 1.0, false, None);
+        assert_eq!(sb.children.children[0].text.as_deref().unwrap().dir(), TextDir::Auto);
+        assert_eq!(diff_el(&sb.placeholder(None), &col().dir(Direction::Ltr).child(text("shared"))), None);
+
+        // Real `TextDir` mismatches under explicit `dir(Ltr)` must still fail with `"text options"`.
+        let (ltr_built, _) = Built::new(col().dir(Direction::Ltr).child(text("plain")), 1.0, false, None);
+        let ltr_reused = ltr_built.placeholder(None);
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(text("plain").dir_by_paragraph())).map(|d| d.kind),
+            Some("text options"),
+        );
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(text("plain").text_byte_order(true))).map(|d| d.kind),
+            Some("text options"),
+        );
+        let mut rtl_leaf = text("plain");
+        rtl_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(Flow::Rtl));
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(rtl_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+
+        // Portals reset inherited flow to `None`, so `Auto -> Fixed(Ltr | Rtl)` is rejected.
+        let (pb, _) = Built::new(col().dir(Direction::Ltr).portal(POPOVERS, text("portal")), 1.0, false, None);
+        let p_reused = pb.placeholder(None);
+        for target in [Flow::Ltr, Flow::Rtl] {
+            let mut p_leaf = text("portal");
+            p_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(target));
+            assert_eq!(
+                diff_el(&p_reused, &col().dir(Direction::Ltr).portal(POPOVERS, p_leaf)).map(|d| d.kind),
+                Some("text options"),
+            );
+        }
+
+        // Redacted and `InputSpec` leaves are never normalized.
+        let mut red_leaf = text("plain");
+        red_leaf.text.as_mut().unwrap().redacted = true;
+        assert_eq!(
+            diff_el(&ltr_reused, &col().dir(Direction::Ltr).child(red_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+        let edit = crate::edit::TextEdit::new("field");
+        let st = crate::tok::TextStyle::new(14.0, 400.0);
+        let inp_a = col().dir(Direction::Ltr).child(text_input(&edit, st));
+        let mut inp_b_leaf = text_input(&edit, st);
+        inp_b_leaf.text.as_mut().unwrap().set_dir(TextDir::Fixed(Flow::Ltr));
+        assert_eq!(
+            diff_el(&inp_a, &col().dir(Direction::Ltr).child(inp_b_leaf)).map(|d| d.kind),
+            Some("text options"),
+        );
+    }
+}

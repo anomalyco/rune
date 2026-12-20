@@ -513,7 +513,7 @@ pub(super) struct DeferredHandlers {
 }
 
 pub(super) enum SealWork<'a> {
-    Children(std::slice::IterMut<'a, El>, SealFlags),
+    Children(std::slice::IterMut<'a, El>, SealFlags, Option<crate::el::Flow>),
     Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags),
     FinishPortal {
         slot: &'a mut u16,
@@ -521,6 +521,27 @@ pub(super) enum SealWork<'a> {
         outer_mask: SealFlags,
     },
     Handlers(DeferredHandlers),
+}
+
+/// Resolves the explicit, content-independent [`Flow`](crate::el::Flow) inside `el` when an
+/// ancestor or `el` itself sets `El::dir(Ltr | Rtl)` inside the memo without crossing an
+/// `InputSpec`, `TextDir::ByteOrder`, or `Direction::Auto`.
+#[inline]
+pub(in crate::memo) fn explicit_child_flow(
+    el: &El,
+    parent_flow: Option<crate::el::Flow>,
+) -> Option<crate::el::Flow> {
+    if el.cold.input.is_some()
+        || el.text.as_ref().is_some_and(|t| t.dir() == crate::el::TextDir::ByteOrder)
+    {
+        return None;
+    }
+    match el.flags.dir() {
+        Some(crate::Direction::Ltr) => Some(crate::el::Flow::Ltr),
+        Some(crate::Direction::Rtl) => Some(crate::el::Flow::Rtl),
+        Some(crate::Direction::Auto) => None,
+        None => parent_flow,
+    }
 }
 
 #[inline]
@@ -543,6 +564,7 @@ fn account_handlers(
 fn push_seal_portal_descendants<'a>(
     el: &'a mut El,
     mask: SealFlags,
+    child_flow: Option<crate::el::Flow>,
     total_flags: &mut SealFlags,
     deferred_handlers: Option<DeferredHandlers>,
     work: &mut Vec<SealWork<'a>>,
@@ -551,7 +573,7 @@ fn push_seal_portal_descendants<'a>(
     // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while
     // stamping `p.sealed_flags` with `p.portals`'s propagated flags alone.
     if !el.children.is_empty() {
-        work.push(SealWork::Children(el.children.iter_mut(), mask));
+        work.push(SealWork::Children(el.children.iter_mut(), mask, child_flow));
     }
     if let Some(deferred) = deferred_handlers {
         work.push(SealWork::Handlers(deferred));
@@ -588,9 +610,11 @@ fn push_seal_portal_descendants<'a>(
 /// Reuses `work` across siblings and traverses children and uniquely owned inline portal entries
 /// iteratively so deep element chains (e.g. Markdown's 510-blockquote cap -> ~1,020 nested `El`s)
 /// stay `O(1)` in call stack even when `rune-el` compiles at `opt-level = 0` in tests.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seal_memo_el_with<'a>(
     el: &'a mut El,
     scale: f32,
+    initial_flow: Option<crate::el::Flow>,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
@@ -599,13 +623,16 @@ pub(super) fn seal_memo_el_with<'a>(
 ) -> SubtreeSeal {
     work.clear();
     let mut cur = el;
+    let mut cur_flow = initial_flow;
     let mut shared = shared_root;
     let mut mask = SealFlags::ALL;
     let mut total = SubtreeSeal::default();
     loop {
+        let node_flow = explicit_child_flow(cur, cur_flow);
         let (ns, has_portals, deferred_handlers) = seal_memo_node(
             cur,
             scale,
+            node_flow,
             shared,
             hashes,
             closure_seen,
@@ -617,26 +644,34 @@ pub(super) fn seal_memo_el_with<'a>(
         total.closure_extra = total.closure_extra.saturating_add(ns.closure_extra);
         total.max_sub = total.max_sub.max(ns.max_sub);
         if has_portals {
-            push_seal_portal_descendants(cur, mask, &mut total.flags, deferred_handlers, work);
+            push_seal_portal_descendants(
+                cur,
+                mask,
+                node_flow,
+                &mut total.flags,
+                deferred_handlers,
+                work,
+            );
         } else {
             debug_assert!(deferred_handlers.is_none());
             if let Some((first, rest)) = cur.children.split_first_mut() {
                 if !rest.is_empty() {
-                    work.push(SealWork::Children(rest.iter_mut(), mask));
+                    work.push(SealWork::Children(rest.iter_mut(), mask, node_flow));
                 }
                 cur = first;
+                cur_flow = node_flow;
                 continue;
             }
         }
         let mut next_item = None;
         while let Some(task) = work.pop() {
             match task {
-                SealWork::Children(mut it, next_mask) => {
+                SealWork::Children(mut it, next_mask, next_flow) => {
                     if let Some(child) = it.next() {
                         if !it.as_slice().is_empty() {
-                            work.push(SealWork::Children(it, next_mask));
+                            work.push(SealWork::Children(it, next_mask, next_flow));
                         }
-                        next_item = Some((child, next_mask));
+                        next_item = Some((child, next_mask, next_flow));
                         break;
                     }
                 }
@@ -645,7 +680,7 @@ pub(super) fn seal_memo_el_with<'a>(
                         if !it.as_slice().is_empty() {
                             work.push(SealWork::Portals(it, next_mask));
                         }
-                        next_item = Some((&mut entry.content, next_mask));
+                        next_item = Some((&mut entry.content, next_mask, None));
                         break;
                     }
                 }
@@ -670,11 +705,12 @@ pub(super) fn seal_memo_el_with<'a>(
                 }
             }
         }
-        let Some((next_el, next_mask)) = next_item else {
+        let Some((next_el, next_mask, next_flow)) = next_item else {
             return total;
         };
         cur = next_el;
         mask = next_mask;
+        cur_flow = next_flow;
     }
 }
 
@@ -687,17 +723,42 @@ pub(super) fn seal_memo_el_with<'a>(
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
     let mut work = Vec::new();
-    seal_memo_el_with(el, scale, shared_root, hashes, closure_seen, shared_extra_seen, &mut work)
+    seal_memo_el_with(
+        el,
+        scale,
+        None,
+        shared_root,
+        hashes,
+        closure_seen,
+        shared_extra_seen,
+        &mut work,
+    )
 }
 
 fn seal_memo_node(
     el: &mut El,
     scale: f32,
+    node_flow: Option<crate::el::Flow>,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
+    // Pre-apply an explicit in-memo `Ltr`/`Rtl` direction while `TextSpec` is uniquely owned so
+    // `prepare_text` avoids cloning the shared `SharedBox<TextSpec>` on flatten. Runs before
+    // `key_shape` and leaves unkeyed isolated/pill texts unkeyed.
+    if el.cold.input.is_none()
+        && let Some(flow) = node_flow
+        && let Some(t) = el.text.as_ref()
+        && !t.redacted
+        && t.strong_count() == 1
+        && t.weak_count() == 0
+        && t.dir() == crate::el::TextDir::Auto
+        && let Some(t) = el.text.as_mut()
+    {
+        t.set_dir_preserving_shape(crate::el::TextDir::Fixed(flow));
+    }
+
     // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
     // Skip texts that `prepare_text` immediately rewrites via `apply_case` (`rings`) or
     // `apply_isolates` (`isolates`, non-bare `pills`).
@@ -1659,6 +1720,70 @@ mod tests {
 
         let (bare_built, _) = super::super::Built::new(with_bare, 1.0, false, None);
         assert!(bare_built.root.text.as_deref().unwrap().shape().is_some());
+    }
+
+    #[test]
+    fn seal_memo_preapplies_explicit_dir_only_when_safe() {
+        use crate::Direction;
+        use crate::cold::SharedBox;
+        use crate::el::{Flow, OverlayTarget, TextDir, text_input};
+        const POPOVERS: OverlayTarget = OverlayTarget::new("seal-dir-popovers");
+
+        // Pre-keyed text preserves a valid shape key when explicit `Ltr` is pre-applied.
+        let mut prekeyed = text("hello").dir(Direction::Ltr);
+        prekeyed.text.as_mut().unwrap().key_shape(2.0);
+        let (pk_built, _) = super::super::Built::new(prekeyed, 2.0, false, None);
+        let pk_spec = pk_built.root.text.as_deref().unwrap();
+        assert_eq!(pk_spec.dir(), TextDir::Fixed(Flow::Ltr));
+        assert_eq!(pk_spec.shape(), Some((2.0f32.to_bits(), pk_spec.fresh_shape_key_for("hello", 2.0))));
+
+        // Root explicit `Ltr` flows into children; inner `Rtl` overrides; `Auto` clears;
+        // `ByteOrder`, `Plaintext`, redacted, input, shared `TextSpec`, and portals stay untouched.
+        let mut redacted = text("secret");
+        redacted.text.as_mut().unwrap().redacted = true;
+        let mut shared_orig = text("shared");
+        shared_orig.text.as_mut().unwrap().key_shape(1.0);
+        let shared_keep = shared_orig.text.as_ref().unwrap().clone();
+        let edit = crate::edit::TextEdit::new("field");
+        let tree = col()
+            .dir(Direction::Ltr)
+            .portal(POPOVERS, text("portal"))
+            .child(text("inherited"))
+            .child(col().dir(Direction::Rtl).child(text("inner_rtl")))
+            .child(col().dir(Direction::Auto).child(text("under_auto")))
+            .child(text("auto_leaf").dir(Direction::Auto))
+            .child(text("byte_order").text_byte_order(true))
+            .child(text("plaintext").dir_by_paragraph())
+            .child(redacted)
+            .child(text_input(&edit, crate::tok::TextStyle::new(14.0, 400.0)))
+            .child(shared_orig)
+            .child(text("hello world").isolate(0..5, Direction::Ltr))
+            .child(text("hello world").pill(0..5, crate::el::PillStyle::new()));
+        let (built, _) = super::super::Built::new(tree, 1.0, false, None);
+        let kids = &built.children.children;
+        let dir_of = |e: &El| e.text.as_deref().unwrap().dir();
+
+        assert_eq!(dir_of(&kids[0]), TextDir::Fixed(Flow::Ltr));
+        assert_eq!(dir_of(&kids[1].children[0]), TextDir::Fixed(Flow::Rtl));
+        assert_eq!(dir_of(&kids[2].children[0]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[3]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[4]), TextDir::ByteOrder);
+        assert_eq!(dir_of(&kids[5]), TextDir::Plaintext(None));
+        assert_eq!(dir_of(&kids[6]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[7]), TextDir::Auto);
+        assert!(SharedBox::ptr_eq(kids[8].text.as_ref().unwrap(), &shared_keep));
+        assert_eq!(dir_of(&kids[8]), TextDir::Auto);
+        // Isolated and non-bare pill texts get explicit dir while staying unkeyed.
+        assert_eq!(dir_of(&kids[9]), TextDir::Fixed(Flow::Ltr));
+        assert!(kids[9].text.as_deref().unwrap().shape().is_none());
+        assert_eq!(dir_of(&kids[10]), TextDir::Fixed(Flow::Ltr));
+        assert!(kids[10].text.as_deref().unwrap().shape().is_none());
+        let portal_leaf = &built.root.cold.portal.as_deref().unwrap().portals[0].content;
+        assert_eq!(dir_of(portal_leaf), TextDir::Auto);
+
+        // Undirected memo leaves `TextDir::Auto` untouched so an RTL outer parent wins later.
+        let (undir, _) = super::super::Built::new(col().child(text("plain")), 1.0, false, None);
+        assert_eq!(dir_of(&undir.children.children[0]), TextDir::Auto);
     }
 }
 

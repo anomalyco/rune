@@ -68,7 +68,10 @@ impl std::ops::Deref for BuiltRc {
 mod seal;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use seal::CLOSURE_BOX_BYTES;
-use seal::{SealFlags, opt_box_bytes, seal_memo_el, seal_memo_el_with, suppress_inner_memo_extras};
+pub(super) use seal::explicit_child_flow;
+use seal::{
+    SealFlags, opt_box_bytes, seal_memo_el, seal_memo_el_with, suppress_inner_memo_extras,
+};
 
 /// The children a memo's placeholders share.
 #[derive(Clone)]
@@ -488,12 +491,14 @@ impl Built {
             let mut kids_closure_extra = 0usize;
             let mut kids_max_sub = 0usize;
             {
+                let root_flow = explicit_child_flow(&el, None);
                 let mut seal_work = Vec::new();
                 for child in &mut children {
                     has_virtual |= child.flags.has(ElFlags::HAS_VIRTUAL);
                     let cs = seal_memo_el_with(
                         child,
                         scale,
+                        root_flow,
                         None,
                         &mut hashes,
                         &mut closure_seen,
