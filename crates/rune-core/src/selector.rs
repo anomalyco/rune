@@ -414,28 +414,28 @@ impl<T: 'static> Selector<T> {
         compute: impl FnOnce() -> T,
         eq: Option<fn(&T, &T) -> bool>,
     ) -> Rc<T> {
+        let inner = self.ensure_adhoc();
+        let key = hash_key(key);
         let mut compute = Some(compute);
-        self.eval_adhoc_key(
-            hash_key(key),
+        let (out, _) = inner.eval_with(
+            key,
             &mut || compute.take().expect("selector compute called once")(),
             eq,
-        )
+        );
+        // Drop any unused closure before recording the dependency so a panicking
+        // destructor cannot leave a recorded edge in an enclosing scope.
+        drop(compute);
+        Self::record_output(inner);
+        out
     }
 
     #[inline(never)]
-    fn eval_adhoc_key(
-        &self,
-        key: u64,
-        compute: &mut dyn FnMut() -> T,
-        eq: Option<fn(&T, &T) -> bool>,
-    ) -> Rc<T> {
+    fn ensure_adhoc(&self) -> &Rc<SelectorInner<T>> {
         let inner = self.ensure_inner();
         if !matches!(inner.source, Source::AdHoc) {
             panic_not_adhoc();
         }
-        let (out, _) = inner.eval_with(key, compute, eq);
-        Self::record_output(inner);
-        out
+        inner
     }
 
     /// Reuse the cached ad-hoc value while every tracked input still holds (no `PartialEq`

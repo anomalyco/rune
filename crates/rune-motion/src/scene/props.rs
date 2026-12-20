@@ -104,28 +104,26 @@ impl Scene {
     /// [`Self::animate`] from the property's current value at `velocity` (units per second)
     /// rather than the velocity it has.
     pub fn animate_with_velocity<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, velocity: T, anim: impl Into<Anim>) {
-        if self.slot_ref(id).is_none() {
-            return;
-        }
+        let Some(i) = self.active_or_promote(id) else { return };
         let anim = anim.into();
         let v = lanes(&target);
         let vel = lanes(&velocity);
-        self.animate_with_velocity_lanes(id, prop.id, prop.class, &v[..T::LANES], &vel[..T::LANES], anim);
+        self.animate_with_velocity_lanes(i, prop.id, prop.class, &v[..T::LANES], &vel[..T::LANES], anim);
     }
 
     #[inline(never)]
     fn animate_with_velocity_lanes(
         &mut self,
-        id: NodeId,
+        i: usize,
         prop: PropId,
         class: PropClass,
         target: &[f32],
         velocity: &[f32],
         anim: Anim,
     ) {
-        let Some(i) = self.active_or_promote(id) else { return };
+        let id = self.nodes[i].id;
         self.ensure_prop_raw(i, prop, class, target.len());
-        let t = self.store.animate_with_velocity_lanes(self.nodes[i].id, prop, class, target, velocity, anim);
+        let t = self.store.animate_with_velocity_lanes(id, prop, class, target, velocity, anim);
         self.record_track(i, prop, t, true);
         self.intent(id, Intent::for_prop(prop), anim.curve.logical_duration());
     }

@@ -199,7 +199,8 @@ impl AnimationStore {
     ) -> TrackId {
         let v = lanes(&target);
         let vel = lanes(&velocity);
-        self.animate_with_velocity_lanes(node, prop.id, prop.class, &v[..T::LANES], &vel[..T::LANES], anim.into())
+        let (t, created) = self.ensure(node, prop.id, prop.class, &v[..T::LANES]);
+        self.finish_animate_with_velocity(t, created, &v[..T::LANES], &vel[..T::LANES], anim.into())
     }
 
     #[inline(never)]
@@ -213,6 +214,18 @@ impl AnimationStore {
         anim: Anim,
     ) -> TrackId {
         let (t, created) = self.ensure(node, prop, class, target);
+        self.finish_animate_with_velocity(t, created, target, velocity, anim)
+    }
+
+    #[inline(never)]
+    fn finish_animate_with_velocity(
+        &mut self,
+        t: u32,
+        created: bool,
+        target: &[f32],
+        velocity: &[f32],
+        anim: Anim,
+    ) -> TrackId {
         let t = t as usize;
         let changed = self.animate_raw(t, target, anim, Some(velocity));
         if created && !changed {
