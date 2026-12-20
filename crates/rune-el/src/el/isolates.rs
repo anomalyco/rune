@@ -952,8 +952,8 @@ mod tests {
         assert!(ss.redacted && ss.cold.secure_revealed);
         assert!(!ss.flags.has_sealed_isolates());
 
-        // Bug #4: `.strike(0..2, None)` and overlapping `.isolate(1..3, Rtl)` unseal cleanly.
-        let struck = built.placeholder(None).strike(0..2, None).isolate(1..3, Direction::Rtl);
+        // Bug #4: `.strike(0, 2, None)` and overlapping `.isolate(1..3, Rtl)` unseal cleanly.
+        let struck = built.placeholder(None).strike(0, 2, None).isolate(1..3, Direction::Rtl);
         let st = struck.text.as_deref().unwrap();
         assert_eq!(st.content, "hello");
         assert_eq!(st.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
