@@ -670,7 +670,7 @@ fn clamped_percent_max_w_recomputes_when_other_parent_width_percent_fields_exist
         ..Style::DEFAULT
     };
 
-    let cases: [(&str, LayoutStyle); 6] = [
+    let cases: [(&str, LayoutStyle); 7] = [
         (
             "inline pct pad-left",
             LayoutStyle::from(&Style {
