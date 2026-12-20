@@ -25,31 +25,31 @@ pub fn touch_or_promote_head(
     let key = HeadKey { scope, source_id };
     let promote_ctrl = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        let Some((state, alloc_id)) = c
-            .heads
-            .get(&key)
-            .filter(|r| r.generation == generation)
-            .map(|r| (r.state, r.alloc_id))
-        else {
+        let Some(slot) = c.heads.slot_of(&key) else {
             return HeadLookup::Missing;
+        };
+        let (state, alloc_id) = {
+            let r = c.heads.get_slot(slot);
+            if r.generation != generation {
+                return HeadLookup::Missing;
+            }
+            (r.state, r.alloc_id)
         };
         match state {
             HeadState::Resident => {
-                let touch = c.next_clock();
-                c.set_head_state(key, HeadState::Resident, Some(touch));
-                c.note_drawn(key, atlas_id);
+                c.touch_and_note_drawn_slot(slot, key, atlas_id);
                 return HeadLookup::Resident(alloc_id);
             }
             HeadState::Volatile => {
                 #[cfg(any(test, feature = "test-hooks"))]
-                if c.heads
-                    .get(&key)
-                    .is_some_and(|r| r.control.is_none() && r.mock_purged)
                 {
-                    let _removed = c.remove_head_rec(&key, true);
-                    return HeadLookup::Purged;
+                    let r = c.heads.get_slot(slot);
+                    if r.control.is_none() && r.mock_purged {
+                        let _removed = c.remove_slot(slot, true);
+                        return HeadLookup::Purged;
+                    }
                 }
-                c.heads.get(&key).and_then(|r| r.control.clone())
+                c.heads.get_slot(slot).control.clone()
             }
         }
     };
@@ -63,15 +63,12 @@ pub fn touch_or_promote_head(
     let result = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if intact {
-            let alloc_id = c
-                .heads
-                .get(&key)
-                .filter(|r| r.generation == generation)
-                .map(|r| r.alloc_id);
-            if let Some(alloc_id) = alloc_id {
-                let touch = c.next_clock();
-                c.set_head_state(key, HeadState::Resident, Some(touch));
-                c.note_drawn(key, atlas_id);
+            let matched = c.heads.slot_of(&key).and_then(|slot| {
+                let r = c.heads.get_slot(slot);
+                (r.generation == generation).then_some((slot, r.alloc_id))
+            });
+            if let Some((slot, alloc_id)) = matched {
+                c.touch_and_note_drawn_slot(slot, key, atlas_id);
                 let _excess = c.enforce_locked(Some(key), &mut actions);
                 HeadLookup::Resident(alloc_id)
             } else {
@@ -107,14 +104,14 @@ pub(crate) fn touch_warm_source(source_id: u64) {
         let mut promote = Vec::new();
         for &scope in scopes.as_slice() {
             let key = HeadKey { scope, source_id };
-            let Some((state, generation, ctrl)) = c
-                .heads
-                .get(&key)
-                .map(|r| (r.state, r.generation, r.control.clone()))
-            else {
+            let Some(slot) = c.heads.slot_of(&key) else {
                 continue;
             };
-            c.set_head_state(key, state, Some(touch));
+            let (state, generation, ctrl) = {
+                let r = c.heads.get_slot(slot);
+                (r.state, r.generation, r.control.clone())
+            };
+            c.set_slot_state(slot, state, Some(touch));
             if state == HeadState::Volatile {
                 promote.push((key, generation, ctrl));
             }
@@ -129,10 +126,11 @@ pub(crate) fn touch_warm_source(source_id: u64) {
         let intact = ctrl.as_ref().is_none_or(|h| h.make_non_volatile());
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         if intact {
-            let matches = c.heads.get(&key).is_some_and(|r| r.generation == generation);
-            if matches {
+            if let Some(slot) = c.heads.slot_of(&key)
+                && c.heads.get_slot(slot).generation == generation
+            {
                 let touch = c.next_clock();
-                c.set_head_state(key, HeadState::Resident, Some(touch));
+                c.set_slot_state(slot, HeadState::Resident, Some(touch));
                 // Do not protect an undrawn head promoted by `warm()`: `last_touch` already gives
                 // it newest-LRU priority when `budget.resident` can fit it, while `resident == 0`
                 // stays strictly bounded.
@@ -160,10 +158,10 @@ pub(crate) fn on_source_dropped(source_id: u64) {
         if let Some(scopes) = c.scopes_by_source.get(&source_id).cloned() {
             for &scope in scopes.as_slice() {
                 let key = HeadKey { scope, source_id };
-                if let Some(rec) = c.heads.get(&key) {
-                    if rec.is_drawn_now() {
+                if let Some(slot) = c.heads.slot_of(&key) {
+                    if c.heads.get_slot(slot).is_drawn_now() {
                         c.dead_heads.push(key);
-                    } else if let Some(removed) = c.remove_head_rec(&key, false)
+                    } else if let Some(removed) = c.remove_slot(slot, false)
                         && let Some(ctrl) = removed.control
                     {
                         actions.push(DeferredAction::Release(ctrl));
@@ -373,15 +371,17 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
             .map(|(&k, _)| k)
             .collect();
         for key in targets {
-            let can_volatile = budget.volatile > 0 && c.heads[&key].supports_purgeable;
+            let Some(slot) = c.heads.slot_of(&key) else {
+                continue;
+            };
+            let can_volatile = budget.volatile > 0 && c.heads.get_slot(slot).supports_purgeable;
             if can_volatile {
-                c.set_head_state(key, HeadState::Volatile, None);
-                if let Some(rec) = c.heads.get(&key)
-                    && let Some(ctrl) = rec.control.clone()
-                {
+                c.set_slot_state(slot, HeadState::Volatile, None);
+                let rec = c.heads.get_slot(slot);
+                if let Some(ctrl) = rec.control.clone() {
                     actions.push(DeferredAction::SetVolatile(key, rec.generation, ctrl));
                 }
-            } else if let Some(rec) = c.remove_head_rec(&key, true)
+            } else if let Some(rec) = c.remove_slot(slot, true)
                 && let Some(ctrl) = rec.control
             {
                 actions.push(DeferredAction::Release(ctrl));
@@ -434,9 +434,8 @@ pub fn evict_device(device_key: u64) {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<HeadKey> = c
             .heads
-            .keys()
-            .copied()
-            .filter(|k| k.scope == scope)
+            .iter()
+            .filter_map(|(&k, _)| (k.scope == scope).then_some(k))
             .collect();
         for key in keys {
             if let Some(rec) = c.remove_head_rec(&key, true)
@@ -495,41 +494,46 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
     let mut to_promote = Vec::new();
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        let old_keys: Vec<HeadKey> = c.heads.keys().copied().filter(|k| k.scope == old_scope).collect();
+        let old_keys: Vec<HeadKey> = c
+            .heads
+            .iter()
+            .filter_map(|(&k, _)| (k.scope == old_scope).then_some(k))
+            .collect();
         for old_key in old_keys {
             let Some(old_rec) = c.remove_head_rec(&old_key, false) else { continue };
             let new_key = HeadKey { scope: new_scope, source_id: old_key.source_id };
-            if c.heads.contains_key(&new_key) {
+            if let Some(new_slot) = c.heads.slot_of(&new_key) {
                 let old_active = old_rec.state == HeadState::Resident
                     || !old_rec.drawn_this_frame.is_empty()
                     || !old_rec.shown_last_frame.is_empty();
                 let protect_shown = !old_rec.shown_last_frame.is_empty();
-                let merged_touch = c.heads[&new_key].last_touch.max(old_rec.last_touch);
-                let cur_state = c.heads[&new_key].state;
-                c.set_head_state(new_key, cur_state, Some(merged_touch));
+                let (merged_touch, cur_state) = {
+                    let existing = c.heads.get_slot(new_slot);
+                    (existing.last_touch.max(old_rec.last_touch), existing.state)
+                };
+                c.set_slot_state(new_slot, cur_state, Some(merged_touch));
                 for &aid in old_rec.drawn_this_frame.as_slice() {
-                    c.note_drawn(new_key, aid);
+                    c.note_drawn_slot(new_slot, new_key, aid);
                 }
                 for &aid in old_rec.pinned_for_submit.as_slice() {
-                    if let Some(ex) = c.heads.get_mut(&new_key) && ex.pinned_for_submit.insert(aid) {
+                    if c.heads.get_slot_mut(new_slot).pinned_for_submit.insert(aid) {
                         c.atlas_pinned.entry(aid).or_default().push(new_key);
                     }
                 }
                 for &aid in old_rec.shown_last_frame.as_slice() {
-                    if let Some(ex) = c.heads.get_mut(&new_key) && ex.shown_last_frame.insert(aid) {
+                    if c.heads.get_slot_mut(new_slot).shown_last_frame.insert(aid) {
                         c.atlas_shown.entry(aid).or_default().push(new_key);
                     }
                 }
-                if let Some(ex) = c.heads.get_mut(&new_key) {
-                    if ex.control.is_none() && old_rec.control.is_some() {
-                        ex.control = old_rec.control;
-                        ex.supports_purgeable = old_rec.supports_purgeable;
-                    } else if let Some(ctrl) = old_rec.control {
-                        actions.push(DeferredAction::Release(ctrl));
-                    }
-                    if cur_state == HeadState::Volatile && old_active {
-                        to_promote.push((new_key, ex.generation, ex.alloc_id, ex.control.clone(), protect_shown));
-                    }
+                let ex = c.heads.get_slot_mut(new_slot);
+                if ex.control.is_none() && old_rec.control.is_some() {
+                    ex.control = old_rec.control;
+                    ex.supports_purgeable = old_rec.supports_purgeable;
+                } else if let Some(ctrl) = old_rec.control {
+                    actions.push(DeferredAction::Release(ctrl));
+                }
+                if cur_state == HeadState::Volatile && old_active {
+                    to_promote.push((new_key, ex.generation, ex.alloc_id, ex.control.clone(), protect_shown));
                 }
             } else {
                 for &aid in old_rec.drawn_this_frame.as_slice() { c.atlas_drawn.entry(aid).or_default().push(new_key); }
@@ -550,23 +554,26 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         let mut protected = Vec::new();
         for (key, generation, alloc_id, intact, ctrl, protect_shown) in checked {
-            let matches = c.heads.get(&key).is_some_and(|r| {
-                r.generation == generation
+            let Some(slot) = c.heads.slot_of(&key) else { continue };
+            let (matches, is_volatile) = {
+                let r = c.heads.get_slot(slot);
+                let matches = r.generation == generation
                     && r.alloc_id == alloc_id
                     && match (&r.control, &ctrl) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
-                    }
-            });
+                    };
+                (matches, r.state == HeadState::Volatile)
+            };
             if !matches { continue; }
             if intact {
-                if c.heads.get(&key).is_some_and(|r| r.state == HeadState::Volatile) {
+                if is_volatile {
                     let touch = c.next_clock();
-                    c.set_head_state(key, HeadState::Resident, Some(touch));
+                    c.set_slot_state(slot, HeadState::Resident, Some(touch));
                     if protect_shown { protected.push(key); }
                 }
-            } else if let Some(rec) = c.remove_head_rec(&key, true)
+            } else if let Some(rec) = c.remove_slot(slot, true)
                 && let Some(old_ctrl) = rec.control.or(ctrl)
             {
                 actions.push(DeferredAction::Release(old_ctrl));
@@ -744,6 +751,7 @@ pub fn reset_residency_for_test() {
         c.mock_purgeable = false;
         c.resident_lru.clear();
         c.volatile_lru.clear();
+        c.skip_scratch.clear();
         c.scopes_by_source.clear();
         c.resident_head_bytes = 0;
         c.volatile_head_bytes = 0;
@@ -760,7 +768,7 @@ pub fn reset_residency_for_test() {
         c.atlas_tail_bytes = 0;
         c.unmanaged_pages.clear();
         c.unmanaged_bytes = 0;
-        for (_, rec) in c.heads.drain() {
+        for rec in c.heads.drain_records() {
             if let Some(ctrl) = rec.control {
                 actions.push(DeferredAction::Release(ctrl));
             }
