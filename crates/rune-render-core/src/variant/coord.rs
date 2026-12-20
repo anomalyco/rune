@@ -24,12 +24,13 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 
-/// Cache key for a per-device pinned-pipeline compilation job (`(format, precompiled)`).
+/// Cache key for a per-device pinned-pipeline compilation job (`(format, precompiled, windfoil)`).
 #[cfg_attr(
     not(any(
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         test
     )),
     allow(dead_code)
@@ -38,6 +39,7 @@ use std::thread::JoinHandle;
 pub(crate) struct PinnedKey {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) precompiled: bool,
+    pub(crate) windfoil: bool,
 }
 
 /// Outcome of [`PinnedWork::publish`], distinguishing a successful cache write from a write

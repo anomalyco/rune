@@ -61,7 +61,7 @@ impl Default for Store {
             lcd_shaders: Default::default(),
             lcd_atlas_shaders: Default::default(),
             lcd_pipelines: Default::default(),
-            #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
             pinned: Default::default(),
             layer_blur: Default::default(),
             blur_atlas: Default::default(),
@@ -149,7 +149,7 @@ impl Store {
                     .saturating_mul(size_of::<std::sync::Weak<rune_core::live::Wake>>()),
             );
         }
-        #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
         {
             containers = containers.saturating_add(list_bytes(&self.pinned));
             for (_, vec) in &self.pinned.entries {
@@ -181,7 +181,7 @@ impl Store {
             + self.surface_alpha.entries.len()
             + self.compact.pipeline_count()
             + self.element_shader_pipelines.entries.len();
-        #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
         let pipelines = pipelines
             + self
                 .pinned

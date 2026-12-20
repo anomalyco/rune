@@ -611,6 +611,8 @@ fn gpu_two_renderers_share_element_shader_pipeline_and_base_on_same_device() {
     rt_plain.transparent = true;
     rt_plain.frame(0.0);
     r2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t2, &mut rt_plain);
+    r1.wait_pinned();
+    r2.wait_pinned();
 
     #[cfg(feature = "test-gpu-counters")]
     let before = hal_counters(&gpu.device);
