@@ -8,14 +8,14 @@ use rune_font::audit::{
     ChainedSequenceContext, Coverage, Gpos, Gsub, PairPos, PositionSubtables, SeqLookupArray,
     SequenceContext, SubstitutionSubtables,
 };
-use rune_font::{FontError, GlyphId};
+use rune_font::FontError;
 
 use super::context::{
     ContextRule, ContextRuleSet, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST,
     MAX_IGNORE_RULES, matches_exact_printable, normalize_byte, pair_triggers_fallback,
     rule_matches_at, rule_matches_exact_at,
 };
-use super::index::{ClassMasks, GlyphIndex};
+use super::index::{ClassMasks, GlyphIndex, SlotReach};
 use super::{
     ALL_AUDITED_MASK, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte,
     slot_to_byte,
@@ -488,7 +488,7 @@ fn coalesce_dirty_spans(spans: &mut Vec<(u32, u32)>, n: usize) -> Option<usize> 
     Some(merged_dirty)
 }
 
-fn cov_exact(cov: &Coverage<'_>, gidx: &GlyphIndex, reachable: &[Vec<GlyphId>], elig: u128) -> bool {
+fn cov_exact(cov: &Coverage<'_>, gidx: &GlyphIndex, reachable: &[SlotReach], elig: u128) -> bool {
     let m = gidx.covered_mask(cov, elig);
     if m == 0 || (m & !PRINTABLE_MASK) != 0 { return false; }
     let mut rem = m;
@@ -501,7 +501,7 @@ fn cov_exact(cov: &Coverage<'_>, gidx: &GlyphIndex, reachable: &[Vec<GlyphId>], 
     true
 }
 
-fn all_covs_exact<'a>(it: impl Iterator<Item = Result<Coverage<'a>, FontError>>, gidx: &GlyphIndex, reachable: &[Vec<GlyphId>], elig: u128) -> Option<bool> {
+fn all_covs_exact<'a>(it: impl Iterator<Item = Result<Coverage<'a>, FontError>>, gidx: &GlyphIndex, reachable: &[SlotReach], elig: u128) -> Option<bool> {
     for c in it { if !cov_exact(&c.ok()?, gidx, reachable, elig) { return Some(false); } }
     Some(true)
 }
@@ -518,17 +518,25 @@ fn has_nested_multi_gsub(lookups: &rune_font::audit::GsubLookupList<'_>, records
     })
 }
 
+/// Borrowed audit inputs for [`closed_span_unsafe_masks`].
+pub(super) struct ClosedSpanInput<'a> {
+    pub(super) gsub_active: &'a [u16],
+    pub(super) gpos_active: &'a [u16],
+    pub(super) reachable: &'a [SlotReach],
+    pub(super) gidx: Option<&'a GlyphIndex>,
+    pub(super) eligible: u128,
+    pub(super) raw_rule_count: usize,
+    pub(super) raw_ignore_count: usize,
+}
+
 /// Computes `(anchor_unsafe, neighbor_unsafe)` fail-closed masks for minimal-context closed spans,
 /// excluding overflowed rules, unrecorded `ignore sub` guards, non-empty lookup flags, nested
 /// multi-glyph substitutions, lookups preceding another multi-glyph `GSUB` lookup, and any table
 /// with active contextual `GPOS` or saturated rule/ignore tables.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn closed_span_unsafe_masks(
-    gsub: Option<&Gsub<'_>>, gsub_active: &[u16], gpos: Option<&Gpos<'_>>, gpos_active: &[u16],
-    reachable: &[Vec<GlyphId>], eligible: u128, raw_rule_count: usize, raw_ignore_count: usize,
+    gsub: Option<&Gsub<'_>>, gpos: Option<&Gpos<'_>>, inp: &ClosedSpanInput<'_>,
 ) -> (u128, u128) {
-    closed_span_unsafe_masks_inner(gsub, gsub_active, gpos, gpos_active, reachable, eligible, raw_rule_count, raw_ignore_count)
-        .unwrap_or((u128::MAX, u128::MAX))
+    closed_span_unsafe_masks_inner(gsub, gpos, inp).unwrap_or((u128::MAX, u128::MAX))
 }
 
 fn gpos_has_ctx_or_pair_vf2(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> bool {
@@ -551,11 +559,10 @@ fn gpos_has_ctx_or_pair_vf2(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> boo
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn closed_span_unsafe_masks_inner(
-    gsub: Option<&Gsub<'_>>, gsub_active: &[u16], gpos: Option<&Gpos<'_>>, gpos_active: &[u16],
-    reachable: &[Vec<GlyphId>], eligible: u128, raw_rule_count: usize, raw_ignore_count: usize,
+    gsub: Option<&Gsub<'_>>, gpos: Option<&Gpos<'_>>, inp: &ClosedSpanInput<'_>,
 ) -> Option<(u128, u128)> {
+    let ClosedSpanInput { gsub_active, gpos_active, reachable, gidx, eligible, raw_rule_count, raw_ignore_count } = *inp;
     if raw_rule_count == 0 || raw_rule_count >= MAX_CONTEXT_RULES || raw_ignore_count >= MAX_IGNORE_RULES
         || gpos_has_ctx_or_pair_vf2(gpos, gpos_active)
     {
@@ -571,7 +578,8 @@ fn closed_span_unsafe_masks_inner(
         }
     }
     let Some(last_multi) = last_multi else { return Some((0, 0)); };
-    let gidx = GlyphIndex::from_sets(reachable, slot_to_byte);
+    let owned_gidx;
+    let gidx = if let Some(g) = gidx { g } else { owned_gidx = GlyphIndex::from_sets(reachable, slot_to_byte); &owned_gidx };
     let (mut anchor_unsafe, mut neighbor_unsafe, mut any_ctx) = (0_u128, 0_u128, false);
     for &idx in gsub_active {
         let lk = lookups.get(usize::from(idx)).ok()?;
@@ -624,7 +632,7 @@ fn closed_span_unsafe_masks_inner(
                             continue;
                         }
                         if in0 == 0 { continue; }
-                        if !all_covs_nonempty(it, &gidx, eligible)? { lk_non_ascii |= in0; continue; }
+                        if !all_covs_nonempty(it, gidx, eligible)? { lk_non_ascii |= in0; continue; }
                         lk_has_ctx = true;
                         if !empty_flag || before_last || f3.coverages().len() - 1 > MAX_CTX_REST || has_nested_multi_gsub(&lookups, f3.seq_lookup_records()) {
                             anchor_unsafe |= in0; neighbor_unsafe |= in0;
@@ -652,9 +660,9 @@ fn closed_span_unsafe_masks_inner(
                         ChainedSequenceContext::Format2(f2) => {
                             let cov_m = gidx.covered_mask(&f2.coverage(), eligible);
                             if cov_m == 0 { continue; }
-                            let bcm = ClassMasks::build(&gidx, &f2.backtrack_class_def(), ALL_AUDITED_MASK);
-                            let icm = ClassMasks::build(&gidx, &f2.input_class_def(), eligible);
-                            let lcm = ClassMasks::build(&gidx, &f2.lookahead_class_def(), ALL_AUDITED_MASK);
+                            let bcm = ClassMasks::build(gidx, &f2.backtrack_class_def(), ALL_AUDITED_MASK);
+                            let icm = ClassMasks::build(gidx, &f2.input_class_def(), eligible);
+                            let lcm = ClassMasks::build(gidx, &f2.lookahead_class_def(), ALL_AUDITED_MASK);
                             for (cls, rs) in f2.chained_class_seq_rule_sets().iter().enumerate() {
                                 let cm0 = cov_m & icm.mask(cls as u16, eligible);
                                 if cm0 == 0 { continue; }
@@ -687,14 +695,14 @@ fn closed_span_unsafe_masks_inner(
                                     let mut all_in = in0;
                                     for c in it { all_in |= gidx.covered_mask(&c.ok()?, eligible); }
                                     if all_in != 0 { dropped_ign |= all_in; anchor_unsafe |= all_in; neighbor_unsafe |= all_in; }
-                                } else if in0 != 0 && !(empty_flag && backs.len() <= MAX_CTX_BACK && looks.len() <= MAX_CTX_LOOK && cov_exact(&in0_cov, &gidx, reachable, eligible) && all_covs_exact(backs.iter(), &gidx, reachable, eligible)? && all_covs_exact(looks.iter(), &gidx, reachable, eligible)?) {
+                                } else if in0 != 0 && !(empty_flag && backs.len() <= MAX_CTX_BACK && looks.len() <= MAX_CTX_LOOK && cov_exact(&in0_cov, gidx, reachable, eligible) && all_covs_exact(backs.iter(), gidx, reachable, eligible)? && all_covs_exact(looks.iter(), gidx, reachable, eligible)?) {
                                     dropped_ign |= in0;
                                 }
                                 continue;
                             }
                             if in0 == 0 { continue; }
                             anchor_unsafe |= in0 & dropped_ign;
-                            let all_ascii = all_covs_nonempty(it, &gidx, eligible)? && all_covs_nonempty(backs.iter(), &gidx, ALL_AUDITED_MASK)? && all_covs_nonempty(looks.iter(), &gidx, ALL_AUDITED_MASK)?;
+                            let all_ascii = all_covs_nonempty(it, gidx, eligible)? && all_covs_nonempty(backs.iter(), gidx, ALL_AUDITED_MASK)? && all_covs_nonempty(looks.iter(), gidx, ALL_AUDITED_MASK)?;
                             if !all_ascii { lk_non_ascii |= in0; continue; }
                             lk_has_ctx = true;
                             if !empty_flag || before_last || backs.len() > MAX_CTX_BACK || ins.len() - 1 > MAX_CTX_REST || looks.len() > MAX_CTX_LOOK || has_nested_multi_gsub(&lookups, f3.seq_lookup_records()) {

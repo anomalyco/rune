@@ -759,8 +759,9 @@ fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
         ],
     );
     let gsub = rune_font::audit::Gsub::parse(&gsub_bytes).expect("gsub");
-    let mut reachable: Vec<Vec<rune_font::GlyphId>> =
-        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut reachable: Vec<super::index::SlotReach> = (0..super::TOTAL_SLOTS)
+        .map(|s| super::index::SlotReach::from([rune_font::GlyphId::new(s as u16 + 1)].as_slice()))
+        .collect();
     let mut st = super::audit::AuditState::new();
     st.eligible = super::ALL_AUDITED_MASK;
     super::audit::audit_gsub(&gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut reachable, &mut st)
@@ -792,8 +793,9 @@ fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
         ],
     );
     let sat_gsub = rune_font::audit::Gsub::parse(&sat_bytes).expect("sat gsub");
-    let mut sat_reach: Vec<Vec<rune_font::GlyphId>> =
-        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut sat_reach: Vec<super::index::SlotReach> = (0..super::TOTAL_SLOTS)
+        .map(|s| super::index::SlotReach::from([rune_font::GlyphId::new(s as u16 + 1)].as_slice()))
+        .collect();
     let mut sat_st = super::audit::AuditState::new();
     sat_st.eligible = super::ALL_AUDITED_MASK;
     super::audit::audit_gsub(&sat_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut sat_reach, &mut sat_st)
@@ -821,8 +823,9 @@ fn dropped_ignore_sub_blocks_closed_span_and_preserves_cr_reachability() {
         ],
     );
     let mix_gsub = rune_font::audit::Gsub::parse(&mix_bytes).expect("mix gsub");
-    let mut mix_reach: Vec<Vec<rune_font::GlyphId>> =
-        (0..super::TOTAL_SLOTS).map(|s| vec![rune_font::GlyphId::new(s as u16 + 1)]).collect();
+    let mut mix_reach: Vec<super::index::SlotReach> = (0..super::TOTAL_SLOTS)
+        .map(|s| super::index::SlotReach::from([rune_font::GlyphId::new(s as u16 + 1)].as_slice()))
+        .collect();
     let mut mix_st = super::audit::AuditState::new();
     mix_st.eligible = super::ALL_AUDITED_MASK;
     super::audit::audit_gsub(&mix_gsub, &super::audit::active_feature_tags(&[]), false, &|_| false, &mut mix_reach, &mut mix_st)

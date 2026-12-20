@@ -40,6 +40,7 @@ pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use face_cache::FaceAuditCache;
+use index::{GlyphIndex, SlotReach};
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
     PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at,
@@ -763,7 +764,7 @@ fn build_inner(
     let mut base_x_advance = [0_i32; ASCII_COUNT];
     let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
-    let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
+    let mut reachable: Vec<SlotReach> = vec![SlotReach::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
     let mut probe_mismatch_mask = 0_u128;
 
@@ -935,6 +936,7 @@ fn build_inner(
         return None;
     }
 
+    let mut gsub_gidx: Option<GlyphIndex> = None;
     if let Some(gsub_ref) = gsub.as_ref() {
         let active = gsub_active;
         if !active.is_empty() {
@@ -950,7 +952,7 @@ fn build_inner(
                 Some(false) => return None,
                 None => {
                     let active_key = active.clone();
-                    let ok = audit::audit_gsub_lookups(gsub_ref, active, &is_mark, &mut reachable, &mut st).is_some();
+                    let res = audit::audit_gsub_lookups(gsub_ref, active, &is_mark, &mut reachable, &mut st);
                     if let Some((blob_id, cache)) = audit_cache.as_mut() {
                         cache.insert_gsub(
                             *blob_id,
@@ -958,12 +960,10 @@ fn build_inner(
                             init_eligible,
                             slot_gid,
                             &active_key,
-                            ok.then_some((&st, reachable.as_slice())),
+                            res.as_ref().map(|_| (&st, reachable.as_slice())),
                         );
                     }
-                    if !ok {
-                        return None;
-                    }
+                    gsub_gidx = res?;
                 }
             }
         }
@@ -1149,10 +1149,10 @@ fn build_inner(
     let (raw_anchor_unsafe, raw_neighbor_unsafe) = if segment_pad == 0 {
         (u128::MAX, u128::MAX)
     } else {
-        segment::closed_span_unsafe_masks(
-            gsub.as_ref(), &st.gsub_active, gpos.as_ref(), &st.gpos_active,
-            &reachable, st.eligible, st.context_rules.len(), st.ignore_rules.len(),
-        )
+        segment::closed_span_unsafe_masks(gsub.as_ref(), gpos.as_ref(), &segment::ClosedSpanInput {
+            gsub_active: &st.gsub_active, gpos_active: &st.gpos_active, reachable: &reachable,
+            gidx: gsub_gidx.as_ref(), eligible: st.eligible, raw_rule_count: st.context_rules.len(), raw_ignore_count: st.ignore_rules.len(),
+        })
     };
     let can_bound = !has_nonzero_coords
         && language.is_none()

@@ -15,7 +15,7 @@ use super::context::{
     push_or_merge_rule,
 };
 use super::face_cache::PairRecorder;
-use super::index::{ClassMasks, GlyphIndex, SlotByGid};
+use super::index::{ClassMasks, GlyphIndex, SlotByGid, SlotReach};
 use super::{ALL_AUDITED_MASK, ASCII_COUNT, PRINTABLE_MASK, TOTAL_SLOTS, has_byte, slot_to_byte};
 
 pub(super) struct AuditState {
@@ -273,7 +273,7 @@ fn audit_rule_masks_inner(
 }
 
 #[derive(Clone, Copy)]
-enum GlyphSets<'a> { Multi(&'a [Vec<GlyphId>]), Single(&'a [GlyphId]) }
+enum GlyphSets<'a> { Multi(&'a [SlotReach]), Single(&'a [GlyphId]) }
 
 impl GlyphSets<'_> {
     fn len(self) -> usize { match self { Self::Multi(s) => s.len(), Self::Single(s) => s.len() } }
@@ -363,8 +363,8 @@ fn audit_seq(
 }
 
 /// Forward/backtrack reachability for `ignore sub` recording within one `ChainContextual` lookup.
-struct IgnoreCtx<'a> { orig: &'a [Vec<GlyphId>], fwd: &'a [Vec<GlyphId>], back: &'a [Vec<GlyphId>], in_excl: u128, excl: u128, raw_ign: &'a mut Vec<ContextRule>, bits: u32, seen: bool }
-fn exact_printable_mask(cov: &Coverage<'_>, sets: &[Vec<GlyphId>], elig: u128) -> u128 {
+struct IgnoreCtx<'a> { orig: &'a [SlotReach], fwd: &'a [SlotReach], back: &'a [SlotReach], in_excl: u128, excl: u128, raw_ign: &'a mut Vec<ContextRule>, bits: u32, seen: bool }
+fn exact_printable_mask(cov: &Coverage<'_>, sets: &[SlotReach], elig: u128) -> u128 {
     if cov.is_empty() || elig == 0 { return 0; }
     let mut mask = 0_u128;
     for (slot, slice) in sets.iter().enumerate().take(ASCII_COUNT) {
@@ -505,11 +505,12 @@ pub(super) fn audit_gsub(
     active_tags: &[Tag],
     has_language: bool,
     is_mark: &impl Fn(GlyphId) -> bool,
-    reachable: &mut [Vec<GlyphId>],
+    reachable: &mut [SlotReach],
     st: &mut AuditState,
 ) -> Option<()> {
     let active = resolve_gsub_active(gsub, active_tags, has_language)?;
-    audit_gsub_lookups(gsub, active, is_mark, reachable, st)
+    audit_gsub_lookups(gsub, active, is_mark, reachable, st)?;
+    Some(())
 }
 
 pub(super) fn resolve_gsub_active(
@@ -543,16 +544,16 @@ const MAX_IGN_NESTED: usize = 64;
 
 /// Local `ignore sub` reachability (tracks nested `Single` outputs) without altering `reachable`.
 #[derive(Default)]
-struct IgnoreTrack { reach: Option<Vec<Vec<GlyphId>>>, gidx: Option<GlyphIndex>, ns: u128, in_excl: u128, raw_ign: Vec<ContextRule>, poison: bool }
+struct IgnoreTrack { reach: Option<Vec<SlotReach>>, gidx: Option<GlyphIndex>, ns: u128, in_excl: u128, raw_ign: Vec<ContextRule>, poison: bool }
 impl IgnoreTrack {
-    fn gidx_ref<'a>(&'a mut self, base: &'a [Vec<GlyphId>], bi: &'a GlyphIndex) -> (&'a [Vec<GlyphId>], &'a GlyphIndex) {
+    fn gidx_ref<'a>(&'a mut self, base: &'a [SlotReach], bi: &'a GlyphIndex) -> (&'a [SlotReach], &'a GlyphIndex) {
         match self.reach.as_deref() { Some(f) => (f, &*self.gidx.get_or_insert_with(|| GlyphIndex::from_sets(f, slot_to_byte))), None => (base, bi) }
     }
-    fn excl_cov(&mut self, cov: &Coverage<'_>, base: &[Vec<GlyphId>], bi: &GlyphIndex, elig: &mut u128) {
+    fn excl_cov(&mut self, cov: &Coverage<'_>, base: &[SlotReach], bi: &GlyphIndex, elig: &mut u128) {
         *elig &= !bi.covered_mask(cov, *elig);
         if self.reach.is_some() { let m = self.gidx_ref(base, bi).1.covered_mask(cov, ALL_AUDITED_MASK); self.ns |= m; self.in_excl |= m; }
     }
-    fn apply_nested(&mut self, lookups: &GsubLookupList<'_>, ids: &[u16], base: &[Vec<GlyphId>], is_mark: &dyn Fn(GlyphId) -> bool) -> Option<bool> {
+    fn apply_nested(&mut self, lookups: &GsubLookupList<'_>, ids: &[u16], base: &[SlotReach], bi: Option<&GlyphIndex>, is_mark: &dyn Fn(GlyphId) -> bool) -> Option<bool> {
         let (mut uniq, mut singles, mut ligs, mut grew, mut excl) = (Vec::new(), Vec::new(), Vec::new(), false, 0_u128);
         for &li in ids {
             if uniq.contains(&li) { continue; }
@@ -577,12 +578,12 @@ impl IgnoreTrack {
             }
             if grew { self.gidx = None; }
         }
-        if !ligs.is_empty() { let r = self.reach.as_deref().unwrap_or(base); let idx = GlyphIndex::from_sets(r, slot_to_byte); for &s in &ligs { self.ns |= lig_reach_mask(s, r, &idx)?; } }
+        if !ligs.is_empty() { let owned; let (r, idx) = match self.reach.as_deref() { Some(f) => (f, &*self.gidx.get_or_insert_with(|| GlyphIndex::from_sets(f, slot_to_byte))), None => (base, if let Some(b) = bi { b } else { owned = GlyphIndex::from_sets(base, slot_to_byte); &owned }) }; for &s in &ligs { self.ns |= lig_reach_mask(s, r, idx)?; } }
         self.ns |= excl; self.in_excl |= excl; Some(grew)
     }
 }
 
-fn apply_single_reach(subs: Subtables<'_, SingleSubst<'_>>, reach: &mut [Vec<GlyphId>], is_mark: &dyn Fn(GlyphId) -> bool, elig: u128, excl: &mut u128, evict: bool) -> Option<bool> {
+fn apply_single_reach(subs: Subtables<'_, SingleSubst<'_>>, reach: &mut [SlotReach], is_mark: &dyn Fn(GlyphId) -> bool, elig: u128, excl: &mut u128, evict: bool) -> Option<bool> {
     let mut grew = false;
     for sub in subs.iter() { let sub = sub.ok()?; for (slot, gids) in reach.iter_mut().enumerate().take(TOTAL_SLOTS) {
         let bit = 1_u128 << slot_to_byte(slot); if (elig & bit) == 0 || (evict && (*excl & bit) != 0) { continue; }
@@ -595,7 +596,7 @@ fn apply_single_reach(subs: Subtables<'_, SingleSubst<'_>>, reach: &mut [Vec<Gly
     Some(grew)
 }
 
-fn lig_reach_mask(subs: Subtables<'_, LigatureSubst<'_>>, reach: &[Vec<GlyphId>], idx: &GlyphIndex) -> Option<u128> {
+fn lig_reach_mask(subs: Subtables<'_, LigatureSubst<'_>>, reach: &[SlotReach], idx: &GlyphIndex) -> Option<u128> {
     let mut out = 0_u128;
     for sub in subs.iter() {
         let sub = sub.ok()?; let (cov, lsets) = (sub.coverage(), sub.ligature_sets()); let cov_m = idx.covered_mask(&cov, ALL_AUDITED_MASK);
@@ -624,17 +625,17 @@ fn scan_chain_nested(subs: Subtables<'_, ChainedSequenceContext<'_>>, out: &mut 
 #[inline]
 pub(super) fn audit_gsub_lookups(
     gsub: &Gsub<'_>, active: Vec<u16>, is_mark: &impl Fn(GlyphId) -> bool,
-    reachable: &mut [Vec<GlyphId>], st: &mut AuditState,
-) -> Option<()> {
+    reachable: &mut [SlotReach], st: &mut AuditState,
+) -> Option<Option<GlyphIndex>> {
     audit_gsub_lookups_inner(gsub, active, is_mark, reachable, st)
 }
 
 #[inline(never)]
 fn audit_gsub_lookups_inner(
     gsub: &Gsub<'_>, active: Vec<u16>, is_mark: &dyn Fn(GlyphId) -> bool,
-    reachable: &mut [Vec<GlyphId>], st: &mut AuditState,
-) -> Option<()> {
-    if active.is_empty() { return Some(()); }
+    reachable: &mut [SlotReach], st: &mut AuditState,
+) -> Option<Option<GlyphIndex>> {
+    if active.is_empty() { return Some(None); }
     let lookups = gsub.lookup_list().ok()?;
 
     let mut audit_nested = |records: SeqLookupArray<'_>, st: &mut AuditState| -> Option<()> {
@@ -705,23 +706,24 @@ fn audit_gsub_lookups_inner(
             SubstitutionSubtables::Contextual(subs) => {
                 let prev = st.gsub_nested.len();
                 for sub in subs.iter() { audit_seq(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, &mut audit_nested, st)?; }
-                if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.apply_nested(&lookups, &st.gsub_nested[prev..], reachable, is_mark)?; }
+                if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.apply_nested(&lookups, &st.gsub_nested[prev..], reachable, Some(&gidx), is_mark)?; }
             }
             SubstitutionSubtables::ChainContextual(subs) => {
                 let empty = lookup.lookup_flag().is_empty();
                 let (has_ign, seq_gt0, over) = if track { scan_chain_nested(subs, &mut nested)? } else { (empty, false, false) };
                 if has_ign && empty {
                     let (mut back, fwd) = (IgnoreTrack::default(), tr.reach.as_deref().unwrap_or(reachable));
-                    let grew = track && !over && back.apply_nested(&lookups, &nested, fwd, is_mark)?;
+                    let fwd_gi = if tr.reach.is_some() { tr.gidx.as_ref() } else { Some(&gidx) };
+                    let grew = track && !over && back.apply_nested(&lookups, &nested, fwd, fwd_gi, is_mark)?;
                     let ok = track && !seq_gt0 && !over && !back.poison && back.ns == 0 && back.in_excl == 0;
                     let mut ign = IgnoreCtx { orig: reachable, fwd, back: if ok { back.reach.as_deref().unwrap_or(fwd) } else { fwd }, in_excl: if ok { tr.in_excl } else { u128::MAX }, excl: tr.ns, raw_ign: &mut tr.raw_ign, bits: 0, seen: false };
                     for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, Some(&mut ign), &mut audit_nested, st)?; }
                     if ok && ign.seen { st.ignore_neighbor_unsafe |= tr.ns; }
-                    if grew { tr.reach = back.reach; tr.gidx = None; }
+                    if grew { tr.reach = back.reach; tr.gidx = back.gidx; }
                     if track { tr.ns |= back.ns; tr.in_excl |= back.in_excl; tr.poison |= over || back.poison; }
                 } else {
                     for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, None, &mut audit_nested, st)?; }
-                    if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.poison |= over; if !tr.poison { tr.apply_nested(&lookups, &nested, reachable, is_mark)?; } }
+                    if track && !st.nested_unsafe && !st.any_skip_non_marks { tr.poison |= over; if !tr.poison { tr.apply_nested(&lookups, &nested, reachable, Some(&gidx), is_mark)?; } }
                 }
             }
             SubstitutionSubtables::Reverse(subs) => {
@@ -738,7 +740,7 @@ fn audit_gsub_lookups_inner(
         }
     }
     st.gsub_active = active;
-    Some(())
+    Some(Some(gidx))
 }
 
 #[derive(Clone, Copy)]

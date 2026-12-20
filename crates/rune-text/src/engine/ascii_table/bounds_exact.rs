@@ -16,6 +16,7 @@ use rune_font::audit::{Gdef, Gpos, Gsub, PairPos, PairPosFormat1, PositionSubtab
 use rune_font::{Feature, FontRef, GlyphId};
 
 use super::bounds::{BoundsInput, Reachable, collect_gsub_closure};
+use super::index::SlotReach;
 use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, SLOT_CR, SLOT_LF, TOTAL_SLOTS, audit, has_byte};
 
 /// Lazily computed isolated-glyph and pair advance-invariance masks for
@@ -273,7 +274,7 @@ fn build_exact_masks_inner(
     let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut slot_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut base_x_advance = [0_i32; ASCII_COUNT];
-    let mut reachable_slots: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
+    let mut reachable_slots: Vec<SlotReach> = vec![SlotReach::new(); TOTAL_SLOTS];
     let mut reach = Reachable::new();
     let (mut single_edges, mut lig_edges) = (Vec::new(), Vec::new());
     for s in 0..ASCII_COUNT {
@@ -383,7 +384,7 @@ fn compute_single_exact_masks(
         }
     }
     let mut tail_mask = 0_u128;
-    let mut alts: Vec<(GlyphId, Vec<GlyphId>)> = vec![(GlyphId::NOTDEF, Vec::new()); ASCII_COUNT];
+    let mut alts: Vec<(GlyphId, SlotReach)> = vec![(GlyphId::NOTDEF, SlotReach::new()); ASCII_COUNT];
     let mut closure = Vec::new();
     for s in 0..ASCII_COUNT {
         let b = ASCII_START + s as u8;
@@ -421,7 +422,7 @@ fn compute_single_exact_masks(
         if closure.iter().any(|&gi| has_unit_lig[gi]) {
             continue;
         }
-        let mut slot_alts = Vec::new();
+        let mut slot_alts = SlotReach::new();
         let mut ok = true;
         for &gi in &closure {
             if gi == slot_idx {
