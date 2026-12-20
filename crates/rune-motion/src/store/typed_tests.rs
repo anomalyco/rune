@@ -786,3 +786,73 @@ fn pulse_during_fade_out_restarts_enter_and_equal_targets_cancel_pending() {
     assert!(store.is_settled(id));
     assert!(store.events().iter().any(|e| matches!(e, MotionEvent::Completed { token: 77, finished: false, .. })));
 }
+
+#[test]
+fn prop_mask_tracks_insert_remove_collision_and_compact() {
+    const P_LOW: Prop<f32> = Prop::custom(64, PropClass::Opacity);
+    const P_COLLIDE: Prop<f32> = Prop::custom(64 + 128, PropClass::Opacity);
+    let mut s = AnimationStore::new();
+    let (n1, n2) = (NodeId(1), NodeId(2));
+
+    assert_eq!(s.prop_mask, 0);
+    assert!(!s.has_prop_bucket(P_LOW.id));
+    assert!(!s.has_prop_bucket(prop::OPACITY.id));
+
+    let t1 = s.set(n1, P_LOW, 0.25);
+    assert!(s.has_prop_bucket(P_LOW.id));
+    assert!(!s.has_prop_bucket(prop::OPACITY.id), "64 and 0 stay in disjoint 128-bit buckets");
+    assert_eq!(s.prop_counts[64], 1);
+
+    // Overwriting an existing `(node, prop)` entry must not double-count its bucket.
+    s.set(n1, P_LOW, 0.75);
+    assert_eq!(s.prop_counts[64], 1);
+
+    // A second property sharing bucket `64` (`64 + 128`) increments the bucket count.
+    let t2 = s.set(n2, P_COLLIDE, 1.0);
+    s.set_scene_owned(t1, true);
+    s.set_scene_owned(t2, true);
+    assert_eq!(s.prop_counts[64], 2);
+    assert_eq!(s.get(n1, P_LOW), Some(0.75));
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+    assert_eq!(s.get(n1, prop::OPACITY), None);
+
+    // Force slab sparsity (> 64 free slots) so `compact_with_remap` runs the live rebuild path.
+    for k in 10..210_u64 {
+        let tk = s.set(NodeId(k), prop::SCALE, 1.0);
+        s.set_scene_owned(tk, true);
+    }
+    assert!(s.has_prop_bucket(prop::SCALE.id));
+    for k in 10..210_u64 {
+        s.remove_node(NodeId(k));
+    }
+    assert!(!s.has_prop_bucket(prop::SCALE.id));
+
+    // Removing one colliding track keeps the bucket bit set for the survivor.
+    s.remove_node(n1);
+    assert_eq!(s.prop_counts[64], 1);
+    assert!(s.has_prop_bucket(P_COLLIDE.id));
+    assert_eq!(s.get(n1, P_LOW), None);
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+
+    // Live-track compaction must return `Some(remap)` and preserve the colliding bucket.
+    let remap = s.compact_with_remap().expect("sparse scene-owned store must compact live tracks");
+    assert!(!remap.is_empty());
+    assert_eq!(s.prop_counts[64], 1);
+    assert!(s.has_prop_bucket(P_COLLIDE.id));
+    assert_eq!(s.get(n2, P_COLLIDE), Some(1.0));
+
+    // Force sparsity again and remove the final track so the empty-reset branch returns `Some(vec![])`.
+    for k in 300..500_u64 {
+        let tk = s.set(NodeId(k), P_LOW, 0.5);
+        s.set_scene_owned(tk, true);
+    }
+    for k in 300..500_u64 {
+        s.remove_node(NodeId(k));
+    }
+    s.remove_node(n2);
+    assert_eq!(s.prop_counts[64], 0);
+    assert_eq!(s.prop_mask, 0);
+    assert_eq!(s.get(n2, P_COLLIDE), None);
+    assert_eq!(s.compact_with_remap(), Some(Vec::new()));
+    assert_eq!(s.prop_mask, 0);
+}

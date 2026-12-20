@@ -53,6 +53,11 @@ impl PaintBuildCoreExt for RuntimeCore {
         } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
         let (has_loops, blur_allowed) = (!self.motion.loops_is_empty(), self.host.blur_allowed());
+        let is_snapshot = self.paint.is_snapshot();
+        let has_snapshot = is_snapshot && self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some());
+        let is_cpu = self.host.renderer_kind.is_cpu();
+        let cohort_ok = !is_snapshot && !is_cpu && blur_allowed;
+        let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
         let mut origin_stack = [(0usize, NodeId(0), [0.0f64; 2]); 64];
         let mut origin_len = 0usize;
@@ -134,7 +139,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let Some(mut p) = presented_opt else { continue };
             if !blur_allowed { p.blur = 0.0; }
-            let masked_pose = self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i));
+            let masked_pose = has_snapshot.then(|| self.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i))).flatten();
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             if let Some(mp) = masked_pose {
                 p.rect = if snap_disabled { mp.exact } else { mp.snapped };
@@ -294,9 +299,11 @@ impl PaintBuildCoreExt for RuntimeCore {
             let scale_settling = if p_scale_target.is_some()
                 || tracked_scale != 1.0
                 || has_live_scale
-                || self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty())
+                || has_static_scales
             {
-                motion_cold::update_static_scale_cold(&mut self.paint, n.id, p_scale_target, tracked_scale, self.t, self.settled, has_live_scale)
+                let res = motion_cold::update_static_scale_cold(&mut self.paint, n.id, p_scale_target, tracked_scale, self.t, self.settled, has_live_scale);
+                has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
+                res
             } else {
                 false
             };
@@ -310,7 +317,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 || (static_k - 1.0).abs() > 1e-5 || (press_k - 1.0).abs() > 1e-5 || press_xy.is_some() || loop_scale.is_some();
             let pcold_sc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
             let gpu_presence_k = gpu_presence_scale(
-                &self.tree.nodes, self.commit.memo.present_len, i, &p, &pinh, pcold_sc, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
+                &self.tree.nodes, self.commit.memo.present_len, i, &p, &pinh, pcold_sc, is_cpu, is_snapshot,
                 isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_has_3d,
             );
             let (own_sc_rest, own_sc, cpu_presence_scales, cpu_pres_scale) = if gpu_presence_k.is_some() {
@@ -405,13 +412,19 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let base_edges = raw_edges;
             raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
-            let cohort_ok = !self.paint.is_snapshot() && !self.host.renderer_kind.is_cpu() && blur_allowed;
-            let cohort_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
-            let (pc_anchor, pc_anchor_to) = {
-                let pc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
-                (pc.anchor, pc.anchor_to)
-            };
-            layers::record_presence_blur_cohort_tree(&mut self.paint.presence_blur_cohort, &self.tree, &self.scene, self.commit.memo.present_len, cohort_ok, i, raw_edges, cohort_pinh_scale, pc_anchor, pc_anchor_to, clip, vp, s, p.blur);
+            // `build()` runs after `Scene` presentation refreshes `Presented.phase` from
+            // `presence_public(i)` (resting nodes report `Phase::Present` and `active_presence_blur == 0`).
+            if cohort_ok && matches!(p.phase, rune_motion::Phase::Entering | rune_motion::Phase::Exiting { .. }) {
+                let cohort_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
+                let (pc_anchor, pc_anchor_to) = {
+                    let pc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
+                    (pc.anchor, pc.anchor_to)
+                };
+                layers::record_presence_blur_cohort_tree(&mut self.paint.presence_blur_cohort, &self.tree, &self.scene, self.commit.memo.present_len, true, i, raw_edges, cohort_pinh_scale, pc_anchor, pc_anchor_to, clip, vp, s, p.blur);
+            } else if cohort_ok {
+                let b = self.scene.active_presence_blur(node_id);
+                debug_assert!(!(b > 0.0 && b.is_finite()), "Presented.phase must stay synchronized with active_presence_blur during paint");
+            }
             // A product of 1 (0.5 inside 2.0) can still move the box.
             let mut rect_pt = if let Some(dest) = flight_dest {
                 motion_cold::flight_frame_cold(&self.scene, n, &p, own_sc, row_h, dest, Some(self.pointer.flight_rests_mut()))
@@ -678,7 +691,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, radii, w, h, sc,
                 scale_target: p_scale_tracked.then_some(scale_target),
                 m, base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
-                additive_parent, is_flight, allow_cache: !self.paint.is_snapshot(), own_turn, gpu_presence_k, turned_layer_idx,
+                additive_parent, is_flight, allow_cache: !is_snapshot, own_turn, gpu_presence_k, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion, vp: node_vp, paint_state_hash, glyph_count,
                 clip: &mut clip, fade: &mut fade, fade_origin: &mut fade_origin, rounded: &mut rounded,
                 isolate: &mut isolate, mixed_mask_fade: mixed_mask_fade.as_ref(), layers: &mut layers, active_cache: &mut active_cache,

@@ -250,7 +250,8 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 _ => None,
             };
             let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
-            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || self.tree.has_retained_layer || open_cache;
+            let has_baked_fallback = self.tree.has_retained_layer && self.paint.present.as_deref().is_some_and(|b| b.open_fallback_baked.is_some());
+            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || has_baked_fallback || open_cache;
             if self.paint.spatial.has_open() && (!layers.is_empty() || ((spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade)) && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid()))) { self.spill_active_spatial(); }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
