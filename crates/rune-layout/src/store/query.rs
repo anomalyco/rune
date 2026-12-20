@@ -307,9 +307,12 @@ impl LayoutStore {
 
     /// Marks hidden slot `idx` as having `BoxLayout::ZERO`, no `uniform_grids` entry, and
     /// cleared boxes, `uniform_grids`, and caches across all strict descendants.
+    ///
+    /// Skipped during `PartialFlattening` so an aborted partial commit that solved an unscoped
+    /// hidden node cannot restore `hidden_cleared_count` while leaving a stray bit set.
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_hidden_cleared(&mut self, idx: usize) {
-        if !self.meta[idx].is_hidden_cleared() {
+        if self.phase != CommitPhase::PartialFlattening && !self.meta[idx].is_hidden_cleared() {
             self.meta[idx].len_and_flags |= HIDDEN_CLEARED_BIT;
             self.hidden_cleared_count += 1;
         }
@@ -318,9 +321,20 @@ impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn clear_hidden_cleared(&mut self, idx: usize) {
         if self.hidden_cleared_count != 0 && self.meta[idx].is_hidden_cleared() {
+            if self.phase == CommitPhase::PartialFlattening
+                && idx < self.partial.saved_meta_len
+                && self.born_commit[idx] != self.commit_gen
+            {
+                self.record_partial_slot_undo(idx as u32);
+            }
             self.meta[idx].len_and_flags &= !HIDDEN_CLEARED_BIT;
             self.hidden_cleared_count -= 1;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hidden_cleared_count(&self) -> usize {
+        self.hidden_cleared_count
     }
 
     #[inline]
@@ -328,24 +342,17 @@ impl LayoutStore {
         if self.hidden_cleared_count == 0 {
             return;
         }
-        let is_partial = self.phase == CommitPhase::PartialFlattening;
-        let saved_meta = self.partial.saved_meta_len;
-        let commit_gen = self.commit_gen;
         let mut cur = self.parents.get(start_slot as usize).copied().unwrap_or(UNMOUNTED);
         for _ in 0..self.parents.len() {
             if cur == UNMOUNTED || cur == start_slot {
                 break;
             }
             let ci = cur as usize;
-            let Some(&m) = self.meta.get(ci) else {
+            if ci >= self.meta.len() {
                 break;
-            };
-            if m.is_hidden_cleared() {
-                if is_partial && ci < saved_meta && self.born_commit[ci] != commit_gen {
-                    self.record_partial_slot_undo(cur);
-                }
-                self.meta[ci].len_and_flags &= !HIDDEN_CLEARED_BIT;
-                self.hidden_cleared_count -= 1;
+            }
+            if self.meta[ci].is_hidden_cleared() {
+                self.clear_hidden_cleared(ci);
                 if self.hidden_cleared_count == 0 {
                     break;
                 }

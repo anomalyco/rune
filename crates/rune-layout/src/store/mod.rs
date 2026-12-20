@@ -452,6 +452,10 @@ impl LayoutStore {
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(slot_id as u64));
         }
+        // Clear enclosing hidden ancestors before detaching `parents[idx]` so recycling this slot
+        // index (e.g. a displaced slot reclaimed by a clean warm splice) cannot leave an ancestor
+        // marked `HIDDEN_CLEARED` with the unchanged child index.
+        self.clear_hidden_cleared_ancestors(slot_id);
         let m = self.meta[idx];
         if m.is_hidden_cleared() {
             debug_assert!(self.hidden_cleared_count > 0);

@@ -287,3 +287,69 @@ fn restore_prev_boxes_and_nested_hidden_preserve_invariants() {
     assert!(!st.is_box_written(inner));
     assert!(!st.is_box_written(gc));
 }
+
+#[test]
+fn displaced_slot_recycle_warm_splice_under_hidden_ancestor_is_cleared() {
+    let mut st = LayoutStore::new();
+    let gc_s = fixed(FlexDirection::Row, 40.0, 20.0);
+    let mid_s = fixed(FlexDirection::Row, 120.0, 60.0);
+    let mut hidden_s = fixed(FlexDirection::Row, 120.0, 60.0);
+    hidden_s.set_hidden(true);
+    let mover_s = fixed(FlexDirection::Row, 10.0, 10.0);
+    let donor_s = fixed(FlexDirection::Row, 55.0, 25.0);
+    let root_s = fixed(FlexDirection::Column, 400.0, 200.0);
+
+    st.begin_commit();
+    let (gc, _) = sync_leaf(&mut st, 4, 3, gc_s);
+    let (mid, _) = sync_branch(&mut st, 3, 2, mid_s.clone(), &[gc], true);
+    let (panel, _) = sync_branch(&mut st, 2, 1, hidden_s.clone(), &[mid], true);
+    let (mover, _) = sync_leaf(&mut st, 8, 4, mover_s);
+    let (donor, _) = sync_leaf(&mut st, 10, 5, donor_s.clone());
+    let (mut root, _) = sync_branch(&mut st, 1, 0, root_s.clone(), &[panel, mover, donor], true);
+    // Drain `MUTATED_BIT` so clean reconciliation in the next commit can keep `HIDDEN_CLEARED`.
+    st.end_commit(&mut root, |_, _| {});
+
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    approx(st.box_layout(donor).w, 55.0);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(!st.has_cached_layout(gc));
+    let snap = st.snapshot_parked_slot(donor);
+
+    // Displace `gc` (key 4) via `rekey_and_reuse_batch`, then reclaim its exact slot index with a
+    // clean warm splice while `mid` and `panel` reconcile with unchanged child IDs and `!dirty`.
+    st.begin_commit();
+    st.rekey_and_reuse_batch([(8, 4, mover, 4)].into_iter());
+    let mut nodes = [(99u64, SlotId(0))];
+    let (reclaimed, warm_dirty) = st.splice_parked_subtree(
+        &mut nodes,
+        3,
+        &[donor_s],
+        &[],
+        &[0],
+        &[],
+        Some(&[snap]),
+        |n| n.0,
+        |n| n.1,
+        |n, id| n.1 = id,
+    );
+    assert_eq!(reclaimed, gc);
+    assert!(!warm_dirty);
+    approx(st.box_layout(reclaimed).w, 55.0);
+    assert!(st.has_cached_layout(reclaimed));
+
+    let (mid2, mid_d) = sync_branch(&mut st, 3, 2, mid_s, &[reclaimed], warm_dirty);
+    let (panel2, panel_d) = sync_branch(&mut st, 2, 1, hidden_s, &[mid2], mid_d);
+    assert_eq!(mid2, mid);
+    assert_eq!(panel2, panel);
+    assert!(!mid_d && !panel_d);
+    let (root2, _) = sync_branch(&mut st, 1, 0, root_s, &[panel2, mover], true);
+    assert_eq!(root2, root);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(
+        st.box_layout(reclaimed).bit_eq(&BoxLayout::ZERO),
+        "warm-spliced recycled slot under hidden ancestor must be cleared",
+    );
+    assert!(!st.has_cached_layout(reclaimed));
+}
