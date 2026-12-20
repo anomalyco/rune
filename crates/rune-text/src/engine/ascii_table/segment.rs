@@ -126,14 +126,10 @@ impl AsciiShapeTable {
         if (used_mask & !self.eligible_mask) != 0 {
             return None;
         }
+        let (at_start, at_end) = (run_range.start == 0, run_range.end == full_bytes.len());
         let win = self.outer_context_window(full_bytes, run_range, used_mask)?;
         self.plan_segments_inner(
-            win.bytes,
-            win.local_start..win.local_end,
-            win.ctx_mask,
-            run_range.start == 0,
-            run_range.end == full_bytes.len(),
-            true,
+            win.bytes, win.local_start..win.local_end, win.ctx_mask, at_start, at_end, true,
         )
     }
 
@@ -162,7 +158,7 @@ impl AsciiShapeTable {
         let raw_max_spans = (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS);
         let pad = usize::from(self.segment_pad);
         let mut inline = [(0_u32, 0_u32); INLINE_DIRTY_SPANS];
-        let mut overflow = Vec::new();
+        let mut overflow: Vec<(u32, u32)> = Vec::new();
         let (mut len, mut dirty_bytes, mut i, mut closed_mask) = (0_usize, 0_usize, 0_usize, 0_u64);
         let can_close = allow_closed
             && raw_max_spans <= MAX_DIRTY_SPANS
