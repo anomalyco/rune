@@ -197,7 +197,7 @@ impl<'a> BodyChecker<'a> {
         eval::ConstEnv {
             consts: &self.ctx.consts,
             composite_consts: &self.ctx.composite_consts,
-            f16_names: &self.ctx.f16_consts,
+            f16_names: eval::F16Lookup::Types(self.const_types),
             locals: &self.scopes,
             overrides: None,
             structs: &self.ctx.structs,
@@ -765,5 +765,25 @@ impl<'a> BodyChecker<'a> {
             return Ok(Some(ty));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_and_validate;
+
+    #[test]
+    fn override_shadowing_const_preserves_f16_status() {
+        let to_f16 = "enable f16;\nconst H: f32 = 65504.0;\noverride H: f16 = 1.0h;\nfn g() { const C = H * 2.0; }\n";
+        let err = parse_and_validate(to_f16)
+            .expect_err("override narrowing const H to f16 must trigger f16 overflow");
+        assert!(
+            err.message.contains("floating-point const arithmetic overflow or NaN"),
+            "unexpected error: {err}",
+        );
+
+        let to_f32 = "enable f16;\nconst H: f16 = 65504.0h;\noverride H: f32 = 1.0;\nfn g() { const C = H * 2.0; }\n";
+        parse_and_validate(to_f32)
+            .expect("override widening const H to f32 must clear f16 overflow check");
     }
 }

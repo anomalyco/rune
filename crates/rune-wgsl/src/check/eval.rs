@@ -42,10 +42,27 @@ impl CheckCtx {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum F16Lookup<'a> {
+    Empty,
+    Set(&'a HashSet<String>),
+    Types(&'a HashMap<&'a str, Type>),
+}
+
+impl F16Lookup<'_> {
+    fn contains(self, name: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Set(set) => set.contains(name),
+            Self::Types(types) => matches!(types.get(name), Some(Type::Scalar(Scalar::F16))),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ScalarLookup<'a> {
     consts: &'a BTreeMap<String, ConstValue>,
     locals: &'a [(&'a str, Binding)],
-    f16_names: Option<&'a HashSet<String>>,
+    f16_names: F16Lookup<'a>,
 }
 
 fn find_local<'a>(locals: &'a [(&str, Binding)], name: &str) -> Option<&'a Binding> {
@@ -57,7 +74,7 @@ impl ScalarLookup<'_> {
         if let Some(b) = find_local(self.locals, name) {
             return b.const_val.flatten().map(|v| (v, b.ty == Type::Scalar(Scalar::F16)));
         }
-        self.consts.get(name).map(|&v| (v, self.f16_names.is_some_and(|s| s.contains(name))))
+        self.consts.get(name).map(|&v| (v, self.f16_names.contains(name)))
     }
 }
 
@@ -68,8 +85,8 @@ pub(super) fn eval_const_in(
     span: Span,
     depth: u32,
 ) -> Result<ConstValue, WgslError> {
-    eval_const_typed(ScalarLookup { consts, locals: &[], f16_names: None }, expr, hint, span, depth)
-        .map(|(v, _)| v)
+    let env = ScalarLookup { consts, locals: &[], f16_names: F16Lookup::Empty };
+    eval_const_typed(env, expr, hint, span, depth).map(|(v, _)| v)
 }
 
 fn eval_const_typed(
@@ -122,7 +139,7 @@ fn eval_const_typed(
 pub(super) struct ConstEnv<'a> {
     pub(super) consts: &'a BTreeMap<String, ConstValue>,
     pub(super) composite_consts: &'a HashSet<String>,
-    pub(super) f16_names: &'a HashSet<String>,
+    pub(super) f16_names: F16Lookup<'a>,
     pub(super) locals: &'a [(&'a str, Binding)],
     pub(super) overrides: Option<&'a HashSet<&'a str>>,
     pub(super) structs: &'a BTreeMap<String, StructLayout>,
@@ -132,7 +149,7 @@ pub(super) struct ConstEnv<'a> {
 
 impl ConstEnv<'_> {
     fn scalars(&self) -> ScalarLookup<'_> {
-        ScalarLookup { consts: self.consts, locals: self.locals, f16_names: Some(self.f16_names) }
+        ScalarLookup { consts: self.consts, locals: self.locals, f16_names: self.f16_names }
     }
 
     pub(super) fn eval_scalar(&self, expr: &Expr, depth: u32) -> Result<ConstValue, WgslError> {

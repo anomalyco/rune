@@ -322,7 +322,7 @@ pub fn validate_module(
         let eval_res = match &o.init {
             Some(expr) => eval::ConstEnv {
                 consts: &override_consts, composite_consts: &override_names,
-                f16_names: &f16_names, locals: &[], overrides: None,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
                 structs: &ctx.structs, aliases: &ctx.aliases, span: o.span,
             }
             .check(expr, hint.as_ref().or(o.ty.as_ref()), 0)?,
@@ -360,7 +360,7 @@ pub fn validate_module(
             }
             let _ = eval::ConstEnv {
                 consts: &override_consts, composite_consts: &override_names,
-                f16_names: &f16_names, locals: &[], overrides: None,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
                 structs: &ctx.structs, aliases: &ctx.aliases, span: g.span,
             }
             .check(init, g.ty.as_ref(), 0)?;

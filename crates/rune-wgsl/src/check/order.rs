@@ -304,17 +304,20 @@ pub(super) fn resolve_module_declarations(
                 let env = super::eval::ConstEnv {
                     consts: &ctx.consts,
                     composite_consts: &ctx.composite_consts,
-                    f16_names: &ctx.f16_consts,
+                    f16_names: super::eval::F16Lookup::Set(&ctx.f16_consts),
                     locals: &[],
                     overrides: Some(&override_names),
                     structs: &ctx.structs,
                     aliases: &ctx.aliases,
                     span: c.span,
                 };
-                if let Some((val, is_f16)) = env.check(&c.init, hint, 0)? {
-                    if is_f16 || matches!(hint, Some(TypeExpr::Named(n)) if n == "f16") {
-                        ctx.f16_consts.insert(c.name.clone());
-                    }
+                let res = env.check(&c.init, hint, 0)?;
+                if res.is_some_and(|(_, is_f16)| is_f16)
+                    || matches!(hint, Some(TypeExpr::Named(n)) if n == "f16")
+                {
+                    ctx.f16_consts.insert(c.name.clone());
+                }
+                if let Some((val, _)) = res {
                     ctx.consts.insert(c.name.clone(), val);
                 } else {
                     ctx.composite_consts.insert(c.name.clone());
