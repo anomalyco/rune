@@ -421,7 +421,7 @@ impl AsyncFallbacks {
         &self.slots
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn push_for_test(&mut self, result: FallbackResult) {
         let inbox = self.inbox.get_or_insert_with(|| Arc::new(Inbox::new()));
         inbox.push(result);
@@ -659,7 +659,7 @@ impl FontState {
     /// Registers any background-loaded system fallback fonts that have arrived since the last
     /// frame (zero file I/O, pure in-memory registration from pre-mapped blobs). Drops shaped
     /// caches and returns `true` when a relayout/redraw is needed.
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn push_installed_family_for_test(&mut self, name: String, entries: Vec<PreloadedFont>) {
         self.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily { name, entries });
     }

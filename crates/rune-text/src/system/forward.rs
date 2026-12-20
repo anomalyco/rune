@@ -728,12 +728,12 @@ impl TextSystem {
         out
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn push_installed_family_for_test(
+    pub fn push_installed_family_for_test(
         &mut self,
         name: String,
-        entries: Vec<PreloadedFont>,
+        entries: Vec<(std::path::PathBuf, crate::FontBlob)>,
     ) {
         self.font_state
             .push_installed_family_for_test(name, entries);

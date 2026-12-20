@@ -63,6 +63,7 @@ impl TextSystem {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.font_state.has_unresolved_fallback = false;
+        self.font_state.measured_unresolved_fallback = false;
         self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
         self.font_state.clear_pending_invalidation();
         let layout_tracker = layout::cache::LayoutTracker::shared();

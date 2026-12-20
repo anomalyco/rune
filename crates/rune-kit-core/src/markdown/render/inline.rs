@@ -153,11 +153,10 @@ fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
             letter_spacing: (font.tracking != 0.0).then_some(0.0),
         };
     }
-    let key = hash_of((font, pad.to_bits(), rune::text::font_epoch()));
+    let (pre_epoch, pre_metrics) = (rune::text::font_epoch(), crate::metrics_key());
+    let key = pre_metrics.map(|mk| hash_of((font, pad.to_bits(), mk)));
     let styles = pad_styles_slot();
-    if let Some(cached) = styles.borrow().0.get(&key).copied() {
-        return cached;
-    }
+    if let Some(cached) = key.and_then(|k| styles.borrow().0.get(&k).copied()) { return cached; }
     // Measure with `tracking: 0.0` so `letter_spacing` (which replaces `style.tracking` while
     // keeping any font `trak` adjustment from the resolved font) yields exact `pad` width.
     let base_font = TextStyle { tracking: 0.0, ..font };
@@ -189,11 +188,11 @@ fn pad_style(font: TextStyle, pad: f32) -> PadStyle {
             }
         }
     };
-    let mut guard = styles.borrow_mut();
-    if guard.0.len() >= 64 {
-        guard.0.clear();
+    if let Some(k) = key.filter(|_| pre_metrics == crate::settled_metrics_key(pre_epoch)) {
+        let mut guard = styles.borrow_mut();
+        if guard.0.len() >= 64 { guard.0.clear(); }
+        guard.0.insert(k, style);
     }
-    guard.0.insert(key, style);
     style
 }
 

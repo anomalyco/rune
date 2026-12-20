@@ -177,6 +177,10 @@ pub struct FontState {
     /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
     /// earlier shaped caches and advances `shaped_epoch` when this is set.
     pub has_unresolved_fallback: bool,
+    /// Whether any lent view/setup `measure::with_text` call observed an unresolved fallback.
+    /// Intentionally kept across `drop_shaped` and `invalidate_for_system_fallback` so the runtime
+    /// still rebuilds `view()` after `follow_async_fallbacks()` drains arrived faces.
+    pub measured_unresolved_fallback: bool,
     /// Cached resolved active `FamilyId` slices for fallback coverage checks.
     pub active_ids: ActiveFamilyIdCache,
     /// Monotonic counter bumped on every font invalidation so `active_ids` drops stale entries.
@@ -240,6 +244,7 @@ impl FontState {
             on_demand_fallback_epoch: 0,
             system_fonts: None,
             has_unresolved_fallback: false,
+            measured_unresolved_fallback: false,
             active_ids: ActiveFamilyIdCache::default(),
             invalidation_epoch: 0,
             pending_effects: FontEffects::default(),
