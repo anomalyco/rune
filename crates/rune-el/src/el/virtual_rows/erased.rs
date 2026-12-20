@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{ErasedRowSource, RowHeights, RowLabels, RowSource, plain_text_fn};
+use super::{ErasedRowSource, PlainRowText, RowHeights, RowLabels, RowSource, plain_text_fn};
 use crate::El;
 use crate::states::StateRef;
 
@@ -210,21 +210,28 @@ impl El {
     }
 
     /// Attaches an optional zero-element plain-text reader to this element's virtual row source so
-    /// plain text copy across strictly interior unmounted rows can avoid building row `El`
-    /// subtrees. Callers must only attach this when every non-`None` row emits a single selectable
-    /// plain-text leaf matching the returned string (default `[1, 1]` `copy_breaks`, no
-    /// `copy_prefix`, `uncopied`, `copy_edit`, or `redacted` spans). Must be called after
-    /// `virtual_rows*` while the source is uniquely owned; returning `None` or calling later falls
-    /// back to building the row.
+    /// plain text copy and `Tx::text_selection` snapshots across strictly interior unmounted rows
+    /// can avoid building row `El` subtrees. Callers must only attach this when every non-`None`
+    /// row emits a single selectable plain-text leaf at `child_path` (relative to the row root, or
+    /// `""` when the row root itself is the leaf) with key `leaf_key`, matching the returned string
+    /// (default `[1, 1]` `copy_breaks`, no `copy_prefix`, `uncopied`, `copy_edit`, or `redacted`
+    /// spans). Must be called after `virtual_rows*` while the source is uniquely owned; returning
+    /// `None` or calling later falls back to building the row.
     #[doc(hidden)]
     pub fn virtual_rows_plain_text_erased(
         mut self,
+        child_path: &'static str,
+        leaf_key: Option<&'static str>,
         text: impl for<'a> Fn(StateRef<'a>, usize) -> Option<&'a str> + 'static,
     ) -> Self {
         if let Some(rc) = self.cold_mut().virtual_rows.as_mut()
             && let Some(source) = Rc::get_mut(rc)
         {
-            source.plain_text = Some(Rc::new(plain_text_fn(move |s, i| text(StateRef::new(s), i))));
+            source.plain_text = Some(Rc::new(PlainRowText {
+                child_path,
+                leaf_key,
+                text: Box::new(plain_text_fn(move |s, i| text(StateRef::new(s), i))),
+            }));
         }
         self
     }

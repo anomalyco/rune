@@ -375,13 +375,22 @@ impl RuntimeCore {
             return Ok(RowStepOutcome::ByteCapped);
         }
         *unbuilt_rows += 1;
-        if texts.is_none()
-            && !is_start_row
+        if !is_start_row
             && !is_end_row
             && let Some(gp) = group_path
-            && let Some(line) = self.plain_unmounted_row_text(v, app.states_ref(), gp, r)
+            && let Some(capped) = self.try_append_plain_unmounted_row(
+                v,
+                app.states_ref(),
+                list_path,
+                gp,
+                r,
+                base,
+                max_bytes,
+                out,
+                texts.as_deref_mut(),
+            )
         {
-            return Ok(if out.push_plain_row(line, max_bytes) {
+            return Ok(if capped {
                 RowStepOutcome::ByteCapped
             } else {
                 RowStepOutcome::Continue

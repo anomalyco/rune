@@ -136,19 +136,25 @@ impl RuntimeCore {
                     .unwrap_or_else(|| (sel.text, self.copy_html())),
             );
         }
+        if !self.selection_skips_eager_collection()
+            && !self.prefix_hydration_state_untrusted()
+            && let Some(sel) = self.edit.cached_full_selection_snapshot(self.commit.commits)
+        {
+            return Some((sel.text().to_owned(), self.copy_html()));
+        }
         self.collect_virtual_text(app).map(|text| (text, self.copy_html()))
     }
 
-    /// Returns the unrecorded plain text for strictly interior unmounted row `r` when `v`'s
-    /// retained `RowSource` supplies one and every scope, hydration, freeze, and bounds guard
-    /// holds.
+    /// Returns the leaf's `(child_path, leaf_key, text)` for strictly interior unmounted row `r`
+    /// when `v`'s retained `RowSource` supplies one and every scope, hydration, freeze, and bounds
+    /// guard holds.
     #[doc(hidden)] pub fn plain_unmounted_row_text<'a>(
         &self,
         v: &VirtualList,
         state: crate::states::StatesRef<'a>,
         group_path: &str,
         r: usize,
-    ) -> Option<&'a str> {
+    ) -> Option<(&'static str, Option<&'static str>, &'a str)> {
         let scope = &v.selection.scope;
         if self.prefix_hydration_state_untrusted()
             || scope.in_secure
@@ -166,6 +172,63 @@ impl RuntimeCore {
             return None;
         }
         rows.plain_row_text_unrecorded(state, r)
+    }
+
+    /// Appends strictly interior unmounted row `r` from `v`'s plain-text reader without building
+    /// its `El` subtree, synthesizing a matching `SelectedText` when `texts` is requested. Returns
+    /// `None` when a `base` copy hook is active, no plain-text reader applies, or the row key
+    /// cannot be resolved (leaving `out` and `texts` untouched); otherwise returns `Some(capped)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_append_plain_unmounted_row(
+        &self,
+        v: &VirtualList,
+        state: crate::states::StatesRef<'_>,
+        list_path: &str,
+        group_path: &str,
+        r: usize,
+        base: Option<usize>,
+        max_bytes: usize,
+        out: &mut CopyJoin,
+        texts: Option<&mut Vec<SelectedText>>,
+    ) -> Option<bool> {
+        if base.is_some() {
+            return None;
+        }
+        let (child_path, leaf_key, line) = self.plain_unmounted_row_text(v, state, group_path, r)?;
+        if line.is_empty() {
+            return Some(out.push_plain_row("", max_bytes));
+        }
+        if let Some(dst) = texts {
+            let owned_key;
+            let row_key = match v.keys.get(r) {
+                Some(k) => k.as_str(),
+                None => {
+                    owned_key = v.key_at_with_source(r, state)?;
+                    owned_key.as_str()
+                }
+            };
+            let base_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
+            let path = if child_path.is_empty() {
+                base_path
+            } else {
+                format!("{base_path}/{child_path}")
+            };
+            let len = line.len();
+            let piece = SelectedText {
+                path,
+                key: leaf_key.map(str::to_owned),
+                range: 0..len,
+                len,
+                whole: true,
+                text: line.to_owned(),
+                content: line.to_owned(),
+            };
+            let capped = out.push_plain_row(line, max_bytes);
+            dst.push(piece);
+            Some(capped)
+        } else {
+            Some(out.push_plain_row(line, max_bytes))
+        }
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
@@ -499,12 +562,21 @@ impl RuntimeCore {
                         break;
                     }
                     ctx.unbuilt_rows += 1;
-                    if ctx.texts.is_none()
-                        && TreeOrder::row_min(&anc, list_node, r) > ctx.first_ord
+                    if TreeOrder::row_min(&anc, list_node, r) > ctx.first_ord
                         && TreeOrder::row_max(&anc, list_node, r) < ctx.last_ord
-                        && let Some(line) = self.plain_unmounted_row_text(v, ctx.app.states_ref(), ctx.g_path, r)
+                        && let Some(capped) = self.try_append_plain_unmounted_row(
+                            v,
+                            ctx.app.states_ref(),
+                            list_path,
+                            ctx.g_path,
+                            r,
+                            ctx.base,
+                            MAX_VIRTUAL_COPY_BYTES,
+                            &mut ctx.out,
+                            ctx.texts.as_mut(),
+                        )
                     {
-                        if ctx.out.push_plain_row(line, MAX_VIRTUAL_COPY_BYTES) {
+                        if capped {
                             ctx.hit_cap = true;
                             break;
                         }

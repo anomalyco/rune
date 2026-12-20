@@ -237,6 +237,14 @@ impl EagerSetItems {
 
 type RowPlainTextFn = dyn for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Option<&'a str>;
 
+/// Unrecorded plain-text reader metadata boxed behind a thin `Rc` so `RowSource` stays compact.
+#[doc(hidden)]
+pub struct PlainRowText {
+    pub child_path: &'static str,
+    pub leaf_key: Option<&'static str>,
+    pub(super) text: Box<RowPlainTextFn>,
+}
+
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The rows of an index-built list, built at layout time from the window's state.
@@ -248,7 +256,7 @@ static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
     pub provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
     #[doc(hidden)] pub evicted: Option<(u64, u64)>,
-    #[doc(hidden)] pub plain_text: Option<Rc<RowPlainTextFn>>,
+    #[doc(hidden)] pub plain_text: Option<Rc<PlainRowText>>,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
@@ -292,9 +300,10 @@ impl RowSource {
         &self,
         state: crate::states::StatesRef<'a>,
         index: usize,
-    ) -> Option<&'a str> {
-        self.plain_text.as_ref().and_then(|f| {
-            crate::runtime::with_provided(self.provided.as_ref(), || f(state, index))
+    ) -> Option<(&'static str, Option<&'static str>, &'a str)> {
+        self.plain_text.as_ref().and_then(|p| {
+            let line = crate::runtime::with_provided(self.provided.as_ref(), || (p.text)(state, index))?;
+            Some((p.child_path, p.leaf_key, line))
         })
     }
 
