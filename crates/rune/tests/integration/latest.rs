@@ -28,3 +28,28 @@ fn poll_changes_state_once_per_answer() {
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.stats.commits, commits + 1, "and nothing after it");
 }
+
+#[test]
+fn defer_drop_reexport_offloads_unread_latest_cancel() {
+    use std::thread::{self, ThreadId};
+    use std::time::Duration;
+    use rune::task::DeferDrop;
+
+    struct Signal(mpsc::Sender<ThreadId>);
+    impl Drop for Signal {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).ok();
+        }
+    }
+
+    let caller = thread::current().id();
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let results = Latest::new(Arc::new(move || { woke_tx.send(()).ok(); }));
+    let (drop_tx, drop_rx) = mpsc::channel();
+    results.request((), move |_| DeferDrop::new(Signal(drop_tx)));
+    woke_rx.recv_timeout(Duration::from_secs(5)).expect("answer lands");
+    assert!(results.has_ready());
+    results.cancel();
+    let dropped_on = drop_rx.recv_timeout(Duration::from_secs(5)).expect("deferred drop runs");
+    assert_ne!(dropped_on, caller, "rune::task::DeferDrop must offload unread cancel off caller");
+}

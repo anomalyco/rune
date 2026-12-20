@@ -112,6 +112,75 @@ use limiter::{Drive, Limiter, shared_limiter};
 ///     });
 /// }
 /// ```
+///
+/// ## Drop timing and expensive answers (native)
+///
+/// `Latest` always releases its slot lock before running any destructor, so a slow or panicking
+/// `Drop` never stalls or poisons the slot. Natively, the thread that runs a destructor depends
+/// on the request's state:
+///
+/// - **Calling thread (synchronously):** [`request`](Latest::request),
+///   [`request_opt`](Latest::request_opt), [`request_if_changed`](Latest::request_if_changed),
+///   [`cancel`](Latest::cancel), and dropping the `Latest` drop any landed-but-untaken answer,
+///   any queued or debounced job that has not started yet (its closure and captured input), and
+///   any replaced [`request_if_changed`](Latest::request_if_changed) key before returning.
+/// - **Worker thread:** a request already running when cancelled, superseded, or dropped finishes
+///   on its worker, and its discarded answer drops on that worker thread outside the slot lock.
+/// - **App-owned values:** once [`take`](Latest::take) hands an answer to `poll`, replacing or
+///   clearing that state later also drops it on the UI thread.
+///
+/// Synchronous destruction is kept as the default because drop ordering and drop panics are
+/// observable and small answers avoid extra synchronization. On the web (`wasm32-unknown-unknown`)
+/// there are no OS threads, so all drops run on the main thread.
+///
+/// When `T` is expensive to destroy (such as a large `Vec<String>` or `TreeModel`), opt into
+/// bounded background disposal by wrapping `T` in [`task::DeferDrop`](crate::task::DeferDrop)
+/// (or [`task::DropQueue::defer`](crate::task::DropQueue::defer) for a custom bound). It borrows
+/// one worker from the shared [`task::spawn`](crate::task::spawn) pool only while items are
+/// pending (running any hook registered with [`task::on_idle`](crate::task::on_idle) after
+/// [`task::IDLE`](crate::task::IDLE) of quiet, at most once per
+/// [`task::IDLE_MIN_GAP`](crate::task::IDLE_MIN_GAP), and on worker exit after work). If disposal
+/// falls behind and `bound` values are already queued behind the one currently being dropped,
+/// overflow values drop synchronously on the caller instead of blocking or growing memory without
+/// limit:
+///
+/// ```
+/// # use std::sync::{Arc, mpsc};
+/// # use std::time::Duration;
+/// use rune_core::{Latest, task::{DeferDrop, DropQueue}};
+///
+/// let drops = DropQueue::new(2);
+/// let (wake_tx, wake_rx) = mpsc::channel();
+/// let results = Latest::new(Arc::new(move || { wake_tx.send(()).ok(); }));
+///
+/// // 1. Superseding an unread answer: `Latest` drops the old `DeferDrop` on the caller,
+/// //    which hands the inner `Vec<String>` to the bounded disposal worker.
+/// let d = drops.clone();
+/// results.request("a", move |q| d.defer(vec![q.to_owned(); 1024]));
+/// wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+/// results.request("b", |q| DeferDrop::new(vec![q.to_owned(); 1024]));
+/// wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+///
+/// // 2. App-owned value: `take()` keeps the wrapper, so overwriting or dropping it later
+/// //    in `poll` offloads its destructor through the same bounded queue.
+/// let mut shown: Option<DeferDrop<Vec<String>>> = results.take();
+/// assert_eq!(shown.as_deref().map(Vec::len), Some(1024));
+/// shown = None;
+/// # drop(shown);
+///
+/// // 3. Already-running job: cancelling while it runs lets the worker drop `DeferDrop`
+/// //    directly on that worker without consuming a disposal-queue slot.
+/// let (started_tx, started_rx) = mpsc::channel();
+/// let (go_tx, go_rx) = mpsc::channel();
+/// results.request("c", move |q| {
+///     started_tx.send(()).ok();
+///     go_rx.recv().ok();
+///     DeferDrop::new(vec![q.to_owned(); 1024])
+/// });
+/// started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+/// results.cancel();
+/// go_tx.send(()).ok();
+/// ```
 pub struct Latest<T: Send + 'static> {
     inner: Arc<Inner<T>>,
     debounce: Duration,
@@ -446,14 +515,20 @@ impl<T: Send + 'static> Latest<T> {
     /// Asks for `work(input)` off the main thread, superseding every earlier request: their
     /// answers, landed or not, are dropped unless taken already. Forgets the key of
     /// [`request_if_changed`](Latest::request_if_changed).
+    ///
+    /// Natively, after releasing the slot lock, any replaced key, unstarted waiting job, or
+    /// landed-but-untaken answer drops synchronously on the calling thread; an already-running
+    /// job drops its discarded answer on its worker thread (see [`Latest`] for opt-in bounded
+    /// background disposal of expensive answers).
     pub fn request<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> T + Send + 'static) {
         self.enqueue_unkeyed(self.box_work(move || Some(work(input))));
     }
 
     /// [`request`](Latest::request) for work that may have nothing to say: when `work` returns
     /// `None`, nothing lands and the waker doesn't fire, so `poll` doesn't run for it. The
-    /// request still supersedes the older ones, so their answers stay dropped, and it stops
-    /// being [pending](Latest::is_pending).
+    /// request still supersedes the older ones (with the same drop timing as
+    /// [`request`](Latest::request)), so their answers stay dropped, and it stops being
+    /// [pending](Latest::is_pending).
     pub fn request_opt<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> Option<T> + Send + 'static) {
         self.enqueue_unkeyed(self.box_work(move || work(input)));
     }
@@ -463,11 +538,12 @@ impl<T: Send + 'static> Latest<T> {
     /// was made this way, so work already running isn't restarted and its debounce isn't
     /// pushed back. Otherwise it runs `work` with a clone of `key`, which is also remembered.
     ///
-    /// Compared with `==`, so `K` needs `PartialEq`; the stored clone is dropped by the next
-    /// request. The key is forgotten by [`request`](Latest::request),
-    /// [`request_opt`](Latest::request_opt) and [`cancel`](Latest::cancel), so the same key asks
-    /// again after one of them. It is kept when the work panics, returns nothing, or lands:
-    /// an unchanged key is never asked twice.
+    /// Compared with `==`, so `K` needs `PartialEq`; the stored clone (along with any superseded
+    /// unstarted job or untaken answer) drops synchronously on the calling thread outside the
+    /// slot lock when replaced by a newer request. The key is forgotten by
+    /// [`request`](Latest::request), [`request_opt`](Latest::request_opt) and
+    /// [`cancel`](Latest::cancel), so the same key asks again after one of them. It is kept when
+    /// the work panics, returns nothing, or lands: an unchanged key is never asked twice.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -596,8 +672,12 @@ impl<T: Send + 'static> Latest<T> {
         !matches!(guard(&self.inner.slot).request, Request::Settled(None))
     }
 
-    /// Drops every request and any answer not yet taken. A request already running finishes
-    /// on its worker, but its answer never lands.
+    /// Drops every request and any answer not yet taken, releasing the slot lock first.
+    ///
+    /// Natively, any stored key, unstarted waiting job, or landed-but-untaken answer drops
+    /// synchronously on the calling thread before `cancel` returns; a request already running
+    /// finishes on its worker and drops its discarded answer there (see [`Latest`] for opt-in
+    /// bounded background disposal of expensive answers).
     pub fn cancel(&self) {
         let (old_key, old_request) = guard(&self.inner.slot).cancel();
         self::core::drop_key(old_key);
@@ -606,6 +686,9 @@ impl<T: Send + 'static> Latest<T> {
 }
 
 impl<T: Send + 'static> Drop for Latest<T> {
+    /// Cancels the slot, clears the waker, and releases the slot lock before dropping any stored
+    /// key, unstarted waiting job, or landed-but-untaken answer synchronously on the calling
+    /// thread (see [`Latest`] for opt-in bounded background disposal).
     fn drop(&mut self) {
         let (old_key, old_request, waker) = {
             let mut slot = guard(&self.inner.slot);
@@ -647,6 +730,8 @@ impl<T> Inner<T> {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod drop_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod refusal_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

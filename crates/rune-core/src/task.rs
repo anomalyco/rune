@@ -131,10 +131,44 @@ impl Tidy {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+crate::tls::thread_local! {
+    static IN_WORKER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct WorkerThreadGuard(bool);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for WorkerThreadGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        IN_WORKER_THREAD.try_with(|flag| flag.set(prev)).ok();
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn enter_worker_thread() -> WorkerThreadGuard {
+    let prev = IN_WORKER_THREAD
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(false);
+    WorkerThreadGuard(prev)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+pub(crate) fn on_worker_thread() -> bool {
+    IN_WORKER_THREAD
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod pool;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
 
+mod defer_drop;
+pub use defer_drop::{DEFAULT_DEFER_DROP_BOUND, DeferDrop, DropQueue};
 mod queue;
 pub use queue::{Queue, queue};
 mod reply;
@@ -239,6 +273,7 @@ pub fn serve<T: Send + 'static>(
             .name(name.into())
             .spawn(move || {
                 use std::sync::mpsc::RecvTimeoutError;
+                let _worker_thread = enter_worker_thread();
                 let mut tidy = Tidy::new();
                 loop {
                     // Without a hook, or before the first message and after a tidy, wait untimed.

@@ -383,6 +383,7 @@ impl PoolHandle {
     }
 
     fn worker(self) {
+        let _worker_thread = super::enter_worker_thread();
         let mut guard = WorkerGuard {
             pool: self.clone(),
             armed: true,
