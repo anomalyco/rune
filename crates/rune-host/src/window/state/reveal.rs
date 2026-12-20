@@ -111,14 +111,18 @@ impl Reveal {
 
 /// Classifies an existing native window for [`Reveal::effects`].
 ///
+/// A `Life::Shown` window whose native handle is no longer visible (for example after an external
+/// Win32 `ShowWindow(SW_HIDE)`) maps to [`Found::Hidden`] so reveal orders it back in.
+///
 /// On Wayland, an already-shown toplevel with confirmed `Cover::System` (`xdg_toplevel` v6
 /// `SUSPENDED`) maps to [`Found::ShownSuspended`] so `show()` / `open()` / `activate()` keep the
 /// cover until the compositor clears `SUSPENDED` (a denied `xdg_activation_v1` request emits no
 /// follow-up configure). Speculative `Cover::Surface`, non-Wayland platforms, and hidden/unopened
 /// windows retain standard reveal semantics.
 #[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)] pub fn found_for_window(life: Life, minimized: bool, wayland: bool) -> Found {
+#[doc(hidden)] pub fn found_for_window(life: Life, minimized: bool, native_visible: bool, wayland: bool) -> Found {
     match life {
+        Life::Shown { .. } if !native_visible => Found::Hidden { minimized },
         Life::Shown { sight } if wayland && sight.has(Cover::System) => Found::ShownSuspended,
         Life::Shown { sight } => Found::Shown { covered: sight.covered(), minimized },
         _ => Found::Hidden { minimized },

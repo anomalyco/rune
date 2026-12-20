@@ -167,7 +167,7 @@ fn hidden_x11_cpu_open_stays_unopened_with_zero_redraw_until_reveal() {
     assert_eq!(rest, Rest::Rested);
 
     // Existing hidden X11 CPU window resolves as `Found::Hidden`, never `Found::Missing`.
-    let found = found_for_window(life, false, false);
+    let found = found_for_window(life, false, false, false);
     assert_eq!(found, Found::Hidden { minimized: false });
 
     // `Reveal::Show` orders the window in, marks it shown/live, and schedules a redraw without focus.

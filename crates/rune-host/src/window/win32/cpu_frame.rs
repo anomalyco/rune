@@ -60,7 +60,7 @@ use crate::window::{DriverBridge, WakeEvent};
     /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
     #[doc(hidden)] pub backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
-    show: Option<bool>,
+    pub(crate) show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
     /// exact same-scene CPU and GPU frames when the GPU takes over).
     #[doc(hidden)] pub last_frame: CpuLastFrame,
