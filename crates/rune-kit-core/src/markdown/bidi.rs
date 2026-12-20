@@ -340,13 +340,47 @@ fn dir_outside(text: &str, runs: &[Range<usize>]) -> Option<Direction> {
     score_outside(text, runs).dir()
 }
 
+fn is_isolate_control(c: char) -> bool {
+    matches!(c, '\u{2066}'..='\u{2069}')
+}
+
+fn is_ltr_unit_boundary(c: char) -> bool {
+    is_isolate_control(c) || rune_unicode::bidi_class(c) == BidiClass::ParagraphSeparator
+}
+
+/// Calls `rune::text::ltr_units` without letting a detected unit swallow an explicit UAX #9
+/// isolate control (`LRI`/`RLI`/`FSI`/`PDI`) or paragraph separator.
+fn ltr_units_preserving_isolates(text: &str) -> Vec<Range<usize>> {
+    if text.is_ascii() || !text.chars().any(is_isolate_control) {
+        return rune::text::ltr_units(text);
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (idx, c) in text.char_indices() {
+        if is_ltr_unit_boundary(c) {
+            if idx > start {
+                for r in rune::text::ltr_units(&text[start..idx]) {
+                    out.push((r.start + start)..(r.end + start));
+                }
+            }
+            start = idx + c.len_utf8();
+        }
+    }
+    if start < text.len() {
+        for r in rune::text::ltr_units(&text[start..]) {
+            out.push((r.start + start)..(r.end + start));
+        }
+    }
+    out
+}
+
 /// Resolves the prose direction of plain `text`, ignoring inline left-to-right units (such as
 /// paths, URLs, flags, and file names) reported by `rune::text::ltr_units`.
 pub fn prose_dir(text: &str) -> Option<Direction> {
     if !has_dir_candidate(text) {
         return None;
     }
-    let runs = rune::text::ltr_units(text);
+    let runs = ltr_units_preserving_isolates(text);
     if text.is_ascii() {
         return has_ascii_alpha_outside(text, &runs).then_some(Direction::Ltr);
     }
@@ -488,7 +522,7 @@ fn units(inl: &Inline) -> Vec<Range<usize>> {
         }
     }
     // Unmarked paths, calls, flags, file names, references and signed numbers in the prose.
-    for r in rune::text::ltr_units(&inl.text) {
+    for r in ltr_units_preserving_isolates(&inl.text) {
         if !out.iter().any(|o| o.start < r.end && r.start < o.end) {
             out.push(r);
         }
@@ -625,5 +659,27 @@ mod tests {
         assert_eq!(block_dir(&Block::Para(Inline::default())), None);
         assert_eq!(block_dir(&Block::Quote(Vec::new())), None);
         assert_eq!(block_dir(&Block::List { start: None, items: vec![Vec::new()] }), None);
+    }
+
+    #[test]
+    fn ltr_units_preserve_explicit_isolate_boundaries() {
+        let inline_of = |src: &str| match parse(src).into_iter().next() {
+            Some(Block::Para(inl)) => inline_dir(&inl),
+            other => panic!("expected paragraph for {src:?}, got {other:?}"),
+        };
+        for (src, expected) in [
+            ("\u{2066}src/main.rs \u{200F}x\u{2069} English", Some(Direction::Ltr)),
+            ("\u{2066}abc /tmp/x\u{2069} مرحبا", Some(Direction::Rtl)),
+            ("\u{2066}src/main.rs\u{2069}", None),
+            ("src/\u{2066}x\u{2069}", None),
+        ] {
+            assert_eq!(prose_dir(src), expected, "prose_dir({src:?})");
+            assert_eq!(inline_of(src), expected, "inline_dir({src:?})");
+        }
+        assert_eq!(
+            inline_of("\u{2066}`\u{2069}`\u{200F}x\u{2069} English"),
+            Some(Direction::Ltr),
+            "unmatched PDI inside inline code must not close outer isolate",
+        );
     }
 }

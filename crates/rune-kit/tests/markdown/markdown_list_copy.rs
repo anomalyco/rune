@@ -522,7 +522,7 @@ fn readonly_task_marker_drag_works_inside_chunked_streaming_list() {
 
 #[test]
 fn arabic_reply_with_latin_first_headings_lists_quotes_tables_and_code_lays_out_rtl() {
-    let src = concat!(
+    const SRC: &str = concat!(
         "## Bigger and Better — عنوان يبدأ بالإنجليزية\n\n",
         "- **Bigger and Better** — لعبة قديمة تبدأ بمشبك ورق.\n\n",
         "1. **Save Karyn** — بند مرقم يبدأ بإنجليزية.\n\n",
@@ -535,9 +535,9 @@ fn arabic_reply_with_latin_first_headings_lists_quotes_tables_and_code_lays_out_
         "fn main() {}\n",
         "```\n",
     );
-    fn view(s: &String, _: &mut Cx<String>) -> El {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        let md = Markdown::new(s.as_str())
+        let md = Markdown::new(SRC)
             .code_frame(|card, c| {
                 col()
                     .key(format!("code-{}", c.index))
@@ -549,7 +549,7 @@ fn arabic_reply_with_latin_first_headings_lists_quotes_tables_and_code_lays_out_
             .key("note");
         col().w_full().padding(10.0).dir(rune::Direction::Ltr).child(md)
     }
-    let mut rt = Runtime::new(src.to_owned(), view, (960.0, 900.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new((), view, (960.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
     let ink_x = |rect: [f32; 4]| -> [f32; 2] {
