@@ -307,3 +307,199 @@ fn encode_jpeg_rgb8_returns_feature_error_when_disabled() {
         "expected error naming `jpeg-encode` feature, got: {err}"
     );
 }
+
+#[cfg(any(feature = "jpeg-encode", feature = "runtime"))]
+#[test]
+fn bit_writer_swar_matches_reference_at_every_lane_and_eof() {
+    use super::encoder::BitWriter;
+
+    struct RefBitWriter {
+        out: Vec<u8>,
+        buf: u64,
+        bits: u32,
+    }
+
+    impl RefBitWriter {
+        fn new() -> Self {
+            Self { out: Vec::new(), buf: 0, bits: 0 }
+        }
+
+        fn put_bits(&mut self, value: u32, nbits: u32) {
+            if nbits == 0 {
+                return;
+            }
+            self.buf = (self.buf << nbits) | u64::from(value & ((1u32 << nbits) - 1));
+            self.bits += nbits;
+            while self.bits >= 8 {
+                self.bits -= 8;
+                let byte = ((self.buf >> self.bits) & 0xFF) as u8;
+                self.out.push(byte);
+                if byte == 0xFF {
+                    self.out.push(0x00);
+                }
+            }
+            self.buf &= (1u64 << self.bits) - 1;
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                let pad = 8 - self.bits;
+                let byte = (((self.buf << pad) | ((1u64 << pad) - 1)) & 0xFF) as u8;
+                self.out.push(byte);
+                if byte == 0xFF {
+                    self.out.push(0x00);
+                }
+            }
+            self.out.extend_from_slice(&[0xFF, 0xD9]);
+            self.out
+        }
+    }
+
+    // Exhaustive single-byte probe across every lane 0..6 with boundary filler bytes.
+    for filler in [0x00u8, 0x01, 0x7E, 0x7F, 0x80, 0xFE, 0xFF] {
+        for lane in 0..6usize {
+            for val in 0u8..=255 {
+                let mut fast = BitWriter::new(Vec::new());
+                let mut slow = RefBitWriter::new();
+                for i in 0..6 {
+                    let b = u32::from(if i == lane { val } else { filler });
+                    fast.put_bits(b, 8);
+                    slow.put_bits(b, 8);
+                }
+                assert_eq!(
+                    fast.finish(),
+                    slow.finish(),
+                    "filler={filler:#04x} lane={lane} val={val:#04x}"
+                );
+            }
+        }
+    }
+
+    // Every remaining tail length 0..=47 at EOF for all-zeros and all-ones (including trailing 0xFF).
+    for all_ones in [false, true] {
+        let word = if all_ones { 0xFFFF_FFFFu32 } else { 0u32 };
+        for total_bits in 0u32..=96 {
+            let mut fast = BitWriter::new(Vec::new());
+            let mut slow = RefBitWriter::new();
+            let mut rem = total_bits;
+            while rem > 0 {
+                let chunk = rem.min(13);
+                fast.put_bits(word, chunk);
+                slow.put_bits(word, chunk);
+                rem -= chunk;
+            }
+            // Also verify nbits == 0 and repeated flush_scan() are no-ops.
+            fast.put_bits(0xFFFF_FFFF, 0);
+            fast.flush_scan();
+            fast.flush_scan();
+            assert_eq!(fast.finish(), slow.finish(), "all_ones={all_ones} total_bits={total_bits}");
+        }
+    }
+
+    // Exact 48-bit (40 + 8) and max 63-bit (47 + 16) flush boundaries with unmasked high bits.
+    for &(prefix_bits, push_bits) in &[(40u32, 8u32), (47, 16), (32, 16), (47, 1)] {
+        let mut fast = BitWriter::new(Vec::new());
+        let mut slow = RefBitWriter::new();
+        let mut rem = prefix_bits;
+        while rem > 0 {
+            let n = rem.min(16);
+            fast.put_bits(0xFFFF_AAAA, n);
+            slow.put_bits(0xFFFF_AAAA, n);
+            rem -= n;
+        }
+        fast.put_bits(0xFFFF_FFFF, push_bits);
+        slow.put_bits(0xFFFF_FFFF, push_bits);
+        assert_eq!(fast.finish(), slow.finish(), "prefix={prefix_bits} push={push_bits}");
+    }
+
+    // Deterministic mixed-width stream biased toward 0xFF runs.
+    let mut fast = BitWriter::new(Vec::new());
+    let mut slow = RefBitWriter::new();
+    let mut state = 0xCAFE_BABEu32;
+    for _ in 0..2_000 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let nbits = state % 17;
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let val = if (state & 3) == 0 { 0xFFFF_FFFF } else { state };
+        fast.put_bits(val, nbits);
+        slow.put_bits(val, nbits);
+    }
+    let got = fast.finish();
+    assert_eq!(got, slow.finish());
+    let scan = &got[..got.len() - 2];
+    let mut i = 0usize;
+    while i < scan.len() {
+        if scan[i] == 0xFF {
+            assert_eq!(scan.get(i + 1), Some(&0x00), "unstuffed 0xFF at scan offset {i}");
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[cfg(any(feature = "jpeg-encode", feature = "runtime"))]
+#[test]
+fn reciprocal_quant_table_matches_exact_f32_reciprocals() {
+    use super::encoder::{CHROMA_QUANT, LUMA_QUANT, reciprocal_quant_table, scale_quant_table};
+
+    for quality in 1u8..=100 {
+        for base in [&LUMA_QUANT, &CHROMA_QUANT] {
+            let q = scale_quant_table(base, quality);
+            let inv = reciprocal_quant_table(&q);
+            for i in 0..64 {
+                assert!(q[i] >= 1);
+                assert!(inv[i].is_finite() && inv[i] > 0.0);
+                assert_eq!(inv[i], 1.0 / f32::from(q[i]));
+                if quality == 100 {
+                    assert_eq!(inv[i], 1.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "jpeg-encode",
+    feature = "jpeg",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[test]
+fn encode_jpeg_rgb8_interior_and_edge_blocks_roundtrip() {
+    for &(w, h) in &[(8u32, 8u32), (16, 16), (21, 16), (16, 19), (23, 21), (25, 25)] {
+        let rgb = make_gradient(w, h);
+        for &(quality, tol) in &[(85u8, 24u8), (95, 12), (100, 8)] {
+            let jpg = encode_jpeg_rgb8(w, h, &rgb, quality).expect("encode gradient JPEG");
+            let (dw, dh, dec) = decode_rgb_rune(&jpg);
+            assert_eq!((dw, dh), (w, h));
+            let diff = max_channel_diff(&rgb, &dec);
+            assert!(diff <= tol, "{w}x{h} q={quality}: max_diff={diff} > {tol}");
+        }
+    }
+
+    // Distinct solid color per 8x8 tile (interior, right edge, bottom edge, bottom-right corner).
+    let palette: [[u8; 3]; 9] = [
+        [230, 30, 30],
+        [30, 220, 40],
+        [30, 60, 235],
+        [240, 225, 30],
+        [30, 225, 230],
+        [225, 35, 215],
+        [245, 245, 245],
+        [45, 45, 45],
+        [240, 130, 25],
+    ];
+    let (w, h) = (20u32, 20u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let tile = ((y / 8) * 3 + (x / 8)) as usize;
+            rgb.extend_from_slice(&palette[tile]);
+        }
+    }
+    let jpg = encode_jpeg_rgb8(w, h, &rgb, 95).expect("encode tiled 20x20 JPEG");
+    let (dw, dh, dec) = decode_rgb_rune(&jpg);
+    assert_eq!((dw, dh), (w, h));
+    let diff = max_channel_diff(&rgb, &dec);
+    assert!(diff <= 6, "tiled 20x20 q=95 interior/edge mismatch: max_diff={diff}");
+}

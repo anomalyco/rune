@@ -92,7 +92,7 @@ pub fn encode_jpeg_rgb8(
 #[cfg(any(all(test, feature = "runtime"), feature = "jpeg-encode"))]
 mod encoder {
     /// ITU-T T.81 Annex K Table K.1: standard luminance quantization table (natural 8×8 order).
-    const LUMA_QUANT: [u8; 64] = [
+    pub(super) const LUMA_QUANT: [u8; 64] = [
         16, 11, 10, 16,  24,  40,  51,  61,
         12, 12, 14, 19,  26,  58,  60,  55,
         14, 13, 16, 24,  40,  57,  69,  56,
@@ -104,7 +104,7 @@ mod encoder {
     ];
 
     /// ITU-T T.81 Annex K Table K.2: standard chrominance quantization table (natural 8×8 order).
-    const CHROMA_QUANT: [u8; 64] = [
+    pub(super) const CHROMA_QUANT: [u8; 64] = [
         17, 18, 24, 47, 99, 99, 99, 99,
         18, 21, 26, 66, 99, 99, 99, 99,
         24, 26, 56, 99, 99, 99, 99, 99,
@@ -223,7 +223,7 @@ mod encoder {
     const C7: f32 = 0.097_545_16;
 
     /// Standard IJG baseline quantization scaling (`quality` in `1..=100`, entries in `1..=255`).
-    fn scale_quant_table(base: &[u8; 64], quality: u8) -> [u8; 64] {
+    pub(super) fn scale_quant_table(base: &[u8; 64], quality: u8) -> [u8; 64] {
         let scale: u32 = if quality < 50 {
             5000 / u32::from(quality)
         } else {
@@ -235,6 +235,29 @@ mod encoder {
             out[i] = scaled.clamp(1, 255) as u8;
         }
         out
+    }
+
+    /// Precomputes `1.0 / quant[i]` once per image to replace per-coefficient `fdiv` with multiply.
+    pub(super) fn reciprocal_quant_table(quant: &[u8; 64]) -> [f32; 64] {
+        let mut out = [0.0f32; 64];
+        for i in 0..64 {
+            assert!(quant[i] >= 1, "JPEG quantization divisor must be >= 1");
+            out[i] = 1.0 / f32::from(quant[i]);
+        }
+        out
+    }
+
+    /// ITU-R BT.601 full-range RGB -> level-shifted `[-128, 127]` YCbCr.
+    #[inline]
+    fn rgb_to_ycbcr(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+        let r = f32::from(r);
+        let g = f32::from(g);
+        let b = f32::from(b);
+        (
+            0.299 * r + 0.587 * g + 0.114 * b - 128.0,
+            -0.168_736 * r - 0.331_264 * g + 0.5 * b,
+            0.5 * r - 0.418_688 * g - 0.081_312 * b,
+        )
     }
 
     #[inline]
@@ -305,26 +328,60 @@ mod encoder {
         (cat, bits)
     }
 
-    struct BitWriter {
+    #[cold]
+    #[inline(never)]
+    fn push_stuffed_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        for &byte in bytes {
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0x00);
+            }
+        }
+    }
+
+    pub(super) struct BitWriter {
         out: Vec<u8>,
         buf: u64,
         bits: u32,
     }
 
     impl BitWriter {
-        fn new(out: Vec<u8>) -> Self {
+        pub(super) fn new(out: Vec<u8>) -> Self {
             Self { out, buf: 0, bits: 0 }
         }
 
         #[inline]
-        fn put_bits(&mut self, value: u32, nbits: u32) {
+        fn flush_six_bytes(&mut self) {
+            let rem = self.bits - 48;
+            let top6 = self.buf >> rem;
+            let bytes = top6.to_be_bytes();
+            // Zero iff none of the 6 low bytes in `top6` equals `0xFF`.
+            let x = top6 ^ 0x0000_FFFF_FFFF_FFFF;
+            let has_ff = x.wrapping_sub(0x0000_0101_0101_0101) & !x & 0x0000_8080_8080_8080;
+            if has_ff == 0 {
+                self.out.extend_from_slice(&bytes[2..]);
+            } else {
+                push_stuffed_bytes(&mut self.out, &bytes[2..]);
+            }
+            self.bits = rem;
+            self.buf &= (1u64 << rem) - 1;
+        }
+
+        #[inline]
+        pub(super) fn put_bits(&mut self, value: u32, nbits: u32) {
             if nbits == 0 {
                 return;
             }
             debug_assert!(nbits <= 16);
-            debug_assert!(self.bits <= 7);
+            debug_assert!(self.bits < 48);
             self.buf = (self.buf << nbits) | u64::from(value & ((1u32 << nbits) - 1));
             self.bits += nbits;
+            if self.bits >= 48 {
+                self.flush_six_bytes();
+            }
+        }
+
+        pub(super) fn flush_scan(&mut self) {
             while self.bits >= 8 {
                 self.bits -= 8;
                 let byte = ((self.buf >> self.bits) & 0xFF) as u8;
@@ -333,10 +390,6 @@ mod encoder {
                     self.out.push(0x00);
                 }
             }
-            self.buf &= (1u64 << self.bits) - 1;
-        }
-
-        fn flush_scan(&mut self) {
             if self.bits > 0 {
                 let pad = 8 - self.bits;
                 let byte = (((self.buf << pad) | ((1u64 << pad) - 1)) & 0xFF) as u8;
@@ -344,12 +397,12 @@ mod encoder {
                 if byte == 0xFF {
                     self.out.push(0x00);
                 }
-                self.bits = 0;
-                self.buf = 0;
             }
+            self.bits = 0;
+            self.buf = 0;
         }
 
-        fn finish(mut self) -> Vec<u8> {
+        pub(super) fn finish(mut self) -> Vec<u8> {
             self.flush_scan();
             self.out.extend_from_slice(&[0xFF, 0xD9]); // EOI
             self.out
@@ -415,7 +468,7 @@ mod encoder {
     fn encode_block(
         writer: &mut BitWriter,
         samples: &[f32; 64],
-        quant: &[u8; 64],
+        inv_quant: &[f32; 64],
         dc_table: &[(u16, u8); 12],
         ac_table: &[(u16, u8); 256],
         prev_dc: &mut i32,
@@ -424,7 +477,7 @@ mod encoder {
 
         // DC differential coding: clamping `dc` to [-1024, 1023] keeps `diff` within [-2047, 2047]
         // (category 0..=11), matching Annex K DC Huffman tables without overflow.
-        let dc = (dct[0] / f32::from(quant[0])).round().clamp(-1024.0, 1023.0) as i32;
+        let dc = (dct[0] * inv_quant[0]).round().clamp(-1024.0, 1023.0) as i32;
         let diff = (dc - *prev_dc).clamp(-2047, 2047);
         *prev_dc = dc;
         let (dc_cat, dc_bits) = category_and_bits(diff);
@@ -437,7 +490,7 @@ mod encoder {
         // AC run-length coding in zigzag scan order.
         let mut zero_run = 0u8;
         for &idx in &ZIGZAG[1..] {
-            let q = (dct[idx] / f32::from(quant[idx])).round().clamp(-1023.0, 1023.0) as i32;
+            let q = (dct[idx] * inv_quant[idx]).round().clamp(-1023.0, 1023.0) as i32;
             if q == 0 {
                 zero_run += 1;
                 continue;
@@ -469,6 +522,8 @@ mod encoder {
     ) -> Vec<u8> {
         let q_luma = scale_quant_table(&LUMA_QUANT, quality);
         let q_chroma = scale_quant_table(&CHROMA_QUANT, quality);
+        let inv_q_luma = reciprocal_quant_table(&q_luma);
+        let inv_q_chroma = reciprocal_quant_table(&q_chroma);
 
         // Fixed headers take ~620 bytes; pre-reserve a conservative initial capacity.
         let mut out = Vec::with_capacity(640 + rgb.len() / 4);
@@ -499,26 +554,38 @@ mod encoder {
 
         for mcu_y in (0..h).step_by(8) {
             for mcu_x in (0..w).step_by(8) {
-                for by in 0..8 {
-                    let sy = (mcu_y + by).min(max_y);
-                    let row_base = sy * w;
-                    let block_row = by * 8;
-                    for bx in 0..8 {
-                        let sx = (mcu_x + bx).min(max_x);
-                        let p = (row_base + sx) * 3;
-                        let r = f32::from(rgb[p]);
-                        let g = f32::from(rgb[p + 1]);
-                        let b = f32::from(rgb[p + 2]);
-                        let bi = block_row + bx;
-                        // ITU-R BT.601 full-range RGB -> level-shifted [-128, 127] YCbCr.
-                        y_block[bi] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                        cb_block[bi] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                        cr_block[bi] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+                if mcu_x + 8 <= w && mcu_y + 8 <= h {
+                    for by in 0..8 {
+                        let row_start = ((mcu_y + by) * w + mcu_x) * 3;
+                        let row = &rgb[row_start..row_start + 24];
+                        let block_row = by * 8;
+                        for (bx, px) in row.chunks_exact(3).enumerate() {
+                            let bi = block_row + bx;
+                            let (y, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
+                            y_block[bi] = y;
+                            cb_block[bi] = cb;
+                            cr_block[bi] = cr;
+                        }
+                    }
+                } else {
+                    for by in 0..8 {
+                        let sy = (mcu_y + by).min(max_y);
+                        let row_base = sy * w;
+                        let block_row = by * 8;
+                        for bx in 0..8 {
+                            let sx = (mcu_x + bx).min(max_x);
+                            let p = (row_base + sx) * 3;
+                            let bi = block_row + bx;
+                            let (y, cb, cr) = rgb_to_ycbcr(rgb[p], rgb[p + 1], rgb[p + 2]);
+                            y_block[bi] = y;
+                            cb_block[bi] = cb;
+                            cr_block[bi] = cr;
+                        }
                     }
                 }
-                encode_block(&mut writer, &y_block, &q_luma, &DC_LUMA_TABLE, &AC_LUMA_TABLE, &mut prev_y);
-                encode_block(&mut writer, &cb_block, &q_chroma, &DC_CHROMA_TABLE, &AC_CHROMA_TABLE, &mut prev_cb);
-                encode_block(&mut writer, &cr_block, &q_chroma, &DC_CHROMA_TABLE, &AC_CHROMA_TABLE, &mut prev_cr);
+                encode_block(&mut writer, &y_block, &inv_q_luma, &DC_LUMA_TABLE, &AC_LUMA_TABLE, &mut prev_y);
+                encode_block(&mut writer, &cb_block, &inv_q_chroma, &DC_CHROMA_TABLE, &AC_CHROMA_TABLE, &mut prev_cb);
+                encode_block(&mut writer, &cr_block, &inv_q_chroma, &DC_CHROMA_TABLE, &AC_CHROMA_TABLE, &mut prev_cr);
             }
         }
 

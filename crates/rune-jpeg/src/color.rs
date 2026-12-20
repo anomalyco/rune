@@ -1,6 +1,8 @@
 //! Chroma upsampling (triangle/fancy and nearest-neighbor) and integer fixed-point color
 //! conversion (`YCbCr`, `Gray`, `Rgb`, `Cmyk`, `Ycck` -> `RGBA8`, `RGB8`, or raw).
 
+use alloc::vec::Vec;
+
 use crate::info::ColorSpace;
 
 /// Chroma upsampling filter applied when a component has smaller sampling factors than the frame
@@ -65,6 +67,87 @@ pub(crate) const fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
 
+/// Tile width in pixels for stack-buffered sequential row appends (`64 * 4 = 256` bytes).
+pub(crate) const ROW_TILE_PIXELS: usize = 64;
+
+#[inline]
+fn convert_ycbcr_rgb8(py: &[u8], pcb: &[u8], pcr: &[u8], dst: &mut [u8]) {
+    for (((px, &y), &cb), &cr) in dst.chunks_exact_mut(3).zip(py).zip(pcb).zip(pcr) {
+        let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+    }
+}
+
+#[inline]
+fn convert_ycbcr_rgba8(py: &[u8], pcb: &[u8], pcr: &[u8], dst: &mut [u8]) {
+    for (((px, &y), &cb), &cr) in dst.chunks_exact_mut(4).zip(py).zip(pcb).zip(pcr) {
+        let [r, g, b] = ycbcr_to_rgb(y, cb, cr);
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+        px[3] = 255;
+    }
+}
+
+/// Converts upsampled planar component rows for one scanline of width `w` and appends the packed
+/// bytes directly to `out` via a reusable stack tile, avoiding pre-zeroing of the output `Vec`.
+pub(crate) fn append_row(
+    color_space: ColorSpace,
+    format: OutputFormat,
+    planes: &[&[u8]; 4],
+    w: usize,
+    tile: &mut [u8; ROW_TILE_PIXELS * 4],
+    out: &mut Vec<u8>,
+) {
+    match (color_space, format) {
+        (ColorSpace::Gray, OutputFormat::Raw) => {
+            out.extend_from_slice(&planes[0][..w]);
+        }
+        (ColorSpace::YCbCr, OutputFormat::Rgba8) => {
+            let (py, pcb, pcr) = (&planes[0][..w], &planes[1][..w], &planes[2][..w]);
+            for ((cy, ccb), ccr) in py
+                .chunks(ROW_TILE_PIXELS)
+                .zip(pcb.chunks(ROW_TILE_PIXELS))
+                .zip(pcr.chunks(ROW_TILE_PIXELS))
+            {
+                let bytes = cy.len() * 4;
+                convert_ycbcr_rgba8(cy, ccb, ccr, &mut tile[..bytes]);
+                out.extend_from_slice(&tile[..bytes]);
+            }
+        }
+        (ColorSpace::YCbCr, OutputFormat::Rgb8) => {
+            let (py, pcb, pcr) = (&planes[0][..w], &planes[1][..w], &planes[2][..w]);
+            for ((cy, ccb), ccr) in py
+                .chunks(ROW_TILE_PIXELS)
+                .zip(pcb.chunks(ROW_TILE_PIXELS))
+                .zip(pcr.chunks(ROW_TILE_PIXELS))
+            {
+                let bytes = cy.len() * 3;
+                convert_ycbcr_rgb8(cy, ccb, ccr, &mut tile[..bytes]);
+                out.extend_from_slice(&tile[..bytes]);
+            }
+        }
+        _ => {
+            let bpp = format.channels(color_space);
+            let active = color_space.channels();
+            let mut x = 0usize;
+            while x < w {
+                let n = (w - x).min(ROW_TILE_PIXELS);
+                let mut sub: [&[u8]; 4] = [&[]; 4];
+                for i in 0..active {
+                    sub[i] = &planes[i][x..x + n];
+                }
+                let bytes = n * bpp;
+                convert_row(color_space, format, &sub, n, &mut tile[..bytes]);
+                out.extend_from_slice(&tile[..bytes]);
+                x += n;
+            }
+        }
+    }
+}
+
 /// Converts upsampled planar component rows for one scanline of width `w` into `dst`.
 ///
 /// For `OutputFormat::Raw`:
@@ -122,25 +205,20 @@ pub(crate) fn convert_row(
             }
         }
         (ColorSpace::YCbCr, OutputFormat::Rgb8) => {
-            let (py, pcb, pcr) = (&planes[0][..w], &planes[1][..w], &planes[2][..w]);
-            for i in 0..w {
-                let [r, g, b] = ycbcr_to_rgb(py[i], pcb[i], pcr[i]);
-                let o = i * 3;
-                dst[o] = r;
-                dst[o + 1] = g;
-                dst[o + 2] = b;
-            }
+            convert_ycbcr_rgb8(
+                &planes[0][..w],
+                &planes[1][..w],
+                &planes[2][..w],
+                &mut dst[..w * 3],
+            );
         }
         (ColorSpace::YCbCr, OutputFormat::Rgba8) => {
-            let (py, pcb, pcr) = (&planes[0][..w], &planes[1][..w], &planes[2][..w]);
-            for i in 0..w {
-                let [r, g, b] = ycbcr_to_rgb(py[i], pcb[i], pcr[i]);
-                let o = i * 4;
-                dst[o] = r;
-                dst[o + 1] = g;
-                dst[o + 2] = b;
-                dst[o + 3] = 255;
-            }
+            convert_ycbcr_rgba8(
+                &planes[0][..w],
+                &planes[1][..w],
+                &planes[2][..w],
+                &mut dst[..w * 4],
+            );
         }
         (ColorSpace::Cmyk, OutputFormat::Raw) => {
             let (pc, pm, py, pk) =

@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use crate::color::{OutputFormat, UpsampleFilter, convert_row};
-use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed, try_alloc_zeroed_i16};
+use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed, try_alloc_zeroed_i16};
 use crate::huffman::{BitReader, HuffmanTable, lookup_table};
 use crate::idct::{idct_8x8, idct_dc_only};
 use crate::info::{
@@ -14,8 +14,8 @@ use crate::info::{
 };
 use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
 use crate::render::{
-    StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs, render_coeffs_general,
-    run_rolling_strips,
+    RowSink, StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs,
+    render_coeffs_general, run_rolling_strips,
 };
 use crate::scan::{RestartState, decode_block_sequential, decode_scan_into_coeffs};
 
@@ -205,6 +205,16 @@ impl<'a> PixelDst<'a> {
             Self::Borrowed(dst) => Ok(dst),
         }
     }
+
+    fn into_sink(self) -> Result<RowSink<'a>, JpegError> {
+        match self {
+            Self::Alloc { out_len, max_bytes, slot } => {
+                *slot = try_alloc_vec(out_len, max_bytes)?;
+                Ok(RowSink::Append(slot))
+            }
+            Self::Borrowed(dst) => Ok(RowSink::Slice(dst)),
+        }
+    }
 }
 
 fn decode_alloc(
@@ -218,6 +228,7 @@ fn decode_alloc(
     let target =
         PixelDst::Alloc { out_len, max_bytes: options.limits.max_bytes, slot: &mut pixels };
     decode_body(bytes, &mut state, first_scan, data_start, color_space, format, options, target)?;
+    debug_assert_eq!(pixels.len(), out_len);
     let mut info = state.build_info(bytes)?;
     // Keep the color space used to convert `pixels` if trailing APP0/APP14 appeared after SOS.
     info.color_space = color_space;
@@ -275,6 +286,7 @@ fn decode_body(
     if single_scan_seq && (frame.num_components == 1 || (frame.max_h == 1 && frame.max_v == 1)) {
         let quants = collect_quants(&frame, &state.quant)?;
         check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
+        // 1x1 writes 8x8 tiles directly at non-sequential row offsets with zero scratch heap.
         let dst = target.into_slice()?;
         let (next_marker, pos) = decode_sequential_1x1(
             bytes,
@@ -296,7 +308,7 @@ fn decode_body(
         let quants = collect_quants(&frame, &state.quant)?;
         check_strip_pool_bytes(&frame, options.upsample, options.limits)?;
         check_min_scan_bytes(bytes, data_start, &frame, &first_scan)?;
-        let dst = target.into_slice()?;
+        let dst = target.into_sink()?;
         let mut br = BitReader::new(bytes, data_start);
         let mut dc_preds = [0i32; MAX_COMPONENTS];
         let mut eob_run = 0u32;
@@ -333,7 +345,7 @@ fn decode_body(
 
     let (coeffs, quants) =
         decode_buffered(bytes, state, first_scan, data_start, &frame, options.limits)?;
-    let dst = target.into_slice()?;
+    let dst = target.into_sink()?;
     if frame.has_uniform_divisors() {
         run_rolling_strips(
             &frame,
@@ -669,3 +681,7 @@ fn validate_and_snapshot_scan(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "decode_fast_tests.rs"]
+mod fast_tests;

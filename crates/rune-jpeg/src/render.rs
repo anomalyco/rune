@@ -5,12 +5,45 @@
 use alloc::vec::Vec;
 
 use crate::color::{
-    OutputFormat, UpsampleFilter, convert_row, sample_general_row, upsample_row_integer,
-    vertical_pair_integer,
+    OutputFormat, ROW_TILE_PIXELS, UpsampleFilter, append_row, convert_row, sample_general_row,
+    upsample_row_integer, vertical_pair_integer,
 };
-use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed};
+use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed};
 use crate::idct::{idct_8x8, idct_dc_only};
 use crate::info::{ColorSpace, FrameHeader, MAX_COMPONENTS};
+
+/// Sequential row-by-row output sink (`y = 0, 1, ..., height - 1`).
+pub(crate) enum RowSink<'a> {
+    /// Pre-reserved `Vec<u8>` filled sequentially without pre-zeroing.
+    Append(&'a mut Vec<u8>),
+    /// Caller-supplied tightly packed pixel buffer of exact length `height * row_stride`.
+    Slice(&'a mut [u8]),
+}
+
+impl RowSink<'_> {
+    #[inline]
+    fn write_row(
+        &mut self,
+        y: usize,
+        row_stride: usize,
+        color_space: ColorSpace,
+        format: OutputFormat,
+        planes: &[&[u8]; 4],
+        w: usize,
+        tile: &mut [u8; ROW_TILE_PIXELS * 4],
+    ) {
+        match self {
+            Self::Append(out) => {
+                debug_assert_eq!(out.len(), y * row_stride);
+                append_row(color_space, format, planes, w, tile, out);
+            }
+            Self::Slice(dst) => {
+                let dst_off = y * row_stride;
+                convert_row(color_space, format, planes, w, &mut dst[dst_off..dst_off + row_stride]);
+            }
+        }
+    }
+}
 
 /// One MCU row of decoded planar `u8` samples for all active components.
 pub(crate) struct StripBuffers {
@@ -104,7 +137,7 @@ pub(crate) fn run_rolling_strips<F>(
     format: OutputFormat,
     filter: UpsampleFilter,
     limits: DecodeLimits,
-    dst: &mut [u8],
+    mut dst: RowSink<'_>,
     mut fill_row: F,
 ) -> Result<(), JpegError>
 where
@@ -123,8 +156,8 @@ where
     let mut prev_last = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut scratch = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for i in 0..frame.num_components {
-        if need_neighbor {
-            prev_last[i] = try_alloc_zeroed(cur.strides[i], limits.max_bytes)?;
+        if need_neighbor && frame.mcus_y > 1 {
+            prev_last[i] = try_alloc_vec(cur.strides[i], limits.max_bytes)?;
         }
         let c = frame.components[i];
         if usize::from(c.h_samp) < frame.max_h || usize::from(c.v_samp) < frame.max_v {
@@ -132,6 +165,7 @@ where
         }
     }
 
+    let mut row_tile = [0u8; ROW_TILE_PIXELS * 4];
     fill_row(0, &mut cur)?;
     for my in 0..frame.mcus_y {
         let has_next = my + 1 < frame.mcus_y;
@@ -150,13 +184,15 @@ where
             &cur,
             if has_next { next.as_ref() } else { None },
             &mut scratch,
-            dst,
+            &mut row_tile,
+            &mut dst,
         );
         if has_next {
             if let Some(ref mut nxt) = next {
                 for i in 0..frame.num_components {
                     let last_r = cur.heights[i] - 1;
-                    prev_last[i].copy_from_slice(cur.row(i, last_r));
+                    prev_last[i].clear();
+                    prev_last[i].extend_from_slice(cur.row(i, last_r));
                 }
                 core::mem::swap(&mut cur, nxt);
             } else {
@@ -177,7 +213,8 @@ fn emit_mcu_row(
     cur: &StripBuffers,
     next: Option<&StripBuffers>,
     scratch: &mut [Vec<u8>; MAX_COMPONENTS],
-    dst: &mut [u8],
+    row_tile: &mut [u8; ROW_TILE_PIXELS * 4],
+    dst: &mut RowSink<'_>,
 ) {
     let w = frame.width as usize;
     let h = frame.height as usize;
@@ -227,8 +264,7 @@ fn emit_mcu_row(
             }
         };
         let planes = [pick(0), pick(1), pick(2), pick(3)];
-        let dst_off = y * row_stride;
-        convert_row(color_space, format, &planes, w, &mut dst[dst_off..dst_off + row_stride]);
+        dst.write_row(y, row_stride, color_space, format, &planes, w, row_tile);
     }
 }
 
@@ -275,7 +311,7 @@ pub(crate) fn render_coeffs_general(
     format: OutputFormat,
     filter: UpsampleFilter,
     limits: DecodeLimits,
-    dst: &mut [u8],
+    mut dst: RowSink<'_>,
 ) -> Result<(), JpegError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
@@ -317,6 +353,7 @@ pub(crate) fn render_coeffs_general(
 
     let bpp = format.channels(color_space);
     let row_stride = w * bpp;
+    let mut row_tile = [0u8; ROW_TILE_PIXELS * 4];
     for y in 0..h {
         for i in 0..frame.num_components {
             let c = frame.components[i];
@@ -337,8 +374,7 @@ pub(crate) fn render_coeffs_general(
             );
         }
         let slices: [&[u8]; 4] = [&rows[0], &rows[1], &rows[2], &rows[3]];
-        let dst_off = y * row_stride;
-        convert_row(color_space, format, &slices, w, &mut dst[dst_off..dst_off + row_stride]);
+        dst.write_row(y, row_stride, color_space, format, &slices, w, &mut row_tile);
     }
     Ok(())
 }
