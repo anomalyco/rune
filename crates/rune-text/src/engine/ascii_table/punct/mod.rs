@@ -18,6 +18,8 @@ use rune_font::{Feature, FontRef, GlyphId, Language, ShapePlan, Shaper, UnicodeB
 
 use self::audit::PunctAudit;
 pub(super) use self::cache::PunctAuditCache;
+#[cfg(test)]
+pub(super) use self::cache::audit_gpos_for_test;
 use self::cache::{audit_gpos_cached, audit_gsub_cached, probe_punct};
 use self::gpos::{PairState, audit_legacy_kern_punct};
 use super::audit::GposVar;

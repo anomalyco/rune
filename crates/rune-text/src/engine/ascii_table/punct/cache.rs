@@ -737,10 +737,17 @@ pub(super) fn audit_gpos_cached(
     let mut recorder = PairRecorder::new();
     let res = run_direct(&mut gpos_st, Some(&mut recorder));
     let can_store = recorder.cacheable && gpos_st.context_rules.len() < MAX_CONTEXT_RULES;
+    // Negative entries carry no rule list, so skip caching them whenever GPOS accumulated any
+    // contextual rule (a later or combined call at `MAX_CONTEXT_RULES` can drop a different glyph
+    // first and keep remaining punctuation or skip a failing lookup).
+    let can_store_negative = recorder.cacheable && gpos_st.context_rules.is_empty();
+    let fits_rules = gpos_st.context_rules.is_empty()
+        || (gpos_st.context_rules.len() < MAX_CONTEXT_RULES
+            && st.context_rules.len().saturating_add(gpos_st.context_rules.len()) <= MAX_CONTEXT_RULES);
     match res {
         Some(out) => {
-            if can_store {
-                let snap = (out.eligible_after_loop != 0).then(|| PunctGposSnapshot {
+            if out.eligible_after_loop != 0 && can_store {
+                let snap = PunctGposSnapshot {
                     eligible_after_loop: out.eligible_after_loop,
                     has_pairs: out.pair_state.is_some(),
                     var_single_mask: out.var_single_mask,
@@ -750,13 +757,13 @@ pub(super) fn audit_gpos_cached(
                     fallback_next_punct: out.fallback_punct_after_loop,
                     context_rules: gpos_st.context_rules.as_slice().into(),
                     pair_steps: recorder.steps.into_boxed_slice(),
-                });
+                };
                 let (pc, dirty) = cache.punct_mut();
-                pc.insert_gpos(key, snap, dirty);
+                pc.insert_gpos(key, Some(snap), dirty);
+            } else if out.eligible_after_loop == 0 && can_store_negative {
+                let (pc, dirty) = cache.punct_mut();
+                pc.insert_gpos(key, None, dirty);
             }
-            let fits_rules = gpos_st.context_rules.is_empty()
-                || (gpos_st.context_rules.len() < MAX_CONTEXT_RULES
-                    && st.context_rules.len().saturating_add(gpos_st.context_rules.len()) <= MAX_CONTEXT_RULES);
             if fits_rules {
                 st.merge_gpos(gpos_st);
                 Some(out.pair_state)
@@ -765,11 +772,65 @@ pub(super) fn audit_gpos_cached(
             }
         }
         None => {
-            if can_store {
+            if can_store_negative {
                 let (pc, dirty) = cache.punct_mut();
                 pc.insert_gpos(key, None, dirty);
             }
-            None
+            if fits_rules { None } else { run_direct(st, None).map(|out| out.pair_state) }
         }
     }
+}
+
+#[cfg(test)]
+pub(in super::super) fn audit_gpos_for_test(
+    gpos: &Gpos<'_>,
+    active: &[u16],
+    all_gids: &[GlyphId; ALL_SLOTS],
+    ascii_eligible: u128,
+    punct_eligible: u16,
+    prefill_rules: usize,
+    audit_cache: Option<(u64, &mut FaceAuditCache)>,
+) -> Option<(u16, u128, u128, [u16; ASCII_COUNT], [u128; PUNCT_COUNT], usize)> {
+    let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
+    slot_gid.copy_from_slice(&all_gids[..TOTAL_SLOTS]);
+    let base_ascii = [0_i32; ASCII_COUNT];
+    let base_punct = [0_i32; PUNCT_COUNT];
+    let empty_reach = [0_u32; TOTAL_SLOTS + 1];
+    let ascii = AsciiAuditView {
+        gsub_active: &[],
+        gpos_active: active,
+        has_legacy_kern_active: false,
+        gpos_has_alt_rvrn: false,
+        has_gdef: false,
+        eligible: ascii_eligible,
+        slot_gid: &slot_gid,
+        base_x_advance: &base_ascii,
+        reachable: AsciiReach::Flat { offsets: &empty_reach, gids: &[] },
+    };
+    let mut st = PunctAudit::new(ascii_eligible, punct_eligible);
+    for k in 0..prefill_rules {
+        let mut back = [0_u128; super::super::context::MAX_CTX_BACK];
+        back[0] = 1_u128 << k;
+        let rule = ContextRule {
+            in0: 1_u128 << b' ',
+            adj_mask: 0,
+            back_len: 1,
+            rest_len: 0,
+            look_len: 0,
+            back,
+            rest: [0; super::super::context::MAX_CTX_REST],
+            look: [0; super::super::context::MAX_CTX_LOOK],
+        };
+        assert!(push_or_merge_rule(&mut st.context_rules, rule), "prefill rule {k} must fit");
+    }
+    let var = GposVar { has_nonzero_coords: false, ivs: None, coords: &[] };
+    drop(audit_gpos_cached(gpos, 0, var, all_gids, &ascii, &base_punct, audit_cache, &mut st)?);
+    Some((
+        st.punct_eligible,
+        st.ctx_unsafe,
+        st.edge_unsafe,
+        st.fallback_next_ascii,
+        st.fallback_next_punct,
+        st.context_rules.len(),
+    ))
 }

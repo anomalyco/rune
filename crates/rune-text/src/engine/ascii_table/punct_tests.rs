@@ -794,13 +794,8 @@ fn cached_ensure_punct_matches_uncached_across_weights_and_features() {
     let font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
     let data = ShaperData::new(&font);
     let coords_list = [
-        (13.0_f32, 400.0_f32),
-        (13.0, 440.0),
-        (13.0, 500.0),
-        (13.0, 600.0),
-        (13.0, 700.0),
-        (14.0, 400.0),
-        (18.0, 700.0),
+        (13.0_f32, 400.0_f32), (13.0, 440.0), (13.0, 500.0), (13.0, 600.0), (13.0, 700.0),
+        (14.0, 400.0), (18.0, 700.0),
     ];
     let feature_sets: [&[Feature]; 5] = [
         &[],
@@ -876,13 +871,10 @@ fn cached_ensure_punct_matches_uncached_across_weights_and_features() {
     assert_ne!(adv_400, adv_700, "cached punct replay must apply HVAR advance deltas across weights");
 
     // Eager `include_punct = true` build shares the same punct cache entries and matches `build`.
-    let inst = ShaperInstance::from_variations(
-        &font,
-        [
-            FontVariation { tag: Tag::new(*b"opsz"), value: 13.0 },
-            FontVariation { tag: Tag::new(*b"wght"), value: 500.0 },
-        ],
-    );
+    let inst = ShaperInstance::from_variations(&font, [
+        FontVariation { tag: Tag::new(*b"opsz"), value: 13.0 },
+        FontVariation { tag: Tag::new(*b"wght"), value: 500.0 },
+    ]);
     let shaper = data.shaper(&font).instance(Some(&inst)).build();
     let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[])
         .expect("plan");
@@ -932,4 +924,63 @@ fn cached_ensure_punct_matches_uncached_across_weights_and_features() {
     assert_eq!(cache.heap_bytes(), 0);
     assert!(cache.take_dirty());
     assert!(!cache.take_dirty());
+}
+
+#[test]
+fn punct_gpos_cache_respects_context_rule_cap_for_negative_results() {
+    use rune_font::GlyphId;
+    use rune_font::audit::{Gpos, LookupFlag};
+    use super::{FaceAuditCache, TOTAL_SLOTS, context::MAX_CONTEXT_RULES, punct};
+
+    let ctx_lookup = |flag: u16, gids: &[Option<u16>]| {
+        let mut sub: Vec<u8> = [3_u16, gids.len() as u16, 1].into_iter().flat_map(u16::to_be_bytes).collect();
+        let (mut cov_off, mut covs) = ((10 + gids.len() * 2) as u16, Vec::new());
+        for &g in gids {
+            if let Some(gid) = g {
+                sub.extend_from_slice(&cov_off.to_be_bytes());
+                for v in [1_u16, 1, gid] { covs.extend_from_slice(&v.to_be_bytes()); }
+                cov_off += 6;
+            } else { sub.extend_from_slice(&0xFFFF_u16.to_be_bytes()); }
+        }
+        sub.extend_from_slice(&0_u32.to_be_bytes());
+        sub.extend_from_slice(&covs);
+        let mut lk: Vec<u8> = [7_u16, flag, 1, 8].into_iter().flat_map(u16::to_be_bytes).collect();
+        lk.extend_from_slice(&sub);
+        lk
+    };
+    let lookups = [
+        ctx_lookup(0, &[Some(1), Some(2), Some(1)]),
+        ctx_lookup(LookupFlag::IGNORE_BASE_GLYPHS.bits(), &[Some(2), Some(3)]),
+        ctx_lookup(0, &[Some(2), None]),
+    ];
+    let mut gpos_bytes: Vec<u8> =
+        [1_u16, 0, 10, 10, 12, 0, lookups.len() as u16].into_iter().flat_map(u16::to_be_bytes).collect();
+    let mut off = (2 + lookups.len() * 2) as u16;
+    for lk in &lookups { gpos_bytes.extend_from_slice(&off.to_be_bytes()); off += lk.len() as u16; }
+    for lk in &lookups { gpos_bytes.extend_from_slice(lk); }
+    let gpos = Gpos::parse(&gpos_bytes).expect("synthetic GPOS");
+    let mut all_gids = [GlyphId::NOTDEF; TOTAL_SLOTS + punct::PUNCT_COUNT];
+    (all_gids[0], all_gids[TOTAL_SLOTS], all_gids[TOTAL_SLOTS + 1]) = (GlyphId::new(1), GlyphId::new(2), GlyphId::new(3));
+    let elig_a = 1_u128 << b' ';
+
+    for &(active, empty_exp) in &[(&[0_u16, 1][..], Some(0_u16)), (&[0_u16, 2][..], None)] {
+        let mut cache = FaceAuditCache::new();
+        let u0 = punct::audit_gpos_for_test(&gpos, active, &all_gids, elig_a, 0b11, 0, None);
+        assert_eq!(u0.map(|r| r.0), empty_exp, "active={active:?} prefill=0");
+        let u_full = punct::audit_gpos_for_test(&gpos, active, &all_gids, elig_a, 0b11, MAX_CONTEXT_RULES, None);
+        assert_eq!(u_full.expect("full uncached").0, 0b10, "p1 must survive once p0 is dropped at cap");
+        for prefill in [MAX_CONTEXT_RULES, MAX_CONTEXT_RULES, 0, MAX_CONTEXT_RULES] {
+            let expected = if prefill == 0 { u0 } else { u_full };
+            let got = punct::audit_gpos_for_test(&gpos, active, &all_gids, elig_a, 0b11, prefill, Some((9, &mut cache)));
+            assert_eq!(got, expected, "active={active:?} prefill={prefill}");
+            assert_eq!(cache.punct_gpos_hits(), 0, "rule-bearing negative GPOS must not be cached");
+            assert!(cache.heap_bytes() == 0 && !cache.take_dirty());
+        }
+    }
+    let mut cache = FaceAuditCache::new();
+    let cold = punct::audit_gpos_for_test(&gpos, &[1], &all_gids, elig_a, 0b11, MAX_CONTEXT_RULES, Some((9, &mut cache)));
+    assert_eq!(cold.expect("rule-free negative").0, 0);
+    assert!(cache.heap_bytes() > 0 && cache.take_dirty());
+    assert!(punct::audit_gpos_for_test(&gpos, &[1], &all_gids, elig_a, 0b11, MAX_CONTEXT_RULES, Some((9, &mut cache))).is_none());
+    assert_eq!(cache.punct_gpos_hits(), 1);
 }
