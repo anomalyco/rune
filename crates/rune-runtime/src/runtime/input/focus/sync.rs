@@ -243,7 +243,11 @@ impl RuntimeCore {
                     return None;
                 }
                 let focused = self.kbd.focus.now_or_blurred()?;
-                let has_children = self.tree.nodes.iter().any(|m| m.parent() == Some(i));
+                let has_children = if self.tree.topo_is_synced() {
+                    self.tree.first_child(i).is_some()
+                } else {
+                    self.tree.nodes.iter().any(|m| m.parent() == Some(i))
+                };
                 let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
                     && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
                     let p = self.tree.get_node(old.parent()?)?;
@@ -290,16 +294,60 @@ impl RuntimeCore {
         // visible but not yet shown.
         let entered = (self.commit.defaults.focus_into_popovers && !blurred && self.kbd.focus.keyboard()).then(|| {
             let focused = self.kbd.focus.path()?;
-            (0..nodes.len()).find_map(|i| {
-                let n = &nodes[i];
+            // `self.tree.node_index` already indexes incoming `nodes`, so probe it as an O(1) hint
+            // for unshifted `self.tree.nodes` hits; fall back to `any_node_at_path` (which scans
+            // `self.tree.nodes`, including the exiting tail, on a miss) and spill to SipHash maps
+            // only if multiple dialogs miss or need anchor-key lookup in the same commit.
+            let old_nodes: &[Node] = &self.tree.nodes;
+            let new_nodes: &[Node] = nodes;
+            let mut old_paths: Option<std::collections::HashSet<&str>> = None;
+            let mut old_path_scanned = false;
+            let mut anchor_keys: Option<std::collections::HashMap<&str, usize>> = None;
+            let mut anchor_key_scanned = false;
+            (0..new_nodes.len()).find_map(|i| {
+                let n = &new_nodes[i];
                 let key = n.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
-                if n.role() != "dialog" || n.handlers.get().is_some_and(|h| h.modal.is_some()) || !node_visible(nodes, i) { return None; }
-                if self.tree.nodes.iter().any(|old| old.path == n.path) { return None; }
-                let anchor = nodes.iter().find(|a| a.key.as_deref() == Some(key))?;
+                if n.role() != "dialog" || n.handlers.get().is_some_and(|h| h.modal.is_some()) || !node_visible(new_nodes, i) { return None; }
+                let path = n.path.as_str();
+                let existed = if let Some(seen) = old_paths.as_ref() {
+                    seen.contains(path)
+                } else if self.tree.path_ids.get(path)
+                    .and_then(|id| self.tree.node_index.get(id))
+                    .and_then(|&j| old_nodes.get(j))
+                    .is_some_and(|old| old.path == path)
+                {
+                    true
+                } else if old_path_scanned {
+                    let seen: std::collections::HashSet<&str> = old_nodes.iter().map(|old| old.path.as_str()).collect();
+                    let hit = seen.contains(path);
+                    old_paths = Some(seen);
+                    hit
+                } else {
+                    old_path_scanned = true;
+                    any_node_at_path(&self.tree.path_ids, &self.tree.node_index, old_nodes, path, |_, _| true)
+                };
+                if existed { return None; }
+                let anchor_idx = if let Some(keys) = anchor_keys.as_ref() {
+                    keys.get(key).copied()?
+                } else if anchor_key_scanned {
+                    let mut keys = std::collections::HashMap::new();
+                    for (idx, a) in new_nodes.iter().enumerate() {
+                        if let Some(k) = a.key.as_deref() {
+                            keys.entry(k).or_insert(idx);
+                        }
+                    }
+                    let hit = keys.get(key).copied();
+                    anchor_keys = Some(keys);
+                    hit?
+                } else {
+                    anchor_key_scanned = true;
+                    new_nodes.iter().position(|a| a.key.as_deref() == Some(key))?
+                };
+                let anchor = &new_nodes[anchor_idx];
                 if !within(focused, &anchor.path) { return None; }
-                let inside = (i + 1..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, i))
-                    .filter(|&j| within(&nodes[j].path, &n.path) && node_visible(nodes, j) && self.can_take_focus_in(nodes, j));
-                inside.clone().find(|&j| nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| nodes[j].path.to_string())
+                let inside = (i + 1..new_nodes.len()).take_while(|&j| node_in_subtree(new_nodes, j, i))
+                    .filter(|&j| within(&new_nodes[j].path, &n.path) && node_visible(new_nodes, j) && self.can_take_focus_in(new_nodes, j));
+                inside.clone().find(|&j| new_nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| new_nodes[j].path.to_string())
             })
         }).flatten();
         // `Tx::focus`: the first shown element with the key, or its first focusable child,

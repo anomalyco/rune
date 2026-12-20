@@ -219,23 +219,23 @@ impl RuntimeCore {
         };
         let order = self.paint.layer_paint_order();
         let order_pos = |i: usize| -> usize {
-            if order.is_empty() {
-                i
-            } else {
-                order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
-            }
+            if order.is_empty() { i } else { order.iter().position(|&idx| idx as usize == i).unwrap_or(i) }
         };
-        let mut best: Option<(usize, i32, bool, usize)> = None;
+        let mut best: Option<(usize, i32, bool, Option<usize>)> = None;
         let mut consider = |i: usize| {
-            if !ok(i) { return; }
-            if self.tree.node(i).handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
+            if !ok(i) || self.tree.node(i).handlers.get().and_then(|h| h.on_escape.as_ref()).is_none() {
                 return;
             }
             let explicit = crate::runtime::commit::portal::effective_escape_band(&self.tree, i);
             let rank = explicit.unwrap_or(crate::EscapeBand::DEFAULT).rank();
-            let pos = order_pos(i);
-            if best.is_none_or(|(_, br, _, bp)| (rank, pos) > (br, bp)) {
-                best = Some((i, rank, explicit.is_some(), pos));
+            match best {
+                Some((bi, br, be, bpos)) if rank == br => {
+                    let bp = bpos.unwrap_or_else(|| order_pos(bi));
+                    let pos = order_pos(i);
+                    best = Some(if pos > bp { (i, rank, explicit.is_some(), Some(pos)) } else { (bi, br, be, Some(bp)) });
+                }
+                Some((_, br, _, _)) if rank < br => {}
+                _ => best = Some((i, rank, explicit.is_some(), None)),
             }
         };
         match self.tree.fresh_input_indices() {
