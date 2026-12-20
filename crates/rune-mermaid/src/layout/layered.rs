@@ -82,8 +82,14 @@ pub(super) struct LNode {
     pub(super) rank: usize,
     size: [f32; 2],
     cluster: Option<usize>,
-    pub(super) preds: Vec<usize>,
-    pub(super) succs: Vec<usize>,
+}
+
+/// Borrowed view of the ranked layered graph shared by ordering and coordinate assignment.
+#[derive(Clone, Copy)]
+pub(super) struct LGraph<'a> {
+    pub(super) nodes: &'a [LNode],
+    pub(super) preds: &'a Csr<usize>,
+    pub(super) succs: &'a Csr<usize>,
 }
 
 /// `None` when long edges would need more than [`MAX_DUMMIES`] points: such a chart is too
@@ -118,10 +124,17 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let chains: Vec<Vec<usize>> = (0..g.clusters.len()).map(|c| chain(Some(c))).collect();
     let Ranked {
         nodes,
+        preds,
+        succs,
         rank,
         reversed,
         edge_chain,
     } = ranking::build(g, &chains, held)?;
+    let graph = LGraph {
+        nodes: &nodes,
+        preds: &preds,
+        succs: &succs,
+    };
     let ranks = nodes.iter().map(|v| v.rank).max().map_or(0, |r| r + 1);
 
     // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
@@ -130,7 +143,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         .map(|v| cluster_chain(&chains, v.cluster))
         .collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
-    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, g.turned, held);
+    let layers = order_layers(graph, n, ranks, &node_chains, &parents, g.turned, held);
 
     // Streaming nodes keep their previous position as a floor during both placement and collision resolution.
     let floor = |v: usize| {
@@ -138,7 +151,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             .and_then(|m| m.along.get(v).copied().flatten())
     };
     let mut solver = along::Solver::default();
-    let (mut x, seps) = along::positions(g, sp, &nodes, &layers, &node_chains, floor, &mut solver);
+    let (mut x, seps) = along::positions(g, sp, graph, &layers, &node_chains, floor, &mut solver);
 
     // 6. Layer depths, with room at each cluster's top and bottom.
     let mut first = vec![usize::MAX; g.clusters.len()];
@@ -194,7 +207,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     for r in 1..ranks {
         let mut need = 0.0f32;
         for &v in layers[r].iter().filter(|&&v| drawn(v)) {
-            for &u in nodes[v].preds.iter().filter(|&&u| drawn(u)) {
+            for &u in preds[v].iter().filter(|&&u| drawn(u)) {
                 let dx = (x[u] - x[v]).abs() - slide(u) - slide(v);
                 let dy =
                     (base[r] - nodes[v].size[1] / 2.0) - (base[r - 1] + nodes[u].size[1] / 2.0);

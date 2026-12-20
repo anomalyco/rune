@@ -1,12 +1,13 @@
 //! Pack each layer and pull its nodes toward their neighbours without breaking spacing or streaming floors.
 
-use super::{Graph, Kind, LNode, Spacing};
+use super::super::order::FlatLayers;
+use super::{Graph, Kind, LGraph, LNode, Spacing};
 
 pub(super) fn positions(
     g: &Graph,
     sp: &Spacing,
-    nodes: &[LNode],
-    layers: &[Vec<usize>],
+    graph: LGraph<'_>,
+    layers: &FlatLayers,
     node_chains: &[&[usize]],
     floor: impl Fn(usize) -> Option<f32>,
     solver: &mut Solver,
@@ -19,7 +20,7 @@ pub(super) fn positions(
             layer
                 .windows(2)
                 .map(|w| {
-                    let (a, b) = (&nodes[w[0]], &nodes[w[1]]);
+                    let (a, b) = (&graph.nodes[w[0]], &graph.nodes[w[1]]);
                     let real = |v: &LNode| matches!(v.kind, Kind::Real(_) | Kind::Dummy(_, true));
                     let gap = if real(a) && real(b) { sp.node } else { sp.node / 2.0 };
                     let (ca, cb) = (node_chains[w[0]], node_chains[w[1]]);
@@ -31,7 +32,7 @@ pub(super) fn positions(
                 .collect()
         })
         .collect();
-    let mut x = vec![0.0f32; nodes.len()];
+    let mut x = vec![0.0f32; graph.nodes.len()];
     for (layer, sep) in layers.iter().zip(&seps) {
         let mut at = 0.0;
         for (i, &v) in layer.iter().enumerate() {
@@ -50,12 +51,12 @@ pub(super) fn positions(
             let r = if it % 2 == 0 { step } else { ranks - 1 - step };
             let layer = &layers[r];
             let targets = layer.iter().map(|&v| {
-                let node = &nodes[v];
+                let node = &graph.nodes[v];
                 if let Some(at) = floor(v) {
                     return (at, HOLD, Some(at));
                 }
-                let preds = if it % 3 != 1 { &node.preds[..] } else { &[] };
-                let succs = if it % 3 != 0 { &node.succs[..] } else { &[] };
+                let preds = if it % 3 != 1 { &graph.preds[v] } else { &[] };
+                let succs = if it % 3 != 0 { &graph.succs[v] } else { &[] };
                 let count = preds.len() + succs.len();
                 if count == 0 {
                     return (x[v], 0.1, None);
