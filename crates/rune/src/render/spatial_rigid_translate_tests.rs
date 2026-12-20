@@ -1,0 +1,512 @@
+//! Unit and CPU pixel-parity tests for lazy `SpatialKind::RigidTranslate` container scopes (PM-3B):
+//! right-edge crop with `paint_contained_self`, nested `Scroll`, animating opacity sibling,
+//! centered `max_w` rows inside `Scroll` at non-pow2 scale, standalone (no-`Scroll`) lifetime +
+//! resize/TTL/`rest(true)` cleanup, and tight damage / `ScrollBlit` exclusion.
+
+#![forbid(unsafe_code)]
+
+use rune_runtime::runtime::paint::damage_emit::{FrameDamageHints, emit_pure_scroll_damage};
+use rune_runtime::runtime::paint::spatial::{
+    RIGID_PROMOTE_TTL, SpatialKind, with_spatial_nodes_enabled,
+};
+
+use super::cpu_boot::{self, Scene, Target};
+use crate::runtime::paint::PaintSlotExt as _;
+use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
+use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, Spring, col, el, row};
+
+const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
+
+fn rgb(r: f32, g: f32, b: f32) -> Color {
+    Color { r, g, b, a: 1.0 }
+}
+
+fn palette(i: usize) -> Color {
+    let k = (i % 7) as f32;
+    rgb(0.18 + 0.10 * k, 0.80 - 0.09 * k, 0.28 + 0.08 * ((i % 5) as f32))
+}
+
+fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let core = rt.core();
+    let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), CLEAR)
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops());
+    let sn = core.spatial_nodes();
+    if !sn.is_empty() {
+        scene = scene.spatial_nodes(sn);
+    }
+    cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+    px
+}
+
+fn assert_pixels_eq(a: &[u8], b: &[u8], w: u32, label: &str) {
+    assert_eq!(a.len(), b.len(), "{label}: buffer size mismatch");
+    for (idx, (pa, pb)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+        if pa != pb {
+            panic!(
+                "{label}: pixel diff at ({}, {}): got={pa:?} expected={pb:?}",
+                (idx as u32) % w,
+                (idx as u32) / w
+            );
+        }
+    }
+}
+
+fn apply_hints(retained: &mut [u8], fresh: &[u8], w: u32, hints: &FrameDamageHints) {
+    let stride = (w * 4) as usize;
+    if let Some(blit) = hints.scroll_blit {
+        let (src, dst) = blit.to_src_dst().expect("valid blit src/dst");
+        let prev = retained.to_vec();
+        let row_bytes = ((src[2] - src[0]) * 4) as usize;
+        for dy in 0..(src[3] - src[1]) {
+            let so = ((src[1] + dy) as usize) * stride + (src[0] * 4) as usize;
+            let doff = ((dst[1] + dy) as usize) * stride + (dst[0] * 4) as usize;
+            retained[doff..doff + row_bytes].copy_from_slice(&prev[so..so + row_bytes]);
+        }
+    }
+    for &[x0, y0, x1, y1] in hints.dirty_rects() {
+        let (bx0, bx1) = ((x0 * 4) as usize, (x1 * 4) as usize);
+        for y in y0..y1 {
+            let row = (y as usize) * stride;
+            retained[row + bx0..row + bx1].copy_from_slice(&fresh[row + bx0..row + bx1]);
+        }
+    }
+}
+
+fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .expect("node")
+        .id
+}
+
+fn rigid_entries<S: 'static>(rt: &Runtime<S>) -> usize {
+    rt.core().paint.spatial.entries.iter().skip(1).filter(|e| e.is_rigid_translate()).count()
+}
+
+fn entry_sid_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<(u16, SpatialKind, u16)> {
+    let id = node_id_of(rt, key);
+    rt.core()
+        .paint
+        .spatial
+        .entries
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(sid, e)| (e.node_id == id).then_some((sid as u16, e.kind, e.parent)))
+}
+
+fn set_scroll<S: 'static>(rt: &mut Runtime<S>, key: &str, y: f64) {
+    let id = node_id_of(rt, key);
+    rt.core_mut().scroll.scrolls.get_mut(&id).expect("scroll state").offset = y;
+}
+
+#[test]
+fn rigid_translate_side_column_crop_self_origin_and_animating_sibling() {
+    struct State {
+        w: Live<f32>,
+        dim: Live<f32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..20).map(|i| {
+            el().key(format!("r{i}")).size(176.0, 16.0).shrink_by(0.0).fill(palette(i))
+        });
+        let side_col = col()
+            .key("side-column")
+            .size(200.0, 200.0)
+            .shrink_by(0.0)
+            .fill(rgb(0.12, 0.14, 0.18))
+            .paint_contained_self()
+            .child(el().key("hdr").size(200.0, 24.0).shrink_by(0.0).fill(rgb(0.20, 0.25, 0.34)))
+            .child(
+                col()
+                    .key("ctx")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(12.0)
+                    .scroll(ScrollSpec::default())
+                    .children(rows),
+            )
+            .child(
+                el().key("side-dim")
+                    .absolute(0.0, 0.0)
+                    .size(200.0, 200.0)
+                    .fill(rgb(0.0, 0.0, 0.0))
+                    .live_opacity(s.dim.smooth(Spring::new(0.2, 0.0))),
+            );
+        let side_region = el()
+            .key("side-region")
+            .w(40.0)
+            .min_w(0.0)
+            .h_full()
+            .shrink_by(0.0)
+            .live_width(&s.w)
+            .clip_soft(0.0)
+            .motion_snaps()
+            .child(side_col);
+        row()
+            .size(400.0, 200.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().grow(1.0).min_w(0.0).h_full().fill(rgb(0.08, 0.09, 0.12)))
+            .child(side_region)
+    }
+
+    let mk = |en: bool, copies: bool| {
+        with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(
+                State { w: Live::new(40.0), dim: Live::new(0.0) },
+                view,
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_paint_keep_copies(copies);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let (mut off, mut on, mut dbg) = (mk(false, true), mk(true, true), mk(true, false));
+
+    let mut base_ctx_rev = None;
+    for (step, &w) in [87.3f32, 131.7, 164.6, 189.2, 200.0].iter().enumerate() {
+        for (en, rt) in [(false, &mut off), (true, &mut on), (true, &mut dbg)] {
+            with_spatial_nodes_enabled(en, || {
+                rt.state.w.set(w);
+                if step == 0 {
+                    rt.state.dim.set(0.35);
+                }
+                rt.frame(1.0 / 60.0);
+            });
+        }
+        let (side_sid, side_kind, _) = entry_sid_of(&on, "side-column").expect("side-column scope");
+        assert_eq!(side_kind, SpatialKind::RigidTranslate);
+        let (ctx_sid, ctx_kind, ctx_parent) = entry_sid_of(&on, "ctx").expect("ctx scroll scope");
+        assert_eq!((ctx_kind, ctx_parent), (SpatialKind::Scroll, side_sid));
+        let ctx_rev = on
+            .draw_chunks()
+            .iter()
+            .find(|c| c.spatial_id == ctx_sid)
+            .expect("ctx chunk")
+            .revision;
+        if let Some(prev_rev) = base_ctx_rev {
+            assert_eq!(ctx_rev, prev_rev, "ctx chunk revision must stay constant at w={w}");
+            assert!(
+                on.core().paint.keep.or_init().last_kept >= 10,
+                "expected high PaintKeep hits at w={w}, got {}",
+                on.core().paint.keep.or_init().last_kept
+            );
+        } else {
+            base_ctx_rev = Some(ctx_rev);
+        }
+        assert_eq!(dbg.core().paint.keep_check_mismatches(), 0, "keep_check at w={w}");
+        assert_pixels_eq(
+            &render_cpu(&on, 400, 200),
+            &render_cpu(&off, 400, 200),
+            400,
+            &format!("side-column w={w}"),
+        );
+    }
+}
+
+#[test]
+fn rigid_translate_centered_max_w_rows_inside_scroll_at_nonpow2() {
+    struct State {
+        w: Live<f32>,
+        self_origin: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rows = (0..10).map(|i| {
+            let r = row()
+                .key(format!("r{i}"))
+                .w_full()
+                .max_w(720.0)
+                .h(32.0)
+                .shrink_by(0.0)
+                .padding(6.0)
+                .fill(palette(i))
+                .child(el().size(48.0, 20.0).fill(rgb(0.92, 0.94, 0.98)));
+            if s.self_origin { r.paint_contained_self() } else { r }
+        });
+        let main = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .paint_contained([44.0, 36.0])
+            .child(
+                col()
+                    .key("vp")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(col().w_full().center().gap(6.0).children(rows)),
+            );
+        let side = el().key("side").w(0.0).min_w(0.0).h_full().shrink_by(0.0).live_width(&s.w);
+        row().size(1200.0, 320.0).fill(rgb(0.05, 0.06, 0.08)).child(main).child(side)
+    }
+
+    let scale = 1.0520834f32;
+    let (pw, ph) = ((1200.0 * scale) as u32, (320.0 * scale) as u32);
+    for self_origin in [false, true] {
+        let mk = |en: bool, copies: bool| {
+            with_spatial_nodes_enabled(en, || {
+                let mut rt = Runtime::new(
+                    State { w: Live::new(0.0), self_origin },
+                    view,
+                    (1200.0, 320.0),
+                    Env::new(true, scale),
+                );
+                rt.set_paint_keep_copies(copies);
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                rt
+            })
+        };
+        let (mut off, mut on, mut dbg) = (mk(false, true), mk(true, true), mk(true, false));
+        let mut retained = render_cpu(&on, pw, ph);
+        let mut row0_rev = None;
+        for &w in &[41.3f32, 93.7, 147.5, 203.2, 259.9] {
+            for (en, rt) in [(false, &mut off), (true, &mut on), (true, &mut dbg)] {
+                with_spatial_nodes_enabled(en, || {
+                    rt.state.w.set(w);
+                    rt.frame(1.0 / 60.0);
+                });
+            }
+            let (scroll_sid, scroll_kind, _) = entry_sid_of(&on, "vp").expect("vp scroll");
+            assert_eq!(scroll_kind, SpatialKind::Scroll);
+            for i in 0..6 {
+                let (rsid, rkind, rparent) =
+                    entry_sid_of(&on, &format!("r{i}")).expect("row rigid scope");
+                assert_eq!((rkind, rparent), (SpatialKind::RigidTranslate, scroll_sid));
+                let sn = on.spatial_nodes()[usize::from(rsid)];
+                assert_eq!(sn.offset[0].fract(), 0.0, "integer X snap required");
+                assert_eq!(sn.offset[1].fract(), 0.0, "integer Y snap required");
+                if i == 0 {
+                    let rev = on
+                        .draw_chunks()
+                        .iter()
+                        .find(|c| c.spatial_id == rsid)
+                        .expect("row0 chunk")
+                        .revision;
+                    if let Some(prev) = row0_rev {
+                        assert_eq!(rev, prev, "row0 chunk revision must stay constant at w={w}");
+                    } else {
+                        row0_rev = Some(rev);
+                    }
+                }
+            }
+            if row0_rev.is_some() && w > 42.0 {
+                assert!(on.core().paint.keep.or_init().last_kept >= 6);
+            }
+            assert_eq!(dbg.core().paint.keep_check_mismatches(), 0);
+            let fresh = render_cpu(&on, pw, ph);
+            if let Some(hints) = on.damage_hints()
+                && hints.full_reason.is_none()
+            {
+                apply_hints(&mut retained, &fresh, pw, hints);
+                assert_pixels_eq(&retained, &fresh, pw, &format!("damage so={self_origin} w={w}"));
+            } else {
+                retained = fresh.clone();
+            }
+            // With `paint_contained_self`, the `RUNE_SPATIAL_NODES=0` path also translates rigidly
+            // without per-edge 1-px width rounding flicker on fractional `dw / 2` shifts.
+            if self_origin {
+                assert_pixels_eq(
+                    &fresh,
+                    &render_cpu(&off, pw, ph),
+                    pw,
+                    &format!("parity self_origin w={w}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rigid_translate_standalone_without_scroll_and_cleanup_on_resize() {
+    struct State {
+        spacer_w: Live<f32>,
+        card_w: Live<f32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let card = col()
+            .key("pane")
+            .w(100.0)
+            .h(100.0)
+            .shrink_by(0.0)
+            .live_width(&s.card_w)
+            .fill(rgb(0.2, 0.5, 0.8))
+            .paint_contained_self()
+            .child(el().size(60.0, 20.0).fill(rgb(0.9, 0.9, 0.9)))
+            .child(el().size(60.0, 20.0).fill(rgb(0.7, 0.8, 0.9)));
+        row()
+            .size(320.0, 120.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().w(0.0).h_full().shrink_by(0.0).live_width(&s.spacer_w))
+            .child(card)
+    }
+    let mk = |en: bool| {
+        with_spatial_nodes_enabled(en, || {
+            let mut rt = Runtime::new(
+                State { spacer_w: Live::new(0.0), card_w: Live::new(100.0) },
+                view,
+                (320.0, 120.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let (mut off, mut on) = (mk(false), mk(true));
+    assert_eq!(rigid_entries(&on), 0);
+
+    // No Scroll exists anywhere: RigidTranslate must survive alone while sliding.
+    for w in [24.0f32, 58.3, 96.7] {
+        with_spatial_nodes_enabled(false, || {
+            off.state.spacer_w.set(w);
+            off.frame(1.0 / 60.0);
+        });
+        with_spatial_nodes_enabled(true, || {
+            on.state.spacer_w.set(w);
+            on.frame(1.0 / 60.0);
+        });
+        assert_eq!(rigid_entries(&on), 1, "standalone RigidTranslate must survive at w={w}");
+        assert_pixels_eq(&render_cpu(&on, 320, 120), &render_cpu(&off, 320, 120), 320, "standalone");
+    }
+
+    // Actual width resize immediately evicts RigidTranslate.
+    with_spatial_nodes_enabled(false, || {
+        off.state.card_w.set(140.0);
+        off.frame(1.0 / 60.0);
+    });
+    with_spatial_nodes_enabled(true, || {
+        on.state.card_w.set(140.0);
+        on.frame(1.0 / 60.0);
+    });
+    assert_eq!(rigid_entries(&on), 0, "width resize must evict RigidTranslate");
+    assert!(on.core().paint.spatial.rigid.promoted.is_empty());
+    assert_pixels_eq(&render_cpu(&on, 320, 120), &render_cpu(&off, 320, 120), 320, "resized");
+
+    // Re-promote, then verify TTL expiry drops RigidTranslate cleanly.
+    with_spatial_nodes_enabled(true, || {
+        on.state.spacer_w.set(120.0);
+        on.frame(1.0 / 60.0);
+        assert_eq!(rigid_entries(&on), 1);
+        for _ in 0..=RIGID_PROMOTE_TTL {
+            let _ = on.build();
+        }
+        assert_eq!(rigid_entries(&on), 0, "TTL expiry must drop RigidTranslate");
+        assert!(on.core().paint.spatial.rigid.promoted.is_empty());
+
+        // Re-promote, then verify `rest(true)` releases all rigid heap capacity to 0 B.
+        on.state.spacer_w.set(140.0);
+        on.frame(1.0 / 60.0);
+        assert_eq!(rigid_entries(&on), 1);
+        on.core_mut().paint.spatial.rest(true);
+        assert_eq!(on.core().paint.spatial.rigid.heap_bytes(), 0);
+        let _ = on.build();
+        assert_eq!(rigid_entries(&on), 0);
+    });
+}
+
+#[test]
+fn rigid_translate_damage_and_scroll_blit_exclusion() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let rows = (0..20).map(|i| {
+            el().key(format!("r{i}")).size(160.0, 20.0).shrink_by(0.0).fill(palette(i))
+        });
+        let left = col()
+            .key("vp")
+            .size(160.0, 160.0)
+            .shrink_by(0.0)
+            .scroll(ScrollSpec::default())
+            .children(rows);
+        let card = col()
+            .key("card")
+            .size(48.0, 48.0)
+            .shrink_by(0.0)
+            .fill(rgb(0.85, 0.35, 0.25))
+            .paint_contained_self()
+            .child(el().size(24.0, 24.0).fill(rgb(0.95, 0.90, 0.40)));
+        let right = row()
+            .size(160.0, 160.0)
+            .shrink_by(0.0)
+            .child(el().w(16.0).h_full().shrink_by(0.0).live_width(w))
+            .child(card);
+        row().size(320.0, 160.0).fill(rgb(0.05, 0.06, 0.08)).child(left).child(right)
+    }
+
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(Live::new(16.0), view, (320.0, 160.0), Env::new(true, 1.0));
+        rt.core_mut().reduced_motion = true;
+        rt.set_paint_keep_copies(true);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // Promote `card`.
+        rt.state.set(32.0);
+        rt.frame(1.0 / 60.0);
+        let (card_sid, card_kind, _) = entry_sid_of(&rt, "card").expect("card scope");
+        assert_eq!(card_kind, SpatialKind::RigidTranslate);
+
+        // Move `card` again: full-build damage emits tight rects and no ScrollBlit.
+        let mut retained = render_cpu(&rt, 320, 160);
+        rt.state.set(48.0);
+        rt.frame(1.0 / 60.0);
+        let hints = *rt.damage_hints().expect("damage hints");
+        assert!(hints.full_reason.is_none(), "unexpected full damage: {:?}", hints.full_reason);
+        assert!(hints.scroll_blit.is_none(), "RigidTranslate must not trigger ScrollBlit");
+        let area: u64 =
+            hints.dirty_rects().iter().map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1])).sum();
+        assert!(area < 320 * 160 / 2, "expected tight dirty rects, got area={area}");
+        let fresh = render_cpu(&rt, 320, 160);
+        apply_hints(&mut retained, &fresh, 320, &hints);
+        assert_pixels_eq(&retained, &fresh, 320, "rigid move damage");
+
+        // Directly verify `emit_pure_scroll_damage` excludes a RigidTranslate-only offset delta
+        // from ScrollBlit and emits tight bounds.
+        let mut prev_nodes = rt.core().paint.spatial.nodes.clone();
+        prev_nodes[usize::from(card_sid)].offset[0] -= 8.0;
+        let inst_stamp = rt.core().instances_digest_key();
+        let (ps_hints, _) = emit_pure_scroll_damage(
+            &prev_nodes,
+            &rt.core().paint.spatial,
+            inst_stamp,
+            rt.core().paint.drawn_gen(),
+            [0.0, 0.0, 320.0, 160.0],
+        );
+        assert!(ps_hints.full_reason.is_none());
+        assert!(ps_hints.scroll_blit.is_none(), "RigidTranslate-only move must not emit ScrollBlit");
+        let ps_area: u64 = ps_hints
+            .dirty_rects()
+            .iter()
+            .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+            .sum();
+        assert!(ps_area < 320 * 160 / 4, "expected tight pure-scroll rigid damage, got {ps_area}");
+
+        // Pure scroll works while `card` is stationary, and rejects when `card` changes.
+        let hits0 = rt.core().paint.spatial.fast_scroll_hits;
+        set_scroll(&mut rt, "vp", 12.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits0 + 1);
+        let fresh_scroll = render_cpu(&rt, 320, 160);
+        let scroll_hints = *rt.damage_hints().expect("scroll hints");
+        if scroll_hints.full_reason.is_none() {
+            apply_hints(&mut retained, &fresh_scroll, 320, &scroll_hints);
+            assert_pixels_eq(&retained, &fresh_scroll, 320, "pure scroll beside RigidTranslate");
+        }
+
+        let card_id = node_id_of(&rt, "card");
+        set_scroll(&mut rt, "vp", 20.0);
+        rt.core_mut().scene.land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
+        rt.core_mut().scene.present();
+        assert!(!rt.core_mut().try_spatial_pure_scroll(1.0));
+    });
+}

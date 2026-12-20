@@ -760,7 +760,7 @@ pub(crate) fn spatial_clip_px_from(
     if nodes.is_empty() { return clip_px; }
     let sid = paint.spatial.cur_sid_of(i);
     if sid == 0 { return clip_px; }
-    let shift_sid = paint.spatial.leaf_owner_parent(sid, i).unwrap_or(sid);
+    let shift_sid = paint.spatial.pre_open_owner_parent(sid, i).unwrap_or(sid);
     let mut clip = if let Some(sn) = (shift_sid != 0).then(|| nodes.get(usize::from(shift_sid))).flatten() {
         const OPEN: f32 = 9e5;
         let sh = |v: f32, d: f32| if v.abs() >= OPEN { v } else { v + d };

@@ -265,7 +265,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
             if self.paint.spatial.frame_enabled && (self.tree.node(i).scroll.is_some() || self.tree.node(i).scroll_axes.x()) {
                 opened_spatial |= self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
-                    i, s, r, presented_bottom_pt: p.rect.edges()[3], sc, anchor, anchor_to, turn_index, snap_off,
+                    i, s, r, presented_bottom_pt: self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]), sc, anchor, anchor_to, turn_index, snap_off,
                     has_own_turn: own_turn.is_some(), has_cover: cover.is_some(), has_origin_contain: origin_contain.is_some(),
                     in_cache, open_cache, skip_paint, is_flight, raised, loop_drawn, pinh, pcold_buf,
                     next_cold: next_cold_opt.as_mut(), layers: &*layers, pre_offset, dx: &mut dx, dy: &mut dy,

@@ -376,6 +376,9 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// `Scene` presented rect shifted strictly by `(0.0, -delta_origin)` with unchanged epoch
     /// and non-rect presentation state.
     fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
+        if self.paint.spatial.frame_enabled && !self.paint.spatial.rigid.prev_scopes.is_empty() {
+            crate::runtime::paint::build::spatial_scope::reconcile_rigid_scopes(self, n, same_topo);
+        }
         let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
         let k = self.paint.keep.or_insert();
         if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {

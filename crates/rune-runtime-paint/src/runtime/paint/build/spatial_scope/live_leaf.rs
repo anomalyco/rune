@@ -65,7 +65,7 @@ pub(super) enum AbsorbResult {
 }
 
 #[inline]
-fn visual_bits(p: &Presented) -> PresentedVisualBits {
+pub(super) fn visual_bits(p: &Presented) -> PresentedVisualBits {
     let phase = match p.phase {
         Phase::Entering => 0,
         Phase::Present => 1,
@@ -87,7 +87,7 @@ fn visual_bits(p: &Presented) -> PresentedVisualBits {
 }
 
 #[inline]
-fn visual_eq_except_size(a: &PresentedVisualBits, b: &PresentedVisualBits) -> bool {
+pub(super) fn visual_eq_except_size(a: &PresentedVisualBits, b: &PresentedVisualBits) -> bool {
     a.opacity == b.opacity && a.blur == b.blur && a.radius == b.radius && a.fill == b.fill
         && a.mask_inset == b.mask_inset && a.mask_feather == b.mask_feather
         && a.draw == b.draw && a.flags == b.flags && a.phase == b.phase && a.in_flow == b.in_flow
@@ -107,12 +107,12 @@ fn exact_span_within_tol(r_exact: [f32; 4], base_span: [f32; 2]) -> bool {
 }
 
 #[inline]
-fn transform_bits(t: Transform) -> [u32; 5] {
+pub(super) fn transform_bits(t: Transform) -> [u32; 5] {
     [t.translate.x, t.translate.y, t.scale.x, t.scale.y, t.rotate].map(f32::to_bits)
 }
 
 #[inline]
-fn is_identity_transform(t: Transform) -> bool {
+pub(super) fn is_identity_transform(t: Transform) -> bool {
     t.translate.x == 0.0 && t.translate.y == 0.0
         && (t.scale.x - 1.0).abs() <= 1e-5 && (t.scale.y - 1.0).abs() <= 1e-5
         && t.rotate == 0.0
@@ -121,7 +121,7 @@ fn is_identity_transform(t: Transform) -> bool {
 /// Computes `build.rs`'s resting snapped device-pixel `(lo, extent, r_exact)` for a non-scrolling,
 /// unscaled node using `snap::snap_with_shift_cap` (exact parity at 1x, 1.25x, 1.5x, 2x).
 #[inline]
-fn snap_box_px(
+pub(super) fn snap_box_px(
     rect: Rect, inh_d_pt: [f32; 2], layout_sz_pt: [f32; 2], rigid_px: [f32; 2],
     parent_rest: Option<snap::Rest>, s: f32, cap_thin: bool,
 ) -> Option<([f32; 2], [f32; 2], [f32; 4])> {
@@ -165,7 +165,7 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
 
 /// Exclusive end index of `i`'s pre-order subtree (`TreeState::subtree_end` is inclusive).
 #[inline(always)]
-fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
+pub(super) fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
     (rt.tree.subtree_end(i) + 1).min(rt.tree.nodes.len())
 }
 
@@ -191,7 +191,7 @@ pub(super) fn clear_spatial_without_scroll(rt: &mut RuntimeCore) {
 }
 
 #[inline]
-fn inh_disallows_live_rect(pinh: &Inh, pmod: &inh::InhMod, pcold: &InhCold) -> bool {
+pub(super) fn inh_disallows_live_rect(pinh: &Inh, pmod: &inh::InhMod, pcold: &InhCold) -> bool {
     pinh.snap_off() || pinh.snap_shifted() || (pmod.scale - 1.0).abs() > 1e-5 || pmod.turn != 0
         || pcold.snap_layer != 0 || pcold.snap_offset != [0.0; 2]
         || pcold.in_scroll || pcold.rigid_gliding != [false; 2]
@@ -384,7 +384,7 @@ fn is_hidden_in_both_frames(rt: &RuntimeCore, changed: &[Presented], idx: usize,
         || n.input.is_some() || n.ime_cursor()
     { return false; }
     let sid = rt.paint.spatial.cur_sid_of(idx);
-    if sid != 0 && rt.paint.spatial.entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect()) { return false; }
+    if sid != 0 && rt.paint.spatial.entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect() || e.is_rigid_translate()) { return false; }
     let store = rt.scene.store();
     let h = rt.paint.inh_scratch[idx];
     let hm = rt.paint.inh_mod_of(&h);

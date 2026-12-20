@@ -391,7 +391,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     fade_axes.mask_fade(f),
                     rs,
                     sc * s,
-                    p.rect.edges()[3],
+                    self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]),
                     skip_retained_root_scroll_clip,
                     allow_layer,
                     allow_sfb,
@@ -459,7 +459,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         if n.scroll.is_some()
             && let Some(st) = self.scroll.scrolls.get(&n.id)
         {
-            let vp_bot = p.rect.edges()[3];
+            let vp_bot = self.paint.spatial.unrebase_rigid_y(p.rect.edges()[3]);
             let stuck = self.stuck_offset_with_lag(i, vp_bot);
             let offset = stuck.map_or(st.offset, |(o, _)| o);
             let held = self.bottom_offset(i, vp_bot).is_some_and(|b| (offset - b).abs() < 0.5);

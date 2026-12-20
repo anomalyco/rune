@@ -431,7 +431,7 @@ impl RuntimeCore {
         let shift_sid = if !include_self && sid != 0 {
             self.paint
                 .spatial
-                .leaf_owner_parent(sid, i)
+                .pre_open_owner_parent(sid, i)
                 .unwrap_or(sid)
         } else if include_self && clip_sid != sid {
             clip_sid

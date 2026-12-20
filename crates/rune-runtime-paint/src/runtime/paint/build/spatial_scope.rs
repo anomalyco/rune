@@ -16,6 +16,8 @@ use crate::render::{Kind, MAX_SPATIAL_NODES, NO_CLIP};
 use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::soft_edges::{inherit_fade, mixed_fade_overlap_mask};
 mod live_leaf;
+mod rigid;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))] pub(crate) use rigid::reconcile_rigid_scopes;
 
 use crate::runtime::paint::spatial::{
     self, MAX_PROMOTED_LIVE_RECTS, SpatialEntry, SpatialKind, SpatialPureScrollStamp,
@@ -75,7 +77,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
         self.paint.spatial.begin_pass(retry, vp, nodes_gen, allow);
-        if !retry { self.paint.spatial.sync_live_resize_x(self.frame.live_size_springs, self.frame.live_layout_gen); }
+        if !retry { self.paint.spatial.sync_live_resize_x(self.frame.live_size_springs, self.frame.live_layout_gen); rigid::sync_rigid_frame(self); }
     }
 
     #[inline]
@@ -213,8 +215,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn try_open_spatial_live_rect(&mut self, i: usize, p: &rune_motion::Presented, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool {
-        live_leaf::try_open_spatial_live_rect(self, i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
+    fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool {
+        if rigid::rebase_active_rigid(self, i, p) { return false; }
+        if !self.paint.spatial.promoted_live_rects.is_empty() && live_leaf::try_open_spatial_live_rect(self, i, p, pinh, *pinh_clips, pcold_buf.as_ref(), layers, is_flight, raised, s) { return true; }
+        rigid::try_open_spatial_rigid_translate(self, i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s)
     }
 
     #[inline]
@@ -222,9 +226,9 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let cur_sid = self.paint.spatial.cur_sid();
         if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
         let n = self.tree.node(i);
-        let unsupported = blocked || n.above.is_some() || n.vis.has_surface()
-            || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some()
-            || n.vis.cold.get().is_some_and(|c| c.paint_contain.is_some() || c.clip_in_scroll);
+        let cur_rigid = self.paint.spatial.current_is_rigid_translate();
+        let bad_contain = n.vis.cold.get().is_some_and(|c| c.clip_in_scroll || match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false });
+        let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain || (self.paint.spatial.active_rigid_sid().is_some() && self.scene.rest(n.id).is_some());
         if unsupported { self.spill_active_spatial(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
         for inst in &mut self.instances[first_instance..] {
@@ -339,11 +343,12 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             self.paint.spatial.clear();
             return;
         }
-        if !self.paint.spatial.has_scroll_entry() {
+        if !self.paint.spatial.has_scroll_or_rigid_entry() {
             live_leaf::clear_spatial_without_scroll(self);
             return;
         }
         self.paint.spatial.flatten(s);
+        rigid::snapshot_rigid_scopes(self, s);
         crate::runtime::paint::keep::chunks::rebuild_spatial_draw_chunks(self);
         {
             let inst_stamp = self.instances_digest_key();
@@ -366,7 +371,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         #[cfg(any(test, feature = "test-helpers"))]
         { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
-        let stamp_ok = !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
+        let stamp_ok = self.paint.spatial.has_scroll_entry() && !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
             && self.paint.paint_rank.is_none() && self.frame.queue.is_empty()
             && self.scroll.requests.is_empty() && self.edit.input_scroll.is_empty()
             && !self.motion.growth_active() && self.motion.flights().is_empty()
@@ -420,7 +425,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             let e = self.paint.spatial.entries[sid];
             if self.tree.get_node(e.node_idx).is_none_or(|n| n.id != e.node_id) { return false; }
             if e.is_sticky() { continue; }
-            if e.is_live_rect() { next_offsets[sid] = e.offset_pt; continue; }
+            if e.is_live_rect() || e.is_rigid_translate() { next_offsets[sid] = e.offset_pt; continue; }
             if always_snap && (e.snap_int != [true, true] || e.outline_glide) { return false; }
             let Some(st) = self.scroll.scrolls.get(&e.node_id) else { return false; };
             if st.slack.height() != 0.0 || (!e.scroll_axes[0] && st.x.offset != 0.0) { return false; }
@@ -470,7 +475,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         prev_damage_nodes.extend_from_slice(&self.paint.spatial.nodes()[..prev_n]);
         let prev_hash = self.paint.spatial.content_hash();
         let has_live_rect = self.paint.spatial.entries[1..len].iter().any(|e| e.is_live_rect());
-        if has_live_rect && self.paint.spatial.live_rects.is_empty() {
+        if (has_live_rect && self.paint.spatial.live_rects.is_empty()) || rigid::pure_scroll_blocks_rigid(self, len) {
             self.paint.spatial.prev_nodes = prev_damage_nodes;
             return false;
         }
@@ -576,7 +581,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let mut stuck_changed = false;
         for sid in 1..len {
             let e = self.paint.spatial.entries[sid];
-            if e.is_live_rect() { continue; }
+            if e.is_live_rect() || e.is_rigid_translate() { continue; }
             if e.is_sticky() {
                 let next_stuck = [e.offset_pt[0] as f32, e.offset_pt[1] as f32];
                 if let Some(slot) = self.scroll.stuck.get_mut(e.node_idx) && *slot != next_stuck {
@@ -779,7 +784,7 @@ fn non_spatial_scroll_mix(scrolls: &HashMap<NodeId, ScrollState>, entries: &[Spa
     fn disable_keep_for_spatial_retry(&mut self);
     fn spill_active_spatial(&mut self);
     fn apply_spatial_sticky(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(StickyEdge, f32, bool)>, sticky_x: Option<(StickyEdge, f32)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)]) -> f32;
-    fn try_open_spatial_live_rect(&mut self, i: usize, p: &rune_motion::Presented, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool;
+    fn try_open_spatial_promoted_scope(&mut self, i: usize, p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], is_flight: bool, raised: bool, s: f32) -> bool;
     fn tag_spatial_node_instances(&mut self, i: usize, first_instance: usize, blocked: bool);
     fn try_open_scroll_spatial_scope(&mut self, a: SpatialScrollArgs<'_>) -> bool;
     fn abort_spatial_pass_for_retry(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool;

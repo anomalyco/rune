@@ -178,8 +178,8 @@ impl HintRects {
 #[inline] fn is_sticky_child_of(entries: &[SpatialEntry], sid: u16, parent: u16) -> bool {
     sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_sticky() && e.parent == parent)
 }
-#[inline] fn is_live_rect(entries: &[SpatialEntry], sid: u16) -> bool {
-    sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect())
+#[inline] fn is_live_or_rigid(entries: &[SpatialEntry], sid: u16) -> bool {
+    sid != 0 && entries.get(usize::from(sid)).is_some_and(|e| e.is_live_rect() || e.is_rigid_translate())
 }
 #[inline] fn push_shifted_in_clip(rects: &mut HintRects, r: [u32; 4], src: [u32; 4], dx: i32, dy: i32, clip: [u32; 4]) -> bool {
     rects.push(r) && intersect_u32(r, src).is_none_or(|s| rects.push_opt(shift_rect_clamped(s, dx, dy, clip)))
@@ -190,7 +190,7 @@ fn try_build_scroll_blit(
     chunks: &[DrawChunk], bg_safe_mask: [u64; 4], size: (u32, u32),
 ) -> Option<(SpatialScrollBlitHint, HintRects)> {
     let (e, p, c) = (entries[sid], prev_nodes[sid], cur_nodes[sid]);
-    if e.parent != 0 || e.round_clip.is_some() || !bg_safe_get(bg_safe_mask, sid)
+    if !e.is_scroll() || e.parent != 0 || e.round_clip.is_some() || !bg_safe_get(bg_safe_mask, sid)
         || p.fade[3] != 0 || c.fade[3] != 0 || p.opacity != 1.0 || c.opacity != 1.0
         || (p.meta & 0xFF00) != 0 || (c.meta & 0xFF00) != 0 || p.clip != c.clip
         || !p.offset.iter().chain(&c.offset).all(|v| v.is_finite() && v.fract() == 0.0)
@@ -221,7 +221,7 @@ fn try_build_scroll_blit(
     }
     for ch in &chunks[..first_pos] {
         let ci = usize::from(ch.spatial_id);
-        if !is_live_rect(entries, ch.spatial_id) || node_eq_bits(*prev_nodes.get(ci)?, *cur_nodes.get(ci)?) { continue; }
+        if !is_live_or_rigid(entries, ch.spatial_id) || node_eq_bits(*prev_nodes.get(ci)?, *cur_nodes.get(ci)?) { continue; }
         let pw = try_chunk_world_rect(ch.local_bounds, prev_nodes.get(ci)?, size)?;
         let cw = try_chunk_world_rect(ch.local_bounds, cur_nodes.get(ci)?, size)?;
         if pw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) || cw.is_some_and(|r| intersect_u32(r, clip_u).is_some())
@@ -234,7 +234,7 @@ fn try_build_scroll_blit(
         let pw = try_chunk_world_rect(ch.local_bounds, prev_nodes.get(ci)?, size)?;
         let cw = try_chunk_world_rect(ch.local_bounds, cur_nodes.get(ci)?, size)?;
         let is_sticky = is_sticky_child_of(entries, ch.spatial_id, sid_u16);
-        let is_live = is_live_rect(entries, ch.spatial_id);
+        let is_live = is_live_or_rigid(entries, ch.spatial_id);
         if is_sticky || is_live {
             let moved_live = is_live && !node_eq_bits(*prev_nodes.get(ci)?, *cur_nodes.get(ci)?);
             let overlaps = pw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) || cw.is_some_and(|r| intersect_u32(r, clip_u).is_some());
@@ -314,7 +314,7 @@ fn push_changed_node(
 }
 
 #[inline] fn same_topology(entries: &[SpatialEntry], prev: &[PrevSpatialScope]) -> bool {
-    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].kind == prev[s].kind)
+    entries.len() == prev.len() && (1..entries.len()).all(|s| entries[s].node_id == prev[s].node_id && entries[s].parent == prev[s].parent && entries[s].kind == prev[s].kind)
 }
 
 /// Tier 2 (`O(chunks + S)`, zero heap allocs): emits hints after a full spatial `build()` reading
