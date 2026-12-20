@@ -20,7 +20,7 @@ SCRIPT = REPO_ROOT / "scripts" / "check-reference-instructions.sh"
 EXPECTED_USAGE_LINE = (
     "Usage: scripts/check-reference-instructions.sh [MODE] [--filter PATTERN] [FILTER]"
 )
-EXPECTED_FILTER_ERROR = "error: --filter requires a non-empty pattern"
+EXPECTED_FILTER_ERROR = "error: --filter requires a non-empty pattern not starting with -"
 
 
 def find_bash() -> str | None:
@@ -67,11 +67,63 @@ def install_stubs(tmp_dir: Path) -> tuple[Path, Path, Path, Path]:
     _write_executable(
         instructions_bin,
         "#!/bin/sh\n"
+        "set -eu\n"
         'printf \'CALL\\n\' >> "$FAKE_INSTRUCTIONS_LOG"\n'
         'for arg in "$@"; do\n'
         '    printf \'%s\\n\' "$arg" >> "$FAKE_INSTRUCTIONS_LOG"\n'
         "done\n"
-        "printf 'steady_frame\\n'\n",
+        "list=0\n"
+        "exact=0\n"
+        "has_filter=0\n"
+        'filter=""\n'
+        'for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        "        --bench) ;;\n"
+        "        --list) list=1 ;;\n"
+        "        --exact) exact=1 ;;\n"
+        "        -h|--help)\n"
+        "            printf 'usage: instructions [--list] [--exact] [filter]\\n' >&2\n"
+        "            exit 0\n"
+        "            ;;\n"
+        "        -*)\n"
+        '            printf \'unknown option: %s\\n\' "$arg" >&2\n'
+        "            printf 'usage: instructions [--list] [--exact] [filter]\\n' >&2\n"
+        "            exit 2\n"
+        "            ;;\n"
+        "        *)\n"
+        '            if [ "$has_filter" -ne 0 ]; then\n'
+        '                printf \'unexpected extra argument: %s\\n\' "$arg" >&2\n'
+        "                printf 'usage: instructions [--list] [--exact] [filter]\\n' >&2\n"
+        "                exit 2\n"
+        "            fi\n"
+        "            has_filter=1\n"
+        '            filter="$arg"\n'
+        "            ;;\n"
+        "    esac\n"
+        "done\n"
+        "matched=0\n"
+        "for scene in steady_frame other_scene; do\n"
+        "    ok=0\n"
+        '    if [ "$has_filter" -eq 0 ]; then\n'
+        "        ok=1\n"
+        '    elif [ "$exact" -ne 0 ]; then\n'
+        '        [ "$scene" = "$filter" ] && ok=1\n'
+        "    else\n"
+        '        case "$scene" in\n'
+        '            *"$filter"*) ok=1 ;;\n'
+        "        esac\n"
+        "    fi\n"
+        '    if [ "$ok" -ne 0 ]; then\n'
+        "        matched=1\n"
+        '        if [ "$list" -ne 0 ]; then\n'
+        '            printf \'%s\\n\' "$scene"\n'
+        "        fi\n"
+        "    fi\n"
+        "done\n"
+        'if [ "$list" -eq 0 ] && [ "$matched" -eq 0 ]; then\n'
+        '    printf \'no benchmark matched filter: %s\\n\' "$filter" >&2\n'
+        "    exit 1\n"
+        "fi\n",
     )
 
     return (
@@ -177,12 +229,21 @@ class CheckReferenceInstructionsTests(unittest.TestCase):
             ("--filter", "-h"),
             ("--filter", "--list"),
             ("--filter", "-"),
+            ("--filter=-literal",),
+            ("--list", "--filter=-literal"),
+            ("--filter=--exact",),
+            ("--list", "--filter=--exact"),
+            ("--filter=--help",),
+            ("--list", "--filter=--help"),
+            ("--filter=-",),
+            ("--filter=--",),
             ("--list", "--filter", ""),
             ("--list", "--filter="),
             ("--list", ""),
             ("",),
             ("--filter", "a", "--filter", ""),
             ("--filter", "a", "--filter="),
+            ("--filter", "a", "--filter=--exact"),
         )
         for argv in cases:
             with self.subTest(argv=argv):
@@ -235,25 +296,33 @@ class CheckReferenceInstructionsTests(unittest.TestCase):
                 self.assertEqual(cargo_calls, [])
                 self.assertEqual(bin_calls, [])
 
+    def test_list_without_filter_lists_all_scenes(self) -> None:
+        proc, cargo_calls, bin_calls = run_script("--list")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(proc.stdout, "steady_frame\nother_scene\n")
+        self.assertEqual(len(cargo_calls), 1)
+        self.assertEqual(bin_calls, [["--list"]])
+
     def test_valid_filters_invoke_cargo_and_pass_exact_pattern(self) -> None:
         cases = (
-            (("--list", "--filter", "steady_frame"), "steady_frame"),
-            (("--list", "--filter=steady_frame"), "steady_frame"),
-            (("--list", "steady_frame"), "steady_frame"),
-            (("--list", "--filter=-literal"), "-literal"),
+            (("--list", "--filter", "steady_frame"), "steady_frame", "steady_frame\n"),
+            (("--list", "--filter=steady_frame"), "steady_frame", "steady_frame\n"),
+            (("--list", "steady_frame"), "steady_frame", "steady_frame\n"),
+            (("--list", "--filter", "other"), "other", "other_scene\n"),
         )
-        for argv, expected in cases:
+        for argv, expected_filter, expected_stdout in cases:
             with self.subTest(argv=argv):
                 proc, cargo_calls, bin_calls = run_script(*argv)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stderr, "")
-                self.assertEqual(proc.stdout, "steady_frame\n")
+                self.assertEqual(proc.stdout, expected_stdout)
                 self.assertEqual(len(cargo_calls), 1)
                 self.assertIn(
                     "build --release --bench instructions -p rune-ref --locked",
                     cargo_calls[0],
                 )
-                self.assertEqual(bin_calls, [["--list", expected]])
+                self.assertEqual(bin_calls, [["--list", expected_filter]])
 
 
 if __name__ == "__main__":
