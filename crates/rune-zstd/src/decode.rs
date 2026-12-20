@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::block::{BlockHeader, FrameState, decode_block};
 use crate::error::{DecodeLimits, MAX_BLOCK_SIZE, ZstdError, try_reserve_exact_cap};
 use crate::fse::PredefDecTables;
+use crate::huffman::HuffTable;
 use crate::xxhash64::xxhash64;
 
 /// Standard Zstandard frame magic number (`0xFD2F_B528` little-endian).
@@ -46,6 +47,8 @@ pub struct FrameHeader {
 #[derive(Clone, Debug, Default)]
 pub struct DecodeScratch {
     pub(crate) literals: Vec<u8>,
+    pub(crate) huff: HuffTable,
+    /// Zero-sized marker retained for internal callers (predefined decode tables are `const`).
     pub(crate) predef: Option<PredefDecTables>,
 }
 
@@ -55,14 +58,16 @@ impl DecodeScratch {
     pub const fn new() -> Self {
         Self {
             literals: Vec::new(),
+            huff: HuffTable::new(),
             predef: None,
         }
     }
 
-    /// Clears buffered literals while retaining backing capacities and cached predefined tables.
+    /// Clears buffered literals and the cached Huffman tree while retaining backing capacities.
     #[inline]
     pub fn clear(&mut self) {
         self.literals.clear();
+        self.huff.clear();
     }
 }
 
@@ -271,6 +276,8 @@ fn decode_frame_slice(
     let frame_start = out.len();
     let mut frame_emitted = 0u64;
     let mut state = FrameState::new();
+    scratch.huff.clear();
+    core::mem::swap(&mut state.huff, &mut scratch.huff);
     loop {
         let bh_bytes = src.get(pos..pos + 3).ok_or(ZstdError::UnexpectedEof)?;
         pos += 3;
@@ -324,6 +331,8 @@ fn decode_frame_slice(
             return Err(ZstdError::ChecksumMismatch { expected, actual });
         }
     }
+    state.huff.clear();
+    core::mem::swap(&mut state.huff, &mut scratch.huff);
     Ok((pos, frame_emitted))
 }
 
@@ -434,4 +443,52 @@ pub fn decompress_single_frame(
     scratch: &mut DecodeScratch,
 ) -> Result<usize, ZstdError> {
     decode_stream(src, out, limits, scratch, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn windowed_frame(block_payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + block_payload.len());
+        frame.extend_from_slice(&ZSTD_MAGIC_BYTES);
+        frame.push(0x00); // Single_Segment=0, no FCS/checksum/dict
+        frame.push(0x00); // Window_Descriptor=0 -> 1 KiB window (max_block_size = 1024)
+        let bh = 1u32 | (2u32 << 1) | ((block_payload.len() as u32) << 3);
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.extend_from_slice(block_payload);
+        frame
+    }
+
+    #[test]
+    fn scratch_reuses_huffman_capacity_without_leaking_tree_across_frames() {
+        // Direct Huffman table `[1, 1]` -> sym 2 has 1-bit code `1`; `0x1F` is four `2`s + sentinel.
+        let hdr = 2u32 | (4u32 << 4) | (3u32 << 14);
+        let mut block = hdr.to_le_bytes()[..3].to_vec();
+        block.extend_from_slice(&[129, 0x11, 0x1F, 0x00]);
+        let frame = windowed_frame(&block);
+
+        let mut scratch = DecodeScratch::new();
+        let mut out = Vec::new();
+        decompress_into(&frame, &mut out, DecodeLimits::default(), &mut scratch).unwrap();
+        assert_eq!(out, [2u8; 4]);
+        let cap = scratch.huff.capacity();
+        assert!(cap >= 4);
+        assert!(scratch.huff.is_empty());
+
+        out.clear();
+        decompress_into(&frame, &mut out, DecodeLimits::default(), &mut scratch).unwrap();
+        assert_eq!(out, [2u8; 4]);
+        assert_eq!(scratch.huff.capacity(), cap);
+
+        // Treeless literals (`lit_type = 3`) in a new frame must still fail with MissingHuffmanTable.
+        let treeless_hdr = 3u32 | (4u32 << 4) | (1u32 << 14);
+        let mut treeless_block = treeless_hdr.to_le_bytes()[..3].to_vec();
+        treeless_block.extend_from_slice(&[0x1F, 0x00]);
+        let treeless_frame = windowed_frame(&treeless_block);
+        assert_eq!(
+            decompress_into(&treeless_frame, &mut out, DecodeLimits::default(), &mut scratch),
+            Err(ZstdError::MissingHuffmanTable)
+        );
+    }
 }

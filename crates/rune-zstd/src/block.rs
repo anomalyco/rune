@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use crate::error::{ZstdError, try_reserve_exact_cap, try_reserve_exact_len};
 use crate::fse::{
     FseEntry, FseTable, LL_BASE, LL_BITS, MAX_LL_LOG, MAX_LL_SYM, MAX_ML_LOG, MAX_ML_SYM,
-    MAX_OF_LOG, MAX_OF_SYM, ML_BASE, ML_BITS, PredefDecTables, RevBitReader,
+    MAX_OF_LOG, MAX_OF_SYM, ML_BASE, ML_BITS, PREDEF_LL_LOG, PREDEF_ML_LOG, PREDEF_OF_LOG,
+    PredefDecTables, RevBitReader,
 };
 use crate::huffman::HuffTable;
 
@@ -71,7 +72,8 @@ enum TableView<'a> {
 impl<'a> TableView<'a> {
     fn from_slot(
         slot: Option<&'a SeqTable>,
-        predef: Option<&'a FseTable>,
+        predef_log: u8,
+        predef_entries: &'static [FseEntry],
     ) -> Result<Self, ZstdError> {
         match slot {
             Some(SeqTable::Rle(sym)) => Ok(Self::Rle(*sym)),
@@ -79,13 +81,10 @@ impl<'a> TableView<'a> {
                 log: t.accuracy_log,
                 entries: &t.entries,
             }),
-            Some(SeqTable::Predef) => {
-                let t = predef.ok_or(ZstdError::MissingSequenceTable)?;
-                Ok(Self::Table {
-                    log: t.accuracy_log,
-                    entries: &t.entries,
-                })
-            }
+            Some(SeqTable::Predef) => Ok(Self::Table {
+                log: predef_log,
+                entries: predef_entries,
+            }),
             None => Err(ZstdError::MissingSequenceTable),
         }
     }
@@ -114,7 +113,7 @@ impl<'a> TableView<'a> {
 /// Per-frame decoder entropy tables and repeat offsets (persisted across blocks, reset per frame).
 #[derive(Clone, Debug)]
 pub(crate) struct FrameState {
-    huff: Option<HuffTable>,
+    pub(crate) huff: HuffTable,
     ll: Option<SeqTable>,
     of: Option<SeqTable>,
     ml: Option<SeqTable>,
@@ -124,7 +123,7 @@ pub(crate) struct FrameState {
 impl FrameState {
     pub(crate) const fn new() -> Self {
         Self {
-            huff: None,
+            huff: HuffTable::new(),
             ll: None,
             of: None,
             ml: None,
@@ -148,7 +147,7 @@ pub(crate) fn decode_block(
     max_output_bytes: usize,
     state: &mut FrameState,
     literals: &mut Vec<u8>,
-    predef: &mut Option<PredefDecTables>,
+    _predef: &mut Option<PredefDecTables>,
     out: &mut Vec<u8>,
 ) -> Result<usize, ZstdError> {
     match header.kind {
@@ -181,7 +180,6 @@ pub(crate) fn decode_block(
                 seq_section,
                 literals,
                 state,
-                predef,
                 frame_start,
                 window_size,
                 max_block_size,
@@ -232,7 +230,7 @@ fn reserve_emit(
 fn decode_literals(
     block: &[u8],
     max_block_size: usize,
-    huff_slot: &mut Option<HuffTable>,
+    huff: &mut HuffTable,
     literals: &mut Vec<u8>,
 ) -> Result<usize, ZstdError> {
     literals.clear();
@@ -304,24 +302,21 @@ fn decode_literals(
     let end = hdr_len.checked_add(comp).ok_or(ZstdError::InvalidLiterals)?;
     let payload = block.get(hdr_len..end).ok_or(ZstdError::InvalidLiterals)?;
     let stream_start = if lit_type == 2 {
-        let (table, used) = HuffTable::read(payload)?;
-        *huff_slot = Some(table);
-        used
+        huff.read_into(payload)?
     } else {
-        if huff_slot.is_none() {
+        if huff.is_empty() {
             return Err(ZstdError::MissingHuffmanTable);
         }
         0
     };
-    let table = huff_slot.as_ref().ok_or(ZstdError::MissingHuffmanTable)?;
     let streams = payload
         .get(stream_start..)
         .ok_or(ZstdError::InvalidHuffmanTable)?;
     try_reserve_exact_len(literals, regen)?;
     if single_stream {
-        table.decode_stream(streams, literals, regen)?;
+        huff.decode_stream(streams, literals, regen)?;
     } else {
-        table.decode_four_streams(streams, literals, regen)?;
+        huff.decode_four_streams(streams, literals, regen)?;
     }
     Ok(end)
 }
@@ -390,7 +385,6 @@ fn decode_sequences(
     section: &[u8],
     literals: &[u8],
     state: &mut FrameState,
-    predef: &mut Option<PredefDecTables>,
     frame_start: usize,
     window_size: u64,
     max_block_size: usize,
@@ -437,17 +431,9 @@ fn decode_sequences(
     pos += load_seq_table((modes >> 4) & 3, &section[pos..], &mut state.of, MAX_OF_SYM, MAX_OF_LOG)?;
     pos += load_seq_table((modes >> 2) & 3, &section[pos..], &mut state.ml, MAX_ML_SYM, MAX_ML_LOG)?;
 
-    if (matches!(state.ll, Some(SeqTable::Predef))
-        || matches!(state.of, Some(SeqTable::Predef))
-        || matches!(state.ml, Some(SeqTable::Predef)))
-        && predef.is_none()
-    {
-        *predef = Some(PredefDecTables::new()?);
-    }
-    let predef_ref = predef.as_ref();
-    let ll_tbl = TableView::from_slot(state.ll.as_ref(), predef_ref.map(|t| &t.ll))?;
-    let of_tbl = TableView::from_slot(state.of.as_ref(), predef_ref.map(|t| &t.of))?;
-    let ml_tbl = TableView::from_slot(state.ml.as_ref(), predef_ref.map(|t| &t.ml))?;
+    let ll_tbl = TableView::from_slot(state.ll.as_ref(), PREDEF_LL_LOG, PredefDecTables::LL)?;
+    let of_tbl = TableView::from_slot(state.of.as_ref(), PREDEF_OF_LOG, PredefDecTables::OF)?;
+    let ml_tbl = TableView::from_slot(state.ml.as_ref(), PREDEF_ML_LOG, PredefDecTables::ML)?;
 
     let bitstream = section.get(pos..).ok_or(ZstdError::InvalidSequences)?;
     let mut br = RevBitReader::new(bitstream)?;
@@ -456,6 +442,9 @@ fn decode_sequences(
     let mut ml_s = br.read_bits(ml_tbl.accuracy_log())? as usize;
     let mut lit_pos = 0usize;
     let mut block_emitted = 0usize;
+    let max_emit = max_block_size.min(max_output_bytes.saturating_sub(prior_total));
+    let max_out = out.len().saturating_add(max_emit);
+    let mut fast_limit = out.capacity().min(max_out);
 
     for i in 0..num_seq {
         let ll_e = ll_tbl.entry(ll_s).ok_or(ZstdError::InvalidSequences)?;
@@ -489,14 +478,19 @@ fn decode_sequences(
             block_size: usize::MAX,
             max_block_size,
         })?;
-        block_emitted = reserve_emit(
-            out,
-            block_emitted,
-            step_emit,
-            max_block_size,
-            prior_total,
-            max_output_bytes,
-        )?;
+        if fast_limit - out.len() < step_emit {
+            block_emitted = reserve_emit(
+                out,
+                block_emitted,
+                step_emit,
+                max_block_size,
+                prior_total,
+                max_output_bytes,
+            )?;
+            fast_limit = out.capacity().min(max_out);
+        } else {
+            block_emitted += step_emit;
+        }
         out.extend_from_slice(lit_slice);
         if offset == 0 || offset > out.len() - frame_start || (offset as u64) > window_size {
             return Err(ZstdError::InvalidOffset);
@@ -504,27 +498,185 @@ fn decode_sequences(
         let match_start = out.len() - offset;
         if offset >= match_len {
             out.extend_from_within(match_start..match_start + match_len);
+        } else if offset == 1 {
+            let byte = out[match_start];
+            out.resize(out.len() + match_len, byte);
         } else {
-            for k in 0..match_len {
-                let b = out[match_start + k];
-                out.push(b);
+            // Overlapping match (`1 < offset < match_len`): exponential doubling (`O(log len)`).
+            let mut avail = offset;
+            let mut remaining = match_len;
+            while remaining > avail {
+                out.extend_from_within(match_start..match_start + avail);
+                remaining -= avail;
+                avail <<= 1;
             }
+            out.extend_from_within(match_start..match_start + remaining);
         }
     }
-    if br.remaining() != 0 {
+    if !br.is_empty() {
         return Err(ZstdError::TrailingBitstream);
     }
     let rem = &literals[lit_pos..];
     if !rem.is_empty() {
-        block_emitted = reserve_emit(
-            out,
-            block_emitted,
-            rem.len(),
-            max_block_size,
-            prior_total,
-            max_output_bytes,
-        )?;
+        if fast_limit - out.len() < rem.len() {
+            block_emitted = reserve_emit(
+                out,
+                block_emitted,
+                rem.len(),
+                max_block_size,
+                prior_total,
+                max_output_bytes,
+            )?;
+        } else {
+            block_emitted += rem.len();
+        }
         out.extend_from_slice(rem);
     }
     Ok(block_emitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fse::{RevBitWriter, ll_code_and_extra, ml_code_and_extra, of_code_and_extra};
+
+    fn rle_seq_section(lit_len: usize, offset: usize, match_len: usize, extra_zero_bits: u8) -> Vec<u8> {
+        let (ll_code, ll_extra, ll_bits) = ll_code_and_extra(lit_len);
+        let (of_code, of_extra, of_bits) = of_code_and_extra(offset + 3);
+        let (ml_code, ml_extra, ml_bits) = ml_code_and_extra(match_len);
+        // num_seq = 1; modes: LL=RLE, OF=RLE, ML=RLE.
+        let mut section = alloc::vec![1, (1 << 6) | (1 << 4) | (1 << 2), ll_code, of_code, ml_code];
+        let mut bw = RevBitWriter::new(&mut section);
+        if extra_zero_bits > 0 {
+            bw.write_bits(0, extra_zero_bits);
+        }
+        bw.write_bits(ll_extra, ll_bits);
+        bw.write_bits(ml_extra, ml_bits);
+        bw.write_bits(of_extra, of_bits);
+        bw.finish();
+        section
+    }
+
+    #[test]
+    fn rle_and_periodic_overlap_match_copy() {
+        let lens = [3usize, 4, 5, 7, 8, 15, 16, 17, 31, 32, 64, 127, 259, 1024, 4099];
+        for offset in 1..=16usize {
+            let mut literals: Vec<u8> = (0..offset)
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(3))
+                .collect();
+            literals.extend_from_slice(&[0xEE, 0xFF]);
+            for match_len in lens {
+                let section = rle_seq_section(offset, offset, match_len, 0);
+                let mut state = FrameState::new();
+                let mut out = Vec::with_capacity(offset + match_len + 2);
+                let emitted = decode_sequences(
+                    &section,
+                    &literals,
+                    &mut state,
+                    0,
+                    65_536,
+                    128 * 1024,
+                    0,
+                    usize::MAX,
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(emitted, offset + match_len + 2);
+                let mut expected = Vec::with_capacity(emitted);
+                expected.extend_from_slice(&literals[..offset]);
+                for k in 0..match_len {
+                    let b = expected[k];
+                    expected.push(b);
+                }
+                expected.extend_from_slice(&[0xEE, 0xFF]);
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn sequences_reject_trailing_and_truncated_bitstreams() {
+        let literals = [0xAAu8];
+        let mut state = FrameState::new();
+        let mut out = Vec::new();
+        let trailing = rle_seq_section(1, 1, 5, 1);
+        assert_eq!(
+            decode_sequences(&trailing, &literals, &mut state, 0, 1024, 1024, 0, 1024, &mut out),
+            Err(ZstdError::TrailingBitstream)
+        );
+
+        // `offset = 1` => `of_val = 4` (`of_code = 2`), so 2 extra bits are required.
+        let mut truncated = rle_seq_section(1, 1, 5, 0);
+        truncated.truncate(5);
+        truncated.push(0x01); // 0 payload bits
+        assert_eq!(
+            decode_sequences(&truncated, &literals, &mut state, 0, 1024, 1024, 0, 1024, &mut out),
+            Err(ZstdError::MalformedBitstream)
+        );
+
+        let mut zero_sentinel = rle_seq_section(1, 1, 5, 0);
+        *zero_sentinel.last_mut().unwrap() = 0x00;
+        assert_eq!(
+            decode_sequences(
+                &zero_sentinel,
+                &literals,
+                &mut state,
+                0,
+                1024,
+                1024,
+                0,
+                1024,
+                &mut out
+            ),
+            Err(ZstdError::MalformedBitstream)
+        );
+    }
+
+    #[test]
+    fn sequences_enforce_limits_with_prereserved_and_sliding_buffers() {
+        let literals = [0x42u8];
+        let section = rle_seq_section(1, 1, 9, 0); // emits 10 bytes
+        let mut state = FrameState::new();
+        let mut out = Vec::with_capacity(4096);
+        assert_eq!(
+            decode_sequences(&section, &literals, &mut state, 0, 1024, 9, 0, 4096, &mut out),
+            Err(ZstdError::BlockSizeTooLarge {
+                block_size: 10,
+                max_block_size: 9,
+            })
+        );
+        out.clear();
+        assert_eq!(
+            decode_sequences(
+                &section,
+                &literals,
+                &mut state,
+                0,
+                1024,
+                1024,
+                1_000_000,
+                1_000_009,
+                &mut out
+            ),
+            Err(ZstdError::OutputLimitExceeded {
+                needed: Some(1_000_010),
+            })
+        );
+        // Sliding window where `out.len() == 0` while `prior_total == 1_000_000` fits exactly.
+        let mut unreserved = Vec::new();
+        let emitted = decode_sequences(
+            &section,
+            &literals,
+            &mut FrameState::new(),
+            0,
+            1024,
+            1024,
+            1_000_000,
+            1_000_010,
+            &mut unreserved,
+        )
+        .unwrap();
+        assert_eq!(emitted, 10);
+        assert_eq!(unreserved, [0x42u8; 10]);
+    }
 }
