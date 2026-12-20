@@ -421,8 +421,8 @@ impl InotifyDirWatch {
         (wd >= 0).then_some(Self { fd })
     }
 
-    /// Waits up to `timeout` for a queued or new directory event, draining all pending events on
-    /// wakeup.
+    /// Waits up to `timeout` for a queued or new directory event, draining up to a bounded batch
+    /// of pending events on wakeup.
     ///
     /// Returns `true` when the watch remains usable (including timeout, `EINTR`, and normal
     /// events), or `false` when the caller should drop the watch and fall back to sleeping (on
@@ -458,9 +458,13 @@ impl InotifyDirWatch {
     fn drain(&self) -> bool {
         const HEADER_SIZE: usize = std::mem::size_of::<libc::inotify_event>();
         const INVALIDATED_MASK: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
+        const MAX_DRAIN_READS: usize = 16;
         let mut buf = [0u8; 4096];
         let mut still_valid = true;
-        loop {
+        // Cap `read(2)` calls per wakeup (including `EINTR` retries) so sustained churn or
+        // repeated signals cannot starve receipt checks or the caller's deadline; unread events
+        // keep `self.fd` level-triggered readable on the next `poll(2)`.
+        for _ in 0..MAX_DRAIN_READS {
             // SAFETY: `self.fd` is a live non-blocking inotify descriptor and `buf` provides
             // `buf.len()` writable bytes.
             let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
@@ -490,11 +494,13 @@ impl InotifyDirWatch {
                 let Some(next) = offset
                     .checked_add(HEADER_SIZE)
                     .and_then(|end| end.checked_add(raw.len as usize))
+                    .filter(|&end| end <= len)
                 else {
                     break;
                 };
                 offset = next;
             }
         }
+        still_valid
     }
 }
