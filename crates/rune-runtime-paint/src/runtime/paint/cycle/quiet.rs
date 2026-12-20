@@ -650,6 +650,14 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             || !offset_plan.is_empty();
 
         let pre = (self.paint_count(), self.instances.len());
+        let spatial_patch = step::begin_loop_spatial_patch(
+            self,
+            &turns,
+            true,
+            Some(&offset_plan),
+            &[],
+            shape_plan.as_ref(),
+        );
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
@@ -732,6 +740,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let fast = self.paint.fast.or_insert();
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
+        spatial_patch.finish(self, &patched);
         if self.paint.has_active_retained_layers() && !patched.is_empty() {
             self.sync_loop_step_upload_prefix(&patched, None);
         } else {

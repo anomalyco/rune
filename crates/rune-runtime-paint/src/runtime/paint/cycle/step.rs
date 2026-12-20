@@ -10,6 +10,43 @@ use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
+/// Begins a `LoopSpatialPatch` and records pre-mutation bounds for geometry-changing slots.
+#[inline]
+pub(super) fn begin_loop_spatial_patch(
+    rt: &RuntimeCore,
+    turns: &[f32],
+    slides: bool,
+    offset_plan: Option<&offset::OffsetPlan>,
+    scroll_steps: &[scroll::ScrollStep],
+    shape_plan: Option<&crate::runtime::paint::content::shape_patch::LoopShapePlan>,
+) -> crate::runtime::paint::keep::chunks::LoopSpatialPatch {
+    let vp = [0.0, 0.0, rt.viewport.0 * rt.env.scale, rt.viewport.1 * rt.env.scale];
+    let mut patch = crate::runtime::paint::keep::chunks::LoopSpatialPatch::begin(rt, rt.instances_digest_key(), vp);
+    if !patch.wants_pre_bounds() { return patch; }
+    let (instances, sp) = (&rt.instances, &rt.paint.spatial);
+    if let Some(keep) = rt.paint.keep.get() {
+        let c = &keep.cycles;
+        for (r, &turn) in c.rotations.iter().zip(turns) {
+            if instances.get(r.at).is_some_and(|q| q.params[0].to_bits() != turn.to_bits()) {
+                patch.record_pre_range(instances, sp, r.at..r.at + 1);
+            }
+        }
+        if slides {
+            for sl in &c.slides { patch.record_pre_range(instances, sp, sl.instances.clone()); }
+        }
+        if let Some(plan) = offset_plan {
+            for step in plan.track_updates.iter().chain(&plan.live_updates) {
+                patch.record_pre_range(instances, sp, c.offsets[step.slot_idx].inst.clone());
+            }
+        }
+        for step in scroll_steps { patch.record_pre_range(instances, sp, c.scrolls[step.slot_idx].inst.clone()); }
+    }
+    if let Some(plan) = shape_plan {
+        plan.for_each_range(|range| patch.record_pre_range(instances, sp, range));
+    }
+    patch
+}
+
 impl CyclePaint {
     /// Paint drew node `node`'s loop, one a loop-only step has to draw too: not one reduced
     /// motion holds still (`LoopTrack::held_still`), which records no slot and doesn't move.
@@ -385,31 +422,14 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             return Err("checked against an ordinary frame");
         }
         let stamp_snap = self.idle_stamp_loop_snapshot();
-        let spatial_patch = {
-            let pre_stamp = self.instances_digest_key();
-            let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
-            let mut patch = crate::runtime::paint::keep::chunks::LoopSpatialPatch::begin(self, pre_stamp, vp);
-            if patch.wants_pre_bounds() {
-                let (instances, sp) = (&self.instances, &self.paint.spatial);
-                if let Some(keep) = self.paint.keep.get() {
-                    let c = &keep.cycles;
-                    for (r, &turn) in c.rotations.iter().zip(&turns) {
-                        if instances.get(r.at).is_some_and(|q| q.params[0].to_bits() != turn.to_bits()) {
-                            patch.record_pre_range(instances, sp, r.at..r.at + 1);
-                        }
-                    }
-                    for sl in &c.slides { patch.record_pre_range(instances, sp, sl.instances.clone()); }
-                    for step in offset_plan.track_updates.iter().chain(&offset_plan.live_updates) {
-                        patch.record_pre_range(instances, sp, c.offsets[step.slot_idx].inst.clone());
-                    }
-                    for step in &scroll_steps { patch.record_pre_range(instances, sp, c.scrolls[step.slot_idx].inst.clone()); }
-                }
-                if let Some(plan) = shape_plan.as_ref() {
-                    plan.for_each_range(|range| patch.record_pre_range(instances, sp, range));
-                }
-            }
-            patch
-        };
+        let spatial_patch = begin_loop_spatial_patch(
+            self,
+            &turns,
+            true,
+            Some(&offset_plan),
+            &scroll_steps,
+            shape_plan.as_ref(),
+        );
         let has_offset_updates = !offset_plan.is_empty();
         let has_track_or_offset = !opacity_plan.track_updates.is_empty()
             || !opacity_plan.live_updates.is_empty()
