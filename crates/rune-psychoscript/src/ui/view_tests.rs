@@ -857,11 +857,15 @@ fn field_name_and_each_prefix_boundaries_and_truncate_overflow() {
         .expect("with_ctx");
 }
 
+fn long_surface() -> String {
+    "surf_".to_owned() + &"s".repeat(INLINE_KEY_BYTES + 16)
+}
+
 #[test]
 fn nested_reentrant_memo_and_each_with_overflow_keys_and_event_tag() {
     let long_key = "k".repeat(INLINE_KEY_BYTES + 32);
     let long_field = "field_".to_owned() + &"x".repeat(INLINE_FIELD_BYTES + 8);
-    let long_surface = "surf_".to_owned() + &"s".repeat(INLINE_KEY_BYTES + 16);
+    let surface = long_surface();
     let src = r#"
 const ui = require("@rune/ui");
 const LONG_KEY = "__LONG_KEY__";
@@ -908,18 +912,17 @@ module.exports = exportsObj;
 "#
     .replace("__LONG_KEY__", &long_key)
     .replace("__LONG_FIELD__", &long_field)
-    .replace("__LONG_SURFACE__", &long_surface);
+    .replace("__LONG_SURFACE__", &surface);
 
     let script = Script::new("reentrant_memo_each", Sources::single(src));
     assert!(script.error().is_none(), "start: {:?}", script.error());
     let prefix = script.memo_prefix().to_owned();
-    let long_surface_in = long_surface.clone();
     let mut rt = Runtime::new(
         script,
-        move |s: &Script, cx: &mut Cx<Script>| {
+        |s: &Script, cx: &mut Cx<Script>| {
             let t1 = s.with_event_tag(1, || s.surface(cx, "panel"));
             let t2 = s.with_event_tag(2, || s.surface(cx, "panel"));
-            let ls = s.surface(cx, &long_surface_in);
+            let ls = s.surface(cx, &long_surface());
             rune::col().child(t1).child(t2).child(ls)
         },
         (240.0, 480.0),
@@ -938,12 +941,13 @@ module.exports = exportsObj;
         format!("{prefix}panel:each:2:c0@1"),
         format!("{prefix}panel:each:2:{long_key}@1"),
         format!("{prefix}panel:each:2:{long_key}@2"),
-        format!("{prefix}{long_surface}:each:0:ls0"),
+        format!("{prefix}{surface}:each:0:ls0"),
     ] {
         assert!(keys.iter().any(|k| k == &expected), "missing key {expected:?} in {keys:?}");
     }
 
-    // Re-entering `panel` hits warm `view.Memo` and `ui.each` for both event tags.
+    // Re-entering `panel` hits the warm outer `view.Memo` for both event tags (skipping the nested
+    // `ui.each` entirely); the partial rebuild below exercises the nested `ui.each` warm hits.
     rt.state.call("noop", []).expect("noop");
     rt.invalidate();
     rt.frame(0.016);
