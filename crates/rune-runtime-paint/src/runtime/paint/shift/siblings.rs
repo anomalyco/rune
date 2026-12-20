@@ -483,6 +483,15 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, sib, parent);
         sib = k.end[sib] as usize;
     }
+    if super::super::bank::ENABLED
+        && !k.swapped_from_bank
+        && !k.has_lifted
+        && k.bank.has_prev_guard()
+        && end > i
+        && merged_plan.origin_rebase_y == 0.0
+    {
+        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
+    }
     k.kept += len;
     #[cfg(any(test, feature = "test-helpers"))]
     note_shifted_sibling_bulk_copy(sib_count);

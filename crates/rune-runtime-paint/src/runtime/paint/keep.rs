@@ -176,6 +176,9 @@ impl Default for PaintRec {
     #[doc(hidden)] pub in_lifted: bool,
     /// `TreeState::has_sticky` at the previous recorded paint.
     prev_has_sticky: bool,
+    /// `TreeState::has_sticky` from the previous frame read by the current paint (before
+    /// `keep_begin` overwrites `prev_has_sticky` with the current frame's value).
+    prev_frame_has_sticky: bool,
     /// Blend space (`srgb_blend`) that the current `RuntimeCore::instances` stream was painted in.
     #[doc(hidden)] pub built_srgb_blend: Option<bool>,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
@@ -439,6 +442,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.prev_cache_spans.clear();
             k.prev_cache_overflow = true;
             k.prev_has_sticky = false;
+            k.prev_frame_has_sticky = false;
             k.prev_lifted_gen = None;
             k.prev_paint_epoch = None;
             k.cur_layer_order_gen = None;
@@ -592,6 +596,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                 k.prev_cache_spans.clear();
                 k.prev_cache_overflow = false;
             }
+            k.prev_frame_has_sticky = prev_has_sticky;
             k.prev_has_sticky = has_sticky;
             k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
             k.prev_paint_epoch = Some(cur_epoch);
@@ -794,6 +799,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             std::mem::swap(&mut k.prev_cache_spans, &mut k.cur_cache_spans);
             k.prev_cache_overflow = cur_cache_overflow;
         }
+        k.prev_frame_has_sticky = prev_has_sticky;
         k.prev_has_sticky = has_sticky;
         k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
         k.prev_paint_epoch = Some(cur_epoch);

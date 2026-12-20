@@ -56,7 +56,7 @@ fn assert_subtree_keys_match_fresh<S: 'static>(
 #[test]
 fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
     use crate::render::NO_CLIP;
-    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, InhMod, inh_keys};
+    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, InhMod, inh_base_key, inh_key_from_base, inh_keys};
 
     let inh = Inh { dy: -48.0, rigid: [0.0, -48.0], ..Inh::default() };
     let clips = (NO_CLIP, NO_CLIP);
@@ -64,6 +64,7 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
     for in_scroll in [false, true] {
         let base_cold = InhCold { in_scroll, ..InhCold::DEFAULT };
         let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, !in_scroll, clips);
+        assert_eq!(inh_base_key(&inh, &InhMod::DEFAULT, &base_cold, !in_scroll), base0);
 
         // `group_rect` transitions (including `DEFAULT_GROUP_RECT` <-> finite) keep `inh_base`.
         let hover_cold = InhCold { group_rect: [10.0, 20.0, 140.0, 60.0], ..base_cold };
@@ -100,6 +101,11 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
             inh_keys(&inh, &InhMod::DEFAULT, &InhCold { group_rect: DEFAULT_GROUP_RECT, ..base_cold }, false, clips).1,
             base0,
         );
+        let rich = InhCold { first_fade: 0.5, snap_layer: 2, growth_bottom: Some(240.0), rigid_gliding: [true, false], rigid_corr: [0.25, 0.0], ..hover_cold };
+        let rich_mod = InhMod { paint_opacity: 0.75, scale: 1.25, mark: 3, ..InhMod::DEFAULT };
+        let (rf, rb) = inh_keys(&inh, &rich_mod, &rich, false, clips);
+        assert_eq!(inh_base_key(&inh, &rich_mod, &rich, false), rb);
+        assert_eq!(inh_key_from_base(rb, [inh.dx, inh.dy, inh.rigid[0], inh.rigid[1]], [rich.scroll_dy_err, rich.scroll_rigid_err], rich.snap_shift_int, [rich.snap_steady[0], rich.snap_contain[0], 0.0, 0.0], rich.group_rect, clips.0, clips.1, rich.fade_origin, rich.paint_fade_origin), rf);
     }
 }
 
@@ -439,16 +445,10 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
 
 #[test]
 fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identically() {
-    // Part A: `has_sticky == true` fallback recomputes `inh_base` identically to `inh_keys_for`.
+    // Part A: `has_sticky == true` reuses recorded `inh_base` identically to `inh_keys_for`,
+    // including across sticky clamp (`y = 40`) and section push-off (`y = 640`) boundaries.
     fn sticky_view(_: &(), _: &mut Cx<()>) -> El {
-        let header = row()
-            .key("header")
-            .w(360.0)
-            .h(28.0)
-            .fill(rgb(0.20, 0.22, 0.28))
-            .sticky_top(0.0)
-            .child(text("Sticky Header").font(TextStyle::new(12.0, 600.0)).color(Color::WHITE));
-        let rows = col().w(360.0).children((0..24).map(|i| {
+        fn make_row(i: usize) -> El {
             row()
                 .key(format!("srow-{i}"))
                 .w(360.0)
@@ -472,13 +472,22 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
                         .child(el().size(14.0, 14.0).fill(rgb(0.8, 0.5, 0.2)))
                         .child(el().size(14.0, 14.0).fill(rgb(0.2, 0.6, 0.8))),
                 )
-        }));
+        }
+        let header = row()
+            .key("header")
+            .w(360.0)
+            .h(28.0)
+            .fill(rgb(0.20, 0.22, 0.28))
+            .sticky_top(0.0)
+            .child(text("Sticky Header").font(TextStyle::new(12.0, 600.0)).color(Color::WHITE));
+        let section = col().w(360.0).child(header).child(col().w(360.0).children((0..10).map(make_row)));
+        let tail = col().w(360.0).children((10..24).map(make_row));
         col().size(360.0, 440.0).child(
             col()
                 .key("vp")
                 .size(360.0, 440.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(col().w(360.0).child(header).child(rows)),
+                .child(col().w(360.0).child(el().size(360.0, 40.0)).child(section).child(tail)),
         )
     }
 
@@ -487,45 +496,46 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
     let mut fresh = Runtime::new((), sticky_view, (360.0, 440.0), Env::new(true, 2.0));
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-
-    for r in [&mut strict, &mut copy, &mut fresh] {
-        r.frame(0.0);
-        r.update_if(|_, tx| {
-            tx.scroll_to_instant("vp", 0.0, 240.0);
-            false
-        });
-        for _ in 0..4 {
-            r.frame(1.0 / 60.0);
-        }
-    }
+    for r in [&mut strict, &mut copy, &mut fresh] { r.frame(0.0); }
     copy.paint.keep.or_insert().force_copy = true;
     assert!(copy.tree.has_sticky, "expected tree.has_sticky");
 
-    let srow_range = subtree_range(&copy, "srow-6");
-    for (step, y) in [260.0f32, 280.0, 260.0].into_iter().enumerate() {
+    for (settle_y, key, steps) in [
+        (10.0f32, "srow-2", [20.0f32, 60.0, 20.0]),
+        (240.0, "srow-6", [260.0, 280.0, 260.0]),
+        (600.0, "srow-12", [620.0, 650.0, 620.0]),
+    ] {
         for r in [&mut strict, &mut copy, &mut fresh] {
-            r.update_if(|_, tx| {
-                tx.scroll_to_instant("vp", 0.0, y);
-                false
-            });
+            r.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, settle_y); false });
+            for _ in 0..4 { r.frame(1.0 / 60.0); }
         }
-        strict.frame(1.0 / 60.0);
-        copy.frame(1.0 / 60.0);
-        fresh.paint.keep.or_insert().off_once = true;
-        fresh.frame(1.0 / 60.0);
-
-        assert_eq!(strict.paint_keep_mismatches(), 0, "sticky step={step}: strict mismatch");
-        #[cfg(debug_assertions)]
-        {
-            let ri = node_idx_by_key(&strict, "srow-6");
-            let plan = strict.paint.keep.or_init().verify_shift[ri]
-                .expect("interior row below sticky header should shift-reuse");
-            assert_ne!(plan.flags & INNER_CLIP, 0);
-            assert_ne!(plan.flags & HAS_LAYER, 0);
+        let srow_range = subtree_range(&copy, key);
+        let pre_bases: Vec<u64> = (srow_range.0..srow_range.1).map(|idx| copy.paint.keep.or_init().shift[idx].inh_base).collect();
+        for (step, y) in steps.into_iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, y); false });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.or_insert().off_once = true;
+            fresh.frame(1.0 / 60.0);
+            let tag = format!("sticky {key} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{tag}: strict mismatch");
+            #[cfg(debug_assertions)]
+            {
+                let ri = node_idx_by_key(&strict, key);
+                let plan = strict.paint.keep.or_init().verify_shift[ri]
+                    .expect("interior row below sticky header should shift-reuse");
+                assert_ne!(plan.flags & INNER_CLIP, 0);
+                assert_ne!(plan.flags & HAS_LAYER, 0);
+            }
+            assert!(copy.paint.keep.or_init().last_kept >= srow_range.1 - srow_range.0);
+            super::tests::assert_matches_fresh(&mut copy, &mut fresh, &tag);
+            assert_subtree_keys_match_fresh(&copy, &fresh, srow_range, &tag);
+            for (off, idx) in (srow_range.0..srow_range.1).enumerate() {
+                assert_eq!(copy.paint.keep.or_init().shift[idx].inh_base, pre_bases[off], "{tag} node={idx}: inh_base changed");
+            }
         }
-        assert!(copy.paint.keep.or_init().last_kept >= srow_range.1 - srow_range.0);
-        super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("sticky step={step}"));
-        assert_subtree_keys_match_fresh(&copy, &fresh, srow_range, &format!("sticky step={step}"));
     }
 
     // Part B: settled `snap_layer != 0` with inner clip and opacity layer falls back to

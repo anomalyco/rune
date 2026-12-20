@@ -54,11 +54,10 @@ fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTa
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, m, c, is_default_cold, clips);
-    if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
+    if !has_sticky && c.snap_layer == 0 { return inh_keys(p, m, c, is_default_cold, clips); }
     let xor_mix = shift::contain::mix_growth_bottom(c.growth_bottom)
         ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr);
-    let mut base = fold_layer_snap(inh_base ^ xor_mix, pixel_snap, c.snap_layer);
+    let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky {
         base = fold_sticky_band(base, nodes, sticky_frame, i);
     }
@@ -126,7 +125,7 @@ impl InhBaseKey {
         match *cache {
             Some((k, base)) if k == key => base,
             _ => {
-                let (_, base) = inh_keys(p, pmod, pcold, is_default, clips);
+                let base = inh::inh_base_key(p, pmod, pcold, is_default);
                 let xor_mix = if has_sticky || pcold.snap_layer != 0 {
                     shift::contain::mix_growth_bottom(pcold.growth_bottom)
                         ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
@@ -142,7 +141,7 @@ impl InhBaseKey {
             shift::contain::mix_growth_bottom(pcold.growth_bottom)
                 ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
         } else { 0 };
-        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ xor_mix, pixel_snap, pcold.snap_layer);
+        let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
         (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);

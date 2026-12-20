@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
-use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, memo, text};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, memo, text};
 
 #[derive(Clone)]
 struct TabState {
@@ -506,5 +506,59 @@ fn paint_bank_incremental_stamps_reuse_unchanged_spans_and_match_oracle() {
         let k = rt.core().paint.keep.or_init();
         assert_eq!(k.bank_last_copied_stamps(), 0);
         assert_eq!(k.bank_last_recomputed_stamps(), n);
+    }
+}
+
+#[test]
+fn paint_bank_skips_capture_when_spatial_nodes_enabled_and_reuses_shifted_spans_when_off() {
+    // Non-spatial tree with `spatial_nodes_enabled() == true`: `keep_end` matches `keep_begin`
+    // and skips capturing unread `BankStamp` entries.
+    {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(true);
+        let mut rt = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), Env::new(true, 1.0));
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(true);
+        rt.frame(0.0);
+        assert!(!rt.core().paint.spatial.is_active_entries());
+        let k = rt.core().paint.keep.or_init();
+        assert_eq!((k.bank_len(), k.bank_last_copied_stamps(), k.bank_last_recomputed_stamps()), (0, 0, 0));
+        rt.update(|s, tx| { s.active = 1; tx.instant(); });
+        rt.frame(1.0 / 60.0);
+        let k = rt.core().paint.keep.or_init();
+        assert!(!k.last_swapped_from_bank());
+        assert_eq!((k.bank_len(), k.bank_last_copied_stamps(), k.bank_last_recomputed_stamps()), (0, 0, 0));
+    }
+
+    // With spatial nodes disabled, non-rebased shifted scroll copies record kept spans so
+    // incremental `BankStamp` capture reuses them (verified against `capture_all` in debug).
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(12.0, 400.0);
+        col().key("vp").size(320.0, 480.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().w(240.0).children((0..72).map(|i| {
+                col().key(format!("s-{i}")).w(240.0).h(20.0).child(text(format!("row {i}")).w(200.0).h(20.0).font(style))
+            })),
+        )
+    }
+    let mut rt = Runtime::new((), scroll_view, (320.0, 480.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let n = rt.core().tree.nodes.len();
+    rt.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, 20.0); false });
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let enabled = cfg!(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")));
+    let mut max_copied = 0usize;
+    for y in [40.0f32, 60.0, 80.0] {
+        rt.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, y); false });
+        rt.frame(1.0 / 60.0);
+        if enabled {
+            let k = rt.core().paint.keep.or_init();
+            assert_eq!(k.bank_last_copied_stamps() + k.bank_last_recomputed_stamps(), n);
+            max_copied = max_copied.max(k.bank_last_copied_stamps());
+        }
+    }
+    if enabled {
+        assert!(max_copied >= 60, "expected shifted scroll spans to reuse BankStamps, max_copied={max_copied}");
     }
 }
