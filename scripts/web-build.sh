@@ -1037,14 +1037,179 @@ validate_dual_gpu_features() {
 # and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
 # once `wasm` is cleared.
 patch_wasm_bindgen_release() {
-    local js_path=$1 dts_path=$2
+    local js_path=$1 dts_path=$2 bg_dts_path=${3:-} pre_split_wasm=${4:-} main_split_wasm=${5:-}
     [[ -f $js_path ]] || return 0
-    python3 - "$js_path" "$dts_path" <<'PY'
+    python3 - "$js_path" "$dts_path" "$bg_dts_path" "$pre_split_wasm" "$main_split_wasm" <<'PY'
 import pathlib, re, sys
 
 js_path = pathlib.Path(sys.argv[1])
-dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+bg_dts_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+pre_split_wasm = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+main_split_wasm = pathlib.Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
+strip_split = pre_split_wasm is not None or main_split_wasm is not None
 src = js_path.read_text(encoding="utf-8")
+
+KEEP_EXPORTS = frozenset({"memory", "default", "InitOutput", "releaseInstance"})
+INTERNAL_SPLIT_PREFIXES = (
+    "__rune_main_",
+    "__rune_shared_",
+    "__rune_host_",
+    "__rune_gen_",
+    "__rune_split_guard_",
+)
+INTERNAL_RUNTIME_EXPORTS = frozenset({"__indirect_function_table", "__stack_pointer"})
+INIT_OUTPUT_START_RE = re.compile(r"^\s*export\s+interface\s+InitOutput\s*\{")
+READONLY_DECL_RE = re.compile(
+    r"^\s*readonly\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s?:]+))\s*[?:]"
+)
+EXPORT_DECL_RE = re.compile(
+    r"^\s*export\s+(?:declare\s+)?(?:function|const|let|var)\s+([A-Za-z_$][\w$]*)\s*[(:<]"
+)
+
+
+def read_u32(buf: bytes, pos: int, end: int):
+    val = 0
+    shift = 0
+    for i in range(5):
+        if pos >= end:
+            return None, end
+        byte = buf[pos]
+        pos += 1
+        if i == 4 and (byte & 0xF0):
+            return None, end
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+    return None, end
+
+
+VALID_EXPORT_KINDS = frozenset((0, 1, 2, 3, 4))
+
+
+def read_wasm_exports(path):
+    if path is None or not path.is_file():
+        return None
+    data = path.read_bytes()
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        return None
+    exports = None
+    pos = 8
+    n = len(data)
+    while pos < n:
+        sec_id = data[pos]
+        pos += 1
+        sec_size, pos = read_u32(data, pos, n)
+        if sec_size is None:
+            return None
+        sec_end = pos + sec_size
+        if sec_end > n:
+            return None
+        if sec_id == 7:
+            if exports is not None:
+                return None
+            exports = set()
+            count, p = read_u32(data, pos, sec_end)
+            if count is None:
+                return None
+            for _ in range(count):
+                name_len, p = read_u32(data, p, sec_end)
+                if name_len is None or p + name_len >= sec_end:
+                    return None
+                try:
+                    name = data[p : p + name_len].decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return None
+                p += name_len
+                if data[p] not in VALID_EXPORT_KINDS:
+                    return None
+                p += 1
+                idx, p = read_u32(data, p, sec_end)
+                if idx is None:
+                    return None
+                exports.add(name)
+            if p != sec_end:
+                return None
+        pos = sec_end
+    return exports if exports is not None else set()
+
+
+def is_internal_split_name(name: str, bridge_names: set) -> bool:
+    if name in KEEP_EXPORTS:
+        return False
+    return (
+        name in bridge_names
+        or name in INTERNAL_RUNTIME_EXPORTS
+        or name.startswith(INTERNAL_SPLIT_PREFIXES)
+    )
+
+
+def scan_dts_braces(line: str, in_block_comment: bool):
+    delta = 0
+    quote = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+        i += 1
+    return delta, in_block_comment
+
+
+def strip_internal_split_dts(text: str, bridge_names: set) -> str:
+    out = []
+    init_depth = 0
+    in_block_comment = False
+    for line in text.splitlines(keepends=True):
+        was_in_block = in_block_comment
+        delta, in_block_comment = scan_dts_braces(line, in_block_comment)
+        if init_depth == 0:
+            if not was_in_block and INIT_OUTPUT_START_RE.match(line):
+                init_depth = max(0, delta)
+                out.append(line)
+                continue
+            if not was_in_block:
+                m = EXPORT_DECL_RE.match(line)
+                if m and is_internal_split_name(m.group(1), bridge_names):
+                    continue
+            out.append(line)
+            continue
+        prev_depth = init_depth
+        init_depth = max(0, init_depth + delta)
+        if not was_in_block and prev_depth == 1:
+            m = READONLY_DECL_RE.match(line)
+            if m:
+                name = next(g for g in m.groups() if g is not None)
+                if is_internal_split_name(name, bridge_names):
+                    continue
+        out.append(line)
+    return "".join(out)
 
 RELEASE_VAR_RE = re.compile(
     r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
@@ -1172,13 +1337,28 @@ if "export function releaseInstance(" not in src:
     src += snippet
     js_path.write_text(src, encoding="utf-8")
 
+bridge_names = set()
+if strip_split:
+    pre_exports = read_wasm_exports(pre_split_wasm)
+    main_exports = read_wasm_exports(main_split_wasm)
+    if pre_exports is not None and main_exports is not None:
+        bridge_names = (main_exports - pre_exports) - KEEP_EXPORTS
+
 if dts_path is not None and dts_path.is_file():
-    dts = dts_path.read_text(encoding="utf-8")
+    orig_dts = dts_path.read_text(encoding="utf-8")
+    dts = strip_internal_split_dts(orig_dts, bridge_names) if strip_split else orig_dts
     if "export function releaseInstance(" not in dts:
         if dts and not dts.endswith("\n"):
             dts += "\n"
         dts += "export function releaseInstance(): void;\n"
+    if dts != orig_dts:
         dts_path.write_text(dts, encoding="utf-8")
+
+if strip_split and bg_dts_path is not None and bg_dts_path.is_file():
+    orig_bg = bg_dts_path.read_text(encoding="utf-8")
+    bg = strip_internal_split_dts(orig_bg, bridge_names)
+    if bg != orig_bg:
+        bg_dts_path.write_text(bg, encoding="utf-8")
 PY
 }
 
@@ -2003,7 +2183,7 @@ PY
     local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
-    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" "$bindgen_dir/${out_name}_bg.wasm.d.ts" "$artifact" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if $run_esbuild; then
         minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     fi

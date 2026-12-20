@@ -156,7 +156,9 @@ pub(crate) fn plan_cross_module_exports(
     let (mut main_func_names, mut main_global_names) = (BTreeMap::new(), BTreeMap::new());
 
     for exp in &module.exports {
-        if exp.kind == ExternalKind::Func && split_func_set.contains(exp.index) {
+        if (exp.kind == ExternalKind::Func && split_func_set.contains(exp.index))
+            || (exp.kind == ExternalKind::Global && exp.name.starts_with("__rune_split_guard_"))
+        {
             continue;
         }
         let target = match exp.kind {
@@ -169,7 +171,7 @@ pub(crate) fn plan_cross_module_exports(
         if used_main.insert(exp.name.clone()) {
             // Do not pre-seed `main_func_names` from `module.exports`: `wasm-bindgen`'s
             // `unexport_intrinsics` deletes/rewrites exports such as `__wbindgen_free`, so chunks
-            // always bind dedicated `__rune_main_*` / `__rune_gen_*` exports instead.
+            // always bind dedicated `_m*` / `__rune_main_fn_*` / `__rune_gen_*` exports instead.
             if let PlannedExportTarget::Global(i) = target {
                 main_global_names.entry(i).or_insert_with(|| exp.name.clone());
             }
@@ -208,7 +210,7 @@ pub(crate) fn plan_cross_module_exports(
         main_func_names.insert(f, name.clone());
         main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
     }
-    for f in &main_needed_funcs {
+    for f in sorted_by_symbol(&main_needed_funcs, &module.func_names) {
         if let std::collections::btree_map::Entry::Vacant(e) = main_func_names.entry(f) {
             if wbg.generic_import_shims.contains(f) {
                 let name = unique_export_name(&format!("__rune_gen_{f}"), &mut used_main);
@@ -225,19 +227,19 @@ pub(crate) fn plan_cross_module_exports(
             let base = module
                 .func_names
                 .get(&f)
-                .map(|s| format!("__rune_main_{s}"))
+                .map(|s| compact_export_name("_m", s))
                 .unwrap_or_else(|| format!("__rune_main_fn_{f}"));
             let name = unique_export_name(&base, &mut used_main);
             e.insert(name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
         }
     }
-    for g in &main_needed_globals {
+    for g in sorted_by_symbol(&main_needed_globals, &module.global_names) {
         if let std::collections::btree_map::Entry::Vacant(e) = main_global_names.entry(g) {
             let base = module
                 .global_names
                 .get(&g)
-                .cloned()
+                .map(|s| compact_export_name("_g", s))
                 .unwrap_or_else(|| format!("__rune_main_global_{g}"));
             let name = unique_export_name(&base, &mut used_main);
             e.insert(name.clone());
@@ -248,11 +250,11 @@ pub(crate) fn plan_cross_module_exports(
 
     let (mut used_shared, mut shared_func_names, mut shared_exports) =
         (BTreeSet::new(), BTreeMap::new(), Vec::new());
-    for f in &shared_needed_funcs {
+    for f in sorted_by_symbol(&shared_needed_funcs, &module.func_names) {
         let base = module
             .func_names
             .get(&f)
-            .map(|s| format!("__rune_shared_{s}"))
+            .map(|s| compact_export_name("_s", s))
             .unwrap_or_else(|| format!("__rune_shared_fn_{f}"));
         let name = unique_export_name(&base, &mut used_shared);
         shared_func_names.insert(f, name.clone());
@@ -680,7 +682,36 @@ fn collect_chunk_manifest_imports(
     out
 }
 
-fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> String {
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Returns a deterministic, CDN-cache-stable `<prefix><8 base-62 chars>` bridge export name
+/// derived from the 64-bit FNV-1a hash of `symbol`.
+pub(crate) fn compact_export_name(prefix: &str, symbol: &str) -> String {
+    let mut hash = FNV1A_64_OFFSET;
+    for &byte in symbol.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    let mut out = String::with_capacity(prefix.len() + 8);
+    out.push_str(prefix);
+    for _ in 0..8 {
+        out.push(char::from(BASE62[(hash % 62) as usize]));
+        hash /= 62;
+    }
+    out
+}
+
+fn sorted_by_symbol(ids: &DenseBitSet, names: &BTreeMap<u32, String>) -> Vec<u32> {
+    let mut out: Vec<u32> = ids.iter().collect();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| {
+        (names.get(a).map(String::as_str), *a) < (names.get(b).map(String::as_str), *b)
+    });
+    out
+}
+
+pub(crate) fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();
     }
