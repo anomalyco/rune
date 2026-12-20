@@ -80,7 +80,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTrimMemory", c"(I)V", native_trim_memory as *const () as *mut c_void),
             jni_method(c"nativeClockChanged", c"(I)V", super::native_clock_changed as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
-            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
+            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
             jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
@@ -112,13 +112,24 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
     })
 }
 
-pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
-    HOST.with(|slot| {
+pub(crate) fn deliver_file_pick_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    answer: PickAnswer,
+) {
+    let delivered = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        let Some(host) = borrow.as_mut() else { return };
+        let Some(host) = borrow.as_mut() else { return false };
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return false;
+        }
         host.stack.deliver_file_pick(id, answer, &host.bridge);
+        true
     });
-    let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    if delivered {
+        let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_user_presence_from_jni(

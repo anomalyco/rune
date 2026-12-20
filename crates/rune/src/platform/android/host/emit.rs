@@ -707,7 +707,7 @@ pub(super) fn dispatch_with_target(
     for (bridge, req) in pending_picks {
         let id = req.id;
         if let Err(err) = document::start_pick(env, &bridge, &req) {
-            deliver_file_pick_from_jni(env, id, PickAnswer::Error(err));
+            deliver_file_pick_from_jni(env, ptr::null_mut(), id, PickAnswer::Error(err));
         }
     }
     for (bridge, req) in pending_presences {

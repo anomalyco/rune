@@ -13,19 +13,60 @@ use crate::file_dialog::filter::{FilterPattern, parse_filter_pattern};
 mod filter;
 #[cfg(target_arch = "wasm32")]
 use filter::{FilterPattern, parse_filter_pattern};
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+
 use crate::file_dialog::{
     DialogAnswer, FileDialogError, FileDialogKind, FileDialogOptions, FileHandle,
-    FileHandleProvider,
+    FileHandleProvider, PhotoFilter, PhotoRepresentation,
 };
 use crate::runtime::RuntimeCore;
 
-/// Which Android Storage Access Framework intent `RuneView` should launch.
+use super::incoming_share::{sanitize_mime, sanitize_shared_uri};
+
+/// Base `Activity.startActivityForResult` request code for Android photo pickers (`0x5260..=0x5267`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REQUEST_CODE_PHOTO_PICK: i32 = 0x5260;
+
+/// Number of rotating request-code slots reserved for Android photo pickers.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const REQUEST_CODE_PHOTO_PICK_COUNT: i32 = 8;
+
+/// Which Android picker intent `RuneView` should launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PickAction {
     /// `Intent.ACTION_OPEN_DOCUMENT` (single or multi-select).
     Open { multiple: bool },
     /// `Intent.ACTION_CREATE_DOCUMENT` with an optional suggested file name (`Intent.EXTRA_TITLE`).
     Create { file_name: String },
+    /// System photo library picker (`ACTION_PICK_IMAGES`, falling back to `ACTION_OPEN_DOCUMENT`).
+    Photos {
+        filter: PhotoFilter,
+        selection_limit: Option<NonZeroUsize>,
+        #[allow(dead_code)]
+        representation: PhotoRepresentation,
+    },
+}
+
+/// JNI integer encoding for `RuneView.startPhotoPick` matching `RunePhotoPickerState.kt`.
+pub(crate) const fn photo_filter_code(filter: PhotoFilter) -> i32 {
+    match filter {
+        PhotoFilter::Images => 0,
+        PhotoFilter::Videos => 1,
+        PhotoFilter::ImagesAndVideos => 2,
+    }
+}
+
+/// JNI integer encoding for `PhotoPickerOptions::selection_limit` (`0` = unlimited, `1` = single,
+/// `n >= 2` = up to `n`).
+pub(crate) const fn photo_selection_limit_code(limit: Option<NonZeroUsize>) -> i32 {
+    match limit {
+        None => 0,
+        Some(n) => {
+            let v = n.get();
+            if v > i32::MAX as usize { i32::MAX } else { v as i32 }
+        }
+    }
 }
 
 /// A handle-based file dialog converted into parameters for `dev.rune.RuneView.startDocumentPick`.
@@ -52,10 +93,21 @@ pub(crate) enum PickStep {
 }
 
 /// One picked document reported back by `RuneView`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PickedDocument {
     pub(crate) uri: String,
     pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) size: Option<u64>,
+}
+
+/// Provider parameters passed to `make_provider` when wrapping a picked document in [`FileHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PickProviderSpec {
+    pub(crate) uri: String,
+    pub(crate) read_only: bool,
+    pub(crate) mime: Option<String>,
+    pub(crate) size: Option<u64>,
 }
 
 /// Raw outcome reported back by `RuneView` for a pending `PickRequest`.
@@ -76,9 +128,17 @@ const ERR_PATH_UNSUPPORTED: &str =
 /// Claims the next pending file dialog from `rt`, refusing path-based and folder dialogs and
 /// translating handle-based open/save dialogs into a [`PickRequest`].
 pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
-    if let Some((id, _)) = rt.take_photo_picker() {
-        rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
-        return PickStep::Refused;
+    if let Some((id, options)) = rt.take_photo_picker() {
+        return PickStep::Start(PickRequest {
+            id,
+            action: PickAction::Photos {
+                filter: options.filter,
+                selection_limit: options.selection_limit,
+                representation: options.representation,
+            },
+            mime_type: String::new(),
+            extra_mime_types: Vec::new(),
+        });
     }
     let Some((kind, _)) = rt.file_dialog() else {
         return PickStep::None;
@@ -104,31 +164,73 @@ pub(crate) fn take_pick(rt: &mut RuntimeCore) -> PickStep {
     PickStep::Start(build_request(id, kind, multiple, &options))
 }
 
+fn sanitize_photo_uri(raw: &str) -> Option<String> {
+    let clean = sanitize_shared_uri(raw)?;
+    let authority = clean.get(10..)?.split(['/', '?', '#']).next().unwrap_or("");
+    (!authority.is_empty()).then_some(clean)
+}
+
 /// Delivers a picker outcome back to `rt`, wrapping each picked URI in a [`FileHandle`] backed by
-/// `make_provider`.
+/// `make_provider`. Ignores stale answers whose `id` does not match the currently pending dialog.
 pub(crate) fn deliver_pick<P: FileHandleProvider + 'static>(
     rt: &mut RuntimeCore,
     id: u64,
     answer: PickAnswer,
-    make_provider: impl Fn(String) -> P,
+    make_provider: impl Fn(PickProviderSpec) -> P,
 ) {
+    let Some(pending) = rt.host.file_dialog.pending().filter(|p| p.id == id) else {
+        return;
+    };
+    let photo_limit = pending.photos.as_ref().map(|opts| opts.selection_limit);
+    let is_photo = photo_limit.is_some();
+    let max_items = photo_limit.flatten().map(NonZeroUsize::get);
+
     let outcome = match answer {
         PickAnswer::Cancelled => Ok(DialogAnswer::Handles(None)),
         PickAnswer::Error(msg) => Err(FileDialogError(msg)),
-        PickAnswer::Picked(docs) if docs.is_empty() => Ok(DialogAnswer::Handles(None)),
         PickAnswer::Picked(docs) => {
-            let handles = docs
-                .into_iter()
-                .map(|doc| {
-                    let name = if doc.name.is_empty() {
-                        fallback_display_name(&doc.uri)
-                    } else {
-                        doc.name
+            let mut handles = Vec::new();
+            let mut seen_uris = HashSet::new();
+            for doc in docs {
+                if let Some(limit) = max_items
+                    && handles.len() >= limit
+                {
+                    break;
+                }
+                let uri = if is_photo {
+                    let Some(clean) = sanitize_photo_uri(&doc.uri) else {
+                        continue;
                     };
-                    FileHandle::from_provider(name, make_provider(doc.uri))
-                })
-                .collect();
-            Ok(DialogAnswer::Handles(Some(handles)))
+                    if !seen_uris.insert(clean.clone()) {
+                        continue;
+                    }
+                    clean
+                } else {
+                    doc.uri
+                };
+                let name = if doc.name.is_empty() {
+                    fallback_display_name(&uri)
+                } else {
+                    doc.name
+                };
+                let mime = sanitize_mime(&doc.mime).or_else(|| {
+                    if !is_photo {
+                        return None;
+                    }
+                    let (_, ext) = name.rsplit_once('.')?;
+                    if ext.is_empty() {
+                        return None;
+                    }
+                    extension_to_mime(ext).map(str::to_owned)
+                });
+                let spec = PickProviderSpec { uri, read_only: is_photo, mime, size: doc.size };
+                handles.push(FileHandle::from_provider(name, make_provider(spec)));
+            }
+            if handles.is_empty() {
+                Ok(DialogAnswer::Handles(None))
+            } else {
+                Ok(DialogAnswer::Handles(Some(handles)))
+            }
         }
     };
     rt.answer_file_dialog(id, outcome);
