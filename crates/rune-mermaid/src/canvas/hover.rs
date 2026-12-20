@@ -13,6 +13,7 @@ use rune::{Color, LineCap, Shape};
 
 use super::parts::{Kind, Part};
 use super::{Canvas, Op, dist, lerp, rounded_rect};
+use crate::layout::layered::Csr;
 
 pub(crate) use super::model::{Hover, Spot};
 
@@ -187,18 +188,18 @@ impl Canvas {
                 });
             }
         }
-        let mut by_node: Vec<Vec<usize>> = vec![Vec::new(); self.regions.len()];
-        for (ti, t) in self.traces.iter().enumerate() {
-            if let Some(list) = by_node.get_mut(t.ends.0) {
-                list.push(ti);
+        let regions = self.regions.len();
+        let by_node: Csr<usize> = Csr::build(regions, |w| {
+            for (ti, t) in self.traces.iter().enumerate() {
+                if t.ends.0 < regions {
+                    w.push(t.ends.0, ti);
+                }
+                if t.ends.1 != t.ends.0 && t.ends.1 < regions {
+                    w.push(t.ends.1, ti);
+                }
             }
-            if t.ends.1 != t.ends.0
-                && let Some(list) = by_node.get_mut(t.ends.1)
-            {
-                list.push(ti);
-            }
-        }
-        for v in (0..self.regions.len()).filter(|&v| drawn(v)) {
+        });
+        for v in (0..regions).filter(|&v| drawn(v)) {
             let trace_indices = &by_node[v];
             if trace_indices.is_empty() {
                 continue;

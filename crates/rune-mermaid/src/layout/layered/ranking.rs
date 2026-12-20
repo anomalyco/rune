@@ -1,6 +1,6 @@
 //! Break cycles, assign ranks, and split long edges into chains of dummy nodes.
 
-use super::{Graph, Kind, LNode, MAX_DUMMIES, MAX_MINLEN, Memo, cluster_chain};
+use super::{Csr, Graph, Kind, LNode, MAX_DUMMIES, MAX_MINLEN, Memo, cluster_chain};
 
 pub(super) struct Ranked {
     pub(super) nodes: Vec<LNode>,
@@ -12,19 +12,22 @@ pub(super) struct Ranked {
 pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Option<Ranked> {
     let n = g.sizes.len();
     // 1. Break cycles: edges back to a node on the DFS stack are reversed.
-    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, e) in g.edges.iter().enumerate() {
-        if e.from != e.to {
-            out[e.from].push(i);
+    let mut out: Csr<usize> = Csr::build(n, |w| {
+        for (i, e) in g.edges.iter().enumerate() {
+            if e.from != e.to {
+                w.push(e.from, i);
+            }
         }
-    }
+    });
     let mut reversed = vec![false; g.edges.len()];
     let mut state = vec![0u8; n];
+    let mut stack = Vec::new();
     for root in 0..n {
         if state[root] != 0 {
             continue;
         }
-        let mut stack = vec![(root, 0usize)];
+        stack.clear();
+        stack.push((root, 0usize));
         state[root] = 1;
         while let Some((v, k)) = stack.last_mut() {
             let v = *v;
@@ -53,15 +56,18 @@ pub(super) fn build(g: &Graph, chains: &[Vec<usize>], held: Option<&Memo>) -> Op
 
     // 2. Ranks, doubled: every edge spans at least two, so its label has a rank to itself.
     let span = |i: usize| 2 * g.edges[i].minlen.clamp(1, MAX_MINLEN);
-    let mut indeg = vec![0usize; n];
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &i in &live {
-        let (a, b) = ends(i);
-        indeg[b] += 1;
-        succ[a].push(i);
-        pred[b].push(i);
-    }
+    out.rebuild(n, |w| {
+        for &i in &live {
+            w.push(ends(i).0, i);
+        }
+    });
+    let succ = out;
+    let pred: Csr<usize> = Csr::build(n, |w| {
+        for &i in &live {
+            w.push(ends(i).1, i);
+        }
+    });
+    let mut indeg: Vec<usize> = (0..n).map(|v| pred[v].len()).collect();
     let mut in_topo = vec![false; n];
     let mut topo = Vec::with_capacity(n);
     let mut ready: Vec<usize> = (0..n).filter(|&v| indeg[v] == 0).rev().collect();
@@ -157,7 +163,7 @@ fn lift_into_clusters(
     chains: &[Vec<usize>],
     live: &[usize],
     ends: &dyn Fn(usize) -> (usize, usize),
-    pred: &[Vec<usize>],
+    pred: &Csr<usize>,
     topo: &[usize],
     span: &dyn Fn(usize) -> usize,
     rank: &mut [usize],
