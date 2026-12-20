@@ -304,7 +304,14 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
             {
                 return (x.clamp(0.0, 1.0), 1.0);
             }
-            let x = x.clamp(stops[0][0], stops[stops.len() - 1][0]);
+            let first = stops[0];
+            let last = stops[stops.len() - 1];
+            if x < first[0] {
+                return (first[1], 0.0);
+            }
+            if x > last[0] {
+                return (last[1], 0.0);
+            }
             let i = stops.partition_point(|s| s[0] <= x).clamp(1, stops.len() - 1);
             let [x0, y0] = stops[i - 1];
             let [x1, y1] = stops[i];
@@ -432,6 +439,46 @@ mod tests {
         assert!((e.eval(0.25) - 0.4).abs() < 1e-6);
         assert!((e.eval(0.75) - 0.9).abs() < 1e-6);
         assert_eq!(e.eval_with_slope(0.25).1, 1.6);
+    }
+
+    #[test]
+    fn piecewise_clamped_flat_segments_have_zero_slope() {
+        let e = Easing::Piecewise(&[[0.25, 0.0], [0.75, 1.0]]);
+
+        // Strictly before the first stop: constant position, zero slope.
+        for x in [f32::NEG_INFINITY, -0.5, 0.0, 0.125] {
+            assert_eq!(e.eval_with_slope(x), (0.0, 0.0), "leading clamped x={x}");
+        }
+
+        // Within [first_x, last_x]: existing interpolation and slope preserved.
+        assert_eq!(e.eval_with_slope(0.25), (0.0, 2.0));
+        assert_eq!(e.eval_with_slope(0.5), (0.5, 2.0));
+        assert_eq!(e.eval_with_slope(0.75), (1.0, 2.0));
+
+        // Strictly after the last stop: constant position, zero slope.
+        for x in [0.875, 1.0, 1.5, f32::INFINITY] {
+            assert_eq!(e.eval_with_slope(x), (1.0, 0.0), "trailing clamped x={x}");
+        }
+
+        // Standard [0, 1] table preserves endpoint slopes at 0 and 1, with zero slope outside.
+        let unit = Easing::Piecewise(&[[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]]);
+        assert_eq!(unit.eval_with_slope(0.0), (0.0, 1.5));
+        assert_eq!(unit.eval_with_slope(1.0), (1.0, 0.5));
+        assert_eq!(unit.eval_with_slope(-0.25), (0.0, 0.0));
+        assert_eq!(unit.eval_with_slope(1.25), (1.0, 0.0));
+
+        // Leading vertical jump at first stop holds the pre-jump value before first_x.
+        let lead_jump = Easing::Piecewise(&[[0.25, 0.0], [0.25, 0.5], [0.5, 0.5], [0.75, 1.0]]);
+        assert_eq!(lead_jump.eval_with_slope(0.125), (0.0, 0.0));
+        assert_eq!(lead_jump.flat_segment_end(0.125), Some(f64::from(0.25f32)));
+        assert_eq!(lead_jump.eval_with_slope(0.25), (0.5, 0.0));
+        assert_eq!(lead_jump.flat_segment_end(0.25), Some(f64::from(0.5f32)));
+
+        // Tween layer inherits zero velocity during clamped flat spans.
+        let layer = crate::layer::Layer::tween(1.0, e, 0.0, -100.0, 0.0);
+        assert_eq!(layer.sample(0.125), (-100.0, 0.0));
+        assert_eq!(layer.sample(0.5), (-50.0, 200.0));
+        assert_eq!(layer.sample(0.875), (0.0, 0.0));
     }
 
     #[test]
