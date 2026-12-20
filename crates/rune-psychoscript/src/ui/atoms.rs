@@ -37,6 +37,8 @@ atoms! {
     Raise = "raise", Cols = "cols", Aspect = "aspect", Enter = "enter", Exit = "exit",
     Layout = "layout", DragAxis = "dragAxis", PressOffset = "pressOffset", Bounce = "bounce",
     Loop = "loop", Gradient = "gradient", Angle = "angle", Radial = "radial", Cx = "cx", Cy = "cy",
+    Text = "text", Bold = "bold", Italic = "italic", Underline = "underline", Strike = "strike",
+    Href = "href",
 }
 
 const _: () = assert!(NAMES.len() <= u8::MAX as usize);
@@ -48,6 +50,15 @@ impl Atom {
     #[inline]
     pub(crate) const fn as_str(self) -> &'static str {
         NAMES[self as usize].0
+    }
+
+    /// Whether this [`Atom`] is valid only on `ui.rich` segment objects.
+    #[inline]
+    pub(crate) const fn is_rich_only(self) -> bool {
+        matches!(
+            self,
+            Self::Text | Self::Bold | Self::Italic | Self::Underline | Self::Strike | Self::Href
+        )
     }
 }
 

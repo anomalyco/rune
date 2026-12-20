@@ -6,8 +6,8 @@ use rune::{Color, El, Link, Span};
 
 use super::Env;
 use super::nodes::{Layers, build_rich, is_props_obj};
-use super::props::{self, Value};
-use super::values::{format_num, name, positive, weight as parse_weight};
+use super::props::{self, Atom, Value};
+use super::values::{name, positive, weight as parse_weight};
 
 /// A styled range waiting for the node's final text colour (for `underline: true`).
 struct PendingSpan {
@@ -46,21 +46,27 @@ pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
     build_rich(ctx, items, layers).map_err(|msg| ctx.error(&msg))
 }
 
+const MAX_PREALLOC_SEGMENTS: usize = 256;
+
 /// Reads the segment array `arr` into a [`Rich`] payload.
 pub(crate) fn read_segments(
     ctx: &HostCtx<'_>,
     arr: Val,
     env: &Env,
 ) -> Result<(String, Rich), String> {
-    let mut content = String::new();
-    let mut spans = Vec::new();
-    let mut strikes = Vec::new();
-    let mut links = Vec::new();
     const MAX_SEGMENTS: usize = 100_000;
     let len = ctx.array_len(arr).unwrap_or(0);
     if len > MAX_SEGMENTS {
         return Err(too_many_segments_err(len, MAX_SEGMENTS));
     }
+    let mut content = if len > 1 {
+        String::with_capacity(len.min(MAX_PREALLOC_SEGMENTS) * 16)
+    } else {
+        String::new()
+    };
+    let mut spans = Vec::new();
+    let mut strikes = Vec::new();
+    let mut links = Vec::new();
     for i in 0..len {
         let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
         if item.is_nullish() || item.as_bool() == Some(false) {
@@ -71,6 +77,7 @@ pub(crate) fn read_segments(
                 ctx,
                 item,
                 i,
+                len - i,
                 env,
                 &mut content,
                 &mut spans,
@@ -140,13 +147,15 @@ fn read_segment(
     ctx: &HostCtx<'_>,
     seg: Val,
     i: usize,
+    remaining: usize,
     env: &Env,
     content: &mut String,
     spans: &mut Vec<PendingSpan>,
     strikes: &mut Vec<(usize, usize, Option<Color>)>,
     links: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), String> {
-    let mut text: Option<String> = None;
+    let saved_len = content.len();
+    let mut has_text = false;
     let mut color: Option<Color> = None;
     let mut bold = false;
     let mut weight: Option<f32> = None;
@@ -159,23 +168,31 @@ fn read_segment(
     let mut href: Option<String> = None;
     let mut err: Option<String> = None;
 
-    ctx.obj_for_each(seg, |key, val| {
+    ctx.obj_for_each_ui_prop(seg, |atom, key, val| {
         if err.is_some() {
             return;
         }
-        let res = props::with_value(ctx, val, |v| match key {
-            "text" => match v {
+        let res = props::with_value(ctx, val, |v| match atom {
+            Some(Atom::Text) => match v {
                 Value::Str(s) => {
-                    text = Some(s.to_owned());
+                    if has_text {
+                        content.truncate(saved_len);
+                    }
+                    content.push_str(s);
+                    has_text = true;
                     Ok(())
                 }
                 Value::Num(n) => {
-                    text = Some(format_num(n));
+                    if has_text {
+                        content.truncate(saved_len);
+                    }
+                    props::push_num(content, n);
+                    has_text = true;
                     Ok(())
                 }
                 other => Err(segment_type_error(i, "text must be a string", other)),
             },
-            "color" => match v {
+            Some(Atom::Color) => match v {
                 Value::Nil => Ok(()),
                 Value::Str(s) => env.resolve(s).map(|c| color = Some(c)),
                 other => Err(segment_type_error(
@@ -184,7 +201,7 @@ fn read_segment(
                     other,
                 )),
             },
-            "bold" => match v {
+            Some(Atom::Bold) => match v {
                 Value::Bool(b) => {
                     bold = b;
                     Ok(())
@@ -192,13 +209,13 @@ fn read_segment(
                 Value::Nil => Ok(()),
                 other => Err(segment_type_error(i, "bold must be a boolean", other)),
             },
-            "weight" => match v {
+            Some(Atom::Weight) => match v {
                 Value::Nil => Ok(()),
                 other => parse_weight(env.weights, other)
                     .map(|w| weight = Some(w))
                     .map_err(|e| segment_err(i, &e)),
             },
-            "italic" => match v {
+            Some(Atom::Italic) => match v {
                 Value::Bool(b) => {
                     italic = b;
                     Ok(())
@@ -206,7 +223,7 @@ fn read_segment(
                 Value::Nil => Ok(()),
                 other => Err(segment_type_error(i, "italic must be a boolean", other)),
             },
-            "mono" => match v {
+            Some(Atom::Mono) => match v {
                 Value::Bool(b) => {
                     mono = b;
                     Ok(())
@@ -214,13 +231,13 @@ fn read_segment(
                 Value::Nil => Ok(()),
                 other => Err(segment_type_error(i, "mono must be a boolean", other)),
             },
-            "size" => match v {
+            Some(Atom::Size) => match v {
                 Value::Nil => Ok(()),
                 other => positive("size", other)
                     .map(|n| size = Some(n))
                     .map_err(|e| segment_err(i, &e)),
             },
-            "underline" => match v {
+            Some(Atom::Underline) => match v {
                 Value::Bool(true) => {
                     default_underline = true;
                     underline = None;
@@ -233,7 +250,7 @@ fn read_segment(
                 }),
                 other => Err(segment_type_error(i, "underline must be a boolean or color", other)),
             },
-            "strike" => match v {
+            Some(Atom::Strike) => match v {
                 Value::Bool(true) => {
                     strike = Some(None);
                     Ok(())
@@ -242,7 +259,7 @@ fn read_segment(
                 Value::Str(s) => env.resolve(s).map(|c| strike = Some(Some(c))),
                 other => Err(segment_type_error(i, "strike must be a boolean or color", other)),
             },
-            "href" => match v {
+            Some(Atom::Href) => match v {
                 Value::Nil => Ok(()),
                 Value::Str(s) if !s.is_empty() => {
                     href = Some(s.to_owned());
@@ -251,7 +268,7 @@ fn read_segment(
                 Value::Str(_) => Err(segment_err(i, "href must be a non-empty string")),
                 other => Err(segment_type_error(i, "href must be a string", other)),
             },
-            unknown => super::unknown_prop(env, Some("rich"), unknown),
+            _ => super::unknown_prop(env, Some("rich"), key),
         });
         if let Err(e) = res {
             err = Some(e);
@@ -259,12 +276,14 @@ fn read_segment(
     });
 
     if let Some(e) = err {
+        content.truncate(saved_len);
         return Err(e);
     }
+    if !has_text {
+        return Err(segment_err(i, "needs a text string"));
+    }
 
-    let seg_text = text.ok_or_else(|| segment_err(i, "needs a text string"))?;
-    let start = content.len();
-    content.push_str(&seg_text);
+    let start = saved_len;
     let end = content.len();
     if start < end {
         let final_weight = weight.or(bold.then_some(env.weights[3]));
@@ -283,6 +302,9 @@ fn read_segment(
             span.mono = mono;
             span.size = size;
             span.underline = underline;
+            if spans.is_empty() {
+                spans.reserve(remaining.min(MAX_PREALLOC_SEGMENTS));
+            }
             spans.push(PendingSpan {
                 span,
                 default_underline,

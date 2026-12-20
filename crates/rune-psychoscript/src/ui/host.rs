@@ -717,7 +717,7 @@ impl Apply<'_> {
                 | Atom::OnLink
                 | Atom::OnScroll,
             ) => self.check_unknown(name, own),
-            Some(atom) if !own => {
+            Some(atom) if !own && !atom.is_rich_only() => {
                 if let Some(r) = raw
                     && is_complex_atom(atom)
                 {
@@ -744,8 +744,7 @@ impl Apply<'_> {
                 };
                 self.props.decode(self.el, atom, val, self.env, false)
             }
-            None => self.check_unknown(name, own),
-            _ => Ok(()),
+            _ => self.check_unknown(name, own),
         }
     }
 
