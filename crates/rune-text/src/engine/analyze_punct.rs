@@ -14,19 +14,20 @@ use super::{
     ASCII_WB, Analysis, Analyzer, CharInfo, F_CONTRIBUTES, F_GRAPHEME_START, F_L1_RESETTABLE,
     F_L1_X9_TRANSPARENT, F_SOFT_WRAP, F_WORD_BOUNDARY, LATIN_ASCII_INFO, LineBreakConfig,
     LineBreakStrictness, UnicodeScript, WB_ALETTER, WB_CR, WB_EXTENDNUMLET, WB_LF, WB_MIDLETTER,
-    WB_MIDNUM, WB_MIDNUMLET, WB_OTHER, WB_SINGLE_QUOTE, WB_WSEGSPACE, ascii_base_info,
-    ascii_is_word_boundary, line_break_options,
+    WB_MIDNUM, WB_MIDNUMLET, WB_NUMERIC, WB_OTHER, WB_SINGLE_QUOTE, WB_WSEGSPACE, ascii_base_info,
+    ascii_is_word_boundary, compute_ascii_base_info, line_break_options,
 };
 
 struct AsciiBreakTable {
     row_of: [u8; 95],
-    rows: [u128; 5],
+    rows: [[u64; 2]; 5],
 }
 
 static ASCII_BREAK_TABLE: AsciiBreakTable = {
     let mut row_of = [0_u8; 95];
-    let mut rows = [0_u128; 5];
-    rows[0] = ((1_u128 << 94) - 1) << 0x21; // `' '` breaks before `0x21..=0x7E`, not `' '`.
+    let mut rows = [[0_u64; 2]; 5];
+    let space_row = ((1_u128 << 94) - 1) << 0x21; // `' '` breaks before `0x21..=0x7E`, not `' '`.
+    rows[0] = [space_row as u64, (space_row >> 64) as u64];
     let mut len = 1_usize;
     let mut b = 0x21_u8;
     while b <= 0x7E {
@@ -40,13 +41,14 @@ static ASCII_BREAK_TABLE: AsciiBreakTable = {
             }
             a += 1;
         }
+        let pair = [row as u64, (row >> 64) as u64];
         let mut idx = 0_usize;
-        while idx < len && rows[idx] != row {
+        while idx < len && (rows[idx][0] != pair[0] || rows[idx][1] != pair[1]) {
             idx += 1;
         }
         if idx == len {
             assert!(len < rows.len(), "AsciiBreakTable row overflow");
-            rows[len] = row;
+            rows[len] = pair;
             len += 1;
         }
         row_of[(b - 0x20) as usize] = idx as u8;
@@ -66,7 +68,143 @@ pub(super) fn chromium_break_override_ascii(pp_alnum: bool, before: u8, after: u
     }
     let row = ASCII_BREAK_TABLE.rows
         [usize::from(ASCII_BREAK_TABLE.row_of[usize::from(before - 0x20)])];
-    (row & (1_u128 << after)) != 0
+    (row[usize::from((after >> 6) & 1)] & (1_u64 << (after & 63))) != 0
+}
+
+pub(super) const WB_ASCII_COUNT: usize = 11;
+
+/// `0` = never breaks, `1` = always breaks, `2` = breaks iff `pp_wb != cur_wb`,
+/// `3` = breaks iff `next_wb != p_wb`.
+pub(super) const ASCII_PAIR_WB: [[u8; WB_ASCII_COUNT]; WB_ASCII_COUNT] = {
+    const REPS: [u8; 3] = [WB_OTHER, WB_ALETTER, WB_NUMERIC];
+    let mut t = [[1_u8; WB_ASCII_COUNT]; WB_ASCII_COUNT];
+    let mut p = 0_usize;
+    while p < WB_ASCII_COUNT {
+        let mut c = 0_usize;
+        while c < WB_ASCII_COUNT {
+            let (mut saw_t, mut saw_f, mut dep_pp, mut dep_n) = (false, false, false, false);
+            let mut i = 0_usize;
+            while i < REPS.len() {
+                let mut j = 0_usize;
+                while j < REPS.len() {
+                    let v = ascii_is_word_boundary(REPS[i], p as u8, c as u8, REPS[j]);
+                    saw_t |= v;
+                    saw_f |= !v;
+                    dep_pp |= v != ascii_is_word_boundary(WB_OTHER, p as u8, c as u8, REPS[j]);
+                    dep_n |= v != ascii_is_word_boundary(REPS[i], p as u8, c as u8, WB_OTHER);
+                    j += 1;
+                }
+                i += 1;
+            }
+            t[p][c] = if !saw_f { 1 } else if !saw_t { 0 } else if dep_pp && !dep_n { 2 } else {
+                assert!(dep_n && !dep_pp, "ASCII_PAIR_WB entry depends on both neighbors");
+                3
+            };
+            c += 1;
+        }
+        p += 1;
+    }
+    t
+};
+
+const LATIN_WORD_START_INFO: CharInfo = CharInfo {
+    flags: F_CONTRIBUTES | F_GRAPHEME_START | F_WORD_BOUNDARY | F_SOFT_WRAP,
+    ..LATIN_ASCII_INFO
+};
+const SPACE_INFO: CharInfo = {
+    let mut info = compute_ascii_base_info(b' ');
+    info.flags |= F_GRAPHEME_START;
+    info
+};
+const SPACE_WB_INFO: CharInfo =
+    CharInfo { flags: SPACE_INFO.flags | F_WORD_BOUNDARY, ..SPACE_INFO };
+
+/// Returns the byte length of the longest leading printable-ASCII (`0x20..=0x7E`) prefix.
+#[inline]
+pub(super) fn scan_printable_ascii_prefix(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0_usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        if ((w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI) != 0 { break; }
+        i += 8;
+    }
+    while i < bytes.len() && bytes[i].wrapping_sub(0x20) < 0x5F { i += 1; }
+    i
+}
+
+#[inline]
+fn pair_wb(pp_wb: u8, p_wb: u8, cur_wb: u8, tail: &[u8], off: usize, after_bytes: &[u8]) -> bool {
+    match ASCII_PAIR_WB[usize::from(p_wb)][usize::from(cur_wb)] {
+        0 => false,
+        1 => true,
+        2 => pp_wb != cur_wb,
+        _ => {
+            let next_wb = tail.get(off + 1).map_or_else(
+                || next_non_format_wb(after_bytes, 0),
+                |&nb| ASCII_WB[usize::from(nb)],
+            );
+            next_wb != p_wb
+        }
+    }
+}
+
+/// Appends [`CharInfo`] for a contiguous printable-ASCII (`0x20..=0x7E`) slice `tail` immediately
+/// following printable-ASCII byte `p_b`, updating `pp_wb` and `p_wb` in place.
+#[inline]
+pub(super) fn extend_printable_ascii_tail(
+    out: &mut Vec<CharInfo>,
+    tail: &[u8],
+    mut p_b: u8,
+    mut pp_alnum: bool,
+    pp_wb: &mut u8,
+    p_wb: &mut u8,
+    after_bytes: &[u8],
+) {
+    let (mut l_pp_wb, mut l_p_wb) = (*pp_wb, *p_wb);
+    out.extend(tail.iter().enumerate().map(|(off, &tb)| {
+        debug_assert!(p_b.wrapping_sub(0x20) < 0x5F && tb.wrapping_sub(0x20) < 0x5F);
+        if l_p_wb == WB_ALETTER && tb.is_ascii_alphabetic() {
+            (pp_alnum, p_b, l_pp_wb) = (true, tb, WB_ALETTER);
+            return LATIN_ASCII_INFO;
+        }
+        if p_b == b' ' {
+            (pp_alnum, p_b, l_pp_wb) = (false, tb, WB_WSEGSPACE);
+            if tb == b' ' { return SPACE_INFO; }
+            if tb.is_ascii_alphabetic() { l_p_wb = WB_ALETTER; return LATIN_WORD_START_INFO; }
+            l_p_wb = ASCII_WB[usize::from(tb)];
+            let mut info = ascii_base_info(tb);
+            info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY | F_SOFT_WRAP;
+            return info;
+        }
+        if l_p_wb == WB_ALETTER || l_p_wb == WB_NUMERIC {
+            if tb == b' ' {
+                (pp_alnum, p_b, l_pp_wb, l_p_wb) = (true, b' ', l_p_wb, WB_WSEGSPACE);
+                return SPACE_WB_INFO;
+            }
+            let twb = ASCII_WB[usize::from(tb)];
+            let tw = pair_wb(l_pp_wb, l_p_wb, twb, tail, off, after_bytes);
+            let mut info = ascii_base_info(tb);
+            info.flags |= F_GRAPHEME_START | if tw { F_WORD_BOUNDARY } else { 0 };
+            (pp_alnum, p_b, l_pp_wb, l_p_wb) = (true, tb, l_p_wb, twb);
+            return info;
+        }
+        debug_assert!(!p_b.is_ascii_alphanumeric());
+        let twb = ASCII_WB[usize::from(tb)];
+        let tw = pair_wb(l_pp_wb, l_p_wb, twb, tail, off, after_bytes);
+        let tsw = chromium_break_override_ascii(pp_alnum, p_b, tb);
+        let mut info = ascii_base_info(tb);
+        info.flags |= F_GRAPHEME_START
+            | if tw { F_WORD_BOUNDARY } else { 0 }
+            | if tsw { F_SOFT_WRAP } else { 0 };
+        (pp_alnum, p_b, l_pp_wb, l_p_wb) = (false, tb, l_p_wb, twb);
+        info
+    }));
+    (*pp_wb, *p_wb) = (l_pp_wb, l_p_wb);
 }
 
 const SLOT_NNBSP: usize = 10;
@@ -454,10 +592,7 @@ impl Analyzer {
         while i < bytes.len() {
             let b = bytes[i];
             if b.wrapping_sub(0x20) < 0x5F {
-                let mut run_end = i + 1;
-                while run_end < bytes.len() && bytes[run_end].wrapping_sub(0x20) < 0x5F {
-                    run_end += 1;
-                }
+                let run_end = i + 1 + scan_printable_ascii_prefix(&bytes[i + 1..]);
                 let cur_wb = ASCII_WB[usize::from(b)];
                 let is_w = if i == 0
                     || (p_wb == WB_WSEGSPACE && cur_wb == WB_WSEGSPACE && !wseg_clean)
@@ -509,40 +644,15 @@ impl Analyzer {
                 }
                 out.info.push(info);
                 if i + 1 < run_end {
-                    let mut pp_alnum = p_ch.is_some_and(|c| c.is_ascii_alphanumeric());
-                    let mut p_b = b;
-                    let tail = &bytes[i + 1..run_end];
-                    out.info.extend(tail.iter().enumerate().map(|(off, &tb)| {
-                        if p_b.is_ascii_alphabetic() && tb.is_ascii_alphabetic() {
-                            (pp_alnum, p_b, pp_wb, p_wb) = (true, tb, WB_ALETTER, WB_ALETTER);
-                            return LATIN_ASCII_INFO;
-                        }
-                        let twb = ASCII_WB[usize::from(tb)];
-                        let next_wb = if matches!(
-                            twb,
-                            WB_MIDLETTER | WB_MIDNUMLET | WB_MIDNUM | WB_SINGLE_QUOTE
-                        ) {
-                            if off + 1 < tail.len() {
-                                ASCII_WB[usize::from(tail[off + 1])]
-                            } else {
-                                next_non_format_wb(bytes, run_end)
-                            }
-                        } else {
-                            WB_OTHER
-                        };
-                        let tw = ascii_is_word_boundary(pp_wb, p_wb, twb, next_wb);
-                        let tsw = chromium_break_override_ascii(pp_alnum, p_b, tb);
-                        let mut tinfo = ascii_base_info(tb);
-                        tinfo.flags |= F_GRAPHEME_START;
-                        if tw {
-                            tinfo.flags |= F_WORD_BOUNDARY;
-                        }
-                        if tsw {
-                            tinfo.flags |= F_SOFT_WRAP;
-                        }
-                        (pp_alnum, p_b, pp_wb, p_wb) = (p_b.is_ascii_alphanumeric(), tb, p_wb, twb);
-                        tinfo
-                    }));
+                    extend_printable_ascii_tail(
+                        &mut out.info,
+                        &bytes[i + 1..run_end],
+                        b,
+                        p_ch.is_some_and(|c| c.is_ascii_alphanumeric()),
+                        &mut pp_wb,
+                        &mut p_wb,
+                        &bytes[run_end..],
+                    );
                 }
                 if let Some(iso) = &mut iso_state {
                     let lvl = BidiLevel::new(iso.depth * 2);

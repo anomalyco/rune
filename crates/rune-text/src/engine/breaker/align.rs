@@ -323,10 +323,18 @@ pub(super) fn apply_line_l1(
     is_wrapped: bool,
     isolate_cursor: &mut IsolateCursor,
 ) -> bool {
+    let has_nonzero = |items: &[PendingItem]| {
+        items.iter().any(|it| match *it {
+            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => {
+                bidi_level.to_u8() != 0
+            }
+        })
+    };
     if is_wrapped && isolate_cursor.has_unclosed(&shaped.isolate_events, logical_items) {
-        return logical_items.iter().any(|it| match *it {
-            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
-        });
+        return has_nonzero(logical_items);
+    }
+    if para_level.to_u8() == 0 && !has_nonzero(logical_items) {
+        return false;
     }
     let mut committed: Option<(usize, u32)> = None;
     'scan: for i in (0..logical_items.len()).rev() {
@@ -397,9 +405,7 @@ pub(super) fn apply_line_l1(
             }
         }
     }
-    logical_items.iter().any(|it| match *it {
-        PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
-    })
+    has_nonzero(logical_items)
 }
 
 /// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.
@@ -461,6 +467,12 @@ pub(super) fn compute_hanging_whitespace(
 /// Sums exact unsplit atom advances over `start..end`, falling back to per-cluster shares
 /// for ligatures split across style slices so adjacent slices never double-count or drop width.
 pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) -> f32 {
+    if shaped.ligature_advances().is_empty() {
+        return shaped.clusters[start..end].iter().fold(0.0_f32, |s, c| {
+            debug_assert!(!c.is_ligature_cont());
+            s + c.advance
+        });
+    }
     let (mut sum, mut ci) = (0.0_f32, start);
     let total_clusters = shaped.clusters.len();
     while ci < end {
@@ -523,6 +535,14 @@ pub(super) fn align_line_range(
     alignment: Alignment,
     options: AlignmentOptions,
 ) {
+    if matches!(alignment, Alignment::Start | Alignment::Left)
+        && options.last_line_alignment.is_none()
+        && !shaped.base_level.is_rtl()
+        && shaped.para_base_levels.is_empty()
+        && line_extras.is_empty()
+    {
+        return;
+    }
     let mut appended_unsorted = false;
     for line_idx in range {
         let line = &mut lines[line_idx];

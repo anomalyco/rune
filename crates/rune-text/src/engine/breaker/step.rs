@@ -2,13 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::shaped::{LogicalItem, ShapedParagraph};
+use super::super::shaped::{LogicalItem, ShapedCluster, ShapedParagraph};
 use super::super::unicode::Whitespace;
 use super::super::{Alignment, BreakReason, InlineBoxKind};
 use super::{
-    BC_HAS_CONTENT, BreakParams, BreakerCursor, BreakerScratch, GlyphSliceRecord, LineConstraint,
-    LineExtra, LineRecord, LineSink, VisualItem, align,
+    BC_HAS_CONTENT, BC_NO_BREAK_AFTER, BC_TEXT_WRAP, BreakParams, BreakerCursor, BreakerScratch,
+    GlyphSliceRecord, LineConstraint, LineExtra, LineRecord, LineSink, VisualItem, align,
 };
+
+/// Bitmask of `ShapedCluster` whitespace bits (`0..=2`) and `CF_SOFT_WRAP_BEFORE` (bit 4).
+const CF_WS_OR_SOFT_WRAP: u16 = 0x17;
+const _: () = assert!(Whitespace::None.to_bits() == 0
+    && (ShapedCluster::new(0, 1, 0.0, 0, 1, true, Whitespace::None, false, true, false, true).flags & CF_WS_OR_SOFT_WRAP) == 0
+    && (ShapedCluster::new(0, 1, 0.0, 0, 0, false, Whitespace::None, true, false, false, false).flags & CF_WS_OR_SOFT_WRAP) == 0x10);
 
 /// True for horizontal / non-newline whitespace (spaces, NBSP, tabs, ideographic spaces, and
 /// Unicode space separators) that must not clear keep-with-next glue or split keep-with-prev.
@@ -268,6 +274,9 @@ fn break_into_vecs_dyn(
     let has_zero_keep_next = shaped.inline_boxes.iter().any(|b| {
         b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
     });
+    let uniform_span_props = shaped.span_flags.len() == shaped.span_metrics.len()
+        && shaped.span_flags.windows(2).all(|w| w[0] == w[1])
+        && shaped.span_metrics.windows(2).all(|w| w[0] == w[1]);
 
     let mut constraints = |p_idx: usize, l_in_p: usize| -> LineConstraint {
         if let Some(cb) = constraint_for.as_deref_mut() {
@@ -442,86 +451,77 @@ fn break_into_vecs_dyn(
                 let run = &shaped.runs[ri as usize];
                 if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
                 let mut broke = false;
-                if !run.has_multi_span()
-                    && shaped.ligature_advances().is_empty()
-                    && lc.char_cap.is_none()
-                    && !keep_prev.enabled
-                    && !keep_prev.has_zero_keep_prev
-                    && !has_zero_keep_next
+                if (!run.has_multi_span() || uniform_span_props) && shaped.ligature_advances().is_empty()
+                    && lc.char_cap.is_none() && !keep_prev.enabled && !keep_prev.has_zero_keep_prev && !has_zero_keep_next
                 {
-                    let style_idx = shaped.run_style_indices.get(ri as usize).copied().unwrap_or(0);
-                    let text_wrap = shaped.span_text_wrap(style_idx);
-                    let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
-                    let run_end = run.cluster_end as usize;
-                    let clusters = &shaped.clusters[..run_end];
-                    let mut ci = cur.cluster_idx as usize;
-                    while ci < run_end {
-                        let c = clusters[ci];
-                        if c.is_ligature_cont() || (ci + 1 < run_end && clusters[ci + 1].is_ligature_cont()) {
-                            cur.cluster_idx = ci as u32;
-                            break;
-                        }
-                        let ws = c.whitespace();
-                        let prev_wrap = cur.text_wrap();
-                        cur.set_text_wrap(text_wrap);
-                        if ws == Whitespace::Newline {
-                            cur.add_span_box(shaped, style_idx);
-                            cur.flags |= BC_HAS_CONTENT;
-                            cur.cluster_idx = (ci + 1) as u32;
-                            if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
-                            sink.commit(
-                                &mut cur, &mut start_item, &mut start_cluster,
-                                BreakReason::Explicit, lc.line_x, lc.break_max, lc.indent,
-                                lc.align_width, scratch,
-                            );
-                            soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0; line_chars = 0;
-                            lc = constraints(para_idx, line_in_para);
-                            avail = lc.break_max - lc.indent;
-                            broke = true; break;
-                        }
-                        if !cur.no_break_after() && prev_wrap && cur.x != 0.0 {
-                            if c.is_soft_wrap_before() {
-                                cur.cluster_idx = ci as u32;
-                                soft_break = Some(cur);
-                            } else if overflow_wrap {
-                                cur.cluster_idx = ci as u32;
-                                emerg_break = Some(cur);
+                    let (run_end, mut ci) = (run.cluster_end as usize, cur.cluster_idx as usize);
+                    if ci < run_end {
+                        let style_idx = shaped.run_style_indices.get(ri as usize).copied().unwrap_or(0);
+                        let text_wrap = shaped.span_text_wrap(style_idx);
+                        let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
+                        let clusters = &shaped.clusters[..run_end];
+                        let mut prev_wrap = cur.text_wrap();
+                        let mut flags = if text_wrap { cur.flags | BC_TEXT_WRAP } else { cur.flags & !BC_TEXT_WRAP };
+                        let (mut x, mut num_ws) = (cur.x, cur.num_word_separators);
+                        let mut has_break = soft_break.is_some() || emerg_break.is_some();
+                        let mut need_box = style_idx != cur.last_style_idx;
+                        while ci < run_end {
+                            let c = clusters[ci];
+                            debug_assert!(!c.is_ligature_cont());
+                            if (c.flags & CF_WS_OR_SOFT_WRAP) == 0 && !overflow_wrap && !need_box {
+                                let next_x = x + c.advance;
+                                if next_x <= avail || !has_break {
+                                    x = next_x; flags = (flags | BC_HAS_CONTENT) & !BC_NO_BREAK_AFTER;
+                                    prev_wrap = text_wrap; ci += 1; continue;
+                                }
+                            }
+                            let ws = c.whitespace();
+                            if ws == Whitespace::Newline {
+                                (cur.x, cur.num_word_separators, cur.flags) = (x, num_ws, flags | BC_HAS_CONTENT);
+                                cur.add_span_box(shaped, style_idx);
+                                cur.cluster_idx = (ci + 1) as u32;
+                                if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
+                                sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Explicit, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                                soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0; line_chars = 0;
+                                lc = constraints(para_idx, line_in_para);
+                                avail = lc.break_max - lc.indent;
+                                broke = true; break;
+                            }
+                            if (flags & BC_NO_BREAK_AFTER) == 0 && prev_wrap && x != 0.0 {
+                                if c.is_soft_wrap_before() {
+                                    (cur.cluster_idx, cur.x, cur.num_word_separators, cur.flags) = (ci as u32, x, num_ws, flags);
+                                    soft_break = Some(cur); has_break = true;
+                                } else if overflow_wrap {
+                                    (cur.cluster_idx, cur.x, cur.num_word_separators, cur.flags) = (ci as u32, x, num_ws, flags);
+                                    emerg_break = Some(cur); has_break = true;
+                                }
+                            }
+                            let next_x = x + c.advance;
+                            let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
+                            if next_x <= avail || hangs_full || !has_break {
+                                x = next_x; flags |= BC_HAS_CONTENT;
+                                if need_box { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; need_box = false; }
+                                if ws.is_space_or_nbsp() { num_ws += 1; }
+                                if !is_horizontal_ws(ws) { flags &= !BC_NO_BREAK_AFTER; }
+                                prev_wrap = text_wrap; ci += 1;
+                            } else {
+                                let (prev, reason) = if let Some(p) = soft_break.take() {
+                                    emerg_break = None; (p, BreakReason::Regular)
+                                } else {
+                                    (emerg_break.take().expect("checked Some"), BreakReason::Emergency)
+                                };
+                                cur = prev;
+                                sink.commit(&mut cur, &mut start_item, &mut start_cluster, reason, lc.line_x, lc.break_max, lc.indent, lc.align_width, scratch);
+                                line_in_para += 1; line_chars = 0;
+                                lc = constraints(para_idx, line_in_para);
+                                avail = lc.break_max - lc.indent;
+                                broke = true; break;
                             }
                         }
-                        let next_x = cur.x + c.advance;
-                        let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
-                        if next_x <= avail || hangs_full || (soft_break.is_none() && emerg_break.is_none()) {
-                            cur.x = next_x;
-                            cur.flags |= BC_HAS_CONTENT;
-                            if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
-                            if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                            if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
-                            ci += 1;
-                        } else {
-                            let (prev, reason) = if let Some(p) = soft_break.take() {
-                                emerg_break = None;
-                                (p, BreakReason::Regular)
-                            } else {
-                                (emerg_break.take().expect("checked Some"), BreakReason::Emergency)
-                            };
-                            cur = prev;
-                            sink.commit(
-                                &mut cur, &mut start_item, &mut start_cluster,
-                                reason, lc.line_x, lc.break_max, lc.indent,
-                                lc.align_width, scratch,
-                            );
-                            line_in_para += 1; line_chars = 0;
-                            lc = constraints(para_idx, line_in_para);
-                            avail = lc.break_max - lc.indent;
-                            broke = true; break;
-                        }
+                        if !broke { (cur.x, cur.num_word_separators, cur.flags) = (x, num_ws, flags); }
                     }
-                    if broke { continue; }
-                    if ci >= run_end {
-                        cur.cluster_idx = ci as u32;
-                        cur.item_idx += 1;
-                        continue;
-                    }
+                    if !broke { cur.cluster_idx = ci as u32; cur.item_idx += 1; }
+                    continue;
                 }
                 while cur.cluster_idx < run.cluster_end {
                     let ci = cur.cluster_idx as usize;

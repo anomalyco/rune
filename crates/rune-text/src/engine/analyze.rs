@@ -321,30 +321,32 @@ impl Analyzer {
     ) {
         let bytes = text.as_bytes();
         self.reserve_ascii_info(out, bytes.len());
-        let (mut pp_alnum, mut p_b) = (false, 0_u8);
         let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
-        let (mut prev_cr, mut prev_mand) = (false, false);
-        out.info.extend(bytes.iter().enumerate().map(|(i, &b)| {
-            if p_b.is_ascii_alphabetic() && b.is_ascii_alphabetic() {
-                (pp_alnum, p_b, pp_wb, p_wb) = (true, b, WB_ALETTER, WB_ALETTER);
-                return LATIN_ASCII_INFO;
+        let (mut prev_cr, mut i) = (false, 0_usize);
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\r' || b == b'\n' {
+                let cur_wb = if b == b'\r' { WB_CR } else { WB_LF };
+                let mut info = ascii_base_info(b);
+                if !(prev_cr && b == b'\n') { info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY; }
+                out.info.push(info);
+                (pp_wb, p_wb, prev_cr) = (p_wb, cur_wb, b == b'\r');
+                i += 1;
+            } else {
+                debug_assert!(b.wrapping_sub(0x20) < 0x5F);
+                let run_end = i + 1 + punct::scan_printable_ascii_prefix(&bytes[i + 1..]);
+                let cur_wb = ASCII_WB[usize::from(b)];
+                let mut info = ascii_base_info(b);
+                info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY;
+                out.info.push(info);
+                (pp_wb, p_wb) = (p_wb, cur_wb);
+                if i + 1 < run_end {
+                    punct::extend_printable_ascii_tail(&mut out.info, &bytes[i + 1..run_end], b, false, &mut pp_wb, &mut p_wb, &bytes[run_end..]);
+                }
+                prev_cr = false;
+                i = run_end;
             }
-            let cur_wb = ASCII_WB[usize::from(b)];
-            let cur_mand = b == b'\n' || b == b'\r';
-            let is_g = !(prev_cr && b == b'\n');
-            let is_w = i == 0 || {
-                let next_wb = bytes.get(i + 1).map_or(WB_OTHER, |&nb| ASCII_WB[usize::from(nb)]);
-                ascii_is_word_boundary(pp_wb, p_wb, cur_wb, next_wb)
-            };
-            let is_sw = !cur_mand && !prev_mand && p_b != 0 && punct::chromium_break_override_ascii(pp_alnum, p_b, b);
-            let mut info = ascii_base_info(b);
-            if is_g { info.flags |= F_GRAPHEME_START; }
-            if is_w { info.flags |= F_WORD_BOUNDARY; }
-            if is_sw { info.flags |= F_SOFT_WRAP; }
-            (pp_alnum, p_b, pp_wb, p_wb) = (p_b.is_ascii_alphanumeric(), b, p_wb, cur_wb);
-            (prev_cr, prev_mand) = (b == b'\r', cur_mand);
-            info
-        }));
+        }
         self.apply_no_wrap_ranges(text, win_offset, true, no_wrap_ranges, &mut out.info);
         if !byte_order_ltr && base_dir == BaseDirection::Rtl {
             self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);

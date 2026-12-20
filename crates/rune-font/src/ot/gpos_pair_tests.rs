@@ -2,13 +2,20 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use core::cell::Cell;
+
+use super::buffer::UnicodeBuffer;
 use super::context::OuterContext;
 use super::gdef::Gdef;
 use super::gpos::Gpos;
-use super::gpos_pair::{PAIR_CACHE_MIN_GLYPHS, pair_cache_index};
-use super::layout::{GlyphInfo, lookup_flag};
+use super::gpos_pair::{
+    COV_FALLBACK, COV_UNCOVERED, PAIR_CACHE_MIN_GLYPHS, fill_class_def, fill_coverage_bits,
+    fill_coverage_idx, pair_cache_index, record_pair_lut_warmup,
+};
+use super::layout::{GlyphInfo, class_def, coverage_index, lookup_flag};
 use super::parity_tests::{build_layout_langs, build_lookup, cov1, pi16, pu16, pu32};
-use super::shape::Direction;
+use super::shape::{Direction, ShapePlan};
+use super::shaper::{ShapeOptions, ShaperData};
 use crate::be::{F2Dot14, GlyphId, tags};
 use crate::hvar::ItemVariationStore;
 use crate::sfnt::FontRef;
@@ -582,4 +589,155 @@ fn inter_regular_long_latin_runs_match_uncached_across_all_gpos_lookups() {
         }
     }
     assert!(saw_nonzero_pair_delta, "expected at least one Inter-Regular PairPos adjustment");
+}
+fn cov2(ranges: &[(u16, u16, u16)]) -> Vec<u8> {
+    let mut o = Vec::new();
+    pu16(&mut o, 2);
+    pu16(&mut o, ranges.len() as u16);
+    for &(s, e, idx) in ranges {
+        pu16(&mut o, s);
+        pu16(&mut o, e);
+        pu16(&mut o, idx);
+    }
+    o
+}
+
+fn class_def_fmt2(ranges: &[(u16, u16, u16)]) -> Vec<u8> {
+    let mut o = Vec::new();
+    pu16(&mut o, 2);
+    pu16(&mut o, ranges.len() as u16);
+    for &(s, e, cls) in ranges {
+        pu16(&mut o, s);
+        pu16(&mut o, e);
+        pu16(&mut o, cls);
+    }
+    o
+}
+
+#[test]
+fn coverage_and_class_def_scatter_parity_and_malformed_fallback() {
+    let mut trunc_cov1 = cov1(&[1, 3, 5, 7]);
+    trunc_cov1.pop();
+    let mut trunc_cov2 = cov2(&[(1, 3, 0), (10, 12, 3)]);
+    trunc_cov2.truncate(12);
+    let mut bad_fmt = Vec::new();
+    pu16(&mut bad_fmt, 3);
+    pu16(&mut bad_fmt, 1);
+
+    let cov_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("short-hdr", vec![0, 1]),
+        ("unknown-fmt", bad_fmt.clone()),
+        ("f1-empty", cov1(&[])),
+        ("f1-valid", cov1(&[0, 1, 15, 63, 64, 2047, 2048, 4000])),
+        ("f1-dup", cov1(&[2, 2, 5])),
+        ("f1-unsorted", cov1(&[5, 1, 3])),
+        ("f1-unsorted-tail", cov1(&[5000, 1, 2])),
+        ("f1-trunc", trunc_cov1),
+        ("f2-empty", cov2(&[])),
+        ("f2-valid-clamp", cov2(&[(0, 3, 0), (62, 65, 4), (2046, 2055, 8)])),
+        ("f2-fallback-idx", cov2(&[(4, 6, COV_FALLBACK - 1), (2047, 2047, u16::MAX)])),
+        ("f2-full-u16", cov2(&[(0, u16::MAX, 0)])),
+        ("f2-inverted", cov2(&[(5, 3, 0)])),
+        ("f2-overlap", cov2(&[(1, 5, 0), (5, 8, 5)])),
+        ("f2-unsorted", cov2(&[(10, 12, 0), (2, 4, 3)])),
+        ("f2-unsorted-tail", cov2(&[(2047, 2050, 10), (10, 12, 0)])),
+        ("f2-trunc", trunc_cov2),
+    ];
+
+    for lut_len in [16usize, 2048] {
+        let words = lut_len.div_ceil(64);
+        for (name, raw) in &cov_cases {
+            let mut got_idx = vec![COV_UNCOVERED; lut_len];
+            let mut got_bits = vec![0u64; words];
+            fill_coverage_idx(raw, &mut got_idx);
+            fill_coverage_bits(raw, lut_len, &mut got_bits);
+            for g in 0..lut_len {
+                let want = coverage_index(raw, GlyphId(g as u16));
+                let want_idx =
+                    want.map_or(COV_UNCOVERED, |ci| ci.min(usize::from(COV_FALLBACK)) as u16);
+                assert_eq!(got_idx[g], want_idx, "cov_idx {name} len={lut_len} g={g}");
+                let got_bit = (got_bits[g >> 6] & (1u64 << (g & 63))) != 0;
+                assert_eq!(got_bit, want.is_some(), "cov_bits {name} len={lut_len} g={g}");
+            }
+        }
+    }
+
+    let mut trunc_cd1_even = class_def_fmt1(2, &[1, 2, 3, 4, 5, 6]);
+    trunc_cd1_even.truncate(12); // header (6) + 3 complete u16 entries
+    let mut trunc_cd1_odd = class_def_fmt1(2, &[1, 2, 3, 4]);
+    trunc_cd1_odd.truncate(11); // header (6) + 2 complete u16 + 1 stray byte
+    let mut trunc_cd2 = class_def_fmt2(&[(0, 3, 2), (8, 12, 5)]);
+    trunc_cd2.truncate(12);
+
+    let cd_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("short-hdr", vec![0, 1, 0, 0]),
+        ("unknown-fmt", bad_fmt),
+        ("f1-valid-sat", class_def_fmt1(0, &[0, 1, 254, 255, 300, u16::MAX])),
+        ("f1-clamp", class_def_fmt1(2046, &[7, 8, 9, 10])),
+        ("f1-past-end", class_def_fmt1(3000, &[4, 5])),
+        ("f1-trunc-even", trunc_cd1_even),
+        ("f1-trunc-odd", trunc_cd1_odd),
+        ("f2-valid-clamp", class_def_fmt2(&[(0, 2, 1), (10, 20, 255), (2046, 2060, 500)])),
+        ("f2-full-u16", class_def_fmt2(&[(0, u16::MAX, 42)])),
+        ("f2-inverted", class_def_fmt2(&[(6, 4, 3)])),
+        ("f2-overlap", class_def_fmt2(&[(1, 5, 2), (5, 9, 4)])),
+        ("f2-unsorted", class_def_fmt2(&[(10, 12, 2), (1, 3, 4)])),
+        ("f2-unsorted-tail", class_def_fmt2(&[(2047, 2050, 9), (10, 12, 3)])),
+        ("f2-trunc", trunc_cd2),
+    ];
+
+    for lut_len in [16usize, 2048] {
+        for (name, raw) in &cd_cases {
+            let mut got = vec![0u8; lut_len];
+            fill_class_def(raw, &mut got);
+            for g in 0..lut_len {
+                let want = class_def(raw, GlyphId(g as u16)).min(u16::from(u8::MAX)) as u8;
+                assert_eq!(got[g], want, "class_def {name} len={lut_len} g={g}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shape_plan_pair_lut_128_glyph_warmup_gate() {
+    fn assert_plan_traits<T: Send + Clone + core::fmt::Debug>() {}
+    assert_plan_traits::<ShapePlan>();
+
+    let sat = Cell::new(u16::MAX - 2);
+    assert!(record_pair_lut_warmup(&sat, 100));
+    assert_eq!(sat.get(), u16::MAX);
+    let edge = Cell::new(0);
+    assert!(!record_pair_lut_warmup(&edge, 127));
+    assert!(record_pair_lut_warmup(&edge, 1));
+
+    let font = FontRef::from_data(INTER_REGULAR).unwrap();
+    let data = ShaperData::new(&font);
+    let shaper = data.shaper(&font).build();
+    let shape_rep = |plan: &ShapePlan, n: usize| {
+        let mut ub = UnicodeBuffer::new();
+        ub.set_direction(Direction::Ltr);
+        ub.set_script(tags::LATN);
+        for _ in 0..n {
+            ub.push_str("A");
+        }
+        drop(shaper.shape(ub, ShapeOptions::new().plan(Some(plan))));
+    };
+
+    let plan = ShapePlan::for_shaper(&shaper, Direction::Ltr, Some(tags::LATN), None, &[]).unwrap();
+    for _ in 0..200 {
+        shape_rep(&plan, 1);
+    }
+    assert!(plan.gpos_pair_luts.get().is_none(), "single-glyph calls must not warm pair LUT");
+    shape_rep(&plan, 64);
+    shape_rep(&plan, 63);
+    assert!(plan.gpos_pair_luts.get().is_none(), "127 cumulative glyphs stays below gate");
+    shape_rep(&plan, 2);
+    assert!(plan.gpos_pair_luts.get().is_some(), "129 cumulative glyphs triggers pair LUT");
+
+    let one_shot =
+        ShapePlan::for_shaper(&shaper, Direction::Ltr, Some(tags::LATN), None, &[]).unwrap();
+    shape_rep(&one_shot, 128);
+    assert!(one_shot.gpos_pair_luts.get().is_some(), "single 128-glyph run triggers pair LUT");
 }
