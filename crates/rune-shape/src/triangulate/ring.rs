@@ -6,7 +6,7 @@ use std::cell::Cell;
 use rune_core::fx::FxHashSet;
 
 use super::bvh::{EarRingScratch, FULL_AABB, with_ear_ring_scratch};
-use super::{cross2, dist2};
+use super::{FlatLoops, cross2, dist2};
 
 const BVH_MIN_RING: usize = 32;
 const MAX_BVH_RING: usize = 1 << 30;
@@ -29,33 +29,36 @@ pub(super) fn ring_stats() -> (usize, usize) {
     (RING_EAR_TESTS.with(Cell::get), RING_BVH_PROBES.with(Cell::get))
 }
 
-/// Splices every hole listed in `hole_indices` into `ring` via mutually-visible Eberly bridge
-/// edges, sorted rightmost first.
+/// Sort key `(max_x, min_y, original_order, rightmost_idx, hole_range_idx)` pooled in
+/// `TriangulateScratch` for [`stitch_holes`].
+pub(super) type HoleKey = (f64, f64, usize, usize, u32);
+
+/// Splices every hole listed in `hole_indices` (indexing `loops.hole_ranges`) into `ring` in place
+/// via mutually-visible Eberly bridge edges, sorted rightmost first, reusing `keyed` as scratch.
 pub(super) fn stitch_holes(
-    verts: &[[f64; 2]],
+    loops: &FlatLoops,
     ring: &mut Vec<usize>,
-    all_holes: &[Vec<usize>],
     hole_indices: &[u32],
+    keyed: &mut Vec<HoleKey>,
     eps: f64,
 ) {
-    let mut keyed: Vec<(f64, f64, usize, usize, u32)> = hole_indices
-        .iter()
-        .enumerate()
-        .map(|(orig_idx, &hi)| {
-            let (mi, mp) = rightmost_vertex(verts, &all_holes[hi as usize]);
-            (mp[0], mp[1], orig_idx, mi, hi)
-        })
-        .collect();
+    let verts = &loops.vertices;
+    keyed.clear();
+    keyed.extend(hole_indices.iter().enumerate().map(|(orig_idx, &hi)| {
+        let hole = &loops.indices[loops.hole_ranges[hi as usize].clone()];
+        let (mi, mp) = rightmost_vertex(verts, hole);
+        (mp[0], mp[1], orig_idx, mi, hi)
+    }));
     // Rightmost hole first (largest x; tie-break smallest y, then original hole order).
-    rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| {
+    rune_core::sort::small_sort_unstable_by(keyed, |a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .is_lt()
     });
 
-    for (_, _, _, m_idx, hi) in keyed {
-        let hole = &all_holes[hi as usize];
+    for &(_, _, _, m_idx, hi) in keyed.iter() {
+        let hole = &loops.indices[loops.hole_ranges[hi as usize].clone()];
         let m_vert = hole[m_idx];
         let h_len = hole.len();
         let h_next = verts[hole[(m_idx + 1) % h_len]];
@@ -66,12 +69,18 @@ pub(super) fn stitch_holes(
         // A touching hole splices directly at the shared vertex without a zero-length bridge;
         // otherwise bridge P -> M, walk around the hole back to M, and bridge M -> P.
         let touching = p_vert == m_vert || dist2(verts[p_vert], verts[m_vert]) <= eps * eps;
-        let mut splice = Vec::with_capacity(h_len + 2);
-        splice.extend((usize::from(touching)..=h_len).map(|step| hole[(m_idx + step) % h_len]));
+        let (pos, old_len) = (r_idx + 1, ring.len());
+        let start = m_idx + usize::from(touching);
+        let tail = h_len - start;
+        let insert_len = if touching { h_len } else { h_len + 2 };
+        ring.resize(old_len + insert_len, 0);
+        ring.copy_within(pos..old_len, pos + insert_len);
+        ring[pos..pos + tail].copy_from_slice(&hole[start..]);
+        ring[pos + tail..pos + h_len].copy_from_slice(&hole[..start]);
         if !touching {
-            splice.push(p_vert);
+            ring[pos + h_len] = m_vert;
+            ring[pos + h_len + 1] = p_vert;
         }
-        ring.splice(r_idx + 1..r_idx + 1, splice);
     }
 }
 
@@ -251,7 +260,7 @@ fn point_in_triangle_any_winding(
 /// `f64` query padding, and epoch-stamped blocker watch lists.
 pub(super) fn ear_clip_ring(
     verts: &[[f64; 2]],
-    ring: Vec<usize>,
+    ring: &mut Vec<usize>,
     boundary_edges: &mut FxHashSet<(usize, usize)>,
     has_bridges: bool,
     eps: f64,
@@ -266,7 +275,7 @@ pub(super) fn ear_clip_ring(
 
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &vi in &ring {
+    for &vi in ring.iter() {
         let p = verts[vi];
         if !p[0].is_finite() || !p[1].is_finite() {
             ear_clip_ring_direct(verts, ring, boundary_edges, has_bridges, eps, out);
@@ -285,7 +294,8 @@ pub(super) fn ear_clip_ring(
 
     out.reserve(m.saturating_sub(2));
     with_ear_ring_scratch(|scratch| {
-        let mut state = EarRingState::new(verts, &ring, scratch, has_bridges, [dx, dy], eps);
+        let mut state =
+            EarRingState::new(verts, ring.as_slice(), scratch, has_bridges, [dx, dy], eps);
         while state.remaining > 3 {
             while state.remaining > 3 {
                 let Some(pos_u32) = state.scratch.ear_queue.pop_front() else {
@@ -652,7 +662,7 @@ fn chord_query_box(a: [f64; 2], c: [f64; 2], dx: f64, dy: f64, eps: f64, eps2: f
 /// Direct linear-scan ear clipper used for small rings (`m < 32`) or non-finite coordinates.
 fn ear_clip_ring_direct(
     verts: &[[f64; 2]],
-    mut ring: Vec<usize>,
+    ring: &mut Vec<usize>,
     boundary_edges: &mut FxHashSet<(usize, usize)>,
     has_bridges: bool,
     eps: f64,
@@ -692,7 +702,7 @@ fn ear_clip_ring_direct(
                     !(cross2(a, b, p) > eps2 && cross2(b, c, p) > eps2 && cross2(c, a, p) > eps2)
                 }
             });
-            no_point_inside && (!has_bridges || !diagonal_crosses_ring(verts, &ring, idx_prev, idx_next, eps2))
+            no_point_inside && (!has_bridges || !diagonal_crosses_ring(verts, ring, idx_prev, idx_next, eps2))
         };
 
         if is_ear {
