@@ -88,6 +88,9 @@ pub enum Dx12Error {
     OutOfMemory(String),
     /// Invalid descriptor, size, or usage parameter.
     InvalidArgument(String),
+    /// Adapter reports a D3D12 Resource Binding Tier below Tier 2 (or failed capability query);
+    /// Rune's DX12 root signatures require Tier 2 or higher.
+    UnsupportedResourceBindingTier { adapter: String, tier: i32 },
     /// Underlying Win32 / D3D12 / DXGI HRESULT failure.
     HResult { context: &'static str, message: String },
 }
@@ -130,6 +133,10 @@ impl fmt::Display for Dx12Error {
             Self::DeviceLost(s) => write!(f, "DX12 device lost: {s}"),
             Self::OutOfMemory(s) => write!(f, "DX12 out of memory: {s}"),
             Self::InvalidArgument(s) => write!(f, "DX12 invalid argument: {s}"),
+            Self::UnsupportedResourceBindingTier { adapter, tier } => write!(
+                f,
+                "DX12 adapter {adapter:?} reports Resource Binding Tier {tier}; Tier 2 or higher is required"
+            ),
             Self::HResult { context, message } => write!(f, "DX12 {context}: {message}"),
         }
     }

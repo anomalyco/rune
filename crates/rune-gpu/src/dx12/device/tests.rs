@@ -218,3 +218,72 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
     assert_eq!(device.limits().max_non_sampler_bindings, 32_768);
     assert_eq!(device.descriptor_heap_stats().general_capacity, 32_768);
 }
+
+#[test]
+fn resource_binding_tier_predicate_and_error_display() {
+    use super::adapter::supports_d3d12_resource_binding_tier;
+    use crate::win_com::d3d12::{
+        D3D12_RESOURCE_BINDING_TIER, D3D12_RESOURCE_BINDING_TIER_1,
+        D3D12_RESOURCE_BINDING_TIER_2, D3D12_RESOURCE_BINDING_TIER_3,
+    };
+
+    assert!(!supports_d3d12_resource_binding_tier(D3D12_RESOURCE_BINDING_TIER(-1)));
+    assert!(!supports_d3d12_resource_binding_tier(D3D12_RESOURCE_BINDING_TIER(0)));
+    assert!(!supports_d3d12_resource_binding_tier(D3D12_RESOURCE_BINDING_TIER_1));
+    assert!(supports_d3d12_resource_binding_tier(D3D12_RESOURCE_BINDING_TIER_2));
+    assert!(supports_d3d12_resource_binding_tier(D3D12_RESOURCE_BINDING_TIER_3));
+
+    let err = Dx12Error::UnsupportedResourceBindingTier {
+        adapter: "Legacy Tier 1 GPU".to_owned(),
+        tier: D3D12_RESOURCE_BINDING_TIER_1.0,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("Legacy Tier 1 GPU"), "missing adapter name: {msg}");
+    assert!(msg.contains("Tier 1"), "missing reported tier: {msg}");
+    assert!(msg.contains("Tier 2"), "missing required tier: {msg}");
+    assert!(!err.is_device_lost());
+}
+
+#[test]
+fn precreated_device_slot_hands_off_once_across_clones_and_warp_reuses_it() {
+    use std::sync::Arc;
+    use super::Dx12Instance;
+    use super::adapter::take_precreated;
+    use crate::types::{DeviceDescriptor, InstanceFlags};
+
+    let slot = Arc::new(Mutex::new(Some(123u32)));
+    let cloned = Arc::clone(&slot);
+    assert_eq!(take_precreated(&slot), Some(123));
+    assert_eq!(take_precreated(&slot), None);
+    assert_eq!(take_precreated(&cloned), None);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let enumerated = instance.enumerate_adapters();
+    assert!(!enumerated.is_empty(), "DXGI must list at least one adapter");
+    for adapter in &enumerated {
+        assert!(
+            adapter.precreated.lock().unwrap().is_none(),
+            "enumerate_adapters must stay strictly zero-device"
+        );
+    }
+
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    let precreated_ptr = warp
+        .precreated
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("checked WARP adapter caches precreated device")
+        .0
+        .as_raw();
+    let (first_dev, _q1) = warp
+        .request_device(&DeviceDescriptor::default())
+        .expect("first WARP request_device consumes precreated device");
+    assert_eq!(first_dev.raw_device().as_raw(), precreated_ptr);
+    assert!(warp.precreated.lock().unwrap().is_none());
+
+    let (second_dev, _q2) = warp
+        .request_device(&DeviceDescriptor::default())
+        .expect("second WARP request_device cleanly creates a new device");
+    assert_ne!(second_dev.key(), first_dev.key());
+}

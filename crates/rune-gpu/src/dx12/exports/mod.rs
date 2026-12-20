@@ -123,7 +123,7 @@ impl Instance {
 
     #[must_use]
     pub fn expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Adapter> {
-        self.raw.as_ref()?.wrap_dxgi_adapter(raw).map(Adapter)
+        self.raw.as_ref()?.wrap_dxgi_adapter_checked(raw).map(Adapter)
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
