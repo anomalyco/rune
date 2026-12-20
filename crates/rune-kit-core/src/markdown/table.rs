@@ -638,9 +638,9 @@ impl Renderer<'_> {
                 .rposition(|c| !c.text.is_empty() || !c.spans.is_empty() || !c.links.is_empty())
                 .map_or_else(|| usize::from(col_count > 0), |i| i + 1)
         };
+        let mut key_buf = [0u8; 24];
         for (j, (natural, min)) in cols.natural[..rendered_len].iter().zip(&cols.min[..rendered_len]).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
-            let (resolved, code_ranges) = self.resolve_links_with_code(inl);
             let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
             // A cell's words read their own way, and its column keeps the table's alignment: a
             // path in an Arabic table still starts at the column's right.
@@ -650,51 +650,83 @@ impl Renderer<'_> {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let shortcuts = self.shortcut_hits(&resolved);
-            let link_pills = self.resolve_link_pills(&resolved);
-            let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
-            highlights.extend(self.text_highlights_ranked(&inl.text, maps.get(j)));
-            let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
-            let kind =
-                if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
-            let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
-            if let Some(d) = &mut decor {
-                spans.append(&mut d.spans);
-                highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
-            }
-            // Only plain start-aligned labels can move independently of line boxes.
-            let glide = live_cols && col_align == Align::Start && align == Align::Start
-                && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
-                && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
-            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
-            if !span_styles.is_empty() {
-                cell_text = cell_text.span_styles(span_styles);
-            }
-            if self.wrap_anywhere {
-                cell_text = cell_text.wrap_anywhere();
-            }
-            let cell_text = links::apply_link_pills(cell_text, &link_pills);
-            let content = self.with_shortcuts(
-                self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
-                &shortcuts,
-                &resolved,
-                &highlights,
-                font,
-                color,
-            );
-            let content = self.with_inline_decorations(content, decor);
-            let content = self.with_reveal(content).w_full();
-            let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
-            let content = col_motion(content, live_cols);
-            let content = if glide { content.glide_wrap() } else { content };
+            let child = if inl.spans.is_empty()
+                && inl.links.is_empty()
+                && images.is_empty()
+                && self.inline_text.is_none()
+                && self.highlights.is_empty()
+                && self.emoji.is_none()
+                && inl.text.is_ascii()
+            {
+                let mut cell_text = rich(inl.text.clone(), Vec::new()).font(font).color(color).align(align).wrap_greedy();
+                if self.wrap_anywhere {
+                    cell_text = cell_text.wrap_anywhere();
+                }
+                let content = col_motion(
+                    super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), inl, dir, runs),
+                    live_cols,
+                );
+                let content = if live_cols && col_align == Align::Start && align == Align::Start {
+                    content.glide_wrap()
+                } else {
+                    content
+                };
+                self.select(content)
+            } else {
+                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
+                let shortcuts = self.shortcut_hits(&resolved);
+                let link_pills = self.resolve_link_pills(&resolved);
+                let mut highlights = self.linked_code_chip_highlights(&code_ranges, &link_pills);
+                highlights.extend(self.text_highlights_ranked(&inl.text, maps.get(j)));
+                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
+                let kind =
+                    if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
+                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+                if let Some(d) = &mut decor {
+                    spans.append(&mut d.spans);
+                    highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
+                }
+                // Only plain start-aligned labels can move independently of line boxes.
+                let glide = live_cols && col_align == Align::Start && align == Align::Start
+                    && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
+                    && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
+                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+                if !span_styles.is_empty() {
+                    cell_text = cell_text.span_styles(span_styles);
+                }
+                if self.wrap_anywhere {
+                    cell_text = cell_text.wrap_anywhere();
+                }
+                let cell_text = links::apply_link_pills(cell_text, &link_pills);
+                let content = self.with_shortcuts(
+                    self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
+                    &shortcuts,
+                    &resolved,
+                    &highlights,
+                    font,
+                    color,
+                );
+                let content = self.with_inline_decorations(content, decor);
+                let content = self.with_reveal(content).w_full();
+                let content = super::bidi::apply_inline_bidi_with(content, inl, dir, runs);
+                let content = col_motion(content, live_cols);
+                let content = if glide { content.glide_wrap() } else { content };
+                self.select_inline_resolved(
+                    content,
+                    &resolved,
+                    &code_ranges,
+                    &link_pills,
+                    highlights.into_iter().map(|(th, _)| th).collect(),
+                )
+            };
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as
             // without it. A table that scrolls never shrinks a column below its content.
             // Under WidestFirst, every cell grows from zero at one rate up to its natural width so
             // flex freezing gives short columns their content's width first; in a full-width table,
             // hidden gaps with proportional growth hand out any width left after every cell stops.
-            let cell = col().key(format!("c{j}")).role(cell_role).column_index(j + 1);
+            let cell = col().key(rows::fmt_prefixed_usize(&mut key_buf, b'c', j)).role(cell_role).column_index(j + 1);
             let cell = match (widths.and_then(|w| w.get(j)), full, self.scroll_wide, widest_first) {
                 (Some(w), ..) => cell.w(*w),
                 (None, false, _, true) => cell.grow(1.0).min_w(*min).max_w(natural.max(*min)),
@@ -706,13 +738,7 @@ impl Renderer<'_> {
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
             let cell = col_motion(cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0), live_cols)
-                .child(self.select_inline_resolved(
-                    content,
-                    &resolved,
-                    &code_ranges,
-                    &link_pills,
-                    highlights.into_iter().map(|(th, _)| th).collect(),
-                ));
+                .child(child);
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

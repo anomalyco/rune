@@ -67,7 +67,7 @@ pub(crate) fn take_min_width_hits() -> (usize, usize, usize) {
 ///   `second_count > 0`, `second < max` occurs `second_count` times; if `second_count == 0`,
 ///   no line is strictly smaller than `max`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct MinTop2 {
+pub(in crate::layout) struct MinTop2 {
     max: f32,
     max_count: u32,
     second: f32,
@@ -85,7 +85,7 @@ impl MinTop2 {
     };
 
     #[inline]
-    pub(super) const fn max(self) -> f32 {
+    pub(in crate::layout) const fn max(self) -> f32 {
         self.max
     }
 
@@ -378,7 +378,7 @@ fn scan_min_content_range(
 
 /// Computes the exact width-0 [`MinTop2`] of a plain single-run LTR [`ShapedParagraph`] without
 /// constructing a [`BrokenParagraph`](crate::BrokenParagraph). Returns `None` for ineligible input.
-pub(super) fn scan_min_content_width(
+pub(in crate::layout) fn scan_min_content_width(
     shaped: &ShapedParagraph,
     wrap_anywhere: bool,
 ) -> Option<MinTop2> {

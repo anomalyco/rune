@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::engine::ascii_table::{AsciiShapeTable, UNBOUNDED_ADVANCE};
 
-pub(super) use super::fallback::AsciiFallbackFace;
+pub(crate) use super::fallback::AsciiFallbackFace;
 #[cfg(test)]
 pub(super) use super::fallback::take_fallback_shape_calls;
 
@@ -229,7 +229,7 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
-    pub(super) face: Option<Box<AsciiFallbackFace>>,
+    pub(crate) face: Option<Box<AsciiFallbackFace>>,
     pub(super) latin1: OnceCell<Option<Box<crate::engine::ascii_table::Latin1Table>>>,
 }
 

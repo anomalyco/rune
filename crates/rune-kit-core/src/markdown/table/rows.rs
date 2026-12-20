@@ -167,7 +167,7 @@ impl Renderer<'_> {
 }
 
 #[inline]
-fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
+pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
     let mut i = buf.len();
     loop {
         i -= 1;
