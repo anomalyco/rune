@@ -2283,8 +2283,8 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             2,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
@@ -2296,11 +2296,11 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             5,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
-            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
-            ...encodeStr('__rune_shared'), ...encodeStr('shared_double'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('m'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('h'), ...encodeStr('shared_double'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),
@@ -4832,7 +4832,7 @@ BGDTS
         assert.ok(!bgDts.includes('releaseInstance'));
 
         // Malformed pre-split Wasm (truncated trailing section or invalid UTF-8 export name) falls
-        // back to an empty diff set so public exports like `_myHandler` are never stripped.
+        // back to an empty diff set so neither `_myHandler` nor diff-only `_m0A1b2C3d` is stripped.
         const validPre = readFileSync(preWasm);
         const badUtf8Pre = Buffer.concat([
             Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
@@ -4852,6 +4852,8 @@ BGDTS
             const badBgDts = readFileSync(join(badOut, 'app_bg.wasm.d.ts'), 'utf8');
             assert.match(badDts, /\b_myHandler\b/, `${label}: app.d.ts must keep _myHandler`);
             assert.match(badBgDts, /\b_myHandler\b/, `${label}: app_bg.wasm.d.ts must keep _myHandler`);
+            assert.match(badDts, /\b_m0A1b2C3d\b/, `${label}: app.d.ts must keep _m0A1b2C3d`);
+            assert.match(badBgDts, /\b_m0A1b2C3d\b/, `${label}: app_bg.wasm.d.ts must keep _m0A1b2C3d`);
         }
         writeFileSync(preWasm, validPre);
 

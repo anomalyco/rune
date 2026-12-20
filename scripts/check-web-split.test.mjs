@@ -448,7 +448,7 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
             },
             settingsOpts: {
                 extraTypes: [[0x60, 0x01, 0x7f, 0x00]], // (i32) -> ()
-                imports: [['__rune_main', '__rune_host_0', 1]],
+                imports: [['m', '__rune_host_0', 1]],
             },
         });
         const res = verifySplitBuild(dir, { expectNames: false });
@@ -471,7 +471,7 @@ test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* expo
     withTempDir((dir) => {
         writeSplitFixture(dir, {
             mainOpts: { definedTypes: [0], exports: [['__rune_gen_42', 0]] },
-            sharedOpts: { imports: [['__rune_main', '__rune_gen_42', 0]] },
+            sharedOpts: { imports: [['m', '__rune_gen_42', 0]] },
         });
         const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
         assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
