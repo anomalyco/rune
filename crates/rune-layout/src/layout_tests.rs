@@ -777,26 +777,79 @@ fn hidden_cleared_bit_skips_walk_without_allocating_hidden_stack() {
     assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
     assert!(st.meta[panel.0 as usize].is_hidden_cleared());
 
-    // Clearing an unscoped hidden root during `PartialFlattening` journals the bit for abort.
+    // Aborting a partial commit conservatively clears all `HIDDEN_CLEARED_BIT` flags and resets
+    // `hidden_cleared_count` to `0`, including for untouched flagged slots and `PartialSlotUndo`.
     assert_eq!(st.hidden_cleared_count(), 1);
-    st.begin_partial_commit([root]);
-    st.set_style_and_mark_ancestors(panel, hidden_s.clone(), [root]);
-    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
-    assert_eq!(st.hidden_cleared_count(), 0);
+    st.begin_partial_commit([root, panel]);
     st.abort_partial_commit();
-    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
-    assert_eq!(st.hidden_cleared_count(), 1);
-
-    // Solving an unscoped unflagged hidden root during `PartialFlattening` does not set the bit.
-    st.set_style_and_mark_ancestors(panel, hidden_s.clone(), [root]);
     assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
     assert_eq!(st.hidden_cleared_count(), 0);
+
+    // Solving a hidden root during `PartialFlattening` does not set the bit; the next normal solve
+    // re-flags it.
     st.begin_partial_commit([root]);
     st.compute_layout(panel, Size::MAX_CONTENT, leaf);
     assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
     assert_eq!(st.hidden_cleared_count(), 0);
     st.abort_partial_commit();
     assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+
+    // Solving a descendant directly during `PartialFlattening` and aborting keeps `panel` cleared
+    // (bit 0) so the next root layout clears `gc` and restores `hidden_cleared_count` to `1`.
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.hidden_cleared_count(), 1);
+    st.begin_partial_commit([root]);
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 1);
+
+    // Releasing a flagged parked hidden slot during `PartialFlattening` and aborting leaves
+    // `hidden_cleared_count` exact at `0` with no underflow on subsequent clears.
+    let mut parked_s = hidden_s.clone();
+    parked_s.set_hidden(true);
+    let mut root_s2 = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s2.set_size(Size::new(length(300.0), length(200.0)));
+    st.begin_commit();
+    st.reuse_slot(gc, 2);
+    st.reuse_slot(panel, 1);
+    let m = st.begin_children();
+    let (parked_h, _) = st.sync_node(20, 3, parked_s, None, false, m, false);
+    let m = st.begin_children();
+    st.push_child(panel);
+    st.push_child(parked_h);
+    let _ = st.sync_node(1, 0, root_s2.clone(), None, false, m, true);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.hidden_cleared_count(), 2);
+
+    st.begin_commit();
+    st.reuse_slot(gc, 2);
+    st.reuse_slot(panel, 1);
+    let m = st.begin_children();
+    st.push_child(panel);
+    let _ = st.sync_node(1, 0, root_s2, None, false, m, true);
+    st.stage_park_slots(&[parked_h], |_| true, |_| false);
+    st.finish_flatten();
+    st.commit_staged_park_slots(&[parked_h]);
+    assert!(st.meta[parked_h.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 2);
+
+    st.begin_partial_commit([root]);
+    st.release_parked_slots([(20, parked_h)]);
+    assert_eq!(st.hidden_cleared_count(), 1);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert!(!st.meta[parked_h.0 as usize].is_hidden_cleared());
     assert_eq!(st.hidden_cleared_count(), 0);
 
     // Root-level `commit_root_layout` writing non-zero inset also clears `HIDDEN_CLEARED_BIT`.

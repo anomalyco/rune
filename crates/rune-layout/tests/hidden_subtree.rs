@@ -353,3 +353,76 @@ fn displaced_slot_recycle_warm_splice_under_hidden_ancestor_is_cleared() {
     );
     assert!(!st.has_cached_layout(reclaimed));
 }
+
+#[test]
+fn partial_commit_abort_clears_hidden_flag_after_descendant_solve_and_parked_release() {
+    let mut st = LayoutStore::new();
+    let gc_s = fixed(FlexDirection::Row, 40.0, 20.0);
+    let mid_s = fixed(FlexDirection::Row, 120.0, 60.0);
+    let mut hidden_s = fixed(FlexDirection::Row, 120.0, 60.0);
+    hidden_s.set_hidden(true);
+    let root_s = fixed(FlexDirection::Column, 400.0, 200.0);
+
+    st.begin_commit();
+    let (gc, _) = sync_leaf(&mut st, 4, 3, gc_s);
+    let (mid, _) = sync_branch(&mut st, 3, 2, mid_s, &[gc], true);
+    let (panel, _) = sync_branch(&mut st, 2, 1, hidden_s.clone(), &[mid], true);
+    let (parked_leaf, _) = sync_leaf(&mut st, 21, 5, fixed(FlexDirection::Row, 30.0, 15.0));
+    let (parked_panel, _) = sync_branch(&mut st, 20, 4, hidden_s, &[parked_leaf], true);
+    let (root, _) = sync_branch(&mut st, 1, 0, root_s.clone(), &[panel, parked_panel], true);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(st.box_layout(parked_leaf).bit_eq(&BoxLayout::ZERO));
+
+    // 1a. Direct `compute_subtree_layout` on a visible descendant during `PartialFlattening`
+    // followed by abort must not restore `panel`'s skip bit while `gc`'s box/cache survive.
+    st.begin_partial_commit([root]);
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, def_leaf);
+    approx(st.box_layout(gc).w, 40.0);
+    assert!(st.has_cached_layout(gc));
+    st.abort_partial_commit();
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(!st.has_cached_layout(gc));
+
+    // 1b. Same for direct `compute_layout` on the descendant during `PartialFlattening` + abort.
+    st.begin_partial_commit([root]);
+    st.compute_layout(gc, Size::MAX_CONTENT, def_leaf);
+    approx(st.box_layout(gc).w, 40.0);
+    assert!(st.has_cached_layout(gc));
+    st.abort_partial_commit();
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(!st.has_cached_layout(gc));
+
+    // 2. Park the already-flagged hidden `parked_panel`, release it during `PartialFlattening`,
+    // abort, and verify subsequent invalidation and clean re-layout of `panel` still work cleanly.
+    st.begin_commit();
+    st.reuse_slot(gc, 3);
+    st.reuse_slot(mid, 2);
+    st.reuse_slot(panel, 1);
+    let _ = sync_branch(&mut st, 1, 0, root_s, &[panel], true);
+    st.stage_park_slots(&[parked_panel, parked_leaf], |k| k == 0, |_| false);
+    st.finish_flatten();
+    st.commit_staged_park_slots(&[parked_panel, parked_leaf]);
+    assert!(st.is_slot_parked(20, parked_panel));
+
+    st.begin_partial_commit([root]);
+    st.release_parked_slots([(20, parked_panel), (21, parked_leaf)]);
+    st.abort_partial_commit();
+    assert!(!st.is_slot_parked(20, parked_panel));
+
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, def_leaf);
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(!st.has_cached_layout(gc));
+    st.clear_box_written();
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert!(!st.has_any_box_written());
+}

@@ -51,7 +51,6 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_dead_children: usize,
     pub(super) saved_parked_count: usize,
     pub(super) saved_staged_parked_count: usize,
-    pub(super) saved_hidden_cleared_count: usize,
     pub(super) saved_adopted_parked: bool,
     pub(super) saved_meta_len: usize,
     pub(super) saved_dense_len: usize,
@@ -92,7 +91,6 @@ impl PartialCommitLog {
         self.saved_dead_children = 0;
         self.saved_parked_count = 0;
         self.saved_staged_parked_count = 0;
-        self.saved_hidden_cleared_count = 0;
         self.saved_adopted_parked = false;
         self.saved_meta_len = 0;
         self.saved_dense_len = 0;
@@ -303,7 +301,6 @@ impl LayoutStore {
         self.partial.saved_dead_children = self.dead_children;
         self.partial.saved_parked_count = self.parked_count;
         self.partial.saved_staged_parked_count = self.staged_parked_count;
-        self.partial.saved_hidden_cleared_count = self.hidden_cleared_count;
         self.partial.saved_adopted_parked = self.adopted_parked;
         self.partial.saved_meta_len = self.meta.len();
         self.partial.saved_dense_len = self.dense_by_key.len();
@@ -449,6 +446,13 @@ impl LayoutStore {
             self.leaf_hashes[idx] = u.leaf_hash;
             self.born_commit[idx] = u.born_commit;
         }
+        // Clear the advisory `HIDDEN_CLEARED_BIT` on every slot after replaying `slot_undo` so
+        // non-journaled operations during `PartialFlattening` (e.g. direct descendant solves or
+        // `release_parked_slots`) cannot leave a stale bit or desync `hidden_cleared_count`.
+        for m in &mut self.meta {
+            m.clear_hidden_cleared();
+        }
+        self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.partial.parent_undo.drain(..).rev() {
             self.parents[child as usize] = prev_parent;
         }
@@ -468,7 +472,6 @@ impl LayoutStore {
         self.dead_children = self.partial.saved_dead_children;
         self.parked_count = self.partial.saved_parked_count;
         self.staged_parked_count = self.partial.saved_staged_parked_count;
-        self.hidden_cleared_count = self.partial.saved_hidden_cleared_count;
         self.adopted_parked = self.partial.saved_adopted_parked;
         self.prev_live = self.partial.saved_prev_live;
         self.visited_existing = self.partial.saved_visited_existing;

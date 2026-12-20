@@ -91,6 +91,11 @@ impl SlotMeta {
     pub(crate) const fn is_hidden_cleared(self) -> bool {
         (self.len_and_flags & HIDDEN_CLEARED_BIT) != 0
     }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn clear_hidden_cleared(&mut self) {
+        self.len_and_flags &= !HIDDEN_CLEARED_BIT;
+    }
 }
 
 /// 32-byte resolved unrounded box geometry (2 nodes per 64-byte cache line).

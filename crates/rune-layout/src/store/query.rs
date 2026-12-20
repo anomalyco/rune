@@ -308,8 +308,8 @@ impl LayoutStore {
     /// Marks hidden slot `idx` as having `BoxLayout::ZERO`, no `uniform_grids` entry, and
     /// cleared boxes, `uniform_grids`, and caches across all strict descendants.
     ///
-    /// Skipped during `PartialFlattening` so an aborted partial commit that solved an unscoped
-    /// hidden node cannot restore `hidden_cleared_count` while leaving a stray bit set.
+    /// Skipped during `PartialFlattening`; aborted partial commits conservatively clear all
+    /// `HIDDEN_CLEARED_BIT` flags, and committed ones re-flag on the next hidden clear.
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_hidden_cleared(&mut self, idx: usize) {
         if self.phase != CommitPhase::PartialFlattening && !self.meta[idx].is_hidden_cleared() {
@@ -321,13 +321,7 @@ impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn clear_hidden_cleared(&mut self, idx: usize) {
         if self.hidden_cleared_count != 0 && self.meta[idx].is_hidden_cleared() {
-            if self.phase == CommitPhase::PartialFlattening
-                && idx < self.partial.saved_meta_len
-                && self.born_commit[idx] != self.commit_gen
-            {
-                self.record_partial_slot_undo(idx as u32);
-            }
-            self.meta[idx].len_and_flags &= !HIDDEN_CLEARED_BIT;
+            self.meta[idx].clear_hidden_cleared();
             self.hidden_cleared_count -= 1;
         }
     }
