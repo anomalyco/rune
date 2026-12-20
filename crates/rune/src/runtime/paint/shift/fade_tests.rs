@@ -650,6 +650,7 @@ fn mixed_card_scroll_and_fade_rebase_parity() {
                 .size(240.0, 18.0)
                 .child(
                     row()
+                        .key(format!("plain-inner-{i}"))
                         .size(240.0, 18.0)
                         .gap(4.0)
                         .child(el().size(10.0, 10.0).fill(rgb(0.4, 0.5, 0.6)))
@@ -721,7 +722,9 @@ fn mixed_card_scroll_and_fade_rebase_parity() {
         let card1 = node_idx_by_key(&copy, "card-1");
         let card10 = node_idx_by_key(&copy, "card-10");
         let plain1 = node_idx_by_key(&copy, "plain-1");
+        let plain_inner1 = node_idx_by_key(&copy, "plain-inner-1");
         let plain10 = node_idx_by_key(&copy, "plain-10");
+        let plain_inner10 = node_idx_by_key(&copy, "plain-inner-10");
         #[cfg(debug_assertions)]
         {
             let sk = strict.paint.keep.or_init();
@@ -739,15 +742,24 @@ fn mixed_card_scroll_and_fade_rebase_parity() {
             }
         }
         let list_range = subtree_range(&copy, "list");
+        // Visible framed `card-1` records `snap_parent`; unframed `plain-1` clears it to `None`
+        // (`finish.rs`), so `plain-1` legitimately sets `HAS_OWN_INH_HANDLE` while `plain-inner-1`
+        // (and offscreen `plain-10` / `plain-inner-10`) inherit their parent handles verbatim.
+        assert!(copy.paint.inh_cold_of(&copy.paint.inh_scratch[card1]).snap_parent.is_some(), "{label}: card-1 snap_parent");
+        assert!(copy.paint.inh_cold_of(&copy.paint.inh_scratch[plain1]).snap_parent.is_none(), "{label}: plain-1 snap_parent");
+        assert_eq!(copy.paint.inh_scratch[plain_inner1].cold, copy.paint.inh_scratch[plain1].cold, "{label}: plain-inner-1 cold");
         {
-            let ck = copy.paint.keep.or_init();
+            let (ck, fk) = (copy.paint.keep.or_init(), fresh.paint.keep.or_init());
             assert!(ck.last_kept > ck.unshifted_kept, "{label}: expected shifted copies");
             assert_eq!(ck.shift[card1].flags & card_flags, card_flags, "{label}: card-1 flags");
             assert_eq!(ck.shift[card10].flags & card_flags, card_flags, "{label}: card-10 flags");
-            assert_eq!(ck.shift[plain1].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-1 own inh");
+            assert_eq!(ck.shift[plain1].extra_flags & HAS_OWN_INH_HANDLE, fk.shift[plain1].extra_flags & HAS_OWN_INH_HANDLE, "{label}: plain-1 own inh");
             assert_eq!(ck.shift[plain1].flags & plain_forbidden, 0, "{label}: plain-1 flags");
+            assert_eq!(ck.shift[plain_inner1].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-inner-1 own inh");
+            assert_eq!(ck.shift[plain_inner1].flags & plain_forbidden, 0, "{label}: plain-inner-1 flags");
             assert_eq!(ck.shift[plain10].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-10 own inh");
-            assert_eq!(ck.shift[plain10].flags & plain_forbidden, 0, "{label}: plain-10 flags");
+            assert_eq!(ck.shift[plain_inner10].extra_flags & HAS_OWN_INH_HANDLE, 0, "{label}: plain-inner-10 own inh");
+            assert_eq!(ck.shift[plain_inner10].flags & plain_forbidden, 0, "{label}: plain-inner-10 flags");
         }
         assert_fade_parity(
             &mut copy,

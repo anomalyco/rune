@@ -348,7 +348,30 @@ pub(super) fn shifted_child_inh_keys(
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cold]
+#[inline(never)]
+pub(super) fn store_shifted_clips_spill(
+    h: &mut Inh,
+    parent_idx: Option<usize>,
+    parent_cid: u16,
+    (cur_c, cur_pc): ([f32; 4], [f32; 4]),
+    has_spill: bool,
+    inh_scratch: &[Inh],
+    inh_clips: &mut Vec<([f32; 4], [f32; 4])>,
+    inh_cold: &mut Vec<InhCold>,
+) {
+    let mut cur_cold = if h.cold == 0 {
+        InhCold::DEFAULT
+    } else {
+        inh_cold[h.cold as usize - 1]
+    };
+    h.clip_id = inh::store_inh_clips_into(inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
+    if has_spill || h.clip_id == inh::CLIP_OVERFLOW {
+        h.cold = intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &cur_cold, true);
+    }
+}
+
+#[inline]
 pub(super) fn update_shifted_clips(
     h: &mut Inh,
     old_h: Inh,
@@ -443,16 +466,16 @@ pub(super) fn update_shifted_clips(
             }
         }
     } else {
-        let mut cur_cold = if h.cold == 0 {
-            InhCold::DEFAULT
-        } else {
-            inh_cold[h.cold as usize - 1]
-        };
-        h.clip_id = inh::store_inh_clips_into(inh_clips, parent_cid, cur_c, cur_pc, &mut cur_cold);
-        if has_spill || h.clip_id == inh::CLIP_OVERFLOW {
-            h.cold =
-                intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &cur_cold, true);
-        }
+        store_shifted_clips_spill(
+            h,
+            parent_idx,
+            parent_cid,
+            (cur_c, cur_pc),
+            has_spill,
+            inh_scratch,
+            inh_clips,
+            inh_cold,
+        );
     }
 }
 
@@ -533,7 +556,7 @@ pub(super) struct PlainDebug<'a> {
 /// `INNER_HOVER`, `HAS_LAYER`, and `INNER_ROUND` bits are all clear, reusing `parent_h`'s
 /// `(cold, clip_id, mod_id)` handles and skipping per-node cold/clip/mod remaps and
 /// `sync_own_inh_handle`.
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebase_plain_subtree(
     (i, o, d, sub_end): (usize, usize, usize, usize),
