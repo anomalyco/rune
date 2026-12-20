@@ -40,7 +40,7 @@ fn sample_tree(edit: &TextEdit, px: &Pixels) -> El {
         .child(text_input(edit, TextStyle::new(14.0, 400.0)).key("field").w(100.0).h(24.0))
 }
 
-fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
+pub(super) fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
     let mut taffy = LayoutEngine::with_capacity(32);
     taffy.begin_commit();
     let mut nodes = Vec::new();
@@ -82,7 +82,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, ty
     (nodes, tables, taffy)
 }
 
-fn assert_nodes_match(
+pub(super) fn assert_nodes_match(
     owned: &[Node],
     tables_owned: &types::NodeTables,
     borrowed: &[Node],
@@ -121,6 +121,8 @@ fn assert_nodes_match(
         assert_eq!(a.ime_purpose(), b.ime_purpose(), "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
         assert_eq!(a.transition(), b.transition(), "node {i} transition");
+        assert_eq!(a.frame_motion(), b.frame_motion(), "node {i} frame_motion");
+        assert_eq!(a.opacity_motion(), b.opacity_motion(), "node {i} opacity_motion");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
         assert_eq!(a.matched, b.matched, "node {i} matched");

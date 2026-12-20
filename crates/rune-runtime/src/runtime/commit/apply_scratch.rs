@@ -604,7 +604,7 @@ impl RuntimeCore {
     let Some(parent) = row.parent() else {
         return false;
     };
-    if i == parent + 1 || row.frame_motion.is_none() {
+    if i == parent + 1 || row.frame_motion().is_none() {
         return false;
     }
     let mut j = i - 1;
@@ -614,7 +614,7 @@ impl RuntimeCore {
     let prev = &nodes[j];
     prev.in_flow()
         && prev.vis.reflow_motion
-        && prev.frame_motion == row.frame_motion
+        && prev.frame_motion() == row.frame_motion()
         && (geom.local(nodes, j).bottom() - geom.local(nodes, i).y).abs() <= 1e-3
         && scene.store().is_animating(prev.id, prop::FRAME)
 }

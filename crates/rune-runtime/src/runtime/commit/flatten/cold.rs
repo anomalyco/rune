@@ -50,8 +50,8 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || !r.live.is_empty()
         || r.looping.is_some()
         || r.loop_times.is_some()
-        || r.frame_motion.is_some()
-        || r.opacity_motion.is_some()
+        || r.frame_motion.as_deref().is_some_and(|a| !NodeLayoutFlags::is_inline_instant_anim(a))
+        || r.opacity_motion.as_deref().is_some_and(|a| !NodeLayoutFlags::is_inline_instant_anim(a))
         || r.lead.is_some()
         || r.transition_motion.is_some()
         || r.transition_opacity_motion.is_some()
@@ -203,6 +203,11 @@ macro_rules! take_cold_transition {
     (clone, $e:expr) => { $e.as_deref().filter(|t| !NodeLayoutFlags::is_inline_transition(t)).map(|t| Box::new(*t)) };
 }
 
+macro_rules! take_cold_motion {
+    (move, $e:expr) => { $e.filter(|a| !NodeLayoutFlags::is_inline_instant_anim(a)) };
+    (clone, $e:expr) => { $e.as_deref().filter(|a| !NodeLayoutFlags::is_inline_instant_anim(a)).map(|a| Box::new(*a)) };
+}
+
 macro_rules! take_portal {
     (move, $e:expr) => { $e.and_then(|p| (*p).into_node()) };
     (clone, $e:expr) => { $e.as_deref().and_then(crate::el::ElPortalCold::to_node) };
@@ -232,8 +237,8 @@ macro_rules! build_node_rare {
             live_placeholder: None,
             looping: take_field!($mode, $r.looping),
             loop_times: $r.loop_times,
-            frame_motion: take_field!($mode, $r.frame_motion),
-            opacity_motion: take_field!($mode, $r.opacity_motion),
+            frame_motion: take_cold_motion!($mode, $r.frame_motion),
+            opacity_motion: take_cold_motion!($mode, $r.opacity_motion),
             lead: $r.lead,
             transition_motion: take_field!($mode, $r.transition_motion),
             transition_opacity_motion: take_field!($mode, $r.transition_opacity_motion),

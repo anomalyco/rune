@@ -521,7 +521,7 @@ fn enter_step<'e>(
                 && t.memo_ctx.committing
                 && !el.cold.has_memo()
             {
-                let is_plain = el.cold.is_empty();
+                let is_plain = el.cold.plain_instant_motion().is_some();
                 let is_container = is_plain_container(&el);
                 let is_virtual = !is_plain && is_container && is_plain_virtual_container(&el);
                 if (is_plain || is_virtual) && is_container {
@@ -560,7 +560,7 @@ fn enter_step<'e>(
                 && at.parent.is_some()
                 && at.parent_sx.is_none()
                 && t.memo_ctx.committing
-                && el.cold.is_empty()
+                && el.cold.plain_instant_motion().is_some()
                 && !el.cold.has_memo()
             {
                 if is_plain_container(el) {
@@ -588,7 +588,7 @@ fn enter_step<'e>(
         FlattenInput::Shared(handle) => {
             if try_plain && at.parent.is_some() && at.parent_sx.is_none() && t.memo_ctx.committing {
                 let el_ref = handle.get();
-                if el_ref.cold.is_empty()
+                if el_ref.cold.plain_instant_motion().is_some()
                     && !el_ref.cold.has_memo()
                     && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
                 {

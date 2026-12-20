@@ -292,8 +292,8 @@ fn plain_node_matches(
 ) -> bool {
     if old.is_moved_stub()
         || old.has_table_overflow()
-        || old.cold.get().is_some() || old.has_inline_transition()
-        || (!is_virtual && !el.cold.is_empty())
+        || old.cold.get().is_some() || (is_virtual && old.has_inline_cold())
+        || (!is_virtual && !old.layout_flags.plain_motion_matches(&el.cold))
         || el.cold.has_memo()
         || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
@@ -409,7 +409,7 @@ fn match_plain_root(
     let parent_idx = at.parent?;
     if at.parent_sx.is_some()
         || !t.memo_ctx.committing
-        || (!is_virtual && !el.cold.is_empty())
+        || (!is_virtual && el.cold.plain_instant_motion().is_none())
         || el.cold.has_memo()
         || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
     {

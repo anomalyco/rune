@@ -636,7 +636,7 @@ fn subtree_has_escaping_fixed(
                 .is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows))
         || n.in_row() == RowLayout::Horizontal;
     let anim_l: rune_motion::Anim = tables.node_motion(n).into();
-    let frame_motion = n.frame_motion.as_deref().copied();
+    let frame_motion = n.frame_motion();
     if stack_row {
         if let Some(anim) = frame_motion {
             LayoutAnim::axes(anim, rune_motion::Anim::INSTANT)

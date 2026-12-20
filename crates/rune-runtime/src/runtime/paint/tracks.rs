@@ -565,7 +565,7 @@ impl LiveColors {
         return false;
     }
     let plain_cold = |nd: &Node| {
-        !nd.has_inline_transition()
+        !nd.has_inline_cold()
             && nd.cold.get().is_none_or(|c| {
                 c.transition.is_none()
                 && c.rare.get().is_none_or(|r| {

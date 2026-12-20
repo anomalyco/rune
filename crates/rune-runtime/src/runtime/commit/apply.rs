@@ -509,7 +509,7 @@ impl RuntimeCore {
                     reorder_jump = shift.unwrap_or(0.0);
                 }
                 let live_rect = nodes[i].has_live_rect();
-                let frame_motion = nodes[i].frame_motion.as_deref().copied();
+                let frame_motion = nodes[i].frame_motion();
                 let horiz_stream = nodes[i].in_row() == RowLayout::Horizontal
                     && nodes[i].animated_changes()
                     && !nodes[i].instant_changes()
@@ -714,7 +714,7 @@ impl RuntimeCore {
                     && self.scene.store().target(id, prop::OPACITY) == Some(nodes[i].vis.opacity)
                 {
                     // This commit didn't change the running fade.
-                } else if !quiet && let Some(&anim) = nodes[i].opacity_motion.as_deref() {
+                } else if !quiet && let Some(anim) = nodes[i].opacity_motion() {
                     // Only a new target: an anim with its own velocity would restart each commit,
                     // and would run on an element that mounted where it rests.
                     let rest = self.scene.store().target(id, prop::OPACITY).or_else(|| self.scene.get(id, prop::OPACITY));
@@ -743,7 +743,7 @@ impl RuntimeCore {
                 &holds,
                 &mut slid,
             );
-            let fade = set_group_rest(&mut self.scene, id, nodes[i].vis.group_opacity, nodes[i].opacity_motion.as_deref().copied(), spring_l, rest_quiet, keep_flight); nodes[i].set_group_fade(fade);
+            let fade = set_group_rest(&mut self.scene, id, nodes[i].vis.group_opacity, nodes[i].opacity_motion(), spring_l, rest_quiet, keep_flight); nodes[i].set_group_fade(fade);
             let k = nodes[i].static_scale;
             let prev_scale_track = old.map_or_else(
                 || was_present && self.scene.store().has(id, P_SCALE),

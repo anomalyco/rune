@@ -123,3 +123,90 @@ fn layout_flags_inline_transition_preserves_axis_bits_and_size_locks() {
     assert!(!NodeLayoutFlags::default().has_inline_transition());
     assert_eq!(NodeLayoutFlags::default().inline_transition(), None);
 }
+
+#[test]
+fn layout_flags_inline_instant_motion_preserves_axis_and_transition_bits() {
+    use rune_motion::{Anim, Blend, Curve, Spring, Velocity};
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<NodeLayoutFlags>(), 1);
+        assert_eq!(std::mem::size_of::<super::super::Node>(), 104);
+    }
+
+    assert!(NodeLayoutFlags::is_inline_instant_anim(&Anim::INSTANT));
+    assert!(NodeLayoutFlags::is_inline_instant_anim(&Anim::from(Spring::NONE)));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { delay: -0.0, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { delay: f32::NAN, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { blend: Blend::Merge, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { velocity: Velocity::Zero, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { token: 7, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { preserve_reduced_easing: true, ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim { rest_within: Some(0.0), ..Anim::INSTANT }));
+    assert!(!NodeLayoutFlags::is_inline_instant_anim(&Anim::new(Curve::linear(0.0))));
+
+    let axes = [
+        (NodeLayoutFlags::from_style(&crate::row().style), false, false),
+        (NodeLayoutFlags::from_style(&crate::col().style), true, true),
+        (NodeLayoutFlags::from_style(&crate::col_reverse().style), true, false),
+    ];
+    let tags = [
+        (NodeLayoutFlags::TRANSITION_COLD, None),
+        (NodeLayoutFlags::TRANSITION_NONE, Some(crate::Transition::none())),
+        (NodeLayoutFlags::TRANSITION_IDENTITY, Some(crate::Transition::identity())),
+        (NodeLayoutFlags::TRANSITION_OPACITY, Some(crate::Transition::opacity())),
+    ];
+    for (base, vert, fwd) in axes {
+        for (tag, expected_tr) in tags {
+            for frame in [false, true] {
+                for opacity in [false, true] {
+                    let f = base.with_transition_tag(tag).with_inline_motion(frame, opacity);
+                    assert_eq!(f.stacks_vertically(), vert);
+                    assert_eq!(f.stacks_forward_vertically(), fwd);
+                    assert_eq!(f.inline_transition(), expected_tr);
+                    assert_eq!(f.has_inline_frame_motion(), frame);
+                    assert_eq!(f.has_inline_opacity_motion(), opacity);
+                    assert_eq!(f.inline_frame_motion(), frame.then_some(Anim::INSTANT));
+                    assert_eq!(f.inline_opacity_motion(), opacity.then_some(Anim::INSTANT));
+                    assert_eq!(f.has_inline_cold(), tag != NodeLayoutFlags::TRANSITION_COLD || frame || opacity);
+
+                    let roundtrip = base.with_inline_cold_bits(f.inline_cold_bits());
+                    assert_eq!(roundtrip, f);
+
+                    let cleared = f.without_inline_cold();
+                    assert_eq!(cleared, base);
+                    assert!(!cleared.has_inline_cold());
+
+                    let node = super::super::Node {
+                        id: rune_motion::NodeId(1),
+                        path: super::super::NodePath::empty(),
+                        key: super::super::NodeKey::NONE,
+                        handlers: Default::default(),
+                        cold: Default::default(),
+                        vis: crate::el::Visual::default(),
+                        taffy: rune_layout::SlotId(0),
+                        epoch: 0,
+                        flags: NodeFlags::default(),
+                        parent_idx: super::super::ParentIdx::from_option(None),
+                        role_tag: crate::el::RoleTag::GROUP,
+                        vis_flags: crate::el::VisualFlags::default(),
+                        hover_within_idx: super::super::NodeTables::NO_HOVER_WITHIN,
+                        motion_idx: super::super::NodeTables::DEFAULT_MOTION,
+                        geom_flags: super::super::NodeGeomFlags::ZERO,
+                        layout_flags: f,
+                        lang_idx: super::super::NodeTables::NO_LANG,
+                    };
+                    assert_eq!(node.frame_motion(), frame.then_some(Anim::INSTANT));
+                    assert_eq!(node.opacity_motion(), opacity.then_some(Anim::INSTANT));
+                    let stub = super::super::Node::moved_stub(&node);
+                    assert!(!stub.has_inline_cold());
+                    assert_eq!(stub.frame_motion(), None);
+                    assert_eq!(stub.opacity_motion(), None);
+                    assert_eq!(stub.transition(), None);
+                    assert_eq!(stub.layout_flags.stacks_vertically(), vert);
+                    assert_eq!(stub.layout_flags.stacks_forward_vertically(), fwd);
+                }
+            }
+        }
+    }
+}

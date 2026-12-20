@@ -3,7 +3,7 @@
 use super::*;
 
 fn compatible(node: &Node, peer: &Node) -> bool {
-    peer.in_flow() && peer.vis.reflow_motion && peer.frame_motion == node.frame_motion
+    peer.in_flow() && peer.vis.reflow_motion && peer.frame_motion() == node.frame_motion()
 }
 
 fn same_span(nodes: &[Node], geom: types::NodeGeom<'_>, a: &Node, b: &Node) -> bool {
@@ -64,7 +64,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn join_reflow_edge(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) {
         let node = &nodes[i];
-        let Some(&anim) = node.frame_motion.as_deref() else { return };
+        let Some(anim) = node.frame_motion() else { return };
         let Some(parent) = node.parent() else { return };
         let node_local = geom.local(nodes, i);
         let mut start = node_local;
@@ -77,7 +77,7 @@ impl RuntimeCore {
             // it. That sibling has yet to be retargeted in this commit.
             if !node.cold.get().is_some_and(|c| c.span_y_of.is_some()) { return; }
             let Some(front) = nodes.get(i + 1) else { return };
-            if front.parent() != Some(parent) || !front.in_flow() || front.frame_motion != node.frame_motion
+            if front.parent() != Some(parent) || !front.in_flow() || front.frame_motion() != node.frame_motion()
                 || !same_span(nodes, geom, node, front) { return; }
             span = sample(&self.scene, front)
                 .or_else(|| self.scene.get(front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
