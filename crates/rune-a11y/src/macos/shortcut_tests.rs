@@ -93,7 +93,7 @@ fn item(role: Role, shortcut: Option<&str>) -> Node {
 #[test]
 fn macos_menu_item_single_chord_exposes_cmd_attributes_without_key_shortcuts() {
     let mut root = Node::new(Role::Window);
-    root.set_children((1..=5).map(NodeId).collect());
+    root.set_children((1..=5).map(NodeId).collect::<Vec<_>>());
     let ctx = make_context(vec![
         (NodeId(0), root),
         (NodeId(1), item(Role::MenuItem, Some("⌘B"))),

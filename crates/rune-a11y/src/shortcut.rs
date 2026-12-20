@@ -63,7 +63,8 @@ fn parse_function_key(lower: &str) -> Option<(String, Option<i32>)> {
     let glyph = match n {
         1..=12 => Some(0x6F + (n - 1) as i32),
         13..=15 => Some(0x87 + (n - 13) as i32),
-        16..=19 => Some(0x8F + (n - 16) as i32),
+        // Public `HIToolbox/Menus.h` stops at F19, while AppKit emits 0x93 for F20.
+        16..=20 => Some(0x8F + (n - 16) as i32),
         _ => None,
     };
     Some((char::from_u32(0xF704 + n - 1)?.to_string(), glyph))
@@ -85,7 +86,7 @@ fn parse_named_key(tok: &str) -> Option<(String, Option<i32>)> {
         "backspace" | "⌫" => ("\u{08}", Some(0x17)),
         "space" | "␣" => (" ", Some(0x09)),
         "delete" | "del" | "⌦" => ("\u{f728}", Some(0x0A)),
-        "insert" | "ins" => ("\u{f727}", Some(0x67)),
+        "insert" | "ins" => ("\u{f727}", None),
         "home" | "↖" => ("\u{f729}", Some(0x66)),
         "end" | "↘" => ("\u{f72b}", Some(0x69)),
         "pageup" | "pgup" | "⇞" => ("\u{f72c}", Some(0x62)),
@@ -153,7 +154,7 @@ pub(crate) fn normalize_mac_key_shortcuts(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() { return None; }
     let mut out = String::with_capacity(trimmed.len() + 8);
-    for chord in trimmed.split_ascii_whitespace() {
+    for chord in trimmed.split_whitespace() {
         if !out.is_empty() { out.push(' '); }
         let mut first = true;
         let mut push_tok = |tok: &str| {
@@ -196,10 +197,10 @@ mod tests {
             ("⌘↖", "\u{f729}", 0, Some(0x66)), ("⌘↘", "\u{f72b}", 0, Some(0x69)),
             ("⌘⇞", "\u{f72c}", 0, Some(0x62)), ("⌘⇟", "\u{f72d}", 0, Some(0x6B)),
             ("⌘␣", " ", 0, Some(0x09)), ("Ctrl+Space", " ", 12, Some(0x09)),
-            ("Shift+Tab", "\t", 9, Some(0x02)), ("Ins", "\u{f727}", 8, Some(0x67)),
+            ("Shift+Tab", "\t", 9, Some(0x02)), ("Ins", "\u{f727}", 8, None),
             ("Alt+F4", "\u{f707}", 10, Some(0x72)), ("F5", "\u{f708}", 8, Some(0x73)),
             ("F13", "\u{f710}", 8, Some(0x87)), ("F16", "\u{f713}", 8, Some(0x8F)),
-            ("F20", "\u{f717}", 8, None), ("F24", "\u{f71b}", 8, None),
+            ("F20", "\u{f717}", 8, Some(0x93)), ("F21", "\u{f718}", 8, None), ("F24", "\u{f71b}", 8, None),
         ] {
             assert_eq!(parse_mac_menu_cmd(input), cmd(ch, mods, glyph), "input={input:?}");
         }
@@ -222,6 +223,7 @@ mod tests {
             ("Ctrl+Shift+P", Some("Control+Shift+P")), ("Meta+Alt+S", Some("Command+Option+S")),
             ("Super+Opt+X", Some("Command+Option+X")), ("Ctrl++", Some("Control++")),
             ("⌘+", Some("Command++")), ("⇧⌘Z", Some("Shift+Command+Z")), ("HTTP/2", Some("HTTP/2")),
+            ("⌘K\u{00a0}⌘S", Some("Command+K Command+S")),
         ] {
             assert_eq!(normalize_mac_key_shortcuts(input).as_deref(), want, "input={input:?}");
         }
