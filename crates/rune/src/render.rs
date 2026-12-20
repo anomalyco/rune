@@ -74,6 +74,9 @@ mod spatial_tree_tests;
 #[path = "render/spatial_live_rect_tests.rs"]
 mod spatial_live_rect_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+#[path = "render/spatial_offscreen_rounded_tests.rs"]
+mod spatial_offscreen_rounded_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
 #[path = "render/spatial_rigid_translate_tests.rs"]
 mod spatial_rigid_translate_tests;
 #[cfg(test)]

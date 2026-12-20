@@ -384,6 +384,12 @@ impl SpatialTree {
         }
         default_vp
     }
+    /// Finite, bounded, non-empty `cull_local_rect` of the innermost non-`LiveRect` active scope.
+    #[inline] #[doc(hidden)] pub fn active_cull_local_rect(&self) -> Option<[f32; 4]> {
+        if self.needs_retry { return None; }
+        let c = self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).filter(|e| !e.is_live_rect()).map(|e| e.cull_local_rect))?;
+        bounded_non_empty_cull(c).then_some(c)
+    }
 
     #[inline] #[doc(hidden)] pub fn find_vp_parent_sid(&self, vp_idx: usize) -> Option<u16> {
         self.active_stack.iter().rev().find_map(|&(o, s)| (o == vp_idx).then(|| self.entries[usize::from(s)].parent))
@@ -409,12 +415,19 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool {
         let cur_sid = self.cur_sid();
         if cur_sid == 0 && !self.prev_had_spatial { return true; }
-        if self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
+        if self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
         if cur_sid == 0 { return true; }
         match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
             (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
             _ => false,
         }
+    }
+    /// Returns `(prev_cull, cur_cull)` when a matching `Scroll` scope changed only its bounded cull rect.
+    #[cold] #[inline(never)] #[doc(hidden)] pub fn keep_cull_shifted_rects(&self, node_idx: usize, o: usize) -> Option<([f32; 4], [f32; 4])> {
+        let cur_sid = self.cur_sid();
+        if cur_sid == 0 || self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return None; }
+        let (e, ps) = (self.entries.get(usize::from(cur_sid))?, self.prev_scopes.get(usize::from(cur_sid))?);
+        (e.is_scroll() && ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) != e.cull_local_rect.map(f32::to_bits) && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect)).then_some((ps.cull_local_rect, e.cull_local_rect))
     }
 
     /// Enables horizontal cull padding for widening vertical-only scrollports during live-size motion.
@@ -763,6 +776,9 @@ fn eval_sticky(st: &SpatialSticky, p_off_pt: [f64; 2], slots: &[FlattenSlot]) ->
     [f64::from(dx), f64::from(dy)]
 }
 
+#[inline(always)] fn bounded_non_empty_cull(c: [f32; 4]) -> bool { c[2] > c[0] && c[3] > c[1] && c.iter().all(|v| v.is_finite() && v.abs() < OPEN_EDGE) }
+/// True when `c` is non-empty, `r` is finite, and `r` lies strictly outside `c` by `> pad` px.
+#[inline(always)] #[doc(hidden)] pub fn rect_disjoint_from_cull(r: [f32; 4], c: [f32; 4], pad: f32) -> bool { c[2] > c[0] && c[3] > c[1] && r.iter().all(|v| v.is_finite()) && (r[2] < c[0] - pad || r[0] > c[2] + pad || r[3] < c[1] - pad || r[1] > c[3] + pad) }
 #[inline(always)] #[doc(hidden)] pub fn has_nonzero_fade(f: [f32; 4]) -> bool {
     (f[0].to_bits() | f[1].to_bits() | f[2].to_bits() | f[3].to_bits()) != 0
 }

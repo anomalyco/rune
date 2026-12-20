@@ -6,9 +6,8 @@ use super::*;
 use crate::frame::stage::PaintKeepMissReason;
 
 mod inh_remap;
-use inh_remap::{
-    copy_and_remap_siblings_inh, copy_and_remap_subtree_inh, remap_kept_inh_range_in_place,
-};
+mod spatial_empty;
+use inh_remap::{copy_and_remap_siblings_inh, copy_and_remap_subtree_inh, remap_kept_inh_range_in_place};
 pub(super) use inh_remap::{parent_inh_is_identity, sync_own_inh_range};
 
 #[cfg(debug_assertions)]
@@ -333,18 +332,11 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        let o = k.old[i] as usize;
+        let (o, end) = (k.old[i] as usize, k.end[i] as usize);
         let r = k.prev[o];
-        let end = k.end[i] as usize;
-        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) || !self.paint.spatial.can_reuse_keep_node(i, o) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
-            if self.paint.keep.or_init().track_reasons {
-                let reason = if !self.retained_keep_slot_matches(r.capture_slot()) {
-                    PaintKeepMissReason::EffectOrLayer
-                } else if r.end as usize - o != end - i {
-                    PaintKeepMissReason::TreeChanged
-                } else {
-                    PaintKeepMissReason::KeepDisabled
-                };
+        if !r.keep() || r.end as usize - o != end - i || !self.retained_keep_slot_matches(r.capture_slot()) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
+            if k.track_reasons {
+                let reason = if !self.retained_keep_slot_matches(r.capture_slot()) { PaintKeepMissReason::EffectOrLayer } else if r.end as usize - o != end - i { PaintKeepMissReason::TreeChanged } else { PaintKeepMissReason::KeepDisabled };
                 self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }
             return None;
@@ -354,6 +346,17 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+        if !self.paint.spatial.can_reuse_keep_node(i, o) {
+            let mut cull_miss = false;
+            let ok = self.paint.spatial.has_open() && self.paint.spatial.keep_cull_shifted_rects(i, o).is_some_and(|(pc, cc)| {
+                cull_miss = true;
+                r.inh == inh && pcold.rounded.is_none() && self.paint.spatial.active_rigid_sid().is_none() && !k.has_prev_dot_cycle_in(o, r.end as usize) && spatial_empty::offscreen_empty_across_cull_shift(&self.tree.nodes, i, end, r, k.prev_shift[o], pc, cc)
+            });
+            if !ok {
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(if cull_miss { PaintKeepMissReason::ClipChanged } else { PaintKeepMissReason::KeepDisabled }); }
+                return None;
+            }
+        }
         let layer = pcold.snap_layer;
         let vp_changed = r.capture_slot() == 0 && k.vp_changed();
         let plan = if r.inh == inh {
@@ -566,26 +569,16 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             (k.cur_paint_index, !k.prev_dot_cycles.is_empty())
         };
         let tree_order = !self.paint.layer_paint_order.is_empty();
-        let need_spatial_check = self.paint.spatial.cur_sid() != 0 || self.paint.spatial.prev_had_spatial;
-        let has_row_dy = !self.paint.row_dy.is_empty();
-        let has_row_dy_exact = !self.paint.row_dy_exact.is_empty();
-        let has_row_phase = !self.paint.row_phase_pt.is_empty();
-        let flags = (tree_order, has_sticky, need_spatial_check, has_row_dy, has_row_dy_exact, has_row_phase, has_prev_dot_cycles);
+        let cur_sid = self.paint.spatial.cur_sid();
+        let cull_shift_buf = (cur_sid != 0 && !self.paint.spatial.can_reuse_keep_node(i, i)).then(|| self.paint.spatial.keep_cull_shifted_rects(i, i)).flatten().map(|(pc, cc)| (cur_sid, pc, cc));
+        let cull_shift = cull_shift_buf.as_ref();
+        let flags = (tree_order, has_sticky, cur_sid != 0 || self.paint.spatial.prev_had_spatial, !self.paint.row_dy.is_empty(), !self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty(), has_prev_dot_cycles);
         if slot == 0 {
-            let nodes = &self.tree.nodes;
-            let k = self.paint.keep.or_init();
-            let spatial = &self.paint.spatial;
-            let sticky = &self.scroll.sticky_frame;
-            let scene = &self.scene;
-            let layer_order = &self.paint.layer_paint_order;
+            let (nodes, k, spatial, sticky, scene, layer_order) = (&self.tree.nodes, self.paint.keep.or_init(), &self.paint.spatial, &self.scroll.sticky_frame, &self.scene, &self.paint.layer_paint_order);
             let row_dys = (&self.paint.row_dy[..], &self.paint.row_dy_exact[..], &self.paint.row_phase_pt[..]);
             while end < n {
                 let next = end;
-                let Some((r_next, sr_next, next_end, r_next_hi, cand)) = try_extend_keep_sibling(
-                    nodes, k, spatial, sticky, scene, layer_order, row_dys,
-                    (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos),
-                    flags, merged_ranges,
-                ) else { break };
+                let Some((r_next, sr_next, next_end, r_next_hi, cand)) = try_extend_keep_sibling(nodes, k, spatial, sticky, scene, layer_order, row_dys, (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos), flags, cull_shift, merged_ranges) else { break };
                 let next_glyphs = r_next.glyphs(&k.prev_rec_extras) as usize;
                 if extras_contig {
                     extras_contig = merge_kept_extras_span(&mut extras_span, &k.prev[next..next_end], r_next, k.prev_rec_extras.len());
@@ -609,7 +602,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                         &self.paint.layer_paint_order,
                         (&self.paint.row_dy[..], &self.paint.row_dy_exact[..], &self.paint.row_phase_pt[..]),
                         (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos),
-                        flags, merged_ranges,
+                        flags, cull_shift, merged_ranges,
                     ) else { break };
                     (r_next, sr_next, next_end, r_next_hi, cand, r_next.glyphs(&k.prev_rec_extras) as usize)
                 };
@@ -846,13 +839,18 @@ fn try_extend_keep_sibling(
     (row_dy, row_dy_exact, row_phase_pt): (&[f32], &[f64], &[f64]),
     (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos): (usize, usize, usize, u8, u16, u64, u32, usize),
     (tree_order, has_sticky, need_spatial_check, has_row_dy, has_row_dy_exact, has_row_phase, has_prev_dot_cycles): (bool, bool, bool, bool, bool, bool, bool),
+    cull_shift: Option<&(u16, [f32; 4], [f32; 4])>,
     merged_ranges: [[u32; 2]; 7],
 ) -> Option<(PaintRec, shift::ShiftRec, usize, u32, [[u32; 2]; 7])> {
     let node_next = &nodes[next];
+    let spatial_bad = if need_spatial_check { match cull_shift {
+        Some(&(sid, _, _)) => spatial.is_owner_of_top(next) || spatial.prev_sid_of(next) != sid,
+        None => !spatial.can_reuse_keep_node(next, next),
+    } } else { false };
     if node_next.parent() != Some(parent) || node_next.hidden() || node_next.vis_flags.raise()
         || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
         || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
-        || (need_spatial_check && !spatial.can_reuse_keep_node(next, next))
+        || spatial_bad
         || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
         || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
         || (tree_order && layer_order.get(order_pos + (next - i)).copied() != Some(next as u32))
@@ -871,6 +869,7 @@ fn try_extend_keep_sibling(
         || next_end <= next || next_end > nodes.len() || r_next.end as usize != next_end
         || (has_prev_dot_cycles && k.has_prev_dot_cycle_in(next, next_end))
         || r_next_inst[0] != inst_hi || !scene.is_presented(node_next.id)
+        || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(nodes, next, next_end, r_next, sr_next, pc, cc))
     {
         return None;
     }

@@ -177,6 +177,25 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && pcold.snap_phase_exact.is_finite()
 }
 
+#[cold] #[inline(never)] #[allow(clippy::too_many_arguments)]
+fn resolve_clip_only_inh(paint: &mut state::PaintState, pinh: &Inh, parent_idx: usize, inh_base: u64, sr: [f32; 4], vis_clip: [f32; 4], inh_i: u64, d: usize, has_round: bool, last: &mut (u16, u64)) -> (Inh, u64, u8) {
+    let (parent_inh, parent_clip, enter_inh) = if d == 0 { (*pinh, vis_clip, inh_i) } else {
+        let ph = paint.inh_scratch[parent_idx];
+        let pc = paint.inh_clips_of(&ph).1;
+        let key = if ph.clip_id == last.0 { last.1 } else {
+            let c = paint.inh_cold_of(pinh);
+            let k = shift::inh_key_from_base(inh_base, [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, pc, pc, c.fade_origin, c.paint_fade_origin);
+            *last = (ph.clip_id, k); k
+        };
+        (ph, pc, key)
+    };
+    if !has_round { return (parent_inh, enter_inh, 0); }
+    let nc = intersect(parent_clip, sr);
+    let cid = inh::store_inh_clips_inline(&mut paint.inh_clips, parent_inh.clip_id, nc, nc).expect("checked headroom");
+    let mut h = parent_inh; h.clip_id = cid;
+    (h, enter_inh, if cid != parent_inh.clip_id { shift::HAS_OWN_INH_HANDLE } else { 0 })
+}
+
 impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     /// Fast-skips a dirty `SCAN_KEEP` subtree `i..end` strictly outside `intersect(vis_clip, vp)`
     /// by `> 2.0 px`, including scroll-clipped offscreen overscan rows inside virtual and settled
@@ -270,16 +289,15 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         {
             return None;
         }
-        let vis_clip = pinh_clips.1;
-        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+        let (vis_clip, active_vp) = (pinh_clips.1, self.paint.retained_capture_cull_px().unwrap_or(vp));
         let (store, nodes, scan_flags, len, geom) = (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
         let (has_row_dy_exact, has_row_phase_pt) = (!self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty());
         let has_row_or_virtual = has_row_dy || has_row_dy_exact || has_row_phase_pt || has_row_mask || has_virtuals;
         let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
-        let (has_active, mut cached, mut anim_mask) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16], 0u64);
+        let (has_active, mut cached, mut anim_mask, mut clip_only_count, mut spatial_cull_cache) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16], 0u64, 0usize, None::<Option<[f32; 4]>>);
         let (skip_grid, saved_len) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len());
         for d in 0..len {
-            let (j, n) = (i + d, &nodes[i + d]);
+            let (j, n, mut is_clip_only) = (i + d, &nodes[i + d], false);
             let row_h = if has_row_h { self.paint.row_h_at(j) } else { -1.0 };
             if (scan_flags[j] & SCAN_KEEP) == 0
                 || n.hidden()
@@ -295,7 +313,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || n.vis_flags.no_pixel_snap()
                 || n.vis_flags.hover_group()
                 || n.vis_flags.blend() != crate::render::Blend::SourceOver
-                || !n.vis.cold.is_empty()
+                || (!n.vis.cold.is_empty() && { is_clip_only = !pcold.in_scroll && !capturing_retained && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
@@ -340,10 +358,13 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let (rect_pt, sr) = offscreen_edges_rect_px(p_rect, snapped_edges, n, geom, pinh.dx, pinh.dy, row_h, snap_scale, skip_grid);
             if !sr.iter().all(|v| v.is_finite())
                 || !(sr[2] < eff_clip[0] - 2.0 || sr[0] > eff_clip[2] + 2.0 || sr[3] < eff_clip[1] - 2.0 || sr[1] > eff_clip[3] + 2.0)
+                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } }))
             { origins.truncate(saved_len); return None; }
+            if is_clip_only { clip_only_count += 1; }
             if d < cached.len() { cached[d] = [rect_pt, sr]; }
             if node_anim && d < u64::BITS as usize { anim_mask |= 1u64 << d; }
         }
+        if clip_only_count > 0 && self.paint.inh_clips.len().saturating_add(clip_only_count) >= inh::CLIP_OVERFLOW as usize { origins.truncate(saved_len); return None; }
         let capture_slot = if capturing_retained {
             let (keep_ok, slot) = self.retained_keep_open_state(i, true);
             if !keep_ok || slot == 0 { origins.truncate(saved_len); return None; }
@@ -361,7 +382,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             k.open_starts.pop();
             (shift::intern_shift_origin(&mut k.shift_origins, origin), !k.cur_virtual_origins.is_empty())
         };
-        let (sid, geom) = (self.paint.spatial.cur_sid(), self.tree.geom(&self.commit.layout));
+        let (cur_sid, geom, has_any_clip, mut last_clip_key) = (self.paint.spatial.cur_sid(), self.tree.geom(&self.commit.layout), clip_only_count > 0, (pinh.clip_id, inh_i));
         let inv_s = if snap_scale.scale().to_bits() == s.to_bits() { snap_scale.inv_scale_pow2() } else { 0.0 };
         if len > cached.len() { origins.truncate(saved_len); }
         for d in 0..len {
@@ -379,27 +400,23 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             };
             let (w, h) = (sr[2] - sr[0], sr[3] - sr[1]);
             self.paint.drawn[j] = if inv_s != 0.0 { [sr[0] * inv_s, sr[1] * inv_s, w * inv_s, h * inv_s] } else { [sr[0] / s, sr[1] / s, w / s, h / s] };
-            self.paint.inh_scratch[j] = *pinh;
-            if has_sticky {
-                self.scroll.sticky_frame.set_from_parent_band(j, n.parent());
-            }
+            let (has_round, node_inh, enter_inh, extra_flags) = if !has_any_clip { (false, *pinh, inh_i, 0) } else {
+                let hr = !n.vis.cold.is_empty();
+                let (h, key, ef) = resolve_clip_only_inh(&mut self.paint, pinh, n.parent().unwrap_or(0), inh_base_i, sr, vis_clip, inh_i, d, hr, &mut last_clip_key);
+                (hr, h, key, ef)
+            };
+            self.paint.inh_scratch[j] = node_inh;
+            if has_sticky { self.scroll.sticky_frame.set_from_parent_band(j, n.parent()); }
             self.paint.set_drawn_scale(j, 1.0, n_nodes);
-            self.paint.spatial.record_node_sid(j, n_nodes, sid);
+            self.paint.spatial.record_node_sid(j, n_nodes, cur_sid);
             self.paint.seen.set(j, false);
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
             let bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
-            let has_tf = n
-                .text()
-                .is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
-            let waiting = n.deferred_offscreen()
-                || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
-            let flags = shift::SHIFT_OFF
-                | if !waiting { shift::SHIFT_VIS } else { 0 }
-                | if has_tf || n.text().is_some_and(|t| t.truncate) {
-                    shift::INNER_CLIP
-                } else {
-                    0
-                }
+            let has_tf = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
+            let waiting = n.deferred_offscreen() || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+            let flags = shift::SHIFT_OFF | if !waiting && !has_round { shift::SHIFT_VIS } else { 0 }
+                | if has_round { shift::INNER_CLIP | shift::INNER_ROUND } else { 0 }
+                | if has_tf || n.text().is_some_and(|t| t.truncate) { shift::INNER_CLIP } else { 0 }
                 | if has_tf { shift::HAS_TEXT_FADE } else { 0 };
             let lv = !waiting
                 && n.vis.cutouts.is_empty()
@@ -414,7 +431,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             k.recs[j] = PaintRec {
                 id: n.id,
                 own: k.own_at[j],
-                inh: inh_i,
+                inh: enter_inh,
                 epoch: n.epoch,
                 up: n.parent().map_or(0, |pr| (j - pr) as u32),
                 end: k.end[j],
@@ -431,7 +448,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 cull,
                 flags,
                 contain: 0,
-                extra_flags: 0,
+                extra_flags,
             };
             if has_virtual_origins && j < k.cur_scene_stamps.len() {
                 k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);
