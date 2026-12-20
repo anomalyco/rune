@@ -45,7 +45,7 @@ fn span_lines_transitions_and_slice_access() {
     assert_eq!(lines.as_slice(), &[sl(0, 4)]);
     lines.as_mut_slice()[0].start = 1;
     assert_eq!(lines[0], sl(1, 4));
-    lines.last_mut().expect("single line").end = 5;
+    *lines.last_mut().expect("single line") = sl(1, 5);
     assert_eq!(lines.first(), Some(&sl(1, 5)));
 
     // 1 -> 2 -> 3 promotes to `Many`.
@@ -55,7 +55,7 @@ fn span_lines_transitions_and_slice_access() {
     assert_eq!(lines.len(), 3);
     assert_eq!(lines.as_slice(), &[sl(1, 5), sl(6, 10), sl(11, 15)]);
     assert_eq!(&lines[1..], &[sl(6, 10), sl(11, 15)]);
-    lines.last_mut().expect("third line").end = 16;
+    *lines.last_mut().expect("third line") = sl(11, 16);
     assert_eq!(lines.last(), Some(&sl(11, 16)));
 
     // `pop` shrinks back down to `Empty`.
