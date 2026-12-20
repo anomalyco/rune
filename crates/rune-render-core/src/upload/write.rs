@@ -567,6 +567,7 @@ impl Renderer {
         flat_layers::sync_flattened_uploads(
             &mut self.uploads,
             instances,
+            self.fade_stops,
             was_flat,
             flatten_active,
             has_prev_compact,

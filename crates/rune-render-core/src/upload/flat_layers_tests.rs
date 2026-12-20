@@ -7,9 +7,14 @@ use crate::instance::{
     pack_clip_radii, pack_fade, unpack_clip_radii, unpack_fade,
 };
 use crate::layers_core::fx_hooks::{has_fx_renderer_hooks, with_fx_renderer_hooks_refused};
+use crate::instance::shader_consts;
 use crate::upload::image_fast::SpanImageScan;
+use crate::upload::{DiffOutcome, Uploads};
 
-use super::{FlatDirtyEffect, flatten_layers_into, reconcile_dirty_spans, should_flatten_layers};
+use super::{
+    FlatDirtyEffect, flatten_layers_into, reconcile_dirty_spans, should_flatten_layers,
+    sync_flattened_uploads,
+};
 
 fn solid_rect(rect: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
     Instance {
@@ -74,7 +79,7 @@ fn flattens_scroll_faded_filled_child_and_compacts_glyphs() {
 
     let mut out = Vec::new();
     let mut scopes = Vec::new();
-    flatten_layers_into(&instances, &mut out, &mut scopes);
+    flatten_layers_into(&instances, [0.0; 2], &mut out, &mut scopes);
 
     assert_eq!(out.len(), instances.len());
     assert_eq!(scopes, vec![(0, (glyph_count + 2) as u32)]);
@@ -166,7 +171,7 @@ fn composes_nested_opacity_fade_origins_tags_rounded_clip_and_spatial_id() {
 
     let mut out = Vec::new();
     let mut scopes = Vec::new();
-    flatten_layers_into(&instances, &mut out, &mut scopes);
+    flatten_layers_into(&instances, [0.0; 2], &mut out, &mut scopes);
     assert_eq!(scopes, vec![(0, 9), (1, 7), (4, 6)]);
 
     let c = &out[2];
@@ -205,7 +210,7 @@ fn handles_stray_end_and_unclosed_layer_safely() {
 
     let mut out = Vec::new();
     let mut scopes = Vec::new();
-    flatten_layers_into(&instances, &mut out, &mut scopes);
+    flatten_layers_into(&instances, [0.0; 2], &mut out, &mut scopes);
 
     assert_eq!(out.len(), 4);
     assert_eq!(scopes, vec![(2, 3)]);
@@ -250,15 +255,187 @@ fn reconcile_dirty_spans_expands_headers_and_marks_interior_edits() {
     assert_eq!(toggle, vec![(0..16, SpanImageScan::Unknown)]);
 }
 
+fn sd_rounded_corner(p: [f32; 2], clip: [f32; 4], radii: [f32; 4]) -> f32 {
+    let half = [(clip[2] - clip[0]) * 0.5, (clip[3] - clip[1]) * 0.5];
+    let local = [p[0] - (clip[0] + half[0]), p[1] - (clip[1] + half[1])];
+    let r = if local[0] > 0.0 {
+        if local[1] > 0.0 { radii[2] } else { radii[1] }
+    } else if local[1] > 0.0 {
+        radii[3]
+    } else {
+        radii[0]
+    };
+    let min_h = half[0].min(half[1]);
+    if r < 0.0 {
+        let e = shader_consts::CONTINUOUS_K * (-r).min(min_h);
+        let qx = half[0] - local[0].abs();
+        let qy = half[1] - local[1].abs();
+        let vx = e - qx;
+        let vy = e - qy;
+        if vx <= 0.0 || vy <= 0.0 {
+            return (-qx).max(-qy);
+        }
+        let u = vy.atan2(vx) * (4.0 / std::f32::consts::PI) - 1.0;
+        let u2 = u * u;
+        return vx.hypot(vy)
+            - e * (1.14602295 + u2 * (-0.37573161 + u2 * (0.30796609 - 0.07724354 * u2)));
+    }
+    let rc = r.min(min_h);
+    let qx = local[0].abs() - half[0] + rc;
+    let qy = local[1].abs() - half[1] + rc;
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - rc
+}
+
+fn flatten_rounded_child(
+    outer_clip: [f32; 4],
+    outer_r: f32,
+    curve: ClipCurve,
+    child_clip: [f32; 4],
+) -> Instance {
+    let layer = Instance::begin_layer(
+        [outer_clip[0], outer_clip[1], outer_clip[2] - outer_clip[0], outer_clip[3] - outer_clip[1]],
+        outer_clip,
+        LayerSpec { clip_radius: outer_r, clip_curve: curve, ..LayerSpec::default() },
+    );
+    let child = solid_rect(
+        [outer_clip[0], outer_clip[1], outer_clip[2] - outer_clip[0], outer_clip[3] - outer_clip[1]],
+        [1.0; 4],
+        child_clip,
+    );
+    let (mut out, mut scopes) = (Vec::new(), Vec::new());
+    flatten_layers_into(&[layer, child, Instance::end_layer()], [0.0; 2], &mut out, &mut scopes);
+    out[1]
+}
+
+#[test]
+fn compose_clip_radii_inscribed_corners_never_leak_and_round_up() {
+    let outer = [0.0, 0.0, 100.0, 100.0];
+    for child_clip in [[1.0, 1.0, 99.0, 99.0], [1.0, 0.0, 99.0, 100.0]] {
+        let flat = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, child_clip);
+        assert_eq!(flat.clip, child_clip);
+        let radii = unpack_clip_radii(flat.fade[3]);
+        assert!(radii.iter().all(|&r| r >= 19.0), "clip={child_clip:?} radii={radii:?}");
+        for yi in 0..=80 {
+            for xi in 0..=80 {
+                let p = [child_clip[0] + xi as f32 * 0.5, child_clip[1] + yi as f32 * 0.5];
+                if sd_rounded_corner(p, child_clip, radii) <= 0.0 {
+                    let d_out = sd_rounded_corner(p, outer, [20.0; 4]);
+                    assert!(d_out <= 1e-4, "leak at {p:?}: d_out={d_out}, radii={radii:?}");
+                }
+            }
+        }
+    }
+
+    // Deeply inset child whose corner sits strictly inside the outer arc drops to 0.
+    let deep = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, [15.0, 15.0, 85.0, 85.0]);
+    assert_eq!(deep.fade[3], 0);
+
+    // Mixed non-zero corners round UP to `pack_clip_radii`'s 0.5 px (fine) and 2.0 px (coarse) steps.
+    let fine = flatten_rounded_child(outer, 20.0, ClipCurve::Circular, [1.3, 0.0, 60.0, 60.0]);
+    assert_eq!(unpack_clip_radii(fine.fade[3]), [19.0, 0.0, 0.0, 0.0]);
+    let big = [0.0, 0.0, 350.0, 350.0];
+    let coarse = flatten_rounded_child(big, 100.0, ClipCurve::Circular, [1.3, 0.0, 220.0, 220.0]);
+    assert_eq!(unpack_clip_radii(coarse.fade[3]), [100.0, 0.0, 0.0, 0.0]);
+
+    // Continuous corners also remain negative and never leak on a 1 px inset.
+    let cont_clip = [1.0, 1.0, 99.0, 99.0];
+    let cont = flatten_rounded_child(outer, 20.0, ClipCurve::Continuous, cont_clip);
+    let cont_r = unpack_clip_radii(cont.fade[3]);
+    assert!(cont_r.iter().all(|&r| r < 0.0), "expected negative continuous radii: {cont_r:?}");
+    for yi in 0..=80 {
+        for xi in 0..=80 {
+            let p = [cont_clip[0] + xi as f32 * 0.5, cont_clip[1] + yi as f32 * 0.5];
+            if sd_rounded_corner(p, cont_clip, cont_r) <= 0.0 {
+                let d_out = sd_rounded_corner(p, outer, [-20.0; 4]);
+                assert!(d_out <= 1e-4, "continuous leak at {p:?}: d_out={d_out}, radii={cont_r:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn per_layer_fade_stops_match_frame_or_downgrade_to_linear() {
+    let origin = [0.0, 0.0, 100.0, 60.0];
+    let clip = [5.0, 0.0, 100.0, 60.0];
+    let fade = pack_fade([STOP_FADE_BIAS + 20.0, -16.0, 0.0, 14.0], origin, clip);
+    let layer_stops = [100.0f32, 200.0];
+    let other_stops = [300.0f32, 400.0];
+    let mut layer = Instance::begin_layer([0.0, 0.0, 100.0, 60.0], clip, LayerSpec::default())
+        .with_fade_stops(layer_stops);
+    layer.fade = fade;
+    let rect = solid_rect([0.0, 0.0, 100.0, 60.0], [1.0; 4], NO_CLIP);
+    let (mut out, mut scopes) = (Vec::new(), Vec::new());
+
+    // Matching frame-wide stops preserve the stop-tagged edge bit-exact.
+    flatten_layers_into(&[layer, rect, Instance::end_layer()], layer_stops, &mut out, &mut scopes);
+    assert_eq!(out[1].fade, fade);
+    assert_ne!(out[1].fade[2] & 0x80, 0);
+
+    // Mismatched (or default [0, 0]) frame-wide stops downgrade stop-tagged edges to linear ramps
+    // while preserving normalized origin offset and leaving linear/smoothstep edges untouched.
+    for frame_stops in [other_stops, [0.0, 0.0]] {
+        flatten_layers_into(&[layer, rect, Instance::end_layer()], frame_stops, &mut out, &mut scopes);
+        assert_eq!(out[1].fade[2] & 0x80, 0, "stops tag must clear for {frame_stops:?}");
+        let (w, off) = unpack_fade(out[1].fade);
+        assert!((w[0] - (-20.0)).abs() < 0.05, "left edge must become linear: {w:?}");
+        assert!((off[0] - 0.25).abs() < 0.02, "left origin offset must survive: {off:?}");
+        assert!((w[1] - (-16.0)).abs() < 0.05);
+        assert_eq!(w[2], 0.0);
+        assert!((w[3] - 14.0).abs() < 0.05);
+    }
+
+    // Layers without `layer_fade_stops()` keep the stop tag (they target the frame-wide curve).
+    let mut plain = Instance::begin_layer([0.0, 0.0, 100.0, 60.0], clip, LayerSpec::default());
+    plain.fade = fade;
+    flatten_layers_into(&[plain, rect, Instance::end_layer()], other_stops, &mut out, &mut scopes);
+    assert_eq!(out[1].fade, fade);
+
+    // Nested: outer keeps frame-wide stop tag on right edge; mismatched inner left downgrades.
+    let mut outer = Instance::begin_layer([0.0, 0.0, 100.0, 60.0], origin, LayerSpec::default());
+    outer.fade = pack_fade([0.0, 0.0, STOP_FADE_BIAS + 12.0, 0.0], origin, origin);
+    flatten_layers_into(
+        &[outer, layer, rect, Instance::end_layer(), Instance::end_layer()],
+        other_stops,
+        &mut out,
+        &mut scopes,
+    );
+    assert_eq!(out[2].fade[2] & 0x80, 0, "mismatched inner left edge must downgrade");
+    assert_ne!((out[2].fade[2] >> 16) & 0x80, 0, "outer frame-wide right edge must keep stops tag");
+
+    // Changing `Renderer::fade_stops` across unchanged flattened frames forces a full re-upload.
+    let instances = [layer, rect, Instance::end_layer()];
+    let mut uploads = Uploads::default();
+    uploads.srgb = Some((true, true, layer_stops.map(f32::to_bits)));
+    let (mut dirty, mut needs_compact, mut first_dirty) = (Vec::new(), false, 0usize);
+    let (mut diff, mut prev_len) = (DiffOutcome::default(), Some(instances.len()));
+    sync_flattened_uploads(
+        &mut uploads, &instances, layer_stops, false, true, false, true,
+        &mut dirty, &mut needs_compact, &mut first_dirty, &mut diff, &mut prev_len,
+    );
+    assert_ne!(uploads.flat_layers[1].fade[2] & 0x80, 0);
+
+    dirty.clear();
+    diff = DiffOutcome::default();
+    prev_len = Some(instances.len());
+    sync_flattened_uploads(
+        &mut uploads, &instances, other_stops, true, true, false, true,
+        &mut dirty, &mut needs_compact, &mut first_dirty, &mut diff, &mut prev_len,
+    );
+    assert_eq!(dirty, vec![(0..3, SpanImageScan::Unknown)]);
+    assert!(diff.rebatch && diff.invalidate_occlusion && prev_len.is_none());
+    assert_eq!(uploads.flat_layers[1].fade[2] & 0x80, 0);
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "uber-shaders"))]
 mod gpu {
     use rune_image::pixels::ImageAtlas;
     use rune_text::Atlas;
 
-    use crate::draw::compact_glyph::{MIN_COMPACT_GLYPH_RUN, supports_compact_glyphs};
+    use crate::draw::RunKind;
+    use crate::draw::compact_glyph::{MIN_COMPACT_GLYPH_RUN, pipeline, supports_compact_glyphs};
     use crate::instance::{Instance, Kind, LayerSpec, NO_CLIP, pack_fade};
     use crate::layers_core::fx_hooks::with_fx_renderer_hooks_refused;
-    use crate::{OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use crate::{OFFSCREEN_FORMAT, Offscreen, Renderer, blend_state, dxbc, shader_check, variant};
 
     use super::{gray_glyph, solid_rect};
 
@@ -330,42 +507,8 @@ mod gpu {
             assert!(images.place(&poison, [128.0, 128.0]).is_some());
             renderer.upload_images(&device, &queue, &mut images);
 
-            // Populate a solid 8x8 white glyph coverage tile at (0, 0) in glyph atlas page 0.
-            let glyph_tile = [255u8; 8 * 8];
-            queue.write_texture(
-                rune_gpu::TexelCopyTextureInfo {
-                    texture: renderer.atlas.as_ref(),
-                    mip_level: 0,
-                    origin: rune_gpu::Origin3d { x: 0, y: 0, z: 0 },
-                    aspect: rune_gpu::TextureAspect::All,
-                },
-                &glyph_tile,
-                rune_gpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(8),
-                    rows_per_image: Some(8),
-                },
-                rune_gpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
-            );
-            renderer.uploads.note_external_atlas_rows(0, 8);
-
-            let clip1 = [0.0, 0.0, 120.0, 60.0];
-            let mut layer =
-                Instance::begin_layer([0.0, 0.0, 120.0, 110.0], clip1, LayerSpec::default());
-            layer.fade = pack_fade([0.0, 0.0, 0.0, 14.0], clip1, clip1);
-
-            let glyph_count = MIN_COMPACT_GLYPH_RUN + 2;
-            let mut instances = Vec::with_capacity(glyph_count + 3);
-            instances.push(layer);
-            instances.push(solid_rect([0.0, 0.0, 120.0, 110.0], [0.0, 0.0, 1.0, 1.0], NO_CLIP));
-            for i in 0..glyph_count {
-                instances.push(gray_glyph(
-                    [12.0, 8.0 + (i as f32) * 10.0, 8.0, 6.0],
-                    [0.0, 1.0, 0.0, 1.0],
-                    NO_CLIP,
-                ));
-            }
-            instances.push(Instance::end_layer());
+            write_glyph_tile(&queue, &mut renderer, &[255u8; 8 * 8]);
+            let (_, mut instances) = make_scroll_fade_scene();
 
             let target = Offscreen::new(&device, size.0, size.1);
             renderer.note_first_frame_submitted();
@@ -437,5 +580,181 @@ mod gpu {
                 }
             }
         });
+    }
+
+    fn write_glyph_tile(queue: &rune_gpu::Queue, renderer: &mut Renderer, tile: &[u8; 64]) {
+        queue.write_texture(
+            rune_gpu::TexelCopyTextureInfo {
+                texture: renderer.atlas.as_ref(),
+                mip_level: 0,
+                origin: rune_gpu::Origin3d { x: 0, y: 0, z: 0 },
+                aspect: rune_gpu::TextureAspect::All,
+            },
+            tile,
+            rune_gpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(8),
+            },
+            rune_gpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        );
+        renderer.uploads.note_external_atlas_rows(0, 8);
+    }
+
+    fn make_scroll_fade_scene() -> (usize, Vec<Instance>) {
+        let clip1 = [0.0, 0.0, 120.0, 60.0];
+        let mut layer =
+            Instance::begin_layer([0.0, 0.0, 120.0, 110.0], clip1, LayerSpec::default());
+        layer.fade = pack_fade([0.0, 0.0, 0.0, 14.0], clip1, clip1);
+        let glyph_count = MIN_COMPACT_GLYPH_RUN + 2;
+        let mut instances = Vec::with_capacity(glyph_count + 3);
+        instances.push(layer);
+        instances.push(solid_rect([0.0, 0.0, 120.0, 110.0], [0.0, 0.0, 1.0, 1.0], NO_CLIP));
+        for i in 0..glyph_count {
+            instances.push(gray_glyph(
+                [12.0, 8.0 + (i as f32) * 10.0, 8.0, 6.0],
+                [0.0, 1.0, 0.0, 1.0],
+                NO_CLIP,
+            ));
+        }
+        instances.push(Instance::end_layer());
+        (glyph_count, instances)
+    }
+
+    /// Exercises flattening under `Uber::FlatCore` with the real `rect_fast.wgsl` and
+    /// `glyph_compact_unfaded.wgsl` pipelines. (`with_uber_shaders_refused` makes `try_new` return
+    /// `Err(ShaderErrorKind::Rejected)`, and `pipelines.rs` only boots `Uber::FlatCore` directly
+    /// under `not(any(feature = "uber-shaders", test))`, so this test switches `renderer.uber`,
+    /// `renderer.pipeline`, and `cg.pipeline` onto the real flat-core pipelines.)
+    #[test]
+    fn flat_core_scroll_fade_layer_renders_glyphs_clips_and_updates() {
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        if !supports_compact_glyphs(&device) {
+            return;
+        }
+        let size = (120u32, 120u32);
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let rect_fast = shader_check::checked_sync(&device, || {
+            let sh = dxbc::Shaders::from_flat_wgsl(
+                &device,
+                Some("flat-core rect fast test"),
+                variant::rect_fast_wgsl(),
+            );
+            Renderer::pipeline_with(
+                &device,
+                &renderer.layout,
+                &sh,
+                OFFSCREEN_FORMAT,
+                "vs",
+                "flat-core rect fast test",
+                blend_state(rune_core::Blend::SourceOver),
+            )
+        })
+        .expect("rect_fast pipeline");
+        renderer.uber = variant::Uber::FlatCore;
+        renderer.pipeline = rect_fast;
+        renderer.pinned = None;
+
+        // Left half lit (255), right half transparent (0) so pixel assertions prove glyphs draw
+        // through the compact glyph atlas pipeline rather than as solid wide rectangles.
+        let half_tile: [u8; 64] = std::array::from_fn(|i| if (i % 8) < 4 { 255 } else { 0 });
+        write_glyph_tile(&queue, &mut renderer, &half_tile);
+
+        let mut atlas = Atlas::new();
+        atlas.lcd = false;
+        atlas.lcd_wanted = false;
+        let (glyph_count, mut instances) = make_scroll_fade_scene();
+        let target = Offscreen::new(&device, size.0, size.1);
+
+        renderer.note_first_frame_submitted();
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+        if renderer.compact_glyphs.is_building() {
+            renderer.wait_compact_glyphs();
+            renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+        }
+        let unfaded = renderer
+            .compact_glyphs
+            .active()
+            .and_then(|cg| cg.unfaded_pipeline.clone())
+            .or_else(|| {
+                pipeline::compile_unfaded_wgsl_now(&device, &renderer.bind_layout, OFFSCREEN_FORMAT)
+            })
+            .expect("glyph_compact_unfaded pipeline");
+        let glyph_end = (2 + glyph_count) as u32;
+        {
+            let cg = renderer.compact_glyphs.active_mut().expect("compact glyphs active");
+            cg.pipeline = unfaded;
+            assert_eq!(cg.plan.runs.len(), 1);
+            assert_eq!((cg.plan.runs[0].wide_start, cg.plan.runs[0].wide_end), (2, glyph_end));
+            assert!(!cg.plan.runs[0].unfaded);
+            assert_eq!(cg.wide_skipped, vec![2..glyph_end]);
+        }
+        assert_eq!(renderer.kinds[0], RunKind::RectFast);
+        assert_eq!(renderer.kinds[1], RunKind::RectLarge);
+        assert_eq!(renderer.kinds[glyph_end as usize], RunKind::RectFast);
+        renderer.pinned = None;
+
+        let frame1 = render_and_read(&device, &queue, &renderer, &target);
+        let f1_lit = pixel_at(&frame1, size.0, 13, 10);
+        let f1_unlit = pixel_at(&frame1, size.0, 17, 10);
+        let f1_rect = pixel_at(&frame1, size.0, 80, 20);
+        let f1_rect_band = pixel_at(&frame1, size.0, 80, 52);
+        let f1_glyph_band = pixel_at(&frame1, size.0, 13, 52);
+        assert!(f1_lit[0] == 0 && f1_lit[1] >= 240, "flat-core glyph lit={f1_lit:?}");
+        assert!(
+            f1_unlit[0] == 0 && f1_unlit[1] == 0 && f1_unlit[2] >= 240,
+            "flat-core glyph unlit half should show blue rect: {f1_unlit:?}",
+        );
+        assert!(f1_rect[0] == 0 && f1_rect[1] == 0 && f1_rect[2] >= 240, "f1 rect={f1_rect:?}");
+        // Both `rect_fast` and `glyph_compact_unfaded` ignore soft `fade` and enforce hard `clip`.
+        assert!(
+            f1_rect_band[0] == 0 && f1_rect_band[1] == 0 && f1_rect_band[2] >= 240,
+            "flat-core rect ignores soft fade: {f1_rect_band:?}",
+        );
+        assert!(
+            f1_glyph_band[0] == 0 && f1_glyph_band[1] >= 240,
+            "flat-core glyph ignores soft fade: {f1_glyph_band:?}",
+        );
+        for y in 60..size.1 {
+            for x in [13u32, 60, 100] {
+                let px = pixel_at(&frame1, size.0, x, y);
+                assert_eq!([px[0], px[1], px[2]], [0, 0, 0], "flat-core leak at ({x}, {y})={px:?}");
+            }
+        }
+
+        // Frame 2: mutate ONLY instances[0] (clip, fade, opacity); keep 1.. byte-identical.
+        let clip2 = [0.0, 0.0, 120.0, 32.0];
+        instances[0].clip = clip2;
+        instances[0].fade = pack_fade([0.0, 0.0, 0.0, 8.0], clip2, clip2);
+        instances[0].fill[3] = 0.5;
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
+        let cg = renderer.compact_glyphs.active().expect("compact glyphs stay active");
+        assert_eq!(cg.wide_skipped, vec![2..glyph_end]);
+        renderer.pinned = None;
+
+        let frame2 = render_and_read(&device, &queue, &renderer, &target);
+        let f2_rect = pixel_at(&frame2, size.0, 80, 20);
+        let f2_lit = pixel_at(&frame2, size.0, 13, 10);
+        let f2_band = pixel_at(&frame2, size.0, 80, 28);
+        assert!(
+            f2_rect[0] == 0 && f2_rect[1] == 0 && f2_rect[2] > 80 && f2_rect[2] < 175,
+            "flat-core f2 rect opacity should halve: {f2_rect:?}",
+        );
+        assert!(
+            f2_lit[0] == 0 && f2_lit[1] > 80 && f2_lit[1] < f1_lit[1],
+            "flat-core f2 compacted glyph opacity should halve: {f2_lit:?}",
+        );
+        assert!(
+            f2_band[0] == 0 && f2_band[1] == 0 && f2_band[2] > 80 && f2_band[2] < 175,
+            "flat-core f2 rect stays unfaded at halved opacity: {f2_band:?}",
+        );
+        for y in 32..size.1 {
+            for x in [13u32, 80] {
+                let px = pixel_at(&frame2, size.0, x, y);
+                assert_eq!([px[0], px[1], px[2]], [0, 0, 0], "flat-core f2 leak at ({x}, {y})={px:?}");
+            }
+        }
     }
 }
