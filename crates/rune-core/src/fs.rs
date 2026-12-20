@@ -26,6 +26,7 @@ pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Atomically creates `path` by streaming into a sibling temporary file via `write_fn` and
 /// renaming it into place. Creates missing parent directories. When `sync` is `true`, calls
 /// `File::sync_all` before renaming; otherwise flushes the file handle.
+#[inline]
 pub fn write_atomic_with(
     path: &Path,
     sync: bool,
@@ -41,7 +42,9 @@ pub fn write_atomic_with(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        write_atomic_with_inner(path, sync, write_fn)
+        let mut write_fn = Some(write_fn);
+        let mut run = |file: &mut std::fs::File| write_fn.take().map(|f| f(file));
+        write_atomic_with_inner(path, sync, &mut run)
     }
 }
 
@@ -84,10 +87,11 @@ fn create_unique_temp(path: &Path) -> io::Result<(std::path::PathBuf, std::fs::F
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline(never)]
 fn write_atomic_with_inner(
     path: &Path,
     sync: bool,
-    write_fn: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    write_fn: &mut dyn FnMut(&mut std::fs::File) -> Option<io::Result<()>>,
 ) -> io::Result<()> {
     use std::io::Write as _;
 
@@ -98,7 +102,7 @@ fn write_atomic_with_inner(
     // never unlinks a pre-existing file or symlink.
     let (tmp, mut file) = create_unique_temp(path)?;
     let result = (|| {
-        write_fn(&mut file)?;
+        write_fn(&mut file).expect("write_atomic_with_inner invokes write_fn once")?;
         if sync {
             file.sync_all()?;
         } else {

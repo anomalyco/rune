@@ -455,26 +455,60 @@ fn redirect_fd_to_devnull(target_fd: libc::c_int, cloexec: bool) -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn write_ready_byte(fd: libc::c_int, byte: u8) -> bool {
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+    const ERROR_EVENTS: libc::c_short = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
     let buf = [byte];
-    let mut again_retries = 0u8;
+    let mut wait_started = None;
     loop {
         // SAFETY: `fd` is the owned readiness pipe write descriptor and `buf` is a 1-byte buffer.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), 1) };
         if n == 1 {
             return true;
         }
-        if n < 0 {
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) if again_retries < 8 => {
-                    again_retries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    continue;
-                }
-                _ => return false,
-            }
+        if n >= 0 {
+            return false;
         }
-        return false;
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let mut now = crate::time::now();
+                let started = *wait_started.get_or_insert(now);
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                loop {
+                    let remaining = MAX_WAIT.saturating_sub(now.saturating_duration_since(started));
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    let timeout_ms = remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .clamp(1, i32::MAX as u128) as libc::c_int;
+                    pollfd.revents = 0;
+                    // SAFETY: `pollfd` is a valid 1-element `pollfd` referencing the owned open `fd`.
+                    let rc = unsafe { libc::poll(&raw mut pollfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            now = crate::time::now();
+                            continue;
+                        }
+                        return false;
+                    }
+                    if rc == 0
+                        || (pollfd.revents & ERROR_EVENTS) != 0
+                        || (pollfd.revents & libc::POLLOUT) == 0
+                    {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -505,15 +539,26 @@ impl ReadyReceipt {
     }
 
     /// Writes the single-line JSON object (without trailing newline) to `out`.
+    #[inline]
     pub fn write_json(&self, out: &mut impl Write) -> io::Result<()> {
-        self.write_json_with_source(out, None)
+        self.write_json_with_source_inner(out, None)
     }
 
     /// Writes the single-line JSON object (without trailing newline) to `out`, appending an
     /// optional `"source"` field when `source` is `Some`.
+    #[inline]
     pub fn write_json_with_source(
         &self,
         out: &mut impl Write,
+        source: Option<&str>,
+    ) -> io::Result<()> {
+        self.write_json_with_source_inner(out, source)
+    }
+
+    #[inline(never)]
+    fn write_json_with_source_inner(
+        &self,
+        out: &mut dyn Write,
         source: Option<&str>,
     ) -> io::Result<()> {
         write!(out, r#"{{"pid":{},"bundle_id":"#, self.pid)?;
@@ -697,7 +742,7 @@ pub fn is_inside_install_dir(candidate: &Path, install_dir: &Path) -> bool {
 }
 
 /// Writes `s` as an RFC 8259 JSON string literal without requiring the optional `json` feature.
-fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+fn write_json_str(out: &mut dyn Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     let bytes = s.as_bytes();
     let mut start = 0;
