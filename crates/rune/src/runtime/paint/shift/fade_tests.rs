@@ -881,7 +881,7 @@ fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_ree
     for r in [&mut strict, &mut copy, &mut fresh] { r.update(|open, _| *open = true); }
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
     let p0_re = node_idx_by_key(&copy, "p-0");
-    assert!(!copy.subtree_exiting(p0_re), "re-entered p-0 must leave exiting subtree");
+    assert!(!copy.core().subtree_exiting(p0_re), "re-entered p-0 must leave exiting subtree");
     assert_eq!(super::super::scan::own_key(copy.core(), p0_re), p0_own_present, "own_key bit 5 must flip back");
     assert!(copy.hit.hits.iter().any(|(id, _)| *id == copy.tree.nodes[p0_re].id), "re-enter must restore hits");
     assert_eq!(strict.paint_keep_mismatches(), 0, "reenter strict mismatch");
@@ -954,7 +954,7 @@ fn exiting_subtree_blocks_cycle_fill_offset_and_direct_live_fill_slots() {
             node_idx_by_key(&copy, "panel"), node_idx_by_key(&copy, "swatch"),
             node_idx_by_key(&copy, "mover"), node_idx_by_key(&copy, "lamp"),
         );
-        assert!(copy.subtree_exiting(si) && copy.subtree_exiting(mi) && copy.subtree_exiting(li));
+        let core = copy.core(); assert!(core.subtree_exiting(si) && core.subtree_exiting(mi) && core.subtree_exiting(li));
         {
             let flags = &copy.paint.keep.or_init().scan_flags;
             assert_ne!(flags[pi] & super::super::SCAN_DYNAMIC_EXCL, 0);
