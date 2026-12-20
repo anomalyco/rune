@@ -170,7 +170,7 @@ impl SpatialEntry {
     #[doc(hidden)] pub base_layout_sz_pt: [f32; 2], #[doc(hidden)] pub base_rigid_px: [f32; 2],
     #[doc(hidden)] pub base_parent_rest: Option<Rest>,
     #[doc(hidden)] pub base_lo_px: [f32; 2], #[doc(hidden)] pub base_extent_px: [f32; 2],
-    #[doc(hidden)] pub delta_px: [f32; 2], #[doc(hidden)] pub cap_thin: bool,
+    #[doc(hidden)] pub base_exact_span_px: [f32; 2], #[doc(hidden)] pub delta_px: [f32; 2], #[doc(hidden)] pub cap_thin: bool,
     #[doc(hidden)] pub visual: PresentedVisualBits, #[doc(hidden)] pub transform: [u32; 5],
     #[doc(hidden)] pub tracks_fp: (u32, u64),
     #[doc(hidden)] pub children_start: u32, #[doc(hidden)] pub children_len: u32, #[doc(hidden)] pub subtree_end: usize,
@@ -183,7 +183,7 @@ impl SpatialEntry {
     #[doc(hidden)] pub base_pos_pt: [f32; 2], #[doc(hidden)] pub base_inh_d_pt: [f32; 2],
     #[doc(hidden)] pub base_layout_sz_pt: [f32; 2], #[doc(hidden)] pub base_rigid_px: [f32; 2],
     #[doc(hidden)] pub base_lo_px: [f32; 2], #[doc(hidden)] pub base_extent_px: [f32; 2],
-    #[doc(hidden)] pub cap_thin: bool, #[doc(hidden)] pub visual: PresentedVisualBits,
+    #[doc(hidden)] pub base_exact_span_px: [f32; 2], #[doc(hidden)] pub cap_thin: bool, #[doc(hidden)] pub visual: PresentedVisualBits,
     #[doc(hidden)] pub transform: [u32; 5], #[doc(hidden)] pub tracks_fp: (u32, u64), #[doc(hidden)] pub visible: bool,
 }
 

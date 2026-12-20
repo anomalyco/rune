@@ -87,6 +87,26 @@ fn visual_bits(p: &Presented) -> PresentedVisualBits {
 }
 
 #[inline]
+fn visual_eq_except_size(a: &PresentedVisualBits, b: &PresentedVisualBits) -> bool {
+    a.opacity == b.opacity && a.blur == b.blur && a.radius == b.radius && a.fill == b.fill
+        && a.mask_inset == b.mask_inset && a.mask_feather == b.mask_feather
+        && a.draw == b.draw && a.flags == b.flags && a.phase == b.phase && a.in_flow == b.in_flow
+}
+
+#[inline]
+fn size_within_tol(rect: Rect, base_size_bits: [u32; 2], s: f32) -> bool {
+    let (bw, bh) = (f32::from_bits(base_size_bits[0]), f32::from_bits(base_size_bits[1]));
+    rect.w.is_finite() && rect.h.is_finite()
+        && ((rect.w - bw) * s).abs() < 1e-3 && ((rect.h - bh) * s).abs() < 1e-3
+}
+
+#[inline]
+fn exact_span_within_tol(r_exact: [f32; 4], base_span: [f32; 2]) -> bool {
+    ((r_exact[2] - r_exact[0]) - base_span[0]).abs() < 1e-3
+        && ((r_exact[3] - r_exact[1]) - base_span[1]).abs() < 1e-3
+}
+
+#[inline]
 fn transform_bits(t: Transform) -> [u32; 5] {
     [t.translate.x, t.translate.y, t.scale.x, t.scale.y, t.rotate].map(f32::to_bits)
 }
@@ -247,8 +267,8 @@ pub(super) fn try_open_spatial_live_rect(
     rt.paint.spatial.live_rects.push(SpatialLiveRect {
         sid, node_id: id, node_idx: i, base_pos_pt: [p.rect.x, p.rect.y],
         base_inh_d_pt, base_layout_sz_pt, base_rigid_px, base_parent_rest,
-        base_lo_px, base_extent_px, delta_px: [0.0; 2], cap_thin: true,
-        visual: visual_bits(p), transform: transform_bits(p.transform),
+        base_lo_px, base_extent_px, base_exact_span_px: [r_exact[2] - r_exact[0], r_exact[3] - r_exact[1]],
+        delta_px: [0.0; 2], cap_thin: true, visual: visual_bits(p), transform: transform_bits(p.transform),
         tracks_fp, children_start: 0, children_len: 0, subtree_end,
     });
     true
@@ -309,19 +329,19 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
                 let (base_inh_d_pt, base_layout_sz_pt) = ([c_pinh.dx, c_pinh.dy], [nw, nh]);
                 let base_rigid_px = [snap::quantize_px(c_pinh.rigid[0] * s), snap::quantize_px(c_pinh.rigid[1] * s)];
                 let cap_thin = !cn.in_flow();
-                let (base_lo_px, base_extent_px) = if cp.rect.w <= 0.0 || cp.rect.h <= 0.0 {
-                    ([0.0; 2], [f32::NAN; 2])
+                let (base_lo_px, base_extent_px, base_exact_span_px) = if cp.rect.w <= 0.0 || cp.rect.h <= 0.0 {
+                    ([0.0; 2], [f32::NAN; 2], [0.0; 2])
                 } else {
-                    let Some((lo, ext, _)) =
+                    let Some((lo, ext, re)) =
                         snap_box_px(cp.rect, base_inh_d_pt, base_layout_sz_pt, base_rigid_px, None, s, cap_thin)
                     else { rt.paint.spatial.pure_scroll_stamp = None; return; };
-                    (lo, ext)
+                    (lo, ext, [re[2] - re[0], re[3] - re[1]])
                 };
                 let tracks_fp = rt.scene.store().node_tracks_fingerprint_except(cn.id, prop::FRAME.id);
                 rt.paint.spatial.live_children.push(SpatialLiveChild {
                     node_id: cn.id, node_idx: c, base_pos_pt: [cp.rect.x, cp.rect.y],
                     base_inh_d_pt, base_layout_sz_pt, base_rigid_px, base_lo_px, base_extent_px,
-                    cap_thin, visual: visual_bits(&cp), transform: transform_bits(cp.transform),
+                    base_exact_span_px, cap_thin, visual: visual_bits(&cp), transform: transform_bits(cp.transform),
                     tracks_fp, visible: cp.opacity > 0.001,
                 });
             }
@@ -437,68 +457,55 @@ pub(super) fn absorb_spatial_live_changes(
     if changed.is_empty() && moved_slice.is_empty() { return AbsorbResult::Ok(out); }
     if changed.is_empty() { return AbsorbResult::Reject; }
     let (mut absorbed_ids, mut absorbed_len) = ([NodeId(0); MAX_ABSORBED_IDS], 0usize);
+    let (mut unresolved, mut unresolved_len) = ([0usize; MAX_ABSORBED_IDS], 0usize);
     let (mut cands, mut cand_len) = ([(NodeId(0), 0usize, 0usize); MAX_PROMOTED_LIVE_RECTS], 0usize);
     let store = rt.scene.store();
     let pos_tol = 1.0 / (32.0 * f64::from(s));
 
-    // Pass 1: active `LiveRect` owners and unpromoted candidates (order-independent so children
-    // emitted before parents never cause spurious rejects or child-instead-of-parent promotion).
+    // Pass 1: strictly active `LiveRect` owners so child deltas in Pass 2 see final offsets.
     for p in changed {
         let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
-        if let Some(k) = (0..live_len).find(|&k| sp.live_rects[k].node_id == p.node) {
-            let lr = sp.live_rects[k];
-            let sid = usize::from(lr.sid);
-            if lr.node_idx != idx || sid == 0 || sid >= MAX_SPATIAL_NODES
-                || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
-                || visual_bits(p) != lr.visual || transform_bits(p.transform) != lr.transform
-                || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != lr.tracks_fp
-                || p.opacity <= 0.001
-            {
-                if p.rect.w.to_bits() != lr.visual.size[0] || p.rect.h.to_bits() != lr.visual.size[1] || p.opacity <= 0.001 {
-                    *evict_id = Some(p.node);
-                }
-                return AbsorbResult::Reject;
-            }
-            let Some((next_lo, next_ext, _)) =
-                snap_box_px(p.rect, lr.base_inh_d_pt, lr.base_layout_sz_pt, lr.base_rigid_px, lr.base_parent_rest, s, lr.cap_thin)
-            else { return AbsorbResult::Reject; };
-            if next_ext != lr.base_extent_px { return AbsorbResult::Reject; }
-            let dpx = [next_lo[0] - lr.base_lo_px[0], next_lo[1] - lr.base_lo_px[1]];
-            let next_pt = [f64::from(p.rect.x - lr.base_pos_pt[0]), f64::from(p.rect.y - lr.base_pos_pt[1])];
-            next_offsets[sid] = next_pt;
-            out.next_delta_px[k] = dpx;
-            if next_pt != sp.entries[sid].offset_pt || dpx != lr.delta_px {
-                offset_changed[sid] = true;
-                out.moved_live_mask |= 1u32 << k;
-            }
-            out.any_changed = true;
-            if !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) { return AbsorbResult::Reject; }
-        } else if !(0..live_len).any(|k| { let lr = sp.live_rects[k]; lr.node_idx < idx && idx < lr.subtree_end })
-            && is_promotion_candidate(rt, idx, p, s)
-            && !cands[..cand_len].iter().any(|&(cid, _, _)| cid == p.node)
+        let Some(k) = (0..live_len).find(|&k| sp.live_rects[k].node_id == p.node) else { continue; };
+        let lr = sp.live_rects[k];
+        let sid = usize::from(lr.sid);
+        let vb = visual_bits(p);
+        let size_ok = size_within_tol(p.rect, lr.visual.size, s);
+        if lr.node_idx != idx || sid == 0 || sid >= MAX_SPATIAL_NODES
+            || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
+            || !visual_eq_except_size(&vb, &lr.visual) || !size_ok
+            || transform_bits(p.transform) != lr.transform
+            || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != lr.tracks_fp
+            || p.opacity <= 0.001
         {
-            if cand_len >= MAX_PROMOTED_LIVE_RECTS { return AbsorbResult::Reject; }
-            cands[cand_len] = (p.node, idx, subtree_end_excl(rt, idx));
-            cand_len += 1;
+            if !size_ok || p.opacity <= 0.001 { *evict_id = Some(p.node); }
+            return AbsorbResult::Reject;
         }
-    }
-    if cand_len > 1 {
-        let prev = cands;
-        let mut write = 0usize;
-        for (a, &cand) in prev.iter().enumerate().take(cand_len) {
-            if !prev.iter().enumerate().take(cand_len).any(|(b, &o)| b != a && o.1 < cand.1 && cand.2 <= o.2) {
-                cands[write] = cand;
-                write += 1;
-            }
+        let Some((next_lo, next_ext, next_re)) =
+            snap_box_px(p.rect, lr.base_inh_d_pt, lr.base_layout_sz_pt, lr.base_rigid_px, lr.base_parent_rest, s, lr.cap_thin)
+        else { return AbsorbResult::Reject; };
+        if next_ext != lr.base_extent_px || !exact_span_within_tol(next_re, lr.base_exact_span_px) {
+            return AbsorbResult::Reject;
         }
-        cand_len = write;
+        let dpx = [next_lo[0] - lr.base_lo_px[0], next_lo[1] - lr.base_lo_px[1]];
+        let next_pt = [f64::from(p.rect.x - lr.base_pos_pt[0]), f64::from(p.rect.y - lr.base_pos_pt[1])];
+        next_offsets[sid] = next_pt;
+        out.next_delta_px[k] = dpx;
+        if next_pt != sp.entries[sid].offset_pt || dpx != lr.delta_px {
+            offset_changed[sid] = true;
+            out.moved_live_mask |= 1u32 << k;
+        }
+        out.any_changed = true;
+        if !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) { return AbsorbResult::Reject; }
     }
 
-    // Pass 2: active `LiveRect` children, waiting-opacity nodes, hidden nodes, and candidate subtrees.
+    // Pass 2: absorb `live_children` -> `waiting_nodes` -> `is_hidden_in_both_frames` before
+    // considering unabsorbed entries for lazy promotion (so stationary `waiting_nodes` like
+    // `ScrollBar` `track` never get promoted above `thumb-slot`).
     for (pos, p) in changed.iter().enumerate() {
         if (0..live_len).any(|k| sp.live_rects[k].node_id == p.node) { continue; }
         let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
         let is_last = !changed[pos + 1..].iter().any(|q| q.node == p.node);
+        let vb = visual_bits(p);
         if let Some((k, ch)) = (0..live_len).find_map(|k| {
             let lr = sp.live_rects[k];
             if idx <= lr.node_idx || idx >= lr.subtree_end { return None; }
@@ -506,8 +513,15 @@ pub(super) fn absorb_spatial_live_changes(
             sp.live_children.get(cs..cs + lr.children_len as usize)?.iter().find(|c| c.node_id == p.node).map(|c| (k, *c))
         }) {
             let sid = usize::from(sp.live_rects[k].sid);
+            let zero_sized = ch.base_extent_px[0].is_nan();
+            let size_ok = if zero_sized {
+                p.rect.w.to_bits() == ch.visual.size[0] && p.rect.h.to_bits() == ch.visual.size[1]
+            } else {
+                size_within_tol(p.rect, ch.visual.size, s)
+            };
             if ch.node_idx != idx || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
-                || visual_bits(p) != ch.visual || transform_bits(p.transform) != ch.transform
+                || !visual_eq_except_size(&vb, &ch.visual) || !size_ok
+                || transform_bits(p.transform) != ch.transform
                 || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != ch.tracks_fp
                 || (p.opacity > 0.001) != ch.visible
             {
@@ -518,11 +532,14 @@ pub(super) fn absorb_spatial_live_changes(
                 if (cdx - next_offsets[sid][0]).abs() > pos_tol || (cdy - next_offsets[sid][1]).abs() > pos_tol {
                     return AbsorbResult::Reject;
                 }
-                if !ch.base_extent_px[0].is_nan() {
-                    let Some((c_lo, c_ext, _)) =
+                if !zero_sized {
+                    let Some((c_lo, c_ext, c_re)) =
                         snap_box_px(p.rect, ch.base_inh_d_pt, ch.base_layout_sz_pt, ch.base_rigid_px, None, s, ch.cap_thin)
                     else { return AbsorbResult::Reject; };
-                    if c_ext != ch.base_extent_px || [c_lo[0] - ch.base_lo_px[0], c_lo[1] - ch.base_lo_px[1]] != out.next_delta_px[k] {
+                    if c_ext != ch.base_extent_px
+                        || !exact_span_within_tol(c_re, ch.base_exact_span_px)
+                        || [c_lo[0] - ch.base_lo_px[0], c_lo[1] - ch.base_lo_px[1]] != out.next_delta_px[k]
+                    {
                         return AbsorbResult::Reject;
                     }
                 }
@@ -535,7 +552,7 @@ pub(super) fn absorb_spatial_live_changes(
             && [p.rect.x.to_bits(), p.rect.y.to_bits()] == wn.pos
             && [p.anchor.x.to_bits(), p.anchor.y.to_bits()] == wn.anchor
             && transform_bits(p.transform) == wn.transform
-            && visual_bits(p) == wn.visual
+            && vb == wn.visual
             && store.node_tracks_fingerprint(p.node) == wn.tracks_fp
             && (p.opacity > 0.001) == wn.visible
         {
@@ -551,8 +568,40 @@ pub(super) fn absorb_spatial_live_changes(
             out.any_changed = true;
             continue;
         }
-        if cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= idx && idx < ce) { continue; }
-        return AbsorbResult::Reject;
+        if !unresolved[..unresolved_len].contains(&idx) {
+            if unresolved_len >= MAX_ABSORBED_IDS { return AbsorbResult::Reject; }
+            unresolved[unresolved_len] = idx;
+            unresolved_len += 1;
+        }
+        if is_last
+            && is_promotion_candidate(rt, idx, p, s)
+            && !(0..live_len).any(|k| { let lr = sp.live_rects[k]; lr.node_idx < idx && idx < lr.subtree_end })
+        {
+            let end = subtree_end_excl(rt, idx);
+            let contains_active = (0..live_len).any(|k| idx < sp.live_rects[k].node_idx && sp.live_rects[k].node_idx < end);
+            if !contains_active && !cands[..cand_len].iter().any(|&(cid, _, _)| cid == p.node) {
+                if cand_len >= MAX_PROMOTED_LIVE_RECTS { return AbsorbResult::Reject; }
+                cands[cand_len] = (p.node, idx, end);
+                cand_len += 1;
+            }
+        }
+    }
+
+    if unresolved_len > 0 {
+        if cand_len > 1 {
+            let prev = cands;
+            let mut write = 0usize;
+            for (a, &cand) in prev.iter().enumerate().take(cand_len) {
+                if !prev.iter().enumerate().take(cand_len).any(|(b, &o)| b != a && o.1 <= cand.1 && cand.2 <= o.2) {
+                    cands[write] = cand;
+                    write += 1;
+                }
+            }
+            cand_len = write;
+        }
+        if unresolved[..unresolved_len].iter().any(|&uidx| !cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= uidx && uidx < ce)) {
+            return AbsorbResult::Reject;
+        }
     }
 
     let paint_changed = rt.scene.paint_changed();

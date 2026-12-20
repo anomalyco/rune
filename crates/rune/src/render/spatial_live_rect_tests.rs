@@ -469,11 +469,14 @@ fn clear_spatial_without_scroll_clears_tags_and_hit_runs() {
     }
     assert_eq!(live_rect_entries(&on), 1);
 
-    // Unmount "vp": LiveRect opens alone, then clear_spatial_without_scroll clears all tags/runs.
+    // Unmount "vp" immediately (bypassing default Transition::opacity exit): LiveRect opens alone,
+    // then clear_spatial_without_scroll clears all tags and hit runs.
     for (en, rt) in [(false, &mut off), (true, &mut on)] {
         with_spatial_nodes_enabled(en, || {
-            rt.state.with_scroll = false;
-            rt.core_mut().commit.dirty = true;
+            rt.update(|st, tx| {
+                st.with_scroll = false;
+                tx.instant();
+            });
             rt.frame(1.0 / 60.0);
         });
     }
@@ -486,18 +489,23 @@ fn clear_spatial_without_scroll_clears_tags_and_hit_runs() {
     assert!(on.core().hit.drop_spatial_runs.is_empty());
     assert_pixels_eq(&render_cpu(&on, 160, 100), &render_cpu(&off, 160, 100), 160, "unmounted scroll");
 
-    // Mount an unrelated scrollport at sid=1 and scroll it: thumb must stay stationary at y=10.
+    // Mount an unrelated scrollport immediately (bypassing default Transition::opacity enter layer
+    // so vp2 opens at sid=1) and scroll it: thumb must stay stationary at y=10.
     for (en, rt) in [(false, &mut off), (true, &mut on)] {
         with_spatial_nodes_enabled(en, || {
-            rt.state.with_scroll = true;
-            rt.state.scroll_key = "vp2";
-            rt.core_mut().commit.dirty = true;
+            rt.update(|st, tx| {
+                st.with_scroll = true;
+                st.scroll_key = "vp2";
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
             rt.frame(1.0 / 60.0);
             set_scroll(rt, "vp2", 40.0);
             rt.frame(1.0 / 60.0);
         });
     }
     let max_sid = on.core().paint.spatial.entries.len();
+    assert!(max_sid >= 2, "vp2 must mount as spatial scrollport, got entries_len={max_sid}");
     assert!(on.instances.iter().all(|i| usize::from(i.spatial_id()) < max_sid));
     assert_pixels_eq(&render_cpu(&on, 160, 100), &render_cpu(&off, 160, 100), 160, "remounted vp2");
 }
