@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use super::machine::{SortableReveal, SortableTarget};
+use super::measure::{DropOntoCsr, DropOntoFlags};
 use super::types::SortableHitPolicy;
 
 /// A keyboard reorder step direction.
@@ -175,26 +176,12 @@ pub(crate) fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
     rect_has_height(r) && y >= r[1] && y <= r[1] + r[3]
 }
 
-fn group_vertical_span(g: &SortableGroupLayout) -> Option<(f32, f32)> {
-    let mut top = f32::INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    if let Some(r) = g.header_rect.filter(|&r| rect_has_height(r)) {
-        top = top.min(r[1]);
-        bottom = bottom.max(r[1] + r[3]);
+#[inline]
+fn extend_span_y(top: &mut f32, bottom: &mut f32, r: [f32; 4]) {
+    if rect_has_height(r) {
+        *top = (*top).min(r[1]);
+        *bottom = (*bottom).max(r[1] + r[3]);
     }
-    if let Some(r) = g.body_rect.filter(|&r| rect_has_height(r)) {
-        top = top.min(r[1]);
-        bottom = bottom.max(r[1] + r[3]);
-    }
-    if !g.collapsed {
-        for it in &g.items {
-            if rect_has_height(it.rect) {
-                top = top.min(it.rect[1]);
-                bottom = bottom.max(it.rect[1] + it.rect[3]);
-            }
-        }
-    }
-    if top.is_finite() && bottom.is_finite() && bottom >= top { Some((top, bottom)) } else { None }
 }
 
 /// Direction from which a dragged item approaches a target item along the vertical axis.
@@ -274,7 +261,7 @@ fn group_approach(
 }
 
 struct DropOntoContext<'a> {
-    flags: &'a [Vec<bool>],
+    flags: DropOntoFlags<'a>,
     primary_id: &'a str,
     drag_set: DragIdSet<'a>,
 }
@@ -282,11 +269,7 @@ struct DropOntoContext<'a> {
 impl DropOntoContext<'_> {
     #[inline]
     fn applies_to(&self, group_idx: usize, item_idx: usize, item_id: &str) -> bool {
-        self.flags
-            .get(group_idx)
-            .and_then(|g| g.get(item_idx))
-            .copied()
-            .unwrap_or(false)
+        self.flags.group(group_idx).get(item_idx).copied().unwrap_or(false)
             && item_id != self.primary_id
             && !self.drag_set.contains(item_id)
     }
@@ -385,59 +368,115 @@ pub fn resolve_pointer_target_with_policy(
     pointer_y: f32,
     policy: SortableHitPolicy,
 ) -> Option<SortableTarget> {
-    resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, None, None)
+    let sweep = sweep_allowed_groups(layout, pointer_y, None, None);
+    target_from_sweep(layout, sweep, from_group, from_index, pointer_y, policy, None)
 }
 
-fn resolve_pointer_target_inner(
+#[derive(Clone, Copy)]
+enum GroupSweep {
+    Header(usize),
+    OntoItem(usize, usize),
+    Group(usize),
+    None,
+}
+
+fn header_target(g: &SortableGroupLayout, from_group: Option<&str>) -> SortableTarget {
+    if g.id.as_deref() != from_group || g.collapsed {
+        SortableTarget { group: g.id.clone(), index: g.items.len(), gap: g.items.len(), on_header: true }
+    } else {
+        SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false }
+    }
+}
+
+/// Single-pass sweep over allowed groups preserving exact precedence:
+/// 1. First allowed group header containing `pointer_y` (returns immediately).
+/// 2. First enabled, non-collapsed item whose middle band contains `pointer_y` when `drop_onto` is
+///    active (a self/dragged-item hit suppresses later `OntoItem` candidates).
+/// 3. First allowed, non-collapsed group whose body or item bounds contain `pointer_y`.
+/// 4. Nearest allowed group by vertical distance to its span (ties keep the earlier group).
+/// 5. First allowed group when no allowed group has a finite vertical span.
+fn sweep_allowed_groups(
     layout: &SortableLayout,
+    pointer_y: f32,
+    drop_onto: Option<&DropOntoContext<'_>>,
+    allowed_groups: Option<&[bool]>,
+) -> GroupSweep {
+    if layout.groups.is_empty() || !pointer_y.is_finite() {
+        return GroupSweep::None;
+    }
+    let mut onto_hit: Option<Option<(usize, usize)>> = None;
+    let mut body_hit: Option<usize> = None;
+    let mut best: Option<(f32, usize)> = None;
+    let mut first_allowed: Option<usize> = None;
+    for (g_idx, g) in layout.groups.iter().enumerate() {
+        if !group_allowed(allowed_groups, g_idx) { continue; }
+        if g.header_rect.is_some_and(|hr| rect_contains_y(hr, pointer_y)) {
+            return GroupSweep::Header(g_idx);
+        }
+        let mut onto = drop_onto
+            .filter(|_| !g.collapsed && onto_hit.is_none())
+            .map(|ctx| (ctx, ctx.flags.group(g_idx)))
+            .filter(|(_, flags)| !flags.is_empty());
+        if body_hit.is_none() {
+            first_allowed.get_or_insert(g_idx);
+            if !g.collapsed && g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y)) {
+                body_hit = Some(g_idx);
+            }
+        }
+        if body_hit.is_some() && onto.is_none() { continue; }
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        if body_hit.is_none() {
+            if let Some(hr) = g.header_rect { extend_span_y(&mut top, &mut bottom, hr); }
+            if let Some(br) = g.body_rect { extend_span_y(&mut top, &mut bottom, br); }
+        }
+        if !g.collapsed {
+            for (i_idx, it) in g.items.iter().enumerate() {
+                if !rect_has_height(it.rect) { continue; }
+                let (y, h) = (it.rect[1], it.rect[3]);
+                if let Some((ctx, flags)) = onto && flags.get(i_idx).copied().unwrap_or(false)
+                    && pointer_y >= y + h * DROP_ONTO_EDGE_FRACTION
+                    && pointer_y < y + h * (1.0 - DROP_ONTO_EDGE_FRACTION)
+                {
+                    let is_dragged = it.id == ctx.primary_id || ctx.drag_set.contains(&it.id);
+                    onto_hit = Some((!is_dragged).then_some((g_idx, i_idx)));
+                    onto = None;
+                }
+                if body_hit.is_none() {
+                    if pointer_y >= y && pointer_y <= y + h {
+                        body_hit = Some(g_idx);
+                    } else {
+                        top = top.min(y);
+                        bottom = bottom.max(y + h);
+                    }
+                }
+                if body_hit.is_some() && onto.is_none() { break; }
+            }
+        }
+        if body_hit.is_none() && top.is_finite() && bottom.is_finite() && bottom >= top {
+            let dist = if pointer_y < top { top - pointer_y } else if pointer_y > bottom { pointer_y - bottom } else { 0.0 };
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) { best = Some((dist, g_idx)); }
+        }
+    }
+    if let Some(Some((g_idx, i_idx))) = onto_hit { return GroupSweep::OntoItem(g_idx, i_idx); }
+    body_hit.or_else(|| best.map(|(_, i)| i)).or(first_allowed).map_or(GroupSweep::None, GroupSweep::Group)
+}
+
+fn target_from_sweep(
+    layout: &SortableLayout,
+    sweep: GroupSweep,
     from_group: Option<&str>,
     from_index: usize,
     pointer_y: f32,
     policy: SortableHitPolicy,
     drop_onto: Option<&DropOntoContext<'_>>,
-    allowed_groups: Option<&[bool]>,
 ) -> Option<SortableTarget> {
-    if layout.groups.is_empty() || !pointer_y.is_finite() {
-        return None;
-    }
-
-    // 1. Direct hit on an allowed group header.
-    for (group_idx, g) in layout.groups.iter().enumerate() {
-        if !group_allowed(allowed_groups, group_idx) { continue; }
-        if let Some(hr) = g.header_rect && rect_contains_y(hr, pointer_y) {
-            if g.id.as_deref() != from_group || g.collapsed {
-                return Some(SortableTarget { group: g.id.clone(), index: g.items.len(), gap: g.items.len(), on_header: true });
-            }
-            return Some(SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false });
+    match sweep {
+        GroupSweep::Header(g_idx) => Some(header_target(&layout.groups[g_idx], from_group)),
+        GroupSweep::Group(g_idx) => {
+            Some(target_in_group(layout, g_idx, from_group, from_index, pointer_y, policy, drop_onto))
         }
+        GroupSweep::OntoItem(..) | GroupSweep::None => None,
     }
-
-    // 2. Direct hit inside an allowed, non-collapsed group's body or item bounds.
-    for (group_idx, g) in layout.groups.iter().enumerate() {
-        if g.collapsed || !group_allowed(allowed_groups, group_idx) { continue; }
-        let in_body = g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y));
-        let in_items = g.items.iter().any(|it| rect_contains_y(it.rect, pointer_y));
-        if in_body || in_items {
-            return Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy, drop_onto));
-        }
-    }
-
-    // 3. Pointer is in a disallowed group, a margin, or past the list edge: clamp to the nearest
-    //    allowed group by vertical distance to its span.
-    let mut best: Option<(f32, usize)> = None;
-    for (idx, g) in layout.groups.iter().enumerate() {
-        if !group_allowed(allowed_groups, idx) { continue; }
-        let Some((top, bottom)) = group_vertical_span(g) else { continue };
-        let dist = if pointer_y < top { top - pointer_y } else if pointer_y > bottom { pointer_y - bottom } else { 0.0 };
-        if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-            best = Some((dist, idx));
-        }
-    }
-
-    let group_idx = best
-        .map(|(_, i)| i)
-        .or_else(|| (0..layout.groups.len()).find(|&i| group_allowed(allowed_groups, i)))?;
-    Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy, drop_onto))
 }
 
 /// Builds the ordered sequence of valid keyboard destination slots across allowed groups
@@ -639,43 +678,6 @@ pub(crate) enum ResolvedDragTarget {
     OntoItem { target_id: String, target_group: Option<String> },
 }
 
-fn resolve_drop_onto_item(
-    layout: &SortableLayout,
-    drop_onto: &[Vec<bool>],
-    dragged_ids: &[String],
-    primary_id: &str,
-    pointer_y: f32,
-    allowed_groups: Option<&[bool]>,
-) -> Option<(String, Option<String>)> {
-    if layout.groups.is_empty() || drop_onto.is_empty() || !pointer_y.is_finite() {
-        return None;
-    }
-    // Avoid targeting off-screen clipped rows while dragging above or below a scroll viewport.
-    if let Some(vr) = layout.viewport_rect && rect_has_height(vr) && !rect_contains_y(vr, pointer_y) {
-        return None;
-    }
-    // Allowed group headers keep precedence over items (matching `resolve_pointer_target`).
-    for (g_idx, g) in layout.groups.iter().enumerate() {
-        if !group_allowed(allowed_groups, g_idx) { continue; }
-        if let Some(hr) = g.header_rect && rect_contains_y(hr, pointer_y) { return None; }
-    }
-    let drag_set = DragIdSet::new(dragged_ids);
-    for (g_idx, g) in layout.groups.iter().enumerate() {
-        if g.collapsed || !group_allowed(allowed_groups, g_idx) { continue; }
-        let Some(flags) = drop_onto.get(g_idx) else { continue };
-        for (i_idx, it) in g.items.iter().enumerate() {
-            if !flags.get(i_idx).copied().unwrap_or(false) || !rect_has_height(it.rect) { continue; }
-            let (top, h) = (it.rect[1], it.rect[3]);
-            let (mid_start, mid_end) = (top + h * DROP_ONTO_EDGE_FRACTION, top + h * (1.0 - DROP_ONTO_EDGE_FRACTION));
-            if pointer_y >= mid_start && pointer_y < mid_end {
-                if it.id == primary_id || drag_set.contains(&it.id) { return None; }
-                return Some((it.id.clone(), g.id.clone()));
-            }
-        }
-    }
-    None
-}
-
 /// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
 /// gap / group-header reordering under `policy`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -690,8 +692,9 @@ pub(crate) fn resolve_drag_target_with_drop_onto(
     pointer_y: f32,
     policy: SortableHitPolicy,
 ) -> ResolvedDragTarget {
+    let csr = DropOntoCsr::from_nested(drop_onto);
     resolve_drag_target_with_drop_onto_allowed(
-        layout, from_group, from_index, primary_id, dragged_ids, drop_onto, pointer_y, policy, None,
+        layout, from_group, from_index, primary_id, dragged_ids, csr.as_flags(), pointer_y, policy, None,
     )
 }
 
@@ -702,22 +705,26 @@ pub(crate) fn resolve_drag_target_with_drop_onto_allowed(
     from_index: usize,
     primary_id: &str,
     dragged_ids: &[String],
-    drop_onto: &[Vec<bool>],
+    drop_onto: DropOntoFlags<'_>,
     pointer_y: f32,
     policy: SortableHitPolicy,
     allowed_groups: Option<&[bool]>,
 ) -> ResolvedDragTarget {
-    if let Some((target_id, target_group)) =
-        resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y, allowed_groups)
-    {
-        return ResolvedDragTarget::OntoItem { target_id, target_group };
+    if layout.groups.is_empty() || !pointer_y.is_finite() {
+        return ResolvedDragTarget::Gap { target: None, noop: true };
     }
-    let in_viewport = layout.viewport_rect.filter(|&vr| rect_has_height(vr)).is_none_or(|vr| rect_contains_y(vr, pointer_y));
+    // Avoid targeting off-screen clipped rows while dragging above or below a scroll viewport.
+    let in_viewport =
+        layout.viewport_rect.filter(|&vr| rect_has_height(vr)).is_none_or(|vr| rect_contains_y(vr, pointer_y));
     let drop_onto_ctx = (in_viewport && !drop_onto.is_empty())
         .then(|| DropOntoContext { flags: drop_onto, primary_id, drag_set: DragIdSet::new(dragged_ids) });
-    let (target, noop) = resolve_drag_target_inner(
-        layout, from_group, from_index, dragged_ids, pointer_y, policy, drop_onto_ctx.as_ref(), allowed_groups,
-    );
+    let sweep = sweep_allowed_groups(layout, pointer_y, drop_onto_ctx.as_ref(), allowed_groups);
+    if let GroupSweep::OntoItem(g_idx, i_idx) = sweep {
+        let g = &layout.groups[g_idx];
+        return ResolvedDragTarget::OntoItem { target_id: g.items[i_idx].id.clone(), target_group: g.id.clone() };
+    }
+    let target = target_from_sweep(layout, sweep, from_group, from_index, pointer_y, policy, drop_onto_ctx.as_ref());
+    let (target, noop) = finalize_drag_target(layout, from_group, from_index, dragged_ids, target);
     ResolvedDragTarget::Gap { target, noop }
 }
 
@@ -732,25 +739,19 @@ pub(crate) fn resolve_drag_target_allowed(
     policy: SortableHitPolicy,
     allowed_groups: Option<&[bool]>,
 ) -> (Option<SortableTarget>, bool) {
-    resolve_drag_target_inner(layout, from_group, from_index, dragged_ids, pointer_y, policy, None, allowed_groups)
+    let sweep = sweep_allowed_groups(layout, pointer_y, None, allowed_groups);
+    let target = target_from_sweep(layout, sweep, from_group, from_index, pointer_y, policy, None);
+    finalize_drag_target(layout, from_group, from_index, dragged_ids, target)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_drag_target_inner(
+fn finalize_drag_target(
     layout: &SortableLayout,
     from_group: Option<&str>,
     from_index: usize,
     dragged_ids: &[String],
-    pointer_y: f32,
-    policy: SortableHitPolicy,
-    drop_onto: Option<&DropOntoContext<'_>>,
-    allowed_groups: Option<&[bool]>,
+    target: Option<SortableTarget>,
 ) -> (Option<SortableTarget>, bool) {
-    let Some(mut target) =
-        resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto, allowed_groups)
-    else {
-        return (None, true);
-    };
+    let Some(mut target) = target else { return (None, true); };
     if dragged_ids.len() <= 1 {
         let noop = target.group.as_deref() == from_group && target.index == from_index;
         return (Some(target), noop);

@@ -4,6 +4,7 @@ use rune::machine::Effects;
 
 use super::super::auto_scroll::{can_auto_scroll, compute_auto_scroll};
 use super::super::layout::{ResolvedDragTarget, SortableLayout, is_multi_move_noop, multi_gap_to_destination_index};
+use super::super::measure::{DropOntoCsr, DropOntoFlags};
 use super::super::types::{DropOntoTarget, ReleaseGuard};
 use super::{
     DragSource, LayoutDragSource, PointerCommit, SLOP, SortableDropOnto, SortableEffect, SortableMove,
@@ -211,6 +212,27 @@ impl SortableState {
         repeat: bool,
         layout: &SortableLayout,
         drop_onto_flags: &[Vec<bool>],
+    ) -> Effects<SortableEffect> {
+        if drop_onto_flags.is_empty() {
+            return self.step_pointer_move_with_drop_onto_flags(
+                point,
+                dt_secs,
+                repeat,
+                layout,
+                DropOntoFlags::EMPTY,
+            );
+        }
+        let csr = DropOntoCsr::from_nested(drop_onto_flags);
+        self.step_pointer_move_with_drop_onto_flags(point, dt_secs, repeat, layout, csr.as_flags())
+    }
+
+    pub(crate) fn step_pointer_move_with_drop_onto_flags(
+        &mut self,
+        point: [f32; 2],
+        dt_secs: f32,
+        repeat: bool,
+        layout: &SortableLayout,
+        drop_onto_flags: DropOntoFlags<'_>,
     ) -> Effects<SortableEffect> {
         self.step_pointer_drag_move(
             point,

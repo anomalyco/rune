@@ -712,6 +712,7 @@ fn pointer_down_cancel_x_and_slop_guard_non_finite_coordinates() {
 #[test]
 fn non_finite_move_or_refresh_clears_target_when_outside_and_preserves_scroll_offset() {
     use super::machine::LayoutDragSource;
+    use super::measure::DropOntoFlags;
 
     let mut layout = mixed_height_flat_layout();
 
@@ -751,7 +752,7 @@ fn non_finite_move_or_refresh_clears_target_when_outside_and_preserves_scroll_of
         assert!(up.is_empty(), "PointerUp after {bad_pt:?} must not commit");
 
         let mut sr = start_drag(&mut layout, Some(80.0));
-        let src = LayoutDragSource { layout: &layout, drop_onto_flags: &[], allowed_groups: None };
+        let src = LayoutDragSource { layout: &layout, drop_onto_flags: DropOntoFlags::EMPTY, allowed_groups: None };
         sr.refresh_pointer_target(bad_pt, &src);
         assert_eq!(sr.target(), None, "refresh_pointer_target {bad_pt:?} must clear stale target");
     }
