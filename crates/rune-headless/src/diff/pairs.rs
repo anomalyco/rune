@@ -3,7 +3,7 @@
 //! (`realignChangeContentBySimilarity`, which `parsePatchFiles` runs on every file).
 
 use super::model::{Hunk, Line, LineKind};
-use super::words::{js_space, word_diff};
+use super::words::{WordDiffScratch, js_space, word_diff_with_scratch};
 
 /// Pierre's `MAX_ALIGNMENT_COMPARISONS`: a run needing more line comparisons than this pairs
 /// by position.
@@ -41,27 +41,29 @@ impl Hunk {
 
 /// Lays out and pairs every run of changed lines in `hunks` as `@pierre/diffs` does: a run's
 /// removed lines first, then its added ones, the first of each paired in order, and their word
-/// changes marked via [`word_diff`]. A run with more lines on one side pairs where its lines
+/// changes marked via [`word_diff`](super::word_diff). A run with more lines on one side pairs where its lines
 /// match best instead, splitting it into the unpaired lines before the pairs, the pairs, and
 /// the unpaired lines after them, each laid out removed first. Lines never cross an unchanged
 /// line.
 pub fn pair_lines(hunks: &mut [Hunk]) {
+    let mut scratch = WordDiffScratch::default();
+    let mut run_old = Vec::new();
+    let mut run_new = Vec::new();
     for h in hunks {
         let mut lines = Vec::with_capacity(h.lines.len());
-        let mut run = (Vec::new(), Vec::new());
         for mut l in std::mem::take(&mut h.lines) {
             l.pair = None;
             l.changes.clear();
             match l.kind {
-                LineKind::Removed => run.0.push(l),
-                LineKind::Added => run.1.push(l),
+                LineKind::Removed => run_old.push(l),
+                LineKind::Added => run_new.push(l),
                 LineKind::Context => {
-                    push_run(&mut lines, &mut run);
+                    push_run(&mut lines, &mut run_old, &mut run_new, &mut scratch);
                     lines.push(l);
                 }
             }
         }
-        push_run(&mut lines, &mut run);
+        push_run(&mut lines, &mut run_old, &mut run_new, &mut scratch);
         h.lines = lines;
     }
 }
@@ -69,13 +71,18 @@ pub fn pair_lines(hunks: &mut [Hunk]) {
 /// Appends a run of removed and added lines to `lines`, block by block, pairing each block's
 /// lines (`iterateOverDiff` pairs a change block's lines by index; `renderDiffWithHighlighter`
 /// marks the word changes of each pair).
-fn push_run(lines: &mut Vec<Line>, run: &mut (Vec<Line>, Vec<Line>)) {
-    if run.0.is_empty() && run.1.is_empty() {
+fn push_run(
+    lines: &mut Vec<Line>,
+    run_old: &mut Vec<Line>,
+    run_new: &mut Vec<Line>,
+    scratch: &mut WordDiffScratch,
+) {
+    if run_old.is_empty() && run_new.is_empty() {
         return;
     }
-    let blocks = blocks(&run.0, &run.1);
-    let mut removed = run.0.drain(..);
-    let mut added = run.1.drain(..);
+    let blocks = blocks(run_old, run_new, scratch);
+    let mut removed = run_old.drain(..);
+    let mut added = run_new.drain(..);
     for (d, a) in blocks {
         if d + a == 0 {
             continue;
@@ -85,11 +92,17 @@ fn push_run(lines: &mut Vec<Line>, run: &mut (Vec<Line>, Vec<Line>)) {
         lines.extend(added.by_ref().take(a));
         for k in 0..d.min(a) {
             let (i, j) = (start + k, start + d + k);
-            let (old, new) = word_diff(&lines[i].text, &lines[j].text);
+            let (old, new) = word_diff_with_scratch(&lines[i].text, &lines[j].text, scratch);
             lines[i].pair = Some(j);
-            lines[i].changes = old.into_iter().collect();
+            if let Some(range) = old {
+                lines[i].changes.reserve_exact(1);
+                lines[i].changes.push(range);
+            }
             lines[j].pair = Some(i);
-            lines[j].changes = new.into_iter().collect();
+            if let Some(range) = new {
+                lines[j].changes.reserve_exact(1);
+                lines[j].changes.push(range);
+            }
         }
     }
 }
@@ -97,7 +110,7 @@ fn push_run(lines: &mut Vec<Line>, run: &mut (Vec<Line>, Vec<Line>)) {
 /// The blocks a run of `removed` and `added` lines splits into, as `(removed, added)` counts:
 /// the whole run, unless it has more lines on one side and pairing its lines shifted past some
 /// of the longer side's matches better than pairing them in order (`realignChangeBlock`).
-fn blocks(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
+fn blocks(removed: &[Line], added: &[Line], scratch: &mut WordDiffScratch) -> [(usize, usize); 3] {
     let (d, a) = (removed.len(), added.len());
     let (pairs, surplus) = (d.min(a), d.abs_diff(a));
     if pairs == 0
@@ -106,10 +119,20 @@ fn blocks(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
     {
         return [(d, a), (0, 0), (0, 0)];
     }
-    let (removed, added): (Vec<Vec<u16>>, Vec<Vec<u16>>) = (
-        removed.iter().map(stripped).collect(),
-        added.iter().map(stripped).collect(),
-    );
+    scratch.stripped_buf.clear();
+    let total_bytes: usize = removed.iter().chain(added).map(|l| l.text.len()).sum();
+    scratch.stripped_buf.reserve(total_bytes);
+    scratch.stripped_spans.clear();
+    scratch.stripped_spans.reserve(d + a);
+    for l in removed.iter().chain(added) {
+        let start = scratch.stripped_buf.len();
+        push_stripped(l, &mut scratch.stripped_buf);
+        scratch
+            .stripped_spans
+            .push(start..scratch.stripped_buf.len());
+    }
+    let (removed_spans, added_spans) = scratch.stripped_spans.split_at(d);
+    let buf = scratch.stripped_buf.as_slice();
     let longer_added = a > d;
     let mut best = (0, -1.0);
     for offset in 0..=surplus {
@@ -119,7 +142,12 @@ fn blocks(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
             (offset, 0)
         };
         let score: f64 = (0..pairs)
-            .map(|k| similarity(&removed[k + shift_removed], &added[k + shift_added]))
+            .map(|k| {
+                similarity(
+                    &buf[removed_spans[k + shift_removed].clone()],
+                    &buf[added_spans[k + shift_added].clone()],
+                )
+            })
             .sum();
         if offset == 0 {
             best = (0, score + pairs as f64 * MIN_GAIN);
@@ -138,15 +166,13 @@ fn blocks(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
     }
 }
 
-/// A line's text without whitespace, in UTF-16 code units, as Pierre compares lines
+/// Appends a line's text without whitespace, in UTF-16 code units, as Pierre compares lines
 /// (`line.replace(/\s+/g, "")`).
-fn stripped(l: &Line) -> Vec<u16> {
-    let mut out = Vec::with_capacity(l.text.len());
+fn push_stripped(l: &Line, out: &mut Vec<u16>) {
     let mut buf = [0; 2];
     for c in l.text.chars().filter(|&c| !js_space(c)) {
         out.extend_from_slice(c.encode_utf16(&mut buf));
     }
-    out
 }
 
 /// How alike two lines are, 0 to 1: the share of the longer one their common start and end
@@ -168,4 +194,95 @@ fn similarity(a: &[u16], b: &[u16]) -> f64 {
         .take_while(|(x, y)| x == y)
         .count();
     (prefix + suffix) as f64 / max as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(kind: LineKind, text: &str) -> Line {
+        Line::new(kind, None, None, text)
+    }
+
+    #[test]
+    fn blocks_reuses_stripped_scratch_without_stale_state() {
+        let mut scratch = WordDiffScratch::default();
+        let rem_a = [line(LineKind::Removed, "let value = alpha + beta + gamma;")];
+        let add_a = [
+            line(LineKind::Added, "// one \u{1f600}"),
+            line(LineKind::Added, "// two"),
+            line(LineKind::Added, "  let\tvalue = alpha + beta + delta;"),
+            line(LineKind::Added, "// four"),
+        ];
+        assert_eq!(blocks(&rem_a, &add_a, &mut scratch), [(0, 2), (1, 1), (0, 1)]);
+        let buf_cap = scratch.stripped_buf.capacity();
+        let spans_cap = scratch.stripped_spans.capacity();
+        assert!(buf_cap > 0 && spans_cap > 0);
+
+        let rem_b = [
+            line(LineKind::Removed, "// x"),
+            line(LineKind::Removed, "let n = 1;"),
+            line(LineKind::Removed, "// y"),
+        ];
+        let add_b = [line(LineKind::Added, "let n = 2;")];
+        assert_eq!(blocks(&rem_b, &add_b, &mut scratch), [(1, 0), (1, 1), (1, 0)]);
+        assert_eq!(scratch.stripped_buf.capacity(), buf_cap);
+        assert_eq!(scratch.stripped_spans.capacity(), spans_cap);
+
+        let rem_c = [line(LineKind::Removed, "alpha")];
+        let add_c = [line(LineKind::Added, "beta"), line(LineKind::Added, "gamma")];
+        assert_eq!(blocks(&rem_c, &add_c, &mut scratch), [(1, 2), (0, 0), (0, 0)]);
+
+        let rem_eq = [line(LineKind::Removed, "a"), line(LineKind::Removed, "b")];
+        let add_eq = [line(LineKind::Added, "c"), line(LineKind::Added, "d")];
+        assert_eq!(blocks(&rem_eq, &add_eq, &mut scratch), [(2, 2), (0, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn pair_lines_reuses_buffers_across_hunks_and_repairs_cleanly() {
+        let mut hunks = [
+            Hunk {
+                old_start: 1,
+                old_count: 3,
+                new_start: 1,
+                new_count: 2,
+                section: String::new(),
+                lines: vec![
+                    line(LineKind::Removed, "// header"),
+                    line(LineKind::Removed, "let count = 1;"),
+                    line(LineKind::Added, "let total = 1;"),
+                    line(LineKind::Context, "keep();"),
+                ],
+            },
+            Hunk {
+                old_start: 10,
+                old_count: 3,
+                new_start: 10,
+                new_count: 3,
+                section: String::new(),
+                lines: vec![
+                    line(LineKind::Removed, ";;"),
+                    line(LineKind::Added, ":;"),
+                    line(LineKind::Context, "mid();"),
+                    line(LineKind::Removed, "same"),
+                    line(LineKind::Added, "same"),
+                ],
+            },
+        ];
+        pair_lines(&mut hunks);
+        assert_eq!(hunks[0].lines[0].pair, None);
+        assert_eq!(hunks[0].lines[1].pair, Some(2));
+        assert_eq!(hunks[0].lines[1].changes, vec![4..9]);
+        assert_eq!(hunks[0].lines[2].pair, Some(1));
+        assert_eq!(hunks[0].lines[2].changes, vec![4..9]);
+        assert_eq!(hunks[1].lines[0].changes, vec![1..2]);
+        assert_eq!(hunks[1].lines[1].changes, vec![0..1]);
+        assert!(hunks[1].lines[3].changes.is_empty());
+        assert!(hunks[1].lines[4].changes.is_empty());
+
+        let old_cap = hunks[0].lines[1].changes.capacity();
+        pair_lines(&mut hunks);
+        assert_eq!(hunks[0].lines[1].changes, vec![4..9]);
+        assert_eq!(hunks[0].lines[1].changes.capacity(), old_cap);
+    }
 }

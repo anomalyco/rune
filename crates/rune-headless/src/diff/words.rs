@@ -12,46 +12,87 @@ use std::ops::Range;
 /// Lines longer than this (in UTF-16 units, as JavaScript counts) get no word changes.
 const MAX_LINE_DIFF_LENGTH: usize = 1000;
 
+/// Reusable scratch buffers shared across [`word_diff_with_scratch`] and similarity-shifted line
+/// pairing in `pairs.rs`.
+///
+/// Invariant: every slot in `best` is `None` on entry to and exit from `diff_tokens`, so each call
+/// clears only the `2 * edit_len + 1` diagonals it touched rather than the entire `best` slice.
+#[derive(Default)]
+pub(super) struct WordDiffScratch {
+    ta: Vec<Range<usize>>,
+    tb: Vec<Range<usize>>,
+    nodes: Vec<Node>,
+    best: Vec<Option<Path>>,
+    pub(super) stripped_buf: Vec<u16>,
+    pub(super) stripped_spans: Vec<Range<usize>>,
+}
+
+/// Returns whether `s` exceeds [`MAX_LINE_DIFF_LENGTH`] UTF-16 code units.
+fn exceeds_line_diff_limit(s: &str) -> bool {
+    // Every UTF-8 codepoint uses at least as many bytes as UTF-16 code units, so lines within
+    // `MAX_LINE_DIFF_LENGTH` bytes never exceed the UTF-16 limit.
+    s.len() > MAX_LINE_DIFF_LENGTH
+        && s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH
+}
+
 /// The byte range of `old` and of `new` that differs, each from its first changed word to its
 /// last; `None` on a side where nothing was removed or added, or when either line exceeds 1,000
 /// UTF-16 code units.
 pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
-    // Every UTF-8 codepoint uses at least as many bytes as UTF-16 code units, so lines within
-    // `MAX_LINE_DIFF_LENGTH` bytes never exceed the UTF-16 limit.
-    let too_long = |s: &str| {
-        s.len() > MAX_LINE_DIFF_LENGTH
-            && s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH
-    };
-    if too_long(old) || too_long(new) {
+    let mut scratch = WordDiffScratch::default();
+    word_diff_with_scratch(old, new, &mut scratch)
+}
+
+/// Like [`word_diff`], reusing `scratch` buffers across calls to avoid per-line allocations.
+pub(super) fn word_diff_with_scratch(
+    old: &str,
+    new: &str,
+    scratch: &mut WordDiffScratch,
+) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    if old == new || exceeds_line_diff_limit(old) || exceeds_line_diff_limit(new) {
         return (None, None);
     }
-    let (ta, tb) = (tokens(old), tokens(new));
-    let sa: Vec<&str> = ta.iter().map(|r| &old[r.clone()]).collect();
-    let sb: Vec<&str> = tb.iter().map(|r| &new[r.clone()]).collect();
-    let (mut a, mut b) = (0, 0);
-    let (mut ra, mut rb): (Option<Range<usize>>, Option<Range<usize>>) = (None, None);
-    let span = |r: &mut Option<Range<usize>>, toks: &[Range<usize>], from: usize, to: usize| {
-        let (start, end) = (toks[from].start, toks[to - 1].end);
-        *r = Some(r.as_ref().map_or(start, |r| r.start)..end);
-    };
-    for c in diff(&sa, &sb) {
-        let count = c.count as usize;
-        match c.edit {
-            Edit::Removed => {
-                span(&mut ra, &ta, a, a + count);
-                a += count;
-            }
-            Edit::Added => {
-                span(&mut rb, &tb, b, b + count);
-                b += count;
-            }
-            Edit::Kept => {
-                a += count;
-                b += count;
-            }
+    tokenize_into(old, &mut scratch.ta);
+    tokenize_into(new, &mut scratch.tb);
+    let (pre, mut suf) = common_affixes(old, &scratch.ta, new, &scratch.tb);
+    let ta_end = scratch.ta.len() - suf;
+    let tb_end = scratch.tb.len() - suf;
+    if pre == ta_end && pre == tb_end {
+        return (None, None);
+    }
+    // Forward Myers greedily matches repeated tokens to the left, so stripping a common suffix
+    // preserves exact tie-breaking only when its leading token is absent from both trimmed
+    // middles (forcing every shortest edit script to pair that suffix in place).
+    if suf > 0 {
+        let anchor = &old[scratch.ta[ta_end].clone()];
+        let anchor_in_mid = scratch.ta[pre..ta_end]
+            .iter()
+            .any(|r| &old[r.clone()] == anchor)
+            || scratch.tb[pre..tb_end]
+                .iter()
+                .any(|r| &new[r.clone()] == anchor);
+        if anchor_in_mid {
+            suf = 0;
         }
     }
-    (ra, rb)
+    let ta_mid = &scratch.ta[pre..scratch.ta.len() - suf];
+    let tb_mid = &scratch.tb[pre..scratch.tb.len() - suf];
+    if ta_mid.is_empty() || tb_mid.is_empty() || (ta_mid.len() == 1 && tb_mid.len() == 1) {
+        return (full_span(ta_mid), full_span(tb_mid));
+    }
+    let last = diff_tokens(
+        Tokens {
+            text: old,
+            ranges: ta_mid,
+        },
+        Tokens {
+            text: new,
+            ranges: tb_mid,
+        },
+        &mut scratch.nodes,
+        &mut scratch.best,
+    );
+    enclosing_spans(&scratch.nodes, ta_mid, tb_mid, last)
 }
 
 /// Maximum `old_tokens * new_tokens` product passed to multi-token Myers/LCS diffing inside
@@ -94,16 +135,48 @@ pub fn word_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<u
     if old == new {
         return (Vec::new(), Vec::new());
     }
-    let too_long = |s: &str| {
-        s.len() > MAX_LINE_DIFF_LENGTH
-            && s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH
-    };
-    if too_long(old) || too_long(new) {
+    if exceeds_line_diff_limit(old) || exceeds_line_diff_limit(new) {
         return trimmed_enclosing_ranges(old, new);
     }
-    let (ta, tb) = (tokens(old), tokens(new));
-    let mut pre = 0usize;
+    let mut scratch = WordDiffScratch::default();
+    tokenize_into(old, &mut scratch.ta);
+    tokenize_into(new, &mut scratch.tb);
+    let (pre, suf) = common_affixes(old, &scratch.ta, new, &scratch.tb);
+    let ta_mid = &scratch.ta[pre..scratch.ta.len() - suf];
+    let tb_mid = &scratch.tb[pre..scratch.tb.len() - suf];
+    if ta_mid.is_empty()
+        || tb_mid.is_empty()
+        || (ta_mid.len() == 1 && tb_mid.len() == 1)
+        || ta_mid.len().saturating_mul(tb_mid.len()) > MAX_WORD_DIFF_CELLS
+    {
+        return (
+            full_span(ta_mid).into_iter().collect(),
+            full_span(tb_mid).into_iter().collect(),
+        );
+    }
+    let last = diff_tokens(
+        Tokens {
+            text: old,
+            ranges: ta_mid,
+        },
+        Tokens {
+            text: new,
+            ranges: tb_mid,
+        },
+        &mut scratch.nodes,
+        &mut scratch.best,
+    );
+    collect_ranges(&scratch.nodes, ta_mid, tb_mid, last)
+}
+
+fn common_affixes(
+    old: &str,
+    ta: &[Range<usize>],
+    new: &str,
+    tb: &[Range<usize>],
+) -> (usize, usize) {
     let min_len = ta.len().min(tb.len());
+    let mut pre = 0usize;
     while pre < min_len && old[ta[pre].clone()] == new[tb[pre].clone()] {
         pre += 1;
     }
@@ -113,47 +186,89 @@ pub fn word_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<u
     {
         suf += 1;
     }
-    let ta_mid = &ta[pre..ta.len() - suf];
-    let tb_mid = &tb[pre..tb.len() - suf];
-    if ta_mid.is_empty() && tb_mid.is_empty() {
-        return (Vec::new(), Vec::new());
+    (pre, suf)
+}
+
+fn full_span(toks: &[Range<usize>]) -> Option<Range<usize>> {
+    let first = toks.first()?;
+    let last = toks.last()?;
+    Some(first.start..last.end)
+}
+
+fn enclosing_spans(
+    nodes: &[Node],
+    ta: &[Range<usize>],
+    tb: &[Range<usize>],
+    mut last: Option<NonZeroU32>,
+) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    let (mut a, mut b) = (ta.len(), tb.len());
+    let (mut ra, mut rb): (Option<Range<usize>>, Option<Range<usize>>) = (None, None);
+    let extend_back =
+        |r: &mut Option<Range<usize>>, toks: &[Range<usize>], from: usize, to: usize| {
+            let (start, end) = (toks[from].start, toks[to - 1].end);
+            *r = Some(start..r.as_ref().map_or(end, |r| r.end));
+        };
+    while let Some(i) = last {
+        let node = &nodes[i.get() as usize - 1];
+        let count = node.c.count as usize;
+        match node.c.edit {
+            Edit::Removed => {
+                extend_back(&mut ra, ta, a - count, a);
+                a -= count;
+            }
+            Edit::Added => {
+                extend_back(&mut rb, tb, b - count, b);
+                b -= count;
+            }
+            Edit::Kept => {
+                a -= count;
+                b -= count;
+            }
+        }
+        last = node.prev;
     }
-    if ta_mid.len().saturating_mul(tb_mid.len()) > MAX_WORD_DIFF_CELLS {
-        let ra = ta_mid.first().map(|f| vec![f.start..ta_mid[ta_mid.len() - 1].end]).unwrap_or_default();
-        let rb = tb_mid.first().map(|f| vec![f.start..tb_mid[tb_mid.len() - 1].end]).unwrap_or_default();
-        return (ra, rb);
-    }
-    let sa: Vec<&str> = ta_mid.iter().map(|r| &old[r.clone()]).collect();
-    let sb: Vec<&str> = tb_mid.iter().map(|r| &new[r.clone()]).collect();
-    let (mut a, mut b) = (0usize, 0usize);
+    (ra, rb)
+}
+
+fn collect_ranges(
+    nodes: &[Node],
+    ta: &[Range<usize>],
+    tb: &[Range<usize>],
+    mut last: Option<NonZeroU32>,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (mut a, mut b) = (ta.len(), tb.len());
     let (mut ra, mut rb): (Vec<Range<usize>>, Vec<Range<usize>>) = (Vec::new(), Vec::new());
-    let push_span = |out: &mut Vec<Range<usize>>, toks: &[Range<usize>], from: usize, to: usize| {
+    let push_back = |out: &mut Vec<Range<usize>>, toks: &[Range<usize>], from: usize, to: usize| {
         let (start, end) = (toks[from].start, toks[to - 1].end);
-        if let Some(last) = out.last_mut()
-            && last.end == start
+        if let Some(prev) = out.last_mut()
+            && prev.start == end
         {
-            last.end = end;
+            prev.start = start;
         } else {
             out.push(start..end);
         }
     };
-    for c in diff(&sa, &sb) {
-        let count = c.count as usize;
-        match c.edit {
+    while let Some(i) = last {
+        let node = &nodes[i.get() as usize - 1];
+        let count = node.c.count as usize;
+        match node.c.edit {
             Edit::Removed => {
-                push_span(&mut ra, ta_mid, a, a + count);
-                a += count;
+                push_back(&mut ra, ta, a - count, a);
+                a -= count;
             }
             Edit::Added => {
-                push_span(&mut rb, tb_mid, b, b + count);
-                b += count;
+                push_back(&mut rb, tb, b - count, b);
+                b -= count;
             }
             Edit::Kept => {
-                a += count;
-                b += count;
+                a -= count;
+                b -= count;
             }
         }
+        last = node.prev;
     }
+    ra.reverse();
+    rb.reverse();
     (ra, rb)
 }
 
@@ -174,7 +289,7 @@ pub(super) fn js_space(c: char) -> bool {
 
 /// jsdiff's `WordsWithSpaceDiff.tokenize` (`word.js:268-276`): a line break, a run of word
 /// characters, a run of other whitespace, or any other single character.
-fn tokens(s: &str) -> Vec<Range<usize>> {
+fn tokenize_into(s: &str, out: &mut Vec<Range<usize>>) {
     #[derive(PartialEq, Clone, Copy)]
     enum K {
         Word,
@@ -189,7 +304,11 @@ fn tokens(s: &str) -> Vec<Range<usize>> {
             None
         }
     };
-    let mut out: Vec<Range<usize>> = Vec::with_capacity((s.len() / 4).max(4));
+    out.clear();
+    if s.is_empty() {
+        return;
+    }
+    out.reserve((s.len() / 4).max(4));
     let mut prev = None;
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -207,7 +326,6 @@ fn tokens(s: &str) -> Vec<Range<usize>> {
         }
         prev = k;
     }
-    out
 }
 
 /// jsdiff's `extendedWordChars` (`word.js:23`).
@@ -255,6 +373,17 @@ struct Path {
     last: Option<NonZeroU32>,
 }
 
+struct Tokens<'a> {
+    text: &'a str,
+    ranges: &'a [Range<usize>],
+}
+
+impl Tokens<'_> {
+    fn token(&self, i: usize) -> &str {
+        &self.text[self.ranges[i].clone()]
+    }
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<Component>() <= 8);
@@ -266,20 +395,32 @@ const _: () = {
 /// jsdiff's `Diff.diffWithOptionsObj` (`base.js:20-133`) without its time and edit limits:
 /// Myers' greedy search that branches from the path furthest along the old side, preferring a
 /// removal when both reach as far, and stops considering diagonals past the edit graph's edges.
-fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
-    let (old_len, new_len) = (old.len() as i32, new.len() as i32);
-    let mut nodes: Vec<Node> = Vec::with_capacity(old.len() + new.len() + 1);
-    let off = old_len + new_len + 1;
-    let mut best: Vec<Option<Path>> = vec![None; (2 * off + 1) as usize];
-    let at = |d: i32| (d + off) as usize;
+///
+/// Returns the 1-based head index into `nodes` for the winning edit path, leaving every slot in
+/// `best` reset to `None`.
+fn diff_tokens(
+    old: Tokens<'_>,
+    new: Tokens<'_>,
+    nodes: &mut Vec<Node>,
+    best: &mut Vec<Option<Path>>,
+) -> Option<NonZeroU32> {
+    let (old_len, new_len) = (old.ranges.len() as i32, new.ranges.len() as i32);
+    nodes.clear();
+    nodes.reserve(old.ranges.len() + new.ranges.len() + 1);
     let mut first = Path {
         old_pos: -1,
         last: None,
     };
-    let new_pos = extract_common(&mut first, &mut nodes, old, new, 0);
+    let new_pos = extract_common(&mut first, nodes, &old, &new, 0);
     if first.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-        return build(&nodes, first.last);
+        return first.last;
     }
+    let off = old_len + new_len + 1;
+    let best_len = (2 * off + 1) as usize;
+    if best.len() < best_len {
+        best.resize(best_len, None);
+    }
+    let at = |d: i32| (d + off) as usize;
     best[at(0)] = Some(first);
     let (mut min_d, mut max_d) = (i32::MIN, i32::MAX);
     for edit_len in 1..=old_len + new_len {
@@ -293,18 +434,19 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
                 (Some(a), r)
                     if can_add && (!can_remove || r.is_some_and(|r| r.old_pos < a.old_pos)) =>
                 {
-                    add_to_path(&mut nodes, a, Edit::Added, 0)
+                    add_to_path(nodes, a, Edit::Added, 0)
                 }
-                (_, Some(r)) if can_remove => add_to_path(&mut nodes, r, Edit::Removed, 1),
+                (_, Some(r)) if can_remove => add_to_path(nodes, r, Edit::Removed, 1),
                 _ => {
                     best[at(d)] = None;
                     d += 2;
                     continue;
                 }
             };
-            let new_pos = extract_common(&mut base, &mut nodes, old, new, d);
+            let new_pos = extract_common(&mut base, nodes, &old, &new, d);
             if base.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-                return build(&nodes, base.last);
+                best[at(-edit_len)..=at(edit_len)].fill(None);
+                return base.last;
             }
             best[at(d)] = Some(base);
             if base.old_pos + 1 >= old_len {
@@ -316,7 +458,8 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
             d += 2;
         }
     }
-    Vec::new()
+    best[..best_len].fill(None);
+    None
 }
 
 /// `base.js:134-147`: one more token added or removed, extending the last component when it is
@@ -347,17 +490,17 @@ fn add_to_path(nodes: &mut Vec<Node>, path: Path, edit: Edit, old_inc: i32) -> P
 fn extract_common(
     path: &mut Path,
     nodes: &mut Vec<Node>,
-    old: &[&str],
-    new: &[&str],
+    old: &Tokens<'_>,
+    new: &Tokens<'_>,
     d: i32,
 ) -> i32 {
-    let (old_len, new_len) = (old.len() as i32, new.len() as i32);
+    let (old_len, new_len) = (old.ranges.len() as i32, new.ranges.len() as i32);
     let mut old_pos = path.old_pos;
     let mut new_pos = old_pos - d;
     let mut common = 0u32;
     while new_pos + 1 < new_len
         && old_pos + 1 < old_len
-        && old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize]
+        && old.token((old_pos + 1) as usize) == new.token((new_pos + 1) as usize)
     {
         new_pos += 1;
         old_pos += 1;
@@ -377,14 +520,98 @@ fn extract_common(
     new_pos
 }
 
-/// The components from the first to `last` (`base.js:197-213`).
-fn build(nodes: &[Node], mut last: Option<NonZeroU32>) -> Vec<Component> {
-    let mut out = Vec::new();
-    while let Some(i) = last {
-        let node = &nodes[i.get() as usize - 1];
-        out.push(node.c);
-        last = node.prev;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_reuse_matches_fresh_calls_and_clears_best() {
+        let mut scratch = WordDiffScratch::default();
+        let warm_old = "let first = alpha(one, two, three) + beta(four, five, six);";
+        let warm_new = "let second = gamma(seven, eight, nine) + delta(ten, eleven);";
+        assert_eq!(
+            word_diff_with_scratch(warm_old, warm_new, &mut scratch),
+            word_diff(warm_old, warm_new),
+        );
+        assert!(scratch.best.iter().all(Option::is_none));
+
+        let ta_cap = scratch.ta.capacity();
+        let tb_cap = scratch.tb.capacity();
+        let nodes_cap = scratch.nodes.capacity();
+        let best_cap = scratch.best.capacity();
+        assert!(ta_cap > 0 && tb_cap > 0 && nodes_cap > 0 && best_cap > 0);
+
+        let long_a = "a".repeat(MAX_LINE_DIFF_LENGTH + 1);
+        let long_b = "b".repeat(MAX_LINE_DIFF_LENGTH + 1);
+        let cases = [
+            ("", ""),
+            ("same line", "same line"),
+            ("", "hello world"),
+            ("hello world", ""),
+            ("let x = 1;", "let mut x = 1;"),
+            ("foo(a, b);", "foo(a);"),
+            ("let count = 1;", "let total = 1;"),
+            ("a;x", "b;a;y"),
+            (";;", ":;"),
+            ("::;", ":;;"),
+            ("b;a;a", "a"),
+            ("a", "b;a;a"),
+            ("   ", "\t\t"),
+            ("a\r\nb", "a\nb"),
+            ("caf\u{e9} = 1", "caf\u{e9} = 2"),
+            ("let a = 1 + 2;", "let b = 3 + 4;"),
+            (long_a.as_str(), long_b.as_str()),
+            (long_a.as_str(), long_a.as_str()),
+        ];
+        for (old, new) in cases {
+            assert_eq!(
+                word_diff_with_scratch(old, new, &mut scratch),
+                word_diff(old, new),
+            );
+            assert!(scratch.best.iter().all(Option::is_none));
+        }
+        assert_eq!(scratch.ta.capacity(), ta_cap);
+        assert_eq!(scratch.tb.capacity(), tb_cap);
+        assert_eq!(scratch.nodes.capacity(), nodes_cap);
+        assert_eq!(scratch.best.capacity(), best_cap);
     }
-    out.reverse();
-    out
+
+    #[test]
+    fn single_token_and_pure_edge_fast_paths_skip_myers() {
+        let mut scratch = WordDiffScratch::default();
+        let cases = [
+            ("same", "same", (None, None)),
+            ("", "", (None, None)),
+            ("", "hello", (None, Some(0..5))),
+            ("hello", "", (Some(0..5), None)),
+            ("let count = 1;", "let total = 1;", (Some(4..9), Some(4..9))),
+            ("let x = 1;", "let mut x = 1;", (None, Some(4..8))),
+            ("foo(a, b);", "foo(a);", (Some(5..8), None)),
+            ("fn f()", "fn f(a: i32)", (None, Some(5..11))),
+            ("fn f(a: i32)", "fn f()", (Some(5..11), None)),
+            ("caf\u{e9} = 1", "caf\u{e9} = 2", (Some(8..9), Some(8..9))),
+            ("a\r\nb", "a\nb", (Some(1..3), Some(1..2))),
+            ("   ", "\t\t", (Some(0..3), Some(0..2))),
+        ];
+        for (old, new, expected) in cases {
+            assert_eq!(word_diff_with_scratch(old, new, &mut scratch), expected);
+        }
+        assert_eq!(scratch.nodes.capacity(), 0);
+        assert_eq!(scratch.best.capacity(), 0);
+    }
+
+    #[test]
+    fn repeated_suffix_anchor_preserves_forward_myers_tie_breaking() {
+        assert_eq!(word_diff(";;", ":;"), (Some(1..2), Some(0..1)));
+        assert_eq!(word_diff("::;", ":;;"), (Some(1..2), Some(2..3)));
+        assert_eq!(word_diff("b;a;a", "a"), (Some(0..5), None));
+        assert_eq!(word_diff("a", "b;a;a"), (None, Some(0..5)));
+        assert_eq!(word_diff("a;x", "b;a;y"), (Some(2..3), Some(0..5)));
+        assert_eq!(
+            word_diff("let a = 1 + 2;", "let b = 3 + 4;"),
+            (Some(4..13), Some(4..13)),
+        );
+        assert_eq!(word_diff_ranges("let x = 1;", "let y = 1;"), (vec![4..5], vec![4..5]));
+        assert_eq!(word_diff_ranges("foo(a, b);", "foo(a);"), (vec![5..8], Vec::new()));
+    }
 }
