@@ -27,10 +27,7 @@ use crate::layout::shape::prepare::TextScanFlags;
 use crate::layout::shape::take_plain_ascii_fast_hits;
 use crate::{Span, TextStyle, TextSystem};
 
-use super::{
-    AsciiShapeTable, PUNCT_CHARS, decode_ui_punct_at, scan_plain_ascii,
-    scan_plain_ascii_or_ui_punct,
-};
+use super::{AsciiShapeTable, PUNCT_CHARS, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at, scan_plain_ascii, scan_plain_ascii_or_ui_punct};
 
 const INTER_VAR: &[u8] =
     include_bytes!("../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
@@ -73,7 +70,7 @@ fn shape_with(
     )
 }
 
-fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, label: &str) {
+pub(super) fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, label: &str) {
     assert_eq!(
         expected.base_level, actual.base_level,
         "{label}: base_level"
@@ -191,7 +188,7 @@ fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, labe
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LayoutSig {
+pub(super) struct LayoutSig {
     lines: usize,
     width: u32,
     full_width: u32,
@@ -202,7 +199,7 @@ struct LayoutSig {
     glyphs: Vec<(u32, u32, u32, u32)>,
 }
 
-fn layout_sig(layout: &BrokenParagraph) -> LayoutSig {
+pub(super) fn layout_sig(layout: &BrokenParagraph) -> LayoutSig {
     let mut line_ranges = Vec::new();
     let mut clusters = Vec::new();
     let mut glyphs = Vec::new();
@@ -509,7 +506,8 @@ fn ui_punct_scan_flags_and_analyzer_match_unicode_rules() {
     for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
         let mut buf = [0_u8; 4];
         let s = ch.encode_utf8(&mut buf);
-        assert_eq!(decode_ui_punct_at(s.as_bytes(), 0), Some((slot, s.len())));
+        assert_eq!(decode_punct_at(s.as_bytes(), 0), Some((slot, s.len())));
+        assert_eq!(decode_ui_punct_at(s.as_bytes(), 0), (slot < UI_PUNCT_COUNT).then_some((slot, s.len())));
     }
 
     let mut analyzer = Analyzer::new();

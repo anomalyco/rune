@@ -371,6 +371,7 @@ impl ContextRuleSet {
     }
 
     /// Returns `true` if any non-ignored rule in `cand` matches `bytes` anchored at `i`.
+    #[cfg(test)]
     #[inline]
     pub(super) fn matches_any_at(&self, bytes: &[u8], i: usize, cand: u64) -> bool {
         self.matches_any_in_bounds(bytes, i, cand, 0..bytes.len())
@@ -542,6 +543,27 @@ pub(super) fn pair_triggers_fallback(table: &AsciiShapeTable, b0: u8, b1: u8) ->
         && has_byte(table.fallback_next_mask[usize::from(b0 - ASCII_START)], b1)
 }
 
+/// Returns `true` when any active `GPOS` lookup is contextual or chaining-contextual (or fails
+/// to parse), meaning outer context requires raw-`cmap` glyph identity.
+pub(super) fn gpos_has_contextual(gpos: Option<&Gpos<'_>>, gpos_active: &[u16]) -> bool {
+    if gpos_active.is_empty() {
+        return false;
+    }
+    gpos.is_some_and(|g| {
+        let Ok(lookups) = g.lookup_list() else {
+            return true;
+        };
+        gpos_active.iter().any(|&i| {
+            lookups.get(usize::from(i)).ok().and_then(|l| l.subtables().ok()).is_none_or(|s| {
+                matches!(
+                    s,
+                    PositionSubtables::Contextual(_) | PositionSubtables::ChainContextual(_)
+                )
+            })
+        })
+    })
+}
+
 /// Returns the subset of `eligible` safe to inspect in outer `rune-font` pre/post context.
 ///
 /// `rune-font` maps pre/post context via raw `cmap` without `SingleSubst`. `GSUB` auditing covers
@@ -554,23 +576,7 @@ pub(super) fn outer_ctx_eligible_mask(
     gpos_active: &[u16],
     reachable: &[Vec<GlyphId>],
 ) -> u128 {
-    if gpos_active.is_empty() {
-        return eligible;
-    }
-    let needs_raw_cmap_match = gpos.is_some_and(|g| {
-        let Ok(lookups) = g.lookup_list() else {
-            return true;
-        };
-        gpos_active.iter().any(|&i| {
-            lookups.get(usize::from(i)).ok().and_then(|l| l.subtables().ok()).is_none_or(|s| {
-                matches!(
-                    s,
-                    PositionSubtables::Contextual(_) | PositionSubtables::ChainContextual(_)
-                )
-            })
-        })
-    });
-    if !needs_raw_cmap_match {
+    if !gpos_has_contextual(gpos, gpos_active) {
         return eligible;
     }
     let mut mask = eligible;
@@ -655,14 +661,12 @@ impl AsciiShapeTable {
             return false;
         };
         let whole_text = run_range.start == 0 && run_range.end == full_bytes.len();
-        if whole_text || (used_mask & self.edge_context_unsafe_mask) == 0 {
+        let needs_non_ascii =
+            !text_is_plain_ascii && (used_mask & self.non_ascii_context_unsafe_mask) != 0;
+        if whole_text || (!needs_non_ascii && (used_mask & self.edge_context_unsafe_mask) == 0) {
             return self.can_shape(run_bytes, used_mask, text_is_plain_ascii, whole_text);
         }
-        let mut allowed = self.eligible_mask;
-        if !text_is_plain_ascii {
-            allowed &= !self.non_ascii_context_unsafe_mask;
-        }
-        if (used_mask & !allowed) != 0 {
+        if (used_mask & !self.eligible_mask) != 0 {
             return false;
         }
         if run_bytes.is_empty() {
@@ -708,8 +712,8 @@ impl AsciiShapeTable {
         true
     }
 
-    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended UI punctuation check when
-    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x19`).
+    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended punctuation check when
+    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x1D`).
     #[cfg(test)]
     #[inline]
     pub(crate) fn can_shape_or_punct(
@@ -737,8 +741,9 @@ impl AsciiShapeTable {
     }
 
     /// Dispatches to [`Self::can_shape`] / [`Self::can_shape_in_context`] for pure ASCII or the
-    /// extended UI punctuation check when `used_mask` carries any virtual punctuation bit
-    /// (`0x10..=0x19`).
+    /// extended punctuation check when `used_mask` carries any virtual punctuation bit
+    /// (`0x10..=0x1D`), falling back to the punctuation outer-context window for pure-ASCII
+    /// sub-runs once `self.punct` is initialized.
     #[inline]
     pub(crate) fn can_shape_or_punct_in_context(
         &self,
@@ -756,17 +761,17 @@ impl AsciiShapeTable {
             if whole_text {
                 self.can_shape(run_bytes, used_mask, text_is_plain_ascii, true)
             } else {
-                self.can_shape_in_context(full_bytes, run_range, used_mask, text_is_plain_ascii)
+                self.can_shape_in_context(full_bytes, run_range.clone(), used_mask, text_is_plain_ascii)
+                    || self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
+                        punct::can_shape_with_punct_in_context(
+                            self, p, full_bytes, run_range, used_mask, text_is_ascii_or_ui_punct,
+                        )
+                    })
             }
         } else {
             self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                punct::can_shape_with_punct(
-                    self,
-                    p,
-                    run_bytes,
-                    used_mask,
-                    text_is_ascii_or_ui_punct,
-                    whole_text,
+                punct::can_shape_with_punct_in_context(
+                    self, p, full_bytes, run_range, used_mask, text_is_ascii_or_ui_punct,
                 )
             })
         }

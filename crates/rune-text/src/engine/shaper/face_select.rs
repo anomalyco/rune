@@ -12,7 +12,8 @@ use crate::fonts::locale::{Attributes, Language, Script};
 use super::super::BidiLevel;
 use super::super::analyze::Analysis;
 use super::super::ascii_table::{
-    ASCII_END, ASCII_START, PRINTABLE_MASK, PUNCT_CHARS, scan_plain_ascii, scan_punct_bits,
+    ASCII_END, ASCII_START, PRINTABLE_MASK, PUNCT_CHARS, is_format_ignorable_punct,
+    scan_plain_ascii, scan_punct_bits,
 };
 use super::super::shaped::ShapedParagraphBuilder;
 use super::super::spans::FlattenedSpans;
@@ -96,7 +97,7 @@ impl AsciiCoverageCache {
                 }
                 let mut punct_mask = 0_u16;
                 for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
-                    if cm.map(ch).is_some_and(|g| g != 0) {
+                    if is_format_ignorable_punct(slot) || cm.map(ch).is_some_and(|g| g != 0) {
                         punct_mask |= 1_u16 << slot;
                     }
                 }

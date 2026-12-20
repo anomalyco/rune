@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use super::super::analyze::CharInfo;
-use super::super::ascii_table::{AsciiShapeTable, decode_ui_punct_at, punct_tok};
+use super::super::ascii_table::{
+    AsciiShapeTable, PUNCT_CHARS, UI_PUNCT_COUNT, decode_punct_at, is_format_ignorable_punct,
+    punct_tok,
+};
 use super::super::shaped::{ShapedCluster, ShapedParagraphBuilder};
 use super::super::spans::SpanInput;
 use super::super::unicode::Whitespace;
@@ -25,6 +28,7 @@ pub(super) fn emit_clean_ascii_punct_slice(
     run_multi_span: &mut bool,
 ) {
     let track_styles = !char_style_indices.is_empty();
+    let hidden_ign_mask = table.punct_hidden_ignorable_mask();
     let mut i = 0_usize;
     let mut ci = 0_usize;
     while i < bytes.len() {
@@ -81,34 +85,60 @@ pub(super) fn emit_clean_ascii_punct_slice(
             ci += 1;
             continue;
         }
-        let (tok, len, gid, mut x_adv) = if b < 0x80 {
+        let (tok, len, gid, mut x_adv, is_zw_fmt, is_hidden) = if b < 0x80 {
             (
                 b,
                 1_usize,
                 u32::from(table.glyph_id(b)),
                 table.base_x_advance(b),
+                false,
+                false,
             )
         } else {
-            let (slot, len) = decode_ui_punct_at(bytes, i).expect("verified UI punctuation");
+            let (slot, len) = decode_punct_at(bytes, i).expect("verified UI punctuation");
+            if slot >= UI_PUNCT_COUNT {
+                super::cluster_map::record_cluster_l1(
+                    builder,
+                    builder.clusters.len() as u32,
+                    info,
+                    PUNCT_CHARS[slot],
+                );
+            }
             (
                 punct_tok(slot),
                 len,
                 u32::from(table.punct_glyph_id(slot)),
                 table.punct_base_x_advance(slot),
+                is_format_ignorable_punct(slot),
+                (hidden_ign_mask & (1_u16 << slot)) != 0,
             )
         };
         let next_i = i + len;
-        if has_kern && next_i < bytes.len() {
-            let nb = bytes[next_i];
-            let next_tok = if nb < 0x80 {
-                nb
-            } else {
-                decode_ui_punct_at(bytes, next_i).map_or(0, |(s, _)| punct_tok(s))
-            };
-            x_adv += table.pair_delta_or_punct(tok, next_tok);
+        if has_kern && !is_hidden && next_i < bytes.len() {
+            let mut probe_i = next_i;
+            let mut next_tok = 0_u8;
+            while probe_i < bytes.len() {
+                let nb = bytes[probe_i];
+                if nb < 0x80 {
+                    next_tok = nb;
+                    break;
+                }
+                let Some((ns, nlen)) = decode_punct_at(bytes, probe_i) else {
+                    break;
+                };
+                if (hidden_ign_mask & (1_u16 << ns)) != 0 {
+                    probe_i += nlen;
+                    continue;
+                }
+                next_tok = punct_tok(ns);
+                break;
+            }
+            if next_tok != 0 {
+                x_adv += table.pair_delta_or_punct(tok, next_tok);
+            }
         }
         let mut extra = 0.0_f32;
-        if style.letter_spacing != 0.0 {
+        if style.letter_spacing != 0.0 && !is_zw_fmt {
             extra += style.letter_spacing;
         }
         if style.word_spacing != 0.0 && b == b' ' {
