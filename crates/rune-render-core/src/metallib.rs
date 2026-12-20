@@ -27,7 +27,7 @@
 include!("uber/metallib_hash.rs");
 
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
+pub use super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES as UBER_NATIVE_METALLIB;
 
 pub const UBER_VERTEX_ATTRS: [rune_gpu::VertexAttribute; 8] = rune_gpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,

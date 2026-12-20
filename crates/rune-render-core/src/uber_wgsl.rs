@@ -125,9 +125,7 @@ mod flat_core_stub {
     );
 
     #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
-    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    pub(crate) const UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
+    pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = EMPTY_BYTES;
 
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [""; 7];
@@ -191,6 +189,9 @@ pub const CLASSIC_BLAKE3: &str = "";
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
 pub const WINDFOIL_BLAKE3: &str = "";
+#[cfg(all(not(any(feature = "uber-shaders", test)), target_os = "macos", feature = "metal-backend"))]
+#[doc(hidden)]
+pub static UBER_NATIVE_METALLIB_BYTES: &[u8] = &[];
 
 /// Fast solid and circular-rounded `Kind::Rect` shader source (or `"b3:<hex>"` sentinel on
 /// WGSL-compiler-free native builds) used when `Uber::FlatCore` boots without `uber-shaders`.

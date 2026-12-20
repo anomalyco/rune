@@ -298,9 +298,9 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
         ("glyph_lcd_atlas.wgsl", wgsl.glyph_lcd_atlas.as_str()),
     ];
     append_wgsl_digest_checks(&mut out, &core_wgsl_entries);
-    for (rel, expr) in [
-        ("src/shaders/uber_native.metallib", "UBER_NATIVE_METALLIB_BYTES"),
-        ("src/shaders/uber_windfoil_native.metallib", "UBER_WINDFOIL_NATIVE_METALLIB_BYTES"),
+    for rel in [
+        "src/shaders/uber_native.metallib",
+        "src/shaders/uber_windfoil_native.metallib",
     ] {
         let bytes = std::fs::read(root.join(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"));
@@ -309,7 +309,7 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [\n\
         writeln!(out, "#[cfg(all(target_os = \"macos\", feature = \"metal-backend\"))]").unwrap();
         writeln!(
             out,
-            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64({expr}) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and {rel} is missing or drifted; run scripts/precompile-metal-shaders.sh and `{REGEN_CMD}`\"); }};"
+            "const _: () = if REQUIRE_PRECOMPILED_SHADERS {{ assert!(fnv1a_64(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{rel}\"))) == {digest:#018x}, \"RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and {rel} is missing or drifted; run scripts/precompile-metal-shaders.sh and `{REGEN_CMD}`\"); }};"
         )
         .unwrap();
     }
