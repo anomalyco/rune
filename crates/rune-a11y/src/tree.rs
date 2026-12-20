@@ -603,27 +603,22 @@ impl A11yTree {
         nodes: impl IntoIterator<Item = (NodeId, Node, u64)>,
         handler: &mut H,
     ) {
-        let mut iter = nodes.into_iter();
-        self.apply_full_with_prints_inner(
-            tree_info,
-            tree_id,
-            focus,
-            pass,
-            &mut iter,
-            &mut HandlerRef(handler),
-        );
+        let old_tree = {
+            let mut iter = nodes.into_iter();
+            self.swap_full_with_prints(tree_info, tree_id, focus, pass, &mut iter)
+        };
+        self.apply_full_notify(old_tree, &mut HandlerRef(handler));
     }
 
     #[inline(never)]
-    fn apply_full_with_prints_inner(
+    fn swap_full_with_prints(
         &mut self,
         tree_info: TreeInfo,
         tree_id: TreeId,
         focus: NodeId,
         pass: u32,
         nodes: &mut dyn Iterator<Item = (NodeId, Node, u64)>,
-        handler: &mut dyn BridgeChangeHandler,
-    ) {
+    ) -> Self {
         self.tx.clear();
         let old_tree = Self {
             nodes: core::mem::take(&mut self.nodes),
@@ -636,7 +631,11 @@ impl A11yTree {
             tx: tx::TxScratch::default(),
         };
         self.populate_nodes_with_prints(tree_info, tree_id, focus, pass, nodes);
+        old_tree
+    }
 
+    #[inline(never)]
+    fn apply_full_notify(&self, old_tree: Self, handler: &mut dyn BridgeChangeHandler) {
         let old_view = TreeView::Live(&old_tree);
         let new_view = TreeView::Live(self);
         let mut updated_ids: FxHashSet<NodeId> = FxHashSet::default();
@@ -733,8 +732,11 @@ impl A11yTree {
     #[inline(never)]
     fn apply_update_inner(&mut self, update: TreeUpdate, handler: &mut dyn BridgeChangeHandler) {
         if let Some(tree_info) = update.tree {
-            let mut iter = update.nodes.into_iter().map(|(id, node)| (id, node, 0));
-            self.apply_full_with_prints_inner(tree_info, update.tree_id, update.focus, 0, &mut iter, handler);
+            let old_tree = {
+                let mut iter = update.nodes.into_iter().map(|(id, node)| (id, node, 0));
+                self.swap_full_with_prints(tree_info, update.tree_id, update.focus, 0, &mut iter)
+            };
+            self.apply_full_notify(old_tree, handler);
             return;
         }
         if update.kind == UpdateKind::FocusOnly || update.nodes.is_empty() {

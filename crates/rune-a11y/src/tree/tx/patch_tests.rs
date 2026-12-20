@@ -174,3 +174,64 @@ fn patch_geometry_preserves_earliest_override_and_unions_flags() {
         ChangeFlags::TEXT_OR_VALUE.union(ChangeFlags::BOUNDS_OR_TRANSFORM),
     )));
 }
+
+#[test]
+fn apply_full_with_prints_drops_iterator_before_callbacks() {
+    use core::cell::Cell;
+
+    struct SentinelIter<'a, I> {
+        inner: I,
+        dropped: &'a Cell<bool>,
+    }
+    impl<I: Iterator> Iterator for SentinelIter<'_, I> {
+        type Item = I::Item;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.inner.next()
+        }
+    }
+    impl<I> Drop for SentinelIter<'_, I> {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+    struct DropCheck<'a> {
+        dropped: &'a Cell<bool>,
+        callbacks: usize,
+    }
+    impl BridgeChangeHandler for DropCheck<'_> {
+        fn node_added(&mut self, _: &NodeRef<'_>) {
+            assert!(self.dropped.get(), "iterator must drop before node_added");
+            self.callbacks += 1;
+        }
+        fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>, _: ChangeFlags) {
+            assert!(self.dropped.get(), "iterator must drop before node_updated");
+            self.callbacks += 1;
+        }
+        fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {
+            assert!(self.dropped.get(), "iterator must drop before focus_moved");
+            self.callbacks += 1;
+        }
+        fn node_removed(&mut self, _: &NodeRef<'_>) {
+            assert!(self.dropped.get(), "iterator must drop before node_removed");
+            self.callbacks += 1;
+        }
+    }
+
+    let dropped = Cell::new(false);
+    let mut tree = A11yTree::empty();
+    let iter = SentinelIter {
+        inner: [(NodeId(1), Node::new(Role::Window), 1u64)].into_iter(),
+        dropped: &dropped,
+    };
+    let mut handler = DropCheck { dropped: &dropped, callbacks: 0 };
+    tree.apply_full_with_prints(
+        TreeInfo::new(NodeId(1)),
+        TreeId::ROOT,
+        NodeId(1),
+        1,
+        iter,
+        &mut handler,
+    );
+    assert!(dropped.get());
+    assert_eq!(handler.callbacks, 1);
+}
