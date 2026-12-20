@@ -4,9 +4,10 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::compress::{DecodeScratch, decompress_chunk};
-use crate::error::{ExrError, ExrLimits, try_alloc_filled};
-use crate::f16::{F16_ONE, F16_ZERO, f16_to_f32, f32_to_f16};
+use crate::compress::{ChunkLayout, DecodeScratch, decompress_chunk};
+use crate::error::{ExrError, ExrLimits, try_alloc_cap, try_alloc_filled};
+use crate::f16::F16_ZERO;
+use crate::gather::{write_rgb_f32, write_rgba_f16, write_rgba_f32};
 use crate::header::{ParsedHeader, parse_header};
 use crate::tiled::{TiledPlan, decode_tiles, prepare_tiles};
 use crate::types::{Channel, Compression, ExrInfo, PixelType};
@@ -60,8 +61,8 @@ pub struct DecodedDisplayF32 {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ChannelPlan {
-    byte_offset: usize,
-    pixel_type: PixelType,
+    pub(crate) byte_offset: usize,
+    pub(crate) pixel_type: PixelType,
 }
 
 #[derive(Clone, Copy)]
@@ -301,66 +302,24 @@ fn prepare_part<'a>(
     }
 }
 
-#[inline]
-fn read_sample_f32(scanline: &[u8], plan: ChannelPlan, x: usize) -> f32 {
-    let off = plan.byte_offset + x * plan.pixel_type.byte_size();
-    match plan.pixel_type {
-        PixelType::Half => f16_to_f32(u16::from_le_bytes([scanline[off], scanline[off + 1]])),
-        PixelType::Float => f32::from_le_bytes([
-            scanline[off],
-            scanline[off + 1],
-            scanline[off + 2],
-            scanline[off + 3],
-        ]),
-        PixelType::Uint => u32::from_le_bytes([
-            scanline[off],
-            scanline[off + 1],
-            scanline[off + 2],
-            scanline[off + 3],
-        ]) as f32,
-    }
-}
-
-#[inline]
-fn read_sample_f16(scanline: &[u8], plan: ChannelPlan, x: usize) -> u16 {
-    let off = plan.byte_offset + x * plan.pixel_type.byte_size();
-    match plan.pixel_type {
-        PixelType::Half => u16::from_le_bytes([scanline[off], scanline[off + 1]]),
-        PixelType::Float => f32_to_f16(f32::from_le_bytes([
-            scanline[off],
-            scanline[off + 1],
-            scanline[off + 2],
-            scanline[off + 3],
-        ])),
-        PixelType::Uint => f32_to_f16(u32::from_le_bytes([
-            scanline[off],
-            scanline[off + 1],
-            scanline[off + 2],
-            scanline[off + 3],
-        ]) as f32),
-    }
-}
-
 fn decode_scanlines(
     bytes: &[u8],
     info: &ExrInfo,
-    data_w: usize,
-    data_h: usize,
     plan: &ScanlinePlan<'_>,
     max_bytes: usize,
     scratch: &mut DecodeScratch,
     mut on_row: impl FnMut(usize, &[u8]),
 ) -> Result<(), ExrError> {
+    let data_w = info.width() as usize;
+    let data_h = info.height() as usize;
     for chunk_idx in 0..plan.num_chunks {
         let (first_row, lines_in_chunk, chunk_raw_bytes, packed) =
             read_scanline_chunk(bytes, info, data_h, plan, chunk_idx)?;
 
-        decompress_chunk(
+        let raw = decompress_chunk(
             info.compression,
             packed,
-            chunk_raw_bytes,
-            data_w,
-            lines_in_chunk,
+            ChunkLayout { expected_len: chunk_raw_bytes, width: data_w, lines: lines_in_chunk },
             &info.channels,
             max_bytes,
             scratch,
@@ -368,7 +327,7 @@ fn decode_scanlines(
 
         for rel_y in 0..lines_in_chunk {
             let start = rel_y * plan.row_raw_bytes;
-            on_row(first_row + rel_y, &scratch.raw[start..start + plan.row_raw_bytes]);
+            on_row(first_row + rel_y, &raw[start..start + plan.row_raw_bytes]);
         }
     }
     Ok(())
@@ -377,8 +336,6 @@ fn decode_scanlines(
 fn decode_part(
     bytes: &[u8],
     info: &ExrInfo,
-    data_w: usize,
-    data_h: usize,
     plan: &PartPlan<'_>,
     max_bytes: usize,
     scratch: &mut DecodeScratch,
@@ -386,14 +343,13 @@ fn decode_part(
 ) -> Result<(), ExrError> {
     match plan {
         PartPlan::Scanline(scan, mapping) => {
+            let data_w = info.width() as usize;
             let mapping = *mapping;
-            decode_scanlines(bytes, info, data_w, data_h, scan, max_bytes, scratch, |y, line| {
+            decode_scanlines(bytes, info, scan, max_bytes, scratch, |y, line| {
                 on_span(0, y, data_w, mapping, line);
             })
         }
-        PartPlan::Tiled(tiled) => {
-            decode_tiles(bytes, info, data_w, data_h, tiled, max_bytes, scratch, on_span)
-        }
+        PartPlan::Tiled(tiled) => decode_tiles(bytes, info, tiled, max_bytes, scratch, on_span),
     }
 }
 
@@ -438,37 +394,29 @@ pub fn decode_rgba_f32_with_scratch(
         parsed.tile.is_none().then_some((mapping, row_raw_bytes)),
         limits,
     )?;
-    let mut pixels = try_alloc_filled(out_bytes / size_of::<f32>(), 0.0f32, limits.max_bytes)?;
+    let total = out_bytes / size_of::<f32>();
+    // Scanline offset tables emit rows `0..h` in strict ascending order, so reserve exact capacity
+    // without a full-frame pre-zero pass and extend one cache-hot row at a time.
+    let dense = matches!(plan, PartPlan::Scanline(..));
+    let mut pixels = if dense {
+        try_alloc_cap(total, limits.max_bytes)?
+    } else {
+        try_alloc_filled(total, 0.0f32, limits.max_bytes)?
+    };
 
     decode_part(
         bytes,
         &parsed.info,
-        w,
-        h,
         &plan,
         limits.max_bytes,
         scratch,
         |x0, y, span_w, span_map, line| {
-            let row_dst = &mut pixels[(y * w + x0) * 4..(y * w + x0 + span_w) * 4];
-            match span_map {
-                ColorMapping::Rgba { r, g, b, a } => {
-                    for (x, px) in row_dst.chunks_exact_mut(4).enumerate() {
-                        px[0] = r.map_or(0.0, |p| read_sample_f32(line, p, x));
-                        px[1] = g.map_or(0.0, |p| read_sample_f32(line, p, x));
-                        px[2] = b.map_or(0.0, |p| read_sample_f32(line, p, x));
-                        px[3] = a.map_or(1.0, |p| read_sample_f32(line, p, x));
-                    }
-                }
-                ColorMapping::Luma { y: yp, a } => {
-                    for (x, px) in row_dst.chunks_exact_mut(4).enumerate() {
-                        let luma = read_sample_f32(line, yp, x);
-                        px[0] = luma;
-                        px[1] = luma;
-                        px[2] = luma;
-                        px[3] = a.map_or(1.0, |p| read_sample_f32(line, p, x));
-                    }
-                }
+            let start = (y * w + x0) * 4;
+            let end = start + span_w * 4;
+            if dense {
+                pixels.resize(end, 0.0f32);
             }
+            write_rgba_f32(&mut pixels[start..end], line, span_map, 0);
         },
     )?;
 
@@ -507,37 +455,27 @@ pub fn decode_rgba_f16_with_scratch(
         parsed.tile.is_none().then_some((mapping, row_raw_bytes)),
         limits,
     )?;
-    let mut pixels = try_alloc_filled(out_bytes / size_of::<u16>(), F16_ZERO, limits.max_bytes)?;
+    let total = out_bytes / size_of::<u16>();
+    let dense = matches!(plan, PartPlan::Scanline(..));
+    let mut pixels = if dense {
+        try_alloc_cap(total, limits.max_bytes)?
+    } else {
+        try_alloc_filled(total, F16_ZERO, limits.max_bytes)?
+    };
 
     decode_part(
         bytes,
         &parsed.info,
-        w,
-        h,
         &plan,
         limits.max_bytes,
         scratch,
         |x0, y, span_w, span_map, line| {
-            let row_dst = &mut pixels[(y * w + x0) * 4..(y * w + x0 + span_w) * 4];
-            match span_map {
-                ColorMapping::Rgba { r, g, b, a } => {
-                    for (x, px) in row_dst.chunks_exact_mut(4).enumerate() {
-                        px[0] = r.map_or(F16_ZERO, |p| read_sample_f16(line, p, x));
-                        px[1] = g.map_or(F16_ZERO, |p| read_sample_f16(line, p, x));
-                        px[2] = b.map_or(F16_ZERO, |p| read_sample_f16(line, p, x));
-                        px[3] = a.map_or(F16_ONE, |p| read_sample_f16(line, p, x));
-                    }
-                }
-                ColorMapping::Luma { y: yp, a } => {
-                    for (x, px) in row_dst.chunks_exact_mut(4).enumerate() {
-                        let luma = read_sample_f16(line, yp, x);
-                        px[0] = luma;
-                        px[1] = luma;
-                        px[2] = luma;
-                        px[3] = a.map_or(F16_ONE, |p| read_sample_f16(line, p, x));
-                    }
-                }
+            let start = (y * w + x0) * 4;
+            let end = start + span_w * 4;
+            if dense {
+                pixels.resize(end, F16_ZERO);
             }
+            write_rgba_f16(&mut pixels[start..end], line, span_map, 0);
         },
     )?;
 
@@ -573,8 +511,6 @@ pub fn decode_display_f32(bytes: &[u8], limits: ExrLimits) -> Result<DecodedDisp
         parsed.tile.is_none().then_some((mapping, row_raw_bytes)),
         limits,
     )?;
-    let mut pixels = try_alloc_filled(out_bytes / size_of::<f32>(), 0.0f32, limits.max_bytes)?;
-
     let dx_off =
         i64::from(parsed.info.data_window.x_min) - i64::from(parsed.info.display_window.x_min);
     let dy_off =
@@ -582,13 +518,22 @@ pub fn decode_display_f32(bytes: &[u8], limits: ExrLimits) -> Result<DecodedDisp
     let dw_i64 = i64::from(disp_w);
     let dh_i64 = i64::from(disp_h);
     let disp_w_usize = disp_w as usize;
+    let covers_display = dx_off <= 0
+        && dy_off <= 0
+        && dx_off + i64::from(data_w) >= dw_i64
+        && dy_off + i64::from(data_h) >= dh_i64;
+    let dense = matches!(plan, PartPlan::Scanline(..)) && covers_display;
+    let total = out_bytes / size_of::<f32>();
+    let mut pixels = if dense {
+        try_alloc_cap(total, limits.max_bytes)?
+    } else {
+        try_alloc_filled(total, 0.0f32, limits.max_bytes)?
+    };
 
     let mut scratch = DecodeScratch::new();
     decode_part(
         bytes,
         &parsed.info,
-        data_w as usize,
-        data_h as usize,
         &plan,
         limits.max_bytes,
         &mut scratch,
@@ -603,29 +548,19 @@ pub fn decode_display_f32(bytes: &[u8], limits: ExrLimits) -> Result<DecodedDisp
             if lx_start >= lx_end {
                 return;
             }
+            let dx_start = ((lx_start as i64) + span_dx_off) as usize;
+            let count = lx_end - lx_start;
             let row_base = (dy as usize) * disp_w_usize * comps;
-            for lx in lx_start..lx_end {
-                let dx = ((lx as i64) + span_dx_off) as usize;
-                let dst = &mut pixels[row_base + dx * comps..row_base + (dx + 1) * comps];
-                match span_map {
-                    ColorMapping::Rgba { r, g, b, a } => {
-                        dst[0] = r.map_or(0.0, |p| read_sample_f32(line, p, lx));
-                        dst[1] = g.map_or(0.0, |p| read_sample_f32(line, p, lx));
-                        dst[2] = b.map_or(0.0, |p| read_sample_f32(line, p, lx));
-                        if let Some(ap) = a {
-                            dst[3] = read_sample_f32(line, ap, lx);
-                        }
-                    }
-                    ColorMapping::Luma { y: yp, a } => {
-                        let luma = read_sample_f32(line, yp, lx);
-                        dst[0] = luma;
-                        dst[1] = luma;
-                        dst[2] = luma;
-                        if let Some(ap) = a {
-                            dst[3] = read_sample_f32(line, ap, lx);
-                        }
-                    }
-                }
+            let start = row_base + dx_start * comps;
+            let end = start + count * comps;
+            if dense {
+                pixels.resize(end, 0.0f32);
+            }
+            let row_dst = &mut pixels[start..end];
+            if has_alpha {
+                write_rgba_f32(row_dst, line, span_map, lx_start);
+            } else {
+                write_rgb_f32(row_dst, line, span_map, lx_start);
             }
         },
     )?;

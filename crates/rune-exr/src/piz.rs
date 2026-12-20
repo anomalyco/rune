@@ -11,9 +11,8 @@ const BITMAP_SIZE: usize = 1 << 13;
 const LUT_SIZE: usize = 1 << 16;
 const HUF_ENCSIZE: usize = (1 << 16) + 1;
 const HUF_MAX_BITS: usize = 58;
-const HUF_DECBITS: usize = 14;
-const HUF_DECSIZE: usize = 1 << HUF_DECBITS;
-const HUF_DECMASK: u128 = (HUF_DECSIZE as u128) - 1;
+pub(crate) const HUF_DECBITS: usize = 14;
+pub(crate) const HUF_DECSIZE: usize = 1 << HUF_DECBITS;
 const SHORT_ZEROCODE_RUN: u32 = 59;
 const LONG_ZEROCODE_RUN: u32 = 63;
 const SHORTEST_LONG_RUN: u32 = 2 + LONG_ZEROCODE_RUN - SHORT_ZEROCODE_RUN;
@@ -29,7 +28,7 @@ pub const PIZ_TABLE_BYTES: usize = BITMAP_SIZE
     + HUF_DECSIZE * size_of::<u32>();
 
 #[derive(Clone, Copy, Debug, Default)]
-struct LongCode {
+pub(crate) struct LongCode {
     code: u64,
     lit: u32,
     len: u8,
@@ -112,16 +111,25 @@ fn read_le_u32(src: &[u8], pos: &mut usize) -> Result<u32, ExrError> {
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn reverse_lut_from_bitmap(bitmap: &[u8], lut: &mut [u16]) -> u16 {
+/// Populates `lut[..=max_val as usize]` in ascending order with `0` plus every set bit index in
+/// `bitmap` (little-endian bit order) and returns `max_val`.
+///
+/// Entries above `max_val` are left untouched; callers validate `sym <= max_val` before indexing.
+pub(crate) fn reverse_lut_from_bitmap(bitmap: &[u8], lut: &mut [u16]) -> u16 {
     let mut k = 0usize;
-    for i in 0..LUT_SIZE {
-        if i == 0 || (bitmap[i >> 3] & (1u8 << (i & 7))) != 0 {
-            lut[k] = i as u16;
-            k += 1;
+    for (word_idx, chunk) in bitmap.chunks_exact(8).enumerate() {
+        let mut word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) | u64::from(word_idx == 0);
+        if word == 0 {
+            continue;
         }
-    }
-    if k < LUT_SIZE {
-        lut[k..].fill(0);
+        let base = (word_idx << 6) as u16;
+        while word != 0 {
+            lut[k] = base | (word.trailing_zeros() as u16);
+            k += 1;
+            word &= word - 1;
+        }
     }
     k.saturating_sub(1) as u16
 }
@@ -159,7 +167,11 @@ fn huf_unpack_enc_table(
     Ok(())
 }
 
-fn huf_canonical_code_table(hcode: &mut [u64], im: usize, i_m: usize) -> Result<(), ExrError> {
+pub(crate) fn huf_canonical_code_table(
+    hcode: &mut [u64],
+    im: usize,
+    i_m: usize,
+) -> Result<(), ExrError> {
     let mut counts = [0u64; HUF_MAX_BITS + 1];
     let mut active = 0usize;
     for &len in &hcode[im..=i_m] {
@@ -203,16 +215,16 @@ fn huf_canonical_code_table(hcode: &mut [u64], im: usize, i_m: usize) -> Result<
     Ok(())
 }
 
-fn huf_build_dec_table(
+pub(crate) fn huf_build_dec_table(
     hcode: &[u64],
-    im: usize,
-    i_m: usize,
+    sym_range: (usize, usize),
     hdec: &mut [u64],
     long_counts: &mut [u32],
     long_syms: &mut Vec<LongCode>,
     base_bytes: usize,
     max_bytes: usize,
 ) -> Result<(), ExrError> {
+    let (im, i_m) = sym_range;
     hdec.fill(0);
     long_counts.fill(0);
 
@@ -244,11 +256,11 @@ fn huf_build_dec_table(
         }
         _ => return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes }),
     }
-    long_syms.clear();
-    if total_long > long_syms.capacity() {
-        long_syms.try_reserve_exact(total_long).map_err(|_| oom())?;
+    if total_long > long_syms.len() {
+        long_syms.try_reserve_exact(total_long - long_syms.len()).map_err(|_| oom())?;
+        long_syms.resize(total_long, LongCode::default());
     }
-    long_syms.resize(total_long, LongCode::default());
+    let long_syms = &mut long_syms[..total_long];
 
     for (sym, &entry) in hcode.iter().enumerate().take(i_m + 1).skip(im) {
         let len = (entry & 63) as usize;
@@ -277,7 +289,121 @@ fn huf_build_dec_table(
     Ok(())
 }
 
-fn huf_decode(
+/// MSB-aligned 64-bit bitstream reader for OpenEXR `PIZ` Huffman payloads.
+///
+/// Maintains `lc <= 63` valid bits in the most-significant positions of `buf` with all remaining
+/// `64 - lc` lower bits kept strictly zero so unmasked `buf >> shift` peeks match zero-padded EOF.
+pub(crate) struct HufBitReader<'a> {
+    data: &'a [u8],
+    full_bytes: usize,
+    rem_bits: u32,
+    byte_pos: usize,
+    buf: u64,
+    lc: u32,
+}
+
+impl<'a> HufBitReader<'a> {
+    #[inline]
+    pub(crate) fn new(data: &'a [u8], n_bits: usize) -> Self {
+        Self {
+            data,
+            full_bytes: n_bits >> 3,
+            rem_bits: (n_bits & 7) as u32,
+            byte_pos: 0,
+            buf: 0,
+            lc: 0,
+        }
+    }
+
+    /// Refills the reservoir into `56..=63` valid bits whenever enough unread bits remain.
+    #[inline(always)]
+    pub(crate) fn refill(&mut self) {
+        if self.lc >= 56 {
+            return;
+        }
+        if self.full_bytes.saturating_sub(self.byte_pos) >= 8 {
+            let s = &self.data[self.byte_pos..self.byte_pos + 8];
+            let word = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            self.buf |= word >> self.lc;
+            self.byte_pos += ((63 - self.lc) >> 3) as usize;
+            self.lc |= 56;
+            self.buf &= u64::MAX << (64 - self.lc);
+        } else {
+            self.refill_tail();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        while self.lc <= 55 && self.byte_pos < self.full_bytes {
+            let b = u64::from(self.data[self.byte_pos]);
+            self.byte_pos += 1;
+            self.buf |= b << (56 - self.lc);
+            self.lc += 8;
+        }
+        if self.rem_bits != 0 && self.byte_pos == self.full_bytes && self.lc + self.rem_bits <= 63 {
+            let top = u64::from(self.data[self.byte_pos] >> (8 - self.rem_bits));
+            self.byte_pos += 1;
+            self.buf |= top << (64 - self.lc - self.rem_bits);
+            self.lc += self.rem_bits;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, n: u32) {
+        debug_assert!(n > 0 && n < 64 && n <= self.lc);
+        self.buf <<= n;
+        self.lc -= n;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bits_buf(&self) -> u64 {
+        self.buf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bit_count(&self) -> u32 {
+        self.lc
+    }
+
+    #[cfg(test)]
+    pub(crate) fn byte_offset(&self) -> usize {
+        self.byte_pos
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_long_symbol(
+    reader: &mut HufBitReader<'_>,
+    entry: u64,
+    long_syms: &[LongCode],
+) -> Result<u32, ExrError> {
+    let prefix_bits = HUF_DECBITS as u32;
+    if reader.lc < prefix_bits {
+        return Err(ExrError::InvalidData);
+    }
+    // Every symbol in this bucket has length in 15..=58 and shares the already-matched 14-bit
+    // prefix; dropping it and refilling guarantees at least 56 >= 44 trailing bits (or EOF).
+    reader.consume(prefix_bits);
+    reader.refill();
+    let start = entry as u32 as usize;
+    let count = ((entry >> 32) & 0x7FFF_FFFF) as usize;
+    for cand in &long_syms[start..start + count] {
+        let tail_len = u32::from(cand.len) - prefix_bits;
+        if tail_len <= reader.lc {
+            let tail_mask = (1u64 << tail_len) - 1;
+            if (reader.buf >> (64 - tail_len)) == (cand.code & tail_mask) {
+                reader.consume(tail_len);
+                return Ok(cand.lit);
+            }
+        }
+    }
+    Err(ExrError::InvalidData)
+}
+
+pub(crate) fn huf_decode(
     data: &[u8],
     n_bits: usize,
     rlc: u32,
@@ -292,80 +418,43 @@ fn huf_decode(
     if n_bytes < data.len() {
         return Err(ExrError::TrailingData);
     }
-    let rem_bits = n_bits & 7;
-    let last_bits = if rem_bits == 0 { 8 } else { rem_bits };
-    let last_shift = 8 - last_bits;
-
-    let mut byte_pos = 0usize;
-    let mut bits_buf: u128 = 0;
-    let mut lc: usize = 0;
+    let hdec: &[u64; HUF_DECSIZE] = hdec.try_into().map_err(|_| ExrError::InvalidData)?;
+    let mut reader = HufBitReader::new(data, n_bits);
     let mut out_pos = 0usize;
 
-    let refill = |byte_pos: &mut usize, bits_buf: &mut u128, lc: &mut usize| {
-        while *lc <= 120 && *byte_pos < n_bytes {
-            let b = data[*byte_pos];
-            *byte_pos += 1;
-            if *byte_pos == n_bytes && rem_bits != 0 {
-                *bits_buf = (*bits_buf << last_bits) | u128::from(b >> last_shift);
-                *lc += last_bits;
-            } else {
-                *bits_buf = (*bits_buf << 8) | u128::from(b);
-                *lc += 8;
-            }
-        }
-    };
-
     while out_pos < out.len() {
-        if lc < HUF_MAX_BITS && byte_pos < n_bytes {
-            refill(&mut byte_pos, &mut bits_buf, &mut lc);
+        if reader.lc < (HUF_DECBITS as u32) + 8 {
+            reader.refill();
         }
-        if lc == 0 {
+        if reader.lc == 0 {
             return Err(ExrError::UnexpectedEof);
         }
-        let idx = if lc >= HUF_DECBITS {
-            ((bits_buf >> (lc - HUF_DECBITS)) & HUF_DECMASK) as usize
-        } else {
-            ((bits_buf << (HUF_DECBITS - lc)) & HUF_DECMASK) as usize
-        };
+        let idx = (reader.buf >> (64 - HUF_DECBITS)) as usize;
         let entry = hdec[idx];
         if entry == 0 {
             return Err(ExrError::InvalidData);
         }
 
         let lit = if (entry & LONG_BIT) == 0 {
-            let len = ((entry >> 32) & 0xFF) as usize;
-            if len > lc {
+            let len = ((entry >> 32) & 0xFF) as u32;
+            if len > reader.lc {
                 return Err(ExrError::UnexpectedEof);
             }
-            lc -= len;
+            reader.consume(len);
             entry as u32
         } else {
-            let start = entry as u32 as usize;
-            let count = ((entry >> 32) & 0x7FFF_FFFF) as usize;
-            let mut found = None;
-            for cand in &long_syms[start..start + count] {
-                let len = usize::from(cand.len);
-                if len <= lc {
-                    let mask = (1u128 << len) - 1;
-                    if ((bits_buf >> (lc - len)) & mask) == u128::from(cand.code) {
-                        lc -= len;
-                        found = Some(cand.lit);
-                        break;
-                    }
-                }
-            }
-            found.ok_or(ExrError::InvalidData)?
+            decode_long_symbol(&mut reader, entry, long_syms)?
         };
 
         if lit == rlc {
-            if lc < 8 && byte_pos < n_bytes {
-                refill(&mut byte_pos, &mut bits_buf, &mut lc);
+            if reader.lc < 8 {
+                reader.refill();
             }
-            if lc < 8 || out_pos == 0 {
+            if reader.lc < 8 || out_pos == 0 {
                 return Err(ExrError::InvalidData);
             }
-            lc -= 8;
-            let repeat = ((bits_buf >> lc) & 0xFF) as usize;
+            let repeat = (reader.buf >> 56) as usize;
+            reader.consume(8);
             let end = out_pos.checked_add(repeat).ok_or(ExrError::InvalidData)?;
             if end > out.len() {
                 return Err(ExrError::InvalidData);
@@ -378,14 +467,14 @@ fn huf_decode(
             out_pos += 1;
         }
     }
-    if lc != 0 || byte_pos != n_bytes {
+    if reader.lc != 0 || reader.byte_pos != reader.data.len() {
         return Err(ExrError::TrailingData);
     }
 
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 fn wdec14(l: u16, h: u16) -> (u16, u16) {
     let ls = i32::from(l as i16);
     let hi = i32::from(h as i16);
@@ -393,7 +482,7 @@ fn wdec14(l: u16, h: u16) -> (u16, u16) {
     (ai as u16, (ai - hi) as u16)
 }
 
-#[inline]
+#[inline(always)]
 fn wdec16(l: u16, h: u16) -> (u16, u16) {
     let m = i32::from(l);
     let d = i32::from(h);
@@ -402,12 +491,39 @@ fn wdec16(l: u16, h: u16) -> (u16, u16) {
     (aa as u16, bb as u16)
 }
 
-fn wav2_decode(buf: &mut [u16], base: usize, nx: usize, ox: usize, ny: usize, oy: usize, max_val: u16) {
+fn wav2_decode(
+    buf: &mut [u16],
+    base: usize,
+    nx: usize,
+    ox: usize,
+    ny: usize,
+    oy: usize,
+    max_val: u16,
+) {
+    if max_val < (1 << 14) {
+        wav2_decode_impl::<true>(buf, base, nx, ox, ny, oy);
+    } else {
+        wav2_decode_impl::<false>(buf, base, nx, ox, ny, oy);
+    }
+}
+
+#[inline(always)]
+fn wdec<const USE_14: bool>(l: u16, h: u16) -> (u16, u16) {
+    if USE_14 { wdec14(l, h) } else { wdec16(l, h) }
+}
+
+fn wav2_decode_impl<const USE_14: bool>(
+    buf: &mut [u16],
+    base: usize,
+    nx: usize,
+    ox: usize,
+    ny: usize,
+    oy: usize,
+) {
     let n = nx.min(ny);
     if n == 0 {
         return;
     }
-    let wdec = if max_val < (1 << 14) { wdec14 } else { wdec16 };
     let mut p = 1usize;
     while p <= n {
         let Some(next) = p.checked_shl(1) else { break };
@@ -425,10 +541,10 @@ fn wav2_decode(buf: &mut [u16], base: usize, nx: usize, ox: usize, ny: usize, oy
                 let i10 = i00 + p * ox;
                 let i01 = i00 + p * oy;
                 let i11 = i01 + p * ox;
-                let (t00, t01) = wdec(buf[i00], buf[i01]);
-                let (t10, t11) = wdec(buf[i10], buf[i11]);
-                let (r00, r10) = wdec(t00, t10);
-                let (r01, r11) = wdec(t01, t11);
+                let (t00, t01) = wdec::<USE_14>(buf[i00], buf[i01]);
+                let (t10, t11) = wdec::<USE_14>(buf[i10], buf[i11]);
+                let (r00, r10) = wdec::<USE_14>(t00, t10);
+                let (r01, r11) = wdec::<USE_14>(t01, t11);
                 buf[i00] = r00;
                 buf[i10] = r10;
                 buf[i01] = r01;
@@ -438,7 +554,7 @@ fn wav2_decode(buf: &mut [u16], base: usize, nx: usize, ox: usize, ny: usize, oy
             if (nx & p) != 0 {
                 let i00 = base + py * oy + px * ox;
                 let i01 = i00 + p * oy;
-                (buf[i00], buf[i01]) = wdec(buf[i00], buf[i01]);
+                (buf[i00], buf[i01]) = wdec::<USE_14>(buf[i00], buf[i01]);
             }
             py += p2;
         }
@@ -447,7 +563,7 @@ fn wav2_decode(buf: &mut [u16], base: usize, nx: usize, ox: usize, ny: usize, oy
             while px + p2 <= nx {
                 let i00 = base + py * oy + px * ox;
                 let i10 = i00 + p * ox;
-                (buf[i00], buf[i10]) = wdec(buf[i00], buf[i10]);
+                (buf[i00], buf[i10]) = wdec::<USE_14>(buf[i00], buf[i10]);
                 px += p2;
             }
         }
@@ -528,24 +644,27 @@ pub(crate) fn decompress_piz(
     }
 
     let (tables, long_syms, samples) = scratch.get_or_init_parts(max_bytes)?;
-    tables.bitmap.fill(0);
-    if let Some(slice) = bitmap_slice {
+    let max_val = if let Some(slice) = bitmap_slice {
+        tables.bitmap[..min_nz].fill(0);
         tables.bitmap[min_nz..=max_nz].copy_from_slice(slice);
-    }
-    let max_val = reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut);
+        tables.bitmap[max_nz + 1..].fill(0);
+        reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut)
+    } else {
+        tables.lut[0] = 0;
+        0
+    };
 
-    samples.clear();
-    if total_u16 > samples.capacity() {
-        samples.try_reserve_exact(total_u16).map_err(|_| oom())?;
+    if total_u16 > samples.len() {
+        samples.try_reserve_exact(total_u16 - samples.len()).map_err(|_| oom())?;
+        samples.resize(total_u16, 0u16);
     }
-    samples.resize(total_u16, 0u16);
+    let samples = &mut samples[..total_u16];
 
     huf_unpack_enc_table(table_bytes, im, i_m, &mut tables.hcode)?;
     huf_canonical_code_table(&mut tables.hcode, im, i_m)?;
     huf_build_dec_table(
         &tables.hcode,
-        im,
-        i_m,
+        (im, i_m),
         &mut tables.hdec,
         &mut tables.long_counts,
         long_syms,
@@ -571,21 +690,21 @@ pub(crate) fn decompress_piz(
         ch_base += width * lines_in_chunk * stride;
     }
 
+    let lut = &tables.lut[..=usize::from(max_val)];
     let mut dst_pos = 0usize;
     for y in 0..lines_in_chunk {
         let mut base = 0usize;
         for ch in channels {
             let row_u16 = width * ch.pixel_type.u16_count();
-            let src_start = base + y * row_u16;
-            for &sym in &samples[src_start..src_start + row_u16] {
-                if sym > max_val {
-                    return Err(ExrError::InvalidData);
-                }
-                let le = tables.lut[usize::from(sym)].to_le_bytes();
-                out[dst_pos] = le[0];
-                out[dst_pos + 1] = le[1];
-                dst_pos += 2;
+            let src = &samples[base + y * row_u16..base + (y + 1) * row_u16];
+            let dst = &mut out[dst_pos..dst_pos + row_u16 * 2];
+            for (&sym, pair) in src.iter().zip(dst.chunks_exact_mut(2)) {
+                let &mapped = lut.get(usize::from(sym)).ok_or(ExrError::InvalidData)?;
+                let le = mapped.to_le_bytes();
+                pair[0] = le[0];
+                pair[1] = le[1];
             }
+            dst_pos += row_u16 * 2;
             base += row_u16 * lines_in_chunk;
         }
     }
