@@ -1,0 +1,1 @@
+- Fixed web automation mode (`App::web_automation` / `RUNE_AUTOMATION`) painting the browser's native `::placeholder` text (and native search/password/selection input chrome) over Rune's canvas-rendered text fields by scoping transparent placeholder and control pseudo-element CSS inside `[data-rune-a11y]`.

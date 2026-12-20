@@ -17303,3 +17303,136 @@ test('pointerdown on touch handle closes showMenu without refocusing textarea', 
         bridge.destroy(h);
     }
 });
+
+test('automation mode hides native ::placeholder and browser input chrome inside [data-rune-a11y] across all mount modes (#10918)', () => {
+    const prevAuto = globalThis.RUNE_AUTOMATION;
+    delete globalThis.RUNE_AUTOMATION;
+    try {
+        // 1. Default non-automation full-window mode injects no mirror <style>.
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, false, false, false);
+            try {
+                assert.equal(h.a11y.children.filter(c => c.tagName === 'STYLE').length, 0);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 2. Document mode without automation keeps PAGE_CSS only (no automation input rules).
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, false, false, true);
+            try {
+                const styles = h.a11y.children.filter(c => c.tagName === 'STYLE');
+                assert.equal(styles.length, 1);
+                assert.match(styles[0].textContent, /\[data-rune-a11y\] :focus-visible/);
+                assert.doesNotMatch(styles[0].textContent, /::placeholder/);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 3. Automation mode across full-window, embedded, ShadowRoot, and document modes.
+        const cases = [
+            { label: 'full-window', embedded: false, page: false, shadow: false, viaGlobal: false },
+            { label: 'embedded', embedded: true, page: false, shadow: false, viaGlobal: false },
+            { label: 'shadow', embedded: true, page: false, shadow: true, viaGlobal: false },
+            { label: 'document', embedded: false, page: true, shadow: false, viaGlobal: true },
+        ];
+        for (const c of cases) {
+            if (c.viaGlobal) globalThis.RUNE_AUTOMATION = true;
+            else delete globalThis.RUNE_AUTOMATION;
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            let shadowRoot = null;
+            if (c.shadow) {
+                const host = doc.createElement('div');
+                body.append(host);
+                shadowRoot = {
+                    nodeType: 11,
+                    host,
+                    children: [],
+                    append(...nodes) {
+                        for (const n of nodes) {
+                            n.parentElement = null;
+                            n.parentNode = shadowRoot;
+                            n.getRootNode = () => shadowRoot;
+                            this.children.push(n);
+                        }
+                    },
+                    insertBefore(node, ref) {
+                        node.parentElement = null;
+                        node.parentNode = shadowRoot;
+                        node.getRootNode = () => shadowRoot;
+                        const idx = ref ? this.children.indexOf(ref) : -1;
+                        if (idx >= 0) this.children.splice(idx, 0, node);
+                        else this.children.push(node);
+                        return node;
+                    },
+                };
+                shadowRoot.append(canvas);
+            } else if (c.embedded) {
+                const host = doc.createElement('div');
+                body.append(host);
+                host.append(canvas);
+            } else {
+                body.append(canvas);
+            }
+            const h = bridge.mount(canvas, () => {}, c.embedded, false, c.page, 'data-testid', !c.viaGlobal);
+            try {
+                const styles = h.a11y.children.filter(n => n.tagName === 'STYLE');
+                assert.equal(styles.length, 1, `${c.label}: one mirror <style> inside [data-rune-a11y]`);
+                const css = styles[0].textContent;
+                const rules = css.split('\n').map(s => s.trim()).filter(Boolean);
+                const phRule = rules.find(r => r.includes('::placeholder'));
+                assert.ok(phRule, `${c.label}: includes ::placeholder rule`);
+                assert.match(phRule, /\[data-rune-a11y\] input::placeholder,\[data-rune-a11y\] textarea::placeholder\{[^}]*color:transparent[^}]*opacity:0[^}]*-webkit-text-fill-color:transparent/);
+                // Standard ::placeholder rule must not share a selector list with vendor pseudo-elements.
+                assert.doesNotMatch(phRule.split('{')[0], /::-webkit-|::-ms-|::-moz-/, `${c.label}: ::placeholder selector stays standard-only`);
+                assert.ok(rules.some(r => r.includes('input::selection') && r.includes('textarea::selection') && r.includes('background:transparent')), `${c.label}: hides native input selection highlight`);
+                assert.ok(rules.some(r => r.includes('::-webkit-search-cancel-button') && !r.includes('::-ms-')), `${c.label}: separates WebKit search decoration rule`);
+                assert.ok(rules.some(r => r.includes('::-ms-clear') && r.includes('::-ms-reveal') && !r.includes('::-webkit-')), `${c.label}: separates MS clear/reveal rule`);
+                assert.ok(rules.some(r => r.includes('::-webkit-credentials-auto-fill-button') && !r.includes('::-ms-')), `${c.label}: separates WebKit autofill button rule`);
+                if (c.page) {
+                    const pageSelIdx = css.indexOf('[data-rune-a11y] ::selection');
+                    const inputSelIdx = css.indexOf('[data-rune-a11y] input::selection');
+                    assert.ok(pageSelIdx >= 0 && inputSelIdx > pageSelIdx, `${c.label}: input::selection overrides page ::selection`);
+                }
+                if (c.shadow) {
+                    assert.ok(shadowRoot.children.includes(h.a11y), `${c.label}: a11y + <style> stay scoped in ShadowRoot`);
+                }
+
+                // Full syncA11y + incremental patch preserve <style> at index 0 and keep placeholder attrs intact.
+                bridge.syncA11y(h, JSON.stringify([
+                    { k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Enter title' },
+                    { k: 'textbox', g: 'input', p: '#0/search', r: [10, 50, 200, 32], o: 'searchbox', t: 'Search', v: '', ph: 'Search inbox' },
+                    { k: 'textbox', g: 'input', p: '#0/pw', r: [10, 90, 200, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Enter password' },
+                    { k: 'textbox', g: 'textarea', p: '#0/notes', r: [10, 130, 200, 80], o: 'textbox', t: 'Notes', v: '', ml: true, ph: 'Write notes' },
+                ]));
+                assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child after snapshot`);
+                assert.equal(h.a11yNodes.get('input:#0/title').getAttribute('placeholder'), 'Enter title');
+                assert.equal(h.a11yNodes.get('input:#0/search').getAttribute('placeholder'), 'Search inbox');
+                assert.equal(h.a11yNodes.get('input:#0/pw').getAttribute('placeholder'), 'Enter password');
+                assert.equal(h.a11yNodes.get('textarea:#0/notes').getAttribute('placeholder'), 'Write notes');
+
+                bridge.syncA11y(h, JSON.stringify({
+                    p: 1,
+                    u: [{ k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Updated title' }],
+                    o: { '': ['input:#0/title', 'input:#0/search', 'input:#0/pw', 'textarea:#0/notes'] },
+                }));
+                assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child after incremental patch`);
+                assert.equal(h.a11yNodes.get('input:#0/title').getAttribute('placeholder'), 'Updated title');
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+});

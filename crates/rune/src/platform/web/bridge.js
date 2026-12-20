@@ -471,6 +471,17 @@ const PAGE_CSS = `[data-rune-a11y] :focus-visible{outline:2px solid var(--rune-f
 [data-rune-a11y] a,[data-rune-a11y] button{color:transparent;-webkit-tap-highlight-color:transparent}
 [data-rune-a11y] [data-rune-scroll-x]::-webkit-scrollbar{display:none}`;
 
+// Automation `<input>`/`<textarea>` mirrors keep the real `placeholder` attribute so Playwright
+// locators (`getByPlaceholder`) and AT see it while Rune paints the field on the canvas. Browser
+// UA stylesheets give `::placeholder` an explicit color that ignores inherited `color:transparent`;
+// vendor pseudo-element rules stay separated so an unrecognized selector never invalidates another.
+const AUTO_TEXTBOX_CSS = `[data-rune-a11y] input,[data-rune-a11y] textarea{-webkit-text-fill-color:transparent}
+[data-rune-a11y] input::placeholder,[data-rune-a11y] textarea::placeholder{color:transparent;opacity:0;-webkit-text-fill-color:transparent}
+[data-rune-a11y] input::selection,[data-rune-a11y] textarea::selection{background:transparent;color:transparent}
+[data-rune-a11y] input[type="search"]::-webkit-search-cancel-button,[data-rune-a11y] input[type="search"]::-webkit-search-decoration,[data-rune-a11y] input[type="search"]::-webkit-search-results-button,[data-rune-a11y] input[type="search"]::-webkit-search-results-decoration{display:none;-webkit-appearance:none;appearance:none}
+[data-rune-a11y] input::-ms-clear,[data-rune-a11y] input::-ms-reveal{display:none}
+[data-rune-a11y] input::-webkit-credentials-auto-fill-button{display:none;visibility:hidden;pointer-events:none}`;
+
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
 const MAX_TRANSCODE_PIXELS = 4_000_000;
 
@@ -750,6 +761,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // breaks screen-reader parity and hit-mapped selection/copy offsets.
     a11y.setAttribute('translate', 'no');
     a11y.setAttribute('class', 'notranslate');
+    const a11yCss = page && auto
+        ? `${PAGE_CSS}\n${AUTO_TEXTBOX_CSS}`
+        : page
+            ? PAGE_CSS
+            : auto
+                ? AUTO_TEXTBOX_CSS
+                : '';
+    if (a11yCss) {
+        const style = document.createElement('style');
+        style.textContent = a11yCss;
+        a11y.append(style);
+    }
     let band = null;
     if (page) {
         // The canvas is a band of the page, not a window fixed to the screen: clipped to the
@@ -761,9 +784,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         canvas.replaceWith(band);
         band.append(canvas);
         a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;';
-        const style = document.createElement('style');
-        style.textContent = PAGE_CSS;
-        a11y.append(style);
         canvasRootContainer(canvas).append(a11y);
     } else if (embedded && canvasParentContainer(canvas)) {
         const container = canvasParentContainer(canvas);
