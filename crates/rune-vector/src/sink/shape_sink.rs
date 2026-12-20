@@ -2,8 +2,8 @@
 //! [`Shape`](rune_shape::Shape) ops.
 
 use super::{
-    ALPHA_EPS, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink, clamp_alpha,
-    clip_polyline_into, transform_points,
+    ALPHA_EPS, CollectedContours, ResolvedPaint, ShapeSink, VectorMatteMode, VectorSink,
+    clamp_alpha, clip_polyline_into, transform_points,
 };
 use rune_core::color::Color;
 use rune_shape::{
@@ -70,18 +70,21 @@ impl VectorSink for ShapeSink<'_> {
         }
         let transform = (!world_transform.is_identity()).then_some(world_transform);
         let clipped = self.has_active_clip();
-        let contours: Vec<Vec<[f32; 2]>> = path
-            .subpaths
-            .iter()
-            .filter(|sub| sub.points.len() >= 3)
-            .filter_map(|sub| {
-                if clipped {
-                    self.clip_polygon(&sub.points, transform)
-                } else {
-                    Some(transform_points(&sub.points, transform))
-                }
-            })
-            .collect();
+        let mut contours = CollectedContours::Empty;
+        for sub in &path.subpaths {
+            if sub.points.len() < 3 {
+                continue;
+            }
+            let points = if clipped {
+                let Some(points) = self.clip_polygon(&sub.points, transform) else {
+                    continue;
+                };
+                points
+            } else {
+                transform_points(&sub.points, transform)
+            };
+            contours.push(points);
+        }
         self.emit_contours(contours, rule, anti_alias, paint, world_transform);
     }
 
@@ -111,12 +114,12 @@ impl VectorSink for ShapeSink<'_> {
         }
         if self.has_active_clip() {
             let transform = (!world_transform.is_identity()).then_some(world_transform);
-            let contours: Vec<Vec<[f32; 2]>> = area
-                .contours()
-                .iter()
-                .filter(|c| c.len() >= 3)
-                .filter_map(|c| self.clip_polygon(c, transform))
-                .collect();
+            let mut contours = CollectedContours::Empty;
+            area.for_each_contour(|contour| {
+                if let Some(clipped) = self.clip_polygon(contour, transform) {
+                    contours.push(clipped);
+                }
+            });
             self.emit_contours(contours, area.rule(), anti_alias, paint, world_transform);
             return;
         }
@@ -211,18 +214,7 @@ impl VectorSink for ShapeSink<'_> {
         } else {
             pts.into_iter().map(|p| world_transform.transform_point(p)).collect()
         };
-        match paint {
-            ResolvedPaint::Solid(color) => {
-                self.out.ops.push(Op::Fill { points, color, anti_alias });
-            }
-            ResolvedPaint::Gradient(gradient) => {
-                let transformed = gradient.transformed(world_transform.0);
-                if !transformed.is_empty() {
-                    let gradient = self.out.push_gradient(transformed);
-                    self.out.ops.push(Op::FillGradient { points, gradient });
-                }
-            }
-        }
+        self.emit_simple_fill(points, anti_alias, paint, world_transform);
     }
 
     fn stroke_path(
