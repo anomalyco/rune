@@ -431,7 +431,7 @@ fn lazy_advance_bounds_defers_init_drops_seed_and_tracks_heap_bytes() {
     assert!(bounds.max[slot(b'*')] >= 1321);
     assert!(!table.has_bounds_seed(), "BoundsSeed must be dropped after first init");
     assert!(table.advance_bounds().is_some());
-    assert!(table.advance_bounds_state().is_some_and(Option::is_some));
+    assert!(matches!(table.advance_bounds_state(), Some(Some(_))));
     assert_ne!(table.heap_bytes(), heap_cold);
 
     // Nonzero variable coordinates fail closed to `Some(None)` immediately with no `BoundsSeed`.
@@ -445,7 +445,7 @@ fn lazy_advance_bounds_defers_init_drops_seed_and_tracks_heap_bytes() {
     let iv_plan = ShapePlan::for_shaper(&iv_shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
     let iv_table = AsciiShapeTable::build(INTER_VAR, 0, &iv_shaper, &iv_plan, None, &[], UnicodeBuffer::new()).0.unwrap();
     assert!(!iv_table.has_bounds_seed());
-    assert!(iv_table.advance_bounds_state().is_some_and(Option::is_none));
+    assert!(matches!(iv_table.advance_bounds_state(), Some(None)));
     assert!(iv_table.advance_bounds_with(&iv_font).is_none());
 }
 

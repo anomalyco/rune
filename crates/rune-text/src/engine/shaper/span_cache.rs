@@ -304,14 +304,14 @@ mod tests {
 
         // Touch `aa:S` (index 0) so `ab:S` (index 1) becomes LRU and is evicted by the 65th insert.
         let hit0 = cache.get(t1, fs14, b"aa:S").expect("hit aa:S");
-        assert_eq!(hit0.slices().0[0].glyph_id, 100);
+        assert_eq!(ShapedSpan::Cached(hit0).slices().0[0].glyph_id, 100);
         let (gi, gp) = mk_glyph(999, 0, 777);
         cache.insert(t1, fs14, b"zz:S", &[gi], &[gp]);
         assert_eq!(cache.entries.len(), SPAN_CACHE_CAP);
         assert_eq!(cache.retained_bytes(), max_bytes);
         assert!(cache.get(t1, fs14, b"aa:S").is_some());
         assert!(cache.get(t1, fs14, b"ab:S").is_none(), "LRU entry must be evicted");
-        assert_eq!(cache.get(t1, fs14, b"zz:S").expect("hit zz:S").slices().1[0].x_advance, 777);
+        assert_eq!(ShapedSpan::Cached(cache.get(t1, fs14, b"zz:S").expect("hit zz:S")).slices().1[0].x_advance, 777);
 
         // Over-length and empty slices are ignored cleanly.
         cache.insert(t1, fs14, &[b'x'; MAX_CLOSED_SPAN_LEN + 1], &[gi], &[gp]);
