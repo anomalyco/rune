@@ -649,6 +649,7 @@ fn run_input_slot_cycle(
     rt.frame(0.0);
     // Steady frame before transitions so plain reuse populates `PlainContainerFrame` cursors.
     reset_plain_slot_reuse_hits();
+    rt.update(|_, tx| tx.instant());
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     if !use_memo {
