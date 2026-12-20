@@ -244,14 +244,12 @@ pub(super) fn resolve_fast_child(
     };
     let overflow = cs.overflow();
     let (main, main_clamped, is_auto_main) = if is_grow {
-        let (ov_main, main_gutter_ov) = if is_col { (overflow.y, overflow.x) } else { (overflow.x, overflow.y) };
-        let empty = !meta.has_context()
-            && meta.child_len() == 0
-            && (main_gutter_ov != Overflow::Scroll || scrollbar_width == 0.0);
-        let fb_zero = fb.into_raw().is_length() && fb.into_raw().value() == 0.0;
-        let min_ok = (min_main_s.is_auto() && (ov_main.is_scroll_container() || empty))
+        let ov_main = if is_col { overflow.y } else { overflow.x };
+        let fb_raw = fb.into_raw();
+        let fb_zero = (fb_raw.is_length() || fb_raw.is_percent()) && fb_raw.value() == 0.0;
+        let min_ok = (min_main_s.is_auto() && ov_main.is_scroll_container())
             || min_main_s.maybe_resolve(main_pct) == Some(0.0);
-        if !sz_main.is_auto() || !(fb_zero || (fb.is_auto() && empty)) || !min_ok || !max_main_s.is_auto()
+        if !sz_main.is_auto() || !fb_zero || !min_ok || !max_main_s.is_auto()
             || scrollbar_width < 0.0 || !is_finite_non_neg_rect(padding) || !is_finite_non_neg_rect(border) || cpb_main < 0.0
         {
             return None;
@@ -287,7 +285,7 @@ pub(super) fn resolve_fast_child(
             (clamped.max(cpb_cross), clamped < cpb_cross)
         } else {
             let cross_gutter_ov = if is_col { overflow.y } else { overflow.x };
-            if meta.has_context() || meta.child_len() != 0 || (cross_gutter_ov == Overflow::Scroll && scrollbar_width != 0.0) {
+            if is_grow || meta.has_context() || meta.child_len() != 0 || (cross_gutter_ov == Overflow::Scroll && scrollbar_width != 0.0) {
                 return None;
             }
             (cpb_cross.maybe_clamp(cmin_cross, cmax_cross).max(cpb_cross), false)
@@ -543,8 +541,8 @@ pub(super) fn try_enter_fast_row(
     }
     let (grow_free, free_main, extreme) = if total_grow > 0.0 {
         finalize_fast_grow(
-            solver, c_start, count, inner_w, main_pct, inner_h, eff_inner_w, total_gap, total_w,
-            total_grow, align_items, false, false, extreme,
+            solver, c_start, count, inner_w, main_pct, inner_h, eff_inner_h, eff_inner_w,
+            total_gap, total_w, total_grow, align_items, false, false, extreme,
         )?
     } else {
         let free_main = eff_inner_w - total_w;

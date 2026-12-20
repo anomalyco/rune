@@ -261,7 +261,8 @@ fn auto_height_padding_border_margin_clamp_and_scroll_parity() {
         s0.set_margin_right(7.0);
         s0.set_margin_top(3.0);
         s0.set_margin_bottom(9.0);
-        s0.set_padding_all(4.0);
+        s0.set_pad_top(4.0);
+        s0.set_pad_bottom(4.0);
         let c0 = add_node(&mut st, 2, 0, maybe_fallback(s0, fallback), Some(1), &[]);
 
         let mut s1 = LayoutStyle::rune_base(FlexDirection::Row);
@@ -598,14 +599,23 @@ fn definite_main_grow_col_and_row_parity() {
             });
         }
 
-        // Empty unmeasured spacer (set_grow without min_main(0.0)) takes fast path (0 ComputeSize).
-        let (fcs, scs) = check_grow(dir, "grow_spacer_fast", 300.0, JustifyContent::FLEX_START, |st, fb| {
+        // `set_grow(1.0)` without `min_main(0.0)` fails closed so `enter_flex` probes min-content.
+        let (fcs, scs) = check_grow(dir, "grow_auto_min_bails", 300.0, JustifyContent::FLEX_START, |st, fb| {
             let mut s = LayoutStyle::rune_base(FlexDirection::Row);
             s.set_grow(1.0);
             vec![add_node(st, 2, 1, maybe_fallback(s, fb), None, &[])]
         });
-        assert_eq!(fcs, 0, "{dir:?} spacer must skip ComputeSize on fast path");
-        assert!(scs >= 1, "{dir:?} spacer fallback should run MinContent probe");
+        assert!(fcs >= 1 && scs >= 1, "{dir:?} auto-min grow must fail closed ({fcs}, {scs})");
+
+        // Explicit `flex_basis: 0%` + `min_main(0.0)` matches bit-for-bit with zero `ComputeSize` probes.
+        let (fcs, _) = check_grow(dir, "grow_pct_zero_basis", 300.0, JustifyContent::FLEX_START, |st, fb| {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            s.set_flex_grow(1.0);
+            s.set_flex_basis(percent(0.0));
+            set_min_main(&mut s, is_row, length(0.0));
+            vec![add_node(st, 2, 1, maybe_fallback(s, fb), None, &[])]
+        });
+        assert_eq!(fcs, 0, "{dir:?} explicit 0% basis grow should not issue ComputeSize probes");
 
         // Scroll container grow(1.0) (auto min = 0) and empty flex_grow(1.0) (auto basis).
         check_grow(dir, "grow_scroll_and_auto_basis", 300.0, JustifyContent::FLEX_START, |st, fb| {
@@ -668,6 +678,191 @@ fn definite_main_grow_col_and_row_parity() {
                 if let Some(v) = mx { set_max_main(&mut a, is_row, length(v)); }
                 vec![add_node(st, 2, 1, maybe_fallback(a, fb), None, &[])]
             });
+        }
+    }
+}
+
+#[test]
+fn grow_stretched_auto_cross_max_clamp_does_not_panic() {
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        let is_row = dir == FlexDirection::Row;
+        for with_min_zero in [false, true] {
+            let build = |fallback: bool| {
+                let mut st = LayoutStore::new();
+                st.begin_commit();
+                let mut cs = LayoutStyle::rune_base(FlexDirection::Row);
+                cs.set_grow(1.0);
+                cs.set_padding_all(5.0);
+                if with_min_zero {
+                    set_min_main(&mut cs, is_row, length(0.0));
+                }
+                let child = add_node(&mut st, 2, 1, maybe_fallback(cs, fallback), None, &[]);
+                let mut rs = LayoutStyle::rune_base(dir);
+                set_main(&mut rs, is_row, length(100.0));
+                if is_row {
+                    rs.set_max_height(length(5.0));
+                } else {
+                    rs.set_max_width(length(5.0));
+                }
+                let root = add_node(&mut st, 1, 0, rs, None, &[child]);
+                st.finish_flatten();
+                (st, root, [root, child])
+            };
+            let (mut fast, fr, fslots) = build(false);
+            let (mut slow, sr, sslots) = build(true);
+            let zero = |inp: LayoutInput, _: Option<usize>, s: &LayoutStyle| {
+                compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+            };
+            fast.compute_layout(fr, Size::MAX_CONTENT, zero);
+            slow.compute_layout(sr, Size::MAX_CONTENT, zero);
+            assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("max_clamp {dir:?} min0={with_min_zero}"));
+        }
+    }
+}
+
+#[test]
+fn auto_height_measured_picture_with_horizontal_padding_parity() {
+    for (pad_x, scroll_y, expect_single) in [(10.0f32, false, false), (0.0, false, true), (0.0, true, false)] {
+        let build = |fallback: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut ps = LayoutStyle::rune_base(FlexDirection::Row);
+            ps.set_width(percent(1.0));
+            ps.set_max_width(length(200.0));
+            ps.set_pad_left(pad_x);
+            ps.set_pad_right(pad_x);
+            if scroll_y {
+                ps.set_overflow(Overflow::Visible, Overflow::Scroll);
+                ps.set_scrollbar_width(10.0);
+            }
+            let pic = add_node(&mut st, 2, 1, maybe_fallback(ps, fallback), Some(1), &[]);
+            let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+            rs.set_width(length(300.0));
+            let root = add_node(&mut st, 1, 0, rs, None, &[pic]);
+            st.finish_flatten();
+            (st, root, [root, pic])
+        };
+        let (mut fast, fr, fslots) = build(false);
+        let (mut slow, sr, sslots) = build(true);
+        let (mut fc, mut sc) = (0usize, 0usize);
+        let run = |st: &mut LayoutStore, root: SlotId, cnt: &mut usize| {
+            st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+                if ctx == Some(1) {
+                    *cnt += 1;
+                }
+                compute_leaf_layout(inp, s, |known, avail| {
+                    if ctx != Some(1) {
+                        return Size::ZERO;
+                    }
+                    let room = match avail.width {
+                        AvailableSpace::Definite(w) => Some(w.max(0.0)),
+                        _ => None,
+                    };
+                    let w = known.width.or(room).unwrap_or(0.0);
+                    Size::new(w, known.height.unwrap_or(w / 2.0))
+                })
+            });
+        };
+        run(&mut fast, fr, &mut fc);
+        run(&mut slow, sr, &mut sc);
+        assert_eq!(fast.box_layout(fslots[1]).h.to_bits(), 100.0f32.to_bits(), "pad_x={pad_x} scroll_y={scroll_y}");
+        assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("pic pad_x={pad_x} scroll_y={scroll_y}"));
+        if expect_single {
+            assert_eq!(fc, 1, "zero-horizontal-inset picture may use single pass");
+        } else {
+            assert!(fc >= 2, "padded/guttered picture must fail closed, got {fc}");
+        }
+    }
+}
+
+#[test]
+fn auto_height_nested_row_start_column_grow_child_parity() {
+    let build = |fallback: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut item_s = LayoutStyle::rune_base(FlexDirection::Row);
+        item_s.set_height(length(80.0));
+        item_s.set_grow(1.0);
+        item_s.set_min_height(length(0.0));
+        let item = add_node(&mut st, 4, 3, item_s, None, &[]);
+        let mut col_s = LayoutStyle::rune_base(FlexDirection::Column);
+        col_s.set_width(length(50.0));
+        let col = add_node(&mut st, 3, 2, col_s, None, &[item]);
+        let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+        row_s.set_align_items(AlignItems::START);
+        let row = add_node(&mut st, 2, 1, maybe_fallback(row_s, fallback), None, &[col]);
+        let mut outer_s = LayoutStyle::rune_base(FlexDirection::Column);
+        outer_s.set_width(length(300.0));
+        let outer = add_node(&mut st, 1, 0, outer_s, None, &[row]);
+        st.finish_flatten();
+        (st, outer, [outer, row, col, item])
+    };
+    let (mut fast, fr, fslots) = build(false);
+    let (mut slow, sr, sslots) = build(true);
+    let zero = |inp: LayoutInput, _: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    };
+    fast.compute_layout(fr, Size::MAX_CONTENT, zero);
+    slow.compute_layout(sr, Size::MAX_CONTENT, zero);
+    assert_eq!(fast.box_layout(fslots[2]).h.to_bits(), 0.0f32.to_bits());
+    assert_tree_parity(&fast, &slow, &fslots, &sslots, "row_start_col_grow");
+}
+
+#[test]
+fn grow_contextless_leaf_with_nonzero_measure_parity() {
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        let is_row = dir == FlexDirection::Row;
+        for kind in ["auto_basis", "auto_min_overflow", "auto_cross"] {
+            let build = |fallback: bool| {
+                let mut st = LayoutStore::new();
+                st.begin_commit();
+                let (rs, kids) = match kind {
+                    "auto_basis" => {
+                        let mut a = LayoutStyle::rune_base(FlexDirection::Row);
+                        a.set_flex_grow(1.0);
+                        let mut b = LayoutStyle::rune_base(FlexDirection::Row);
+                        b.set_grow(1.0);
+                        set_min_main(&mut b, is_row, length(0.0));
+                        let rs = if is_row { fixed(dir, 300.0, 120.0) } else { fixed(dir, 120.0, 300.0) };
+                        (rs, vec![
+                            add_node(&mut st, 2, 1, maybe_fallback(a, fallback), None, &[]),
+                            add_node(&mut st, 3, 2, maybe_fallback(b, fallback), None, &[]),
+                        ])
+                    }
+                    "auto_min_overflow" => {
+                        let mut a = LayoutStyle::rune_base(FlexDirection::Row);
+                        set_main(&mut a, is_row, length(260.0));
+                        let mut b = LayoutStyle::rune_base(FlexDirection::Row);
+                        b.set_grow(1.0);
+                        let rs = if is_row { fixed(dir, 300.0, 120.0) } else { fixed(dir, 120.0, 300.0) };
+                        (rs, vec![
+                            add_node(&mut st, 2, 1, maybe_fallback(a, fallback), None, &[]),
+                            add_node(&mut st, 3, 2, maybe_fallback(b, fallback), None, &[]),
+                        ])
+                    }
+                    _ => {
+                        let mut a = LayoutStyle::rune_base(FlexDirection::Row);
+                        a.set_grow(1.0);
+                        set_min_main(&mut a, is_row, length(0.0));
+                        let mut rs = LayoutStyle::rune_base(dir);
+                        set_main(&mut rs, is_row, length(100.0));
+                        (rs, vec![add_node(&mut st, 2, 1, maybe_fallback(a, fallback), None, &[])])
+                    }
+                };
+                let root = add_node(&mut st, 1, 0, rs, None, &kids);
+                st.finish_flatten();
+                let mut all = vec![root];
+                all.extend(kids);
+                (st, root, all)
+            };
+            let (mut fast, fr, fslots) = build(false);
+            let (mut slow, sr, sslots) = build(true);
+            let nonzero = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+                compute_leaf_layout(inp, s, |_, _| Size::new(60.0, 60.0))
+            };
+            fast.compute_layout(fr, Size::MAX_CONTENT, nonzero);
+            slow.compute_layout(sr, Size::MAX_CONTENT, nonzero);
+            assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("ctxless {dir:?} {kind}"));
         }
     }
 }

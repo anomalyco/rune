@@ -72,6 +72,7 @@ pub(super) fn finalize_fast_grow(
     inner_w: Option<f32>,
     main_pct: Option<f32>,
     inner_cross: Option<f32>,
+    eff_inner_cross: f32,
     eff_inner_main: f32,
     total_gap: f32,
     total_main: f32,
@@ -101,7 +102,7 @@ pub(super) fn finalize_fast_grow(
             continue;
         }
         let fc = resolve_fast_child(
-            cs, solver.store.meta[cs_idx], inner_w, main_pct, inner_cross, inner_cross,
+            cs, solver.store.meta[cs_idx], inner_w, main_pct, inner_cross, Some(eff_inner_cross),
             align_items, is_col, whole_rows, false, true,
         )?;
         let main = resolved_fast_main(fc.main, fc.flex_grow, grow_free, total_grow);
@@ -125,18 +126,24 @@ pub(super) fn finalize_fast_grow(
     Some((grow_free, free_main, extreme))
 }
 
-/// Checks whether evaluating an auto-height non-leaf child once in `PerformLayout` with
+/// Checks whether evaluating an auto-height child once in `PerformLayout` with
 /// `known_dimensions.height = None` matches generic `enter_flex`'s two-pass `ComputeSize` +
 /// `PerformLayout` (`known_dimensions.height = Some(h)`, indefinite) output.
-fn auto_height_container_safe(
+fn auto_height_child_safe(
     store: &LayoutStore,
     child: SlotId,
     cs: &LayoutStyle,
     meta: SlotMeta,
+    fc: &FastChild,
 ) -> bool {
     let gc_len = meta.child_len() as usize;
     if gc_len == 0 {
-        return true;
+        // `compute_leaf_layout` passes `known.width` on `ComputeSize` and `Size::NONE` plus
+        // `avail.width = known.width - inset_sum.width` on `PerformLayout`. Require zero
+        // horizontal inset so callbacks such as `picture_size` see the identical width.
+        return fc.padding.left == 0.0 && fc.padding.right == 0.0
+            && fc.border.left == 0.0 && fc.border.right == 0.0
+            && (fc.overflow.y != Overflow::Scroll || fc.scrollbar_width == 0.0);
     }
     if !store.scroll_cull_targets.is_empty()
         && store.scroll_cull_targets.iter().any(|t| t.list_slot == child || t.vp_slot == child)
@@ -164,13 +171,11 @@ fn auto_height_container_safe(
                 return false;
             }
         }
-        if is_row {
-            if !gc.ignores_parent_height() {
-                return false;
-            }
-            if store.meta[gc_idx].child_len() != 0 && gc.display() != Display::Flex {
-                return false;
-            }
+        // Reject non-leaf grandchildren inside `Row`/`RowReverse` because generic `FinalPass`
+        // passes definite `available_space.height` (which switches nested auto-height columns
+        // from `step_container_main_size` to `longest_line_basis`).
+        if is_row && (!gc.ignores_parent_height() || store.meta[gc_idx].child_len() != 0) {
+            return false;
         }
     }
     true
@@ -325,6 +330,7 @@ pub(super) fn try_enter_fast_col(
 
     let allow_grow = main_pct.is_some();
     let mut auto_eligible = !whole_rows
+        && solver.store.scroll_cull_targets.len() <= 8
         && known.height.is_none()
         && inputs.known_dimensions_are_definite.width
         && sw >= 0.0
@@ -387,7 +393,7 @@ pub(super) fn try_enter_fast_col(
         if fc.is_auto_main {
             if !auto_eligible
                 || (inputs.run_mode == RunMode::PerformLayout
-                    && !auto_height_container_safe(solver.store, SlotId(child_raw), cs, cmeta))
+                    && !auto_height_child_safe(solver.store, SlotId(child_raw), cs, cmeta, &fc))
             {
                 return None;
             }
@@ -476,8 +482,8 @@ pub(super) fn try_enter_fast_col(
     }
     let (grow_free, free_main, extreme) = if total_grow > 0.0 {
         finalize_fast_grow(
-            solver, c_start, count, inner_w, main_pct, inner_w, eff_inner_h, total_gap, total_h,
-            total_grow, align_items, true, whole_rows, extreme,
+            solver, c_start, count, inner_w, main_pct, inner_w, eff_inner_w, eff_inner_h,
+            total_gap, total_h, total_grow, align_items, true, whole_rows, extreme,
         )?
     } else {
         let free_main = eff_inner_h - total_h;
