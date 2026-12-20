@@ -136,7 +136,11 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
     {
         wait_for_exit_linux(child, started, timeout)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        wait_for_exit_macos(child, started, timeout)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         wait_for_exit_poll(child, started, timeout)
     }
@@ -242,6 +246,92 @@ fn wait_for_exit_linux(
             return wait_for_exit_poll(child, started, timeout);
         }
         if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return wait_for_exit_poll(child, started, timeout);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn wait_for_exit_macos(
+    child: &mut Child,
+    started: rune_core::time::Instant,
+    timeout: Duration,
+) -> bool {
+    struct KqueueFd(libc::c_int);
+
+    impl Drop for KqueueFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid kqueue file descriptor owned exclusively by `KqueueFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    if child.try_wait().ok().flatten().is_some() {
+        return true;
+    }
+    let raw_pid = child.id();
+    let Ok(pid) = libc::pid_t::try_from(raw_pid) else {
+        return wait_for_exit_poll(child, started, timeout);
+    };
+    if pid <= 0 {
+        return wait_for_exit_poll(child, started, timeout);
+    }
+    // SAFETY: `kqueue()` takes no arguments and returns a new file descriptor or `-1` with errno.
+    let raw_kq = unsafe { libc::kqueue() };
+    if raw_kq < 0 {
+        return wait_for_exit_poll(child, started, timeout);
+    }
+    let kq = KqueueFd(raw_kq);
+
+    let change = libc::kevent {
+        ident: raw_pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: core::ptr::null_mut(),
+    };
+    // SAFETY: `kq.0` is an open kqueue fd and `change` is a valid 1-element `kevent`; `nevents`
+    // is `0` so `eventlist` is null and `kevent` registers without waiting.
+    let reg = unsafe {
+        libc::kevent(kq.0, &raw const change, 1, core::ptr::null_mut(), 0, core::ptr::null())
+    };
+    if reg < 0 {
+        drop(kq);
+        return wait_for_exit_poll(child, started, timeout);
+    }
+    // Re-check once after `kevent` registration to close the exit race before blocking.
+    if child.try_wait().ok().flatten().is_some() {
+        return true;
+    }
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut ev: libc::kevent = unsafe { core::mem::zeroed() };
+    loop {
+        let rem = timeout.saturating_sub(rune_core::time::now().saturating_duration_since(started));
+        if rem.is_zero() {
+            return child.try_wait().ok().flatten().is_some();
+        }
+        let ts = libc::timespec {
+            tv_sec: rem.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: rem.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `kq.0` is an open kqueue fd; `ev` and `ts` are valid stack pointers for one
+        // output event and timeout, and `nchanges` is `0` so `changelist` is null.
+        let rc = unsafe {
+            libc::kevent(kq.0, core::ptr::null(), 0, &raw mut ev, 1, &raw const ts)
+        };
+        if rc > 0 {
+            if child.try_wait().ok().flatten().is_some() {
+                return true;
+            }
+            drop(kq);
+            return wait_for_exit_poll(child, started, timeout);
+        }
+        if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            drop(kq);
             return wait_for_exit_poll(child, started, timeout);
         }
     }
