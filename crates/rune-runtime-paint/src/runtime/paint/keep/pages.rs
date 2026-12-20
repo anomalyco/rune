@@ -179,6 +179,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
         k.cur_bank_stamps.clear();
+        k.bank.on_retry();
         if !preserve_keep {
             k.cur_max_id = 0;
         } else if !k.cur_scene_stamps.is_empty() {

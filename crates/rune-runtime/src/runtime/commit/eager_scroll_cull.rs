@@ -173,6 +173,7 @@ impl EagerCullViewport {
 #[derive(Default)]
 #[doc(hidden)] pub struct EagerScrollCullState {
     #[doc(hidden)] pub viewports: Vec<EagerCullViewport>,
+    #[doc(hidden)] pub release_gen: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub disable_for_test: bool,
 }

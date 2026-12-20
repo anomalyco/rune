@@ -385,6 +385,7 @@ impl AnimationStore {
         if !self.t_meta[t].is_alive() {
             return;
         }
+        self.track_remove_gen = self.track_remove_gen.wrapping_add(1);
         let l0 = self.t_lane0[t] as usize;
         let n = self.t_n[t] as usize;
         for l in l0..l0 + n {

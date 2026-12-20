@@ -111,7 +111,9 @@ impl MemoReuseCache {
         mut reused: Vec<ReusedSpan>,
         frozen_texts: Option<&crate::runtime::selectable::freeze::FrozenMap>,
     ) {
-        crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo);
+        if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
+            self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
+        }
         self.parked.clear_pending_targets();
         let Some(mut pending) = pending else {
             self.parked.clear_live_cores();

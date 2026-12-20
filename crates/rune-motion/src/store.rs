@@ -252,6 +252,8 @@ pub struct AnimationStore {
     set_touched: Vec<TrackId>,
     /// Monotonic count of deactivated/settled and ticked-`set` touches appended to `touch_log`.
     touch_seq: u64,
+    /// Monotonic count of live tracks freed (`remove`, `remove_node`, or base-track retirement).
+    track_remove_gen: u64,
     /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
     /// across ticks after `touched` is cleared, without unbounded growth when no reader attaches.
     touch_log: Vec<(NodeId, PropId)>,
@@ -337,6 +339,7 @@ impl AnimationStore {
             touched: Vec::new(),
             set_touched: Vec::new(),
             touch_seq: 0,
+            track_remove_gen: 0,
             touch_log: Vec::new(),
             touch_filter: None,
             starts: Vec::new(),

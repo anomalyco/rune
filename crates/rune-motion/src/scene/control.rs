@@ -26,6 +26,17 @@ impl Scene {
     pub fn store(&self) -> &AnimationStore {
         &self.store
     }
+
+    /// True when any node or store track mutation awaits the next [`Scene::frame`] or [`Scene::present`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_present(&self) -> bool {
+        self.dirty_all
+            || !self.dirty_slots.is_empty()
+            || self.resting.has_pending_frames()
+            || self.store.has_pending_sets()
+            || self.store.has_pending_starts()
+    }
     /// For choreography and custom properties. Tracks of scene nodes are picked up automatically.
     pub fn store_mut(&mut self) -> &mut AnimationStore {
         &mut self.store

@@ -725,6 +725,10 @@ impl RuntimeCore {
         }
 
         self.commit.eager_scroll_cull.viewports = entries;
+        if any_released {
+            self.commit.eager_scroll_cull.release_gen =
+                self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+        }
         if any_materialized || any_released {
             if any_materialized {
                 self.scene.present();

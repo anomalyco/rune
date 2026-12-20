@@ -762,6 +762,9 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, sib, parent);
             sib = k.end[sib] as usize;
         }
+        if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
+            k.bank.record_kept_span(i as u32, end as u32, i as u32, &self.tree.nodes);
+        }
         k.kept += len;
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
@@ -831,6 +834,9 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                     true,
                 );
             }
+        }
+        if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
+            k.bank.record_kept_span(i as u32, end as u32, o as u32, &self.tree.nodes);
         }
         k.unshifted_kept += len;
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);

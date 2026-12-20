@@ -859,6 +859,8 @@ impl PaintKeep {
     #[doc(hidden)] pub fn bank_len(&self) -> usize { self.bank.len() }
     #[doc(hidden)] pub fn bank_frame_bytes(&self) -> usize { self.bank.frame_bytes() }
     #[doc(hidden)] pub fn last_swapped_from_bank(&self) -> bool { self.swapped_from_bank }
+    #[doc(hidden)] pub fn bank_last_copied_stamps(&self) -> usize { self.bank.last_copied_stamps() }
+    #[doc(hidden)] pub fn bank_last_recomputed_stamps(&self) -> usize { self.bank.last_recomputed_stamps() }
 }
 mod bank;
 #[doc(hidden)] pub mod buffers;

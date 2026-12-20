@@ -211,6 +211,169 @@ fn resolve_resting_top_down(
     Some((p, origin, exact_size))
 }
 
+/// Frame-level invariant stamp guarding incremental [`BankStamp`] reuse against mutations that
+/// bypass `Node::epoch` and `PaintKeep::moved` (lazy paragraph fills, eager-cull row release,
+/// deferred offscreen text patches, direct `AnimationStore` track removals/replacement, text
+/// epoch changes, or shared paint-key / sticky-state transitions).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StampGuard {
+    pub(super) text_fill_gen: u64,
+    pub(super) eager_cull_release_gen: u64,
+    pub(super) defer_patch_gen: u64,
+    pub(super) track_remove_gen: u64,
+    pub(super) live_track_count: usize,
+    pub(super) text_epoch: u64,
+    pub(super) key: Option<u64>,
+    pub(super) has_sticky: bool,
+}
+
+/// Captures per-node [`BankStamp`] entries incrementally on non-bank-swapped frames by bulk-copying
+/// `prev_stamps[o..o + len]` across unshifted `keep_copy` / `keep_copy_siblings` spans whose parent
+/// sits on `origin_stack` at the bit-identical previous origin with no `SCAN_MOVED` ancestor (and
+/// bulk-filling [`BankStamp::NONE`] when the parent is off `origin_stack`), recomputing only the
+/// remaining dirty or rejected-span nodes top-down. Returns `Some((copied, recomputed))`, or `None`
+/// to fail closed to [`capture_all`] if recorded spans are empty or malformed.
+pub(super) fn capture_incremental(
+    out: &mut Vec<BankStamp>,
+    prev_stamps: &[BankStamp],
+    prev_recs: &[PaintRec],
+    old: &[u32],
+    scan_flags: &[u8],
+    bank: &mut PaintBank,
+    scene: &Scene,
+    nodes: &[Node],
+    geom: NodeGeom<'_>,
+    text: &TextSystem,
+    inh: &[Inh],
+) -> Option<(usize, usize)> {
+    let n = nodes.len();
+    if prev_stamps.len() != prev_recs.len() || old.len() != n || scan_flags.len() != n {
+        return None;
+    }
+    if bank.kept_spans.is_empty() {
+        return None;
+    }
+    if bank.kept_spans.len() > 1 && !bank.kept_spans.windows(2).all(|w| w[0].1 <= w[1].0) {
+        rune_core::sort::small_sort_unstable_by(&mut bank.kept_spans, |a, b| a.0 < b.0);
+    }
+    let mut prev_end = 0usize;
+    for &(s, e, o) in &bank.kept_spans {
+        let (su, eu, ou) = (s as usize, e as usize, o as usize);
+        if su < prev_end || su >= eu || eu > n || ou.saturating_add(eu - su) > prev_stamps.len() {
+            return None;
+        }
+        prev_end = eu;
+    }
+
+    out.clear();
+    reserve_twin_headroom(out, n, 64);
+    let spans = &bank.kept_spans;
+    let origin_stack = &mut bank.origin_stack;
+    let moved_stack = &mut bank.moved_stack;
+    origin_stack.clear();
+    moved_stack.clear();
+
+    let (mut i, mut si, mut copied, mut recomputed) = (0usize, 0usize, 0usize, 0usize);
+    while i < n {
+        if let Some(&(s, e, o)) = spans.get(si)
+            && i == s as usize
+        {
+            si += 1;
+            let (end, ou) = (e as usize, o as usize);
+            let len = end - i;
+            let can_reuse = match nodes[i].parent() {
+                None => {
+                    origin_stack.clear();
+                    moved_stack.clear();
+                    prev_recs[ou].up == 0
+                }
+                Some(pr) => {
+                    while let Some(&top) = moved_stack.last() {
+                        if top <= pr {
+                            break;
+                        }
+                        moved_stack.pop();
+                    }
+                    let anc_moved = moved_stack.last().copied() == Some(pr);
+                    while let Some(&(top_i, _, _)) = origin_stack.last() {
+                        if top_i <= pr {
+                            break;
+                        }
+                        origin_stack.pop();
+                    }
+                    if let Some(&(top_i, pr_id, pr_origin)) = origin_stack.last()
+                        && top_i == pr
+                    {
+                        if anc_moved {
+                            false
+                        } else {
+                            let pr_o = old[pr];
+                            pr_o != NONE && {
+                                let pr_ou = pr_o as usize;
+                                let r = prev_recs[ou];
+                                r.up > 0
+                                    && (ou as u32) >= r.up
+                                    && (ou as u32) - r.up == pr_o
+                                    && prev_recs.get(pr_ou).is_some_and(|rp| rp.id == pr_id)
+                                    && prev_stamps.get(pr_ou).is_some_and(|ps| {
+                                        ps.rect[0] != NAN_BITS
+                                            && ps.origin == [pr_origin[0].to_bits(), pr_origin[1].to_bits()]
+                                    })
+                            }
+                        }
+                    } else {
+                        // `pr` is not on `origin_stack`, so every node in this complete sibling
+                        // span `[i, end)` under `pr` resolves to `BankStamp::NONE` regardless of
+                        // previous stamps or `anc_moved`.
+                        out.resize(out.len() + len, BankStamp::NONE);
+                        copied += len;
+                        i = end;
+                        continue;
+                    }
+                }
+            };
+            if can_reuse {
+                out.extend_from_slice(&prev_stamps[ou..ou + len]);
+                copied += len;
+                i = end;
+                continue;
+            }
+        }
+
+        let anc_moved = if moved_stack.is_empty() {
+            false
+        } else if let Some(pr) = nodes[i].parent() {
+            while let Some(&top) = moved_stack.last() {
+                if top <= pr {
+                    break;
+                }
+                moved_stack.pop();
+            }
+            moved_stack.last().copied() == Some(pr)
+        } else {
+            moved_stack.clear();
+            false
+        };
+        let self_moved = (scan_flags[i] & SCAN_MOVED) != 0 || old[i] == NONE;
+        if (anc_moved || self_moved)
+            && nodes.get(i + 1).is_some_and(|next| next.parent() == Some(i))
+        {
+            moved_stack.push(i);
+        }
+        let stamp = match resolve_resting_top_down(scene, nodes, Some(inh), origin_stack, i) {
+            Some((p, origin, exact_size)) => {
+                BankStamp::from_stationary(scene, &nodes[i], geom, text, &p, origin, exact_size)
+            }
+            None => BankStamp::NONE,
+        };
+        out.push(stamp);
+        recomputed += 1;
+        i += 1;
+    }
+    debug_assert_eq!(out.len(), n);
+    Some((copied, recomputed))
+}
+
 /// Captures per-node [`BankStamp`] entries in a single `O(N)` top-down preorder pass using
 /// `scene.presented_stationary_top_down` (never walking ancestor chains).
 pub(super) fn capture_all(
@@ -546,6 +709,7 @@ impl ParkedPaintFrame {
         k.deferred_recs_all = false;
         k.deferred_recs_stamp = None;
         k.clear_same_id_topo();
+        k.bank.on_retry();
         k.swapped_from_bank = true;
     }
 }
@@ -555,9 +719,71 @@ impl ParkedPaintFrame {
     entries: VecDeque<Box<ParkedPaintFrame>>,
     total_bytes: usize,
     origin_stack: Vec<(usize, NodeId, [f64; 2])>,
+    moved_stack: Vec<usize>,
+    /// Disjoint `(start, end, old_start)` spans copied by unshifted `keep_copy` /
+    /// `keep_copy_siblings` during the current paint pass; each span covers complete sibling
+    /// subtrees sharing one parent.
+    kept_spans: Vec<(u32, u32, u32)>,
+    cur_stamp_guard: Option<StampGuard>,
+    prev_stamp_guard: Option<StampGuard>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    last_copied_stamps: usize,
+    #[cfg(any(test, feature = "test-helpers"))]
+    last_recomputed_stamps: usize,
 }
 
 impl PaintBank {
+    #[inline]
+    pub(super) fn on_swap(&mut self) {
+        self.prev_stamp_guard = self.cur_stamp_guard.take();
+        self.kept_spans.clear();
+    }
+
+    #[inline]
+    pub(super) fn on_retry(&mut self) {
+        self.cur_stamp_guard = None;
+        self.prev_stamp_guard = None;
+        self.kept_spans.clear();
+    }
+
+    #[inline(always)]
+    pub(super) fn has_prev_guard(&self) -> bool {
+        self.prev_stamp_guard.is_some()
+    }
+
+    #[inline]
+    pub(super) fn can_capture_incremental(&self, guard: StampGuard) -> bool {
+        !self.kept_spans.is_empty() && self.prev_stamp_guard == Some(guard)
+    }
+
+    #[inline]
+    pub(super) fn record_kept_span(&mut self, start: u32, end: u32, old_start: u32, nodes: &[Node]) {
+        // Coalesce only adjacent spans sharing the same parent so `capture_incremental`'s single
+        // per-span `origin_stack` / `moved_stack` check stays exact.
+        if let Some(last) = self.kept_spans.last_mut()
+            && last.1 == start
+            && last.2.checked_add(last.1 - last.0) == Some(old_start)
+            && nodes[last.0 as usize].parent() == nodes[start as usize].parent()
+        {
+            last.1 = end;
+            return;
+        }
+        self.kept_spans.push((start, end, old_start));
+    }
+
+    #[inline]
+    pub(super) fn finish_capture(&mut self, guard: Option<StampGuard>, copied: usize, recomputed: usize) {
+        self.cur_stamp_guard = guard;
+        self.kept_spans.clear();
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            self.last_copied_stamps = copied;
+            self.last_recomputed_stamps = recomputed;
+        }
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let _ = (copied, recomputed);
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
@@ -565,13 +791,25 @@ impl PaintBank {
             self.total_bytes = 0;
         }
         self.origin_stack.clear();
+        self.moved_stack.clear();
+        self.on_retry();
     }
 
     #[inline]
     pub fn shrink_scratch(&mut self, idle_rest: bool) {
         self.origin_stack.clear();
+        self.moved_stack.clear();
+        // `rest` / `trim_unused` may also defer overscan rows or call `Scene::shrink_to_live()`,
+        // which can mutate `text_layout` / retired tracks without bumping `Node::epoch`.
+        self.on_retry();
         if idle_rest || self.origin_stack.capacity() > 64 {
             self.origin_stack = Vec::new();
+        }
+        if idle_rest || self.moved_stack.capacity() > 64 {
+            self.moved_stack = Vec::new();
+        }
+        if idle_rest || self.kept_spans.capacity() > 64 {
+            self.kept_spans = Vec::new();
         }
     }
 
@@ -582,6 +820,8 @@ impl PaintBank {
                 self.entries.capacity().saturating_mul(std::mem::size_of::<Box<ParkedPaintFrame>>()),
             )
             .saturating_add(vb(&self.origin_stack))
+            .saturating_add(vb(&self.moved_stack))
+            .saturating_add(vb(&self.kept_spans))
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -594,6 +834,18 @@ impl PaintBank {
     #[inline]
     pub fn frame_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    pub(super) fn last_copied_stamps(&self) -> usize {
+        self.last_copied_stamps
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    pub(super) fn last_recomputed_stamps(&self) -> usize {
+        self.last_recomputed_stamps
     }
 
     fn push(&mut self, entry: Box<ParkedPaintFrame>) {

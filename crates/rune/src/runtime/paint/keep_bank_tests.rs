@@ -400,3 +400,100 @@ fn paint_bank_invalidates_changed_settled_dash_phase() {
         true,
     );
 }
+
+#[test]
+fn paint_bank_incremental_stamps_reuse_unchanged_spans_and_match_oracle() {
+    #[derive(Clone)]
+    struct EditState {
+        count: usize,
+        pad: f32,
+        snap_off_list: bool,
+    }
+    fn rows(prefix: &'static str, style: TextStyle) -> El {
+        col().key(prefix).w(200.0).children((0..40).map(|i| {
+            col().key(format!("{prefix}-row-{i}")).w(200.0).h(16.0).child(
+                text(format!("{prefix} row {i}"))
+                    .key(format!("{prefix}-txt-{i}"))
+                    .w(200.0)
+                    .h(16.0)
+                    .font(style),
+            )
+        }))
+    }
+    fn view(s: &EditState, _: &mut Cx<EditState>) -> El {
+        let style = TextStyle::new(12.0, 400.0);
+        let list = col()
+            .key("list")
+            .w(200.0)
+            .pixel_snap(!s.snap_off_list)
+            .child(text(format!("count {}", s.count)).key("hdr").w(120.0).h(20.0).font(style))
+            .child(rows("a", style))
+            .child(rows("b", style));
+        col().key("root").w_full().h_full().padding(s.pad).child(list)
+    }
+
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    let mut rt = Runtime::new(
+        EditState { count: 0, pad: 4.0, snap_off_list: false },
+        view,
+        (320.0, 1400.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    let enabled = cfg!(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")));
+
+    // Frame 0: cold initial capture.
+    rt.frame(0.0);
+    let n = rt.core().tree.nodes.len();
+    assert!(n >= 164);
+
+    // Frame 1: single fixed-size header leaf edits; both sibling lists copy incrementally.
+    rt.update(|s, tx| { s.count = 1; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    if enabled {
+        let k = rt.core().paint.keep.or_init();
+        assert!(!k.last_swapped_from_bank());
+        assert!(k.bank_last_copied_stamps() >= 160, "copied={}", k.bank_last_copied_stamps());
+        assert!(k.bank_last_recomputed_stamps() <= 8, "recomputed={}", k.bank_last_recomputed_stamps());
+        assert_eq!(k.bank_last_copied_stamps() + k.bank_last_recomputed_stamps(), n);
+    }
+
+    // Frame 2: toggle enclosing parent to `snap_off` (debug oracle verifies exact transition).
+    rt.update(|s, tx| { s.snap_off_list = true; tx.instant(); });
+    rt.frame(2.0 / 60.0);
+
+    // Frame 3: edit header while parent is off `origin_stack` (exercises `BankStamp::NONE` fast-fill).
+    rt.update(|s, tx| { s.count = 2; tx.instant(); });
+    rt.frame(3.0 / 60.0);
+    if enabled {
+        let k = rt.core().paint.keep.or_init();
+        assert!(k.bank_last_copied_stamps() >= 160, "copied={}", k.bank_last_copied_stamps());
+        assert_eq!(k.bank_last_copied_stamps() + k.bank_last_recomputed_stamps(), n);
+    }
+
+    // Frame 4: restore snapping on parent; Frame 5: change root padding (`SCAN_MOVED` ancestor).
+    rt.update(|s, tx| { s.snap_off_list = false; tx.instant(); });
+    rt.frame(4.0 / 60.0);
+    rt.update(|s, tx| { s.pad = 12.0; tx.instant(); });
+    rt.frame(5.0 / 60.0);
+
+    // Frame 6: `rest` invalidates the stamp guard so the next frame captures all nodes cleanly.
+    rt.core_mut().paint.keep.or_insert().rest(0, 0, (0, 0), 0, true);
+    rt.update(|s, tx| { s.count = 3; tx.instant(); });
+    rt.frame(6.0 / 60.0);
+    if enabled {
+        let k = rt.core().paint.keep.or_init();
+        assert_eq!(k.bank_last_copied_stamps(), 0);
+        assert_eq!(k.bank_last_recomputed_stamps(), n);
+    }
+
+    // Frame 7: incremental reuse resumes on the following steady edit.
+    rt.update(|s, tx| { s.count = 4; tx.instant(); });
+    rt.frame(7.0 / 60.0);
+    if enabled {
+        let k = rt.core().paint.keep.or_init();
+        assert!(k.bank_last_copied_stamps() >= 160, "copied={}", k.bank_last_copied_stamps());
+        assert!(k.bank_last_recomputed_stamps() <= 8, "recomputed={}", k.bank_last_recomputed_stamps());
+    }
+}

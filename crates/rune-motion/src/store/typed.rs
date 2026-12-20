@@ -318,6 +318,16 @@ impl AnimationStore {
     #[inline]
     pub fn has_pending_sets(&self) -> bool { !self.set_touched.is_empty() }
 
+    /// True when at least one track was started or retargeted since the last `tick`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_starts(&self) -> bool { !self.starts.is_empty() }
+
+    /// Monotonic counter incremented whenever a live track is freed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn track_remove_gen(&self) -> u64 { self.track_remove_gen }
+
     /// True when `set_touched` still holds at least one live track (ignoring tracks of nodes that
     /// were unmounted before the next `tick`).
     #[inline]

@@ -56,6 +56,7 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub remount_clean_scrollport: Option<CleanScrollport>,
     #[doc(hidden)] pub path_scratch: String,
     pub(crate) defer_patch_undo: Vec<crate::runtime::commit::flatten::plain_reuse::DeferredTextUndo>,
+    #[doc(hidden)] pub defer_patch_gen: u64,
     live_ids_scratch: HashSet<u64>,
     /// Separate lease on `rune.runtime.memo.live` for reuse map and scratch capacities.
     tables_gauge: procwatch::Lease,
@@ -92,6 +93,7 @@ impl Default for MemoReuseCache {
             remount_clean_scrollport: None,
             path_scratch: String::new(),
             defer_patch_undo: Vec::new(),
+            defer_patch_gen: 0,
             live_ids_scratch: HashSet::default(),
             tables_gauge: procwatch::Lease::empty(crate::memo::live_gauge()),
             #[cfg(any(test, feature = "test-helpers"))]
@@ -109,6 +111,11 @@ impl Default for MemoReuseCache {
 }
 
 impl MemoReuseCache {
+    #[inline]
+    #[doc(hidden)] pub fn has_pending_defer_patches(&self) -> bool {
+        !self.defer_patch_undo.is_empty()
+    }
+
     /// Drops all cached flattened spans, parked subtrees, and reusable scratch allocations,
     /// releasing any resident detached `LayoutStore` slots owned by `parked` or `park_staging`.
     #[doc(hidden)] pub fn clear(&mut self, layout: Option<&mut LayoutEngine>) {
@@ -124,7 +131,9 @@ impl MemoReuseCache {
         self.remount_spine = Vec::new();
         self.remount_old_to_new = Vec::new();
         self.path_scratch = String::new();
-        crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo);
+        if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
+            self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
+        }
         self.defer_patch_undo = Vec::new();
         self.live_ids_scratch = HashSet::default();
         self.remount_clean_scrollport = None;
@@ -333,7 +342,9 @@ impl MemoReuseCache {
         clear_vec(&mut self.split_scratch, 64);
         clear_vec(&mut self.remount_spine, 64);
         clear_vec(&mut self.remount_old_to_new, 64);
-        crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo);
+        if crate::runtime::commit::flatten::plain_reuse::commit_deferred_text_patches(&mut self.defer_patch_undo) {
+            self.defer_patch_gen = self.defer_patch_gen.wrapping_add(1);
+        }
         shrink_vec(&mut self.defer_patch_undo, 0);
         shrink_vec(&mut self.park_staging, 16);
         self.path_scratch.clear();
