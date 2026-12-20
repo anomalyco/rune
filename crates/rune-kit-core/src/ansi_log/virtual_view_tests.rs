@@ -701,3 +701,178 @@ fn capped_log_view_evict_append_anchoring_bulk_evict_and_collisions() {
     rt_col.update(|s, _| s.log.clone_from(&src2));
     assert_eq!(painted_lines(&settle_and_snapshot(&mut rt_col)), vec!["f-4", "f-5", "f-6", "f-7"]);
 }
+
+#[test]
+fn prefix_bootstrap_wheel_jump_and_eviction_anchor_parity() {
+    use std::fmt::Write as _;
+
+    const CAP: usize = 6_400;
+    const LIST_PATH: &str = "vlog/scroll/rows";
+    const SCROLL_PATH: &str = "vlog/scroll";
+
+    fn append_lines(log: &mut AnsiLog, range: std::ops::Range<usize>) {
+        let mut buf = String::new();
+        for i in range {
+            writeln!(buf, "row-{i:08}").expect("format log line");
+        }
+        log.push(&buf);
+    }
+
+    fn tall_view(s: &SingleApp, _: &mut Cx<SingleApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(420.0, 320.0).child(
+            LogView::new(|st: &SingleApp| &st.log)
+                .palette(test_palette())
+                .stick_bottom(false)
+                .height(240.0)
+                .build(s, &k)
+                .key("vlog"),
+        )
+    }
+
+    fn settle(rt: &mut Runtime<SingleApp>) {
+        let mut frames = 0usize;
+        while rt.frame(DT) {
+            frames += 1;
+            assert!(frames <= 60, "runtime did not settle within 60 frames");
+        }
+    }
+
+    struct Outcome {
+        loaded_before: usize,
+        pre_offset: f64,
+        pre_max: f64,
+        offset: f64,
+        max: f64,
+        painted: Vec<String>,
+        mounted: Vec<String>,
+    }
+
+    fn run_history(
+        seed: &AnsiLog,
+        hydrate_tail: bool,
+        scale: f32,
+        wheel_dy: f32,
+        burst: usize,
+        update_first: bool,
+    ) -> Outcome {
+        let mut rt = Runtime::new(
+            SingleApp { log: seed.clone() },
+            tall_view,
+            (420.0, 320.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(true);
+        rt.set_wheel_glide(false);
+        rt.verify_memos(MemoVerifyMode::STRICT);
+        settle(&mut rt);
+        rt.update(move |s, tx| {
+            if hydrate_tail {
+                append_lines(&mut s.log, (CAP - 1)..CAP);
+            }
+            tx.instant();
+        });
+        settle(&mut rt);
+
+        let list = rt.core().commit.virtuals.get(LIST_PATH).expect("virtual list");
+        assert_eq!(list.logical_item_count(), CAP);
+        let loaded_before = list.keys.len();
+        let pre_offset = rt.scroll_offset_f64(SCROLL_PATH).expect("pre scroll offset").1;
+        let pre_max = rt.scroll_max_f64(SCROLL_PATH).expect("pre scroll max").1;
+
+        if update_first {
+            rt.update(move |s, tx| {
+                if burst > 0 {
+                    append_lines(&mut s.log, CAP..(CAP + burst));
+                }
+                tx.instant();
+            });
+            rt.wheel(80.0, 92.0, -wheel_dy);
+        } else {
+            rt.wheel(80.0, 92.0, -wheel_dy);
+            rt.update(move |s, tx| {
+                if burst > 0 {
+                    append_lines(&mut s.log, CAP..(CAP + burst));
+                }
+                tx.instant();
+            });
+        }
+
+        let snap = settle_and_snapshot(&mut rt);
+        let offset = rt.scroll_offset_f64(SCROLL_PATH).expect("scroll offset").1;
+        let max = rt.scroll_max_f64(SCROLL_PATH).expect("scroll max").1;
+        let painted = painted_lines(&snap);
+        let mut mounted: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.ends_with("/cell/text"))
+            .filter_map(|e| e.text)
+            .collect();
+        mounted.sort();
+        assert!(!painted.is_empty(), "expected visible painted rows");
+        assert!(!mounted.is_empty(), "expected mounted rows");
+        Outcome { loaded_before, pre_offset, pre_max, offset, max, painted, mounted }
+    }
+
+    let mut full_seed = AnsiLog::with_max_lines(CAP);
+    append_lines(&mut full_seed, 0..CAP);
+    let mut partial_seed = AnsiLog::with_max_lines(CAP);
+    append_lines(&mut partial_seed, 0..(CAP - 1));
+
+    for scale in [1.1_f32, 1.333, 1.667, 2.0] {
+        for wheel_dy in [160.0_f32, 1_700.0] {
+            for burst in [0usize, 2, 30] {
+                let h1 = run_history(&full_seed, false, scale, wheel_dy, burst, false);
+                let h2 = run_history(&partial_seed, true, scale, wheel_dy, burst, false);
+                assert!(
+                    h1.loaded_before > 0 && h1.loaded_before < 30,
+                    "expected prefix bootstrap under 30 loaded keys at scale={scale}, got {}",
+                    h1.loaded_before,
+                );
+                assert_eq!(h2.loaded_before, CAP, "expected hydrated history at scale={scale}");
+                assert_eq!(h1.pre_offset, h2.pre_offset, "pre_offset scale={scale}");
+                assert_eq!(h1.pre_max, h2.pre_max, "pre_max scale={scale}");
+                assert_eq!(
+                    h1.offset, h2.offset,
+                    "offset mismatch scale={scale} wheel={wheel_dy} burst={burst}",
+                );
+                assert_eq!(
+                    h1.max, h2.max,
+                    "scroll_max mismatch scale={scale} wheel={wheel_dy} burst={burst}",
+                );
+                assert_eq!(
+                    h1.painted, h2.painted,
+                    "painted lines mismatch scale={scale} wheel={wheel_dy} burst={burst}",
+                );
+                assert_eq!(
+                    h1.mounted, h2.mounted,
+                    "mounted rows mismatch scale={scale} wheel={wheel_dy} burst={burst}",
+                );
+                if (scale - 2.0).abs() < f32::EPSILON && (wheel_dy - 1_700.0).abs() < f32::EPSILON {
+                    match burst {
+                        0 => assert_eq!(h1.offset, 1_700.0),
+                        2 => {
+                            assert!(h1.offset < 1_700.0);
+                            assert_eq!(h1.offset, 1_664.0);
+                        }
+                        30 => assert_eq!(h1.offset, 1_160.0),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    // Ordering parity: state update arriving before the wheel event in the same frame.
+    let wheel_first = run_history(&full_seed, false, 2.0, 1_700.0, 2, false);
+    let update_first_h1 = run_history(&full_seed, false, 2.0, 1_700.0, 2, true);
+    let update_first_h2 = run_history(&partial_seed, true, 2.0, 1_700.0, 2, true);
+    assert_eq!(update_first_h1.offset, 1_664.0);
+    assert_eq!(update_first_h1.offset, update_first_h2.offset);
+    assert_eq!(update_first_h1.max, update_first_h2.max);
+    assert_eq!(update_first_h1.painted, update_first_h2.painted);
+    assert_eq!(update_first_h1.mounted, update_first_h2.mounted);
+    assert_eq!(update_first_h1.offset, wheel_first.offset);
+    assert_eq!(update_first_h1.painted, wheel_first.painted);
+    assert_eq!(update_first_h1.mounted, wheel_first.mounted);
+}

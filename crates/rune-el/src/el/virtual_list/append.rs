@@ -54,19 +54,24 @@ impl VirtualList {
 
     /// Attempts the `O(drop_front + added + log N)` evicted-front append fast path for a 1D
     /// `El::virtual_rows_append_only` list when the caller's `(stream_id, evicted)` cursor
-    /// advanced by `drop_front` and the list is already fully hydrated (optional active `known`,
-    /// `estimates`, or `row_no_anchor` layers still shift linearly). When transitioning out of
-    /// `PrefixBootstrap` (`self.keys.len() < self.logical_item_count()`), the first eviction
-    /// performs a one-time `O(logical_len)` hydration of the remaining unhydrated tail (matching
-    /// [`Self::try_append_rows`]), and every subsequent evicting append on the hydrated list runs
-    /// in `O(drop_front + added + log N)`.
+    /// advanced by `drop_front` (`drop_front < logical_item_count()`) and the list is already
+    /// fully hydrated (optional active `known`, `estimates`, or `row_no_anchor` layers still shift
+    /// linearly). When transitioning out of `PrefixBootstrap`
+    /// (`self.keys.len() < self.logical_item_count()`), the first eviction performs a one-time
+    /// `O(logical_len)` hydration of the surviving unhydrated tail (matching
+    /// [`Self::try_append_rows`]), appends default extents for the unhydrated tail before
+    /// capturing the pre-eviction viewport anchor so scroll jumps past the loaded prefix retain
+    /// their anchor (including when `drop_front >= self.keys.len()`), and every subsequent
+    /// evicting append on the hydrated list runs in `O(drop_front + added + log N)`.
     ///
-    /// Probes shifted surviving keys (`O(1)` in release, plus mounted surviving rows in debug) and
-    /// checks that `new_keys` (including any unhydrated `PrefixBootstrap` slice) contains no
-    /// internal duplicates and does not collide with any existing key in `self.keys` (including
-    /// evicted `0..drop_front`) before calling `before_mutate` or mutating `self`. Returns `None`
-    /// without modifying `self` when any check fails so the caller falls back to full rekeying
-    /// (preserving row state and reorder anchoring on rotated/reused keys).
+    /// Probes shifted surviving keys (`O(1)` in release, plus mounted surviving rows in debug;
+    /// when `drop_front >= self.keys.len()`, requires at least one captured bootstrap probe in
+    /// `drop_front..logical_len`) and checks that `new_keys` (including any unhydrated
+    /// `PrefixBootstrap` slice) contains no internal duplicates and does not collide with any
+    /// existing key in `self.keys` (including evicted `0..drop_front.min(self.keys.len())`) before
+    /// calling `before_mutate` or mutating `self`. Returns `None` without modifying `self` when
+    /// any check fails so the caller falls back to full rekeying (preserving row state and reorder
+    /// anchoring on rotated/reused keys).
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn try_evict_append_rows(
         &mut self,
@@ -82,7 +87,7 @@ impl VirtualList {
     ) -> Option<Option<(RowKey, f64)>> {
         let old_loaded = self.keys.len();
         let logical_len = self.logical_item_count();
-        if self.grid_cols != 0 || old_loaded == 0 || drop_front == 0 || drop_front >= old_loaded {
+        if self.grid_cols != 0 || old_loaded == 0 || drop_front == 0 || old_loaded > logical_len {
             return None;
         }
         let surviving = logical_len.checked_sub(drop_front).filter(|&s| s > 0)?;
@@ -95,7 +100,10 @@ impl VirtualList {
                 .prefix_bootstrap
                 .as_ref()
                 .and_then(|p| p.append_probes.as_ref())
-                .is_none()
+                .is_none_or(|probes| {
+                    drop_front >= old_loaded
+                        && !probes.iter().any(|(pi, _)| (drop_front..logical_len).contains(pi))
+                })
         {
             return None;
         }
@@ -113,10 +121,14 @@ impl VirtualList {
             let _ = (path, i, expected, got);
             return None;
         }
-        let surviving_loaded = old_loaded - drop_front;
-        let hydrated_count = surviving.saturating_sub(surviving_loaded);
+        let evicted_loaded = drop_front.min(old_loaded);
+        let surviving_loaded = old_loaded - evicted_loaded;
+        let unhydrated_old = logical_len - old_loaded;
+        let hydrated_count = surviving - surviving_loaded;
+        let appended_new = new_len - surviving;
         let new_keys = rows.collect_keys_range(state, surviving_loaded..new_len);
         let total_added = new_keys.len();
+        debug_assert_eq!(total_added, hydrated_count + appended_new);
         if total_added == 1 {
             if self.index_of(&new_keys[0]).is_some() {
                 return None;
@@ -130,27 +142,56 @@ impl VirtualList {
             }
         }
         before_mutate(self);
-        let (anchor, held) = {
-            let survives = |k: &str| self.index_of(k).is_some_and(|i| i >= drop_front);
-            let anchor = offset.and_then(|o| self.first_visible_in_viewport(o, &survives));
-            let held = offset
-                .is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, &survives));
-            if drop_front > crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
-                on_dropped(None);
-            } else {
-                for k in self.keys.iter().take(drop_front) {
-                    on_dropped(Some(k.as_str()));
+        if unhydrated_old > 0 {
+            self.materialize_pending();
+            self.extents.append_default(unhydrated_old);
+        }
+        let (anchor, held) = match offset {
+            Some(o) => {
+                let pad = self.pad_start_f64();
+                let first_row = self.extents.first_ending_after_with_pad(pad, o);
+                let limit = o + f64::from(self.viewport);
+                let can_anchor = self.anchors_at(o);
+                let mut anchor = None;
+                let mut any_visible = false;
+                for r in first_row.max(drop_front)..logical_len {
+                    let row_start = pad + self.prefix(r);
+                    if row_start.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) {
+                        break;
+                    }
+                    any_visible = true;
+                    if !can_anchor {
+                        break;
+                    }
+                    if !self.is_row_no_anchor(r) {
+                        let key = if r < old_loaded {
+                            self.keys[r].clone()
+                        } else {
+                            new_keys[(r - drop_front) - surviving_loaded].clone()
+                        };
+                        anchor = Some((key, row_start));
+                        break;
+                    }
                 }
+                (anchor, any_visible)
             }
-            (anchor, held)
+            None => (None, true),
         };
+        if evicted_loaded > crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
+            on_dropped(None);
+        } else {
+            for k in self.keys.iter().take(evicted_loaded) {
+                on_dropped(Some(k.as_str()));
+            }
+        }
 
         places::assert_row_count_fits_u32(new_len);
         let prefix_born = self.born.front().copied().unwrap_or(commit);
         if has_height_callbacks || !self.known.is_empty() || !self.estimates.is_empty() {
             self.materialize_pending();
             if !self.known.is_empty() {
-                for k in self.known.drain(..drop_front) {
+                let drain_end = evicted_loaded.min(self.known.len());
+                for k in self.known.drain(..drain_end) {
                     if k.is_some() {
                         self.heights_cache.known_count =
                             self.heights_cache.known_count.saturating_sub(1);
@@ -163,7 +204,8 @@ impl VirtualList {
                 }
             }
             if !self.estimates.is_empty() {
-                for e in self.estimates.drain(..drop_front) {
+                let drain_end = evicted_loaded.min(self.estimates.len());
+                for e in self.estimates.drain(..drain_end) {
                     if e.is_some() {
                         self.heights_cache.estimates_count =
                             self.heights_cache.estimates_count.saturating_sub(1);
@@ -178,7 +220,7 @@ impl VirtualList {
         }
         self.heights_cache.clear_stamp();
 
-        for _ in 0..drop_front {
+        for _ in 0..evicted_loaded {
             if let Some(m) = self.measured.pop_front()
                 && m.is_some()
             {
@@ -188,20 +230,21 @@ impl VirtualList {
         }
         self.measured.resize(new_len, OptExtent::NONE);
 
-        for _ in 0..drop_front {
+        for _ in 0..evicted_loaded {
             self.born.pop_front();
         }
         self.born.reserve(total_added);
         for _ in 0..hydrated_count {
             self.born.push_back(prefix_born);
         }
-        for _ in hydrated_count..total_added {
+        for _ in 0..appended_new {
             self.born.push_back(commit);
         }
 
         if !self.row_no_anchor.is_empty() {
             let mut removed_any = false;
-            for flag in self.row_no_anchor.drain(..drop_front) {
+            let drain_end = evicted_loaded.min(self.row_no_anchor.len());
+            for flag in self.row_no_anchor.drain(..drain_end) {
                 removed_any |= flag;
             }
             self.row_no_anchor.resize(new_len, false);
@@ -211,16 +254,15 @@ impl VirtualList {
         }
 
         self.extents.splice_default(0..drop_front, 0);
-        if total_added > 0 {
+        if appended_new > 0 {
             if self.extents.has_stale() && has_height_callbacks {
-                self.extents.append_stale(total_added);
+                self.extents.append_stale(appended_new);
             } else {
-                self.extents.append_default(total_added);
+                self.extents.append_default(appended_new);
             }
         }
-        self.finish_reconcile_if_clean();
 
-        self.places.splice_range(&mut self.keys, 0..drop_front, std::iter::empty());
+        self.places.splice_range(&mut self.keys, 0..evicted_loaded, std::iter::empty());
         if total_added > 0 {
             self.places.reserve(total_added);
             self.keys.reserve(total_added);
@@ -230,6 +272,7 @@ impl VirtualList {
                 self.keys.push_back(key);
             }
         }
+        self.finish_reconcile_if_clean();
         if new_len < old_loaded {
             splice::shrink_hysteresis_deque(&mut self.keys);
             splice::shrink_hysteresis_deque(&mut self.born);
@@ -253,6 +296,10 @@ impl VirtualList {
         {
             self.append_only_fast = true;
         }
+        debug_assert_eq!(self.keys.len(), new_len);
+        debug_assert_eq!(self.extents.len(), new_len);
+        debug_assert_eq!(self.born.len(), new_len);
+        debug_assert_eq!(self.measured.len(), new_len);
         debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
         Some(anchor)
     }
@@ -271,20 +318,27 @@ impl VirtualList {
             .filter(|p| loaded < p.total_items)
             .and_then(|p| p.append_probes.as_deref());
         if let Some(probes) = probes {
-            if let Some(got) = rows.key_mismatch(state, 0, self.keys[drop_front].as_str()) {
-                return Some((0, self.keys[drop_front].clone(), got));
-            }
-            let mut prev = 0usize;
+            let mut prev = if drop_front < loaded {
+                if let Some(got) = rows.key_mismatch(state, 0, self.keys[drop_front].as_str()) {
+                    return Some((0, self.keys[drop_front].clone(), got));
+                }
+                0usize
+            } else {
+                usize::MAX
+            };
             for (probe_i, expected) in probes {
-                let Some(new_i) = probe_i.checked_sub(drop_front) else { continue };
+                let Some(new_i) = probe_i.checked_sub(drop_front).filter(|&i| i < surviving) else {
+                    continue;
+                };
                 if new_i == prev { continue; }
                 prev = new_i;
                 if let Some(got) = rows.key_mismatch(state, new_i, expected.as_str()) {
                     return Some((new_i, expected.clone(), got));
                 }
             }
+            debug_assert_ne!(prev, usize::MAX);
             #[cfg(debug_assertions)]
-            {
+            if drop_front < loaded {
                 let start = self.range.start.max(drop_front).min(loaded);
                 let end = self.range.end.min(loaded);
                 for old_i in start..end {
