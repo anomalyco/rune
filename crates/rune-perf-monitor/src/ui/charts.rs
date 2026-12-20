@@ -246,7 +246,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_vertical_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -261,7 +261,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_alloc_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 ring.max_alloc_bytes(),
                 grid,
@@ -275,7 +275,7 @@ pub fn build_live_shape(
             let count = ring.len().min(grid.visible);
             render_tape_v_bars(
                 shape.with_fixed_arity(),
-                ring.iter_tail(count),
+                &mut ring.iter_tail(count),
                 count,
                 grid,
                 [budget, ceil],
@@ -330,7 +330,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_vertical_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -351,7 +351,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(retained, grid.visible);
             render_alloc_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 max_bytes,
                 grid,
@@ -366,7 +366,7 @@ pub(crate) fn build_shape_with_budget(
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_tape_v_bars(
                 Shape::new(),
-                tail.iter().map(LiveBar::from_point),
+                &mut tail.iter().map(LiveBar::from_point),
                 tail.len(),
                 grid,
                 range,
@@ -431,7 +431,7 @@ pub(crate) fn hairline(px: f32, limit: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn render_vertical_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -563,7 +563,6 @@ fn render_vertical_bars(
         if fixed_arity {
             let used = count.min(slots);
             let empty_prefix = slots - used;
-            let mut bars = bars;
             for slot_idx in 0..slots {
                 let bar = if slot_idx < empty_prefix {
                     None
@@ -642,7 +641,7 @@ fn render_vertical_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_alloc_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     max_bytes: u64,
     grid: PixelGrid,
@@ -664,7 +663,6 @@ fn render_alloc_bars(
         } else {
             0.0
         };
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx < empty_prefix {
                 None
@@ -713,7 +711,7 @@ fn render_alloc_bars(
 #[allow(clippy::too_many_arguments)]
 fn render_tape_v_bars(
     mut shape: Shape,
-    bars: impl Iterator<Item = LiveBar>,
+    bars: &mut dyn Iterator<Item = LiveBar>,
     count: usize,
     grid: PixelGrid,
     [budget, ceil]: [f32; 2],
@@ -784,7 +782,6 @@ fn render_tape_v_bars(
     if fixed_arity {
         let slots = grid.visible.min(PLOT_CAPACITY);
         let empty_prefix = slots - count.min(slots);
-        let mut bars = bars;
         for slot_idx in 0..slots {
             let bar = if slot_idx >= empty_prefix {
                 bars.next()

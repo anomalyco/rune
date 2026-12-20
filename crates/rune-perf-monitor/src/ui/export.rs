@@ -4,7 +4,7 @@
 //! [`PanelSnapshot`] plus optional [`PerfAttribution`] into portable, app-agnostic reports.
 
 use std::fmt::{self, Write as _};
-use std::io;
+use std::io::{self, Write as _};
 
 use crate::json_fmt::write_json_str;
 use crate::ui::PerfAttribution;
@@ -234,28 +234,28 @@ pub fn format_summary_json(
     String::from_utf8(buf).unwrap_or_default()
 }
 
-fn write_opt_f64(out: &mut impl io::Write, v: Option<f64>) -> io::Result<()> {
+fn write_opt_f64(out: &mut Vec<u8>, v: Option<f64>) -> io::Result<()> {
     match v.filter(|x| x.is_finite()) {
         Some(x) => write!(out, "{x:.4}"),
         None => out.write_all(b"null"),
     }
 }
 
-fn write_opt_u64(out: &mut impl io::Write, v: Option<u64>) -> io::Result<()> {
+fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) -> io::Result<()> {
     match v {
         Some(x) => write!(out, "{x}"),
         None => out.write_all(b"null"),
     }
 }
 
-fn write_opt_i64(out: &mut impl io::Write, v: Option<i64>) -> io::Result<()> {
+fn write_opt_i64(out: &mut Vec<u8>, v: Option<i64>) -> io::Result<()> {
     match v {
         Some(x) => write!(out, "{x}"),
         None => out.write_all(b"null"),
     }
 }
 
-fn write_bin(out: &mut impl io::Write, bin: Option<BinMetrics>) -> io::Result<()> {
+fn write_bin(out: &mut Vec<u8>, bin: Option<BinMetrics>) -> io::Result<()> {
     let Some(b) = bin.filter(|x| x.lower_ms.is_finite()) else {
         return out.write_all(b"null");
     };
@@ -266,7 +266,7 @@ fn write_bin(out: &mut impl io::Write, bin: Option<BinMetrics>) -> io::Result<()
     out.write_all(b"}")
 }
 
-fn write_cache(out: &mut impl io::Write, c: CacheCounts) -> io::Result<()> {
+fn write_cache(out: &mut Vec<u8>, c: CacheCounts) -> io::Result<()> {
     write!(
         out,
         "{{\"hits\":{},\"misses\":{},\"hitRate\":",
@@ -276,7 +276,7 @@ fn write_cache(out: &mut impl io::Write, c: CacheCounts) -> io::Result<()> {
     out.write_all(b"}")
 }
 
-fn write_activity(out: &mut impl io::Write, activity: Activity) -> io::Result<()> {
+fn write_activity(out: &mut Vec<u8>, activity: Activity) -> io::Result<()> {
     match activity {
         Activity::Unknown => out.write_all(b"{\"kind\":\"unknown\"}"),
         Activity::Rest => out.write_all(b"{\"kind\":\"rest\"}"),
@@ -295,7 +295,7 @@ fn write_activity(out: &mut impl io::Write, activity: Activity) -> io::Result<()
 }
 
 fn write_summary_json(
-    out: &mut impl io::Write,
+    out: &mut Vec<u8>,
     title: Option<&str>,
     snap: &PanelSnapshot,
     attribution: PerfAttribution<'_>,
