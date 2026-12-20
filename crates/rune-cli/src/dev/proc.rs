@@ -121,17 +121,129 @@ fn isolate_process_group(cmd: &mut Command) {
 }
 
 fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
-    let mut waited = Duration::ZERO;
+    if child.try_wait().ok().flatten().is_some() {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    let started = rune_core::time::now();
+    #[cfg(windows)]
+    {
+        wait_for_exit_windows(child, started, timeout)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        wait_for_exit_linux(child, started, timeout)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        wait_for_exit_poll(child, started, timeout)
+    }
+}
+
+fn wait_for_exit_poll(
+    child: &mut Child,
+    started: rune_core::time::Instant,
+    timeout: Duration,
+) -> bool {
     loop {
         if child.try_wait().ok().flatten().is_some() {
             return true;
         }
-        if waited >= timeout {
+        let rem = timeout.saturating_sub(rune_core::time::now().saturating_duration_since(started));
+        if rem.is_zero() {
             return false;
         }
-        let step = POLL_STEP.min(timeout.saturating_sub(waited));
-        thread::sleep(step);
-        waited = waited.saturating_add(step);
+        thread::sleep(POLL_STEP.min(rem));
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn wait_for_exit_windows(
+    child: &mut Child,
+    started: rune_core::time::Instant,
+    timeout: Duration,
+) -> bool {
+    use std::os::windows::io::{AsRawHandle as _, RawHandle};
+
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const MAX_WAIT_MS: u128 = (u32::MAX - 1) as u128;
+    unsafe extern "system" {
+        fn WaitForSingleObject(h_handle: RawHandle, dw_milliseconds: u32) -> u32;
+    }
+
+    loop {
+        let rem = timeout.saturating_sub(rune_core::time::now().saturating_duration_since(started));
+        if rem.is_zero() {
+            return child.try_wait().ok().flatten().is_some();
+        }
+        // Clamp below `u32::MAX` (`INFINITE`) so a large timeout cannot block unboundedly.
+        let rem_ms = rem.as_millis().clamp(1, MAX_WAIT_MS) as u32;
+        // SAFETY: `child` owns its live process handle for the entire synchronous wait.
+        let res = unsafe { WaitForSingleObject(child.as_raw_handle(), rem_ms) };
+        if child.try_wait().ok().flatten().is_some() {
+            return true;
+        }
+        if res != WAIT_TIMEOUT {
+            return wait_for_exit_poll(child, started, timeout);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn wait_for_exit_linux(
+    child: &mut Child,
+    started: rune_core::time::Instant,
+    timeout: Duration,
+) -> bool {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        return wait_for_exit_poll(child, started, timeout);
+    };
+    if pid <= 0 {
+        return wait_for_exit_poll(child, started, timeout);
+    }
+    // SAFETY: `SYS_pidfd_open(pid, 0)` returns a new file descriptor on success or `-1` with errno.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if raw < 0 {
+        if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return child.try_wait().ok().flatten().is_some();
+        }
+        return wait_for_exit_poll(child, started, timeout);
+    }
+    // SAFETY: `raw >= 0` is a freshly opened, uniquely owned pidfd returned by `SYS_pidfd_open`.
+    let pfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    // Re-check once after `pidfd_open` to close the exit race before blocking in `poll`.
+    if child.try_wait().ok().flatten().is_some() {
+        return true;
+    }
+    let mut pollfd = libc::pollfd {
+        fd: pfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rem = timeout.saturating_sub(rune_core::time::now().saturating_duration_since(started));
+        if rem.is_zero() {
+            return child.try_wait().ok().flatten().is_some();
+        }
+        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` is a valid 1-element `pollfd` referencing the open `pfd`.
+        let n = unsafe { libc::poll(&raw mut pollfd, 1, ms) };
+        if n > 0 {
+            if child.try_wait().ok().flatten().is_some() {
+                return true;
+            }
+            return wait_for_exit_poll(child, started, timeout);
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return wait_for_exit_poll(child, started, timeout);
+        }
     }
 }
 
