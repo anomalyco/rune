@@ -253,7 +253,7 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
     text.insert_str(gap7_mid, "c->d ");
     let _ = de.check_inter(&text, "step 7 second arrow");
 
-    let gap8_mid = text.find("[000008] ").unwrap() + 9 + 70;
+    let gap8_mid = text.find("[000008] ").unwrap() + 9 + 71;
     text.insert_str(gap8_mid, "[999999] ");
     let _ = de.check_inter(&text, "step 8 insert bracket span");
 

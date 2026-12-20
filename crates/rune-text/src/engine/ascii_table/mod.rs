@@ -1187,9 +1187,13 @@ fn build_inner(
         .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));
     let fallback_first_mask = pair_first_mask | ctx_anchor_mask;
     let fallback_second_mask = pair_second_mask | ctx_adj_union_mask;
-    let closed_anchor_unsafe_mask = raw_anchor_unsafe | pair_first_mask | pair_second_mask;
-    let closed_neighbor_unsafe_mask =
-        raw_neighbor_unsafe | pair_first_mask | pair_second_mask | ctx_anchor_mask;
+    let closed_anchor_unsafe_mask =
+        raw_anchor_unsafe | pair_first_mask | pair_second_mask | st.ignore_anchor_unsafe;
+    let closed_neighbor_unsafe_mask = raw_neighbor_unsafe
+        | pair_first_mask
+        | pair_second_mask
+        | ctx_anchor_mask
+        | st.ignore_neighbor_unsafe;
 
     let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
