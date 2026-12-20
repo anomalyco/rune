@@ -247,6 +247,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.frame.queue.observe_since(queued);
         }
         self.update_help();
+        // `build()` exits without popping `active_stack` after the final node; clear it (and any
+        // leftover `pretagged` span) before post-walk overlays such as the drag preview emit.
+        self.paint.spatial.active_stack.clear();
+        self.paint.spatial.pretagged = (0, 0..0);
         if self.paint.is_snapshot() {
             self.snapshot_drag_preview();
         } else {

@@ -9,6 +9,7 @@
 
 use std::hash::Hasher;
 use std::mem::{size_of, swap};
+use std::ops::Range;
 
 use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
@@ -275,6 +276,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
     #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
+    #[doc(hidden)] pub pretagged: (u16, Range<usize>),
     #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4],
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
@@ -465,6 +467,7 @@ impl SpatialTree {
         self.clear_draw_chunks(false);
         self.prev_draw_chunks_stamp = prev_chunks_stamp;
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash) = (vp, allow, false, None, 0);
+        self.pretagged = (0, 0..0);
     }
 
     /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
@@ -490,6 +493,7 @@ impl SpatialTree {
         }
         if added { self.needs_retry = true; }
         self.active_stack.truncate(pos);
+        self.pretagged = (0, 0..0);
     }
     /// Records every currently open scrollport in `spilled_nodes` and requests a retry pass.
     #[doc(hidden)] pub fn mark_active_spilled(&mut self) {
@@ -503,6 +507,7 @@ impl SpatialTree {
         }
         if added { self.needs_retry = true; }
         self.active_stack.clear();
+        self.pretagged = (0, 0..0);
     }
 
     #[doc(hidden)] pub fn clear(&mut self) {
@@ -711,6 +716,7 @@ impl SpatialTree {
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.
     #[doc(hidden)] pub fn rest(&mut self, idle_rest: bool) {
+        self.pretagged = (0, 0..0);
         if self.entries.is_empty() && self.nodes.is_empty() {
             if idle_rest || (self.spilled_nodes.is_empty() && self.promoted_live_rects.is_empty() && self.rigid.promoted.is_empty() && self.heap_bytes() != 0) { self.release_hidden(); }
             return;

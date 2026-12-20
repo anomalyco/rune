@@ -260,12 +260,20 @@ impl RuntimeCore {
     }
 }
 
+#[inline]
 #[doc(hidden)] pub fn glyph_uv_page(uv: [f32; 2]) -> ([f32; 2], f32) {
     let page = (uv[1] as u32) / crate::text::ATLAS_SIZE;
     ([uv[0], uv[1] - (page * crate::text::ATLAS_SIZE) as f32], page as f32)
 }
 
-#[doc(hidden)] pub fn glyph(q: &GlyphQuad, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Instance {
+#[inline]
+#[doc(hidden)] pub fn glyph_packed(
+    q: &GlyphQuad,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    packed_fade: [u32; 4],
+    kind_param: f32,
+) -> Instance {
     if let Some(o) = q.outline {
         // `text::Outline`'s layout: radii.w > 0 tells the shader to read the outline store.
         return Instance {
@@ -273,10 +281,10 @@ impl RuntimeCore {
             radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
             fill,
             border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
-            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            params: [0.0, kind_param, 0.0, 1.0],
             uv: [0.0; 4],
             clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+            fade: packed_fade,
         };
     }
     let (uv, page) = glyph_uv_page(q.uv);
@@ -286,11 +294,15 @@ impl RuntimeCore {
         radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
         fill,
         border: [0.0; 4],
-        params: [0.0, KIND_GLYPH, page, 1.0],
+        params: [0.0, kind_param, page, 1.0],
         uv: [uv[0], uv[1], 0.0, 0.0],
         clip,
-        fade: crate::render::pack_fade(fade, clip, clip),
+        fade: packed_fade,
     }
+}
+
+#[doc(hidden)] pub fn glyph(q: &GlyphQuad, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Instance {
+    glyph_packed(q, fill, clip, crate::render::pack_fade(fade, clip, clip), KIND_GLYPH)
 }
 
 /// An icon's `KIND_GLYPH` instance at `pos` with drawn side `drawn`. At an unrotated, whole-pixel

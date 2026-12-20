@@ -1,7 +1,7 @@
 //! Packing and replay of cached glyph instances.
 
 use super::{CachedQuads, QuadMeta};
-use crate::render::{Instance, KIND_GLYPH};
+use crate::render::{Instance, KIND_GLYPH, Kind};
 use crate::runtime::HashMap;
 use crate::runtime::paint::keep::cycle::CyclePaint;
 
@@ -38,7 +38,7 @@ const STYLE_MAP_THRESHOLD: usize = 8;
 
 /// Compact cached rasterized glyph quad (24 B vs 128 B `Instance`). Omitted `Instance` fields
 /// are constant for atlas glyphs (`radii[1..] == 0`, `border == 0`, `params[0] == 0`,
-/// `params[1] == KIND_GLYPH`), hoisted per entry (`base_style`, `extra_styles`, `extra_uvs`),
+/// `kind() == Some(Kind::Glyph)`), hoisted per entry (`base_style`, `extra_styles`, `extra_uvs`),
 /// or overwritten on emit (`clip`, `fade`).
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -76,7 +76,7 @@ impl GlyphQuad {
         debug_assert_eq!(inst.radii.map(f32::to_bits), want_radii);
         debug_assert_eq!(inst.border.map(f32::to_bits), [0u32; 4]);
         debug_assert_eq!(inst.params[0].to_bits(), 0);
-        debug_assert_eq!(inst.params[1].to_bits(), KIND_GLYPH.to_bits());
+        debug_assert_eq!(inst.kind(), Some(Kind::Glyph));
         debug_assert_eq!(inst.params[2].to_bits(), (page as f32).to_bits());
         let flags =
             if lcd { META_LCD_BIT } else { 0 } | if extra_uv { META_EXTRA_UV_BIT } else { 0 };
@@ -89,18 +89,39 @@ impl GlyphQuad {
     }
 }
 
+#[inline(always)]
+fn stamp_uniform_glyph(mut inst: Instance, q: GlyphQuad, dx: f32, dy: f32) -> Instance {
+    let [u, v] = q.uv_or_idx;
+    inst.rect = [(q.rect[0] + dx) + 0.0, (q.rect[1] + dy) + 0.0, q.rect[2], q.rect[3]];
+    inst.radii[0] = ((q.meta & META_LCD_BIT) != 0) as u8 as f32;
+    inst.params[2] = q.page as f32;
+    inst.uv[0] = u as f32;
+    inst.uv[1] = v as f32;
+    inst
+}
+
 impl CachedQuads<'_> {
     #[inline]
-    #[doc(hidden)] pub fn to_inst(&self, q: GlyphQuad, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
+    fn uniform_template(&self, clip: [f32; 4], fade: [u32; 4], kind_param: f32) -> Instance {
+        Instance {
+            rect: [0.0; 4],
+            radii: [0.0; 4],
+            fill: self.base_style.fill,
+            border: [0.0; 4],
+            params: [0.0, kind_param, 0.0, self.base_style.coverage],
+            uv: [0.0; 4],
+            clip,
+            fade,
+        }
+    }
+
+    #[inline]
+    fn to_inst_kind(&self, q: GlyphQuad, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4], kind_param: f32) -> Instance {
         let mut rect = q.rect;
         rect[0] = (rect[0] + dx) + 0.0;
         rect[1] = (rect[1] + dy) + 0.0;
         let sidx = (q.meta & STYLE_IDX_MASK) as usize;
-        let style = if sidx == 0 {
-            self.base_style
-        } else {
-            self.extra_styles[sidx - 1]
-        };
+        let style = if sidx == 0 { self.base_style } else { self.extra_styles[sidx - 1] };
         let lcd = (q.meta & META_LCD_BIT) != 0;
         let [u, v] = q.uv_or_idx;
         let uv = if (q.meta & META_EXTRA_UV_BIT) == 0 {
@@ -113,23 +134,29 @@ impl CachedQuads<'_> {
             radii: [lcd as u8 as f32, 0.0, 0.0, 0.0],
             fill: style.fill,
             border: [0.0; 4],
-            params: [0.0, KIND_GLYPH, q.page as f32, style.coverage],
+            params: [0.0, kind_param, q.page as f32, style.coverage],
             uv,
             clip,
             fade,
         }
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn to_inst(&self, q: GlyphQuad, dx: f32, dy: f32, clip: [f32; 4], fade: [u32; 4]) -> Instance {
+        self.to_inst_kind(q, dx, dy, clip, fade, KIND_GLYPH)
+    }
+
     /// Appends the cached piece's visible instances translated by `self.delta` under `clip` and
     /// `packed_fade`, returning the number of emitted glyphs.
     #[inline]
     #[doc(hidden)] pub fn emit_into(&self, out: &mut Vec<Instance>, cycles: &mut CyclePaint, clip: [f32; 4], packed_fade: [u32; 4]) -> usize {
-        self.emit_into_culled(out, cycles, clip, clip, packed_fade)
+        self.emit_into_culled(out, cycles, clip, clip, packed_fade, KIND_GLYPH)
     }
 
     /// Like [`Self::emit_into`], culling against `cull_clip` while stamping `Instance::clip` with
-    /// `clip` (e.g. `NO_CLIP` inside a spatial scope clipped by `SpatialNode::clip`).
-    #[doc(hidden)] pub fn emit_into_culled(&self, out: &mut Vec<Instance>, cycles: &mut CyclePaint, clip: [f32; 4], cull_clip: [f32; 4], packed_fade: [u32; 4]) -> usize {
+    /// `clip` (e.g. `NO_CLIP` inside a spatial scope clipped by `SpatialNode::clip`) and
+    /// `Instance::params[1]` with `kind_param`.
+    #[doc(hidden)] pub fn emit_into_culled(&self, out: &mut Vec<Instance>, cycles: &mut CyclePaint, clip: [f32; 4], cull_clip: [f32; 4], packed_fade: [u32; 4], kind_param: f32) -> usize {
         let [dx, dy] = self.delta;
         let all_within = |c: [f32; 4]| {
             self.cull[2] + dx <= c[2] && self.cull[0] + dx >= c[0] && self.cull[3] + dy <= c[3] && self.cull[1] + dy >= c[1]
@@ -138,37 +165,37 @@ impl CachedQuads<'_> {
             if cull_clip[2] < cull_clip[0] || cull_clip[3] < cull_clip[1] {
                 return 0;
             }
+            let uniform = self.extra_styles.is_empty() && self.extra_uvs.is_empty();
             if all_within(cull_clip) {
                 // `slice::Iter::map` implements `TrustedLen` + `ExactSizeIterator`, so
                 // `Vec::extend` reserves once and writes directly into `out.spare_capacity_mut()`
                 // with zero per-glyph capacity checks and zero `unsafe`.
-                if self.extra_styles.is_empty() && self.extra_uvs.is_empty() {
-                    let (fill, coverage) = (self.base_style.fill, self.base_style.coverage);
-                    out.extend(self.instances.iter().map(|&q| {
-                        let [u, v] = q.uv_or_idx;
-                        let lcd = (q.meta & META_LCD_BIT) != 0;
-                        Instance {
-                            rect: [(q.rect[0] + dx) + 0.0, (q.rect[1] + dy) + 0.0, q.rect[2], q.rect[3]],
-                            radii: [lcd as u8 as f32, 0.0, 0.0, 0.0],
-                            fill,
-                            border: [0.0; 4],
-                            params: [0.0, KIND_GLYPH, q.page as f32, coverage],
-                            uv: [u as f32, v as f32, 0.0, 0.0],
-                            clip,
-                            fade: packed_fade,
-                        }
-                    }));
+                if uniform {
+                    let base = self.uniform_template(clip, packed_fade, kind_param);
+                    out.extend(self.instances.iter().map(|&q| stamp_uniform_glyph(base, q, dx, dy)));
                 } else {
-                    out.extend(self.instances.iter().map(|&q| self.to_inst(q, dx, dy, clip, packed_fade)));
+                    out.extend(self.instances.iter().map(|&q| self.to_inst_kind(q, dx, dy, clip, packed_fade, kind_param)));
                 }
                 return self.instances.len();
             }
             let before = out.len();
-            for &q in self.instances {
-                let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
-                let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
-                if !(y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0]) {
-                    out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+            out.reserve(self.instances.len());
+            if uniform {
+                let base = self.uniform_template(clip, packed_fade, kind_param);
+                for &q in self.instances {
+                    let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
+                    let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
+                    if !(y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0]) {
+                        out.push(stamp_uniform_glyph(base, q, dx, dy));
+                    }
+                }
+            } else {
+                for &q in self.instances {
+                    let (x0, y0) = (q.rect[0] + dx, q.rect[1] + dy);
+                    let (x1, y1) = (x0 + q.rect[2], y0 + q.rect[3]);
+                    if !(y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0]) {
+                        out.push(self.to_inst_kind(q, dx, dy, clip, packed_fade, kind_param));
+                    }
                 }
             }
             return out.len() - before;
@@ -181,7 +208,7 @@ impl CachedQuads<'_> {
         if all_within(cull_clip) {
             out.reserve(self.instances.len());
             for &q in self.instances {
-                let inst = self.to_inst(q, dx, dy, clip, packed_fade);
+                let inst = self.to_inst_kind(q, dx, dy, clip, packed_fade, kind_param);
                 let [x0, y0, w, h] = inst.rect;
                 cycles.glyph_with([x0, y0, x0 + w, y0 + h], true, outer_culled);
                 out.push(inst);
@@ -195,7 +222,7 @@ impl CachedQuads<'_> {
             let clipped = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
             cycles.glyph_with([x0, y0, x1, y1], !clipped, outer_culled);
             if !clipped {
-                out.push(self.to_inst(q, dx, dy, clip, packed_fade));
+                out.push(self.to_inst_kind(q, dx, dy, clip, packed_fade, kind_param));
             }
         }
         out.len() - before

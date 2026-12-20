@@ -516,15 +516,20 @@ mod tests {
         let mut out = Vec::new();
         let mut cycles = CyclePaint::default();
         let cull = [0.0, 0.0, 1520.0, 1600.0];
-        assert_eq!(cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, cull, [0; 4]), 2);
+        let tagged = rune_paint::pack_kind_spatial(rune_paint::Kind::Glyph, 3);
+        assert_eq!(cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, cull, [0; 4], tagged), 2);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].rect[0].to_bits(), 15.0_f32.to_bits());
         assert_eq!(out[1].rect[0].to_bits(), 105.0_f32.to_bits());
-        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits)));
+        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits) && g.params[1].to_bits() == tagged.to_bits()));
+
+        // Packing pre-tagged glyphs preserves untagged `KIND_GLYPH` replay via `emit_into`.
+        let (mut pi, mut pp, mut ps, mut pu, mut pm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), StyleMap::default());
+        assert!(fill_bufs(&mut pi, &mut pp, &mut ps, &mut pu, &mut pm, &out, &[(0, 100)]).is_some());
 
         // Inverted cull window emits nothing (even if a glyph spans the reversed interval).
         assert_eq!(
-            cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, [500.0, 0.0, 400.0, 100.0], [0; 4]),
+            cached.emit_into_culled(&mut out, &mut cycles, NO_CLIP, [500.0, 0.0, 400.0, 100.0], [0; 4], KIND_GLYPH),
             0,
         );
         assert_eq!(out.len(), 2);
@@ -532,6 +537,6 @@ mod tests {
         // Full cull window takes the `all_within` fast path and still stamps `NO_CLIP`.
         out.clear();
         assert_eq!(cached.emit_into(&mut out, &mut cycles, NO_CLIP, [0; 4]), 3);
-        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits)));
+        assert!(out.iter().all(|g| g.clip.map(f32::to_bits) == NO_CLIP.map(f32::to_bits) && g.params[1].to_bits() == KIND_GLYPH.to_bits()));
     }
 }

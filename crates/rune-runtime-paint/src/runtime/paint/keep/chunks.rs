@@ -27,8 +27,7 @@ use super::PaintKeep;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
-const _: () = assert!(std::mem::size_of::<Instance>() == 128);
-const _: () = assert!(std::mem::align_of::<Instance>() >= 4);
+const _: () = { use std::mem::{align_of, offset_of, size_of}; assert!(size_of::<Instance>() == 128 && align_of::<Instance>() >= 4 && offset_of!(Instance, rect) == 0 && offset_of!(Instance, radii) == 16 && offset_of!(Instance, fill) == 32 && offset_of!(Instance, border) == 48 && offset_of!(Instance, params) == 64 && offset_of!(Instance, uv) == 80 && offset_of!(Instance, clip) == 96 && offset_of!(Instance, fade) == 112); };
 
 const K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const K1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -38,6 +37,7 @@ const S0: u64 = 0x243f_6a88_85a3_08d3;
 const S1: u64 = 0x1319_8a2e_0370_7345;
 const S2: u64 = 0xa409_3822_299f_31d1;
 const S3: u64 = 0x082e_fa98_ec4e_6c89;
+const GLYPH_RUN_TAG: u64 = 0xd1b5_4a32_d192_ed03; const GLYPH_RUN_END_TAG: u64 = 0xa076_1d64_78bd_642f;
 
 #[inline(always)]
 const fn wymix(x: u64, y: u64) -> u64 {
@@ -59,16 +59,12 @@ struct ChunkHasher { h0: u64, h1: u64, h2: u64, h3: u64 }
 
 impl ChunkHasher {
     #[inline(always)] const fn new() -> Self { Self { h0: S0, h1: S1, h2: S2, h3: S3 } }
-    #[inline(always)] fn push(&mut self, inst: &Instance) {
-        for &[w0, w1, w2, w3, w4, w5, w6, w7] in bytemuck::cast_ref::<Instance, [[u32; 8]; 4]>(inst) {
-            let (a, b) = (u64::from(w0) | (u64::from(w1) << 32), u64::from(w2) | (u64::from(w3) << 32));
-            let (c, d) = (u64::from(w4) | (u64::from(w5) << 32), u64::from(w6) | (u64::from(w7) << 32));
-            self.h0 = (self.h0.rotate_left(13) ^ a).wrapping_mul(K0);
-            self.h1 = (self.h1.rotate_left(13) ^ b).wrapping_mul(K1);
-            self.h2 = (self.h2.rotate_left(13) ^ c).wrapping_mul(K2);
-            self.h3 = (self.h3.rotate_left(13) ^ d).wrapping_mul(K3);
-        }
+    #[inline(always)] fn fold4(&mut self, a: u64, b: u64, c: u64, d: u64) {
+        (self.h0, self.h1) = ((self.h0.rotate_left(13) ^ a).wrapping_mul(K0), (self.h1.rotate_left(13) ^ b).wrapping_mul(K1));
+        (self.h2, self.h3) = ((self.h2.rotate_left(13) ^ c).wrapping_mul(K2), (self.h3.rotate_left(13) ^ d).wrapping_mul(K3));
     }
+    #[inline(always)] fn push_u64s(&mut self, q: &[u64; 16]) { self.fold4(q[0], q[1], q[2], q[3]); self.fold4(q[4], q[5], q[6], q[7]); self.fold4(q[8], q[9], q[10], q[11]); self.fold4(q[12], q[13], q[14], q[15]); }
+    #[inline(always)] fn push(&mut self, inst: &Instance) { self.push_u64s(&inst_u64s(inst)); }
     #[inline(always)] const fn finish(self, len: usize) -> [u64; 2] {
         let len = len as u64;
         let (h0, h1) = (self.h0 ^ len, self.h1 ^ len.rotate_left(17));
@@ -80,8 +76,8 @@ impl ChunkHasher {
 }
 
 #[cfg(test)] #[inline] fn chunk_digest(slice: &[Instance]) -> [u64; 2] {
-    let mut h = ChunkHasher::new();
-    for inst in slice { h.push(inst); }
+    let (mut bounds, mut h, mut i) = (LocalBoundsAcc::new(), ChunkHasher::new(), 0);
+    while i < slice.len() { let inst = &slice[i]; let (kind, _) = unpack_kind_spatial(inst.params[1]); i = if is_uniform_glyph_head(inst, kind) { consume_uniform_glyph_run(slice, i, &mut bounds, &mut h) } else { h.push(inst); i + 1 }; }
     h.finish(slice.len())
 }
 
@@ -89,6 +85,7 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const LOCAL_COORD_LIMIT: f32 = 1.0e8;
+const GLYPH_CLIP_LIMIT: f32 = LOCAL_COORD_LIMIT - 16.0;
 const MAX_BG_INSPECT_INSTANCES: usize = 1024;
 
 /// Deferred `f32` local-bounds accumulator with a single `floor`/`ceil` per chunk at finalize.
@@ -137,12 +134,38 @@ impl LocalBoundsAcc {
             Some(_) => self.push_damage_bounds(inst),
         }
     }
+    #[cold] #[inline(never)] fn push_glyph_run_slow(&mut self, slice: &[Instance], clip: [f32; 4]) { for inst in slice { if self.unbounded { break; } let [rx, ry, rw, rh] = inst.rect; self.push_quad(rx, ry, rx + rw, ry + rh, clip, 1.0); } }
     #[inline(always)] fn finish(self) -> [i32; 4] {
         if self.unbounded { UNBOUNDED_LOCAL_BOUNDS }
         else if self.max_x > self.min_x && self.max_y > self.min_y {
             [self.min_x.floor() as i32, self.min_y.floor() as i32, self.max_x.ceil() as i32, self.max_y.ceil() as i32]
         } else { EMPTY_LOCAL_BOUNDS }
     }
+}
+
+#[inline(always)] fn inst_u64s(inst: &Instance) -> [u64; 16] { bytemuck::cast_ref::<Instance, [[u8; 8]; 16]>(inst).map(u64::from_le_bytes) }
+#[inline(always)] fn same_glyph_template(t: &[u64; 16], q: &[u64; 16]) -> bool { ((t[2] ^ q[2]) | (t[3] ^ q[3]) | (t[4] ^ q[4]) | (t[5] ^ q[5]) | (t[6] ^ q[6]) | (t[7] ^ q[7]) | (t[8] ^ q[8]) | (t[11] ^ q[11]) | (t[12] ^ q[12]) | (t[13] ^ q[13]) | (t[14] ^ q[14]) | (t[15] ^ q[15])) == 0 }
+#[inline(always)] fn is_uniform_glyph_head(inst: &Instance, kind: Option<Kind>) -> bool { let [c0, c1, c2, c3] = inst.clip; kind == Some(Kind::Glyph) && (inst.params[0].to_bits() << 1) == 0 && c2 > c0 && c3 > c1 && c0 >= -GLYPH_CLIP_LIMIT && c1 >= -GLYPH_CLIP_LIMIT && c2 <= GLYPH_CLIP_LIMIT && c3 <= GLYPH_CLIP_LIMIT }
+#[inline(always)] fn consume_uniform_glyph_run(instances: &[Instance], run_start: usize, bounds: &mut LocalBoundsAcc, hasher: &mut ChunkHasher) -> usize {
+    let first = &instances[run_start]; let (t, clip) = (inst_u64s(first), first.clip);
+    let ([c0, c1, c2, c3], [rx0, ry0, rw0, rh0]) = (clip, first.rect); let (x10, y10) = (rx0 + rw0, ry0 + rh0);
+    let Some((mut cur, mut q)) = instances.get(run_start + 1).map(|s| (s, inst_u64s(s))).filter(|(_, q)| same_glyph_template(&t, q)) else {
+        if !bounds.unbounded { bounds.push_quad(rx0, ry0, x10, y10, clip, 1.0); } hasher.push_u64s(&t); return run_start + 1;
+    };
+    hasher.fold4(GLYPH_RUN_TAG, GLYPH_RUN_TAG.rotate_left(16), GLYPH_RUN_TAG.rotate_left(32), GLYPH_RUN_TAG.rotate_left(48)); hasher.push_u64s(&t);
+    let (mut min_x, mut min_y, mut max_x, mut max_y, mut end) = (rx0, ry0, x10, y10, run_start + 1);
+    let mut all_ok = (x10 > rx0) & (y10 > ry0) & (rx0 >= c0) & (x10 <= c2) & (ry0 >= c1) & (y10 <= c3);
+    loop {
+        hasher.fold4(q[0], q[1], q[9], q[10]);
+        let [rx, ry, rw, rh] = cur.rect; let (x1, y1) = (rx + rw, ry + rh);
+        (min_x, min_y, max_x, max_y) = (if rx < min_x { rx } else { min_x }, if ry < min_y { ry } else { min_y }, if x1 > max_x { x1 } else { max_x }, if y1 > max_y { y1 } else { max_y });
+        all_ok &= (x1 > rx) & (y1 > ry) & (rx >= c0) & (x1 <= c2) & (ry >= c1) & (y1 <= c3);
+        end += 1; let Some(next) = instances.get(end) else { break; }; let nq = inst_u64s(next);
+        if !same_glyph_template(&t, &nq) { break; } (cur, q) = (next, nq);
+    }
+    let run_len = (end - run_start) as u64; hasher.fold4(GLYPH_RUN_END_TAG, run_len, run_len.rotate_left(21), run_len.rotate_left(42));
+    if !bounds.unbounded { if all_ok { (bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y) = (bounds.min_x.min(min_x - 1.0), bounds.min_y.min(min_y - 1.0), bounds.max_x.max(max_x + 1.0), bounds.max_y.max(max_y + 1.0)); } else { bounds.push_glyph_run_slow(&instances[run_start..end], clip); } }
+    end
 }
 
 #[inline]
@@ -232,17 +255,16 @@ fn rebuild_spatial_draw_chunks_inner(
             let rev = if p.chunk_id == chunk_id { Some(p.revision) } else { find_prev_revision(&prev, ci, chunk_id, sid, p.len, p.digest) };
             (next, p.local_bounds, p.digest, rev)
         } else {
-            let (mut bounds, mut hasher, mut end) = (LocalBoundsAcc::new(), ChunkHasher::new(), start + 1);
-            bounds.push_inst(first, first_kind);
-            hasher.push(first);
-            while end < instances.len() {
+            let (mut bounds, mut hasher, mut end, mut cur_kind) = (LocalBoundsAcc::new(), ChunkHasher::new(), start, first_kind);
+            loop {
                 let inst = &instances[end];
-                let (inst_kind, inst_sid) = unpack_kind_spatial(inst.params[1]);
+                end = if is_uniform_glyph_head(inst, cur_kind) { consume_uniform_glyph_run(instances, end, &mut bounds, &mut hasher) }
+                else { bounds.push_inst(inst, cur_kind); hasher.push(inst); end + 1 };
+                if end >= instances.len() { break; }
+                let (inst_kind, inst_sid) = unpack_kind_spatial(instances[end].params[1]);
                 if is_chunk_ineligible_kind(inst_kind) { abort_draw_chunks(sp, prev, next_prev, true); return; }
                 if inst_sid != sid { break; }
-                bounds.push_inst(inst, inst_kind);
-                hasher.push(inst);
-                end += 1;
+                cur_kind = inst_kind;
             }
             let len = end - start;
             let digest = hasher.finish(len);
