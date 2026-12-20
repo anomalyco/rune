@@ -903,6 +903,12 @@ fn lazy_luts_skip_single_glyph_and_mismatch_first_stays_0ulp() {
     ub.push_str("AV");
     let _ = shaper.shape(ub, ShapeOptions::new().plan(Some(&plan)));
     assert!(plan.gsub_lig_luts.get().is_some());
+    assert!(plan.gpos_pair_luts.get().is_none(), "gpos LUT waits for 128-glyph warmup");
+    let mut warm = UnicodeBuffer::new();
+    warm.set_direction(Direction::Ltr);
+    warm.set_script(tags::LATN);
+    for _ in 0..63 { warm.push_str("AV"); }
+    drop(shaper.shape(warm, ShapeOptions::new().plan(Some(&plan))));
     assert!(plan.gpos_pair_luts.get().is_some());
 
     // Even when `gsub_digests.sig()` is `None` (no contextual lookups), shaping a mismatched font

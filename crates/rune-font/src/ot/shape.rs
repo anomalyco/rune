@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 
 use crate::be::{F2Dot14, Tag, round_f32_to_i32, tags, try_reserve};
 use crate::cmap::Cmap;
@@ -257,6 +257,7 @@ pub struct ShapePlan {
     pub(super) gpos_digests: super::digest::TableDigests,
     gpos_sig: Option<super::digest::TableSig>,
     pub(super) gpos_pair_luts: OnceCell<super::gpos_pair::GposPairLuts>,
+    pair_lut_seen: Cell<u16>,
     pub(super) gsub_lookups: Vec<LookupEntry>,
     pub(super) gpos_lookups: Vec<LookupEntry>,
     global_features: Vec<FeatureSetting>,
@@ -425,7 +426,7 @@ impl ShapePlan {
         Ok(Self {
             script, direction, complex, has_rphf, has_thai_ot,
             gsub_digests, gsub_sig, gsub_lig_luts: OnceCell::new(),
-            gpos_digests, gpos_sig, gpos_pair_luts: OnceCell::new(),
+            gpos_digests, gpos_sig, gpos_pair_luts: OnceCell::new(), pair_lut_seen: Cell::new(0),
             gsub_lookups, gpos_lookups, global_features, ranged,
             #[cfg(feature = "aat")]
             aat,
@@ -708,7 +709,10 @@ impl ShapePlan {
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() && let Some(gpos) = tv.gpos()? {
-            let pair_luts = lazy_lut(&self.gpos_pair_luts, buf.glyphs.len() >= 2 && !self.has_kerx(), tv.data.and_then(|d| d.gpos_sig), self.gpos_sig, |s| super::gpos_pair::GposPairLuts::build(Some(gpos), tv, Some(s), &self.gpos_lookups))?.and_then(|l| l.for_view(tv));
+            let tv_sig = tv.data.and_then(|d| d.gpos_sig);
+            let pair_on = buf.glyphs.len() >= 2 && !self.has_kerx() && (self.gpos_pair_luts.get().is_some()
+                || (tv_sig.is_some() && tv_sig == self.gpos_sig && super::gpos_pair::record_pair_lut_warmup(&self.pair_lut_seen, buf.glyphs.len())));
+            let pair_luts = lazy_lut(&self.gpos_pair_luts, pair_on, tv_sig, self.gpos_sig, |s| super::gpos_pair::GposPairLuts::build(Some(gpos), tv, Some(s), &self.gpos_lookups))?.and_then(|l| l.for_view(tv));
             gpos.run_lookups(
                 &self.gpos_lookups, self.gpos_digests.for_view_gpos(tv),
                 pair_luts, shaping_dir, gdef.as_ref(), ascii_luts,

@@ -7,12 +7,15 @@ use rune_unicode::Script as UnicodeScript;
 use super::super::ascii_table::{PUNCT_CHARS, UI_PUNCT_COUNT};
 use super::super::break_table::chromium_break_override;
 use super::super::unicode::{EmojiSegmentationCategory, Whitespace};
-use super::punct::{FLB_COUNT, chromium_break_override_ascii, fast_ext_lb};
+use super::punct::{
+    ASCII_PAIR_WB, FLB_COUNT, WB_ASCII_COUNT, chromium_break_override_ascii,
+    extend_printable_ascii_tail, fast_ext_lb, scan_printable_ascii_prefix,
+};
 use super::{
-    ASCII_BASE_INFO, Analysis, AnalysisMode, Analyzer, BaseDirection, BidiLevel, CharInfo,
-    F_GRAPHEME_START, F_SOFT_WRAP, F_WORD_BOUNDARY, LATIN_ASCII_INFO, LineBreakConfig,
-    LineBreakStrictness, WordBreakMode, ascii_base_info, compute_ascii_base_info,
-    is_plain_ascii_bytes,
+    ASCII_BASE_INFO, ASCII_WB, Analysis, AnalysisMode, Analyzer, BaseDirection, BidiLevel,
+    CharInfo, F_GRAPHEME_START, F_SOFT_WRAP, F_WORD_BOUNDARY, LATIN_ASCII_INFO, LineBreakConfig,
+    LineBreakStrictness, WB_ALETTER, WB_LF, WB_NUMERIC, WB_OTHER, WordBreakMode, ascii_base_info,
+    ascii_is_word_boundary, compute_ascii_base_info, is_plain_ascii_bytes,
 };
 
 type InfoTuple = (UnicodeScript, Whitespace, EmojiSegmentationCategory, u16);
@@ -612,5 +615,144 @@ fn lookup_tables_and_plain_ascii_scanner_match_reference() {
             &[],
             false,
         );
+    }
+}
+#[test]
+fn ascii_pair_wb_break_rows_and_all_128x128_pairs_parity() {
+    for pp in 0..WB_ASCII_COUNT as u8 {
+        for p in 0..WB_ASCII_COUNT as u8 {
+            for c in 0..WB_ASCII_COUNT as u8 {
+                for n in 0..WB_ASCII_COUNT as u8 {
+                    let want = ascii_is_word_boundary(pp, p, c, n);
+                    let got = match ASCII_PAIR_WB[usize::from(p)][usize::from(c)] {
+                        0 => false,
+                        1 => true,
+                        2 => pp != c,
+                        3 => n != p,
+                        code => panic!("unexpected ASCII_PAIR_WB code {code} for ({p}, {c})"),
+                    };
+                    assert_eq!(got, want, "ASCII_PAIR_WB mismatch ({pp}, {p}, {c}, {n})");
+                }
+            }
+        }
+    }
+
+    assert_eq!(scan_printable_ascii_prefix(&[]), 0);
+    for len in 1..=25_usize {
+        let mut buf = vec![b'x'; len];
+        assert_eq!(scan_printable_ascii_prefix(&buf), len);
+        for pos in 0..len {
+            for b in [0x00_u8, b'\t', b'\n', b'\r', 0x1F, 0x20, 0x7E, 0x7F, 0x80, 0xE2, 0xFF] {
+                buf[pos] = b;
+                let want = if b.wrapping_sub(0x20) < 0x5F { len } else { pos };
+                assert_eq!(
+                    scan_printable_ascii_prefix(&buf),
+                    want,
+                    "len={len} pos={pos} b={b:#04x}",
+                );
+            }
+            buf[pos] = b'x';
+        }
+    }
+
+    let mut fast = Analyzer::new();
+    let mut oracle = Analyzer::new();
+    let mode = AnalysisMode::default();
+    let lb = LineBreakConfig::default();
+    let afters: &[(&[u8], u8)] = &[
+        (b"", WB_OTHER),
+        (b"\n", WB_LF),
+        ("\u{2069}0".as_bytes(), WB_NUMERIC),
+        ("\u{2069}a".as_bytes(), WB_ALETTER),
+    ];
+    let mut got_tail = Vec::new();
+    let mut isolated = String::with_capacity(8);
+
+    for b in 0_u8..128 {
+        let b_plain = matches!(b, 0x20..=0x7E | b'\r' | b'\n');
+        for a in 0_u8..128 {
+            let pair = [b, a];
+            let pair_str = std::str::from_utf8(&pair).unwrap();
+            assert_parity(&mut fast, &mut oracle, pair_str, BaseDirection::Ltr, mode, lb, &[], false);
+
+            let a_plain = matches!(a, 0x20..=0x7E | b'\r' | b'\n');
+            isolated.clear();
+            isolated.push('\u{2066}');
+            isolated.push(char::from(b));
+            isolated.push(char::from(a));
+            isolated.push('\u{2069}');
+            assert_parity(
+                &mut fast,
+                &mut oracle,
+                &isolated,
+                BaseDirection::Ltr,
+                mode,
+                lb,
+                &[],
+                b_plain && a_plain,
+            );
+
+            if b.wrapping_sub(0x20) < 0x5F && a.wrapping_sub(0x20) < 0x5F {
+                for pp_alnum in [false, true] {
+                    let pp_ch = pp_alnum.then_some('a');
+                    let want_sw =
+                        chromium_break_override(pp_ch, char::from(b), char::from(a)).unwrap_or(false);
+                    assert_eq!(
+                        chromium_break_override_ascii(pp_alnum, b, a),
+                        want_sw,
+                        "break row mismatch ({pp_alnum}, {b:#04x}, {a:#04x})",
+                    );
+                    if b == b' ' {
+                        assert_eq!(want_sw, a != b' ');
+                    } else if b.is_ascii_alphanumeric() {
+                        assert!(!want_sw);
+                    }
+                    for pp_wb in [WB_OTHER, WB_ALETTER, WB_NUMERIC] {
+                        for &(after_bytes, after_wb) in afters {
+                            got_tail.clear();
+                            let (mut g_pp, mut g_p) = (pp_wb, ASCII_WB[usize::from(b)]);
+                            extend_printable_ascii_tail(
+                                &mut got_tail,
+                                &[a],
+                                b,
+                                pp_alnum,
+                                &mut g_pp,
+                                &mut g_p,
+                                after_bytes,
+                            );
+                            let want_wb = ascii_is_word_boundary(
+                                pp_wb,
+                                ASCII_WB[usize::from(b)],
+                                ASCII_WB[usize::from(a)],
+                                after_wb,
+                            );
+                            let mut want_info = ascii_base_info(a);
+                            want_info.flags |= F_GRAPHEME_START
+                                | if want_wb { F_WORD_BOUNDARY } else { 0 }
+                                | if want_sw { F_SOFT_WRAP } else { 0 };
+                            assert_eq!(
+                                (info_tuples(&got_tail), g_pp, g_p),
+                                (info_tuples(&[want_info]), ASCII_WB[usize::from(b)], ASCII_WB[usize::from(a)]),
+                                "tail mismatch ({b:#04x}, {a:#04x}, pp_alnum={pp_alnum}, pp_wb={pp_wb})",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for text in [
+        "1.\u{2069}0",
+        "a.\u{2069}b",
+        " \u{2066} ",
+        "\u{2066}a-1 -1  -1\u{2069}",
+        "\u{2066}\u{202F}a\u{200B}b\u{202F}\u{2069}",
+        "a\u{2066}'b",
+        "\r\n-1",
+        "a.\nb",
+    ] {
+        let expect_fast = !text.is_ascii();
+        assert_parity(&mut fast, &mut oracle, text, BaseDirection::Ltr, mode, lb, &[], expect_fast);
     }
 }

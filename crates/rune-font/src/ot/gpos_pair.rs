@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::cmp::Ordering;
 
 use crate::be::{
@@ -20,6 +21,8 @@ use crate::ot::value::{ValueDelta, read_value_record, value_record_size};
 pub(super) const PAIR_CACHE_MIN_GLYPHS: usize = 16;
 /// Minimum glyph-run length when precomputed `PairPos` glyph-ID LUTs are active.
 pub(super) const PAIR_LUT_MIN_GLYPHS: usize = 2;
+/// Cumulative multi-glyph count before lazily building per-plan `PairPos` glyph-ID LUTs.
+pub(super) const PAIR_LUT_WARMUP_GLYPHS: u16 = 128;
 /// Maximum subtables per `PairPos` lookup handled by the stack-resolved fast path.
 pub(super) const MAX_PAIR_SUBTABLES: usize = 8;
 const PAIR_CACHE_SLOTS: usize = 32;
@@ -28,8 +31,15 @@ const MAX_LUT_GID: usize = 2048;
 /// (`16.5 KiB`) while capping per-plan LUT memory.
 const MAX_PAIR_LUT_BYTES: usize = 32 * 1024;
 const MIN_PAIR_F1_COV_ENTRIES: usize = 16;
-const COV_UNCOVERED: u16 = u16::MAX;
-const COV_FALLBACK: u16 = u16::MAX - 1;
+pub(super) const COV_UNCOVERED: u16 = u16::MAX;
+pub(super) const COV_FALLBACK: u16 = u16::MAX - 1;
+
+#[inline]
+pub(super) fn record_pair_lut_warmup(seen: &Cell<u16>, glyphs: usize) -> bool {
+    let next = seen.get().saturating_add(glyphs.min(u16::MAX as usize) as u16);
+    seen.set(next);
+    next >= PAIR_LUT_WARMUP_GLYPHS
+}
 
 /// Per-`ShapePlan` `PairPos` coverage/class lookup tables for low glyph IDs, guarded by `GPOS`
 /// content fingerprint [`TableSig`].
@@ -224,11 +234,7 @@ fn build_subtable_lut(
             }
             let mut cov_idx = Vec::new();
             try_resize_fill(&mut cov_idx, lut_len, COV_UNCOVERED)?;
-            for (g, slot) in cov_idx.iter_mut().enumerate() {
-                if let Some(ci) = coverage_index(parsed.cov, GlyphId(g as u16)) {
-                    *slot = u16::try_from(ci).map_or(COV_FALLBACK, |v| v.min(COV_FALLBACK));
-                }
-            }
+            fill_coverage_idx(parsed.cov, &mut cov_idx);
             *used_bytes += need;
             Ok(Some(PairSubtableLut::Format1 {
                 cov_idx: cov_idx.into_boxed_slice(),
@@ -255,20 +261,117 @@ fn build_subtable_lut(
             try_resize_fill(&mut cov_bits, words, 0u64)?;
             try_resize_fill(&mut lut_cd1, lut_len, 0u8)?;
             try_resize_fill(&mut lut_cd2, lut_len, 0u8)?;
-            for g in 0..lut_len {
-                let gid = GlyphId(g as u16);
-                if coverage_index(parsed.cov, gid).is_some() {
-                    cov_bits[g >> 6] |= 1u64 << (g & 63);
-                }
-                lut_cd1[g] = class_def(cd1, gid).min(u16::from(u8::MAX)) as u8;
-                lut_cd2[g] = class_def(cd2, gid).min(u16::from(u8::MAX)) as u8;
-            }
+            fill_coverage_bits(parsed.cov, lut_len, &mut cov_bits);
+            fill_class_def(cd1, &mut lut_cd1);
+            fill_class_def(cd2, &mut lut_cd2);
             *used_bytes += need;
             Ok(Some(PairSubtableLut::Format2 {
                 cov_bits: cov_bits.into_boxed_slice(),
                 cd1: lut_cd1.into_boxed_slice(),
                 cd2: lut_cd2.into_boxed_slice(),
             }))
+        }
+    }
+}
+
+fn try_visit_coverage(
+    cov: &[u8],
+    lut_len: usize,
+    mut on_range: impl FnMut(usize, usize, usize),
+) -> bool {
+    let rd = |s: &[u8]| usize::from(u16::from_be_bytes([s[0], s[1]]));
+    let (Some(format), Some(count)) = (u16_at(cov, 0), u16_at(cov, 2).map(usize::from)) else {
+        return true;
+    };
+    let mut min_next = 0usize;
+    match format {
+        1 => {
+            let Some(glyphs) = count.checked_mul(2).and_then(|n| slice_at(cov, 4, n)) else { return true };
+            for (i, pair) in glyphs.chunks_exact(2).enumerate() {
+                let g = rd(pair);
+                if g < min_next { return false; }
+                min_next = g + 1;
+                if g < lut_len { on_range(g, g, i); }
+            }
+        }
+        2 => {
+            let Some(ranges) = count.checked_mul(6).and_then(|n| slice_at(cov, 4, n)) else { return true };
+            for rec in ranges.chunks_exact(6) {
+                let (start, end) = (rd(&rec[0..2]), rd(&rec[2..4]));
+                if start > end || start < min_next { return false; }
+                min_next = end + 1;
+                if start < lut_len { on_range(start, end.min(lut_len - 1), rd(&rec[4..6])); }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Populates a pre-filled (`COV_UNCOVERED`) coverage-index LUT; falls back to binary search if malformed.
+pub(super) fn fill_coverage_idx(cov: &[u8], out: &mut [u16]) {
+    let ok = try_visit_coverage(cov, out.len(), |start, hi, start_idx| {
+        for (off, slot) in out[start..=hi].iter_mut().enumerate() {
+            *slot = (start_idx + off).min(usize::from(COV_FALLBACK)) as u16;
+        }
+    });
+    if !ok {
+        out.fill(COV_UNCOVERED);
+        for (g, slot) in out.iter_mut().enumerate() {
+            if let Some(ci) = coverage_index(cov, GlyphId(g as u16)) {
+                *slot = ci.min(usize::from(COV_FALLBACK)) as u16;
+            }
+        }
+    }
+}
+
+/// Populates a zeroed coverage bitset LUT; falls back to binary search on malformed orderings.
+pub(super) fn fill_coverage_bits(cov: &[u8], lut_len: usize, out: &mut [u64]) {
+    let ok = try_visit_coverage(cov, lut_len, |start, hi, _| {
+        for g in start..=hi { out[g >> 6] |= 1u64 << (g & 63); }
+    });
+    if !ok {
+        out.fill(0);
+        for g in 0..lut_len {
+            if coverage_index(cov, GlyphId(g as u16)).is_some() { out[g >> 6] |= 1u64 << (g & 63); }
+        }
+    }
+}
+
+/// Populates a zeroed `ClassDef` LUT (clamped to `u8::MAX`), matching `class_def` on malformed tables.
+pub(super) fn fill_class_def(cd: &[u8], out: &mut [u8]) {
+    let rd = |s: &[u8]| u16::from_be_bytes([s[0], s[1]]);
+    let lut_len = out.len();
+    let Some(format) = u16_at(cd, 0) else { return };
+    let mut ok = true;
+    match format {
+        1 => {
+            let (Some(start), Some(count)) = (u16_at(cd, 2), u16_at(cd, 4)) else { return };
+            let start = usize::from(start);
+            if start >= lut_len || cd.len() < 8 { return; }
+            let n = usize::from(count).min((cd.len() - 6) / 2).min(lut_len - start);
+            for (slot, pair) in out[start..start + n].iter_mut().zip(cd[6..6 + n * 2].chunks_exact(2)) {
+                *slot = rd(pair).min(u16::from(u8::MAX)) as u8;
+            }
+        }
+        2 => {
+            let Some(count) = u16_at(cd, 2).map(usize::from) else { return };
+            let Some(ranges) = count.checked_mul(6).and_then(|n| slice_at(cd, 4, n)) else { return };
+            let mut min_next = 0usize;
+            for rec in ranges.chunks_exact(6) {
+                let (start, end) = (usize::from(rd(&rec[0..2])), usize::from(rd(&rec[2..4])));
+                if start > end || start < min_next { ok = false; break; }
+                min_next = end + 1;
+                if start < lut_len {
+                    out[start..=end.min(lut_len - 1)].fill(rd(&rec[4..6]).min(u16::from(u8::MAX)) as u8);
+                }
+            }
+        }
+        _ => {}
+    }
+    if !ok {
+        for (g, slot) in out.iter_mut().enumerate() {
+            *slot = class_def(cd, GlyphId(g as u16)).min(u16::from(u8::MAX)) as u8;
         }
     }
 }

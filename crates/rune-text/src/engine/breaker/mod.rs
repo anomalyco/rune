@@ -492,8 +492,34 @@ impl<'a> LineSink<'a> {
         }
 
         let vis_start = self.items.len() as u32;
-        let can_reuse_line_x =
-            !matches!(reason, BreakReason::Explicit) && scratch.raw_items.len() == 1;
+        let shaped = self.shaped;
+        let line_x_adv = cur.x;
+        let can_reuse_line_x = match scratch.raw_items.as_slice() {
+            [PendingItem::Text { cluster_start, cluster_end, .. }]
+                if intact_atom_boundaries(shaped, *cluster_start, *cluster_end) =>
+            {
+                !matches!(reason, BreakReason::Explicit)
+                    || ((line_x_adv != 0.0 || !line_x_adv.is_sign_negative()) && {
+                        let last = shaped.clusters[*cluster_end as usize - 1];
+                        !last.is_ligature_cont() && last.advance.to_bits() == 0
+                    })
+            }
+            _ => false,
+        };
+        let text_adv = |reuse_x: bool, run_cs: u32, run_ce: u32, run_adv: f32, cs: u32, ce: u32| {
+            let adv = if reuse_x {
+                line_x_adv
+            } else if cs == run_cs && ce == run_ce && intact_atom_boundaries(shaped, cs, ce) {
+                run_adv
+            } else {
+                return align::slice_advance(shaped, cs as usize, ce as usize);
+            };
+            debug_assert_eq!(
+                adv.to_bits(),
+                align::slice_advance(shaped, cs as usize, ce as usize).to_bits()
+            );
+            adv
+        };
         let mut vis_x = 0.0_f32;
         for &it in &scratch.raw_items {
             match it {
@@ -502,31 +528,14 @@ impl<'a> LineSink<'a> {
                     vis_x += width;
                 }
                 PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
-                    let run = &self.shaped.runs[run_idx as usize];
-                    if !run.has_multi_span() || self.shaped.cluster_style_indices().is_empty() {
-                        let adv = if can_reuse_line_x
-                            && intact_atom_boundaries(self.shaped, cluster_start, cluster_end)
-                        {
-                            let adv = cur.x;
-                            debug_assert_eq!(
-                                adv.to_bits(),
-                                align::slice_advance(
-                                    self.shaped,
-                                    cluster_start as usize,
-                                    cluster_end as usize,
-                                )
-                                .to_bits()
-                            );
-                            adv
-                        } else {
-                            align::slice_advance(
-                                self.shaped,
-                                cluster_start as usize,
-                                cluster_end as usize,
-                            )
-                        };
+                    let run = &shaped.runs[run_idx as usize];
+                    if !run.has_multi_span() || shaped.cluster_style_indices().is_empty() {
+                        let adv = text_adv(
+                            can_reuse_line_x, run.cluster_start, run.cluster_end, run.advance,
+                            cluster_start, cluster_end,
+                        );
                         let slice_idx = self.glyph_slices.len() as u32;
-                        let style_idx = self.shaped.cluster_style_index(run_idx as usize, cluster_start as usize);
+                        let style_idx = shaped.cluster_style_index(run_idx as usize, cluster_start as usize);
                         self.glyph_slices.push(GlyphSliceRecord { run_index: run_idx, cluster_start, cluster_end });
                         self.items.push(VisualItem::text_run(vis_x, adv, slice_idx, style_idx, bidi_level));
                         vis_x += adv;
@@ -534,9 +543,9 @@ impl<'a> LineSink<'a> {
                         // Split multi-style shaped run into one GlyphSliceRecord per contiguous style_index.
                         scratch.sub_slices.clear();
                         let mut s = cluster_start;
-                        let mut cur_si = self.shaped.cluster_style_index(run_idx as usize, s as usize);
+                        let mut cur_si = shaped.cluster_style_index(run_idx as usize, s as usize);
                         for c in (cluster_start + 1)..cluster_end {
-                            let si = self.shaped.cluster_style_index(run_idx as usize, c as usize);
+                            let si = shaped.cluster_style_index(run_idx as usize, c as usize);
                             if si != cur_si {
                                 scratch.sub_slices.push((s, c, cur_si));
                                 s = c;
@@ -549,19 +558,10 @@ impl<'a> LineSink<'a> {
                         }
                         let reuse_sub_slice = can_reuse_line_x && scratch.sub_slices.len() == 1;
                         for &(ss, se, si) in &scratch.sub_slices {
-                            let adv = if reuse_sub_slice
-                                && intact_atom_boundaries(self.shaped, ss, se)
-                            {
-                                let adv = cur.x;
-                                debug_assert_eq!(
-                                    adv.to_bits(),
-                                    align::slice_advance(self.shaped, ss as usize, se as usize)
-                                        .to_bits()
-                                );
-                                adv
-                            } else {
-                                align::slice_advance(self.shaped, ss as usize, se as usize)
-                            };
+                            let adv = text_adv(
+                                reuse_sub_slice, run.cluster_start, run.cluster_end, run.advance,
+                                ss, se,
+                            );
                             let slice_idx = self.glyph_slices.len() as u32;
                             self.glyph_slices.push(GlyphSliceRecord { run_index: run_idx, cluster_start: ss, cluster_end: se });
                             self.items.push(VisualItem::text_run(vis_x, adv, slice_idx, si, bidi_level));
