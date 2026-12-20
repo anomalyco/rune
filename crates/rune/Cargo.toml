@@ -165,12 +165,12 @@ frame-profile = ["full-runtime", "rune-render-core/frame-profile", "rune-render-
 alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core?/alloc-sites", "rune-render-fx?/alloc-sites", "rune-host?/alloc-sites"]
 # OS peripheral desktop-shell modules and platform backends: printing, login items, native message
 # dialogs, update-handoff helpers, jump lists, system tray, Spotlight, local path open/reveal,
-# taskbar/Dock badges, power/idle events, global desktop pointer observation, OS credential stores,
-# out-of-window anchored popups (and their platform hosts), plus native OS backends for hosted
-# native views, system backdrop materials, global shortcuts, native menus, popup menus, share
-# sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
-# `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
-# instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
+# taskbar/Dock badges, power/idle events, global desktop pointer observation, out-of-window
+# anchored popups (and their platform hosts), plus native OS backends for hosted native views,
+# system backdrop materials, global shortcuts, native menus, popup menus, share sheets, URL-scheme
+# registration, single-instance handoff, and native file dialogs. Enabled by `default`; disable
+# with `default-features = false` so lean builds compile thin no-op stubs instead (while keeping
+# `rune-transfer`, clipboard, credentials, drag-out, and overlays intact).
 desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
@@ -886,6 +886,10 @@ required-features = ["virtual-list"]
 
 [[test]]
 name = "heap_trim_custom_alloc"
+required-features = ["full-runtime"]
+
+[[test]]
+name = "credentials_full_runtime"
 required-features = ["full-runtime"]
 
 [[test]]
