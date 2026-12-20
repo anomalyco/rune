@@ -690,7 +690,7 @@ mod tests {
         let variants = [
             Span::new(2, 5),
             Span::new(1, 6),
-            Span::new(0, u32::MAX),
+            Span::new(0, u32::MAX as usize),
             base.clone().mono(),
             base.clone().italic(),
             base.clone().underline(Color::WHITE),

@@ -68,9 +68,9 @@ impl std::ops::Deref for BuiltRc {
 mod seal;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use seal::CLOSURE_BOX_BYTES;
+pub(super) use seal::explicit_child_flow;
 use seal::{
-    SealFlags, explicit_child_flow, opt_box_bytes, seal_memo_el, seal_memo_el_with,
-    suppress_inner_memo_extras,
+    SealFlags, opt_box_bytes, seal_memo_el, seal_memo_el_with, suppress_inner_memo_extras,
 };
 
 /// The children a memo's placeholders share.

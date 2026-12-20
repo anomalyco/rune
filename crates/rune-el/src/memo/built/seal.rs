@@ -527,7 +527,7 @@ pub(super) enum SealWork<'a> {
 /// ancestor or `el` itself sets `El::dir(Ltr | Rtl)` inside the memo without crossing an
 /// `InputSpec`, `TextDir::ByteOrder`, or `Direction::Auto`.
 #[inline]
-pub(super) fn explicit_child_flow(
+pub(in crate::memo) fn explicit_child_flow(
     el: &El,
     parent_flow: Option<crate::el::Flow>,
 ) -> Option<crate::el::Flow> {
