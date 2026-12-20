@@ -256,7 +256,10 @@ fn append_and_eviction_reuse_surviving_row_memos() {
     let cap0 = rt_cap.frame_snapshot(0.0).snapshot;
     assert_eq!(painted_lines(&cap0), vec!["one", "two", "three"]);
 
-    rt_cap.update(|s, _| s.log.push("four\n"));
+    rt_cap.update(|s, tx| {
+        s.log.push("four\n");
+        tx.instant();
+    });
     let cap1 = rt_cap.frame_snapshot(DT).snapshot;
     assert_eq!(rt_cap.state.log.stream_id(), stream_id);
     assert_eq!(rt_cap.state.log.evicted_lines(), 1);
@@ -311,10 +314,16 @@ fn source_replacement_and_equal_structure_version_swap_paint_new_log() {
     let mut rt_swap = make_runtime(PairApp { logs: [log_a, log_b], active: 0 }, pair_view);
     assert_eq!(painted_lines(&rt_swap.frame_snapshot(0.0).snapshot), vec!["a1", "a2"]);
 
-    rt_swap.update(|s, _| s.active = 1);
+    rt_swap.update(|s, tx| {
+        s.active = 1;
+        tx.instant();
+    });
     assert_eq!(painted_lines(&rt_swap.frame_snapshot(DT).snapshot), vec!["b2", "b3", "b4"]);
 
-    rt_swap.update(|s, _| s.active = 0);
+    rt_swap.update(|s, tx| {
+        s.active = 0;
+        tx.instant();
+    });
     assert_eq!(painted_lines(&rt_swap.frame_snapshot(DT).snapshot), vec!["a1", "a2"]);
 }
 
@@ -523,10 +532,43 @@ fn versioned_line_highlights_update_across_stream_and_index_changes() {
     assert_single_highlight(&ev0, "aa", hl_red);
     assert!(line_highlight_rects(&ev0, "bb").is_empty());
 
-    rt_evict.update(|s, _| s.logs[0].push("cc\n"));
+    rt_evict.update(|s, tx| {
+        s.logs[0].push("cc\n");
+        tx.instant();
+    });
     let ev1 = rt_evict.frame_snapshot(DT).snapshot;
     assert_eq!(painted_lines(&ev1), vec!["bb", "cc"]);
     assert_eq!(gutter_labels(&ev1), vec!["10", "11"]);
     assert_single_highlight(&ev1, "bb", hl_red);
     assert!(line_highlight_rects(&ev1, "cc").is_empty());
+
+    // 7. Ring-buffer eviction also re-evaluates line_highlights with line numbers and first_line off,
+    //    where display_idx is None and only the retained index i in the memo key changes.
+    let mut capped_plain = AnsiLog::with_max_lines(2);
+    capped_plain.push("aa\nbb\n");
+    let mut rt_evict_plain = make_runtime(
+        HlApp {
+            logs: [capped_plain, AnsiLog::new()],
+            active: 0,
+            line_numbers: false,
+            first_line: None,
+            hl_ver: 1,
+            mode: Mode::FirstRow,
+        },
+        hl_view,
+    );
+    let ep0 = rt_evict_plain.frame_snapshot(0.0).snapshot;
+    assert!(gutter_labels(&ep0).is_empty());
+    assert_single_highlight(&ep0, "aa", hl_red);
+    assert!(line_highlight_rects(&ep0, "bb").is_empty());
+
+    rt_evict_plain.update(|s, tx| {
+        s.logs[0].push("cc\n");
+        tx.instant();
+    });
+    let ep1 = rt_evict_plain.frame_snapshot(DT).snapshot;
+    assert_eq!(painted_lines(&ep1), vec!["bb", "cc"]);
+    assert!(gutter_labels(&ep1).is_empty());
+    assert_single_highlight(&ep1, "bb", hl_red);
+    assert!(line_highlight_rects(&ep1, "cc").is_empty());
 }
