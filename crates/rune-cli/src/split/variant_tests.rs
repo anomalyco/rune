@@ -1,6 +1,5 @@
 //! Unit tests for per-variant `--chunk-tag` splitting, manifest serialization, and finalization.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +8,7 @@ use wasmparser::{DefinedDataSymbol, RelocationEntry, RelocationType, SymbolFlags
 
 use crate::args::{Command, help_text, parse};
 use crate::split::abi::{SPLIT_POINTS_SECTION, is_valid_build_id};
+use crate::split::dense::DenseMap;
 use crate::split::emit::{read_build_id, strip_build_id_section};
 use crate::split::manifest::{
     SplitManifest, chunk_filename_with_tag, finalize_manifest_dir, finalize_manifest_dir_with_tag,
@@ -387,7 +387,7 @@ fn patch_relocs_and_deferred_offsets_reject_overflow_and_oob() {
         symbol: Some(DefinedDataSymbol { index: 0, offset: 4, size: 8 }),
     });
 
-    let empty = BTreeMap::new();
+    let empty = DenseMap::new();
     let maps = PatchMaps {
         module_name: "main",
         type_map: &empty,
@@ -409,7 +409,7 @@ fn patch_relocs_and_deferred_offsets_reject_overflow_and_oob() {
     }];
     assert!(patch_code_relocs(&module, &code_oob, &maps, &mut code_buf).is_err());
 
-    let mut func_offsets = BTreeMap::new();
+    let mut func_offsets = DenseMap::new();
     func_offsets.insert(0u32, 10u32);
     let mut data_buf = [0u8; 8];
 

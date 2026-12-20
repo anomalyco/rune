@@ -10,6 +10,7 @@
 
 pub mod abi;
 mod data;
+pub mod dense;
 pub mod emit;
 pub mod graph;
 pub mod manifest;

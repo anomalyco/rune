@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmparser::{BinaryReader, Operator, OperatorsReader};
 
 use crate::CliError;
+use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
 use crate::split::patch::{PatchMaps, patch_data_relocs, write_section, write_sleb128_i64, write_uleb128_u32};
 use crate::split::plan::ModulePlan;
@@ -127,7 +128,7 @@ pub(super) fn write_data_section(
     module: &ParsedModule,
     groups: &[EmittedDataGroup],
     patch_maps: &PatchMaps<'_>,
-    func_code_offsets: &BTreeMap<u32, u32>,
+    func_code_offsets: &DenseMap,
     out: &mut Vec<u8>,
 ) -> Result<(), CliError> {
     if groups.is_empty() {

@@ -1,6 +1,6 @@
 //! Whole-module WebAssembly parser and LLVM `--emit-relocs` linking/relocation reader.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use wasmparser::{
@@ -15,6 +15,7 @@ use crate::args::error_fmt;
 use crate::split::abi::{
     BUILD_ID_SECTION, SPLIT_POINTS_SECTION, SplitPoint, parse_split_point_sections,
 };
+pub use crate::split::dense::FuncEdgeArena;
 
 /// An imported item from the input module.
 #[derive(Debug, Clone)]
@@ -83,14 +84,14 @@ pub struct DataReloc {
 pub struct ParsedFuncBody {
     pub body_range: Range<usize>,
     pub ops_start: usize,
-    pub direct_funcs: Vec<u32>,
-    pub direct_calls: Vec<u32>,
-    pub ref_funcs: Vec<u32>,
-    pub used_globals: Vec<u32>,
-    pub used_data: Vec<u32>,
-    pub used_tables: Vec<u32>,
-    pub used_types: Vec<u32>,
-    pub indirect_call_types: Vec<u32>,
+    pub direct_funcs: Range<u32>,
+    pub direct_calls: Range<u32>,
+    pub ref_funcs: Range<u32>,
+    pub used_globals: Range<u32>,
+    pub used_data: Range<u32>,
+    pub used_tables: Range<u32>,
+    pub used_types: Range<u32>,
+    pub indirect_call_types: Range<u32>,
     pub uses_memory: bool,
     pub uses_bulk_data: bool,
     pub relocs: Vec<BodyReloc>,
@@ -160,6 +161,7 @@ pub struct ParsedModule {
     pub start_func: Option<u32>,
     pub elements: Vec<ParsedElement>,
     pub bodies: Vec<ParsedFuncBody>,
+    pub edges: FuncEdgeArena,
     pub data_segments: Vec<ParsedData>,
     pub split_points: Vec<SplitPoint>,
     pub has_split_points_section: bool,
@@ -261,10 +263,14 @@ impl ParsedModule {
             ));
         }
 
+        let needed: BTreeSet<&str> = self.split_points.iter().map(|p| p.symbol.as_str()).collect();
         let mut sym_to_func: BTreeMap<&str, (u32, SymbolFlags)> = BTreeMap::new();
         for sym in &self.linking.symbols {
+            if sym_to_func.len() == needed.len() { break; }
             if let LinkingSymbol::Func { flags, index, name: Some(name) } = sym {
-                sym_to_func.entry(name.as_str()).or_insert((*index, *flags));
+                if needed.contains(name.as_str()) {
+                    sym_to_func.entry(name.as_str()).or_insert((*index, *flags));
+                }
             }
         }
 
@@ -307,7 +313,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut elements, mut bodies, mut data_segments) = (Vec::new(), Vec::new(), Vec::new());
     let (mut split_point_sections, mut preserved_customs): (Vec<Vec<u8>>, Vec<_>) = (Vec::new(), Vec::new());
-    let mut linking = LinkingMetadata::default();
+    let (mut edges, mut linking) = (FuncEdgeArena::default(), LinkingMetadata::default());
     let (mut name_sec_funcs, mut name_sec_globals) = (BTreeMap::new(), BTreeMap::new());
 
     let mut section_ordinal = 0u32;
@@ -434,7 +440,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 section_ordinal += 1;
                 code_start = Some(range.start);
             }
-            Payload::CodeSectionEntry(body) => bodies.push(parse_func_body(&body)?),
+            Payload::CodeSectionEntry(body) => bodies.push(parse_func_body(&body, &mut edges)?),
             Payload::DataSection(reader) => {
                 data_ord = Some(section_ordinal);
                 section_ordinal += 1;
@@ -528,7 +534,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     Ok(ParsedModule {
         raw: bytes.to_vec(), types, imports, num_imported_funcs, num_imported_globals,
         defined_func_types, defined_tables, defined_memories, defined_globals, exports, start_func,
-        elements, bodies, data_segments, split_points, has_split_points_section, linking,
+        elements, bodies, edges, data_segments, split_points, has_split_points_section, linking,
         preserved_customs, func_names, global_names,
     })
 }
@@ -711,17 +717,14 @@ fn eval_const_i32_depth(
     Ok((stack.len() == 1).then(|| stack[0]))
 }
 
-fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> {
+fn parse_func_body(body: &FunctionBody<'_>, edges: &mut FuncEdgeArena) -> Result<ParsedFuncBody, CliError> {
     let body_range = body.range();
     let ops_start = body
         .get_binary_reader_for_operators()
         .map_err(|e| error_fmt(format_args!("invalid function locals: {e}")))?
         .original_position();
 
-    let (mut direct_funcs, mut direct_calls, mut ref_funcs) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut used_globals, mut used_data) = (Vec::new(), Vec::new());
-    let (mut used_tables, mut used_types, mut indirect_call_types) =
-        (Vec::new(), Vec::new(), Vec::new());
+    let edge_starts = edges.lens();
     let (mut uses_memory, mut uses_bulk_data) = (false, false);
 
     let ops = body
@@ -731,34 +734,34 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
         let op = op.map_err(|e| error_fmt(format_args!("invalid wasm operator: {e}")))?;
         match op {
             Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
-                direct_funcs.push(function_index);
-                direct_calls.push(function_index);
+                edges.direct_funcs.push(function_index);
+                edges.direct_calls.push(function_index);
             }
             Operator::RefFunc { function_index } => {
-                direct_funcs.push(function_index);
-                ref_funcs.push(function_index);
+                edges.direct_funcs.push(function_index);
+                edges.ref_funcs.push(function_index);
             }
             Operator::CallIndirect { type_index, table_index }
             | Operator::ReturnCallIndirect { type_index, table_index } => {
-                used_types.push(type_index);
-                indirect_call_types.push(type_index);
-                used_tables.push(table_index);
+                edges.used_types.push(type_index);
+                edges.indirect_call_types.push(type_index);
+                edges.used_tables.push(table_index);
             }
             Operator::Block { blockty } | Operator::Loop { blockty } | Operator::If { blockty } => {
                 if let BlockType::FuncType(ty_idx) = blockty {
-                    used_types.push(ty_idx);
+                    edges.used_types.push(ty_idx);
                 }
             }
             Operator::GlobalGet { global_index } | Operator::GlobalSet { global_index } => {
-                used_globals.push(global_index);
+                edges.used_globals.push(global_index);
             }
             Operator::MemoryInit { data_index, .. } => {
-                used_data.push(data_index);
+                edges.used_data.push(data_index);
                 uses_memory = true;
                 uses_bulk_data = true;
             }
             Operator::DataDrop { data_index } => {
-                used_data.push(data_index);
+                edges.used_data.push(data_index);
                 uses_bulk_data = true;
             }
             Operator::TableGet { table }
@@ -766,9 +769,9 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
             | Operator::TableGrow { table }
             | Operator::TableSize { table }
             | Operator::TableFill { table }
-            | Operator::TableInit { table, .. } => used_tables.push(table),
+            | Operator::TableInit { table, .. } => edges.used_tables.push(table),
             Operator::TableCopy { dst_table, src_table } => {
-                used_tables.extend([dst_table, src_table]);
+                edges.used_tables.extend([dst_table, src_table]);
             }
             Operator::I32Load { .. } | Operator::I64Load { .. } | Operator::F32Load { .. }
             | Operator::F64Load { .. } | Operator::I32Load8S { .. } | Operator::I32Load8U { .. }
@@ -785,6 +788,8 @@ fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> 
         }
     }
 
+    let [direct_funcs, direct_calls, ref_funcs, used_globals, used_data, used_tables, used_types, indirect_call_types] =
+        edges.spans_since(edge_starts);
     Ok(ParsedFuncBody {
         body_range, ops_start, direct_funcs, direct_calls, ref_funcs, used_globals, used_data,
         used_tables, used_types, indirect_call_types, uses_memory, uses_bulk_data,
