@@ -19,7 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::Hub;
 use super::library::{
     CDYLIB_CONTROL_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary, HotLibraryError,
-    send_restart_required, take_staged_cdylib,
+    StagedCdylib, send_restart_required, take_staged_cdylib,
 };
 
 /// Current ABI version for the `#[repr(C)]` [`HotAbiDescriptor`] and [`HotViewTable`] layout.
@@ -375,137 +375,75 @@ impl<S> HotViewSlot<S> {
     /// Runs the active view builder inside `catch_unwind`; if a hot-reloaded view panics, logs
     /// and falls back cleanly to the startup view table.
     pub fn view(&self, state: &S, cx: &mut crate::Cx<S>) -> crate::El {
-        let active = self.table.view;
-        match catch_unwind(AssertUnwindSafe(|| active(state, &mut *cx))) {
-            Ok(el) => el,
-            Err(_) => {
-                eprintln!("rune-hot: reloaded cdylib view panicked; falling back to startup view");
-                (self.fallback.view)(state, cx)
-            }
-        }
+        call_view_with_fallback(&mut |use_fb: bool| {
+            if use_fb { (self.fallback.view)(state, cx) } else { (self.table.view)(state, cx) }
+        })
     }
 
     /// Runs the active poll hook inside `catch_unwind`; returns `true` only when the hook reports
     /// a visible state change. If a hot-reloaded poll hook panics, logs and falls back cleanly to
     /// the startup poll hook (when distinct).
     pub fn poll(&self, state: &mut S, clock: f64, tx: &mut crate::Tx) -> bool {
-        let Some(poll) = self.table.poll else {
-            return false;
-        };
-        match catch_unwind(AssertUnwindSafe(|| poll(&mut *state, clock, &mut *tx))) {
-            Ok(changed) => changed,
-            Err(_) => {
-                eprintln!("rune-hot: reloaded cdylib poll panicked; falling back to startup poll");
-                if self.table.generation != self.fallback.generation
-                    && let Some(fallback_poll) = self.fallback.poll
-                {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        fallback_poll(&mut *state, clock, &mut *tx)
-                    }))
-                    .unwrap_or(false)
-                } else {
-                    false
-                }
-            }
-        }
+        let Some(poll) = self.table.poll else { return false };
+        let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.poll).flatten();
+        call_hook_with_fallback("poll", fb.is_some(), &mut |use_fb: bool| {
+            if use_fb { fb.is_some_and(|f| f(state, clock, tx)) } else { poll(state, clock, tx) }
+        })
     }
 
     /// Runs the active key hook inside `catch_unwind`; if a hot-reloaded key hook panics, logs
     /// and falls back cleanly to the startup key hook (when distinct).
     pub fn on_key(&self, state: &mut S, event: crate::KeyEvent, tx: &mut crate::Tx) -> bool {
-        let Some(on_key) = self.table.on_key else {
-            return false;
-        };
-        let attempt_event = event.clone();
-        match catch_unwind(AssertUnwindSafe(|| {
-            on_key(&mut *state, attempt_event, &mut *tx)
-        })) {
-            Ok(handled) => handled,
-            Err(_) => {
-                eprintln!(
-                    "rune-hot: reloaded cdylib on_key panicked; falling back to startup on_key"
-                );
-                if self.table.generation != self.fallback.generation
-                    && let Some(fallback_key) = self.fallback.on_key
-                {
-                    catch_unwind(AssertUnwindSafe(|| {
-                        fallback_key(&mut *state, event, &mut *tx)
-                    }))
-                    .unwrap_or(false)
-                } else {
-                    false
-                }
+        let Some(on_key) = self.table.on_key else { return false };
+        let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.on_key).flatten();
+        let mut event = Some(event);
+        call_hook_with_fallback("on_key", fb.is_some(), &mut |use_fb: bool| {
+            if use_fb {
+                fb.zip(event.take()).is_some_and(|(f, ev)| f(state, ev, tx))
+            } else {
+                event.as_ref().is_some_and(|ev| on_key(state, ev.clone(), tx))
             }
-        }
+        })
     }
 
     /// Runs the active setup hook inside `catch_unwind`; if a hot-reloaded setup hook panics, logs
     /// and falls back cleanly to the startup setup hook (when distinct).
     pub fn setup(&self, state: &mut S, waker: crate::Waker) {
-        let Some(setup) = self.table.setup else {
-            return;
-        };
-        let attempt_waker = waker.clone();
-        if catch_unwind(AssertUnwindSafe(|| setup(&mut *state, attempt_waker))).is_err() {
-            eprintln!("rune-hot: reloaded cdylib setup panicked; falling back to startup setup");
-            if self.table.generation != self.fallback.generation
-                && let Some(fallback_setup) = self.fallback.setup
-            {
-                catch_unwind(AssertUnwindSafe(|| fallback_setup(&mut *state, waker))).ok();
+        let Some(setup) = self.table.setup else { return };
+        let fb = (self.table.generation != self.fallback.generation).then_some(self.fallback.setup).flatten();
+        let mut waker = Some(waker);
+        call_hook_with_fallback("setup", fb.is_some(), &mut |use_fb: bool| {
+            if use_fb {
+                if let (Some(f), Some(w)) = (fb, waker.take()) { f(state, w); }
+            } else if let Some(w) = waker.as_ref() {
+                setup(state, w.clone());
             }
-        }
+            false
+        });
     }
 
+    #[inline]
     fn try_swap_inner(
         &mut self,
         descriptor: HotAbiDescriptor,
         build_table: impl FnOnce() -> HotViewTable<S>,
         notify_hub: bool,
     ) -> ReloadOutcome {
-        if descriptor.is_panicked_sentinel() {
-            return ReloadOutcome::Panicked {
-                generation: descriptor.generation,
-            };
-        }
-        if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
-            return ReloadOutcome::AbiMismatch {
-                generation: descriptor.generation,
-                mismatch,
-            };
-        }
-
-        let previous_schema = self.table.schema_hash;
-        if descriptor.schema_hash != previous_schema {
-            return ReloadOutcome::RestartRequired {
-                generation: descriptor.generation,
-                previous_schema,
-                new_schema: descriptor.schema_hash,
-            };
-        }
-
-        let Ok(next) = catch_unwind(AssertUnwindSafe(build_table)) else {
-            return ReloadOutcome::Panicked {
-                generation: descriptor.generation,
-            };
-        };
-
-        // Belt-and-suspenders check: never publish a table whose schema hash disagrees with the
-        // validated descriptor or the host's live state schema.
-        if next.schema_hash != previous_schema {
-            return ReloadOutcome::RestartRequired {
-                generation: next.generation,
-                previous_schema,
-                new_schema: next.schema_hash,
-            };
-        }
-
-        self.table = next;
-        if notify_hub {
-            self.hub.patched();
-        }
-        ReloadOutcome::InPlace {
-            generation: next.generation,
-            schema_hash: next.schema_hash,
+        let mut build_table = Some(build_table);
+        let mut next = None;
+        let res = validate_and_build_swap(self.rustc_abi_hash, self.table.schema_hash, descriptor, &mut || {
+            let table = build_table.take()?();
+            next = Some(table);
+            Some((table.generation, table.schema_hash))
+        });
+        match (res, next) {
+            (Ok((generation, schema_hash)), Some(table)) => {
+                self.table = table;
+                if notify_hub { self.hub.patched(); }
+                ReloadOutcome::InPlace { generation, schema_hash }
+            }
+            (Err(outcome), _) => outcome,
+            (Ok((generation, _)), None) => ReloadOutcome::Panicked { generation },
         }
     }
 
@@ -548,42 +486,21 @@ impl<S> HotViewSlot<S> {
         entry_symbol: &str,
         notify_hub: bool,
     ) -> Result<ReloadOutcome, HotLibraryError> {
-        let generation = library.generation();
-        // Pin the module handle immediately so even early returns or panics can never `dlclose`
-        // or `FreeLibrary` code that may have run initializers or returned static references.
-        self.pinned_libraries.push(library);
-        let pinned = self
-            .pinned_libraries
-            .last()
-            .expect("just pushed pinned HotLibrary");
-
+        let (generation, pinned) = pin_library(&mut self.pinned_libraries, library);
         // SAFETY: caller upholds `descriptor_symbol` has `extern "C" fn() -> HotAbiDescriptor` ABI
         // and contains panics before crossing `extern "C"` (for example via
         // `HotAbiDescriptor::export`).
         let descriptor_fn: extern "C" fn() -> HotAbiDescriptor =
             unsafe { pinned.symbol(descriptor_symbol)? };
-        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(|| descriptor_fn())) else {
-            return Ok(ReloadOutcome::Panicked { generation });
+        let descriptor = match call_and_validate_descriptor(
+            descriptor_fn,
+            self.rustc_abi_hash,
+            self.table.schema_hash,
+            generation,
+        ) {
+            Ok(descriptor) => descriptor,
+            Err(outcome) => return Ok(outcome),
         };
-        if descriptor.is_panicked_sentinel() {
-            return Ok(ReloadOutcome::Panicked { generation });
-        }
-
-        if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
-            return Ok(ReloadOutcome::AbiMismatch {
-                generation: descriptor.generation,
-                mismatch,
-            });
-        }
-        let previous_schema = self.table.schema_hash;
-        if descriptor.schema_hash != previous_schema {
-            return Ok(ReloadOutcome::RestartRequired {
-                generation: descriptor.generation,
-                previous_schema,
-                new_schema: descriptor.schema_hash,
-            });
-        }
-
         // SAFETY: `abi_version`, `rustc_abi_hash`, and `schema_hash` all matched above; caller
         // upholds `entry_symbol` exports `fn() -> HotViewTable<S>` with matching Rust ABI.
         let entry: fn() -> HotViewTable<S> = unsafe { pinned.symbol(entry_symbol)? };
@@ -622,21 +539,14 @@ impl<S> HotViewSlot<S> {
         descriptor_symbol: &str,
         entry_symbol: &str,
     ) -> Option<Result<ReloadOutcome, HotLibraryError>> {
-        let staged = take_staged_cdylib()?;
-        if staged.generation <= self.table.generation {
-            return None;
-        }
+        let staged = take_newer_staged(self.table.generation)?;
         // SAFETY: forwarded from `poll_staged`'s caller contract.
         let lib = match unsafe { HotLibrary::load_direct(&staged.path, staged.generation) } {
             Ok(lib) => lib,
             Err(err) => return Some(Err(err)),
         };
         // SAFETY: forwarded from `poll_staged`'s caller contract.
-        let result = unsafe { self.reload_library(lib, descriptor_symbol, entry_symbol) };
-        if let Ok(ReloadOutcome::RestartRequired { generation, .. }) = result {
-            notify_restart_required(generation);
-        }
-        Some(result)
+        Some(finish_staged_outcome(unsafe { self.reload_library(lib, descriptor_symbol, entry_symbol) }))
     }
 
     /// Polls for a newly staged `cdylib` announced by `rune dev --cdylib`, loads it, and commits
@@ -656,31 +566,125 @@ impl<S> HotViewSlot<S> {
     ) -> Option<Result<ReloadOutcome, HotLibraryError>> {
         #[cfg(any(test, feature = "test-helpers"))]
         if let Some((descriptor, build)) = self.pending_test_swap.take() {
-            let outcome = self.try_swap_in_frame(descriptor, build);
-            if let ReloadOutcome::RestartRequired { generation, .. } = outcome {
-                notify_restart_required(generation);
-            }
-            return Some(Ok(outcome));
+            return Some(finish_staged_outcome(Ok(self.try_swap_in_frame(descriptor, build))));
         }
-
-        let staged = take_staged_cdylib()?;
-        if staged.generation <= self.table.generation {
-            return None;
-        }
+        let staged = take_newer_staged(self.table.generation)?;
         // SAFETY: forwarded from `poll_staged_in_frame`'s caller contract.
         let lib = match unsafe { HotLibrary::load_direct(&staged.path, staged.generation) } {
             Ok(lib) => lib,
             Err(err) => return Some(Err(err)),
         };
         // SAFETY: forwarded from `poll_staged_in_frame`'s caller contract.
-        let result = unsafe {
+        Some(finish_staged_outcome(unsafe {
             self.reload_library_inner(lib, self.descriptor_symbol, self.entry_symbol, false)
-        };
-        if let Ok(ReloadOutcome::RestartRequired { generation, .. }) = result {
-            notify_restart_required(generation);
-        }
-        Some(result)
+        }))
     }
+}
+
+#[inline(never)]
+fn call_view_with_fallback(run: &mut dyn FnMut(bool) -> crate::El) -> crate::El {
+    match catch_unwind(AssertUnwindSafe(|| run(false))) {
+        Ok(el) => el,
+        Err(_) => {
+            eprintln!("rune-hot: reloaded cdylib view panicked; falling back to startup view");
+            run(true)
+        }
+    }
+}
+
+#[inline(never)]
+fn call_hook_with_fallback(
+    name: &str,
+    has_fallback: bool,
+    run: &mut dyn FnMut(bool) -> bool,
+) -> bool {
+    match catch_unwind(AssertUnwindSafe(|| run(false))) {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("rune-hot: reloaded cdylib {name} panicked; falling back to startup {name}");
+            has_fallback && catch_unwind(AssertUnwindSafe(|| run(true))).unwrap_or(false)
+        }
+    }
+}
+
+#[inline(never)]
+fn validate_descriptor(
+    descriptor: HotAbiDescriptor,
+    expected_rustc_abi_hash: u64,
+    previous_schema: u64,
+    panic_generation: u64,
+) -> Result<(), ReloadOutcome> {
+    if descriptor.is_panicked_sentinel() {
+        return Err(ReloadOutcome::Panicked { generation: panic_generation });
+    }
+    if let Err(mismatch) = descriptor.validate(expected_rustc_abi_hash) {
+        return Err(ReloadOutcome::AbiMismatch { generation: descriptor.generation, mismatch });
+    }
+    if descriptor.schema_hash != previous_schema {
+        return Err(ReloadOutcome::RestartRequired {
+            generation: descriptor.generation,
+            previous_schema,
+            new_schema: descriptor.schema_hash,
+        });
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn validate_and_build_swap(
+    rustc_abi_hash: u64,
+    previous_schema: u64,
+    descriptor: HotAbiDescriptor,
+    build: &mut dyn FnMut() -> Option<(u64, u64)>,
+) -> Result<(u64, u64), ReloadOutcome> {
+    validate_descriptor(descriptor, rustc_abi_hash, previous_schema, descriptor.generation)?;
+    let Ok(Some((generation, schema_hash))) = catch_unwind(AssertUnwindSafe(build)) else {
+        return Err(ReloadOutcome::Panicked { generation: descriptor.generation });
+    };
+    // Belt-and-suspenders check: never publish a table whose schema hash disagrees with the
+    // validated descriptor or the host's live state schema.
+    if schema_hash != previous_schema {
+        return Err(ReloadOutcome::RestartRequired { generation, previous_schema, new_schema: schema_hash });
+    }
+    Ok((generation, schema_hash))
+}
+
+#[inline(never)]
+fn pin_library(pinned_libraries: &mut Vec<HotLibrary>, library: HotLibrary) -> (u64, &HotLibrary) {
+    let generation = library.generation();
+    // Pin the module handle immediately so even early returns or panics can never `dlclose`
+    // or `FreeLibrary` code that may have run initializers or returned static references.
+    pinned_libraries.push(library);
+    (generation, pinned_libraries.last().expect("just pushed pinned HotLibrary"))
+}
+
+#[inline(never)]
+fn call_and_validate_descriptor(
+    descriptor_fn: extern "C" fn() -> HotAbiDescriptor,
+    expected_rustc_abi_hash: u64,
+    previous_schema: u64,
+    generation: u64,
+) -> Result<HotAbiDescriptor, ReloadOutcome> {
+    let Ok(descriptor) = catch_unwind(AssertUnwindSafe(|| descriptor_fn())) else {
+        return Err(ReloadOutcome::Panicked { generation });
+    };
+    validate_descriptor(descriptor, expected_rustc_abi_hash, previous_schema, generation)?;
+    Ok(descriptor)
+}
+
+#[inline(never)]
+fn take_newer_staged(current_generation: u64) -> Option<StagedCdylib> {
+    take_staged_cdylib().filter(|staged| staged.generation > current_generation)
+}
+
+#[inline(never)]
+fn finish_staged_outcome(
+    result: Result<ReloadOutcome, HotLibraryError>,
+) -> Result<ReloadOutcome, HotLibraryError> {
+    if let Ok(ReloadOutcome::RestartRequired { generation, .. }) = result {
+        notify_restart_required(generation);
+    }
+    result
 }
 
 fn notify_restart_required(generation: u64) {
