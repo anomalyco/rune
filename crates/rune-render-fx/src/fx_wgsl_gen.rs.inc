@@ -65,27 +65,30 @@ pub(crate) const CUTOUT: &str = "struct Globals {\nviewport: vec2<f32>,\npad: ve
 #[cfg(target_arch = "wasm32")]
 pub(crate) const MOTION_BLUR: &str = "struct Globals {\nviewport: vec2<f32>,\npad: vec2<f32>,\nflags: vec4<f32>,\n};\nstruct MotionBlurUniforms {\npivot_offset: vec4<f32>,\nlinear: vec4<f32>,\nbounds_meta: vec4<f32>,\n};\n@group(0) @binding(0) var<uniform> g: Globals;\n@group(0) @binding(2) var images: texture_2d<f32>;\n@group(0) @binding(3) var<uniform> projection: vec4<f32>;\n@group(1) @binding(0) var<uniform> mb: MotionBlurUniforms;\nstruct In {\n@builtin(vertex_index) vi: u32,\n@location(0) rect: vec4<f32>,\n@location(1) radii: vec4<f32>,\n@location(2) fill: vec4<f32>,\n@location(3) border: vec4<f32>,\n@location(4) params: vec4<f32>,\n@location(5) uv: vec4<f32>,\n@location(6) clip: vec4<f32>,\n@location(7) fade: vec4<u32>,\n};\nstruct Out {\n@builtin(position) pos: vec4<f32>,\n@location(0) @interpolate(flat) rect: vec4<f32>,\n@location(1) @interpolate(flat) radii: vec4<f32>,\n@location(2) @interpolate(flat) fill: vec4<f32>,\n@location(3) @interpolate(flat) params: vec4<f32>,\n@location(4) @interpolate(flat) uv: vec4<f32>,\n@location(5) @interpolate(flat) clip: vec4<f32>,\n@location(6) @interpolate(flat) fade: vec4<u32>,\n};\n@vertex\nfn vs(i: In) -> Out {\nlet corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));\nlet pad = mb.bounds_meta.xy + vec2<f32>(1.0);\nlet lo = i.rect.xy - pad;\nlet hi = i.rect.xy + i.rect.zw + pad;\nlet screen = select(lo, hi, corner > vec2<f32>(0.5));\nlet size_px = select(g.viewport, projection.zw, projection.z > 0.0);\nlet local = screen - projection.xy;\nvar o: Out;\no.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);\no.rect = i.rect;\no.radii = i.radii;\no.fill = i.fill;\no.params = i.params;\no.uv = i.uv;\no.clip = i.clip;\no.fade = i.fade;\nreturn o;\n}\nfn mb_hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {\nif (h.w <= 0.0) { return 1.0; }\nreturn clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);\n}\nfn mb_texel(t: vec2<i32>, size: vec2<f32>, clamp_unit: bool) -> vec4<f32> {\nif (any(t < vec2<i32>(0)) || any(t >= vec2<i32>(size))) { return vec4<f32>(0.0); }\nlet c = textureLoad(images, t, 0);\nreturn select(c, clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)), clamp_unit);\n}\nfn mb_sample(p: vec2<f32>, span: vec2<f32>, clamp_unit: bool) -> vec4<f32> {\nif (p.x <= -0.5 || p.y <= -0.5 || p.x >= span.x + 0.5 || p.y >= span.y + 0.5) {\nreturn vec4<f32>(0.0);\n}\nlet local = p - vec2<f32>(0.5);\nlet base = floor(local);\nlet f = local - base;\nlet t0 = vec2<i32>(base);\nreturn mix(\nmix(mb_texel(t0, span, clamp_unit), mb_texel(t0 + vec2<i32>(1, 0), span, clamp_unit), f.x),\nmix(mb_texel(t0 + vec2<i32>(0, 1), span, clamp_unit), mb_texel(t0 + vec2<i32>(1, 1), span, clamp_unit), f.x),\nf.y,\n);\n}\n@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {\nlet screen = i.pos.xy + projection.xy;\nlet mask_a = i.fill.a\n* clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw)\n* mb_hole_alpha(screen, i.radii);\nif (mask_a <= 0.0) {\ndiscard;\n}\nlet q = screen - mb.pivot_offset.xy;\nvar v = mb.pivot_offset.zw + vec2<f32>(\nmb.linear.x * q.x + mb.linear.y * q.y,\nmb.linear.z * q.x + mb.linear.w * q.y,\n);\nlet max_r = mb.bounds_meta.z;\nlet raw_len = length(v);\nlet clamped_len = min(raw_len, max_r);\nif (raw_len > max_r && raw_len > 1e-6) {\nv = v * (max_r / raw_len);\n}\nlet scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;\nlet span = select(i.rect.zw, i.uv.zw, scaled);\nlet additive = i.params.x == 1.0;\nvar color = vec4<f32>(0.0);\nif (clamped_len < 0.25) {\nvar p = screen - i.rect.xy;\nif (scaled) {\np = p * span / i.rect.zw;\n}\ncolor = mb_sample(p, span, additive);\n} else {\nlet count = clamp(u32(ceil(clamped_len)), 3u, 64u);\nlet smooth_win = mb.bounds_meta.w > 0.5;\nlet inv_n = 1.0 / f32(count);\nvar acc = vec4<f32>(0.0);\nvar wsum = 0.0;\nfor (var k = 0u; k < 64u; k = k + 1u) {\nif (k >= count) { break; }\nlet t = (f32(k) + 0.5) * inv_n - 0.5;\nlet sample_screen = screen - t * v;\nvar p = sample_screen - i.rect.xy;\nif (scaled) {\np = p * span / i.rect.zw;\n}\nlet s = mb_sample(p, span, additive);\nlet w = select(1.0, 0.5 * (1.0 + cos(6.2831853 * t)), smooth_win);\nacc = acc + s * w;\nwsum = wsum + w;\n}\ncolor = acc / max(wsum, 1e-4);\n}\nreturn color * mask_a;\n}";
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_VS_DXBC: [u8; 1080] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.vs.dxbc"));
+#[allow(unused_macros)]
+macro_rules! dxbc_static { ($name:ident, $bytes:expr) => { static $name: [u8; $bytes.len()] = *$bytes; }; }
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_FS0_DXBC: [u8; 2764] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs0.dxbc"));
+dxbc_static!(LAYER_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_FS1_DXBC: [u8; 6612] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs1.dxbc"));
+dxbc_static!(LAYER_BLUR_FS0_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs0.dxbc")));
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_FS2_DXBC: [u8; 2128] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs2.dxbc"));
+dxbc_static!(LAYER_BLUR_FS1_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs1.dxbc")));
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_FS3_DXBC: [u8; 2148] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs3.dxbc"));
+dxbc_static!(LAYER_BLUR_FS2_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs2.dxbc")));
 #[cfg(target_os = "windows")]
-static LAYER_BLUR_FS4_DXBC: [u8; 1672] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs4.dxbc"));
+dxbc_static!(LAYER_BLUR_FS3_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs3.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_BLUR_VS_DXBC: [u8; 1148] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.vs.dxbc"));
+dxbc_static!(LAYER_BLUR_FS4_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs4.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_BLUR_FS_DOWN_DXBC: [u8; 4196] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_down.dxbc"));
+dxbc_static!(BACKDROP_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_BLUR_FS_UP_DXBC: [u8; 3448] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_up.dxbc"));
+dxbc_static!(BACKDROP_BLUR_FS_DOWN_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_down.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_COMPOSITE_VS_DXBC: [u8; 3028] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.vs.dxbc"));
+dxbc_static!(BACKDROP_BLUR_FS_UP_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_up.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_COMPOSITE_FS_DXBC: [u8; 14812] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.fs.dxbc"));
+dxbc_static!(BACKDROP_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.vs.dxbc")));
+#[cfg(target_os = "windows")]
+dxbc_static!(BACKDROP_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = &LAYER_BLUR_VS_DXBC;
 #[cfg(target_os = "windows")]
@@ -95,9 +98,9 @@ pub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [&BACKDROP_BLUR_VS_DXBC,
 #[cfg(target_os = "windows")]
 pub(crate) const BACKDROP_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BACKDROP_COMPOSITE_VS_DXBC, &BACKDROP_COMPOSITE_FS_DXBC];
 #[cfg(target_os = "windows")]
-static BLUR_ATLAS_VS_DXBC: [u8; 1852] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.vs.dxbc"));
+dxbc_static!(BLUR_ATLAS_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static BLUR_ATLAS_FS_DXBC: [u8; 37088] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.fs.dxbc"));
+dxbc_static!(BLUR_ATLAS_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_DXBC_BYTES: [&[u8]; 2] = [&BLUR_ATLAS_VS_DXBC, &BLUR_ATLAS_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -107,9 +110,9 @@ pub(crate) const BLUR_ATLAS_VS_BLAKE3: &str = "b03404c0b08b6bef7bf768e8987569aef
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_FS_BLAKE3: &str = "5dca0c12f471816a11e47c3db27af35904faa845ce22e4aff64a3760a38122c2";
 #[cfg(target_os = "windows")]
-static BLUR_ATLAS_COMPOSITE_VS_DXBC: [u8; 3228] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.vs.dxbc"));
+dxbc_static!(BLUR_ATLAS_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static BLUR_ATLAS_COMPOSITE_FS_DXBC: [u8; 101344] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.fs.dxbc"));
+dxbc_static!(BLUR_ATLAS_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BLUR_ATLAS_COMPOSITE_VS_DXBC, &BLUR_ATLAS_COMPOSITE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -119,9 +122,9 @@ pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = "651d0c55bcca40061090a67
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = "678ee87b0b804fb1ac6b3d976638a677fafbb789c03bf827bda9a91549d4050e";
 #[cfg(target_os = "windows")]
-static BACKDROP_FILTER_COMPOSITE_VS_DXBC: [u8; 3028] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.vs.dxbc"));
+dxbc_static!(BACKDROP_FILTER_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static BACKDROP_FILTER_COMPOSITE_FS_DXBC: [u8; 16600] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.fs.dxbc"));
+dxbc_static!(BACKDROP_FILTER_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const BACKDROP_FILTER_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BACKDROP_FILTER_COMPOSITE_VS_DXBC, &BACKDROP_FILTER_COMPOSITE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -129,9 +132,9 @@ pub(crate) const BACKDROP_FILTER_COMPOSITE_VS_BLAKE3: &str = "085e375ecd3defc7d7
 #[cfg(target_os = "windows")]
 pub(crate) const BACKDROP_FILTER_COMPOSITE_FS_BLAKE3: &str = "f4b1d905f8d7cec95eda1c708cf3345715c94ee805f2a261aa1656fdda1acd21";
 #[cfg(target_os = "windows")]
-static AFFINE_VS_DXBC: [u8; 3060] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.vs.dxbc"));
+dxbc_static!(AFFINE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static AFFINE_FS_DXBC: [u8; 15992] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.fs.dxbc"));
+dxbc_static!(AFFINE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const AFFINE_DXBC_BYTES: [&[u8]; 2] = [&AFFINE_VS_DXBC, &AFFINE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -139,9 +142,9 @@ pub(crate) const AFFINE_VS_BLAKE3: &str = "873dd924ba169e6a4cdfbecbc0e86789c6bc8
 #[cfg(target_os = "windows")]
 pub(crate) const AFFINE_FS_BLAKE3: &str = "737dfda20d46e0b4ae570868bd3c40c9c0e41a4e1101dba3d0790b1458e4581d";
 #[cfg(target_os = "windows")]
-static LAYER_MASK_VS_DXBC: [u8; 2596] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.vs.dxbc"));
+dxbc_static!(LAYER_MASK_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static LAYER_MASK_FS_DXBC: [u8; 15848] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.fs.dxbc"));
+dxbc_static!(LAYER_MASK_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const LAYER_MASK_DXBC_BYTES: [&[u8]; 2] = [&LAYER_MASK_VS_DXBC, &LAYER_MASK_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -149,9 +152,9 @@ pub(crate) const LAYER_MASK_VS_BLAKE3: &str = "9ebd849eb9d8be5da0780726eb7d584a2
 #[cfg(target_os = "windows")]
 pub(crate) const LAYER_MASK_FS_BLAKE3: &str = "701ba0dc292cdac854338304cd47b7d6e39ab75f885013ffe6f650e69ca1ef37";
 #[cfg(target_os = "windows")]
-static SCROLL_FADE_BLUR_PASS1_VS_DXBC: [u8; 1080] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc"));
+dxbc_static!(SCROLL_FADE_BLUR_PASS1_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static SCROLL_FADE_BLUR_PASS1_FS_DXBC: [u8; 3508] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc"));
+dxbc_static!(SCROLL_FADE_BLUR_PASS1_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const SCROLL_FADE_BLUR_PASS1_DXBC_BYTES: [&[u8]; 2] = [&SCROLL_FADE_BLUR_PASS1_VS_DXBC, &SCROLL_FADE_BLUR_PASS1_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -159,9 +162,9 @@ pub(crate) const SCROLL_FADE_BLUR_PASS1_VS_BLAKE3: &str = "d8f57b79793d55924378e
 #[cfg(target_os = "windows")]
 pub(crate) const SCROLL_FADE_BLUR_PASS1_FS_BLAKE3: &str = "12851856eaaa0e2fd09d85728228c9106b2d84f769979ca66fe44c13e9e52bd2";
 #[cfg(target_os = "windows")]
-static SCROLL_FADE_BLUR_COMPOSITE_VS_DXBC: [u8; 2188] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.vs.dxbc"));
+dxbc_static!(SCROLL_FADE_BLUR_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static SCROLL_FADE_BLUR_COMPOSITE_FS_DXBC: [u8; 14844] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.fs.dxbc"));
+dxbc_static!(SCROLL_FADE_BLUR_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&SCROLL_FADE_BLUR_COMPOSITE_VS_DXBC, &SCROLL_FADE_BLUR_COMPOSITE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -169,9 +172,9 @@ pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3: &str = "a1c8167910e14786e
 #[cfg(target_os = "windows")]
 pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3: &str = "598499db64d3e8ddbd07601e25116b9f7cdea03c8263939af0d51de0b884f5b1";
 #[cfg(target_os = "windows")]
-static DROP_SHADOW_ALPHA_BLUR_VS_DXBC: [u8; 1080] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.vs.dxbc"));
+dxbc_static!(DROP_SHADOW_ALPHA_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static DROP_SHADOW_ALPHA_BLUR_FS_DXBC: [u8; 12552] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.fs.dxbc"));
+dxbc_static!(DROP_SHADOW_ALPHA_BLUR_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES: [&[u8]; 2] = [&DROP_SHADOW_ALPHA_BLUR_VS_DXBC, &DROP_SHADOW_ALPHA_BLUR_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -179,9 +182,9 @@ pub(crate) const DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3: &str = "d8f57b79793d55924378e
 #[cfg(target_os = "windows")]
 pub(crate) const DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3: &str = "9e38a2be855a4d0eb2c0ee2e5d6e01f2fa87d794b17ba2db09ecc419ea62d85e";
 #[cfg(target_os = "windows")]
-static DROP_SHADOW_COMPOSITE_VS_DXBC: [u8; 3332] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.vs.dxbc"));
+dxbc_static!(DROP_SHADOW_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static DROP_SHADOW_COMPOSITE_FS_DXBC: [u8; 23960] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.fs.dxbc"));
+dxbc_static!(DROP_SHADOW_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const DROP_SHADOW_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&DROP_SHADOW_COMPOSITE_VS_DXBC, &DROP_SHADOW_COMPOSITE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -189,9 +192,9 @@ pub(crate) const DROP_SHADOW_COMPOSITE_VS_BLAKE3: &str = "3c921be0f164fa2f3d6ba1
 #[cfg(target_os = "windows")]
 pub(crate) const DROP_SHADOW_COMPOSITE_FS_BLAKE3: &str = "9b83af62b6475c2412bd0b1af35451772c3e4f68b49964167ac2e3bb2131cd3a";
 #[cfg(target_os = "windows")]
-static CUTOUT_VS_DXBC: [u8; 3576] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.vs.dxbc"));
+dxbc_static!(CUTOUT_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static CUTOUT_FS_DXBC: [u8; 56588] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.fs.dxbc"));
+dxbc_static!(CUTOUT_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const CUTOUT_DXBC_BYTES: [&[u8]; 2] = [&CUTOUT_VS_DXBC, &CUTOUT_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -199,9 +202,9 @@ pub(crate) const CUTOUT_VS_BLAKE3: &str = "ac85c578a9694a41cc1a71697575a1d07ce32
 #[cfg(target_os = "windows")]
 pub(crate) const CUTOUT_FS_BLAKE3: &str = "d0471faf0e413c515594e6c066546f08d674b298cf2d875500fdc967ea86e9ba";
 #[cfg(target_os = "windows")]
-static MOTION_BLUR_VS_DXBC: [u8; 2892] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.vs.dxbc"));
+dxbc_static!(MOTION_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static MOTION_BLUR_FS_DXBC: [u8; 18524] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.fs.dxbc"));
+dxbc_static!(MOTION_BLUR_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const MOTION_BLUR_DXBC_BYTES: [&[u8]; 2] = [&MOTION_BLUR_VS_DXBC, &MOTION_BLUR_FS_DXBC];
 #[cfg(target_os = "windows")]

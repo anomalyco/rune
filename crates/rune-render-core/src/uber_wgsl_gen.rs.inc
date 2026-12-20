@@ -149,15 +149,18 @@ pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(co
 #[cfg(target_os = "windows")]
 pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = ["1548631eb304e885274397b2603d2ee870472eb23f851f84cb5742f9f8b4b465", "8e061f68107fdd2dcece57e3973e90b8811dc604e871f94a488fd2a7f167b5f6", "3a93940b6f5f2dc889caf3fc4935f3b5975d562de37ae54387de3a1ea2cb320c", "97b40006e61e6b5e41478670616005286b6bfed4ac8433aeaae191ad5e7fdea0", "2ca0fc7e62da4a70024182720aa2ab2441f29da2477d0191d5d34b17fcc3c985", "ee6aa54d14751aed4716aa1e3d0d82516603245d8db07e4a3957dbcbdf49e530", "4dec68615cfbd8b55232e17497a58809416d451a446d3820acfcf8e40e9d3840"];
 #[cfg(target_os = "windows")]
-static ALPHA_VS_DXBC: [u8; 976] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.vs.dxbc"));
+#[allow(unused_macros)]
+macro_rules! dxbc_static { ($name:ident, $bytes:expr) => { static $name: [u8; $bytes.len()] = *$bytes; }; }
 #[cfg(target_os = "windows")]
-static ALPHA_FS_DXBC: [u8; 768] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.fs.dxbc"));
+dxbc_static!(ALPHA_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.vs.dxbc")));
+#[cfg(target_os = "windows")]
+dxbc_static!(ALPHA_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [&ALPHA_VS_DXBC, &ALPHA_FS_DXBC];
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_VS_DXBC: [u8; 5056] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.vs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_FS_DXBC: [u8; 26344] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.fs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_VS_DXBC, &GLYPH_COMPACT_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -167,9 +170,9 @@ pub(crate) const GLYPH_COMPACT_VS_BLAKE3: &str = "ac921b745501247a13a6c14d9720da
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_FS_BLAKE3: &str = "dd92a1aeeb4a202b8b3707473fb885606a7b23dfc1b59c2239046ba4b4245a4f";
 #[cfg(target_os = "windows")]
-static RECT_OPAQUE_VS_DXBC: [u8; 3664] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.vs.dxbc"));
+dxbc_static!(RECT_OPAQUE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static RECT_OPAQUE_FS_DXBC: [u8; 524] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.fs.dxbc"));
+dxbc_static!(RECT_OPAQUE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_OPAQUE_DXBC_BYTES: [&[u8]; 2] = [&RECT_OPAQUE_VS_DXBC, &RECT_OPAQUE_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -179,9 +182,9 @@ pub(crate) const RECT_OPAQUE_VS_BLAKE3: &str = "f023f69750afb77163c849022e5de2a1
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_OPAQUE_FS_BLAKE3: &str = "ed5228e726268c0b6e4e76b6f863690620475a2bc432c43643d5d53e3259f368";
 #[cfg(target_os = "windows")]
-static RECT_FAST_VS_DXBC: [u8; 4868] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.vs.dxbc"));
+dxbc_static!(RECT_FAST_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static RECT_FAST_FS_DXBC: [u8; 3316] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.fs.dxbc"));
+dxbc_static!(RECT_FAST_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_FAST_DXBC_BYTES: [&[u8]; 2] = [&RECT_FAST_VS_DXBC, &RECT_FAST_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -191,9 +194,9 @@ pub(crate) const RECT_FAST_VS_BLAKE3: &str = "88af5221e3eafce398186434b3274027e2
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_FAST_FS_BLAKE3: &str = "fd31067196c4af23e64c96a84d7e3b4b612aebb99f6956ce1cdf2a6cc5cc6f39";
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_LCD_VS_DXBC: [u8; 5056] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.vs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_LCD_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_LCD_FS_DXBC: [u8; 26844] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.fs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_LCD_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_LCD_VS_DXBC, &GLYPH_COMPACT_LCD_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -203,9 +206,9 @@ pub(crate) const GLYPH_COMPACT_LCD_VS_BLAKE3: &str = "ac921b745501247a13a6c14d97
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_FS_BLAKE3: &str = "f416836a2baa676bb597b0e8d65a2100f1f1cc0c832eabd9603a399b48f5b0fd";
 #[cfg(target_os = "windows")]
-static GLYPH_LCD_ATLAS_VS_DXBC: [u8; 4752] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.vs.dxbc"));
+dxbc_static!(GLYPH_LCD_ATLAS_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static GLYPH_LCD_ATLAS_FS_DXBC: [u8; 26844] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.fs.dxbc"));
+dxbc_static!(GLYPH_LCD_ATLAS_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_LCD_ATLAS_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_LCD_ATLAS_VS_DXBC, &GLYPH_LCD_ATLAS_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -215,9 +218,9 @@ pub(crate) const GLYPH_LCD_ATLAS_VS_BLAKE3: &str = "ce20ad54f23e939de43c7c954af8
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_LCD_ATLAS_FS_BLAKE3: &str = "f416836a2baa676bb597b0e8d65a2100f1f1cc0c832eabd9603a399b48f5b0fd";
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_UNFADED_VS_DXBC: [u8; 4372] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.vs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_UNFADED_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_UNFADED_FS_DXBC: [u8; 2200] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.fs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_UNFADED_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_UNFADED_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_UNFADED_VS_DXBC, &GLYPH_COMPACT_UNFADED_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -227,9 +230,9 @@ pub(crate) const GLYPH_COMPACT_UNFADED_VS_BLAKE3: &str = "d62539dfc3b4e985a1663f
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_UNFADED_FS_BLAKE3: &str = "583efc0c09ea31f5cfb3270497a3a2170b0610e3309977386605e09ed8708b7e";
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_LCD_UNFADED_VS_DXBC: [u8; 4372] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_LCD_UNFADED_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_LCD_UNFADED_FS_DXBC: [u8; 2336] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_LCD_UNFADED_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_LCD_UNFADED_VS_DXBC, &GLYPH_COMPACT_LCD_UNFADED_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -239,9 +242,9 @@ pub(crate) const GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3: &str = "d62539dfc3b4e985a1
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3: &str = "f73414e79ad0a55e91dbf0714548085622a708a426a8afd7bcde7f51f4d71df3";
 #[cfg(target_os = "windows")]
-static IMAGE_FAST_VS_DXBC: [u8; 6052] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.vs.dxbc"));
+dxbc_static!(IMAGE_FAST_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.vs.dxbc")));
 #[cfg(target_os = "windows")]
-static IMAGE_FAST_FS_DXBC: [u8; 10016] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.fs.dxbc"));
+dxbc_static!(IMAGE_FAST_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const IMAGE_FAST_DXBC_BYTES: [&[u8]; 2] = [&IMAGE_FAST_VS_DXBC, &IMAGE_FAST_FS_DXBC];
 #[cfg(target_os = "windows")]
@@ -251,7 +254,7 @@ pub(crate) const IMAGE_FAST_VS_BLAKE3: &str = "b7b7fde1d0f3e037deb53bb8b4bb67c6e
 #[cfg(target_os = "windows")]
 pub(crate) const IMAGE_FAST_FS_BLAKE3: &str = "6338d568eecdba417aba5be07d913856ecd30e2ead0c832373b7fb85efe57b6f";
 #[cfg(target_os = "windows")]
-static GLYPH_COMPACT_LCD_GRAY_FS_DXBC: [u8; 26408] = *include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc"));
+dxbc_static!(GLYPH_COMPACT_LCD_GRAY_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc")));
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = &GLYPH_COMPACT_LCD_GRAY_FS_DXBC;
 #[cfg(target_os = "windows")]

@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use rune_render_core::precompiled_check::{
-    StaleReport, abi_matches, blake3_hex, expected_abi_for, extract_const, opt_blob,
-    opt_presence_expr, push_dxbc_static, read_lf, recorded_in,
+    DXBC_STATIC_MACRO, StaleReport, abi_matches, blake3_hex, expected_abi_for, extract_const,
+    opt_blob, opt_presence_expr, push_dxbc_static, read_lf, recorded_in,
 };
 
 /// Normalized LF FX WGSL sources embedded by `fx_wgsl_gen.rs.inc`.
@@ -44,6 +44,7 @@ pub(crate) fn check_dxbc_fx(
     let fx_pass_hashes = read_lf(fx_root, "src/uber/fx_pass_dxbc_hash.rs", on_path);
 
     // 1. Standalone FX passes: LAYER_BLUR, BACKDROP_BLUR, BACKDROP_COMPOSITE.
+    decls.push_str(DXBC_STATIC_MACRO);
     let layer_blur_h = blake3_hex(fx_wgsl.layer_blur.as_bytes());
     let backdrop_blur_h = blake3_hex(fx_wgsl.backdrop_blur.as_bytes());
     let backdrop_comp_h = blake3_hex(format!("{clip_wgsl}\n{}", fx_wgsl.backdrop_composite).as_bytes());
@@ -53,7 +54,7 @@ pub(crate) fn check_dxbc_fx(
         for &(static_name, blob) in blobs {
             let (ok, expr) = opt_presence_expr(fx_root, blob, on_path);
             all_present &= ok;
-            push_dxbc_static(&mut decls, fx_root, blob, static_name, &expr);
+            push_dxbc_static(&mut decls, static_name, &expr);
         }
         if !all_present || recorded_in(&fx_pass_hashes, const_name) != wgsl_hash {
             stale_fx_standalone.push(name);
@@ -100,10 +101,8 @@ pub(crate) fn check_dxbc_fx(
     ];
     let mut stale_fx_paired = Vec::new();
     for (stem, ident, wgsl_hash, shared_abi) in &paired_specs {
-        let vs_rel = format!("shaders/dxbc/{stem}.vs.dxbc");
-        let fs_rel = format!("shaders/dxbc/{stem}.fs.dxbc");
-        let (vs_hash, vs_bytes) = opt_blob(fx_root, &vs_rel, on_path);
-        let (fs_hash, fs_bytes) = opt_blob(fx_root, &fs_rel, on_path);
+        let (vs_hash, vs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
+        let (fs_hash, fs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
         if vs_hash.is_empty()
             || fs_hash.is_empty()
             || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
@@ -113,8 +112,8 @@ pub(crate) fn check_dxbc_fx(
         {
             stale_fx_paired.push(*stem);
         }
-        push_dxbc_static(&mut decls, fx_root, &vs_rel, &format!("{ident}_VS_DXBC"), &vs_bytes);
-        push_dxbc_static(&mut decls, fx_root, &fs_rel, &format!("{ident}_FS_DXBC"), &fs_bytes);
+        push_dxbc_static(&mut decls, &format!("{ident}_VS_DXBC"), &vs_bytes);
+        push_dxbc_static(&mut decls, &format!("{ident}_FS_DXBC"), &fs_bytes);
         decls.push_str(&format!(
             "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_WGSL_BLAKE3: &str = \"{wgsl_hash}\";\n\
@@ -151,10 +150,8 @@ pub(crate) fn check_dxbc_fx(
     ];
     let mut stale_inline = Vec::new();
     for (stem, ident, wgsl_hash, shared_abi) in &inline_specs {
-        let vs_rel = format!("shaders/dxbc/{stem}.vs.dxbc");
-        let fs_rel = format!("shaders/dxbc/{stem}.fs.dxbc");
-        let (vs_hash, vs_bytes) = opt_blob(fx_root, &vs_rel, on_path);
-        let (fs_hash, fs_bytes) = opt_blob(fx_root, &fs_rel, on_path);
+        let (vs_hash, vs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
+        let (fs_hash, fs_bytes) = opt_blob(fx_root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
         if vs_hash.is_empty()
             || fs_hash.is_empty()
             || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
@@ -164,8 +161,8 @@ pub(crate) fn check_dxbc_fx(
         {
             stale_inline.push(*stem);
         }
-        push_dxbc_static(&mut decls, fx_root, &vs_rel, &format!("{ident}_VS_DXBC"), &vs_bytes);
-        push_dxbc_static(&mut decls, fx_root, &fs_rel, &format!("{ident}_FS_DXBC"), &fs_bytes);
+        push_dxbc_static(&mut decls, &format!("{ident}_VS_DXBC"), &vs_bytes);
+        push_dxbc_static(&mut decls, &format!("{ident}_FS_DXBC"), &fs_bytes);
         decls.push_str(&format!(
             "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
              #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
