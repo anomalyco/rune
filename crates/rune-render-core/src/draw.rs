@@ -335,7 +335,7 @@ impl Renderer {
             && origin[1].is_finite()
             && origin[0].fract() == 0.0
             && origin[1].fract() == 0.0;
-        let shadow_all = self.uploads.shadow_instances();
+        let shadow_all = self.uploads.effective_shadow_instances();
         let pinned = self.pinned.as_deref().and_then(|p| {
             let mut ready = pinned_mask(p);
             if !opaque_safe || (sp_blocks.0 && shadow_all.is_none()) {

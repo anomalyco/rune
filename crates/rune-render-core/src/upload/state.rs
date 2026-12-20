@@ -128,6 +128,10 @@ pub struct Uploads {
     pub lists: Vec<Instance>,
     /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
     pub promoted: Vec<Instance>,
+    /// Same-length flattened view, sorted `(begin, end)` scopes, and active flag for FX-free/FlatCore layers.
+    pub(crate) flat_layers: Vec<Instance>,
+    pub(crate) flat_layer_scopes: Vec<(u32, u32)>,
+    pub(crate) flat_layers_active: bool,
     /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Sorted disjoint root instance ranges skipped from wide GPU uploads when `CompactGlyphGpu`
@@ -226,6 +230,9 @@ impl Default for Uploads {
             atlas_rect: Vec::new(),
             lists: Vec::new(),
             promoted: Vec::new(),
+            flat_layers: Vec::new(),
+            flat_layer_scopes: Vec::new(),
+            flat_layers_active: false,
             dirty_spans: Vec::new(),
             orphaned_wide_skipped: Vec::new(),
             occlusion: occlude::Occlusion::default(),
@@ -288,8 +295,9 @@ impl Uploads {
 
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub fn forget_instances(&mut self) {
-        let had = self.baseline.heap_bytes() > 0;
+        let had = self.baseline.heap_bytes() > 0 || self.flat_layers_heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.clear_flat_layers();
         self.block_flags.clear();
         self.bulk_dirty.reset();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
@@ -334,8 +342,9 @@ impl Uploads {
     }
 
     pub(crate) fn clear_flat_baseline_for_chunks(&mut self) {
-        let had = self.baseline.heap_bytes() > 0;
+        let had = self.baseline.heap_bytes() > 0 || self.flat_layers_heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.clear_flat_layers();
         self.block_flags.clear();
         self.bulk_dirty.reset();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
@@ -394,12 +403,13 @@ impl Uploads {
         self.reset_shadow_hysteresis();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
-        let prev = self.baseline.heap_bytes();
+        let prev = self.baseline.heap_bytes() + self.flat_layers_heap_bytes();
         self.baseline.demote_to_hashes();
+        self.flat_layers = Vec::new();
         self.block_flags.clear();
         self.bulk_dirty.reset();
         self.invalidate_run_bounds();
-        if self.baseline.heap_bytes() != prev {
+        if self.baseline.heap_bytes() + self.flat_layers_heap_bytes() != prev {
             self.sync_gauge();
         }
     }
@@ -407,6 +417,23 @@ impl Uploads {
     #[inline]
     pub fn shadow_instances(&self) -> Option<&[Instance]> {
         self.baseline.shadow_instances()
+    }
+
+    #[inline]
+    pub(crate) fn effective_shadow_instances(&self) -> Option<&[Instance]> {
+        if !self.flat_layers_active { return self.shadow_instances(); }
+        (self.flat_layers.len() == self.baseline.shadow_instances()?.len()).then_some(self.flat_layers.as_slice())
+    }
+
+    #[inline]
+    fn flat_layers_heap_bytes(&self) -> usize {
+        self.flat_layers.capacity() * std::mem::size_of::<Instance>()
+            + self.flat_layer_scopes.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    #[inline]
+    fn clear_flat_layers(&mut self) {
+        self.flat_layers = Vec::new(); self.flat_layer_scopes = Vec::new(); self.flat_layers_active = false;
     }
 
     #[inline]
@@ -461,6 +488,7 @@ impl Uploads {
                 + self.block_flags.capacity()
                 + self.next_patched.capacity() * std::mem::size_of::<u32>()
                 + usize::from(self.spatial.is_some()) * std::mem::size_of::<SpatialUploadState>()
+                + self.flat_layers_heap_bytes()
                 + self.chunks.as_deref().map_or(0, |c| std::mem::size_of::<chunks::ChunkArena>() + c.heap_bytes());
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
@@ -471,6 +499,7 @@ impl Uploads {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
         self.promoted = Vec::new();
+        self.clear_flat_layers();
         self.dirty_spans = Vec::new();
         self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
@@ -497,6 +526,11 @@ impl Uploads {
             }
         }
         self.promoted = Vec::new();
+        if !self.flat_layers_active {
+            self.clear_flat_layers();
+        } else if !matches!(self.baseline, Baseline::Shadow { .. }) {
+            self.flat_layers = Vec::new();
+        }
         self.dirty_spans = Vec::new();
         if self.orphaned_wide_skipped.is_empty() {
             self.orphaned_wide_skipped = Vec::new();
