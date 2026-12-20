@@ -27,7 +27,7 @@ pub use rune_gpu::win_com::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
 };
 pub use d3d11::D3d11FrameBridge;
-pub use device::adapter_luid;
+pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
 #[doc(hidden)]
 pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
 pub(crate) use device::{note_adapter, release_decoded, release_removed_device};
