@@ -216,6 +216,14 @@ fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
     rune::runtime_slot(CodeMetricCaches::default, Some(rest_code_caches))
 }
 
+/// Returns `post` when `font_epoch()` stayed unchanged or completed cold global initialization
+/// (`0 -> 1` in `measure_scope::ensure_fonts` before first shaping); returns `None` otherwise so
+/// caches never store metrics computed across a mid-pass font change.
+#[inline]
+fn settled_font_epoch(pre: u64, post: u64) -> Option<u64> {
+    (post == pre || (pre == 0 && post == 1)).then_some(post)
+}
+
 /// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, font_epoch)`,
 /// scoped per runtime and sourced from `TextSystem::ascii_line` (no global mutex on hit).
 fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
@@ -226,11 +234,15 @@ fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
+    let Some(store_epoch) = settled_font_epoch(epoch, rune::text::font_epoch()) else {
+        return m;
+    };
+    let store_key = if store_epoch == epoch { key } else { hash_of((font, store_epoch)) };
     let mut guard = slot.borrow_mut();
     if guard.ascii.len() >= 64 {
         guard.ascii.clear();
     }
-    guard.ascii.insert(key, m);
+    guard.ascii.insert(store_key, m);
     m
 }
 
@@ -412,24 +424,33 @@ pub(in crate::markdown) fn code_overflows_at(
         if !growing && digest.is_none() && let Some(v) = cached_hit(&make_key()) { return v; }
         let delta = &code[slot.settled_nl_len..];
         let (hit_nl, overflows) = scan_overflow_slice(delta, font, avail, ctx.2);
-        let rel = hit_nl.unwrap_or_else(|| delta.rfind('\n').map_or(0, |i| i + 1));
-        slot.extend_to(bytes, slot.settled_nl_len + rel, hit_nl.is_some());
-        let mut g = caches.borrow_mut();
-        g.stream_overflow.upsert(slot, true);
-        if !growing { g.overflow.insert(make_key(), overflows); }
+        if rune::text::font_epoch() == ctx.2 {
+            let rel = hit_nl.unwrap_or_else(|| delta.rfind('\n').map_or(0, |i| i + 1));
+            slot.extend_to(bytes, slot.settled_nl_len + rel, hit_nl.is_some());
+            let mut g = caches.borrow_mut();
+            g.stream_overflow.upsert(slot, true);
+            if !growing { g.overflow.insert(make_key(), overflows); }
+        }
         return overflows;
     }
     let key = make_key();
     if digest.is_none() && let Some(v) = cached_hit(&key) { return v; }
     let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, ctx.2);
+    let Some(store_epoch) = settled_font_epoch(ctx.2, rune::text::font_epoch()) else {
+        return overflows;
+    };
     let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
     let mut g = caches.borrow_mut();
     if settled_nl > 0 {
-        let mut slot = StreamOverflowSlot { ctx, stream, ..StreamOverflowSlot::default() };
+        let mut slot = StreamOverflowSlot {
+            ctx: (ctx.0, ctx.1, store_epoch),
+            stream,
+            ..StreamOverflowSlot::default()
+        };
         slot.extend_to(bytes, settled_nl, hit_nl.is_some());
         g.stream_overflow.upsert(slot, false);
     }
-    g.overflow.insert(key, overflows);
+    g.overflow.insert(OverflowKey { epoch: store_epoch, ..key }, overflows);
     overflows
 }
 
