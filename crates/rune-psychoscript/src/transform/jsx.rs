@@ -16,33 +16,26 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
 use super::Collector;
-use super::text::{apply_edits, is_ident_continue, is_ident_start, js_string_literal, str_lit};
+use super::text::{apply_edits_into, is_ident_continue, is_ident_start, js_string_literal, str_lit};
 
 impl Collector<'_> {
-    /// Lowers a single JS/TS/JSX expression into a standalone source string while preserving its
-    /// internal line breaks and running all TypeScript erasure and nested JSX lowering inside it.
-    fn lower_expression(&mut self, expr: &Expression<'_>) -> String {
+    /// Streams a single JS/TS/JSX expression into `out` while preserving its internal line breaks
+    /// and running all TypeScript erasure and nested JSX lowering inside it.
+    fn lower_expression_into(&mut self, expr: &Expression<'_>, out: &mut String) {
         let span = expr.span();
         let base = span.start as usize;
         let end = span.end as usize;
-        let saved = std::mem::take(&mut self.edits);
+        let mark = self.edits.len();
+        // `Collector` only appends to `self.edits` during traversal, so nested JSX expressions
+        // strictly push, apply, and truncate above `mark` in LIFO order without touching `..mark`.
         self.visit_expression(expr);
-        let mut local = std::mem::replace(&mut self.edits, saved);
         let slice = &self.source[base..end];
-        if local.is_empty() {
-            return slice.to_owned();
+        if self.edits.len() == mark {
+            out.push_str(slice);
+            return;
         }
-        for edit in &mut local {
-            debug_assert!(
-                edit.start >= base && edit.end <= end,
-                "expression edit {}..{} outside {base}..{end}",
-                edit.start,
-                edit.end,
-            );
-            edit.start -= base;
-            edit.end -= base;
-        }
-        apply_edits(slice, local)
+        apply_edits_into(slice, base, &mut self.edits[mark..], out);
+        self.edits.truncate(mark);
     }
 }
 
@@ -114,27 +107,34 @@ impl<'c, 's> Emitter<'c, 's> {
         let wrap_parens = matches!(expr, Expression::SequenceExpression(_));
         let span = expr.span();
         self.sync_line(span.start as usize);
-        let lowered = self.collector.lower_expression(expr);
-        let lowered_nl = lowered.bytes().filter(|&b| b == b'\n').count();
+        if wrap_parens {
+            self.out.push('(');
+        }
+        #[cfg(debug_assertions)]
+        let out_start = self.out.len();
+        self.collector.lower_expression_into(expr, &mut self.out);
         let end = (span.end as usize).clamp(self.scanned_pos, self.collector.source.len());
         let orig_nl = self.collector.source[self.scanned_pos..end]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
-        debug_assert_eq!(
-            lowered_nl, orig_nl,
-            "lowered JSX expression changed line count"
-        );
+        #[cfg(debug_assertions)]
+        {
+            let lowered_nl = self.out[out_start..]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            debug_assert_eq!(
+                lowered_nl, orig_nl,
+                "lowered JSX expression changed line count"
+            );
+        }
+        if wrap_parens {
+            self.out.push(')');
+        }
         self.scanned_pos = end;
         self.scanned_newlines += orig_nl;
-        self.emitted_newlines += lowered_nl;
-        if wrap_parens {
-            self.out.push('(');
-            self.out.push_str(&lowered);
-            self.out.push(')');
-        } else {
-            self.out.push_str(&lowered);
-        }
+        self.emitted_newlines += orig_nl;
     }
 
     fn emit_element(&mut self, el: &JSXElement<'_>) {
