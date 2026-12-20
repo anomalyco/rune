@@ -499,25 +499,30 @@ mod macos {
     #[test]
     fn probe_cached_metal_device_memoizes_and_respects_unavailable() {
         use crate::platform::macos::surface::probe_cached_metal_device;
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let absent = AtomicU8::new(0);
-        let mut absent_probes = 0usize;
-        assert!(!probe_cached_metal_device(&absent, false, || { absent_probes += 1; false }));
-        assert_eq!(absent.load(Ordering::Acquire), 1);
-        assert!(!probe_cached_metal_device(&absent, false, || { absent_probes += 1; true }));
-        assert_eq!(absent_probes, 1);
+        let slot = AtomicBool::new(false);
+        let mut probes = 0usize;
+        // Absence is not cached so a newly attached GPU (e.g. an Intel Mac eGPU) is detected.
+        assert!(!probe_cached_metal_device(&slot, false, || { probes += 1; false }));
+        assert!(!slot.load(Ordering::Acquire));
+        assert_eq!(probes, 1);
 
-        let present = AtomicU8::new(0);
-        let mut present_probes = 0usize;
-        assert!(!probe_cached_metal_device(&present, true, || { present_probes += 1; true }));
-        assert_eq!(present.load(Ordering::Acquire), 0, "unavailable bypass leaves slot unknown");
-        assert_eq!(present_probes, 0);
-        assert!(probe_cached_metal_device(&present, false, || { present_probes += 1; true }));
-        assert_eq!(present.load(Ordering::Acquire), 2);
-        assert!(probe_cached_metal_device(&present, false, || { present_probes += 1; false }));
-        assert_eq!(present_probes, 1);
-        assert!(!probe_cached_metal_device(&present, true, || { present_probes += 1; true }));
-        assert_eq!(present_probes, 1);
+        // Unavailable bypass skips probing and leaves the slot unset.
+        assert!(!probe_cached_metal_device(&slot, true, || { probes += 1; true }));
+        assert!(!slot.load(Ordering::Acquire), "unavailable bypass leaves slot unset");
+        assert_eq!(probes, 1);
+
+        // Once a probe observes a device, the positive result is cached lock-free.
+        assert!(probe_cached_metal_device(&slot, false, || { probes += 1; true }));
+        assert!(slot.load(Ordering::Acquire));
+        assert_eq!(probes, 2);
+        assert!(probe_cached_metal_device(&slot, false, || { probes += 1; false }));
+        assert_eq!(probes, 2);
+
+        // Unavailable bypass returns false without re-probing or clearing the cached positive.
+        assert!(!probe_cached_metal_device(&slot, true, || { probes += 1; true }));
+        assert!(slot.load(Ordering::Acquire));
+        assert_eq!(probes, 2);
     }
 }
