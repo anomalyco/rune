@@ -1,11 +1,11 @@
-//! Whole-module relocation-aware identical code folding (ICF) before split partitioning.
+//! Whole-module relocation-aware safe identical code folding (`--icf=safe`) before splitting.
 //!
 //! Runs after [`crate::split::reloc::parse_wasm_module`] and before
-//! [`crate::split::graph::build_split_plan`] so duplicate monomorphizations fold once across the
-//! entire module (including across lazy split chunks) before bridge exports are synthesized.
-//! Address-taken functions keep distinct `Table(0)` slots via
-//! [`crate::split::reloc::LinkingMetadata::sym_table_slots`], preserving function-pointer
-//! inequality (`std::ptr::fn_addr_eq`) while sharing one canonical body.
+//! [`crate::split::graph::build_split_plan`] so duplicate non-address-taken monomorphizations fold
+//! once across the entire module (including across lazy split chunks) before bridge exports are
+//! synthesized. Every address-taken function (element segments, `TableIndex*` relocations, and
+//! `ref.func` targets) stays pinned, preserving `std::ptr::fn_addr_eq`, JS `table.get` `funcref`
+//! identity, orphan `Table(0)` placement, and `wasm-bindgen` closure-adapter shims.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::Hasher;
@@ -19,28 +19,22 @@ use wasmparser::{
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::SplitPoint;
-use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
+use crate::split::dense::{DenseBitSet, check_dense_index};
 use crate::split::graph::{
-    SlotMap, WBINDGEN_DESCRIBE_GENERIC_IMPORT, WBINDGEN_DESCRIBE_IMPORT,
-    WBINDGEN_PLACEHOLDER_MODULE,
+    WBINDGEN_DESCRIBE_GENERIC_IMPORT, WBINDGEN_DESCRIBE_IMPORT, WBINDGEN_PLACEHOLDER_MODULE,
 };
-use crate::split::reloc::{
-    BodyReloc, LinkingSymbol, ParsedElementKind, ParsedFuncBody, ParsedModule,
-};
+use crate::split::reloc::{BodyReloc, LinkingSymbol, ParsedFuncBody, ParsedModule};
 
 const MAX_ICF_PASSES: usize = 4;
 const SELF_FUNC_MARKER: u32 = u32::MAX;
 
-struct IcfCtx<'a> {
-    canon_types: Vec<u32>,
-    func_slots: DenseMap,
-    split_entries: &'a BTreeMap<u32, SplitPoint>,
-}
-
-/// Folds semantically identical non-pinned defined functions in place, recording per-symbol
-/// pre-ICF `Table(0)` slots and `(duplicate, canonical)` redirect pairs for the emitter.
+/// Folds semantically identical non-pinned defined functions in place and records
+/// `(duplicate, canonical)` redirect pairs in [`ParsedModule::icf_redirects`] for the emitter.
 pub(super) fn fold_identical_funcs(module: &mut ParsedModule) -> Result<(), CliError> {
-    if module.bodies.len() < 2 || module.bodies.len() != module.defined_func_types.len() {
+    if module.bodies.len() < 2
+        || module.bodies.len() != module.defined_func_types.len()
+        || has_table_ref_func_init(module)
+    {
         return Ok(());
     }
     let Some(total_funcs) = u32::try_from(module.bodies.len())
@@ -51,62 +45,41 @@ pub(super) fn fold_identical_funcs(module: &mut ParsedModule) -> Result<(), CliE
         return Ok(());
     };
     let split_entries = module.resolve_split_entries()?;
-    let (existing_slots, func_slots) = collect_pre_icf_slots(module, total_funcs)?;
-    let (pinned, main_roots) = collect_pinned(module, total_funcs, &split_entries, &existing_slots)?;
+    let (pinned, main_roots) = collect_pinned(module, total_funcs, &split_entries)?;
     let canon_types = intern_types(&module.types);
     let mut canon: Vec<u32> = (0..total_funcs).collect();
 
     let non_leaves = fold_leaves(module, &pinned, &canon_types, &mut canon);
-    let ctx = IcfCtx { canon_types, func_slots, split_entries: &split_entries };
     if non_leaves.len() >= 2 {
-        fold_non_leaves(module, &ctx, &non_leaves, &mut canon)?;
+        fold_non_leaves(module, &canon_types, &non_leaves, &mut canon)?;
     }
     compress_canon(&mut canon);
     if canon.iter().enumerate().any(|(idx, &c)| c as usize != idx) {
-        let func_slots = ctx.func_slots;
-        apply_folds(module, &canon, &func_slots, &main_roots, &split_entries);
+        apply_folds(module, &canon, &main_roots, &split_entries);
     }
     Ok(())
 }
 
-fn collect_pre_icf_slots(module: &ParsedModule, total_funcs: u32) -> Result<(SlotMap, DenseMap), CliError> {
-    let total = total_funcs as usize;
-    let elems: usize = module
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, ParsedElementKind::Active { table_index: 0, offset_const: Some(_) }))
-        .map(|e| e.funcs.len())
-        .sum();
-    let mut existing = SlotMap::new(elems.saturating_mul(2).saturating_add(4096));
-    for elem in &module.elements {
-        if let ParsedElementKind::Active { table_index: 0, offset_const: Some(base) } = elem.kind {
-            for (i, &func_idx) in elem.funcs.iter().enumerate() {
-                check_dense_index(func_idx, total, "element segment function")?;
-                let slot = u32::try_from(i)
-                    .ok()
-                    .and_then(|n| base.checked_add(n))
-                    .filter(|&s| s != u32::MAX)
-                    .ok_or_else(|| error_fmt(format_args!("active element segment slot overflow at base {base} + {i}")))?;
-                existing.insert(slot, func_idx);
+/// Returns `true` if any defined table carries an explicit `ref.func` (or undecodable) initializer.
+/// `emit.rs` copies table initializer expressions verbatim without remapping function indices, so
+/// folding earlier functions would shift the referenced index.
+fn has_table_ref_func_init(module: &ParsedModule) -> bool {
+    for tab in &module.defined_tables {
+        if let Some(init) = &tab.init_expr {
+            for op in OperatorsReader::new(BinaryReader::new(init, 0)) {
+                if matches!(op, Ok(Operator::RefFunc { .. }) | Err(_)) {
+                    return true;
+                }
             }
         }
     }
-    if existing.is_empty() {
-        return Ok((existing, DenseMap::new()));
-    }
-    let mut func_slots = DenseMap::with_capacity(total);
-    for (slot, func_idx) in existing.iter() {
-        let slot = checked_dense_value(slot as usize, "table slot")?;
-        if !func_slots.contains_key(func_idx) { func_slots.insert(func_idx, slot); }
-    }
-    Ok((existing, func_slots))
+    false
 }
 
 fn collect_pinned(
     module: &ParsedModule,
     total_funcs: u32,
     split_entries: &BTreeMap<u32, SplitPoint>,
-    existing_slots: &SlotMap,
 ) -> Result<(DenseBitSet, DenseBitSet), CliError> {
     let total = total_funcs as usize;
     let (mut pinned, mut main_roots) =
@@ -146,17 +119,17 @@ fn collect_pinned(
             pin_root(f, total, "global init function", split_entries, &mut pinned, &mut main_roots)?;
         }
     }
-    for tab in &module.defined_tables {
-        if let Some(init) = &tab.init_expr {
-            for op in OperatorsReader::new(BinaryReader::new(init, 0)) {
-                if let Ok(Operator::RefFunc { function_index }) = op && (function_index as usize) < total {
-                    pinned.insert(function_index);
-                }
-            }
+    // Pin every address-taken function in active, passive, and declarative element segments.
+    for elem in &module.elements {
+        for &f in &elem.funcs {
+            check_dense_index(f, total, "element segment function")?;
+            pinned.insert(f);
         }
     }
+    for &f in &module.edges.ref_funcs {
+        if (f as usize) < total { pinned.insert(f); }
+    }
 
-    let mut table_reloc_funcs = DenseBitSet::with_capacity_bits(total);
     let mut reloc_scratch = Vec::new();
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let f = module.num_imported_funcs + def_idx as u32;
@@ -183,50 +156,52 @@ fn collect_pinned(
         for reloc in &body.relocs {
             let ty = reloc.entry.ty;
             if is_table_index_reloc(ty) {
-                record_defined_func_sym(module, reloc.entry.index, total, &mut table_reloc_funcs);
+                record_defined_func_sym(module, reloc.entry.index, total, &mut pinned);
             } else if code_reloc_tag(ty).is_none() {
                 pinned.insert(f);
-                if matches!(ty, RelocationType::FunctionOffsetI32 | RelocationType::FunctionOffsetI64) {
+                if matches!(
+                    ty,
+                    RelocationType::FunctionOffsetI32
+                        | RelocationType::FunctionOffsetI64
+                        | RelocationType::TableIndexRelSleb
+                        | RelocationType::TableIndexRelSleb64
+                ) {
                     record_defined_func_sym(module, reloc.entry.index, total, &mut pinned);
                 }
-            } else if !markers.is_empty()
-                && matches!(ty, RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32)
-                && let Some(LinkingSymbol::Func { index, .. }) = module.linking.symbols.get(reloc.entry.index as usize)
-                && markers.contains(*index)
-            {
-                pinned.insert(f);
+            } else if matches!(ty, RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32) {
+                if ty == RelocationType::FunctionIndexLeb
+                    && reloc.body_offset > 0
+                    && reloc.body_offset < body.body_range.len()
+                    && module.raw[body.body_range.start + reloc.body_offset - 1] == 0xD2
+                {
+                    record_defined_func_sym(module, reloc.entry.index, total, &mut pinned);
+                }
+                if !markers.is_empty()
+                    && let Some(LinkingSymbol::Func { index, .. }) =
+                        module.linking.symbols.get(reloc.entry.index as usize)
+                    && markers.contains(*index)
+                {
+                    pinned.insert(f);
+                }
             }
         }
     }
     for seg in &module.data_segments {
         for reloc in &seg.relocs {
-            if is_table_index_reloc(reloc.entry.ty) {
-                record_defined_func_sym(module, reloc.entry.index, total, &mut table_reloc_funcs);
-            } else if matches!(
-                reloc.entry.ty,
-                RelocationType::FunctionIndexLeb | RelocationType::FunctionIndexI32
-                    | RelocationType::FunctionOffsetI32 | RelocationType::FunctionOffsetI64
-            ) {
+            if is_table_index_reloc(reloc.entry.ty)
+                || matches!(
+                    reloc.entry.ty,
+                    RelocationType::FunctionIndexLeb
+                        | RelocationType::FunctionIndexI32
+                        | RelocationType::FunctionOffsetI32
+                        | RelocationType::FunctionOffsetI64
+                        | RelocationType::TableIndexRelSleb
+                        | RelocationType::TableIndexRelSleb64
+                )
+            {
                 record_defined_func_sym(module, reloc.entry.index, total, &mut pinned);
             }
         }
-    }
-    for elem in &module.elements {
-        if matches!(
-            elem.kind,
-            ParsedElementKind::Passive
-                | ParsedElementKind::Active { offset_const: None, .. }
-                | ParsedElementKind::Active { table_index: 1.., .. }
-        ) {
-            for &f in &elem.funcs {
-                if (f as usize) < total { pinned.insert(f); }
-            }
-        }
-    }
-    // Pin orphan active `Table(0)` entries (no explicit `TableIndex*` reloc) so folding never pulls
-    // an unrelocated `main`-only callback into a lazy chunk.
-    for (_, func_idx) in existing_slots.iter() {
-        if !table_reloc_funcs.contains(func_idx) { pinned.insert(func_idx); }
     }
     Ok((pinned, main_roots))
 }
@@ -289,8 +264,8 @@ fn fold_leaves(
     let mut non_leaves = Vec::new();
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let f = module.num_imported_funcs + def_idx as u32;
-        let Some(&ct) = canon_types.get(module.defined_func_types[def_idx] as usize) else { continue };
         if pinned.contains(f) { continue; }
+        let Some(&ct) = canon_types.get(module.defined_func_types[def_idx] as usize) else { continue };
         if body.direct_funcs.is_empty() && body.relocs.is_empty() && body.used_types.is_empty() {
             let key = (ct, &module.raw[body.body_range.clone()]);
             if let Some(&rep) = seen.get(&key) { canon[f as usize] = rep; } else { seen.insert(key, f); }
@@ -303,7 +278,7 @@ fn fold_leaves(
 
 fn fold_non_leaves(
     module: &ParsedModule,
-    ctx: &IcfCtx<'_>,
+    canon_types: &[u32],
     non_leaves: &[u32],
     canon: &mut [u32],
 ) -> Result<(), CliError> {
@@ -316,7 +291,7 @@ fn fold_non_leaves(
         for &f in non_leaves {
             if canon[f as usize] != f { continue; }
             let start = norm_buf.len();
-            if !normalize_body(module, ctx, f, canon, &mut reloc_scratch, &mut norm_buf)? {
+            if !normalize_body(module, canon_types, f, canon, &mut reloc_scratch, &mut norm_buf)? {
                 norm_buf.truncate(start);
                 continue;
             }
@@ -344,14 +319,14 @@ fn fold_non_leaves(
 
 fn normalize_body(
     module: &ParsedModule,
-    ctx: &IcfCtx<'_>,
+    canon_types: &[u32],
     cur_func: u32,
     canon: &[u32],
     reloc_scratch: &mut Vec<BodyReloc>,
     out: &mut Vec<u8>,
 ) -> Result<bool, CliError> {
     let def_idx = (cur_func - module.num_imported_funcs) as usize;
-    let Some(&ct) = ctx.canon_types.get(module.defined_func_types[def_idx] as usize) else {
+    let Some(&ct) = canon_types.get(module.defined_func_types[def_idx] as usize) else {
         return Ok(false);
     };
     let body = &module.bodies[def_idx];
@@ -386,7 +361,7 @@ fn normalize_body(
                 let Some(r_end) = r_start.checked_add(reloc.entry.ty.extent()) else { return Ok(false); };
                 if r_start < pos || r_end > rel_end { return Ok(false); }
                 push_slice(0x10, &raw_body[pos..r_start], out);
-                if !write_norm_reloc(module, ctx, reloc, &raw_body[r_start..r_end], (cur_func, canon), out) {
+                if !write_norm_reloc(module, canon_types, reloc, &raw_body[r_start..r_end], (cur_func, canon), out) {
                     return Ok(false);
                 }
                 pos = r_end;
@@ -396,7 +371,7 @@ fn normalize_body(
             out.push(0x1F);
         } else {
             out.push(0x00);
-            if !write_norm_op(&op, &raw_body[rel_start..rel_end], (cur_func, canon), &ctx.canon_types, out) {
+            if !write_norm_op(&op, &raw_body[rel_start..rel_end], (cur_func, canon), canon_types, out) {
                 return Ok(false);
             }
         }
@@ -406,7 +381,7 @@ fn normalize_body(
 
 fn write_norm_reloc(
     module: &ParsedModule,
-    ctx: &IcfCtx<'_>,
+    canon_types: &[u32],
     reloc: &BodyReloc,
     raw_slice: &[u8],
     cur_canon: (u32, &[u32]),
@@ -423,21 +398,15 @@ fn write_norm_reloc(
             Some(LinkingSymbol::Func { index, .. }) => push_u32(1, norm_func(*index, cur_func, canon), out),
             _ => return false,
         },
+        // Every `TableIndex*` target function is pinned, so its final `Table(0)` slot stays
+        // uniquely tied to its original function index.
         3..=6 => match module.linking.symbols.get(entry.index as usize) {
             Some(LinkingSymbol::Func { flags, .. }) if is_weak_undef(*flags) => push_u32(0, 0, out),
-            Some(LinkingSymbol::Func { index, .. }) => {
-                if let Some(slot) = ctx.func_slots.get(*index) {
-                    push_u32(1, slot, out);
-                } else if ctx.split_entries.contains_key(index) {
-                    push_u32(2, *index, out);
-                } else {
-                    return false;
-                }
-            }
+            Some(LinkingSymbol::Func { index, .. }) => push_u32(1, *index, out),
             _ => return false,
         },
         7 => {
-            let Some(&ct) = ctx.canon_types.get(entry.index as usize) else { return false };
+            let Some(&ct) = canon_types.get(entry.index as usize) else { return false };
             out.extend_from_slice(&ct.to_le_bytes());
         }
         8 | 9 => match module.linking.symbols.get(entry.index as usize) {
@@ -506,39 +475,29 @@ fn write_norm_op(
 fn apply_folds(
     module: &mut ParsedModule,
     canon: &[u32],
-    func_slots: &DenseMap,
     main_roots: &DenseBitSet,
     split_entries: &BTreeMap<u32, SplitPoint>,
 ) {
     let mut redirects = Vec::new();
-    let mut in_folded = DenseBitSet::with_capacity_bits(canon.len());
     let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (idx, &rep) in canon.iter().enumerate() {
         let f = idx as u32;
         if rep != f {
             redirects.push((f, rep));
-            in_folded.insert(f);
-            in_folded.insert(rep);
             groups.entry(rep).or_insert_with(|| vec![rep]).push(f);
         }
     }
     let new_names = choose_canonical_names(module, &groups, main_roots, split_entries);
-    let linking = &mut module.linking;
-    for (sym_idx, sym) in linking.symbols.iter_mut().enumerate() {
-        if let LinkingSymbol::Func { flags, index, .. } = sym && !flags.contains(SymbolFlags::UNDEFINED) {
-            if in_folded.contains(*index)
-                && let Some(slot) = func_slots.get(*index)
-                && let Ok(sym_u32) = u32::try_from(sym_idx)
-            {
-                linking.sym_table_slots.insert(sym_u32, slot);
-            }
-            if let Some(&rep) = canon.get(*index as usize) { *index = rep; }
+    for sym in &mut module.linking.symbols {
+        if let LinkingSymbol::Func { flags, index, .. } = sym
+            && !flags.contains(SymbolFlags::UNDEFINED)
+            && let Some(&rep) = canon.get(*index as usize)
+        {
+            *index = rep;
         }
     }
-    for elem in &mut module.elements { remap_slice(&mut elem.funcs, canon); }
     remap_slice(&mut module.edges.direct_funcs, canon);
     remap_slice(&mut module.edges.direct_calls, canon);
-    remap_slice(&mut module.edges.ref_funcs, canon);
     for (f, name) in new_names { module.func_names.insert(f, name); }
     module.icf_redirects = redirects;
 }

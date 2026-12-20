@@ -144,7 +144,6 @@ pub struct LinkingMetadata {
     pub init_funcs: Vec<InitFunc>,
     pub has_code_reloc_section: bool,
     pub has_data_reloc_section: bool,
-    pub sym_table_slots: crate::split::dense::DenseMap,
 }
 
 /// Complete parsed representation of an input WASM module ready for reachability & splitting.

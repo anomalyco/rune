@@ -1,4 +1,4 @@
-//! Regression tests for whole-module relocation-aware identical code folding (`icf.rs`).
+//! Regression tests for whole-module relocation-aware safe ICF (`icf.rs`).
 
 use std::collections::BTreeMap;
 
@@ -28,7 +28,9 @@ struct ModBuilder {
     defs: Vec<(u8, Vec<u8>, Vec<(u8, usize, u32, Option<i32>)>)>,
     exports: Vec<(String, u8, u32)>,
     table_min: u32,
+    table_init: Option<Vec<u8>>,
     elems: Vec<(u32, Vec<u32>)>,
+    passive_elems: Vec<Vec<u32>>,
     declared: Vec<u32>,
     has_mem: bool,
     data: Vec<(u32, Vec<u8>, Vec<(u8, usize, u32, Option<i32>)>)>,
@@ -78,8 +80,14 @@ impl ModBuilder {
 
         let tmin = self.table_min.max(1);
         sec.clear();
-        sec.extend_from_slice(&[0x01, 0x70, 0x00]);
-        write_uleb128_u32(tmin, &mut sec);
+        if let Some(init) = &self.table_init {
+            sec.extend_from_slice(&[0x01, 0x40, 0x00, 0x70, 0x00]);
+            write_uleb128_u32(tmin, &mut sec);
+            sec.extend_from_slice(init);
+        } else {
+            sec.extend_from_slice(&[0x01, 0x70, 0x00]);
+            write_uleb128_u32(tmin, &mut sec);
+        }
         write_section(4, &sec, &mut wasm);
         ord += 1;
 
@@ -98,25 +106,26 @@ impl ModBuilder {
         write_section(7, &sec, &mut wasm);
         ord += 1;
 
-        if !self.elems.is_empty() || !self.declared.is_empty() {
+        if !self.elems.is_empty() || !self.passive_elems.is_empty() || !self.declared.is_empty() {
             sec.clear();
-            let count = self.elems.len() + usize::from(!self.declared.is_empty());
+            let count = self.elems.len() + self.passive_elems.len() + usize::from(!self.declared.is_empty());
             write_uleb128_u32(count as u32, &mut sec);
             for (base, funcs) in &self.elems {
                 sec.extend_from_slice(&[0x00, 0x41]);
                 write_sleb128_i64(i64::from(*base), &mut sec);
                 sec.push(0x0B);
                 write_uleb128_u32(funcs.len() as u32, &mut sec);
-                for &f in funcs {
-                    write_uleb128_u32(f, &mut sec);
-                }
+                for &f in funcs { write_uleb128_u32(f, &mut sec); }
+            }
+            for funcs in &self.passive_elems {
+                sec.extend_from_slice(&[0x01, 0x00]);
+                write_uleb128_u32(funcs.len() as u32, &mut sec);
+                for &f in funcs { write_uleb128_u32(f, &mut sec); }
             }
             if !self.declared.is_empty() {
                 sec.extend_from_slice(&[0x03, 0x00]);
                 write_uleb128_u32(self.declared.len() as u32, &mut sec);
-                for &f in &self.declared {
-                    write_uleb128_u32(f, &mut sec);
-                }
+                for &f in &self.declared { write_uleb128_u32(f, &mut sec); }
             }
             write_section(9, &sec, &mut wasm);
             ord += 1;
@@ -187,9 +196,7 @@ impl ModBuilder {
         linking.extend_from_slice(&symtab);
         write_custom_section("linking", &linking, &mut wasm);
         write_custom_section("reloc.CODE", &encode_relocs(code_ord, &code_relocs), &mut wasm);
-        if let Some(d_ord) = data_ord
-            && !data_relocs.is_empty()
-        {
+        if let Some(d_ord) = data_ord && !data_relocs.is_empty() {
             write_custom_section("reloc.DATA", &encode_relocs(d_ord, &data_relocs), &mut wasm);
         }
         write_custom_section(SPLIT_POINTS_SECTION, self.splits.as_bytes(), &mut wasm);
@@ -230,9 +237,7 @@ fn call_sum_body(targets: &[(u32, Option<u32>)]) -> (Vec<u8>, Vec<(u8, usize, u3
         } else {
             write_uleb128_u32(tgt, &mut b);
         }
-        if i > 0 {
-            b.push(0x6A);
-        }
+        if i > 0 { b.push(0x6A); }
     }
     b.push(0x0B);
     (b, r)
@@ -308,9 +313,7 @@ fn inspect(bytes: &[u8]) -> Inspect {
                 out.body_calls.push(calls);
             }
             Payload::DataSection(r) => {
-                for seg in r {
-                    out.data_payloads.push(seg.expect("seg").data.to_vec());
-                }
+                for seg in r { out.data_payloads.push(seg.expect("seg").data.to_vec()); }
             }
             Payload::CustomSection(c) => {
                 if let KnownCustom::Name(reader) = c.as_known() {
@@ -340,17 +343,12 @@ fn folds_identical_leaf_and_cross_chunk_helpers_and_dedups_main_exports() {
     b.add_func(0, "m_dup_b", const_i32_body(42), vec![]);
     let (ab, ar) = call_sum_body(&[(1, Some(1)), (5, Some(5))]);
     b.add_func(0, "split_alpha", ab, ar);
-    let (mut bb, mut br) = call_sum_body(&[(2, None), (6, Some(6))]);
-    // Prepend unrelocated `ref.func 2; drop` right after the locals byte to test emitter aliasing.
-    bb.splice(1..1, [0xD2, 0x02, 0x1A]);
-    for rel in &mut br {
-        rel.1 += 3;
-    }
+    // Use an unrelocated `call 2` to exercise `icf_redirects` aliasing in `emit.rs`.
+    let (bb, br) = call_sum_body(&[(2, None), (6, Some(6))]);
     b.add_func(0, "split_beta", bb, br);
     b.add_func(0, "a_leaf", const_i32_body(99), vec![]);
     b.add_func(0, "b_leaf", const_i32_body(99), vec![]);
     b.exports.push(("main_entry".into(), 0x00, 0));
-    b.declared = vec![2];
     b.splits = "split_alpha\talpha\nsplit_beta\tbeta\n".into();
     let wasm = b.build();
 
@@ -372,10 +370,10 @@ fn folds_identical_leaf_and_cross_chunk_helpers_and_dedups_main_exports() {
 }
 
 #[test]
-fn preserves_distinct_table_slots_and_address_taking_callers() {
+fn pins_all_address_taken_funcs_in_elems_ref_func_and_table_relocs() {
     let mut b = ModBuilder::default();
     b.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
-    let mut eb = vec![0x00, 0x41];
+    let mut eb = vec![0x00, 0xD2, 0x07, 0x1A, 0x41];
     let oa = eb.len();
     eb.extend_from_slice(&encode_sleb128_i32_padded5(99));
     eb.push(0x41);
@@ -385,26 +383,39 @@ fn preserves_distinct_table_slots_and_address_taking_callers() {
     let od = eb.len();
     eb.extend_from_slice(&encode_sleb128_i32_padded5(1024));
     eb.extend_from_slice(&[0x28, 0x02, 0x00, 0x6A, 0x10]);
-    let oga = eb.len();
+    let oc = eb.len();
     eb.extend_from_slice(&encode_uleb128_u32_padded5(3));
     eb.extend_from_slice(&[0x6A, 0x10]);
-    let ogb = eb.len();
-    eb.extend_from_slice(&encode_uleb128_u32_padded5(4));
+    let ocl = eb.len();
+    eb.extend_from_slice(&encode_uleb128_u32_padded5(11));
     eb.extend_from_slice(&[0x6A, 0x0B]);
+    // 0: main_entry, 1/2: active Table(0) pair, 3: non-addr dup of 1/2, 4: dead ref to orphan 5,
+    // 5: orphan active Table(0) (only dead reloc), 6: passive elem, 7: ref.func + declared,
+    // 8: dup of 6, 9: dup of 7, 10: chunk dup of orphan 5, 11: closure adapter in Table(0),
+    // 12: chunk dup of 11, 13: split_alpha.
     b.add_func(0, "main_entry", eb, vec![
-        (1, oa, 1, None), (1, ob, 2, None), (4, od, 6, Some(0)), (0, oga, 3, None), (0, ogb, 4, None),
+        (1, oa, 1, None), (1, ob, 2, None), (4, od, 14, Some(0)), (0, oc, 3, None), (0, ocl, 11, None),
     ]);
-    b.add_func(0, "fn_a", const_i32_body(7), vec![]);
-    b.add_func(0, "fn_b", const_i32_body(7), vec![]);
-    let (ga_b, ga_r) = sleb_reloc_body(1, 99, 1, None);
-    let (gb_b, gb_r) = sleb_reloc_body(1, 88, 2, None);
-    b.add_func(0, "get_a", ga_b, ga_r);
-    b.add_func(0, "get_b", gb_b, gb_r);
-    b.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    b.add_func(0, "elem_a", const_i32_body(7), vec![]);
+    b.add_func(0, "elem_b", const_i32_body(7), vec![]);
+    b.add_func(0, "elem_dup", const_i32_body(7), vec![]);
+    let (db, dr) = sleb_reloc_body(1, 3, 5, None);
+    b.add_func(0, "dead_orphan_ref", db, dr);
+    b.add_func(0, "orphan_cb", const_i32_body(17), vec![]);
+    b.add_func(0, "passive_a", const_i32_body(8), vec![]);
+    b.add_func(0, "ref_a", const_i32_body(9), vec![]);
+    b.add_func(0, "passive_dup", const_i32_body(8), vec![]);
+    b.add_func(0, "ref_dup", const_i32_body(9), vec![]);
+    b.add_func(0, "chunk_orphan_dup", const_i32_body(17), vec![]);
+    b.add_func(0, "closure_adapter", const_i32_body(23), vec![]);
+    b.add_func(0, "chunk_closure_dup", const_i32_body(23), vec![]);
+    let (ab, ar) = call_sum_body(&[(10, Some(10)), (12, Some(12))]);
+    b.add_func(0, "split_alpha", ab, ar);
     b.syms.push(SymDef::Data { name: "vtable".into(), seg: 0, off: 0, size: 8 });
-    // Intentionally place `fn_b` (dup, func 2) at slot 1 < `fn_a` (canon, func 1) at slot 2.
-    b.table_min = 3;
-    b.elems.push((1, vec![2, 1]));
+    b.table_min = 5;
+    b.elems.push((1, vec![1, 2, 5, 11]));
+    b.passive_elems.push(vec![6]);
+    b.declared.push(7);
     let mut payload = Vec::new();
     payload.extend_from_slice(&99u32.to_le_bytes());
     payload.extend_from_slice(&88u32.to_le_bytes());
@@ -415,19 +426,72 @@ fn preserves_distinct_table_slots_and_address_taking_callers() {
 
     let mut parsed = parse_wasm_module(&wasm).unwrap();
     fold_identical_funcs(&mut parsed).unwrap();
-    assert_eq!(parsed.icf_redirects, vec![(2, 1)]);
+    assert!(parsed.icf_redirects.is_empty(), "address-taken func folded: {:?}", parsed.icf_redirects);
 
     let out = split_wasm_bytes(&wasm, false).unwrap();
     let main = inspect(&out.files["main.wasm"]);
-    assert_eq!(main.defined_funcs, 4); // main_entry + fn_a + get_a + get_b (get_a != get_b)
-    assert_eq!(main.active_elems.get(&1), main.active_elems.get(&2));
-    assert!(main.active_elems.contains_key(&1));
+    let alpha = inspect(&out.files[&out.manifest.chunks[0].file]);
+    // Distinct `funcref` identity (`table.get(1) !== table.get(2)`), orphan & closure kept on main.
+    assert_ne!(main.active_elems.get(&1), main.active_elems.get(&2));
+    assert!(main.active_elems.contains_key(&3));
+    assert!(main.active_elems.contains_key(&4));
+    assert_eq!(main.exports.keys().filter(|k| k.starts_with("_m")).count(), 0);
+    assert_eq!(alpha.defined_funcs, 3); // split_alpha + chunk_orphan_dup + chunk_closure_dup
     let entry_def = (main.exports["main_entry"].1 - main.num_imported_funcs) as usize;
-    assert_eq!(main.body_i32s[entry_def], vec![2, 1, 1024]);
-    assert_eq!(&main.data_payloads[0][0..4], &2u32.to_le_bytes());
-    assert_eq!(&main.data_payloads[0][4..8], &1u32.to_le_bytes());
-    assert!(main.body_i32s.contains(&vec![2]));
-    assert!(main.body_i32s.contains(&vec![1]));
+    assert_eq!(main.body_i32s[entry_def], vec![1, 2, 1024]);
+    assert_eq!(&main.data_payloads[0][0..4], &1u32.to_le_bytes());
+    assert_eq!(&main.data_payloads[0][4..8], &2u32.to_le_bytes());
+
+    // Standalone `TableIndexSleb` relocation (without an element segment) must also pin its target.
+    let mut t = ModBuilder::default();
+    t.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (tb, tr) = sleb_reloc_body(1, 0, 1, None);
+    t.add_func(0, "main_entry", tb, tr);
+    t.add_func(0, "trel_target", const_i32_body(31), vec![]);
+    t.add_func(0, "trel_dup", const_i32_body(31), vec![]);
+    t.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    t.exports.push(("main_entry".into(), 0x00, 0));
+    t.splits = "split_alpha\talpha\n".into();
+    let mut tp = parse_wasm_module(&t.build()).unwrap();
+    fold_identical_funcs(&mut tp).unwrap();
+    assert!(tp.icf_redirects.is_empty());
+}
+
+#[test]
+fn skips_folding_when_table_has_ref_func_initializer() {
+    let build = |table_init: Vec<u8>| {
+        let mut b = ModBuilder::default();
+        b.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+        let (mut eb, mut er) = call_sum_body(&[(1, Some(1)), (2, Some(2))]);
+        eb.splice(1..1, [0xD2, 0x03, 0x1A]); // keep `d_target` declared in emitted main
+        for rel in &mut er { rel.1 += 3; }
+        b.add_func(0, "a_main", eb, er);
+        b.add_func(0, "b_dup_a", const_i32_body(55), vec![]);
+        b.add_func(0, "c_dup_b", const_i32_body(55), vec![]);
+        b.add_func(0, "d_target", const_i32_body(66), vec![]);
+        b.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+        b.table_min = 2;
+        b.table_init = Some(table_init);
+        b.declared = vec![3];
+        b.exports.push(("a_main".into(), 0x00, 0));
+        b.exports.push(("d_target".into(), 0x00, 3));
+        b.splits = "split_alpha\talpha\n".into();
+        b.build()
+    };
+
+    // `ref.func 3; end` skips folding completely so `d_target` remains at output index 3.
+    let ref_wasm = build(vec![0xD2, 0x03, 0x0B]);
+    let mut parsed_ref = parse_wasm_module(&ref_wasm).unwrap();
+    fold_identical_funcs(&mut parsed_ref).unwrap();
+    assert!(parsed_ref.icf_redirects.is_empty());
+    let main_ref = inspect(&split_wasm_bytes(&ref_wasm, false).unwrap().files["main.wasm"]);
+    assert_eq!(main_ref.defined_funcs, 4);
+
+    // `ref.null func; end` still allows folding `c_dup_b -> b_dup_a`.
+    let null_wasm = build(vec![0xD0, 0x70, 0x0B]);
+    let mut parsed_null = parse_wasm_module(&null_wasm).unwrap();
+    fold_identical_funcs(&mut parsed_null).unwrap();
+    assert_eq!(parsed_null.icf_redirects, vec![(2, 1)]);
 }
 
 #[test]
@@ -450,21 +514,15 @@ fn pins_exports_split_entries_wbindgen_describe_and_func_offset() {
     b.add_func(0, "desc_b", desc, vec![(0, od, 0, None)]);
     b.add_func(0, "off_a", const_i32_body(33), vec![]);
     b.add_func(0, "off_b", const_i32_body(33), vec![]);
-    b.add_func(0, "orphan_tbl", const_i32_body(44), vec![]);
-    b.add_func(0, "orphan_dup", const_i32_body(44), vec![]);
-    let (mut eb, mut er) = call_sum_body(&[(3, Some(3)), (6, Some(6)), (7, Some(7)), (8, Some(8)), (9, Some(9)), (11, Some(11))]);
+    let (mut eb, mut er) = call_sum_body(&[(3, Some(3)), (6, Some(6)), (7, Some(7)), (8, Some(8)), (9, Some(9))]);
     eb.splice(1..1, [0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x1A]);
-    for rel in &mut er {
-        rel.1 += 10;
-    }
+    for rel in &mut er { rel.1 += 10; }
     er.push((8, 2, 8, Some(0))); // FunctionOffsetI32 -> off_a (inside f64.const payload)
     b.add_func(0, "main_entry", eb, er);
-    b.table_min = 2;
-    b.elems.push((1, vec![10]));
     b.exports.extend([
         ("exp_a".into(), 0x00, 1),
         ("exp_b".into(), 0x00, 2),
-        ("main_entry".into(), 0x00, 12),
+        ("main_entry".into(), 0x00, 10),
     ]);
     b.splits = "split_a\talpha\nsplit_b\tbeta\n".into();
     let wasm = b.build();
