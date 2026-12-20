@@ -121,6 +121,7 @@ pub(super) trait GridOps: 'static {
     fn vis_cols(&self) -> &[GridColumn];
     /// Fallible state-type check reserved for deferred callbacks such as `Tx::read_clipboard`.
     fn matches_state(&self, s: StateRef<'_>) -> bool;
+    fn assert_state(&self, s: StateAccess<'_>);
     fn get<'a>(&self, s: StateRef<'a>) -> &'a GridEditState;
     fn get_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut GridEditState;
     fn len(&self, s: StateRef<'_>) -> usize;
@@ -205,6 +206,10 @@ impl<S: 'static> GridOps for TypedGrid<S> {
 
     fn matches_state(&self, s: StateRef<'_>) -> bool {
         s.cast::<S>().is_some()
+    }
+
+    fn assert_state(&self, s: StateAccess<'_>) {
+        s.downcast::<S>();
     }
 
     fn get<'a>(&self, s: StateRef<'a>) -> &'a GridEditState {

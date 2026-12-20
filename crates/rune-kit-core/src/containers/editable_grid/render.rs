@@ -458,6 +458,7 @@ fn wrap_custom_editor(editor_key: String, coord: CellCoord, custom_el: El, ops: 
         .on_focus_within_change_handler(BoolHandler::from_erased(
             move |s: StateAccess<'_>, within: bool, tx: &mut Tx| {
                 if within {
+                    blur_ops.assert_state(s);
                     tx.live_only();
                 } else {
                     commit_on_editor_leave(&mut ErasedMut::new(blur_ops.as_ref(), s), coord, tx);
