@@ -159,8 +159,6 @@ pub(super) fn default_latin_lookups(
     Some(res.lookups)
 }
 
-
-
 fn record_pair_masks(left_mask: u128, right_mask: u128, st: &mut AuditState) {
     let (left, right) = (left_mask & st.eligible, right_mask & st.eligible);
     if left == 0 || right == 0 { return; }
@@ -195,49 +193,49 @@ fn record_rule_pair_fallback(
     }
 }
 
-pub(super) fn audit_rule_masks(
-    in0: u128,
-    backtrack: impl Iterator<Item = Result<u128, FontError>>,
-    rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
-    lookahead: impl Iterator<Item = Result<u128, FontError>>,
-    skips: bool,
-    st: &mut AuditState,
-) -> Option<()> {
-    audit_rule_masks_with_ignore(in0, backtrack, rest_inputs, lookahead, skips, 0, st)
+type MaskIter<'a> = dyn Iterator<Item = Result<u128, FontError>> + 'a;
+
+fn read_masks(iter: &mut MaskIter<'_>, dst: &mut [u128]) -> Option<Option<usize>> {
+    let mut len = 0_usize;
+    for m in iter {
+        let m = m.ok()?;
+        if m == 0 { return Some(None); }
+        if len < dst.len() { dst[len] = m; }
+        len += 1;
+    }
+    Some(Some(len))
 }
 
+#[inline]
+pub(super) fn audit_rule_masks(
+    in0: u128, mut backtrack: impl Iterator<Item = Result<u128, FontError>>,
+    mut rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
+    mut lookahead: impl Iterator<Item = Result<u128, FontError>>, skips: bool, st: &mut AuditState,
+) -> Option<()> {
+    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, 0, st)
+}
+
+#[inline]
 pub(super) fn audit_rule_masks_with_ignore(
-    in0: u128,
-    backtrack: impl Iterator<Item = Result<u128, FontError>>,
-    rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
-    lookahead: impl Iterator<Item = Result<u128, FontError>>,
-    skips: bool,
-    ignore_mask: u32,
-    st: &mut AuditState,
+    in0: u128, mut backtrack: impl Iterator<Item = Result<u128, FontError>>,
+    mut rest_inputs: impl Iterator<Item = Result<u128, FontError>>,
+    mut lookahead: impl Iterator<Item = Result<u128, FontError>>,
+    skips: bool, ignore_mask: u32, st: &mut AuditState,
+) -> Option<()> {
+    audit_rule_masks_inner(in0, &mut backtrack, &mut rest_inputs, &mut lookahead, skips, ignore_mask, st)
+}
+
+#[inline(never)]
+fn audit_rule_masks_inner(
+    in0: u128, backtrack: &mut MaskIter<'_>, rest_inputs: &mut MaskIter<'_>,
+    lookahead: &mut MaskIter<'_>, skips: bool, ignore_mask: u32, st: &mut AuditState,
 ) -> Option<()> {
     let hits = in0 & st.eligible;
     if hits == 0 { return Some(()); }
-    let (mut rest, mut rest_len) = ([0_u128; MAX_CTX_REST], 0_usize);
-    for m in rest_inputs {
-        let m = m.ok()?;
-        if m == 0 { return Some(()); }
-        if rest_len < MAX_CTX_REST { rest[rest_len] = m; }
-        rest_len += 1;
-    }
-    let (mut back, mut back_len) = ([0_u128; MAX_CTX_BACK], 0_usize);
-    for m in backtrack {
-        let m = m.ok()?;
-        if m == 0 { st.ctx_unsafe |= hits; return Some(()); }
-        if back_len < MAX_CTX_BACK { back[back_len] = m; }
-        back_len += 1;
-    }
-    let (mut look, mut look_len) = ([0_u128; MAX_CTX_LOOK], 0_usize);
-    for m in lookahead {
-        let m = m.ok()?;
-        if m == 0 { st.ctx_unsafe |= hits; return Some(()); }
-        if look_len < MAX_CTX_LOOK { look[look_len] = m; }
-        look_len += 1;
-    }
+    let (mut rest, mut back, mut look) = ([0_u128; MAX_CTX_REST], [0_u128; MAX_CTX_BACK], [0_u128; MAX_CTX_LOOK]);
+    let Some(rest_len) = read_masks(rest_inputs, &mut rest)? else { return Some(()) };
+    let Some(back_len) = read_masks(backtrack, &mut back)? else { st.ctx_unsafe |= hits; return Some(()) };
+    let Some(look_len) = read_masks(lookahead, &mut look)? else { st.ctx_unsafe |= hits; return Some(()) };
     bump_u8(&mut st.max_back, back_len);
     bump_u8(&mut st.max_input_tail, rest_len);
     bump_u8(&mut st.max_look, look_len);
@@ -271,13 +269,19 @@ pub(super) fn audit_rule_masks_with_ignore(
     Some(())
 }
 
-fn audit_seq<S: AsRef<[GlyphId]>>(
-    ctx: &SequenceContext<'_>,
-    sets: &[S],
-    idx: &GlyphIndex,
-    skips: bool,
-    audit_nested: &mut impl FnMut(SeqLookupArray<'_>, &mut AuditState) -> Option<()>,
-    st: &mut AuditState,
+#[derive(Clone, Copy)]
+enum GlyphSets<'a> { Multi(&'a [Vec<GlyphId>]), Single(&'a [GlyphId]) }
+
+impl GlyphSets<'_> {
+    fn len(self) -> usize { match self { Self::Multi(s) => s.len(), Self::Single(s) => s.len() } }
+    fn get(&self, i: usize) -> &[GlyphId] {
+        match *self { Self::Multi(s) => &s[i], Self::Single(s) => std::slice::from_ref(&s[i]) }
+    }
+}
+
+fn audit_seq(
+    ctx: &SequenceContext<'_>, sets: GlyphSets<'_>, idx: &GlyphIndex, skips: bool,
+    audit_nested: &mut dyn FnMut(SeqLookupArray<'_>, &mut AuditState) -> Option<()>, st: &mut AuditState,
 ) -> Option<()> {
     match ctx {
         SequenceContext::Format1(f1) => {
@@ -293,10 +297,10 @@ fn audit_seq<S: AsRef<[GlyphId]>>(
             let cov = f1.coverage();
             let cov_m = idx.covered_mask(&cov, st.eligible);
             if cov_m == 0 { return Some(()); }
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets.len() {
                 let b = slot_to_byte(slot);
                 if !has_byte(cov_m, b) { continue; }
-                for &g in gids.as_ref() {
+                for &g in sets.get(slot) {
                     if !has_byte(st.eligible, b) { break; }
                     let Some(ci) = cov.get(g) else { continue };
                     let Some(rs) = rsets.get(usize::from(ci)).ok()? else { continue };
@@ -324,10 +328,10 @@ fn audit_seq<S: AsRef<[GlyphId]>>(
             if cov_m == 0 { return Some(()); }
             let cd = f2.class_def();
             let cm = ClassMasks::build(idx, &cd, st.eligible);
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets.len() {
                 let b = slot_to_byte(slot);
                 if !has_byte(cov_m, b) { continue; }
-                let slice = gids.as_ref();
+                let slice = sets.get(slot);
                 for &g in slice {
                     if !has_byte(st.eligible, b) { break; }
                     if slice.len() > 1 && cov.get(g).is_none() { continue; }
@@ -357,24 +361,19 @@ fn audit_seq<S: AsRef<[GlyphId]>>(
 
 /// Returns printable ASCII bytes whose every reachable glyph is covered by `cov` (sound even
 /// when an active `Single` lookup substitutes a byte before or after this contextual lookup).
-fn exact_printable_mask<S: AsRef<[GlyphId]>>(cov: &Coverage<'_>, sets: &[S], elig: u128) -> u128 {
+fn exact_printable_mask(cov: &Coverage<'_>, sets: GlyphSets<'_>, elig: u128) -> u128 {
     if cov.is_empty() { return 0; }
     let mut mask = 0_u128;
-    for (slot, gids) in sets.iter().enumerate().take(ASCII_COUNT) {
+    for slot in 0..sets.len().min(ASCII_COUNT) {
         let b = slot_to_byte(slot);
         if !has_byte(elig, b) { continue; }
-        let slice = gids.as_ref();
+        let slice = sets.get(slot);
         if !slice.is_empty() && slice.iter().all(|&g| cov.contains(g)) { mask |= 1_u128 << b; }
     }
     mask
 }
 
-fn record_chained_ignore<S: AsRef<[GlyphId]>>(
-    f3: &ChainedSequenceContextFormat3<'_>,
-    sets: &[S],
-    st: &mut AuditState,
-    ignore_bits: &mut u32,
-) {
+fn record_chained_ignore(f3: &ChainedSequenceContextFormat3<'_>, sets: GlyphSets<'_>, st: &mut AuditState, ignore_bits: &mut u32) {
     let (backs, inputs, looks) = (f3.backtrack_coverages(), f3.input_coverages(), f3.lookahead_coverages());
     if inputs.len() != 1 || backs.len() > MAX_CTX_BACK || looks.len() > MAX_CTX_LOOK { return; }
     let elig = st.eligible & PRINTABLE_MASK;
@@ -399,14 +398,10 @@ fn record_chained_ignore<S: AsRef<[GlyphId]>>(
     if let Some(bit) = push_ignore_rule(&mut st.ignore_rules, rule) { *ignore_bits |= bit; }
 }
 
-fn audit_chained<S: AsRef<[GlyphId]>>(
-    ctx: &ChainedSequenceContext<'_>,
-    sets: &[S],
-    idx: &GlyphIndex,
-    skips: bool,
+fn audit_chained(
+    ctx: &ChainedSequenceContext<'_>, sets: GlyphSets<'_>, idx: &GlyphIndex, skips: bool,
     ignore_bits: Option<&mut u32>,
-    audit_nested: &mut impl FnMut(SeqLookupArray<'_>, &mut AuditState) -> Option<()>,
-    st: &mut AuditState,
+    audit_nested: &mut dyn FnMut(SeqLookupArray<'_>, &mut AuditState) -> Option<()>, st: &mut AuditState,
 ) -> Option<()> {
     match ctx {
         ChainedSequenceContext::Format1(f1) => {
@@ -424,10 +419,10 @@ fn audit_chained<S: AsRef<[GlyphId]>>(
             let cov = f1.coverage();
             let cov_m = idx.covered_mask(&cov, st.eligible);
             if cov_m == 0 { return Some(()); }
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets.len() {
                 let b = slot_to_byte(slot);
                 if !has_byte(cov_m, b) { continue; }
-                for &g in gids.as_ref() {
+                for &g in sets.get(slot) {
                     if !has_byte(st.eligible, b) { break; }
                     let Some(ci) = cov.get(g) else { continue };
                     let Some(rs) = rsets.get(usize::from(ci)).ok()? else { continue };
@@ -465,10 +460,10 @@ fn audit_chained<S: AsRef<[GlyphId]>>(
             let bcm = ClassMasks::build(idx, &bcd, ALL_AUDITED_MASK);
             let icm = ClassMasks::build(idx, &icd, st.eligible);
             let lcm = ClassMasks::build(idx, &lcd, ALL_AUDITED_MASK);
-            for (slot, gids) in sets.iter().enumerate() {
+            for slot in 0..sets.len() {
                 let b = slot_to_byte(slot);
                 if !has_byte(cov_m, b) { continue; }
-                let slice = gids.as_ref();
+                let slice = sets.get(slot);
                 for &g in slice {
                     if !has_byte(st.eligible, b) { break; }
                     if slice.len() > 1 && cov.get(g).is_none() { continue; }
@@ -551,12 +546,18 @@ pub(super) fn resolve_gsub_active(
     Some(active)
 }
 
+#[inline]
 pub(super) fn audit_gsub_lookups(
-    gsub: &Gsub<'_>,
-    active: Vec<u16>,
-    is_mark: &impl Fn(GlyphId) -> bool,
-    reachable: &mut [Vec<GlyphId>],
-    st: &mut AuditState,
+    gsub: &Gsub<'_>, active: Vec<u16>, is_mark: &impl Fn(GlyphId) -> bool,
+    reachable: &mut [Vec<GlyphId>], st: &mut AuditState,
+) -> Option<()> {
+    audit_gsub_lookups_inner(gsub, active, is_mark, reachable, st)
+}
+
+#[inline(never)]
+fn audit_gsub_lookups_inner(
+    gsub: &Gsub<'_>, active: Vec<u16>, is_mark: &dyn Fn(GlyphId) -> bool,
+    reachable: &mut [Vec<GlyphId>], st: &mut AuditState,
 ) -> Option<()> {
     if active.is_empty() { return Some(()); }
     let lookups = gsub.lookup_list().ok()?;
@@ -656,10 +657,10 @@ pub(super) fn audit_gsub_lookups(
                     }
                 }
             }
-            SubstitutionSubtables::Contextual(subs) => { for sub in subs.iter() { audit_seq(&sub.ok()?, reachable, &gidx, skips, &mut audit_nested, st)?; } }
+            SubstitutionSubtables::Contextual(subs) => { for sub in subs.iter() { audit_seq(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, &mut audit_nested, st)?; } }
             SubstitutionSubtables::ChainContextual(subs) => {
                 let mut ignore_bits = lookup.lookup_flag().is_empty().then_some(0_u32);
-                for sub in subs.iter() { audit_chained(&sub.ok()?, reachable, &gidx, skips, ignore_bits.as_mut(), &mut audit_nested, st)?; }
+                for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Multi(reachable), &gidx, skips, ignore_bits.as_mut(), &mut audit_nested, st)?; }
             }
             SubstitutionSubtables::Reverse(subs) => {
                 for sub in subs.iter() {
@@ -990,59 +991,46 @@ pub(super) fn collect_plan_probe_key(
 /// Returns the mask of audited bytes whose single-glyph `slot_gid` is touched by any active
 /// `SinglePos`, `Contextual`, or `ChainContextual` `GPOS` subtable (so a cached probe must
 /// re-shape those slots when variation coordinates change).
+#[inline]
 pub(super) fn probe_gpos_reprobe_mask<const N: usize>(
-    gpos: &Gpos<'_>,
-    active: &[u16],
-    slot_gid: &[GlyphId; N],
-    tok: fn(usize) -> u8,
-    all_mask: u128,
+    gpos: &Gpos<'_>, active: &[u16], slot_gid: &[GlyphId; N], tok: fn(usize) -> u8, all_mask: u128,
 ) -> Option<u128> {
-    if active.is_empty() {
-        return Some(0);
-    }
+    probe_gpos_reprobe_mask_inner(gpos, active, slot_gid, tok, all_mask)
+}
+
+#[inline(never)]
+fn probe_gpos_reprobe_mask_inner(
+    gpos: &Gpos<'_>, active: &[u16], slot_gid: &[GlyphId], tok: fn(usize) -> u8, all_mask: u128,
+) -> Option<u128> {
+    if active.is_empty() { return Some(0); }
     let lookups = gpos.lookup_list().ok()?;
-    let sets: [[GlyphId; 1]; N] = std::array::from_fn(|s| [slot_gid[s]]);
-    let gidx = GlyphIndex::from_sets(&sets, tok);
+    let gidx = GlyphIndex::from_sets(slot_gid.as_chunks::<1>().0, tok);
     let mut mask = 0_u128;
     for &idx in active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
         match lookup.subtables().ok()? {
-            PositionSubtables::Single(subs) => {
-                for sub in subs.iter() {
-                    let sub = sub.ok()?;
-                    for (s, &g) in slot_gid.iter().enumerate() {
-                        if sub.get(g).ok()?.is_some() {
-                            mask |= 1_u128 << tok(s);
-                        }
-                    }
+            PositionSubtables::Single(subs) => for sub in subs.iter() {
+                let sub = sub.ok()?;
+                for (s, &g) in slot_gid.iter().enumerate() {
+                    if sub.get(g).ok()?.is_some() { mask |= 1_u128 << tok(s); }
                 }
-            }
-            PositionSubtables::Contextual(subs) => {
-                for sub in subs.iter() {
-                    let cov = match sub.ok()? {
-                        SequenceContext::Format1(f) => f.coverage(),
-                        SequenceContext::Format2(f) => f.coverage(),
-                        SequenceContext::Format3(f) => match f.coverages().iter().next() {
-                            Some(c) => c.ok()?,
-                            None => continue,
-                        },
-                    };
-                    mask |= gidx.covered_mask(&cov, all_mask);
-                }
-            }
-            PositionSubtables::ChainContextual(subs) => {
-                for sub in subs.iter() {
-                    let cov = match sub.ok()? {
-                        ChainedSequenceContext::Format1(f) => f.coverage(),
-                        ChainedSequenceContext::Format2(f) => f.coverage(),
-                        ChainedSequenceContext::Format3(f) => match f.input_coverages().iter().next() {
-                            Some(c) => c.ok()?,
-                            None => continue,
-                        },
-                    };
-                    mask |= gidx.covered_mask(&cov, all_mask);
-                }
-            }
+            },
+            PositionSubtables::Contextual(subs) => for sub in subs.iter() {
+                let cov = match sub.ok()? {
+                    SequenceContext::Format1(f) => f.coverage(),
+                    SequenceContext::Format2(f) => f.coverage(),
+                    SequenceContext::Format3(f) => { let Some(c) = f.coverages().iter().next() else { continue }; c.ok()? }
+                };
+                mask |= gidx.covered_mask(&cov, all_mask);
+            },
+            PositionSubtables::ChainContextual(subs) => for sub in subs.iter() {
+                let cov = match sub.ok()? {
+                    ChainedSequenceContext::Format1(f) => f.coverage(),
+                    ChainedSequenceContext::Format2(f) => f.coverage(),
+                    ChainedSequenceContext::Format3(f) => { let Some(c) = f.input_coverages().iter().next() else { continue }; c.ok()? }
+                };
+                mask |= gidx.covered_mask(&cov, all_mask);
+            },
             _ => {}
         }
     }
@@ -1105,8 +1093,7 @@ pub(super) fn audit_gpos_lookups(
     if active.is_empty() { return Some((st.eligible, 0)); }
     let lookups = gpos.lookup_list().ok()?;
 
-    let sets: [[GlyphId; 1]; TOTAL_SLOTS] = std::array::from_fn(|s| [slot_gid[s]]);
-    let gidx = GlyphIndex::from_sets(&sets, slot_to_byte);
+    let gidx = GlyphIndex::from_sets(slot_gid.as_chunks::<1>().0, slot_to_byte);
     let mut by_gid: Option<SlotByGid> = None;
     let mut audit_nested = |records: SeqLookupArray<'_>, st: &mut AuditState| -> Option<()> {
         for rec in records.iter() {
@@ -1164,8 +1151,8 @@ pub(super) fn audit_gpos_lookups(
             PositionSubtables::MarkToBase(subs) => { for sub in subs.iter() { st.eligible &= !gidx.covered_mask(&sub.ok()?.mark_coverage(), st.eligible); } }
             PositionSubtables::MarkToLig(subs) => { for sub in subs.iter() { st.eligible &= !gidx.covered_mask(&sub.ok()?.mark_coverage(), st.eligible); } }
             PositionSubtables::MarkToMark(subs) => { for sub in subs.iter() { st.eligible &= !gidx.covered_mask(&sub.ok()?.mark1_coverage(), st.eligible); } }
-            PositionSubtables::Contextual(subs) => { for sub in subs.iter() { audit_seq(&sub.ok()?, &sets, &gidx, skips, &mut audit_nested, st)?; } }
-            PositionSubtables::ChainContextual(subs) => { for sub in subs.iter() { audit_chained(&sub.ok()?, &sets, &gidx, skips, None, &mut audit_nested, st)?; } }
+            PositionSubtables::Contextual(subs) => { for sub in subs.iter() { audit_seq(&sub.ok()?, GlyphSets::Single(slot_gid), &gidx, skips, &mut audit_nested, st)?; } }
+            PositionSubtables::ChainContextual(subs) => { for sub in subs.iter() { audit_chained(&sub.ok()?, GlyphSets::Single(slot_gid), &gidx, skips, None, &mut audit_nested, st)?; } }
         }
     }
     // Evict paired bytes whose probe-rounded or post-pair SinglePos advance could skew f32 rounding.
