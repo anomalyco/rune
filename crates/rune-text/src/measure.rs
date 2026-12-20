@@ -199,7 +199,7 @@ pub fn font_epoch() -> u64 {
 /// advances.
 pub fn metrics_stamp() -> Option<(u64, u64)> {
     try_with_text(|t| {
-        if t.font_state.has_unresolved_fallback {
+        if t.font_state.has_unresolved_or_pending_fallback() {
             return None;
         }
         Some(cache::scope_of(t).stamp())
@@ -318,7 +318,7 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
                     text.follow_full_faces();
                     text.follow_global_epochs();
                     let out = f(text);
-                    if text.font_state.has_unresolved_fallback {
+                    if text.font_state.has_unresolved_or_pending_fallback() {
                         text.font_state.measured_unresolved_fallback = true;
                     }
                     Ok(out)

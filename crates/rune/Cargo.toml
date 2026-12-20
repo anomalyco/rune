@@ -510,6 +510,8 @@ test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-suppo
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core?/test-gpu-counters", "rune-render-fx?/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core?/test-gpu-noop", "rune-render-fx?/test-gpu-noop", "rune-host?/test-gpu-noop"]
+# Internal text test hooks consumed by downstream workspace crates' `[dev-dependencies]`.
+test-hooks = ["rune-text/test-hooks"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = ["png", "json", "rune-host/text-compare"]

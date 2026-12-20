@@ -866,21 +866,17 @@ fn view_measured_unresolved_fallback_rebuilds_once_and_preserves_layout_only_rel
         Env::new(true, 1.0),
         ts,
     );
-    let (tx, rx) = mpsc::channel();
-    rt.set_live_waker(Arc::new(move || {
-        tx.send(()).ok();
-    }));
+    rt.set_live_waker(Arc::new(|| {}));
     rt.core_mut().enable_async_system_fallbacks();
+    rt.text.set_defer_async_fallbacks_for_test(true);
 
-    // Frame 0: view() measures while FAMILY is unresolved (pending async lookup).
+    // Frame 0: view() measures while FAMILY is held pending in flight.
     rt.frame(0.0);
     let w_before = rt.state.measured_w.get();
     assert!(w_before > 0.0);
     assert_eq!(rt.state.memo_builds.get(), 1);
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("async family lookup must wake the runtime");
 
-    // Frame 1: intermediate memo-hit frame drains the empty OS result without clearing the latch.
+    // Frame 1: intermediate memo-hit frame while FAMILY is still pending must keep the latch.
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.memo_builds.get(), 1, "memoized probe must hit before fallback arrives");
@@ -924,4 +920,71 @@ fn view_measured_unresolved_fallback_rebuilds_once_and_preserves_layout_only_rel
     assert_eq!(rt.state.views.get(), views2, "layout-only fallback must not rebuild view()");
     assert_eq!(rt.stats.rebuilds, rebuilds2);
     assert_eq!(rt.stats.relayouts, relayouts2 + 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn staggered_pending_named_families_rearm_and_clear_on_empty() {
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    use crate::text::{FontBlob, FontConfig, TextSystem, advance, lend, metrics_stamp, system_fonts_enabled};
+    use crate::tok::{Family, TextStyle};
+    use crate::{Cx, El, el};
+
+    if !system_fonts_enabled() { return; }
+    const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+    const FAM_A: &str = "RuneStaggeredAsyncFamA";
+    const FAM_B: &str = "RuneStaggeredAsyncFamB";
+    const FAM_C: &str = "RuneStaggeredAsyncMissingC";
+
+    struct S { with_c: bool, views: Cell<usize>, wa: Cell<f32>, wb: Cell<f32>, stamp: Cell<Option<(u64, u64)>> }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.views.set(s.views.get() + 1);
+        s.stamp.set(metrics_stamp());
+        s.wa.set(advance("iiiiiiii", TextStyle { family: Family::Named(FAM_A), ..TextStyle::new(14.0, 400.0) }));
+        s.wb.set(advance("iiiiiiii", TextStyle { family: Family::Named(FAM_B), ..TextStyle::new(14.0, 400.0) }));
+        if s.with_c {
+            let _ = advance("iiiiiiii", TextStyle { family: Family::Named(FAM_C), ..TextStyle::new(14.0, 400.0) });
+        }
+        el().size(s.wa.get() + s.wb.get(), 16.0)
+    }
+
+    let ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).families("Inter", "Inter").system_fonts(true));
+    let mut rt = Runtime::with_text(
+        S { with_c: false, views: Cell::new(0), wa: Cell::new(0.0), wb: Cell::new(0.0), stamp: Cell::new(None) },
+        view, (400.0, 100.0), Env::new(true, 1.0), ts,
+    );
+    rt.set_live_waker(Arc::new(|| {}));
+    rt.core_mut().enable_async_system_fallbacks();
+    rt.text.set_defer_async_fallbacks_for_test(true);
+
+    // Frame 0: both A and B are held pending (Inter covers ASCII so no .notdef is produced).
+    rt.frame(0.0);
+    let (wa0, wb0, v0) = (rt.state.wa.get(), rt.state.wb.get(), rt.state.views.get());
+    let (plex_path, plex_blob) = (PathBuf::from("stagger-plex.ttf"), FontBlob::from_static(PLEX));
+
+    // Frame 1: A arrives while B stays pending; view() rebuilds once, metrics_stamp stays None, latch re-arms.
+    rt.text.push_installed_family_for_test(FAM_A.into(), vec![(plex_path.clone(), plex_blob.clone())]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), v0 + 1, "arrival A must rebuild view()");
+    assert_eq!(rt.state.stamp.get(), None, "metrics_stamp must stay None while B is pending");
+    assert!(rt.state.wa.get() > wa0 + 10.0);
+    assert!((rt.state.wb.get() - wb0).abs() <= 0.5);
+
+    // Frame 2: B arrives later with zero user input; view() rebuilds again and metrics_stamp settles.
+    rt.text.push_installed_family_for_test(FAM_B.into(), vec![(plex_path, plex_blob)]);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.views.get(), v0 + 2, "arrival B must trigger a second view() rebuild");
+    assert!(rt.state.stamp.get().is_some(), "metrics_stamp must settle once all pending families land");
+    assert!(rt.state.wb.get() > wb0 + 10.0);
+
+    // Frame 3-4: a permanently missing family (empty result) clears pending state without trapping stamp=None.
+    rt.update(|s, _| s.with_c = true);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(lend(&mut rt.text, metrics_stamp), None, "metrics_stamp must be None while C is pending");
+    rt.text.push_installed_family_for_test(FAM_C.into(), Vec::new());
+    rt.frame(4.0 / 60.0);
+    assert!(lend(&mut rt.text, metrics_stamp).is_some(), "empty result must not trap metrics_stamp at None");
 }

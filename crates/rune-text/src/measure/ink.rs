@@ -209,7 +209,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
     let style_key = StyleKey::from(style);
     let key = Cache::key(text, style_key);
     with_text(|t| {
-        let scope_before = if t.font_state.has_unresolved_fallback {
+        let scope_before = if t.font_state.has_unresolved_or_pending_fallback() {
             None
         } else {
             let scope = scope_of(t);
@@ -268,7 +268,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         }
         let found = acc.done();
         if let Some(scope_before) = scope_before {
-            let unresolved_after = t.font_state.has_unresolved_fallback;
+            let unresolved_after = t.font_state.has_unresolved_or_pending_fallback();
             let scope_after = scope_of(t);
             if unresolved_after || scope_after != scope_before {
                 if !unresolved_after {
