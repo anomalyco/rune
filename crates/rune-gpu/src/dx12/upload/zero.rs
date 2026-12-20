@@ -1,5 +1,6 @@
 //! Zero-initialization helpers for recycled DX12 placed `DEFAULT` buffers and non-RT/DS textures,
-//! plus copy-backed full-subresource texture clears when no RTV/DSV descriptor exists.
+//! plus explicit copy-backed buffer clears and full-subresource texture clears when no RTV/DSV
+//! descriptor exists.
 //!
 //! Copies source from the shared `256 KiB` `DEFAULT` VRAM buffer owned by [`UploadRing`], which is
 //! explicitly zero-initialized once via an `UPLOAD -> DEFAULT` `CopyBufferRegion` and
@@ -215,26 +216,70 @@ pub(crate) fn init_zero_buffer_if_needed(
     Ok(1)
 }
 
-fn copy_zero_range(
-    list: &ID3D12GraphicsCommandList,
-    dst: &ID3D12Resource,
+fn for_each_zero_chunk(
     mut dst_offset: u64,
     mut remaining: u64,
-    src: &ID3D12Resource,
+    chunk: u64,
+    mut emit: impl FnMut(u64, u64),
 ) -> u32 {
+    debug_assert!(chunk > 0);
     let mut commands = 0u32;
     while remaining > 0 {
-        let n = remaining.min(ZERO_BUFFER_CHUNK);
-        // SAFETY: `dst_offset..dst_offset + n` lies within `dst` (in `COPY_DEST`), and `src` is
-        // the once-zero-initialized `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer (either in
-        // `COPY_SOURCE` after this submission's init barrier or in `COMMON` and implicitly
-        // promoted to `COPY_SOURCE`, decaying back to `COMMON` at `ExecuteCommandLists`), retained
-        // until GPU fence completion.
-        unsafe { list.CopyBufferRegion(dst, dst_offset, src, 0, n) };
+        let n = remaining.min(chunk);
+        emit(dst_offset, n);
         dst_offset += n;
         remaining -= n;
         commands = commands.saturating_add(1);
     }
+    commands
+}
+
+fn copy_zero_range(
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    dst_offset: u64,
+    remaining: u64,
+    src: &ID3D12Resource,
+) -> u32 {
+    for_each_zero_chunk(dst_offset, remaining, ZERO_BUFFER_CHUNK, |offset, len| {
+        // SAFETY: `offset..offset + len` lies within `dst` (in `COPY_DEST`), and `src` is the
+        // once-zero-initialized `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer (either in `COPY_SOURCE`
+        // after this submission's init barrier or in `COMMON` and implicitly promoted to
+        // `COPY_SOURCE`, decaying back to `COMMON` at `ExecuteCommandLists`), retained until GPU
+        // fence completion.
+        unsafe { list.CopyBufferRegion(dst, offset, src, 0, len) };
+    })
+}
+
+/// Acquires the shared `256 KiB` `DEFAULT` zero buffer for deferred recording on a command list.
+/// Callers must retain the returned handle via [`copy_zero_buffer_range`] so `Dx12Queue::submit`
+/// finds it in `RetainedResources::raw_resources` and emits [`init_zero_buffer_if_needed`] before
+/// the first GPU read when still uninitialized.
+pub(crate) fn acquire_zero_buffer(
+    device: &ID3D12Device,
+    ring: &UploadRing,
+) -> Result<ID3D12Resource, Dx12Error> {
+    ring.get_or_create_zero_buffer(device).map(|(zero, _)| zero)
+}
+
+/// Emits chunked `CopyBufferRegion` commands (up to `256 KiB` each) from `zero` into
+/// `offset..offset + len` of `buffer` (already in `COPY_DEST` and bounds-checked by the caller),
+/// retains `zero` (with `O(1)` tail dedup in `retained.raw_resources`) and `buffer` until GPU
+/// completion, and returns the exact number of `CopyBufferRegion` commands emitted.
+pub(crate) fn copy_zero_buffer_range(
+    list: &ID3D12GraphicsCommandList,
+    buffer: &Dx12Buffer,
+    offset: u64,
+    len: u64,
+    zero: ID3D12Resource,
+    retained: &mut RetainedResources,
+) -> u32 {
+    if len == 0 {
+        return 0;
+    }
+    let commands = copy_zero_range(list, &buffer.resource, offset, len, &zero);
+    retain_zero_buffer(retained, zero);
+    retained.buffers.push(buffer.clone());
     commands
 }
 
@@ -583,7 +628,7 @@ mod tests {
 
     use crate::dx12::command::LazyInitShadow;
 
-    use super::{ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, plan_zero_strips};
+    use super::{ZERO_BUFFER_CHUNK, ZeroStrip, ZeroStripPlan, for_each_zero_chunk, plan_zero_strips};
 
     fn collect_strips(plan: ZeroStripPlan, height_blocks: u32, bh: u32, depth: u32) -> Vec<ZeroStrip> {
         let mut out = Vec::new();
@@ -741,5 +786,37 @@ mod tests {
         assert!(!flag.load(Ordering::Acquire), "commit must clear needs_init");
         assert!(other.load(Ordering::Acquire), "commit must not touch distinct slot flag");
         drop(owner.begin());
+    }
+
+    #[test]
+    fn zero_buffer_chunks_split_ranges_and_count_copies() {
+        let collect = |offset: u64, len: u64| {
+            let mut out = Vec::new();
+            let count = for_each_zero_chunk(offset, len, ZERO_BUFFER_CHUNK, |o, n| out.push((o, n)));
+            assert_eq!(count as usize, out.len());
+            out
+        };
+
+        assert!(collect(0, 0).is_empty());
+        assert!(collect(128, 0).is_empty());
+        assert_eq!(collect(4, 8), vec![(4, 8)]);
+        assert_eq!(collect(u64::MAX - 4, 4), vec![(u64::MAX - 4, 4)]);
+        assert_eq!(collect(0, ZERO_BUFFER_CHUNK - 1), vec![(0, ZERO_BUFFER_CHUNK - 1)]);
+        assert_eq!(collect(16, ZERO_BUFFER_CHUNK), vec![(16, ZERO_BUFFER_CHUNK)]);
+        assert_eq!(
+            collect(64, ZERO_BUFFER_CHUNK + 1),
+            vec![(64, ZERO_BUFFER_CHUNK), (64 + ZERO_BUFFER_CHUNK, 1)],
+        );
+        assert_eq!(
+            collect(0, 2 * ZERO_BUFFER_CHUNK),
+            vec![(0, ZERO_BUFFER_CHUNK), (ZERO_BUFFER_CHUNK, ZERO_BUFFER_CHUNK)],
+        );
+
+        // 128 MiB spans 512 contiguous 256 KiB CopyBufferRegion commands.
+        let chunks = collect(4096, 128 * 1024 * 1024);
+        assert_eq!(chunks.len(), 512);
+        assert_eq!(chunks[0], (4096, ZERO_BUFFER_CHUNK));
+        assert_eq!(chunks[511], (4096 + 511 * ZERO_BUFFER_CHUNK, ZERO_BUFFER_CHUNK));
+        assert!(chunks.iter().all(|&(_, n)| n == ZERO_BUFFER_CHUNK));
     }
 }

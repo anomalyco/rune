@@ -774,7 +774,7 @@ impl UploadRing {
             "CreateCommandAllocator(upload)",
             "CreateCommandList(upload)",
         )?;
-        let mut zero_commands = 0u32;
+        let mut commands = 0u32;
         // Run texture lazy-init clears first (they emit their own direct transitions on `list`) so
         // every remaining `COPY_DEST` transition can be collected and emitted in one batch.
         for copy in &staged_guard.copies {
@@ -789,7 +789,7 @@ impl UploadRing {
                 origin.z..origin.z.saturating_add(size.depth_or_array_layers).min(dst.array_layer_count)
             };
             for layer in layers {
-                zero_commands = zero_commands.saturating_add(ensure_subresource_initialized_direct(
+                commands = commands.saturating_add(ensure_subresource_initialized_direct(
                     device, self, list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained,
                 )?);
             }
@@ -841,7 +841,7 @@ impl UploadRing {
                 StagedCopy::Buffer { slice, dst, dst_offset, size } => {
                     let (dst_offset, size) = (*dst_offset, *size);
                     if lazy_shadow.buffer_needs_zero(dst) {
-                        zero_commands = zero_commands.saturating_add(zero_buffer_uncovered(
+                        commands = commands.saturating_add(zero_buffer_uncovered(
                             device, self, list, dst, dst_offset, size, lazy_shadow, &mut scratch.retained,
                         )?);
                         lazy_shadow.mark_buffer_zeroed(dst);
@@ -849,6 +849,7 @@ impl UploadRing {
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
+                    commands = commands.saturating_add(1);
                     scratch.retained.buffers.push(dst.clone());
                 }
                 StagedCopy::Texture { slice, dst, mip_level, plane, origin, size, row_pitch, slice_bytes, format } => {
@@ -884,6 +885,7 @@ impl UploadRing {
                         unsafe {
                             list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None);
                         }
+                        commands = commands.saturating_add(1);
                     } else {
                         let end_layer = origin
                             .z
@@ -920,12 +922,13 @@ impl UploadRing {
                                 list.CopyTextureRegion(&dst_loc, origin.x, origin.y, 0, &src_loc, None);
                             }
                         }
+                        commands = commands.saturating_add(end_layer.saturating_sub(origin.z));
                     }
                     scratch.retained.textures.push(dst.clone());
                 }
             }
         }
-        preamble.add_commands(zero_commands.saturating_add(staged_guard.copies.len() as u32));
+        preamble.add_commands(commands);
         Ok(Some(staged_guard))
     }
 
