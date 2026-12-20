@@ -68,7 +68,7 @@ pub(super) enum OwnerSlot { Unassigned, Main, Shared, Chunk(u32) }
 /// Bounded `DenseMap` over table-0 slots (`< limit`) with lazy `BTreeMap` overflow for sparse keys.
 pub(super) struct SlotMap { dense: DenseMap, overflow: BTreeMap<u32, u32>, pub(super) limit: usize }
 impl SlotMap {
-    pub(super) fn new(limit: usize) -> Self { Self { dense: DenseMap::new(), overflow: BTreeMap::new(), limit: limit.min(u32::MAX as usize) } }
+    pub(super) fn new(limit: usize) -> Self { Self { dense: DenseMap::new(), overflow: BTreeMap::new(), limit: limit.min((isize::MAX as usize / std::mem::size_of::<u32>()).min(1 << 24)) } }
     pub(super) fn is_empty(&self) -> bool { self.dense.is_empty() && self.overflow.is_empty() }
     pub(super) fn insert(&mut self, k: u32, v: u32) { if (k as usize) < self.limit { self.dense.insert(k, v); } else { self.overflow.insert(k, v); } }
     pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ { self.dense.iter().chain(self.overflow.iter().map(|(&k, &v)| (k, v))) }
