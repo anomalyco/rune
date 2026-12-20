@@ -361,3 +361,32 @@ fn apng_decoder_latches_trailing_chunk_errors_instead_of_returning_none_on_retry
     assert_eq!(dec.next_frame(AlphaMode::Straight).unwrap_err(), CodecError::InvalidAnimation);
     assert_eq!(dec.decoded_frames(), 1);
 }
+
+#[test]
+fn multi_idat_wide_png_streams_across_window_and_chunk_boundaries() {
+    let (w, h) = (128u32, 96u32); // stride = 513 >= 258, total = 49_248 > 32 KiB window
+    let mut rgba = prng_bytes(2026, (w * h * 4) as usize);
+    for y in 0..h as usize {
+        if y % 6 == 0 {
+            let row = y * (w as usize) * 4;
+            rgba[row..row + 256].fill((y & 0xff) as u8);
+        }
+    }
+    let limits = DecodeLimits::default();
+    for compression in [1u8, 6] {
+        let opts = EncodeOptions { compression, filter: FilterStrategy::Sub, ..Default::default() };
+        let base = encode_rgba8_with_options(w, h, &rgba, &opts).unwrap();
+        for chunk_size in [15usize, 16, 17, 257, 258, 1024] {
+            let split = split_idat(&base, chunk_size);
+            let mut reader = PngStreamReader::new(&split, limits).unwrap();
+            let mut got = Vec::with_capacity(rgba.len());
+            let mut row = vec![0u8; (w * 4) as usize];
+            while reader.next_row_rgba8(AlphaMode::Straight, &mut row).unwrap() {
+                got.extend_from_slice(&row);
+            }
+            assert_eq!(got, rgba, "stream compression={compression} chunk={chunk_size}");
+            let full = decode_rgba8(&split, limits).unwrap();
+            assert_eq!(full.pixels, rgba, "full compression={compression} chunk={chunk_size}");
+        }
+    }
+}
