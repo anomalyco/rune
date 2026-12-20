@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
@@ -302,6 +303,7 @@ pub fn validate_module(
         uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
         composite_consts: HashSet::new(),
+        f16_consts: HashSet::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
     };
@@ -310,18 +312,20 @@ pub fn validate_module(
     // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
     order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
-    // 3. Track f16 module consts (already topologically ordered) and evaluate overrides.
-    let mut f16_names = eval::collect_f16_consts(&ast.consts, &ctx)?;
-    let mut override_consts = ctx.consts.clone();
-    let mut override_names = ctx.composite_consts.clone();
+    // 3. Evaluate overrides, borrowing module const tables until an override extends them.
+    let mut f16_names = Cow::Borrowed(&ctx.f16_consts);
+    let mut override_consts = Cow::Borrowed(&ctx.consts);
+    let mut override_names = Cow::Borrowed(&ctx.composite_consts);
     for o in &ast.overrides {
         let declared_ty = o.ty.as_ref().map(|t| ctx.resolve_type(t, o.span)).transpose()?;
         let hint = declared_ty.as_ref().and_then(eval::scalar_type_hint);
         let eval_res = match &o.init {
-            Some(expr) => eval::validate_const_expr_f16(
-                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                &f16_names, expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
-            )?,
+            Some(expr) => eval::ConstEnv {
+                consts: &override_consts, composite_consts: &override_names,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
+                structs: &ctx.structs, aliases: &ctx.aliases, span: o.span,
+            }
+            .check(expr, hint.as_ref().or(o.ty.as_ref()), 0)?,
             None => None,
         };
         let default = eval_res
@@ -331,9 +335,9 @@ pub fn validate_module(
             (Some(v), Some((_, f))) => eval::const_value_type(v, f),
             _ => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         });
-        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.clone()); }
-        if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
-        else { override_names.insert(o.name.clone()); }
+        if eval_res.is_some_and(|(_, f)| f) { f16_names.to_mut().insert(o.name.clone()); }
+        if let Some(v) = default { override_consts.to_mut().entry(o.name.clone()).or_insert(v); }
+        else { override_names.to_mut().insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));
     }
 
@@ -354,10 +358,12 @@ pub fn validate_module(
             if g.space != AddressSpace::Private {
                 return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
             }
-            let _ = eval::validate_const_expr_f16(
-                &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                &f16_names, init, g.ty.as_ref(), g.span, 0,
-            )?;
+            let _ = eval::ConstEnv {
+                consts: &override_consts, composite_consts: &override_names,
+                f16_names: eval::F16Lookup::Set(&f16_names), locals: &[], overrides: None,
+                structs: &ctx.structs, aliases: &ctx.aliases, span: g.span,
+            }
+            .check(init, g.ty.as_ref(), 0)?;
         }
         let ty = match &g.ty {
             Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
@@ -495,6 +501,7 @@ pub(super) struct CheckCtx {
     pub(super) uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
     pub(super) composite_consts: HashSet<String>,
+    pub(super) f16_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
 }

@@ -101,10 +101,41 @@ fn collect_decl_refs<'a>(node: DeclNode, ast: &'a Module, out: &mut Vec<&'a str>
     }
 }
 
+struct Csr {
+    offsets: Vec<usize>,
+    edges: Vec<usize>,
+}
+
+impl Csr {
+    fn row(&self, node: usize) -> &[usize] {
+        &self.edges[self.offsets[node]..self.offsets[node + 1]]
+    }
+
+    fn transpose(&self, out_degree: &mut [usize]) -> Self {
+        let total = out_degree.len();
+        let mut offsets = Vec::with_capacity(total + 1);
+        let mut cursor = 0;
+        offsets.push(0);
+        for &deg in out_degree.iter() {
+            cursor += deg;
+            offsets.push(cursor);
+        }
+        out_degree.copy_from_slice(&offsets[..total]);
+        let mut edges = vec![0; cursor];
+        for rank in 0..total {
+            for &dep in self.row(rank) {
+                edges[out_degree[dep]] = rank;
+                out_degree[dep] += 1;
+            }
+        }
+        Self { offsets, edges }
+    }
+}
+
 fn find_cycle_error(
     ast: &Module,
     ordered_roots: &[DeclNode],
-    deps: &[Vec<usize>],
+    deps: &Csr,
     in_degree: &[usize],
 ) -> WgslError {
     // Every vertex left with `in_degree > 0` after Kahn's sort has at least one remaining
@@ -113,7 +144,7 @@ fn find_cycle_error(
     let mut visited = vec![false; ordered_roots.len()];
     while !visited[cur] {
         visited[cur] = true;
-        if let Some(&next) = deps[cur].iter().find(|&&d| in_degree[d] > 0) {
+        if let Some(&next) = deps.row(cur).iter().find(|&&d| in_degree[d] > 0) {
             cur = next;
         } else {
             break;
@@ -196,9 +227,11 @@ pub(super) fn resolve_module_declarations(
         }
     }
 
-    let mut deps = vec![Vec::new(); total];
-    let mut dependents = vec![Vec::new(); total];
+    let mut dep_offsets = Vec::with_capacity(total + 1);
+    dep_offsets.push(0);
+    let mut dep_edges = Vec::new();
     let mut in_degree = vec![0usize; total];
+    let mut out_degree = vec![0usize; total];
     let mut seen_stamp = vec![usize::MAX; total];
     let mut refs: Vec<&str> = Vec::new();
     for (rank, &node) in ordered_roots.iter().enumerate() {
@@ -208,14 +241,20 @@ pub(super) fn resolve_module_declarations(
                 && seen_stamp[dep] != rank
             {
                 seen_stamp[dep] = rank;
-                deps[rank].push(dep);
-                dependents[dep].push(rank);
-                in_degree[rank] += 1;
+                dep_edges.push(dep);
+                out_degree[dep] += 1;
             }
         }
+        let end = dep_edges.len();
+        in_degree[rank] = end - dep_offsets[rank];
+        dep_offsets.push(end);
     }
     drop(refs);
     drop(nodes);
+    drop(seen_stamp);
+    let deps = Csr { offsets: dep_offsets, edges: dep_edges };
+    let dependents = deps.transpose(&mut out_degree);
+    drop(out_degree);
 
     let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
     for (rank, &deg) in in_degree.iter().enumerate() {
@@ -227,7 +266,7 @@ pub(super) fn resolve_module_declarations(
     let mut post_order = Vec::with_capacity(total);
     while let Some(Reverse(rank)) = ready.pop() {
         post_order.push(ordered_roots[rank]);
-        for &next in &dependents[rank] {
+        for &next in dependents.row(rank) {
             in_degree[next] -= 1;
             if in_degree[next] == 0 {
                 ready.push(Reverse(next));
@@ -244,7 +283,6 @@ pub(super) fn resolve_module_declarations(
     let mut const_order = Vec::with_capacity(ast.consts.len());
     let mut alias_order = Vec::with_capacity(ast.aliases.len());
     let mut struct_order = Vec::with_capacity(ast.structs.len());
-    let mut f16_names = HashSet::new();
 
     for node in post_order {
         match node {
@@ -266,15 +304,20 @@ pub(super) fn resolve_module_declarations(
                 let env = super::eval::ConstEnv {
                     consts: &ctx.consts,
                     composite_consts: &ctx.composite_consts,
+                    f16_names: super::eval::F16Lookup::Set(&ctx.f16_consts),
+                    locals: &[],
                     overrides: Some(&override_names),
                     structs: &ctx.structs,
                     aliases: &ctx.aliases,
                     span: c.span,
                 };
-                if let Some((val, is_f16)) = env.check_with_f16(&c.init, hint, Some(&f16_names), 0)? {
-                    if is_f16 || matches!(hint, Some(TypeExpr::Named(n)) if n == "f16") {
-                        f16_names.insert(c.name.clone());
-                    }
+                let res = env.check(&c.init, hint, 0)?;
+                if res.is_some_and(|(_, is_f16)| is_f16)
+                    || matches!(hint, Some(TypeExpr::Named(n)) if n == "f16")
+                {
+                    ctx.f16_consts.insert(c.name.clone());
+                }
+                if let Some((val, _)) = res {
                     ctx.consts.insert(c.name.clone(), val);
                 } else {
                     ctx.composite_consts.insert(c.name.clone());
