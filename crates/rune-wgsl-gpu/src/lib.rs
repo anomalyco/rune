@@ -37,11 +37,12 @@ pub use native::install;
 mod native {
     use std::sync::Once;
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(not(target_os = "windows"))]
     use rune_gpu::wgsl_hooks::HookShaderStage;
     use rune_gpu::wgsl_hooks::{
         HlslEmitRequest, HlslEmitResponse, MslEmitRequest, MslEmitResponse, ParsedWgsl,
-        SpvEmitRequest, SpvEmitResponse, WgslHookTable, install_wgsl_hooks,
+        SpvEmitRequest, SpvEmitResponse, SpvStageEmitRequest, SpvStageEmitResponse, WgslHookTable,
+        install_wgsl_hooks,
     };
     #[cfg(target_os = "windows")]
     use rune_wgsl::{HlslOptions, compile_to_hlsl};
@@ -51,9 +52,20 @@ mod native {
         parse_and_validate_with_caps,
     };
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
-    use rune_wgsl::{SpvOptions, WgslCapabilities, parse_and_validate_with_caps, spv};
+    use rune_wgsl::{
+        SpvOptions, ValidatedModule, WgslCapabilities, WgslStage, parse_and_validate_with_caps, spv,
+    };
 
     static INSTALLED: Once = Once::new();
+
+    #[cfg(not(target_os = "windows"))]
+    const fn map_stage(stage: HookShaderStage) -> WgslStage {
+        match stage {
+            HookShaderStage::Vertex => WgslStage::Vertex,
+            HookShaderStage::Fragment => WgslStage::Fragment,
+            HookShaderStage::Compute => WgslStage::Compute,
+        }
+    }
 
     #[cfg(target_vendor = "apple")]
     fn parse_msl(label: &str, source: &str) -> Result<ParsedWgsl, String> {
@@ -72,11 +84,7 @@ mod native {
         let module = parsed
             .downcast_ref::<ValidatedModule>()
             .ok_or_else(|| "unexpected Metal shader IR representation".to_owned())?;
-        let stage = match req.stage {
-            HookShaderStage::Vertex => WgslStage::Vertex,
-            HookShaderStage::Fragment => WgslStage::Fragment,
-            HookShaderStage::Compute => WgslStage::Compute,
-        };
+        let stage = map_stage(req.stage);
         let name = match req.entry_point {
             Some(name) => name.to_owned(),
             None => {
@@ -159,14 +167,15 @@ mod native {
     }
 
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    const F16_DISABLED_ERR: &str =
+        "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device";
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
     fn emit_spv(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
         let module = parse_and_validate_with_caps(req.source, WgslCapabilities::all())
             .map_err(|e| e.to_string())?;
         if !req.shader_f16 && module.enables_f16() {
-            return Err(
-                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device"
-                    .to_owned(),
-            );
+            return Err(F16_DISABLED_ERR.to_owned());
         }
         let mut opts = SpvOptions {
             entry_point: req.entry_point.map(str::to_owned),
@@ -181,9 +190,82 @@ mod native {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    fn parse_spv(label: &str, source: &str, shader_f16: bool) -> Result<ParsedWgsl, String> {
+        let module = parse_and_validate_with_caps(source, WgslCapabilities::all()).map_err(|e| {
+            if label.is_empty() { e.to_string() } else { format!("{label}: {e}") }
+        })?;
+        if !shader_f16 && module.enables_f16() {
+            return Err(F16_DISABLED_ERR.to_owned());
+        }
+        Ok(Box::new(module))
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+    fn emit_spv_stage(
+        parsed: &ParsedWgsl,
+        req: &SpvStageEmitRequest<'_>,
+    ) -> Result<SpvStageEmitResponse, String> {
+        let module = parsed
+            .downcast_ref::<ValidatedModule>()
+            .ok_or_else(|| "unexpected SPIR-V shader IR representation".to_owned())?;
+        if !req.shader_f16 && module.enables_f16() {
+            return Err(F16_DISABLED_ERR.to_owned());
+        }
+        let stage = map_stage(req.stage);
+        let entry_point = match req.entry_point {
+            Some(name) => {
+                let Some(ep) = module.entry_points().iter().find(|e| e.name == name) else {
+                    return Err(format!("SPIR-V: entry point '{name}' not found"));
+                };
+                if ep.stage != stage {
+                    return Err(format!(
+                        "SPIR-V: entry point '{name}' is {:?}, expected {:?}",
+                        ep.stage, req.stage
+                    ));
+                }
+                name.to_owned()
+            }
+            None => {
+                let mut eps = module.entry_points().iter().filter(|e| e.stage == stage);
+                match (eps.next(), eps.next()) {
+                    (Some(ep), None) => ep.name.clone(),
+                    _ => return Err(format!("no single {:?} entry point", req.stage)),
+                }
+            }
+        };
+        let mut opts = SpvOptions {
+            entry_point: Some(entry_point.clone()),
+            shader_f16: req.shader_f16,
+            ..Default::default()
+        };
+        for &(k, v) in req.constants {
+            opts.overrides.insert(k.to_owned(), v);
+        }
+        let words = spv::emit_spv(module, &opts).map_err(|e| format!("{entry_point}: {e}"))?;
+        Ok(SpvStageEmitResponse { words, entry_point })
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    const SPV_UNSUPPORTED_ERR: &str =
+        "runtime WGSL->SPIR-V translation is unsupported on this target";
+
     #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     fn emit_spv(_req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
-        Err("runtime WGSL->SPIR-V translation is unsupported on this target".to_owned())
+        Err(SPV_UNSUPPORTED_ERR.to_owned())
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    fn parse_spv(_label: &str, _source: &str, _shader_f16: bool) -> Result<ParsedWgsl, String> {
+        Err(SPV_UNSUPPORTED_ERR.to_owned())
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    fn emit_spv_stage(
+        _parsed: &ParsedWgsl,
+        _req: &SpvStageEmitRequest<'_>,
+    ) -> Result<SpvStageEmitResponse, String> {
+        Err(SPV_UNSUPPORTED_ERR.to_owned())
     }
 
     #[cold]
@@ -195,6 +277,8 @@ mod native {
                 emit_msl,
                 emit_hlsl,
                 emit_spv,
+                parse_spv,
+                emit_spv_stage,
             });
             rune_gpu::register_wgsl_compiler();
         });

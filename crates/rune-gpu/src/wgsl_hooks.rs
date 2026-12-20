@@ -90,6 +90,23 @@ pub struct SpvEmitResponse {
     pub words: Vec<u32>,
 }
 
+/// Pure-data request for translating a single stage of a parsed WGSL module into SPIR-V 1.3 words.
+#[derive(Clone, Copy, Debug)]
+pub struct SpvStageEmitRequest<'a> {
+    pub stage: HookShaderStage,
+    pub entry_point: Option<&'a str>,
+    pub constants: &'a [(&'a str, f64)],
+    pub shader_f16: bool,
+}
+
+/// Pure-data single-stage SPIR-V 1.3 binary words and resolved entry-point name returned by
+/// [`WgslHookTable::emit_spv_stage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpvStageEmitResponse {
+    pub words: Vec<u32>,
+    pub entry_point: String,
+}
+
 /// Function-pointer dispatch table decoupling native GPU backends from `wgsl` internals.
 #[derive(Clone, Copy)]
 pub struct WgslHookTable {
@@ -98,6 +115,11 @@ pub struct WgslHookTable {
         fn(parsed: &ParsedWgsl, req: &MslEmitRequest<'_>) -> Result<MslEmitResponse, String>,
     pub emit_hlsl: fn(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String>,
     pub emit_spv: fn(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String>,
+    pub parse_spv: fn(label: &str, source: &str, shader_f16: bool) -> Result<ParsedWgsl, String>,
+    pub emit_spv_stage: fn(
+        parsed: &ParsedWgsl,
+        req: &SpvStageEmitRequest<'_>,
+    ) -> Result<SpvStageEmitResponse, String>,
 }
 
 static WGSL_HOOKS: OnceLock<WgslHookTable> = OnceLock::new();

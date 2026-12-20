@@ -31,6 +31,8 @@ pub(crate) use matrix::{
 #[cfg(test)]
 mod builtins_tests;
 #[cfg(test)]
+mod entry_point_tests;
+#[cfg(test)]
 mod f16_tests;
 #[cfg(test)]
 mod soundness_tests;
@@ -623,12 +625,13 @@ impl<'a> SpvBuilder<'a> {
     }
 
     fn build(&mut self) -> Result<(), WgslError> {
-        // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
+        // 1. Emit reachable global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private, Workgroup).
         let module = self.module;
         let (rf, rg) = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep)).unzip();
         self.reachable_globals = rg;
         let mut priv_consts = PrivConstCtx::default();
         for g in module.globals() {
+            if self.reachable_globals.as_ref().is_some_and(|rg| !rg.contains(g.name.as_str())) { continue; }
             let (mut decorate_non_writable, mut arrayed, mut ms) = (false, false, false);
             let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
@@ -708,7 +711,6 @@ impl<'a> SpvBuilder<'a> {
                     (SC_PRIVATE, inner, false)
                 }
                 AddressSpace::Workgroup => {
-                    if self.reachable_globals.as_ref().is_some_and(|rg| !rg.contains(g.name.as_str())) { continue; }
                     reject_runtime_array(module, &g.ty)?;
                     (SC_WORKGROUP, self.spv_type_for(&g.ty, false)?, false)
                 }
@@ -756,11 +758,12 @@ impl<'a> SpvBuilder<'a> {
         // 3. Emit entry points.
         for f in &module.ast.functions {
             if let Some(stage) = entry_stage(&f.attrs) {
-                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
-                    continue;
-                }
+                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) { continue; }
                 expr::emit_entry_point(self, f, stage)?;
             }
+        }
+        if self.entry_points.is_empty() && let Some(ep) = self.opts.entry_point.as_deref() {
+            return Err(WgslError::msg(format!("SPIR-V: entry point '{ep}' not found")));
         }
         Ok(())
     }
