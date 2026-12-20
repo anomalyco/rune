@@ -813,3 +813,118 @@ fn msyh_and_segoe_skip_disk_reprobe_when_direct_attempted_after_eviction() {
     assert!(!ts.font_state.font_files.contains_key(&msyh_path));
     assert!(!ts.font_state.font_files.contains_key(&segoe_path));
 }
+
+#[test]
+fn hold_back_promotes_msyh_and_segoe_upgrades_once_and_drains_cleanly() {
+    use crate::fonts::system_fonts::async_load::{
+        CjkResult, FallbackResult, MissingCharsResult, PendingJobKey,
+    };
+
+    let _marks = rune_core::marks::test_scope();
+    let dir = TempFontDir::new("direct-holdback-promote");
+    dir.write("msyh.ttc", &make_test_font("Microsoft YaHei", &['你', '好'], false));
+    dir.write("segoeui.ttf", &make_test_font("Segoe UI", &['▾', 'ع'], false));
+
+    let mut ts = make_fast_path_ts(dir.path());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.set_defer_async_fallbacks_for_test(true);
+    let bold = TextStyle::new(14.0, 700.0);
+
+    // Covered bold CJK and symbol queue non-unresolved upgrade jobs.
+    let _ = ts.layout_rich("你", &[], bold, 1.0, None);
+    let _ = ts.layout_rich("▾", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 2);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
+    assert!(!ts.async_fallbacks_unresolved());
+
+    // Another covered bold Han char must not spuriously promote `Msyh`.
+    let _ = ts.layout_rich("好", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
+
+    // Uncovered bold Han hits `MsyhEffect::HoldBack` and promotes `Msyh` exactly once.
+    let _ = ts.layout_rich("𠀀", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+    let _ = ts.layout_rich("𠀁", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+    let has_mark = |name: &str| rune_core::marks::marks().iter().any(|(n, _)| *n == name);
+    assert!(rune_core::marks::presented());
+    assert!(!has_mark("text.complete"));
+
+    // Uncovered bold symbol hits `SegoeEffect::HoldBack` and promotes `Segoe` exactly once.
+    let _ = ts.layout_rich("☺", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 2);
+    let _ = ts.layout_rich("☹", &[], bold, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 2);
+    // Presenting the frame that held back `☺`/`☹` consumes `text_missed` without stamping `text.complete`.
+    let _ = rune_core::marks::presented();
+    assert!(!has_mark("text.complete"));
+
+    // Drain promoted `Msyh` first: stays unresolved while undrained, then drops 2 -> 1.
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+        entries: Vec::new(),
+        msyh_entries: Vec::new(),
+        msyh_weights: MsyhWeights::BOLD,
+    })));
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 2);
+    let _ = ts.follow_async_fallbacks();
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 1);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+
+    // Drain promoted `Segoe`: drops cleanly to 0 with no underflow and unblocks `text.complete`.
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::MissingChars(Box::new(
+        MissingCharsResult {
+            entries: Vec::new(),
+            windows_text_entries: None,
+            windows_text_symbols_checked: false,
+            windows_segoe_entries: Vec::new(),
+            windows_segoe_styles: SegoeStyles::BOLD,
+        },
+    )));
+    let _ = ts.follow_async_fallbacks();
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 0);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
+    assert!(!ts.font_state.fallbacks.async_load.promote_unresolved(PendingJobKey::Msyh));
+    assert!(!ts.font_state.fallbacks.async_load.promote_unresolved(PendingJobKey::Segoe));
+    ts.end_runtime_frame();
+    let _ = rune_core::marks::presented();
+    assert!(has_mark("text.complete"));
+}
+
+#[test]
+fn pending_script_promotes_once_when_uncovered_char_arrives() {
+    use crate::fonts::system_fonts::async_load::{FallbackResult, PendingJobKey};
+
+    let arab_idx = crate::fonts::fallback::SCRIPT_FONTS
+        .iter()
+        .position(|f| f.script == b"Arab")
+        .expect("Arab script entry");
+    let _marks = rune_core::marks::test_scope();
+    let dir = TempFontDir::new("direct-script-promote");
+    dir.write("segoeui.ttf", &make_test_font("Segoe UI", &['ع'], false));
+
+    let mut ts = make_fast_path_ts(dir.path());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.set_defer_async_fallbacks_for_test(true);
+    let regular = TextStyle::new(14.0, 400.0);
+
+    // Covered Arabic char maps `segoeui.ttf` synchronously and queues `Script` with `unresolved = false`.
+    let _ = ts.layout_rich("ع", &[], regular, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 1);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
+
+    // Uncovered Arabic char promotes the pending `Script` job once.
+    let _ = ts.layout_rich("گ", &[], regular, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+    let _ = ts.layout_rich("پ", &[], regular, 1.0, None);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 1);
+
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Script {
+        index: arab_idx,
+        entries: Vec::new(),
+        mono_entries: None,
+    });
+    let _ = ts.follow_async_fallbacks();
+    assert_eq!(ts.font_state.fallbacks.async_load.pending_jobs(), 0);
+    assert_eq!(ts.font_state.fallbacks.async_load.unresolved_jobs(), 0);
+    assert!(!ts.font_state.fallbacks.async_load.promote_unresolved(PendingJobKey::Script(arab_idx as u8)));
+}

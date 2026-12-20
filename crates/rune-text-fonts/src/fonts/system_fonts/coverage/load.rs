@@ -72,6 +72,12 @@ impl FontState {
         )
     }
 
+    pub fn script_fallback_covers(&self, index: usize, ch: char, attributes: Attributes) -> bool {
+        let script = crate::fonts::locale::Script::from_bytes(fallback::SCRIPT_FONTS[index].script);
+        let ids = self.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(script, None));
+        !ids.is_empty() && FamilyCoverage::from_ids(ids, attributes).covers(&self.fonts, ch)
+    }
+
     fn finish_fallback_marks(
         &self,
         snap_before: (usize, usize, usize, u32, usize, bool),
@@ -224,11 +230,17 @@ impl FontState {
                 }
             }
             if let Some(i) = script_idx {
-                if self.scripts & (1 << i) == 0
-                    && !self.fallbacks.async_load.is_script_pending(i)
-                    && !scripts.iter().any(|&(idx, _)| idx == i)
-                {
-                    scripts.push((i, ch));
+                if self.scripts & (1 << i) == 0 {
+                    if !self.fallbacks.async_load.is_script_pending(i) {
+                        if !scripts.iter().any(|&(idx, _)| idx == i) { scripts.push((i, ch)); }
+                    } else if i < 64 {
+                        let key = super::super::async_load::PendingJobKey::Script(i as u8);
+                        if self.fallbacks.async_load.has_unpromoted(key) && !self.script_fallback_covers(i, ch, attributes) {
+                            self.fallbacks.async_load.promote_unresolved(key);
+                            self.has_unresolved_fallback = true;
+                            rune_core::marks::text_missed();
+                        }
+                    }
                 }
                 continue;
             }

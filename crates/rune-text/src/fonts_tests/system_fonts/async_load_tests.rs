@@ -632,7 +632,7 @@ fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
             job,
             inbox: inbox.clone(),
             waker: Arc::clone(&waker),
-            unresolved: false,
+            unresolved: crate::fonts::system_fonts::async_load::UnresolvedFlag::No,
         });
     }
 

@@ -16,7 +16,7 @@ use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::{CjkJob, CjkResult, FallbackJob, FallbackResult, MissingCharsJob, MissingCharsResult};
-use super::async_load::{FallbackSlot, PreloadedFont};
+use super::async_load::{FallbackSlot, PendingJobKey, PreloadedFont};
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -387,6 +387,9 @@ impl FontState {
     pub fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
         if self.fallbacks.async_load.is_script_pending(index) {
             self.has_unresolved_fallback = true;
+            if index < 64 && !self.script_fallback_covers(index, ch, crate::fonts::locale::Attributes::default()) {
+                self.fallbacks.async_load.promote_unresolved(PendingJobKey::Script(index as u8));
+            }
             return;
         }
         let needs_mono = self.mono_scripts.is_none() && matches!(fallback::SCRIPT_FONTS[index].script, b"Arab" | b"Hebr");
@@ -438,7 +441,14 @@ impl FontState {
         let msyh_effect = win_fast_dir.as_ref().filter(|_| windows_fast_path::is_simplified_chinese_locale(locale))
             .map(|_| step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Request(cjk_weights)));
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) { return; }
+        if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) {
+            self.filter_covered_system_cjk(&mut cjk, attributes);
+            if !cjk.is_empty() {
+                self.has_unresolved_fallback = true;
+                self.fallbacks.async_load.promote_unresolved(PendingJobKey::Msyh);
+            }
+            return;
+        }
         self.fallbacks.asked.extend(cjk.iter().copied());
         if !cjk_done { self.fallbacks.cjk.push(locale.map(str::to_owned)); }
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -573,7 +583,13 @@ impl FontState {
                 &mut self.fallbacks.windows_fast.segoe,
                 SegoeEvent::Request { styles: segoe_styles, needs_text_symbols, text_symbols_loaded: self.fallbacks.text_symbols },
             ) {
-                SegoeEffect::HoldBack => return,
+                SegoeEffect::HoldBack => {
+                    if !missing.is_empty() {
+                        self.has_unresolved_fallback = true;
+                        self.fallbacks.async_load.promote_unresolved(PendingJobKey::Segoe);
+                    }
+                    return;
+                }
                 SegoeEffect::Load { styles: needed, allow_text_symbols } => {
                     if self.resolve_segoe_load(fonts_dir, needed, allow_text_symbols, &mut missing, locale, attributes) {
                         return;
