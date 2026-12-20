@@ -418,18 +418,12 @@ fn vulkan_exports_real_pipeline_draw_green_over_red_active_pass_push_constants_a
     // Real SPIR-V fullscreen-triangle pipeline draw (solid green over red clear) + readback!
     let vs_words = spirv_fullscreen_tri_vs();
     let fs_words = spirv_solid_green_fs();
-    let vs = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device.0.create_shader_spv(&vs_words).expect("create SPIR-V VS"),
-        )),
-        wgsl_source: None,
-    };
-    let fs = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device.0.create_shader_spv(&fs_words).expect("create SPIR-V FS"),
-        )),
-        wgsl_source: None,
-    };
+    let vs = super::resources::ShaderModule::from_raw_spv(
+        device.0.create_shader_spv(&vs_words).expect("create SPIR-V VS"),
+    );
+    let fs = super::resources::ShaderModule::from_raw_spv(
+        device.0.create_shader_spv(&fs_words).expect("create SPIR-V FS"),
+    );
     let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
         label: Some("draw_pl"),
         bind_group_layouts: &[],

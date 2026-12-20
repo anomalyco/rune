@@ -171,6 +171,8 @@ fn install_metal_wgsl_hooks() {
             emit_msl,
             emit_hlsl: |_| Err("HLSL hook unused in metal_staging".to_owned()),
             emit_spv: |_| Err("SPIR-V hook unused in metal_staging".to_owned()),
+            parse_spv: |_, _, _| Err("SPIR-V hook unused in metal_staging".to_owned()),
+            emit_spv_stage: |_, _| Err("SPIR-V hook unused in metal_staging".to_owned()),
         });
         rune_gpu::register_metal_wgsl_compiler();
     });

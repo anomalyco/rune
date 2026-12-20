@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use rune_gpu::wgsl_hooks::{HlslEmitRequest, HookShaderStage, MslEmitRequest, SpvEmitRequest};
+use rune_gpu::wgsl_hooks::{
+    HlslEmitRequest, HookShaderStage, MslEmitRequest, SpvEmitRequest, SpvStageEmitRequest,
+};
 
 const MINIMAL_COMPUTE_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read_write> v: array<u32>;
@@ -45,6 +47,12 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         entry_point: None,
         shader_f16: false,
     };
+    let spv_stage_req = SpvStageEmitRequest {
+        stage: HookShaderStage::Compute,
+        entry_point: None,
+        constants: &[],
+        shader_f16: false,
+    };
 
     #[cfg(target_vendor = "apple")]
     {
@@ -59,6 +67,15 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         assert!(
             (table.emit_spv)(&spv_req).is_err(),
             "SPIR-V hook must be stubbed on Apple"
+        );
+        let dummy: rune_gpu::wgsl_hooks::ParsedWgsl = Box::new(0u8);
+        assert!(
+            (table.parse_spv)("wgsl_bridge_test", MINIMAL_COMPUTE_WGSL, false).is_err(),
+            "SPIR-V parse hook must be stubbed on Apple"
+        );
+        assert!(
+            (table.emit_spv_stage)(&dummy, &spv_stage_req).is_err(),
+            "SPIR-V stage emit hook must be stubbed on Apple"
         );
     }
 
@@ -78,6 +95,14 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         assert!(
             (table.emit_spv)(&spv_req).is_err(),
             "SPIR-V hook must be stubbed on Windows"
+        );
+        assert!(
+            (table.parse_spv)("wgsl_bridge_test", MINIMAL_COMPUTE_WGSL, false).is_err(),
+            "SPIR-V parse hook must be stubbed on Windows"
+        );
+        assert!(
+            (table.emit_spv_stage)(&dummy, &spv_stage_req).is_err(),
+            "SPIR-V stage emit hook must be stubbed on Windows"
         );
     }
 
@@ -102,6 +127,26 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         })
         .expect("enable f16 must compile when shader_f16 is true");
         assert_eq!(f16_ok.words.first().copied(), Some(0x0723_0203));
+        let multi = "@vertex fn va() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @vertex fn vb() -> @builtin(position) vec4<f32> { return vec4<f32>(1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let parsed_spv = (table.parse_spv)("multi", multi, false).expect("parse_spv valid WGSL");
+        assert!((table.parse_spv)("bad", "not wgsl", false).err().expect("invalid WGSL").starts_with("bad:"));
+        assert!((table.parse_spv)("f16", f16_wgsl, false).err().expect("f16 rejected").contains("SHADER_F16"));
+        assert!((table.parse_spv)("f16", f16_wgsl, true).is_ok());
+        let va = (table.emit_spv_stage)(&parsed_spv, &SpvStageEmitRequest {
+            stage: HookShaderStage::Vertex, entry_point: Some("va"), constants: &[], shader_f16: false,
+        }).expect("emit_spv_stage explicit match");
+        assert_eq!((va.entry_point.as_str(), va.words.first().copied()), ("va", Some(0x0723_0203)));
+        assert!((table.emit_spv_stage)(&parsed_spv, &SpvStageEmitRequest {
+            stage: HookShaderStage::Fragment, entry_point: Some("va"), constants: &[], shader_f16: false,
+        }).is_err());
+        let fs = (table.emit_spv_stage)(&parsed_spv, &SpvStageEmitRequest {
+            stage: HookShaderStage::Fragment, entry_point: None, constants: &[], shader_f16: false,
+        }).expect("emit_spv_stage unique fragment");
+        assert_eq!(fs.entry_point, "fs");
+        assert!((table.emit_spv_stage)(&parsed_spv, &SpvStageEmitRequest {
+            stage: HookShaderStage::Vertex, entry_point: None, constants: &[], shader_f16: false,
+        }).is_err());
+        assert!((table.emit_spv_stage)(&parsed_spv, &spv_stage_req).is_err());
         assert!(
             (table.parse_msl)("wgsl_bridge_test", MINIMAL_COMPUTE_WGSL).is_err(),
             "MSL parse hook must be stubbed on non-Apple native targets"

@@ -4,7 +4,8 @@
 
 use crate::wgsl_hooks::{
     HlslEmitRequest, HlslEmitResponse, HookShaderStage, MslEmitRequest, MslEmitResponse,
-    ParsedWgsl, SpvEmitRequest, SpvEmitResponse, WgslHookTable, install_wgsl_hooks,
+    ParsedWgsl, SpvEmitRequest, SpvEmitResponse, SpvStageEmitRequest, SpvStageEmitResponse,
+    WgslHookTable, install_wgsl_hooks,
 };
 use rune_wgsl::{
     HlslOptions, MslBindTarget, MslOptions, SpvOptions, ValidatedModule, WgslCapabilities,
@@ -125,12 +126,43 @@ fn emit_spv_hook(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
         .map_err(|e| e.to_string())
 }
 
+fn parse_spv_hook(label: &str, source: &str, shader_f16: bool) -> Result<ParsedWgsl, String> {
+    let module = parse_and_validate_with_caps(source, WgslCapabilities::all())
+        .map_err(|e| if label.is_empty() { e.to_string() } else { format!("{label}: {e}") })?;
+    if !shader_f16 && module.enables_f16() {
+        return Err("shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device".to_owned());
+    }
+    Ok(Box::new(module))
+}
+
+fn emit_spv_stage_hook(parsed: &ParsedWgsl, req: &SpvStageEmitRequest<'_>) -> Result<SpvStageEmitResponse, String> {
+    let m = parsed.downcast_ref::<ValidatedModule>().ok_or_else(|| "unexpected SPIR-V IR".to_owned())?;
+    if !req.shader_f16 && m.enables_f16() { return Err("shader requires SHADER_F16".to_owned()); }
+    let stage = match req.stage { HookShaderStage::Vertex => WgslStage::Vertex, HookShaderStage::Fragment => WgslStage::Fragment, HookShaderStage::Compute => WgslStage::Compute };
+    let entry_point = match req.entry_point {
+        Some(n) => match m.entry_points().iter().find(|e| e.name == n) {
+            Some(ep) if ep.stage == stage => n.to_owned(),
+            Some(ep) => return Err(format!("entry '{n}' is {:?}, expected {:?}", ep.stage, req.stage)),
+            None => return Err(format!("SPIR-V: entry point '{n}' not found")),
+        },
+        None => {
+            let mut eps = m.entry_points().iter().filter(|e| e.stage == stage);
+            match (eps.next(), eps.next()) { (Some(ep), None) => ep.name.clone(), _ => return Err(format!("no single {:?} entry point", req.stage)) }
+        }
+    };
+    let mut opts = SpvOptions { entry_point: Some(entry_point.clone()), shader_f16: req.shader_f16, ..Default::default() };
+    opts.overrides.extend(req.constants.iter().map(|&(k, v)| (k.to_owned(), v)));
+    Ok(SpvStageEmitResponse { words: spv::emit_spv(m, &opts).map_err(|e| format!("{entry_point}: {e}"))?, entry_point })
+}
+
 pub(crate) fn install_test_wgsl_hooks() -> bool {
     install_wgsl_hooks(WgslHookTable {
         parse_msl: parse_msl_hook,
         emit_msl: emit_msl_hook,
         emit_hlsl: emit_hlsl_hook,
         emit_spv: emit_spv_hook,
+        parse_spv: parse_spv_hook,
+        emit_spv_stage: emit_spv_stage_hook,
     })
 }
 
