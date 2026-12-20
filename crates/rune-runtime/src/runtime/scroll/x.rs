@@ -494,6 +494,7 @@ impl RuntimeCore {
         let (mut dx, mut dy) = shift_scroll_delta(ev);
         if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
             self.clear_blocked_wheel_snaps(ev.x, ev.y, true, start, Some(target), f64::from(ev.dy), true);
+            self.clear_blocked_wheel_snaps(ev.x, ev.y, false, start, Some(target), f64::from(ev.dy), false);
             return Some((self.scroll.wheel_lock.repick(gesture, Some(target)), mapped_dx, 0.0));
         } else if !phased && !ev.precise && !ev.mods.ctrl && !ev.mods.shift && ev.dx == 0.0 && ev.dy != 0.0 { self.clear_blocked_wheel_snaps(ev.x, ev.y, true, start, None, f64::from(ev.dy), true); }
         if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {

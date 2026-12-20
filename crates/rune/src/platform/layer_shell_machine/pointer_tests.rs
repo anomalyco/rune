@@ -340,7 +340,7 @@ fn wire_axis_values_that_are_not_finite_numbers_never_reach_a_wheel_event() {
 #[test]
 fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() {
     use super::{Axis, AxisSource, Effect, Event, FINGER_POINTS_PER_AXIS_UNIT, State, WHEEL_LINE_POINTS, step};
-    use crate::input::host_events::{CompactOptF32, WheelInput, wheel_core};
+    use crate::input::host_events::{CompactOptF32, WheelInput, WheelSourceKind, wheel_core};
     use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, WheelEvent, col, el};
 
     let mut state = State::default();

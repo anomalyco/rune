@@ -659,3 +659,66 @@ fn mandatory_snap_clears_opposite_ticks_on_blocked_edge_and_chaining() {
     assert!(settle_frames(&mut rt_c, 60));
     assert!(scroll_xy(&rt_c, "inner").0.abs() < 1e-3);
 }
+
+#[test]
+fn cross_axis_scroll_x_wheel_chain_clears_vertical_snap_ticks() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let inner = col()
+            .key("inner")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_snap_type(ScrollSnapType::y_mandatory())
+            .child(col().w_full().children((0..3).map(|_| {
+                el().w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)
+            })));
+        col().size(200.0, 200.0).child(
+            col()
+                .key("outer")
+                .size(200.0, 200.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .child(
+                    row()
+                        .h_full()
+                        .child(el().w(200.0).h_full())
+                        .child(inner)
+                        .child(el().w(200.0).h_full()),
+                ),
+        )
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_x("outer", 200.0));
+    assert!(settle_frames(&mut rt, 10));
+    rt.pointer_move(100.0, 100.0);
+    assert!((scroll_xy(&rt, "outer").1 - 200.0).abs() < 1e-3);
+    assert_eq!(scroll_xy(&rt, "inner").0, 0.0);
+
+    // Accumulate 4 x 0.125 down on inner mandatory vertical container at top edge 0.
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt, "inner").0, 0.0);
+
+    // Reverse up into inner's blocked top edge: chains horizontally to scroll_x_wheel outer.
+    send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, 0.125), MouseScrollSource::Wheel, false, true);
+    rt.frame(DT);
+    assert!(scroll_xy(&rt, "outer").1 < 200.0, "upward tick at blocked top edge must chain to outer scroll_x_wheel");
+    assert_eq!(scroll_xy(&rt, "inner").0, 0.0);
+
+    // Advance past WHEEL_IDLE (0.1 s) to release horizontal axis lock while staying within RUN_IDLE (0.5 s).
+    rt.frame(0.15);
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert_eq!(scroll_xy(&rt, "inner").0, 0.0, "cross-axis chain must clear inner's prior vertical remainder");
+
+    for _ in 0..4 {
+        send_with_source(&mut rt, MouseScrollDelta::LineDelta(0.0, -0.125), MouseScrollSource::Wheel, false, true);
+        rt.frame(DT);
+    }
+    assert!(settle_frames(&mut rt, 60));
+    assert!((scroll_xy(&rt, "inner").0 - 200.0).abs() < 1e-3);
+}
