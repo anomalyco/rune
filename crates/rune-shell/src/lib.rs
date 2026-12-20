@@ -25,11 +25,6 @@ extern crate rune_window as winit;
 pub(crate) use rune_host::*;
 
 pub mod clipboard;
-#[cfg(feature = "desktop-shell")]
-pub mod credentials;
-#[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/credentials.rs"]
-#[doc(hidden)]
 pub mod credentials;
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;

@@ -94,12 +94,7 @@ pub mod clock;
 #[cfg(feature = "full-runtime")]
 pub mod compose;
 #[cfg(feature = "full-runtime")]
-#[cfg(feature = "desktop-shell")]
 pub mod credentials;
-#[cfg(feature = "full-runtime")]
-#[cfg(not(feature = "desktop-shell"))]
-#[allow(unused_imports)]
-pub(crate) use rune_shell::credentials;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;
