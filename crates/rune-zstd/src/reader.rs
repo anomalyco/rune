@@ -93,7 +93,7 @@ fn overread_err() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "reader returned more bytes than requested")
 }
 
-fn fill_exact<R: Read>(reader: &mut R, buf: &mut [u8], filled: &mut usize) -> io::Result<()> {
+fn fill_exact(reader: &mut dyn Read, buf: &mut [u8], filled: &mut usize) -> io::Result<()> {
     while *filled < buf.len() {
         match reader.read(&mut buf[*filled..]) {
             Ok(0) => return Err(ZstdError::UnexpectedEof.into()),
@@ -106,8 +106,8 @@ fn fill_exact<R: Read>(reader: &mut R, buf: &mut [u8], filled: &mut usize) -> io
     Ok(())
 }
 
-fn fill_magic<R: Read>(
-    reader: &mut R,
+fn fill_magic(
+    reader: &mut dyn Read,
     buf: &mut [u8; 4],
     filled: &mut usize,
 ) -> io::Result<Option<u32>> {
@@ -124,7 +124,7 @@ fn fill_magic<R: Read>(
     Ok(Some(u32::from_le_bytes(*buf)))
 }
 
-fn skip_some<R: Read>(reader: &mut R, remaining: &mut u32) -> io::Result<()> {
+fn skip_some(reader: &mut dyn Read, remaining: &mut u32) -> io::Result<()> {
     let mut discard = [0u8; 4096];
     while *remaining > 0 {
         let take = (*remaining as usize).min(discard.len());
@@ -155,15 +155,7 @@ fn compact_window(window: &mut Vec<u8>, read_pos: &mut usize, window_size: u64) 
     }
 }
 
-/// Streaming [`Read`] adapter that decodes RFC 8878 Zstandard frames block-by-block with a
-/// bounded sliding window and no read-ahead past frame boundaries.
-///
-/// Transient [`io::ErrorKind::Interrupted`] reads are retried automatically, and
-/// [`io::ErrorKind::WouldBlock`] preserves the exact decoding phase and partial-read buffer so
-/// callers can retry [`Read::read`] without losing data. Non-transient errors latch so subsequent
-/// reads keep failing instead of returning EOF.
-pub struct Decoder<R> {
-    reader: R,
+struct DecoderCore {
     limits: DecodeLimits,
     single_frame: bool,
     phase: StreamPhase,
@@ -173,21 +165,10 @@ pub struct Decoder<R> {
     scratch: DecodeScratch,
 }
 
-impl<R: Read> Decoder<R> {
-    /// Wraps `reader` using default [`DecodeLimits`] (`128 MiB` window, unbounded output).
-    pub fn new(reader: R) -> Self {
-        Self::with_limits(reader, DecodeLimits::default())
-    }
-
-    /// Wraps `reader`, failing if cumulative decompressed output exceeds `max_output_bytes`.
-    pub fn with_limit(reader: R, max_output_bytes: usize) -> Self {
-        Self::with_limits(reader, DecodeLimits::new(max_output_bytes))
-    }
-
-    /// Wraps `reader`, enforcing `limits`.
-    pub fn with_limits(reader: R, limits: DecodeLimits) -> Self {
+impl DecoderCore {
+    #[inline(never)]
+    fn with_limits(limits: DecodeLimits) -> Self {
         Self {
-            reader,
             limits,
             single_frame: false,
             phase: StreamPhase::BetweenFrames {
@@ -206,32 +187,13 @@ impl<R: Read> Decoder<R> {
         }
     }
 
-    /// Stops after decoding a single Zstandard frame (skipping any leading skippable frames)
-    /// without reading trailing bytes from the inner reader.
-    pub fn single_frame(mut self) -> Self {
-        self.single_frame = true;
-        self
-    }
-
-    /// Caps the maximum accepted frame window size to `1 << window_log` bytes (or `0` to reset
-    /// to the default `128 MiB`). Must be called between frames before reading the next header.
-    pub fn window_log_max(&mut self, window_log: u32) -> Result<&mut Self, ZstdError> {
+    #[inline(never)]
+    fn window_log_max(&mut self, window_log: u32) -> Result<(), ZstdError> {
         if !matches!(self.phase, StreamPhase::BetweenFrames { filled: 0, .. }) {
             return Err(ZstdError::InvalidParameter);
         }
         self.limits = self.limits.with_window_log_max(window_log)?;
-        Ok(self)
-    }
-
-    /// Consumes the decoder and returns the underlying reader.
-    pub fn into_inner(self) -> R {
-        self.reader
-    }
-
-    /// Alias for [`Self::into_inner`], returning the underlying reader positioned immediately
-    /// after the last consumed frame.
-    pub fn finish(self) -> R {
-        self.reader
+        Ok(())
     }
 
     fn finish_frame_phase(&self, mut ctx: FrameCtx) -> Result<StreamPhase, ZstdError> {
@@ -252,7 +214,7 @@ impl<R: Read> Decoder<R> {
         })
     }
 
-    fn step_stream(&mut self) -> io::Result<Step> {
+    fn step_stream(&mut self, reader: &mut dyn Read) -> io::Result<Step> {
         match &mut self.phase {
             StreamPhase::Done | StreamPhase::DrainingFinal => {
                 self.phase = StreamPhase::Done;
@@ -269,7 +231,7 @@ impl<R: Read> Decoder<R> {
             } => {
                 self.window.clear();
                 self.read_pos = 0;
-                let Some(val) = fill_magic(&mut self.reader, magic, filled)? else {
+                let Some(val) = fill_magic(reader, magic, filled)? else {
                     if counts.frames_decoded == 0 || self.single_frame {
                         return Err(ZstdError::UnexpectedEof.into());
                     }
@@ -300,14 +262,14 @@ impl<R: Read> Decoder<R> {
                 buf,
                 filled,
             } => {
-                fill_exact(&mut self.reader, buf, filled)?;
+                fill_exact(reader, buf, filled)?;
                 let remaining = u32::from_le_bytes(*buf);
                 let counts = *counts;
                 self.phase = StreamPhase::SkipBody { counts, remaining };
                 Ok(Step::Continue)
             }
             StreamPhase::SkipBody { counts, remaining } => {
-                skip_some(&mut self.reader, remaining)?;
+                skip_some(reader, remaining)?;
                 let mut counts = *counts;
                 check_frame_counts(
                     &mut counts.frames_decoded,
@@ -325,7 +287,7 @@ impl<R: Read> Decoder<R> {
             StreamPhase::FrameFhd { counts } => {
                 let mut fhd_buf = [0u8; 1];
                 let mut fhd_filled = 0usize;
-                fill_exact(&mut self.reader, &mut fhd_buf, &mut fhd_filled)?;
+                fill_exact(reader, &mut fhd_buf, &mut fhd_filled)?;
                 let fhd = fhd_buf[0];
                 if (fhd & 0x08) != 0 {
                     return Err(ZstdError::ReservedHeaderBit.into());
@@ -348,7 +310,7 @@ impl<R: Read> Decoder<R> {
                 body_len,
                 filled,
             } => {
-                fill_exact(&mut self.reader, &mut body[..*body_len], filled)?;
+                fill_exact(reader, &mut body[..*body_len], filled)?;
                 let header = parse_header_body(*fhd, &body[..*body_len])?;
                 let max_block_size = validate_header(header, counts.total_emitted, self.limits)?;
                 let counts = *counts;
@@ -369,7 +331,7 @@ impl<R: Read> Decoder<R> {
             }
             StreamPhase::BlockHeader { ctx, buf, filled } => {
                 compact_window(&mut self.window, &mut self.read_pos, ctx.header.window_size);
-                fill_exact(&mut self.reader, buf, filled)?;
+                fill_exact(reader, buf, filled)?;
                 let bh = BlockHeader::parse(*buf, ctx.max_block_size)?;
                 let pay_len = bh.payload_len();
                 self.block_buf.clear();
@@ -392,7 +354,7 @@ impl<R: Read> Decoder<R> {
                 header,
                 filled,
             } => {
-                fill_exact(&mut self.reader, &mut self.block_buf, filled)?;
+                fill_exact(reader, &mut self.block_buf, filled)?;
                 let bh = *header;
                 let before = self.window.len();
                 let emitted = decode_block(
@@ -454,7 +416,7 @@ impl<R: Read> Decoder<R> {
                 filled,
                 ..
             } => {
-                fill_exact(&mut self.reader, buf, filled)?;
+                fill_exact(reader, buf, filled)?;
                 let expected = u32::from_le_bytes(*buf);
                 if *actual != expected {
                     return Err(ZstdError::ChecksumMismatch {
@@ -474,10 +436,9 @@ impl<R: Read> Decoder<R> {
             }
         }
     }
-}
 
-impl<R: Read> Read for Decoder<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    #[inline(never)]
+    fn read_dyn(&mut self, reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -490,7 +451,7 @@ impl<R: Read> Read for Decoder<R> {
                 self.read_pos += n;
                 return Ok(n);
             }
-            match self.step_stream() {
+            match self.step_stream(reader) {
                 Ok(Step::Continue) => {}
                 Ok(Step::Eof) => return Ok(0),
                 Err(err) if is_transient(&err) => return Err(err),
@@ -506,6 +467,69 @@ impl<R: Read> Read for Decoder<R> {
                 }
             }
         }
+    }
+}
+
+/// Streaming [`Read`] adapter that decodes RFC 8878 Zstandard frames block-by-block with a
+/// bounded sliding window and no read-ahead past frame boundaries.
+///
+/// Transient [`io::ErrorKind::Interrupted`] reads are retried automatically, and
+/// [`io::ErrorKind::WouldBlock`] preserves the exact decoding phase and partial-read buffer so
+/// callers can retry [`Read::read`] without losing data. Non-transient errors latch so subsequent
+/// reads keep failing instead of returning EOF.
+pub struct Decoder<R> {
+    reader: R,
+    core: DecoderCore,
+}
+
+impl<R: Read> Decoder<R> {
+    /// Wraps `reader` using default [`DecodeLimits`] (`128 MiB` window, unbounded output).
+    pub fn new(reader: R) -> Self {
+        Self::with_limits(reader, DecodeLimits::default())
+    }
+
+    /// Wraps `reader`, failing if cumulative decompressed output exceeds `max_output_bytes`.
+    pub fn with_limit(reader: R, max_output_bytes: usize) -> Self {
+        Self::with_limits(reader, DecodeLimits::new(max_output_bytes))
+    }
+
+    /// Wraps `reader`, enforcing `limits`.
+    pub fn with_limits(reader: R, limits: DecodeLimits) -> Self {
+        Self {
+            reader,
+            core: DecoderCore::with_limits(limits),
+        }
+    }
+
+    /// Stops after decoding a single Zstandard frame (skipping any leading skippable frames)
+    /// without reading trailing bytes from the inner reader.
+    pub fn single_frame(mut self) -> Self {
+        self.core.single_frame = true;
+        self
+    }
+
+    /// Caps the maximum accepted frame window size to `1 << window_log` bytes (or `0` to reset
+    /// to the default `128 MiB`). Must be called between frames before reading the next header.
+    pub fn window_log_max(&mut self, window_log: u32) -> Result<&mut Self, ZstdError> {
+        self.core.window_log_max(window_log)?;
+        Ok(self)
+    }
+
+    /// Consumes the decoder and returns the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// Alias for [`Self::into_inner`], returning the underlying reader positioned immediately
+    /// after the last consumed frame.
+    pub fn finish(self) -> R {
+        self.reader
+    }
+}
+
+impl<R: Read> Read for Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.core.read_dyn(&mut self.reader, buf)
     }
 }
 
