@@ -61,17 +61,92 @@ impl GlyphIndex {
         if elig == 0 || self.entries.is_empty() || cov.is_empty() {
             return 0;
         }
-        let slice = match cov.sorted_bounds() {
-            Some((lo, hi)) => {
+        let rcount = cov.record_count();
+        match cov.format() {
+            1 if rcount <= 24 => {
+                // Verify strict ascending order as we scan so malformed unsorted format 1 tables
+                // fall back to `cov.get` and preserve exact binary-search semantics.
+                let mut out = 0_u128;
+                let mut prev: Option<u16> = None;
+                for ri in 0..rcount {
+                    let Some(g) = cov.format1_glyph(ri) else { break };
+                    if prev.is_some_and(|p| g <= p) {
+                        return self.covered_mask_scan(cov, &self.entries, elig);
+                    }
+                    prev = Some(g);
+                    if g >= self.min_gid && g <= self.max_gid {
+                        out |= self.glyph_mask(GlyphId::new(g), elig);
+                    }
+                }
+                return out;
+            }
+            1 if rcount <= self.entries.len().saturating_mul(2) => {
+                // Keep scanning even after `ei == self.entries.len()` so a late out-of-order entry
+                // still triggers fallback to `cov.get` (preserving exact binary-search semantics).
+                let mut out = 0_u128;
+                let mut prev: Option<u16> = None;
+                let mut ei = 0_usize;
+                for ri in 0..rcount {
+                    let Some(g) = cov.format1_glyph(ri) else { break };
+                    if prev.is_some_and(|p| g <= p) {
+                        return self.covered_mask_scan(cov, &self.entries, elig);
+                    }
+                    prev = Some(g);
+                    while ei < self.entries.len() && self.entries[ei].0 < g {
+                        ei += 1;
+                    }
+                    if ei < self.entries.len() && self.entries[ei].0 == g {
+                        out |= self.entries[ei].1 & elig;
+                        ei += 1;
+                    }
+                }
+                return out;
+            }
+            2 => {
+                let Some((lo, hi)) = cov.sorted_bounds() else { return 0 };
                 if hi < self.min_gid || lo > self.max_gid {
                     return 0;
                 }
                 let a = self.entries.partition_point(|&(g, _)| g < lo);
                 let b = self.entries[a..].partition_point(|&(g, _)| g <= hi);
-                &self.entries[a..a + b]
+                let slice = &self.entries[a..a + b];
+                if slice.is_empty() {
+                    return 0;
+                }
+                if rcount <= slice.len().saturating_mul(2) {
+                    let mut out = 0_u128;
+                    let mut ei = 0_usize;
+                    let last_g = slice[slice.len() - 1].0;
+                    for ri in 0..rcount {
+                        let Some((r_lo, r_hi)) = cov.format2_range(ri) else { break };
+                        if r_lo > last_g {
+                            break;
+                        }
+                        if r_hi < slice[ei].0 {
+                            continue;
+                        }
+                        while ei < slice.len() && slice[ei].0 < r_lo {
+                            ei += 1;
+                        }
+                        while ei < slice.len() && slice[ei].0 <= r_hi {
+                            out |= slice[ei].1 & elig;
+                            ei += 1;
+                        }
+                        if ei >= slice.len() {
+                            break;
+                        }
+                    }
+                    return out;
+                }
+                return self.covered_mask_scan(cov, slice, elig);
             }
-            None => &self.entries,
-        };
+            _ => {}
+        }
+        self.covered_mask_scan(cov, &self.entries, elig)
+    }
+
+    #[inline]
+    fn covered_mask_scan(&self, cov: &Coverage<'_>, slice: &[(u16, u128)], elig: u128) -> u128 {
         let mut out = 0_u128;
         for &(g, m) in slice {
             let hit = m & elig;
@@ -93,18 +168,50 @@ impl ClassMasks {
     pub(super) fn build(index: &GlyphIndex, cd: &ClassDef<'_>, domain: u128) -> Self {
         let mut inline = [0_u128; INLINE_CLASSES];
         let mut overflow: Vec<(u16, u128)> = Vec::new();
-        for &(g, m) in &index.entries {
-            let bits = m & domain;
-            if bits == 0 {
-                continue;
-            }
-            let cls = cd.get(GlyphId::new(g));
+        let mut add = |cls: u16, bits: u128| {
             if let Some(slot) = inline.get_mut(usize::from(cls)) {
                 *slot |= bits;
             } else if let Some(entry) = overflow.iter_mut().find(|e| e.0 == cls) {
                 entry.1 |= bits;
             } else {
                 overflow.push((cls, bits));
+            }
+        };
+        if let Some((lo, hi)) = cd.format1_bounds() {
+            for &(g, m) in &index.entries {
+                let bits = m & domain;
+                if bits == 0 {
+                    continue;
+                }
+                if g >= lo && g <= hi {
+                    add(cd.format1_at(usize::from(g - lo)), bits);
+                } else {
+                    add(0, bits);
+                }
+            }
+        } else if let Some(rcount) = cd.format2_count() {
+            let mut ri = 0_usize;
+            let mut cur = (rcount > 0).then(|| cd.format2_range(0)).flatten();
+            for &(g, m) in &index.entries {
+                let bits = m & domain;
+                if bits == 0 {
+                    continue;
+                }
+                while let Some((_, r_hi, _)) = cur && r_hi < g {
+                    ri += 1;
+                    cur = (ri < rcount).then(|| cd.format2_range(ri)).flatten();
+                }
+                match cur {
+                    Some((r_lo, _, cls)) if g >= r_lo => add(cls, bits),
+                    _ => add(0, bits),
+                }
+            }
+        } else {
+            for &(g, m) in &index.entries {
+                let bits = m & domain;
+                if bits != 0 {
+                    add(cd.get(GlyphId::new(g)), bits);
+                }
             }
         }
         if overflow.len() > 8 {
@@ -258,5 +365,82 @@ mod tests {
         }
         assert_eq!(cm.mask(999, domain), 0);
         assert_eq!(cm.mask(64, 0), 0);
+    }
+
+    #[test]
+    fn covered_mask_matches_naive_on_large_fmt1_late_unsorted_and_dup() {
+        let sets: Vec<[GlyphId; 1]> = (0..40_u16).map(|k| [GlyphId::new(10 + k * 3)]).collect();
+        let idx = GlyphIndex::from_sets(&sets, |s| s as u8);
+        let naive = |cov: &Coverage<'_>, elig: u128| -> u128 {
+            let mut m = 0_u128;
+            for (s, &[g]) in sets.iter().enumerate() {
+                if (elig & (1_u128 << s)) != 0 && cov.get(g).is_some() {
+                    m |= 1_u128 << s;
+                }
+            }
+            m
+        };
+        let make_fmt1 = |gids: &[u16]| -> Vec<u8> {
+            let mut b = vec![0, 1];
+            b.extend_from_slice(&(gids.len() as u16).to_be_bytes());
+            for &g in gids { b.extend_from_slice(&g.to_be_bytes()); }
+            b
+        };
+        let sorted50: Vec<u16> = (0..50_u16).map(|k| 5 + k * 4).collect();
+        let b50 = make_fmt1(&sorted50);
+        let c50 = Coverage::parse(&b50).unwrap();
+        assert_eq!(idx.covered_mask(&c50, u128::MAX), naive(&c50, u128::MAX));
+        assert_eq!(idx.covered_mask(&c50, 0xAAAA_5555_u128), naive(&c50, 0xAAAA_5555_u128));
+
+        let mut late_unsorted = sorted50;
+        late_unsorted[49] = 1;
+        let blu = make_fmt1(&late_unsorted);
+        let clu = Coverage::parse(&blu).unwrap();
+        assert_eq!(idx.covered_mask(&clu, u128::MAX), naive(&clu, u128::MAX));
+
+        let dup = make_fmt1(&[10, 13, 13, 16, 19]);
+        let cdup = Coverage::parse(&dup).unwrap();
+        assert_eq!(idx.covered_mask(&cdup, u128::MAX), naive(&cdup, u128::MAX));
+    }
+
+    #[test]
+    fn class_masks_matches_naive_on_fmt1_fmt2_and_trailing_bytes() {
+        let sets: Vec<[GlyphId; 1]> = [2, 5, 6, 7, 15, 20, 21, 50, 65535_u16]
+            .into_iter()
+            .map(|g| [GlyphId::new(g)])
+            .collect();
+        let idx = GlyphIndex::from_sets(&sets, |s| s as u8);
+        let check = |cd: &ClassDef<'_>, domain: u128| {
+            let cm = ClassMasks::build(&idx, cd, domain);
+            for cls in [0_u16, 1, 2, 3, 70, 999] {
+                let mut expected = 0_u128;
+                for (s, &[g]) in sets.iter().enumerate() {
+                    let bit = 1_u128 << s;
+                    if (domain & bit) != 0 && cd.get(g) == cls {
+                        expected |= bit;
+                    }
+                }
+                assert_eq!(cm.mask(cls, u128::MAX), expected, "cls={cls}");
+            }
+        };
+        let mut f1 = vec![0, 1];
+        f1.extend_from_slice(&65530_u16.to_be_bytes());
+        f1.extend_from_slice(&10_u16.to_be_bytes());
+        for c in [1_u16, 2, 0, 70, 3, 70, 1, 1, 1, 1] { f1.extend_from_slice(&c.to_be_bytes()); }
+        f1.extend_from_slice(&[0xFF; 12]);
+        let cd1 = ClassDef::parse(&f1).unwrap();
+        assert_eq!(cd1.format1_at(10), 0);
+        check(&cd1, u128::MAX);
+
+        let mut f2_empty = vec![0, 2, 0, 0];
+        f2_empty.extend_from_slice(&[0, 0, 0xFF, 0xFF, 0, 5]);
+        let cd_empty = ClassDef::parse(&f2_empty).unwrap();
+        assert_eq!(cd_empty.format2_range(0), None);
+        check(&cd_empty, u128::MAX);
+
+        let mut f2 = vec![0, 2, 0, 2];
+        for v in [5_u16, 7, 2, 20, 25, 70] { f2.extend_from_slice(&v.to_be_bytes()); }
+        f2.extend_from_slice(&[0xAA; 12]);
+        check(&ClassDef::parse(&f2).unwrap(), 0b1_0111_1101);
     }
 }
