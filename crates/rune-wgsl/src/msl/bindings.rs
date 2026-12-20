@@ -580,58 +580,70 @@ impl<'a> ReachabilityWalker<'a> {
     }
 }
 
-fn collect_top_level_names(module: &ValidatedModule, names: &mut HashSet<String>) {
-    for g in &module.ast.globals {
+/// Collects module-scope declaration names into `names` and returns whether any declaration
+/// attribute, type expression, or module-scope initializer calls `sign`.
+pub(super) fn collect_top_level_names(
+    module: &ValidatedModule,
+    names: &mut HashSet<String>,
+) -> bool {
+    let (mut scan, ast) = (NameScan { names: None, calls_sign: false }, &module.ast);
+    for g in &ast.globals {
         insert_name(&g.name, names);
+        scan.attrs_sign(&g.attrs);
+        scan.opt_sign(g.ty.as_ref(), g.init.as_ref());
     }
-    for c in &module.ast.consts {
+    for c in &ast.consts {
         insert_name(&c.name, names);
+        scan.opt_sign(c.ty.as_ref(), Some(&c.init));
     }
-    for o in &module.ast.overrides {
+    for o in &ast.overrides {
         insert_name(&o.name, names);
+        scan.attrs_sign(&o.attrs);
+        scan.opt_sign(o.ty.as_ref(), o.init.as_ref());
     }
-    for a in &module.ast.aliases {
+    for a in &ast.aliases {
         insert_name(&a.name, names);
+        scan.type_sign(&a.ty);
     }
-    for s in &module.ast.structs {
+    for s in &ast.structs {
         insert_name(&s.name, names);
+        for fl in &s.fields { scan.attrs_sign(&fl.attrs); scan.type_sign(&fl.ty); }
     }
-    for func in &module.ast.functions {
+    for func in &ast.functions {
         insert_name(&func.name, names);
-        if func.name == "main" {
-            names.insert("main_".to_owned());
-        }
+        if func.name == "main" { names.insert("main_".to_owned()); }
+        scan.attrs_sign(&func.attrs);
+        for p in &func.params { scan.attrs_sign(&p.attrs); scan.type_sign(&p.ty); }
+        scan.attrs_sign(&func.return_attrs);
+        scan.opt_sign(func.return_ty.as_ref(), None);
     }
+    scan.calls_sign
 }
 
-fn collect_fn_names(f: &FnDecl, names: &mut HashSet<String>) {
-    for p in &f.params {
-        insert_name(&p.name, names);
-    }
-    for stmt in &f.body {
-        collect_stmt_names(stmt, names);
-    }
+/// Appends every identifier declared or referenced in `f` to `names` (without scanning types).
+pub(super) fn collect_fn_names(f: &FnDecl, names: &mut HashSet<String>) {
+    collect_fn_names_with(f, names, true);
 }
 
-/// Collects every identifier declared or referenced in `f` plus module-level globals, constants,
-/// overrides, aliases, structs, and functions so synthesized `_rune_loc_*` renames never collide
-/// with them.
-pub(super) fn collect_used_names(module: &ValidatedModule, f: &FnDecl) -> HashSet<String> {
-    let mut names = HashSet::new();
-    collect_top_level_names(module, &mut names);
-    collect_fn_names(f, &mut names);
-    names
+fn collect_fn_names_with(f: &FnDecl, names: &mut HashSet<String>, calls_sign: bool) -> bool {
+    for p in &f.params { insert_name(&p.name, names); }
+    let mut scan = NameScan { names: Some(names), calls_sign };
+    scan.block(&f.body);
+    scan.calls_sign
 }
 
-/// Collects every module-level and function-scoped identifier across `module` so synthesized
-/// file-scope helper templates cannot collide with or be shadowed by user identifiers.
-pub(super) fn collect_module_names(module: &ValidatedModule) -> HashSet<String> {
-    let mut names = HashSet::new();
-    collect_top_level_names(module, &mut names);
+/// Collects every module-level and function-scoped identifier across `module` (seeded from
+/// `top_names`) and returns `(names, calls_sign)` fused over all function bodies.
+pub(super) fn collect_module_names(
+    module: &ValidatedModule,
+    top_names: &HashSet<String>,
+    mut calls_sign: bool,
+) -> (HashSet<String>, bool) {
+    let mut names = top_names.clone();
     for func in &module.ast.functions {
-        collect_fn_names(func, &mut names);
+        calls_sign = collect_fn_names_with(func, &mut names, calls_sign);
     }
-    names
+    (names, calls_sign)
 }
 
 /// Returns `base` when absent from `used`, otherwise the first `base_1`, `base_2`, ... not in
@@ -658,110 +670,122 @@ fn insert_name(name: &str, names: &mut HashSet<String>) {
     }
 }
 
-fn collect_stmt_names(stmt: &Stmt, names: &mut HashSet<String>) {
-    match stmt {
-        Stmt::Block(stmts) => {
-            for s in stmts {
-                collect_stmt_names(s, names);
-            }
-        }
-        Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
-            insert_name(name, names);
-            collect_expr_names(init, names);
-        }
-        Stmt::Var { name, init, .. } => {
-            insert_name(name, names);
-            if let Some(init) = init {
-                collect_expr_names(init, names);
-            }
-        }
-        Stmt::Assign { lhs, rhs, .. } => {
-            collect_expr_names(lhs, names);
-            collect_expr_names(rhs, names);
-        }
-        Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => collect_expr_names(rhs, names),
-        Stmt::IncrDecr { lhs, .. } => collect_expr_names(lhs, names),
-        Stmt::Return { value, .. } => {
-            if let Some(v) = value {
-                collect_expr_names(v, names);
-            }
-        }
-        Stmt::If { cond, then_body, else_body, .. } => {
-            collect_expr_names(cond, names);
-            for s in then_body {
-                collect_stmt_names(s, names);
-            }
-            if let Some(eb) = else_body {
-                for s in eb {
-                    collect_stmt_names(s, names);
-                }
-            }
-        }
-        Stmt::For { init, cond, update, body, .. } => {
-            if let Some(i) = init {
-                collect_stmt_names(i, names);
-            }
-            if let Some(c) = cond {
-                collect_expr_names(c, names);
-            }
-            if let Some(u) = update {
-                collect_stmt_names(u, names);
-            }
-            for s in body {
-                collect_stmt_names(s, names);
-            }
-        }
-        Stmt::While { cond, body, .. } => {
-            collect_expr_names(cond, names);
-            for s in body {
-                collect_stmt_names(s, names);
-            }
-        }
-        Stmt::Loop { body, continuing, .. } => {
-            for s in body {
-                collect_stmt_names(s, names);
-            }
-            if let Some(cont) = continuing {
-                for s in cont {
-                    collect_stmt_names(s, names);
-                }
-            }
-        }
-        Stmt::Switch { selector, cases, .. } => {
-            collect_expr_names(selector, names);
-            for case in cases {
-                for sel in &case.selectors {
-                    collect_expr_names(sel, names);
-                }
-                for s in &case.body {
-                    collect_stmt_names(s, names);
-                }
-            }
-        }
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
-    }
+struct NameScan<'a> {
+    names: Option<&'a mut HashSet<String>>,
+    calls_sign: bool,
 }
 
-fn collect_expr_names(expr: &Expr, names: &mut HashSet<String>) {
-    match expr {
-        Expr::Lit(_) => {}
-        Expr::Ident(name) => insert_name(name, names),
-        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-            collect_expr_names(expr, names);
+impl NameScan<'_> {
+    fn insert(&mut self, name: &str) {
+        if let Some(names) = &mut self.names { insert_name(name, names); }
+    }
+
+    fn opt_sign(&mut self, ty: Option<&TypeExpr>, expr: Option<&Expr>) {
+        if self.calls_sign { return; }
+        if let Some(t) = ty { self.type_sign(t); }
+        if let Some(e) = expr { self.expr_sign(e); }
+    }
+
+    fn attrs_sign(&mut self, attrs: &[Attribute]) {
+        if self.calls_sign { return; }
+        for arg in attrs.iter().flat_map(|a| &a.args) {
+            if let AttrArg::Expr(e) = arg { self.expr_sign(e); }
         }
-        Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-            collect_expr_names(left, names);
-            collect_expr_names(right, names);
-        }
-        Expr::Call { callee, template_args, args } => {
-            insert_name(callee, names);
-            for ta in template_args {
-                if let TemplateArg::Expr(e) = ta {
-                    collect_expr_names(e, names);
+    }
+
+    fn type_sign(&mut self, ty: &TypeExpr) {
+        if !self.calls_sign && let TypeExpr::Template { args, .. } = ty {
+            for arg in args {
+                match arg {
+                    TemplateArg::Type(t) => self.type_sign(t),
+                    TemplateArg::Expr(e) => self.expr_sign(e),
                 }
             }
-            for arg in args {
-                collect_expr_names(arg, names);
+        }
+    }
+
+    fn expr_sign(&mut self, expr: &Expr) {
+        if !self.calls_sign {
+            let mut sub = NameScan { names: None, calls_sign: false };
+            sub.expr(expr);
+            self.calls_sign = sub.calls_sign;
+        }
+    }
+
+    fn block(&mut self, stmts: &[Stmt]) {
+        for s in stmts { self.stmt(s); }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Block(stmts) => self.block(stmts),
+            Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
+                self.insert(name);
+                if let Some(ty) = ty { self.type_sign(ty); }
+                self.expr(init);
+            }
+            Stmt::Var { name, ty, init, .. } => {
+                self.insert(name);
+                if let Some(ty) = ty { self.type_sign(ty); }
+                if let Some(init) = init { self.expr(init); }
+            }
+            Stmt::Assign { lhs, rhs, .. } => { self.expr(lhs); self.expr(rhs); }
+            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => self.expr(rhs),
+            Stmt::IncrDecr { lhs, .. } => self.expr(lhs),
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { self.expr(v); }
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                self.expr(cond);
+                self.block(then_body);
+                if let Some(eb) = else_body { self.block(eb); }
+            }
+            Stmt::For { init, cond, update, body, .. } => {
+                if let Some(i) = init { self.stmt(i); }
+                if let Some(c) = cond { self.expr(c); }
+                if let Some(u) = update { self.stmt(u); }
+                self.block(body);
+            }
+            Stmt::While { cond, body, .. } => { self.expr(cond); self.block(body); }
+            Stmt::Loop { body, continuing, .. } => {
+                self.block(body);
+                if let Some(cont) = continuing { self.block(cont); }
+            }
+            Stmt::Switch { selector, cases, .. } => {
+                self.expr(selector);
+                for case in cases {
+                    for sel in &case.selectors { self.expr(sel); }
+                    self.block(&case.body);
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        if self.names.is_none() && self.calls_sign { return; }
+        match expr {
+            Expr::Lit(_) => {}
+            Expr::Ident(name) => self.insert(name),
+            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => self.expr(expr),
+            Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            Expr::Call { callee, template_args, args } => {
+                if !self.calls_sign && callee == "sign" { self.calls_sign = true; }
+                if let Some(names) = &mut self.names {
+                    insert_name(callee, names);
+                } else if self.calls_sign {
+                    return;
+                }
+                for ta in template_args {
+                    match ta {
+                        TemplateArg::Expr(e) => self.expr(e),
+                        TemplateArg::Type(t) => self.type_sign(t),
+                    }
+                }
+                for arg in args { self.expr(arg); }
             }
         }
     }
