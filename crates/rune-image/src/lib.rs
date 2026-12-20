@@ -548,8 +548,19 @@ const WAIT_DEFERRED: u8 = 1;
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_READY: u8 = 2;
 
+/// Monotonic `WAIT_PENDING -> WAIT_DEFERRED -> WAIT_READY` state; writes hold `lock` (`Release`)
+/// so `WAIT_READY` returns lock-free (`Acquire`) and `cv` waits never miss a transition.
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
-type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
+struct ReadyWait { state: std::sync::atomic::AtomicU8, lock: std::sync::Mutex<()>, cv: std::sync::Condvar }
+
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+fn advance_ready_wait(ready_wait: &ReadyWait, target: u8) {
+    let _guard = ready_wait.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if target > ready_wait.state.load(std::sync::atomic::Ordering::Relaxed) {
+        ready_wait.state.store(target, std::sync::atomic::Ordering::Release);
+        ready_wait.cv.notify_all();
+    }
+}
 
 #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 rune_core::tls::thread_local! {
@@ -587,14 +598,7 @@ impl Drop for ReadyNotifyGuard {
                     }
                 })
                 .ok();
-            let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-            if self.target_wait == WAIT_READY {
-                *state = WAIT_READY;
-                self.ready_wait.1.notify_all();
-            } else if *state == WAIT_PENDING {
-                *state = WAIT_DEFERRED;
-                self.ready_wait.1.notify_all();
-            }
+            advance_ready_wait(&self.ready_wait, self.target_wait);
         }
     }
 }
@@ -654,7 +658,7 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            ready_wait: Arc::new((std::sync::Mutex::new(WAIT_PENDING), std::sync::Condvar::new())),
+            ready_wait: Arc::new(ReadyWait { state: std::sync::atomic::AtomicU8::new(WAIT_PENDING), lock: std::sync::Mutex::new(()), cv: std::sync::Condvar::new() }),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
@@ -767,32 +771,25 @@ impl State {
     /// Records that CPU decode completed while GPU tail publication is deferred, so pure-CPU
     /// `Image::wait` callers can return without deadlocking when no live uploader is registered.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn notify_wait_deferred(&self) {
-        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *state == WAIT_PENDING {
-            *state = WAIT_DEFERRED;
-            self.ready_wait.1.notify_all();
-        }
-    }
+    pub(crate) fn notify_wait_deferred(&self) { advance_ready_wait(&self.ready_wait, WAIT_DEFERRED); }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
+        use std::sync::PoisonError;
+        use std::sync::atomic::Ordering;
+        if self.ready_wait.state.load(Ordering::Acquire) == WAIT_READY { return; }
         let ptr = Arc::as_ptr(&self.ready_wait).addr();
-        if ACTIVE_READY_NOTIFY
-            .try_with(|stack| stack.borrow().contains(&ptr))
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == WAIT_PENDING || (*guard == WAIT_DEFERRED && self.has_any_live_uploader()) {
-            let (next, _) = self
-                .ready_wait
-                .1
-                .wait_timeout(guard, std::time::Duration::from_millis(5))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
+        if ACTIVE_READY_NOTIFY.try_with(|s| s.borrow().contains(&ptr)).unwrap_or(false) { return; }
+        let mut guard = self.ready_wait.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            guard = match self.ready_wait.state.load(Ordering::Relaxed) {
+                WAIT_PENDING => self.ready_wait.cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
+                // `GpuImageUploader` is weak and `is_live()` can flip false outside `rune-image`.
+                WAIT_DEFERRED if self.has_any_live_uploader() => self.ready_wait.cv
+                    .wait_timeout(guard, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(PoisonError::into_inner).0,
+                _ => return,
+            };
         }
     }
-
 }
