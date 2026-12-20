@@ -20,7 +20,15 @@ use crate::types::{
 use super::fast_col::finalize_fast_grow;
 use super::resolve_normal_alignment;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingFastChild {
+    pub(super) fc: FastChild,
+    pub(super) off_m: f32,
+    pub(super) cx: f32,
+    pub(super) cy: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct FastChild {
     pub(super) main: f32,
     pub(super) main_clamped: bool,
@@ -339,13 +347,13 @@ pub(super) fn finish_fast_output(
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct FastRowResumeState {
+pub(crate) struct FastRowResumeState {
     child_start: u32,
     count: u32,
     dom_cursor: u32,
     active_cursor: u32,
     active_count: u32,
-    waiting: bool,
+    pending: Option<PendingFastChild>,
     is_scroll: bool,
     outer_w: f32,
     outer_h: f32,
@@ -599,7 +607,7 @@ pub(super) fn try_enter_fast_row(
         dom_cursor: 0,
         active_cursor: 0,
         active_count: active_count as u32,
-        waiting: false,
+        pending: None,
         is_scroll,
         outer_w,
         outer_h,
@@ -629,7 +637,7 @@ pub(super) fn try_enter_fast_row(
     }
 }
 
-pub(super) fn step_fast_row(
+pub(crate) fn step_fast_row(
     solver: &mut LayoutSolver<'_, '_>,
     s: &mut FastRowResumeState,
     mut child_out: Option<LayoutOutput>,
@@ -639,32 +647,33 @@ pub(super) fn step_fast_row(
         let dom_k = s.dom_cursor;
         let child = SlotId(solver.store.curr_children[(s.child_start + dom_k) as usize]);
         let cs_idx = child.0 as usize;
-        if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
-            clear_hidden_subtree(solver.store, child);
-            s.dom_cursor += 1;
-            continue;
-        }
-        let fc = resolve_fast_child(
-            &solver.store.styles[cs_idx], solver.store.meta[cs_idx], s.inner_w, s.main_pct,
-            s.inner_h, Some(s.eff_inner_h), s.align_items, false, false, false, s.total_grow > 0.0,
-        )
-        .expect("validated fast row child");
-        let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
         let active_k = s.active_cursor;
-        let off_m =
-            compute_alignment_offset(s.free_main, active_total, s.gap, s.jmode, false, active_k == 0);
-        let free_c = s.eff_inner_h - (fc.cross + fc.margin.vertical_axis_sum());
-        let off_c = match resolve_self_alignment_safety(fc.aself, free_c < 0.0) {
-            AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
-            AlignItemsKeyword::Center => free_c * 0.5,
-            _ => 0.0,
-        };
-        let cx = s.cursor_x + off_m + fc.margin.left;
-        let cy = s.inset.top + off_c + fc.margin.top;
-        let mut lo = if s.waiting {
-            s.waiting = false;
-            child_out.take().expect("fast row child output")
+        let (fc, off_m, cx, cy, mut lo) = if let Some(p) = s.pending.take() {
+            (p.fc, p.off_m, p.cx, p.cy, child_out.take().expect("fast row child output"))
         } else {
+            if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
+                clear_hidden_subtree(solver.store, child);
+                s.dom_cursor += 1;
+                continue;
+            }
+            let fc = resolve_fast_child(
+                &solver.store.styles[cs_idx], solver.store.meta[cs_idx], s.inner_w, s.main_pct,
+                s.inner_h, Some(s.eff_inner_h), s.align_items, false, false, false,
+                s.total_grow > 0.0,
+            )
+            .expect("validated fast row child");
+            let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
+            let off_m = compute_alignment_offset(
+                s.free_main, active_total, s.gap, s.jmode, false, active_k == 0,
+            );
+            let free_c = s.eff_inner_h - (fc.cross + fc.margin.vertical_axis_sum());
+            let off_c = match resolve_self_alignment_safety(fc.aself, free_c < 0.0) {
+                AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
+                AlignItemsKeyword::Center => free_c * 0.5,
+                _ => 0.0,
+            };
+            let cx = s.cursor_x + off_m + fc.margin.left;
+            let cy = s.inset.top + off_c + fc.margin.top;
             let inp = LayoutInput {
                 run_mode: RunMode::PerformLayout,
                 sizing_mode: SizingMode::ContentSize,
@@ -677,9 +686,9 @@ pub(super) fn step_fast_row(
                 vertical_margins_are_collapsible: Line::FALSE,
             };
             if let Some(out) = solver.try_eval_immediate(child, inp, false) {
-                out
+                (fc, off_m, cx, cy, out)
             } else {
-                s.waiting = true;
+                s.pending = Some(PendingFastChild { fc, off_m, cx, cy });
                 return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
             }
         };

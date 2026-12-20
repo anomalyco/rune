@@ -9,7 +9,9 @@ use crate::scratch::{
 use crate::solver::aspect::resolve_flex_child_sizing;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, SizingMode};
+use crate::types::{
+    AlignItemsKeyword, AlignSelf, BoxSizing, Display, FlexWrap, LayoutOutput, SizingMode,
+};
 
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
@@ -90,7 +92,7 @@ pub(super) fn step_flex_base_size(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let child_parent = Size::from_cross(dir, c.node_inner_size.cross_axis(dir));
@@ -113,7 +115,7 @@ pub(super) fn step_flex_base_size(
         };
         let slot = SlotId::from_node(node);
         let (t_min, t_max, cross_avail, ckd, cross_def) = child_cross_avail_and_known_dims(
-            &c, s.available_space, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto,
+            c, s.available_space, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto,
         );
         let pb_main = (pad + border).main_axis_sum(dir);
 
@@ -198,7 +200,17 @@ pub(super) fn step_flex_base_size(
                     && (size.main_axis(dir).is_some_and(|sz| sz <= flex_basis)
                         || (*measured_avail == Some(AvailableSpace::MaxContent)
                             && aspect.is_none()
-                            && solver.store.meta[slot.0 as usize].child_len() == 0)) =>
+                            && flex_basis.is_finite()
+                            && t_max.main_axis(dir).is_none_or(|mx| mx >= flex_basis)
+                            && (solver.store.meta[slot.0 as usize].child_len() == 0
+                                || (c.is_column
+                                    && !s.in_whole_rows_col
+                                    && {
+                                        let cs = &solver.store.styles[slot.0 as usize];
+                                        cs.display() == Display::Flex
+                                            && cs.flex_wrap() == FlexWrap::NoWrap
+                                            && cs.aspect_ratio().is_none()
+                                    })))) =>
                 {
                     f32::NAN
                 }
@@ -451,18 +463,16 @@ pub(super) fn step_container_main_size(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let line_end = s.line_end;
-    loop {
+    let raw = loop {
         let FlexStep::ContainerMain { li, i, main_size, waiting, pending_cross_known } = &mut s.step else {
             unreachable!()
         };
         if *li >= line_end {
-            let raw = *main_size + c.content_box_inset.main_axis_sum(dir);
-            commit_outer_main(&mut s.constants, raw);
-            return None;
+            break *main_size + c.content_box_inset.main_axis_sum(dir);
         }
         let line = solver.store.scratch.flex_lines[*li as usize];
         if *i < line.end {
@@ -527,7 +537,7 @@ pub(super) fn step_container_main_size(
                         ckd.set_cross_axis(dir, ckd.cross_axis(dir).maybe_clamp(tmin.cross_axis(dir), tmax.cross_axis(dir)));
                         if ckd.cross_axis(dir).is_none()
                             && let Some(stretched) = stretched_cross_size(
-                                &c,
+                                c,
                                 aself,
                                 isz_style.cross_axis(dir),
                                 m_auto,
@@ -579,5 +589,7 @@ pub(super) fn step_container_main_size(
                 *i = solver.store.scratch.flex_lines[*li as usize].start;
             }
         }
-    }
+    };
+    commit_outer_main(&mut s.constants, raw);
+    None
 }

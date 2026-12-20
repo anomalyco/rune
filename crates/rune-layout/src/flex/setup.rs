@@ -7,13 +7,14 @@ use crate::scratch::{
 };
 use crate::solver::LayoutSolver;
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio, resolve_flex_child_sizing};
-use crate::store::SlotId;
+use crate::store::{LayoutStore, SlotId, SlotMeta};
 use crate::style::LayoutStyle;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItemsKeyword, BoxGenerationMode, BoxSizing, Direction,
-    JustifyContent, OofCandidates, Overflow, Position,
+    Display, FlexDirection, FlexWrap, JustifyContent, OofCandidates, Overflow, Position,
 };
 
+use super::fast_row::FastChild;
 use super::{AlgoConstants, resolve_normal_alignment};
 
 pub(super) fn compute_constants(
@@ -227,4 +228,104 @@ pub(in crate::flex) fn item_known_dimension_definiteness(c: &AlgoConstants, item
             || (item.align_self.keyword == AlignItemsKeyword::Stretch && cross_sz.is_auto()));
     let cross_def = stretched || item.size.cross_axis(dir).is_some() || (!c.is_row && c.cross_axis_available_space_is_definite);
     Size { width: true, height: true }.with_main_axis(dir, main_def).with_cross_axis(dir, cross_def)
+}
+/// Checks whether evaluating an auto-height child once in `PerformLayout` with
+/// `known_dimensions.height = None` matches generic `enter_flex`'s two-pass `ComputeSize` +
+/// `PerformLayout` (`known_dimensions.height = Some(h)`) output. When `definite_parent_h` is set,
+/// non-leaf children are restricted to start-justified `Column` + `NoWrap` containers whose
+/// visible grandchildren are parent-height-independent non-flexing leaves.
+pub(super) fn auto_height_child_safe(
+    store: &LayoutStore,
+    child: SlotId,
+    cs: &LayoutStyle,
+    meta: SlotMeta,
+    fc: &FastChild,
+    definite_parent_h: bool,
+) -> bool {
+    let gc_len = meta.child_len() as usize;
+    if gc_len == 0 {
+        // `compute_leaf_layout` passes `known.width` on `ComputeSize` and `Size::NONE` plus
+        // `avail.width = known.width - inset_sum.width` on `PerformLayout`. Require zero
+        // horizontal inset so callbacks such as `picture_size` see the identical width.
+        return fc.padding.left == 0.0
+            && fc.padding.right == 0.0
+            && fc.border.left == 0.0
+            && fc.border.right == 0.0
+            && (fc.overflow.y != Overflow::Scroll || fc.scrollbar_width == 0.0);
+    }
+    if !store.scroll_cull_targets.is_empty()
+        && store.scroll_cull_targets.iter().any(|t| t.list_slot == child || t.vp_slot == child)
+    {
+        return false;
+    }
+    if cs.display() != Display::Flex
+        || cs.flex_wrap() != FlexWrap::NoWrap
+        || cs.gap().height.into_raw().is_percent()
+        || (cs.overflow().x == Overflow::Scroll && cs.scrollbar_width() != 0.0)
+    {
+        return false;
+    }
+    let dir = cs.flex_direction();
+    if definite_parent_h
+        && (dir != FlexDirection::Column
+            || !matches!(
+                cs.justify_content().keyword(),
+                AlignContentKeyword::Normal
+                    | AlignContentKeyword::FlexStart
+                    | AlignContentKeyword::Start
+            ))
+    {
+        return false;
+    }
+    let is_row = dir.is_row();
+    let gc_start = meta.child_start as usize;
+    for j in 0..gc_len {
+        let gc_idx = store.curr_children[gc_start + j] as usize;
+        let gc = &store.styles[gc_idx];
+        if gc.box_generation_mode() == BoxGenerationMode::None || gc.position().is_out_of_flow() {
+            continue;
+        }
+        if !gc.is_inline_only() {
+            if gc.position() == Position::Relative {
+                let ins = gc.inset();
+                if ins.top.into_raw().uses_percentage() || ins.bottom.into_raw().uses_percentage() {
+                    return false;
+                }
+            }
+            if definite_parent_h {
+                let m = gc.margin();
+                if m.top.is_auto() || m.bottom.is_auto() {
+                    return false;
+                }
+            }
+        }
+        if definite_parent_h {
+            let gc_h = gc.size().height;
+            let gc_fb = gc.flex_basis();
+            if store.meta[gc_idx].child_len() != 0
+                || !gc.ignores_parent_height()
+                || gc.flex_grow() != 0.0
+                || gc.flex_shrink() != 0.0
+                || !(gc_h.is_auto() || gc_h.into_raw().is_length())
+                || !(gc_fb.is_auto() || gc_fb.into_raw().is_length())
+            {
+                return false;
+            }
+        } else if is_row {
+            // Inside `Row`/`RowReverse`, generic `FinalPass` supplies definite height availability;
+            // admit only explicit finite `Length`-height leaves so neither nested containers nor
+            // height-sensitive leaf callbacks observe `MaxContent` vs definite height.
+            let h_raw = gc.size().height.into_raw();
+            if !gc.ignores_parent_height()
+                || store.meta[gc_idx].child_len() != 0
+                || !h_raw.is_length()
+                || !h_raw.value().is_finite()
+            {
+                return false;
+            }
+        } else if gc.flex_grow() != 0.0 {
+            return false;
+        }
+    }
+    true
 }

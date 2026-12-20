@@ -18,8 +18,16 @@ impl CompactMeasureEntry {
         Self { kd_available_space: 0, parent_size: 0, size: Size::ZERO };
 }
 
+const COLD_ONLY_BIT: u32 = 1u32 << 31;
+const COLD_IDX_MASK: u32 = !COLD_ONLY_BIT;
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn is_cold_only(handle: u32) -> bool {
+    handle != NO_OVERFLOW && (handle & COLD_ONLY_BIT) != 0
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ColdFinalOutput {
+pub(crate) struct ColdFinalOutput {
     pub(super) overflow_lt: Point<f32>,
     pub(super) overflow_br: Size<f32>,
     pub(super) baseline_last: Option<f32>,
@@ -84,27 +92,79 @@ impl Default for CacheOverflow {
     }
 }
 
-/// Recycled slab of [`CacheOverflow`] entries shared across all slots in a [`crate::LayoutStore`].
+const _: () = assert!(
+    core::mem::size_of::<Option<ColdFinalOutput>>() * 3 < core::mem::size_of::<CacheOverflow>()
+);
+
+/// Owned snapshot of one full or cold-only overflow entry for partial-commit rollback.
+#[derive(Debug, Clone)]
+pub(crate) enum OverflowSnapshot {
+    Full(Box<CacheOverflow>),
+    Cold(Box<ColdFinalOutput>),
+}
+
+impl OverflowSnapshot {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Full(_) => core::mem::size_of::<CacheOverflow>(),
+            Self::Cold(_) => core::mem::size_of::<ColdFinalOutput>(),
+        }
+    }
+}
+
+fn compaction_target(live: usize, free: &mut Vec<u32>, cap: usize, idle_rest: bool) -> Option<usize> {
+    if idle_rest {
+        if free.is_empty() && cap == live {
+            if free.capacity() > 0 {
+                *free = Vec::new();
+            }
+            return None;
+        }
+        Some(live)
+    } else {
+        let limit = live.saturating_mul(2).max(16);
+        if cap <= limit {
+            let fcap = free.len().saturating_mul(2).max(16);
+            if free.capacity() > fcap {
+                free.shrink_to(fcap);
+            }
+            return None;
+        }
+        Some(live.saturating_add(live / 2).max(8))
+    }
+}
+
+/// Recycled slab of [`CacheOverflow`] entries (and a compact slab for `cold_final`-only slots,
+/// tagged with the high bit) shared across all slots in a [`crate::LayoutStore`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CacheOverflowPool {
     pub(crate) entries: Vec<CacheOverflow>,
     pub(crate) free: Vec<u32>,
+    pub(crate) cold_finals: Vec<Option<ColdFinalOutput>>,
+    pub(crate) cold_free: Vec<u32>,
 }
 
 impl CacheOverflowPool {
     #[must_use]
     pub const fn new() -> Self {
-        Self { entries: Vec::new(), free: Vec::new() }
+        Self {
+            entries: Vec::new(),
+            free: Vec::new(),
+            cold_finals: Vec::new(),
+            cold_free: Vec::new(),
+        }
     }
 
     #[inline]
     pub fn live_count(&self) -> usize {
         self.entries.len().saturating_sub(self.free.len())
+            + self.cold_finals.len().saturating_sub(self.cold_free.len())
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.entries.capacity()
+        self.entries.capacity() + self.cold_finals.capacity()
     }
 
     #[inline]
@@ -113,34 +173,189 @@ impl CacheOverflowPool {
             self.entries[idx as usize] = CacheOverflow::default();
             idx
         } else {
-            let idx = self.entries.len() as u32;
-            debug_assert!(idx != NO_OVERFLOW);
+            let len = self.entries.len();
+            assert!(len < COLD_ONLY_BIT as usize);
+            let idx = len as u32;
             self.entries.push(CacheOverflow::default());
             idx
         }
     }
 
     #[inline]
+    fn alloc_cold(&mut self, cold: ColdFinalOutput) -> u32 {
+        if let Some(idx) = self.cold_free.pop() {
+            self.cold_finals[idx as usize] = Some(cold);
+            idx | COLD_ONLY_BIT
+        } else {
+            let len = self.cold_finals.len();
+            assert!(len < COLD_IDX_MASK as usize);
+            let idx = len as u32;
+            self.cold_finals.push(Some(cold));
+            idx | COLD_ONLY_BIT
+        }
+    }
+
+    #[inline]
     pub(crate) fn alloc_cold_final(&mut self, cold: ParkedColdFinal) -> u32 {
-        let idx = self.alloc();
-        self.entries[idx as usize].cold_final = Some(cold.into_cold_final());
-        idx
+        self.alloc_cold(cold.into_cold_final())
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn get_full(&self, handle: u32) -> Option<&CacheOverflow> {
+        if handle == NO_OVERFLOW || is_cold_only(handle) {
+            None
+        } else {
+            Some(&self.entries[handle as usize])
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn cold_final(&self, handle: u32) -> Option<&ColdFinalOutput> {
+        if handle == NO_OVERFLOW {
+            None
+        } else if is_cold_only(handle) {
+            self.cold_finals[(handle & COLD_IDX_MASK) as usize].as_ref()
+        } else {
+            self.entries[handle as usize].cold_final.as_ref()
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn cold_final_mut(&mut self, handle: u32) -> Option<&mut ColdFinalOutput> {
+        if handle == NO_OVERFLOW {
+            None
+        } else if is_cold_only(handle) {
+            self.cold_finals[(handle & COLD_IDX_MASK) as usize].as_mut()
+        } else {
+            self.entries[handle as usize].cold_final.as_mut()
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_cold_final(&mut self, handle: &mut u32, cold: ColdFinalOutput) {
+        let h = *handle;
+        if h == NO_OVERFLOW {
+            *handle = self.alloc_cold(cold);
+        } else if is_cold_only(h) {
+            self.cold_finals[(h & COLD_IDX_MASK) as usize] = Some(cold);
+        } else {
+            self.entries[h as usize].cold_final = Some(cold);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_cold_final(&mut self, handle: &mut u32, has_overflow_measures: bool) {
+        let h = *handle;
+        if h == NO_OVERFLOW {
+            return;
+        }
+        if is_cold_only(h) {
+            debug_assert!(!has_overflow_measures);
+            self.release(handle);
+        } else {
+            self.entries[h as usize].cold_final = None;
+            if !has_overflow_measures {
+                self.release(handle);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn ensure_full(&mut self, handle: &mut u32) -> &mut CacheOverflow {
+        let h = *handle;
+        if h == NO_OVERFLOW {
+            let idx = self.alloc();
+            *handle = idx;
+            &mut self.entries[idx as usize]
+        } else if is_cold_only(h) {
+            let cold_idx = h & COLD_IDX_MASK;
+            let cold = self.cold_finals[cold_idx as usize].take();
+            self.cold_free.push(cold_idx);
+            let idx = self.alloc();
+            self.entries[idx as usize].cold_final = cold;
+            *handle = idx;
+            &mut self.entries[idx as usize]
+        } else {
+            &mut self.entries[h as usize]
+        }
+    }
+
+    #[inline]
+    pub(super) fn strip_measures(&mut self, handle: &mut u32) {
+        let h = *handle;
+        if h == NO_OVERFLOW || is_cold_only(h) {
+            return;
+        }
+        let ov = &mut self.entries[h as usize];
+        ov.kd_defs = 0;
+        if let Some(cold) = ov.cold_final.take() {
+            self.free.push(h);
+            *handle = self.alloc_cold(cold);
+        } else {
+            self.release(handle);
+        }
     }
 
     #[inline]
     pub(crate) fn parked_cold_final(&self, ov_idx: u32) -> Option<ParkedColdFinal> {
-        self.entries[ov_idx as usize].cold_final.as_ref().and_then(ParkedColdFinal::from_cold_final)
+        self.cold_final(ov_idx).and_then(ParkedColdFinal::from_cold_final)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self, handle: u32) -> Option<OverflowSnapshot> {
+        if handle == NO_OVERFLOW {
+            None
+        } else if is_cold_only(handle) {
+            self.cold_finals[(handle & COLD_IDX_MASK) as usize]
+                .as_ref()
+                .map(|c| OverflowSnapshot::Cold(Box::new(c.clone())))
+        } else {
+            Some(OverflowSnapshot::Full(Box::new(self.entries[handle as usize].clone())))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn restore_snapshot(&mut self, handle: u32, snap: OverflowSnapshot) {
+        match snap {
+            OverflowSnapshot::Full(entry) => {
+                debug_assert!(handle != NO_OVERFLOW && !is_cold_only(handle));
+                self.entries[handle as usize] = *entry;
+            }
+            OverflowSnapshot::Cold(cold) => {
+                debug_assert!(is_cold_only(handle));
+                self.cold_finals[(handle & COLD_IDX_MASK) as usize] = Some(*cold);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unrelease_top(&mut self, handle: u32) {
+        debug_assert_ne!(handle, NO_OVERFLOW);
+        if is_cold_only(handle) {
+            let popped = self.cold_free.pop();
+            debug_assert_eq!(popped, Some(handle & COLD_IDX_MASK));
+        } else {
+            let popped = self.free.pop();
+            debug_assert_eq!(popped, Some(handle));
+        }
     }
 
     #[inline]
     pub(crate) fn release(&mut self, handle: &mut u32) {
-        let idx = *handle;
-        if idx != NO_OVERFLOW {
-            *handle = NO_OVERFLOW;
-            let ov = &mut self.entries[idx as usize];
+        let h = *handle;
+        if h == NO_OVERFLOW {
+            return;
+        }
+        *handle = NO_OVERFLOW;
+        if is_cold_only(h) {
+            let idx = h & COLD_IDX_MASK;
+            self.cold_finals[idx as usize] = None;
+            self.cold_free.push(idx);
+        } else {
+            let ov = &mut self.entries[h as usize];
             ov.kd_defs = 0;
             ov.cold_final = None;
-            self.free.push(idx);
+            self.free.push(h);
         }
     }
 
@@ -148,12 +363,16 @@ impl CacheOverflowPool {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.free.clear();
+        self.cold_finals.clear();
+        self.cold_free.clear();
     }
 
     #[inline]
     pub(crate) fn clear_and_release(&mut self) {
         self.entries = Vec::new();
         self.free = Vec::new();
+        self.cold_finals = Vec::new();
+        self.cold_free = Vec::new();
     }
 
     pub(crate) fn compact_handles<'a>(
@@ -161,58 +380,81 @@ impl CacheOverflowPool {
         idle_rest: bool,
         handles: impl Iterator<Item = &'a mut u32>,
     ) {
-        let live = self.live_count();
-        if live == 0 {
-            if self.entries.capacity() > 0 || self.free.capacity() > 0 {
-                self.clear_and_release();
-            }
+        let live_full = self.entries.len().saturating_sub(self.free.len());
+        let live_cold = self.cold_finals.len().saturating_sub(self.cold_free.len());
+        if live_full == 0 && (self.entries.capacity() > 0 || self.free.capacity() > 0) {
+            self.entries = Vec::new();
+            self.free = Vec::new();
+        }
+        if live_cold == 0 && (self.cold_finals.capacity() > 0 || self.cold_free.capacity() > 0) {
+            self.cold_finals = Vec::new();
+            self.cold_free = Vec::new();
+        }
+        let compact_full = (live_full > 0)
+            .then(|| compaction_target(live_full, &mut self.free, self.entries.capacity(), idle_rest))
+            .flatten();
+        let compact_cold = (live_cold > 0)
+            .then(|| {
+                compaction_target(
+                    live_cold,
+                    &mut self.cold_free,
+                    self.cold_finals.capacity(),
+                    idle_rest,
+                )
+            })
+            .flatten();
+        if compact_full.is_none() && compact_cold.is_none() {
             return;
         }
-        let target_cap = if idle_rest {
-            if self.free.is_empty() && self.entries.capacity() == live {
-                if self.free.capacity() > 0 {
-                    self.free = Vec::new();
-                }
-                return;
-            }
-            live
-        } else {
-            let limit = live.saturating_mul(2).max(16);
-            if self.entries.capacity() <= limit {
-                let fcap = self.free.len().saturating_mul(2).max(16);
-                if self.free.capacity() > fcap {
-                    self.free.shrink_to(fcap);
-                }
-                return;
-            }
-            live.saturating_add(live / 2).max(8)
-        };
-        let mut next = Vec::with_capacity(target_cap);
+        let mut next_full = compact_full.map(Vec::with_capacity);
+        let mut next_cold = compact_cold.map(Vec::with_capacity);
         for handle in handles {
             let old = *handle;
-            if old != NO_OVERFLOW {
-                let new_idx = next.len() as u32;
-                next.push(core::mem::take(&mut self.entries[old as usize]));
+            if old == NO_OVERFLOW {
+                continue;
+            }
+            if is_cold_only(old) {
+                if let Some(ref mut nc) = next_cold {
+                    let new_idx = nc.len() as u32;
+                    nc.push(self.cold_finals[(old & COLD_IDX_MASK) as usize].take());
+                    *handle = new_idx | COLD_ONLY_BIT;
+                }
+            } else if let Some(ref mut nf) = next_full {
+                let new_idx = nf.len() as u32;
+                nf.push(core::mem::take(&mut self.entries[old as usize]));
                 *handle = new_idx;
             }
         }
-        if idle_rest {
-            next.shrink_to_fit();
+        if let Some(mut nf) = next_full {
+            if idle_rest {
+                nf.shrink_to_fit();
+            }
+            self.entries = nf;
+            self.free = Vec::new();
         }
-        self.entries = next;
-        self.free = Vec::new();
+        if let Some(mut nc) = next_cold {
+            if idle_rest {
+                nc.shrink_to_fit();
+            }
+            self.cold_finals = nc;
+            self.cold_free = Vec::new();
+        }
     }
 
     pub fn heap_bytes(&self) -> usize {
         let entries_bytes = self.entries.capacity() * core::mem::size_of::<CacheOverflow>();
-        let free_bytes = self.free.capacity() * core::mem::size_of::<u32>();
+        let cold_bytes =
+            self.cold_finals.capacity() * core::mem::size_of::<Option<ColdFinalOutput>>();
+        let free_bytes =
+            (self.free.capacity() + self.cold_free.capacity()) * core::mem::size_of::<u32>();
         let oof_bytes: usize = self
             .entries
             .iter()
             .filter_map(|ov| ov.cold_final.as_ref())
+            .chain(self.cold_finals.iter().filter_map(Option::as_ref))
             .map(|c| c.oof_candidates.heap_bytes())
             .sum();
-        entries_bytes + free_bytes + oof_bytes
+        entries_bytes + cold_bytes + free_bytes + oof_bytes
     }
 }
 
@@ -415,8 +657,8 @@ mod tests {
         cache.store(&mut ov, &mut pool, &b5, LayoutOutput::from_outer_size(Size::new(6.0, 1.0)));
         cache.store(&mut ov, &mut pool, &fin, cold_out);
         cache.invalidate_for_style_restore(&mut ov, &mut pool);
-        assert_ne!(ov, NO_OVERFLOW);
-        assert_eq!(pool.entries[ov as usize].kd_defs, 0);
+        assert!(is_cold_only(ov));
+        assert_eq!(pool.entries.len().saturating_sub(pool.free.len()), 0);
         assert_eq!(cache.m0_bucket(), 0);
         assert!(!cache.is_empty());
         assert!(cache.get(ov, &pool, &b5).is_none());
@@ -457,18 +699,21 @@ mod tests {
         oof.push(c1);
         assert_eq!(oof.heap_bytes(), 0);
 
-        // Single inline candidate cached in `CacheOverflowPool` adds 0 B beyond `entries`/`free`.
+        let slab_bytes = |p: &CacheOverflowPool| {
+            p.entries.capacity() * core::mem::size_of::<CacheOverflow>()
+                + p.cold_finals.capacity() * core::mem::size_of::<Option<ColdFinalOutput>>()
+                + (p.free.capacity() + p.cold_free.capacity()) * core::mem::size_of::<u32>()
+        };
+
+        // Single inline candidate cached in `CacheOverflowPool` stays in `cold_finals` with 0 extra B.
         let mut single_out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
         single_out.oof_candidates = oof;
         let mut cache = CompactCache::new();
         let mut ov = NO_OVERFLOW;
         cache.store(&mut ov, &mut pool, &final_input(), single_out);
-        assert_ne!(ov, NO_OVERFLOW);
-        assert_eq!(
-            pool.heap_bytes(),
-            pool.entries.capacity() * core::mem::size_of::<CacheOverflow>()
-                + pool.free.capacity() * core::mem::size_of::<u32>(),
-        );
+        assert!(is_cold_only(ov));
+        assert_eq!(pool.entries.capacity(), 0);
+        assert_eq!(pool.heap_bytes(), slab_bytes(&pool));
 
         let mut oof = OofCandidates::new();
         let mut ref_vec = Vec::new();
@@ -479,26 +724,110 @@ mod tests {
         let mut out = LayoutOutput::from_outer_size(Size::new(50.0, 20.0));
         out.oof_candidates = oof;
         cache.store(&mut ov, &mut pool, &final_input(), out);
-        assert_ne!(ov, NO_OVERFLOW);
+        assert!(is_cold_only(ov));
 
-        let expected_entries = pool.entries.capacity() * core::mem::size_of::<CacheOverflow>();
-        let expected_free = pool.free.capacity() * core::mem::size_of::<u32>();
+        let expected_slab = slab_bytes(&pool);
         let expected_oof = ref_vec.capacity() * core::mem::size_of::<OofCandidate>();
         assert_eq!(
-            pool.entries[ov as usize]
-                .cold_final
-                .as_ref()
+            pool.cold_final(ov)
                 .expect("cold final")
                 .oof_candidates
                 .heap_bytes(),
             expected_oof,
         );
-        assert_eq!(pool.heap_bytes(), expected_entries + expected_free + expected_oof);
-        let naive_with_header = expected_entries
-            + expected_free
+        assert_eq!(pool.heap_bytes(), expected_slab + expected_oof);
+        let naive_with_header = expected_slab
             + core::mem::size_of::<Vec<OofCandidate>>()
             + 3 * core::mem::size_of::<OofCandidate>();
         assert_ne!(pool.heap_bytes(), naive_with_header);
+    }
+
+    #[test]
+    fn cold_only_promote_demote_compact_park_and_partial_rollback() {
+        let mut pool = CacheOverflowPool::new();
+        let mut c0 = CompactCache::new();
+        let mut ov0 = NO_OVERFLOW;
+        let fin = final_input();
+        let b1 = bucket_input(1);
+        let b2 = bucket_input(2);
+        let cold_out = LayoutOutput::from_sizes_and_baselines(
+            Size::new(50.0, 20.0),
+            Rect { left: -3.0, top: 1.0, right: 64.0, bottom: 28.0 },
+            Baselines::from_first(Some(11.0)),
+        );
+
+        // Cold-only allocation does not touch `entries`.
+        c0.store(&mut ov0, &mut pool, &b1, LayoutOutput::from_outer_size(Size::new(11.0, 2.0)));
+        assert_eq!(ov0, NO_OVERFLOW);
+        c0.store(&mut ov0, &mut pool, &fin, cold_out.clone());
+        assert!(is_cold_only(ov0));
+        assert_eq!(pool.entries.len(), 0);
+        assert_eq!(pool.live_count(), 1);
+        assert_eq!(c0.get(ov0, &pool, &fin).as_ref(), Some(&cold_out));
+        assert_eq!(c0.final_overflow_rect(ov0, &pool), cold_out.scrollable_overflow_rect);
+
+        // Snapshot + unrelease_top + restore_snapshot mirrors partial-commit rollback on ColdOnly.
+        let saved_handle = ov0;
+        let saved_cache = c0;
+        let snap = pool.snapshot(saved_handle).expect("cold snapshot");
+        assert_eq!(snap.heap_bytes(), core::mem::size_of::<ColdFinalOutput>());
+        c0.clear_final(&mut ov0, &mut pool);
+        assert_eq!(ov0, NO_OVERFLOW);
+        pool.unrelease_top(saved_handle);
+        let mut other_cache = CompactCache::new();
+        let mut other_ov = NO_OVERFLOW;
+        other_cache.store(&mut other_ov, &mut pool, &fin, cold_out.clone());
+        assert_ne!(other_ov, saved_handle);
+        pool.release(&mut other_ov);
+        c0 = saved_cache;
+        ov0 = saved_handle;
+        pool.restore_snapshot(ov0, snap);
+        assert_eq!(c0.get(ov0, &pool, &fin).as_ref(), Some(&cold_out));
+
+        // Adding a second measure bucket promotes ColdOnly -> Full while preserving cold_final.
+        c0.store(&mut ov0, &mut pool, &b2, LayoutOutput::from_outer_size(Size::new(22.0, 3.0)));
+        assert_ne!(ov0, NO_OVERFLOW);
+        assert!(!is_cold_only(ov0));
+        assert_eq!(pool.live_count(), 1);
+        assert_eq!(c0.get(ov0, &pool, &fin).as_ref(), Some(&cold_out));
+        assert_eq!(c0.get(ov0, &pool, &b1).expect("b1").size, Size::new(11.0, 2.0));
+        assert_eq!(c0.get(ov0, &pool, &b2).expect("b2").size, Size::new(22.0, 3.0));
+
+        // Stripping overflow measures demotes Full -> ColdOnly and preserves parked_cold_final.
+        c0.strip_overflow_measures(&mut ov0, &mut pool);
+        assert!(is_cold_only(ov0));
+        assert_eq!(pool.live_count(), 1);
+        assert_eq!(c0.get(ov0, &pool, &fin).as_ref(), Some(&cold_out));
+        assert!(c0.get(ov0, &pool, &b2).is_none());
+        let parked = pool.parked_cold_final(ov0).expect("parked");
+        let mut ov_parked = pool.alloc_cold_final(parked);
+        assert!(is_cold_only(ov_parked));
+        assert_eq!(c0.get(ov_parked, &pool, &fin).as_ref(), Some(&cold_out));
+
+        // Compaction shrinks both cold and full slabs independently and updates handles.
+        let mut dead_full = pool.alloc();
+        let mut c_full = CompactCache::new();
+        let mut ov_full = NO_OVERFLOW;
+        c_full.store(&mut ov_full, &mut pool, &b1, LayoutOutput::from_outer_size(Size::new(7.0, 8.0)));
+        c_full.store(&mut ov_full, &mut pool, &b2, LayoutOutput::from_outer_size(Size::new(9.0, 10.0)));
+        pool.release(&mut dead_full);
+        pool.release(&mut ov_parked);
+        let mut handles = [NO_OVERFLOW, ov0, ov_full];
+        pool.compact_handles(true, handles.iter_mut());
+        assert_eq!(handles[0], NO_OVERFLOW);
+        assert!(is_cold_only(handles[1]));
+        assert!(!is_cold_only(handles[2]));
+        assert_eq!(pool.entries.len(), 1);
+        assert_eq!(pool.cold_finals.len(), 1);
+        assert_eq!(pool.free.capacity(), 0);
+        assert_eq!(pool.cold_free.capacity(), 0);
+        assert_eq!(c0.get(handles[1], &pool, &fin).as_ref(), Some(&cold_out));
+        assert_eq!(c_full.get(handles[2], &pool, &b2).expect("b2").size, Size::new(9.0, 10.0));
+        c0.clear(&mut handles[1], &mut pool);
+        c_full.clear(&mut handles[2], &mut pool);
+        pool.compact_handles(false, core::iter::empty());
+        assert_eq!(pool.heap_bytes(), 0);
+        assert_eq!(pool.live_count(), 0);
     }
 
     fn count_alternating_flex_computes(

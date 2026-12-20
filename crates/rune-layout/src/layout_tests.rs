@@ -18,6 +18,16 @@ fn hot_struct_size_budgets() {
     assert!(size_of::<CompactCache>() <= 56, "CompactCache = {}", size_of::<CompactCache>());
     assert!(size_of::<BoxLayout>() <= 32, "BoxLayout = {}", size_of::<BoxLayout>());
     assert_eq!(size_of::<BoxLayout>(), 32);
+    assert!(
+        size_of::<crate::solver::FramePhase>() <= 8,
+        "FramePhase = {}",
+        size_of::<crate::solver::FramePhase>(),
+    );
+    assert!(
+        size_of::<crate::solver::SolveFrame>() <= 96,
+        "SolveFrame = {}",
+        size_of::<crate::solver::SolveFrame>(),
+    );
     assert_eq!(size_of::<GridTrack>(), 12);
     assert_eq!(size_of::<GridPlacement>(), 4);
     assert!(size_of::<GridStyle>() <= 64, "GridStyle = {}", size_of::<GridStyle>());
@@ -858,4 +868,84 @@ fn hidden_cleared_bit_skips_walk_without_allocating_hidden_stack() {
     st.compute_layout(panel, Size::MAX_CONTENT, leaf);
     assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
     assert_eq!(st.hidden_cleared_count(), 0);
+}
+#[test]
+fn frame_stacks_unwind_restores_buffers_and_cold_only_partial_abort() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicBool;
+
+    static PANIC_NOW: AtomicBool = AtomicBool::new(true);
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+    leaf_s.set_size(Size::new(length(40.0), length(20.0)));
+    let m = st.begin_children();
+    let (leaf, _) = st.sync_node(10, 10, leaf_s, Some(1), false, m, false);
+    let mut col_s = LayoutStyle::rune_base(FlexDirection::Column);
+    col_s.set_size(Size::new(length(80.0), length(40.0)));
+    let m = st.begin_children();
+    st.push_child(leaf);
+    let (col, _) = st.sync_node(11, 11, col_s, None, false, m, false);
+    let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+    row_s.set_size(Size::new(length(120.0), length(60.0)));
+    let m = st.begin_children();
+    st.push_child(col);
+    let (row, _) = st.sync_node(12, 12, row_s, None, false, m, false);
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(200.0), length(100.0)));
+    root_s.set_padding_all(10.0);
+    let m = st.begin_children();
+    st.push_child(row);
+    let (root, _) = st.sync_node(1, 0, root_s.clone(), None, false, m, false);
+    st.finish_flatten();
+
+    PANIC_NOW.store(true, Ordering::Relaxed);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(10) && PANIC_NOW.load(Ordering::Relaxed) {
+                panic!("simulated unwind inside nested fast_col/fast_row");
+            }
+            crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        });
+    }));
+    assert!(res.is_err());
+    // ActiveSolve::drop must restore the FrameStacks allocation and clear all side-stacks.
+    assert!(st.scratch.frames.work.capacity() > 0);
+    assert!(st.scratch.frames.work.is_empty());
+    assert!(st.scratch.frames.fast_col.is_empty());
+    assert!(st.scratch.frames.fast_row.is_empty());
+    assert!(st.scratch.frames.flex.is_empty());
+    assert!(st.scratch.frames.oof.is_empty());
+    assert!(st.scratch.heap_bytes() > 0);
+
+    PANIC_NOW.store(false, Ordering::Relaxed);
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, _ctx, s| {
+        crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    });
+    assert_eq!((st.box_layout(leaf).w, st.box_layout(leaf).h), (40.0, 20.0));
+    assert!(st.storage_stats().cold_aux_bytes >= st.scratch.heap_bytes());
+
+    // `root` is 200x100 with padding 10 and a 120x60 child -> overflow_rect != size -> ColdOnly.
+    let saved_ov = st.cache_overflow[root.0 as usize];
+    assert_ne!(saved_ov, crate::NO_OVERFLOW);
+    assert_ne!(saved_ov & (1u32 << 31), 0);
+    assert_eq!(st.cache_overflows.entries.len(), 0);
+    let saved_content = st.content_size(root);
+    let saved_live = st.cache_overflows.live_count();
+
+    // Partial-commit mutation followed by abort must restore the ColdOnly handle & payload.
+    st.begin_partial_commit([root]);
+    let mut dirty_s = root_s;
+    dirty_s.set_padding_all(4.0);
+    let m = st.begin_children();
+    st.push_child(row);
+    let _ = st.sync_node(1, 0, dirty_s, None, false, m, false);
+    assert_eq!(st.cache_overflow[root.0 as usize], crate::NO_OVERFLOW);
+    st.abort_partial_commit();
+    assert_eq!(st.cache_overflow[root.0 as usize], saved_ov);
+    assert_eq!(st.cache_overflows.live_count(), saved_live);
+    assert_eq!(st.content_size(root), saved_content);
+
+    st.trim_in_place(true);
+    assert_eq!(st.scratch.heap_bytes(), 0);
 }

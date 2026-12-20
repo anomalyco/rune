@@ -26,7 +26,7 @@ pub(super) fn step_children_baselines(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     if !c.is_row {
         return None;
     }
@@ -59,7 +59,7 @@ pub(super) fn step_children_baselines(
         let (part, node, tw, hh, kdef, margin, ovy) = {
             let it = &solver.store.scratch.flex_items[idx];
             (it.participates_in_baseline_alignment(c.dir), it.node, it.target_size.width,
-             it.hypothetical_inner_size.height, item_known_dimension_definiteness(&c, it), it.margin, it.overflow.y)
+             it.hypothetical_inner_size.height, item_known_dimension_definiteness(c, it), it.margin, it.overflow.y)
         };
         if !part {
             *i += 1;
@@ -362,7 +362,7 @@ pub(super) fn step_final_layout_pass(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let is_rtl = c.layout_direction.is_rtl();
     let is_rtl_col = is_rtl && c.is_column;
@@ -406,7 +406,7 @@ pub(super) fn step_final_layout_pass(
         let item_idx = if dir_rev { (line.end - 1 - *item_k) as usize } else { (line.start + *item_k) as usize };
         let (node, order, target_sz, kdef, margin, pad, border, rel, om, oc, ov, contain, sw) = {
             let it = &solver.store.scratch.flex_items[item_idx];
-            (it.node, it.order, it.target_size, item_known_dimension_definiteness(&c, it), it.margin,
+            (it.node, it.order, it.target_size, item_known_dimension_definiteness(c, it), it.margin,
              it.padding, it.border, it.relative_inset, it.offset_main, it.offset_cross, it.overflow,
              it.contain, it.scrollbar_width)
         };
