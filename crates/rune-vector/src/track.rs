@@ -369,8 +369,9 @@ impl<T> Track<T> {
     /// Builds a sorted track from `keys`. Keys with non-finite timestamps are skipped, negative
     /// timestamps clamp to `0.0`, and ties preserve input order (supporting step discontinuities).
     /// Returns `None` when no finite-time keyframe is supplied.
+    #[inline]
     pub fn try_from_keys(keys: impl IntoIterator<Item = TrackKey<T>>) -> Option<Self> {
-        let mut list: Vec<TrackKey<T>> = keys
+        let list: Vec<TrackKey<T>> = keys
             .into_iter()
             .filter(|k| k.time.is_finite())
             .map(|mut k| {
@@ -380,6 +381,11 @@ impl<T> Track<T> {
                 k
             })
             .collect();
+        Self::from_keys_inner(list)
+    }
+
+    #[inline(never)]
+    fn from_keys_inner(mut list: Vec<TrackKey<T>>) -> Option<Self> {
         if list.is_empty() {
             return None;
         }
@@ -388,9 +394,7 @@ impl<T> Track<T> {
         });
         let mut iter = list.into_iter();
         let head = iter.next()?;
-        Some(Self {
-            inner: TrackInner::Keyframes { head, tail: iter.collect() },
-        })
+        Some(Self { inner: TrackInner::Keyframes { head, tail: iter.collect() } })
     }
 
     /// Appends a keyframe at `time` seconds reached from the preceding keyframe with `easing`.
@@ -401,42 +405,30 @@ impl<T> Track<T> {
         self.to_inner(time, value, easing.into())
     }
 
+    #[inline(never)]
     fn to_inner(self, time: f32, value: T, easing: TrackEasing) -> Self {
-        let time = norm_time(time);
         match self.inner {
             TrackInner::Constant(prev) => Self {
                 inner: TrackInner::Keyframes {
                     head: TrackKey { time: 0.0, value: prev, easing },
-                    tail: vec![TrackKey::new(time, value)],
+                    tail: vec![TrackKey::new(norm_time(time), value)],
                 },
             },
             TrackInner::Keyframes { mut head, mut tail } => {
-                let last_time = tail.last().map_or(head.time, |k| k.time);
-                if time >= last_time {
-                    if let Some(last) = tail.last_mut() {
-                        last.easing = easing;
-                    } else {
-                        head.easing = easing;
-                    }
-                    tail.push(TrackKey::new(time, value));
-                    Self { inner: TrackInner::Keyframes { head, tail } }
+                let plan =
+                    plan_key_insert(1 + tail.len(), time, &|i| key_of(&head, &tail, i).time);
+                let key = TrackKey::new(plan.time, value);
+                if plan.pos == 0 {
+                    tail.insert(0, std::mem::replace(&mut head, key));
                 } else {
-                    let mut all = Vec::with_capacity(tail.len() + 2);
-                    all.push(head);
-                    all.extend(tail);
-                    let pos = all.partition_point(|k| k.time <= time);
-                    if pos > 0 {
-                        all[pos - 1].easing = easing;
+                    if plan.pos == 1 {
+                        head.easing = easing;
+                    } else {
+                        tail[plan.pos - 2].easing = easing;
                     }
-                    all.insert(pos, TrackKey::new(time, value));
-                    let mut iter = all.into_iter();
-                    let Some(new_head) = iter.next() else {
-                        unreachable!("inserted at least one keyframe");
-                    };
-                    Self {
-                        inner: TrackInner::Keyframes { head: new_head, tail: iter.collect() },
-                    }
+                    tail.insert(plan.pos - 1, key);
                 }
+                Self { inner: TrackInner::Keyframes { head, tail } }
             }
         }
     }
@@ -500,20 +492,6 @@ impl<T> Track<T> {
             TrackInner::Keyframes { head, tail } => tail.last().map_or(head.time, |k| k.time),
         }
     }
-
-    #[inline]
-    fn key_at(&self, index: usize) -> Option<&TrackKey<T>> {
-        match &self.inner {
-            TrackInner::Constant(_) => None,
-            TrackInner::Keyframes { head, tail } => {
-                if index == 0 {
-                    Some(head)
-                } else {
-                    tail.get(index - 1)
-                }
-            }
-        }
-    }
 }
 
 impl<T: PartialEq> Track<T> {
@@ -531,141 +509,18 @@ impl<T: PartialEq> Track<T> {
         let TrackInner::Keyframes { head, tail } = &self.inner else {
             return TrackActivity::Static;
         };
-        if tail.is_empty() || tail.iter().all(|k| k.value == head.value) {
+        let Some(last) = tail.last() else {
+            return TrackActivity::Static;
+        };
+        if self.is_constant() {
             return TrackActivity::Static;
         }
-        let n = 1 + tail.len();
-        let t = if time_secs.is_finite() && time_secs > 0.0 { time_secs } else { 0.0 };
-        let first_t = head.time as f64;
-        let last_t = tail[tail.len() - 1].time as f64;
-
-        if forward {
-            if t + f32_time_eps(first_t) < first_t {
-                return TrackActivity::HoldUntil(first_t);
-            }
-            if t + f32_time_eps(last_t) >= last_t {
-                return TrackActivity::Static;
-            }
-            // Locate the last key whose timestamp <= t (handles same-timestamp step pairs).
-            let mut seg = 0usize;
-            while seg + 1 < n {
-                if let Some(next_k) = self.key_at(seg + 1)
-                    && (next_k.time as f64) <= t + f32_time_eps(next_k.time as f64)
-                {
-                    seg += 1;
-                    continue;
-                }
-                break;
-            }
-            let (Some(k0), Some(k1)) = (self.key_at(seg), self.key_at(seg + 1)) else {
-                return TrackActivity::Static;
-            };
-            let t0 = k0.time as f64;
-            let t1 = k1.time as f64;
-            if k0.value != k1.value {
-                match k0.easing {
-                    TrackEasing::Hold => return TrackActivity::HoldUntil(t1),
-                    TrackEasing::Curve(easing) => {
-                        let span = t1 - t0;
-                        if span > TIME_EPS {
-                            let u = ((t - t0) / span).clamp(0.0, 1.0);
-                            if let Some(u_end) = easing.flat_segment_end(u) {
-                                return TrackActivity::HoldUntil(t0 + u_end * span);
-                            }
-                        }
-                        return TrackActivity::Changing;
-                    }
-                    TrackEasing::Linear | TrackEasing::Spring(_) => return TrackActivity::Changing,
-                }
-            }
-            // Flat equal-value span: scan forward for the next real value change.
-            let mut j = seg + 1;
-            while j + 1 < n {
-                let (Some(a), Some(b)) = (self.key_at(j), self.key_at(j + 1)) else {
-                    break;
-                };
-                if a.value != b.value {
-                    let wake = if matches!(a.easing, TrackEasing::Hold) {
-                        b.time as f64
-                    } else {
-                        a.time as f64
-                    };
-                    return TrackActivity::HoldUntil(wake);
-                }
-                j += 1;
-            }
-            TrackActivity::Static
-        } else {
-            if t > last_t + f32_time_eps(last_t) {
-                return TrackActivity::HoldUntil(last_t);
-            }
-            if t + f32_time_eps(first_t) <= first_t {
-                return TrackActivity::Static;
-            }
-            // Locate the last keyframe active at `t` using the same `<= t + f32_time_eps` rule as
-            // `Track::sample`, so reverse playback detects `Hold` and same-timestamp step jumps.
-            let mut hi = 0usize;
-            while hi + 1 < n {
-                if let Some(next_k) = self.key_at(hi + 1)
-                    && (next_k.time as f64) <= t + f32_time_eps(next_k.time as f64)
-                {
-                    hi += 1;
-                    continue;
-                }
-                break;
-            }
-            let Some(k_hi) = self.key_at(hi) else {
-                return TrackActivity::Static;
-            };
-            let t_hi = k_hi.time as f64;
-            let eps = f32_time_eps(t_hi);
-            if t_hi <= t + eps && t <= t_hi + eps {
-                if t_hi <= 0.0 || t <= 0.0 {
-                    return TrackActivity::Static;
-                }
-                let mut lo = hi;
-                while lo > 0 {
-                    if let Some(prev) = self.key_at(lo - 1) && prev.time == k_hi.time {
-                        lo -= 1;
-                        continue;
-                    }
-                    break;
-                }
-                let Some(k_lo) = self.key_at(lo) else {
-                    return TrackActivity::Static;
-                };
-                if k_lo.value != k_hi.value {
-                    return TrackActivity::Changing;
-                }
-                if lo > 0
-                    && let Some(prev) = self.key_at(lo - 1)
-                    && prev.value != k_hi.value
-                {
-                    return TrackActivity::Changing;
-                }
-                return self.scan_backward_change(lo, &k_hi.value);
-            }
-            let Some(k_next) = self.key_at(hi + 1) else {
-                return TrackActivity::Static;
-            };
-            if k_hi.value != k_next.value && !matches!(k_hi.easing, TrackEasing::Hold) {
-                return TrackActivity::Changing;
-            }
-            self.scan_backward_change(hi, &k_hi.value)
-        }
-    }
-
-    fn scan_backward_change(&self, mut idx: usize, held: &T) -> TrackActivity {
-        while idx > 0 {
-            let (Some(prev), Some(cur)) = (self.key_at(idx - 1), self.key_at(idx)) else {
-                break;
-            };
-            if &prev.value != held || &cur.value != held {
-                return TrackActivity::HoldUntil(cur.time as f64);
-            }
-            idx -= 1;
-        }
-        TrackActivity::Static
+        let span = track_span(head.time, last.time, tail.len());
+        activity_at_erased(
+            ActivityQuery { span, time_secs, forward },
+            &|i| key_meta_of(head, tail, i),
+            &|a, b| key_of(head, tail, a).value == key_of(head, tail, b).value,
+        )
     }
 }
 
@@ -676,47 +531,253 @@ impl<T: VectorLerp> Track<T> {
     /// hold the first keyframe's value; timestamps at or past the last keyframe hold the last
     /// keyframe's value.
     pub fn sample(&self, time_secs: f64) -> T {
-        let TrackInner::Keyframes { head, tail } = &self.inner else {
-            let TrackInner::Constant(v) = &self.inner else {
-                unreachable!("covered by let-else above")
-            };
-            return v.clone();
+        let (head, tail) = match &self.inner {
+            TrackInner::Constant(v) => return v.clone(),
+            TrackInner::Keyframes { head, tail } => (head, tail),
         };
-        if tail.is_empty() {
+        let Some(last) = tail.last() else {
             return head.value.clone();
-        }
-        let t = if time_secs.is_finite() && time_secs > 0.0 { time_secs } else { 0.0 };
-        let first_t = head.time as f64;
-        if t + f32_time_eps(first_t) <= first_t {
-            return head.value.clone();
-        }
-        let last = &tail[tail.len() - 1];
-        let last_t = last.time as f64;
-        if t + f32_time_eps(last_t) >= last_t {
-            return last.value.clone();
-        }
-        let n = 1 + tail.len();
-        // Advance past any zero-length (same-timestamp) pairs so `t == k.time` selects the last
-        // keyframe at that instant, matching SVG/CSS step-jump semantics.
-        let mut seg = 0usize;
-        while seg + 1 < n {
-            if let Some(next_k) = self.key_at(seg + 1)
-                && (next_k.time as f64) <= t + f32_time_eps(next_k.time as f64)
-            {
-                seg += 1;
-                continue;
+        };
+        let span = track_span(head.time, last.time, tail.len());
+        match sample_keyframe_action(span, time_secs, &|i| key_meta_of(head, tail, i)) {
+            SampleAction::CloneIndex(i) => key_of(head, tail, i).value.clone(),
+            SampleAction::Lerp { seg, t } => {
+                key_of(head, tail, seg).value.lerp(&key_of(head, tail, seg + 1).value, t)
             }
-            break;
         }
-        let (Some(k0), Some(k1)) = (self.key_at(seg), self.key_at(seg + 1)) else {
-            return last.value.clone();
-        };
-        let span = (k1.time as f64) - (k0.time as f64);
-        if span <= TIME_EPS {
-            return k1.value.clone();
-        }
-        let u = ((t - k0.time as f64) / span).clamp(0.0, 1.0);
-        let eased = k0.easing.eval(u, span);
-        k0.value.lerp(&k1.value, eased)
     }
+}
+
+#[derive(Clone, Copy)]
+struct TrackSpan {
+    len: usize,
+    first_t: f64,
+    last_t: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ActivityQuery {
+    span: TrackSpan,
+    time_secs: f64,
+    forward: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SampleAction {
+    CloneIndex(usize),
+    Lerp { seg: usize, t: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct InsertPlan {
+    time: f32,
+    pos: usize,
+}
+
+#[inline]
+fn norm_time_f64(time_secs: f64) -> f64 {
+    if time_secs.is_finite() && time_secs > 0.0 { time_secs } else { 0.0 }
+}
+
+#[inline]
+fn track_span(head_time: f32, last_time: f32, tail_len: usize) -> TrackSpan {
+    TrackSpan { len: 1 + tail_len, first_t: head_time as f64, last_t: last_time as f64 }
+}
+
+#[inline]
+fn key_of<'a, T>(head: &'a TrackKey<T>, tail: &'a [TrackKey<T>], index: usize) -> &'a TrackKey<T> {
+    if index == 0 { head } else { &tail[index - 1] }
+}
+
+#[inline]
+fn key_meta_of<T>(head: &TrackKey<T>, tail: &[TrackKey<T>], index: usize) -> (f32, TrackEasing) {
+    let k = key_of(head, tail, index);
+    (k.time, k.easing)
+}
+
+#[inline(never)]
+fn plan_key_insert(len: usize, time: f32, key_time_at: &dyn Fn(usize) -> f32) -> InsertPlan {
+    let time = norm_time(time);
+    if len == 0 {
+        return InsertPlan { time, pos: 0 };
+    }
+    if time >= key_time_at(len - 1) {
+        return InsertPlan { time, pos: len };
+    }
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if key_time_at(mid) <= time {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    InsertPlan { time, pos: lo }
+}
+
+/// Returns the last keyframe index whose timestamp is `<= t + f32_time_eps(key_time)`.
+#[inline(never)]
+fn last_active_key(len: usize, t: f64, key_meta: &dyn Fn(usize) -> (f32, TrackEasing)) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut lo = 1usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let kt = key_meta(mid).0 as f64;
+        if kt <= t + f32_time_eps(kt) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo - 1
+}
+
+#[inline(never)]
+fn scan_backward_change_erased(
+    mut idx: usize,
+    held_idx: usize,
+    key_meta: &dyn Fn(usize) -> (f32, TrackEasing),
+    eq_at: &dyn Fn(usize, usize) -> bool,
+) -> TrackActivity {
+    while idx > 0 {
+        if !eq_at(idx - 1, held_idx) || !eq_at(idx, held_idx) {
+            return TrackActivity::HoldUntil(key_meta(idx).0 as f64);
+        }
+        idx -= 1;
+    }
+    TrackActivity::Static
+}
+
+#[inline(never)]
+fn activity_at_erased(
+    query: ActivityQuery,
+    key_meta: &dyn Fn(usize) -> (f32, TrackEasing),
+    eq_at: &dyn Fn(usize, usize) -> bool,
+) -> TrackActivity {
+    let n = query.span.len;
+    if n < 2 {
+        return TrackActivity::Static;
+    }
+    let t = norm_time_f64(query.time_secs);
+    let first_t = query.span.first_t;
+    let last_t = query.span.last_t;
+
+    if query.forward {
+        if t + f32_time_eps(first_t) < first_t {
+            return TrackActivity::HoldUntil(first_t);
+        }
+        if t + f32_time_eps(last_t) >= last_t {
+            return TrackActivity::Static;
+        }
+        // Locate the last key whose timestamp <= t (handles same-timestamp step pairs).
+        let seg = last_active_key(n, t, key_meta);
+        if seg + 1 >= n {
+            return TrackActivity::Static;
+        }
+        let (k0_time, k0_easing) = key_meta(seg);
+        let t0 = k0_time as f64;
+        let t1 = key_meta(seg + 1).0 as f64;
+        if !eq_at(seg, seg + 1) {
+            return match k0_easing {
+                TrackEasing::Hold => TrackActivity::HoldUntil(t1),
+                TrackEasing::Curve(easing) => {
+                    let span = t1 - t0;
+                    if span > TIME_EPS {
+                        let u = ((t - t0) / span).clamp(0.0, 1.0);
+                        if let Some(u_end) = easing.flat_segment_end(u) {
+                            return TrackActivity::HoldUntil(t0 + u_end * span);
+                        }
+                    }
+                    TrackActivity::Changing
+                }
+                TrackEasing::Linear | TrackEasing::Spring(_) => TrackActivity::Changing,
+            };
+        }
+        // Flat equal-value span: scan forward for the next real value change.
+        let mut j = seg + 1;
+        while j + 1 < n {
+            if !eq_at(j, j + 1) {
+                let (a_time, a_easing) = key_meta(j);
+                let wake = if matches!(a_easing, TrackEasing::Hold) {
+                    key_meta(j + 1).0 as f64
+                } else {
+                    a_time as f64
+                };
+                return TrackActivity::HoldUntil(wake);
+            }
+            j += 1;
+        }
+        TrackActivity::Static
+    } else {
+        if t > last_t + f32_time_eps(last_t) {
+            return TrackActivity::HoldUntil(last_t);
+        }
+        if t + f32_time_eps(first_t) <= first_t {
+            return TrackActivity::Static;
+        }
+        // Locate the last keyframe active at `t` using the same `<= t + f32_time_eps` rule as
+        // `Track::sample`, so reverse playback detects `Hold` and same-timestamp step jumps.
+        let hi = last_active_key(n, t, key_meta);
+        let (k_hi_time, k_hi_easing) = key_meta(hi);
+        let t_hi = k_hi_time as f64;
+        let eps = f32_time_eps(t_hi);
+        if t_hi <= t + eps && t <= t_hi + eps {
+            if t_hi <= 0.0 || t <= 0.0 {
+                return TrackActivity::Static;
+            }
+            let mut lo = hi;
+            while lo > 0 && key_meta(lo - 1).0 == k_hi_time {
+                lo -= 1;
+            }
+            if !eq_at(lo, hi) || (lo > 0 && !eq_at(lo - 1, hi)) {
+                return TrackActivity::Changing;
+            }
+            return scan_backward_change_erased(lo, hi, key_meta, eq_at);
+        }
+        if hi + 1 >= n {
+            return TrackActivity::Static;
+        }
+        if !eq_at(hi, hi + 1) && !matches!(k_hi_easing, TrackEasing::Hold) {
+            return TrackActivity::Changing;
+        }
+        scan_backward_change_erased(hi, hi, key_meta, eq_at)
+    }
+}
+
+#[inline(never)]
+fn sample_keyframe_action(
+    span: TrackSpan,
+    time_secs: f64,
+    key_meta: &dyn Fn(usize) -> (f32, TrackEasing),
+) -> SampleAction {
+    if span.len <= 1 {
+        return SampleAction::CloneIndex(0);
+    }
+    let t = norm_time_f64(time_secs);
+    if t + f32_time_eps(span.first_t) <= span.first_t {
+        return SampleAction::CloneIndex(0);
+    }
+    if t + f32_time_eps(span.last_t) >= span.last_t {
+        return SampleAction::CloneIndex(span.len - 1);
+    }
+    // Advance past any zero-length (same-timestamp) pairs so `t == k.time` selects the last
+    // keyframe at that instant, matching SVG/CSS step-jump semantics.
+    let seg = last_active_key(span.len, t, key_meta);
+    if seg + 1 >= span.len {
+        return SampleAction::CloneIndex(span.len - 1);
+    }
+    let (k0_time, k0_easing) = key_meta(seg);
+    let t0 = k0_time as f64;
+    let t1 = key_meta(seg + 1).0 as f64;
+    let seg_span = t1 - t0;
+    if seg_span <= TIME_EPS {
+        return SampleAction::CloneIndex(seg + 1);
+    }
+    let u = ((t - t0) / seg_span).clamp(0.0, 1.0);
+    SampleAction::Lerp { seg, t: k0_easing.eval(u, seg_span) }
 }
