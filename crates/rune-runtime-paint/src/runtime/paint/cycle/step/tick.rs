@@ -352,10 +352,12 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
                         else { "a rotation paint didn't record" };
                 }
                 Some(rune_motion::LoopKind::Sequence(seq)) => {
-                    return if self.motion.loop_track(n.id).is_none_or(rune_motion::LoopTrack::is_finite) { "a finite sequence" }
-                        else if seq.moves() { "a sequence that moves" }
+                    let node_t = self.scene.store().node_time(n.id);
+                    let track = self.motion.loop_track(n.id);
+                    return if seq.moves() { "a sequence that moves" }
+                        else if track.is_none_or(|tr| !tr.active(node_t) && tr.pending_start(node_t).is_none()) { "a sequence stopped" }
                         else if !n.a11y.hidden { "a sequence screen readers see" }
-                        else if self.motion.loop_track(n.id).and_then(|tr| tr.pose(self.scene.store().node_time(n.id), self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
+                        else if track.and_then(|tr| tr.pose(node_t, self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
                         else { "a sequence paint didn't record" };
                 }
                 _ => return "a loop that isn't a cycle, a rotation or a window",
@@ -418,7 +420,10 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
         let c = &self.paint.keep.or_init().cycles;
-        let has_other_loops = !c.slots.is_empty() || !c.sequences.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        let has_other_loops = !c.slots.is_empty()
+            || c.sequences.iter().any(|s| !s.was_pending)
+            || !c.rotations.is_empty()
+            || !c.slides.is_empty();
         let store = self.scene.store();
         for s in &c.dot_cycles {
             let node_time_scale = self
@@ -447,6 +452,31 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         {
             self.motion
                 .arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        }
+        if self.time_scale > 0.0 {
+            for s in &c.sequences {
+                if !s.pending_wake {
+                    continue;
+                }
+                let node_k = f64::from(store.node_time_scale(s.node_id));
+                if node_k <= 0.0 {
+                    continue;
+                }
+                let node_t = store.node_time(s.node_id);
+                let Some(start) = self
+                    .motion
+                    .loop_track(s.node_id)
+                    .filter(|tr| !tr.held(self.reduced_motion))
+                    .and_then(|tr| tr.pending_start(node_t))
+                else {
+                    continue;
+                };
+                let window_start = self.t + (start - node_t) / node_k;
+                let wake = self.clock + (window_start - self.t) / f64::from(self.time_scale);
+                if wake.is_finite() && window_start.is_finite() {
+                    self.motion.arm_loop_wake(wake, window_start);
+                }
+            }
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);

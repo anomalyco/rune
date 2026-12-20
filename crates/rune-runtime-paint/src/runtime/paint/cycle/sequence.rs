@@ -1,9 +1,11 @@
-//! Repeating opacity-only `LoopKind::Sequence` slot recording, planning, and in-place patching
-//! for `loop_step` and `try_patch_quiet_loops`.
+//! Opacity-only `LoopKind::Sequence` slot recording, planning, and in-place patching for
+//! `loop_step` and `try_patch_quiet_loops`.
 //!
 //! Sequences are sampled on each node's animation clock via `LoopTrack::pose` (the exact helper
-//! `RuntimeCore::build` calls through `LoopTrack::sample_at`). Finite, delayed/pending, held,
-//! disabled, moving (`Sequence::moves`), scaling (`pose.scale != 1.0`), screen-reader-visible,
+//! `RuntimeCore::build` calls through `LoopTrack::sample_at`). Repeating, active finite
+//! (one-shot), and pending-start (delayed, holding beat-0 / `rest()` pose while waiting) sequences
+//! stay on the fast path; delay-start and finite-end transitions, finished, warming-while-pending,
+//! held, disabled, moving (`Sequence::moves`), scaling (`pose.scale != 1.0`), screen-reader-visible,
 //! or threshold-crossing sequences fail closed to an ordinary `build()`.
 
 use crate::render::Kind;
@@ -26,6 +28,8 @@ pub struct OpenSequence {
     painted_v: f32,
     counts: [usize; 14],
     rect: [f32; 4],
+    was_pending: bool,
+    pending_wake: bool,
     pub(super) disqualified: bool,
 }
 
@@ -52,6 +56,8 @@ pub struct SequenceSlot {
     descendants: Vec<(usize, f32, f32, bool)>,
     pub(super) has_rewind_target: bool,
     pub(super) rewind_exact: bool,
+    pub(super) was_pending: bool,
+    pub(super) pending_wake: bool,
 }
 
 impl SequenceSlot {
@@ -247,24 +253,26 @@ fn active_opacity_sequence_value(
     node_id: NodeId,
     seq: rune_motion::Sequence,
     loop_value: Option<f32>,
-) -> Option<f32> {
+) -> Option<(f32, bool)> {
     if seq.moves() {
         return None;
     }
     let track = rt.motion.loop_track(node_id)?;
     if !matches!(track.spec().kind, rune_motion::LoopKind::Sequence(_))
-        || track.is_finite()
         || !track.is_enabled()
         || track.held(rt.reduced_motion)
     {
         return None;
     }
     let lnow = rt.scene.store().node_time(node_id);
-    if !lnow.is_finite()
-        || !track.active(lnow)
-        || track.pending_start(lnow).is_some()
-        || track.dwell_remaining(lnow).is_some()
-    {
+    if !lnow.is_finite() || track.dwell_remaining(lnow).is_some() {
+        return None;
+    }
+    let is_active = track.active(lnow);
+    let is_pending = track.pending_start(lnow).is_some();
+    // Accept strictly active or strictly pending-start tracks; finished (`false, false`) and
+    // warming-while-pending (`true, true`) tracks fail closed to an ordinary `build()`.
+    if is_active == is_pending {
         return None;
     }
     let pose = track.pose(lnow, rt.reduced_motion)?;
@@ -279,7 +287,7 @@ fn active_opacity_sequence_value(
     {
         return None;
     }
-    Some(v)
+    Some((v, is_pending))
 }
 
 #[inline]
@@ -326,7 +334,8 @@ pub(super) fn maybe_open_layer(
     {
         return;
     }
-    let Some(v) = active_opacity_sequence_value(rt, node_id, seq, info.loop_value) else {
+    let Some((v, was_pending)) = active_opacity_sequence_value(rt, node_id, seq, info.loop_value)
+    else {
         return;
     };
     if !(info.base_own > 0.0
@@ -358,6 +367,8 @@ pub(super) fn maybe_open_layer(
         painted_v: v,
         counts,
         rect: info.rect,
+        was_pending,
+        pending_wake: was_pending && info.base_opacity >= 1.0 / 255.0,
         disqualified: false,
     });
 }
@@ -496,6 +507,8 @@ pub(super) fn finish_layer(
         descendants,
         has_rewind_target,
         rewind_exact,
+        was_pending: os.was_pending,
+        pending_wake: os.pending_wake,
     });
 }
 
@@ -538,7 +551,8 @@ pub(super) fn maybe_record_leaf(
     {
         return;
     }
-    let Some(v) = active_opacity_sequence_value(rt, node_id, seq, info.loop_value) else {
+    let Some((v, was_pending)) = active_opacity_sequence_value(rt, node_id, seq, info.loop_value)
+    else {
         return;
     };
     if !(info.base_own > 0.0
@@ -653,6 +667,8 @@ pub(super) fn maybe_record_leaf(
         descendants: Vec::new(),
         has_rewind_target,
         rewind_exact,
+        was_pending,
+        pending_wake: was_pending && info.base_opacity >= 1.0 / 255.0,
     });
 }
 
@@ -673,7 +689,7 @@ pub(super) fn plan_opacities_into(
             .motion
             .loop_track(s.node_id)
             .ok_or("a sequence stopped")?;
-        if track.is_finite() || !track.is_enabled() || track.held(rt.reduced_motion) {
+        if !track.is_enabled() || track.held(rt.reduced_motion) {
             return Err("a sequence stopped");
         }
         let node_t = store.node_time(s.node_id);
@@ -687,7 +703,16 @@ pub(super) fn plan_opacities_into(
                 node_t + (t - rt.t) * f64::from(scale)
             }
         };
-        if !time.is_finite() || !track.active(time) || track.pending_start(time).is_some() {
+        if !time.is_finite() {
+            return Err("a sequence stopped");
+        }
+        let is_active = track.active(time);
+        let is_pending = track.pending_start(time).is_some();
+        if s.was_pending {
+            if !is_pending || is_active {
+                return Err("a sequence started");
+            }
+        } else if !is_active || is_pending {
             return Err("a sequence stopped");
         }
         let pose = track
