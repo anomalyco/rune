@@ -125,6 +125,8 @@ struct MaskedSnapshotGuard<'a> {
     saved_row_phase_pt: Vec<f64>,
     saved_row_after_phase_pt: Vec<f64>,
     saved_row_dy_exact: Vec<f64>,
+    saved_growth_dirty: Vec<u32>,
+    saved_growth_dirty_overflow: bool,
     saved_row_lifts: Vec<(usize, f32)>,
     saved_scale_frame: Option<AnotherFrame>,
     saved_drawn: Vec<[f32; 4]>,
@@ -182,6 +184,8 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.paint.row_phase_pt = std::mem::take(&mut self.saved_row_phase_pt);
         self.core.paint.row_after_phase_pt = std::mem::take(&mut self.saved_row_after_phase_pt);
         self.core.paint.row_dy_exact = std::mem::take(&mut self.saved_row_dy_exact);
+        self.core.paint.growth_dirty_nodes = std::mem::take(&mut self.saved_growth_dirty);
+        self.core.paint.growth_dirty_overflow = self.saved_growth_dirty_overflow;
         self.core.paint.row_lifts = std::mem::take(&mut self.saved_row_lifts);
         self.core.paint.scale_frame = self.saved_scale_frame;
         self.core.paint.drawn = std::mem::take(&mut self.saved_drawn);
@@ -400,6 +404,8 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let saved_row_phase_pt = std::mem::take(&mut self.paint.row_phase_pt);
         let saved_row_after_phase_pt = std::mem::take(&mut self.paint.row_after_phase_pt);
         let saved_row_dy_exact = std::mem::take(&mut self.paint.row_dy_exact);
+        let saved_growth_dirty = std::mem::take(&mut self.paint.growth_dirty_nodes);
+        let saved_growth_dirty_overflow = std::mem::take(&mut self.paint.growth_dirty_overflow);
         let saved_row_lifts = std::mem::take(&mut self.paint.row_lifts);
         let saved_scale_frame = self.paint.scale_frame.take();
         let saved_drawn = std::mem::take(&mut self.paint.drawn);
@@ -438,6 +444,8 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             saved_row_phase_pt,
             saved_row_after_phase_pt,
             saved_row_dy_exact,
+            saved_growth_dirty,
+            saved_growth_dirty_overflow,
             saved_row_lifts,
             saved_scale_frame,
             saved_drawn,

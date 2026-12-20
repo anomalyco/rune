@@ -306,6 +306,7 @@ impl RuntimeCore {
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
+        let (prev_stack_gap, prev_pad_top, prev_pad_bottom) = (stack.gap, stack.pad_top, stack.pad_bottom);
         stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
         let mut resolved_margins = apply_scratch::take_cleared(&mut scratch.resolved_margins);
         let (pad_top, pad_bottom) = resolve_stack_margins(
@@ -321,6 +322,7 @@ impl RuntimeCore {
         );
         stack.pad_top = pad_top;
         stack.pad_bottom = pad_bottom;
+        let geom_changed = stack.gap != prev_stack_gap || pad_top != prev_pad_top || pad_bottom != prev_pad_bottom;
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
         let prev_margins = if animates && stack.order != order && !stack.margins.is_empty() {
             stack.margins.clone()
@@ -335,6 +337,29 @@ impl RuntimeCore {
             || concealing
             || nodes[c].instant_changes();
         let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
+        let reset_prefixes = !existed || first || tx.commit.lands() || concealing || resized
+            || scale_changed || self.reduced_motion || reading || live_rows.is_some()
+            || running_handoff.is_some() || stack.handoff.row().is_some();
+        let (mut first_touched, mut first_place_touched) = if reset_prefixes {
+            (0, 0)
+        } else {
+            let common_order = stack.order.iter().zip(order.iter()).take_while(|(a, b)| a == b).count();
+            let common = order[..common_order]
+                .iter()
+                .zip(rows.iter())
+                .take_while(|(oid, rj)| **oid == nodes[**rj].id)
+                .count();
+            let mut ft = stack.settled_prefix.min(common);
+            let mut fpt = if geom_changed { 0 } else { stack.place_prefix.min(common) };
+            if !stack.closing.is_empty() {
+                let cap = ft.max(fpt);
+                if let Some(ci_close) = order[..cap].iter().position(|id| stack.closing.contains_key(id)) {
+                    ft = ft.min(ci_close);
+                    fpt = fpt.min(ci_close);
+                }
+            }
+            (ft, fpt)
+        };
         let (mut any_nested_moving, mut any_nested_growing) = (false, false);
         for (k, &j) in rows.iter().enumerate() {
             let id = nodes[j].id;
@@ -344,7 +369,8 @@ impl RuntimeCore {
             let was_closing = stack.closing.remove(&id).is_some();
             if !stack.shut_exits.is_empty() { stack.shut_exits.retain(|&s| s != id); }
             let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
-            stack.tops.insert(id, jt[1] - ctop);
+            let new_top = jt[1] - ctop;
+            let prev_top = stack.tops.insert(id, new_top);
             let streaming = nodes[j].streaming();
             let whole = nodes[j].whole() && !streaming;
             let g_moving = self.motion.grows.get(&id).is_some_and(|g| g.moving()) || stack.pending_heights.contains_key(&id);
@@ -410,6 +436,22 @@ impl RuntimeCore {
                 )
             } else {
                 (0.0, false, false)
+            };
+            let track_prefix = k < first_touched || k < first_place_touched;
+            let old_track_key = if track_prefix {
+                self.motion.grows.get(&id).map(|g| (
+                    g.h.to_bits(),
+                    g.target.to_bits(),
+                    g.whole,
+                    g.streaming,
+                    g.glide().is_some(),
+                    g.paced(),
+                    g.was_moving,
+                    g.restore.to_bits(),
+                    g.give.is_some(),
+                ))
+            } else {
+                None
             };
             let is_new = !self.motion.grows.contains_key(&id);
             let grow_new_in_fold = is_new && in_active_fold && !explicit_instant && !resized && !row_reading;
@@ -601,6 +643,41 @@ impl RuntimeCore {
                 };
                 stack.margins.insert(id, row_margin);
             }
+            if track_prefix {
+                let cur_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
+                let g_opt = self.motion.grows.get(&id);
+                let step_ok = !was_closing
+                    && !is_new
+                    && !snapped
+                    && !streaming
+                    && glide.is_none()
+                    && cur_d.abs() <= 1e-6
+                    && prev_d.abs() <= 1e-6
+                    && prev_margin == cur_margin
+                    && cur_margin.is_none_or(|m| m.scale_ref_h <= 1e-4)
+                    && (stack.pending_heights.is_empty() || !stack.pending_heights.contains_key(&id))
+                    && g_opt.is_some_and(|g| {
+                        old_track_key
+                            == Some((g.h.to_bits(), g.target.to_bits(), whole, false, false, false, false, 0, false))
+                            && g.whole == whole
+                            && !g.streaming
+                            && g.glide().is_none()
+                            && g.is_fully_idle()
+                            && !g.was_moving
+                            && g.restore.to_bits() == 0
+                            && g.give.is_none()
+                            && (g.h > 1e-4 || g.target <= 0.0)
+                    });
+                if !step_ok {
+                    first_touched = first_touched.min(k);
+                    first_place_touched = first_place_touched.min(k);
+                } else if prev_top.is_none_or(|ot| ot.to_bits() != new_top.to_bits())
+                    || !stack.margins.is_empty()
+                    || g_opt.is_none_or(|g| (g.h - layout_h).abs() > 1e-4)
+                {
+                    first_place_touched = first_place_touched.min(k);
+                }
+            }
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
@@ -616,7 +693,8 @@ impl RuntimeCore {
             self.scroll_by_cut(nodes, c, hidden_cut);
         }
         if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
-        if !reopened.is_empty() {
+        let had_reopened = !reopened.is_empty();
+        if had_reopened {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
             let ng = new_geom;
             let mut remaining_spare = self.viewport_spare(nodes, ng, c, stack_h);
@@ -708,10 +786,32 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
+        if !stack.runs.is_empty()
+            || !stack.nested_deficits.is_empty()
+            || !stack.pending_heights.is_empty()
+            || !stack.slides.is_empty()
+            || !held_folds.is_empty()
+            || had_reopened
+            || stack.handoff.row().is_some()
+        {
+            first_touched = 0;
+            first_place_touched = 0;
+        }
+        if !stack.seams.is_empty()
+            || stack.pinned_lead != 0.0
+            || !stack.pinned_after.is_empty()
+            || !stack.margins.is_empty()
+        {
+            first_place_touched = 0;
+        }
+        stack.settled_prefix = first_touched.min(order.len());
+        if first_place_touched < stack.place_prefix || stack.place_prefix > stack.settled_prefix {
+            stack.invalidate_place_prefix();
+        }
         opened.clear(); shut.clear(); reopened.clear(); held_folds.clear(); resolved_margins.clear();
         (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds, scratch.resolved_margins) = (opened, shut, reopened, held_folds, resolved_margins);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
-        self.motion.mark_growth_active();
+        self.motion.mark_growth_active_preserving_prefixes();
     }
 }

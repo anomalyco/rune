@@ -62,17 +62,20 @@ impl Scene {
         old_frame: Rect,
         consumed: &mut PendingCounter,
     ) -> (Rect, Rect) {
-        let next = if let Some(&pf) = self.resting.pending_frames.get(&r) {
+        let (next, changed) = if let Some(&pf) = self.resting.pending_frames.get(&r) {
             consumed.inc();
-            pf
+            (pf, pf != old_frame)
         } else {
-            old_frame
+            (old_frame, false)
         };
         let (disp, is_edge) = sparse::resolve_edge_frame(next);
         let slot = &mut self.resting.nodes[r as usize];
         slot.frame = next;
         slot.set_pending_frame(false);
         slot.set_edge_frame(is_edge);
+        if changed {
+            self.bump_frame_land_gen();
+        }
         (next, disp)
     }
 

@@ -723,6 +723,8 @@ pub struct Scene {
     /// Monotonic counter bumped on every [`Scene::store_mut`] call, catching direct store
     /// replacement or `AnimationStore::tick` calls that bypass [`Scene::frame`].
     store_mut_gen: u64,
+    /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`, `translate_root_y`).
+    frame_land_gen: u64,
 }
 
 impl Default for Scene {
@@ -784,6 +786,7 @@ impl Scene {
             mutation_gen: 0,
             presence_gen: 0,
             store_mut_gen: 0,
+            frame_land_gen: 0,
         }
     }
 }

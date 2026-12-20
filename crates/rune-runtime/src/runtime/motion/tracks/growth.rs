@@ -13,9 +13,20 @@ pub fn step_growth_cold_calls() -> u64 {
 }
 
 impl MotionState {
-    /// Marks growth stacks as needing at least one `step_growth_cold` pass.
+    /// Marks growth stacks as needing at least one `step_growth_cold` pass and invalidates all
+    /// cached settled-prefix cursors so any external track/stack mutation is re-checked.
     #[inline]
     #[doc(hidden)] pub fn mark_growth_active(&mut self) {
+        self.growth_active = true;
+        for stack in self.stacks.values_mut() {
+            stack.invalidate_prefixes();
+        }
+    }
+
+    /// Arms `step_growth` after callers (`apply_growth_stack`) have already clamped each mutated
+    /// stack's settled-prefix cursors.
+    #[inline]
+    pub(crate) fn mark_growth_active_preserving_prefixes(&mut self) {
         self.growth_active = true;
     }
 
@@ -70,7 +81,6 @@ impl RuntimeCore {
         self.step_growth_cold(dt)
     }
 
-    #[cold]
     #[inline(never)]
     fn step_growth_cold(&mut self, dt: f32) -> bool {
         #[cfg(any(test, feature = "test-helpers"))]
@@ -110,9 +120,35 @@ impl RuntimeCore {
             // new, but the clock must stay awake through the hold: its own step starts once the
             // hold expires.
             let mut st_moving = !stack.closing.is_empty();
-            let (in_runs, run_grown) =
-                MotionState::step_growth_runs(&mut stack, &mut self.motion.grows, steps, spec);
+            let (in_runs, run_grown) = if stack.runs.is_empty() {
+                (Vec::new(), 0.0)
+            } else {
+                MotionState::step_growth_runs(&mut stack, &mut self.motion.grows, steps, spec)
+            };
             stack.grown += run_grown;
+            let can_skip_prefix = in_runs.is_empty()
+                && stack.runs.is_empty()
+                && stack.pending_heights.is_empty()
+                && stack.nested_deficits.is_empty()
+                && stack.slides.is_empty()
+                && (spec.edge.shrink >= 0.0 || spec.edge.shrink.is_nan());
+            let prefix = if can_skip_prefix { stack.settled_prefix.min(n_rows) } else { 0 };
+            #[cfg(debug_assertions)]
+            for &rid in &stack.order[..prefix] {
+                let g = self.motion.grows.get(&rid).expect("settled_prefix row missing from grows");
+                debug_assert!(!stack.closing.contains_key(&rid), "settled_prefix row is closing");
+                debug_assert!(!stack.pending_heights.contains_key(&rid), "settled_prefix row has pending height");
+                debug_assert!(g.is_fully_idle(), "settled_prefix row not fully idle: {g:?}");
+                debug_assert!(!g.was_moving && g.restore.to_bits() == 0 && g.give.is_none(), "settled_prefix row has pending edge state");
+                debug_assert!(g.h > 1e-4 || g.target <= 0.0, "settled_prefix row waiting at zero");
+                debug_assert!(
+                    stack.margins.is_empty()
+                        || (!stack.row_margin_unsettled(&rid, g.h)
+                            && stack.margins.get(&rid).is_none_or(|m| m.scale_ref_h <= 1e-4)),
+                    "settled_prefix row margin unsettled",
+                );
+            }
+            let mut next_prefix = prefix;
             // A signed spring coordinate can belong to an already visible
             // fold when a nested child is shrinking.
             let at_zero = |id: &NodeId, h: f32| {
@@ -120,29 +156,35 @@ impl RuntimeCore {
                 let nested = stack.nested_deficits.get(id).copied().unwrap_or_default();
                 f64::from(h) - nested <= 1e-4
             };
-            let last_waiting_zero = stack.order.iter().rposition(|rid| {
-                !stack.closing.contains_key(rid)
-                    && self.motion.grows.get(rid).is_some_and(|g| {
-                        at_zero(rid, g.h)
-                            && (g.target > 0.0
-                                || stack.pending_heights.get(rid).is_some_and(|&h| h > 0.0))
-                    })
-            });
+            let has_closing = !stack.closing.is_empty();
+            let last_waiting_zero = stack.order[prefix..]
+                .iter()
+                .rposition(|rid| {
+                    (!has_closing || !stack.closing.contains_key(rid))
+                        && self.motion.grows.get(rid).is_some_and(|g| {
+                            at_zero(rid, g.h)
+                                && (g.target > 0.0
+                                    || (!stack.pending_heights.is_empty()
+                                        && stack.pending_heights.get(rid).is_some_and(|&h| h > 0.0)))
+                        })
+                })
+                .map(|pos| prefix + pos);
             let mut paced_unrevealed_above = false;
             let mut held_row_above = false;
-            for (k, id) in stack.order.iter().enumerate() {
-                let is_closing = stack.closing.contains_key(id);
+            for (k, id) in stack.order.iter().enumerate().skip(prefix) {
+                let is_closing = has_closing && stack.closing.contains_key(id);
                 let has_waiting_successor = last_waiting_zero.is_some_and(|last| last > k);
                 let Some(g) = self.motion.grows.get_mut(id) else {
                     continue;
                 };
                 let h0 = g.h;
                 let (mt0, mb0) = stack.row_margin(id, h0);
-                let run_row = in_runs.iter().find(|r| r.id == *id).copied();
+                let run_row = if in_runs.is_empty() { None } else { in_runs.iter().find(|r| r.id == *id).copied() };
                 let in_run = run_row.is_some();
                 let started_zero = run_row.map_or(at_zero(id, h0), |r| r.started_zero);
                 let run_held = run_row.is_some_and(|r| r.held);
-                if let Some(&at) = stack.closing.get(id)
+                if is_closing
+                    && let Some(&at) = stack.closing.get(id)
                     && now >= at
                 {
                     if self.reduced_motion {
@@ -158,7 +200,11 @@ impl RuntimeCore {
                 // downward retargets (such as a live tail shrinking its bottom rhythm for the
                 // incoming row) until the held row releases, preventing the stack from contracting
                 // and reversing scroll ahead of the opening.
-                let pending_target = stack.pending_heights.get(id).copied();
+                let pending_target = if stack.pending_heights.is_empty() {
+                    None
+                } else {
+                    stack.pending_heights.get(id).copied()
+                };
                 let mut held_zero = !is_closing
                     && (run_held
                         || (!in_run
@@ -208,7 +254,7 @@ impl RuntimeCore {
                         held_zero |= step_held_zero;
                         hold_behind_paced = step_hold;
                         if step_hold {
-                            if !stack.pending_heights.contains_key(id) {
+                            if stack.pending_heights.is_empty() || !stack.pending_heights.contains_key(id) {
                                 break;
                             }
                             left -= step;
@@ -269,7 +315,7 @@ impl RuntimeCore {
                     && (g.h >= m.scale_ref_h - 1e-4
                         || (!now_moving
                             && !hold_behind_paced
-                            && !stack.pending_heights.contains_key(id)
+                            && (stack.pending_heights.is_empty() || !stack.pending_heights.contains_key(id))
                             && !(g.streaming && g.h <= 1e-4)))
                 {
                     m.settle();
@@ -277,12 +323,38 @@ impl RuntimeCore {
                 let (mt1, mb1) = stack.row_margin(id, g.h);
                 let margin_delta = (mt1 + mb1) - (mt0 + mb0);
                 stack.grown += ((g.h + mt1 + mb1) - (h0 + mt0 + mb0)).max(0.0);
-                st_growing |= stack.row_growing(id, g);
+                let row_growing = stack.row_growing(id, g);
+                st_growing |= row_growing;
                 st_moving |= now_moving
                     || hold_behind_paced
                     || (g.h - h0).abs() > 1e-5
                     || margin_delta.abs() > 1e-5;
-                st_moving |= stack.slides.step(*id, g, spec.spring, steps);
+                if !stack.slides.is_empty() {
+                    st_moving |= stack.slides.step(*id, g, spec.spring, steps);
+                }
+                let margin_unsettled = stack.row_margin_unsettled(id, g.h);
+                if can_skip_prefix
+                    && k == next_prefix
+                    && !is_closing
+                    && !in_run
+                    && !hold_behind_paced
+                    && !held_zero
+                    && !paced_unrevealed_above
+                    && !held_row_above
+                    && pending_target.is_none()
+                    && (stack.pending_heights.is_empty() || !stack.pending_heights.contains_key(id))
+                    && !row_growing
+                    && !margin_unsettled
+                    && (stack.margins.is_empty()
+                        || stack.margins.get(id).is_none_or(|m| m.scale_ref_h <= 1e-4))
+                    && g.is_fully_idle()
+                    && !g.was_moving
+                    && g.restore.to_bits() == 0
+                    && g.give.is_none()
+                    && (g.h > 1e-4 || g.target <= 0.0)
+                {
+                    next_prefix += 1;
+                }
                 if !stay_active {
                     let (raw_rate, rate) = g.arrival_rates();
                     if now_moving
@@ -297,48 +369,55 @@ impl RuntimeCore {
                                 || g.rested_at.is_none()
                                 || raw_rate.abs() > 1e-4
                                 || rate.abs() > 1e-4))
-                        || stack.row_margin_unsettled(id, g.h)
+                        || margin_unsettled
                     {
                         stay_active = true;
                     }
                 }
             }
             st_moving |= !stack.pending_heights.is_empty();
-            let closing = &stack.closing;
-            let margins = &mut stack.margins;
-            let nested_deficits = &mut stack.nested_deficits;
-            let pinned_after = &mut stack.pinned_after;
-            let pinned_lead = &mut stack.pinned_lead;
-            let shut_exits = &mut stack.shut_exits;
-            let mut last_kept: Option<NodeId> = None;
-            stack.order.retain(|id| {
-                let keep = !closing.contains_key(id)
-                    || self
-                        .motion
-                        .grows
-                        .get(id)
-                        .is_some_and(|g| g.h > 0.01 || g.target > 0.0);
-                if !keep {
-                    self.motion.grows.remove(id);
-                    if !margins.is_empty() {
-                        margins.remove(id);
+            if !stack.closing.is_empty() {
+                let closing = &stack.closing;
+                let margins = &mut stack.margins;
+                let nested_deficits = &mut stack.nested_deficits;
+                let pinned_after = &mut stack.pinned_after;
+                let pinned_lead = &mut stack.pinned_lead;
+                let shut_exits = &mut stack.shut_exits;
+                let mut last_kept: Option<NodeId> = None;
+                let mut kept_idx = 0usize;
+                stack.order.retain(|id| {
+                    let keep = !closing.contains_key(id)
+                        || self
+                            .motion
+                            .grows
+                            .get(id)
+                            .is_some_and(|g| g.h > 0.01 || g.target > 0.0);
+                    if !keep {
+                        next_prefix = next_prefix.min(kept_idx);
+                        self.motion.grows.remove(id);
+                        if !margins.is_empty() {
+                            margins.remove(id);
+                        }
+                        if !nested_deficits.is_empty() {
+                            nested_deficits.remove(id);
+                        }
+                        Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
+                        if matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                            && !shut_exits.contains(id)
+                        {
+                            shut_exits.push(*id);
+                        }
+                    } else {
+                        last_kept = Some(*id);
+                        kept_idx += 1;
                     }
-                    if !nested_deficits.is_empty() {
-                        nested_deficits.remove(id);
-                    }
-                    Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
-                    if matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
-                        && !shut_exits.contains(id)
-                    {
-                        shut_exits.push(*id);
-                    }
-                } else {
-                    last_kept = Some(*id);
-                }
-                keep
-            });
-            stack.closing.retain(|id, _| stack.order.contains(id));
-            stack.slides.keep(&stack.order);
+                    keep
+                });
+                stack.closing.retain(|id, _| stack.order.contains(id));
+            }
+            if !stack.slides.is_empty() {
+                stack.slides.keep(&stack.order);
+            }
             if !self.motion.stacks.is_empty() || !stack.nested_deficits.is_empty() {
                 let has_other_stacks = !self.motion.stacks.is_empty();
                 for id in &stack.order {
@@ -380,14 +459,26 @@ impl RuntimeCore {
             }
             stack.growing = st_growing;
             stack.moving = st_moving;
-            placed |= stack.handoff.place(
+            if !stack.nested_deficits.is_empty() {
+                next_prefix = 0;
+                stack.invalidate_place_prefix();
+            }
+            if stack.handoff.place(
                 &mut self.motion.grows,
                 &mut self.scene,
                 &self.tree.nodes,
                 self.tree.geom(&self.commit.layout),
                 &self.tree.node_index,
                 &mut self.scroll.scrolls,
-            );
+            ) {
+                placed = true;
+                next_prefix = 0;
+                stack.invalidate_place_prefix();
+            }
+            stack.settled_prefix = next_prefix.min(stack.order.len());
+            if stack.place_prefix > stack.settled_prefix {
+                stack.invalidate_place_prefix();
+            }
             stay_active |= st_moving
                 || st_growing
                 || !stack.closing.is_empty()
@@ -395,7 +486,7 @@ impl RuntimeCore {
                 || !stack.runs.is_empty()
                 || !stack.nested_deficits.is_empty()
                 || stack.handoff.row().is_some()
-                || stack.slides.shifts().next().is_some();
+                || !stack.slides.is_empty();
             self.motion.stacks.insert(cid, stack);
             // Keep the shared clock awake through the hold. No timer thread or remeasurement.
             moving |= st_moving;

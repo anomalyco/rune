@@ -222,7 +222,14 @@ use crate::runtime::paint::PaintSlotExt;
 /// Idempotent; must run before any other `SCAN_DYNAMIC_EXCL` writer in the frame so stopping on
 /// an already-set `SCAN_DYNAMIC_EXCL` bit stays exact and `O(N)`.
 pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
-    let state::PaintState { row_dy_exact, row_phase_pt, keep, .. } = &mut rt.paint;
+    let state::PaintState {
+        row_dy_exact,
+        row_phase_pt,
+        growth_dirty_nodes,
+        growth_dirty_overflow,
+        keep,
+        ..
+    } = &mut rt.paint;
     if row_dy_exact.is_empty() && row_phase_pt.is_empty() {
         return;
     }
@@ -230,11 +237,14 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     let scan_flags = &mut keep.or_insert().scan_flags;
     let n = tree.nodes.len().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
-    for j in 0..limit {
+    let mut mark_node = |j: usize| {
+        if j >= limit {
+            return;
+        }
         let has_dy = row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0;
         let has_phase = row_phase_pt.get(j).copied().unwrap_or(0.0) != 0.0;
         if !has_dy && !has_phase {
-            continue;
+            return;
         }
         let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
@@ -243,6 +253,15 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
             }
             scan_flags[p] |= SCAN_DYNAMIC_EXCL;
             cur = tree.node(p).parent();
+        }
+    };
+    if !*growth_dirty_overflow && !growth_dirty_nodes.is_empty() {
+        for &j in growth_dirty_nodes.iter() {
+            mark_node(j as usize);
+        }
+    } else {
+        for j in 0..limit {
+            mark_node(j);
         }
     }
 }

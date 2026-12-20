@@ -308,6 +308,18 @@ impl GrowTrack {
         !self.at_rest((f64::from(self.target) - self.exact_h()) as f32) || self.mask > 0.01
     }
 
+    /// Whether [`Self::step_by`] is a bit-exact no-op (for finite `dt > 0` and `edge.shrink >= 0`).
+    #[inline]
+    pub fn is_fully_idle(&self) -> bool {
+        let zero_bits = self.v.to_bits() | self.a.to_bits() | self.mask.to_bits()
+            | self.raw_rate.to_bits() | self.rate.to_bits() | self.rest_age.to_bits();
+        self.target.is_finite() && self.h.to_bits() == self.target.to_bits()
+            && self.h_exact.to_bits() == f64::from(self.target).to_bits()
+            && self.age.is_finite() && self.age >= 0.0 && zero_bits == 0
+            && self.rested_at.is_none() && !self.paced() && !self.stage.is_set()
+            && (self.shut() || (matches!(self.lift, Lift::None) && self.lift_cap.is_none()))
+    }
+
     fn at_rest(&self, remaining: f32) -> bool {
         if self.paced() {
             return if self.streaming {
@@ -585,7 +597,10 @@ impl GrowTrack {
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
     pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool, superseded: bool) {
-        if !dt.is_finite() || dt <= 0.0 {
+        if !dt.is_finite()
+            || dt <= 0.0
+            || (self.is_fully_idle() && (edge.shrink >= 0.0 || edge.shrink.is_nan()))
+        {
             return;
         }
         if !self.target.is_finite() {
@@ -755,7 +770,9 @@ impl GrowTrack {
             let shrink = if self.streaming && left > 0.5 { edge.shrink * 0.4 } else { edge.shrink };
             self.mask = (self.mask - shrink * dt).max(aim);
         }
-        if !matches!(self.pace, Pace::Climbing { .. }) {
+        if !matches!(self.pace, Pace::Climbing { .. })
+            && (self.raw_rate.to_bits() | self.rate.to_bits()) != 0
+        {
             self.raw_rate *= (-dt / pace::TAU_RATE).exp();
             self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
         }

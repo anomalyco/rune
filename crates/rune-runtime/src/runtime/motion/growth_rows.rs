@@ -12,6 +12,29 @@ fn is_within_settled_top_tol(diff: f32, y: f64, top_rel: f64) -> bool {
     diff.is_finite() && y.is_finite() && top_rel.is_finite() && diff.abs() <= settled_top_tol(y, top_rel)
 }
 
+#[inline]
+fn node_has_spatial_anim(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
+    store.is_node_animating(id)
+        && (store.active_len() > 64
+            || store.active().any(|(aid, pid)| aid == id && props::is_spatial_prop(pid)))
+}
+
+/// True when stack container `id` has a spatial animation other than a pure `prop::FRAME` height
+/// resize (lane 3), which does not move or resize its direct rows' origins or heights.
+#[inline]
+fn container_origin_animating(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
+    store.is_node_animating(id)
+        && (store.active_len() > 64
+            || store.active().any(|(aid, pid)| {
+                aid == id
+                    && props::is_spatial_prop(pid)
+                    && (pid != rune_motion::prop::FRAME.id
+                        || store.is_lane_animating(id, rune_motion::prop::FRAME, 0)
+                        || store.is_lane_animating(id, rune_motion::prop::FRAME, 1)
+                        || store.is_lane_animating(id, rune_motion::prop::FRAME, 2))
+            }))
+}
+
 /// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
 #[inline]
 #[doc(hidden)] pub fn virtual_growth_origin_in(
@@ -129,6 +152,8 @@ impl RuntimeCore {
         self.paint.row_phase_pt.clear();
         self.paint.row_after_phase_pt.clear();
         self.paint.row_dy_exact.clear();
+        self.paint.growth_dirty_nodes.clear();
+        self.paint.growth_dirty_overflow = false;
         self.paint.clear_row_lifts();
         self.motion.has_active_growth = false;
         if self.motion.stacks.is_empty()
@@ -141,7 +166,6 @@ impl RuntimeCore {
         self.place_growth_rows_cold();
     }
 
-    #[cold]
     #[inline(never)]
     fn place_growth_rows_cold(&mut self) {
         let n_nodes = self.tree.nodes.len();
@@ -186,27 +210,132 @@ impl RuntimeCore {
         }
         for &(ci, cid) in &stack_order {
             let Some(stack) = self.motion.stacks.get(&cid) else { continue };
-            if stack.moving || stack.growing || stack.slides.shifts().next().is_some() {
+            if stack.moving || stack.growing || !stack.slides.is_empty() {
                 self.motion.has_active_growth = true;
             }
             let Some(spec) = self.tree.node(ci).growth.as_deref().copied() else { continue };
             if self.stack_all_settled(ci, stack) {
                 continue;
             }
-            self.paint.ensure_growth_rows(n_nodes);
+            self.paint.ensure_growth_rows_tracked(n_nodes);
+            let cn = self.tree.node(ci);
             // Rows live in the list's scene space: layout less `scene_before`.
             let scene_before = self.commit.virtuals
-                .get(self.tree.node(ci).path.as_str())
+                .get(cn.path.as_str())
                 .filter(|v| v.uses_growth_rows())
                 .map_or(0.0, |v| v.scene_before());
+            let cp_exact = self.scene.exact_rect(cn.id);
+            let store = self.scene.store();
+            let can_elide_prefix = stack.pinned_lead == 0.0
+                && stack.pinned_after.is_empty()
+                && stack.nested_deficits.is_empty()
+                && stack.margins.is_empty()
+                && stack.seams.is_empty()
+                && stack.slides.is_empty()
+                && stack.shut_exits.is_empty()
+                && self.scroll.fold_sections.is_empty()
+                && self.motion.fold_headers.is_empty()
+                && self.motion.ride_dy.is_empty()
+                && !(self.tree.has_ride_bottom && self.motion.stacks.len() > 1)
+                && cp_exact.is_some_and(|cp| {
+                    self.scene.exact_rest_with_y_f64(cn.id).is_none_or(|(er, ry64)| {
+                        er.x == cp.x
+                            && er.y == cp.y
+                            && er.w == cp.w
+                            && self.scene.exact_y_f64(cn.id) == Some(ry64)
+                    })
+                })
+                && !container_origin_animating(store, cn.id);
+            let stamp = types::PlacePrefixStamp {
+                scene_before_bits: scene_before.to_bits(),
+                nodes_gen: self.tree.nodes_gen(),
+                presence_gen: self.scene.presence_gen(),
+                mutation_gen: self.scene.mutation_gen(),
+                frame_land_gen: self.scene.frame_land_gen(),
+                live_layout_gen: self.frame.live_layout_gen,
+                commits: self.commit.commits,
+                cp_y_bits: cp_exact.map_or(0, |r| r.y.to_bits()),
+                scale_bits: self.env.scale.to_bits(),
+                pad_top_bits: stack.pad_top.to_bits(),
+                gap_bits: stack.gap.to_bits(),
+            };
+            let cur_touch_seq = store.touch_seq();
+            let cached_prefix = if can_elide_prefix
+                && stack.place_prefix > 0
+                && stack.place_prefix <= stack.settled_prefix
+                && stack.place_prefix <= stack.order.len()
+                && stack.place_prefix_stamp == stamp
+                && !self.scene.has_pending_present()
+                && (cur_touch_seq == stack.place_prefix_touch_seq
+                    || store.touches_since(stack.place_prefix_touch_seq).is_some_and(|(h, t)| {
+                        h.len() + t.len() <= 64
+                            && !h.iter().chain(t).any(|&(aid, _)| {
+                                self.tree.node_index.get(&aid).is_some_and(|&ri| {
+                                    ri == ci
+                                        || (self.tree.node(ri).parent() == Some(ci)
+                                            && ri <= stack.place_prefix_max_ri)
+                                })
+                            })
+                    }))
+                && (store.active_len() == 0
+                    || (store.active_len() <= 64
+                        && !store.active().any(|(aid, pid)| {
+                            props::is_spatial_prop(pid)
+                                && aid != cid
+                                && self.tree.node_index.get(&aid).is_some_and(|&ri| {
+                                    self.tree.node(ri).parent() == Some(ci)
+                                        && ri <= stack.place_prefix_max_ri
+                                })
+                        })))
+            {
+                stack.place_prefix
+            } else {
+                0
+            };
+            #[cfg(debug_assertions)]
+            if cached_prefix > 0 {
+                let mut dbg_y = f64::from(stack.pad_top) - scene_before;
+                let mut dbg_max_ri = 0usize;
+                let dbg_cp = cp_exact.expect("cached place_prefix requires container exact_rect");
+                for (dk, did) in stack.order[..cached_prefix].iter().enumerate() {
+                    let dg = self.motion.grows.get(did).expect("cached place_prefix missing grow");
+                    if dk > 0 { dbg_y += f64::from(stack.gap); }
+                    let dri = *self.tree.node_index.get(did).expect("cached place_prefix missing node_index");
+                    let drn = self.tree.node(dri);
+                    let dt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, dri);
+                    let dri_h = self.tree.geom(&self.commit.layout).h(drn);
+                    let dpres_h = f64::from(dg.h).max(0.0);
+                    let dpres_f = dpres_h as f32;
+                    let dtop_rel = f64::from(stack.tops.get(did).copied().unwrap_or(0.0)) - scene_before;
+                    debug_assert!(is_within_settled_top_tol((dbg_y - dtop_rel) as f32, dbg_y, dtop_rel));
+                    debug_assert!((dpres_f - (dt[3] - dt[1])).abs() <= 1e-4 && (dpres_f - dri_h).abs() <= 1e-4);
+                    debug_assert!(dg.is_fully_idle() && !dg.streaming && !dg.shut());
+                    debug_assert!(!self.is_exiting(drn.id) && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(did)));
+                    debug_assert!(!drn.has_live_rect() && !node_has_spatial_anim(self.scene.store(), drn.id) && self.scene.rest(drn.id).is_none());
+                    let drp = self.scene.exact_rect(drn.id).expect("cached place_prefix missing exact_rect");
+                    debug_assert!((drp.h - dpres_f).abs() <= 1e-4);
+                    let drel_y = f64::from(drp.y) - f64::from(dbg_cp.y);
+                    debug_assert!((drel_y - dtop_rel).abs() <= 1e-3 || (drel_y - dbg_y).abs() <= 1e-3);
+                    dbg_max_ri = dbg_max_ri.max(dri);
+                    dbg_y += dpres_h;
+                }
+                debug_assert_eq!(dbg_y.to_bits(), stack.place_prefix_y.to_bits());
+                debug_assert_eq!(dbg_max_ri, stack.place_prefix_max_ri);
+            }
             // `v.scene_origin()` stays out of `f32` `row_dy[ci]` so small animated row shifts are not
             // swallowed at large offsets; `scroll_pose::apply_row_dy` adds `virtual_origin` in `f64`.
-            let mut y = f64::from(stack.pad_top) - scene_before;
-            let mut first_row = true;
+            let mut y = if cached_prefix > 0 { stack.place_prefix_y } else { f64::from(stack.pad_top) - scene_before };
+            let mut first_row = cached_prefix == 0;
             let mut settled_prefix = true;
             let mut prefix_pt = stack.pinned_lead;
-            for id in &stack.order {
-                let after_add = stack.pinned_after.get(id).copied().unwrap_or(0.0);
+            let mut new_place_prefix = cached_prefix;
+            let mut new_place_y = y;
+            let mut new_place_max_ri = if cached_prefix > 0 { stack.place_prefix_max_ri } else { 0 };
+            let has_pinned_after = !stack.pinned_after.is_empty();
+            let has_pending = !stack.pending_heights.is_empty();
+            let has_closing = !stack.closing.is_empty();
+            for (k, id) in stack.order.iter().enumerate().skip(cached_prefix) {
+                let after_add = if has_pinned_after { stack.pinned_after.get(id).copied().unwrap_or(0.0) } else { 0.0 };
                 let Some(g) = self.motion.grows.get(id) else {
                     prefix_pt += after_add;
                     continue;
@@ -231,8 +360,10 @@ impl RuntimeCore {
                     any_row_unsettled |= row_unsettled;
                     let diff64 = cur - top_rel;
                     let diff = diff64 as f32;
-                    if !(settled_prefix && is_within_settled_top_tol(diff, cur, top_rel)) {
+                    let top_ok = is_within_settled_top_tol(diff, cur, top_rel);
+                    if !(settled_prefix && top_ok) {
                         self.paint.row_dy[ri] += diff;
+                        self.paint.mark_growth_dirty(ri);
                         if diff64 != 0.0 || !self.paint.row_dy_exact.is_empty() {
                             self.paint.ensure_row_phases(n_nodes);
                             self.paint.row_dy_exact[ri] += diff64;
@@ -241,17 +372,49 @@ impl RuntimeCore {
                     if prefix_pt != 0.0 {
                         self.paint.ensure_row_phases(n_nodes);
                         self.paint.row_phase_pt[ri] += prefix_pt;
+                        self.paint.mark_growth_dirty(ri);
                     }
                     prefix_pt += after_add;
                     if prefix_pt != 0.0 {
                         self.paint.ensure_row_phases(n_nodes);
                         self.paint.row_after_phase_pt[ri] += prefix_pt;
+                        self.paint.mark_growth_dirty(ri);
                     }
                     settled_prefix &= !row_unsettled;
+                    let rn = self.tree.node(ri);
+                    let ri_h = self.tree.geom(&self.commit.layout).h(rn);
+                    let rewrap = has_pending && stack.pending_heights.contains_key(id) && ri_h > g.h + 0.01;
+                    let elide_row = can_elide_prefix
+                        && settled_prefix
+                        && top_ok
+                        && k == new_place_prefix
+                        && k < stack.settled_prefix
+                        && !rewrap
+                        && (!has_closing || !stack.closing.contains_key(id))
+                        && (presented_h - ri_h).abs() <= 1e-4
+                        && !g.streaming
+                        && !g.shut()
+                        && g.is_fully_idle()
+                        && !self.is_exiting(rn.id)
+                        && !rn.has_live_rect()
+                        && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(id))
+                        && !node_has_spatial_anim(self.scene.store(), rn.id)
+                        && self.scene.rest(rn.id).is_none()
+                        && cp_exact.zip(self.scene.exact_rect(rn.id)).is_some_and(|(cp, rp)| {
+                            let rel_y = f64::from(rp.y) - f64::from(cp.y);
+                            (rp.h - presented_h).abs() <= 1e-4
+                                && ((rel_y - top_rel).abs() <= 1e-3 || (rel_y - cur).abs() <= 1e-3)
+                        });
+                    if elide_row {
+                        new_place_prefix += 1;
+                        new_place_max_ri = new_place_max_ri.max(ri);
+                        new_place_y = cur + presented_h64;
+                        y = new_place_y;
+                        continue;
+                    }
                     self.paint.row_h[ri] = presented_h;
-                    let ri_h = self.tree.geom(&self.commit.layout).h(self.tree.node(ri));
+                    self.paint.mark_growth_dirty(ri);
                     let withheld = if g.streaming { (ri_h - g.target).max(0.0) } else { 0.0 };
-                    let rewrap = stack.pending_heights.contains_key(id) && ri_h > g.h + 0.01;
                     let overflows = spec.edge.overflow && (g.streaming || g.paced());
                     // A fold that landed shut keeps what it folded away where it drew, lifted
                     // and clipped, until that has left: let go as it lands, the contents would
@@ -282,19 +445,20 @@ impl RuntimeCore {
                                 want = want.min(g.text_feather(spec.edge.mask_max));
                             }
                             want += 1.55 * lead;
-                            if let Some(&top) = self.paint.edge_top.get(id) {
+                            if !self.paint.edge_top.is_empty() && let Some(&top) = self.paint.edge_top.get(id) {
                                 want = want.min((bottom - top).max(0.0));
                             }
                             let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
                             *top = (*top).max(bottom - want);
-                        } else {
+                        } else if !self.paint.edge_top.is_empty() {
                             self.paint.edge_top.remove(id);
                         }
                         self.paint.row_mask[ri] = want;
+                        self.paint.mark_growth_dirty(ri);
                     } else if spec.edge.clip && !overflows && (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
                         let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
                         *top = (*top).max(g.h);
-                    } else {
+                    } else if !self.paint.edge_top.is_empty() {
                         self.paint.edge_top.remove(id);
                     }
 
@@ -312,12 +476,33 @@ impl RuntimeCore {
             }
             // The stack itself presents the rows' heights, which scrolling follows.
             self.paint.row_h[ci] = (y + f64::from(stack.pad_bottom)) as f32;
-            for (id, dy) in stack.slides.shifts() {
-                if let Some(&i) = self.tree.node_index.get(&id) {
-                    self.paint.row_dy[i] += dy;
-                    if dy != 0.0 || !self.paint.row_dy_exact.is_empty() {
-                        self.paint.ensure_row_phases(n_nodes);
-                        self.paint.row_dy_exact[i] += f64::from(dy);
+            self.paint.mark_growth_dirty(ci);
+            if !stack.slides.is_empty() {
+                for (id, dy) in stack.slides.shifts() {
+                    if let Some(&i) = self.tree.node_index.get(&id) {
+                        self.paint.row_dy[i] += dy;
+                        self.paint.mark_growth_dirty(i);
+                        if dy != 0.0 || !self.paint.row_dy_exact.is_empty() {
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_dy_exact[i] += f64::from(dy);
+                        }
+                    }
+                }
+            }
+            let touch_changed = cur_touch_seq != stack.place_prefix_touch_seq;
+            if !can_elide_prefix || new_place_prefix != cached_prefix || cached_prefix == 0 || touch_changed {
+                let had_cached = stack.place_prefix > 0;
+                if ((can_elide_prefix && new_place_prefix > 0) || had_cached)
+                    && let Some(stack) = self.motion.stacks.get_mut(&cid)
+                {
+                    if can_elide_prefix && new_place_prefix > 0 {
+                        stack.place_prefix = new_place_prefix;
+                        stack.place_prefix_y = new_place_y;
+                        stack.place_prefix_max_ri = new_place_max_ri;
+                        stack.place_prefix_touch_seq = cur_touch_seq;
+                        stack.place_prefix_stamp = stamp;
+                    } else {
+                        stack.invalidate_place_prefix();
                     }
                 }
             }
@@ -353,8 +538,9 @@ impl RuntimeCore {
                     let cn = self.tree.node(ch);
                     if cn.in_flow() && !self.is_exiting(cn.id) {
                         if cum_dy.abs() > 1e-6 || cum_phase != 0.0 {
-                            self.paint.ensure_growth_rows(n_nodes);
+                            self.paint.ensure_growth_rows_tracked(n_nodes);
                             self.paint.row_dy[ch] += cum_dy as f32;
+                            self.paint.mark_growth_dirty(ch);
                             self.paint.ensure_row_phases(n_nodes);
                             self.paint.row_dy_exact[ch] += cum_dy;
                             self.paint.row_phase_pt[ch] += cum_phase;
@@ -391,9 +577,10 @@ impl RuntimeCore {
                 && self.tree.node(i).in_flow()
                 && !self.motion.grows.contains_key(id)
             {
-                self.paint.ensure_growth_rows(n_nodes);
+                self.paint.ensure_growth_rows_tracked(n_nodes);
                 self.paint.row_h[i] = 0.0;
                 self.paint.row_mask[i] = 0.0;
+                self.paint.mark_growth_dirty(i);
             }
         }
         if !emptied.is_empty() {
@@ -402,13 +589,15 @@ impl RuntimeCore {
             }
             self.motion.mark_growth_active();
         }
-        self.scroll.fold_sections.retain(|(row, section), _| {
-            self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
-                    || self.tree.node_index.get(row).is_some_and(|&ri| {
-                        { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri); self.paint.row_h_at(ri) > (t[3] - t[1]) + 0.5 }
-                    }))
-        });
+        if !self.scroll.fold_sections.is_empty() {
+            self.scroll.fold_sections.retain(|(row, section), _| {
+                self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
+                    && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                        || self.tree.node_index.get(row).is_some_and(|&ri| {
+                            { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri); self.paint.row_h_at(ri) > (t[3] - t[1]) + 0.5 }
+                        }))
+            });
+        }
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
         // the header it shuts under.
         for idx in 0..self.paint.row_lifts().len() {
@@ -416,6 +605,7 @@ impl RuntimeCore {
             let ri_exiting = self.tree.is_exiting(ri);
             for k in self.tree.children(ri).filter(|&k| self.tree.is_present(k) || ri_exiting) {
                 self.paint.row_dy[k] -= lift;
+                self.paint.mark_growth_dirty(k);
                 if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact[k] -= f64::from(lift);
                 }
@@ -423,6 +613,7 @@ impl RuntimeCore {
             let header = self.motion.fold_headers.get(&self.tree.node(ri).id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
             if let Some(&h) = header.filter(|&&h| h != ri && (self.tree.is_present(h) || ri_exiting) && self.tree.contains_descendant(ri, h)) {
                 self.paint.row_dy[h] += lift;
+                self.paint.mark_growth_dirty(h);
                 if !self.paint.row_dy_exact.is_empty() {
                     self.paint.row_dy_exact[h] += f64::from(lift);
                 }
@@ -433,7 +624,7 @@ impl RuntimeCore {
         // nothing; exiting elements preserve the `ride_bottom` offset they held before exit start
         // so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
         let any_ride_phase = !self.paint.row_after_phase_pt.is_empty();
-        if any_row_unsettled || any_ride_phase {
+        if self.tree.has_ride_bottom && (any_row_unsettled || any_ride_phase) {
             for i in 0..n_nodes {
                 use crate::el::RowBottom;
                 let Some(ride) = self.tree.node(i).cold.get().and_then(|c| c.ride_bottom) else { continue };
@@ -463,6 +654,7 @@ impl RuntimeCore {
                         let rem = rem64 as f32;
                         if rem.abs() > 1e-4 {
                             self.paint.row_dy[i] += rem;
+                            self.paint.mark_growth_dirty(i);
                             if !self.paint.row_dy_exact.is_empty() {
                                 self.paint.row_dy_exact[i] += rem64;
                             }
@@ -491,6 +683,7 @@ impl RuntimeCore {
                             // Its own children (including bottom riders) still use the row.
                             if any_row_unsettled && delta.abs() > 1e-4 && self.paint.row_h[i] < 0.0 {
                                 self.paint.row_h[i] = (self.tree.geom(&self.commit.layout).h(self.tree.node(i)) + delta).max(0.0);
+                                self.paint.mark_growth_dirty(i);
                             }
                             break;
                         };
@@ -499,6 +692,7 @@ impl RuntimeCore {
                         if phase_delta.abs() > 1e-9 {
                             self.paint.ensure_row_phases(n_nodes);
                             self.paint.row_phase_pt[i] += phase_delta;
+                            self.paint.mark_growth_dirty(i);
                         }
                         if any_row_unsettled {
                             let min_top = f32::from_bits(min_top_bits);
@@ -515,6 +709,7 @@ impl RuntimeCore {
                             let shift = shift64 as f32;
                             if shift.abs() > 1e-4 {
                                 self.paint.row_dy[i] += shift;
+                                self.paint.mark_growth_dirty(i);
                                 if !self.paint.row_dy_exact.is_empty() || phase_delta.abs() > 1e-9 {
                                     self.paint.ensure_row_phases(n_nodes);
                                     self.paint.row_dy_exact[i] += shift64;
@@ -544,6 +739,25 @@ impl RuntimeCore {
         self.apply_frozen_ride_dy(n_nodes, any_row_unsettled);
         // Joined seams read each row's final `row_dy`, `ride_bottom` included.
         self.place_joined_rows();
+        self.paint.finish_growth_dirty();
+        #[cfg(debug_assertions)]
+        if !self.paint.growth_dirty_overflow && !self.paint.row_dy.is_empty() {
+            let neg_one = (-1.0_f32).to_bits();
+            for i in 0..n_nodes {
+                let non_default = self.paint.row_dy[i].to_bits() != 0
+                    || self.paint.row_h[i].to_bits() != neg_one
+                    || self.paint.row_mask[i].to_bits() != neg_one
+                    || (!self.paint.row_dy_exact.is_empty() && self.paint.row_dy_exact[i] != 0.0)
+                    || (!self.paint.row_phase_pt.is_empty() && self.paint.row_phase_pt[i] != 0.0);
+                if non_default {
+                    debug_assert!(
+                        self.paint.growth_dirty_nodes.binary_search(&(i as u32)).is_ok(),
+                        "growth_dirty_nodes missed node {i} (dy={}, h={}, mask={})",
+                        self.paint.row_dy[i], self.paint.row_h[i], self.paint.row_mask[i],
+                    );
+                }
+            }
+        }
         if !self.motion.fold_headers.is_empty() {
             let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.node(ri).id).collect();
             self.motion.fold_headers.retain(|id, _| {
@@ -637,7 +851,7 @@ impl RuntimeCore {
             if (g.h - g.target).abs() > 1e-4
                 || (g.h - target_h).abs() > 1e-4
                 || (rp.h - g.h).abs() > 1e-4
-                || (stack.pending_heights.contains_key(id) && self.node_h(rn) > g.h + 0.01)
+                || (!stack.pending_heights.is_empty() && stack.pending_heights.contains_key(id) && self.node_h(rn) > g.h + 0.01)
             {
                 return false;
             }

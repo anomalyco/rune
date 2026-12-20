@@ -48,6 +48,7 @@ impl Scene {
                         self.resting.nodes[r].frame = frame;
                         self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
+                    self.bump_frame_land_gen();
                     return;
                 }
                 self.promote_resting(r)
@@ -83,6 +84,7 @@ impl Scene {
                 self.end_path(i);
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
                 self.nodes[i].set_edge_frame(false);
                 self.track_set(i, prop::FRAME, frame);
@@ -109,6 +111,7 @@ impl Scene {
         {
             self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
             self.mark_dirty(i);
             return;
@@ -140,6 +143,7 @@ impl Scene {
                 vel[k] += speed;
             }
             self.nodes[i].frame = frame;
+            self.bump_frame_land_gen();
             self.start_path(i, start, vel, anim);
             return;
         }
@@ -175,6 +179,7 @@ impl Scene {
             }
         }
         self.nodes[i].frame = frame;
+        self.bump_frame_land_gen();
         self.nodes[i].set_edge_frame(false);
         let tid = self.node_track(i, prop::FRAME.id).unwrap();
         self.store.set_scene_owned(tid, true);

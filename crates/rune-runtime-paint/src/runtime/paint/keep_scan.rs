@@ -168,6 +168,7 @@ impl InhBaseKey {
     has_unresolved_fold_header: bool,
     has_exits: bool,
     #[doc(hidden)] pub any_per_node_dynamic: bool,
+    #[doc(hidden)] pub has_sparse_growth_dirty: bool,
     #[doc(hidden)] pub plain_own: Option<u64>,
 }
 
@@ -326,21 +327,27 @@ impl InhBaseKey {
             }
         }
     }
-    let has_row_mask = !rt.paint.row_mask.is_empty();
-    let has_row_pose = !rt.paint.row_dy_exact.is_empty() || !rt.paint.row_phase_pt.is_empty();
-    let plain_own = (!has_dissolve
-        && rt.paint.row_dy.is_empty()
-        && rt.paint.row_dy_exact.is_empty()
-        && rt.paint.row_h.is_empty()
-        && rt.paint.row_phase_pt.is_empty()
-        && !has_row_mask)
-        .then(|| {
-            let mut h = rune_motion::Fx::default();
-            bits(&mut h, &[0.0, -1.0, -1.0]);
-            h.write_u64(0);
-            h.write_u8(1 << 1);
-            h.finish()
-        });
+    let mut has_row_mask = !rt.paint.row_mask.is_empty();
+    let mut has_row_pose = !rt.paint.row_dy_exact.is_empty() || !rt.paint.row_phase_pt.is_empty();
+    let growth_empty = growth_rows_empty(&rt.paint);
+    let mut has_sparse_growth_dirty = false;
+    if !growth_empty && growth_rows_tracked_sparse(rt) {
+        if has_row_mask {
+            let state::PaintState { row_mask, growth_dirty_nodes, keep, .. } = &mut rt.paint;
+            let flags = &mut keep.or_insert().scan_flags;
+            for &idx_u32 in growth_dirty_nodes.iter() {
+                let i = idx_u32 as usize;
+                if i < n && row_mask[i] >= 0.0 {
+                    flags[i] |= SCAN_DYNAMIC_EXCL;
+                }
+            }
+            has_row_mask = false;
+        }
+        has_row_pose = false;
+        has_sparse_growth_dirty = true;
+    }
+    let plain_own = (!has_dissolve && (growth_empty || has_sparse_growth_dirty))
+        .then(default_plain_own);
     let any_per_node_dynamic = has_row_mask
         || has_row_pose
         || has_reveals
@@ -365,24 +372,48 @@ impl InhBaseKey {
         has_unresolved_fold_header,
         has_exits,
         any_per_node_dynamic,
+        has_sparse_growth_dirty,
         plain_own,
     }
+}
+
+#[inline]
+#[doc(hidden)] pub fn growth_rows_empty(p: &state::PaintState) -> bool {
+    p.row_dy.is_empty()
+        && p.row_dy_exact.is_empty()
+        && p.row_h.is_empty()
+        && p.row_phase_pt.is_empty()
+        && p.row_mask.is_empty()
+}
+
+#[inline]
+fn growth_rows_tracked_sparse(rt: &RuntimeCore) -> bool {
+    let p = &rt.paint;
+    let n = rt.tree.nodes.len();
+    !p.growth_dirty_overflow
+        && !p.growth_dirty_nodes.is_empty()
+        && p.growth_dirty_nodes.len() <= state::SPARSE_GROWTH_DIRTY_LIMIT
+        && (p.row_dy.is_empty() || p.row_dy.len() == n)
+        && (p.row_h.is_empty() || p.row_h.len() == n)
+        && (p.row_mask.is_empty() || p.row_mask.len() == n)
+        && (p.row_dy_exact.is_empty() || p.row_dy_exact.len() == n)
+        && (p.row_phase_pt.is_empty() || p.row_phase_pt.len() == n)
+}
+
+#[inline]
+fn default_plain_own() -> u64 {
+    let mut h = rune_motion::Fx::default();
+    bits(&mut h, &[0.0, -1.0, -1.0]);
+    h.write_u64(0);
+    h.write_u8(1 << 1);
+    h.finish()
 }
 
 /// Computes `ScanCtx::plain_own` on first-paint frames (`!k.on`) so the next `same_id_topo`
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
-    (!rt.tree.has_dissolve && rt.active_modal().is_none()
-        && rt.paint.row_dy.is_empty() && rt.paint.row_dy_exact.is_empty()
-        && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
-        && rt.paint.row_mask.is_empty())
-        .then(|| {
-            let mut h = rune_motion::Fx::default();
-            bits(&mut h, &[0.0, -1.0, -1.0]);
-            h.write_u64(0);
-            h.write_u8(1 << 1);
-            h.finish()
-        })
+    let growth_ok = growth_rows_empty(&rt.paint) || growth_rows_tracked_sparse(rt);
+    (!rt.tree.has_dissolve && rt.active_modal().is_none() && growth_ok).then(default_plain_own)
 }
 
 /// Same-topology commit metadata proven in `finalize_apply` so `keep_begin` reuses `k.old`,
@@ -715,10 +746,13 @@ fn own_key_with(
         ctx.has_versioned_shape && rt.tree.versioned_shape_nodes.binary_search(&i).is_ok();
     let in_cached =
         ctx.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
+    let is_growth_dirty = ctx.has_sparse_growth_dirty
+        && u32::try_from(i).is_ok_and(|idx| rt.paint.growth_dirty_nodes.binary_search(&idx).is_ok());
     let own = match ctx.plain_own {
         Some(default_own)
             if !is_versioned
                 && !in_cached
+                && !is_growth_dirty
                 && !(ctx.has_modal && node_may_read_modal(rt, i))
                 && !rt.tree.node(i).virtual_list()
                 && !rt.tree.node(i).vis.screen_box() =>
