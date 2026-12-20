@@ -22,7 +22,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST_PATH="$ROOT/Cargo.toml"
+MANIFEST_PATH_SET=0
 PKG=""
+PKG_SET=0
 CRATE_DIR=""
 NAME="RuneView"
 OUT_ARG=""
@@ -43,17 +45,149 @@ die() {
   exit 1
 }
 
+resolve_lib_cargo_metadata() {
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to inspect Cargo metadata"
+  python3 - "$CARGO_BIN" "$MANIFEST_PATH" "$PKG" "$CRATE_DIR" "$ROOT/Cargo.toml" "$ROOT/target" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+cargo_bin, manifest_path, pkg_arg, crate_dir_arg, default_manifest, default_target_dir = sys.argv[1:7]
+
+
+def fail(msg):
+    sys.stderr.write("ios-lib: {}\n".format(msg))
+    sys.exit(1)
+
+
+if not os.path.isfile(manifest_path):
+    fail("manifest not found: {}".format(manifest_path))
+
+try:
+    proc = subprocess.run(
+        [cargo_bin, "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest_path],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+except FileNotFoundError:
+    fail("cargo not found: {}".format(cargo_bin))
+except OSError as exc:
+    fail("failed to run {}: {}".format(cargo_bin, exc))
+
+if proc.returncode != 0:
+    sys.exit(proc.returncode or 1)
+
+try:
+    meta = json.loads(proc.stdout)
+except ValueError as exc:
+    fail("failed to parse cargo metadata output: {}".format(exc))
+
+packages = meta.get("packages") or []
+real_manifest = os.path.realpath(manifest_path)
+
+selected = None
+if pkg_arg:
+    for pkg in packages:
+        if pkg.get("name") == pkg_arg:
+            selected = pkg
+            break
+    if selected is None:
+        fail("package '{}' not found in {}".format(pkg_arg, manifest_path))
+elif crate_dir_arg:
+    real_crate_manifest = os.path.realpath(os.path.join(crate_dir_arg, "Cargo.toml"))
+    for pkg in packages:
+        pkg_manifest = pkg.get("manifest_path")
+        if pkg_manifest and os.path.realpath(pkg_manifest) == real_crate_manifest:
+            selected = pkg
+            break
+    if selected is None:
+        fail("package for '{}' not found in {}".format(crate_dir_arg, manifest_path))
+else:
+    for pkg in packages:
+        pkg_manifest = pkg.get("manifest_path")
+        if pkg_manifest and os.path.realpath(pkg_manifest) == real_manifest:
+            selected = pkg
+            break
+    if selected is None and len(packages) == 1:
+        selected = packages[0]
+    if selected is None:
+        default_members = meta.get("workspace_default_members") or []
+        if len(default_members) == 1:
+            default_id = default_members[0]
+            for pkg in packages:
+                if pkg.get("id") == default_id:
+                    selected = pkg
+                    break
+    if selected is None and real_manifest == os.path.realpath(default_manifest):
+        for pkg in packages:
+            if pkg.get("name") == "ios-hello":
+                selected = pkg
+                break
+    if selected is None:
+        fail(
+            "--package is required when --manifest-path points to a workspace with multiple packages: {}".format(
+                manifest_path
+            )
+        )
+
+resolved_pkg = selected.get("name") or ""
+if not resolved_pkg:
+    fail("selected package in {} has no name".format(manifest_path))
+
+selected_manifest = selected.get("manifest_path") or ""
+resolved_crate_dir = os.path.dirname(selected_manifest) if selected_manifest else ""
+
+targets = selected.get("targets") or []
+non_lib_kinds = {"bin", "example", "test", "bench", "custom-build"}
+lib_targets = [t for t in targets if not (set(t.get("kind") or []) & non_lib_kinds)]
+if not lib_targets:
+    fail("package '{}' in {} has no [lib] target".format(resolved_pkg, manifest_path))
+
+staticlib_targets = [
+    t for t in lib_targets if "staticlib" in (t.get("crate_types") or t.get("kind") or [])
+]
+if not staticlib_targets:
+    lib_name = lib_targets[0].get("name") or resolved_pkg
+    fail(
+        'library target \'{}\' in package \'{}\' does not include crate-type "staticlib"'.format(
+            lib_name, resolved_pkg
+        )
+    )
+
+lib_stem = (staticlib_targets[0].get("name") or "").replace("-", "_")
+if not lib_stem:
+    fail("library target in package '{}' has an empty name".format(resolved_pkg))
+
+env_target_dir = os.environ.get("CARGO_TARGET_DIR", "")
+if env_target_dir:
+    resolved_target_dir = os.path.abspath(env_target_dir)
+else:
+    resolved_target_dir = meta.get("target_directory") or default_target_dir
+
+for value in (resolved_pkg, resolved_crate_dir, resolved_target_dir, lib_stem):
+    if "\n" in value or "\r" in value:
+        fail("unexpected newline in Cargo metadata value")
+    sys.stdout.write(value + "\n")
+PY
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -p|--package)
       shift
       [ "$#" -gt 0 ] || die "--package requires a value"
+      [ -n "$1" ] || die "--package must not be empty"
       PKG="$1"
+      PKG_SET=1
       ;;
     --manifest-path)
       shift
       [ "$#" -gt 0 ] || die "--manifest-path requires a value"
+      [ -n "$1" ] || die "--manifest-path must not be empty"
       MANIFEST_PATH="$1"
+      MANIFEST_PATH_SET=1
       ;;
     --name)
       shift
@@ -111,37 +245,12 @@ while [ "$#" -gt 0 ]; do
         CRATE_DIR="$(cd "$ROOT/$1" && pwd)"
       else
         PKG="$1"
+        PKG_SET=1
       fi
       ;;
   esac
   shift
 done
-
-if [ -z "$PKG" ]; then
-  if [ -n "$CRATE_DIR" ]; then
-    PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$CRATE_DIR/Cargo.toml")"
-  else
-    PKG="ios-hello"
-    CRATE_DIR="$ROOT/examples/ios-hello"
-  fi
-fi
-
-if [ -z "$CRATE_DIR" ] && [ "$PKG" = "ios-hello" ] && [ -d "$ROOT/examples/ios-hello" ]; then
-  CRATE_DIR="$ROOT/examples/ios-hello"
-fi
-
-if [ -z "$HEADERS_DIR" ] && [ -n "$CRATE_DIR" ] && [ -d "$CRATE_DIR/include" ]; then
-  HEADERS_DIR="$CRATE_DIR/include"
-fi
-
-if [ "$(uname -s)" != "Darwin" ]; then
-  die "macOS with Xcode is required to build iOS static libraries and XCFrameworks"
-fi
-
-command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found (install Xcode command-line tools)"
-if [ "$UNIVERSAL_SIM" -eq 1 ]; then
-  command -v lipo >/dev/null 2>&1 || die "lipo not found (required for --universal-sim)"
-fi
 
 BUILD_DEVICE=0
 BUILD_SIM_ARM64=0
@@ -168,6 +277,40 @@ case "$TARGET_MODE" in
     ;;
 esac
 
+if [ "$(uname -s)" != "Darwin" ]; then
+  die "macOS with Xcode is required to build iOS static libraries and XCFrameworks"
+fi
+
+command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found (install Xcode command-line tools)"
+if [ "$UNIVERSAL_SIM" -eq 1 ]; then
+  command -v lipo >/dev/null 2>&1 || die "lipo not found (required for --universal-sim)"
+fi
+
+if [ -n "${CARGO_TARGET_DIR+x}" ] && [ -z "$CARGO_TARGET_DIR" ]; then
+  unset CARGO_TARGET_DIR
+fi
+CARGO_BIN="${CARGO:-cargo}"
+
+if [ -n "$CRATE_DIR" ] && [ "$MANIFEST_PATH_SET" -eq 0 ]; then
+  MANIFEST_PATH="$CRATE_DIR/Cargo.toml"
+fi
+
+if [ "$PKG_SET" -eq 0 ] && [ "$MANIFEST_PATH_SET" -eq 0 ] && [ -z "$CRATE_DIR" ]; then
+  PKG="ios-hello"
+fi
+
+META_OUT="$(resolve_lib_cargo_metadata)"
+{
+  IFS= read -r PKG
+  IFS= read -r CRATE_DIR
+  IFS= read -r TARGET_DIR
+  IFS= read -r LIB_STEM
+} <<<"$META_OUT"
+
+if [ -z "$HEADERS_DIR" ] && [ -n "$CRATE_DIR" ] && [ -d "$CRATE_DIR/include" ]; then
+  HEADERS_DIR="$CRATE_DIR/include"
+fi
+
 TARGETS=()
 [ "$BUILD_DEVICE" -eq 1 ] && TARGETS+=("aarch64-apple-ios")
 [ "$BUILD_SIM_ARM64" -eq 1 ] && TARGETS+=("aarch64-apple-ios-sim")
@@ -185,10 +328,6 @@ if command -v rustup >/dev/null 2>&1; then
     die "missing Rust targets: ${MISSING[*]}. Install with: rustup target add ${MISSING[*]}"
   fi
 fi
-
-CARGO_BIN="${CARGO:-cargo}"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-LIB_STEM="${PKG//-/_}"
 CARGO_ARGS=(--manifest-path "$MANIFEST_PATH" -p "$PKG" --lib)
 [ "$PROFILE" = "release" ] && CARGO_ARGS+=(--release)
 [ "$NO_DEFAULT_FEATURES" -eq 1 ] && CARGO_ARGS+=(--no-default-features)
