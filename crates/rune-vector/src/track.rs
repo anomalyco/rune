@@ -371,19 +371,21 @@ impl<T> Track<T> {
     /// Returns `None` when no finite-time keyframe is supplied.
     #[inline]
     pub fn try_from_keys(keys: impl IntoIterator<Item = TrackKey<T>>) -> Option<Self> {
-        let mut iter = keys.into_iter();
-        Self::from_keys_inner(&mut iter)
+        let list: Vec<TrackKey<T>> = keys
+            .into_iter()
+            .filter(|k| k.time.is_finite())
+            .map(|mut k| {
+                if k.time < 0.0 {
+                    k.time = 0.0;
+                }
+                k
+            })
+            .collect();
+        Self::from_keys_inner(list)
     }
 
     #[inline(never)]
-    fn from_keys_inner(keys: &mut dyn Iterator<Item = TrackKey<T>>) -> Option<Self> {
-        let mut list = Vec::new();
-        for mut k in keys {
-            if let Some(time) = finite_key_time(k.time) {
-                k.time = time;
-                list.push(k);
-            }
-        }
+    fn from_keys_inner(mut list: Vec<TrackKey<T>>) -> Option<Self> {
         if list.is_empty() {
             return None;
         }
@@ -575,14 +577,6 @@ struct InsertPlan {
 #[inline]
 fn norm_time_f64(time_secs: f64) -> f64 {
     if time_secs.is_finite() && time_secs > 0.0 { time_secs } else { 0.0 }
-}
-
-#[inline]
-fn finite_key_time(time: f32) -> Option<f32> {
-    if !time.is_finite() {
-        return None;
-    }
-    Some(if time < 0.0 { 0.0 } else { time })
 }
 
 #[inline]
