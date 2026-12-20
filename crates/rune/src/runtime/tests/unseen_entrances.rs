@@ -60,6 +60,13 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
             .h(120.0)
             .shrink_by(0.0)
             .scroll(ScrollSpec { stick_bottom: false });
+        // Vary a non-layout visual property on edit so the offscreen rows are not folded into
+        // `CleanApplySpan`s and `unseen_before_and_after` cannot take its clean-span early return.
+        let leaf_fill = if s.edit.text.len() % 2 == 0 {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
         for i in 0..128 {
             vp = vp.child(
                 col()
@@ -67,7 +74,7 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
                     .w_full()
                     .h(40.0)
                     .shrink_by(0.0)
-                    .child(el().key(format!("leaf-{i}")).size(10.0, 10.0).fill(Color::WHITE)),
+                    .child(el().key(format!("leaf-{i}")).size(10.0, 10.0).fill(leaf_fill)),
             );
         }
         col()
