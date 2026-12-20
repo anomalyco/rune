@@ -4,7 +4,7 @@
 use crate::carry::Carry;
 use crate::curve::{Anim, Curve};
 use crate::props::{NodeId, Prop, PropId, prop};
-use crate::snap::snap_rect;
+use crate::snap::{SnapScale, snap_rect};
 use crate::spring::{Spring, SpringPair};
 use crate::store::{AnimationStore, FxMap, MotionEvent, TrackId};
 use crate::trace::{Intent, MotionTrace, flags};
@@ -29,6 +29,8 @@ mod tree;
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+#[doc(hidden)]
+pub use resting::RigidChildPose;
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
 use sparse::{FLAG_ALIVE, is_default_anchor, rect_edges_roundtrip_exact};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
@@ -694,6 +696,8 @@ pub struct Scene {
     presented_extras: FxMap<u32, PresentedExtra>,
     /// Pixel scale used when the live nodes' `LastPose` values were last presented.
     presented_scale: f32,
+    /// Cached [`SnapScale`] kept in lockstep with `presented_scale` via `set_presented_scale`.
+    presented_snap: SnapScale,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
@@ -768,6 +772,7 @@ impl Scene {
             cold_tracks: FxMap::default(),
             presented_extras: FxMap::default(),
             presented_scale: 2.0,
+            presented_snap: SnapScale::new(2.0),
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),

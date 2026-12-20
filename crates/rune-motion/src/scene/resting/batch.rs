@@ -2,6 +2,9 @@
 //! or sibling roots sharing one parent). Pushing one 48-byte [`RestingBatch`] per non-leaf parent
 //! avoids per-child `VecDeque` traffic for leaves while preserving strict BFS emission order.
 
+use std::collections::VecDeque;
+
+use super::present::RestingBfsItem;
 use super::*;
 use crate::scene::sparse;
 use crate::snap::SnapScale;
@@ -17,6 +20,7 @@ pub(in crate::scene) struct RestingBatch {
     parent_id: NodeId,
     first_child: u32,
     parent_presented: bool,
+    anc_parent_intent: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<RestingBatch>() <= 48);
@@ -157,6 +161,7 @@ impl Scene {
                     parent_id,
                     parent_presented,
                     false,
+                    0,
                     snap_scale,
                     &mut emit_snap,
                     &mut batches,
@@ -187,6 +192,7 @@ impl Scene {
                         parent_id,
                         parent_presented,
                         false,
+                        0,
                         snap_scale,
                         &mut emit_snap,
                         &mut batches,
@@ -196,6 +202,68 @@ impl Scene {
                 c = next_sib;
             }
         }
+        self.drain_resting_batches(snap_scale, &mut emit_snap, &mut batches, consumed);
+        batches.clear();
+        self.resting.batch_queue = batches;
+    }
+
+    /// Drains the remaining all-cascading `resting_queue` tail from `present_mixed` through the
+    /// reusable flat `batch_queue` once all active queues and seeds are empty (`!scale_changed`).
+    ///
+    /// Preserves exact FIFO level-by-level BFS order because `resting_queue` is already sorted in
+    /// `(depth, BfsKey)` order across depths `{d, d + 1}`, so every pushed child batch starts at
+    /// depth `>= d + 1` strictly after queued depth-`d + 1` items.
+    pub(super) fn drain_mixed_resting_tail(
+        &mut self,
+        resting_queue: &mut VecDeque<RestingBfsItem>,
+        snap_scale: SnapScale,
+        consumed: &mut PendingCounter,
+    ) {
+        let mut emit_snap = self.wants_changed_snapshot();
+        let mut batches = core::mem::take(&mut self.resting.batch_queue);
+        batches.clear();
+        while let Some(item) = resting_queue.pop_front() {
+            debug_assert!(item.cascading && !item.is_root);
+            debug_assert!(item.anc_parent_intent <= u32::from(u8::MAX));
+            let rn = self.resting.nodes[item.slot as usize];
+            let parent_id = if emit_snap && rn.is_alive() {
+                match decode_slot(rn.parent) {
+                    None => None,
+                    Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
+                    Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
+                }
+            } else {
+                None
+            };
+            self.emit_resting_batch_node(
+                item.slot,
+                rn,
+                item.old_parent_ox,
+                item.old_parent_oy,
+                item.new_parent_ox,
+                item.new_parent_oy,
+                parent_id,
+                item.parent_presented,
+                true,
+                item.anc_parent_intent as u8,
+                snap_scale,
+                &mut emit_snap,
+                &mut batches,
+                consumed,
+            );
+        }
+        self.drain_resting_batches(snap_scale, &mut emit_snap, &mut batches, consumed);
+        batches.clear();
+        self.resting.batch_queue = batches;
+    }
+
+    fn drain_resting_batches(
+        &mut self,
+        snap_scale: SnapScale,
+        emit_snap: &mut bool,
+        batches: &mut Vec<RestingBatch>,
+        consumed: &mut PendingCounter,
+    ) {
         let mut read = 0usize;
         while read < batches.len() {
             let batch = batches[read];
@@ -223,16 +291,15 @@ impl Scene {
                     pid,
                     batch.parent_presented,
                     true,
+                    batch.anc_parent_intent,
                     snap_scale,
-                    &mut emit_snap,
-                    &mut batches,
+                    emit_snap,
+                    batches,
                     consumed,
                 );
                 ch = next_sib;
             }
         }
-        batches.clear();
-        self.resting.batch_queue = batches;
     }
 
     #[inline]
@@ -248,6 +315,7 @@ impl Scene {
         parent_id: Option<NodeId>,
         parent_presented: bool,
         parent_dirty: bool,
+        anc_parent_intent: u8,
         snap_scale: SnapScale,
         emit_snap: &mut bool,
         batches: &mut Vec<RestingBatch>,
@@ -277,6 +345,7 @@ impl Scene {
                     parent_id: rn.id,
                     first_child: rn.first_child,
                     parent_presented: false,
+                    anc_parent_intent: 0,
                 });
             }
             return;
@@ -292,7 +361,7 @@ impl Scene {
         if *emit_snap {
             let disp = own_disp.unwrap_or_else(|| rn.display_frame());
             let fl = if parent_dirty {
-                flags::ANCESTOR_ANIMATED
+                flags::ANCESTOR_ANIMATED | (u32::from(anc_parent_intent) << 16)
             } else {
                 flags::ANIMATED
             };
@@ -314,6 +383,7 @@ impl Scene {
                 parent_id: rn.id,
                 first_child: rn.first_child,
                 parent_presented: true,
+                anc_parent_intent,
             });
         }
     }

@@ -5,40 +5,40 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+/// Strict bound `2^22` below which `grid(fl(k / q), q) == fl(k / q)` bit-for-bit in IEEE-754 `f32`.
+const GRID_IDEMPOTENT_Q_LIMIT: f32 = 4_194_304.0;
+const GRID_IDEMPOTENT_SCALE_Q_MAX: f32 = 1.0e30;
+
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[doc(hidden)] pub fn offscreen_node_rect_px(
-    p: &rune_motion::Presented,
-    n: &Node,
-    geom: types::NodeGeom<'_>,
-    dx: f32,
-    dy: f32,
-    row_h: f32,
-    s: f32,
+#[doc(hidden)] pub fn offscreen_edges_rect_px(
+    p_rect: rune_motion::Rect, snapped_edges: [f32; 4], n: &Node, geom: types::NodeGeom<'_>,
+    dx: f32, dy: f32, row_h: f32, snap_scale: rune_motion::snap::SnapScale, skip_snapped_grid: bool,
 ) -> ([f32; 4], [f32; 4]) {
-    let mut rect_pt = p.rect.edges();
-    rect_pt[0] += dx;
-    rect_pt[2] += dx;
-    rect_pt[1] += dy;
-    rect_pt[3] += dy;
-    if row_h >= 0.0 {
-        rect_pt[3] = rect_pt[1] + row_h;
-    }
-    let (nw, nh) = geom.size(n); for (axis, target) in [nw, nh].into_iter().enumerate() {
-        let target = grid(target, s);
+    let s = snap_scale.scale();
+    let mut rect_pt = p_rect.edges();
+    rect_pt[0] += dx; rect_pt[2] += dx; rect_pt[1] += dy; rect_pt[3] += dy;
+    if row_h >= 0.0 { rect_pt[3] = rect_pt[1] + row_h; }
+    let (nw, nh) = geom.size(n);
+    for (axis, target) in [nw, nh].into_iter().enumerate() {
+        let target = snap_scale.grid(target);
         if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
             rect_pt[axis + 2] = rect_pt[axis] + target;
         }
     }
-    let r_exact = rect_pt.map(|v| grid(v, s) * s);
-    (
-        rect_pt,
-        [
-            r_exact[0],
-            r_exact[1],
-            r_exact[2].max(r_exact[0]),
-            r_exact[3].max(r_exact[1]),
-        ],
-    )
+    let q = snap_scale.q();
+    let can_skip = skip_snapped_grid && q > 0.0 && q <= GRID_IDEMPOTENT_SCALE_Q_MAX;
+    let r_exact: [f32; 4] = core::array::from_fn(|k| {
+        let v = rect_pt[k];
+        let g = if can_skip && v.to_bits() == snapped_edges[k].to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT { v } else { snap_scale.grid(v) };
+        g * s
+    });
+    (rect_pt, [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])])
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[doc(hidden)] pub fn offscreen_node_rect_px(p: &rune_motion::Presented, n: &Node, geom: types::NodeGeom<'_>, dx: f32, dy: f32, row_h: f32, s: f32) -> ([f32; 4], [f32; 4]) {
+    offscreen_edges_rect_px(p.rect, [f32::NAN; 4], n, geom, dx, dy, row_h, rune_motion::snap::SnapScale::new(s), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,44 +166,26 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_skip_offscreen_subtree(
-        &mut self,
-        i: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        pcold_buf: Option<&InhCold>,
-        parent_cold: u32,
-        parent_clip_id: u16,
-        vp: [f32; 4],
-        s: f32,
-        tree_order: bool,
+        &mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32,
+        origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16,
+        vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool,
     ) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        if !k.recording
-            || !k.on
-            || k.in_lifted
-            || pcold_buf.is_some()
-            || !k.recs[i].keep()
+        if !k.recording || !k.on || k.in_lifted || pcold_buf.is_some() || !k.recs[i].keep()
             || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(i))
             || self.paint.spatial.active_rigid_sid().is_some()
-        {
-            return None;
-        }
-        self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)
+        { return None; }
+        self.try_skip_offscreen_subtree_active(i, p0, raw_blur, origins, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, snap_scale, tree_order)
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_skip_offscreen_subtree_active(
-        &mut self,
-        i: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        pcold_buf: Option<&InhCold>,
-        parent_cold: u32,
-        parent_clip_id: u16,
-        vp: [f32; 4],
-        s: f32,
-        tree_order: bool,
+        &mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32,
+        origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16,
+        vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool,
     ) -> Option<usize> {
         let (k, n_nodes, pcold) = (
             self.paint.keep.or_init(),
@@ -286,7 +268,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             vis_clip[3].min(active_vp[3]),
         ];
         let (has_active, mut cached) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16]);
-        let mut origins = pose::PresentedOriginStack::new();
+        let (skip_grid, saved_len) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len());
         for d in 0..len {
             let (j, n) = (i + d, &nodes[i + d]);
             let row_h = self.paint.row_h_at(j);
@@ -323,84 +305,64 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || self.paint.row_mask_at(j) >= 0.0
                 || self.virtual_child_sub_err(j) != 0.0
                 || self.virtual_growth_origin(j) != 0.0
-            {
-                return None;
-            }
-            let p = origins.get(&self.scene, j, n.id, n.parent(), j + 1 < end && nodes[j + 1].parent() == Some(j))?;
-            if (row_h >= 0.0 && row_h.to_bits() != p.rect.h.to_bits())
-                || p.opacity != 1.0
-                || p.blur != 0.0
-                || !p.mask.is_none()
-                || p.transform.rotate != 0.0
-                || p.transform.scale.x != 1.0
-                || p.phase != rune_motion::Phase::Present
-                || store
-                    .get(n.id, prop::OFFSET)
-                    .is_some_and(|o| o.x != 0.0 || o.y != 0.0)
-                || store
-                    .get(n.id, P_BRIGHTNESS)
-                    .is_some_and(|b| (b - 1.0).abs() > 1e-6)
-                || store
-                    .get(n.id, P_ROTATE_X)
-                    .is_some_and(|v| v.is_finite() && v != 0.0)
-                || store
-                    .get(n.id, P_ROTATE_Y)
-                    .is_some_and(|v| v.is_finite() && v != 0.0)
-                || (has_active
-                    && (store.is_animating(n.id, prop::PRESENCE)
-                        || store.is_animating(n.id, prop::SCALE)
-                        || store.is_animating(n.id, prop::OFFSET)))
-            {
-                return None;
-            }
-            let (rect_pt, sr) = offscreen_node_rect_px(&p, n, self.geom(), pinh.dx, pinh.dy, row_h, s);
+            { origins.truncate(saved_len); return None; }
+            let (p_rect, snapped_edges) = if d == 0 {
+                if raw_blur != 0.0 || p0.opacity != 1.0 || !p0.mask.is_none()
+                    || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0
+                    || p0.phase != rune_motion::Phase::Present
+                { origins.truncate(saved_len); return None; }
+                if len > 1 && !origins.top_is(i) { origins.warm_offscreen(&self.scene, i, n.id, n.parent(), saved_len); }
+                (p0.rect, [p0.rect.x, p0.rect.y, f32::NAN, f32::NAN])
+            } else {
+                let push = j + 1 < end && nodes[j + 1].parent() == Some(j);
+                let Some(e) = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len) else {
+                    origins.truncate(saved_len); return None;
+                };
+                (rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e)
+            };
+            if (row_h >= 0.0 && row_h.to_bits() != p_rect.h.to_bits())
+                || store.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+                || store.get(n.id, P_BRIGHTNESS).is_some_and(|b| (b - 1.0).abs() > 1e-6)
+                || store.get(n.id, P_ROTATE_X).is_some_and(|v| v.is_finite() && v != 0.0)
+                || store.get(n.id, P_ROTATE_Y).is_some_and(|v| v.is_finite() && v != 0.0)
+                || (has_active && (store.is_animating(n.id, prop::PRESENCE) || store.is_animating(n.id, prop::SCALE) || store.is_animating(n.id, prop::OFFSET)))
+            { origins.truncate(saved_len); return None; }
+            let (rect_pt, sr) = offscreen_edges_rect_px(p_rect, snapped_edges, n, self.geom(), pinh.dx, pinh.dy, row_h, snap_scale, skip_grid);
             if !sr.iter().all(|v| v.is_finite())
-                || !(sr[2] < eff_clip[0] - 2.0
-                    || sr[0] > eff_clip[2] + 2.0
-                    || sr[3] < eff_clip[1] - 2.0
-                    || sr[1] > eff_clip[3] + 2.0)
-            {
-                return None;
-            }
-            if d < cached.len() {
-                cached[d] = [rect_pt, sr];
-            }
+                || !(sr[2] < eff_clip[0] - 2.0 || sr[0] > eff_clip[2] + 2.0 || sr[3] < eff_clip[1] - 2.0 || sr[1] > eff_clip[3] + 2.0)
+            { origins.truncate(saved_len); return None; }
+            if d < cached.len() { cached[d] = [rect_pt, sr]; }
         }
         let capture_slot = if capturing_retained {
             let (keep_ok, slot) = self.retained_keep_open_state(i, true);
-            if !keep_ok || slot == 0 {
-                return None;
-            }
+            if !keep_ok || slot == 0 { origins.truncate(saved_len); return None; }
             slot
-        } else {
-            0
-        };
+        } else { 0 };
         let (inst_pos, inh_i, inh_base_i, origin) = (
             self.instances.len() as u32,
             self.paint.keep.or_init().recs[i].inh,
             self.paint.keep.or_init().shift[i].inh_base,
             [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]],
         );
-        self.paint.keep.or_insert().open.pop();
-        self.paint.keep.or_insert().open_starts.pop();
-        if len > cached.len() { origins.clear(); }
+        let origin_id = {
+            let k = self.paint.keep.or_insert();
+            k.open.pop();
+            k.open_starts.pop();
+            shift::intern_shift_origin(&mut k.shift_origins, origin)
+        };
+        if len > cached.len() { origins.truncate(saved_len); }
         for d in 0..len {
             let (j, n) = (i + d, self.tree.node(i + d));
             let push = j + 1 < end && self.tree.node(j + 1).parent() == Some(j);
             let (rect_pt, sr) = if d < cached.len() {
-                if len > cached.len() && push { origins.warm(&self.scene, j, n.id, n.parent()); }
+                if len > cached.len() && push && (d > 0 || !origins.top_is(j)) {
+                    origins.warm_offscreen(&self.scene, j, n.id, n.parent(), saved_len);
+                }
                 (cached[d][0], cached[d][1])
             } else {
                 let row_h = self.paint.row_h_at(j);
-                offscreen_node_rect_px(
-                    &origins.get(&self.scene, j, n.id, n.parent(), push).unwrap(),
-                    n,
-                    self.tree.geom(&self.commit.layout),
-                    pinh.dx,
-                    pinh.dy,
-                    row_h,
-                    s,
-                )
+                let e = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len).unwrap();
+                offscreen_edges_rect_px(rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e, n, self.tree.geom(&self.commit.layout), pinh.dx, pinh.dy, row_h, snap_scale, skip_grid)
             };
             self.paint.drawn[j] = [
                 sr[0] / s,
@@ -441,7 +403,6 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 && !self.scene.store().is_node_animating(n.id)
                 && !(n.vis.tracks_press() && self.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             let k = self.paint.keep.or_insert();
-            let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
             k.recs[j] = PaintRec {
                 id: n.id,
                 own: k.own_at[j],
@@ -480,6 +441,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         k.hi = k.hi.max(end);
         #[cfg(any(test, feature = "test-helpers"))]
         note_offscreen_subtree_skip_range(i, end);
+        origins.truncate(saved_len);
         Some(len)
     }
 
@@ -762,8 +724,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintKeepLayoutShiftOffscreenCoreExt {
-    fn try_skip_offscreen_subtree(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree_active(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32, origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree_active(&mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32, origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, i: usize, node_parent: Option<usize>, vp: [f32; 4], tree_order: bool) -> Option<usize>;
 }
 

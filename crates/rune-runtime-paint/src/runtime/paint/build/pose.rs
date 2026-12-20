@@ -45,17 +45,70 @@ impl PresentedOriginStack {
         Self { entries: [(0, NodeId(0), [0.0; 2], 0); 64], len: 0 }
     }
 
+    const INTENT_MASK: u32 = 0xff;
+    const RIGID_STATE_KNOWN: u32 = 1 << 8;
+    const RIGID_ANC_MOVING: u32 = 1 << 9;
+
+    /// Current number of cached ancestor entries on the stack.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the stack currently holds no cached ancestor entries.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Drops all cached ancestor entries before starting a fresh walk or pass.
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
+    /// Restores the stack length to `len` without disturbing entries below `len`.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        if self.len > len {
+            self.len = len;
+        }
+    }
+
+    /// Whether `i` is the top cached ancestor entry on the stack.
+    #[inline]
+    pub const fn top_is(&self, i: usize) -> bool {
+        self.len > 0 && self.entries[self.len - 1].0 == i
+    }
+
     /// Replaces the stack with a single pre-resolved root entry.
     #[inline]
     pub fn seed(&mut self, i: usize, node_id: NodeId, origin: [f64; 2], child_intent: u32) {
-        self.entries[0] = (i, node_id, origin, child_intent);
+        self.entries[0] = (i, node_id, origin, child_intent & Self::INTENT_MASK);
         self.len = 1;
+    }
+
+    #[inline(always)]
+    fn unwind_parent(&mut self, node_parent: Option<usize>, floor: usize) -> (Option<NodeId>, [f64; 2], u32) {
+        match node_parent {
+            None => {
+                if self.len > floor {
+                    self.len = floor;
+                }
+                (None, [0.0; 2], 0)
+            }
+            Some(pr) => {
+                while self.len > floor && self.entries[self.len - 1].0 != pr {
+                    self.len -= 1;
+                }
+                if self.len > 0 && self.entries[self.len - 1].0 == pr {
+                    let (_, pr_id, pr_origin, pr_intent) = self.entries[self.len - 1];
+                    (Some(pr_id), pr_origin, pr_intent)
+                } else {
+                    (None, [0.0; 2], 0)
+                }
+            }
+        }
     }
 
     /// Resolves `node_id` (at tree index `i` with UI parent `node_parent`) using the closest
@@ -70,30 +123,76 @@ impl PresentedOriginStack {
         node_parent: Option<usize>,
         push_for_children: bool,
     ) -> Option<rune_motion::Presented> {
-        let (parent_id, parent_origin, parent_intent) = match node_parent {
-            None => {
-                self.len = 0;
-                (None, [0.0; 2], 0)
-            }
-            Some(pr) => {
-                while self.len > 0 && self.entries[self.len - 1].0 != pr {
-                    self.len -= 1;
-                }
-                if self.len > 0 {
-                    let (_, pr_id, pr_origin, pr_intent) = self.entries[self.len - 1];
-                    (Some(pr_id), pr_origin, pr_intent)
-                } else {
-                    (None, [0.0; 2], 0)
-                }
-            }
-        };
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let (p, origin, child_intent) =
-            scene.presented_with_parent_origin(node_id, parent_id, parent_origin, parent_intent)?;
+            scene.presented_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+        debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
             self.len += 1;
         }
         Some(p)
+    }
+
+    /// Compact offscreen-skip pose lookup (raw snapped edges `[l, t, r, b]`), keeping entries
+    /// below `floor` untouched so callers can [`Self::truncate`] back to warm outer ancestors.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub fn get_offscreen(
+        &mut self,
+        scene: &Scene,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        push_for_children: bool,
+        floor: usize,
+    ) -> Option<[f32; 4]> {
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, floor);
+        let (edges, origin, child_intent) =
+            scene.offscreen_rect_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+        debug_assert!(child_intent <= Self::INTENT_MASK);
+        if push_for_children && self.len < self.entries.len() {
+            self.entries[self.len] = (i, node_id, origin, child_intent);
+            self.len += 1;
+        }
+        Some(edges)
+    }
+
+    /// Resolves and pushes `node_id` via [`Self::get_offscreen`] without popping below `floor`.
+    #[inline]
+    pub fn warm_offscreen(&mut self, scene: &Scene, i: usize, node_id: NodeId, node_parent: Option<usize>, floor: usize) {
+        let _e = self.get_offscreen(scene, i, node_id, node_parent, true, floor);
+    }
+
+    /// Compact `RigidTranslate` pose lookup tracking nearest active ancestor motion so stationary
+    /// resting subtrees skip `Scene::rest` root-walks.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub fn get_rigid(
+        &mut self,
+        scene: &Scene,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        push_for_children: bool,
+    ) -> Option<rune_motion::RigidChildPose> {
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
+        let parent_anc_moving =
+            (raw_intent & Self::RIGID_STATE_KNOWN) == 0 || (raw_intent & Self::RIGID_ANC_MOVING) != 0;
+        let (pose, origin, child_intent, anc_moving) = scene.rigid_child_pose_with_parent_origin(
+            node_id,
+            parent_id,
+            parent_origin,
+            raw_intent & Self::INTENT_MASK,
+            parent_anc_moving,
+        )?;
+        debug_assert!(child_intent <= Self::INTENT_MASK);
+        if push_for_children && self.len < self.entries.len() {
+            let packed = (child_intent & Self::INTENT_MASK)
+                | Self::RIGID_STATE_KNOWN
+                | if anc_moving { Self::RIGID_ANC_MOVING } else { 0 };
+            self.entries[self.len] = (i, node_id, origin, packed);
+            self.len += 1;
+        }
+        Some(pose)
     }
 
     /// Resolves and pushes `node_id` for subsequent child lookups without returning [`rune_motion::Presented`].

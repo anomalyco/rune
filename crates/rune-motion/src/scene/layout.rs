@@ -244,7 +244,7 @@ impl Scene {
             let i = slot as usize;
             let n = &self.nodes[i];
             if !n.is_alive() || !n.last.is_presented() { continue; }
-            let shown_rect = snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h), self.presented_scale);
+            let shown_rect = self.presented_snap.snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h));
             let w = self.world_dual(i);
             let o = self.origin_dual(i);
             let ideal = [o[0].x, o[1].x, o[0].x + w[2].x - w[0].x, o[1].x + w[3].x - w[1].x];

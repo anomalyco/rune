@@ -923,3 +923,71 @@ fn sibling_bulk_copy_respects_tree_order_paint_order_and_unsorted_dot_cycles() {
     assert_eq!(absorbed, 11, "expected all 11 normal sibling rows absorbed");
     assert_triple_parity(&rts, "tree-order-unsorted-dot-cycles");
 }
+
+#[test]
+fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
+    use rune_motion::snap::SnapScale;
+    use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
+    use super::layout_shift::offscreen::{offscreen_edges_rect_px, offscreen_node_rect_px};
+
+    let s = 1.052_083_4_f32;
+    let mut rt = Runtime::new((), |_, _| {
+        col().key("root").size(200.0, 200.0)
+            .child(el().key("vis").size(200.0, 260.0).shrink_by(0.0))
+            .child(col().key("off").size(100.0, 40.0).shrink_by(0.0)
+                .child(col().key("ok-child").size(40.0, 10.0).child(el().key("ok-grand").size(10.0, 5.0)))
+                .child(el().key("bad-child").size(40.0, 10.0).opacity(0.5)))
+    }, (200.0, 200.0), Env::new(true, s));
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let (root_i, off_i, grand_i) = (key_idx(&rt, "root"), key_idx(&rt, "off"), key_idx(&rt, "ok-grand"));
+    let core = rt.core_mut();
+    let (root_id, off_id, grand_id) = (core.tree.node(root_i).id, core.tree.node(off_i).id, core.tree.node(grand_i).id);
+    let p0 = core.scene.presented(off_id).expect("off presented");
+    assert!(p0.rect.y >= 250.0);
+    let n_nodes = core.tree.nodes.len();
+    {
+        let k = core.paint.keep.or_insert();
+        (k.recording, k.on, k.in_lifted) = (true, true, false);
+        k.recs[off_i].set_keep(true);
+        let end = k.end[off_i] as usize;
+        assert_eq!(end, off_i + 4);
+        if k.scan_flags.len() < n_nodes { k.scan_flags.resize(n_nodes, SCAN_KEEP); }
+        for f in &mut k.scan_flags[off_i..end] { *f |= SCAN_KEEP; }
+    }
+    let (pinh, snap, vp) = (core.paint.inh_scratch[root_i], SnapScale::new(s), [0.0, 0.0, 200.0 * s, 200.0 * s]);
+    let pinh_clips = core.paint.inh_clips_of(&pinh);
+    let mut origins = PresentedOriginStack::new();
+    origins.seed(root_i, root_id, [11.0, 22.0], 0);
+    assert!(origins.get(&core.scene, off_i, off_id, Some(root_i), true).is_some());
+    for raw_blur in [0.0_f32, 2.0] {
+        assert!(core.try_skip_offscreen_subtree(off_i, &p0, raw_blur, &mut origins, &pinh, pinh_clips, None, pinh.cold, pinh.clip_id, vp, s, snap, false).is_none());
+        assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
+    }
+    assert!(origins.get_offscreen(&core.scene, grand_i, grand_id, Some(999), false, 2).is_some());
+    assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
+    origins.truncate(1);
+    assert_eq!((origins.len(), origins.top_is(root_i)), (1, true));
+
+    // Bit-exact `offscreen_edges_rect_px` fast path vs `offscreen_node_rect_px` (incl. ULP & 2^22).
+    let (n, geom) = (core.tree.node(off_i), core.geom());
+    for sc in [1.0_f32, 1.052_083_4, 1.25, 2.0] {
+        let ss = SnapScale::new(sc);
+        let hi_x = 8_380_080.0_f32 / ss.q();
+        for &(x, y, w, h, dx, dy, rh) in &[
+            (-0.0, -0.0, 100.0, 40.0, 0.0, 0.0, -1.0),
+            (12.0 * 0.37, 1.0, 123.45, 40.0, 0.0, 0.0, -1.0),
+            (hi_x, -hi_x, 100.0, 40.0, 0.0, 0.0, -1.0),
+            (f32::NAN, 5.0, 100.0, 40.0, 0.0, 0.0, -1.0),
+            (10.25, 20.5, 100.0, 40.0, 1.5, -0.5, 32.0),
+        ] {
+            let raw = ss.snap_edges_raw([x, y, x + w, y + h]);
+            let mut p = p0;
+            p.rect = rune_motion::Rect::from_edges(raw[0], raw[1], raw[2], raw[3]);
+            let (rr, rsr) = offscreen_node_rect_px(&p, n, geom, dx, dy, rh, sc);
+            let (fr, fsr) = offscreen_edges_rect_px(p.rect, raw, n, geom, dx, dy, rh, ss, true);
+            assert_eq!(fr.map(f32::to_bits), rr.map(f32::to_bits), "sc={sc} x={x}");
+            assert_eq!(fsr.map(f32::to_bits), rsr.map(f32::to_bits), "sc={sc} x={x}");
+        }
+    }
+}

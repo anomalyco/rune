@@ -57,6 +57,12 @@ impl SnapScale {
         self.scale
     }
 
+    /// Returns the cached `64.0 * scale` factor, or `0.0` when snapping is disabled.
+    #[inline]
+    pub const fn q(self) -> f32 {
+        self.q
+    }
+
     /// Whether this scale uses exact power-of-two reciprocal multiplication instead of `/ q`.
     #[inline]
     pub const fn is_pow2(self) -> bool {
@@ -103,34 +109,41 @@ impl SnapScale {
         }
     }
 
-    /// Snaps edges `[left, top, right, bottom]` and derives the rectangle (bit-identical to
-    /// [`snap_edges`]).
+    /// Snaps raw edges `[left, top, right, bottom]` to the 1/64 px grid without deriving width/height.
     #[inline]
-    pub fn snap_edges(self, e: [f32; 4]) -> Rect {
+    pub fn snap_edges_raw(self, e: [f32; 4]) -> [f32; 4] {
         if self.inv_q_pow2 != 0.0 {
             let (q, inv) = (self.q, self.inv_q_pow2);
-            Rect::from_edges(
+            [
                 Self::grid_pow2(e[0], q, inv),
                 Self::grid_pow2(e[1], q, inv),
                 Self::grid_pow2(e[2], q, inv),
                 Self::grid_pow2(e[3], q, inv),
-            )
+            ]
         } else if self.q != 0.0 {
             let q = self.q;
-            Rect::from_edges(
+            [
                 Self::grid_div(e[0], q),
                 Self::grid_div(e[1], q),
                 Self::grid_div(e[2], q),
                 Self::grid_div(e[3], q),
-            )
+            ]
         } else {
-            Rect::from_edges(
+            [
                 if e[0].is_finite() { e[0] } else { 0.0 },
                 if e[1].is_finite() { e[1] } else { 0.0 },
                 if e[2].is_finite() { e[2] } else { 0.0 },
                 if e[3].is_finite() { e[3] } else { 0.0 },
-            )
+            ]
         }
+    }
+
+    /// Snaps edges `[left, top, right, bottom]` and derives the rectangle (bit-identical to
+    /// [`snap_edges`]).
+    #[inline]
+    pub fn snap_edges(self, e: [f32; 4]) -> Rect {
+        let s = self.snap_edges_raw(e);
+        Rect::from_edges(s[0], s[1], s[2], s[3])
     }
 
     /// Snaps a rectangle's four edges to the 1/64 px grid and derives its size from them.
@@ -273,6 +286,35 @@ mod tests {
                 e.edges().map(f32::to_bits),
                 "edges scale={s:?}"
             );
+            let raw = snap.snap_edges_raw([0.3, -0.0, 200.3, f32::NAN]);
+            assert_eq!(
+                Rect::from_edges(raw[0], raw[1], raw[2], raw[3]).edges().map(f32::to_bits),
+                r.edges().map(f32::to_bits),
+                "raw edges scale={s:?}"
+            );
         }
+    }
+
+    #[test]
+    fn grid_idempotent_below_2_pow_22_and_drifts_above() {
+        for s in [1.0_f32, 1.052_083_4, 1.25, 1.5, 1.75, 2.0] {
+            let snap = SnapScale::new(s);
+            let q = snap.q();
+            assert!(q > 0.0 && q <= 1.0e30);
+            for (lo, hi) in [(0_i32, 4_096), (4_190_000, 4_194_304)] {
+                for k in lo..hi {
+                    for sign in [1_i32, -1] {
+                        let e = (k * sign) as f32 / q;
+                        if (e * q).abs() < 4_194_304.0 {
+                            assert_eq!(snap.grid(e).to_bits(), e.to_bits(), "s={s} k={}", k * sign);
+                        }
+                    }
+                }
+            }
+        }
+        // In [2^22, 2^23), ulp(k) == 0.5 so round-half-away-from-zero can drift by 1 quantum.
+        let snap = SnapScale::new(1.052_083_4);
+        let e = 8_380_080.0_f32 / snap.q();
+        assert_ne!(snap.grid(e).to_bits(), e.to_bits());
     }
 }

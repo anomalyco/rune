@@ -461,6 +461,9 @@ impl AnimationStore {
         if self.active.is_empty() {
             return false;
         }
+        if self.active.len() <= 4 {
+            return self.active.iter().any(|&t| self.t_meta[t as usize].node == node);
+        }
         let mut t = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         while t != NONE {
             if self.t_slot[t as usize] != NONE {

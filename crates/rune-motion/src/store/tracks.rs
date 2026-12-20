@@ -182,29 +182,40 @@ impl AnimationStore {
     /// `0.0` and `NaN` bit patterns) and is invariant to track insertion order.
     #[inline]
     pub fn node_tracks_fingerprint(&self, node: NodeId) -> (u32, u64) {
-        self.node_tracks_fingerprint_inner(node, None)
+        self.node_tracks_fingerprint_inner(node, None).1
     }
 
     /// Like [`Self::node_tracks_fingerprint`], skipping live tracks matching `skip_prop`.
     #[inline]
     #[doc(hidden)]
     pub fn node_tracks_fingerprint_except(&self, node: NodeId, skip_prop: PropId) -> (u32, u64) {
+        self.node_tracks_fingerprint_inner(node, Some(skip_prop)).1
+    }
+
+    /// Returns `(is_animating, fingerprint)` for `node` in at most one `node_head` probe.
+    /// `skip_prop` is omitted from `fingerprint` while still counting toward `is_animating`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn node_animating_and_fingerprint_except(&self, node: NodeId, skip_prop: PropId) -> (bool, (u32, u64)) {
         self.node_tracks_fingerprint_inner(node, Some(skip_prop))
     }
 
     #[inline]
-    fn node_tracks_fingerprint_inner(&self, node: NodeId, skip_prop: Option<PropId>) -> (u32, u64) {
+    fn node_tracks_fingerprint_inner(&self, node: NodeId, skip_prop: Option<PropId>) -> (bool, (u32, u64)) {
         if self.node_head.is_empty() {
-            return (0, 0);
+            return (false, (0, 0));
         }
         let Some(&head) = self.node_head.get(&node.0) else {
-            return (0, 0);
+            return (false, (0, 0));
         };
-        let (mut count, mut acc) = (0_u32, 0_u64);
+        let (mut animating, mut count, mut acc) = (false, 0_u32, 0_u64);
         let mut t = head;
         while t != super::NONE {
             let idx = t as usize;
             let meta = self.t_meta[idx];
+            if self.t_slot[idx] != super::NONE {
+                animating = true;
+            }
             if meta.is_alive() && skip_prop != Some(meta.prop) {
                 let l0 = self.t_lane0[idx] as usize;
                 let n = self.t_n[idx] as usize;
@@ -223,7 +234,7 @@ impl AnimationStore {
             }
             t = meta.node_next;
         }
-        (count, acc)
+        (animating, (count, acc))
     }
 
     /// Visits every live `(prop, track_id)` currently linked to `node`.

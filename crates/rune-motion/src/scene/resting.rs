@@ -16,6 +16,8 @@ mod present;
 mod promote;
 mod query;
 
+pub(super) use query::RigidChildPose;
+
 use std::collections::VecDeque;
 
 use super::*;
@@ -368,6 +370,7 @@ pub(super) struct RestingPose {
     pub(super) rest_x64: f64,
     pub(super) rest_y64: f64,
     pub(super) moving: bool,
+    pub(super) anc_moving: bool,
     pub(super) anc_parent_intent: u32,
 }
 
