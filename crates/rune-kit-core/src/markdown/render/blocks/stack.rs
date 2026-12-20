@@ -39,40 +39,14 @@ pub(super) fn item_counts(item: &[Block], ipre: Option<&memo::PreItem>) -> (usiz
     (src_n, diff_n, task_n)
 }
 
-/// Yields the first child of a block or list container while advertising the remaining child count
-/// in `size_hint` so [`El::extend_children`] pulls a right-sized recycled `Vec<El>` from `EL_POOL`
-/// (or reserves `remaining_hint` once on a pool miss) instead of bypassing pooling. Safe without
-/// `TrustedLen`; if `El` exposes a pooled `reserve_children` helper later, callers can drop this.
-struct SeedChild {
-    first: Option<El>,
-    remaining_hint: usize,
-}
-
-impl Iterator for SeedChild {
-    type Item = El;
-
-    #[inline]
-    fn next(&mut self) -> Option<El> {
-        let item = self.first.take()?;
-        self.remaining_hint = self.remaining_hint.saturating_sub(1);
-        Some(item)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining_hint, None)
-    }
-}
-
-/// Appends `child` to `parent` in place, seeding capacity for `remaining` children (including
+/// Appends `child` to `parent` in place, reserving capacity for `remaining` children (including
 /// `child`) through `EL_POOL` when `parent` still holds an unallocated empty `children` buffer.
 #[inline]
 fn push_child_hinted(parent: &mut El, child: El, remaining: usize) {
     if parent.children.capacity() == 0 && remaining > 1 {
-        parent.extend_children(SeedChild { first: Some(child), remaining_hint: remaining });
-    } else {
-        parent.push_child(child);
+        parent.reserve_children_pooled(remaining);
     }
+    parent.push_child(child);
 }
 
 fn finish_block_el(
@@ -657,6 +631,7 @@ impl Renderer<'_> {
 mod tests {
     use std::borrow::Cow;
 
+    use rune::el::ElFlags;
     use rune::{col, el};
 
     use crate::markdown::{Markdown, MarkdownStyle};
@@ -681,8 +656,12 @@ mod tests {
             let mut first_ptr = 0usize;
             for i in 0..12 {
                 let key = format!("k{i}");
-                let child = if i == 0 { el().key(key.clone()).inert() } else { el().key(key.clone()) };
-                let base_child = if i == 0 { el().key(key).inert() } else { el().key(key) };
+                let mut child = el().key(key.clone());
+                let mut base_child = el().key(key);
+                if i == 0 {
+                    child.flags.set(ElFlags::HAS_PORTAL, true);
+                    base_child.flags.set(ElFlags::HAS_PORTAL, true);
+                }
                 push_child_hinted(&mut parent, child, 12 - i);
                 baseline = baseline.child(base_child);
                 if i == 0 {
@@ -693,6 +672,7 @@ mod tests {
                 }
             }
             assert_eq!(parent.children.len(), 12);
+            assert!(parent.flags.has(ElFlags::HAS_PORTAL));
             assert!(parent.flags == baseline.flags);
             for (i, c) in parent.children.iter().enumerate() {
                 assert_eq!(c.key_ref(), Some(format!("k{i}").as_str()));
@@ -713,7 +693,11 @@ mod tests {
             }
             drop(baseline);
 
-            // Single-child containers stay on `push_child` directly.
+            // Zero-capacity reservation is a no-op; single-child containers stay on `push_child`.
+            let mut empty = col().w_full();
+            empty.reserve_children_pooled(0);
+            assert_eq!(empty.children.capacity(), 0);
+
             let mut single = col().w_full();
             push_child_hinted(&mut single, el().key("only"), 1);
             assert_eq!(single.children.len(), 1);
