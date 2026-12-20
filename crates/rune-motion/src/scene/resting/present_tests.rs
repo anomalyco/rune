@@ -785,3 +785,31 @@ fn changed_snapshot_limit_bounds_out_preserves_ids_poses_and_trace_override() {
     capped4.shrink_to_live();
     assert_eq!(capped4.estimated_bytes(), after, "shrink_to_live idempotent");
 }
+
+#[test]
+fn set_changed_snapshot_limit_toggle_clears_or_keeps_changed_ids() {
+    let mut s = Scene::new();
+    for k in 1..=6u64 {
+        s.insert(NodeId(k), NodeSpec::new(Rect::new(0.0, (k as f32) * 10.0, 20.0, 8.0)), Mount::Initial);
+    }
+    s.set_changed_snapshot_limit(Some(2));
+    s.frame_at(0.0);
+    s.land_frame(NodeId(1), Rect::new(1.0, 10.0, 20.0, 8.0));
+    s.frame_at(1.0 / 60.0);
+    assert!(!s.changed_snapshots_truncated());
+    assert_eq!(s.changed_ids(), &[NodeId(1)]);
+    s.set_changed_snapshot_limit(None);
+    assert!(s.changed_ids().is_empty());
+
+    s.set_changed_snapshot_limit(Some(2));
+    for k in 1..=5u64 {
+        s.land_frame(NodeId(k), Rect::new(4.0, (k as f32) * 10.0, 20.0, 8.0));
+    }
+    s.frame_at(2.0 / 60.0);
+    assert!(s.changed_snapshots_truncated() && s.changed().len() == 2 && s.changed_ids().len() == 5);
+    s.set_changed_snapshot_limit(None);
+    s.land_frame(NodeId(6), Rect::new(4.0, 60.0, 20.0, 8.0));
+    s.present();
+    s.set_changed_snapshot_limit(Some(2));
+    assert_eq!(s.changed_ids(), &[NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+}

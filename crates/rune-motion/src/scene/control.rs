@@ -92,8 +92,11 @@ impl Scene {
     #[inline]
     #[doc(hidden)]
     pub fn set_changed_snapshot_limit(&mut self, limit: Option<usize>) {
-        if limit.is_some()
-            && self.changed_snapshot_limit.is_none()
+        if limit.is_none() {
+            if !self.changed_snapshots_truncated {
+                self.changed_ids.clear();
+            }
+        } else if self.changed_snapshot_limit.is_none()
             && !self.changed_snapshots_truncated
             && !self.out.is_empty()
         {
@@ -112,8 +115,8 @@ impl Scene {
     }
 
     /// Every [`NodeId`] emitted by [`Self::frame`] and any [`Self::present`] since, in emission
-    /// order. Populated only while [`Self::set_changed_snapshot_limit`] is `Some(...)`; empty
-    /// while unbounded (read [`Self::changed`] instead).
+    /// order. Populated while `changed_snapshot_limit` is `Some(_)` or while the current frame is
+    /// `changed_snapshots_truncated`; empty otherwise.
     #[inline]
     #[doc(hidden)]
     pub fn changed_ids(&self) -> &[NodeId] {
@@ -149,24 +152,29 @@ impl Scene {
                 }
             }
         } else {
+            if self.changed_snapshots_truncated {
+                self.changed_ids.reserve(additional);
+            }
             self.out.reserve(additional);
         }
     }
 
     #[inline]
     pub(super) fn push_changed_snapshot(&mut self, p: Presented) {
-        if let Some(limit) = self.changed_snapshot_limit {
+        if self.changed_snapshot_limit.is_some() || self.changed_snapshots_truncated {
             self.changed_ids.push(p.node);
-            if self.trace.is_none() {
-                if self.out.len() >= limit {
-                    self.changed_snapshots_truncated = true;
-                    return;
-                }
-                if self.out.len() == self.out.capacity() {
-                    let total = self.out.len() + 1;
-                    let target = total.saturating_mul(2).max(4).min(limit).max(total);
-                    self.out.reserve_exact(target - self.out.len());
-                }
+        }
+        if let Some(limit) = self.changed_snapshot_limit
+            && self.trace.is_none()
+        {
+            if self.out.len() >= limit {
+                self.changed_snapshots_truncated = true;
+                return;
+            }
+            if self.out.len() == self.out.capacity() {
+                let total = self.out.len() + 1;
+                let target = total.saturating_mul(2).max(4).min(limit).max(total);
+                self.out.reserve_exact(target - self.out.len());
             }
         }
         self.out.push(p);
@@ -184,7 +192,7 @@ impl Scene {
             return;
         }
         self.paint_changed.extend(self.late.iter().map(|p| p.node));
-        if self.changed_snapshot_limit.is_some() {
+        if self.changed_snapshot_limit.is_some() || self.changed_snapshots_truncated {
             self.changed_ids.extend(self.late.iter().map(|p| p.node));
         }
         if self.trace.is_none()
