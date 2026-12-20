@@ -280,21 +280,29 @@ impl core::hash::Hash for Device {
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
+    /// True only on hardware `VK_ERROR_DEVICE_LOST`, not after logical `destroy()` (unlike [`Self::is_lost`]).
+    #[inline] #[must_use] pub fn is_hardware_lost(&self) -> bool { self.0.is_hardware_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.0.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.0.adapter_info() }
+    /// Returns the loader `vkGetInstanceProcAddr` Rune used; valid only while this `Device` (and its `Instance`/`libvulkan`) stays alive.
+    #[must_use] pub fn raw_vk_get_instance_proc_addr(&self) -> vk::PFN_vkGetInstanceProcAddr { self.0.raw_vk_get_instance_proc_addr() }
     #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { self.0.raw_vk_instance() }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.0.raw_physical_device() }
     #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { self.0.raw_vk_device() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.0.graphics_queue_family() }
+    #[must_use] pub fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> { Some(self.0.raw_vk_get_instance_proc_addr()) }
     #[must_use] pub fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { Some(self.0.raw_vk_instance()) }
     #[must_use] pub fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { Some(self.0.raw_physical_device()) }
     #[must_use] pub fn try_raw_vk_device(&self) -> Option<&vk::Device> { Some(self.0.raw_vk_device()) }
     #[must_use] pub fn try_graphics_queue_family(&self) -> Option<u32> { Some(self.0.graphics_queue_family()) }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.0.instance_api_version() }
+    #[must_use] pub fn raw_vk_device_api_version(&self) -> u32 { self.0.raw_vk_device_api_version() }
+    #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.0.uses_timeline_semaphore() }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.0.has_queue_family_foreign() }
     #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.0.has_external_semaphore_fd() }
+    #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.0.has_external_fence_fd() }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.0.has_external_memory_dma_buf() }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.0.has_image_drm_format_modifier() }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.0.has_android_hardware_buffer() }

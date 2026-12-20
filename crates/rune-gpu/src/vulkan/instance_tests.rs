@@ -242,3 +242,24 @@ fn vulkan_supports_timestamp_query_requires_valid_bits_and_positive_finite_perio
     assert!(!vulkan_supports_timestamp_query(64, f32::INFINITY), "infinite period disables timestamps");
     assert!(!vulkan_supports_timestamp_query(64, f32::NEG_INFINITY), "neg-inf period disables timestamps");
 }
+
+#[test]
+fn collect_device_extensions_gates_external_fence_fd_on_vulkan_1_1_and_support() {
+    let v11_supported = collect_device_extensions_with(vk::API_VERSION_1_1, |ext| {
+        ext == vk::KHR_EXTERNAL_FENCE_FD_NAME || ext == vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME
+    });
+    assert!(v11_supported.contains(&vk::KHR_EXTERNAL_FENCE_FD_NAME));
+    assert!(v11_supported.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME));
+
+    let v11_unsupported = collect_device_extensions_with(vk::API_VERSION_1_1, |ext| {
+        ext == vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME
+    });
+    assert!(!v11_unsupported.contains(&vk::KHR_EXTERNAL_FENCE_FD_NAME));
+    assert!(v11_unsupported.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME));
+
+    let v10_advertised = collect_device_extensions_with(vk::API_VERSION_1_0, |ext| {
+        ext == vk::KHR_EXTERNAL_FENCE_FD_NAME || ext == vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME
+    });
+    assert!(!v10_advertised.contains(&vk::KHR_EXTERNAL_FENCE_FD_NAME));
+    assert!(!v10_advertised.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME));
+}

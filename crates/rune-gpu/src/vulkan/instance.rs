@@ -749,18 +749,18 @@ impl VulkanAdapter {
 mod tests;
 /// Collects optional device extensions while enforcing Vulkan extension dependency chains (P1-9).
 pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static CStr> {
+    collect_device_extensions_with(adapter.device_api_version, |ext| adapter.supports_extension(ext))
+}
+
+pub(crate) fn collect_device_extensions_with(dev_ver: u32, supports: impl Fn(&CStr) -> bool) -> Vec<&'static CStr> {
     let mut exts = Vec::new();
     let mut push_if = |ext: &'static CStr| {
-        if adapter.supports_extension(ext) && !exts.contains(&ext) {
-            exts.push(ext);
-        }
+        if supports(ext) && !exts.contains(&ext) { exts.push(ext); }
     };
-    let dev_ver = adapter.device_api_version;
-    let has_format_list = dev_ver >= vk::API_VERSION_1_2
-        || adapter.supports_extension(vk::KHR_IMAGE_FORMAT_LIST_NAME);
+    let has_format_list = dev_ver >= vk::API_VERSION_1_2 || supports(vk::KHR_IMAGE_FORMAT_LIST_NAME);
 
     push_if(vk::KHR_SWAPCHAIN_NAME);
-    if has_format_list && adapter.supports_extension(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME) {
+    if has_format_list && supports(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME) {
         if dev_ver < vk::API_VERSION_1_2 { push_if(vk::KHR_IMAGE_FORMAT_LIST_NAME); }
         push_if(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
     }
@@ -781,19 +781,18 @@ pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static
     if dev_ver >= vk::API_VERSION_1_1 {
         push_if(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME);
         push_if(vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME);
+        push_if(vk::KHR_EXTERNAL_FENCE_FD_NAME);
         // P1-9: `VK_EXT_external_memory_dma_buf` requires `VK_KHR_external_memory_fd`.
-        if adapter.supports_extension(vk::KHR_EXTERNAL_MEMORY_FD_NAME)
-            && adapter.supports_extension(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-        {
+        if supports(vk::KHR_EXTERNAL_MEMORY_FD_NAME) && supports(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME) {
             push_if(vk::KHR_EXTERNAL_MEMORY_FD_NAME);
             push_if(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME);
         }
         // P1-9: `VK_EXT_image_drm_format_modifier` requires `VK_KHR_image_format_list` pre-1.2.
-        if has_format_list && adapter.supports_extension(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME) {
+        if has_format_list && supports(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME) {
             if dev_ver < vk::API_VERSION_1_2 { push_if(vk::KHR_IMAGE_FORMAT_LIST_NAME); }
             push_if(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME);
         }
-        if adapter.supports_extension(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME) {
+        if supports(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME) {
             push_if(vk::ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME);
         }
     }
