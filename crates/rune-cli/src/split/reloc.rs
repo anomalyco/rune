@@ -580,26 +580,26 @@ fn parse_linking(
 }
 
 fn attach_reloc_entries<T>(
-    sec: &str,
-    target: &str,
-    entries: &[RelocationEntry],
-    start: Option<usize>,
-    items: &mut [T],
-    bounds: impl Fn(&T) -> Range<usize>,
-    push: impl Fn(&mut T, RelocationEntry, usize),
+    sec: &str, target: &str, entries: &[RelocationEntry], start: Option<usize>, items: &mut [T],
+    bounds: impl Fn(&T) -> Range<usize>, push: impl Fn(&mut T, RelocationEntry, usize),
 ) -> Result<(), CliError> {
     let Some(base) = start else {
         return entries.first().map_or(Ok(()), |e| Err(unmapped_reloc(sec, e, target)));
     };
+    // `items` are parsed sequentially from one Wasm section, so `bounds` are sorted and disjoint.
+    let mut cur = 0usize;
     for &entry in entries {
         let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
             error_fmt(format_args!("`{sec}` {:?} offset {} overflows section start {base}", entry.ty, entry.offset))
         })?;
-        let item = items.iter_mut().find(|it| bounds(it).contains(&file_off))
+        while cur < items.len() && bounds(&items[cur]).end <= file_off { cur += 1; }
+        if cur >= items.len() || file_off < bounds(&items[cur]).start {
+            cur = items.partition_point(|it| bounds(it).end <= file_off);
+        }
+        let item = items.get_mut(cur).filter(|it| bounds(it).contains(&file_off))
             .ok_or_else(|| unmapped_reloc(sec, &entry, target))?;
         let range = bounds(item);
-        let rel_off = file_off - range.start;
-        let extent = entry.ty.extent();
+        let (rel_off, extent) = (file_off - range.start, entry.ty.extent());
         if rel_off.checked_add(extent).is_none_or(|e| e > range.len()) {
             return Err(error_fmt(format_args!(
                 "`{sec}` {:?} at offset {} (width {extent}) exceeds {target} length {}",

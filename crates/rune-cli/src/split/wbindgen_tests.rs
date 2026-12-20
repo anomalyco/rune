@@ -8,10 +8,10 @@ use wasmparser::{
     WasmFeatures,
 };
 
-use crate::split::abi::{MAIN_IMPORT_MODULE, SPLIT_POINTS_SECTION};
+use crate::split::abi::{MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION};
 use crate::split::graph::{Owner, build_split_plan};
 use crate::split::names::{TRAMPOLINE_NAME_PREFIX, WRAPPER_NAME_PREFIX};
-use crate::split::plan::PlannedElemTarget;
+use crate::split::plan::{PlannedElemTarget, compact_export_name, unique_export_name};
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
@@ -414,10 +414,10 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
     let main = inspect_wasm(&out.files["main.wasm"]);
     assert_eq!(main.active_elem_slots, BTreeSet::from([3u32]));
 
-    // Separate `__rune_main___wbindgen_free` export alongside original `__wbindgen_free`.
+    // Separate compact bridge export alongside original `__wbindgen_free`.
     let free_orig = main.exports.get("__wbindgen_free").expect("orig __wbindgen_free");
-    let free_dedicated =
-        main.exports.get("__rune_main___wbindgen_free").expect("dedicated __wbindgen_free");
+    let free_bridge = compact_export_name("_m", "__wbindgen_free");
+    let free_dedicated = main.exports.get(&free_bridge).expect("dedicated __wbindgen_free");
     assert_eq!(free_orig, free_dedicated);
 
     // `__rune_host_2` is a defined forwarding wrapper thunk calling imported `__wbg_host_fn`.
@@ -461,7 +461,7 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
     let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
     assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_host_2".into())));
     assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_gen_5".into())));
-    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_main___wbindgen_free".into())));
+    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), free_bridge)));
     assert!(!alpha.imports.iter().any(|(_, n)| n == "__wbindgen_free"));
     assert!(!alpha.imports.iter().any(|(m, _)| m == "__wbindgen_placeholder__"));
     assert!(!alpha.imports.iter().any(|(_, n)| n.contains("describe")));
@@ -895,4 +895,94 @@ fn chunk_ref_func_emits_declarative_element_segment() {
     let out = split_wasm_bytes(&wasm, false).unwrap();
     let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
     assert_eq!(alpha.declared_elems, vec![vec![0, 1]]);
+}
+
+#[test]
+fn compact_bridge_exports_are_stable_omit_guards_and_handle_collisions() {
+    let m_name = compact_export_name("_m", "main_helper");
+    let s_name = compact_export_name("_s", "shared_util");
+    let g_name = compact_export_name("_g", "internal_tls_slot");
+    assert_eq!((m_name.as_str(), s_name.as_str(), g_name.as_str()), ("_mHsiBWzYr", "_s1cyzZlJG", "_gJoRe5eV0"));
+    for (prefix, name) in [("_m", &m_name), ("_s", &s_name), ("_g", &g_name)] {
+        assert!(name.len() == 10 && name.starts_with(prefix), "{name}");
+        assert!(name.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric), "{name}");
+    }
+    let mut used = BTreeSet::new();
+    assert_eq!(unique_export_name(&m_name, &mut used), m_name);
+    assert_eq!(unique_export_name(&m_name, &mut used), format!("{m_name}_1"));
+    assert_eq!(unique_export_name(&m_name, &mut used), format!("{m_name}_2"));
+
+    let build = |pad: u32, collide_main: bool, reverse_relocs: bool| -> Vec<u8> {
+        let n = 5 + pad;
+        let (entry, helper, shared, alpha, beta) = (pad, pad + 1, pad + 2, pad + 3, pad + 4);
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm); // ord 0: () -> ()
+        let mut funcs = vec![0u8; n as usize + 1];
+        funcs[0] = n as u8;
+        write_section(3, &funcs, &mut wasm); // ord 1
+        write_section(4, &[0x01, 0x70, 0x00, 0x04], &mut wasm); // ord 2
+        write_section(5, &[0x01, 0x00, 0x01], &mut wasm); // ord 3
+        let globs = [0x03, 0x7F, 0x01, 0x41, 0x00, 0x0B, 0x7F, 0x01, 0x41, 0x07, 0x0B, 0x7F, 0x00, 0x41, 0x10, 0x0B];
+        write_section(6, &globs, &mut wasm); // ord 4
+        let mut exp = vec![3 + u8::from(collide_main)];
+        for (name, kind, idx) in [("main_entry", 0x00u8, entry as u8), ("memory", 0x02, 0), ("__rune_split_guard_alpha_deadbeef", 0x03, 2)] {
+            write_str(name, &mut exp);
+            exp.extend_from_slice(&[kind, idx]);
+        }
+        if collide_main {
+            write_str(&m_name, &mut exp);
+            exp.extend_from_slice(&[0x00, entry as u8]);
+        }
+        write_section(7, &exp, &mut wasm); // ord 5
+        let (mut code, mut relocs) = (vec![n as u8], Vec::new());
+        let push_calls = |c: &mut Vec<u8>, r: &mut Vec<(u8, u32, u32, Option<i32>)>, pre: &[u8], tgts: &[u32]| {
+            let (mut b, mut lr) = (vec![0x00], Vec::new());
+            b.extend_from_slice(pre);
+            for &t in tgts {
+                b.push(0x10);
+                lr.push((0, b.len(), t, None));
+                b.extend_from_slice(&encode_uleb128_u32_padded5(t));
+            }
+            b.push(0x0B);
+            push_body(c, r, &b, &lr);
+        };
+        for _ in 0..pad { push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]); }
+        push_calls(&mut code, &mut relocs, &[], &[helper, alpha, beta]);
+        push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
+        push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
+        push_calls(&mut code, &mut relocs, &[0x23, 0x01, 0x1A], &[helper, shared]);
+        push_calls(&mut code, &mut relocs, &[], &[shared]);
+        write_section(10, &code, &mut wasm); // ord 6
+        let mut symtab = vec![n as u8];
+        for i in 0..pad { push_func_sym(&mut symtab, 0, i, Some("pad_fn")); }
+        for (i, name) in [(entry, "main_entry"), (helper, "main_helper"), (shared, "shared_util"), (alpha, "split_alpha"), (beta, "split_beta")] {
+            push_func_sym(&mut symtab, 0, i, Some(name));
+        }
+        push_linking(&mut wasm, &symtab);
+        if reverse_relocs { relocs.reverse(); }
+        write_custom_section("reloc.CODE", &encode_reloc_section(6, &relocs), &mut wasm);
+        write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\nsplit_beta\tbeta\n", &mut wasm);
+        write_custom_section("name", &encode_name_map_sub(0x07, &[(0, "__stack_pointer"), (1, "internal_tls_slot")]), &mut wasm);
+        wasm
+    };
+
+    for (pad, rev) in [(0, false), (1, true)] {
+        let out = split_wasm_bytes(&build(pad, false, rev), true).unwrap();
+        let main = inspect_wasm(&out.files["main.wasm"]);
+        let shared = inspect_wasm(&out.files[&out.manifest.shared.as_ref().unwrap().file]);
+        let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
+        assert!(main.exports.contains_key(&m_name) && main.exports.contains_key(&g_name));
+        assert!(main.exports.contains_key("__stack_pointer"));
+        assert!(!main.exports.contains_key("internal_tls_slot"));
+        assert!(!main.exports.contains_key("__rune_split_guard_alpha_deadbeef"));
+        assert!(main.func_names.values().any(|n| n == "main_helper"));
+        assert!(main.global_names.values().any(|n| n == "internal_tls_slot"));
+        assert!(shared.exports.contains_key(&s_name));
+        assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), m_name.clone())));
+        assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), g_name.clone())));
+        assert!(alpha.imports.contains(&(SHARED_IMPORT_MODULE.into(), s_name.clone())));
+    }
+    let collided = split_wasm_bytes(&build(0, true, false), false).unwrap();
+    let alpha_c = inspect_wasm(&collided.files[&collided.manifest.chunks[0].file]);
+    assert!(alpha_c.imports.contains(&(MAIN_IMPORT_MODULE.into(), format!("{m_name}_1"))));
 }

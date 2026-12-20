@@ -1037,14 +1037,35 @@ validate_dual_gpu_features() {
 # and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
 # once `wasm` is cleared.
 patch_wasm_bindgen_release() {
-    local js_path=$1 dts_path=$2
+    local js_path=$1 dts_path=$2 bg_dts_path=${3:-} strip_split=${4:-0}
     [[ -f $js_path ]] || return 0
-    python3 - "$js_path" "$dts_path" <<'PY'
+    python3 - "$js_path" "$dts_path" "$bg_dts_path" "$strip_split" <<'PY'
 import pathlib, re, sys
 
 js_path = pathlib.Path(sys.argv[1])
-dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+bg_dts_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+strip_split = len(sys.argv) > 4 and sys.argv[4] == "1"
 src = js_path.read_text(encoding="utf-8")
+
+INTERNAL_SPLIT_NAME = (
+    r"(?:_[msg][0-9A-Za-z]{8}(?:_[0-9]+)?"
+    r"|__rune_(?:main|shared|host|gen|split_guard)_[^\s:(;\"']+"
+    r"|__indirect_function_table"
+    r"|__stack_pointer)"
+)
+INTERNAL_SPLIT_DTS_LINE_RE = re.compile(
+    rf"^\s*(?:readonly\s+['\"]?{INTERNAL_SPLIT_NAME}['\"]?\s*[?:]"
+    rf"|export\s+(?:declare\s+)?(?:function|const|let|var)\s+{INTERNAL_SPLIT_NAME}\s*[(:<])"
+)
+
+
+def strip_internal_split_dts(text: str) -> str:
+    return "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if not INTERNAL_SPLIT_DTS_LINE_RE.match(line)
+    )
 
 RELEASE_VAR_RE = re.compile(
     r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
@@ -1173,12 +1194,20 @@ if "export function releaseInstance(" not in src:
     js_path.write_text(src, encoding="utf-8")
 
 if dts_path is not None and dts_path.is_file():
-    dts = dts_path.read_text(encoding="utf-8")
+    orig_dts = dts_path.read_text(encoding="utf-8")
+    dts = strip_internal_split_dts(orig_dts) if strip_split else orig_dts
     if "export function releaseInstance(" not in dts:
         if dts and not dts.endswith("\n"):
             dts += "\n"
         dts += "export function releaseInstance(): void;\n"
+    if dts != orig_dts:
         dts_path.write_text(dts, encoding="utf-8")
+
+if strip_split and bg_dts_path is not None and bg_dts_path.is_file():
+    orig_bg = bg_dts_path.read_text(encoding="utf-8")
+    bg = strip_internal_split_dts(orig_bg)
+    if bg != orig_bg:
+        bg_dts_path.write_text(bg, encoding="utf-8")
 PY
 }
 
@@ -2003,7 +2032,7 @@ PY
     local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
-    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" "$bindgen_dir/${out_name}_bg.wasm.d.ts" 1 || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if $run_esbuild; then
         minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     fi

@@ -4634,3 +4634,132 @@ test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSp
         a.destroy();
     }
 });
+
+test('--split strips internal split-bridge declarations from .d.ts and _bg.wasm.d.ts while preserving public exports and non-split builds', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const splitBranch = `if [[ "\${1:-}" == "run" ]]; then
+    while (($#)) && [[ "$1" != "split" ]]; do shift; done
+    shift
+    if [[ "\${1:-}" == "--finalize-manifest" ]]; then
+        exit 0
+    fi
+    out_dir=""
+    while (($#)); do
+        case "$1" in
+            --out-dir) out_dir="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    mkdir -p "$out_dir"
+    printf '\\0asm\\1\\0\\0\\0' > "$out_dir/main.wasm"
+    cat > "$out_dir/split-manifest.json" <<'MANIFEST'
+{
+  "build_id": "0123456789abcdef",
+  "main": { "file": "main.wasm", "hash": "0000000000000000000000000000000000000000000000000000000000000000", "raw_bytes": 8, "brotli_bytes": null },
+  "shared": null,
+  "chunks": []
+}
+MANIFEST
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then`;
+        writeFileSync(
+            cargoPath,
+            origCargo.replace('if [[ "${1:-}" == "build" ]]; then', splitBranch),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'let wasm;\nexport default async function init() { return wasm; }\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+cat <<'DTS' > "$out_dir/\${out_name}.d.ts"
+export interface InitOutput {
+  readonly memory: WebAssembly.Memory;
+  readonly __indirect_function_table: WebAssembly.Table;
+  readonly __stack_pointer: WebAssembly.Global;
+  readonly _m0A1b2C3d: (a: number) => number;
+  readonly _m0A1b2C3d_1: () => void;
+  readonly _s9Z8y7X6w: () => void;
+  readonly _g1a2B3c4D: WebAssembly.Global;
+  readonly __rune_main_legacy: () => void;
+  readonly "__rune_main_core::ptr": () => void;
+  readonly __rune_shared_legacy: () => void;
+  readonly __rune_host_0: () => void;
+  readonly __rune_gen_5: () => void;
+  readonly __rune_split_guard_alpha_deadbeef: WebAssembly.Global;
+  readonly start: () => void;
+  readonly _myHelper: () => void;
+  readonly _myLongUserExport: () => void;
+}
+export default function init(): Promise<InitOutput>;
+DTS
+cat <<'BGDTS' > "$out_dir/\${out_name}_bg.wasm.d.ts"
+export const memory: WebAssembly.Memory;
+export const __indirect_function_table: WebAssembly.Table;
+export const __stack_pointer: WebAssembly.Global;
+export function _m0A1b2C3d(a: number): number;
+export function _m0A1b2C3d_1(): void;
+export const _g1a2B3c4D: WebAssembly.Global;
+export function __rune_host_0(): void;
+export function __rune_gen_5(): void;
+export function __rune_main_fn_4(): void;
+export function start(): void;
+export function _myHelper(): void;
+export function _myLongUserExport(): void;
+BGDTS
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+        const bgDts = readFileSync(join(ws.out, 'app_bg.wasm.d.ts'), 'utf8');
+        for (const forbidden of [
+            '_m0A1b2C3d', '_s9Z8y7X6w', '_g1a2B3c4D',
+            '__rune_main_', '__rune_shared_', '__rune_host_', '__rune_gen_', '__rune_split_guard_',
+            '__indirect_function_table', '__stack_pointer',
+        ]) {
+            assert.ok(!dts.includes(forbidden), `app.d.ts must strip ${forbidden}:\n${dts}`);
+            assert.ok(!bgDts.includes(forbidden), `app_bg.wasm.d.ts must strip ${forbidden}:\n${bgDts}`);
+        }
+        for (const kept of ['memory', 'start', '_myHelper', '_myLongUserExport']) {
+            assert.ok(dts.includes(kept), `app.d.ts must keep ${kept}:\n${dts}`);
+            assert.ok(bgDts.includes(kept), `app_bg.wasm.d.ts must keep ${kept}:\n${bgDts}`);
+        }
+        assert.ok(dts.includes('export function releaseInstance(): void;'));
+        assert.ok(!bgDts.includes('releaseInstance'));
+
+        // Non-split builds leave `.d.ts` declarations untouched aside from appending releaseInstance().
+        const singleOut = join(ws.dir, 'single-out');
+        execFileSync('bash', [SCRIPT, 'demo', '--opt-level', 'none', '--no-html', '--out', singleOut], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const singleDts = readFileSync(join(singleOut, 'app.d.ts'), 'utf8');
+        assert.ok(singleDts.includes('__indirect_function_table'));
+        assert.ok(singleDts.includes('memory'));
+        assert.ok(singleDts.includes('export function releaseInstance(): void;'));
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
