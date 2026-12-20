@@ -16,7 +16,7 @@ mod present;
 mod promote;
 mod query;
 
-pub(super) use query::RigidChildPose;
+pub use query::RigidChildPose;
 
 use std::collections::VecDeque;
 
