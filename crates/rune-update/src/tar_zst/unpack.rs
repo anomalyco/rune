@@ -107,13 +107,13 @@ pub fn unpack_file(archive: &Path, dest: &Path, policy: Policy<'_>) -> Result<()
 }
 
 /// Unpacks an in-memory `.tar.zst` byte slice directly into a fresh real directory `dest`.
-pub fn unpack_slice(bytes: &[u8], dest: &Path, policy: Policy<'_>) -> Result<(), String> {
-    unpack_with(bytes, dest, policy, Hooks::default()).map_err(|e| e.to_string())
+pub fn unpack_slice(mut bytes: &[u8], dest: &Path, policy: Policy<'_>) -> Result<(), String> {
+    unpack_with_inner(&mut bytes, dest, policy, Hooks::default()).map_err(|e| e.to_string())
 }
 
 /// Unpacks a `.tar.zst` stream from a buffered reader into a fresh real directory `dest`.
-pub fn unpack<R: BufRead>(reader: R, dest: &Path, policy: Policy<'_>) -> Result<(), String> {
-    unpack_with(reader, dest, policy, Hooks::default()).map_err(|e| e.to_string())
+pub fn unpack<R: BufRead>(mut reader: R, dest: &Path, policy: Policy<'_>) -> Result<(), String> {
+    unpack_with_inner(&mut reader, dest, policy, Hooks::default()).map_err(|e| e.to_string())
 }
 
 /// Unpacks a `.tar.zst` file into a fresh real directory `dest` with typed errors and callbacks.
@@ -124,32 +124,44 @@ pub fn unpack_file_with(
     hooks: Hooks<'_>,
 ) -> Result<(), Error> {
     let file = File::open(archive).map_err(|e| Error::write("could not open archive", e))?;
-    unpack_with(
-        BufReader::with_capacity(DEFAULT_IO_BUF_BYTES, file),
-        dest,
-        policy,
-        hooks,
-    )
+    let mut reader = BufReader::with_capacity(DEFAULT_IO_BUF_BYTES, file);
+    unpack_with_inner(&mut reader, dest, policy, hooks)
 }
 
 /// Unpacks an unbuffered `.tar.zst` `Read` stream into `dest` with typed errors and callbacks.
 pub fn unpack_reader_with<R: Read>(
-    reader: R,
+    mut reader: R,
     dest: &Path,
     policy: Policy<'_>,
     hooks: Hooks<'_>,
 ) -> Result<(), Error> {
-    unpack_with(
-        BufReader::with_capacity(STREAM_IN_BUF_BYTES, reader),
-        dest,
-        policy,
-        hooks,
-    )
+    unpack_reader_inner(&mut reader, dest, policy, hooks)
+}
+
+#[inline(never)]
+fn unpack_reader_inner(
+    reader: &mut dyn Read,
+    dest: &Path,
+    policy: Policy<'_>,
+    hooks: Hooks<'_>,
+) -> Result<(), Error> {
+    let mut reader = BufReader::with_capacity(STREAM_IN_BUF_BYTES, reader);
+    unpack_with_inner(&mut reader, dest, policy, hooks)
 }
 
 /// Unpacks a buffered `.tar.zst` stream into `dest` with typed errors and callbacks.
 pub fn unpack_with<R: BufRead>(
-    reader: R,
+    mut reader: R,
+    dest: &Path,
+    policy: Policy<'_>,
+    hooks: Hooks<'_>,
+) -> Result<(), Error> {
+    unpack_with_inner(&mut reader, dest, policy, hooks)
+}
+
+#[inline(never)]
+fn unpack_with_inner(
+    reader: &mut dyn BufRead,
     dest: &Path,
     policy: Policy<'_>,
     mut hooks: Hooks<'_>,

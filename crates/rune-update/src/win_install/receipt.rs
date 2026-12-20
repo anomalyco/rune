@@ -38,7 +38,7 @@ struct InstallReceiptDoc {
 }
 
 impl JsonEncode for InstallReceiptDoc {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.begin_object().map_err(jerr)?;
         field(w, "app", &self.app)?;
         field_opt(w, "app_id", &self.app_id)?;

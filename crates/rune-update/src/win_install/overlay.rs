@@ -96,8 +96,17 @@ impl PeLayout {
     }
 }
 
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+const _: Option<&dyn ReadSeek> = None;
+
 /// Parses DOS + PE32/PE32+ headers from a seekable file to locate `IMAGE_DIRECTORY_ENTRY_SECURITY`.
 pub fn parse_pe_layout_reader<R: Read + Seek>(reader: &mut R) -> Result<(PeLayout, u64), String> {
+    parse_pe_layout_reader_inner(reader)
+}
+
+#[inline(never)]
+fn parse_pe_layout_reader_inner(reader: &mut dyn ReadSeek) -> Result<(PeLayout, u64), String> {
     let file_len = reader
         .seek(SeekFrom::End(0))
         .map_err(|e| format!("seeking PE EOF: {e}"))?;
@@ -216,7 +225,7 @@ pub fn parse_pe_layout_reader<R: Read + Seek>(reader: &mut R) -> Result<(PeLayou
 /// Returns `Ok(true)` if a certificate table was stripped, or `Ok(false)` if already unsigned.
 pub fn strip_pe_cert_table(pe_bytes: &mut Vec<u8>) -> Result<bool, String> {
     let mut cursor = io::Cursor::new(pe_bytes.as_slice());
-    let (layout, file_len) = parse_pe_layout_reader(&mut cursor)?;
+    let (layout, file_len) = parse_pe_layout_reader_inner(&mut cursor)?;
     layout.overlay_end(file_len)?;
     if layout.cert_offset == 0 && layout.cert_size == 0 {
         return Ok(false);
@@ -517,7 +526,12 @@ pub fn append_overlay(
 /// Returns `Ok(None)` when `reader` is a normal PE binary without an attached overlay, and
 /// `Err(_)` when an overlay footer is present but corrupted, out-of-bounds, or tampered.
 pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo>, String> {
-    let (layout, file_len) = parse_pe_layout_reader(reader)?;
+    read_overlay_inner(reader)
+}
+
+#[inline(never)]
+fn read_overlay_inner(reader: &mut dyn ReadSeek) -> Result<Option<OverlayInfo>, String> {
+    let (layout, file_len) = parse_pe_layout_reader_inner(reader)?;
     let overlay_end = layout.overlay_end(file_len)?;
     if overlay_end < OVERLAY_FOOTER_SIZE as u64 {
         return Ok(None);
@@ -581,13 +595,13 @@ pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo
 /// Convenience wrapper reading and verifying an overlay from a file on disk.
 pub fn read_overlay_from_path(path: &Path) -> Result<Option<OverlayInfo>, String> {
     let mut file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    read_overlay(&mut file)
+    read_overlay_inner(&mut file)
 }
 
 /// Convenience wrapper reading and verifying an overlay from an in-memory PE byte slice.
 pub fn read_overlay_from_bytes(bytes: &[u8]) -> Result<Option<OverlayInfo>, String> {
     let mut cursor = io::Cursor::new(bytes);
-    read_overlay(&mut cursor)
+    read_overlay_inner(&mut cursor)
 }
 
 fn validate_overlay_bounds(
@@ -625,7 +639,7 @@ fn validate_overlay_bounds(
     Ok(())
 }
 
-fn hash_range<R: Read + Seek>(reader: &mut R, offset: u64, len: u64) -> Result<[u8; 32], String> {
+fn hash_range(reader: &mut dyn ReadSeek, offset: u64, len: u64) -> Result<[u8; 32], String> {
     reader
         .seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seeking overlay payload: {e}"))?;
@@ -653,6 +667,15 @@ pub fn extract_overlay_payload<R: Read + Seek>(
     info: &OverlayInfo,
     dest_dir: &Path,
 ) -> Result<(), String> {
+    extract_overlay_payload_inner(reader, info, dest_dir)
+}
+
+#[inline(never)]
+fn extract_overlay_payload_inner(
+    reader: &mut dyn ReadSeek,
+    info: &OverlayInfo,
+    dest_dir: &Path,
+) -> Result<(), String> {
     let payload_len = usize::try_from(info.footer.payload_len)
         .map_err(|_| "setup overlay payload exceeds addressable memory".to_owned())?;
     if info.footer.payload_len > MAX_ZIP_TOTAL_BYTES {
@@ -674,8 +697,19 @@ pub fn extract_overlay_payload<R: Read + Seek>(
     extract_archive_bytes(&payload, dest_dir)
 }
 
+#[cfg(test)]
 fn read_bounded_archive_bytes<R: Read>(
-    reader: R,
+    mut reader: R,
+    known_len: Option<u64>,
+    max_bytes: u64,
+    archive_path: &Path,
+) -> Result<Vec<u8>, String> {
+    read_bounded_archive(&mut reader, known_len, max_bytes, archive_path)
+}
+
+#[inline(never)]
+fn read_bounded_archive(
+    reader: &mut dyn Read,
     known_len: Option<u64>,
     max_bytes: u64,
     archive_path: &Path,
@@ -718,7 +752,7 @@ pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), Strin
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("rewinding {}: {e}", archive_path.display()))?;
-    let bytes = read_bounded_archive_bytes(file, known_len, MAX_ZIP_TOTAL_BYTES, archive_path)?;
+    let bytes = read_bounded_archive(&mut file, known_len, MAX_ZIP_TOTAL_BYTES, archive_path)?;
     extract_zip_bytes(&bytes, dest_dir)
 }
 
