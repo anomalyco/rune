@@ -42,19 +42,35 @@ impl Slot {
     }
 
     #[doc(hidden)] pub fn start_for(&self, mode: crate::CpuFirst) {
+        self.start_for_with(
+            mode,
+            || (crate::env::var("RUNE_CPU_FIRST"), crate::gpu::pick::env_policy()),
+            crate::platform::macos::has_metal_device_for,
+        );
+    }
+
+    #[doc(hidden)] pub fn start_for_with(
+        &self,
+        mode: crate::CpuFirst,
+        read_config: impl FnOnce() -> (Option<String>, crate::gpu::fallback::Policy),
+        has_metal_device: impl FnOnce(crate::CpuFirst) -> bool + Send + 'static,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, State::Idle) {
             return;
         }
         let is_global = std::ptr::eq(self, &GLOBAL);
-        let env = crate::env::var("RUNE_CPU_FIRST");
+        let (env, policy) = read_config();
         let resolved = mode.resolve(env.as_deref());
+        // Check only zero-cost non-probing skips on the caller thread (`CpuFirst::Only` /
+        // `RUNE_CPU_FIRST=only`) so no worker spawns for CPU-only launches, while deferring the
+        // Metal/IOKit device probe onto `rune-gpu-prewarm`.
         let skip = cfg!(feature = "cpu-boot")
             && super::device::should_skip_macos_prewarm(
                 mode,
                 env.as_deref(),
-                crate::gpu::pick::env_policy(),
-                || crate::platform::macos::has_metal_device_for(resolved),
+                policy,
+                || true,
             );
         if skip {
             if is_global {
@@ -88,12 +104,23 @@ impl Slot {
                 }
                 let _guard = ActiveGuard(is_global);
                 rune_objc::autoreleasepool(|| {
-                    super::gpu_events::starting();
                     let failed = || {
                         if is_global {
                             PREPARED.failed(generation)
                         }
                     };
+                    if cfg!(feature = "cpu-boot")
+                        && super::device::should_skip_macos_prewarm(
+                            mode,
+                            env.as_deref(),
+                            policy,
+                            || has_metal_device(resolved),
+                        )
+                    {
+                        failed();
+                        return None;
+                    }
+                    super::gpu_events::starting();
                     #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
                     {
                         let _ = resolved;
@@ -214,6 +241,11 @@ impl Slot {
         {
             *state = State::Idle;
         }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn is_done(&self) -> bool {
+        matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Done)
     }
 }
 
@@ -339,6 +371,15 @@ static LIVE: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
 }
 #[doc(hidden)] pub fn start_for(mode: crate::CpuFirst) {
     GLOBAL.start_for(mode);
+}
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn start_global_for_with(
+    mode: crate::CpuFirst,
+    env: Option<String>,
+    policy: crate::gpu::fallback::Policy,
+    has_metal_device: impl FnOnce(crate::CpuFirst) -> bool + Send + 'static,
+) {
+    GLOBAL.start_for_with(mode, || (env, policy), has_metal_device);
 }
 #[doc(hidden)] pub fn take() -> Option<(Gpu, Renderer)> {
     GLOBAL.take()

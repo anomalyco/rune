@@ -376,4 +376,153 @@ mod macos {
             "DevicePipelineGuard must evict after Prewarmed drops",
         );
     }
+
+    #[cfg(feature = "cpu-boot")]
+    #[test]
+    fn start_for_skips_spawning_synchronously_for_cpu_only() {
+        use crate::CpuFirst;
+        use crate::gpu::fallback::Policy;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let cases = [
+            (CpuFirst::Only, None, Policy::Automatic),
+            (CpuFirst::Only, None, Policy::Pinned),
+            (CpuFirst::Auto, Some("only"), Policy::Automatic),
+            (CpuFirst::Auto, Some("only"), Policy::Pinned),
+        ];
+        for (mode, env, policy) in cases {
+            let slot = super::super::prewarm::Slot::new();
+            let probes_ref = Arc::clone(&probes);
+            slot.start_for_with(
+                mode,
+                || (env.map(str::to_owned), policy),
+                move |_| {
+                    probes_ref.fetch_add(1, Ordering::AcqRel);
+                    true
+                },
+            );
+            assert!(
+                slot.is_done(),
+                "expected synchronous Done without spawning for {mode:?} {env:?} {policy:?}",
+            );
+            // A repeat call on a Done slot must not re-read config or re-probe.
+            let probes_again = Arc::clone(&probes);
+            slot.start_for_with(
+                CpuFirst::Auto,
+                || panic!("Done slot must not re-read config"),
+                move |_| {
+                    probes_again.fetch_add(1, Ordering::AcqRel);
+                    true
+                },
+            );
+            assert!(slot.take().is_none());
+        }
+        assert_eq!(probes.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "cpu-boot")]
+    #[test]
+    fn start_for_probes_off_thread_fails_cleanly_and_skips_reprobe() {
+        use crate::CpuFirst;
+        use crate::compose::DeviceKey;
+        use crate::gpu::fallback::Policy;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc};
+
+        let _prewarm = super::lock_prewarm_for_test();
+        let wait = std::time::Duration::from_secs(5);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_worker = Arc::clone(&probes);
+        let probes_running = Arc::clone(&probes);
+        let probes_done = Arc::clone(&probes);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (prep_tx, prep_rx) = mpsc::channel::<DeviceKey>();
+        super::super::prewarm::prepare(Box::new(move |gpu| {
+            prep_tx.send(gpu.key()).ok();
+        }));
+
+        let caller = std::thread::current().id();
+        super::super::prewarm::start_global_for_with(
+            CpuFirst::Auto,
+            None,
+            Policy::Automatic,
+            move |resolved| {
+                assert_eq!(resolved, CpuFirst::Auto);
+                probes_worker.fetch_add(1, Ordering::AcqRel);
+                entered_tx.send(std::thread::current().id()).ok();
+                gate_rx.recv_timeout(wait).ok();
+                false
+            },
+        );
+
+        let worker = entered_rx.recv_timeout(wait).expect("Metal probe runs on worker thread");
+        assert_ne!(worker, caller, "Metal probe must run off the caller thread");
+        assert_eq!(probes.load(Ordering::Acquire), 1);
+
+        // A second prewarm call while Running returns immediately without re-probing.
+        super::super::device::prewarm_gpu_for(CpuFirst::Auto);
+        super::super::prewarm::start_global_for_with(
+            CpuFirst::Auto,
+            None,
+            Policy::Automatic,
+            move |_| {
+                probes_running.fetch_add(1, Ordering::AcqRel);
+                true
+            },
+        );
+        assert_eq!(probes.load(Ordering::Acquire), 1);
+
+        gate_tx.send(()).ok();
+        assert_eq!(
+            prep_rx.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "off-thread skip calls failed() and drops waiting prepare callbacks",
+        );
+        assert!(super::super::prewarm::take().is_none(), "take() returns None without hanging");
+
+        // Starting again after Done also does not re-probe.
+        super::super::prewarm::start_global_for_with(
+            CpuFirst::Auto,
+            None,
+            Policy::Automatic,
+            move |_| {
+                probes_done.fetch_add(1, Ordering::AcqRel);
+                true
+            },
+        );
+        assert_eq!(probes.load(Ordering::Acquire), 1);
+        assert!(crate::shutdown_gpu(), "skipped prewarm worker drains cleanly");
+    }
+
+    #[test]
+    fn probe_cached_metal_device_memoizes_and_respects_unavailable() {
+        use crate::platform::macos::surface::probe_cached_metal_device;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let slot = AtomicBool::new(false);
+        let mut probes = 0usize;
+        // Absence is not cached so a newly attached GPU (e.g. an Intel Mac eGPU) is detected.
+        assert!(!probe_cached_metal_device(&slot, false, || { probes += 1; false }));
+        assert!(!slot.load(Ordering::Acquire));
+        assert_eq!(probes, 1);
+
+        // Unavailable bypass skips probing and leaves the slot unset.
+        assert!(!probe_cached_metal_device(&slot, true, || { probes += 1; true }));
+        assert!(!slot.load(Ordering::Acquire), "unavailable bypass leaves slot unset");
+        assert_eq!(probes, 1);
+
+        // Once a probe observes a device, the positive result is cached lock-free.
+        assert!(probe_cached_metal_device(&slot, false, || { probes += 1; true }));
+        assert!(slot.load(Ordering::Acquire));
+        assert_eq!(probes, 2);
+        assert!(probe_cached_metal_device(&slot, false, || { probes += 1; false }));
+        assert_eq!(probes, 2);
+
+        // Unavailable bypass returns false without re-probing or clearing the cached positive.
+        assert!(!probe_cached_metal_device(&slot, true, || { probes += 1; true }));
+        assert!(slot.load(Ordering::Acquire));
+        assert_eq!(probes, 2);
+    }
 }

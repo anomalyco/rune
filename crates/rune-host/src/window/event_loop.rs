@@ -198,12 +198,9 @@ fn run_configured(
     // Start GPU and font prewarm before macOS `NSUserDefaults` / `launch::begin` and
     // `EventLoop::build()` (`NSApplication::sharedApplication`). Neither touches AppKit or
     // SkyLight off the main thread, preserving macOS Dock handoff while maximizing overlap with
-    // AppKit startup.
-    #[cfg(target_os = "macos")]
-    let prewarm = config.prewarm && !super::macos::skip_prewarm(config.cpu_first);
-    #[cfg(not(target_os = "macos"))]
-    let prewarm = config.prewarm;
-    if prewarm {
+    // AppKit startup. On macOS, `prewarm_gpu_for` skips `CpuFirst::Only` synchronously and defers
+    // the Metal device probe to the worker thread (returning immediately if already started).
+    if config.prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
     }
     if config.opens_at_launch {

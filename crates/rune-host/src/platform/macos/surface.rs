@@ -230,22 +230,47 @@ fn has_raw_metal_device(defer_intel_macos: bool) -> bool {
     })
 }
 
-fn has_metal_device_with(defer_intel_macos: bool) -> bool {
-    if crate::gpu::backend::unavailable_reason().is_some() {
+static METAL_DEVICE_ANY: AtomicBool = AtomicBool::new(false);
+static METAL_DEVICE_AUTO: AtomicBool = AtomicBool::new(false);
+
+/// Resolves a positive-only cached Metal device probe in `slot` (`false = unknown or absent`,
+/// `true = confirmed present`), bypassing and leaving `slot` untouched when `unavailable` is
+/// `true`. Absence (`false`) is intentionally not cached so hot-plugging an eligible GPU (such as
+/// an external GPU on an Intel Mac) is detected by subsequent windows.
+#[doc(hidden)] pub fn probe_cached_metal_device(
+    slot: &AtomicBool,
+    unavailable: bool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    if unavailable {
         return false;
     }
-    #[cfg(feature = "metal-backend")]
-    {
-        if defer_intel_macos {
-            crate::gpu::metal::has_auto_shared_event_device()
-        } else {
-            crate::gpu::metal::has_shared_event_device()
+    if slot.load(Ordering::Acquire) {
+        return true;
+    }
+    let present = probe();
+    if present {
+        slot.store(true, Ordering::Release);
+    }
+    present
+}
+
+fn has_metal_device_with(defer_intel_macos: bool) -> bool {
+    let slot = if defer_intel_macos { &METAL_DEVICE_AUTO } else { &METAL_DEVICE_ANY };
+    probe_cached_metal_device(slot, crate::gpu::backend::unavailable_reason().is_some(), || {
+        #[cfg(feature = "metal-backend")]
+        {
+            if defer_intel_macos {
+                crate::gpu::metal::has_auto_shared_event_device()
+            } else {
+                crate::gpu::metal::has_shared_event_device()
+            }
         }
-    }
-    #[cfg(not(feature = "metal-backend"))]
-    {
-        has_raw_metal_device(defer_intel_macos)
-    }
+        #[cfg(not(feature = "metal-backend"))]
+        {
+            has_raw_metal_device(defer_intel_macos)
+        }
+    })
 }
 
 /// Whether this Mac exposes at least one Metal device.
@@ -262,7 +287,9 @@ fn has_metal_device_with(defer_intel_macos: bool) -> bool {
 /// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 13` are excluded so Intel-only Macs fall back
 /// to `CpuPainter` while dual-GPU Macs with a non-Intel Metal GPU (such as AMD Radeon Pro) keep
 /// using Metal (`macOS < 13` stays unchanged). `CpuFirst::Gpu` (`prefer-gpu`) and other modes
-/// match [`has_metal_device`].
+/// match [`has_metal_device`]. Positive probe results are memoized per deferral mode (absence is
+/// re-probed so newly attached external GPUs are detected, and the cache is bypassed when Metal is
+/// latched unavailable) so the background prewarm probe seeds subsequent main-thread checks.
 #[doc(hidden)] pub fn has_metal_device_for(mode: crate::CpuFirst) -> bool {
     has_metal_device_with(crate::window::macos::defers_intel_macos(mode))
 }
