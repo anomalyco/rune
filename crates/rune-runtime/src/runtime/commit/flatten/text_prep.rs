@@ -155,29 +155,57 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     in_secure: bool,
     defer_shape: bool,
 ) -> (Option<u64>, bool) {
-    // Fast path for plain text leaves inside previously `DEFERRED_OFFSCREEN` rows: canonicalize
-    // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
-    // so entering the visible window always keys & measures cleanly while staying offscreen avoids
-    // hashing tens of thousands of unseen rows.
-    if defer_shape
-        && input.is_none()
-        && !in_secure
-        && lang.is_none()
-        && let Some(t) = text
-        && !t.redacted
-        && t.spans.is_empty()
-        && t.cold.get().is_none()
-        && t.positioned().is_none()
-        && !t.has_display_projection()
-    {
+    let Some(t) = text.as_mut() else {
+        return (None, false);
+    };
+    if input.is_none() && !in_secure && lang.is_none() && !t.redacted && t.cold.get().is_none() {
         let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow));
-        if t.dir() != dir {
-            t.set_dir(dir);
+        // Fast path for plain text leaves inside previously `DEFERRED_OFFSCREEN` rows: canonicalize
+        // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
+        // so entering the visible window always keys & measures cleanly while staying offscreen avoids
+        // hashing tens of thousands of unseen rows.
+        if defer_shape && t.spans.is_empty() && t.case().is_none() {
+            if t.dir() != dir {
+                t.set_dir(dir);
+            }
+            t.defer_shape_at_scale(scale.to_bits());
+            return (Some(0), true);
         }
-        t.defer_shape_at_scale(scale.to_bits());
-        return (Some(0), true);
+        if t.dir() != dir {
+            t.set_dir_preserving_shape(dir);
+            #[cfg(debug_assertions)]
+            if let Some((scale_bits, key)) = t.shape() {
+                debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
+            }
+        }
+        if t.case().is_some() {
+            t.apply_case();
+        }
+        let scale_bits = scale.to_bits();
+        if t.shape().is_none_or(|s| s.0 != scale_bits) {
+            if t.spans.is_empty()
+                && t.cold.get().is_none()
+                && let Some(prev) = old_text
+                && !prev.redacted
+                && prev.spans.is_empty()
+                && prev.cold.get().is_none()
+                && let Some((prev_scale, prev_key)) = prev.shape()
+                && prev_scale == scale_bits
+                && TextSpec::style_ptr_eq(t, prev)
+                && t.dir() == prev.dir()
+                && t.wrap_anywhere() == prev.wrap_anywhere()
+                && t.total_fit() == prev.total_fit()
+                && t.content_eq(prev)
+            {
+                debug_assert_eq!(prev_key, t.fresh_shape_key_for(t.content_str(), scale));
+                t.set_shape(Some((prev_scale, prev_key)));
+            } else {
+                t.key_shape_with(None, scale);
+            }
+        }
+        return text_measure_key(Some(&**t), None, scale);
     }
-    if in_secure && let Some(t) = text && !t.redacted {
+    if in_secure && !t.redacted {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
         // isolated (`Keep::Secret`) and external measurers are bypassed.
@@ -189,68 +217,71 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             t.cold.secure_revealed = true;
         }
     }
-    if let Some(t) = text
-        && let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow))
-        // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
-        && let dir = if dir == crate::el::TextDir::ByteOrder {
-            dir
-        } else {
-            input.and_then(|i| crate::runtime::hooks::input_prep_flags(i).forced_dir).map_or(dir, crate::el::TextDir::Fixed)
-        }
-        && t.dir() != dir
-    {
-        t.set_dir_preserving_shape(dir);
-        #[cfg(debug_assertions)]
+    let mut pending_dir = None;
+    let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow));
+    // A field Ctrl+Shift set reads that way, every line of it — unless byte-order mode locks LTR.
+    let dir = if dir == crate::el::TextDir::ByteOrder {
+        dir
+    } else {
+        input.and_then(|i| crate::runtime::hooks::input_prep_flags(i).forced_dir).map_or(dir, crate::el::TextDir::Fixed)
+    };
+    if t.dir() != dir {
         if input.is_none()
-            && !t.redacted
-            && t.cold.get().is_none_or(|c| c.isolates.is_empty() && c.pills.is_empty())
-            && let Some((scale_bits, key)) = t.shape()
+            && (t.strong_count() > 1 || t.weak_count() > 0)
+            && t.has_pending_isolates()
         {
-            debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
+            pending_dir = Some(dir);
+        } else {
+            t.set_dir_preserving_shape(dir);
+            #[cfg(debug_assertions)]
+            if input.is_none()
+                && !t.redacted
+                && t.cold.get().is_none_or(|c| c.isolates.is_empty() && c.pills.is_empty())
+                && let Some((scale_bits, key)) = t.shape()
+            {
+                debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
+            }
         }
     }
-    if let Some(t) = text {
-        let target_lang = if t.redacted { None } else { lang };
-        if t.cold.lang != target_lang {
-            t.cold.lang = target_lang;
-            t.clear_shape();
-        }
+    let target_lang = if t.redacted { None } else { lang };
+    if t.cold.get().and_then(|c| c.lang) != target_lang {
+        t.cold.lang = target_lang;
+        t.clear_shape();
     }
-    if let Some(t) = text
-        && t.cold.live.is_some()
-        && let Some(reason) = live_text_conflict(t, input)
+    if let Some(extra) = t.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get())
+        && extra.live.is_some()
     {
-        clear_live_text_conflict_cold(t, reason);
-    }
-    if let Some(t) = text
-        && t.cold.live_reflow
-        && let Some(live) = t.cold.live.clone()
-    {
-        let cur = live.get();
-        if t.source_text() != &*cur {
-            t.replace_content(crate::el::TextStr::from(&*cur));
-            t.remap_inline_boxes_for_live();
+        if let Some(reason) = live_text_conflict(t, input) {
+            clear_live_text_conflict_cold(t, reason);
+        }
+        if let Some(live) = t
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.extra.get())
+            .filter(|e| e.live_reflow)
+            .and_then(|e| e.live.clone())
+        {
+            let cur = live.get();
+            if t.source_text() != &*cur {
+                t.replace_content(crate::el::TextStr::from(&*cur));
+                t.remap_inline_boxes_for_live();
+            }
         }
     }
-    if let Some(t) = text && t.redacted {
+    if t.redacted {
         scrub_redacted_text_cold(t, input);
     }
-    if input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_hidden_multiline) && let Some(t) = text {
+    if input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_hidden_multiline) {
         // The fixed mask stays one line even in a field narrower than twelve bullets.
         if t.wrap { t.wrap = false; }
-    } else if input.is_none()
-        && let Some(t) = text
-        && t.redacted
-    {
+    } else if input.is_none() && t.redacted {
         t.set_case(None);
-        if !t.cold.secure_revealed {
+        if !t.cold.get().is_some_and(|c| c.secure_revealed) {
             t.conceal();
         }
     }
-    if input.is_none()
-        && text.as_deref().is_some_and(TextSpec::has_text_path)
-        && let Some(t) = text
-    {
+    if input.is_none() && t.has_text_path() {
         t.selectable = false;
         t.flags.set(crate::el::TextFlags::SELECTABLE_CURSOR, false);
         t.wrap = false;
@@ -259,25 +290,29 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         t.max_lines = 0;
         t.by_line = false;
     }
-    if text.as_deref().and_then(TextSpec::positioned).is_some() {
-        return text_measure_key(text.as_deref(), input, scale);
+    if let Some(extra) = t.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()) {
+        if extra.positioned.is_some() {
+            debug_assert!(pending_dir.is_none());
+            return text_measure_key(Some(&**t), input, scale);
+        }
+        if input.is_none() && (pending_dir.is_some() || !extra.isolates.is_empty() || !extra.pills.is_empty()) {
+            TextSpec::apply_isolates_shared(t, pending_dir.take());
+        }
     }
+    debug_assert!(pending_dir.is_none());
     if input.is_none()
-        && text.as_ref().is_some_and(|t| !t.cold.isolates.is_empty() || !t.cold.pills.is_empty())
-        && let Some(t) = text
-    {
-        t.apply_isolates();
-    }
-    if input.is_none()
-        && text.as_ref().is_some_and(|t| t.redacted || t.has_display_projection() || !t.cold.rings.is_empty())
-        && let Some(t) = text
+        && (t.redacted
+            || t.has_display_projection()
+            || t.cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.extra.get())
+                .is_some_and(|e| !e.rings.is_empty()))
     {
         t.apply_case();
     }
-    if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
-        && let Some(t) = text
-    {
-        let scale_bits = scale.to_bits();
+    let scale_bits = scale.to_bits();
+    if t.redacted || t.shape().is_none_or(|s| s.0 != scale_bits) {
         if input.is_none()
             && !t.redacted
             && lang.is_none()
@@ -287,7 +322,6 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             && !prev.redacted
             && prev.spans.is_empty()
             && prev.cold.get().is_none()
-            && t.cold.lang == prev.cold.lang
             && let Some((prev_scale, prev_key)) = prev.shape()
             && prev_scale == scale_bits
             && TextSpec::style_ptr_eq(t, prev)
@@ -302,7 +336,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
             t.key_shape_with(input, scale);
         }
     }
-    text_measure_key(text.as_deref(), input, scale)
+    text_measure_key(Some(&**t), input, scale)
 }
 
 #[doc(hidden)] pub fn text_measure_key(
@@ -310,42 +344,74 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     input: Option<&InputSpec>,
     scale: f32,
 ) -> (Option<u64>, bool) {
-    if let Some(pt) = text.and_then(TextSpec::positioned) {
-        let secure_measure = text.is_some_and(|t| t.redacted);
+    let Some(t) = text else {
+        return (None, false);
+    };
+    let cold = t.cold.get();
+    let extra = cold.and_then(|c| c.rare.get()).and_then(|r| r.extra.get());
+    if let Some(pt) = extra.and_then(|e| e.positioned.as_ref()) {
+        let secure_measure = t.redacted;
         let vb = pt.view_box_size().map_or(0u64, |[w, h]| {
             u64::from(w.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(h.to_bits()).rotate_left(17)
         });
         let key = pt.id().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ vb ^ 0x706f_7369_7469_6f6e;
         return (Some(if secure_measure { 0 } else { key }), secure_measure);
     }
-    let measure = text.map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
-        ^ ((t.max_lines as u64) << 2)
-        ^ (u64::from(input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_revealed) || t.cold.secure_revealed) << 3)
-        ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
-        ^ ((t.elide() as u64) << 7)
-        ^ match t.cold.align_y { Align::Start => 0, Align::Center => 1u64 << 9, Align::End => 2u64 << 9 }
-        ^ if t.cold.text_indent == 0.0 { 0 } else { u64::from(t.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) }
-        ^ match t.cold.hanging_indent.hash_bits() { (0, 0) => 0, (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
-        ^ t.cold.advance_in.as_ref().map_or(0, |(run, at)| run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        ^ t.cold.trailing_last_line.map_or(0, |tr| 0x7472_6169_6c69_6e67u64 ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(tr.child).rotate_left(13))
-        ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
-        ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
-        ^ t.text_path().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
-        ^ match t.cold.text_columns.hash_bits() {
-            (1, 0, 0, 1, 1) => 0,
-            (count, gap_bits, tag, orphans, widows) => {
-                (u64::from(gap_bits) | (u64::from(count) << 32) | (u64::from(tag) << 48))
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ (u64::from(orphans) | (u64::from(widows) << 16))
-                        .wrapping_mul(0x517c_c1b7_2722_0a95)
-                    ^ 0x7465_7874_636f_6c73
-            }
-        }
-        ^ input.map_or(0, |inp| crate::runtime::hooks::placeholder_measure_key(inp, t, scale)).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
-    let secure_measure = text.is_some_and(|t| t.redacted);
-    let measure = if secure_measure { Some(0) } else { measure };
-    (measure, secure_measure)
+    if t.redacted {
+        return (Some(0), true);
+    }
+    let mut key = t.shape().map_or(0, |s| s.1)
+        ^ u64::from(t.wrap)
+        ^ (u64::from(t.truncate || t.truncate_fade) << 1)
+        ^ ((t.max_lines as u64) << 2)
+        ^ (u64::from(t.wrap_anywhere()) << 4)
+        ^ (u64::from(t.greedy()) << 5)
+        ^ (u64::from(t.by_line) << 6)
+        ^ ((t.elide() as u64) << 7);
+    let mut revealed = input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_revealed);
+    if let Some(c) = cold {
+        revealed |= c.secure_revealed;
+        key ^= match c.align_y {
+            Align::Start => 0,
+            Align::Center => 1u64 << 9,
+            Align::End => 2u64 << 9,
+        };
+        if c.text_indent != 0.0 {
+            key ^= u64::from(c.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        if let Some(e) = extra {
+            key ^= match e.hanging_indent.hash_bits() {
+                (0, 0) => 0,
+                (tag, bits) => (u64::from(bits) | (u64::from(tag) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            } ^ e.advance_in.as_ref().map_or(0, |(run, at)| {
+                run.hash.rotate_left(3) ^ (*at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            }) ^ e.trailing_last_line.map_or(0, |tr| {
+                0x7472_6169_6c69_6e67u64
+                    ^ u64::from(tr.gap.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95)
+                    ^ u64::from(tr.child).rotate_left(13)
+            }) ^ if e.line_widgets.is_empty() { 0 } else { crate::text::mix_line_widgets(0, &e.line_widgets) }
+                ^ if e.line_layouts.is_empty() { 0 } else { crate::text::mix_line_layouts(0, &e.line_layouts) }
+                ^ e.text_path.as_deref().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
+                ^ match e.text_columns.hash_bits() {
+                    (1, 0, 0, 1, 1) => 0,
+                    (count, gap_bits, tag, orphans, widows) => {
+                        (u64::from(gap_bits) | (u64::from(count) << 32) | (u64::from(tag) << 48))
+                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ (u64::from(orphans) | (u64::from(widows) << 16))
+                                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                            ^ 0x7465_7874_636f_6c73
+                    }
+                };
+        }
+    }
+    if revealed {
+        key ^= 1u64 << 3;
+    }
+    if let Some(inp) = input {
+        key ^= crate::runtime::hooks::placeholder_measure_key(inp, t, scale).rotate_left(29);
+    }
+    (Some(key), false)
 }
 
 #[cfg(test)]
@@ -370,5 +436,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prepare_text_keeps_sealed_explicit_dir_shared_and_matches_cold_parity() {
+        for (dir, flow) in [(crate::Direction::Ltr, Flow::Ltr), (crate::Direction::Rtl, Flow::Rtl)] {
+            let (built, _) =
+                crate::memo::Built::new(crate::col().dir(dir).child(crate::text("sealed text")), 1.0, false, None);
+            let cached = built.children.children[0].text.as_ref().unwrap();
+            let mut slot = Some(cached.clone());
+            assert_eq!(cached.strong_count(), 2);
+            prepare_text(&mut slot, None, None, 1.0, Some(flow), None, false, false);
+            assert_eq!(cached.strong_count(), 2, "explicit-dir sealed text must stay shared");
+            assert!(SharedBox::ptr_eq(slot.as_ref().unwrap(), cached));
+        }
+
+        // Shared isolated text with an outer direction change matches unique in-place prep.
+        let iso_spec = crate::text("run npm now").isolate(4..7, crate::Direction::Ltr).text.unwrap();
+        let mut unique_slot = Some(SharedBox::new((*iso_spec).clone()));
+        let mut shared_slot = Some(iso_spec.clone());
+        let mk_u = prepare_text(&mut unique_slot, None, None, 1.0, Some(Flow::Rtl), None, false, false);
+        let mk_s = prepare_text(&mut shared_slot, None, None, 1.0, Some(Flow::Rtl), None, false, false);
+        assert_eq!(mk_s, mk_u);
+        assert_eq!(shared_slot.as_deref().unwrap().content, unique_slot.as_deref().unwrap().content);
+        assert_eq!(shared_slot.as_deref().unwrap().dir(), TextDir::Fixed(Flow::Rtl));
+        assert_eq!(shared_slot.as_deref().unwrap().cold.uncopied, unique_slot.as_deref().unwrap().cold.uncopied);
+
+        // `text_measure_key` and `prepare_text` match across unallocated vs default-allocated cold.
+        assert_eq!(text_measure_key(None, None, 1.0), (None, false));
+        let mut plain = TextSpec::new(TextStr::from_static("hello"));
+        plain.set_case(Some(crate::TextCase::Uppercase));
+        let mut alloc = plain.clone();
+        alloc.cold.rare.extra.line_height_mode = crate::text::LineHeightMode::Relative;
+        assert_eq!(text_measure_key(Some(&plain), None, 1.0), text_measure_key(Some(&alloc), None, 1.0));
+        let mut s_plain = Some(SharedBox::new(plain));
+        let mut s_alloc = Some(SharedBox::new(alloc));
+        assert_eq!(
+            prepare_text(&mut s_plain, None, None, 1.0, Some(Flow::Ltr), None, false, false),
+            prepare_text(&mut s_alloc, None, None, 1.0, Some(Flow::Ltr), None, false, false),
+        );
+        assert_eq!(s_plain.as_deref().unwrap().content, "HELLO");
+        assert_eq!(s_plain.as_deref().unwrap().shape(), s_alloc.as_deref().unwrap().shape());
     }
 }

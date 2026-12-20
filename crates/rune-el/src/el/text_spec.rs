@@ -405,28 +405,44 @@ impl TextSpec {
             })
     }
 
+    #[inline(always)]
+    fn content_str_with_cold<'a>(&'a self, cold: Option<&'a TextCold>) -> &'a str {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        cold.and_then(|c| c.rare.get())
+            .and_then(|r| r.extra.get())
+            .and_then(|e| e.positioned.as_ref())
+            .map_or(self.content.as_str(), crate::text::PositionedText::text)
+    }
+
     /// Borrowed read-only layout inputs for `rune-text`.
     #[doc(hidden)] pub fn as_text_input(&self, scale: f32, input: bool) -> crate::text::TextInput<'_> {
-        self.as_text_input_for(self.content_str(), scale, input)
+        let cold = self.cold.get();
+        let content = self.content_str_with_cold(cold);
+        self.as_text_input_with_key_cold(content, self.shape_key_for(content, scale), input, cold)
     }
 
     /// Borrowed read-only layout inputs resolving plain input content against `input`.
     #[doc(hidden)] pub fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
+        let cold = self.cold.get();
         let single_line = input.is_some_and(|i| i.single_line);
-        let content = self.display_str(input);
+        let content = if self.is_input_plain_content() && let Some(inp) = input {
+            inp.edit.text.as_str()
+        } else {
+            self.content_str_with_cold(cold)
+        };
         let shape_key = self.shape_key_with(input, content, scale);
-        let mut out = self.as_text_input_with_key(content, shape_key, input.is_some() && !single_line);
+        let mut out = self.as_text_input_with_key_cold(content, shape_key, input.is_some() && !single_line, cold);
         if single_line { out.by_paragraph = false; }
         out.masked_display = match input {
             Some(inp) => inp.edit.is_masked(),
-            None => self.redacted && !self.cold.secure_revealed && self.cold.secure_concealed,
+            None => self.redacted && cold.is_some_and(|c| !c.secure_revealed && c.secure_concealed),
         };
         out
     }
 
     /// Borrowed read-only layout inputs over an already-resolved `content` slice.
     #[doc(hidden)] pub fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
-        self.as_text_input_with_key(content, self.shape_key_for(content, scale), input)
+        self.as_text_input_with_key_cold(content, self.shape_key_for(content, scale), input, self.cold.get())
     }
 
     /// Borrowed read-only layout inputs for auxiliary text (such as a field's placeholder) whose
@@ -434,7 +450,7 @@ impl TextSpec {
     /// consulting [`Self::shape_key_for`], drops content-indexed spans, no-wrap ranges, and span
     /// styles, preserves `redacted` with `masked_display = false`, and applies `style`.
     #[doc(hidden)] pub fn as_text_input_unkeyed<'a>(&'a self, content: &'a str, style: TextStyle) -> crate::text::TextInput<'a> {
-        let mut out = self.as_text_input_with_key(content, None, false);
+        let mut out = self.as_text_input_with_key_cold(content, None, false, self.cold.get());
         out.spans = &[];
         out.no_wrap_ranges = &[];
         out.span_styles = &[];
@@ -442,36 +458,50 @@ impl TextSpec {
         out
     }
 
-    fn as_text_input_with_key<'a>(&'a self, content: &'a str, shape_key: Option<u64>, input: bool) -> crate::text::TextInput<'a> {
-        crate::text::TextInput {
-            content,
-            spans: if self.spans.proof().is_paint_only_and_disjoint() { &[] } else { &self.spans },
-            blocks: &self.cold.blocks,
-            code_block: self.cold.code_block_style.layout(),
-            pills: &self.cold.pills,
-            span_boxes: &self.cold.span_boxes,
-            inline_boxes: &self.cold.inline_boxes,
-            line_widgets: &self.cold.line_widgets,
-            no_wrap_ranges: &self.cold.no_wrap_ranges,
-            span_styles: &self.cold.span_styles,
-            element_features: &self.cold.font_features,
-            mono_tab_columns: self.cold.mono_tab_columns,
-            line_height_mode: self.cold.line_height_mode,
-            text_indent: self.cold.text_indent,
-            hanging_indent: self.cold.hanging_indent,
-            line_layouts: &self.cold.line_layouts,
-            style: self.style,
+    fn as_text_input_with_key_cold<'a>(
+        &'a self,
+        content: &'a str,
+        shape_key: Option<u64>,
+        input: bool,
+        cold: Option<&'a TextCold>,
+    ) -> crate::text::TextInput<'a> {
+        let spans: &[crate::text::Span] =
+            if self.spans.proof().is_paint_only_and_disjoint() { &[] } else { &self.spans };
+        let rare = cold.and_then(|c| c.rare.get());
+        let extra = rare.and_then(|r| r.extra.get());
+        let mut out = crate::text::TextInput {
             shape_key,
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
-            masked_display: false,
             by_line: self.by_line,
-            by_paragraph: self.by_paragraph_for(content, input),
+            by_paragraph: self.by_paragraph_with_extra(content, input, extra),
             dir: self.dir(),
-            language: self.cold.lang,
+            ..crate::text::TextInput::plain(content, spans, self.style)
+        };
+        if let Some(cold) = cold {
+            out.mono_tab_columns = cold.mono_tab_columns;
+            out.text_indent = cold.text_indent;
+            out.language = cold.lang;
+            if let Some(rare) = rare {
+                out.no_wrap_ranges = &rare.no_wrap_ranges;
+                out.span_styles = &rare.span_styles;
+                if let Some(extra) = extra {
+                    out.blocks = &extra.blocks;
+                    out.code_block = extra.code_block_style.layout();
+                    out.pills = &extra.pills;
+                    out.span_boxes = &extra.span_boxes;
+                    out.inline_boxes = &extra.inline_boxes;
+                    out.line_widgets = &extra.line_widgets;
+                    out.element_features = &extra.font_features;
+                    out.line_height_mode = extra.line_height_mode;
+                    out.hanging_indent = extra.hanging_indent;
+                    out.line_layouts = &extra.line_layouts;
+                }
+            }
         }
+        out
     }
 
     /// The palette its rich decorations draw in.
@@ -569,36 +599,49 @@ impl TextSpec {
         self.justify && self.wrap && self.flags.has(TextFlags::TOTAL_FIT)
     }
 
+    #[inline(always)]
+    fn pills_with_cold<'a>(cold: Option<&'a TextCold>) -> &'a [crate::text::PillChip] {
+        cold.and_then(|c| c.rare.get())
+            .and_then(|r| r.extra.get())
+            .map_or(&[], |e| e.pills.as_slice())
+    }
+
     /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
     #[doc(hidden)] pub fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
-        let key = crate::text::shape_key(content, if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
-        self.mix_shape_attrs(key, content)
+        let cold = self.cold.get();
+        let key = crate::text::shape_key(content, if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), Self::pills_with_cold(cold));
+        self.mix_shape_attrs_cold(key, content, cold)
     }
 
     fn para_input_shape_key(&self, content: &str, text_hash: u64, scale: f32) -> u64 {
-        let style_key = crate::text::shape_key("", if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        let cold = self.cold.get();
+        let style_key = crate::text::shape_key("", if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), Self::pills_with_cold(cold));
         let key = style_key.rotate_left(13)
             ^ text_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (content.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
             ^ 0x7061_7261_696e_7075;
-        self.mix_shape_attrs(key, content)
+        self.mix_shape_attrs_cold(key, content, cold)
     }
 
-    fn mix_shape_attrs(&self, mut key: u64, content: &str) -> u64 {
-        if let Some(cold) = self.cold.get() {
-            key = crate::text::mix_span_boxes(key, &cold.span_boxes);
-            key = crate::text::mix_inline_boxes(key, &cold.inline_boxes);
-            key = crate::text::mix_line_widgets(key, &cold.line_widgets);
-            key = crate::text::mix_no_wrap_ranges(key, &cold.no_wrap_ranges);
-            key = crate::text::mix_span_styles(key, &cold.span_styles);
-            key = crate::text::mix_element_features(key, &cold.font_features);
-            key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns);
-            key = crate::text::mix_line_height_mode(key, cold.line_height_mode);
-            key = crate::text::mix_language(key, cold.lang);
+    fn mix_shape_attrs_cold(&self, mut key: u64, content: &str, cold: Option<&TextCold>) -> u64 {
+        if let Some(cold) = cold {
+            let rare = cold.rare.get();
+            let extra = rare.and_then(|r| r.extra.get());
+            if let Some(e) = extra {
+                if !e.span_boxes.is_empty() { key = crate::text::mix_span_boxes(key, &e.span_boxes); }
+                if !e.inline_boxes.is_empty() { key = crate::text::mix_inline_boxes(key, &e.inline_boxes); }
+                if !e.line_widgets.is_empty() { key = crate::text::mix_line_widgets(key, &e.line_widgets); }
+            }
+            if let Some(r) = rare {
+                if !r.no_wrap_ranges.is_empty() { key = crate::text::mix_no_wrap_ranges(key, &r.no_wrap_ranges); }
+                if !r.span_styles.is_empty() { key = crate::text::mix_span_styles(key, &r.span_styles); }
+            }
+            if let Some(e) = extra && !e.font_features.is_empty() { key = crate::text::mix_element_features(key, &e.font_features); }
+            if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
+            if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
+            if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
-        if self.total_fit() {
-            key ^= 0x7475_7466_6974_0001;
-        }
+        if self.total_fit() { key ^= 0x7475_7466_6974_0001; }
         crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }
 
@@ -622,13 +665,29 @@ impl TextSpec {
         self.by_paragraph_for(self.content_str(), input)
     }
 
+    #[inline]
+    fn by_paragraph_with_extra(&self, content: &str, input: bool, extra: Option<&TextExtra>) -> bool {
+        if !(input || self.by_line) || self.redacted || self.truncate || self.truncate_fade || self.max_lines != 0 {
+            return false;
+        }
+        match extra {
+            None => self.by_line || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n'),
+            Some(e) => {
+                e.live.is_none() && e.advance_in.is_none() && e.text_path.is_none()
+                    && e.inline_boxes.is_empty() && !e.text_columns.is_active()
+                    && (self.by_line
+                        || (input && (!e.line_widgets.is_empty() || !e.line_layouts.is_empty()))
+                        || matches!(self.dir(), TextDir::Plaintext(_))
+                        || content.contains('\n')
+                        || (!e.code_block_style.layout().is_default()
+                            && e.blocks.contains(&crate::edit::Block::Code)))
+            }
+        }
+    }
+
     /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
     #[doc(hidden)] pub fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
-        (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
-            && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none() && self.cold.text_path.is_none()
-            && self.cold.inline_boxes.is_empty()
-            && !self.cold.text_columns.is_active()
-            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+        self.by_paragraph_with_extra(content, input, self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()))
     }
 
     /// Resets every field except `content` to match [`TextSpec::new`], leaving the caller in
@@ -841,11 +900,49 @@ mod tests {
                 assert!(plain.cold.get().is_none());
                 assert!(allocated.cold.get().is_some());
                 assert_eq!(
-                    plain.mix_shape_attrs(seed, "hello مرحبا"),
-                    allocated.mix_shape_attrs(seed, "hello مرحبا"),
+                    plain.mix_shape_attrs_cold(seed, "hello مرحبا", plain.cold.get()),
+                    allocated.mix_shape_attrs_cold(seed, "hello مرحبا", allocated.cold.get()),
                     "dir={dir:?} total_fit={total_fit}",
                 );
             }
         }
+    }
+
+    #[test]
+    fn single_cold_as_text_input_and_mix_order_match_populated_specs() {
+        let plain = TextSpec::new(TextStr::from_static("hello\nworld"));
+        let mut alloc = plain.clone();
+        alloc.cold.rare.extra.line_height_mode = crate::text::LineHeightMode::Relative;
+        assert!(plain.cold.get().is_none());
+        assert!(alloc.cold.get().is_some());
+        for input in [false, true] {
+            let a = plain.as_text_input(1.5, input);
+            let b = alloc.as_text_input(1.5, input);
+            assert_eq!(a.content, b.content);
+            assert_eq!(a.mono_tab_columns, b.mono_tab_columns);
+            assert_eq!(a.line_height_mode, b.line_height_mode);
+            assert_eq!(a.text_indent.to_bits(), b.text_indent.to_bits());
+            assert_eq!(a.hanging_indent, b.hanging_indent);
+            assert_eq!(a.by_paragraph, b.by_paragraph);
+            assert_eq!(a.language, b.language);
+            assert_eq!(a.code_block, b.code_block);
+        }
+
+        // Combined cold/rare/extra attributes must preserve the exact `TextInput::fresh_shape_key` order.
+        let mut rich = TextSpec::new(TextStr::from_static("hello world"));
+        rich.cold.no_wrap_ranges.push((0, 5));
+        rich.cold.font_features.push((*b"liga", 0));
+        rich.cold.mono_tab_columns = std::num::NonZeroU8::new(8).unwrap();
+        rich.cold.line_height_mode = crate::text::LineHeightMode::Absolute;
+        rich.cold.lang = Some(crate::text::Language::parse("ja").unwrap());
+        rich.cold.inline_boxes.push(crate::text::InlineBoxRun {
+            at: 5,
+            slot: crate::text::InlineBox::new(10.0, 10.0),
+            child: 0,
+        });
+        assert_eq!(
+            rich.fresh_shape_key_for("hello world", 2.0),
+            rich.as_text_input(2.0, false).fresh_shape_key(2.0),
+        );
     }
 }

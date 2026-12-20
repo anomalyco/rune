@@ -21,6 +21,8 @@ pub struct MeasureScratch {
     #[doc(hidden)]
     pub min_content_width: HashMap<usize, (u64, f32)>,
     #[doc(hidden)]
+    pub wrapped_size: HashMap<usize, (u64, u32, f32, f32, Option<(f32, f32)>)>,
+    #[doc(hidden)]
     pub prev_widths: Vec<(usize, f32)>,
     #[doc(hidden)]
     pub dropped_in_measure: HashSet<usize>,
@@ -33,6 +35,7 @@ impl MeasureScratch {
     pub fn clear(&mut self) {
         self.min_content.clear();
         self.min_content_width.clear();
+        self.wrapped_size.clear();
         self.prev_widths.clear();
         self.dropped_in_measure.clear();
     }
@@ -99,6 +102,14 @@ impl MeasureScratch {
                     .capacity()
                     .saturating_mul(size_of::<(usize, (u64, f32))>().saturating_add(1)),
             )
+            .saturating_add(
+                self.wrapped_size
+                    .capacity()
+                    .saturating_mul(
+                        size_of::<(usize, (u64, u32, f32, f32, Option<(f32, f32)>))>()
+                            .saturating_add(1),
+                    ),
+            )
             .saturating_add(self.prev_widths.capacity().saturating_mul(size_of::<(usize, f32)>()))
             .saturating_add(
                 self.dropped_in_measure
@@ -115,6 +126,8 @@ impl MeasureScratch {
         shrink_map(&mut self.min_content, 16);
         self.min_content_width.clear();
         shrink_map(&mut self.min_content_width, 16);
+        self.wrapped_size.clear();
+        shrink_map(&mut self.wrapped_size, 16);
         shrink_clear(&mut self.prev_widths, 64);
         self.dropped_in_measure.clear();
         shrink_set(&mut self.dropped_in_measure, 16);
@@ -129,6 +142,7 @@ impl ScratchBuf for MeasureScratch {
     fn cap(&mut self) {
         clear_shrink_map(&mut self.min_content, 256);
         clear_shrink_map(&mut self.min_content_width, 256);
+        clear_shrink_map(&mut self.wrapped_size, 256);
         shrink_clear(&mut self.prev_widths, 512);
         clear_shrink_set(&mut self.dropped_in_measure, 256);
     }
@@ -230,4 +244,111 @@ fn trim_sorted_spans() {
 #[inline]
 pub(crate) fn take_sorted_spans() -> ScratchGuard<Vec<(usize, usize, bool)>> {
     take_slot(&SORTED_SPANS, rest_sorted_spans, trim_sorted_spans)
+}
+
+/// Whether `spec` carries a non-plain `TextExtra` mode (`live`, `positioned`, `text_path`, or
+/// `advance_in`) via a single cold-tier chain.
+#[inline]
+pub(super) fn has_non_plain_text_extra(spec: &TextSpec) -> bool {
+    spec.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .and_then(|r| r.extra.get())
+        .is_some_and(|e| {
+            e.live.is_some()
+                || e.positioned.is_some()
+                || e.text_path.is_some()
+                || e.advance_in.is_some()
+        })
+}
+
+/// Whether a wrapped `TextSpec` uses plain paragraph breaking (no `truncate`, `max_lines`,
+/// `by_line`, `live`, `text_columns`, `trailing_last_line`, or `line_widgets`).
+#[inline]
+pub(super) fn wrapped_plain_eligible(spec: &TextSpec) -> bool {
+    spec.wrap
+        && !spec.redacted
+        && !spec.truncate
+        && !spec.truncate_fade
+        && spec.max_lines == 0
+        && !spec.by_line
+        && spec
+            .cold
+            .get()
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.extra.get())
+            .is_none_or(|e| {
+                e.live.is_none()
+                    && !e.text_columns.is_active()
+                    && e.trailing_last_line.is_none()
+                    && e.line_widgets.is_empty()
+            })
+}
+
+/// Whether a wrapped `PerformLayout` `Single` layout may be stored directly onto `node`.
+#[inline]
+pub(super) fn can_store_wrapped_layout(
+    can_store: bool,
+    want_baseline: bool,
+    can_memo_wrapped: bool,
+    w: Option<f32>,
+    node: &Node,
+    spec: &TextSpec,
+    scale_bits: u32,
+) -> bool {
+    can_store
+        && want_baseline
+        && can_memo_wrapped
+        && spec.align == Align::Start
+        && !spec.justify
+        && w.is_some_and(|w| w.is_finite() && w > 0.0)
+        && node.text_layout().is_none()
+        && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
+}
+
+/// Whether a freshly laid out wrapped `TextLayout` is a `Start`-aligned `Single` layout matching
+/// `wrap_px` bit-for-bit.
+#[inline]
+pub(super) fn is_matching_wrapped_single(laid: &TextLayout, wrap_px: Option<f32>) -> bool {
+    matches!(
+        laid,
+        TextLayout::Single(l)
+            if l.alignment == crate::text::Alignment::Start
+                && l.max_width.map(f32::to_bits) == wrap_px.map(f32::to_bits)
+    )
+}
+
+/// Shared implementation of [`super::can_keep_carried_single_line_layout`], admitting both
+/// un-elided `!spec.wrap` layouts and wrapped `PerformLayout` `Single` layouts whose `max_width`
+/// matches `(w * scale + FIT_SLACK)` bit-for-bit.
+#[inline]
+pub(super) fn can_keep_carried_layout(
+    node: &Node,
+    spec: &TextSpec,
+    w: f32,
+    scale: f32,
+    epoch_stale: bool,
+) -> bool {
+    let Some(layout) = node.text_layout() else { return false };
+    if epoch_stale
+        || node.elided.is_some()
+        || node.input.is_some()
+        || spec.redacted
+        || node.is_secure()
+        || node.in_secure()
+        || has_non_plain_text_extra(spec)
+        || !spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+    {
+        return false;
+    }
+    if spec.wrap {
+        return !spec.justify
+            && spec.align == Align::Start
+            && w.is_finite()
+            && w > 0.0
+            && wrapped_plain_eligible(spec)
+            && is_matching_wrapped_single(layout, Some(w * scale + FIT_SLACK));
+    }
+    matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
+        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
 }
