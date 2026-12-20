@@ -888,18 +888,19 @@ fn text_str_bytes_ord_hash_and_content_eq_across_variants() {
     let all = [&v_static, &v_inline, &v_shared, &v_owned];
 
     #[derive(Default)]
-    struct StrTagHasher {
-        wrote_str: bool,
-        inner: DefaultHasher,
+    struct LogHasher(Vec<u8>);
+    impl Hasher for LogHasher {
+        fn finish(&self) -> u64 { 0 }
+        fn write(&mut self, bytes: &[u8]) { self.0.extend_from_slice(bytes); }
     }
-    impl Hasher for StrTagHasher {
-        fn finish(&self) -> u64 { self.inner.finish() }
-        fn write(&mut self, bytes: &[u8]) { self.inner.write(bytes); }
-        fn write_str(&mut self, s: &str) {
-            self.wrote_str = true;
-            self.inner.write_str(s);
-        }
+    fn recorded_hash<T: Hash + ?Sized>(v: &T) -> Vec<u8> {
+        let mut h = LogHasher::default();
+        v.hash(&mut h);
+        h.0
     }
+    let expected_str_bytes = recorded_hash(raw);
+    let slice_hash_bytes = recorded_hash(raw.as_bytes());
+    assert_ne!(expected_str_bytes, slice_hash_bytes);
 
     for s in all {
         assert_eq!(s.as_bytes(), raw.as_bytes());
@@ -918,10 +919,7 @@ fn text_str_bytes_ord_hash_and_content_eq_across_variants() {
         let borrowed: &str = s.borrow();
         assert_eq!(borrowed, raw);
         assert_eq!(hash_val(s), hash_val(&raw));
-        let mut h = StrTagHasher::default();
-        s.hash(&mut h);
-        assert!(h.wrote_str, "TextStr::hash must preserve str::hash for Borrow<str>");
-        assert_eq!(h.finish(), hash_val(&raw));
+        assert_eq!(recorded_hash(s), expected_str_bytes, "TextStr::hash must preserve str::hash for Borrow<str>");
 
         let mut map = HashMap::new();
         map.insert(s.clone(), 42usize);
