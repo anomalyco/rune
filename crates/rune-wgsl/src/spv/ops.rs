@@ -323,6 +323,7 @@ fn bitcast_32_shape(ty: &Type) -> Option<(u8, Scalar)> {
 
 impl<'a, 'b> FnCtx<'a, 'b> {
     fn is_logical_half_with(&self, expr: &Expr, val_ty: &Type, resolved: &mut Option<Vec<(&'a str, bool)>>) -> bool {
+        if !self.has_f16 { return false; }
         if is_half_val_ty(val_ty) { return true; }
         if !is_f32_val_ty(val_ty) { return false; }
         match expr {
@@ -337,6 +338,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn any_logical_half(&self, pairs: &[(&Expr, &Type)]) -> bool {
+        if !self.has_f16 { return false; }
         if pairs.iter().any(|(_, t)| is_half_val_ty(t)) { return true; }
         let mut resolved = None;
         pairs.iter().any(|&(e, t)| self.is_logical_half_with(e, t, &mut resolved))
@@ -344,20 +346,36 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(super) fn emit_ext(&mut self, res_tid: u32, inst: u32, args: &[u32]) -> u32 {
         let id = self.b.alloc_id();
-        let mut w = Vec::with_capacity(4 + args.len());
-        w.extend_from_slice(&[res_tid, id, self.b.glsl_ext_id, inst]);
-        w.extend_from_slice(args);
-        push_inst(&mut self.body, OP_EXT_INST, &w);
+        let head = [res_tid, id, self.b.glsl_ext_id, inst];
+        if args.len() <= 4 {
+            let mut w = [0u32; 8];
+            w[..4].copy_from_slice(&head);
+            w[4..4 + args.len()].copy_from_slice(args);
+            push_inst(&mut self.body, OP_EXT_INST, &w[..4 + args.len()]);
+        } else {
+            let mut w = Vec::with_capacity(4 + args.len());
+            w.extend_from_slice(&head);
+            w.extend_from_slice(args);
+            push_inst(&mut self.body, OP_EXT_INST, &w);
+        }
         id
     }
 
     pub(in crate::spv) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> u32 {
         let id = self.b.alloc_id();
-        let mut w = Vec::with_capacity(2 + elems.len());
-        w.push(tid);
-        w.push(id);
-        w.extend_from_slice(elems);
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+        if elems.len() <= 16 {
+            let mut w = [0u32; 18];
+            w[0] = tid;
+            w[1] = id;
+            w[2..2 + elems.len()].copy_from_slice(elems);
+            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + elems.len()]);
+        } else {
+            let mut w = Vec::with_capacity(2 + elems.len());
+            w.push(tid);
+            w.push(id);
+            w.extend_from_slice(elems);
+            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+        }
         id
     }
 

@@ -29,7 +29,11 @@ pub(super) fn collect_helper_scopes(
     {
         return HashMap::new();
     }
-    let known_globals: HashSet<&str> = module.globals().iter().map(|g| g.name.as_str()).collect();
+    let mod_globals = module.globals();
+    let known_globals: HashSet<&str> = mod_globals.iter().map(|g| g.name.as_str()).collect();
+    let global_idx: HashMap<&str, usize> =
+        mod_globals.iter().enumerate().map(|(i, g)| (g.name.as_str(), i)).collect();
+    let words_per_fn = mod_globals.len().div_ceil(64);
     let mut walker = ReachabilityWalker {
         fns: HashMap::new(),
         known_globals,
@@ -39,7 +43,7 @@ pub(super) fn collect_helper_scopes(
         follow_calls: false,
     };
     let mut names: Vec<&str> = Vec::with_capacity(helper_names.len());
-    let mut used: Vec<HashSet<&str>> = Vec::with_capacity(helper_names.len());
+    let mut used_bits: Vec<u64> = Vec::with_capacity(helper_names.len() * words_per_fn);
     let mut raw_callees: Vec<Vec<&str>> = Vec::with_capacity(helper_names.len());
     for f in &module.ast.functions {
         if entry_stage(&f.attrs).is_some() || !helper_names.contains(&f.name) {
@@ -50,66 +54,80 @@ pub(super) fn collect_helper_scopes(
         walker.direct_callees.clear();
         walker.visit_fn(f);
         names.push(f.name.as_str());
-        used.push(std::mem::take(&mut walker.reachable_globals));
+        let row_start = used_bits.len();
+        used_bits.resize(row_start + words_per_fn, 0);
+        for &g in &walker.reachable_globals {
+            if let Some(&gid) = global_idx.get(g) {
+                used_bits[row_start + gid / 64] |= 1u64 << (gid % 64);
+            }
+        }
         raw_callees.push(std::mem::take(&mut walker.direct_callees));
     }
-    let idx_by_name: HashMap<&str, usize> =
-        names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let edges: Vec<Vec<usize>> = raw_callees
-        .into_iter()
-        .map(|cs| {
-            let mut ids: Vec<usize> =
-                cs.into_iter().filter_map(|c| idx_by_name.get(c).copied()).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for (i, callees) in edges.iter().enumerate() {
-            for &j in callees {
-                if i == j {
-                    continue;
-                }
-                let (dst, src) = if i < j {
-                    let (a, b) = used.split_at_mut(j);
-                    (&mut a[i], &b[0])
-                } else {
-                    let (a, b) = used.split_at_mut(i);
-                    (&mut b[0], &a[j])
-                };
-                for &g in src {
-                    if dst.insert(g) {
-                        changed = true;
+    if words_per_fn > 0 && names.len() > 1 {
+        let idx_by_name: HashMap<&str, usize> =
+            names.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+        let edges: Vec<Vec<usize>> = raw_callees
+            .into_iter()
+            .map(|cs| {
+                let mut ids: Vec<usize> =
+                    cs.into_iter().filter_map(|c| idx_by_name.get(c).copied()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for (i, callees) in edges.iter().enumerate() {
+                for &j in callees {
+                    if i == j {
+                        continue;
+                    }
+                    let (dst, src) = if i < j {
+                        let (a, b) = used_bits.split_at_mut(j * words_per_fn);
+                        (&mut a[i * words_per_fn..(i + 1) * words_per_fn], &b[..words_per_fn])
+                    } else {
+                        let (a, b) = used_bits.split_at_mut(i * words_per_fn);
+                        (&mut b[..words_per_fn], &a[j * words_per_fn..(j + 1) * words_per_fn])
+                    };
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        let merged = *d | s;
+                        if merged != *d {
+                            *d = merged;
+                            changed = true;
+                        }
                     }
                 }
             }
-        }
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
+    let has_global = |row: &[u64], name: &str| {
+        global_idx.get(name).is_some_and(|&gid| row[gid / 64] & (1u64 << (gid % 64)) != 0)
+    };
     names
         .into_iter()
-        .zip(used)
-        .map(|(name, reach_g)| {
+        .enumerate()
+        .map(|(i, name)| {
+            let row = &used_bits[i * words_per_fn..(i + 1) * words_per_fn];
             let globals = resolved
                 .globals
                 .iter()
-                .filter(|g| reach_g.contains(g.name.as_str()))
+                .filter(|g| has_global(row, g.name.as_str()))
                 .cloned()
                 .collect();
             let workgroup_globals = resolved
                 .workgroup_globals
                 .iter()
-                .filter(|(n, _)| reach_g.contains(n.as_str()))
+                .filter(|(n, _)| has_global(row, n.as_str()))
                 .cloned()
                 .collect();
             let private_globals = resolved
                 .private_globals
                 .iter()
-                .filter(|pg| reach_g.contains(pg.name.as_str()))
+                .filter(|pg| has_global(row, pg.name.as_str()))
                 .cloned()
                 .collect();
             let sizes_buffer =
@@ -146,8 +164,8 @@ fn collect_continuing_hoists<'a>(body: &'a [Stmt], cont: &'a [Stmt]) -> HashSet<
         direct_callees: Vec::new(),
         follow_calls: false,
     };
-    let mut scopes = Vec::new();
-    walker.visit_block(cont, &mut scopes);
+    let mut locals = Vec::new();
+    walker.visit_block(cont, &mut locals);
     walker.reachable_globals
 }
 

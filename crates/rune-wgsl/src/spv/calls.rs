@@ -90,7 +90,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         args: &[Expr],
     ) -> Result<Val, WgslError> {
         // Struct constructor
-        if let Some(sl) = self.b.module.struct_layout(callee).cloned() {
+        let module = self.b.module;
+        if let Some(sl) = module.struct_layout(callee) {
             if args.is_empty() {
                 return self.zero_value(&Type::Struct(callee.to_owned()));
             }

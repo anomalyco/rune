@@ -10,8 +10,8 @@ use super::{
     SC_UNIFORM, SpvBuilder, SpvType, calls, push_inst, resolve_ast_type,
 };
 use crate::WgslError;
-use crate::ast::TypeExpr;
-use crate::check::{ConstValue, Scalar, Type};
+use crate::ast::{Expr, Literal, Stmt, TemplateArg, TypeExpr};
+use crate::check::{ConstValue, Scalar, Type, ValidatedModule, parse_mat_alias};
 
 /// SPIR-V `OpFConvert` opcode (converts between floating-point widths).
 pub(crate) const OP_F_CONVERT: u16 = 115;
@@ -53,6 +53,187 @@ pub(super) fn round_cv_f16(cv: ConstValue) -> Option<f32> {
 #[inline]
 pub(super) fn round_cv_f16_bits(cv: ConstValue) -> Option<u16> {
     const_value_to_f64(cv).map(f64_to_f16_bits)
+}
+
+fn is_f16_name(name: &str) -> bool {
+    matches!(name, "f16" | "vec2h" | "vec3h" | "vec4h")
+        || matches!(parse_mat_alias(name), Some((_, _, Scalar::F16)))
+}
+
+fn type_has_f16(mut ty: &Type) -> bool {
+    loop {
+        match ty {
+            Type::Scalar(Scalar::F16)
+            | Type::Vec(_, Scalar::F16)
+            | Type::Mat(_, _, Scalar::F16)
+            | Type::Atomic(Scalar::F16)
+            | Type::Texture2d(Scalar::F16)
+            | Type::Texture3d(Scalar::F16)
+            | Type::Texture2dArray(Scalar::F16)
+            | Type::TextureCube(Scalar::F16) => return true,
+            Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => ty = elem,
+            _ => return false,
+        }
+    }
+}
+
+/// Returns `true` when `module` enables `f16` or references any `f16` type, constructor, or
+/// `h`-suffixed float literal (validation currently permits `f16` without `enable f16;`).
+pub(super) fn module_has_f16(module: &ValidatedModule) -> bool {
+    if module.enables_f16()
+        || module.aliases.values().any(type_has_f16)
+        || module.structs.values().any(|s| s.fields.iter().any(|f| type_has_f16(&f.ty)))
+        || module.uniform_structs.values().any(|s| s.fields.iter().any(|f| type_has_f16(&f.ty)))
+        || module.overrides.values().any(|(t, _)| type_has_f16(t))
+        || module.globals.iter().any(|g| type_has_f16(&g.ty))
+    {
+        return true;
+    }
+    enum AstNode<'a> {
+        Stmt(&'a Stmt),
+        Expr(&'a Expr),
+        Type(&'a TypeExpr),
+        Tpl(&'a TemplateArg),
+    }
+    let mut stack = Vec::new();
+    for a in &module.ast.aliases {
+        stack.push(AstNode::Type(&a.ty));
+    }
+    for s in &module.ast.structs {
+        stack.extend(s.fields.iter().map(|f| AstNode::Type(&f.ty)));
+    }
+    for c in &module.ast.consts {
+        if let Some(t) = &c.ty {
+            stack.push(AstNode::Type(t));
+        }
+        stack.push(AstNode::Expr(&c.init));
+    }
+    for o in &module.ast.overrides {
+        if let Some(t) = &o.ty {
+            stack.push(AstNode::Type(t));
+        }
+        if let Some(e) = &o.init {
+            stack.push(AstNode::Expr(e));
+        }
+    }
+    for g in &module.ast.globals {
+        if let Some(t) = &g.ty {
+            stack.push(AstNode::Type(t));
+        }
+        if let Some(e) = &g.init {
+            stack.push(AstNode::Expr(e));
+        }
+    }
+    for f in &module.ast.functions {
+        stack.extend(f.params.iter().map(|p| AstNode::Type(&p.ty)));
+        if let Some(rt) = &f.return_ty {
+            stack.push(AstNode::Type(rt));
+        }
+        stack.extend(f.body.iter().map(AstNode::Stmt));
+    }
+    while let Some(node) = stack.pop() {
+        match node {
+            AstNode::Type(TypeExpr::Named(n)) => {
+                if is_f16_name(n) {
+                    return true;
+                }
+            }
+            AstNode::Type(TypeExpr::Template { name, args }) => {
+                if is_f16_name(name) {
+                    return true;
+                }
+                stack.extend(args.iter().map(AstNode::Tpl));
+            }
+            AstNode::Tpl(TemplateArg::Type(t)) => stack.push(AstNode::Type(t)),
+            AstNode::Tpl(TemplateArg::Expr(e)) => stack.push(AstNode::Expr(e)),
+            AstNode::Expr(Expr::Lit(Literal::Float(_, Some('h')))) => return true,
+            AstNode::Expr(Expr::Lit(_) | Expr::Ident(_)) => {}
+            AstNode::Expr(Expr::Unary { expr, .. } | Expr::Member { base: expr, .. }) => {
+                stack.push(AstNode::Expr(expr));
+            }
+            AstNode::Expr(
+                Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right },
+            ) => {
+                stack.push(AstNode::Expr(left));
+                stack.push(AstNode::Expr(right));
+            }
+            AstNode::Expr(Expr::Call { callee, template_args, args }) => {
+                if is_f16_name(callee) {
+                    return true;
+                }
+                stack.extend(template_args.iter().map(AstNode::Tpl));
+                stack.extend(args.iter().map(AstNode::Expr));
+            }
+            AstNode::Stmt(stmt) => match stmt {
+                Stmt::Block(b) => stack.extend(b.iter().map(AstNode::Stmt)),
+                Stmt::Let { ty, init, .. } | Stmt::Const { ty, init, .. } => {
+                    if let Some(t) = ty {
+                        stack.push(AstNode::Type(t));
+                    }
+                    stack.push(AstNode::Expr(init));
+                }
+                Stmt::Var { ty, init, .. } => {
+                    if let Some(t) = ty {
+                        stack.push(AstNode::Type(t));
+                    }
+                    if let Some(e) = init {
+                        stack.push(AstNode::Expr(e));
+                    }
+                }
+                Stmt::Assign { lhs, rhs, .. } => {
+                    stack.push(AstNode::Expr(lhs));
+                    stack.push(AstNode::Expr(rhs));
+                }
+                Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => {
+                    stack.push(AstNode::Expr(rhs));
+                }
+                Stmt::IncrDecr { lhs, .. } => stack.push(AstNode::Expr(lhs)),
+                Stmt::Return { value, .. } => {
+                    if let Some(e) = value {
+                        stack.push(AstNode::Expr(e));
+                    }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    stack.push(AstNode::Expr(cond));
+                    stack.extend(then_body.iter().map(AstNode::Stmt));
+                    if let Some(eb) = else_body {
+                        stack.extend(eb.iter().map(AstNode::Stmt));
+                    }
+                }
+                Stmt::For { init, cond, update, body, .. } => {
+                    if let Some(s) = init {
+                        stack.push(AstNode::Stmt(s));
+                    }
+                    if let Some(e) = cond {
+                        stack.push(AstNode::Expr(e));
+                    }
+                    if let Some(s) = update {
+                        stack.push(AstNode::Stmt(s));
+                    }
+                    stack.extend(body.iter().map(AstNode::Stmt));
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.push(AstNode::Expr(cond));
+                    stack.extend(body.iter().map(AstNode::Stmt));
+                }
+                Stmt::Loop { body, continuing, .. } => {
+                    stack.extend(body.iter().map(AstNode::Stmt));
+                    if let Some(c) = continuing {
+                        stack.extend(c.iter().map(AstNode::Stmt));
+                    }
+                }
+                Stmt::Switch { selector, cases, .. } => {
+                    stack.push(AstNode::Expr(selector));
+                    for c in cases {
+                        stack.extend(c.selectors.iter().map(AstNode::Expr));
+                        stack.extend(c.body.iter().map(AstNode::Stmt));
+                    }
+                }
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+            },
+        }
+    }
+    false
 }
 
 impl<'a> SpvBuilder<'a> {
@@ -115,8 +296,9 @@ impl<'a> SpvBuilder<'a> {
     }
 
     /// Returns `true` when module-scope `const` or `override` `name` has logical type `f16`.
+    #[inline]
     pub(crate) fn is_const_or_override_f16(&self, name: &str) -> bool {
-        calls::is_module_const_or_override_half(self.module, name)
+        self.has_f16 && calls::is_module_const_or_override_half(self.module, name)
     }
 
     /// Interns an `OpConstant` of type `OpTypeFloat 16`, zero-extended into one 32-bit SPIR-V word.
@@ -156,6 +338,9 @@ impl<'a> SpvBuilder<'a> {
 
     /// Iteratively reports whether `root` contains any 16-bit floating-point element type.
     pub(super) fn spv_type_contains_f16<'t>(&'t self, root: &'t SpvType) -> bool {
+        if !self.has_f16 {
+            return false;
+        }
         enum Node<'t> {
             Spv(&'t SpvType),
             Wgsl(&'t Type),

@@ -297,6 +297,7 @@ pub(crate) struct IoField {
 pub(crate) struct SpvBuilder<'a> {
     pub(crate) module: &'a ValidatedModule,
     pub(crate) opts: &'a SpvOptions,
+    pub(crate) has_f16: bool,
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
@@ -342,6 +343,7 @@ impl<'a> SpvBuilder<'a> {
         Self {
             module,
             opts,
+            has_f16: f16::module_has_f16(module),
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
