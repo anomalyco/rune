@@ -43,7 +43,7 @@ pub(crate) use face_cache::FaceAuditCache;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
     PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at,
-    is_format_ignorable_punct, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
+    is_format_ignorable_punct, punct_tok, scan_plain_ascii_or_punct, scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
 };
 pub use segment::SegmentPlan;
 
