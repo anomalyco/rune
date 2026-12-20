@@ -186,6 +186,7 @@ impl LayersScanFxExt for crate::Renderer {
 
     /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
     /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
+    #[inline]
     fn scan_layer_instance(
         &mut self,
         index: usize,
@@ -193,11 +194,19 @@ impl LayersScanFxExt for crate::Renderer {
         viewport: (u32, u32),
         record_top_scopes: bool,
     ) {
-        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
+        if i.kind() == Some(Kind::Layer) {
+            if instance_needs_layer_shaders(i) {
+                super::hooks::register_layer_effects();
+            } else {
+                super::hooks::register_layer_isolation();
+            }
+        }
+        self.scan_layer_instance_impl(index, i, viewport, record_top_scopes);
     }
 
     /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
     /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    #[inline]
     fn scan_layer_instance_inner(
         &mut self,
         index: usize,
@@ -205,7 +214,7 @@ impl LayersScanFxExt for crate::Renderer {
         viewport: (u32, u32),
         record_top_scopes: bool,
     ) {
-        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
+        self.scan_layer_instance_impl(index, i, viewport, record_top_scopes);
     }
 }
 
@@ -415,7 +424,8 @@ pub(super) trait LayersScanSuperFxExt {
 
 impl LayersScanPrivFxExt for crate::Renderer {
 
-    fn scan_layer_instance_impl<const REGISTER: bool>(
+    #[inline(never)]
+    fn scan_layer_instance_impl(
         &mut self,
         index: usize,
         i: &Instance,
@@ -423,13 +433,6 @@ impl LayersScanPrivFxExt for crate::Renderer {
         record_top_scopes: bool,
     ) {
         if i.kind() == Some(Kind::Layer) {
-            if REGISTER {
-                if instance_needs_layer_shaders(i) {
-                    super::hooks::register_layer_effects();
-                } else {
-                    super::hooks::register_layer_isolation();
-                }
-            }
             let core = &mut self.layers;
             let fx = core.fx.layers_or_init();
             let parent = fx.stack.last().copied();
@@ -740,5 +743,5 @@ impl LayersScanPrivFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersScanPrivFxExt {
-    fn scan_layer_instance_impl<const REGISTER: bool>(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+    fn scan_layer_instance_impl(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
 }

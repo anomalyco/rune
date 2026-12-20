@@ -20,6 +20,11 @@ enum IdleAction {
     Exit,
 }
 
+enum EnqueueAction {
+    Done(EnqueueStatus, Option<Arc<rune_core::live::Wake>>),
+    Spawn(u64),
+}
+
 fn next_idle_action(
     last_active: rune_core::time::Instant,
     idle_timeout: Duration,
@@ -68,6 +73,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         Self { shared: Arc::new(Shared::default()), idle_timeout }
     }
 
+    #[inline]
     pub fn enqueue<F>(
         &mut self,
         key: ElementShaderPipelineKey,
@@ -79,12 +85,30 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
     where
         F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
     {
+        match self.enqueue_inner(key, priority, wake, payload) {
+            EnqueueAction::Done(status, wake) => {
+                drop(compile);
+                drop(wake);
+                status
+            }
+            EnqueueAction::Spawn(worker_id) => self.spawn_worker(worker_id, key, compile),
+        }
+    }
+
+    #[inline(never)]
+    fn enqueue_inner(
+        &self,
+        key: ElementShaderPipelineKey,
+        priority: Priority,
+        wake: Option<Arc<rune_core::live::Wake>>,
+        payload: J,
+    ) -> EnqueueAction {
         let spawn_id = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown || self.shared.cancel.load(Ordering::Acquire) {
                 drop(state);
                 drop(payload);
-                return EnqueueStatus::SpawnFailed;
+                return EnqueueAction::Done(EnqueueStatus::SpawnFailed, wake);
             }
             if let Some(done) = state.completed.iter_mut().find(|c| c.key == key) {
                 if priority == Priority::Demand {
@@ -92,7 +116,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 drop(state);
                 drop(payload);
-                return EnqueueStatus::Ready;
+                return EnqueueAction::Done(EnqueueStatus::Ready, wake);
             }
             if let Some(active) = state.in_flight.as_mut()
                 && active.key == key
@@ -105,7 +129,7 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 }
                 drop(state);
                 drop(payload);
-                return EnqueueStatus::Pending;
+                return EnqueueAction::Done(EnqueueStatus::Pending, None);
             }
             if let Some(idx) = state.pending.iter().position(|j| j.key == key) {
                 if priority == Priority::Demand && state.pending[idx].priority == Priority::Prewarm {
@@ -127,8 +151,8 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 drop(state);
                 drop(payload);
                 return match respawn {
-                    Some(id) => self.spawn_worker(id, key, compile),
-                    None => EnqueueStatus::Pending,
+                    Some(id) => EnqueueAction::Spawn(id),
+                    None => EnqueueAction::Done(EnqueueStatus::Pending, None),
                 };
             }
             let queued = Queued { key, priority, wake, payload };
@@ -147,9 +171,9 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         };
         let Some(worker_id) = spawn_id else {
             self.shared.work_cv.notify_one();
-            return EnqueueStatus::Pending;
+            return EnqueueAction::Done(EnqueueStatus::Pending, None);
         };
-        self.spawn_worker(worker_id, key, compile)
+        EnqueueAction::Spawn(worker_id)
     }
 
     fn spawn_worker<F>(
@@ -174,24 +198,28 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
                 drop(handle);
                 EnqueueStatus::Pending
             }
-            Err(_) => {
-                let removed = {
-                    let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.active_workers = state.active_workers.saturating_sub(1);
-                    if state.live_worker_id == Some(worker_id) {
-                        state.live_worker_id = None;
-                    }
-                    self.shared.done_cv.notify_all();
-                    state
-                        .pending
-                        .iter()
-                        .position(|j| j.key == key)
-                        .and_then(|i| state.pending.remove(i))
-                };
-                drop(removed);
-                EnqueueStatus::SpawnFailed
-            }
+            Err(_) => self.on_spawn_failed(worker_id, key),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_spawn_failed(&self, worker_id: u64, key: ElementShaderPipelineKey) -> EnqueueStatus {
+        let removed = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_workers = state.active_workers.saturating_sub(1);
+            if state.live_worker_id == Some(worker_id) {
+                state.live_worker_id = None;
+            }
+            self.shared.done_cv.notify_all();
+            state
+                .pending
+                .iter()
+                .position(|j| j.key == key)
+                .and_then(|i| state.pending.remove(i))
+        };
+        drop(removed);
+        EnqueueStatus::SpawnFailed
     }
 
     pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
@@ -367,20 +395,24 @@ fn run_worker_loop<J, P, F>(
     F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
 {
     let _guard = WorkerExitGuard { shared: Arc::clone(&shared), worker_id };
-    // Moving `compile` into `run_worker_jobs` guarantees the closure (and any captured handles)
-    // drops before `WorkerExitGuard` decrements `active_workers` and wakes `shutdown_and_join`.
-    run_worker_jobs(&shared, worker_id, idle_timeout, compile);
+    // Rebinding `compile` in an inner block after `_guard` guarantees the closure (and any
+    // captured handles) drops before `WorkerExitGuard` decrements `active_workers` and wakes
+    // `shutdown_and_join`, on both normal exit and panic unwind.
+    {
+        let compile = compile;
+        run_worker_jobs(&shared, worker_id, idle_timeout, &compile);
+    }
 }
 
-fn run_worker_jobs<J, P, F>(
+#[inline(never)]
+fn run_worker_jobs<J, P>(
     shared: &Arc<Shared<J, P>>,
     worker_id: u64,
     idle_timeout: Duration,
-    compile: F,
+    compile: &dyn Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String>,
 ) where
     J: Send + 'static,
     P: Send + 'static,
-    F: Fn(ElementShaderPipelineKey, &J, &AtomicBool) -> Result<P, String> + Send + 'static,
 {
     let mut last_active = rune_core::time::now();
     loop {
