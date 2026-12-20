@@ -49,7 +49,9 @@ use limiter::{Drive, Limiter, shared_limiter};
 /// values, so a slow or panicking `Drop` never deadlocks or blocks the lock. Synchronous
 /// destruction on the caller is preserved by default so drop order remains deterministic and
 /// observable. On the single-threaded browser `wasm32-unknown-unknown` target, every drop runs on
-/// the calling thread.
+/// the calling thread: unread landed answers and stored key clones still drop synchronously when
+/// replaced or cancelled, while an already-scheduled request's closure stays owned by its spawned
+/// task until that task runs (even while waiting out a debounce).
 ///
 /// Natively, where a value drops depends on its state:
 /// - **Still running when superseded or cancelled:** the discarded `T` drops **on the worker
@@ -101,7 +103,7 @@ use limiter::{Drive, Limiter, shared_limiter};
 /// drop(task::serve("search-reap", reap_rx, |v| { drop(v); ControlFlow::Continue(()) }));
 ///
 /// let (wake_tx, wake_rx) = mpsc::sync_channel(4);
-/// let results = Latest::<Reap<Vec<String>>>::new(Arc::new(move || drop(wake_tx.try_send(()))));
+/// let results = Latest::<Reap<Vec<String>>>::new(Arc::new(move || { wake_tx.try_send(()).ok(); }));
 /// let mut active = Some(Reap::new(vec!["prev".into()], reap_tx.clone()));
 ///
 /// // 1. Cancelling or superseding an unread landed answer sends it to `reap_tx` in O(1).
@@ -532,9 +534,10 @@ impl<T: Send + 'static> Latest<T> {
     /// answers, landed or not, are dropped unless taken already. Forgets the key of
     /// [`request_if_changed`](Latest::request_if_changed).
     ///
-    /// Any unstarted request, unread landed answer, or forgotten key clone drops synchronously on
-    /// the caller after releasing the slot lock; an in-flight job's stale answer drops on its
-    /// worker (see [drop semantics](Latest#drop-semantics)).
+    /// Natively, any unstarted request, unread landed answer, or forgotten key clone drops
+    /// synchronously on the caller after releasing the slot lock; an in-flight job's stale answer
+    /// drops on its worker. On `wasm32-unknown-unknown`, an already-scheduled request stays owned
+    /// by its task until it runs (see [drop semantics](Latest#drop-semantics)).
     pub fn request<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> T + Send + 'static) {
         self.enqueue_unkeyed(self.box_work(move || Some(work(input))));
     }
@@ -557,9 +560,10 @@ impl<T: Send + 'static> Latest<T> {
     /// request. The key is forgotten by [`request`](Latest::request),
     /// [`request_opt`](Latest::request_opt) and [`cancel`](Latest::cancel), so the same key asks
     /// again after one of them. It is kept when the work panics, returns nothing, or lands:
-    /// an unchanged key is never asked twice. When `key` changes, the replaced key clone and any
-    /// unstarted request or unread landed answer drop synchronously on the caller after releasing
-    /// the slot lock (see [drop semantics](Latest#drop-semantics)).
+    /// an unchanged key is never asked twice. When `key` changes, the replaced key clone, any
+    /// unread landed answer, and (natively) any unstarted request drop synchronously on the caller
+    /// after releasing the slot lock; on `wasm32-unknown-unknown`, scheduled work stays owned by
+    /// its task until it runs (see [drop semantics](Latest#drop-semantics)).
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -688,10 +692,11 @@ impl<T: Send + 'static> Latest<T> {
         !matches!(guard(&self.inner.slot).request, Request::Settled(None))
     }
 
-    /// Drops every request and any answer not yet taken. An unstarted request, unread landed
-    /// answer, or stored key clone drops synchronously on the caller after releasing the slot
-    /// lock; a request already running finishes on its worker and its stale answer drops there
-    /// (see [drop semantics](Latest#drop-semantics)).
+    /// Drops every request and any answer not yet taken. Natively, an unstarted request, unread
+    /// landed answer, or stored key clone drops synchronously on the caller after releasing the
+    /// slot lock, while an already-running job's stale answer drops on its worker. On
+    /// `wasm32-unknown-unknown`, scheduled work stays owned by its task until it runs (see
+    /// [drop semantics](Latest#drop-semantics)).
     pub fn cancel(&self) {
         let (old_key, old_request) = guard(&self.inner.slot).cancel();
         self::core::drop_key(old_key);

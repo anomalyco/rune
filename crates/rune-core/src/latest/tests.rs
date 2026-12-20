@@ -924,7 +924,7 @@ fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
     type Log = (&'static str, std::thread::ThreadId);
     struct Tracked { tag: &'static str, hold: bool, log: mpsc::SyncSender<Log> }
     impl Drop for Tracked {
-        fn drop(&mut self) { drop(self.log.send((self.tag, std::thread::current().id()))); }
+        fn drop(&mut self) { self.log.send((self.tag, std::thread::current().id())).ok(); }
     }
     struct Reap { inner: Option<Tracked>, tx: mpsc::SyncSender<Tracked> }
     impl Drop for Reap {
@@ -935,7 +935,7 @@ fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
     let ((reap_tx, reap_rx), (drop_tx, drop_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(8));
     let ((ent_tx, ent_rx), (rel_tx, rel_rx)) = (mpsc::sync_channel(1), mpsc::sync_channel(1));
     crate::task::serve("latest-reap-test", reap_rx, move |item: Tracked| {
-        if item.hold { drop(ent_tx.send(())); drop(rel_rx.recv()); }
+        if item.hold { ent_tx.send(()).ok(); rel_rx.recv().ok(); }
         drop(item);
         std::ops::ControlFlow::Continue(())
     }).expect("spawn reaper");
@@ -945,7 +945,7 @@ fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
         assert_eq!((tag, tid != main_tid), (expected, true), "{expected} dropped on caller");
     };
     let (wake_tx, wake_rx) = mpsc::sync_channel(8);
-    let search = Latest::<Reap>::on(pool(), Some(Arc::new(move || drop(wake_tx.try_send(())))));
+    let search = Latest::<Reap>::on(pool(), Some(Arc::new(move || { wake_tx.try_send(()).ok(); })));
 
     // 1. Cancelling an unread landed answer drops off the calling thread.
     search.request(mk("unread", false), |r| r);
@@ -957,11 +957,11 @@ fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
     // 2. Superseding an already-running job drops its stale answer off the calling thread.
     let ((started_tx, started_rx), (go_tx, go_rx)) = (mpsc::sync_channel(0), mpsc::sync_channel(0));
     let stale = mk("stale", false);
-    search.request((), move |_| { drop(started_tx.send(())); drop(go_rx.recv()); stale });
+    search.request((), move |_| { started_tx.send(()).ok(); go_rx.recv().ok(); stale });
     started_rx.recv_timeout(t).expect("stale starts");
     search.request(mk("fresh", false), |r| r);
     wake_rx.recv_timeout(t).expect("fresh lands");
-    drop(go_tx.send(()));
+    go_tx.send(()).ok();
     off_main("stale");
 
     // 3. Replacing a taken wrapped answer drops the old value off the calling thread.
@@ -978,7 +978,7 @@ fn bounded_reaper_offloads_drops_and_falls_back_inline_when_full() {
     wake_rx.recv_timeout(t).expect("overflow lands");
     search.cancel();
     assert_eq!(drop_rx.try_recv(), Ok(("overflow", main_tid)));
-    drop(rel_tx.send(()));
+    rel_tx.send(()).ok();
     for tag in ["hold", "queued"] { off_main(tag); }
     drop((active, search));
     off_main("next");
