@@ -12,7 +12,8 @@
 use std::ops::Range;
 
 use super::runs::{
-    self, RunKind, RunPipeline, can_use_pinned, emit_span_draws, has_draw_pinned, pinned_mask,
+    self, RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
+    pinned_mask,
 };
 use super::set_pipeline_preserving_style_block;
 use crate::pass::clamp_scissor;
@@ -70,9 +71,10 @@ enum ChunkCull {
 }
 
 /// Computes the window-space cull rect `[x0, y0, x1, y1)` from `target_frame(None)` and the pass's
-/// scissor/bound. When `unscaled_viewport` is `false`, `scissor` and `bound` are ignored because
-/// framebuffer pixels may not map 1:1 to shader `g.viewport` coordinates, leaving only the NDC
-/// clip volume `[origin, origin + frame_size)`.
+/// scissor/bound. Disables culling completely whenever `!unscaled_viewport` (framebuffer pixels
+/// may not map 1:1 to shader `g.viewport` coordinates, so a rotated glyph whose vertex clip is
+/// skipped in WGSL can still rasterize inside a framebuffer-space clip), or when `origin` is
+/// non-finite/loses `f64` precision or `frame_size` is empty.
 #[inline]
 fn effective_cull_rect(
     origin: [f32; 2],
@@ -81,7 +83,8 @@ fn effective_cull_rect(
     bound: Option<[u32; 4]>,
     unscaled_viewport: bool,
 ) -> CullRect {
-    if !shader_f32_finite(origin[0])
+    if !unscaled_viewport
+        || !shader_f32_finite(origin[0])
         || !shader_f32_finite(origin[1])
         || frame_size[0] == 0
         || frame_size[1] == 0
@@ -89,11 +92,7 @@ fn effective_cull_rect(
         return CullRect::Disabled;
     }
     let vp = [0, 0, frame_size[0], frame_size[1]];
-    let clamped = if unscaled_viewport {
-        clamp_scissor(clamp_scissor(scissor.unwrap_or(vp), bound), Some(vp))
-    } else {
-        vp
-    };
+    let clamped = clamp_scissor(clamp_scissor(scissor.unwrap_or(vp), bound), Some(vp));
     if clamped[2] == 0 || clamped[3] == 0 {
         return CullRect::Empty;
     }
@@ -327,6 +326,84 @@ fn for_each_visible_span(
 }
 
 #[inline]
+fn span_has_any_visible_block(
+    span: &Range<u32>,
+    block_bounds: &[LocalBounds],
+    single: Option<([f64; 2], [f64; 4])>,
+    nodes: &[SpatialNode],
+    cull: [f64; 4],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+) -> bool {
+    if span.is_empty() {
+        return false;
+    }
+    let first_blk = (span.start as usize) / CHUNK_BOUNDS_BLOCK;
+    let last_blk = (span.end as usize - 1) / CHUNK_BOUNDS_BLOCK;
+    (first_blk..=last_blk).any(|b| {
+        block_bounds
+            .get(b)
+            .copied()
+            .is_none_or(|bb| block_visible(bb, single, nodes, cull, cache))
+    })
+}
+
+/// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
+/// heuristics select the exact same `(full_run, pipe_slot)` as an unculled draw, then intersects
+/// each emitted `full_run` with visible 64-instance sub-blocks (merging contiguous visible blocks).
+fn emit_culled_batch_runs(
+    kinds: &[RunKind],
+    span: Range<u32>,
+    pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
+    is_lcd_pass: bool,
+    force_split: bool,
+    policy: SpanRunPolicy,
+    chunk_cull: ChunkCull,
+    block_bounds: &[LocalBounds],
+    nodes: &[SpatialNode],
+    cache: &mut Option<(u16, ResolvedSpatial)>,
+    mut emit: impl FnMut(Range<u32>, &Range<u32>, RunPipeline),
+) {
+    match chunk_cull {
+        ChunkCull::Skip => {}
+        ChunkCull::DrawAll => {
+            emit_span_draws(
+                kinds,
+                span,
+                pinned_ready,
+                is_lcd_pass,
+                force_split,
+                policy,
+                |run, pipe_slot| {
+                    let full = run.clone();
+                    emit(run, &full, pipe_slot);
+                },
+            );
+        }
+        ChunkCull::Blocks { single, cull } => {
+            emit_span_draws(
+                kinds,
+                span,
+                pinned_ready,
+                is_lcd_pass,
+                force_split,
+                policy,
+                |run, pipe_slot| {
+                    for_each_visible_span(
+                        run.clone(),
+                        block_bounds,
+                        single,
+                        nodes,
+                        cull,
+                        cache,
+                        |sub_run| emit(sub_run, &run, pipe_slot),
+                    );
+                },
+            );
+        }
+    }
+}
+
+#[inline]
 fn resolve_lcd<'a>(
     kinds: &[RunKind],
     run: &Range<u32>,
@@ -482,75 +559,76 @@ impl Renderer {
                     break;
                 }
                 let span = batch.start.max(lo)..batch.end.min(hi);
-                let mut emit_batch_span = |sub_span: Range<u32>| {
-                    let bind = match *bind_kind {
-                        BatchBind::Image(page) => self
-                            .images
-                            .get(page)
-                            .and_then(Option::as_ref)
-                            .map_or(&self.bind_group, |(_, b)| b),
-                        BatchBind::Glyph(page) => {
-                            let Some(b) = runs::resolve_glyph_bind(
-                                self.atlas_pages.get(page).map(|(_, b)| b),
-                                &self.bind_group,
-                                runs::span_has_glyph(&slot.kinds, sub_span.clone()),
-                                page,
-                            ) else {
-                                return;
-                            };
-                            b
-                        }
-                    };
-                    if state.set_group0(renderer_id, std::ptr::from_ref(bind).addr()) {
-                        raw_pass.set_bind_group(0, bind, &[]);
-                    }
-                    if state.set_vertex(renderer_id, buf_addr) {
-                        raw_pass.set_vertex_buffer(0, chunk_buf.slice(..));
-                    }
-                    emit_span_draws(
-                        &slot.kinds,
-                        sub_span,
-                        pinned_ready,
-                        is_lcd_pass,
-                        force_split,
-                        self.span_run_policy,
-                        |run, pipe_slot| {
-                            let pipeline = resolve_wide_pipeline(
-                                &self.pipeline,
-                                frame_pipeline,
-                                pinned_slice,
-                                pipe_slot,
-                                is_lcd_pass,
-                                lcd_pipeline,
-                                lcd_atlas_pipeline,
-                                &slot.kinds,
-                                &run,
-                            );
-                            if set_pipeline_preserving_style_block(
-                                state,
-                                renderer_id,
-                                std::ptr::from_ref(pipeline).addr(),
-                            ) {
-                                raw_pass.set_pipeline(pipeline);
-                            }
-                            local_draws = local_draws.saturating_add(1);
-                            raw_pass.draw(0..4, (ac.offset + run.start)..(ac.offset + run.end));
-                        },
-                    );
-                };
-                match chunk_cull {
-                    ChunkCull::Skip => {}
-                    ChunkCull::DrawAll => emit_batch_span(span),
-                    ChunkCull::Blocks { single, cull } => for_each_visible_span(
-                        span,
+                if let ChunkCull::Blocks { single, cull } = chunk_cull
+                    && !span_has_any_visible_block(
+                        &span,
                         &slot.block_bounds,
                         single,
                         spatial_nodes,
                         cull,
                         &mut last_spatial,
-                        emit_batch_span,
-                    ),
+                    )
+                {
+                    continue;
                 }
+                let bind = match *bind_kind {
+                    BatchBind::Image(page) => self
+                        .images
+                        .get(page)
+                        .and_then(Option::as_ref)
+                        .map_or(&self.bind_group, |(_, b)| b),
+                    BatchBind::Glyph(page) => {
+                        let Some(b) = runs::resolve_glyph_bind(
+                            self.atlas_pages.get(page).map(|(_, b)| b),
+                            &self.bind_group,
+                            runs::span_has_glyph(&slot.kinds, span.clone()),
+                            page,
+                        ) else {
+                            continue;
+                        };
+                        b
+                    }
+                };
+                if state.set_group0(renderer_id, std::ptr::from_ref(bind).addr()) {
+                    raw_pass.set_bind_group(0, bind, &[]);
+                }
+                if state.set_vertex(renderer_id, buf_addr) {
+                    raw_pass.set_vertex_buffer(0, chunk_buf.slice(..));
+                }
+                emit_culled_batch_runs(
+                    &slot.kinds,
+                    span,
+                    pinned_ready,
+                    is_lcd_pass,
+                    force_split,
+                    self.span_run_policy,
+                    chunk_cull,
+                    &slot.block_bounds,
+                    spatial_nodes,
+                    &mut last_spatial,
+                    |sub_run, full_run, pipe_slot| {
+                        let pipeline = resolve_wide_pipeline(
+                            &self.pipeline,
+                            frame_pipeline,
+                            pinned_slice,
+                            pipe_slot,
+                            is_lcd_pass,
+                            lcd_pipeline,
+                            lcd_atlas_pipeline,
+                            &slot.kinds,
+                            full_run,
+                        );
+                        if set_pipeline_preserving_style_block(
+                            state,
+                            renderer_id,
+                            std::ptr::from_ref(pipeline).addr(),
+                        ) {
+                            raw_pass.set_pipeline(pipeline);
+                        }
+                        local_draws = local_draws.saturating_add(1);
+                        raw_pass.draw(0..4, (ac.offset + sub_run.start)..(ac.offset + sub_run.end));
+                    },
+                );
             }
         }
         self.frame_draw_counters.add_draws(local_draws);

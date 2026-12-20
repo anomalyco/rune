@@ -45,6 +45,12 @@ pub(crate) const CHUNK_BOUNDS_BLOCK: usize = 64;
 /// IEEE-754 `f32` exponent limit matching WGSL `clip_finite`, `quad_finite`, and `sp_off_finite`
 /// (`(bits & 0x7F80_0000) < 0x7100_0000`, i.e. finite and `|v| < 2^99`).
 pub(crate) const SHADER_FINITE_EXP_LIMIT: u32 = 0x7100_0000;
+/// Maximum content-local coordinate/extent magnitude (`2^22 = 4,194,304 px`, where `f32` ULP
+/// reaches `0.5 px`). Larger inputs can collapse to zero extent in `f32` `Instance::quad_bounds`
+/// while `rect_fast.wgsl` translates by `SpatialNode::offset` first and recovers a non-empty quad,
+/// so they fail closed to [`LocalBounds::Unbounded`].
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+pub(crate) const MAX_SAFE_LOCAL_COORD: f32 = 4_194_304.0;
 /// Clip-edge magnitude at or above which `rect_fast.wgsl` leaves `Instance::clip` unshifted by
 /// `SpatialNode::offset`, matching [`NO_CLIP`] (`±1e6`).
 const INSTANCE_OPEN_CLIP_EDGE: f32 = 1.0e6;
@@ -58,6 +64,12 @@ pub(crate) const fn shader_f32_finite(v: f32) -> bool {
 #[inline]
 fn rect_shader_finite(r: [f32; 4]) -> bool {
     r.iter().all(|&v| shader_f32_finite(v))
+}
+
+#[inline]
+fn rect_within_safe_local(r: [f32; 4]) -> bool {
+    r.iter()
+        .all(|&v| v.is_finite() && v.abs() <= MAX_SAFE_LOCAL_COORD)
 }
 
 /// Cached content-local bounding box for a chunk or [`CHUNK_BOUNDS_BLOCK`]-instance sub-block.
@@ -107,7 +119,7 @@ fn compute_instance_bounds(inst: &Instance) -> InstBounds {
             return InstBounds::Unbounded;
         }
     }
-    if !rect_shader_finite(inst.rect) || !rect_shader_finite(inst.clip) {
+    if !rect_within_safe_local(inst.rect) || !rect_shader_finite(inst.clip) {
         return InstBounds::Unbounded;
     }
     let rotated_glyph = kind == Kind::Glyph && inst.params[0] != 0.0;
@@ -119,10 +131,24 @@ fn compute_instance_bounds(inst: &Instance) -> InstBounds {
     let Some([mut x0, mut y0, mut x1, mut y1]) = inst.quad_bounds() else {
         return InstBounds::Unbounded;
     };
-    if !rect_shader_finite([x0, y0, x1, y1]) {
+    if !rect_within_safe_local([x0, y0, x1, y1]) {
         return InstBounds::Unbounded;
     }
     if x1 <= x0 || y1 <= y0 {
+        // `rect_fast.wgsl` translates by `SpatialNode::offset` before forming `lo + size`, so a
+        // `Kind::Rect` whose `f32` sum collapsed in local space (or via a band clamp) can recover
+        // a non-empty quad after translation. Fail closed unless the `f64` extent is non-positive.
+        if kind == Kind::Rect {
+            if inst.uv[2] < 0.0 || !inst.params[2].is_finite() {
+                return InstBounds::Unbounded;
+            }
+            let grow = 1.0 + f64::from(inst.params[2]) * 2.0;
+            if f64::from(inst.rect[2]) + 2.0 * grow > 0.0
+                && f64::from(inst.rect[3]) + 2.0 * grow > 0.0
+            {
+                return InstBounds::Unbounded;
+            }
+        }
         return InstBounds::Empty;
     }
     if rotated_glyph {
@@ -131,7 +157,7 @@ fn compute_instance_bounds(inst: &Instance) -> InstBounds {
         y0 -= 1.0;
         x1 += 1.0;
         y1 += 1.0;
-        if !rect_shader_finite([x0, y0, x1, y1]) {
+        if !rect_within_safe_local([x0, y0, x1, y1]) {
             return InstBounds::Unbounded;
         }
     }
@@ -210,9 +236,15 @@ pub(crate) fn compute_chunk_bounds(
 ) -> LocalBounds {
     block_bounds.clear();
     let Some(first) = instances.first() else {
+        if block_bounds.capacity() > 0 {
+            block_bounds.shrink_to_fit();
+        }
         return LocalBounds::Empty;
     };
     if instances.len() <= CHUNK_BOUNDS_BLOCK {
+        if block_bounds.capacity() > 0 {
+            block_bounds.shrink_to_fit();
+        }
         return compute_block_bounds(instances);
     }
     let first_sid = first.spatial_id();
@@ -563,6 +595,9 @@ impl ChunkArena {
                     (len, revision, frame, epoch);
                 slot.bounds = LocalBounds::Unbounded;
                 slot.block_bounds.clear();
+                if (len as usize) <= CHUNK_BOUNDS_BLOCK && slot.block_bounds.capacity() > 0 {
+                    slot.block_bounds.shrink_to_fit();
+                }
                 return Some((slot.offset, true));
             }
         }

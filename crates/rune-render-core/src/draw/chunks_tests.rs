@@ -7,15 +7,16 @@ use std::ops::Range;
 
 use bytemuck::Zeroable;
 
+use super::super::runs::{RunKind, RunPipeline, SpanRunPolicy, emit_span_draws};
 use super::{
-    BoundsTest, ChunkCull, CullRect, ResolvedSpatial, effective_cull_rect, for_each_visible_span,
-    plan_chunk_cull, resolve_spatial, test_local_rect,
+    BoundsTest, ChunkCull, CullRect, ResolvedSpatial, effective_cull_rect, emit_culled_batch_runs,
+    for_each_visible_span, plan_chunk_cull, resolve_spatial, test_local_rect,
 };
 use crate::upload::chunks::{
-    CHUNK_BOUNDS_BLOCK, ChunkArena, LocalBounds, SHADER_FINITE_EXP_LIMIT, STALE_EVICT_FRAMES,
-    compute_chunk_bounds, shader_f32_finite,
+    CHUNK_BOUNDS_BLOCK, ChunkArena, LocalBounds, MAX_SAFE_LOCAL_COORD, SHADER_FINITE_EXP_LIMIT,
+    STALE_EVICT_FRAMES, compute_chunk_bounds, shader_f32_finite,
 };
-use crate::{Instance, Kind, MAX_SPATIAL_NODES, NO_CLIP, SpatialNode};
+use crate::{Instance, Kind, MAX_SPATIAL_NODES, NO_CLIP, SpatialNode, variant};
 
 fn rect_inst(x: f32, y: f32, w: f32, h: f32) -> Instance {
     Instance {
@@ -114,7 +115,7 @@ fn effective_cull_rect_handles_scissor_bound_origin_and_scaling() {
         effective_cull_rect([0.0, 0.0], [100, 100], Some([120, 0, 50, 50]), None, true),
         CullRect::Empty
     );
-    // Unscaled == false ignores framebuffer-space scissor/bound and keeps only the NDC viewport.
+    // Unscaled == false disables culling completely (framebuffer pixels may not map 1:1).
     assert_eq!(
         effective_cull_rect(
             [5.0, 10.0],
@@ -123,7 +124,7 @@ fn effective_cull_rect_handles_scissor_bound_origin_and_scaling() {
             Some([0, 0, 0, 0]),
             false,
         ),
-        CullRect::Rect([5.0, 10.0, 405.0, 310.0])
+        CullRect::Disabled
     );
     // Zero frame size, non-finite/huge origin, and precision-collapsed huge origin fail closed.
     assert_eq!(
@@ -481,11 +482,20 @@ fn chunk_arena_accounts_block_bounds_heap_and_resets_on_reuse_and_eviction() {
     assert!(arena.place_chunk(1, 150, 1).is_some_and(|(_, dirty)| !dirty));
     assert_eq!(arena.slot(1).expect("slot 1").block_bounds.len(), 3);
 
-    // In-place revision reuse resets cached bounds to `Unbounded` and clears `block_bounds`.
+    // In-place revision reuse resets cached bounds to `Unbounded` and clears `block_bounds`
+    // (retaining capacity while `len > 64`, releasing capacity back to 0 when shrunk to `<= 64`).
     assert!(arena.place_chunk(1, 100, 2).is_some_and(|(_, dirty)| dirty));
     let reused = arena.slot(1).expect("slot 1");
     assert_eq!(reused.bounds, LocalBounds::Unbounded);
     assert!(reused.block_bounds.is_empty());
+    assert_eq!(reused.block_bounds.capacity(), expected_cap);
+
+    assert!(arena.place_chunk(1, 16, 3).is_some_and(|(_, dirty)| dirty));
+    let shrunk = arena.slot(1).expect("slot 1");
+    assert_eq!(shrunk.bounds, LocalBounds::Unbounded);
+    assert!(shrunk.block_bounds.is_empty());
+    assert_eq!(shrunk.block_bounds.capacity(), 0);
+    assert_eq!(arena.heap_bytes(), base_bytes);
 
     // Repopulate and evict after `STALE_EVICT_FRAMES` ticks -> `block_bounds` memory is freed.
     {
@@ -538,7 +548,169 @@ fn open_clip_edges_preserve_rect_fast_unshifted_semantics() {
     assert!(ispans.is_empty());
 }
 
+#[test]
+fn large_coordinate_cancellation_fails_closed_for_rect_fast() {
+    // At `2^27`, `f32` ULP is 16 px so `x + w` collapses in local space, whereas `rect_fast.wgsl`
+    // translates by `offset` first (`x + offset = 0`) and rasterizes `[-1, 5]`.
+    assert_eq!(134_217_728.0_f32 + 4.0_f32, 134_217_728.0_f32);
+    let far_fast = rect_inst(134_217_728.0, 0.0, 4.0, 4.0).with_spatial_id(1);
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode {
+            offset: [-134_217_728.0, 0.0],
+            ..SpatialNode::IDENTITY
+        },
+        SpatialNode {
+            offset: [-MAX_SAFE_LOCAL_COORD, 0.0],
+            ..SpatialNode::IDENTITY
+        },
+        SpatialNode {
+            offset: [-1.0, 0.0],
+            ..SpatialNode::IDENTITY
+        },
+    ];
+    let cull_rect = CullRect::Rect([0.0, 0.0, 32.0, 32.0]);
+    let (b, _, plan, spans) = emit_spans_for_chunk(&[far_fast], &nodes, cull_rect, 0..1);
+    assert_eq!(b, LocalBounds::Unbounded);
+    assert_eq!(plan, ChunkCull::DrawAll);
+    assert_eq!(spans, vec![0..1]);
+
+    // Inside `MAX_SAFE_LOCAL_COORD`, a `Kind::Rect` whose `f32` `x + w` collapses with `grow = 0`
+    // also fails closed rather than returning `Empty`.
+    assert_eq!(MAX_SAFE_LOCAL_COORD + 0.25_f32, MAX_SAFE_LOCAL_COORD);
+    let mut subpx_at_cap = rect_inst(MAX_SAFE_LOCAL_COORD, 0.0, 0.25, 4.0).with_spatial_id(2);
+    subpx_at_cap.params[2] = -0.5;
+    let (b2, _, p2, s2) = emit_spans_for_chunk(&[subpx_at_cap], &nodes, cull_rect, 0..1);
+    assert_eq!(b2, LocalBounds::Unbounded);
+    assert_eq!(p2, ChunkCull::DrawAll);
+    assert_eq!(s2, vec![0..1]);
+
+    let mut tiny_at_one = rect_inst(1.0, 0.0, 1.0e-10, 4.0).with_spatial_id(3);
+    tiny_at_one.params[2] = -0.5;
+    let (b3, _, p3, s3) = emit_spans_for_chunk(&[tiny_at_one], &nodes, cull_rect, 0..1);
+    assert_eq!(b3, LocalBounds::Unbounded);
+    assert_eq!(p3, ChunkCull::DrawAll);
+    assert_eq!(s3, vec![0..1]);
+
+    // Expanded quad crossing `MAX_SAFE_LOCAL_COORD` also fails closed.
+    let edge = rect_inst(MAX_SAFE_LOCAL_COORD, 0.0, 10.0, 10.0).with_spatial_id(2);
+    let (b4, _, p4, s4) = emit_spans_for_chunk(&[edge], &nodes, cull_rect, 0..1);
+    assert_eq!(b4, LocalBounds::Unbounded);
+    assert_eq!(p4, ChunkCull::DrawAll);
+    assert_eq!(s4, vec![0..1]);
+}
+
+#[test]
+fn scaled_viewport_disables_culling_for_clipped_rotated_glyph() {
+    // A rotated glyph at `x = 150` misses `[70, 85]` in 1:1 space (yielding `LocalBounds::Empty`),
+    // but on a half-width scaled target WGSL skips vertex clipping and rasterizes it at `x = 75`
+    // inside framebuffer-space clip `[70, 85]`.
+    let mut rot = glyph_inst(150.0, 10.0, 10.0, 10.0, 0.4);
+    rot.clip = [70.0, 0.0, 85.0, 40.0];
+    let scaled_cull =
+        effective_cull_rect([0.0, 0.0], [200, 100], Some([0, 0, 10, 10]), None, false);
+    assert_eq!(scaled_cull, CullRect::Disabled);
+    let (bounds, _, plan, spans) = emit_spans_for_chunk(&[rot], &[], scaled_cull, 0..1);
+    assert_eq!(bounds, LocalBounds::Empty);
+    assert_eq!(plan, ChunkCull::DrawAll);
+    assert_eq!(spans, vec![0..1]);
+}
+
+#[test]
+fn subblock_culling_preserves_unculled_pipeline_classification() {
+    // 64 offscreen fast rects (block 0) + 1 visible fast rect (idx 64) + 1 visible gradient (65).
+    let mut insts = vec![rect_inst(0.0, -500.0, 20.0, 10.0); CHUNK_BOUNDS_BLOCK];
+    insts.push(rect_inst(10.0, 20.0, 20.0, 10.0));
+    let mut grad = rect_inst(10.0, 20.0, 20.0, 10.0);
+    grad.params[1] = Kind::Gradient.as_f32();
+    insts.push(grad);
+
+    let mut kinds = vec![RunKind::RectFast; CHUNK_BOUNDS_BLOCK + 1];
+    kinds.push(RunKind::Other);
+    let len = kinds.len() as u32;
+
+    let mut ready = [false; variant::PINNED_SLOTS];
+    ready[variant::PINNED_SLOT_RECT_FAST] = true;
+
+    let collect_raw = |span: Range<u32>| {
+        let mut out = Vec::new();
+        emit_span_draws(
+            &kinds,
+            span,
+            Some(ready),
+            false,
+            false,
+            SpanRunPolicy::Standard,
+            |run, slot| out.push((run, slot)),
+        );
+        out
+    };
+    assert_eq!(
+        collect_raw(0..len),
+        vec![(0..65, RunPipeline::PinnedRectFast), (65..66, RunPipeline::General)]
+    );
+    // Re-running the heuristic directly on the shortened visible range would downgrade idx 64.
+    assert_eq!(collect_raw(64..66), vec![(64..66, RunPipeline::General)]);
+
+    let mut blocks = Vec::new();
+    let bounds = compute_chunk_bounds(&insts, &mut blocks);
+    let mut cache = None;
+    let cull_rect = CullRect::Rect([0.0, 0.0, 100.0, 100.0]);
+    let plan = plan_chunk_cull(len, len, bounds, &blocks, &[], cull_rect, &mut cache);
+    assert!(matches!(plan, ChunkCull::Blocks { .. }));
+
+    let mut culled = Vec::new();
+    emit_culled_batch_runs(
+        &kinds,
+        0..len,
+        Some(ready),
+        false,
+        false,
+        SpanRunPolicy::Standard,
+        plan,
+        &blocks,
+        &[],
+        &mut cache,
+        |sub_run, full_run, slot| culled.push((sub_run, full_run.clone(), slot)),
+    );
+    assert_eq!(
+        culled,
+        vec![
+            (64..65, 0..65, RunPipeline::PinnedRectFast),
+            (65..66, 65..66, RunPipeline::General),
+        ]
+    );
+
+    // LCD pass: preserve `full_run` so `resolve_lcd` still observes an offscreen non-LCD glyph.
+    let mut lcd_kinds = vec![RunKind::LcdGlyph; CHUNK_BOUNDS_BLOCK];
+    lcd_kinds.push(RunKind::Rect);
+    let mut lcd_insts = vec![glyph_inst(10.0, 20.0, 8.0, 12.0, 0.0); CHUNK_BOUNDS_BLOCK];
+    lcd_insts.push(rect_inst(0.0, -500.0, 20.0, 10.0));
+    let mut lcd_blocks = Vec::new();
+    let lcd_bounds = compute_chunk_bounds(&lcd_insts, &mut lcd_blocks);
+    let lcd_len = lcd_kinds.len() as u32;
+    let lcd_plan = plan_chunk_cull(lcd_len, lcd_len, lcd_bounds, &lcd_blocks, &[], cull_rect, &mut cache);
+    let mut lcd_out = Vec::new();
+    emit_culled_batch_runs(
+        &lcd_kinds,
+        0..lcd_len,
+        None,
+        true,
+        false,
+        SpanRunPolicy::Standard,
+        lcd_plan,
+        &lcd_blocks,
+        &[],
+        &mut cache,
+        |sub_run, full_run, slot| lcd_out.push((sub_run, full_run.clone(), slot)),
+    );
+    assert_eq!(lcd_out, vec![(0..64, 0..65, RunPipeline::Lcd)]);
+}
+
+/// Independent exact-`f64` reference oracle modeling WGSL `base_vs` / `rect_fast` / `eval_spatial`
+/// directly without calling `Instance::quad_bounds` or `shader_f32_finite`.
 fn oracle_instance_may_hit(inst: &Instance, nodes: &[SpatialNode], cull_rect: CullRect) -> bool {
+    let finite_vs = |v: f32| (v.to_bits() & 0x7F80_0000) < 0x7100_0000;
     let cull = match cull_rect {
         CullRect::Empty => return false,
         CullRect::Disabled => return true,
@@ -547,89 +719,100 @@ fn oracle_instance_may_hit(inst: &Instance, nodes: &[SpatialNode], cull_rect: Cu
     let Some(kind) = inst.kind() else {
         return true;
     };
-    if matches!(
-        kind,
-        Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur
-    ) {
+    if !inst.rect.iter().all(|&v| finite_vs(v)) || !inst.clip.iter().all(|&v| finite_vs(v)) {
         return true;
     }
-    if !inst.rect.iter().all(|&v| shader_f32_finite(v))
-        || !inst.clip.iter().all(|&v| shader_f32_finite(v))
-    {
-        return true;
-    }
-    let rotated = kind == Kind::Glyph && inst.params[0] != 0.0;
-    if rotated && (!shader_f32_finite(inst.params[0]) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0) {
-        return true;
-    }
-    let Some([mut x0, mut y0, mut x1, mut y1]) = inst.quad_bounds() else {
-        return true;
+    let (rx, ry, rw, rh) = (
+        f64::from(inst.rect[0]),
+        f64::from(inst.rect[1]),
+        f64::from(inst.rect[2]),
+        f64::from(inst.rect[3]),
+    );
+    let (mut x0, mut y0, mut x1, mut y1) = match kind {
+        Kind::Rect => {
+            if !finite_vs(inst.params[2]) || inst.uv[2] < 0.0 {
+                return true;
+            }
+            let g = 1.0 + f64::from(inst.params[2]) * 2.0;
+            (rx - g, ry - g, rx + rw + g, ry + rh + g)
+        }
+        Kind::Shadow => {
+            if !finite_vs(inst.params[2]) || inst.uv[2] < 0.0 {
+                return true;
+            }
+            let g = 1.0 + f64::from(inst.params[2]) * 3.0;
+            (rx - g, ry - g, rx + rw + g, ry + rh + g)
+        }
+        Kind::Image => (rx - 1.0, ry - 1.0, rx + rw + 1.0, ry + rh + 1.0),
+        Kind::Glyph => {
+            let angle = inst.params[0];
+            if angle == 0.0 {
+                (rx, ry, rx + rw, ry + rh)
+            } else {
+                if !finite_vs(angle) || rw < 0.0 || rh < 0.0 {
+                    return true;
+                }
+                let (s, c) = f64::from(angle).sin_cos();
+                let cx = rx + rw * 0.5;
+                let cy = ry + rh * 0.5;
+                let hw = (c.abs() * rw + s.abs() * rh) * 0.5;
+                let hh = (s.abs() * rw + c.abs() * rh) * 0.5;
+                (cx - hw, cy - hh, cx + hw, cy + hh)
+            }
+        }
+        _ => return true,
     };
-    if ![x0, y0, x1, y1].iter().all(|&v| shader_f32_finite(v)) {
-        return true;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let c = inst.clip;
+    let xl0 = c[0].abs() < 1.0e6;
+    let yl0 = c[1].abs() < 1.0e6;
+    let xl1 = c[2].abs() < 1.0e6;
+    let yl1 = c[3].abs() < 1.0e6;
+    if (xl0 && xl1 && c[2] <= c[0]) || (yl0 && yl1 && c[3] <= c[1]) {
+        return false;
+    }
+    if xl0 {
+        x0 = x0.max(f64::from(c[0]) - 0.5);
+    }
+    if yl0 {
+        y0 = y0.max(f64::from(c[1]) - 0.5);
+    }
+    if xl1 {
+        x1 = x1.min(f64::from(c[2]) + 0.5);
+    }
+    if yl1 {
+        y1 = y1.min(f64::from(c[3]) + 0.5);
     }
     if x1 <= x0 || y1 <= y0 {
         return false;
     }
-    if rotated {
-        x0 -= 1.0;
-        y0 -= 1.0;
-        x1 += 1.0;
-        y1 += 1.0;
-        if ![x0, y0, x1, y1].iter().all(|&v| shader_f32_finite(v)) {
-            return true;
-        }
-    }
-    let c = inst.clip;
-    if c != NO_CLIP {
-        let xl0 = c[0].abs() < 1.0e6;
-        let yl0 = c[1].abs() < 1.0e6;
-        let xl1 = c[2].abs() < 1.0e6;
-        let yl1 = c[3].abs() < 1.0e6;
-        if (xl0 && xl1 && c[2] <= c[0]) || (yl0 && yl1 && c[3] <= c[1]) {
-            return false;
-        }
-        if xl0 {
-            x0 = x0.max(c[0] - 1.0);
-        }
-        if yl0 {
-            y0 = y0.max(c[1] - 1.0);
-        }
-        if xl1 {
-            x1 = x1.min(c[2] + 1.0);
-        }
-        if yl1 {
-            y1 = y1.min(c[3] + 1.0);
-        }
-        if x1 <= x0 || y1 <= y0 {
-            return false;
-        }
-    }
     let raw_sid = inst.spatial_id();
-    let (offset, eff) = if raw_sid == 0 || usize::from(raw_sid) >= MAX_SPATIAL_NODES {
-        ([0.0, 0.0], cull)
+    let (ox, oy, eff) = if raw_sid == 0 || usize::from(raw_sid) >= MAX_SPATIAL_NODES {
+        (0.0, 0.0, cull)
     } else if let Some(&sn0) = nodes.get(usize::from(raw_sid)) {
         if sn0.opacity.is_nan() || sn0.opacity <= 0.0 {
             return false;
         }
-        if !shader_f32_finite(sn0.offset[0]) || !shader_f32_finite(sn0.offset[1]) {
+        if !finite_vs(sn0.offset[0]) || !finite_vs(sn0.offset[1]) {
             return true;
         }
         let mut eff = cull;
         let mut cur = usize::from(raw_sid);
         for _ in 0..4 {
             let sn = nodes.get(cur).copied().unwrap_or(SpatialNode::IDENTITY);
-            if !sn.clip.iter().all(|&v| shader_f32_finite(v)) {
+            if !sn.clip.iter().all(|&v| finite_vs(v)) {
                 return true;
             }
             if sn.clip[2] <= sn.clip[0] || sn.clip[3] <= sn.clip[1] {
                 return false;
             }
             eff = [
-                eff[0].max(f64::from(sn.clip[0]) - 1.0),
-                eff[1].max(f64::from(sn.clip[1]) - 1.0),
-                eff[2].min(f64::from(sn.clip[2]) + 1.0),
-                eff[3].min(f64::from(sn.clip[3]) + 1.0),
+                eff[0].max(f64::from(sn.clip[0]) - 0.5),
+                eff[1].max(f64::from(sn.clip[1]) - 0.5),
+                eff[2].min(f64::from(sn.clip[2]) + 0.5),
+                eff[3].min(f64::from(sn.clip[3]) + 0.5),
             ];
             if !(eff[2] > eff[0] && eff[3] > eff[1]) {
                 return false;
@@ -640,14 +823,11 @@ fn oracle_instance_may_hit(inst: &Instance, nodes: &[SpatialNode], cull_rect: Cu
             }
             cur = parent;
         }
-        ([f64::from(sn0.offset[0]), f64::from(sn0.offset[1])], eff)
+        (f64::from(sn0.offset[0]), f64::from(sn0.offset[1]), eff)
     } else {
-        ([0.0, 0.0], cull)
+        (0.0, 0.0, cull)
     };
-    f64::from(x1) + offset[0] > eff[0]
-        && f64::from(x0) + offset[0] < eff[2]
-        && f64::from(y1) + offset[1] > eff[1]
-        && f64::from(y0) + offset[1] < eff[3]
+    x1 + ox > eff[0] && x0 + ox < eff[2] && y1 + oy > eff[1] && y0 + oy < eff[3]
 }
 
 #[test]
