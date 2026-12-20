@@ -317,42 +317,71 @@ fn prefix_scoped_reveal_slash_selector_fails_closed() {
     rt.frame(DT);
     assert!(!rt.core().commit.virtuals["vp/rows"].has_unhydrated_prefix());
 
-    fn slash_view(_: &(), _: &mut Cx<()>) -> El {
-        col()
-            .key("vp")
-            .size(300.0, 200.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(
+    fn open_slash(list_key: &'static str, early_key: &'static str) -> Runtime<(&'static str, &'static str)> {
+        let mut rt = Runtime::new(
+            (list_key, early_key),
+            |s: &(&'static str, &'static str), _: &mut Cx<(&'static str, &'static str)>| {
                 col()
-                    .key("a")
-                    .w_full()
-                    .growth(GrowthSpec::default())
-                    .virtual_rows(
-                        500,
-                        40.0,
-                        |_: &(), i| match i {
-                            7 => Cow::Borrowed("b"),
-                            400 => Cow::Borrowed("a/b"),
-                            _ => Cow::Owned(format!("k{i}")),
-                        },
-                        |_: &(), _| el().w_full().h(40.0),
+                    .key("vp")
+                    .size(300.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key(s.0)
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                500,
+                                40.0,
+                                |s: &(&'static str, &'static str), i| match i {
+                                    7 => Cow::Borrowed(s.1),
+                                    400 => Cow::Borrowed("a/b"),
+                                    _ => Cow::Owned(format!("k{i}")),
+                                },
+                                |_: &(&'static str, &'static str), _| el().w_full().h(40.0),
+                            )
+                            .virtual_rows_version(1u64),
                     )
-                    .virtual_rows_version(1u64),
-            )
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt
     }
 
-    let mut rt_slash = Runtime::new((), slash_view, (300.0, 200.0), Env::new(true, 1.0));
-    rt_slash.set_system_reduced_motion(true);
-    rt_slash.frame(0.0);
-    assert!(rt_slash.core().commit.virtuals["vp/a"].has_unhydrated_prefix());
-    rt_slash.update(|_, tx| {
+    // With no mounted node matching `"a/b"`, failing closed hydrates and reveals literal row 400.
+    let mut rt_rows = open_slash("rows", "a");
+    assert!(rt_rows.core().commit.virtuals["vp/rows"].has_unhydrated_prefix());
+    rt_rows.update(|_, tx| {
         tx.scroll_into_view_in("vp", "a/b");
         tx.instant();
     });
-    rt_slash.frame(DT);
-    let v = &rt_slash.core().commit.virtuals["vp/a"];
-    assert!(!v.has_unhydrated_prefix());
-    assert!(v.range.contains(&400), "expected literal a/b row 400 mounted, got {:?}", v.range);
+    rt_rows.frame(DT);
+    let vr = &rt_rows.core().commit.virtuals["vp/rows"];
+    assert!(!vr.has_unhydrated_prefix());
+    assert_eq!(vr.keys.len(), 500);
+    assert!(vr.range.contains(&400), "expected literal a/b row 400 mounted, got {:?}", vr.range);
+
+    // Under a dirty commit, `vp/a` both fails closed (hydrating all 500 keys) and mounts overscan
+    // row 7 (`vp/a/b`) before `finish_scroll_requests`, so `live_named` matches mounted `vp/a/b`
+    // via `strip_suffix("a/b")` rather than falling through to `resolve_virtual_row` row 400.
+    let mut rt_a = open_slash("a", "b");
+    assert!(rt_a.core().commit.virtuals["vp/a"].has_unhydrated_prefix());
+    rt_a.update(|_, tx| {
+        tx.scroll_into_view_in("vp", "a/b");
+        tx.instant();
+    });
+    rt_a.frame(DT);
+    let va = &rt_a.core().commit.virtuals["vp/a"];
+    assert!(!va.has_unhydrated_prefix());
+    assert_eq!(va.keys.len(), 500);
+    assert!(
+        va.range.contains(&7) && !va.range.contains(&400),
+        "expected mounted vp/a/b row 7 to win live_named, got {:?}",
+        va.range,
+    );
 }
 
 #[test]
