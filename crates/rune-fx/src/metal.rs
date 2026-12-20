@@ -8,11 +8,11 @@
 pub(crate) mod table;
 
 #[cfg(target_os = "macos")]
-const LIBRARY: &[u8] = include_bytes!("shaders/fx_native.metallib");
+pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/fx_native.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-const LIBRARY: &[u8] = include_bytes!("shaders/fx_native_ios.metallib");
+pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/fx_native_ios.metallib");
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-const LIBRARY: &[u8] = include_bytes!("shaders/fx_native_ios_sim.metallib");
+pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/fx_native_ios_sim.metallib");
 
 /// Registers `rune-fx`'s precompiled native Metal shader library with `rune-gpu`.
 ///

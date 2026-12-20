@@ -533,7 +533,7 @@ impl Device {
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
             ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(Arc::new(self.0.create_shader_wgsl(desc.label, &src))),
+                raw: Some(Arc::new(super::shader::Dx12ShaderModule::from_wgsl_cow(desc.label, src))),
             },
             _ => {
                 self.0

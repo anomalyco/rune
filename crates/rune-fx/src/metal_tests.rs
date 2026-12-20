@@ -46,4 +46,22 @@ fn fx_metallib_archives_and_table_are_valid_and_sorted() {
     // Registration must be safe and idempotent on all platforms.
     metal::register_builtin_library();
     metal::register_builtin_library();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        #[cfg(target_os = "macos")]
+        let expected = include_bytes!("shaders/fx_native.metallib").as_slice();
+        #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+        let expected = include_bytes!("shaders/fx_native_ios.metallib").as_slice();
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let expected = include_bytes!("shaders/fx_native_ios_sim.metallib").as_slice();
+        let first = metal::LIBRARY;
+        assert_eq!(first, expected);
+        assert!(std::ptr::eq(first, metal::LIBRARY));
+        rune_gpu::register_builtin_metal_library(
+            metal::LIBRARY,
+            metal::table::SOURCES,
+            metal::table::FUNCTIONS,
+        );
+    }
 }

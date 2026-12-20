@@ -312,19 +312,19 @@ static NOOP_DISPATCH_DESTRUCTOR: StaticNoopBlock = StaticNoopBlock {
 impl Ir {
     /// Parses and validates `source` now, unless it is a built-in shader, which parses only if a
     /// pipeline needs a function the precompiled library lacks.
-    pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: crate::types::ShaderRuntimeChecks) -> Self {
+    pub(super) fn new(shared: &Shared, label: &str, source: std::borrow::Cow<'_, str>, checks: crate::types::ShaderRuntimeChecks) -> Self {
         Self::new_with_hooks(shared, label, source, checks, wgsl_compiler_hooks())
     }
 
     pub(super) fn new_with_hooks(
         shared: &Shared,
         label: &str,
-        source: &str,
+        source: std::borrow::Cow<'_, str>,
         checks: crate::types::ShaderRuntimeChecks,
         hooks: Option<&WgslCompilerHooks>,
     ) -> Self {
-        let hash = source_hash(source);
-        let ir = Ir { label: label.into(), source: source.into(), hash, parsed: OnceLock::new(), checks };
+        let hash = source_hash(&source);
+        let ir = Ir { label: label.into(), source: source.into_owned(), hash, parsed: OnceLock::new(), checks };
         if !builtin::known(&hash) && let Err(error) = ir.try_parsed_with(hooks) {
             shared.report(crate::types::ErrorFilter::Validation, error.clone());
         }
@@ -426,7 +426,7 @@ pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
 impl ShaderModule {
     pub(crate) fn new(shared: &Shared, desc: crate::types::ShaderModuleDescriptor<'_>, checks: crate::types::ShaderRuntimeChecks) -> Self {
         let crate::types::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
-        ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks)))
+        ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), source, checks)))
     }
 
     pub(crate) fn from_metallib(shared: &Shared, bytes: &[u8], entry_points: &[(&str, [u32; 3])]) -> Self {
