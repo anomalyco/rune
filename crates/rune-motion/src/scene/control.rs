@@ -37,8 +37,16 @@ impl Scene {
             || self.store.has_pending_sets()
             || self.store.has_pending_starts()
     }
+    /// Monotonic counter incremented on every [`Scene::store_mut`] call.
+    #[inline]
+    #[doc(hidden)]
+    pub fn store_mut_gen(&self) -> u64 {
+        self.store_mut_gen
+    }
+
     /// For choreography and custom properties. Tracks of scene nodes are picked up automatically.
     pub fn store_mut(&mut self) -> &mut AnimationStore {
+        self.store_mut_gen = self.store_mut_gen.wrapping_add(1);
         &mut self.store
     }
 

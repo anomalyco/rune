@@ -164,6 +164,8 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 text_fill_gen: self.tree.text_fill_gen,
                 eager_cull_release_gen: self.commit.eager_scroll_cull.release_gen,
                 defer_patch_gen: self.commit.memo_reuse.defer_patch_gen,
+                defer_flag_gen: self.commit.memo_reuse.defer_flag_gen,
+                store_mut_gen: self.scene.store_mut_gen(),
                 track_remove_gen: self.scene.store().track_remove_gen(),
                 live_track_count: self.scene.store().track_len(),
                 text_epoch: self.text.text_epoch(),

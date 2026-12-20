@@ -496,4 +496,15 @@ fn paint_bank_incremental_stamps_reuse_unchanged_spans_and_match_oracle() {
         assert!(k.bank_last_copied_stamps() >= 160, "copied={}", k.bank_last_copied_stamps());
         assert!(k.bank_last_recomputed_stamps() <= 8, "recomputed={}", k.bank_last_recomputed_stamps());
     }
+
+    // Frame 8: direct `scene.store_mut().tick()` (even with unchanged track count/remove gen)
+    // bumps `store_mut_gen` and forces a clean full capture.
+    rt.core_mut().scene.store_mut().tick();
+    rt.update(|s, tx| { s.count = 5; tx.instant(); });
+    rt.frame(8.0 / 60.0);
+    if enabled {
+        let k = rt.core().paint.keep.or_init();
+        assert_eq!(k.bank_last_copied_stamps(), 0);
+        assert_eq!(k.bank_last_recomputed_stamps(), n);
+    }
 }

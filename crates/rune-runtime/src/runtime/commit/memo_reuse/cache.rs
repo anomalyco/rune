@@ -57,6 +57,7 @@ pub(super) fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[doc(hidden)] pub path_scratch: String,
     pub(crate) defer_patch_undo: Vec<crate::runtime::commit::flatten::plain_reuse::DeferredTextUndo>,
     #[doc(hidden)] pub defer_patch_gen: u64,
+    #[doc(hidden)] pub defer_flag_gen: u64,
     live_ids_scratch: HashSet<u64>,
     /// Separate lease on `rune.runtime.memo.live` for reuse map and scratch capacities.
     tables_gauge: procwatch::Lease,
@@ -94,6 +95,7 @@ impl Default for MemoReuseCache {
             path_scratch: String::new(),
             defer_patch_undo: Vec::new(),
             defer_patch_gen: 0,
+            defer_flag_gen: 0,
             live_ids_scratch: HashSet::default(),
             tables_gauge: procwatch::Lease::empty(crate::memo::live_gauge()),
             #[cfg(any(test, feature = "test-helpers"))]

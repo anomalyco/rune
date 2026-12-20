@@ -220,6 +220,8 @@ pub(super) struct StampGuard {
     pub(super) text_fill_gen: u64,
     pub(super) eager_cull_release_gen: u64,
     pub(super) defer_patch_gen: u64,
+    pub(super) defer_flag_gen: u64,
+    pub(super) store_mut_gen: u64,
     pub(super) track_remove_gen: u64,
     pub(super) live_track_count: usize,
     pub(super) text_epoch: u64,
