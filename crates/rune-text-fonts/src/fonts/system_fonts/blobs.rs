@@ -211,8 +211,29 @@ pub fn mapped_file_bytes() -> usize {
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+rune_core::tls::thread_local! {
+    static TEST_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn record_test_load_call() {
+    TEST_LOAD_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(
+    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+    allow(dead_code)
+)]
+pub(super) fn test_load_calls() -> usize {
+    TEST_LOAD_CALLS.with(std::cell::Cell::get)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_blob(path: &Path) -> Option<FontBlob> {
+    #[cfg(test)]
+    record_test_load_call();
     {
         let cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(path) {
@@ -252,6 +273,8 @@ pub fn try_cached_blob(path: &Path) -> Option<Option<FontBlob>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, FontBlob)> {
+    #[cfg(test)]
+    record_test_load_call();
     let paths = paths.into_iter();
     let mut out = Vec::with_capacity(paths.size_hint().0);
     for path in paths {

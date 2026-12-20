@@ -12,7 +12,13 @@ fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
         return;
     }
 
+    let before = blobs::test_load_calls();
     preload_common_fallbacks();
+    assert_eq!(
+        blobs::test_load_calls(),
+        before,
+        "preload_common_fallbacks must not call blobs::load_blob or blobs::preload_paths",
+    );
 
     let mut resolved = Vec::new();
 
@@ -41,22 +47,20 @@ fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
         push_unique(&mut resolved, files);
     }
 
-    for path in &resolved {
-        assert!(
-            blobs::try_cached_blob(path).is_none(),
-            "preload_common_fallbacks must not eagerly map {}",
-            path.display(),
-        );
-    }
-
     // Verify the first resolved path still loads lazily through `blobs::load_blob`.
-    if let Some(first) = resolved.first()
-        && let Some(blob) = blobs::load_blob(first)
-    {
-        assert!(!blob.as_ref().is_empty());
-        let cached = blobs::try_cached_blob(first)
-            .expect("lazy load must populate blob cache")
-            .expect("lazy load must cache the loaded blob");
-        assert_eq!(cached.id(), blob.id());
+    if let Some(first) = resolved.first() {
+        let loaded = blobs::load_blob(first);
+        assert_eq!(
+            blobs::test_load_calls(),
+            before + 1,
+            "lazy load_blob must increment the thread-local blob load counter once",
+        );
+        if let Some(blob) = loaded {
+            assert!(!blob.as_ref().is_empty());
+            let cached = blobs::try_cached_blob(first)
+                .expect("lazy load must populate blob cache")
+                .expect("lazy load must cache the loaded blob");
+            assert_eq!(cached.id(), blob.id());
+        }
     }
 }
