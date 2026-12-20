@@ -418,6 +418,11 @@ opt-level = 0
 [profile.test.package.kit-gallery]
 opt-level = 0
 
+# rustc 1.99.1 on aarch64 can also miscompile safe #[derive(PartialEq)] in rune-media-av
+# video::phases::tests at opt-level = 2 under codegen-units = 16 when CGU layout shifts.
+[profile.test.package.rune-media-av]
+opt-level = 0
+
 # Rapid targeted test loop: inherits `test` (dependencies stay at opt-level 2 so layout/text/png
 # remain fast, and its per-package opt-level = 0 overrides carry over automatically) with explicit
 # `debug = 0` and `strip = "debuginfo"` to avoid multi-minute -O2 codegen when filtering a few tests.
