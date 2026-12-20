@@ -71,15 +71,27 @@ struct NotifyState {
     cv: Condvar,
 }
 
-struct PendingNotify {
+/// Listener snapshot cloned under `NotifyState::inner` to invoke after releasing internal and
+/// caller locks (such as `GPU_INIT`).
+#[must_use = "dispatch pending adapter notifications after releasing caller locks"]
+pub(crate) struct PendingAdapterNotify {
     luid: (i32, u32),
     listeners: Vec<AdapterLuidListener>,
 }
 
+impl PendingAdapterNotify {
+    pub(crate) fn dispatch(self) {
+        for listener in self.listeners {
+            invoke_listener(&listener, self.luid);
+        }
+    }
+}
+
 /// Encapsulates the packed adapter LUID (`0` means unset) with its lazily initialized notification
-/// state. Reads via [`Self::get`] stay lock-free (`Acquire`), while [`Self::store`],
+/// state. Reads via [`Self::get`] stay lock-free (`Acquire`), while [`Self::commit`],
 /// [`Self::subscribe`], and [`Self::wait`] serialize through `NotifyState::inner` so subscribers
-/// and waiters never miss a publication or receive duplicates for a single transition.
+/// and waiters never miss a publication, receive duplicates for a single transition, or observe
+/// a new LUID before its paired device replacement and generation increment complete.
 struct AdapterLuidSlot {
     luid: AtomicU64,
     notify: OnceLock<NotifyState>,
@@ -101,34 +113,40 @@ impl AdapterLuidSlot {
         unpack_luid(self.luid.load(Ordering::Acquire))
     }
 
-    fn store(&self, high: i32, low: u32) -> Option<PendingNotify> {
+    /// Runs `on_lock`, publishes a distinct non-zero LUID (`Release`), runs `after_store`, wakes
+    /// blocked waiters, and clones listeners under `NotifyState::inner`. Returns the retired value
+    /// from `on_lock` and any listener snapshot after dropping the lock so neither is dropped or
+    /// invoked while `NotifyState::inner` is held.
+    fn commit<T>(
+        &self,
+        high: i32,
+        low: u32,
+        on_lock: impl FnOnce() -> T,
+        after_store: impl FnOnce(),
+    ) -> (T, Option<PendingAdapterNotify>) {
         let packed = pack_luid(high, low);
-        if packed == 0 {
-            return None;
-        }
-        let listeners = {
-            let mut inner = crate::native_surface::lock::lock(&self.state().inner);
-            if inner.last_published == packed {
-                return None;
-            }
+        let state = self.state();
+        let mut inner = crate::native_surface::lock::lock(&state.inner);
+        let retired = on_lock();
+        let changed = packed != 0 && inner.last_published != packed;
+        if changed {
             inner.last_published = packed;
             self.luid.store(packed, Ordering::Release);
-            inner.listeners.clone()
-        };
-        Some(PendingNotify {
-            luid: (high, low),
-            listeners,
-        })
-    }
-
-    fn dispatch(&self, pending: PendingNotify) {
-        // Wake waiters before running callbacks so a slow or panicking listener cannot delay them.
-        if let Some(state) = self.notify.get() {
+        }
+        after_store();
+        let pending = if changed {
+            // Wake `wait_adapter_luid` waiters right away; `Condvar::notify_all` takes no caller
+            // locks. Callbacks stay deferred until the caller drops `GPU_INIT` and calls dispatch.
             state.cv.notify_all();
-        }
-        for listener in pending.listeners {
-            invoke_listener(&listener, pending.luid);
-        }
+            (!inner.listeners.is_empty()).then(|| PendingAdapterNotify {
+                luid: (high, low),
+                listeners: inner.listeners.clone(),
+            })
+        } else {
+            None
+        };
+        drop(inner);
+        (retired, pending)
     }
 
     fn subscribe(&self, listener: AdapterLuidListener) {
@@ -204,10 +222,16 @@ pub fn adapter_luid() -> Option<(i32, u32)> {
 /// adapter LUID.
 ///
 /// If a non-zero LUID is already published when registering, `f` runs once immediately on the
-/// calling thread with that LUID. Notifications run once per transition outside internal locks, so
-/// `f` may safely call [`adapter_luid`], [`on_adapter_luid`], or [`wait_adapter_luid`], and panics
-/// are caught so later listeners still run. Repeated notes with the same LUID or `(0, 0)` are
-/// ignored. Listeners remain registered for the lifetime of the process.
+/// calling thread with that LUID. Transitions clone the listener snapshot under the internal mutex
+/// and invoke `f` once afterward, strictly outside both internal locks and `GPU_INIT`, so `f` may
+/// safely call [`adapter_luid`], [`on_adapter_luid`], [`wait_adapter_luid`], or query adapters
+/// without deadlocking. Panics are caught with `std::panic::catch_unwind` (when built with
+/// unwinding; `panic = "abort"` still aborts) so later listeners still run.
+///
+/// Because callbacks execute outside locks, a transition notification on another thread may run
+/// concurrently or out of order with a late subscriber's initial delivery (or another transition);
+/// callers wanting the latest value should read [`adapter_luid`]. Repeated notes with the same
+/// LUID or `(0, 0)` are ignored. Listeners remain registered for the lifetime of the process.
 pub fn on_adapter_luid(f: impl Fn((i32, u32)) + Send + Sync + 'static) {
     ADAPTER_LUID.subscribe(Arc::new(f));
 }
@@ -223,19 +247,33 @@ pub fn wait_adapter_luid(timeout: Duration) -> Option<(i32, u32)> {
 
 /// Remembers `device`'s adapter for [`adapter_luid`], [`on_adapter_luid`], and
 /// [`wait_adapter_luid`]; nothing off D3D12.
-pub(crate) fn note_adapter(device: &rune_gpu::Device) {
+///
+/// Serializes `DEVICE` replacement, `ADAPTER_LUID` publication (`Release`), `GENERATION` bump
+/// (`AcqRel`), listener snapshot cloning, and `Condvar::notify_all` under `NotifyState::inner`
+/// (lock order: `GPU_INIT` -> `NotifyState::inner` -> `DEVICE`), dropping the previous
+/// `ID3D12Device` outside both mutexes. Callers holding `GPU_INIT` must dispatch the returned
+/// [`PendingAdapterNotify`] only after dropping `GPU_INIT`.
+pub(crate) fn note_adapter(device: &rune_gpu::Device) -> Option<PendingAdapterNotify> {
     let (Some(raw_dev), Some(luid)) = (device.try_raw_d3d12_device(), device.try_adapter_luid()) else {
-        return;
+        return None;
     };
-    let prev_device = crate::native_surface::lock::lock(&DEVICE).replace(raw_dev.clone());
+    let (prev_device, pending) = ADAPTER_LUID.commit(
+        luid.HighPart,
+        luid.LowPart,
+        || {
+            let mut slot = crate::native_surface::lock::lock(&DEVICE);
+            slot.replace(raw_dev.clone())
+        },
+        || {
+            // Advance `GENERATION` after updating `DEVICE` and `ADAPTER_LUID` (still under
+            // `NotifyState::inner`) so readers sampling `device_generation()` first detect
+            // concurrent replacements and subscribers never see a new LUID with an old generation
+            // or device.
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        },
+    );
     drop(prev_device);
-    let pending = ADAPTER_LUID.store(luid.HighPart, luid.LowPart);
-    // Advance `GENERATION` after updating `DEVICE` and `ADAPTER_LUID` so readers that sample
-    // `device_generation()` first treat a concurrent replacement as stale.
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Some(pending) = pending {
-        ADAPTER_LUID.dispatch(pending);
-    }
+    pending
 }
 
 /// After the submission that drew a decoded picture: the decoder may write its texture again.

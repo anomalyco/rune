@@ -1,16 +1,28 @@
 use super::{AdapterLuidSlot, pack_luid, unpack_luid};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
 fn publish(slot: &AdapterLuidSlot, high: i32, low: u32) -> bool {
-    match slot.store(high, low) {
+    let ((), pending) = slot.commit(high, low, || {}, || {});
+    match pending {
         Some(pending) => {
-            slot.dispatch(pending);
+            pending.dispatch();
             true
         }
         None => false,
+    }
+}
+
+fn wait_until_notify_initialized(slot: &AdapterLuidSlot) {
+    let started = rune_core::time::now();
+    while slot.notify.get().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for waiter to enter slow path",
+        );
+        thread::yield_now();
     }
 }
 
@@ -46,7 +58,9 @@ fn publish_notifies_deduplicates_and_ignores_zero() {
     let slot = AdapterLuidSlot::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
-    slot.subscribe(Arc::new(move |luid: (i32, u32)| seen_cb.lock().unwrap().push(luid)));
+    slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        seen_cb.lock().unwrap().push(luid);
+    }));
 
     assert_eq!(slot.get(), None);
     assert!(!publish(&slot, 0, 0));
@@ -68,11 +82,15 @@ fn publish_notifies_deduplicates_and_ignores_zero() {
 #[test]
 fn late_subscriber_fires_immediately_and_tracks_changes() {
     let slot = AdapterLuidSlot::new();
-    assert!(publish(&slot, 7, 11));
+    // No listeners registered yet, so commit yields no deferred callback batch.
+    assert!(!publish(&slot, 7, 11));
+    assert_eq!(slot.get(), Some((7, 11)));
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
-    slot.subscribe(Arc::new(move |luid: (i32, u32)| seen_cb.lock().unwrap().push(luid)));
+    slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        seen_cb.lock().unwrap().push(luid);
+    }));
     assert_eq!(*seen.lock().unwrap(), [(7, 11)]);
 
     assert!(!publish(&slot, 7, 11));
@@ -90,24 +108,28 @@ fn listener_reentrancy_and_panic_isolation() {
 
     slot.subscribe(Arc::new(|_: (i32, u32)| panic!("listener boom")));
 
-    let slot_cb = Arc::clone(&slot);
+    // Hold a Weak reference so the listener does not form a self-referential Arc cycle.
+    let slot_cb = Arc::downgrade(&slot);
     let nested_outer = Arc::clone(&nested);
     let observed_cb = Arc::clone(&observed);
     slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        let slot_ref = slot_cb.upgrade().expect("slot alive during dispatch");
         observed_cb
             .lock()
             .unwrap()
-            .push((luid, slot_cb.get(), slot_cb.wait(Duration::ZERO)));
+            .push((luid, slot_ref.get(), slot_ref.wait(Duration::ZERO)));
         if !registered_nested.swap(true, Ordering::AcqRel) {
             let nested_inner = Arc::clone(&nested_outer);
-            slot_cb.subscribe(Arc::new(move |inner_luid: (i32, u32)| {
+            slot_ref.subscribe(Arc::new(move |inner_luid: (i32, u32)| {
                 nested_inner.lock().unwrap().push(inner_luid);
             }));
         }
     }));
 
     let after_cb = Arc::clone(&after);
-    slot.subscribe(Arc::new(move |luid: (i32, u32)| after_cb.lock().unwrap().push(luid)));
+    slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        after_cb.lock().unwrap().push(luid);
+    }));
 
     assert!(publish(&slot, 3, 14));
     assert_eq!(
@@ -120,6 +142,134 @@ fn listener_reentrancy_and_panic_isolation() {
     assert!(publish(&slot, 4, 15));
     assert_eq!(*nested.lock().unwrap(), [(3, 14), (4, 15)]);
     assert_eq!(*after.lock().unwrap(), [(3, 14), (4, 15)]);
+    assert_eq!(Arc::strong_count(&slot), 1);
+}
+
+#[test]
+fn retired_value_drops_outside_notify_lock() {
+    struct DropProbe {
+        slot: Weak<AdapterLuidSlot>,
+        dropped: Arc<AtomicBool>,
+        unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot.upgrade() {
+                self.unlocked
+                    .store(slot.state().inner.try_lock().is_ok(), Ordering::Release);
+            }
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    let slot = Arc::new(AdapterLuidSlot::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let (retired, pending) = slot.commit(
+        1,
+        2,
+        || DropProbe {
+            slot: Arc::downgrade(&slot),
+            dropped: Arc::clone(&dropped),
+            unlocked: Arc::clone(&unlocked),
+        },
+        || {},
+    );
+    assert!(pending.is_none());
+    assert!(!dropped.load(Ordering::Acquire));
+    drop(retired);
+    assert!(dropped.load(Ordering::Acquire));
+    assert!(unlocked.load(Ordering::Acquire));
+}
+
+#[test]
+fn commit_serializes_device_luid_generation_and_defers_callbacks() {
+    let slot = Arc::new(AdapterLuidSlot::new());
+    let device_val = Arc::new(AtomicUsize::new(0));
+    let generation = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let late_seen = Arc::new(Mutex::new(Vec::new()));
+
+    let seen_cb = Arc::clone(&seen);
+    let dev_cb = Arc::clone(&device_val);
+    let gen_cb = Arc::clone(&generation);
+    slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        seen_cb.lock().unwrap().push((
+            luid,
+            dev_cb.load(Ordering::Acquire),
+            gen_cb.load(Ordering::Acquire),
+        ));
+    }));
+
+    let in_commit = Arc::new(Barrier::new(2));
+    let (sub_done_tx, sub_done_rx) = mpsc::channel();
+    let slot_sub = Arc::clone(&slot);
+    let in_commit_sub = Arc::clone(&in_commit);
+    let dev_sub = Arc::clone(&device_val);
+    let gen_sub = Arc::clone(&generation);
+    let late_cb = Arc::clone(&late_seen);
+    let subscriber = thread::spawn(move || {
+        in_commit_sub.wait();
+        slot_sub.subscribe(Arc::new(move |luid: (i32, u32)| {
+            late_cb.lock().unwrap().push((
+                luid,
+                dev_sub.load(Ordering::Acquire),
+                gen_sub.load(Ordering::Acquire),
+            ));
+        }));
+        sub_done_tx.send(()).ok();
+    });
+
+    let waiter_ready = Arc::new(Barrier::new(2));
+    let (wait_done_tx, wait_done_rx) = mpsc::channel();
+    let slot_wait = Arc::clone(&slot);
+    let waiter_ready_w = Arc::clone(&waiter_ready);
+    let waiter = thread::spawn(move || {
+        waiter_ready_w.wait();
+        wait_done_tx
+            .send(slot_wait.wait(Duration::from_secs(5)))
+            .ok();
+    });
+    waiter_ready.wait();
+
+    let ((), pending) = slot.commit(
+        10,
+        20,
+        || {
+            device_val.store(1, Ordering::Release);
+            in_commit.wait();
+            assert_eq!(
+                sub_done_rx.recv_timeout(Duration::from_millis(15)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "late subscriber must block until commit finishes",
+            );
+        },
+        || {
+            assert_eq!(slot.get(), Some((10, 20)));
+            assert_eq!(device_val.load(Ordering::Acquire), 1);
+            generation.fetch_add(1, Ordering::AcqRel);
+        },
+    );
+
+    sub_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("late subscriber unblocks after commit");
+    subscriber.join().unwrap();
+    assert_eq!(*late_seen.lock().unwrap(), [((10, 20), 1, 1)]);
+
+    assert_eq!(
+        wait_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter wakes before deferred dispatch"),
+        Some((10, 20)),
+    );
+    waiter.join().unwrap();
+
+    assert!(seen.lock().unwrap().is_empty());
+    pending
+        .expect("registered listener produces deferred notify")
+        .dispatch();
+    assert_eq!(*seen.lock().unwrap(), [((10, 20), 1, 1)]);
 }
 
 #[test]
@@ -129,7 +279,8 @@ fn wait_fast_path_zero_timeout_and_wakeup() {
 
     let slot_pub = Arc::clone(&slot);
     let publisher = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
+        wait_until_notify_initialized(&slot_pub);
+        thread::yield_now();
         publish(&slot_pub, 5, 21);
     });
     assert_eq!(slot.wait(Duration::from_secs(5)), Some((5, 21)));
@@ -141,22 +292,33 @@ fn wait_fast_path_zero_timeout_and_wakeup() {
 
 #[test]
 fn wait_with_max_duration_wakes_without_overflow() {
+    assert!(rune_core::time::now().checked_add(Duration::MAX).is_none());
     let slot = Arc::new(AdapterLuidSlot::new());
-    let slot_pub = Arc::clone(&slot);
-    let publisher = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        publish(&slot_pub, 6, 33);
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let slot_wait = Arc::clone(&slot);
+    let waiter = thread::spawn(move || {
+        done_tx.send(slot_wait.wait(Duration::MAX)).ok();
     });
-    assert_eq!(slot.wait(Duration::MAX), Some((6, 33)));
-    publisher.join().unwrap();
+
+    wait_until_notify_initialized(&slot);
+    thread::yield_now();
+    publish(&slot, 6, 33);
+
+    // Guard against hanging forever on a missed wakeup by bounding the receive on this thread.
+    let got = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Duration::MAX waiter must wake promptly");
+    assert_eq!(got, Some((6, 33)));
+    waiter.join().unwrap();
 }
 
 #[test]
 fn wait_times_out_after_spurious_wakeups() {
     let slot = Arc::new(AdapterLuidSlot::new());
-    let _ = slot.state();
     let slot_wake = Arc::clone(&slot);
     let waker = thread::spawn(move || {
+        wait_until_notify_initialized(&slot_wake);
         for _ in 0..2 {
             thread::sleep(Duration::from_millis(15));
             slot_wake.state().cv.notify_all();
@@ -213,13 +375,19 @@ fn poisoned_mutex_recovers_cleanly() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = Arc::clone(&seen);
-    slot.subscribe(Arc::new(move |luid: (i32, u32)| seen_cb.lock().unwrap().push(luid)));
+    slot.subscribe(Arc::new(move |luid: (i32, u32)| {
+        seen_cb.lock().unwrap().push(luid);
+    }));
 
+    let ready = Arc::new(Barrier::new(2));
     let slot_pub = Arc::clone(&slot);
+    let ready_pub = Arc::clone(&ready);
     let publisher = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(10));
+        ready_pub.wait();
+        thread::yield_now();
         publish(&slot_pub, 11, 22);
     });
+    ready.wait();
     assert_eq!(slot.wait(Duration::from_secs(5)), Some((11, 22)));
     publisher.join().unwrap();
 

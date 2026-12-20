@@ -744,24 +744,47 @@ impl NativeSurface {
     }
 }
 
+/// Deferred adapter-publication callbacks returned by [`note_device_deferred`]; call
+/// [`Self::dispatch`] after releasing caller locks (such as `GPU_INIT`).
+#[doc(hidden)]
+#[must_use = "dispatch pending device notifications after releasing caller locks"]
+pub struct PendingDeviceNotify {
+    #[cfg(target_os = "windows")]
+    windows: Option<windows::PendingAdapterNotify>,
+    _private: (),
+}
+
+impl PendingDeviceNotify {
+    /// Runs deferred publication callbacks outside `GPU_INIT` and any lock listeners may re-enter.
+    pub fn dispatch(self) {
+        #[cfg(target_os = "windows")]
+        if let Some(pending) = self.windows {
+            pending.dispatch();
+        }
+    }
+}
+
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
 /// producers render on (`windows::adapter_luid`, `linux::device_uuid`, `linux::import_target`).
+/// Callers holding `GPU_INIT` must use [`note_device_deferred`] and dispatch after releasing it.
 #[doc(hidden)]
 pub fn note_device(device: &rune_gpu::Device, presented: bool) {
+    note_device_deferred(device, presented).dispatch();
+}
+
+/// Like [`note_device`], waking `wait_adapter_luid` waiters immediately while returning callbacks
+/// to dispatch after caller locks (such as `GPU_INIT`) are dropped.
+#[doc(hidden)]
+pub fn note_device_deferred(device: &rune_gpu::Device, presented: bool) -> PendingDeviceNotify {
     #[cfg(target_os = "windows")]
-    if presented {
-        windows::note_adapter(device);
-    }
+    let windows = if presented { windows::note_adapter(device) } else { None };
     #[cfg(target_os = "linux")]
-    if presented {
-        linux::note_device(device);
-    }
+    if presented { linux::note_device(device); }
     #[cfg(target_os = "android")]
-    if presented {
-        android::note_device(device);
-    }
+    if presented { android::note_device(device); }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     let _ = (device, presented);
+    PendingDeviceNotify { #[cfg(target_os = "windows")] windows, _private: () }
 }
 
 #[cfg(target_os = "windows")]
