@@ -1,6 +1,11 @@
+use crate::aaa::blit::STACK_SPAN;
+use crate::aaa::edge::STACK_EDGES;
 use crate::aaa::flatten::{BoundsAcc, flatten_commands, flatten_path_buf};
-use crate::aaa::scan::{RenderPlan, ScanScratch, rasterize_segments};
-use crate::aaa::{Mask, Rule, Scratch, Style, fill_bounded};
+use crate::aaa::scan::{RenderPlan, STACK_ROW_ACCUM, ScanScratch, rasterize_segments};
+use crate::aaa::{
+    Mask, Rule, STACK_EDGE_ORDER, STACK_MASK_BYTES, Scratch, Style, fill_bounded,
+    fill_bounded_with_scratch,
+};
 use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
 use crate::path_stroke::{PathBuf, PathBuilder, Stroke, Verb};
 
@@ -527,4 +532,239 @@ fn scan_row_y_event_limit_preserves_in_bounds_coverage() {
     let mut out = vec![0u8; 8];
     rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
     assert_eq!(out, base);
+}
+fn shallow_triangle(span: f32, y0: f32, y1: f32, y2: f32) -> PathBuf {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, y0);
+    pb.line_to(span, y1);
+    pb.line_to(0.0, y2);
+    pb.close();
+    pb.finish().expect("non-empty triangle")
+}
+
+fn zigzag_polygon(teeth: usize) -> PathBuf {
+    let mut pb = PathBuilder::new();
+    pb.move_to(1.0, 2.0);
+    for i in 0..teeth {
+        let x_mid = 3.0 + i as f32 * 4.0;
+        let x_end = 5.0 + i as f32 * 4.0;
+        pb.line_to(x_mid, 24.0);
+        pb.line_to(x_end, 4.0);
+    }
+    let end_x = 1.0 + teeth as f32 * 4.0;
+    pb.line_to(end_x, 30.0);
+    pb.line_to(1.0, 30.0);
+    pb.close();
+    pb.finish().expect("non-empty zigzag")
+}
+
+fn concentric_squares() -> PathBuf {
+    let mut pb = PathBuilder::new();
+    pb.move_to(4.0, 4.0);
+    pb.line_to(28.0, 4.0);
+    pb.line_to(28.0, 28.0);
+    pb.line_to(4.0, 28.0);
+    pb.close();
+    pb.move_to(10.0, 10.0);
+    pb.line_to(22.0, 10.0);
+    pb.line_to(22.0, 22.0);
+    pb.line_to(10.0, 22.0);
+    pb.close();
+    pb.finish().expect("non-empty concentric squares")
+}
+
+#[test]
+fn fill_bounded_with_scratch_matches_fresh_across_stack_and_heap_thresholds() {
+    assert_eq!(STACK_SPAN, 512);
+    assert_eq!(STACK_EDGES, 32);
+    assert_eq!(STACK_EDGE_ORDER, 128);
+    assert_eq!(STACK_MASK_BYTES, 1026);
+
+    let cases: Vec<(PathBuf, Rule, usize, usize)> = vec![
+        // Tiny (mask <= STACK_MASK_BYTES, span <= STACK_SPAN, edges <= STACK_EDGES).
+        (rect_path(2.0, 2.0, 14.0, 14.0), Rule::NonZero, 24, 24),
+        // Shallow-slope wide triangles below, at, and above STACK_SPAN (both partial and full row alpha).
+        (shallow_triangle(64.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(511.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(512.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(700.0, 0.25, 0.75, 1.0), Rule::NonZero, 720, 4),
+        (shallow_triangle(700.0, 0.0, 1.0, 1.0), Rule::NonZero, 720, 4),
+        // Mask exceeding STACK_MASK_BYTES (40 * 40 + 2 = 1602 > 1026) and back down.
+        (rect_path(3.25, 4.5, 43.25, 44.5), Rule::NonZero, 64, 64),
+        (rect_path(1.0, 1.0, 33.0, 33.0), Rule::NonZero, 40, 40),
+        (rect_path(5.0, 5.0, 11.0, 11.0), Rule::NonZero, 20, 20),
+        // Edge counts below and above STACK_EDGES (32) and STACK_EDGE_ORDER (128).
+        (zigzag_polygon(8), Rule::NonZero, 400, 36),
+        (zigzag_polygon(80), Rule::NonZero, 400, 36),
+        (zigzag_polygon(80), Rule::EvenOdd, 400, 36),
+        // Overlapping concentric squares under both fill rules.
+        (concentric_squares(), Rule::NonZero, 32, 32),
+        (concentric_squares(), Rule::EvenOdd, 32, 32),
+        // Re-check narrow wide-span fallback after large buffers were dirtied.
+        (shallow_triangle(560.0, 0.5, 0.75, 1.0), Rule::EvenOdd, 720, 4),
+        (shallow_triangle(18.0, 0.25, 0.75, 1.0), Rule::NonZero, 32, 4),
+    ];
+
+    let mut scratch = Scratch::new();
+    let mut expected_buf = Vec::new();
+    let mut actual_buf = Vec::new();
+    let mut peak_bytes = 0usize;
+
+    for round in 0..2 {
+        for (idx, (path, rule, w, h)) in cases.iter().enumerate() {
+            let len = w * h;
+            expected_buf.clear();
+            expected_buf.resize(len, 0xA5);
+            actual_buf.clear();
+            actual_buf.resize(len, 0xA5);
+
+            let exp_rect = fill_bounded(path, *rule, *w, *h, &mut expected_buf);
+            let act_rect =
+                fill_bounded_with_scratch(path, *rule, *w, *h, &mut scratch, &mut actual_buf);
+            assert_eq!(act_rect, exp_rect, "rect mismatch round={round} case={idx}");
+            assert_eq!(actual_buf, expected_buf, "pixel mismatch round={round} case={idx}");
+        }
+        if round == 0 {
+            peak_bytes = scratch.heap_bytes();
+            assert!(peak_bytes > 0);
+        } else {
+            assert_eq!(
+                scratch.heap_bytes(),
+                peak_bytes,
+                "reused AAA scratch reallocated on identical second round"
+            );
+        }
+    }
+
+    // Verify concentric NonZero vs EvenOdd center coverage and untouched sentinel outside dirty rect.
+    let rings = concentric_squares();
+    let mut nz = vec![0xA5u8; 32 * 32];
+    let mut eo = vec![0xA5u8; 32 * 32];
+    assert_eq!(
+        fill_bounded_with_scratch(&rings, Rule::NonZero, 32, 32, &mut scratch, &mut nz),
+        Some([4, 4, 28, 28])
+    );
+    assert_eq!(
+        fill_bounded_with_scratch(&rings, Rule::EvenOdd, 32, 32, &mut scratch, &mut eo),
+        Some([4, 4, 28, 28])
+    );
+    assert_eq!(nz[16 * 32 + 16], 255);
+    assert_eq!(eo[16 * 32 + 16], 0);
+    assert_eq!(eo[6 * 32 + 6], 255);
+    assert_eq!(eo[32 + 1], 0xA5);
+
+    // Empty, degenerate, offscreen, and overflowing inputs leave output untouched even after warm fills.
+    let empty = PathBuf::new();
+    let mut pb_h = PathBuilder::new();
+    pb_h.move_to(2.0, 5.0);
+    pb_h.line_to(50.0, 5.0);
+    let horiz = pb_h.finish().expect("horizontal line");
+    let offscreen = rect_path(100.0, 100.0, 120.0, 120.0);
+    let mut guard = vec![0x5Au8; 64];
+    for p in [&empty, &horiz, &offscreen] {
+        assert_eq!(fill_bounded_with_scratch(p, Rule::NonZero, 8, 8, &mut scratch, &mut guard), None);
+        assert!(guard.iter().all(|&b| b == 0x5A));
+    }
+    assert_eq!(
+        fill_bounded_with_scratch(&rings, Rule::NonZero, usize::MAX, 2, &mut scratch, &mut guard),
+        None
+    );
+    assert_eq!(fill_bounded_with_scratch(&rings, Rule::NonZero, 0, 8, &mut scratch, &mut []), None);
+    assert_eq!(fill_bounded_with_scratch(&rings, Rule::NonZero, 8, 0, &mut scratch, &mut []), None);
+    assert!(guard.iter().all(|&b| b == 0x5A));
+
+    scratch.reset();
+    assert_eq!(scratch.heap_bytes(), 0);
+}
+
+#[test]
+fn scan_row_stack_and_heap_paths_match_fresh_without_bleed() {
+    assert_eq!(STACK_ROW_ACCUM, 256);
+    let rings = concentric_squares();
+    let mut reused = Scratch::new();
+
+    for (fmt, widths) in [
+        (Format::Alpha, &[16u32, 255, 256, 400, 16, 256][..]),
+        (Format::Subpixel, &[16u32, 83, 84, 85, 120, 16, 84][..]),
+    ] {
+        for &w in widths {
+            for fill in [Fill::NonZero, Fill::EvenOdd] {
+                for cell_acc in [false, true] {
+                    if cell_acc && fmt == Format::Subpixel {
+                        continue;
+                    }
+                    let mut fresh = Scratch::new();
+                    let (exp, ep) = Mask::from_path(&rings, &mut fresh)
+                        .style(fill)
+                        .format(fmt)
+                        .size(w, 32)
+                        .cell_accumulation(cell_acc)
+                        .render();
+                    let (act, ap) = Mask::from_path(&rings, &mut reused)
+                        .style(fill)
+                        .format(fmt)
+                        .size(w, 32)
+                        .cell_accumulation(cell_acc)
+                        .render();
+                    assert_eq!(ap, ep);
+                    assert_eq!(act, exp, "mismatch fmt={fmt:?} w={w} fill={fill:?} cell={cell_acc}");
+                }
+            }
+        }
+    }
+
+    // Even-length and odd-length dashes plus embolden aux_mask reuse across varying sizes.
+    let stroke = Stroke { width: 2.0, ..Stroke::default() };
+    for dashes in [&[4.0f32, 2.0][..], &[3.0f32, 1.0, 2.0][..]] {
+        let mut fresh = Scratch::new();
+        let (exp, ep) = Mask::from_path(&rings, &mut fresh)
+            .style(stroke)
+            .dashes(dashes, 0.5)
+            .size(32, 32)
+            .render();
+        let (act, ap) = Mask::from_path(&rings, &mut reused)
+            .style(stroke)
+            .dashes(dashes, 0.5)
+            .size(32, 32)
+            .render();
+        assert_eq!(ap, ep);
+        assert_eq!(act, exp);
+    }
+    for side in [64u32, 16, 48] {
+        let mut fresh = Scratch::new();
+        let (exp, ep) = Mask::from_path(&rings, &mut fresh).embolden(1.5).size(side, side).render();
+        let (act, ap) = Mask::from_path(&rings, &mut reused).embolden(1.5).size(side, side).render();
+        assert_eq!(ap, ep);
+        assert_eq!(act, exp);
+    }
+}
+
+#[test]
+fn path_buf_copy_from_reuses_capacity_and_overwrites_conics() {
+    let mut pb = PathBuilder::new();
+    pb.set_keep_conics(true);
+    pb.move_to(0.0, 0.0);
+    for i in 0..24 {
+        let x = (i + 1) as f32 * 5.0;
+        pb.conic_to(x - 2.0, 12.0, x, 0.0, 0.7);
+    }
+    pb.close();
+    let big = pb.finish().expect("big conic path");
+    assert!(!big.weights().is_empty());
+
+    let small = rect_path(3.0, 4.0, 9.0, 11.0);
+    let mut dst = PathBuf::new();
+    dst.copy_from(&big);
+    assert_eq!(dst, big);
+    let v_snap = (dst.verbs.as_ptr(), dst.verbs.capacity());
+    let p_snap = (dst.points.as_ptr(), dst.points.capacity());
+    let w_snap = (dst.weights.as_ptr(), dst.weights.capacity());
+
+    dst.copy_from(&small);
+    assert_eq!(dst, small);
+    assert_eq!(dst.bounds(), small.bounds());
+    assert!(dst.weights().is_empty());
+    assert_eq!((dst.verbs.as_ptr(), dst.verbs.capacity()), v_snap);
+    assert_eq!((dst.points.as_ptr(), dst.points.capacity()), p_snap);
+    assert_eq!((dst.weights.as_ptr(), dst.weights.capacity()), w_snap);
 }

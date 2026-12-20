@@ -2,13 +2,14 @@
 
 use crate::geom::Transform;
 
-use crate::blit::gradient::GradientSampler;
+use crate::blit::gradient::{GradientLut, GradientSampler};
 use crate::blit::mask::{clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded};
 use crate::blit::pattern::{PatternSampler, PreparedPattern};
 use crate::blit::pixmap::{BlendMode, Pixmap, mul255, premul_rgba, scale_premul, src_over_pixel};
 use crate::compile::{FillStyle, Paint, StrokeStyle};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::dash::{EmitDashResult, emit_dashed, measure_contours};
+use crate::path_stroke::geom::transform_is_identity;
 use crate::path_stroke::{PathBuf, Stroke, compute_resolution_scale};
 
 use super::exec::{
@@ -29,16 +30,21 @@ pub(super) fn run_fill_or_spawn<'a>(
     pools: &mut ScratchPools,
     budget: &mut CompileBudget,
 ) -> Result<Option<RenderSession<'a>>, SvgError> {
-    let mut dev_path = path.clone();
-    if !dev_path.transform_in_place(dev_ctm) {
-        return Ok(None);
-    }
+    let dev_path = if transform_is_identity(&dev_ctm) {
+        path
+    } else {
+        pools.dev_path.copy_from(path);
+        if !pools.dev_path.transform_in_place(dev_ctm) {
+            return Ok(None);
+        }
+        &pools.dev_path
+    };
     let w = pm.width() as usize;
     let h = pm.height() as usize;
     let total = w * h;
     ensure_zeroed_mask(&mut pools.mask_buf, total);
     let Some(rect) = rasterize_path_mask_bounded(
-        &dev_path,
+        dev_path,
         fill.rule,
         w,
         h,
@@ -59,6 +65,7 @@ pub(super) fn run_fill_or_spawn<'a>(
         vp,
         current_color,
         second_pass,
+        &mut pools.grad_lut,
         budget,
     );
     clear_mask_rect(&mut pools.mask_buf[..total], w, rect);
@@ -94,28 +101,35 @@ pub(super) fn run_stroke_or_spawn<'a>(
         cap: st.cap,
         join: st.join,
     };
-    let mut work_path;
     let (src_path, res_scale, post_tf) = if st.non_scaling {
-        work_path = path.clone();
-        if !work_path.transform_in_place(dev_ctm) {
-            return Ok(None);
+        if transform_is_identity(&dev_ctm) {
+            (path, 1.0f32, Transform::IDENTITY)
+        } else {
+            pools.dev_path.copy_from(path);
+            if !pools.dev_path.transform_in_place(dev_ctm) {
+                return Ok(None);
+            }
+            (&pools.dev_path, 1.0f32, Transform::IDENTITY)
         }
-        (&work_path, 1.0f32, Transform::IDENTITY)
     } else {
         (path, compute_resolution_scale(&dev_ctm), dev_ctm)
     };
     let to_stroke: &PathBuf = if !st.dasharray.is_empty() {
-        let mut intervals = st.dasharray.clone();
-        if intervals.len() % 2 == 1 {
-            intervals.extend_from_within(..);
-        }
         let mut seg_budget = 65_536usize;
         if measure_contours(src_path, res_scale, &mut seg_budget, &mut pools.dash_scratch)
             .is_some()
         {
+            let intervals: &[f32] = if st.dasharray.len() % 2 == 0 {
+                &st.dasharray
+            } else {
+                pools.dash_intervals.clear();
+                pools.dash_intervals.extend_from_slice(&st.dasharray);
+                pools.dash_intervals.extend_from_within(..);
+                &pools.dash_intervals
+            };
             match emit_dashed(
                 &mut pools.dash_scratch,
-                &intervals,
+                intervals,
                 st.dashoffset,
                 65_536,
                 &mut pools.dashed_out,
@@ -165,6 +179,7 @@ pub(super) fn run_stroke_or_spawn<'a>(
         vp,
         current_color,
         second_pass,
+        &mut pools.grad_lut,
         budget,
     );
     clear_mask_rect(&mut pools.mask_buf[..total], w, rect);
@@ -183,6 +198,7 @@ fn composite_or_spawn_pattern<'a>(
     vp: [f32; 2],
     current_color: [u8; 4],
     second_pass: Option<SecondPass<'a>>,
+    grad_lut: &mut Option<Box<GradientLut>>,
     budget: &mut CompileBudget,
 ) -> Result<Option<RenderSession<'a>>, SvgError> {
     let w = pm.width();
@@ -231,9 +247,15 @@ fn composite_or_spawn_pattern<'a>(
             Ok(None)
         }
         Paint::Gradient(gdef) => {
-            let Some(sampler) =
-                GradientSampler::new(gdef, object_bbox, dev_ctm, opacity, current_color, vp)
-            else {
+            let Some(sampler) = GradientSampler::new(
+                gdef,
+                object_bbox,
+                dev_ctm,
+                opacity,
+                current_color,
+                vp,
+                grad_lut,
+            ) else {
                 return Ok(None);
             };
             let data = pm.data_mut();

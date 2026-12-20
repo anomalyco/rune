@@ -8,7 +8,7 @@ use crate::blit::pixmap::{Pixmap, scale_premul};
 use crate::compile::FilterPlan;
 use crate::compile::shapes::{concat_tf, invert_tf, map_pt, transform_rect_aabb};
 use crate::limits::{CompileBudget, SvgError};
-use crate::path_stroke::PathBuilder;
+use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::{PreserveAspectRatio, ViewBox, view_box_transform};
 
 pub(super) fn compute_layer_rect(
@@ -147,15 +147,19 @@ pub(super) fn apply_rect_clip(
     tf: Transform,
     scratch: &mut Scratch,
     mask_buf: &mut Vec<u8>,
+    builder: &mut PathBuilder,
+    dev_path: &mut PathBuf,
 ) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(rect[0], rect[1]);
-    pb.line_to(rect[2], rect[1]);
-    pb.line_to(rect[2], rect[3]);
-    pb.line_to(rect[0], rect[3]);
-    pb.close();
-    let Some(mut p) = pb.finish() else { return };
-    if !p.transform_in_place(tf) {
+    builder.clear();
+    builder.move_to(rect[0], rect[1]);
+    builder.line_to(rect[2], rect[1]);
+    builder.line_to(rect[2], rect[3]);
+    builder.line_to(rect[0], rect[3]);
+    builder.close();
+    if !builder.finish_into(dev_path) {
+        return;
+    }
+    if !dev_path.transform_in_place(tf) {
         return;
     }
     let w = pm.width() as usize;
@@ -163,7 +167,7 @@ pub(super) fn apply_rect_clip(
     let total = w * h;
     ensure_zeroed_mask(mask_buf, total);
     let Some(dirty) = rasterize_path_mask_bounded(
-        &p,
+        dev_path,
         crate::aaa::Rule::NonZero,
         w,
         h,

@@ -9,12 +9,15 @@ use crate::compile::shapes::{concat_tf, invert_tf, map_pt, viewport_diag};
 
 const LUT_LEN: usize = 1024;
 
+/// Reusable 1024-entry premultiplied RGBA8 gradient lookup table.
+pub(crate) type GradientLut = [[u8; 4]; LUT_LEN];
+
 /// Pre-baked gradient sampler evaluated directly in device pixel coordinates.
-pub(crate) struct GradientSampler {
+pub(crate) struct GradientSampler<'a> {
     kind: GradientKind,
     spread: SpreadMethod,
     inv_tf: Transform,
-    lut: Box<[[u8; 4]; LUT_LEN]>,
+    lut: &'a GradientLut,
     fallback_last: [u8; 4],
 }
 
@@ -38,8 +41,9 @@ enum GradientKind {
     Degenerate,
 }
 
-impl GradientSampler {
-    /// Prepares a gradient sampler for a shape with `object_bbox` rendered under `device_ctm`.
+impl<'a> GradientSampler<'a> {
+    /// Prepares a gradient sampler for a shape with `object_bbox` rendered under `device_ctm`,
+    /// reusing the LUT allocation stored in `lut_slot` across shapes.
     pub(crate) fn new(
         def: &GradientDef,
         object_bbox: [f32; 4],
@@ -47,6 +51,7 @@ impl GradientSampler {
         opacity: f32,
         current_color: [u8; 4],
         vp: [f32; 2],
+        lut_slot: &'a mut Option<Box<GradientLut>>,
     ) -> Option<Self> {
         let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         if opacity_u8 == 0 {
@@ -54,7 +59,6 @@ impl GradientSampler {
         }
         match def {
             GradientDef::Linear(g) => {
-                let (lut, last) = build_lut(&g.stops, opacity_u8, current_color)?;
                 let grad_to_user = match g.units {
                     Units::ObjectBoundingBox => {
                         let bw = object_bbox[2] - object_bbox[0];
@@ -66,6 +70,7 @@ impl GradientSampler {
                     }
                     Units::UserSpaceOnUse => g.transform,
                 };
+                let (lut, last) = build_lut(&g.stops, opacity_u8, current_color, lut_slot)?;
                 let (rw, rh) = match g.units {
                     Units::ObjectBoundingBox => (1.0, 1.0),
                     Units::UserSpaceOnUse => (vp[0], vp[1]),
@@ -112,7 +117,6 @@ impl GradientSampler {
                 })
             }
             GradientDef::Radial(g) => {
-                let (lut, last) = build_lut(&g.stops, opacity_u8, current_color)?;
                 let grad_to_user = match g.units {
                     Units::ObjectBoundingBox => {
                         let bw = object_bbox[2] - object_bbox[0];
@@ -124,6 +128,7 @@ impl GradientSampler {
                     }
                     Units::UserSpaceOnUse => g.transform,
                 };
+                let (lut, last) = build_lut(&g.stops, opacity_u8, current_color, lut_slot)?;
                 let (rw, rh, rdiag) = match g.units {
                     Units::ObjectBoundingBox => (1.0, 1.0, 1.0),
                     Units::UserSpaceOnUse => (vp[0], vp[1], viewport_diag(vp)),
@@ -289,38 +294,53 @@ fn resolve_stop_color(stop: &GradientStop, opacity_u8: u8, current_color: [u8; 4
     c
 }
 
-fn build_lut(
+fn build_lut<'a>(
     stops: &[GradientStop],
     opacity_u8: u8,
     current_color: [u8; 4],
-) -> Option<(Box<[[u8; 4]; LUT_LEN]>, [u8; 4])> {
+    lut_slot: &'a mut Option<Box<GradientLut>>,
+) -> Option<(&'a GradientLut, [u8; 4])> {
     if stops.is_empty() {
         return None;
     }
-    let resolved: Vec<(f32, [u8; 4])> = stops
-        .iter()
-        .map(|s| (s.offset, resolve_stop_color(s, opacity_u8, current_color)))
-        .collect();
-    let last_c = resolved.last()?.1;
+    let first_c = resolve_stop_color(&stops[0], opacity_u8, current_color);
+    let last_c = resolve_stop_color(&stops[stops.len() - 1], opacity_u8, current_color);
     let last_premul = premul_rgba(last_c[0], last_c[1], last_c[2], last_c[3]);
-    let mut lut = vec![[0u8; 4]; LUT_LEN].into_boxed_slice();
+    let lut: &mut GradientLut = lut_slot.get_or_insert_with(|| Box::new([[0u8; 4]; LUT_LEN]));
     let mut seg = 0usize;
+    let mut seg_c0 = first_c;
+    let mut seg_c1 = if stops.len() > 1 {
+        resolve_stop_color(&stops[1], opacity_u8, current_color)
+    } else {
+        first_c
+    };
 
     for (i, slot) in lut.iter_mut().enumerate() {
         let t = i as f32 / (LUT_LEN - 1) as f32;
-        while seg + 1 < resolved.len() && t > resolved[seg + 1].0 {
+        let prev_seg = seg;
+        while seg + 1 < stops.len() && t > stops[seg + 1].offset {
             seg += 1;
         }
-        let c = if t <= resolved[0].0 || resolved.len() == 1 {
-            resolved[0].1
-        } else if seg + 1 >= resolved.len() {
+        if seg != prev_seg {
+            seg_c0 = if seg == prev_seg + 1 {
+                seg_c1
+            } else {
+                resolve_stop_color(&stops[seg], opacity_u8, current_color)
+            };
+            if seg + 1 < stops.len() {
+                seg_c1 = resolve_stop_color(&stops[seg + 1], opacity_u8, current_color);
+            }
+        }
+        let c = if t <= stops[0].offset || stops.len() == 1 {
+            first_c
+        } else if seg + 1 >= stops.len() {
             last_c
         } else {
-            let (o0, c0) = resolved[seg];
-            let (o1, c1) = resolved[seg + 1];
+            let o0 = stops[seg].offset;
+            let o1 = stops[seg + 1].offset;
             let span = o1 - o0;
             if span <= 1e-6 {
-                c1
+                seg_c1
             } else {
                 let f = ((t - o0) / span).clamp(0.0, 1.0);
                 let lerp = |a: u8, b: u8| -> u8 {
@@ -329,15 +349,14 @@ fn build_lut(
                         .clamp(0.0, 255.0) as u8
                 };
                 [
-                    lerp(c0[0], c1[0]),
-                    lerp(c0[1], c1[1]),
-                    lerp(c0[2], c1[2]),
-                    lerp(c0[3], c1[3]),
+                    lerp(seg_c0[0], seg_c1[0]),
+                    lerp(seg_c0[1], seg_c1[1]),
+                    lerp(seg_c0[2], seg_c1[2]),
+                    lerp(seg_c0[3], seg_c1[3]),
                 ]
             }
         };
         *slot = premul_rgba(c[0], c[1], c[2], c[3]);
     }
-    let boxed: Box<[[u8; 4]; LUT_LEN]> = lut.try_into().ok()?;
-    Some((boxed, last_premul))
+    Some((lut, last_premul))
 }

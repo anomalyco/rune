@@ -25,8 +25,42 @@ pub use raster::{Mask, Scratch, Style};
 
 use crate::path_stroke::PathBuf as Path;
 
-use blit::{blit_trapezoid_row, fixed_to_alpha};
-use edge::{ACCURACY, Edge, Fixed, MAX, ONE, build_edges, ceil_to_fixed, ceil_to_int, floor_to_int};
+use blit::{RowScratch, blit_trapezoid_row, fixed_to_alpha};
+use edge::{ACCURACY, Edge, EdgeList, Fixed, MAX, ONE, build_edges_into, ceil_to_fixed, ceil_to_int, floor_to_int};
+
+/// Maximum inline mask size (`32 × 32` pixels plus leading and trailing sentinel bytes) kept on
+/// the stack before spilling to [`AaaFillScratch::mask`].
+const STACK_MASK_BYTES: usize = 32 * 32 + 2;
+/// Maximum edge count whose sort-index buffer stays on the stack before spilling to
+/// [`AaaFillScratch::order`].
+const STACK_EDGE_ORDER: usize = 128;
+
+/// Reusable scratch storage for Skia-matched AAA path fills ([`fill_bounded`]).
+#[derive(Default, Debug)]
+struct AaaFillScratch {
+    edges: Vec<Edge>,
+    order: Vec<usize>,
+    mask: Vec<u8>,
+    row: RowScratch,
+}
+
+impl AaaFillScratch {
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.order.clear();
+        self.mask.clear();
+        self.row.clear();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.edges
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Edge>())
+            .saturating_add(self.order.capacity().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(self.mask.capacity())
+            .saturating_add(self.row.heap_bytes())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rule {
@@ -50,6 +84,32 @@ pub(crate) const MAX_AAA_COORD: f32 = 8191.0;
 /// (`w` × `h`, row-major) without clearing or touching pixels outside that rectangle.
 /// Returns `Some([x0, y0, x1, y1])` when at least one clipped pixel region was written.
 pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) -> Option<[u32; 4]> {
+    let mut local = AaaFillScratch::default();
+    fill_bounded_impl(path, rule, w, h, &mut local, false, out)
+}
+
+/// Like [`fill_bounded`], reusing caller-owned `scratch` buffers across repeated path fills.
+#[cfg(any(feature = "svg", test))]
+pub(crate) fn fill_bounded_with_scratch(
+    path: &Path,
+    rule: Rule,
+    w: usize,
+    h: usize,
+    scratch: &mut Scratch,
+    out: &mut [u8],
+) -> Option<[u32; 4]> {
+    fill_bounded_impl(path, rule, w, h, &mut scratch.aaa_fill, true, out)
+}
+
+fn fill_bounded_impl(
+    path: &Path,
+    rule: Rule,
+    w: usize,
+    h: usize,
+    scratch: &mut AaaFillScratch,
+    reuse_edges: bool,
+    out: &mut [u8],
+) -> Option<[u32; 4]> {
     let needed = w.checked_mul(h)?;
     if w == 0 || h == 0 || out.len() < needed {
         return None;
@@ -72,7 +132,12 @@ pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8])
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
         return None;
     }
-    let mut edges = build_edges(path);
+    let mut edges = if reuse_edges {
+        EdgeList::Borrowed(&mut scratch.edges)
+    } else {
+        EdgeList::new_stack()
+    };
+    build_edges_into(path, &mut edges);
     if edges.len() <= 2 {
         return None;
     }
@@ -87,10 +152,30 @@ pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8])
     if iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || (iw as u64) * (ih as u64) > 4096 * 4096 {
         return None;
     }
-    let mut mask = AaaMask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
-    sort_and_link(&mut edges);
+    let mask_len = (iw as usize).checked_mul(ih as usize)?.checked_add(2)?;
+    let mut mask_stack = [0u8; STACK_MASK_BYTES];
+    let mask_data: &mut [u8] = if mask_len <= STACK_MASK_BYTES {
+        &mut mask_stack[..mask_len]
+    } else {
+        scratch.mask.clear();
+        scratch.mask.resize(mask_len, 0);
+        &mut scratch.mask[..mask_len]
+    };
+    let mut mask = AaaMask { w: iw as usize, left: ir[0], top: ir[1], data: mask_data };
+    let edge_slice = edges.as_mut_slice();
+    sort_and_link(edge_slice, &mut scratch.order);
     let skip_intersect = path.points().len() > (ch * 2) as usize;
-    walk_edges(&mut edges, rule, &mut mask, ir[1], ir[3], ir[0] << 16, ir[2] << 16, skip_intersect);
+    walk_edges(
+        edge_slice,
+        rule,
+        &mut mask,
+        &mut scratch.row,
+        ir[1],
+        ir[3],
+        ir[0] << 16,
+        ir[2] << 16,
+        skip_intersect,
+    );
     for y in clip[1]..clip[3] {
         for x in clip[0]..clip[2] {
             let a = mask.data[1 + ((y - ir[1]) * iw + x - ir[0]) as usize];
@@ -111,14 +196,14 @@ fn snap_alpha(a: u8) -> u8 {
     }
 }
 
-pub(super) struct AaaMask {
+pub(super) struct AaaMask<'a> {
     pub(super) w: usize,
     pub(super) left: i32,
     pub(super) top: i32,
-    pub(super) data: Vec<u8>,
+    pub(super) data: &'a mut [u8],
 }
 
-impl AaaMask {
+impl AaaMask<'_> {
     pub(super) fn at(&mut self, y: i32, x: i32) -> Option<&mut u8> {
         let i = 1 + (y - self.top) as i64 * self.w as i64 + (x - self.left) as i64;
         usize::try_from(i).ok().and_then(|i| self.data.get_mut(i))
@@ -127,14 +212,29 @@ impl AaaMask {
 
 /// Sorts the edges after the sentinels by top, x and slope, and links them between the head
 /// (0) and the tail (1).
-fn sort_and_link(edges: &mut [Edge]) {
-    let mut order: Vec<usize> = (2..edges.len()).collect();
-    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+fn sort_and_link(edges: &mut [Edge], order_buf: &mut Vec<usize>) {
+    let count = edges.len().saturating_sub(2);
+    if count <= STACK_EDGE_ORDER {
+        let mut stack = [0usize; STACK_EDGE_ORDER];
+        let order = &mut stack[..count];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i + 2;
+        }
+        sort_and_link_slice(edges, order);
+    } else {
+        order_buf.clear();
+        order_buf.extend(2..edges.len());
+        sort_and_link_slice(edges, order_buf);
+    }
+}
+
+fn sort_and_link_slice(edges: &mut [Edge], order: &mut [usize]) {
+    rune_core::sort::small_sort_unstable_by(order, |&a, &b| {
         let (ea, eb) = (&edges[a], &edges[b]);
         (ea.upper_y, ea.x, ea.dx, a) < (eb.upper_y, eb.x, eb.dx, b)
     });
     let mut prev = 0;
-    for &i in &order {
+    for &i in order.iter() {
         edges[prev].next = i;
         edges[i].prev = prev;
         prev = i;
@@ -258,7 +358,17 @@ fn edges_too_close_rite(prev_rite: i32, ul: Fixed, ll: Fixed) -> bool {
 
 /// `aaa_walk_edges`, for a non-inverse fill into a mask.
 #[allow(clippy::too_many_arguments)]
-fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut AaaMask, start_y: i32, stop_y: i32, left_clip: Fixed, right_clip: Fixed, skip_intersect: bool) {
+fn walk_edges(
+    e: &mut [Edge],
+    rule: Rule,
+    mask: &mut AaaMask<'_>,
+    row_scratch: &mut RowScratch,
+    start_y: i32,
+    stop_y: i32,
+    left_clip: Fixed,
+    right_clip: Fixed,
+    skip_intersect: bool,
+) {
     const HEAD: usize = 0;
     e[HEAD].x = left_clip;
     e[HEAD].upper_x = left_clip;
@@ -311,7 +421,7 @@ fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut AaaMask, start_y: i32, stop
                 let next_rite = right_clip.min(e[curr].x);
                 let close = full_alpha == 0xFF
                     && (edges_too_close_rite(prev_rite, left, e[left_e].x) || edges_too_close(e, curr, e[curr].next, next_y));
-                blit_trapezoid_row(mask, row, left, rite, next_left, next_rite, left_dy, e[curr].dy, full_alpha, close);
+                blit_trapezoid_row(mask, row_scratch, row, left, rite, next_left, next_rite, left_dy, e[curr].dy, full_alpha, close);
                 prev_rite = ceil_to_int(rite.max(e[curr].x));
             } else {
                 if is_left {
@@ -349,7 +459,7 @@ fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut AaaMask, start_y: i32, stop
         }
         if in_interval {
             let close = full_alpha == 0xFF && edges_too_close(e, e[left_e].prev, left_e, next_y);
-            blit_trapezoid_row(mask, row, left, right_clip, left_clip.max(e[left_e].x), right_clip, left_dy, 0, full_alpha, close);
+            blit_trapezoid_row(mask, row_scratch, row, left, right_clip, left_clip.max(e[left_e].x), right_clip, left_dy, 0, full_alpha, close);
         }
         y = next_y;
         if y >= stop_y << 16 {
