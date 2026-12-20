@@ -42,26 +42,28 @@ impl<'a> BitReader<'a> {
     }
 
     /// Refills `buf` to at least 57 valid bits whenever enough input bytes remain.
+    ///
+    /// Uses a single little-endian `u64` load via `first_chunk::<8>()` on the hot path and masks
+    /// off unconsumed top bits branchlessly so every bit at index `>= self.len` stays zero.
     #[inline]
     pub(crate) fn refill(&mut self) {
-        if self.len <= 56 {
-            self.refill_inner();
-        }
-    }
-
-    fn refill_inner(&mut self) {
-        if self.data.len() - self.pos >= 8 {
-            let mut chunk = [0u8; 8];
-            chunk.copy_from_slice(&self.data[self.pos..self.pos + 8]);
-            self.buf |= u64::from_le_bytes(chunk) << self.len;
-            let consumed = (64 - self.len) >> 3;
-            self.pos += consumed as usize;
-            self.len += consumed << 3;
-            if self.len < 64 {
-                self.buf &= (1u64 << self.len) - 1;
-            }
+        if self.len > 56 {
             return;
         }
+        if let Some(chunk) = self.data[self.pos..].first_chunk::<8>() {
+            let taken_bits = (64 - self.len) & !7u32;
+            self.buf |= u64::from_le_bytes(*chunk) << self.len;
+            self.pos += (taken_bits >> 3) as usize;
+            self.len += taken_bits;
+            self.buf &= u64::MAX >> (64 - self.len);
+            return;
+        }
+        self.refill_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_slow(&mut self) {
         while self.len <= 56 && self.pos < self.data.len() {
             self.buf |= u64::from(self.data[self.pos]) << self.len;
             self.pos += 1;
