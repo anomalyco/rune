@@ -207,7 +207,7 @@ impl RowLook {
             .fill(self.gutter_bg)
             .border_sides([0.0, 1.0, 0.0, 0.0], self.gutter_border)
             .a11y_hidden()
-            .child(text(display_num.to_string()).font(self.style).color(self.gutter_fg));
+            .child(text(format_args!("{display_num}")).font(self.style).color(self.gutter_fg));
         if !self.wrap {
             gutter = gutter.sticky_left(0.0);
         }
@@ -409,4 +409,66 @@ fn decimal_digits(mut n: u64) -> usize {
         d += 1;
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::TextStr;
+
+    use super::{AnsiLog, AnsiPalette, Color, FindHighlightColors, Kit, RowLook};
+
+    #[test]
+    fn row_gutter_line_numbers_match_decimal_across_boundaries() {
+        let k = Kit::neutral(true);
+        let mut log = AnsiLog::new();
+        log.push("hello\n");
+        log.finish();
+        let line = log.lines().next().expect("parsed line");
+        let make_look = |first_line| {
+            RowLook::new(
+                &k,
+                k.ty.mono,
+                600.0,
+                None,
+                AnsiPalette::neutral(true),
+                false,
+                false,
+                false,
+                Color::WHITE,
+                None,
+                true,
+                first_line,
+                48.0,
+                8.0,
+                None,
+                false,
+                None,
+                FindHighlightColors::from_kit(&k),
+            )
+        };
+
+        let default_row = make_look(None).build_row(line, 0, Vec::new());
+        assert_eq!(default_row.children[0].key_ref(), Some("gutter"));
+        let default_text = &default_row.children[0].children[0].text.as_deref().expect("gutter text").content;
+        assert_eq!(default_text.as_str(), "1");
+        assert!(matches!(default_text, TextStr::Inline(_)));
+
+        let zero_based = make_look(Some(0));
+        for idx in (0..=200usize).chain([1000, usize::MAX]) {
+            let built = zero_based.build_row(line, idx, Vec::new());
+            let gutter = &built.children[0];
+            assert_eq!(gutter.key_ref(), Some("gutter"));
+            let content = &gutter.children[0].text.as_deref().expect("gutter line text").content;
+            assert_eq!(content.as_str(), idx.to_string());
+            assert!(matches!(content, TextStr::Inline(_)), "idx={idx} must stay inline");
+        }
+
+        for num in [0u64, 1, 63, 64, 65, 200, 1000, u64::MAX] {
+            let built = make_look(Some(num)).build_row(line, 0, Vec::new());
+            let content = &built.children[0].children[0].text.as_deref().expect("gutter line text").content;
+            assert_eq!(content.as_str(), num.to_string());
+            #[cfg(target_pointer_width = "64")]
+            assert!(matches!(content, TextStr::Inline(_)), "num={num} must stay inline on 64-bit");
+        }
+    }
 }
