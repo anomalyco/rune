@@ -172,18 +172,12 @@ impl Renderer<'_> {
         let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && let Some(cspans) = self.color_syntax_spans(code, source) {
-            if cspans.is_empty() {
-                rich(code, Vec::new())
-            } else {
-                rich(code, Vec::new()).color_spans_shared(cspans)
-            }
-            .text_highlights(highlights)
-        } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
-            match shared {
-                rune::SharedSpans::Empty => rich(code, Vec::new()),
-                rune::SharedSpans::Shared(rc) => El::rich_shared(code, rc),
-                other => rich(code, other.into_vec()),
+        } else if !needs_tab_pad && let Some(themed) = self.themed_syntax_spans(code, source) {
+            match themed {
+                crate::syntax::ThemedSpans::Color(cspans) if cspans.is_empty() => rich(code, Vec::new()),
+                crate::syntax::ThemedSpans::Color(cspans) => rich(code, Vec::new()).color_spans_shared(cspans),
+                crate::syntax::ThemedSpans::Full(spans) if spans.is_empty() => rich(code, Vec::new()),
+                crate::syntax::ThemedSpans::Full(spans) => El::rich_shared(code, spans),
             }
             .text_highlights(highlights)
         } else {
@@ -250,58 +244,46 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
+    /// Cached themed spans for `code` in a single `SHARED_SPAN_CACHE` lookup for settled fences,
+    /// or compact streaming [`ColorSpan`](rune::ColorSpan)s while an open streaming fence grows
+    /// (returning `None` when a streaming fence emits a weighted token and must fall through to
+    /// [`Self::certified_syntax_spans`]).
+    fn themed_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<crate::syntax::ThemedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        #[cfg(feature = "syntax")]
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
+            return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
+        }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
+        }
+        if self.streaming && src.open {
+            self.highlighter
+                .color_spans_streaming(lang, prefix, &self.s.syntax, 0)
+                .map(crate::syntax::ThemedSpans::Color)
+        } else {
+            Some(self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0))
+        }
+    }
+
     /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` when none of its
-    /// highlighted tokens configure a font weight in `self.s.syntax`, avoiding 92-byte [`Span`]
-    /// allocation while reusing the streaming lexer's settled frontier on open fences.
+    /// highlighted tokens configure a font weight in `self.s.syntax`.
+    #[cfg(all(test, feature = "syntax"))]
     pub(in crate::markdown) fn color_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
     ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
-        let src = source.filter(|_| self.s.highlight)?;
-        let lang = src.lang.as_deref();
-        #[cfg(feature = "syntax")]
-        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Some(std::rc::Rc::from([]));
+        match self.themed_syntax_spans(code, source)? {
+            crate::syntax::ThemedSpans::Color(spans) => Some(spans),
+            crate::syntax::ThemedSpans::Full(_) => None,
         }
-        #[cfg(not(feature = "syntax"))]
-        if self.highlighter.is_builtin() {
-            return Some(std::rc::Rc::from([]));
-        }
-        let prefix = code.get(..src.coloured)?;
-        if prefix.is_empty() {
-            return Some(std::rc::Rc::from([]));
-        }
-        if self.streaming && src.open {
-            self.highlighter.color_spans_streaming(lang, prefix, &self.s.syntax, 0)
-        } else {
-            self.highlighter.shared_color_spans(lang, prefix, &self.s.syntax, 0)
-        }
-    }
-
-    /// Cached shared spans for settled code fences (returns `None` while an open streaming fence
-    /// is still growing so streaming fences keep reusing the incremental lexer frontier).
-    fn shared_syntax_spans(&self, code: &str, source: Option<&Source>) -> Option<rune::SharedSpans> {
-        let src = source.filter(|_| self.s.highlight)?;
-        if self.streaming && src.open {
-            return None;
-        }
-        let lang = src.lang.as_deref();
-        #[cfg(feature = "syntax")]
-        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Some(rune::SharedSpans::EMPTY);
-        }
-        #[cfg(not(feature = "syntax"))]
-        if self.highlighter.is_builtin() {
-            return Some(rune::SharedSpans::EMPTY);
-        }
-        let prefix = code.get(..src.coloured)?;
-        if prefix.is_empty() {
-            return Some(rune::SharedSpans::EMPTY);
-        }
-        Some(rune::SharedSpans::from_shared(
-            self.highlighter.shared_spans(lang, prefix, &self.s.syntax, 0),
-        ))
     }
 
     /// Syntax [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`, classifying actual

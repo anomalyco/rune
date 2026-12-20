@@ -165,3 +165,33 @@ Paragraph with [link](https://example.com/a).
         assert!(text.contains(needle), "rendered output missing {needle:?}: {text:?}");
     }
 }
+
+#[test]
+fn settled_code_and_diff_card_digests_match_pre_block_digest() {
+    let src = "```rust\nfn main() {}\n```\n\n```diff\n-old\n+new\n```\n";
+    let (blocks, sources, tasks, _, _, maps) = crate::markdown::parser::parse_doc_with(src, Dialect::default());
+    let code_pre = precompute_block(&blocks[0], maps.first());
+    let diff_pre = precompute_block(&blocks[1], maps.get(1));
+    let Block::Code(ref code) = blocks[0] else { panic!("expected code block") };
+    let Block::Diff(ref diff) = blocks[1] else { panic!("expected diff block") };
+    let code_map = match &maps[0] { BlockMap::Code(m) => Some(m), _ => None };
+    let diff_map = match &maps[1] { BlockMap::Diff { map: m, .. } => Some(m), _ => None };
+    let md = Markdown::new(src);
+    let style = MarkdownStyle::neutral(true);
+    let r = render::test_renderer(&md, &style, Rc::new(sources.clone()), Rc::new(tasks));
+    with_renderer(&r, || {
+        for wrapped in [false, true] {
+            for inline_lang in [false, true] {
+                let with_pre = r.settled_code_card_digest(code, Some(code_pre.digest), sources.first(), code_map, wrapped, inline_lang);
+                let direct = r.settled_code_card_digest(code, None, sources.first(), code_map, wrapped, inline_lang);
+                assert!(with_pre.is_some());
+                assert_eq!(with_pre, direct);
+            }
+        }
+        let with_pre = r.settled_diff_card_digest(diff, Some(diff_pre.digest), false, diff_map);
+        let direct = r.settled_diff_card_digest(diff, None, false, diff_map);
+        assert!(with_pre.is_some());
+        assert_eq!(with_pre, direct);
+        assert_eq!(r.settled_diff_card_digest(diff, Some(diff_pre.digest), true, diff_map), None);
+    });
+}

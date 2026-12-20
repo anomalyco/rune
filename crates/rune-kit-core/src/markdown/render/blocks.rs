@@ -305,7 +305,7 @@ impl Renderer<'_> {
                 // Cache only the unkeyed, unwrapped card; `"card"` and any outer language group
                 // attach outside `memo::cached`, and `inline_lang` separates the `scroll_wide`
                 // inline-group card from a bare framed card.
-                let cached_card = |inline_lang: bool| match self.settled_code_card_digest(code, source, code_map, wrapped, inline_lang) {
+                let cached_card = |inline_lang: bool| match self.settled_code_card_digest(code, pre.map(|p| p.digest), source, code_map, wrapped, inline_lang) {
                     Some(digest) => rune::memo::cached(digest, || {
                         memo::note_block_build();
                         self.code_card(code, source, code_map, wrapped, inline_lang)
@@ -321,6 +321,7 @@ impl Renderer<'_> {
                             open: source.is_some_and(|s| s.open),
                             wrapped,
                             digest: pre.map(|p| p.digest),
+                            stream: self.verified_stream.filter(|_| source.is_some()).map(|s| super::hash_of((s, n))),
                             font: self.s.code_block,
                             text_width: eff_w,
                             inset: self.flow.get().inset,
@@ -342,7 +343,7 @@ impl Renderer<'_> {
                 let open = matches!(map, BlockMap::Diff { open: true, .. });
                 match &self.diff_frame {
                     Some(f) => {
-                        let card = match self.settled_diff_card_digest(src, open, code_map) {
+                        let card = match self.settled_diff_card_digest(src, pre.map(|p| p.digest), open, code_map) {
                             Some(digest) => rune::memo::cached(digest, || {
                                 memo::note_block_build();
                                 self.diff(src, open, code_map).key("card")

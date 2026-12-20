@@ -45,6 +45,7 @@ pub struct CodeFrame<'a> {
     /// Whether this block currently wraps long lines instead of scrolling sideways.
     pub wrapped: bool,
     pub(super) digest: Option<(u64, u64)>,
+    pub(super) stream: Option<u64>,
     pub(super) font: TextStyle,
     pub(super) text_width: Option<f32>,
     pub(super) inset: f32,
@@ -64,7 +65,7 @@ impl CodeFrame<'_> {
     /// Like [`Self::overflows`], using the exact `border_layout()` border thickness for device
     /// `scale` (for example `2.0 pt` total at `1.0`, `1.333 pt` at `1.5`, `1.0 pt` at `2.0`).
     pub fn overflows_at(&self, scale: f32) -> bool {
-        render::code_overflows_at(self.source, self.digest, self.font, self.text_width, self.inset, self.pad_x, scale)
+        render::code_overflows_at(self.source, self.digest, self.stream, self.font, self.text_width, self.inset, self.pad_x, scale)
     }
 }
 

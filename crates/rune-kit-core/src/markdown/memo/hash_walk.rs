@@ -377,10 +377,19 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_code_card_digest(&self, code: &str, source: Option<&Source>, map: Option<&SpanMap>, wrapped: bool, inline_lang: bool) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_code_card_digest(
+        &self, code: &str, pre_digest: Option<(u64, u64)>, source: Option<&Source>, map: Option<&SpanMap>,
+        wrapped: bool, inline_lang: bool,
+    ) -> Option<(u64, u64)> {
         if !self.highlighter.is_builtin() || source.is_some_and(|s| s.open) { return None; }
+        // Matches `precompute_block` (`(3u8, code)`) so callers with and without `PreBlock` agree.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut ch = PairHasher::new();
+            (3u8, code).hash(&mut ch);
+            ch.finish128()
+        });
         let mut h = PairHasher::new();
-        (3u8, self.base_hash(), wrapped, inline_lang, code).hash(&mut h);
+        (3u8, self.base_hash(), wrapped, inline_lang, digest).hash(&mut h);
         match source {
             Some(s) => (1u8, &s.lang, s.len, s.coloured, s.open).hash(&mut h),
             None => 0u8.hash(&mut h),
@@ -389,10 +398,18 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    pub(in crate::markdown) fn settled_diff_card_digest(&self, src: &str, open: bool, map: Option<&SpanMap>) -> Option<(u64, u64)> {
+    pub(in crate::markdown) fn settled_diff_card_digest(
+        &self, src: &str, pre_digest: Option<(u64, u64)>, open: bool, map: Option<&SpanMap>,
+    ) -> Option<(u64, u64)> {
         if open { return None; }
+        // Matches `precompute_block` (`(4u8, false, src)`) for settled diffs.
+        let digest = pre_digest.unwrap_or_else(|| {
+            let mut dh = PairHasher::new();
+            (4u8, false, src).hash(&mut dh);
+            dh.finish128()
+        });
         let mut h = PairHasher::new();
-        (6u8, self.base_hash(), src).hash(&mut h);
+        (6u8, self.base_hash(), digest).hash(&mut h);
         if !self.highlights.is_empty() && let Some(m) = map { hash_span_map(m, &mut h); }
         Some(h.finish128())
     }

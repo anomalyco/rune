@@ -537,6 +537,7 @@ struct WindowedBlocks {
     style_est_ver: (u64, u64),
     doc_id: Option<u64>,
     fence_doc: Option<u64>,
+    verified_stream: Option<u64>,
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,
@@ -561,6 +562,7 @@ impl WindowedBlocks {
         r.current_block_key.replace(Rc::clone(&blk.key));
         r.doc_id = self.doc_id;
         r.fence_doc = self.fence_doc;
+        r.verified_stream = self.verified_stream;
         r.tail_para_closed = self.tail_para_closed;
         r.settled_greedy_tail = self.settled_greedy_tail;
         r
@@ -726,6 +728,7 @@ impl Renderer<'_> {
             style_est_ver,
             doc_id: self.doc_id,
             fence_doc: self.fence_doc,
+            verified_stream: self.verified_stream,
             tail_para_closed: self.tail_para_closed,
             settled_greedy_tail: self.settled_greedy_tail,
             copy_src,

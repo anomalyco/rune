@@ -552,3 +552,62 @@ fn color_spans_streaming_and_shared_respect_used_weights_and_tail_truncation() {
 
     rest_syntax_cache();
 }
+
+#[test]
+fn shared_span_cache_unifies_weighted_and_unweighted_lookups() {
+    use std::cell::Cell;
+
+    rest_syntax_cache();
+    let calls = Rc::new(Cell::new(0usize));
+    let calls_cl = Rc::clone(&calls);
+    let hl = Highlighter::new(move |lang, code| {
+        calls_cl.set(calls_cl.get() + 1);
+        match lang {
+            Some("md") => vec![(0..code.len(), Paint::Kind(Syntax::Heading))],
+            _ => vec![(0..code.len().min(3), Paint::Kind(Syntax::Keyword))],
+        }
+    });
+    let plain = SyntaxTheme::neutral(true);
+    let heading = plain.with_weight(Syntax::Heading, 700.0);
+
+    // Weighted snippet: `shared_color_spans` populates `Full` so repeated lookups and
+    // `shared_spans` hit `SHARED_SPAN_CACHE` without re-highlighting even after `CACHE` rests.
+    assert!(hl.shared_color_spans(Some("md"), "# title", &heading, 0).is_none());
+    assert_eq!(calls.get(), 1);
+    CACHE.with_borrow_mut(Budget::rest);
+    assert!(hl.shared_color_spans(Some("md"), "# title", &heading, 0).is_none());
+    let f1 = hl.shared_spans(Some("md"), "# title", &heading, 0);
+    let f2 = hl.shared_spans(Some("md"), "# title", &heading, 0);
+    assert_eq!(calls.get(), 1);
+    assert!(Rc::ptr_eq(&f1, &f2));
+    assert_eq!(f1[0].weight, Some(700.0));
+
+    // Weighted snippet queried via `shared_spans` first: `shared_color_spans` returns `None`
+    // directly from the cached `Full` entry without re-highlighting.
+    let _ = hl.shared_spans(Some("md"), "# other", &heading, 0);
+    assert_eq!(calls.get(), 2);
+    CACHE.with_borrow_mut(Budget::rest);
+    assert!(hl.shared_color_spans(Some("md"), "# other", &heading, 0).is_none());
+    assert_eq!(calls.get(), 2);
+
+    // Unweighted snippets preserve both `Color` and `Full` `Rc` identity in either call order.
+    let u_full = hl.shared_spans(Some("rs"), "let x", &heading, 0);
+    assert_eq!(calls.get(), 3);
+    CACHE.with_borrow_mut(Budget::rest);
+    let u_col = hl.shared_color_spans(Some("rs"), "let x", &heading, 0).expect("unused weight stays ColorSpan");
+    assert_eq!(calls.get(), 3);
+    assert!(Rc::ptr_eq(&u_full, &hl.shared_spans(Some("rs"), "let x", &heading, 0)));
+    assert!(Rc::ptr_eq(&u_col, &hl.shared_color_spans(Some("rs"), "let x", &heading, 0).unwrap()));
+    assert_eq!(u_col[0].to_span(), u_full[0]);
+
+    let p_col = hl.shared_color_spans(Some("rs"), "let y", &plain, 0).unwrap();
+    assert_eq!(calls.get(), 4);
+    CACHE.with_borrow_mut(Budget::rest);
+    let p_full = hl.shared_spans(Some("rs"), "let y", &plain, 0);
+    assert_eq!(calls.get(), 4);
+    assert!(Rc::ptr_eq(&p_col, &hl.shared_color_spans(Some("rs"), "let y", &plain, 0).unwrap()));
+    assert!(Rc::ptr_eq(&p_full, &hl.shared_spans(Some("rs"), "let y", &plain, 0)));
+    assert_eq!(p_col[0].to_span(), p_full[0]);
+
+    rest_syntax_cache();
+}

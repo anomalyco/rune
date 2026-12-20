@@ -376,9 +376,19 @@ struct Entry {
 
 const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
 
-enum CachedThemedSpans {
+/// Cached themed spans for a settled source prefix: compact 24-byte [`rune::ColorSpan`]s when no
+/// emitted token configures a font weight in `theme`, or full 92-byte [`rune::Span`]s otherwise.
+#[derive(Clone)]
+pub(crate) enum ThemedSpans {
     Full(Rc<[rune::Span]>),
     Color(Rc<[rune::ColorSpan]>),
+}
+
+#[derive(Clone)]
+enum CachedThemedSpans {
+    Full { spans: Rc<[rune::Span]>, weighted: bool },
+    Color(Rc<[rune::ColorSpan]>),
+    Both { color: Rc<[rune::ColorSpan]>, full: Rc<[rune::Span]> },
 }
 
 struct ThemedSpanEntry {

@@ -46,6 +46,11 @@ impl OverflowCache {
 const STREAM_OVERFLOW_SLOTS: usize = 4;
 const OVERFLOW_SENTINEL_LEN: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    static STREAM_PREFIX_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Incremental chunk-independent 128-bit prefix hash (8 B/step) for [`StreamOverflowSlot`].
 #[derive(Clone, Copy)]
 struct StreamPrefixHash { a: u64, b: u64, rem: [u8; 8], rem_len: u8 }
@@ -79,12 +84,19 @@ impl StreamPrefixHash {
         let b = (h.b ^ (h.b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         (a ^ (a >> 33), b ^ (b >> 27))
     }
-    fn digest(bytes: &[u8]) -> (u64, u64) { let mut h = Self::default(); h.update(bytes); h.finish() }
+    fn digest(bytes: &[u8]) -> (u64, u64) {
+        #[cfg(test)]
+        STREAM_PREFIX_HASH_CALLS.set(STREAM_PREFIX_HASH_CALLS.get() + 1);
+        let mut h = Self::default();
+        h.update(bytes);
+        h.finish()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 struct StreamOverflowSlot {
     ctx: (u64, u32, u64),
+    stream: Option<u64>,
     settled_nl_len: usize,
     last_len: usize,
     hash: StreamPrefixHash,
@@ -94,13 +106,18 @@ struct StreamOverflowSlot {
 }
 
 impl StreamOverflowSlot {
-    fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+    fn sentinels_match(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
         if self.ctx != ctx || code.len() < self.settled_nl_len { return false; }
         let prefix = &code[..self.settled_nl_len];
         let n = self.settled_nl_len.min(OVERFLOW_SENTINEL_LEN);
-        prefix[..n] == self.head[..n]
-            && prefix[self.settled_nl_len - n..] == self.tail[..n]
-            && StreamPrefixHash::digest(prefix) == self.hash.finish()
+        prefix[..n] == self.head[..n] && prefix[self.settled_nl_len - n..] == self.tail[..n]
+    }
+    fn matches_verified(&self, code: &[u8], ctx: (u64, u32, u64), id: u64) -> bool {
+        self.stream == Some(id) && code.len() >= self.last_len && self.sentinels_match(code, ctx)
+    }
+    fn matches(&self, code: &[u8], ctx: (u64, u32, u64)) -> bool {
+        self.sentinels_match(code, ctx)
+            && StreamPrefixHash::digest(&code[..self.settled_nl_len]) == self.hash.finish()
     }
     fn extend_to(&mut self, code: &[u8], new_settled: usize, overflows: bool) {
         if new_settled > self.settled_nl_len {
@@ -120,12 +137,21 @@ struct StreamOverflowMemo { slots: [StreamOverflowSlot; STREAM_OVERFLOW_SLOTS], 
 
 impl StreamOverflowMemo {
     fn clear(&mut self) { self.len = 0; }
-    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64)) -> Option<StreamOverflowSlot> {
+    fn find_and_promote(&mut self, code: &[u8], ctx: (u64, u32, u64), stream: Option<u64>) -> Option<StreamOverflowSlot> {
         let n = self.len as usize;
-        let idx = self.slots[..n].iter().enumerate()
-            .filter(|(_, s)| s.matches(code, ctx))
-            .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
-            .map(|(i, _)| i)?;
+        let idx = stream
+            .and_then(|id| {
+                self.slots[..n].iter().enumerate()
+                    .filter(|(_, s)| s.matches_verified(code, ctx, id))
+                    .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
+                    .map(|(i, _)| i)
+            })
+            .or_else(|| {
+                self.slots[..n].iter().enumerate()
+                    .filter(|(_, s)| s.matches(code, ctx))
+                    .max_by_key(|(_, s)| (s.prefix_overflows, s.settled_nl_len))
+                    .map(|(i, _)| i)
+            })?;
         if idx + 1 != n { self.slots[idx..n].rotate_left(1); }
         Some(self.slots[n - 1])
     }
@@ -313,9 +339,11 @@ fn scan_overflow_slice(slice: &str, font: TextStyle, avail: f32, epoch: u64) -> 
 
 /// Lazily checks whether any unwrapped line of `code` exceeds the code card's inner width at
 /// device `scale`, matching `border_layout()`'s pixel-snapped 0.5 pt border (`device::border`).
+#[allow(clippy::too_many_arguments)]
 pub(in crate::markdown) fn code_overflows_at(
     code: &str,
     digest: Option<(u64, u64)>,
+    stream: Option<u64>,
     font: TextStyle,
     text_width: Option<f32>,
     inset: f32,
@@ -340,8 +368,9 @@ pub(in crate::markdown) fn code_overflows_at(
     let cached_hit = |k: &OverflowKey| caches.borrow().overflow.get(k);
     if let Some(d) = digest && let Some(v) = cached_hit(&key_for(d)) { return v; }
     let bytes = code.as_bytes();
-    let matched = caches.borrow_mut().stream_overflow.find_and_promote(bytes, ctx);
+    let matched = caches.borrow_mut().stream_overflow.find_and_promote(bytes, ctx, stream);
     if let Some(mut slot) = matched {
+        slot.stream = stream;
         let growing = code.len() > slot.last_len;
         if slot.prefix_overflows {
             slot.last_len = code.len();
@@ -366,7 +395,7 @@ pub(in crate::markdown) fn code_overflows_at(
     let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
     let mut g = caches.borrow_mut();
     if settled_nl > 0 {
-        let mut slot = StreamOverflowSlot { ctx, ..StreamOverflowSlot::default() };
+        let mut slot = StreamOverflowSlot { ctx, stream, ..StreamOverflowSlot::default() };
         slot.extend_to(bytes, settled_nl, hit_nl.is_some());
         g.stream_overflow.upsert(slot, false);
     }
@@ -382,3 +411,51 @@ pub(super) fn test_overflow_cache_counts() -> (usize, usize) {
 }
 #[cfg(test)]
 pub(super) fn test_rest_code_caches() { rest_code_caches(&mut code_caches_slot().borrow_mut(), 0); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_stream_append_skips_prefix_rehash_and_unverified_rechecks() {
+        test_rest_code_caches();
+        let font = TextStyle::new(13.0, 400.0).mono();
+        let (width, inset, pad_x, scale) = (Some(260.0), 0.0, 12.0, 1.0);
+        let head = "let head_mark = 1;\n";
+        let tail = "let tail_mark = 3;\n";
+        let mid_short = "0123456789\n".repeat(10);
+        let mid_wide = format!("{}\n", "a".repeat(109));
+        assert_eq!(mid_short.len(), mid_wide.len());
+
+        let s1 = format!("{head}{mid_short}{tail}");
+        let s2 = format!("{head}{mid_short}{tail}let d = 4;\n");
+        let s3 = format!("{head}{mid_short}{tail}let d = 4;\nlet e = 5;");
+        assert!(!code_overflows_at(&s1, None, Some(10), font, width, inset, pad_x, scale));
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert!(!code_overflows_at(&s2, None, Some(10), font, width, inset, pad_x, scale));
+        assert!(!code_overflows_at(&s3, None, Some(10), font, width, inset, pad_x, scale));
+        assert_eq!(STREAM_PREFIX_HASH_CALLS.get(), 0, "verified appends must skip full-prefix rehash");
+
+        // Epoch bump after a same-length mid-prefix rewrite keeps sentinels intact, so it must
+        // fall back to `StreamPrefixHash::digest` and detect the new overflow.
+        let edited = format!("{head}{mid_wide}{tail}let d = 4;\nlet e = 5;\n");
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert!(code_overflows_at(&edited, None, Some(11), font, width, inset, pad_x, scale));
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "epoch bump must re-verify prefix hash");
+
+        // An unkeyed extension clears the slot's verified tag so a later call with the old stream
+        // id cannot skip verification over the unkeyed suffix.
+        test_rest_code_caches();
+        let base = format!("{head}let b = 2;\n{tail}");
+        assert!(!code_overflows_at(&base, None, Some(20), font, width, inset, pad_x, scale));
+        let unkeyed = format!("{base}{mid_short}{tail}");
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert!(!code_overflows_at(&unkeyed, None, None, font, width, inset, pad_x, scale));
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "unkeyed match must verify prefix hash");
+        let mutated = format!("{base}{mid_wide}{tail}let z = 0;\n");
+        STREAM_PREFIX_HASH_CALLS.set(0);
+        assert!(code_overflows_at(&mutated, None, Some(20), font, width, inset, pad_x, scale));
+        assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "old stream id must re-verify after unkeyed update");
+        test_rest_code_caches();
+    }
+}
