@@ -349,7 +349,13 @@ impl ChunkCache {
 
     /// Retains only cached chunks matching `keep`, updating byte accounting and shrinking sparse
     /// backing storage on both `map` and `order`.
+    #[inline]
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&ChunkKey) -> bool) {
+        self.retain_dyn(&mut keep);
+    }
+
+    #[inline(never)]
+    fn retain_dyn(&mut self, keep: &mut dyn FnMut(&ChunkKey) -> bool) {
         if self.map.is_empty() {
             if self.map.capacity() > 0 {
                 self.map.shrink_to_fit();

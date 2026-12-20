@@ -109,7 +109,13 @@ impl<P: LinePoint> LineSelection<P> {
 
     /// Steps the gesture. `row` gives a line's row in the view (`None` when it has none), which
     /// Shift uses to pick the end of the selection it keeps.
+    #[inline]
     pub fn step(&mut self, event: LineEvent<P>, row: impl Fn(&P) -> Option<u32>) -> Effects<LineEffect<P>> {
+        self.step_dyn(event, &row)
+    }
+
+    #[inline(never)]
+    fn step_dyn(&mut self, event: LineEvent<P>, row: &dyn Fn(&P) -> Option<u32>) -> Effects<LineEffect<P>> {
         match event {
             LineEvent::Set(selected) => {
                 *self = LineSelection::Idle { selected };
@@ -175,7 +181,7 @@ impl<P: LinePoint> LineSelection<P> {
 /// selection's top (Pierre's `startLineSelectionFromPointerDown`); a selection whose rows aren't
 /// drawn ignores the press, as Pierre does. Pressing the one selected line waits to see whether
 /// the press drags.
-fn press_number<P: LinePoint>(current: Option<Lines<P>>, at: P, shift: bool, row: impl Fn(&P) -> Option<u32>) -> LineSelection<P> {
+fn press_number<P: LinePoint>(current: Option<Lines<P>>, at: P, shift: bool, row: &dyn Fn(&P) -> Option<u32>) -> LineSelection<P> {
     match current {
         Some(s) if shift && s.start.joins(&at) => {
             let (Some(start), Some(end), Some(here)) = (row(&s.start), row(&s.end), row(&at)) else {
