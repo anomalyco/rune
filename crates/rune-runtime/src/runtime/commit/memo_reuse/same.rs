@@ -17,6 +17,21 @@ fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
     }
 }
 
+fn opt_motion_eq(
+    a: &Option<Box<rune_motion::Anim>>,
+    b: &Option<Box<rune_motion::Anim>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            crate::el::ElColdSlot::anim_eq_instant_bits(x)
+                == crate::el::ElColdSlot::anim_eq_instant_bits(y)
+                && **x == **y
+        }
+        _ => false,
+    }
+}
+
 fn same_visual_cold(a: &crate::el::VisualCold, b: &crate::el::VisualCold) -> bool {
     let crate::el::VisualCold {
         rare,
@@ -432,8 +447,8 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.portal.is_none()
         && portal.is_none()
         && a.span_y_of == *span_y_of
-        && opt_box_eq(&a.frame_motion, frame_motion)
-        && opt_box_eq(&a.opacity_motion, opacity_motion)
+        && opt_motion_eq(&a.frame_motion, frame_motion)
+        && opt_motion_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
         && a.unmirrored == *unmirrored

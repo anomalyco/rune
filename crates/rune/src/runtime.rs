@@ -583,6 +583,8 @@ pub mod commit {
         pub use rune_runtime::runtime::commit::flatten::*;
         #[path = "commit/flatten_tests.rs"]
         mod flatten_tests;
+        #[path = "commit/inline_motion_tests.rs"]
+        mod inline_motion_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod plain_reuse {
