@@ -737,6 +737,84 @@ pub(super) fn layout_in_place_interior_text(
     bumped_reused_epoch
 }
 
+fn collect_external_dep_keys<'a>(
+    external_dep_nodes: impl IntoIterator<Item = usize>,
+    nodes: &'a [Node],
+    small: &mut [&'a str; 8],
+) -> (usize, Option<HashSet<&'a str>>) {
+    let mut small_len = 0usize;
+    let mut large: Option<HashSet<&'a str>> = None;
+    let mut push_key = |k: &'a str| {
+        if let Some(set) = large.as_mut() {
+            set.insert(k);
+        } else if !small[..small_len].contains(&k) {
+            if small_len < small.len() {
+                small[small_len] = k;
+                small_len += 1;
+            } else {
+                let mut set =
+                    HashSet::with_capacity_and_hasher(small.len() * 2, Default::default());
+                for &prev in &*small {
+                    set.insert(prev);
+                }
+                set.insert(k);
+                large = Some(set);
+            }
+        }
+    };
+    for ni in external_dep_nodes {
+        let Some(rare) = nodes[ni].cold.get().and_then(|c| c.rare.get()) else {
+            continue;
+        };
+        if let Some(a) = rare.above.as_ref() {
+            // `Anchor::key` uses `""` as the no-key sentinel (`anchor_index_in`), whereas
+            // `above_boundary` and `span_y_of` are `Option`s and match `Some("")` literally.
+            if a.rect.is_none() && !a.key.is_empty() {
+                push_key(a.key.as_str());
+            }
+            if let Some(b) = rare.above_boundary.as_deref() {
+                push_key(b);
+            }
+        }
+        if let Some(s) = rare.span_y_of.as_deref() {
+            push_key(s);
+        }
+    }
+    (small_len, large)
+}
+
+#[inline]
+fn any_node_matches_dep_keys(
+    slice: &[Node],
+    small: &[&str],
+    large: Option<&HashSet<&str>>,
+) -> bool {
+    if small.is_empty() && large.is_none() {
+        return false;
+    }
+    slice.iter().any(|n| {
+        let Some(k) = n.key.as_deref() else {
+            return false;
+        };
+        match large {
+            Some(set) => set.contains(k),
+            None => small.iter().any(|&s| s == k),
+        }
+    })
+}
+
+/// Returns whether any `above` (target or boundary) or `span_y_of` node in `external_dep_nodes`
+/// references a key present in `nodes[range]`.
+pub(super) fn external_deps_touch_range(
+    external_dep_nodes: impl IntoIterator<Item = usize>,
+    nodes: &[Node],
+    range: std::ops::Range<usize>,
+) -> bool {
+    let mut small = [""; 8];
+    let (small_len, large) = collect_external_dep_keys(external_dep_nodes, nodes, &mut small);
+    any_node_matches_dep_keys(&nodes[range], &small[..small_len], large.as_ref())
+}
+
 /// Returns whether any deferred strictly-exterior `above` (target or boundary) or `span_y_of`
 /// node references a key present in any dirty plan's old or new interior, requiring full root
 /// layout placement instead of subtree-only solving.
@@ -746,62 +824,21 @@ pub(super) fn layout_in_place_interior_text(
     nodes: &'a [Node],
     plans: &[SplicePlan],
 ) -> bool {
-    let mut small: [&'a str; 8] = [""; 8];
-    let mut small_len = 0usize;
-    let mut large: Option<HashSet<&'a str>> = None;
-    let mut push_key = |k: &'a str| {
-        if let Some(set) = large.as_mut() {
-            set.insert(k);
-        } else if !small[..small_len].iter().any(|&s| s == k) {
-            if small_len < small.len() {
-                small[small_len] = k;
-                small_len += 1;
-            } else {
-                let mut set =
-                    HashSet::with_capacity_and_hasher(small.len() * 2, Default::default());
-                for &prev in &small {
-                    set.insert(prev);
-                }
-                set.insert(k);
-                large = Some(set);
-            }
-        }
-    };
-    for &ni in external_dep_nodes {
-        let Some(rare) = nodes[ni].cold.get().and_then(|c| c.rare.get()) else {
-            continue;
-        };
-        if let Some(a) = rare.above.as_ref() {
-            if a.rect.is_none() && !a.key.is_empty() {
-                push_key(a.key.as_str());
-            }
-            if let Some(b) = rare.above_boundary.as_deref()
-                && !b.is_empty()
-            {
-                push_key(b);
-            }
-        }
-        if let Some(s) = rare.span_y_of.as_deref()
-            && !s.is_empty()
-        {
-            push_key(s);
-        }
-    }
-    if small_len == 0 && large.is_none() {
+    let mut small = [""; 8];
+    let (small_len, large) =
+        collect_external_dep_keys(external_dep_nodes.iter().copied(), nodes, &mut small);
+    let small = &small[..small_len];
+    let large = large.as_ref();
+    if small.is_empty() && large.is_none() {
         return false;
     }
-    let matches = |n: &Node| -> bool {
-        let Some(k) = n.key.as_deref() else {
-            return false;
-        };
-        match &large {
-            Some(set) => set.contains(k),
-            None => small[..small_len].iter().any(|&s| s == k),
-        }
-    };
     plans.iter().any(|plan| {
-        old_nodes[(plan.old_idx + 1)..plan.subtree_end].iter().any(matches)
-            || nodes[(plan.new_idx + 1)..plan.new_subtree_end].iter().any(matches)
+        any_node_matches_dep_keys(&old_nodes[(plan.old_idx + 1)..plan.subtree_end], small, large)
+            || any_node_matches_dep_keys(
+                &nodes[(plan.new_idx + 1)..plan.new_subtree_end],
+                small,
+                large,
+            )
     })
 }
 

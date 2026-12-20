@@ -467,9 +467,23 @@ impl RuntimeCore {
                 let prev_above_fit = this.commit.reuse.above_fit_styles.clone();
                 let allow_in_place = ingress_order.len() == 1
                     && this.can_splice_retained_in_place(tx, ingress_order[0], &prev_above_fit);
+                let pre_nodes_gen = this.tree.nodes_gen();
+                let pre_live_layout_gen = this.frame.live_layout_gen;
                 let (m, text) = this.reused_measurement(app, true);
                 match m.splice_retained(text, tx, &prev_above_fit, ingress_order, allow_in_place) {
                     commit::retained::SpliceOutcome::Measured(measured) => {
+                        let after_nodes_gen = this.tree.nodes_gen();
+                        if measured.in_place_retained.is_some()
+                            && after_nodes_gen == pre_nodes_gen.wrapping_add(1)
+                        {
+                            let live_gen = (this.frame.live_layout_gen == pre_live_layout_gen)
+                                .then_some(pre_live_layout_gen);
+                            this.commit.memo_reuse.on_identity_nodes_gen(
+                                pre_nodes_gen,
+                                after_nodes_gen,
+                                live_gen,
+                            );
+                        }
                         this.stats.layout_total_nodes = measured
                             .in_place_retained
                             .as_ref()

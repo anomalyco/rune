@@ -475,13 +475,29 @@ impl RuntimeCore {
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
         self.commit.memo.present_len = present_len;
-        self.commit.memo_reuse.commit_flattened_with_frozen(
-            &self.tree.nodes,
-            present_len,
-            memo_flattened,
-            memo_reused,
-            frozen_texts,
-        );
+        if let Some(ip) = in_place
+            && frozen_texts.is_none()
+        {
+            self.commit.memo_reuse.commit_in_place_flattened(
+                &self.tree.nodes,
+                present_len,
+                prev_nodes_gen,
+                self.tree.nodes_gen(),
+                ip.container_idx,
+                ip.start,
+                ip.end,
+                memo_flattened,
+                memo_reused,
+            );
+        } else {
+            self.commit.memo_reuse.commit_flattened_with_frozen(
+                &self.tree.nodes,
+                present_len,
+                memo_flattened,
+                memo_reused,
+                frozen_texts,
+            );
+        }
         let park_now_s = self.memo_cold_clock();
         self.commit.memo_reuse.commit_parked(
             kind == relayout::CommitKind::Rebuild,
@@ -552,12 +568,47 @@ impl RuntimeCore {
         );
         self.commit.layout = taffy;
         self.sync_virtual_scroll_owners(present_len);
+        let live_layout_gen = self.frame.live_layout_gen;
+        let skip_ext_scroll_overflow = in_place.filter(|_| {
+            self.commit.virtuals.is_empty()
+                && self.commit.memo_reuse.scroll_overflow_gen
+                    == Some((prev_nodes_gen, live_layout_gen))
+        });
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {
             if si < present_len
                 && self.tree.nodes[si].scroll_axes.y()
                 && !self.tree.nodes[si].hidden()
             {
+                if let Some(ip) = skip_ext_scroll_overflow
+                    && (si < ip.start || si >= ip.end)
+                    && !(si < ip.start
+                        && crate::runtime::anchor::in_subtree(
+                            &self.tree.nodes,
+                            ip.container_idx,
+                            si,
+                        ))
+                    && let Some(prev_ov) = self
+                        .scroll
+                        .scrolls
+                        .get(&self.tree.nodes[si].id)
+                        .and_then(|st| st.prev_layout_overflow)
+                {
+                    debug_assert_eq!(
+                        prev_ov.to_bits(),
+                        self.scroll_layout_overflow(si).to_bits(),
+                        "in-place retained splice exterior scroll_layout_overflow drifted at {si}",
+                    );
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        self.commit.memo_reuse.in_place_scroll_overflow_skips = self
+                            .commit
+                            .memo_reuse
+                            .in_place_scroll_overflow_skips
+                            .saturating_add(1);
+                    }
+                    continue;
+                }
                 let ov = self.scroll_layout_overflow(si);
                 if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[si].id) {
                     st.prev_layout_overflow = Some(ov);
@@ -565,6 +616,7 @@ impl RuntimeCore {
             }
         }
         self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
+        self.commit.memo_reuse.scroll_overflow_gen = Some((self.tree.nodes_gen(), live_layout_gen));
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);

@@ -1,9 +1,10 @@
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    Color, Cx, El, Env, RetainedFallbackReason, RetainedRegion, Runtime, TextEdit, TextStyle, col,
-    el, row, text, text_input,
+    Color, Cx, El, Env, RetainedFallbackReason, RetainedRegion, Runtime, ScrollSpec, TextEdit,
+    TextStyle, VirtualItems, col, el, memo, row, text, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -390,4 +391,584 @@ fn retained_typing_hits_in_place_and_auto_height_wrap_rolls_back_cleanly() {
         Some(RetainedFallbackReason::LayoutBoundsChanged),
     );
     assert_same_tree(&rt_iso, &rt_full, "typing wrap fallback");
+}
+
+#[test]
+fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() {
+    struct State {
+        edit: TextEdit,
+        tb_ver: u32,
+        tb_extra: bool,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.focus_into_popovers();
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let composer_host = s
+            .region
+            .view("composer-host", |s: &State, _| {
+                let tb_ver = s.tb_ver;
+                let tb_extra = s.tb_extra;
+                let toolbar = memo("toolbar", (tb_ver, tb_extra), move || {
+                    let mut r = row()
+                        .key("tb-row")
+                        .w_full()
+                        .h(20.0)
+                        .gap(4.0)
+                        .child(
+                            text(format!("tb-{tb_ver}"))
+                                .key("tb-lbl")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                        .child(el().key("tb-dot").size(12.0, 12.0).fill(Color::WHITE));
+                    if tb_extra {
+                        r = r.child(el().key("tb-extra").size(8.0, 8.0).fill(Color::BLACK));
+                    }
+                    r
+                });
+                col()
+                    .key("composer-inner")
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("composer")
+                            .w_full()
+                            .on_edit(|a: &mut State| &mut a.edit),
+                    )
+                    .child(toolbar)
+            })
+            .w_full()
+            .padding(8.0);
+
+        let mut scroller = col()
+            .key("ext-scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec::default());
+        for i in 0..4 {
+            scroller = scroller.child(el().key(format!("sc-{i}")).size(280.0, 30.0));
+        }
+        let mut root = col()
+            .key("root")
+            .size(600.0, 800.0)
+            .child(composer_host)
+            .child(scroller);
+        for i in 0..80 {
+            root = root.child(memo(format!("ext-m-{i}"), 0u32, move || {
+                row()
+                    .size(200.0, 6.0)
+                    .child(el().key(format!("em-{i}")).size(6.0, 6.0).fill(Color::WHITE))
+            }));
+        }
+        root
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            State {
+                edit: TextEdit::new("hi"),
+                tb_ver: 0,
+                tb_extra: false,
+                region: RetainedRegion::new(),
+                root_views: Arc::clone(&views),
+            },
+            view,
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("composer");
+        rt.frame(DT);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+    let base_views = views_iso.load(Ordering::Relaxed);
+    let ptr_before = rt_iso.core().tree.nodes.as_ptr();
+    let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
+    let ext_memo_count = rt_iso.core().commit.memo_reuse.flattened.len();
+    assert!(ext_memo_count >= 80);
+
+    // 1. Keystroke with unchanged interior memo hits in-place and warms the memo index.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("a");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.insert("a");
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.core().tree.nodes.as_ptr(), ptr_before);
+    assert_eq!(rt_iso.core().tree.spare_nodes.capacity(), spare_cap_before);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 0);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 1);
+    assert!(rt_iso.core().commit.memo_reuse.last_reused_spans >= 3);
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_eq!(rt_iso.paint_keep_mismatches(), 0);
+    assert_same_tree(&rt_iso, &rt_full, "memo keystroke 1");
+
+    // 2. Second keystroke reuses the cached interior memo index without scanning exterior memos.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("b");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.insert("b");
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 2);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 1);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 2);
+    assert_eq!(rt_iso.core().commit.memo_reuse.flattened.len(), ext_memo_count);
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_eq!(rt_iso.paint_keep_mismatches(), 0);
+    assert_same_tree(&rt_iso, &rt_full, "memo keystroke 2");
+
+    // 3. Same-size interior memo rebuild replaces the interior cache entry in place.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("c");
+        s.tb_ver = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.insert("c");
+        s.tb_ver = 1;
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 3);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 2);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert_eq!(rt_iso.core().commit.memo_reuse.flattened.len(), ext_memo_count);
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_eq!(rt_iso.paint_keep_mismatches(), 0);
+    assert_same_tree(&rt_iso, &rt_full, "memo same-size miss");
+
+    // 4. Bumping `live_layout_gen` invalidates `scroll_overflow_gen` while keeping memo index warm.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("d");
+        tx.instant();
+        s.region.invalidate();
+    });
+    let next_live_gen = rt_iso.core().frame.live_layout_gen.wrapping_add(1);
+    rt_iso.core_mut().frame.live_layout_gen = next_live_gen;
+    rt_full.update(|s, tx| {
+        s.edit.insert("d");
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 4);
+    assert!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits >= 2);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert_same_tree(&rt_iso, &rt_full, "memo re-hit after live_layout_gen bump");
+
+    // 5. Structural growth inside the interior memo skips in-place without root fallback.
+    rt_iso.update_retained(|s, tx| {
+        s.tb_extra = true;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.tb_extra = true;
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 4);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_same_tree(&rt_iso, &rt_full, "memo structural grow skip");
+
+    // 6. Follow-up same-size keystroke resumes both in-place and exterior scroll-overflow skipping.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("e");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.insert("e");
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 5);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 4);
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_same_tree(&rt_iso, &rt_full, "memo resume in-place");
+}
+
+#[test]
+fn in_place_retained_allows_unrelated_exterior_overlay_and_virtual_items_and_blocks_coupled() {
+    struct StaticItems;
+    impl VirtualItems for StaticItems {
+        fn version(&self) -> u64 {
+            1
+        }
+        fn keys(&self) -> Vec<String> {
+            vec!["i0".into(), "i1".into(), "i2".into()]
+        }
+        fn build(&self, key: &str) -> El {
+            el().size(40.0, 12.0)
+                .fill(Color::WHITE)
+                .child(text(key.to_owned()).color(Color::BLACK))
+        }
+    }
+
+    struct State {
+        tick: u32,
+        anchor_inner: bool,
+        items: Rc<StaticItems>,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let anchor = if s.anchor_inner { "inner-target" } else { "hdr" };
+        let panel = s
+            .region
+            .view("panel", |s: &State, _| {
+                row().key("body").w_full().h_full().child(
+                    text(format!("v{}", s.tick))
+                        .key("inner-target")
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(Color::WHITE),
+                )
+            })
+            .size(200.0, 32.0);
+        let mut root = col()
+            .key("root")
+            .size(400.0, 400.0)
+            .child(el().key("hdr").size(120.0, 20.0).fill(Color::WHITE))
+            .child(text("settled reveal").key("rev").reveal(0.2).color(Color::WHITE))
+            .child(
+                col()
+                    .key("ext-items")
+                    .size(160.0, 48.0)
+                    .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+            )
+            .child(panel)
+            .child(
+                el().key("tip")
+                    .size(80.0, 18.0)
+                    .fill(Color::BLACK)
+                    .above(anchor, 4.0),
+            );
+        for i in 0..40 {
+            root = root.child(el().key(format!("s-{i}")).size(100.0, 2.0));
+        }
+        root
+    }
+
+    let make = |anchor_inner: bool| {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            State {
+                tick: 0,
+                anchor_inner,
+                items: Rc::new(StaticItems),
+                region: RetainedRegion::new(),
+                root_views: Arc::clone(&views),
+            },
+            view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make(false);
+    let (mut rt_full, _) = make(false);
+    rt_iso.core_mut().commit.virtual_culled.insert("#0/stale".into());
+    rt_iso.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
+    assert!(rt_iso.core().commit.virtual_culled.is_empty());
+    assert!(rt_iso.core().tree.topo_is_synced());
+    assert_eq!(rt_iso.paint_keep_mismatches(), 0);
+    assert_same_tree(&rt_iso, &rt_full, "unrelated exterior overlay/virtual_items/reveal");
+
+    // Overlay anchored to a key inside the retained region must skip in-place cleanly.
+    let (mut rt_coupled, views_coupled) = make(true);
+    let (mut rt_coupled_full, _) = make(true);
+    rt_coupled.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_coupled_full.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt_coupled.frame(DT);
+    rt_coupled_full.frame(DT);
+    assert_eq!(views_coupled.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_coupled.core().commit.memo_reuse.in_place_retained_splices, 0);
+    assert!(rt_coupled.core().tree.topo_is_synced());
+    assert_same_tree(&rt_coupled, &rt_coupled_full, "coupled exterior overlay skips in-place");
+}
+
+#[test]
+fn in_place_retained_excludes_ancestor_virtual_items_and_ancestor_scrollport() {
+    struct AncVirtualState {
+        tick: u32,
+        items: Rc<ItemWithRegion>,
+        region: Arc<RetainedRegion>,
+    }
+    struct ItemWithRegion {
+        region: Arc<RetainedRegion>,
+    }
+    impl VirtualItems for ItemWithRegion {
+        fn version(&self) -> u64 {
+            1
+        }
+        fn keys(&self) -> Vec<String> {
+            vec!["k0".into()]
+        }
+        fn build(&self, _key: &str) -> El {
+            col().size(180.0, 28.0).child(
+                self.region
+                    .view("nested", |s: &AncVirtualState, _| {
+                        row().key("body").w_full().h_full().child(
+                            text(format!("v{}", s.tick))
+                                .key("lbl")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                    })
+                    .size(160.0, 24.0),
+            )
+        }
+    }
+    fn anc_virtual_view(s: &AncVirtualState, _: &mut Cx<AncVirtualState>) -> El {
+        col().key("root").size(300.0, 200.0).child(
+            col()
+                .key("vitems")
+                .size(200.0, 60.0)
+                .virtual_items(Rc::clone(&s.items) as Rc<dyn VirtualItems>),
+        )
+    }
+    let make_anc_v = || {
+        let region = Arc::new(RetainedRegion::new());
+        let items = Rc::new(ItemWithRegion {
+            region: Arc::clone(&region),
+        });
+        let mut rt = Runtime::new(
+            AncVirtualState {
+                tick: 0,
+                items,
+                region,
+            },
+            anc_virtual_view,
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let mut rt_v = make_anc_v();
+    let mut rt_v_full = make_anc_v();
+    rt_v.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_v_full.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt_v.frame(DT);
+    rt_v_full.frame(DT);
+    assert_eq!(rt_v.core().commit.memo_reuse.in_place_retained_splices, 0);
+    assert!(rt_v.core().tree.topo_is_synced());
+    assert_same_tree(&rt_v, &rt_v_full, "ancestor virtual_items rejected");
+
+    // Ancestor scrollport containing the spliced region must still recompute its overflow;
+    // only the strictly exterior sibling scrollport is skipped.
+    struct AncScrollState {
+        tick: u32,
+        region: RetainedRegion,
+    }
+    fn anc_scroll_view(s: &AncScrollState, _: &mut Cx<AncScrollState>) -> El {
+        let panel = s
+            .region
+            .view("panel", |s: &AncScrollState, _| {
+                row().key("body").w_full().h_full().child(
+                    text(format!("s{}", s.tick))
+                        .key("lbl")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(Color::WHITE),
+                )
+            })
+            .size(200.0, 32.0);
+        let mut anc = col()
+            .key("anc-scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(panel);
+        for i in 0..3 {
+            anc = anc.child(el().key(format!("a-{i}")).size(260.0, 40.0));
+        }
+        let mut sib = col()
+            .key("sib-scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec::default());
+        for i in 0..4 {
+            sib = sib.child(el().key(format!("b-{i}")).size(260.0, 30.0));
+        }
+        col().key("root").size(400.0, 400.0).child(anc).child(sib)
+    }
+    let make_anc_s = || {
+        let mut rt = Runtime::new(
+            AncScrollState {
+                tick: 0,
+                region: RetainedRegion::new(),
+            },
+            anc_scroll_view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let mut rt_s = make_anc_s();
+    let mut rt_s_full = make_anc_s();
+    for step in 1..=2u32 {
+        rt_s.update_retained(|s, tx| {
+            s.tick = step;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt_s_full.update(|s, tx| {
+            s.tick = step;
+            tx.instant();
+        });
+        rt_s.frame(DT);
+        rt_s_full.frame(DT);
+        assert_eq!(rt_s.core().commit.memo_reuse.in_place_retained_splices, u64::from(step));
+        assert_eq!(rt_s.core().commit.memo_reuse.in_place_scroll_overflow_skips, u64::from(step));
+        assert!(rt_s.core().tree.topo_is_synced());
+        assert_eq!(rt_s.paint_keep_mismatches(), 0);
+        assert_same_tree(&rt_s, &rt_s_full, "ancestor scrollport not skipped");
+    }
+}
+
+#[test]
+fn in_place_retained_detects_empty_boundary_and_span_y_of_keys() {
+    #[derive(Clone, Copy)]
+    enum DepKind {
+        Boundary,
+        SpanY,
+    }
+    struct State {
+        tick: u32,
+        inner_empty: bool,
+        dep: DepKind,
+        region: RetainedRegion,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let panel = s
+            .region
+            .view("panel", |s: &State, _| {
+                let inner_key = if s.inner_empty { "" } else { "inner" };
+                row().key("body").w_full().h_full().child(
+                    text(format!("k{}", s.tick))
+                        .key(inner_key)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(Color::WHITE),
+                )
+            })
+            .size(180.0, 28.0);
+        let dep_el = match s.dep {
+            DepKind::Boundary => el()
+                .key("tip")
+                .size(60.0, 16.0)
+                .above("hdr", 4.0)
+                .anchored_in(""),
+            DepKind::SpanY => el()
+                .key("bar")
+                .absolute(0.0, 0.0)
+                .size(4.0, 0.0)
+                .span_y_of(""),
+        };
+        col()
+            .key("root")
+            .size(360.0, 240.0)
+            .child(el().key("hdr").size(100.0, 18.0))
+            .child(panel)
+            .child(dep_el)
+    }
+    for (dep, dep_name) in [(DepKind::Boundary, "boundary"), (DepKind::SpanY, "span_y_of")] {
+        for inner_empty in [true, false] {
+            let make = || {
+                let mut rt = Runtime::new(
+                    State {
+                        tick: 0,
+                        inner_empty,
+                        dep,
+                        region: RetainedRegion::new(),
+                    },
+                    view,
+                    (360.0, 240.0),
+                    Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                rt
+            };
+            let mut rt_iso = make();
+            let mut rt_full = make();
+            rt_iso.update_retained(|s, tx| {
+                s.tick = 1;
+                tx.instant();
+                s.region.invalidate();
+            });
+            rt_full.update(|s, tx| {
+                s.tick = 1;
+                tx.instant();
+            });
+            rt_iso.frame(DT);
+            rt_full.frame(DT);
+            let want = u64::from(!inner_empty);
+            assert_eq!(
+                rt_iso.core().commit.memo_reuse.in_place_retained_splices,
+                want,
+                "{dep_name} inner_empty={inner_empty}",
+            );
+            assert!(rt_iso.core().tree.topo_is_synced());
+            assert_eq!(rt_iso.paint_keep_mismatches(), 0);
+            assert_same_tree(&rt_iso, &rt_full, &format!("{dep_name} inner_empty={inner_empty}"));
+        }
+    }
 }
