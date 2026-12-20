@@ -31,7 +31,7 @@ use bindings::{
     resolve_globals, resolve_scoped_globals,
 };
 use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
-use helper_scope::collect_helper_scopes;
+use helper_scope::{Indent, ScopeLog, collect_helper_scopes};
 use helpers::*;
 use ptr_ident::{
     build_module_idents, existing_local_idx_param,
@@ -169,6 +169,8 @@ pub(super) struct MslWriter<'a> {
     pub(super) sizes_buffer: Option<u8>,
     pub(super) array_len_fns: HashSet<String>,
     pub(super) rta_aliases: HashMap<String, RtaAlias>,
+    /// Undo log for scoped mutations to `locals`, `local_tys`, `renames`, `emitted_locals`, and `rta_aliases`.
+    scope: ScopeLog,
     current_ret_scalar: Option<Scalar>,
 }
 
@@ -259,6 +261,7 @@ impl<'a> MslWriter<'a> {
             sizes_buffer,
             array_len_fns,
             rta_aliases: HashMap::new(),
+            scope: ScopeLog::default(),
             current_ret_scalar: None,
         })
     }
@@ -377,6 +380,7 @@ impl<'a> MslWriter<'a> {
         self.used_names = collect_used_names(self.module, f);
         self.used_names.extend(self.module_idents.values().cloned());
         self.renames.clear();
+        self.scope.clear();
         self.rename_counter = 0;
         self.continuing_stack.clear();
         self.current_ret_scalar =
@@ -547,29 +551,19 @@ impl<'a> MslWriter<'a> {
     }
 
     fn record_local_ty(&mut self, name: &str, ty: Option<Type>) {
-        if let Some(t) = ty {
-            self.local_tys.insert(name.to_owned(), t);
-        } else {
-            self.local_tys.remove(name);
-        }
+        self.set_local_ty(name, ty);
     }
 
     fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize, wrap_ret: Option<&RetWrap>) {
-        let saved = (
-            self.locals.clone(),
-            self.local_tys.clone(),
-            self.renames.clone(),
-            self.emitted_locals.clone(),
-            self.rta_aliases.clone(),
-        );
+        let mark = self.enter_local_scope();
         for s in stmts {
             self.write_stmt(s, indent, wrap_ret);
         }
-        (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
+        self.leave_local_scope(mark);
     }
 
     fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&RetWrap>) {
-        let pad = "    ".repeat(indent);
+        let pad = Indent(indent);
         match stmt {
             Stmt::Block(stmts) => {
                 writeln!(self.out, "{pad}{{").ok();
@@ -602,7 +596,7 @@ impl<'a> MslWriter<'a> {
                 let rhs = init.as_ref().map(|e| self.emit_expr_with_expected(e, exp));
                 let msl_name = self.bind_local(name, if rhs.is_some() { init_u } else { None });
                 self.record_local_ty(name, resolved_ty);
-                self.rta_aliases.remove(name);
+                self.set_rta_alias(name, None);
                 if let Some(rhs) = rhs {
                     writeln!(self.out, "{pad}{ty_str} {msl_name} = {rhs};").ok();
                 } else {
@@ -656,13 +650,7 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::For { init, cond, update, body, .. } => {
-                let saved = (
-                    self.locals.clone(),
-                    self.local_tys.clone(),
-                    self.renames.clone(),
-                    self.emitted_locals.clone(),
-                    self.rta_aliases.clone(),
-                );
+                let mark = self.enter_local_scope();
                 let init_s = init.as_deref().map(|s| self.inline_simple_stmt(s)).unwrap_or_default();
                 let cond_s = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
                 let upd_s = update.as_deref().map(|s| self.inline_simple_stmt(s)).unwrap_or_default();
@@ -670,7 +658,7 @@ impl<'a> MslWriter<'a> {
                 self.continuing_stack.push(LoopFrame::Plain);
                 self.write_scoped_stmts(body, indent + 1, wrap_ret);
                 self.continuing_stack.pop();
-                (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
+                self.leave_local_scope(mark);
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::While { cond, body, .. } => {
@@ -750,7 +738,7 @@ impl<'a> MslWriter<'a> {
                 let rhs = init.as_ref().map(|e| self.emit_expr_with_expected(e, exp));
                 let msl_name = self.bind_local(name, if rhs.is_some() { init_u } else { None });
                 self.record_local_ty(name, resolved_ty);
-                self.rta_aliases.remove(name);
+                self.set_rta_alias(name, None);
                 if let Some(rhs) = rhs {
                     format!("{ty_str} {msl_name} = {rhs}")
                 } else {

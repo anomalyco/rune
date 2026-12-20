@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use super::MslWriter;
 use super::bindings::{FnScope, ReachabilityWalker, ResolvedGlobals};
-use super::ext_sizes::scalar_of_type;
+use super::ext_sizes::{RtaAlias, scalar_of_type};
 use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_uniform_array_wrap};
 use super::stage_in::RetWrap;
 use crate::ast::{Expr, Stmt, TemplateArg, TypeExpr};
@@ -169,7 +169,109 @@ fn collect_continuing_hoists<'a>(body: &'a [Stmt], cont: &'a [Stmt]) -> HashSet<
     walker.reachable_globals
 }
 
+const SPACES: &str = "                                                                ";
+
+#[derive(Clone, Copy)]
+pub(super) struct Indent(pub(super) usize);
+
+impl fmt::Display for Indent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rem = self.0.saturating_mul(4);
+        while rem > 0 {
+            let n = rem.min(SPACES.len());
+            f.write_str(&SPACES[..n])?;
+            rem -= n;
+        }
+        Ok(())
+    }
+}
+
+enum ScopeUndo {
+    Local(String, Option<Option<Type>>),
+    LocalTy(String, Option<Type>),
+    Rename(String, Option<String>),
+    EmittedLocal(String, Option<String>),
+    RtaAlias(String, Option<RtaAlias>),
+}
+
+#[derive(Default)]
+pub(super) struct ScopeLog {
+    undo: Vec<ScopeUndo>,
+    depth: usize,
+}
+
+impl ScopeLog {
+    pub(super) fn clear(&mut self) {
+        self.undo.clear();
+        self.depth = 0;
+    }
+
+    fn set<V>(
+        &mut self,
+        map: &mut HashMap<String, V>,
+        key: &str,
+        val: Option<V>,
+        wrap: fn(String, Option<V>) -> ScopeUndo,
+    ) {
+        if let Some(v) = val {
+            let prev = map.insert(key.to_owned(), v);
+            if self.depth > 0 {
+                self.undo.push(wrap(key.to_owned(), prev));
+            }
+        } else if let Some((k, prev)) = map.remove_entry(key) && self.depth > 0 {
+            self.undo.push(wrap(k, Some(prev)));
+        }
+    }
+}
+
+fn restore_entry<V>(map: &mut HashMap<String, V>, key: String, prev: Option<V>) {
+    if let Some(v) = prev {
+        map.insert(key, v);
+    } else {
+        map.remove(&key);
+    }
+}
+
 impl MslWriter<'_> {
+    pub(super) fn enter_local_scope(&mut self) -> usize {
+        self.scope.depth += 1;
+        self.scope.undo.len()
+    }
+
+    pub(super) fn leave_local_scope(&mut self, mark: usize) {
+        self.scope.depth -= 1;
+        while self.scope.undo.len() > mark {
+            let Some(entry) = self.scope.undo.pop() else { break };
+            match entry {
+                ScopeUndo::Local(k, v) => restore_entry(&mut self.locals, k, v),
+                ScopeUndo::LocalTy(k, v) => restore_entry(&mut self.local_tys, k, v),
+                ScopeUndo::Rename(k, v) => restore_entry(&mut self.renames, k, v),
+                ScopeUndo::EmittedLocal(k, v) => restore_entry(&mut self.emitted_locals, k, v),
+                ScopeUndo::RtaAlias(k, v) => restore_entry(&mut self.rta_aliases, k, v),
+            }
+        }
+    }
+
+    pub(super) fn insert_local(&mut self, name: &str, init_uniform: Option<Type>) {
+        self.scope.set(&mut self.locals, name, Some(init_uniform), ScopeUndo::Local);
+    }
+
+    pub(super) fn set_local_ty(&mut self, name: &str, ty: Option<Type>) {
+        self.scope.set(&mut self.local_tys, name, ty, ScopeUndo::LocalTy);
+    }
+
+    pub(super) fn insert_rename(&mut self, name: &str, renamed: String) {
+        self.scope.set(&mut self.renames, name, Some(renamed), ScopeUndo::Rename);
+    }
+
+    pub(super) fn insert_emitted_local(&mut self, emitted: &str, wgsl_name: String) {
+        self.scope.set(&mut self.emitted_locals, emitted, Some(wgsl_name), ScopeUndo::EmittedLocal);
+    }
+
+    pub(super) fn set_rta_alias(&mut self, name: &str, alias: Option<RtaAlias>) {
+        self.scope.set(&mut self.rta_aliases, name, alias, ScopeUndo::RtaAlias);
+    }
+
     /// Emits a WGSL `loop` with a `continuing` block, hoisting any top-level `body` declarations
     /// referenced free in `continuing` above `do { ... } while (false);` so they stay in scope.
     pub(super) fn write_loop_with_continuing(
@@ -179,8 +281,8 @@ impl MslWriter<'_> {
         indent: usize,
         wrap_ret: Option<&RetWrap>,
     ) {
-        let pre_pad = "    ".repeat(indent + 1);
-        let body_pad = "    ".repeat(indent + 2);
+        let pre_pad = Indent(indent + 1);
+        let body_pad = Indent(indent + 2);
         let hoist = collect_continuing_hoists(body, cont);
         if hoist.is_empty() {
             writeln!(self.out, "{pre_pad}bool _rune_cont = false;").ok();
@@ -196,18 +298,12 @@ impl MslWriter<'_> {
             self.continuing_stack.pop();
             return;
         }
-        let saved = (
-            self.locals.clone(),
-            self.local_tys.clone(),
-            self.renames.clone(),
-            self.emitted_locals.clone(),
-            self.rta_aliases.clone(),
-        );
+        let mark = self.enter_local_scope();
         let saved_out = std::mem::take(&mut self.out);
         let mut pre_decls = Vec::new();
         self.continuing_stack.push(LoopFrame::Continuing);
         for s in body {
-            if !self.try_write_hoisted_loop_decl(s, &hoist, &pre_pad, &body_pad, &mut pre_decls) {
+            if !self.try_write_hoisted_loop_decl(s, &hoist, pre_pad, body_pad, &mut pre_decls) {
                 self.write_stmt(s, indent + 2, wrap_ret);
             }
         }
@@ -231,15 +327,15 @@ impl MslWriter<'_> {
             self.write_scoped_stmts(cont, indent + 1, wrap_ret);
         }
         self.continuing_stack.pop();
-        (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
+        self.leave_local_scope(mark);
     }
 
     fn try_write_hoisted_loop_decl(
         &mut self,
         stmt: &Stmt,
         hoist: &HashSet<&str>,
-        pre_pad: &str,
-        body_pad: &str,
+        pre_pad: Indent,
+        body_pad: Indent,
         pre_decls: &mut Vec<String>,
     ) -> bool {
         let (name, ty, init, is_let) = match stmt {

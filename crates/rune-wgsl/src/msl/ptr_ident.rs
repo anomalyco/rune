@@ -749,7 +749,7 @@ impl<'a> MslWriter<'a> {
             || self.renames.contains_key(name)
             || self.emitted_locals.get(&base).is_some_and(|prev| prev != name)
             || self.module_ident_owners.get(&base).is_some_and(|o| o != name);
-        self.locals.insert(name.to_owned(), init_uniform);
+        self.insert_local(name, init_uniform);
         if needs_rename {
             let renamed = loop {
                 let id = self.rename_counter;
@@ -761,12 +761,12 @@ impl<'a> MslWriter<'a> {
                     break candidate;
                 }
             };
-            self.renames.insert(name.to_owned(), renamed.clone());
-            self.emitted_locals.insert(renamed.clone(), name.to_owned());
+            self.insert_rename(name, renamed.clone());
+            self.insert_emitted_local(&renamed, name.to_owned());
             renamed
         } else {
             self.used_names.insert(base.clone());
-            self.emitted_locals.insert(base.clone(), name.to_owned());
+            self.insert_emitted_local(&base, name.to_owned());
             base
         }
     }
