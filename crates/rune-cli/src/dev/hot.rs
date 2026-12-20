@@ -6,7 +6,6 @@ use std::io::IsTerminal;
 use std::ops::Bound;
 use std::path::Path;
 use std::process::Command;
-use std::thread;
 
 use crate::CliError;
 use crate::config::ResolvedDevConfig;
@@ -443,14 +442,25 @@ pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> 
 
 /// Runs the guarded hot-patching loop, reloading `ResolvedDevConfig` on each restart so edits to
 /// `Cargo.toml` or `rune.toml` take effect without restarting `rune dev`.
+#[inline]
 pub fn run_hot_with_reloader<F>(
-    mut cfg: ResolvedDevConfig,
+    cfg: ResolvedDevConfig,
     dx_path: &Path,
-    mut reload_cfg: F,
+    reload_cfg: F,
 ) -> Result<(), CliError>
 where
     F: FnMut() -> Result<ResolvedDevConfig, CliError>,
 {
+    let mut reload_cfg = reload_cfg;
+    run_hot_with_reloader_dyn(cfg, dx_path, &mut reload_cfg)
+}
+
+#[inline(never)]
+fn run_hot_with_reloader_dyn(
+    mut cfg: ResolvedDevConfig,
+    dx_path: &Path,
+    reload_cfg: &mut dyn FnMut() -> Result<ResolvedDevConfig, CliError>,
+) -> Result<(), CliError> {
     let initial_stdin_tty = std::io::stdin().is_terminal();
     let initial_stdout_tty = std::io::stdout().is_terminal();
     let initial_interactive =
@@ -574,7 +584,7 @@ where
             }
 
             if retry_scan {
-                thread::sleep(SETTLE_WINDOW);
+                let _changed = watcher.wait_for_change(SETTLE_WINDOW);
                 retry_scan = false;
             } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
                 continue;

@@ -198,9 +198,19 @@ fn split_paced_input_buckets(params: &[(String, Value)]) -> Option<Vec<Vec<Value
 /// Forwards an `input` JSON-RPC call through `forward`, automatically pacing multi-step `events`
 /// arrays across presented frames whenever events specify distinct `"t"` timestamps and
 /// `awaitFrame` is not `false`.
+#[inline]
 pub fn forward_input_rpc(
     params: &Value,
-    mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
+    forward: impl FnMut(&Value) -> Result<Value, CliError>,
+) -> Result<Value, CliError> {
+    let mut forward = forward;
+    forward_input_rpc_dyn(params, &mut forward)
+}
+
+#[inline(never)]
+fn forward_input_rpc_dyn(
+    params: &Value,
+    forward: &mut dyn FnMut(&Value) -> Result<Value, CliError>,
 ) -> Result<Value, CliError> {
     let paced = params
         .as_object()
@@ -278,7 +288,8 @@ fn line_too_long(limit: usize) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("line exceeds {limit}-byte limit"))
 }
 
-fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
+#[inline(never)]
+fn read_line_bounded(reader: &mut dyn BufRead, limit: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let chunk = reader.fill_buf()?;
@@ -307,8 +318,47 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 line"))
 }
 
-fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Result<()> {
-    write_line(&mut *writer, value, false)
+fn write_json_line(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
+    write_line(writer, value, false)
+}
+
+/// Blocks until a Windows named-pipe instance becomes available or `rem` elapses.
+///
+/// Returns `true` when the caller should retry opening the pipe, or `false` once `WaitNamedPipeW`
+/// reports `ERROR_SEM_TIMEOUT`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn wait_named_pipe(wide_name: &[u16], rem: Duration) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_SEM_TIMEOUT: i32 = 121;
+    const FALLBACK_SLEEP: Duration = Duration::from_millis(20);
+    // Clamp into `[1, u32::MAX - 1]` so `0` (`NMPWAIT_USE_DEFAULT_WAIT`) and
+    // `u32::MAX` (`NMPWAIT_WAIT_FOREVER`) are never passed to `WaitNamedPipeW`.
+    const MAX_WAIT_MS: u128 = (u32::MAX - 1) as u128;
+    unsafe extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    let timeout_ms = rem.as_millis().clamp(1, MAX_WAIT_MS) as u32;
+    // SAFETY: `wide_name` is a valid, aligned, NUL-terminated UTF-16 string (constructed with a
+    // trailing `0` in `send_inspect_rpc`) alive for the duration of the `WaitNamedPipeW` call.
+    if unsafe { WaitNamedPipeW(wide_name.as_ptr(), timeout_ms) } != 0 {
+        return true;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(ERROR_SEM_TIMEOUT) => false,
+        // Pipe closed or briefly absent between server instances; a capped sleep matches the prior
+        // 20 ms cadence and lets the next `open` surface `ERROR_FILE_NOT_FOUND` directly.
+        Some(ERROR_FILE_NOT_FOUND) => {
+            std::thread::sleep(FALLBACK_SLEEP.min(rem));
+            true
+        }
+        // Any other unexpected error: cap with the same sleep so retries cannot busy-spin.
+        _ => {
+            std::thread::sleep(FALLBACK_SLEEP.min(rem));
+            true
+        }
+    }
 }
 
 #[cold]
@@ -392,22 +442,28 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
 
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
 
         // Prevent a named-pipe server from impersonating the CLI client's token.
         const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
         const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         const ERROR_PIPE_BUSY: i32 = 231;
-        const MAX_BUSY_RETRIES: u32 = 10;
+        const BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(200);
 
         let raw = socket
             .to_str()
             .ok_or_else(|| CliError::usage("Windows named pipe path must be valid UTF-8"))?;
         let normalized = normalize_windows_pipe_name(raw).map_err(CliError::usage)?;
+        let wide: Vec<u16> = OsStr::new(&normalized)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
 
-        // Synchronous `std::fs::File` avoids pulling `windows-sys` into `rune-cli`; retry briefly
-        // on `ERROR_PIPE_BUSY` across concurrent client handoffs.
-        let mut attempt = 0u32;
+        // Synchronous `std::fs::File` avoids pulling `windows-sys` into `rune-cli`; block on
+        // `WaitNamedPipeW` across concurrent client handoffs instead of sleeping in a poll loop.
+        let started = rune_core::time::now();
         let mut pipe = loop {
             match std::fs::OpenOptions::new()
                 .read(true)
@@ -416,13 +472,15 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
                 .open(&normalized)
             {
                 Ok(f) => break f,
-                Err(e)
-                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < MAX_BUSY_RETRIES =>
-                {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
                 Err(e) => {
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY) {
+                        let rem = BUSY_WAIT_TIMEOUT.saturating_sub(
+                            rune_core::time::now().saturating_duration_since(started),
+                        );
+                        if !rem.is_zero() && wait_named_pipe(&wide, rem) {
+                            continue;
+                        }
+                    }
                     return Err(error_fmt(format_args!(
                         "failed to open pipe {normalized}: {e}"
                     )));
@@ -452,9 +510,19 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
 
 /// Handles one parsed MCP JSON-RPC request using `forward` for `tools/call`.
 /// Returns `None` for notifications that require no reply.
+#[inline]
 pub fn handle_mcp_request(
     req: &Value,
-    mut forward: impl FnMut(&Value) -> Result<Value, CliError>,
+    forward: impl FnMut(&Value) -> Result<Value, CliError>,
+) -> Option<Value> {
+    let mut forward = forward;
+    handle_mcp_request_dyn(req, &mut forward)
+}
+
+#[inline(never)]
+fn handle_mcp_request_dyn(
+    req: &Value,
+    forward: &mut dyn FnMut(&Value) -> Result<Value, CliError>,
 ) -> Option<Value> {
     if !req.is_object() {
         let message = "request must be a JSON object";
@@ -498,7 +566,7 @@ pub fn handle_mcp_request(
                 }
             };
             let outcome = if rpc_method == "input" {
-                forward_input_rpc(&args, &mut forward)
+                forward_input_rpc_dyn(&args, forward)
             } else {
                 forward(&inspect_rpc(rpc_method, args))
             };
