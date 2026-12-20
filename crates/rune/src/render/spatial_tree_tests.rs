@@ -12,7 +12,9 @@ use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 use rune_paint::MAX_SPATIAL_NODES;
 
 use super::cpu_boot::{self, Scene, Target};
-use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Shadow, col, el, row};
+use crate::runtime::paint::PaintSlotExt as _;
+use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
+use crate::{Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, Shadow, col, el, row};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -25,7 +27,7 @@ fn palette(i: usize) -> Color {
     rgb(0.15 + 0.11 * k, 0.85 - 0.10 * k, 0.25 + 0.09 * ((i % 5) as f32))
 }
 
-fn render_cpu(rt: &Runtime<()>, w: u32, h: u32) -> Vec<u8> {
+fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let core = rt.core();
     let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), CLEAR)
@@ -726,4 +728,71 @@ fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
     let (mut off_s, mut on_s) = (init(section_view, false), init(section_view, true));
     assert!(on_s.spatial_nodes().is_empty(), "virtual_sticky_headers section must fail closed");
     step(&mut off_s, &mut on_s, 36.0);
+}
+
+#[test]
+fn vertical_scrollport_preserves_x_cull_and_keep_hits_across_horizontal_resize() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let card = |k, c| col().w_full().h(32.0).shrink_by(0.0).center().child(el().key(k).size(100.0, 24.0).fill(c));
+        col().size(320.0, 120.0).child(
+            col().key("vp").live_width(w).h(120.0).scroll(ScrollSpec::default())
+                .child(card("b0", rgb(0.2, 0.6, 0.8))).child(card("b1", rgb(0.8, 0.4, 0.2)))
+                .child(el().key("pad").size(100.0, 120.0).shrink_by(0.0).fill(rgb(0.3, 0.3, 0.4))),
+        )
+    }
+    let cull_x = |rt: &Runtime<Live<f32>>| { let c = rt.core().paint.spatial.entries[1].cull_local_rect; [c[0], c[2]] };
+    let init = |w0: f32| {
+        let mk = |en| with_spatial_nodes_enabled(en, || { let mut r = Runtime::new(Live::new(w0), view, (320.0, 120.0), Env::new(true, 1.0)); r.frame(0.0); r.frame(1.0 / 60.0); r });
+        let (off, mut on) = (mk(false), mk(true));
+        on.set_paint_keep_copies(true);
+        (off, on)
+    };
+    let step = |off: &mut Runtime<Live<f32>>, on: &mut Runtime<Live<f32>>, w: f32| {
+        with_spatial_nodes_enabled(false, || { off.state.set(w); off.frame(1.0 / 60.0); });
+        with_spatial_nodes_enabled(true, || { on.state.set(w); on.frame(1.0 / 60.0); });
+        assert_eq!(max_channel_diff(&render_cpu(off, 320, 120), &render_cpu(on, 320, 120)), 0, "w={w}");
+    };
+    let (mut off, mut on) = init(300.0);
+    assert_eq!(cull_x(&on), [0.0, 300.0]);
+    for w in [260.0, 220.0] {
+        step(&mut off, &mut on, w);
+        assert_eq!(cull_x(&on), [0.0, 300.0], "shrink w={w}");
+        assert!(on.core().paint.keep.or_init().last_kept >= 2, "shrink w={w}");
+    }
+    step(&mut off, &mut on, 60.0); assert_eq!((cull_x(&on), on.spatial_nodes()[1].clip[2]), ([0.0, 300.0], 60.0));
+    let (mut off2, mut on2) = init(140.0); assert_eq!(cull_x(&on2), [0.0, 140.0]);
+    step(&mut off2, &mut on2, 180.0); assert_eq!(cull_x(&on2), [0.0, 320.0]);
+    for w in [220.0, 260.0] {
+        step(&mut off2, &mut on2, w);
+        assert_eq!(cull_x(&on2), [0.0, 320.0], "widen w={w}");
+        assert!(on2.core().paint.keep.or_init().last_kept >= 2, "widen w={w}");
+    }
+}
+
+#[test]
+fn spatial_retry_preserves_paint_keep_on_unrelated_subtree() {
+    fn view(spill: &bool, _: &mut Cx<bool>) -> El {
+        let rows = |p: &'static str, off: usize| (0..4).map(move |i| el().key(format!("{p}{i}")).size(120.0, 16.0).shrink_by(0.0).fill(palette(i + off)));
+        let mut s1 = col().key("s1").size(160.0, 50.0).shrink_by(0.0).scroll(ScrollSpec::default());
+        if *spill { s1 = s1.child(el().key("bad").size(40.0, 12.0).shrink_by(0.0).fill(rgb(0.95, 0.2, 0.2)).raise()); }
+        col().size(160.0, 120.0)
+            .child(el().key("hdr").size(160.0, 20.0).shrink_by(0.0).fill(rgb(0.1, 0.5, 0.7)))
+            .child(col().key("s2").size(160.0, 50.0).shrink_by(0.0).scroll(ScrollSpec::default()).children(rows("b", 2)))
+            .child(s1.children(rows("a", 0)))
+    }
+    let mk = |en| with_spatial_nodes_enabled(en, || { let mut r = Runtime::new(false, view, (160.0, 120.0), Env::new(true, 1.0)); r.frame(0.0); r.frame(1.0 / 60.0); r });
+    let idx = |rt: &Runtime<bool>, k| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let (mut off, mut on) = (mk(false), mk(true));
+    assert_eq!(on.spatial_nodes().len(), 3);
+    on.set_paint_keep_copies(true);
+    with_spatial_nodes_enabled(false, || { off.update(|s, tx| { *s = true; tx.instant(); }); off.frame(1.0 / 60.0); });
+    with_spatial_nodes_enabled(true, || { on.update(|s, tx| { *s = true; tx.instant(); }); on.frame(1.0 / 60.0); });
+    assert_eq!((on.spatial_nodes().len(), on.core().paint.spatial.retry_count), (2, 1));
+    assert_eq!((on.core().paint.spatial.cur_sid_of(idx(&on, "a0")), on.core().paint.spatial.cur_sid_of(idx(&on, "b0"))), (0, 1));
+    assert!(!on.core().paint.keep.or_init().off_once && on.core().paint.keep.or_init().last_kept >= 5);
+    assert_eq!(max_channel_diff(&render_cpu(&off, 160, 120), &render_cpu(&on, 160, 120)), 0);
+    let (s2_idx, s2_id) = (on.core().paint.spatial.entries[1].node_idx, on.core().paint.spatial.entries[1].node_id);
+    assert!(on.core_mut().paint.spatial.record_spilled(s2_id));
+    on.core_mut().close_spatial_scopes_for_node(Some(s2_idx), true);
+    assert!(!on.core().paint.spatial.needs_retry && !on.core().paint.keep.or_init().off_once && on.core().paint.keep.or_init().recording);
 }

@@ -264,7 +264,8 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub draw_chunks_stamp: (u64, u64, u64, usize), #[doc(hidden)] pub next_chunk_rev: u64,
     #[doc(hidden)] pub has_layer_effects_in_chunks: bool,
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
-    #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8,
+    #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
+    #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
     #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4],
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
@@ -395,10 +396,16 @@ impl SpatialTree {
         }
     }
 
-    /// Resets per-pass buffers at the start of a paint walk, keeping `spilled_nodes` on retry.
+    /// Enables horizontal cull padding for widening vertical-only scrollports during live-size motion.
+    #[inline] #[doc(hidden)] pub fn sync_live_resize_x(&mut self, springs: bool, live_layout_gen: u64) {
+        self.live_resize_x = springs || (self.prev_had_spatial && self.prev_live_layout_gen != live_layout_gen);
+        self.prev_live_layout_gen = live_layout_gen;
+    }
+
+    /// Resets per-pass buffers at the start of a paint walk, keeping `spilled_nodes` and prior-frame scopes on retry.
     #[doc(hidden)] pub fn begin_pass(&mut self, retry: bool, vp: [f32; 4], nodes_gen: u64, allow: bool) {
-        self.prev_scopes.clear();
         if !retry {
+            self.prev_scopes.clear();
             (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
             self.prev_nodes.clear();
             if self.prev_had_spatial {
@@ -463,9 +470,9 @@ impl SpatialTree {
 
     #[doc(hidden)] pub fn clear(&mut self) {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
-        self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
+        self.prev_scopes.clear(); self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
         self.promoted_live_rects.clear();
-        self.prev_had_spatial = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
+        self.prev_had_spatial = false; self.live_resize_x = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
     }
 
     /// Appends `entry` (lazily seeding slot `0`), flattens it against its parent, and records its
@@ -503,24 +510,33 @@ impl SpatialTree {
             let vis = [vw[0] - off[0], vw[1] - off[1], vw[2] - off[0], vw[3] - off[1]];
             let pad = |span: f32, on: bool| if on { (span * 0.5).max(32.0 * scale).min(2048.0 * scale) } else { 0.0 };
             let (px, py) = (pad(vw[2] - vw[0], entry.anc_scroll[0]), pad(vw[3] - vw[1], entry.anc_scroll[1]));
-            let prev_hit = self.prev_scopes.get(sid)
+            let preserve_x = entry.is_scroll() && !entry.anc_scroll[0];
+            let x_overhang = if preserve_x { 1024.0 * scale } else { px * 3.0 };
+            let prev_scope = self.prev_scopes.get(sid)
                 .filter(|ps| ps.node_id == entry.node_id && ps.kind == entry.kind)
                 .or_else(|| self.prev_scopes.iter().skip(1).find(|ps| ps.node_id == entry.node_id && ps.kind == entry.kind))
-                .copied()
-                .filter(|ps| {
-                    let pp = ps.populated_local_rect;
-                    pp[2] > pp[0] && pp[3] > pp[1]
-                        && vis[0] >= pp[0] && vis[1] >= pp[1] && vis[2] <= pp[2] && vis[3] <= pp[3]
-                        && (pp[2] - pp[0]) <= (vw[2] - vw[0]) + px * 3.0 + 8.0
-                        && (pp[3] - pp[1]) <= (vw[3] - vw[1]) + py * 3.0 + 8.0
-                        && (entry.anc_scroll[0] || (pp[0].to_bits() == vis[0].to_bits() && pp[2].to_bits() == vis[2].to_bits()))
-                        && (entry.anc_scroll[1] || (pp[1].to_bits() == vis[1].to_bits() && pp[3].to_bits() == vis[3].to_bits()))
-                });
+                .copied();
+            let prev_hit = prev_scope.filter(|ps| {
+                let pp = ps.populated_local_rect;
+                pp[2] > pp[0] && pp[3] > pp[1]
+                    && vis[0] >= pp[0] && vis[1] >= pp[1] && vis[2] <= pp[2] && vis[3] <= pp[3]
+                    && (pp[2] - pp[0]) <= (vw[2] - vw[0]) + x_overhang + 8.0
+                    && (pp[3] - pp[1]) <= (vw[3] - vw[1]) + py * 3.0 + 8.0
+                    && (entry.anc_scroll[0] || preserve_x || (pp[0].to_bits() == vis[0].to_bits() && pp[2].to_bits() == vis[2].to_bits()))
+                    && (entry.anc_scroll[1] || (pp[1].to_bits() == vis[1].to_bits() && pp[3].to_bits() == vis[3].to_bits()))
+            });
             if let Some(ps) = prev_hit {
                 (ps.populated_local_rect, ps.cull_local_rect)
             } else {
                 let (mx, my) = (if entry.anc_scroll[0] { 2.0 } else { 0.0 }, if entry.anc_scroll[1] { 2.0 } else { 0.0 });
-                let pop = [vis[0] - px, vis[1] - py, vis[2] + px, vis[3] + py];
+                let (pop_x0, pop_x1) = if preserve_x && self.live_resize_x && prev_scope.is_none_or(|ps| {
+                    let pp = ps.populated_local_rect;
+                    pp[2] <= pp[0] || !pp[0].is_finite() || !pp[2].is_finite() || vis[0] < pp[0] || vis[2] > pp[2]
+                }) {
+                    let pad_x = 512.0 * scale;
+                    ((vis[0] - pad_x).max(self.frame_vp[0] - off[0]), (vis[2] + pad_x).min(self.frame_vp[2] - off[0]))
+                } else { (vis[0] - px, vis[2] + px) };
+                let pop = [pop_x0, vis[1] - py, pop_x1, vis[3] + py];
                 (pop, [pop[0] - mx, pop[1] - my, pop[2] + mx, pop[3] + my])
             }
         } else { ([0.0; 4], [0.0; 4]) };

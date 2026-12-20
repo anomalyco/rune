@@ -75,6 +75,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
         self.paint.spatial.begin_pass(retry, vp, nodes_gen, allow);
+        if !retry { self.paint.spatial.sync_live_resize_x(self.frame.live_size_springs, self.frame.live_layout_gen); }
     }
 
     #[inline]
@@ -82,17 +83,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if lifted {
             // Check all emitted entries (not just `active_stack`) so Pass-1 lifted/raised nodes
             // arriving after an ancestor scrollport already popped spill that ancestor too.
-            let mut spilled = false;
             for sid in 1..self.paint.spatial.entries.len() {
                 let e = self.paint.spatial.entries[sid];
-                if !e.is_sticky() && node_parent.is_some_and(|p| self.tree.contains_descendant(e.node_idx, p)) {
-                    if self.paint.spatial.record_spilled(e.node_id) {
-                        self.paint.spatial.needs_retry = true;
-                    }
-                    spilled = true;
+                if !e.is_sticky()
+                    && node_parent.is_some_and(|p| self.tree.contains_descendant(e.node_idx, p))
+                    && self.paint.spatial.record_spilled(e.node_id)
+                {
+                    self.paint.spatial.needs_retry = true;
                 }
             }
-            if spilled { self.disable_keep_for_spatial_retry(); }
+            self.disable_keep_for_spatial_retry();
             self.paint.spatial.active_stack.clear();
             return;
         }
@@ -102,11 +102,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
     }
 
+    /// Pauses `PaintKeep` recording for the aborted tail of Pass 0 without setting `off_once`.
     #[inline(always)]
     fn disable_keep_for_spatial_retry(&mut self) {
-        let k = self.paint.keep.or_insert();
-        k.recording = false;
-        k.off_once = true;
+        if self.paint.spatial.needs_retry { self.paint.keep.or_insert().recording = false; }
     }
 
     #[cold]
@@ -323,7 +322,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         self.paint.spatial.cur_node_sid.clear();
         self.paint.spatial.needs_retry = false;
         self.paint.spatial.retry_count = self.paint.spatial.retry_count.saturating_add(1);
-        self.disable_keep_for_spatial_retry();
+        // Re-arm `recording` when Pass 0 was keeping so `keep_reset_retry` preserves `prev` /
+        // `scan_flags` (`can_reuse_keep_node` fails closed on spilled and renumbered scopes).
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if let Some(k) = self.paint.keep.get_mut() && k.on && !k.off_once { k.recording = true; }
         *active_cache = None;
         layers.clear();
         self.paint.layer_scratch = std::mem::take(layers);

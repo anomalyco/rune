@@ -149,6 +149,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         let preserve_keep = k.on
             && k.recording
+            && !k.off_once
             && k.scan_flags.len() == n
             && k.own_at.len() == n
             && k.end.len() == n
@@ -180,6 +181,8 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.cur_bank_stamps.clear();
         if !preserve_keep {
             k.cur_max_id = 0;
+        } else if !k.cur_scene_stamps.is_empty() {
+            k.cur_scene_stamps.fill(buffers::SceneStamp::NONE);
         }
         k.hi = 0;
         k.kept = 0;
