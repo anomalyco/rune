@@ -310,7 +310,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             (inh, inh_base)
         };
         if !on || !clean {
-            if on && layout_cand && self.paint.spatial.can_reuse_keep_node(i, self.paint.keep.or_init().old[i] as usize)
+            if on && layout_cand && self.paint.spatial.active_rigid_sid().is_none() && self.paint.spatial.can_reuse_keep_node(i, self.paint.keep.or_init().old[i] as usize)
                 && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
@@ -381,9 +381,9 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 return None;
             }
             None
-        } else if self.paint.keep.or_init().swapped_from_bank {
+        } else if self.paint.keep.or_init().swapped_from_bank || self.paint.spatial.active_rigid_sid().is_some() {
             if self.paint.keep.or_init().track_reasons {
-                self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ParentDirty);
+                let reason = if self.paint.keep.or_init().swapped_from_bank { PaintKeepMissReason::ParentDirty } else { self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base) }; self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }
             return None;
         } else {

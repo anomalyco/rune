@@ -174,8 +174,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             {
                 continue;
             }
+            if self.paint.spatial.needs_promoted_scope_check() { self.try_open_spatial_promoted_scope(i, &mut p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers, is_flight, raised, s); }
             let kids_fade = if self.tree.has_sticky { self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers) } else { 1.0 };
-            if self.paint.spatial.frame_enabled && !self.paint.spatial.promoted_live_rects.is_empty() { self.try_open_spatial_live_rect(i, &p, &pinh, pinh_clips, pcold_buf.as_ref(), &layers, is_flight, raised, s); }
             let node_vp = self.paint.spatial.active_cull_vp(vp);
             let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
             #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

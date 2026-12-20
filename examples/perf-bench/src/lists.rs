@@ -5,8 +5,8 @@ use std::hint::black_box;
 
 use rune::text::TextSystem;
 use rune::{
-    Color, Cx, El, Env, GrowthSpec, Runtime, ScaledPaint, ScrollSpec, TextStyle, col, el, row,
-    text,
+    Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScaledPaint, ScrollSpec, Spring, TextStyle, col,
+    el, row, text,
 };
 
 use crate::report::{BenchResult, measure};
@@ -457,6 +457,141 @@ pub(crate) fn run_dynamic_list_churn_virt(runs: usize) -> BenchResult {
             rt.state.items.len(),
             rt.stats.layout_nodes
         ),
+        ..res
+    }
+}
+
+// ── 5. side_spring_split ─────────────────────────────────────────────────────
+
+struct SideSplitState {
+    main: Vec<(String, String, String, String)>,
+    side: Vec<(String, String, String)>,
+    side_w: Live<f32>,
+    dim: Live<f32>,
+}
+
+fn side_spring_view(s: &SideSplitState, _: &mut Cx<SideSplitState>) -> El {
+    let title_style = TextStyle::new(13.0, 500.0);
+    let body_style = TextStyle::new(12.0, 400.0);
+    let badge_style = TextStyle::new(11.0, 500.0);
+    let main_rows = s.main.iter().enumerate().map(|(i, (title, sub, tag, seq))| {
+        let header = row()
+            .w_full()
+            .center_y()
+            .gap(6.0)
+            .child(el().size(8.0, 8.0).radius(4.0).fill(ACCENT))
+            .child(text(title.as_str()).font(title_style).color(Color::WHITE).grow(1.0))
+            .child(el().px(6.0).py(1.0).radius(4.0).fill(ACCENT.alpha(0.18)).child(text(tag.as_str()).font(badge_style).color(ACCENT)))
+            .child(el().px(6.0).py(1.0).radius(4.0).fill(Color::WHITE.alpha(0.06)).child(text(seq.as_str()).font(badge_style).color(Color::WHITE.alpha(0.75))));
+        col()
+            .key(format!("m-{i}"))
+            .w_full()
+            .max_w(720.0)
+            .h(56.0)
+            .shrink_by(0.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(CARD_BG)
+            .border(1.0, BORDER)
+            .child(header)
+            .child(text(sub.as_str()).font(body_style).color(Color::WHITE.alpha(0.65)))
+    });
+    let main = col()
+        .key("main-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .paint_contained([44.0, 36.0])
+        .child(
+            col()
+                .key("main-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().center().growth(GrowthSpec::default()).gap(8.0).py(12.0).children(main_rows)),
+        );
+    let side_rows = s.side.iter().enumerate().map(|(i, (label, m1, m2))| {
+        row()
+            .key(format!("s-{i}"))
+            .w_full()
+            .h(32.0)
+            .shrink_by(0.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .fill(CARD_BG)
+            .border(1.0, BORDER)
+            .child(el().size(14.0, 14.0).radius(3.0).fill(ACCENT.alpha(0.35)))
+            .child(text(label.as_str()).font(body_style).color(Color::WHITE).grow(1.0))
+            .child(text(m1.as_str()).font(badge_style).color(Color::WHITE.alpha(0.70)))
+            .child(el().px(5.0).py(1.0).radius(3.0).fill(ACCENT.alpha(0.15)).child(text(m2.as_str()).font(badge_style).color(ACCENT)))
+    });
+    let side_col = col()
+        .key("side-column")
+        .size(440.0, 998.0)
+        .shrink_by(0.0)
+        .fill(BG)
+        .paint_contained_self()
+        .child(col().key("context-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).children(side_rows))
+        .child(el().key("side-dim").absolute(0.0, 0.0).size(440.0, 998.0).fill(Color::BLACK).live_opacity(s.dim.smooth(Spring::new(0.18, 0.0))));
+    let side_region = el()
+        .key("side-region")
+        .w(0.0)
+        .min_w(0.0)
+        .h_full()
+        .shrink_by(0.0)
+        .live_width(s.side_w.smooth(Spring::new(0.3, 0.0)).rest_within(0.25))
+        .clip_soft(0.0)
+        .motion_snaps()
+        .child(side_col);
+    row().key("split-root").w_full().h_full().fill(BG).child(main).child(side_region)
+}
+
+pub(crate) fn run_side_spring_split(runs: usize) -> BenchResult {
+    let tags = ["read", "edit", "bash", "grep"];
+    let state = SideSplitState {
+        main: (0..120)
+            .map(|i| (format!("Timeline message card #{i:03}"), format!("Updated spatial node transform for turn {i}"), tags[i % tags.len()].to_string(), format!("#{i:03}")))
+            .collect(),
+        side: (0..80)
+            .map(|i| (format!("crates/rune/src/module_{i:02}.rs"), format!("+{}", (i * 7) % 90 + 3), format!("{}B", 128 + i * 16)))
+            .collect(),
+        side_w: Live::new(0.0),
+        dim: Live::new(0.0),
+    };
+    let mut rt = Runtime::with_text(state, side_spring_view, (1520.0, 998.0), Env::new(true, 1.0520834), warmed_fonts());
+    rt.frame(0.0);
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let (mut max_sn, mut max_rigid) = (0usize, 0usize);
+    let res = measure(
+        "side_spring_split",
+        "resize",
+        "ms",
+        8,
+        runs,
+        1,
+        |step| {
+            if step % 30 == 0 {
+                let open = (step / 30) % 2 == 0;
+                rt.state.side_w.set(if open { 440.0 } else { 0.0 });
+                rt.state.dim.set(if open { 0.35 } else { 0.0 });
+            }
+            rt.frame(1.0 / 60.0);
+            max_sn = max_sn.max(rt.spatial_nodes().len());
+            max_rigid = max_rigid.max(rt.core().paint.spatial.rigid.scopes.len());
+            black_box(rt.instances().len());
+        },
+        String::new(),
+    );
+    BenchResult {
+        notes: format!("1520x998@1.052x, 120+80 rows, {} layout nodes, peak spatial_nodes={}, rigid_scopes={}", rt.stats.layout_nodes, max_sn, max_rigid),
         ..res
     }
 }

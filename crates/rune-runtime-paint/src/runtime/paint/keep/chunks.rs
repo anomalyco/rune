@@ -4,7 +4,7 @@
 //! which keep the prior chunks and revisions untouched with zero hashing or copying). Slices
 //! `RuntimeCore::instances` into maximal contiguous `spatial_id` runs keyed by stable
 //! `(owner_node_id, kind, sub_ordinal)` IDs and preserves each unchanged chunk's monotonic
-//! revision using its BLAKE3 content digest so unchanged scrollports stay resident on the GPU
+//! revision using its 128-bit non-cryptographic content digest so unchanged scrollports stay resident on the GPU
 //! while sibling chrome edits upload only their own dirty slice.
 
 #![forbid(unsafe_code)]
@@ -26,6 +26,57 @@ use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialEnt
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
+const _: () = assert!(std::mem::size_of::<Instance>() % 32 == 0);
+const _: () = assert!(std::mem::align_of::<Instance>() >= 4);
+
+const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+const K2: u64 = 0x94d0_49bb_1331_11eb;
+const K3: u64 = 0x517c_c1b7_2722_0a95;
+const S0: u64 = 0x243f_6a88_85a3_08d3;
+const S1: u64 = 0x1319_8a2e_0370_7345;
+const S2: u64 = 0xa409_3822_299f_31d1;
+const S3: u64 = 0x082e_fa98_ec4e_6c89;
+
+#[inline(always)]
+const fn wymix(x: u64, y: u64) -> u64 {
+    let t = (x as u128).wrapping_mul(y as u128);
+    (t as u64) ^ ((t >> 64) as u64)
+}
+
+#[inline(always)]
+const fn fmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(K1);
+    x ^= x >> 27;
+    x = x.wrapping_mul(K2);
+    x ^ (x >> 31)
+}
+
+/// 4-lane 128-bit non-cryptographic content digest over a contiguous [`Instance`] slice.
+#[inline]
+fn chunk_digest(slice: &[Instance]) -> [u64; 2] {
+    let len = slice.len() as u64;
+    let (mut h0, mut h1, mut h2, mut h3) = (
+        S0 ^ len,
+        S1 ^ len.rotate_left(17),
+        S2 ^ len.rotate_left(33),
+        S3 ^ len.rotate_left(49),
+    );
+    for &[w0, w1, w2, w3, w4, w5, w6, w7] in bytemuck::cast_slice::<Instance, [u32; 8]>(slice) {
+        let a = u64::from(w0) | (u64::from(w1) << 32);
+        let b = u64::from(w2) | (u64::from(w3) << 32);
+        let c = u64::from(w4) | (u64::from(w5) << 32);
+        let d = u64::from(w6) | (u64::from(w7) << 32);
+        h0 = (h0.rotate_left(13) ^ a).wrapping_mul(K0);
+        h1 = (h1.rotate_left(13) ^ b).wrapping_mul(K1);
+        h2 = (h2.rotate_left(13) ^ c).wrapping_mul(K2);
+        h3 = (h3.rotate_left(13) ^ d).wrapping_mul(K3);
+    }
+    let lo = fmix64(wymix(h0 ^ K1, h1 ^ K2) ^ wymix(h2 ^ len, h3 ^ K3));
+    let hi = fmix64(wymix(h1 ^ K3, h2 ^ K0) ^ wymix(h3 ^ len.rotate_left(29), h0 ^ K1));
+    [lo, hi]
+}
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 const OPEN_EDGE: f32 = 1e6 - 1.0;
@@ -137,7 +188,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
         }
 
         let slice = &instances[start..end];
-        let digest = *rune_core::blake3::hash(bytemuck::cast_slice(slice)).as_bytes();
+        let digest = chunk_digest(slice);
         let len = slice.len();
         let revision = if let Some(hit) = prev.iter().find(|p| {
             p.chunk_id == chunk_id && p.spatial_id == sid && p.len == len && p.digest == digest
@@ -279,7 +330,7 @@ fn compute_scroll_bg_safe_mask(
             let is_own = ch.spatial_id == sid_u16
                 || entries
                     .get(usize::from(ch.spatial_id))
-                    .is_some_and(|e| e.is_sticky() && e.parent == sid_u16);
+                    .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16);
             if is_own {
                 break;
             }
@@ -560,7 +611,7 @@ impl LoopSpatialPatch {
                 {
                     let prev = &mut sp.prev_draw_chunks[ci];
                     prev.revision = rev;
-                    // Invalidate cached BLAKE3 length so the next full build allocates a fresh
+                    // Invalidate cached digest length so the next full build allocates a fresh
                     // revision instead of matching pre-loop bytes after a revert.
                     prev.len = usize::MAX;
                 } else {
@@ -598,7 +649,7 @@ impl LoopSpatialPatch {
                             && sp
                                 .entries
                                 .get(usize::from(ch.spatial_id))
-                                .is_some_and(|e| e.is_sticky() && e.parent == sid_u16))
+                                .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16))
                 });
                 if first_own.is_some_and(|pos| pos > min_ci) {
                     sp.scroll_bg_safe_mask[sid / 64] &= !(1u64 << (sid % 64));
@@ -647,5 +698,49 @@ impl LoopSpatialPatch {
         sp.last_damage_gen = hints.generation;
         sp.prev_vp_size = next_vp;
         sp.damage_hints = Some(hints);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytemuck::Zeroable;
+
+    use super::{Instance, chunk_digest};
+
+    #[test]
+    fn chunk_digest_detects_bit_flips_signed_zero_and_swaps() {
+        let base = [Instance::zeroed(); 2];
+        let d0 = chunk_digest(&base);
+        assert_eq!(d0, chunk_digest(&base));
+        assert_ne!(d0, chunk_digest(&base[..1]));
+
+        // Single-bit flip in every byte (including bit 63 of every u64 lane).
+        for byte in [0usize, 7, 8, 15, 16, 23, 24, 31, 63, 127] {
+            for bit in [0u8, 7] {
+                let mut m = base;
+                bytemuck::bytes_of_mut(&mut m[0])[byte] ^= 1u8 << bit;
+                assert_ne!(chunk_digest(&m), d0, "missed flip byte={byte} bit={bit}");
+            }
+        }
+
+        // +0.0 vs -0.0.
+        let mut neg = base;
+        neg[0].rect[0] = -0.0;
+        assert_ne!(chunk_digest(&neg), d0);
+
+        // Swapped instances.
+        let mut a = base;
+        a[0].rect[0] = 1.0;
+        a[1].rect[0] = 2.0;
+        let mut b = a;
+        b.swap(0, 1);
+        assert_ne!(chunk_digest(&a), chunk_digest(&b));
+
+        // Swapped adjacent 64-bit lanes within one instance.
+        let mut l1 = base;
+        l1[0].rect = [1.0, 2.0, 3.0, 4.0];
+        let mut l2 = base;
+        l2[0].rect = [3.0, 4.0, 1.0, 2.0];
+        assert_ne!(chunk_digest(&l1), chunk_digest(&l2));
     }
 }

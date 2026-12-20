@@ -43,6 +43,7 @@ const BENCHMARKS: &[(&str, BenchFn)] = &[
     ("grid_13k_eager", run_grid_eager),
     ("resize_10k_virt", run_resize_virt),
     ("resize_10k_eager", run_resize_eager),
+    ("side_spring_split", lists::run_side_spring_split),
     ("editor_typing", editor::run_editor_typing),
     ("micro_point_hit", micro::run_micro_point_hit),
     ("micro_point_hit_all", micro::run_micro_point_hit_all),

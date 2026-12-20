@@ -184,6 +184,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             || pcold_buf.is_some()
             || !k.recs[i].keep()
             || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(i))
+            || self.paint.spatial.active_rigid_sid().is_some()
         {
             return None;
         }
@@ -497,7 +498,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let parent = node_parent?;
         let n_nodes = self.tree.nodes.len();
         let k = self.paint.keep.or_init();
-        if tree_order
+        if tree_order || self.paint.spatial.active_rigid_sid().is_some()
             || !k.recording
             || !k.on
             || k.in_lifted
