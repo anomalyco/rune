@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use rune::{Cursor, El, Haptic, Orientation, StateAccess, TextStyle, Transition, Tx, TxHandler, el, text};
 
-use super::handlers::{HandlerSpec, HorizontalKeyFn, IndexCallback, SharedItems, StateLens, ValueCallback, attach_handlers};
+use super::handlers::{
+    HandlerSpec, HorizontalKeyFn, IndexCallback, OptionSlice, SharedItems, StateLens, ValueCallback, attach_handlers,
+};
 use super::math::{compute_row_look, edge_enabled_index, snap_nearest_index, wrap_offset};
 use super::{
     RowLook, WheelChrome, WheelOption, WheelPhase, WheelPickerState, WheelRole, tabular, wheel_callback_setters,
@@ -243,6 +245,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_selection_and_offset(&self) -> (Option<usize>, f64) {
         let items = self.items.as_slice();
         let value_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
@@ -260,12 +263,12 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
     pub fn build(self, k: &Kit) -> El {
         let items = self.items.as_slice();
         let disabled = self.chrome.visual_state == State::Disabled;
+        let interactive = !disabled && !items.is_empty();
         let value_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
-        let shared = SharedItems::from_options(items);
-        let need_values = !disabled && !items.is_empty() && (self.on_change.is_some() || self.on_live_change.is_some());
-        let shared_values = need_values.then(|| self.items.to_rc());
-        let on_change = bind_index_callback(shared_values.as_ref(), self.on_change);
-        let on_live_change = bind_index_callback(shared_values.as_ref(), self.on_live_change);
+        let shared_rc = interactive.then(|| self.items.to_rc());
+        let on_change = bind_index_callback(shared_rc.as_ref(), self.on_change);
+        let on_live_change = bind_index_callback(shared_rc.as_ref(), self.on_live_change);
+        let shared = shared_rc.map(SharedItems::from_rc);
         let renderer = self.render_item.as_deref();
         let has_render_item = renderer.is_some();
         let render_fn = |idx: usize, look: RowLook| renderer.map(|r| r(&items[idx], look));
@@ -289,13 +292,13 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             description: self.description,
             has_render_item,
         };
-        build_wheel_inner(spec, &render_fn, k)
+        build_wheel_inner(&items, spec, &render_fn, k)
     }
 }
 
 struct PickerBuildSpec<'a> {
     state: &'a WheelPickerState,
-    shared: SharedItems,
+    shared: Option<SharedItems>,
     value_idx: Option<usize>,
     key: Option<String>,
     lens: Option<StateLens>,
@@ -381,7 +384,12 @@ fn resolve_selection_and_offset_inner(
 }
 
 #[inline(never)]
-fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowLook) -> Option<El>, k: &Kit) -> El {
+fn build_wheel_inner(
+    items: &dyn OptionSlice,
+    spec: PickerBuildSpec<'_>,
+    render_item: &dyn Fn(usize, RowLook) -> Option<El>,
+    k: &Kit,
+) -> El {
     let item_h = spec.chrome.item_height;
     let visible = spec.chrome.visible_count;
     let half = visible / 2;
@@ -392,16 +400,15 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
     let high_contrast = k.is_increased_contrast();
     let forced_colors = k.forced.is_some();
     let animate_poll = spec.chrome.momentum_poll && !spec.chrome.reduced_motion;
-    let meta = spec.shared.as_slice();
-    let len = meta.len();
-    let is_empty = meta.is_empty();
+    let len = items.len();
+    let is_empty = len == 0;
     let (active_idx, offset) = resolve_selection_and_offset_inner(
         spec.state,
         spec.looping,
         visible,
         len,
         spec.value_idx,
-        &|i| meta[i].disabled,
+        &|i| items.disabled(i),
     );
     let looping = spec.looping && len > 1;
     let haptics = spec.chrome.haptics;
@@ -482,14 +489,15 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
                 }
                 v_idx as usize
             };
-            let item = &meta[item_idx];
+            let item_disabled = items.disabled(item_idx);
+            let item_label = items.label(item_idx);
             let dist = (v_idx as f64 - render_offset) as f32;
             let is_center = active_idx == Some(item_idx) && dist.abs() < 0.5;
             let (look, y_factor) = compute_row_look(
                 dist,
                 half,
                 is_center,
-                item.disabled,
+                item_disabled,
                 spec.min_opacity,
                 spec.min_scale,
                 spec.chrome.tilt,
@@ -503,7 +511,7 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
             let content = if let Some(custom) = render_item(item_idx, look) {
                 custom
             } else {
-                let fg = if item.disabled {
+                let fg = if item_disabled {
                     disabled_ink
                 } else if look.selected {
                     selected_ink
@@ -511,7 +519,7 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
                     unselected_ink
                 };
                 let font = if look.selected { selected_font } else { base_font };
-                let t = text(item.label.as_str()).font(font).color(fg).single_line().truncate().unselectable();
+                let t = text(item_label).font(font).color(fg).single_line().truncate().unselectable();
                 // In ListBox mode, `role="option"` is a content-named leaf, so keeping this
                 // text visible to a11y names the option without cloning `item.label` per frame.
                 if spec.chrome.role == WheelRole::ListBox { t } else { t.a11y_hidden() }
@@ -546,14 +554,14 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
                     row_el = row_el.a11y_hidden();
                 }
                 WheelRole::ListBox => {
-                    row_el = row_el.role("option").checked(is_center).aria_disabled(item.disabled);
+                    row_el = row_el.role("option").checked(is_center).aria_disabled(item_disabled);
                     if spec.has_render_item {
-                        row_el = row_el.label(item.label.as_str());
+                        row_el = row_el.label(item_label);
                     }
                 }
             }
 
-            if interactive && !item.disabled {
+            if interactive && !item_disabled {
                 row_el = row_el.cursor(Cursor::Pointer);
                 let lens = spec.lens.clone();
                 let on_change = spec.on_change.clone();
@@ -632,7 +640,7 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
     }
 
     let a11y_label = spec.label.as_deref().unwrap_or(DEFAULT_WHEEL_LABEL);
-    let active_label = active_idx.and_then(|i| meta.get(i)).map_or("", |o| o.label.as_str());
+    let active_label = active_idx.filter(|&i| i < len).map_or("", |i| items.label(i));
     root = root.label(a11y_label).orientation(Orientation::Vertical).a11y_value(active_label);
     if let Some(desc) = spec.description {
         root = root.description(desc);
@@ -669,7 +677,7 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
         return k.disabled_dim(root.disabled(true), true);
     }
 
-    if !is_empty {
+    if let Some(shared) = spec.shared {
         root = root
             .focusable(true)
             .cursor(if spec.state.is_dragging() { Cursor::Grabbing } else { Cursor::Grab })
@@ -678,7 +686,7 @@ fn build_wheel_inner(spec: PickerBuildSpec<'_>, render_item: &dyn Fn(usize, RowL
         root = attach_handlers(
             root,
             HandlerSpec {
-                shared: spec.shared,
+                shared,
                 lens: spec.lens,
                 on_change: spec.on_change,
                 on_live_change: spec.on_live_change,

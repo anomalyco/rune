@@ -544,18 +544,18 @@ impl WheelPickerState {
         )
     }
 
-    pub(crate) fn apply_typeahead_options<T>(
+    pub(crate) fn apply_typeahead_options(
         &mut self,
         fragment: &str,
         now: f64,
-        options: &[super::WheelOption<T>],
+        options: &dyn super::handlers::OptionSlice,
     ) -> Option<usize> {
         self.apply_typeahead_with(
             fragment,
             now,
             options.len(),
-            |idx| options[idx].label.as_str(),
-            |idx| options[idx].disabled,
+            |idx| options.label(idx),
+            |idx| options.disabled(idx),
         )
     }
 

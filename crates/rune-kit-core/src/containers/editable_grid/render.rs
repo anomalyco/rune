@@ -8,7 +8,7 @@ use rune_headless::table::{
 };
 
 mod ops;
-use ops::{ErasedGrid, GridBuildMeta, GridOps, StateMut, StateView};
+use ops::{ErasedGrid, ErasedMut, GridBuildMeta, GridOps, MutGrid};
 
 use super::view::EditableGrid;
 use super::{
@@ -55,14 +55,14 @@ fn cell_display_el(col: &GridColumn, cell: Cell, style: &EditableGridStyle) -> E
     )
 }
 
-fn is_cell_editable(ops: &dyn GridOps, s: StateView<'_>, coord: CellCoord) -> bool {
+fn is_cell_editable(ops: &dyn GridOps, s: StateRef<'_>, coord: CellCoord) -> bool {
     let Some(col) = ops.vis_cols().get(coord.col) else {
         return false;
     };
     col.is_editable() && ops.is_editable(s, coord, col.id())
 }
 
-fn read_cell_text(ops: &dyn GridOps, s: StateView<'_>, coord: CellCoord) -> String {
+fn read_cell_text(ops: &dyn GridOps, s: StateRef<'_>, coord: CellCoord) -> String {
     ops.vis_cols().get(coord.col).map_or_else(String::new, |col| ops.cell_text(s, coord.row, col.id()))
 }
 
@@ -70,32 +70,31 @@ fn read_cell_text(ops: &dyn GridOps, s: StateView<'_>, coord: CellCoord) -> Stri
 /// intact [`GridEditState`] (and panics cannot leave it wiped) before applying the commit in place.
 #[inline(never)]
 fn commit_active_edit(
-    ops: &dyn GridOps,
-    s: StateMut<'_>,
+    g: &mut dyn MutGrid,
     after: GridMove,
     focus_grid: bool,
     tx: Option<&mut Tx>,
 ) -> Option<GridCommitOutcome> {
     let (rows, cols, validated, dest_row_id) = {
-        let s_ref = s.as_view();
-        let st = ops.get(s_ref)?;
+        let st = g.get();
         let cell = st.editing_cell()?;
-        let rows = ops.len(s_ref);
-        let vis_cols = ops.vis_cols();
+        let rows = g.len();
+        let vis_cols = g.vis_cols();
         let cols = vis_cols.len();
-        let validated = ops.has_validate().then(|| {
+        let validated = g.has_validate().then(|| {
             let cid = vis_cols.get(cell.col).map_or("", GridColumn::id);
-            ops.validate(s_ref, cell, cid, &st.editor().text)
+            g.validate(cell, cid, &st.editor().text)
         });
         let will_commit = match &validated {
             Some(err) => err.is_none(),
             None => st.validation_error().is_none(),
         };
         let moved_to = step_cell_coord(cell, after, rows, cols).unwrap_or(cell);
-        let dest_row_id = (will_commit && tx.is_some() && moved_to.row < rows).then(|| ops.row_id_owned(s_ref, moved_to.row));
+        let dest_row_id =
+            (will_commit && tx.is_some() && moved_to.row < rows).then(|| g.row_id_owned(moved_to.row));
         (rows, cols, validated, dest_row_id)
     };
-    let st = ops.get_mut(s)?;
+    let st = g.get_mut();
     if let Some(err) = validated
         && !st.validate_draft(|_, _| err)
     {
@@ -108,23 +107,19 @@ fn commit_active_edit(
 #[inline(never)]
 fn handle_editor_preview_key(
     ops: &dyn GridOps,
-    mut s: StateMut<'_>,
+    mut s: StateAccess<'_>,
     coord: CellCoord,
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
-    let Some(st) = ops.get(s.as_view()) else {
-        return false;
-    };
+    let st = ops.get(s.as_state_ref());
     let plain_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
     if st.editor().is_composing() || !plain_mods || st.editing_cell() != Some(coord) {
         return false;
     }
     let after = match ev.key {
         Key::Escape if !ev.mods.shift => {
-            if let Some(st) = ops.get_mut(s) {
-                st.cancel_edit(true, Some(tx));
-            }
+            ops.get_mut(s).cancel_edit(true, Some(tx));
             return true;
         }
         Key::Enter if ev.mods.shift => GridMove::PrevRow,
@@ -133,14 +128,13 @@ fn handle_editor_preview_key(
         Key::Tab => GridMove::NextCell,
         _ => return false,
     };
-    if let Some(out) = commit_active_edit(ops, s.reborrow(), after, true, Some(tx)) {
+    let out = commit_active_edit(&mut ErasedMut::new(ops, s.reborrow()), after, true, Some(tx));
+    if let Some(out) = out {
         if let Some(edit) = out.edit {
             ops.commit_single(s.reborrow(), edit, tx);
         }
-        let (rows, cols) = (ops.len(s.as_view()), ops.vis_cols().len());
-        if let Some(st) = ops.get_mut(s.reborrow()) {
-            clamp_selection(st, rows, cols);
-        }
+        let (rows, cols) = (ops.len(s.as_state_ref()), ops.vis_cols().len());
+        clamp_selection(ops.get_mut(s.reborrow()), rows, cols);
         if out.moved_to != coord && out.moved_to.row < rows && out.moved_to.col < cols {
             ops.on_select(s, out.moved_to, tx);
         }
@@ -149,32 +143,27 @@ fn handle_editor_preview_key(
 }
 
 #[inline(never)]
-fn validate_inline_change(ops: &dyn GridOps, s: StateMut<'_>, coord: CellCoord, col_id: &str) {
+fn validate_inline_change(g: &mut dyn MutGrid, coord: CellCoord, col_id: &str) {
     let err = {
-        let s_ref = s.as_view();
-        let Some(st) = ops.get(s_ref) else {
-            return;
-        };
+        let st = g.get();
         if st.editing_cell() != Some(coord) {
             return;
         }
-        ops.validate(s_ref, coord, col_id, &st.editor().text)
+        g.validate(coord, col_id, &st.editor().text)
     };
-    if let Some(st) = ops.get_mut(s) {
-        st.validate_draft(|_, _| err);
-    }
+    g.get_mut().validate_draft(|_, _| err);
 }
 
 #[inline(never)]
-fn commit_on_editor_leave(ops: &dyn GridOps, mut s: StateMut<'_>, coord: CellCoord, tx: &mut Tx) {
-    if ops.get(s.as_view()).is_none_or(|st| st.editing_cell() != Some(coord)) {
+fn commit_on_editor_leave(g: &mut dyn MutGrid, coord: CellCoord, tx: &mut Tx) {
+    if g.get().editing_cell() != Some(coord) {
         tx.live_only();
         return;
     }
-    if let Some(out) = commit_active_edit(ops, s.reborrow(), GridMove::Stay, false, Some(tx))
+    if let Some(out) = commit_active_edit(g, GridMove::Stay, false, Some(tx))
         && let Some(edit) = out.edit
     {
-        ops.commit_single(s, edit, tx);
+        g.commit_single(edit, tx);
     }
 }
 
@@ -206,15 +195,13 @@ fn restore_invalid_editor_focus(st: &mut GridEditState, editing_coord: CellCoord
 #[inline(never)]
 fn commit_before_cell_switch(
     ops: &dyn GridOps,
-    mut s: StateMut<'_>,
+    mut s: StateAccess<'_>,
     target: CellCoord,
     preserve_clicked_selection: bool,
     tx: &mut Tx,
 ) -> bool {
     let (editing_coord, clicked_selection) = {
-        let Some(st) = ops.get(s.as_view()) else {
-            return true;
-        };
+        let st = ops.get(s.as_state_ref());
         let Some(editing_coord) = st.editing_cell() else {
             return true;
         };
@@ -223,29 +210,25 @@ fn commit_before_cell_switch(
         }
         (editing_coord, *st.cells())
     };
-    if let Some(out) = commit_active_edit(ops, s.reborrow(), GridMove::Stay, false, None) {
+    let out = commit_active_edit(&mut ErasedMut::new(ops, s.reborrow()), GridMove::Stay, false, None);
+    if let Some(out) = out {
         if preserve_clicked_selection {
-            let (rows, cols) = (ops.len(s.as_view()), ops.vis_cols().len());
-            if let Some(st) = ops.get_mut(s.reborrow()) {
-                if target.row < rows && target.col < cols {
-                    *st.table_mut().cells_mut() = clicked_selection;
-                    st.table_mut().set_focused_row(Some(target.row));
-                }
-                clamp_selection(st, rows, cols);
+            let (rows, cols) = (ops.len(s.as_state_ref()), ops.vis_cols().len());
+            let st = ops.get_mut(s.reborrow());
+            if target.row < rows && target.col < cols {
+                *st.table_mut().cells_mut() = clicked_selection;
+                st.table_mut().set_focused_row(Some(target.row));
             }
+            clamp_selection(st, rows, cols);
         }
         if let Some(edit) = out.edit {
             ops.commit_single(s.reborrow(), edit, tx);
-            let (rows, cols) = (ops.len(s.as_view()), ops.vis_cols().len());
-            if let Some(st) = ops.get_mut(s) {
-                clamp_selection(st, rows, cols);
-            }
+            let (rows, cols) = (ops.len(s.as_state_ref()), ops.vis_cols().len());
+            clamp_selection(ops.get_mut(s), rows, cols);
         }
         true
     } else {
-        if let Some(st) = ops.get_mut(s) {
-            restore_invalid_editor_focus(st, editing_coord, tx);
-        }
+        restore_invalid_editor_focus(ops.get_mut(s), editing_coord, tx);
         false
     }
 }
@@ -254,19 +237,18 @@ fn commit_before_cell_switch(
 /// Returns `true` when sorting may proceed (no active edit or valid draft committed cleanly), or
 /// `false` when validation rejected the commit (re-selecting and re-focusing the invalid editor).
 #[inline(never)]
-fn commit_before_sort(ops: &dyn GridOps, mut s: StateMut<'_>, tx: &mut Tx) -> bool {
-    let Some(editing_coord) = ops.get(s.as_view()).and_then(GridEditState::editing_cell) else {
+fn commit_before_sort(ops: &dyn GridOps, mut s: StateAccess<'_>, tx: &mut Tx) -> bool {
+    let Some(editing_coord) = ops.get(s.as_state_ref()).editing_cell() else {
         return true;
     };
-    if let Some(out) = commit_active_edit(ops, s.reborrow(), GridMove::Stay, false, None) {
+    let out = commit_active_edit(&mut ErasedMut::new(ops, s.reborrow()), GridMove::Stay, false, None);
+    if let Some(out) = out {
         if let Some(edit) = out.edit {
             ops.commit_single(s, edit, tx);
         }
         true
     } else {
-        if let Some(st) = ops.get_mut(s) {
-            restore_invalid_editor_focus(st, editing_coord, tx);
-        }
+        restore_invalid_editor_focus(ops.get_mut(s), editing_coord, tx);
         false
     }
 }
@@ -281,7 +263,7 @@ struct NavInputs {
 /// so user callbacks observe intact [`GridEditState`] without a `std::mem::take` window.
 fn prefetch_nav_inputs(
     ops: &dyn GridOps,
-    s: StateView<'_>,
+    s: StateRef<'_>,
     st: &GridEditState,
     ev: &KeyEvent,
     dims: NavDims,
@@ -335,17 +317,15 @@ fn prefetch_nav_inputs(
 #[inline(never)]
 fn handle_grid_key(
     ops: &Rc<dyn GridOps>,
-    mut s: StateMut<'_>,
+    mut s: StateAccess<'_>,
     ev: &KeyEvent,
     page_rows: usize,
     tx: &mut Tx,
 ) -> bool {
     let dir = tx.key_direction();
     let (rows, cols, nav) = {
-        let s_ref = s.as_view();
-        let Some(st) = ops.get(s_ref) else {
-            return false;
-        };
+        let s_ref = s.as_state_ref();
+        let st = ops.get(s_ref);
         let rows = ops.len(s_ref);
         let cols = ops.vis_cols().len();
         if st.is_editing() || rows == 0 || cols == 0 {
@@ -356,10 +336,7 @@ fn handle_grid_key(
     };
     let initial = std::cell::Cell::new(nav.initial);
     let row_id = std::cell::Cell::new(nav.row_id);
-    let Some(st) = ops.get_mut(s.reborrow()) else {
-        return false;
-    };
-    let action = st.handle_navigation_key(
+    let action = ops.get_mut(s.reborrow()).handle_navigation_key(
         ev,
         dir,
         rows,
@@ -378,7 +355,7 @@ fn handle_grid_key(
         }
         GridEditKeyAction::StartedEdit(_) => true,
         GridEditKeyAction::CopyRange(lo, hi) => {
-            let s_ref = s.as_view();
+            let s_ref = s.as_state_ref();
             let tsv = format_tsv_range(lo, hi, |c| read_cell_text(ops.as_ref(), s_ref, c));
             tx.copy(tsv);
             true
@@ -386,7 +363,7 @@ fn handle_grid_key(
         GridEditKeyAction::CutRange(lo, hi) | GridEditKeyAction::ClearRange(lo, hi) => {
             let copy = matches!(action, GridEditKeyAction::CutRange(..));
             let (tsv, edits) = {
-                let s_ref = s.as_view();
+                let s_ref = s.as_state_ref();
                 let tsv = copy.then(|| format_tsv_range(lo, hi, |c| read_cell_text(ops.as_ref(), s_ref, c)));
                 let edits = GridEditState::plan_clear_edits(
                     lo,
@@ -408,7 +385,10 @@ fn handle_grid_key(
             let paste_ops = Rc::clone(ops);
             tx.read_clipboard_erased(move |s: StateAccess<'_>, content, tx| {
                 let edits = {
-                    let view = StateView::Erased(s.as_state_ref());
+                    let view = s.as_state_ref();
+                    if !paste_ops.matches_state(view) {
+                        return;
+                    }
                     GridEditState::plan_paste_edits_at(
                         origin,
                         range,
@@ -419,7 +399,7 @@ fn handle_grid_key(
                         |c| read_cell_text(paste_ops.as_ref(), view, c),
                     )
                 };
-                paste_ops.commit_batch(StateMut::Erased(s), edits, GridCommitKind::Paste, tx);
+                paste_ops.commit_batch(s, edits, GridCommitKind::Paste, tx);
             });
             true
         }
@@ -450,12 +430,12 @@ fn build_inline_editor(
         input = input.description(err);
     }
 
-    input = ops.wire_inline_input(ops, input, coord, col.id().to_owned());
+    input = ops.wire_inline_input(input, coord, col.id().to_owned());
 
     let kp_ops = Rc::clone(ops);
     input.build(theme.kit).key(editor_key).on_key_preview_handler(KeyHandler::from_erased(
         move |s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
-            handle_editor_preview_key(kp_ops.as_ref(), StateMut::Erased(s), coord, ev, tx)
+            handle_editor_preview_key(kp_ops.as_ref(), s, coord, ev, tx)
         },
     ))
 }
@@ -473,14 +453,14 @@ fn wrap_custom_editor(editor_key: String, coord: CellCoord, custom_el: El, ops: 
         .center_y()
         .child(custom_el)
         .on_key_preview_handler(KeyHandler::from_erased(move |s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
-            handle_editor_preview_key(kp_ops.as_ref(), StateMut::Erased(s), coord, ev, tx)
+            handle_editor_preview_key(kp_ops.as_ref(), s, coord, ev, tx)
         }))
         .on_focus_within_change_handler(BoolHandler::from_erased(
             move |s: StateAccess<'_>, within: bool, tx: &mut Tx| {
                 if within {
                     tx.live_only();
                 } else {
-                    commit_on_editor_leave(blur_ops.as_ref(), StateMut::Erased(s), coord, tx);
+                    commit_on_editor_leave(&mut ErasedMut::new(blur_ops.as_ref(), s), coord, tx);
                 }
             },
         ))
@@ -544,19 +524,16 @@ fn build_editable_grid_inner(
     // Clicking another cell commits any active edit first (or blocks if invalid).
     {
         let sel_ops = Rc::clone(&ops);
-        headless = headless.on_cell_select_handler(Rc::new(move |s: StateAccess<'_>, coord, tx| {
-            let mut sm = StateMut::Erased(s);
-            if !commit_before_cell_switch(sel_ops.as_ref(), sm.reborrow(), coord, true, tx) {
+        headless = headless.on_cell_select_handler(Rc::new(move |mut s: StateAccess<'_>, coord, tx| {
+            if !commit_before_cell_switch(sel_ops.as_ref(), s.reborrow(), coord, true, tx) {
                 return;
             }
-            let (rows, cols) = (sel_ops.len(sm.as_view()), sel_ops.vis_cols().len());
+            let (rows, cols) = (sel_ops.len(s.as_state_ref()), sel_ops.vis_cols().len());
             if coord.row >= rows || coord.col >= cols {
-                if let Some(st) = sel_ops.get_mut(sm) {
-                    clamp_selection(st, rows, cols);
-                }
+                clamp_selection(sel_ops.get_mut(s), rows, cols);
                 return;
             }
-            sel_ops.on_select(sm, coord, tx);
+            sel_ops.on_select(s, coord, tx);
         }));
     }
 
@@ -590,17 +567,13 @@ fn build_editable_grid_inner(
                 cell = cell
                     .cursor(Cursor::Pointer)
                     .hover(sort_tokens.hover)
-                    .on_press(TxHandler::from_erased(move |s: StateAccess<'_>, tx: &mut Tx| {
-                        let mut sm = StateMut::Erased(s);
-                        if !commit_before_sort(sort_ops.as_ref(), sm.reborrow(), tx) {
+                    .on_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
+                        if !commit_before_sort(sort_ops.as_ref(), s.reborrow(), tx) {
                             return;
                         }
                         let col_id = sort_ops.vis_cols()[col_idx].id();
-                        let Some(st) = sort_ops.get_mut(sm.reborrow()) else {
-                            return;
-                        };
-                        let next = st.table_mut().toggle_sort(col_id);
-                        sort_ops.on_sort(sm, col_id, Some(next), tx);
+                        let next = sort_ops.get_mut(s.reborrow()).table_mut().toggle_sort(col_id);
+                        sort_ops.on_sort(s, col_id, Some(next), tx);
                     }));
             }
             cell
@@ -612,10 +585,7 @@ fn build_editable_grid_inner(
         let row_ops = Rc::clone(&ops);
         let zebra = meta.zebra;
         headless = headless.render_row_erased(Rc::new(move |s: StateRef<'_>, r| {
-            let s_view = StateView::Erased(s);
-            let Some(st) = row_ops.get(s_view) else {
-                return row();
-            };
+            let st = row_ops.get(s);
             let vis = row_ops.vis_cols();
             let editing = st.editing_cell();
             let mut line = row().w_full().h(style.row_height).border_sides([0.0, 0.0, 1.0, 0.0], style.rule);
@@ -637,7 +607,7 @@ fn build_editable_grid_inner(
                             &fallback
                         }
                     };
-                    let editor_el = match row_ops.cell_editor(s_view, coord, col.id(), st.editor(), kit_ref) {
+                    let editor_el = match row_ops.cell_editor(s, coord, col.id(), st.editor(), kit_ref) {
                         Some(custom) => wrap_custom_editor(st.editor_key(), coord, custom, &row_ops),
                         None => build_inline_editor(
                             st,
@@ -656,9 +626,7 @@ fn build_editable_grid_inner(
                         .focusable(false)
                         .preserve_focus_on_press(true)
                         .on_press(TxHandler::from_erased(move |s: StateAccess<'_>, tx: &mut Tx| {
-                            let Some(st) = cell_ops.get_mut(StateMut::Erased(s)) else {
-                                return;
-                            };
+                            let st = cell_ops.get_mut(s);
                             if st.editing_cell() == Some(coord) && !st.editor().focused {
                                 st.focus_editor(tx);
                             } else {
@@ -680,7 +648,7 @@ fn build_editable_grid_inner(
                 } else {
                     let is_active = r.is_cell_active(vis_idx);
                     let is_selected = r.is_cell_selected(vis_idx);
-                    let display = row_ops.cell_display(s_view, r.index, col.id());
+                    let display = row_ops.cell_display(s, r.index, col.id());
                     let inner = cell_display_el(col, display, &style);
                     let mut cell_box = justify_cell(
                         col.size_el(row().h_full().px(style.cell_pad).center_y().clip_soft(0.0), col_w),
@@ -697,27 +665,24 @@ fn build_editable_grid_inner(
                         cell_box = cell_box.border_sides([0.0, 1.0, 0.0, 0.0], style.rule);
                     }
                     let mut cell_el = r.cell(cell_box, vis_idx);
-                    if is_cell_editable(row_ops.as_ref(), s_view, coord) {
+                    if is_cell_editable(row_ops.as_ref(), s, coord) {
                         let dbl_ops = Rc::clone(&row_ops);
                         cell_el = cell_el.on_double_press(TxHandler::from_erased(
-                            move |s: StateAccess<'_>, tx: &mut Tx| {
-                                let mut sm = StateMut::Erased(s);
-                                let valid = |view: StateView<'_>| {
+                            move |mut s: StateAccess<'_>, tx: &mut Tx| {
+                                let valid = |view: StateRef<'_>| {
                                     coord.row < dbl_ops.len(view) && is_cell_editable(dbl_ops.as_ref(), view, coord)
                                 };
-                                if !valid(sm.as_view())
-                                    || !commit_before_cell_switch(dbl_ops.as_ref(), sm.reborrow(), coord, false, tx)
-                                    || dbl_ops.get(sm.as_view()).is_none_or(GridEditState::is_editing)
-                                    || !valid(sm.as_view())
+                                if !valid(s.as_state_ref())
+                                    || !commit_before_cell_switch(dbl_ops.as_ref(), s.reborrow(), coord, false, tx)
+                                    || dbl_ops.get(s.as_state_ref()).is_editing()
+                                    || !valid(s.as_state_ref())
                                 {
                                     return;
                                 }
-                                let view = sm.as_view();
+                                let view = s.as_state_ref();
                                 let initial = read_cell_text(dbl_ops.as_ref(), view, coord);
                                 let rid = dbl_ops.row_id_owned(view, coord.row);
-                                if let Some(st) = dbl_ops.get_mut(sm) {
-                                    st.begin_edit(coord, initial, None, Some(&rid), Some(tx));
-                                }
+                                dbl_ops.get_mut(s).begin_edit(coord, initial, None, Some(&rid), Some(tx));
                             },
                         ));
                     }
@@ -733,6 +698,6 @@ fn build_editable_grid_inner(
     // Unified grid keyboard handler (navigation, virtual Tab/Enter, edit activation, 2D clipboard, clear).
     let page_rows = meta.page_rows;
     root.on_key_handler(KeyHandler::from_erased(move |s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
-        handle_grid_key(&ops, StateMut::Erased(s), ev, page_rows, tx)
+        handle_grid_key(&ops, s, ev, page_rows, tx)
     }))
 }

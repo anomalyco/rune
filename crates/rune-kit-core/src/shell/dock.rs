@@ -497,8 +497,8 @@ fn make_hover_handler<Id: Clone + PartialEq + 'static>(
 ) -> PayloadHoverHandler {
     PayloadHoverHandler::from_erased(move |state: StateAccess<'_>, hover: &PayloadHover, tx: &mut Tx| {
         if hover.left() {
-            let prev_some = rt.hovered.borrow_mut().take().is_some();
-            if finish_hover_leave(prev_some, tx)
+            let prev = rt.hovered.borrow_mut().take();
+            if finish_hover_leave(prev.is_some(), tx)
                 && let Some(cb) = &on_hover_cb
             {
                 cb(state, None, tx);

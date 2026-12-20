@@ -1,7 +1,6 @@
 //! Type-erased state access and callback bridge for [`EditableGrid`](super::super::EditableGrid),
 //! keeping [`super`] non-generic over application state `S`.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -17,72 +16,127 @@ use super::super::{CellCoord, EditableGridStyle, GridCellEdit, GridColumn, GridC
 use crate::containers::table::{Cell, SortDir};
 use crate::{Kit, TextInput};
 
-#[derive(Clone, Copy)]
-pub(super) enum StateView<'a> {
-    Erased(StateRef<'a>),
-    Direct(&'a dyn Any),
+/// Stack-borrowed mutable grid handle shared between type-erased [`StateAccess`] handlers and
+/// typed [`TextInput`] inline callbacks without `dyn Any` downcasts.
+pub(super) trait MutGrid {
+    fn vis_cols(&self) -> &[GridColumn];
+    fn len(&self) -> usize;
+    fn get(&self) -> &GridEditState;
+    fn get_mut(&mut self) -> &mut GridEditState;
+    fn row_id_owned(&self, row: usize) -> String;
+    fn has_validate(&self) -> bool;
+    fn validate(&self, coord: CellCoord, col_id: &str, draft: &str) -> Option<String>;
+    fn commit_single(&mut self, edit: GridCellEdit, tx: &mut Tx);
 }
 
-impl<'a> StateView<'a> {
+const _: Option<&dyn MutGrid> = None;
+
+pub(super) struct ErasedMut<'a> {
+    ops: &'a dyn GridOps,
+    state: StateAccess<'a>,
+}
+
+impl<'a> ErasedMut<'a> {
     #[inline]
-    fn cast<S: 'static>(self) -> Option<&'a S> {
-        match self {
-            Self::Erased(s) => s.cast::<S>(),
-            Self::Direct(s) => s.downcast_ref::<S>(),
-        }
+    pub(super) fn new(ops: &'a dyn GridOps, state: StateAccess<'a>) -> Self {
+        Self { ops, state }
     }
 }
 
-pub(super) enum StateMut<'a> {
-    Erased(StateAccess<'a>),
-    Direct(&'a mut dyn Any),
+impl MutGrid for ErasedMut<'_> {
+    fn vis_cols(&self) -> &[GridColumn] {
+        self.ops.vis_cols()
+    }
+
+    fn len(&self) -> usize {
+        self.ops.len(self.state.as_state_ref())
+    }
+
+    fn get(&self) -> &GridEditState {
+        self.ops.get(self.state.as_state_ref())
+    }
+
+    fn get_mut(&mut self) -> &mut GridEditState {
+        self.ops.get_mut(self.state.reborrow())
+    }
+
+    fn row_id_owned(&self, row: usize) -> String {
+        self.ops.row_id_owned(self.state.as_state_ref(), row)
+    }
+
+    fn has_validate(&self) -> bool {
+        self.ops.has_validate()
+    }
+
+    fn validate(&self, coord: CellCoord, col_id: &str, draft: &str) -> Option<String> {
+        self.ops.validate(self.state.as_state_ref(), coord, col_id, draft)
+    }
+
+    fn commit_single(&mut self, edit: GridCellEdit, tx: &mut Tx) {
+        self.ops.commit_single(self.state.reborrow(), edit, tx);
+    }
 }
 
-impl<'a> StateMut<'a> {
-    #[inline]
-    fn cast<S: 'static>(self) -> Option<&'a mut S> {
-        match self {
-            Self::Erased(s) => s.cast::<S>(),
-            Self::Direct(s) => s.downcast_mut::<S>(),
-        }
+struct DirectMut<'a, S> {
+    grid: &'a TypedGrid<S>,
+    state: &'a mut S,
+}
+
+impl<S> MutGrid for DirectMut<'_, S> {
+    fn vis_cols(&self) -> &[GridColumn] {
+        &self.grid.vis_cols
     }
 
-    #[inline]
-    pub(super) fn reborrow(&mut self) -> StateMut<'_> {
-        match self {
-            Self::Erased(s) => StateMut::Erased(s.reborrow()),
-            Self::Direct(s) => StateMut::Direct(&mut **s),
-        }
+    fn len(&self) -> usize {
+        (self.grid.len)(self.state)
     }
 
-    #[inline]
-    pub(super) fn as_view(&self) -> StateView<'_> {
-        match self {
-            Self::Erased(s) => StateView::Erased(s.as_state_ref()),
-            Self::Direct(s) => StateView::Direct(&**s),
-        }
+    fn get(&self) -> &GridEditState {
+        (self.grid.get)(self.state)
+    }
+
+    fn get_mut(&mut self) -> &mut GridEditState {
+        (self.grid.get_mut)(self.state)
+    }
+
+    fn row_id_owned(&self, row: usize) -> String {
+        (self.grid.row_id)(self.state, row).into_owned()
+    }
+
+    fn has_validate(&self) -> bool {
+        self.grid.validate.is_some()
+    }
+
+    fn validate(&self, coord: CellCoord, col_id: &str, draft: &str) -> Option<String> {
+        let f = self.grid.validate.as_ref()?;
+        f(self.state, coord, col_id, draft)
+    }
+
+    fn commit_single(&mut self, edit: GridCellEdit, tx: &mut Tx) {
+        dispatch_commit_single(self.state, edit, &self.grid.on_commit_cell, &self.grid.on_commit_batch, tx);
     }
 }
 
 pub(super) trait GridOps: 'static {
     fn vis_cols(&self) -> &[GridColumn];
-    fn get<'a>(&self, s: StateView<'a>) -> Option<&'a GridEditState>;
-    fn get_mut<'a>(&self, s: StateMut<'a>) -> Option<&'a mut GridEditState>;
-    fn len(&self, s: StateView<'_>) -> usize;
-    fn row_id_owned(&self, s: StateView<'_>, row: usize) -> String;
-    fn is_editable(&self, s: StateView<'_>, coord: CellCoord, col_id: &str) -> bool;
-    fn cell_text(&self, s: StateView<'_>, row: usize, col_id: &str) -> String;
-    fn cell_display(&self, s: StateView<'_>, row: usize, col_id: &str) -> Cell;
-    fn cell_editor(&self, s: StateView<'_>, coord: CellCoord, col_id: &str, editor: &TextEdit, kit: &Kit)
+    /// Fallible state-type check reserved for deferred callbacks such as `Tx::read_clipboard`.
+    fn matches_state(&self, s: StateRef<'_>) -> bool;
+    fn get<'a>(&self, s: StateRef<'a>) -> &'a GridEditState;
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut GridEditState;
+    fn len(&self, s: StateRef<'_>) -> usize;
+    fn row_id_owned(&self, s: StateRef<'_>, row: usize) -> String;
+    fn is_editable(&self, s: StateRef<'_>, coord: CellCoord, col_id: &str) -> bool;
+    fn cell_text(&self, s: StateRef<'_>, row: usize, col_id: &str) -> String;
+    fn cell_display(&self, s: StateRef<'_>, row: usize, col_id: &str) -> Cell;
+    fn cell_editor(&self, s: StateRef<'_>, coord: CellCoord, col_id: &str, editor: &TextEdit, kit: &Kit)
     -> Option<El>;
     fn has_validate(&self) -> bool;
-    fn validate(&self, s: StateView<'_>, coord: CellCoord, col_id: &str, draft: &str) -> Option<String>;
-    fn commit_single(&self, s: StateMut<'_>, edit: GridCellEdit, tx: &mut Tx);
-    fn commit_batch(&self, s: StateMut<'_>, edits: Vec<GridCellEdit>, kind: GridCommitKind, tx: &mut Tx);
-    fn on_sort(&self, s: StateMut<'_>, col_id: &str, next: Option<SortDir>, tx: &mut Tx);
-    fn on_select(&self, s: StateMut<'_>, coord: CellCoord, tx: &mut Tx);
-    fn wire_inline_input(&self, ops: &Rc<dyn GridOps>, input: TextInput, coord: CellCoord, col_id: String)
-    -> TextInput;
+    fn validate(&self, s: StateRef<'_>, coord: CellCoord, col_id: &str, draft: &str) -> Option<String>;
+    fn commit_single(&self, s: StateAccess<'_>, edit: GridCellEdit, tx: &mut Tx);
+    fn commit_batch(&self, s: StateAccess<'_>, edits: Vec<GridCellEdit>, kind: GridCommitKind, tx: &mut Tx);
+    fn on_sort(&self, s: StateAccess<'_>, col_id: &str, next: Option<SortDir>, tx: &mut Tx);
+    fn on_select(&self, s: StateAccess<'_>, coord: CellCoord, tx: &mut Tx);
+    fn wire_inline_input(&self, input: TextInput, coord: CellCoord, col_id: String) -> TextInput;
 }
 
 const _: Option<&dyn GridOps> = None;
@@ -123,40 +177,64 @@ struct TypedGrid<S> {
     on_select: Option<SelectFn<S>>,
 }
 
+impl<S> Clone for TypedGrid<S> {
+    fn clone(&self) -> Self {
+        Self {
+            vis_cols: Rc::clone(&self.vis_cols),
+            get: Rc::clone(&self.get),
+            get_mut: Rc::clone(&self.get_mut),
+            len: Rc::clone(&self.len),
+            row_id: Rc::clone(&self.row_id),
+            cell_text: self.cell_text.clone(),
+            cell_render: self.cell_render.clone(),
+            cell_editor: self.cell_editor.clone(),
+            editable: self.editable.clone(),
+            validate: self.validate.clone(),
+            on_commit_cell: self.on_commit_cell.clone(),
+            on_commit_batch: self.on_commit_batch.clone(),
+            on_sort: self.on_sort.clone(),
+            on_select: self.on_select.clone(),
+        }
+    }
+}
+
 impl<S: 'static> GridOps for TypedGrid<S> {
     fn vis_cols(&self) -> &[GridColumn] {
         &self.vis_cols
     }
 
-    fn get<'a>(&self, s: StateView<'a>) -> Option<&'a GridEditState> {
-        Some((self.get)(s.cast::<S>()?))
+    fn matches_state(&self, s: StateRef<'_>) -> bool {
+        s.cast::<S>().is_some()
     }
 
-    fn get_mut<'a>(&self, s: StateMut<'a>) -> Option<&'a mut GridEditState> {
-        Some((self.get_mut)(s.cast::<S>()?))
+    fn get<'a>(&self, s: StateRef<'a>) -> &'a GridEditState {
+        (self.get)(s.downcast::<S>())
     }
 
-    fn len(&self, s: StateView<'_>) -> usize {
-        s.cast::<S>().map_or(0, |st| (self.len)(st))
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut GridEditState {
+        (self.get_mut)(s.downcast::<S>())
     }
 
-    fn row_id_owned(&self, s: StateView<'_>, row: usize) -> String {
-        s.cast::<S>().map_or_else(String::new, |st| (self.row_id)(st, row).into_owned())
+    fn len(&self, s: StateRef<'_>) -> usize {
+        (self.len)(s.downcast::<S>())
     }
 
-    fn is_editable(&self, s: StateView<'_>, coord: CellCoord, col_id: &str) -> bool {
-        s.cast::<S>().is_some_and(|st| self.editable.as_ref().is_none_or(|f| f(st, coord, col_id)))
+    fn row_id_owned(&self, s: StateRef<'_>, row: usize) -> String {
+        (self.row_id)(s.downcast::<S>(), row).into_owned()
     }
 
-    fn cell_text(&self, s: StateView<'_>, row: usize, col_id: &str) -> String {
-        s.cast::<S>()
-            .map_or_else(String::new, |st| self.cell_text.as_ref().map_or_else(String::new, |f| f(st, row, col_id)))
+    fn is_editable(&self, s: StateRef<'_>, coord: CellCoord, col_id: &str) -> bool {
+        let st = s.downcast::<S>();
+        self.editable.as_ref().is_none_or(|f| f(st, coord, col_id))
     }
 
-    fn cell_display(&self, s: StateView<'_>, row: usize, col_id: &str) -> Cell {
-        let Some(st) = s.cast::<S>() else {
-            return Cell::text(String::new());
-        };
+    fn cell_text(&self, s: StateRef<'_>, row: usize, col_id: &str) -> String {
+        let st = s.downcast::<S>();
+        self.cell_text.as_ref().map_or_else(String::new, |f| f(st, row, col_id))
+    }
+
+    fn cell_display(&self, s: StateRef<'_>, row: usize, col_id: &str) -> Cell {
+        let st = s.downcast::<S>();
         match &self.cell_render {
             Some(f) => f(st, row, col_id),
             None => Cell::text(self.cell_text.as_ref().map_or_else(String::new, |f| f(st, row, col_id))),
@@ -165,13 +243,13 @@ impl<S: 'static> GridOps for TypedGrid<S> {
 
     fn cell_editor(
         &self,
-        s: StateView<'_>,
+        s: StateRef<'_>,
         coord: CellCoord,
         col_id: &str,
         editor: &TextEdit,
         kit: &Kit,
     ) -> Option<El> {
-        let st = s.cast::<S>()?;
+        let st = s.downcast::<S>();
         self.cell_editor.as_ref().and_then(|f| f(st, coord, col_id, editor, kit))
     }
 
@@ -179,58 +257,48 @@ impl<S: 'static> GridOps for TypedGrid<S> {
         self.validate.is_some()
     }
 
-    fn validate(&self, s: StateView<'_>, coord: CellCoord, col_id: &str, draft: &str) -> Option<String> {
-        let st = s.cast::<S>()?;
+    fn validate(&self, s: StateRef<'_>, coord: CellCoord, col_id: &str, draft: &str) -> Option<String> {
+        let st = s.downcast::<S>();
         let f = self.validate.as_ref()?;
         f(st, coord, col_id, draft)
     }
 
-    fn commit_single(&self, s: StateMut<'_>, edit: GridCellEdit, tx: &mut Tx) {
-        if let Some(st) = s.cast::<S>() {
-            dispatch_commit_single(st, edit, &self.on_commit_cell, &self.on_commit_batch, tx);
-        }
+    fn commit_single(&self, s: StateAccess<'_>, edit: GridCellEdit, tx: &mut Tx) {
+        dispatch_commit_single(s.downcast::<S>(), edit, &self.on_commit_cell, &self.on_commit_batch, tx);
     }
 
-    fn commit_batch(&self, s: StateMut<'_>, edits: Vec<GridCellEdit>, kind: GridCommitKind, tx: &mut Tx) {
-        if let Some(st) = s.cast::<S>() {
-            dispatch_commit_batch(st, edits, kind, &self.on_commit_cell, &self.on_commit_batch, tx);
-        }
+    fn commit_batch(&self, s: StateAccess<'_>, edits: Vec<GridCellEdit>, kind: GridCommitKind, tx: &mut Tx) {
+        dispatch_commit_batch(s.downcast::<S>(), edits, kind, &self.on_commit_cell, &self.on_commit_batch, tx);
     }
 
-    fn on_sort(&self, s: StateMut<'_>, col_id: &str, next: Option<SortDir>, tx: &mut Tx) {
-        if let Some(st) = s.cast::<S>()
-            && let Some(cb) = &self.on_sort
-        {
+    fn on_sort(&self, s: StateAccess<'_>, col_id: &str, next: Option<SortDir>, tx: &mut Tx) {
+        let st = s.downcast::<S>();
+        if let Some(cb) = &self.on_sort {
             cb(st, col_id, next, tx);
         }
     }
 
-    fn on_select(&self, s: StateMut<'_>, coord: CellCoord, tx: &mut Tx) {
-        if let Some(st) = s.cast::<S>()
-            && let Some(cb) = &self.on_select
-        {
+    fn on_select(&self, s: StateAccess<'_>, coord: CellCoord, tx: &mut Tx) {
+        let st = s.downcast::<S>();
+        if let Some(cb) = &self.on_select {
             cb(st, coord, tx);
         }
     }
 
-    fn wire_inline_input(
-        &self,
-        ops: &Rc<dyn GridOps>,
-        mut input: TextInput,
-        coord: CellCoord,
-        col_id: String,
-    ) -> TextInput {
+    fn wire_inline_input(&self, mut input: TextInput, coord: CellCoord, col_id: String) -> TextInput {
         let get_mut_edit = Rc::clone(&self.get_mut);
         input = input.on_edit(move |s: &mut S| get_mut_edit(s).editor_mut());
         if self.validate.is_some() {
-            let ops_chg = Rc::clone(ops);
+            let grid_chg = self.clone();
             input = input.on_change(move |s: &mut S, _| {
-                super::validate_inline_change(ops_chg.as_ref(), StateMut::Direct(s), coord, &col_id);
+                let mut bound = DirectMut { grid: &grid_chg, state: s };
+                super::validate_inline_change(&mut bound, coord, &col_id);
             });
         }
-        let ops_blur = Rc::clone(ops);
+        let grid_blur = self.clone();
         input.on_blur(move |s: &mut S, tx: &mut Tx| {
-            super::commit_on_editor_leave(ops_blur.as_ref(), StateMut::Direct(s), coord, tx);
+            let mut bound = DirectMut { grid: &grid_blur, state: s };
+            super::commit_on_editor_leave(&mut bound, coord, tx);
         })
     }
 }

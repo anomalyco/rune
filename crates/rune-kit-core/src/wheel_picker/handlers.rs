@@ -36,15 +36,57 @@ pub(crate) fn wire_adjacent_column_focus(keys: &[String], col_idx: usize) -> Hor
     })
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct SharedItems(Rc<[WheelOption<()>]>);
+/// Type-erased read-only view of a [`WheelOption`] slice so non-generic rendering, handlers, and
+/// typeahead inspect labels and disabled flags without cloning them per build.
+pub(crate) trait OptionSlice {
+    fn len(&self) -> usize;
+    fn label(&self, idx: usize) -> &str;
+    fn disabled(&self, idx: usize) -> bool;
+}
+
+const _: Option<&dyn OptionSlice> = None;
+
+impl<T> OptionSlice for &[WheelOption<T>] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[WheelOption<T>]>::len(self)
+    }
+
+    #[inline]
+    fn label(&self, idx: usize) -> &str {
+        self[idx].label.as_str()
+    }
+
+    #[inline]
+    fn disabled(&self, idx: usize) -> bool {
+        self[idx].disabled
+    }
+}
+
+impl<T> OptionSlice for Rc<[WheelOption<T>]> {
+    #[inline]
+    fn len(&self) -> usize {
+        <[WheelOption<T>]>::len(self)
+    }
+
+    #[inline]
+    fn label(&self, idx: usize) -> &str {
+        self[idx].label.as_str()
+    }
+
+    #[inline]
+    fn disabled(&self, idx: usize) -> bool {
+        self[idx].disabled
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedItems(Rc<dyn OptionSlice>);
 
 impl SharedItems {
-    pub(crate) fn from_options<T>(items: &[WheelOption<T>]) -> Self {
-        if items.is_empty() {
-            return Self::default();
-        }
-        Self(items.iter().map(|o| WheelOption { value: (), label: o.label.clone(), disabled: o.disabled }).collect())
+    #[inline]
+    pub(crate) fn from_rc<T: 'static>(items: Rc<[WheelOption<T>]>) -> Self {
+        Self(Rc::new(items))
     }
 
     #[inline]
@@ -53,13 +95,13 @@ impl SharedItems {
     }
 
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[WheelOption<()>] {
-        &self.0
+    pub(crate) fn as_slice(&self) -> &dyn OptionSlice {
+        self.0.as_ref()
     }
 
     #[inline]
     pub(crate) fn is_disabled(&self, idx: usize) -> bool {
-        self.0.get(idx).is_none_or(|o| o.disabled)
+        idx >= self.0.len() || self.0.disabled(idx)
     }
 }
 
