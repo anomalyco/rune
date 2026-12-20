@@ -14,7 +14,8 @@ Default steps:
   1. scripts/file-size.sh (includes scripts/folder-shape.sh)
   2. Public-repo hygiene scan on staged + unstaged diff (git diff HEAD)
   3. scripts/check-android-tls.mjs (--self-test + scan, when node is installed)
-  4. cargo clippy --lib --bins (default workspace members; includes full cargo check)
+  4. scripts/check-doc-links.mjs (--self-test + scan, when node is installed)
+  5. cargo clippy --lib --bins (default workspace members; includes full cargo check)
 
 Options:
   --wasm        Also run cargo check-wasm and cargo check-webgl (warnings warn)
@@ -132,9 +133,19 @@ check_android_tls() {
   node scripts/check-android-tls.mjs
 }
 
+check_doc_links() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "node not found; skipping scripts/check-doc-links.mjs" >&2
+    return 0
+  fi
+  node scripts/check-doc-links.mjs --self-test
+  node scripts/check-doc-links.mjs
+}
+
 run_step "file-size" bash scripts/file-size.sh
 run_step "public-repo hygiene" check_hygiene
 run_step "android-tls" check_android_tls
+run_step "doc-links" check_doc_links
 
 if [ "$run_all" -eq 1 ]; then
   run_step "cargo lint-all" cargo lint-all
