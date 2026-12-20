@@ -168,9 +168,19 @@ impl LayoutStyle {
         self.extra.as_deref().and_then(ColdStyle::grid)
     }
 
+    #[inline]
+    pub(super) fn modify_bm(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+        let mut f = Some(f);
+        self.modify_bm_dyn(&mut |bm| {
+            if let Some(func) = f.take() {
+                func(bm);
+            }
+        });
+    }
+
     #[cold]
     #[inline(never)]
-    pub(super) fn modify_bm(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+    fn modify_bm_dyn(&mut self, f: &mut dyn FnMut(&mut BoxModelStyle)) {
         if self.extra.is_none() {
             let mut bm = BoxModelStyle::from_inline(self);
             f(&mut bm);
@@ -213,9 +223,19 @@ impl LayoutStyle {
         }
     }
 
+    #[inline]
+    pub(super) fn modify_grid(&mut self, f: impl FnOnce(&mut GridStyle)) {
+        let mut f = Some(f);
+        self.modify_grid_dyn(&mut |g| {
+            if let Some(func) = f.take() {
+                func(g);
+            }
+        });
+    }
+
     #[cold]
     #[inline(never)]
-    pub(super) fn modify_grid(&mut self, f: impl FnOnce(&mut GridStyle)) {
+    fn modify_grid_dyn(&mut self, f: &mut dyn FnMut(&mut GridStyle)) {
         let snap = self.copy_hot();
         let rc = self.extra.get_or_insert_with(|| {
             Rc::new(ColdStyle::Grid(Box::new((

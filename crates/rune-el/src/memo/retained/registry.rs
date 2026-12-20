@@ -625,13 +625,18 @@ impl RetainedRegistry {
         env_stamp: EnvStamp,
     ) {
         if !retained_region_used() { return; }
-        self.commit_staged_cold(node_flags, wake, env_stamp);
+        let mut node_flags = Some(node_flags);
+        self.commit_staged_cold(
+            &mut || if let Some(func) = node_flags.take() { func() } else { RetainedNodeFlags::default() },
+            wake,
+            env_stamp,
+        );
     }
 
     #[cold] #[inline(never)]
     fn commit_staged_cold(
         &mut self,
-        node_flags: impl FnOnce() -> RetainedNodeFlags,
+        node_flags: &mut dyn FnMut() -> RetainedNodeFlags,
         wake: &Arc<crate::live::Wake>,
         env_stamp: EnvStamp,
     ) {
@@ -696,8 +701,9 @@ impl RetainedRegistry {
         #[cfg(debug_assertions)] updated_snapshots: Vec<(u64, Vec<String>)>,
     ) {
         if !retained_region_used() { return; }
+        let mut node_flags = Some(node_flags);
         self.commit_splice_cold(
-            node_flags,
+            &mut || if let Some(func) = node_flags.take() { func() } else { RetainedNodeFlags::default() },
             env_stamp,
             updated_region_reads,
             #[cfg(debug_assertions)]
@@ -708,7 +714,7 @@ impl RetainedRegistry {
     #[cold] #[inline(never)]
     fn commit_splice_cold(
         &mut self,
-        node_flags: impl FnOnce() -> RetainedNodeFlags,
+        node_flags: &mut dyn FnMut() -> RetainedNodeFlags,
         env_stamp: EnvStamp,
         updated_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
         #[cfg(debug_assertions)] updated_snapshots: Vec<(u64, Vec<String>)>,

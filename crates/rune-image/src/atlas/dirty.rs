@@ -567,6 +567,7 @@ impl ImageAtlas {
     ///   visible uploads or oversized tiles never starve deferred work.
     /// - Returns `true` when excess non-visible writes were deferred to the next frame.
     #[doc(hidden)]
+    #[inline]
     pub fn drain_page_uploads_budgeted(
         &mut self,
         index: usize,
@@ -574,6 +575,24 @@ impl ImageAtlas {
         budget_remaining: &mut usize,
         deferred_uploaded_any: &mut bool,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
+    ) -> bool {
+        self.drain_page_uploads_budgeted_dyn(
+            index,
+            force_full,
+            budget_remaining,
+            deferred_uploaded_any,
+            &mut upload,
+        )
+    }
+
+    #[inline(never)]
+    fn drain_page_uploads_budgeted_dyn(
+        &mut self,
+        index: usize,
+        force_full: bool,
+        budget_remaining: &mut usize,
+        deferred_uploaded_any: &mut bool,
+        upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
     ) -> bool {
         if force_full || !self.page_can_budget_incremental(index) {
             self.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {

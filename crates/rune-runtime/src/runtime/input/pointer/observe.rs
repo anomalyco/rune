@@ -291,28 +291,39 @@ impl RuntimeCore {
         if self.host.pointer_obs.is_none() {
             return f(self);
         }
-        self.observe_pointer_down_slow(x, y, primary, touch_id, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.observe_pointer_down_slow(x, y, primary, touch_id, &mut |rt| {
+            if let Some(func) = f.take() {
+                out = Some(func(rt));
+            }
+        });
+        let Some(out) = out else {
+            unreachable!("observe_pointer_down_slow invokes closure once");
+        };
+        out
     }
 
     #[cold]
     #[inline(never)]
-    fn observe_pointer_down_slow<R>(
+    fn observe_pointer_down_slow(
         &mut self,
         x: f32,
         y: f32,
         primary: bool,
         touch_id: Option<u64>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+        f: &mut dyn FnMut(&mut Self),
+    ) {
         let Some(mut obs) = self.host.pointer_obs.take() else {
-            return f(self);
+            f(self);
+            return;
         };
         let pre_hit = self.top_hit(x, y);
         let q_start = self.frame.queue.len();
         let prev_sel = self.selection_obs_active();
         let prev_arena = self.pointer.gesture_arena.has_mouse_contact();
         let was_touch_active = touch_id.is_some() && self.pointer.touching();
-        let out = f(self);
+        f(self);
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
         let held_idx = if primary {
             self.pointer
@@ -359,7 +370,6 @@ impl RuntimeCore {
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
-        out
     }
 
     #[inline]
@@ -377,23 +387,34 @@ impl RuntimeCore {
         if self.host.pointer_obs.is_none() {
             return f(self);
         }
-        self.observe_pointer_up_slow(x, y, primary, touch_id, cancelled, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.observe_pointer_up_slow(x, y, primary, touch_id, cancelled, &mut |rt| {
+            if let Some(func) = f.take() {
+                out = Some(func(rt));
+            }
+        });
+        let Some(out) = out else {
+            unreachable!("observe_pointer_up_slow invokes closure once");
+        };
+        out
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn observe_pointer_up_slow<R>(
+    fn observe_pointer_up_slow(
         &mut self,
         x: f32,
         y: f32,
         primary: bool,
         touch_id: Option<u64>,
         cancelled: bool,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+        f: &mut dyn FnMut(&mut Self),
+    ) {
         let Some(mut obs) = self.host.pointer_obs.take() else {
-            return f(self);
+            f(self);
+            return;
         };
         let pre_hit = self.top_hit(x, y);
         let q_start = self.frame.queue.len();
@@ -410,7 +431,7 @@ impl RuntimeCore {
                 h.button == crate::PointerButton::Primary,
             )
         });
-        let out = f(self);
+        f(self);
         let (mut handled, queued_click, action_target) = self.classify_queued_actions(q_start);
         if was_pan || was_scroll_drag || was_selected_by_drag || was_autoscroll {
             handled = merge_handled(handled, PointerHandled::BuiltIn);
@@ -465,7 +486,6 @@ impl RuntimeCore {
         if let Some(click) = click_event {
             emit_hook(&hook, &click);
         }
-        out
     }
 
     #[inline]
@@ -474,23 +494,29 @@ impl RuntimeCore {
         if self.host.pointer_obs.is_none() {
             return f(self);
         }
-        self.observe_pointer_move_slow(x, y, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.observe_pointer_move_slow(x, y, &mut |rt| {
+            if let Some(func) = f.take() {
+                out = Some(func(rt));
+            }
+        });
+        let Some(out) = out else {
+            unreachable!("observe_pointer_move_slow invokes closure once");
+        };
+        out
     }
 
     #[cold]
     #[inline(never)]
-    fn observe_pointer_move_slow<R>(
-        &mut self,
-        x: f32,
-        y: f32,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn observe_pointer_move_slow(&mut self, x: f32, y: f32, f: &mut dyn FnMut(&mut Self)) {
         let Some(obs) = self.host.pointer_obs.take() else {
-            return f(self);
+            f(self);
+            return;
         };
         let q_start = self.frame.queue.len();
         let prev_sel = self.selection_obs_active();
-        let out = f(self);
+        f(self);
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
         if self.pointer.scroll_drag.is_active()
             || self.pointer.autoscroll_active()
@@ -504,7 +530,6 @@ impl RuntimeCore {
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
-        out
     }
 
     #[inline]
@@ -518,25 +543,31 @@ impl RuntimeCore {
         if self.host.pointer_obs.is_none() {
             return f(self);
         }
-        self.observe_pointer_touch_move_slow(x, y, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.observe_pointer_touch_move_slow(x, y, &mut |rt| {
+            if let Some(func) = f.take() {
+                out = Some(func(rt));
+            }
+        });
+        let Some(out) = out else {
+            unreachable!("observe_pointer_touch_move_slow invokes closure once");
+        };
+        out
     }
 
     #[cold]
     #[inline(never)]
-    fn observe_pointer_touch_move_slow<R>(
-        &mut self,
-        x: f32,
-        y: f32,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn observe_pointer_touch_move_slow(&mut self, x: f32, y: f32, f: &mut dyn FnMut(&mut Self)) {
         let Some(mut obs) = self.host.pointer_obs.take() else {
-            return f(self);
+            f(self);
+            return;
         };
         let q_start = self.frame.queue.len();
         let scroll_fp = self.scroll_fingerprint();
         let was_pan = self.touch_pan_active();
         let prev_sel = self.selection_obs_active();
-        let out = f(self);
+        f(self);
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
         let panned = was_pan || self.touch_pan_active() || self.scroll_fingerprint() != scroll_fp;
         let kind = if panned {
@@ -556,7 +587,6 @@ impl RuntimeCore {
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
-        out
     }
 
     #[inline]
@@ -570,23 +600,29 @@ impl RuntimeCore {
         if self.host.pointer_obs.is_none() {
             return f(self);
         }
-        self.observe_pointer_scroll_slow(x, y, f)
+        let mut f = Some(f);
+        let mut out = None;
+        self.observe_pointer_scroll_slow(x, y, &mut |rt| {
+            if let Some(func) = f.take() {
+                out = Some(func(rt));
+            }
+        });
+        let Some(out) = out else {
+            unreachable!("observe_pointer_scroll_slow invokes closure once");
+        };
+        out
     }
 
     #[cold]
     #[inline(never)]
-    fn observe_pointer_scroll_slow<R>(
-        &mut self,
-        x: f32,
-        y: f32,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn observe_pointer_scroll_slow(&mut self, x: f32, y: f32, f: &mut dyn FnMut(&mut Self)) {
         let Some(mut obs) = self.host.pointer_obs.take() else {
-            return f(self);
+            f(self);
+            return;
         };
         let q_start = self.frame.queue.len();
         let scroll_fp = self.scroll_fingerprint();
-        let out = f(self);
+        f(self);
         let deferred_wheel = self.frame.queue.iter().skip(q_start).any(|a| {
             matches!(
                 a,
@@ -596,7 +632,7 @@ impl RuntimeCore {
         });
         if deferred_wheel {
             self.host.pointer_obs = Some(obs);
-            return out;
+            return;
         }
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
         if self.scroll_fingerprint() != scroll_fp {
@@ -610,6 +646,5 @@ impl RuntimeCore {
         let hook = Rc::clone(&obs.hook);
         self.host.pointer_obs = Some(obs);
         emit_hook(&hook, &event);
-        out
     }
 }
