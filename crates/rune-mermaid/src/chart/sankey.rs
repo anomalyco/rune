@@ -117,6 +117,7 @@ fn build_out_links(s: &Sankey) -> Csr<(usize, f32)> {
 }
 
 /// Each node's column: its longest path from a source, with sinks pushed to the last column.
+#[cfg(test)]
 pub(crate) fn columns(s: &Sankey) -> Vec<usize> {
     let out = build_out_links(s);
     columns_with_out(s, &out)
