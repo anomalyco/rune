@@ -86,6 +86,52 @@ impl AnimationStore {
         id
     }
 
+    /// Pulses a property toward `active` with `enter`, then schedules `rest` with `leave`.
+    ///
+    /// Due delayed segments are applied first; any still-future pending segments (such as a prior
+    /// pulse's delayed return to `rest`) are cancelled before `enter` runs, so re-pulsing while
+    /// already moving toward or holding `active` preserves the in-flight `enter` trajectory
+    /// instead of restarting it.
+    pub fn pulse<T: Animatable>(
+        &mut self,
+        node: NodeId,
+        prop: Prop<T>,
+        active: T,
+        enter: impl Into<Anim>,
+        rest: T,
+        leave: impl Into<Anim>,
+    ) -> TrackId {
+        self.cancel_pending_for(node, prop);
+        self.animate(node, prop, active, enter);
+        self.animate(node, prop, rest, leave)
+    }
+
+    /// Flushes due delayed segments on `(node, prop)`, then cancels remaining future pending
+    /// segments while preserving running trajectories and scene-owned status.
+    pub(crate) fn cancel_pending_for<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>) {
+        if self.index.is_empty() {
+            return;
+        }
+        let Some(&t) = self.index.get(&(node.0, prop.id.0)) else {
+            return;
+        };
+        let t = t as usize;
+        self.check_lanes(t, T::LANES);
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+        let l0 = self.t_lane0[t] as usize;
+        if !(l0..l0 + self.t_n[t] as usize).any(|l| self.l_pending[l] != NONE) {
+            return;
+        }
+        self.cancel_track_pending(t);
+        self.take_token(t, false);
+        self.t_meta[t].epoch = self.t_meta[t].epoch.wrapping_add(1);
+        self.recompute(t);
+        self.t_meta[t].logical_at = self.t_settle_at[t].max(now);
+    }
+
     /// [`animate`](Self::animate), and whether it changed anything (an unchanged target doesn't).
     pub(crate) fn animate_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, target: T, anim: Anim) -> (TrackId, bool) {
         if self.index.is_empty() {
