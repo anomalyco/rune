@@ -26,24 +26,22 @@ const RECYCLE_MIN_EST_BYTES: usize = 5120;
 /// Bound on tracked oversized `Keep::Owned` retained capacities so standalone owned drops never grow unbounded.
 const OWNED_CAPS_MAX: usize = 512;
 
-fn select_slot_index<T>(slots: &VecDeque<(T, usize)>, want: usize) -> Option<usize> {
-    if slots.is_empty() {
-        return None;
-    }
+#[derive(Clone, Copy)]
+enum PoolSlots<'a> { Broken(&'a VecDeque<(Rc<BrokenParagraph>, usize)>), Shaped(&'a VecDeque<(Arc<ShapedParagraph>, usize)>) }
+
+#[inline(never)]
+fn select_slot_index(slots: PoolSlots<'_>, want: usize) -> Option<usize> {
+    let len = match slots { PoolSlots::Broken(s) => s.len(), PoolSlots::Shaped(s) => s.len() };
+    if len == 0 { return None; }
     let max_cap = want.max(RECYCLE_MIN_EST_BYTES).saturating_mul(4);
-    slots
-        .iter()
-        .enumerate()
-        .filter(|&(_, (_, c))| *c <= max_cap && *c >= want)
-        .min_by_key(|&(_, (_, c))| *c)
-        .or_else(|| {
-            slots
-                .iter()
-                .enumerate()
-                .filter(|&(_, (_, c))| *c <= max_cap)
-                .max_by_key(|&(_, (_, c))| *c)
-        })
-        .map(|(i, _)| i)
+    let (mut best_ge, mut best_lt): (Option<(usize, usize)>, Option<(usize, usize)>) = (None, None);
+    for i in 0..len {
+        let c = match slots { PoolSlots::Broken(s) => s[i].1, PoolSlots::Shaped(s) => s[i].1 };
+        if c > max_cap { continue; }
+        if c >= want { if best_ge.is_none_or(|(_, bc)| c < bc) { best_ge = Some((i, c)); } }
+        else if best_lt.is_none_or(|(_, bc)| c >= bc) { best_lt = Some((i, c)); }
+    }
+    best_ge.or(best_lt).map(|(i, _)| i)
 }
 
 /// Byte-bounded scratch pool of single-owner `BrokenParagraph` and `ShapedParagraph` backing
@@ -243,7 +241,7 @@ impl BrokenParagraphPool {
     /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers,
     /// returning `(rc, retained_capacity_bytes)`.
     pub(super) fn take(&mut self, want: usize) -> Option<(Rc<BrokenParagraph>, usize)> {
-        let idx = select_slot_index(&self.slots, want)?;
+        let idx = select_slot_index(PoolSlots::Broken(&self.slots), want)?;
         let (rc, cap) = self.slots.swap_remove_front(idx)?;
         self.bytes = self.bytes.saturating_sub(cap);
         self.gauge.set(self.bytes);
@@ -253,7 +251,7 @@ impl BrokenParagraphPool {
     /// Takes a pooled `Arc<ShapedParagraph>` whose retained capacity estimate fits within
     /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers.
     pub(super) fn take_shaped(&mut self, want: usize) -> Option<Arc<ShapedParagraph>> {
-        let idx = select_slot_index(&self.shaped_slots, want)?;
+        let idx = select_slot_index(PoolSlots::Shaped(&self.shaped_slots), want)?;
         let (shaped, cap) = self.shaped_slots.swap_remove_front(idx)?;
         self.bytes = self.bytes.saturating_sub(cap);
         self.gauge.set(self.bytes);
@@ -461,7 +459,11 @@ impl Cache<Rc<BrokenParagraph>> {
 
     /// Like [`Self::retain`], transferring Stage-1 byte ownership to surviving sibling widths
     /// sharing the same `Arc<ShapedParagraph>`.
-    pub(super) fn retain_broken(&mut self, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
+    #[inline]
+    pub(super) fn retain_broken(&mut self, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_broken_inner(&mut f); }
+
+    #[inline(never)]
+    fn retain_broken_inner(&mut self, f: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
         let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
         let tracker = &self.tracker;
         let bytes = &mut self.bytes;
@@ -548,28 +550,29 @@ impl Cache<Rc<BrokenParagraph>> {
             }
     }
 
-    pub(super) fn retain_evicting(
-        &mut self,
-        shapes: &mut ShapeIndex,
-        recycle: bool,
-        keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
-    ) {
-        self.retain_evicting_with_ghost(shapes, recycle, false, keep);
-    }
+    #[inline]
+    pub(super) fn retain_evicting(&mut self, shapes: &mut ShapeIndex, recycle: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_evicting_dyn(shapes, recycle, false, &mut keep); }
 
-    pub(super) fn retain_evicting_with_ghost(
-        &mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool,
-        mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool,
-    ) {
-        self.evict_with_ghost_inner(shapes, recycle, record_ghost, |map, on_evict| {
+    #[inline]
+    pub(super) fn retain_evicting_with_ghost(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_evicting_dyn(shapes, recycle, record_ghost, &mut keep); }
+
+    #[inline(never)]
+    fn retain_evicting_dyn(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, keep: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
+        self.evict_with_ghost_dyn(shapes, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<BrokenParagraph>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
         });
     }
 
-    pub(super) fn evict_with_ghost_inner(
-        &mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool,
-        extract: impl FnOnce(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)),
-    ) -> bool {
+    #[inline]
+    pub(super) fn evict_with_ghost_inner(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, extract: impl FnOnce(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>))) -> bool {
+        let mut extract = Some(extract);
+        self.evict_with_ghost_dyn(shapes, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<BrokenParagraph>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>)| {
+            if let Some(f) = extract.take() { f(map, on_evict); }
+        })
+    }
+
+    #[inline(never)]
+    fn evict_with_ghost_dyn(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>))) -> bool {
         let mut evicted = false;
         let mut recorded_ghost = false;
         let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
@@ -582,7 +585,7 @@ impl Cache<Rc<BrokenParagraph>> {
         let pool = &mut self.recycle;
         let ghost = &mut self.ghost;
         let l1 = &mut self.l1;
-        let release = |mut tr: Option<&mut LayoutTracker>| {
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
             extract(map, &mut |k, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {
@@ -645,28 +648,29 @@ impl Cache<Rc<BrokenParagraph>> {
 }
 
 impl Cache<Rc<ParagraphLayout>> {
-    pub(super) fn retain_evicting(
-        &mut self,
-        layouts: &mut Cache<Rc<BrokenParagraph>>,
-        recycle: bool,
-        keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
-    ) {
-        self.retain_evicting_with_ghost(layouts, recycle, false, keep);
-    }
+    #[inline]
+    pub(super) fn retain_evicting(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) { self.retain_evicting_dyn(layouts, recycle, false, &mut keep); }
 
-    pub(super) fn retain_evicting_with_ghost(
-        &mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool,
-        mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
-    ) {
-        self.evict_with_ghost_inner(layouts, recycle, record_ghost, |map, on_evict| {
+    #[inline]
+    pub(super) fn retain_evicting_with_ghost(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) { self.retain_evicting_dyn(layouts, recycle, record_ghost, &mut keep); }
+
+    #[inline(never)]
+    fn retain_evicting_dyn(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, keep: &mut dyn FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool) {
+        self.evict_with_ghost_dyn(layouts, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<ParagraphLayout>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) { on_evict(k, e); }
         });
     }
 
-    pub(super) fn evict_with_ghost_inner(
-        &mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool,
-        extract: impl FnOnce(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)),
-    ) -> bool {
+    #[inline]
+    pub(super) fn evict_with_ghost_inner(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, extract: impl FnOnce(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>))) -> bool {
+        let mut extract = Some(extract);
+        self.evict_with_ghost_dyn(layouts, recycle, record_ghost, &mut |map: &mut KeyMap<Entry<Rc<ParagraphLayout>>>, on_evict: &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>)| {
+            if let Some(f) = extract.take() { f(map, on_evict); }
+        })
+    }
+
+    #[inline(never)]
+    fn evict_with_ghost_dyn(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>))) -> bool {
         let mut evicted = Vec::new();
         let mut to_retire = Vec::new();
         let mut recorded_ghost = false;
@@ -677,7 +681,7 @@ impl Cache<Rc<ParagraphLayout>> {
         let used_gen_bytes = &mut self.used_gen_bytes;
         let prob_bytes = &mut self.prob_bytes;
         let ghost = &mut self.ghost;
-        let release = |mut tr: Option<&mut LayoutTracker>| {
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
             extract(map, &mut |_, e| {
                 *bytes -= e.cost as u64;
                 if e.used == used_gen {

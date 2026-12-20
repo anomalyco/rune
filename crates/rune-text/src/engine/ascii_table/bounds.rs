@@ -90,12 +90,13 @@ impl Reachable {
         }
     }
 
-    pub(super) fn insert(
-        &mut self,
-        gid: GlyphId,
-        adv_of: &impl Fn(GlyphId) -> Option<u16>,
-        is_mark: &impl Fn(GlyphId) -> bool,
-    ) -> Option<usize> {
+    #[inline]
+    pub(super) fn insert(&mut self, gid: GlyphId, adv_of: &impl Fn(GlyphId) -> Option<u16>, is_mark: &impl Fn(GlyphId) -> bool) -> Option<usize> {
+        self.insert_dyn(gid, adv_of, is_mark)
+    }
+
+    #[inline(never)]
+    fn insert_dyn(&mut self, gid: GlyphId, adv_of: &dyn Fn(GlyphId) -> Option<u16>, is_mark: &dyn Fn(GlyphId) -> bool) -> Option<usize> {
         if let Some(&idx) = self.index_of.get(&gid) {
             return Some(idx);
         }
@@ -454,17 +455,17 @@ fn compute_gsub_masks(g: &RelaxGraph<'_, '_, '_>) -> (u128, u128) {
     (mut_mask, lig_mask)
 }
 
+#[derive(Clone, Copy)]
+struct GlyphQueries<'a> { adv_of: &'a dyn Fn(GlyphId) -> Option<u16>, is_mark: &'a dyn Fn(GlyphId) -> bool }
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn collect_gsub_closure(
-    gsub: &Gsub<'_>,
-    gsub_active: &[u16],
-    gsub_nested: &[u16],
-    adv_of: &impl Fn(GlyphId) -> Option<u16>,
-    is_mark: &impl Fn(GlyphId) -> bool,
-    reach: &mut Reachable,
-    single_edges: &mut Vec<(usize, usize)>,
-    lig_edges: &mut Vec<(Vec<usize>, usize)>,
-) -> Option<()> {
+#[inline]
+pub(super) fn collect_gsub_closure(gsub: &Gsub<'_>, gsub_active: &[u16], gsub_nested: &[u16], adv_of: &impl Fn(GlyphId) -> Option<u16>, is_mark: &impl Fn(GlyphId) -> bool, reach: &mut Reachable, single_edges: &mut Vec<(usize, usize)>, lig_edges: &mut Vec<(Vec<usize>, usize)>) -> Option<()> {
+    collect_gsub_closure_dyn(gsub, gsub_active, gsub_nested, GlyphQueries { adv_of, is_mark }, reach, single_edges, lig_edges)
+}
+
+#[inline(never)]
+fn collect_gsub_closure_dyn(gsub: &Gsub<'_>, gsub_active: &[u16], gsub_nested: &[u16], q: GlyphQueries<'_>, reach: &mut Reachable, single_edges: &mut Vec<(usize, usize)>, lig_edges: &mut Vec<(Vec<usize>, usize)>) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
     let mut all = Vec::with_capacity(gsub_active.len() + gsub_nested.len());
     all.extend_from_slice(gsub_active);
@@ -513,7 +514,7 @@ pub(super) fn collect_gsub_closure(
                 for idx in scan_start..prev_len {
                     let g = reach.glyphs[idx];
                     if let Some(next) = sub.apply(g).ok()? {
-                        let next_idx = reach.insert(next, adv_of, is_mark)?;
+                        let next_idx = reach.insert_dyn(next, q.adv_of, q.is_mark)?;
                         if next_idx != idx {
                             single_edges.push((idx, next_idx));
                         }
@@ -557,7 +558,7 @@ pub(super) fn collect_gsub_closure(
                         for c in trailing.iter() {
                             comps.push(reach.index_of[&c]);
                         }
-                        let lg_idx = reach.insert(lig.ligature_glyph(), adv_of, is_mark)?;
+                        let lg_idx = reach.insert_dyn(lig.ligature_glyph(), q.adv_of, q.is_mark)?;
                         lig_edges.push((comps, lg_idx));
                     }
                 }
@@ -576,13 +577,13 @@ pub(super) fn collect_gsub_closure(
     for li in forbid_lookups {
         let covered = match lookups.get(usize::from(li)).ok()?.subtables().ok()? {
             SubstitutionSubtables::Multiple(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             SubstitutionSubtables::Alternate(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             SubstitutionSubtables::Reverse(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             _ => return None,
         };
@@ -593,17 +594,11 @@ pub(super) fn collect_gsub_closure(
     Some(())
 }
 
-fn any_subtable_covers<'a, T>(
-    subs: impl Iterator<Item = Result<T, rune_font::FontError>>,
-    cov_of: impl Fn(&T) -> rune_font::audit::Coverage<'a>,
-    glyphs: &[GlyphId],
-) -> Option<bool> {
-    for sub in subs {
-        let sub = sub.ok()?;
-        let cov = cov_of(&sub);
-        if glyphs.iter().any(|&g| cov.get(g).is_some()) {
-            return Some(true);
-        }
+#[inline(never)]
+fn any_coverage_hits(covs: &mut dyn Iterator<Item = Result<rune_font::audit::Coverage<'_>, rune_font::FontError>>, glyphs: &[GlyphId]) -> Option<bool> {
+    for cov in covs {
+        let cov = cov.ok()?;
+        if glyphs.iter().any(|&g| cov.get(g).is_some()) { return Some(true); }
     }
     Some(false)
 }
@@ -685,7 +680,7 @@ fn accumulate_gpos_bounds(
                 }
             }
             PositionSubtables::Cursive(subs) => {
-                if any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)? {
+                if any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)? {
                     return None;
                 }
             }
