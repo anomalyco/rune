@@ -28,16 +28,18 @@ use self::cache::{audit_gpos_cached, audit_gsub_cached};
 #[cfg(test)]
 pub(super) use self::ctx::can_shape_with_punct;
 pub(super) use self::ctx::can_shape_with_punct_in_context;
-use self::ctx::PunctContextRuleSet;
+use self::ctx::{ActiveAsciiCtx, PunctContextRuleSet, SMALL_WIN_CAP, pair_falls_back_ascii};
 use self::gpos::{PairState, audit_legacy_kern_punct};
 use self::probe::probe_punct;
 use super::audit::GposVar;
-use super::context::gpos_has_contextual;
+use super::context::{
+    ContextRuleSet, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, gpos_has_contextual,
+};
 use super::face_cache::FaceAuditCache;
 use super::index::SlotReach;
 use super::{
-    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
-    round_f32_to_i32, slot_to_byte,
+    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK,
+    TOTAL_SLOTS, has_byte, round_f32_to_i32, slot_to_byte,
 };
 
 /// Prefix of [`PUNCT_CHARS`] admitted by the plain-ASCII layout fast path (`0..10`). Slots
@@ -145,34 +147,30 @@ pub(crate) const fn decode_ui_punct_at(bytes: &[u8], i: usize) -> Option<(usize,
 /// starting at `bytes[i]`, returning `(slot, utf8_len)`.
 #[inline]
 pub(crate) const fn decode_punct_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    let len = bytes.len();
-    if i >= len {
+    if i >= bytes.len() {
         return None;
     }
-    match bytes[i] {
-        0xE2 if i + 2 < len => match bytes[i + 1] {
-            0x80 => match bytes[i + 2] {
-                0xAF => Some((10, 3)),
-                0x8B => Some((11, 3)),
-                0x93 => Some((3, 3)),
-                0x94 => Some((4, 3)),
-                0x98 => Some((6, 3)),
-                0x99 => Some((7, 3)),
-                0x9C => Some((8, 3)),
-                0x9D => Some((9, 3)),
-                0xA2 => Some((1, 3)),
-                0xA6 => Some((5, 3)),
-                _ => None,
-            },
-            0x81 => match bytes[i + 2] {
-                0xA6 => Some((12, 3)),
-                0xA9 => Some((13, 3)),
-                _ => None,
-            },
+    match bytes.split_at(i).1 {
+        [0xE2, 0x80, b2, ..] => match *b2 {
+            0xAF => Some((10, 3)),
+            0x8B => Some((11, 3)),
+            0x93 => Some((3, 3)),
+            0x94 => Some((4, 3)),
+            0x98 => Some((6, 3)),
+            0x99 => Some((7, 3)),
+            0x9C => Some((8, 3)),
+            0x9D => Some((9, 3)),
+            0xA2 => Some((1, 3)),
+            0xA6 => Some((5, 3)),
             _ => None,
         },
-        0xC2 if i + 1 < len && bytes[i + 1] == 0xB7 => Some((0, 2)),
-        0xC3 if i + 1 < len && bytes[i + 1] == 0x97 => Some((2, 2)),
+        [0xE2, 0x81, b2, ..] => match *b2 {
+            0xA6 => Some((12, 3)),
+            0xA9 => Some((13, 3)),
+            _ => None,
+        },
+        [0xC2, 0xB7, ..] => Some((0, 2)),
+        [0xC3, 0x97, ..] => Some((2, 2)),
         _ => None,
     }
 }
@@ -227,6 +225,158 @@ pub(crate) fn scan_plain_ascii_or_ui_punct(bytes: &[u8]) -> Option<u128> {
 #[inline]
 pub(crate) fn scan_plain_ascii_or_punct(bytes: &[u8]) -> Option<u128> {
     scan_ascii_punct_with(bytes, decode_punct_at)
+}
+
+const MAX_CTX_FWD: usize = MAX_CTX_REST + MAX_CTX_LOOK;
+const _: () = assert!(2 * MAX_CTX_BACK + MAX_CTX_FWD <= SMALL_WIN_CAP);
+const _: () = assert!(MAX_CTX_BACK + 2 * MAX_CTX_FWD <= SMALL_WIN_CAP);
+
+#[inline]
+fn ascii_ctx_hit(
+    (ctx, active, in0): (&ContextRuleSet, u64, u128),
+    bytes: &[u8],
+    mut anchors: std::ops::Range<usize>,
+    ignore: std::ops::Range<usize>,
+) -> bool {
+    anchors.any(|i| {
+        let t = bytes[i];
+        t >= ASCII_START
+            && has_byte(in0, t)
+            && ctx.matches_any_in_bounds(bytes, i, active, ignore.clone())
+    })
+}
+
+#[inline]
+fn seam_ctx_hit(
+    ac: (&ContextRuleSet, u64, u128),
+    left: &[u8],
+    right: &[u8],
+    anchors: std::ops::Range<usize>,
+    ignore: std::ops::Range<usize>,
+) -> bool {
+    let (mut win, total) = ([0_u8; SMALL_WIN_CAP], left.len() + right.len());
+    win[..left.len()].copy_from_slice(left);
+    win[left.len()..total].copy_from_slice(right);
+    ascii_ctx_hit(ac, &win[..total], anchors, ignore)
+}
+
+/// Zero-copy fast path for `ctx::check_punct_run` when `!pure_ascii_run`, no punctuation pairs or
+/// punctuation contextual rules are active, and contextual `GPOS` cannot bridge hidden ignorables.
+#[allow(clippy::too_many_arguments)]
+fn check_punct_run_zero_copy(
+    table: &AsciiShapeTable,
+    pre: &[u8],
+    run: &[u8],
+    post: &[u8],
+    used_mask: u128,
+    hidden_mask: u128,
+    has_pair: bool,
+    ascii_ctx: ActiveAsciiCtx<'_>,
+) -> Option<bool> {
+    let is_ascii =
+        |&&c: &&u8| (ASCII_START..=ASCII_END).contains(&c) || matches!(c, b'\r' | b'\n' | b'\t');
+    let bridge = has_pair && (used_mask & hidden_mask) != 0;
+    let only_hidden = (used_mask & PUNCT_VIRTUAL_MASK & !hidden_mask) == 0;
+    let (mut prev, mut i, len) = (None::<(usize, u8)>, 0_usize, run.len());
+    while i < len {
+        while i < len && run[i] >= 0x80 {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let a = i;
+        while i < len && run[i] < 0x80 {
+            i += 1;
+        }
+        if a == 0 && i == len {
+            return None;
+        }
+        let sub = &run[a..i];
+        if bridge
+            && let Some((mut g, pb)) = prev
+            && pair_falls_back_ascii(table, pb, sub[0])
+        {
+            if only_hidden {
+                return Some(false);
+            }
+            let mut all = true;
+            while g < a {
+                let Some((slot, n)) = decode_punct_at(run, g) else {
+                    return Some(false);
+                };
+                if !has_byte(hidden_mask, punct_tok(slot)) {
+                    all = false;
+                    break;
+                }
+                g += n;
+            }
+            if all {
+                return Some(false);
+            }
+        }
+        if has_pair
+            && ((a == 0
+                && pre
+                    .last()
+                    .is_some_and(|&p| pair_falls_back_ascii(table, p, sub[0])))
+                || sub
+                    .windows(2)
+                    .any(|w| pair_falls_back_ascii(table, w[0], w[1]))
+                || (i == len
+                    && post
+                        .first()
+                        .is_some_and(|&q| pair_falls_back_ascii(table, sub[sub.len() - 1], q))))
+        {
+            return Some(false);
+        }
+        if let Some(ac) = ascii_ctx {
+            let (mut cs, mut ce) = (0_usize, sub.len());
+            if a == 0 {
+                let pt = pre
+                    .iter()
+                    .rev()
+                    .take(MAX_CTX_BACK)
+                    .take_while(is_ascii)
+                    .count();
+                if pt > 0 {
+                    let st = sub.len().min(MAX_CTX_BACK + MAX_CTX_FWD);
+                    let lim = sub.len().min(MAX_CTX_BACK);
+                    if seam_ctx_hit(
+                        ac,
+                        &pre[pre.len() - pt..],
+                        &sub[..st],
+                        pt..pt + lim,
+                        pt..pt + st,
+                    ) {
+                        return Some(false);
+                    }
+                    cs = lim;
+                }
+            }
+            if i == len {
+                let qt = post
+                    .iter()
+                    .take(MAX_CTX_FWD)
+                    .take_while(is_ascii)
+                    .count();
+                if qt > 0 {
+                    let seam = sub.len().saturating_sub(MAX_CTX_FWD);
+                    let copy = seam.saturating_sub(MAX_CTX_BACK);
+                    let st = sub.len() - copy;
+                    if seam_ctx_hit(ac, &sub[copy..], &post[..qt], seam - copy..st, 0..st) {
+                        return Some(false);
+                    }
+                    ce = seam;
+                }
+            }
+            if cs < ce && ascii_ctx_hit(ac, sub, cs..ce, 0..sub.len()) {
+                return Some(false);
+            }
+        }
+        prev = Some((i, sub[sub.len() - 1]));
+    }
+    Some(true)
 }
 
 /// Scans a shaping run with the pure-ASCII scanner when `is_ascii_len` is `true`, or the extended

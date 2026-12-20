@@ -750,3 +750,230 @@ fn anchored_punct_context_and_long_backtrack_fail_closed_0ulp() {
     let hid_pre = "AVB\u{200b}z\u{200b}B";
     assert!(tg.can_shape_or_punct_in_context(hid_pre.as_bytes(), 3..10, scan_plain_ascii_or_punct("\u{200b}z\u{200b}".as_bytes()).unwrap(), false, false, false));
 }
+
+#[test]
+fn decode_punct_at_slice_pattern_matches_table_and_rejects_invalid_prefixes() {
+    for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
+        let mut buf = [0_u8; 4];
+        let enc = ch.encode_utf8(&mut buf).as_bytes();
+        assert_eq!(decode_punct_at(enc, 0), Some((slot, enc.len())));
+        for prefix_len in 1..=3 {
+            let mut padded = vec![b'x'; prefix_len];
+            padded.extend_from_slice(enc);
+            padded.extend_from_slice(b"yz");
+            assert_eq!(decode_punct_at(&padded, prefix_len), Some((slot, enc.len())));
+        }
+        for cut in 0..enc.len() {
+            assert_eq!(decode_punct_at(&enc[..cut], 0), None);
+        }
+        assert_eq!(decode_ui_punct_at(enc, 0).is_some(), slot < UI_PUNCT_COUNT);
+    }
+    for b1 in [0x80_u8, 0x81] {
+        for b2 in 0_u8..=255 {
+            let seq = [0xE2, b1, b2];
+            let expected = PUNCT_CHARS.iter().enumerate().find_map(|(s, &ch)| {
+                let mut buf = [0_u8; 4];
+                (ch.encode_utf8(&mut buf).as_bytes() == seq).then_some((s, 3))
+            });
+            assert_eq!(decode_punct_at(&seq, 0), expected, "seq={seq:02x?}");
+        }
+    }
+    for bad in [
+        &[][..],
+        &[0xE2],
+        &[0xE2, 0x80],
+        &[0xE2, 0x81],
+        &[0xC2],
+        &[0xC3],
+        &[0xC2, 0xA0],
+        &[0xC3, 0xA9],
+        &[0xE2, 0x82, 0xAC],
+        &[b'a'],
+        &[0xFF, 0xFF, 0xFF],
+    ] {
+        assert_eq!(decode_punct_at(bad, 0), None, "bad={bad:02x?}");
+    }
+    assert_eq!(decode_punct_at(b"\xE2\x80\xAF", 3), None);
+    assert_eq!(decode_punct_at(b"\xE2\x80\xAF", 9), None);
+}
+
+#[test]
+fn check_punct_run_zero_copy_matches_tokenized_oracle() {
+    use super::punct_tok;
+
+    let tok_mask = |s: &[u8]| s.iter().fold(0_u128, |m, &b| m | (1_u128 << b));
+    let check = |label: &str, t: &AsciiShapeTable, pre: &[u8], run: &str, post: &[u8]| -> bool {
+        let punct = t.punct_table().expect("punct table");
+        let used = scan_plain_ascii_or_punct(run.as_bytes()).expect("valid ascii/punct run");
+        let (fast, oracle) = super::ctx::check_punct_run_parity(
+            t,
+            punct,
+            pre,
+            run.as_bytes(),
+            post,
+            used,
+            tok_mask(pre),
+            tok_mask(post),
+        );
+        assert_eq!(fast, oracle, "{label}: pre={pre:?} run={run:?} post={post:?}");
+        oracle
+    };
+    let build_ssub = |from: u16, to: u16| {
+        let mut s = vec![0_u8, 2, 0, 8, 0, 1];
+        pu16(&mut s, to);
+        s.extend_from_slice(&cov1(&[from]));
+        s
+    };
+
+    let pres: &[&[u8]] = &[
+        &[],
+        b"A",
+        b"f",
+        b"12345",
+        b"ABCDEF",
+        b"1234567",
+        &[punct_tok(12)],
+        &[b'A', punct_tok(0), b'f'],
+    ];
+    let posts: &[&[u8]] = &[
+        &[],
+        b"V",
+        b"i",
+        b"01234",
+        b"0123456789",
+        b"0123456789ab",
+        &[punct_tok(13), b'i'],
+    ];
+    for &(label, bytes) in &[
+        ("Inter-Regular", INTER_REG),
+        ("Inter-SemiBold", INTER_SEMI),
+        ("IBMPlexMono", IBM_MONO),
+    ] {
+        let t = build_table(bytes);
+        for run in [
+            "",
+            "\u{200b}",
+            "\u{2066}code\u{2069}",
+            "\u{2069}mid\u{2066}",
+            "f\u{2066}i",
+            "A\u{200b}V",
+            "A\u{202f}V",
+            "f\u{200b}f\u{200b}i",
+            "A\u{200b}\u{202f}\u{200b}V",
+            "A\u{200b}\u{2066}\u{2069}V",
+            "\u{2066}i",
+            "f\u{2069}",
+            "A-B \u{00b7} 1\u{00d7}2 \u{2014} a -> b",
+            "A:B \u{202f} (A) \u{200b} --",
+        ] {
+            for &pre in pres {
+                for &post in posts {
+                    check(label, &t, pre, run, post);
+                }
+            }
+        }
+        for n in 1..=20 {
+            let hid = "\u{200b}".repeat(n);
+            check(label, &t, b"", &format!("A{hid}V"), b"");
+            check(label, &t, b"", &format!("f{hid}i"), b"");
+            check(label, &t, b"", &format!("a{hid}b"), b"");
+            check(label, &t, b"", &format!("A{hid}\u{202f}{hid}V"), b"");
+        }
+        for len in [0, 1, 2, 5, 6, 7, 10, 15, 16, 17, 26, 32, 64, 128, 256] {
+            let pad = "a".repeat(len);
+            check(label, &t, b"ABCDEF", &format!("{pad}\u{2066}z\u{2069}{pad}"), b"0123456789");
+            check(label, &t, b"f", &format!("\u{200b}{pad}\u{200b}"), b"i");
+        }
+    }
+
+    // Synthetic SFNT: hidden-ignorable bridging (`A\u{200b}V` rejects, `A\u{202f}V` admits).
+    let pv2 = build_pair_fmt1(ascii_gid(b'A'), ascii_gid(b'V'), 0x0004, 0x0004, &[-40], &[-40]);
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GPOS, build_ot_latn(tags::KERN, &[0], &[build_lookup(2, &[&pv2])])));
+    let t_pair = build_table(&build_sfnt(ts));
+    for n in 1..=20 {
+        let hid = "\u{200b}".repeat(n);
+        assert!(!check("pair-hid", &t_pair, b"", &format!("A{hid}V"), b""));
+        assert!(check("pair-vis", &t_pair, b"", &format!("A{hid}\u{202f}V"), b""));
+    }
+    assert!(check("pair-pre-seam", &t_pair, b"A", "\u{200b}V", b""));
+    assert!(!check("pair-adj-pre", &t_pair, b"A", "V\u{200b}", b""));
+    assert!(!check("pair-adj-post", &t_pair, b"", "\u{200b}A", b"V"));
+
+    // Synthetic SFNT: `MAX_CTX_BACK = 6` with `ignore sub`, `MAX_CTX_REST + MAX_CTX_LOOK = 10`,
+    // `has_punct_pair`, `punct_ctx`, and `has_contextual_gpos = true`.
+    let ssub_a = build_ssub(ascii_gid(b'A'), GID_LIG);
+    let mut ign_xa = Vec::new();
+    for v in [3_u16, 1, 14, 1, 20, 0, 0] { pu16(&mut ign_xa, v); }
+    ign_xa.extend_from_slice(&cov1(&[ascii_gid(b'x')]));
+    ign_xa.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut chain_b6 = Vec::new();
+    for v in [3_u16, 6, 28, 28, 28, 28, 28, 28, 1, 34, 0, 1, 0, 1] { pu16(&mut chain_b6, v); }
+    chain_b6.extend_from_slice(&cov1(&[ascii_gid(b'x')]));
+    chain_b6.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&ign_xa, &chain_b6]), build_lookup(1, &[&ssub_a])])));
+    let t_b6 = build_table(&build_sfnt(ts));
+    for (pre, run) in [
+        (&b"xxxxxx"[..], "A\u{202f}"),
+        (b"xxxxx", "xA\u{202f}"),
+        (b"xxxxx", "A\u{202f}"),
+        (&[b'x', punct_tok(10), b'x', b'x', b'x', b'x', b'x'][..], "A\u{202f}"),
+        (b"xx", "xxxxA\u{202f}"),
+    ] {
+        check("b6-ign", &t_b6, pre, run, b"");
+    }
+
+    let mut chain_r4l6 = Vec::new();
+    for v in [3_u16, 0, 5, 36, 42, 42, 42, 42, 6, 42, 42, 42, 42, 42, 42, 1, 0, 1] { pu16(&mut chain_r4l6, v); }
+    chain_r4l6.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    chain_r4l6.extend_from_slice(&cov1(&[ascii_gid(b'x')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_r4l6]), build_lookup(1, &[&ssub_a])])));
+    let t_r4l6 = build_table(&build_sfnt(ts));
+    for (run, post) in [
+        ("\u{202f}Axxxxxxxxx", &b"x"[..]),
+        ("\u{202f}Axxxxxxxx", b"x"),
+        ("\u{202f}A", b"xxxxxxxxxx"),
+        ("\u{202f}A", b"xxxxxxxxx"),
+        ("\u{202f}Axxxx", &[b'x', b'x', punct_tok(10), b'x', b'x', b'x', b'x'][..]),
+    ] {
+        check("r4l6", &t_r4l6, b"", run, post);
+    }
+
+    let mut chain_p = Vec::new();
+    for v in [3_u16, 1, 18, 1, 24, 0, 1, 0, 1] { pu16(&mut chain_p, v); }
+    chain_p.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_p.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_p]), build_lookup(1, &[&ssub_a])])));
+    let t_pp = build_table(&build_sfnt(ts));
+    assert!(!check("punct-pair", &t_pp, b"", "\u{202f}A", b""));
+    assert!(check("punct-pair-ok", &t_pp, b"", "A\u{202f}", b""));
+
+    let mut chain_b3 = Vec::new();
+    for v in [3_u16, 3, 22, 28, 22, 1, 34, 0, 1, 0, 1] { pu16(&mut chain_b3, v); }
+    chain_b3.extend_from_slice(&cov1(&[ascii_gid(b' ')]));
+    chain_b3.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_b3.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_b3]), build_lookup(1, &[&ssub_a])])));
+    let t_pc = build_table(&build_sfnt(ts));
+    assert!(!check("punct-ctx", &t_pc, b"", " \u{202f} A", b""));
+    assert!(check("punct-ctx-ok", &t_pc, b"", "x\u{202f} A", b""));
+
+    let mut gchain = Vec::new();
+    for v in [3_u16, 1, 20, 1, 26, 1, 32, 1, 0, 1] { pu16(&mut gchain, v); }
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'V')]));
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'B')]));
+    let mut sp_v = vec![0_u8, 1, 0, 8, 0, 4];
+    pi16(&mut sp_v, 200);
+    sp_v.extend_from_slice(&cov1(&[ascii_gid(b'V')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GPOS, build_ot_latn(tags::KERN, &[0], &[build_lookup(8, &[&gchain]), build_lookup(1, &[&sp_v])])));
+    let t_gpos = build_table(&build_sfnt(ts));
+    assert!(t_gpos.punct_table().expect("punct").has_contextual_gpos);
+    assert!(!check("ctx-gpos-hit", &t_gpos, b"A", "\u{200b}V\u{200b}", b"B"));
+    assert!(check("ctx-gpos-miss", &t_gpos, b"A", "\u{200b}z\u{200b}", b"B"));
+}

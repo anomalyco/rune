@@ -125,12 +125,10 @@ pub(super) fn scan_printable_ascii_prefix(bytes: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let mut i = 0_usize;
-    while i + 8 <= bytes.len() {
-        let w = u64::from_ne_bytes([
-            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
-            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
-        ]);
-        if ((w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI) != 0 { break; }
+    for c in bytes.chunks_exact(8) {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let bad = (w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI;
+        if bad != 0 { return i + (bad.trailing_zeros() >> 3) as usize; }
         i += 8;
     }
     while i < bytes.len() && bytes[i].wrapping_sub(0x20) < 0x5F { i += 1; }
@@ -165,45 +163,54 @@ pub(super) fn extend_printable_ascii_tail(
     p_wb: &mut u8,
     after_bytes: &[u8],
 ) {
+    debug_assert!(p_b.wrapping_sub(0x20) < 0x5F && *p_wb == ASCII_WB[usize::from(p_b)]);
+    let start = out.len();
+    out.resize(start + tail.len(), LATIN_ASCII_INFO);
     let (mut l_pp_wb, mut l_p_wb) = (*pp_wb, *p_wb);
-    out.extend(tail.iter().enumerate().map(|(off, &tb)| {
-        debug_assert!(p_b.wrapping_sub(0x20) < 0x5F && tb.wrapping_sub(0x20) < 0x5F);
+    for (off, (slot, &tb)) in out[start..].iter_mut().zip(tail).enumerate() {
+        debug_assert!(tb.wrapping_sub(0x20) < 0x5F);
         if l_p_wb == WB_ALETTER && tb.is_ascii_alphabetic() {
-            (pp_alnum, p_b, l_pp_wb) = (true, tb, WB_ALETTER);
-            return LATIN_ASCII_INFO;
+            l_pp_wb = WB_ALETTER;
+            continue;
         }
-        if p_b == b' ' {
+        if l_p_wb == WB_WSEGSPACE {
             (pp_alnum, p_b, l_pp_wb) = (false, tb, WB_WSEGSPACE);
-            if tb == b' ' { return SPACE_INFO; }
-            if tb.is_ascii_alphabetic() { l_p_wb = WB_ALETTER; return LATIN_WORD_START_INFO; }
-            l_p_wb = ASCII_WB[usize::from(tb)];
-            let mut info = ascii_base_info(tb);
-            info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY | F_SOFT_WRAP;
-            return info;
+            if tb.is_ascii_alphabetic() {
+                l_p_wb = WB_ALETTER;
+                *slot = LATIN_WORD_START_INFO;
+            } else if tb == b' ' {
+                *slot = SPACE_INFO;
+            } else {
+                l_p_wb = ASCII_WB[usize::from(tb)];
+                let mut info = ascii_base_info(tb);
+                info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY | F_SOFT_WRAP;
+                *slot = info;
+            }
+            continue;
         }
         if l_p_wb == WB_ALETTER || l_p_wb == WB_NUMERIC {
             if tb == b' ' {
                 (pp_alnum, p_b, l_pp_wb, l_p_wb) = (true, b' ', l_p_wb, WB_WSEGSPACE);
-                return SPACE_WB_INFO;
+                *slot = SPACE_WB_INFO;
+            } else {
+                let twb = ASCII_WB[usize::from(tb)];
+                let tw = pair_wb(l_pp_wb, l_p_wb, twb, tail, off, after_bytes);
+                let mut info = ascii_base_info(tb);
+                info.flags |= F_GRAPHEME_START | if tw { F_WORD_BOUNDARY } else { 0 };
+                (pp_alnum, p_b, l_pp_wb, l_p_wb) = (true, tb, l_p_wb, twb);
+                *slot = info;
             }
-            let twb = ASCII_WB[usize::from(tb)];
-            let tw = pair_wb(l_pp_wb, l_p_wb, twb, tail, off, after_bytes);
-            let mut info = ascii_base_info(tb);
-            info.flags |= F_GRAPHEME_START | if tw { F_WORD_BOUNDARY } else { 0 };
-            (pp_alnum, p_b, l_pp_wb, l_p_wb) = (true, tb, l_p_wb, twb);
-            return info;
+            continue;
         }
         debug_assert!(!p_b.is_ascii_alphanumeric());
         let twb = ASCII_WB[usize::from(tb)];
         let tw = pair_wb(l_pp_wb, l_p_wb, twb, tail, off, after_bytes);
         let tsw = chromium_break_override_ascii(pp_alnum, p_b, tb);
         let mut info = ascii_base_info(tb);
-        info.flags |= F_GRAPHEME_START
-            | if tw { F_WORD_BOUNDARY } else { 0 }
-            | if tsw { F_SOFT_WRAP } else { 0 };
+        info.flags |= F_GRAPHEME_START | if tw { F_WORD_BOUNDARY } else { 0 } | if tsw { F_SOFT_WRAP } else { 0 };
         (pp_alnum, p_b, l_pp_wb, l_p_wb) = (false, tb, l_p_wb, twb);
-        info
-    }));
+        *slot = info;
+    }
     (*pp_wb, *p_wb) = (l_pp_wb, l_p_wb);
 }
 
@@ -576,12 +583,13 @@ impl Analyzer {
         byte_order_ltr: bool,
         line_break: LineBreakConfig,
         no_wrap_ranges: &[(usize, usize)],
+        ext_punct_mask: Option<u16>,
         out: &mut Analysis,
     ) -> bool {
         let bytes = text.as_bytes();
         self.reserve_ascii_info(out, bytes.len());
         let is_loose = line_break.strictness == LineBreakStrictness::Loose;
-        let track_iso = !byte_order_ltr && base_dir != BaseDirection::Rtl;
+        let track_iso = !byte_order_ltr && base_dir != BaseDirection::Rtl && ext_punct_mask.is_none_or(|m| (m & (1_u16 << SLOT_LRI)) != 0);
         let mut iso_state: Option<LtrIsolateState> = None;
         let (mut saw_lri, mut saw_ext_punct) = (false, false);
         let mut p_ch: Option<char> = None;

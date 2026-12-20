@@ -371,12 +371,15 @@ impl TextSystem {
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
         layout.redacted.set(is_secret);
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
-        self.engine_scratch.analyze_paragraph(
+        let es = &mut *self.engine_scratch;
+        es.analyzer.analyze_with_hint(
             text,
-            &scratch.no_wrap,
             base,
             analysis_mode,
             LINE_BREAK_CONFIG,
+            &scratch.no_wrap,
+            Some(prepare::TextScanFlags { first_tab: None, ..scan }.analysis_hint()),
+            &mut es.analysis,
         );
         prepare::ensure_pre_trak_zero_spacing(scan, text, is_secret, first_tab, spans, &flat_styles, no_inline_extras, inline_boxes, system, mono_style, base_trak, &mut scratch.zero_spacing, &mut zero_spacing_ready);
         let (pre_trak_eligible, pre_exact) = self.prepare_pre_trak(
@@ -1199,6 +1202,32 @@ mod fallback_skip_tests {
         for len in 0..24usize {
             let s = "0123456789abcdefghijklm"[..len].to_string();
             assert_eq!(TextScanFlags::scan(&s), scan_scalar(&s));
+        }
+        // Verify `from_le_bytes` + `trailing_zeros() >> 3` reports the exact first non-printable lane.
+        for lane in 0..8usize {
+            for b in 0u8..=255 {
+                if (0x20..=0x7E).contains(&b) {
+                    continue;
+                }
+                for poison in [0x00u8, 0x1F, 0x41, 0x7F, 0x80, 0xFF] {
+                    let mut buf = [b'A'; 8];
+                    buf[lane] = b;
+                    buf[lane + 1..].fill(poison);
+                    let w = u64::from_le_bytes(buf);
+                    let bad = (w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI;
+                    assert_ne!(bad, 0);
+                    assert_eq!((bad.trailing_zeros() >> 3) as usize, lane);
+                }
+            }
+        }
+        for s in ["", "abc", "a\nb", "a\tb", "a\x01b", "a\u{00B7}b", "a\u{202F}\u{2066}b", "a\u{05D0}"] {
+            let f = TextScanFlags::scan(s);
+            let h = f.analysis_hint();
+            let ok = !f.has_ctrl && f.first_tab.is_none();
+            assert_eq!(h.is_plain_ascii, f.is_ascii && ok);
+            assert_eq!(h.is_plain_ascii_or_ext_punct, f.is_ascii_or_ext_punct && ok);
+            assert_eq!(h.has_newline, f.has_newline);
+            assert_eq!(h.ext_punct_mask, f.ext_punct_mask);
         }
     }
 }

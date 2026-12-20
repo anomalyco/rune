@@ -35,18 +35,11 @@ impl TextScanFlags {
         const HI: u64 = 0x8080_8080_8080_8080;
         let mut i = 0;
         while i < bytes.len() {
-            while i + 8 <= bytes.len() {
-                let w = u64::from_ne_bytes([
-                    bytes[i],
-                    bytes[i + 1],
-                    bytes[i + 2],
-                    bytes[i + 3],
-                    bytes[i + 4],
-                    bytes[i + 5],
-                    bytes[i + 6],
-                    bytes[i + 7],
-                ]);
-                if ((w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI) != 0 {
+            for c in bytes[i..].chunks_exact(8) {
+                let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                let bad = (w | w.wrapping_add(LO) | w.wrapping_sub(LO * 0x20)) & HI;
+                if bad != 0 {
+                    i += (bad.trailing_zeros() >> 3) as usize;
                     break;
                 }
                 i += 8;
@@ -103,6 +96,17 @@ impl TextScanFlags {
             ext_punct_mask,
             has_ctrl, first_tab, has_newline,
             has_para_break: has_newline || has_para_sep, may_have_cjk_lang, may_have_guarded_symbol,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn analysis_hint(self) -> crate::engine::analyze::AnalysisScanHint {
+        let ok = !self.has_ctrl && self.first_tab.is_none();
+        crate::engine::analyze::AnalysisScanHint {
+            is_plain_ascii: self.is_ascii && ok,
+            is_plain_ascii_or_ext_punct: self.is_ascii_or_ext_punct && ok,
+            has_newline: self.has_newline,
+            ext_punct_mask: self.ext_punct_mask,
         }
     }
 }
