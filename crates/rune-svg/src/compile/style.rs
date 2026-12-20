@@ -1,5 +1,7 @@
 //! Inherited SVG presentation & CSS style state and property parsing.
 
+use std::rc::Rc;
+
 use crate::geom::{Cap, Join};
 
 use crate::aaa::Rule;
@@ -10,6 +12,77 @@ use crate::xml::Length;
 
 use super::defs::parse_opacity;
 use super::shapes::{parse_number_list, viewport_diag};
+
+/// Compact 1-byte classification of SVG-namespace element names dispatched by `CompileEngine`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SvgTag {
+    G,
+    A,
+    Svg,
+    Symbol,
+    Switch,
+    Use,
+    Path,
+    Rect,
+    Circle,
+    Ellipse,
+    Line,
+    Polyline,
+    Polygon,
+    Image,
+    Text,
+    ForeignObject,
+    Other,
+}
+
+impl SvgTag {
+    #[inline]
+    pub(super) fn from_name(name: &str) -> Self {
+        match name {
+            "g" => Self::G,
+            "a" => Self::A,
+            "svg" => Self::Svg,
+            "symbol" => Self::Symbol,
+            "switch" => Self::Switch,
+            "use" => Self::Use,
+            "path" => Self::Path,
+            "rect" => Self::Rect,
+            "circle" => Self::Circle,
+            "ellipse" => Self::Ellipse,
+            "line" => Self::Line,
+            "polyline" => Self::Polyline,
+            "polygon" => Self::Polygon,
+            "image" => Self::Image,
+            "text" => Self::Text,
+            "foreignObject" => Self::ForeignObject,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::G => "g",
+            Self::A => "a",
+            Self::Svg => "svg",
+            Self::Symbol => "symbol",
+            Self::Switch => "switch",
+            Self::Use => "use",
+            Self::Path => "path",
+            Self::Rect => "rect",
+            Self::Circle => "circle",
+            Self::Ellipse => "ellipse",
+            Self::Line => "line",
+            Self::Polyline => "polyline",
+            Self::Polygon => "polygon",
+            Self::Image => "image",
+            Self::Text => "text",
+            Self::ForeignObject => "foreignObject",
+            Self::Other => "",
+        }
+    }
+}
 
 /// Inherited SVG style carried down the iterative `WalkFrame` stack.
 #[derive(Clone, Debug)]
@@ -95,6 +168,31 @@ impl Default for LocalProps {
     }
 }
 
+impl LocalProps {
+    /// Returns `true` when every field equals [`LocalProps::default`], so omitting
+    /// `parent_local` (`None`) is indistinguishable from passing `Some(self)`.
+    #[inline]
+    pub(super) fn is_default(&self) -> bool {
+        self.opacity == 1.0
+            && self.blend_mode == BlendMode::Normal
+            && !self.display_none
+            && !self.non_scaling_stroke
+            && self.clip_path_id.is_none()
+            && self.mask_id.is_none()
+            && self.filter_raw.is_none()
+    }
+
+    /// Wraps non-default local properties once in `Rc` for sharing across direct children.
+    #[inline]
+    pub(super) fn into_parent_rc(self) -> Option<Rc<Self>> {
+        if self.is_default() {
+            None
+        } else {
+            Some(Rc::new(self))
+        }
+    }
+}
+
 impl InheritedStyle {
     pub(crate) fn root(current_color: [u8; 4]) -> Self {
         Self {
@@ -127,6 +225,55 @@ impl InheritedStyle {
             letter_spacing: 0.0,
             xml_space_preserve: false,
         }
+    }
+
+    /// Copy-on-write variant of [`Self::apply_props`] for shared `Rc<InheritedStyle>` frames.
+    ///
+    /// Calls `Rc::make_mut` only when `props` contains at least one inherited property; empty
+    /// masks return `LocalProps::default()`, and local-only or ignored masks update only the
+    /// returned `LocalProps`.
+    pub(super) fn apply_props_cow(
+        style: &mut Rc<Self>,
+        props: &ResolvedProps<'_>,
+        parent_local: Option<&LocalProps>,
+        vp: [f32; 2],
+    ) -> LocalProps {
+        const LOCAL_MASK: u64 = PropId::Opacity.bit()
+            | PropId::MixBlendMode.bit()
+            | PropId::Display.bit()
+            | PropId::VectorEffect.bit()
+            | PropId::ClipPath.bit()
+            | PropId::Mask.bit()
+            | PropId::Filter.bit();
+        const IGNORED_MASK: u64 = PropId::Isolation.bit()
+            | PropId::MaskType.bit()
+            | PropId::StopColor.bit()
+            | PropId::StopOpacity.bit()
+            | PropId::FloodColor.bit()
+            | PropId::FloodOpacity.bit()
+            | PropId::WordSpacing.bit()
+            | PropId::ColorInterpolationFilters.bit()
+            | PropId::Overflow.bit();
+
+        let m = props.mask();
+        if m == 0 {
+            return LocalProps::default();
+        }
+        if m & !(LOCAL_MASK | IGNORED_MASK) != 0 {
+            return Rc::make_mut(style).apply_props(props, parent_local, vp);
+        }
+        let mut local = LocalProps::default();
+        let mut local_bits = m & LOCAL_MASK;
+        while local_bits != 0 {
+            let bit = local_bits.trailing_zeros() as u8;
+            local_bits &= local_bits - 1;
+            let id = PropId::from_index(bit);
+            let Some(v) = props.get(id) else {
+                continue;
+            };
+            apply_local_prop(id, v.trim(), parent_local, &mut local);
+        }
+        local
     }
 
     /// Applies resolved CSS + presentation properties for one element, returning non-inherited local properties.
@@ -429,45 +576,13 @@ impl InheritedStyle {
                         }
                     }
                 }
-                PropId::Opacity => {
-                    local.opacity = if t.eq_ignore_ascii_case("inherit") {
-                        parent_local.map_or(1.0, |p| p.opacity)
-                    } else {
-                        parse_opacity(t, 1.0)
-                    };
-                }
-                PropId::MixBlendMode => {
-                    local.blend_mode = BlendMode::parse(t).unwrap_or(BlendMode::Normal);
-                }
-                PropId::Display => {
-                    local.display_none = t.eq_ignore_ascii_case("none");
-                }
-                PropId::VectorEffect => {
-                    local.non_scaling_stroke = t.eq_ignore_ascii_case("non-scaling-stroke");
-                }
-                PropId::ClipPath => {
-                    local.clip_path_id = if t.eq_ignore_ascii_case("inherit") {
-                        parent_local.and_then(|p| p.clip_path_id.clone())
-                    } else {
-                        parse_url_ref(t).map(Into::into)
-                    };
-                }
-                PropId::Mask => {
-                    local.mask_id = if t.eq_ignore_ascii_case("inherit") {
-                        parent_local.and_then(|p| p.mask_id.clone())
-                    } else {
-                        parse_url_ref(t).map(Into::into)
-                    };
-                }
-                PropId::Filter => {
-                    local.filter_raw = if t.eq_ignore_ascii_case("inherit") {
-                        parent_local.and_then(|p| p.filter_raw.clone())
-                    } else if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
-                        Some(t.into())
-                    } else {
-                        None
-                    };
-                }
+                PropId::Opacity
+                | PropId::MixBlendMode
+                | PropId::Display
+                | PropId::VectorEffect
+                | PropId::ClipPath
+                | PropId::Mask
+                | PropId::Filter => apply_local_prop(id, t, parent_local, &mut local),
                 PropId::Isolation
                 | PropId::MaskType
                 | PropId::StopColor
@@ -480,6 +595,56 @@ impl InheritedStyle {
             }
         }
         local
+    }
+}
+
+fn apply_local_prop(
+    id: PropId,
+    t: &str,
+    parent_local: Option<&LocalProps>,
+    local: &mut LocalProps,
+) {
+    match id {
+        PropId::Opacity => {
+            local.opacity = if t.eq_ignore_ascii_case("inherit") {
+                parent_local.map_or(1.0, |p| p.opacity)
+            } else {
+                parse_opacity(t, 1.0)
+            };
+        }
+        PropId::MixBlendMode => {
+            local.blend_mode = BlendMode::parse(t).unwrap_or(BlendMode::Normal);
+        }
+        PropId::Display => {
+            local.display_none = t.eq_ignore_ascii_case("none");
+        }
+        PropId::VectorEffect => {
+            local.non_scaling_stroke = t.eq_ignore_ascii_case("non-scaling-stroke");
+        }
+        PropId::ClipPath => {
+            local.clip_path_id = if t.eq_ignore_ascii_case("inherit") {
+                parent_local.and_then(|p| p.clip_path_id.clone())
+            } else {
+                parse_url_ref(t).map(Into::into)
+            };
+        }
+        PropId::Mask => {
+            local.mask_id = if t.eq_ignore_ascii_case("inherit") {
+                parent_local.and_then(|p| p.mask_id.clone())
+            } else {
+                parse_url_ref(t).map(Into::into)
+            };
+        }
+        PropId::Filter => {
+            local.filter_raw = if t.eq_ignore_ascii_case("inherit") {
+                parent_local.and_then(|p| p.filter_raw.clone())
+            } else if !t.is_empty() && !t.eq_ignore_ascii_case("none") {
+                Some(t.into())
+            } else {
+                None
+            };
+        }
+        _ => {}
     }
 }
 
