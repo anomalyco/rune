@@ -10,9 +10,9 @@
 
 use std::ops::Range;
 
-use rune_font::GlyphId;
 use rune_font::audit::{Gpos, PositionSubtables};
 
+use super::index::SlotReach;
 use super::{
     ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, punct,
     scan_plain_ascii, slot_to_byte,
@@ -593,7 +593,7 @@ pub(super) fn outer_ctx_eligible_mask(
     eligible: u128,
     gpos: Option<&Gpos<'_>>,
     gpos_active: &[u16],
-    reachable: &[Vec<GlyphId>],
+    reachable: &[SlotReach],
 ) -> u128 {
     if !gpos_has_contextual(gpos, gpos_active) {
         return eligible;

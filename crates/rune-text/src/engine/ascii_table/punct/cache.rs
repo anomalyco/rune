@@ -14,6 +14,7 @@ use super::super::context::{ContextRule, MAX_CONTEXT_RULES, push_or_merge_rule};
 use super::super::face_cache::{
     FaceAuditCache, MAX_ENTRIES, PairRecorder, PairStep, ProbeKey, fnv_mix, resolve_step_delta,
 };
+use super::super::index::SlotReach;
 use super::super::{ASCII_COUNT, ASCII_START, TOTAL_SLOTS, gpos_var_mode, has_byte};
 use super::{AsciiAuditView, AsciiReach, PUNCT_COUNT, scan_punct_bits};
 
@@ -492,13 +493,13 @@ fn build_punct_reach(
     cmap_gids: &[GlyphId; PUNCT_COUNT],
     punct_gid: &[GlyphId; PUNCT_COUNT],
     hidden_ignorable_mask: u16,
-) -> Vec<Vec<GlyphId>> {
+) -> Vec<SlotReach> {
     let mut reach = Vec::with_capacity(ALL_SLOTS);
     for slot in 0..TOTAL_SLOTS {
-        reach.push(ascii_reach.slot(slot).to_vec());
+        reach.push(SlotReach::from(ascii_reach.slot(slot)));
     }
     for p in 0..PUNCT_COUNT {
-        let mut slot_reach = Vec::new();
+        let mut slot_reach = SlotReach::new();
         let cg = cmap_gids[p];
         if (hidden_ignorable_mask & (1_u16 << p)) != 0 {
             // `GSUB` observes the raw `cmap` glyph (including `.notdef`), never `space_gid`.

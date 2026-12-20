@@ -34,6 +34,7 @@ use self::probe::probe_punct;
 use super::audit::GposVar;
 use super::context::gpos_has_contextual;
 use super::face_cache::FaceAuditCache;
+use super::index::SlotReach;
 use super::{
     ALL_AUDITED_MASK, ASCII_COUNT, ASCII_END, ASCII_START, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
     round_f32_to_i32, slot_to_byte,
@@ -327,7 +328,7 @@ impl UiPunctTable {
 
 #[derive(Clone, Copy)]
 pub(super) enum AsciiReach<'a> {
-    Slices(&'a [Vec<GlyphId>]),
+    Slices(&'a [SlotReach]),
     Flat {
         offsets: &'a [u32; TOTAL_SLOTS + 1],
         gids: &'a [GlyphId],
@@ -376,9 +377,9 @@ impl PunctSeed {
         has_legacy_kern_active: bool,
         gpos_has_alt_rvrn: bool,
         slot_gid: [GlyphId; TOTAL_SLOTS],
-        reachable: &[Vec<GlyphId>],
+        reachable: &[SlotReach],
     ) -> Self {
-        let total: usize = reachable.iter().map(Vec::len).sum();
+        let total: usize = reachable.iter().map(SlotReach::len).sum();
         let mut offsets = [0_u32; TOTAL_SLOTS + 1];
         let mut gids = Vec::with_capacity(total);
         for (slot, list) in reachable.iter().enumerate().take(TOTAL_SLOTS) {

@@ -9,7 +9,7 @@ use rune_font::audit::{
 };
 use rune_font::{FontError, GlyphId};
 
-use super::super::index::{ClassMasks, GlyphIndex};
+use super::super::index::{ClassMasks, GlyphIndex, SlotReach};
 use super::super::context::{
     ContextRule, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, push_or_merge_rule,
 };
@@ -535,7 +535,7 @@ pub(super) fn audit_gsub_punct(
     gsub: &Gsub<'_>,
     active: &[u16],
     is_mark: &impl Fn(GlyphId) -> bool,
-    reach: &mut [Vec<GlyphId>],
+    reach: &mut [SlotReach],
     st: &mut PunctAudit,
 ) -> Option<()> {
     audit_gsub_punct_inner(gsub, active, is_mark, reach, st)
@@ -546,7 +546,7 @@ fn audit_gsub_punct_inner(
     gsub: &Gsub<'_>,
     active: &[u16],
     is_mark: &dyn Fn(GlyphId) -> bool,
-    reach: &mut [Vec<GlyphId>],
+    reach: &mut [SlotReach],
     st: &mut PunctAudit,
 ) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
@@ -605,7 +605,7 @@ fn audit_gsub_punct_inner(
                         st.drop_cov(&gidx, &cov);
                         continue;
                     }
-                    let sets: &[Vec<GlyphId>] = reach;
+                    let sets: &[SlotReach] = reach;
                     visit_covered(sets.len(), &|s| sets[s].as_slice(), &gidx, &cov, st, &mut |s1, tok1, _, ci, st: &mut PunctAudit| {
                         for lig in lsets.get(usize::from(ci)).ok()?.ligatures().iter() {
                             if !has_byte(st.eligible_ap(), tok1) {
