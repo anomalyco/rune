@@ -816,8 +816,8 @@ mod tests {
         trim_pool,
     };
     use super::{
-        MAX_RETAINED_SCRATCH_CAP, RECYCLE_SCRATCH, harvest_text_spec_mode, pool_park_borrows,
-        recycle_children, recycle_text_spec_batch, recycle_text_spec_rc, reset_pool_park_borrows,
+        RECYCLE_SCRATCH, harvest_text_spec_mode, pool_park_borrows, recycle_children,
+        recycle_text_spec_batch, recycle_text_spec_rc, reset_pool_park_borrows,
         scratch_heap_bytes,
     };
 
@@ -1171,7 +1171,7 @@ mod tests {
         assert_eq!(large_children_pool_len(), 1);
         assert_eq!(text_spec_pool_len(), WIDTH);
         let cap_one = RECYCLE_SCRATCH.try_with(|c| c.borrow().work.capacity()).unwrap();
-        assert!(cap_one <= 16 && cap_one <= MAX_RETAINED_SCRATCH_CAP);
+        assert!(cap_one <= 16, "work capacity {cap_one} must stay O(depth)");
         assert_eq!(RECYCLE_SCRATCH.try_with(|c| c.borrow().work.len()), Ok(0));
         assert_eq!(pool_bytes(), recomputed_pool_bytes());
 
@@ -1185,7 +1185,7 @@ mod tests {
         assert_eq!(large_children_pool_len(), 1);
         assert_eq!(text_spec_pool_len(), WIDTH * 2);
         let cap_two = RECYCLE_SCRATCH.try_with(|c| c.borrow().work.capacity()).unwrap();
-        assert!(cap_two <= 16 && cap_two <= MAX_RETAINED_SCRATCH_CAP);
+        assert!(cap_two <= 16, "work capacity {cap_two} must stay O(depth)");
         assert_eq!(RECYCLE_SCRATCH.try_with(|c| c.borrow().work.len()), Ok(0));
         assert_eq!(pool_bytes(), recomputed_pool_bytes());
         clear_pool();
