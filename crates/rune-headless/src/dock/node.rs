@@ -28,82 +28,20 @@ pub(super) fn drop_node_iter<Id>(root: DockNode<Id>) {
     stack.drain_all();
 }
 
-struct RetainGuard<Id>(Vec<Option<DockNode<Id>>>);
-
-impl<Id> Drop for RetainGuard<Id> {
-    fn drop(&mut self) {
-        while let Some(entry) = self.0.pop() {
-            if let Some(node) = entry { drop_node_iter(node); }
-        }
-    }
+#[inline(never)]
+fn sanitize_rect([x, y, raw_w, raw_h]: [f32; 4]) -> [f32; 4] {
+    let w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
+    let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
+    [x, y, w, h]
 }
 
 #[inline(never)]
-fn run_postorder_walk(step: &mut dyn FnMut(Option<(DockAxis, f32)>) -> Option<(DockAxis, f32)>) {
-    let mut ops: Vec<Option<(DockAxis, f32)>> = vec![None];
-    while let Some(op) = ops.pop() {
-        if let Some(split) = step(op) {
-            ops.push(Some(split));
-            ops.push(None);
-            ops.push(None);
-        }
+fn split_rect([x, y, w, h]: [f32; 4], axis: DockAxis, ratio: f32) -> ([f32; 4], [f32; 4]) {
+    let r = clamp_dock_ratio(ratio, 0.0, 1.0);
+    match axis {
+        DockAxis::Horizontal => ([x, y, w * r, h], [x + w * r, y, (w - w * r).max(0.0), h]),
+        DockAxis::Vertical => ([x, y, w, h * r], [x, y + h * r, w, (h - h * r).max(0.0)]),
     }
-}
-
-#[inline(never)]
-fn leaf_rects_inner(bounds: [f32; 4], step: &mut dyn FnMut([f32; 4]) -> Option<(DockAxis, f32)>) {
-    let mut rects = vec![bounds];
-    while let Some([x, y, raw_w, raw_h]) = rects.pop() {
-        let w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
-        let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
-        if let Some((axis, ratio)) = step([x, y, w, h]) {
-            let r = clamp_dock_ratio(ratio, 0.0, 1.0);
-            let (a, b) = match axis {
-                DockAxis::Horizontal => ([x, y, w * r, h], [x + w * r, y, (w - w * r).max(0.0), h]),
-                DockAxis::Vertical => ([x, y, w, h * r], [x, y + h * r, w, (h - h * r).max(0.0)]),
-            };
-            rects.push(b);
-            rects.push(a);
-        }
-    }
-}
-
-enum FindStep {
-    Visit,
-    Enter(DockBranch),
-    Pop,
-}
-
-enum FindOutcome {
-    Match,
-    Miss,
-    Split,
-}
-
-#[inline(never)]
-fn find_path_inner(out: &mut Vec<DockBranch>, next_node: &mut dyn FnMut() -> FindOutcome) -> bool {
-    let mut stack = vec![FindStep::Visit];
-    while let Some(step) = stack.pop() {
-        match step {
-            FindStep::Visit => {}
-            FindStep::Enter(branch) => out.push(branch),
-            FindStep::Pop => {
-                out.pop();
-                continue;
-            }
-        }
-        match next_node() {
-            FindOutcome::Match => return true,
-            FindOutcome::Miss => {}
-            FindOutcome::Split => {
-                stack.push(FindStep::Pop);
-                stack.push(FindStep::Enter(DockBranch::Second));
-                stack.push(FindStep::Pop);
-                stack.push(FindStep::Enter(DockBranch::First));
-            }
-        }
-    }
-    false
 }
 
 #[inline(never)]
@@ -127,26 +65,30 @@ fn walk_preorder<'a, Id>(root: &'a DockNode<Id>, on_leaf: &mut dyn FnMut(&'a Id)
     true
 }
 
+enum CloneStep<'a, Id> {
+    Visit(&'a DockNode<Id>),
+    Combine { axis: DockAxis, ratio: f32 },
+}
+
 impl<Id: Clone> Clone for DockNode<Id> {
     fn clone(&self) -> Self {
-        let mut work = vec![self];
+        let mut work = vec![CloneStep::Visit(self)];
         let mut values: Vec<Self> = Vec::new();
-        run_postorder_walk(&mut |op| match op {
-            None => match work.pop()? {
-                Self::Leaf(id) => { values.push(Self::Leaf(id.clone())); None }
-                Self::Split { axis, ratio, first, second } => {
-                    work.push(second);
-                    work.push(first);
-                    Some((*axis, *ratio))
+        while let Some(step) = work.pop() {
+            match step {
+                CloneStep::Visit(Self::Leaf(id)) => values.push(Self::Leaf(id.clone())),
+                CloneStep::Visit(Self::Split { axis, ratio, first, second }) => {
+                    work.push(CloneStep::Combine { axis: *axis, ratio: *ratio });
+                    work.push(CloneStep::Visit(second));
+                    work.push(CloneStep::Visit(first));
                 }
-            },
-            Some((axis, ratio)) => {
-                let second = Box::new(values.pop().expect("clone second child"));
-                let first = Box::new(values.pop().expect("clone first child"));
-                values.push(Self::Split { axis, ratio, first, second });
-                None
+                CloneStep::Combine { axis, ratio } => {
+                    let second = Box::new(values.pop().expect("clone second child"));
+                    let first = Box::new(values.pop().expect("clone first child"));
+                    values.push(Self::Split { axis, ratio, first, second });
+                }
             }
-        });
+        }
         values.pop().expect("clone root")
     }
 }
@@ -218,17 +160,19 @@ impl<Id> DockNode<Id> {
     }
 
     /// Appends `(leaf_id, [x, y, w, h])` for each leaf subdivided inside `bounds`.
-    #[inline]
     pub fn leaf_rects<'a>(&'a self, bounds: [f32; 4], out: &mut Vec<(&'a Id, [f32; 4])>) {
-        let mut nodes = vec![self];
-        leaf_rects_inner(bounds, &mut |rect| match nodes.pop()? {
-            Self::Leaf(id) => { out.push((id, rect)); None }
-            Self::Split { axis, ratio, first, second } => {
-                nodes.push(second);
-                nodes.push(first);
-                Some((*axis, *ratio))
+        let mut stack = vec![(self, bounds)];
+        while let Some((node, raw)) = stack.pop() {
+            let rect = sanitize_rect(raw);
+            match node {
+                Self::Leaf(id) => out.push((id, rect)),
+                Self::Split { axis, ratio, first, second } => {
+                    let (a, b) = split_rect(rect, *axis, *ratio);
+                    stack.push((second.as_ref(), b));
+                    stack.push((first.as_ref(), a));
+                }
             }
-        });
+        }
     }
 
     /// Returns `true` when `id` appears as a leaf in this subtree.
@@ -260,16 +204,35 @@ impl<Id> DockNode<Id> {
     }
 
     pub(super) fn find_path(&self, id: &Id, out: &mut Vec<DockBranch>) -> bool where Id: PartialEq {
-        let mut nodes = vec![self];
-        find_path_inner(out, &mut || match nodes.pop() {
-            Some(Self::Leaf(leaf)) if leaf == id => FindOutcome::Match,
-            Some(Self::Split { first, second, .. }) => {
-                nodes.push(second);
-                nodes.push(first);
-                FindOutcome::Split
+        enum Step<'a, Id> {
+            Visit(&'a DockNode<Id>),
+            Enter(DockBranch, &'a DockNode<Id>),
+            Pop,
+        }
+        let mut stack = vec![Step::Visit(self)];
+        while let Some(step) = stack.pop() {
+            let node = match step {
+                Step::Visit(n) => n,
+                Step::Enter(branch, n) => {
+                    out.push(branch);
+                    n
+                }
+                Step::Pop => {
+                    out.pop();
+                    continue;
+                }
+            };
+            match node {
+                Self::Leaf(leaf) => if leaf == id { return true; },
+                Self::Split { first, second, .. } => {
+                    stack.push(Step::Pop);
+                    stack.push(Step::Enter(DockBranch::Second, second));
+                    stack.push(Step::Pop);
+                    stack.push(Step::Enter(DockBranch::First, first));
+                }
             }
-            Some(Self::Leaf(_)) | None => FindOutcome::Miss,
-        })
+        }
+        false
     }
 
     pub(super) fn leaf_mut(&mut self, id: &Id) -> Option<&mut Id> where Id: PartialEq {
@@ -308,14 +271,11 @@ impl<Id> DockNode<Id> {
         }
     }
 
-    fn take_path(self, target: &Id) -> Result<(Self, Vec<ParentSplit<Id>>), Self> where Id: PartialEq {
-        let mut path = Vec::new();
-        if !self.find_path(target, &mut path) {
-            return Err(self);
-        }
+    #[inline(never)]
+    fn take_path(self, path: &[DockBranch]) -> Result<(Self, Vec<ParentSplit<Id>>), Self> {
         let mut parents = Vec::with_capacity(path.len());
         let mut cur = self;
-        for branch in path {
+        for &branch in path {
             let Self::Split { axis, ratio, first, second } = cur else {
                 return Err(rebuild_path(Some(cur), parents).expect("non-empty path"));
             };
@@ -333,7 +293,12 @@ impl<Id> DockNode<Id> {
     where
         Id: PartialEq,
     {
-        let (cur, parents) = match self.take_path(target) {
+        // Search via `&self` before moving `self` so `incoming` drops before `self` if `Id::eq` panics.
+        let mut path = Vec::new();
+        if !self.find_path(target, &mut path) {
+            return Err((self, incoming));
+        }
+        let (cur, parents) = match self.take_path(&path) {
             Ok(found) => found,
             Err(restored) => return Err((restored, incoming)),
         };
@@ -341,7 +306,11 @@ impl<Id> DockNode<Id> {
     }
 
     pub(super) fn remove_leaf(self, id: &Id) -> (Option<Self>, bool) where Id: PartialEq {
-        let (cur, parents) = match self.take_path(id) {
+        let mut path = Vec::new();
+        if !self.find_path(id, &mut path) {
+            return (Some(self), false);
+        }
+        let (cur, parents) = match self.take_path(&path) {
             Ok(found) => found,
             Err(restored) => return (Some(restored), false),
         };
@@ -354,34 +323,67 @@ impl<Id> DockNode<Id> {
         self.retain_leaves_dyn(keep)
     }
 
+    #[inline(never)]
     fn retain_leaves_dyn(self, keep: &mut dyn FnMut(&Id) -> bool) -> (Option<Self>, usize) {
-        let mut work = IterDropNodes(vec![self]);
-        let mut results = RetainGuard(Vec::new());
-        let mut dropped = 0usize;
-        run_postorder_walk(&mut |op| match op {
-            None => match work.0.pop()? {
-                Self::Leaf(id) => {
-                    let kept = if keep(&id) { Some(Self::Leaf(id)) } else { dropped += 1; None };
-                    results.0.push(kept);
-                    None
+        enum Step<Id> {
+            Visit(DockNode<Id>),
+            Combine { axis: DockAxis, ratio: f32 },
+        }
+        struct WorkGuard<Id>(Vec<Step<Id>>);
+        impl<Id> Drop for WorkGuard<Id> {
+            fn drop(&mut self) {
+                while let Some(step) = self.0.pop() {
+                    if let Step::Visit(node) = step {
+                        drop_node_iter(node);
+                    }
                 }
-                Self::Split { axis, ratio, first, second } => {
-                    work.0.push(*second);
-                    work.0.push(*first);
-                    Some((axis, ratio))
-                }
-            },
-            Some((axis, ratio)) => {
-                let second = results.0.pop().expect("retain second child");
-                let first = results.0.pop().expect("retain first child");
-                results.0.push(match (first, second) {
-                    (Some(f), Some(s)) => Some(Self::Split { axis, ratio, first: Box::new(f), second: Box::new(s) }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                });
-                None
             }
-        });
+        }
+        struct ResultsGuard<Id>(Vec<Option<DockNode<Id>>>);
+        impl<Id> Drop for ResultsGuard<Id> {
+            fn drop(&mut self) {
+                while let Some(entry) = self.0.pop() {
+                    if let Some(node) = entry {
+                        drop_node_iter(node);
+                    }
+                }
+            }
+        }
+        let mut work = WorkGuard(vec![Step::Visit(self)]);
+        let mut results = ResultsGuard(Vec::new());
+        let mut dropped = 0usize;
+        while let Some(step) = work.0.pop() {
+            match step {
+                Step::Visit(Self::Leaf(id)) => {
+                    if keep(&id) {
+                        results.0.push(Some(Self::Leaf(id)));
+                    } else {
+                        dropped += 1;
+                        results.0.push(None);
+                    }
+                }
+                Step::Visit(Self::Split { axis, ratio, first, second }) => {
+                    work.0.push(Step::Combine { axis, ratio });
+                    work.0.push(Step::Visit(*second));
+                    work.0.push(Step::Visit(*first));
+                }
+                Step::Combine { axis, ratio } => {
+                    let second = results.0.pop().expect("retain second child");
+                    let first = results.0.pop().expect("retain first child");
+                    let combined = match (first, second) {
+                        (Some(f), Some(s)) => Some(Self::Split {
+                            axis,
+                            ratio,
+                            first: Box::new(f),
+                            second: Box::new(s),
+                        }),
+                        (Some(only), None) | (None, Some(only)) => Some(only),
+                        (None, None) => None,
+                    };
+                    results.0.push(combined);
+                }
+            }
+        }
         (results.0.pop().unwrap_or(None), dropped)
     }
 }

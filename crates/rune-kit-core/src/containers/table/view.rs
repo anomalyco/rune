@@ -131,8 +131,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
 
     fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
         let Some(get_mut) = self.get_mut.clone() else { return cell };
-        let ops: Rc<dyn HeaderSortOps> = Rc::new(TypedHeaderSort { get_mut, on_sort: self.on_sort.clone() });
-        bind_header_sort_inner(cell, columns, idx, ops)
+        let on_sort = self.on_sort.clone();
+        cell.on_press(TxHandler::from_erased(move |s: StateAccess<'_>, tx: &mut Tx| {
+            let s = s.downcast::<S>();
+            let id = &columns[idx].id;
+            let Some(st) = get_mut(s) else { return };
+            let dir = st.sort_click(id);
+            if let Some(f) = &on_sort { f(s, id, dir, tx); }
+        }))
     }
 
     fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
@@ -254,32 +260,6 @@ enum ResizeFit<S> {
     Measure(FitDoubleClick<S>, FitTarget),
     Callback(GetMutFn<S>, RowActFn<S>),
     Reset(GetMutFn<S>, Option<usize>),
-}
-
-trait HeaderSortOps: 'static {
-    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState>;
-    fn on_sort(&self, s: StateAccess<'_>, id: &str, dir: SortDir, tx: &mut Tx);
-}
-
-const _: Option<&dyn HeaderSortOps> = None;
-
-struct TypedHeaderSort<S> { get_mut: GetMutFn<S>, on_sort: Option<SortFn<S>> }
-
-impl<S: 'static> HeaderSortOps for TypedHeaderSort<S> {
-    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState> { (self.get_mut)(s.downcast::<S>()) }
-    fn on_sort(&self, s: StateAccess<'_>, id: &str, dir: SortDir, tx: &mut Tx) {
-        if let Some(f) = &self.on_sort { f(s.downcast::<S>(), id, dir, tx); }
-    }
-}
-
-#[inline(never)]
-fn bind_header_sort_inner(cell: El, columns: Rc<[TableColumn]>, idx: usize, ops: Rc<dyn HeaderSortOps>) -> El {
-    cell.on_press(TxHandler::from_erased(move |mut s, tx| {
-        let id = &columns[idx].id;
-        let Some(st) = ops.get_mut(s.reborrow()) else { return };
-        let dir = st.sort_click(id);
-        ops.on_sort(s, id, dir, tx);
-    }))
 }
 
 trait ReorderOps: 'static {
