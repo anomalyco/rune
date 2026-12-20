@@ -3,7 +3,6 @@
 //! Preserves exact 5-byte / 10-byte padded LEB128 and 4-byte / 8-byte fixed-width relocation
 //! encodings with addends, and treats `R_WASM_TYPE_INDEX_LEB` as a direct WASM type-section index.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use wasmparser::{
@@ -13,6 +12,7 @@ use wasmparser::{
 
 use crate::CliError;
 use crate::args::error_fmt;
+use crate::split::dense::DenseMap;
 use crate::split::reloc::{BodyReloc, DataReloc, LinkingSymbol, ParsedDataKind, ParsedModule};
 
 /// Deferred `FunctionOffsetI32`/`FunctionOffsetI64` patch resolved once Code body offsets are known.
@@ -27,10 +27,10 @@ pub struct DeferredFuncOffsetPatch {
 /// Remapping context used when patching `reloc.CODE` and `reloc.DATA`.
 pub struct PatchMaps<'a> {
     pub module_name: &'a str,
-    pub type_map: &'a BTreeMap<u32, u32>,
-    pub func_map: &'a BTreeMap<u32, u32>,
-    pub global_map: &'a BTreeMap<u32, u32>,
-    pub table_slots: &'a BTreeMap<u32, u32>,
+    pub type_map: &'a DenseMap,
+    pub func_map: &'a DenseMap,
+    pub global_map: &'a DenseMap,
+    pub table_slots: &'a DenseMap,
 }
 
 /// Patches all `reloc.CODE` entries directly inside `body_buf` (preserving 5/10-byte LEB widths),
@@ -175,7 +175,7 @@ pub fn patch_data_relocs(
     module: &ParsedModule,
     relocs: &[DataReloc],
     maps: &PatchMaps<'_>,
-    func_code_offsets: &BTreeMap<u32, u32>,
+    func_code_offsets: &DenseMap,
     data_buf: &mut [u8],
 ) -> Result<(), CliError> {
     for reloc in relocs {
@@ -257,7 +257,7 @@ pub fn patch_data_relocs(
 pub fn apply_deferred_func_offsets(
     code_sec: &mut [u8],
     patches: &[(usize, DeferredFuncOffsetPatch)],
-    func_code_offsets: &BTreeMap<u32, u32>,
+    func_code_offsets: &DenseMap,
     module_name: &str,
 ) -> Result<(), CliError> {
     for &(sec_base, patch) in patches {
@@ -386,12 +386,12 @@ fn resolve_memory_addr(
 }
 
 fn lookup(
-    map: &BTreeMap<u32, u32>,
+    map: &DenseMap,
     old_idx: u32,
     kind: &str,
     module_name: &str,
 ) -> Result<u32, CliError> {
-    map.get(&old_idx).copied().ok_or_else(|| {
+    map.get(old_idx).ok_or_else(|| {
         error_fmt(format_args!(
             "missing remapped {kind} index {old_idx} while patching `{module_name}`"
         ))

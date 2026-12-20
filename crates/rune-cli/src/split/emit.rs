@@ -1,7 +1,7 @@
 //! Pure-Rust WebAssembly binary section emitter, relocation-preserving body rewriter,
 //! `rune_build_id` stamper, and `wasmparser::Validator` verifier.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use wasmparser::{BinaryReader, BlockType, FuncType, Operator, OperatorsReader, RelocationType, Validator};
@@ -10,6 +10,7 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::BUILD_ID_SECTION;
 use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
+use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::Owner;
 use crate::split::patch::{
     DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, encode_func_type,
@@ -25,27 +26,30 @@ const WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
 /// Index remapping tables for emitting one split output module.
 struct IndexMaps {
     type_by_bytes: BTreeMap<Vec<u8>, u32>,
+    encode_buf: Vec<u8>,
     types: Vec<FuncType>,
-    type_map: BTreeMap<u32, u32>,
-    func_map: BTreeMap<u32, u32>,
-    global_map: BTreeMap<u32, u32>,
-    data_map: BTreeMap<u32, u32>,
+    type_map: DenseMap,
+    func_map: DenseMap,
+    global_map: DenseMap,
+    data_map: DenseMap,
 }
 
 impl IndexMaps {
-    fn new() -> Self {
+    fn new(module: &ParsedModule) -> Self {
+        let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
         Self {
             type_by_bytes: BTreeMap::new(),
+            encode_buf: Vec::new(),
             types: Vec::new(),
-            type_map: BTreeMap::new(),
-            func_map: BTreeMap::new(),
-            global_map: BTreeMap::new(),
-            data_map: BTreeMap::new(),
+            type_map: DenseMap::with_capacity(module.types.len()),
+            func_map: DenseMap::with_capacity(module.total_funcs() as usize),
+            global_map: DenseMap::with_capacity(total_globals),
+            data_map: DenseMap::with_capacity(module.data_segments.len()),
         }
     }
 
     fn intern_type(&mut self, module: &ParsedModule, input_ty_idx: u32) -> Result<u32, CliError> {
-        if let Some(&out_idx) = self.type_map.get(&input_ty_idx) {
+        if let Some(out_idx) = self.type_map.get(input_ty_idx) {
             return Ok(out_idx);
         }
         let ty = module.types.get(input_ty_idx as usize).ok_or_else(|| {
@@ -54,13 +58,13 @@ impl IndexMaps {
                 module.types.len()
             ))
         })?;
-        let mut encoded = Vec::new();
-        encode_func_type(ty, &mut encoded)?;
-        let out_idx = if let Some(&existing) = self.type_by_bytes.get(&encoded) {
+        self.encode_buf.clear();
+        encode_func_type(ty, &mut self.encode_buf)?;
+        let out_idx = if let Some(&existing) = self.type_by_bytes.get(&self.encode_buf) {
             existing
         } else {
-            let idx = self.types.len() as u32;
-            self.type_by_bytes.insert(encoded, idx);
+            let idx = checked_dense_value(self.types.len(), "type index")?;
+            self.type_by_bytes.insert(self.encode_buf.clone(), idx);
             self.types.push(ty.clone());
             idx
         };
@@ -76,13 +80,17 @@ pub fn emit_module(module: &ParsedModule, plan: &ModulePlan) -> Result<Vec<u8>, 
 
 /// Emits one [`ModulePlan`], optionally including a remapped `name` custom section (subsection `1`).
 pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_names: bool) -> Result<Vec<u8>, CliError> {
-    let mut maps = IndexMaps::new();
+    let total_funcs = module.total_funcs() as usize;
+    let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
+    let mut maps = IndexMaps::new(module);
 
     let mut next_func_idx = 0u32;
     let mut import_func_types = Vec::with_capacity(plan.imported_funcs.len());
     for imp in &plan.imported_funcs {
         let out_ty = maps.intern_type(module, imp.input_type_idx)?;
-        maps.func_map.insert(imp.input_func_idx, next_func_idx);
+        check_dense_index(imp.input_func_idx, total_funcs, "imported function")?;
+        let out_fn = checked_dense_value(next_func_idx as usize, "function index")?;
+        maps.func_map.insert(imp.input_func_idx, out_fn);
         import_func_types.push(out_ty);
         next_func_idx += 1;
     }
@@ -93,7 +101,8 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     for &f in &plan.defined_funcs {
         let in_ty = module.func_type_index(f)?;
         let out_ty = maps.intern_type(module, in_ty)?;
-        maps.func_map.insert(f, next_func_idx);
+        let out_fn = checked_dense_value(next_func_idx as usize, "function index")?;
+        maps.func_map.insert(f, out_fn);
         def_func_types.push(out_ty);
         next_func_idx += 1;
     }
@@ -101,7 +110,8 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     for &(split_f, _slot) in &plan.trampolines {
         let in_ty = module.func_type_index(split_f)?;
         let out_ty = maps.intern_type(module, in_ty)?;
-        maps.func_map.insert(split_f, next_func_idx);
+        let out_fn = checked_dense_value(next_func_idx as usize, "function index")?;
+        maps.func_map.insert(split_f, out_fn);
         def_func_types.push(out_ty);
         trampoline_types.push(out_ty);
         next_func_idx += 1;
@@ -111,27 +121,34 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     for wrapper in &plan.export_wrappers {
         let in_ty = module.func_type_index(wrapper.target_input_func)?;
         let out_ty = maps.intern_type(module, in_ty)?;
+        let out_fn = checked_dense_value(next_func_idx as usize, "function index")?;
         def_func_types.push(out_ty);
         wrapper_types.push(out_ty);
-        wrapper_func_indices.push(next_func_idx);
+        wrapper_func_indices.push(out_fn);
         next_func_idx += 1;
     }
 
     let mut next_global_idx = 0u32;
     for imp in &plan.imported_globals {
-        maps.global_map.insert(imp.input_global_idx, next_global_idx);
+        check_dense_index(imp.input_global_idx, total_globals, "imported global")?;
+        let out_g = checked_dense_value(next_global_idx as usize, "global index")?;
+        maps.global_map.insert(imp.input_global_idx, out_g);
         next_global_idx += 1;
     }
     for &g in &plan.defined_globals {
-        maps.global_map.insert(g, next_global_idx);
+        check_dense_index(g, total_globals, "defined global")?;
+        let out_g = checked_dense_value(next_global_idx as usize, "global index")?;
+        maps.global_map.insert(g, out_g);
         next_global_idx += 1;
     }
 
     let indexed_data = collect_indexed_data_segments(module, &plan.defined_funcs)?;
     let data_groups = coalesce_data_segments(module, plan, &indexed_data);
     for (out_idx, group) in data_groups.iter().enumerate() {
+        let out_data = checked_dense_value(out_idx, "data segment index")?;
         for &in_data_idx in &group.members {
-            maps.data_map.insert(in_data_idx, out_idx as u32);
+            check_dense_index(in_data_idx, module.data_segments.len(), "data segment")?;
+            maps.data_map.insert(in_data_idx, out_data);
         }
     }
 
@@ -140,7 +157,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
             needs_data_count |= body.uses_bulk_data;
-            for &ty_idx in &body.used_types {
+            for &ty_idx in module.edges.used_types(&body.used_types) {
                 maps.intern_type(module, ty_idx)?;
             }
             for reloc in &body.relocs {
@@ -299,7 +316,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     }
 
     // Section 9: Element (active Table(0) runs + declarative segment for surviving `ref.func`)
-    let mut active_out = BTreeSet::new();
+    let mut active_out = DenseBitSet::with_capacity_bits(next_func_idx as usize);
     let mut mapped_active = Vec::with_capacity(plan.active_elements.len());
     for &(slot, target) in &plan.active_elements {
         let mapped = match target {
@@ -345,7 +362,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     }
 
     // Section 10: Code (with exact `reloc.CODE` width-preserving patching + un-relocated fallback)
-    let mut func_code_offsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut func_code_offsets = DenseMap::with_capacity(module.total_funcs() as usize);
     if !def_func_types.is_empty() {
         let mut sec = Vec::new();
         write_uleb128_u32(def_func_types.len() as u32, &mut sec);
@@ -376,7 +393,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
 
             write_uleb128_u32(final_body.len() as u32, &mut sec);
             let body_sec_base = sec.len();
-            func_code_offsets.insert(f, body_sec_base as u32);
+            func_code_offsets.insert(f, checked_dense_value(body_sec_base, "function code offset")?);
             for d in remapped_deferred {
                 deferred_code_patches.push((body_sec_base, d));
             }
@@ -386,7 +403,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
             let func_ty = &maps.types[out_ty as usize];
             let body_buf = emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty);
             write_uleb128_u32(body_buf.len() as u32, &mut sec);
-            func_code_offsets.insert(split_f, sec.len() as u32);
+            func_code_offsets.insert(split_f, checked_dense_value(sec.len(), "trampoline code offset")?);
             sec.extend_from_slice(&body_buf);
         }
         for (wrapper, &out_ty) in plan.export_wrappers.iter().zip(&wrapper_types) {
@@ -689,12 +706,12 @@ fn coalesce_element_runs(entries: &[(u32, u32)]) -> Vec<(u32, Vec<u32>)> {
 }
 
 fn lookup_index(
-    map: &BTreeMap<u32, u32>,
+    map: &DenseMap,
     old_idx: u32,
     kind: &str,
     module_name: &str,
 ) -> Result<u32, CliError> {
-    map.get(&old_idx).copied().ok_or_else(|| {
+    map.get(old_idx).ok_or_else(|| {
         error_fmt(format_args!(
             "missing remapped {kind} index {old_idx} while emitting `{module_name}`"
         ))
@@ -705,10 +722,10 @@ fn lookup_index(
 fn collect_declared_ref_funcs(
     module: &ParsedModule,
     plan: &ModulePlan,
-    func_map: &BTreeMap<u32, u32>,
-    active_out: &BTreeSet<u32>,
-) -> Result<BTreeSet<u32>, CliError> {
-    let mut declared = BTreeSet::new();
+    func_map: &DenseMap,
+    active_out: &DenseBitSet,
+) -> Result<DenseBitSet, CliError> {
+    let mut declared = DenseBitSet::new();
     for &f in &plan.defined_funcs {
         let Some(off) = module.defined_func_offset(f) else { continue };
         let body = &module.bodies[off];
@@ -738,7 +755,7 @@ fn collect_declared_ref_funcs(
                 })
                 .unwrap_or(*function_index);
             let out_idx = lookup_index(func_map, target_in, "ref.func", &plan.name)?;
-            if !active_out.contains(&out_idx) {
+            if !active_out.contains(out_idx) {
                 declared.insert(out_idx);
             }
         }

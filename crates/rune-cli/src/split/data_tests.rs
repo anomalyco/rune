@@ -1,12 +1,14 @@
 //! Unit tests for active data-segment coalescing in `rune split`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
+use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
 use crate::split::patch::PatchMaps;
 use crate::split::plan::ModulePlan;
-use crate::split::reloc::{LinkingMetadata, ParsedData, ParsedDataKind, ParsedFuncBody, ParsedModule};
+use crate::split::reloc::{FuncEdgeArena, LinkingMetadata, ParsedData, ParsedDataKind, ParsedFuncBody, ParsedModule};
 
 fn active(memory_index: u32, offset: u32, bytes: &[u8]) -> ParsedData {
     ParsedData {
@@ -53,6 +55,7 @@ fn empty_module(data_segments: Vec<ParsedData>) -> ParsedModule {
         start_func: None,
         elements: Vec::new(),
         bodies: Vec::new(),
+        edges: FuncEdgeArena::default(),
         data_segments,
         split_points: Vec::new(),
         has_split_points_section: false,
@@ -83,7 +86,7 @@ fn plan_for(owner: Owner, data_segments: Vec<u32>) -> ModulePlan {
         data_segments,
         manifest_imports: Vec::new(),
         split_point_symbols: Vec::new(),
-        all_table_slots: BTreeMap::new(),
+        all_table_slots: Arc::new(DenseMap::new()),
     }
 }
 
@@ -104,7 +107,7 @@ fn main_coalesces_contiguous_and_small_empty_gaps_only() {
     assert_eq!(groups[0].base_offset, 100);
     assert_eq!(groups[0].total_len, 9);
 
-    let empty_map = BTreeMap::new();
+    let empty_map = DenseMap::new();
     let patch_maps = PatchMaps {
         module_name: "main",
         type_map: &empty_map,
@@ -183,14 +186,14 @@ fn collect_indexed_detects_memory_init_and_data_drop() {
     module.bodies.push(ParsedFuncBody {
         body_range: 0..9,
         ops_start: 1,
-        direct_funcs: Vec::new(),
-        direct_calls: Vec::new(),
-        ref_funcs: Vec::new(),
-        used_globals: Vec::new(),
-        used_data: Vec::new(),
-        used_tables: Vec::new(),
-        used_types: Vec::new(),
-        indirect_call_types: Vec::new(),
+        direct_funcs: 0..0,
+        direct_calls: 0..0,
+        ref_funcs: 0..0,
+        used_globals: 0..0,
+        used_data: 0..0,
+        used_tables: 0..0,
+        used_types: 0..0,
+        indirect_call_types: 0..0,
         uses_memory: false,
         uses_bulk_data: true,
         relocs: Vec::new(),

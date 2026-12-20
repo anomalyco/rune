@@ -6,6 +6,7 @@ use wasmparser::{Name, NameSectionReader};
 
 use crate::CliError;
 use crate::args::error_fmt;
+use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
 use crate::split::patch::{write_custom_section, write_str, write_uleb128_u32};
 use crate::split::plan::ModulePlan;
@@ -76,14 +77,14 @@ fn write_name_map_subsection(id: u8, entries: &BTreeMap<u32, String>, payload: &
 pub fn emit_name_section(
     module: &ParsedModule,
     plan: &ModulePlan,
-    func_map: &BTreeMap<u32, u32>,
+    func_map: &DenseMap,
     wrapper_func_indices: &[u32],
-    global_map: &BTreeMap<u32, u32>,
+    global_map: &DenseMap,
     out: &mut Vec<u8>,
 ) {
     let mut remapped_funcs: BTreeMap<u32, String> = BTreeMap::new();
     for imp in &plan.imported_funcs {
-        if let Some(&idx) = func_map.get(&imp.input_func_idx) {
+        if let Some(idx) = func_map.get(imp.input_func_idx) {
             let name = module
                 .func_names
                 .get(&imp.input_func_idx)
@@ -93,14 +94,14 @@ pub fn emit_name_section(
         }
     }
     for &f in &plan.defined_funcs {
-        if let Some(&idx) = func_map.get(&f) {
+        if let Some(idx) = func_map.get(f) {
             if let Some(name) = module.func_names.get(&f) {
                 remapped_funcs.insert(idx, name.clone());
             }
         }
     }
     for &(split_f, _slot) in &plan.trampolines {
-        if let Some(&idx) = func_map.get(&split_f) {
+        if let Some(idx) = func_map.get(split_f) {
             let base = module.func_names.get(&split_f).map(String::as_str).unwrap_or("split");
             remapped_funcs.insert(idx, format!("{TRAMPOLINE_NAME_PREFIX}{base}"));
         }
@@ -112,7 +113,7 @@ pub fn emit_name_section(
     let mut remapped_globals: BTreeMap<u32, String> = BTreeMap::new();
     if plan.owner == Owner::Main {
         for imp in &plan.imported_globals {
-            if let Some(&idx) = global_map.get(&imp.input_global_idx) {
+            if let Some(idx) = global_map.get(imp.input_global_idx) {
                 let name = module
                     .global_names
                     .get(&imp.input_global_idx)
@@ -122,7 +123,7 @@ pub fn emit_name_section(
             }
         }
         for &g in &plan.defined_globals {
-            if let Some(&idx) = global_map.get(&g) {
+            if let Some(idx) = global_map.get(g) {
                 if let Some(name) = module.global_names.get(&g) {
                     remapped_globals.insert(idx, name.clone());
                 }

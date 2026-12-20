@@ -10,6 +10,7 @@
 
 pub mod abi;
 mod data;
+pub mod dense;
 pub mod emit;
 pub mod graph;
 pub mod manifest;
@@ -20,6 +21,8 @@ pub mod reloc;
 
 #[cfg(test)]
 mod data_tests;
+#[cfg(test)]
+mod dense_tests;
 #[cfg(test)]
 mod reachability_tests;
 #[cfg(test)]
