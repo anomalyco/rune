@@ -437,6 +437,15 @@ impl Markdown {
             && self.reveal_lines.is_none()
             && self.input_transform.is_none()
             && render::doc_tail_para_closed(src_ref, &blocks, &maps);
+        let verified_stream = self
+            .stream_key
+            .filter(|sk| sk.len == src_ref.len() && self.input_transform.is_none())
+            .map(|sk| render::VerifiedStream {
+                source_id: sk.source_id,
+                epoch: sk.epoch,
+                dialect: self.dialect,
+                streaming: self.streaming,
+            });
         let copy_src = if self.selectable && self.copy_source {
             let owned_src = std::mem::take(&mut self.src);
             Some(Rc::new(match (borrowed_src, copy_snap) {
@@ -452,6 +461,7 @@ impl Markdown {
             trailing_last_line,
             doc_id,
             fence_doc,
+            verified_stream,
             settled_greedy_tail,
             tail_para_closed,
             ..self.renderer(style, sources, tasks)

@@ -15,7 +15,7 @@ pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
-pub(super) use code::code_overflows_at;
+pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows_at};
 #[cfg(test)]
 pub(super) use code::{diff_line_builds, reset_diff_line_builds};
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
@@ -54,6 +54,9 @@ pub(super) struct Renderer<'a> {
     /// What this draw's streaming Mermaid fences are held by between frames: [`Self::doc_id`], or
     /// the unkeyed document's occurrence in the mounted view's memo scope and virtual row.
     pub(super) fence_doc: Option<u64>,
+    /// Verified append-only stream epoch identity when [`Markdown::stream_key`] matches `src.len()`
+    /// and no [`InputTransform`] is active (used to skip full-prefix re-hashing in overflow checks).
+    pub(super) verified_stream: Option<VerifiedStream>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
@@ -346,6 +349,7 @@ pub(super) fn test_renderer<'a>(
         current_top_block: Cell::new(0),
         doc_id: None,
         fence_doc: None,
+        verified_stream: None,
         code_frame: None,
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),

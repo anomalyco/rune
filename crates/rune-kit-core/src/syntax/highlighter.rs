@@ -10,8 +10,8 @@ use rune_highlights::Lang;
 
 use super::{
     CACHE, CachedThemedSpans, Entry, Highlight, Highlighter, MAX_TOKENS, SHARED_SPAN_CACHE,
-    SharedSource, SyntaxTheme, ThemedSpanEntry, builtin_rc, cache_id_with_web_gen, coloured_prefix,
-    hash_of, known,
+    SharedSource, SyntaxTheme, ThemedSpanEntry, ThemedSpans, builtin_rc, cache_id_with_web_gen,
+    coloured_prefix, hash_of, known,
 };
 #[cfg(feature = "syntax")]
 use super::stream::LEXERS;
@@ -139,107 +139,162 @@ impl Highlighter {
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, theme_hash, offset, code));
-        if let Some(hit) = SHARED_SPAN_CACHE.with_borrow_mut(|c| {
-            c.get(&key)
-                .filter(|e| {
-                    e.id == cache_id
-                        && e.lang.as_deref() == lang
-                        && e.theme_hash == theme_hash
-                        && e.offset == offset
-                        && e.src.as_str() == code
-                })
-                .and_then(|e| match &e.spans {
-                    CachedThemedSpans::Full(s) => Some(Rc::clone(s)),
-                    CachedThemedSpans::Color(_) => None,
-                })
-        }) {
-            if self.is_builtin() {
-                clear_builtin_provisional();
+        match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
+            Some((_, CachedThemedSpans::Full { spans, .. } | CachedThemedSpans::Both { full: spans, .. })) => {
+                if self.is_builtin() {
+                    clear_builtin_provisional();
+                }
+                return spans;
             }
-            return hit;
+            Some((src, CachedThemedSpans::Color(color))) => {
+                if self.is_builtin() {
+                    clear_builtin_provisional();
+                }
+                let full: Rc<[rune::Span]> = color.iter().copied().map(rune::ColorSpan::to_span).collect();
+                insert_shared_spans(
+                    key,
+                    ThemedSpanEntry {
+                        id: cache_id,
+                        lang: lang.map(Into::into),
+                        theme_hash,
+                        theme: *theme,
+                        offset,
+                        src,
+                        spans: CachedThemedSpans::Both { color, full: Rc::clone(&full) },
+                    },
+                );
+                return full;
+            }
+            None => {}
         }
         let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
         let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
         if provisional {
             return spans;
         }
-        let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<rune::Span>() + 96;
-        let budget_bytes = src.len() + disjoint_bytes;
-        SHARED_SPAN_CACHE.with_borrow_mut(|c| {
-            c.insert_with_weights(
-                key,
-                ThemedSpanEntry {
-                    id: cache_id,
-                    lang: lang.map(Into::into),
-                    theme_hash,
-                    offset,
-                    src,
-                    spans: CachedThemedSpans::Full(Rc::clone(&spans)),
-                },
-                budget_bytes,
-                disjoint_bytes,
-            );
-        });
+        let weighted = theme.has_weights_in(&highlights);
+        insert_shared_spans(
+            key,
+            ThemedSpanEntry {
+                id: cache_id,
+                lang: lang.map(Into::into),
+                theme_hash,
+                theme: *theme,
+                offset,
+                src,
+                spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted },
+            },
+        );
         spans
     }
 
-    /// Cached 24-byte `Rc<[rune::ColorSpan]>` for `code`'s first 128 KiB when none of its
-    /// highlighted tokens configure a font weight in `theme`, or `None` when a weighted token is
-    /// present.
-    pub fn shared_color_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> Option<Rc<[rune::ColorSpan]>> {
+    /// Cached themed spans for `code`'s first 128 KiB in a single `SHARED_SPAN_CACHE` lookup,
+    /// returning compact `Color` spans when no emitted token configures a font weight in `theme`
+    /// and caching/returning `Full` spans otherwise so weighted snippets do not re-hash or
+    /// fall through to `highlight_with_src_checked` on subsequent lookups.
+    pub(crate) fn shared_themed_spans(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> ThemedSpans {
         if self.is_builtin() && !lang.is_some_and(known) {
             clear_builtin_provisional();
-            return Some(Rc::from([]));
+            return ThemedSpans::Color(Rc::from([]));
         }
         let code = coloured_prefix(code);
         if code.is_empty() {
             if self.is_builtin() {
                 clear_builtin_provisional();
             }
-            return Some(Rc::from([]));
+            return ThemedSpans::Color(Rc::from([]));
         }
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
-        let key = hash_of((cache_id, lang, theme_hash, offset, code, 1u8));
-        if let Some(hit) = SHARED_SPAN_CACHE.with_borrow_mut(|c| {
-            c.get(&key)
-                .filter(|e| e.id == cache_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.offset == offset && e.src.as_str() == code)
-                .and_then(|e| match &e.spans {
-                    CachedThemedSpans::Color(s) => Some(Rc::clone(s)),
-                    CachedThemedSpans::Full(_) => None,
-                })
-        }) {
-            if self.is_builtin() {
-                clear_builtin_provisional();
+        let key = hash_of((cache_id, lang, theme_hash, offset, code));
+        match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
+            Some((_, CachedThemedSpans::Color(spans) | CachedThemedSpans::Both { color: spans, .. })) => {
+                if self.is_builtin() {
+                    clear_builtin_provisional();
+                }
+                return ThemedSpans::Color(spans);
             }
-            return Some(hit);
+            Some((_, CachedThemedSpans::Full { spans, weighted: true })) => {
+                if self.is_builtin() {
+                    clear_builtin_provisional();
+                }
+                return ThemedSpans::Full(spans);
+            }
+            Some((src, CachedThemedSpans::Full { spans: full, weighted: false })) => {
+                if self.is_builtin() {
+                    clear_builtin_provisional();
+                }
+                let color: Rc<[rune::ColorSpan]> = full
+                    .iter()
+                    .map(|s| rune::ColorSpan::new(s.start, s.end, s.color.unwrap_or(rune::Color::TRANSPARENT)))
+                    .collect();
+                insert_shared_spans(
+                    key,
+                    ThemedSpanEntry {
+                        id: cache_id,
+                        lang: lang.map(Into::into),
+                        theme_hash,
+                        theme: *theme,
+                        offset,
+                        src,
+                        spans: CachedThemedSpans::Both { color: Rc::clone(&color), full },
+                    },
+                );
+                return ThemedSpans::Color(color);
+            }
+            None => {}
         }
         let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
         if theme.has_weights_in(&highlights) {
-            return None;
+            let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
+            if !provisional {
+                insert_shared_spans(
+                    key,
+                    ThemedSpanEntry {
+                        id: cache_id,
+                        lang: lang.map(Into::into),
+                        theme_hash,
+                        theme: *theme,
+                        offset,
+                        src,
+                        spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted: true },
+                    },
+                );
+            }
+            return ThemedSpans::Full(spans);
         }
         let spans: Rc<[rune::ColorSpan]> = theme.color_spans(&highlights, offset).into();
-        if provisional {
-            return Some(spans);
-        }
-        let disjoint_bytes = lang.map_or(0, str::len) + spans.len() * size_of::<rune::ColorSpan>() + 96;
-        let budget_bytes = src.len() + disjoint_bytes;
-        SHARED_SPAN_CACHE.with_borrow_mut(|c| {
-            c.insert_with_weights(
+        if !provisional {
+            insert_shared_spans(
                 key,
                 ThemedSpanEntry {
                     id: cache_id,
                     lang: lang.map(Into::into),
                     theme_hash,
+                    theme: *theme,
                     offset,
                     src,
                     spans: CachedThemedSpans::Color(Rc::clone(&spans)),
                 },
-                budget_bytes,
-                disjoint_bytes,
             );
-        });
-        Some(spans)
+        }
+        ThemedSpans::Color(spans)
+    }
+
+    /// Cached 24-byte `Rc<[rune::ColorSpan]>` for `code`'s first 128 KiB when none of its
+    /// highlighted tokens configure a font weight in `theme`, or `None` when a weighted token is
+    /// present.
+    pub fn shared_color_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> Option<Rc<[rune::ColorSpan]>> {
+        match self.shared_themed_spans(lang, code, theme, offset) {
+            ThemedSpans::Color(spans) => Some(spans),
+            ThemedSpans::Full(_) => None,
+        }
     }
 
     /// Compact 24-byte `Rc<[rune::ColorSpan]>` for a still-growing streaming code prefix when none
@@ -320,6 +375,46 @@ impl fmt::Debug for Highlighter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Highlighter").field("builtin", &self.f.is_none()).field("id", &self.id).finish()
     }
+}
+
+fn lookup_shared_spans(
+    key: u64,
+    cache_id: u64,
+    lang: Option<&str>,
+    theme_hash: u64,
+    theme: &SyntaxTheme,
+    offset: usize,
+    code: &str,
+) -> Option<(Rc<SharedSource>, CachedThemedSpans)> {
+    SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+        c.get(&key)
+            .filter(|e| {
+                e.id == cache_id
+                    && e.lang.as_deref() == lang
+                    && e.theme_hash == theme_hash
+                    && e.offset == offset
+                    && e.theme == *theme
+                    && e.src.as_str() == code
+            })
+            .map(|e| (Rc::clone(&e.src), e.spans.clone()))
+    })
+}
+
+fn insert_shared_spans(key: u64, entry: ThemedSpanEntry) {
+    let span_bytes = match &entry.spans {
+        CachedThemedSpans::Full { spans, .. } => spans.len() * size_of::<rune::Span>(),
+        CachedThemedSpans::Color(spans) => spans.len() * size_of::<rune::ColorSpan>(),
+        CachedThemedSpans::Both { color, full } => {
+            color.len() * size_of::<rune::ColorSpan>() + full.len() * size_of::<rune::Span>()
+        }
+    };
+    let disjoint_bytes = entry.lang.as_deref().map_or(0, str::len) + span_bytes + 96;
+    // `table_bytes()` already counts inline `SyntaxTheme` inside `Slot<ThemedSpanEntry>`, so keep
+    // it out of `disjoint_bytes` (the gauge payload) while still charging it to `budget_bytes`.
+    let budget_bytes = entry.src.len() + size_of::<SyntaxTheme>() + disjoint_bytes;
+    SHARED_SPAN_CACHE.with_borrow_mut(|c| {
+        c.insert_with_weights(key, entry, budget_bytes, disjoint_bytes);
+    });
 }
 
 /// An app highlighter's ranges, sorted, in bounds, on character boundaries and not

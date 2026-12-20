@@ -88,6 +88,7 @@ impl Markdown {
             current_top_block: Cell::new(0),
             doc_id: None,
             fence_doc: None,
+            verified_stream: None,
             code_frame,
             flow: Cell::default(),
             settled_greedy_tail: false,
