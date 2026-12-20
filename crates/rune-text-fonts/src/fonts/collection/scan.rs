@@ -247,19 +247,23 @@ fn has_color_table(font: &FontRef<'_>) -> bool {
     COLOR_TAGS.iter().any(|&tag| font.table_data(tag).is_some())
 }
 
+fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
+        NameLookup::Found(s) => Some(s),
+        NameLookup::EmptyOrInvalid => None,
+        NameLookup::Absent => match pick_english_or_first(name_table, name_id::FAMILY) {
+            NameLookup::Found(s) => Some(s),
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
+        },
+    }
+}
+
 fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Option<String> {
     if let Some(name) = override_name {
         return (!name.is_empty()).then(|| name.to_owned());
     }
     let name_table = font.name().ok()?;
-    match pick_english_or_first(&name_table, name_id::TYPO_FAMILY) {
-        NameLookup::Found(s) => Some(s),
-        NameLookup::EmptyOrInvalid => None,
-        NameLookup::Absent => match pick_english_or_first(&name_table, name_id::FAMILY) {
-            NameLookup::Found(s) => Some(s),
-            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
-        },
-    }
+    resolve_family_name_from_table(&name_table)
 }
 
 /// One scanned face ready for insertion into [`super::FontCollection`].
@@ -381,4 +385,49 @@ pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)
         first = Some((family, weight));
     }
     first.map(Some)
+}
+
+/// Extracts lowercased, deduplicated family names (canonical plus `FamilyAliases`-visible
+/// alternates from `name` IDs 16, 21, and 1) for every face in `data` (single SFNT or `.ttc`).
+///
+/// Reads only the container header, table directory, and `name` table — never `cmap`, `OS/2`,
+/// `fvar`, outlines (`glyf`/`CFF`), or layout tables (`GSUB`/`GPOS`), and never hashes `data`.
+/// Returns an empty list for non-SFNT bytes (such as WOFF2) or faces without a valid `name` table.
+pub fn peek_family_names(data: &[u8]) -> Vec<String> {
+    let Ok(count) = face_count(data) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut scratch = String::new();
+    for i in 0..count {
+        let Ok(face) = FontRef::from_index(data, i) else {
+            continue;
+        };
+        if has_unsupported_hvgl(&face) {
+            continue;
+        }
+        let Ok(names) = face.name() else {
+            continue;
+        };
+        let Some(canonical) = resolve_family_name_from_table(&names) else {
+            continue;
+        };
+        let canonical_lower = crate::fonts::aliases::to_lowercase_owned(&canonical);
+        crate::fonts::aliases::for_each_face_family_name(
+            &names,
+            &canonical_lower,
+            &mut scratch,
+            |alias| {
+                crate::fonts::aliases::with_lowercase(alias, |lower| {
+                    if !out.iter().any(|existing| existing.as_str() == lower) {
+                        out.push(lower.to_owned());
+                    }
+                });
+            },
+        );
+        if !out.contains(&canonical_lower) {
+            out.push(canonical_lower);
+        }
+    }
+    out
 }

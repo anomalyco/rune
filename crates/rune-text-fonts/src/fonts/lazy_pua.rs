@@ -96,6 +96,10 @@ pub enum LazyPuaState {
         pending: Vec<&'static [u8]>,
         seen: Vec<(usize, usize)>,
         families: Vec<String>,
+        /// Lazily peeked lowercased `name`-table family names for `pending[..peeked_len]`.
+        /// Populated only when an OS font lookup misses; dropped on exit from `Pending`.
+        peeked_families: Vec<String>,
+        peeked_len: usize,
     },
     /// Pending slices have been taken for synchronous materialization under the state lock.
     Materializing {
@@ -141,14 +145,20 @@ pub fn step(state: &mut LazyPuaState, event: LazyPuaEvent<'_>) -> LazyPuaEffect 
                 if !collect_new(slices, &mut seen, &mut pending) {
                     return LazyPuaEffect::None;
                 }
-                *state = LazyPuaState::Pending { pending, seen, families: Vec::new() };
+                *state = LazyPuaState::Pending {
+                    pending,
+                    seen,
+                    families: Vec::new(),
+                    peeked_families: Vec::new(),
+                    peeked_len: 0,
+                };
                 LazyPuaEffect::UpdateMirrors {
                     pending: true,
                     has_families: false,
                     bump_reg_epoch: true,
                 }
             }
-            LazyPuaState::Pending { pending, seen, families } => {
+            LazyPuaState::Pending { pending, seen, families, .. } => {
                 if !collect_new(slices, seen, pending) {
                     return LazyPuaEffect::None;
                 }
@@ -167,7 +177,13 @@ pub fn step(state: &mut LazyPuaState, event: LazyPuaEvent<'_>) -> LazyPuaEffect 
                 let seen = std::mem::take(seen);
                 let families = std::mem::take(families);
                 let has_families = !families.is_empty();
-                *state = LazyPuaState::Pending { pending, seen, families };
+                *state = LazyPuaState::Pending {
+                    pending,
+                    seen,
+                    families,
+                    peeked_families: Vec::new(),
+                    peeked_len: 0,
+                };
                 LazyPuaEffect::UpdateMirrors {
                     pending: true,
                     has_families,
@@ -176,7 +192,7 @@ pub fn step(state: &mut LazyPuaState, event: LazyPuaEvent<'_>) -> LazyPuaEffect 
             }
         },
         LazyPuaEvent::PuaObserved => match state {
-            LazyPuaState::Pending { pending, seen, families } => {
+            LazyPuaState::Pending { pending, seen, families, .. } => {
                 let slices = std::mem::take(pending);
                 let seen = std::mem::take(seen);
                 let families = std::mem::take(families);
@@ -242,10 +258,40 @@ impl LazyPuaState {
         }
     }
 
+    /// Returns `true` when any pending unmaterialized slice declares `lower` (already Unicode-
+    /// lowercased) as a canonical or `FamilyAliases`-visible family name in its SFNT `name` table.
+    ///
+    /// Peeks each pending slice at most once on demand, reading only its header, table directory,
+    /// and `name` table without hashing or materializing it.
+    pub fn matches_pending_family(&mut self, lower: &str) -> bool {
+        let Self::Pending { pending, peeked_families, peeked_len, .. } = self else {
+            return false;
+        };
+        if *peeked_len < pending.len() {
+            for &slice in &pending[*peeked_len..] {
+                for name in super::collection::scan::peek_family_names(slice) {
+                    if !peeked_families.contains(&name) {
+                        peeked_families.push(name);
+                    }
+                }
+            }
+            *peeked_len = pending.len();
+        }
+        peeked_families.iter().any(|existing| existing.as_str() == lower)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn pending_len(&self) -> usize {
         match self {
             Self::Pending { pending, .. } => pending.len(),
+            Self::Idle | Self::Materializing { .. } | Self::Materialized { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn peeked_len(&self) -> usize {
+        match self {
+            Self::Pending { peeked_len, .. } => *peeked_len,
             Self::Idle | Self::Materializing { .. } | Self::Materialized { .. } => 0,
         }
     }
@@ -277,8 +323,10 @@ fn apply_global_mirrors(pending: bool, has_families: bool, bump_reg_epoch: bool)
 /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`,
 /// or `U+100000..=U+10FFFD`).
 ///
-/// Deferred slices remain completely unparsed and unloaded (zero heap copy, zero collection
-/// metadata) while text contains only non-PUA codepoints (ASCII, Latin, CJK, emoji, symbols).
+/// Deferred slices remain unparsed and unloaded (zero heap copy, zero collection metadata) while
+/// text contains only non-PUA codepoints (ASCII, Latin, CJK, emoji, symbols). An OS family lookup
+/// miss (`load_installed`) may lazily peek only each pending slice's SFNT `name` table (without
+/// hashing, copying, or registering it) to skip OS font catalog queries for bundled deferred fonts.
 /// When shaping first encounters a PUA codepoint, all pending slices are registered synchronously
 /// and additively via zero-copy static blobs and applied before Parley runs so frame 1 renders
 /// with zero `.notdef` flash.
@@ -595,5 +643,240 @@ impl FontState {
             materialized_families()
         };
         (ranges, families)
+    }
+
+    /// Returns `true` when `lower` (already Unicode-lowercased) matches a family declared by a
+    /// pending deferred lazy PUA slice — or a freshly materialized global lazy PUA family not yet
+    /// adopted into this `FontState` — so `load_installed` can skip an OS font catalog lookup.
+    pub fn matches_deferred_lazy_pua_family(&mut self, lower: &str) -> bool {
+        if self.isolated {
+            return self
+                .local_lazy_pua
+                .as_deref_mut()
+                .is_some_and(|local| local.matches_pending_family(lower));
+        }
+        let pending = has_pending();
+        let behind_materialized = self.full_faces_behind() && has_families();
+        if !pending && !behind_materialized {
+            return false;
+        }
+        let mut state = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        if state.matches_pending_family(lower) {
+            return true;
+        }
+        self.full_faces_behind()
+            && state
+                .families()
+                .iter()
+                .any(|fam| super::aliases::with_lowercase(fam, |fam_lower| fam_lower == lower))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type NameEntry<'a> = (u16, u16, u16, u16, &'a str);
+
+    const PLEX_MONO: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+    const INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/Inter-SemiBold.ttf");
+
+    fn build_name_table(entries: &[NameEntry<'_>]) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut records = Vec::with_capacity(entries.len());
+        for &(platform, encoding, lang, name_id, value) in entries {
+            let offset = strings.len() as u16;
+            for unit in value.encode_utf16() {
+                strings.extend_from_slice(&unit.to_be_bytes());
+            }
+            let len = (strings.len() as u16) - offset;
+            records.push((platform, encoding, lang, name_id, len, offset));
+        }
+        let storage_off = (6 + records.len() * 12) as u16;
+        let mut table = Vec::with_capacity(usize::from(storage_off) + strings.len());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        table.extend_from_slice(&storage_off.to_be_bytes());
+        for (platform, encoding, lang, name_id, len, offset) in records {
+            table.extend_from_slice(&platform.to_be_bytes());
+            table.extend_from_slice(&encoding.to_be_bytes());
+            table.extend_from_slice(&lang.to_be_bytes());
+            table.extend_from_slice(&name_id.to_be_bytes());
+            table.extend_from_slice(&len.to_be_bytes());
+            table.extend_from_slice(&offset.to_be_bytes());
+        }
+        table.extend_from_slice(&strings);
+        table
+    }
+
+    fn push_single_table_sfnt_header(out: &mut Vec<u8>, name_offset: u32, name_len: u32) {
+        out.extend_from_slice(&[0, 1, 0, 0]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(b"name");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&name_offset.to_be_bytes());
+        out.extend_from_slice(&name_len.to_be_bytes());
+    }
+
+    fn build_name_only_sfnt(entries: &[NameEntry<'_>]) -> Vec<u8> {
+        let name = build_name_table(entries);
+        let mut out = Vec::with_capacity(28 + name.len() + 3);
+        push_single_table_sfnt_header(&mut out, 28, name.len() as u32);
+        out.extend_from_slice(&name);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn build_name_only_ttc(faces: &[&[NameEntry<'_>]]) -> Vec<u8> {
+        let tables: Vec<Vec<u8>> = faces.iter().map(|e| build_name_table(e)).collect();
+        let headers_start = 12 + faces.len() * 4;
+        let data_start = headers_start + faces.len() * 28;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for i in 0..faces.len() {
+            out.extend_from_slice(&((headers_start + i * 28) as u32).to_be_bytes());
+        }
+        let mut off = data_start;
+        for table in &tables {
+            push_single_table_sfnt_header(&mut out, off as u32, table.len() as u32);
+            off += (table.len() + 3) & !3;
+        }
+        for table in tables {
+            out.extend_from_slice(&table);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn peek_family_names_reads_name_table_for_sfnt_ttc_and_ignores_non_sfnt() {
+        let peek = crate::fonts::collection::scan::peek_family_names;
+        assert_eq!(peek(PLEX_MONO), vec!["ibm plex mono"]);
+        assert_eq!(peek(INTER_SEMIBOLD), vec!["inter"]);
+
+        let legacy = build_name_only_sfnt(&[(3, 1, 0x0409, 1, "Legacy Icons")]);
+        assert_eq!(peek(&legacy), vec!["legacy icons"]);
+
+        let localized = build_name_only_sfnt(&[
+            (3, 1, 0x0409, 16, "OpenMono Icons"),
+            (3, 1, 0x0409, 21, "OpenMono Icons WWS"),
+            (3, 1, 0x0409, 1, "OpenMono Icons"),
+            (3, 1, 0x0804, 1, "\u{5F00}\u{6E90}\u{7B49}\u{5BBD}\u{56FE}\u{6807}"),
+        ]);
+        assert_eq!(
+            peek(&localized),
+            vec![
+                "openmono icons",
+                "openmono icons wws",
+                "\u{5F00}\u{6E90}\u{7B49}\u{5BBD}\u{56FE}\u{6807}",
+            ],
+        );
+
+        let suffixed = build_name_only_sfnt(&[
+            (3, 1, 0x0409, 16, "Mono Icons"),
+            (3, 1, 0x0409, 1, "Mono Icons Bold"),
+        ]);
+        assert_eq!(peek(&suffixed), vec!["mono icons"]);
+
+        let ttc = build_name_only_ttc(&[
+            &[(3, 1, 0x0409, 16, "Pack One"), (3, 1, 0x0409, 1, "Pack One")],
+            &[(3, 1, 0x0409, 1, "Pack Two")],
+        ]);
+        assert_eq!(peek(&ttc), vec!["pack one", "pack two"]);
+
+        assert!(peek(&[]).is_empty());
+        assert!(peek(&[0, 1, 0, 0]).is_empty());
+        assert!(peek(b"wOF2\x00\x01\x00\x00\x00\x00\x00\x20").is_empty());
+    }
+
+    #[test]
+    fn pending_family_peek_is_lazy_incremental_and_cleared_on_materialize() {
+        let minimal: &'static [u8] = Box::leak(
+            build_name_only_sfnt(&[(3, 1, 0x0409, 16, "Header Only Icons")]).into_boxed_slice(),
+        );
+        let mut state = LazyPuaState::default();
+        assert!(!state.matches_pending_family("header only icons"));
+
+        let _ = step(&mut state, LazyPuaEvent::Register(&[minimal]));
+        assert!(state.is_pending());
+        assert_eq!(state.pending_len(), 1);
+        assert_eq!(state.peeked_len(), 0, "register must not touch pending font bytes");
+
+        assert!(state.matches_pending_family("header only icons"));
+        assert!(!state.matches_pending_family("unrelated family"));
+        assert!(state.is_pending(), "peeking must not materialize pending slices");
+        assert_eq!(state.peeked_len(), 1);
+
+        let _ = step(&mut state, LazyPuaEvent::Register(&[minimal, PLEX_MONO]));
+        assert_eq!(state.pending_len(), 2);
+        assert_eq!(state.peeked_len(), 1);
+        assert!(state.matches_pending_family("ibm plex mono"));
+        assert!(state.matches_pending_family("header only icons"));
+        assert_eq!(state.peeked_len(), 2);
+
+        assert!(matches!(
+            step(&mut state, LazyPuaEvent::PuaObserved),
+            LazyPuaEffect::Materialize(_),
+        ));
+        assert_eq!(state.peeked_len(), 0);
+        assert!(!state.matches_pending_family("header only icons"));
+
+        let _ = step(&mut state, LazyPuaEvent::Materialized(vec!["IBM Plex Mono".to_owned()]));
+        assert_eq!(state.peeked_len(), 0);
+        assert!(!state.matches_pending_family("ibm plex mono"));
+    }
+
+    #[test]
+    fn load_installed_skips_deferred_lazy_pua_family_without_poisoning_or_skipping_others() {
+        if !crate::fonts::system_fonts::system_fonts_enabled() {
+            return;
+        }
+        let mut fs = FontState::empty();
+        fs.isolated = true;
+        let mut state = LazyPuaState::Idle;
+        let _ = step(&mut state, LazyPuaEvent::Register(&[PLEX_MONO]));
+        fs.local_lazy_pua = Some(Box::new(state));
+        assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 0);
+
+        fs.load_installed(("Inter", "Inter"), "ibm plex mono, RuneMissingLazyPuaProbe");
+        assert!(
+            !fs.installed.contains("ibm plex mono"),
+            "deferred lazy PUA family must skip OS lookup case-insensitively",
+        );
+        assert!(
+            fs.installed.contains("runemissinglazypuaprobe"),
+            "unrelated missing family must still run OS lookup",
+        );
+        assert!(
+            fs.fonts.family_id("IBM Plex Mono").is_none(),
+            "skipping OS lookup must not materialize the deferred font",
+        );
+        assert!(fs.local_lazy_pua.as_deref().is_some_and(LazyPuaState::is_pending));
+        assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 1);
+        assert_eq!(fs.installed_list_parses, 1);
+
+        fs.load_installed(("Inter", "Inter"), "ibm plex mono, RuneMissingLazyPuaProbe");
+        assert_eq!(fs.installed_list_parses, 1);
+
+        fs.ensure_lazy_pua_fonts(("Inter", "Inter"), "plain ascii");
+        assert!(fs.fonts.family_id("IBM Plex Mono").is_none());
+        fs.ensure_lazy_pua_fonts(("Inter", "Inter"), "\u{E0A0}");
+        assert!(fs.fonts.family_id("IBM Plex Mono").is_some());
+        assert!(!fs.local_lazy_pua.as_deref().unwrap().is_pending());
+        assert_eq!(fs.local_lazy_pua.as_deref().unwrap().peeked_len(), 0);
+        assert!(!fs.matches_deferred_lazy_pua_family("ibm plex mono"));
+
+        fs.load_installed(("Inter", "Inter"), "IBM Plex Mono, RuneMissingLazyPuaProbe2");
+        assert!(!fs.installed.contains("ibm plex mono"));
+        assert!(fs.installed.contains("runemissinglazypuaprobe2"));
     }
 }

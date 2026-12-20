@@ -715,7 +715,9 @@ impl FontState {
         let mut changed = false;
         for name in names {
             if self.family_aliases.resolve_id(&self.fonts, &name).is_some()
-                || crate::fonts::aliases::with_lowercase(&name, |lower| self.installed.contains(lower))
+                || crate::fonts::aliases::with_lowercase(&name, |lower| {
+                    self.installed.contains(lower) || self.matches_deferred_lazy_pua_family(lower)
+                })
             {
                 continue;
             }
