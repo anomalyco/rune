@@ -257,7 +257,7 @@ impl AnimationStore {
     /// The value presented at the last `tick` (what's on screen).
     #[inline]
     pub fn get<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -269,7 +269,7 @@ impl AnimationStore {
     /// The velocity at the last `tick`, in units per second.
     #[inline]
     pub fn velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -379,7 +379,7 @@ impl AnimationStore {
     /// Where the property is going (the latest target, including delayed ones).
     #[inline]
     pub fn target<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -400,6 +400,7 @@ impl AnimationStore {
     #[inline]
     pub fn is_animating<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
         !self.active.is_empty()
+            && self.has_prop_bucket(prop.id)
             && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| self.t_slot[t as usize] != NONE)
     }
 
@@ -408,6 +409,7 @@ impl AnimationStore {
     #[inline]
     pub fn is_moving<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
         !self.active.is_empty()
+            && self.has_prop_bucket(prop.id)
             && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| {
                 let t = t as usize;
                 self.t_slot[t] != NONE && matches!(self.mode(t), tracks::Mode::Moving | tracks::Mode::Due)

@@ -267,6 +267,11 @@ pub struct AnimationStore {
 
     index: FxMap<(u64, u16), u32>,
     node_head: FxMap<u64, u32>,
+    /// Exact per-bucket `(prop.0 & 127)` live-track counts backing `prop_mask` (0..63 built-ins
+    /// and 64..127 custom runtime properties stay disjoint).
+    prop_counts: [u32; 128],
+    /// Bit `k` is set iff at least one live track in `index` has `(prop.0 & 127) == k`.
+    prop_mask: u128,
 
     events: Carry<MotionEvent>,
     retarget_audit: Option<RetargetAudit>,
@@ -279,6 +284,28 @@ impl Default for AnimationStore {
 }
 
 impl AnimationStore {
+    #[inline(always)]
+    pub(crate) fn has_prop_bucket(&self, prop: PropId) -> bool {
+        (self.prop_mask & (1_u128 << (prop.0 & 127))) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_prop_insert(&mut self, prop: PropId) {
+        let b = (prop.0 & 127) as usize;
+        self.prop_counts[b] += 1;
+        self.prop_mask |= 1_u128 << b;
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_prop_remove(&mut self, prop: PropId) {
+        let b = (prop.0 & 127) as usize;
+        debug_assert!(self.prop_counts[b] > 0);
+        self.prop_counts[b] -= 1;
+        if self.prop_counts[b] == 0 {
+            self.prop_mask &= !(1_u128 << b);
+        }
+    }
+
     pub fn new() -> Self {
         AnimationStore {
             now: 0.0,
@@ -320,6 +347,8 @@ impl AnimationStore {
             pending_free: NONE,
             index: FxMap::default(),
             node_head: FxMap::default(),
+            prop_counts: [0; 128],
+            prop_mask: 0,
             events: Carry::new(),
             retarget_audit: None,
         }

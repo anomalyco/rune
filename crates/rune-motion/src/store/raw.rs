@@ -67,14 +67,16 @@ impl AnimationStore {
                 (self.t_meta.len() - 1) as u32
             }
         };
-        self.index.insert((node.0, prop.0), t);
+        if self.index.insert((node.0, prop.0), t).is_none() {
+            self.note_prop_insert(prop);
+        }
         self.node_head.insert(node.0, t);
         (t, true)
     }
 
     #[inline]
     pub(crate) fn has_raw(&self, node: NodeId, prop: PropId) -> bool {
-        self.index.contains_key(&(node.0, prop.0))
+        self.has_prop_bucket(prop) && self.index.contains_key(&(node.0, prop.0))
     }
 
     #[inline]

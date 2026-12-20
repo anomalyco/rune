@@ -396,7 +396,9 @@ impl AnimationStore {
             self.deactivate(t, slot);
         }
         let m = self.t_meta[t];
-        self.index.remove(&(m.node.0, m.prop.0));
+        if self.index.remove(&(m.node.0, m.prop.0)).is_some() {
+            self.note_prop_remove(m.prop);
+        }
         self.lane_free[n].push(l0 as u32);
         // Removal cancels the animation: whoever waits on its completion hears so.
         self.take_token(t, false);
