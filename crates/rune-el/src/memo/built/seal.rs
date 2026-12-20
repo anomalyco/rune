@@ -187,30 +187,42 @@ fn visual_rare_heap_bytes(
     bytes
 }
 
-fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
-    if let Some(f) = c.focus.get() {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(f))
-            .saturating_add(
-                usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES),
-            );
-    }
-    bytes = bytes
-        .saturating_add(c.a11y.heap_bytes())
+#[inline]
+fn cold_slot_shared(slot: &crate::el::ElColdSlot) -> bool {
+    slot.0.as_ref().is_some_and(|rc| std::rc::Rc::strong_count(rc) > 1)
+}
+
+fn cold_heap_bytes(
+    c: &crate::el::ElCold,
+    shared_rare: bool,
+    shared_a11y_more: bool,
+    may_share_cold: bool,
+    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
+) -> usize {
+    use std::mem::{size_of, size_of_val};
+    let mut bytes = size_of::<crate::el::ElColdSlotInner>()
+        .saturating_add(c.focus.get().map_or(0, |f| {
+            size_of_val(f).saturating_add(usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES))
+        }))
         .saturating_add(c.label.as_deref().map_or(0, str::len))
-        .saturating_add(c.help.as_deref().map_or(0, str::len));
-    if let Some(inp) = c.input.as_deref() {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(inp))
-            .saturating_add(inp.edit.text.capacity())
-            .saturating_add(inp.placeholder.capacity());
+        .saturating_add(c.help.as_deref().map_or(0, str::len))
+        .saturating_add(c.input.as_deref().map_or(0, |inp| {
+            size_of_val(inp).saturating_add(inp.edit.text.capacity()).saturating_add(inp.placeholder.capacity())
+        }));
+    if !shared_a11y_more && let Some(m) = c.a11y.more.as_ref() {
+        if may_share_cold || m.strong_count() > 1 {
+            shared_extra_seen.entry(m.rc_addr()).or_insert_with(|| m.heap_bytes());
+        } else {
+            bytes = bytes.saturating_add(m.heap_bytes());
+        }
     }
-    let rc_hdr = 2 * std::mem::size_of::<usize>();
     if !shared_rare && let Some(r) = c.rare.get() {
+        let cold_closures = usize::from(r.on_path.is_some()) + usize::from(r.virtual_row_heights.is_some())
+            + usize::from(r.virtual_row_estimates.is_some()) + usize::from(r.virtual_row_set_pos.is_some())
+            + usize::from(r.virtual_row_labels.is_some()) + usize::from(r.virtual_items.is_some());
         bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(std::mem::size_of_val(r))
+            .saturating_add(2 * size_of::<usize>())
+            .saturating_add(size_of_val(r))
             .saturating_add(vec_cap_bytes(&r.live))
             .saturating_add(vec_cap_bytes(&r.help_icons))
             .saturating_add(vec_cap_bytes(&r.data))
@@ -224,49 +236,18 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             .saturating_add(opt_box_bytes(&r.scroll_snap))
             .saturating_add(opt_box_bytes(&r.sticky))
             .saturating_add(opt_box_bytes(&r.growth))
-            .saturating_add(opt_box_bytes(&r.retained_layer));
-        if let Some(boundary) = &r.above_boundary {
-            bytes = bytes.saturating_add(boundary.capacity());
-        }
-        if let Some(ws) = r.wheel_scrolls.as_deref() {
-            bytes = bytes.saturating_add(ws.len());
-        }
-        if let Some(rs) = r.virtual_rows.as_deref() {
+            .saturating_add(opt_box_bytes(&r.retained_layer))
+            .saturating_add(r.above_boundary.as_ref().map_or(0, String::capacity))
+            .saturating_add(r.wheel_scrolls.as_deref().map_or(0, str::len))
             // `RowSource` owns two boxed closures (`key` + `build`).
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(rs))
-                .saturating_add(2 * CLOSURE_BOX_BYTES);
-        }
-        let cold_closures = usize::from(r.on_path.is_some())
-            + usize::from(r.virtual_row_heights.is_some())
-            + usize::from(r.virtual_row_estimates.is_some())
-            + usize::from(r.virtual_row_set_pos.is_some())
-            + usize::from(r.virtual_row_labels.is_some())
-            + usize::from(r.virtual_items.is_some());
-        bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
-        if let Some(sh) = r.virtual_sticky_headers.as_deref() {
-            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<(usize, u8)>()));
-        }
-        if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
-            bytes = bytes.saturating_add(
-                fr.len()
-                    .saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()),
-            );
-        }
-        if let Some(target) = &r.help_cut_target {
-            bytes = bytes.saturating_add(target.capacity());
-        }
-        if let Some(anchor) = &r.help_anchor {
-            bytes = bytes.saturating_add(anchor.capacity());
-        }
-        if let Some(lc) = r.large_content.as_deref() {
-            bytes = bytes.saturating_add(lc.heap_bytes());
-        }
-        if let Some(p) = r.portal.as_deref() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(p))
-                .saturating_add(vec_cap_bytes(&p.portals));
-        }
+            .saturating_add(r.virtual_rows.as_deref().map_or(0, |rs| size_of_val(rs).saturating_add(2 * CLOSURE_BOX_BYTES)))
+            .saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES))
+            .saturating_add(r.virtual_sticky_headers.as_deref().map_or(0, |sh| sh.len().saturating_mul(size_of::<(usize, u8)>())))
+            .saturating_add(r.virtual_grid_full_rows.as_deref().map_or(0, |fr| fr.len().saturating_mul(size_of::<crate::el::virtual_list::GridFullRow>())))
+            .saturating_add(r.help_cut_target.as_ref().map_or(0, String::capacity))
+            .saturating_add(r.help_anchor.as_ref().map_or(0, String::capacity))
+            .saturating_add(r.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
+            .saturating_add(r.portal.as_deref().map_or(0, |p| size_of_val(p).saturating_add(vec_cap_bytes(&p.portals))));
     }
     bytes
 }
@@ -282,7 +263,9 @@ fn text_extra_ref(el: &El) -> Option<&crate::el::TextExtra> {
 
 #[inline]
 fn el_has_own_extra_tail(el: &El) -> bool {
-    el.vis.cold.rare_extra_get().is_some() || text_extra_ref(el).is_some()
+    el.vis.cold.rare_extra_get().is_some()
+        || text_extra_ref(el).is_some()
+        || el.cold.get().is_some_and(|c| c.a11y.more.is_some())
 }
 
 /// O(1) conservative check for whether `b` (its root, root portals, or descendants) may hold a
@@ -308,6 +291,7 @@ fn suppress_el_extras(
     for addr in [
         text_extra_ref(el).map(|e| std::ptr::from_ref(e).addr()),
         el.vis.cold.rare_extra_get().map(|e| std::ptr::from_ref(e).addr()),
+        el.cold.get().and_then(|c| c.a11y.more.as_ref()).map(crate::el::A11yMoreBox::rc_addr),
     ]
     .into_iter()
     .flatten()
@@ -798,17 +782,20 @@ fn seal_memo_node(
     let mut closure_extra = 0usize;
     let max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
     let mut seal_portals = false;
-    let (cold_shared, cold_rare_shared) = {
+    let (cold_shared, cold_rare_shared, a11y_more_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
         let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
-        let crs = cs
-            || shared.is_some_and(|r| {
-                matches!(
-                    (el.cold.get(), r.cold.get()),
-                    (Some(c), Some(sc)) if crate::cold::Cold::ptr_eq(&c.rare, &sc.rare)
-                )
-            });
-        (cs, crs)
+        let (crs, ams) = if cs {
+            (true, true)
+        } else if let (Some(c), Some(sc)) = (el.cold.get(), shared.and_then(|r| r.cold.get())) {
+            (
+                crate::cold::Cold::ptr_eq(&c.rare, &sc.rare),
+                matches!((c.a11y.more.as_ref(), sc.a11y.more.as_ref()), (Some(a), Some(b)) if a.rc_addr() == b.rc_addr()),
+            )
+        } else {
+            (false, false)
+        };
+        (cs, crs, ams)
     };
     let has_portal_entries = el
         .cold
@@ -998,6 +985,12 @@ fn seal_memo_node(
             }
         }
     }
+    if let Some(sr) = shared
+        && let Some(sm) = sr.cold.get().and_then(|sc| sc.a11y.more.as_ref())
+        && (sm.strong_count() > 1 || cold_slot_shared(&sr.cold))
+    {
+        shared_extra_seen.insert(sm.rc_addr(), 0);
+    }
     if let Some(c) = el.cold.get() {
         let mut cold_reusable =
             !c.a11y.secure && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
@@ -1034,7 +1027,7 @@ fn seal_memo_node(
             }
         }
         if !cold_shared {
-            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared));
+            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared, a11y_more_shared, cold_slot_shared(&el.cold), shared_extra_seen));
         }
     }
 
@@ -1782,6 +1775,54 @@ mod tests {
         // Undirected memo leaves `TextDir::Auto` untouched so an RTL outer parent wins later.
         let (undir, _) = super::super::Built::new(col().child(text("plain")), 1.0, false, None);
         assert_eq!(dir_of(&undir.children.children[0]), TextDir::Auto);
+    }
+
+    #[test]
+    fn seal_memo_deduplicates_shared_a11y_more_across_siblings_and_wrappers() {
+        let make_base = || el().description("shared accessibility details");
+        let base = make_base();
+        let expected = base.cold.a11y.heap_bytes();
+        assert!(expected > std::mem::size_of::<crate::el::A11yMore>());
+
+        let a_shared = base.clone().key("a").label_static("a");
+        let b_shared = base.key("b").label_static("b");
+        let (shared_built, _) =
+            super::super::Built::new(col().child(a_shared).child(b_shared), 1.0, false, None);
+        let (distinct_built, _) = super::super::Built::new(
+            col().child(make_base().key("a").label_static("a"))
+                .child(make_base().key("b").label_static("b")),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(distinct_built.own_bytes - shared_built.own_bytes, expected);
+
+        // Wrapping a memo whose root has `a11y.more` and changing another `ElCold` field skips it.
+        let (inner, _) = super::super::Built::new(make_base(), 1.0, false, None);
+        let (wrapped, _) = super::super::Built::new(
+            inner.placeholder(None).label_static("outer"),
+            1.0,
+            false,
+            None,
+        );
+        let (plain_inner, _) = super::super::Built::new(el(), 1.0, false, None);
+        let (wrapped_unshared, _) = super::super::Built::new(
+            plain_inner.placeholder(None).description("shared accessibility details").label_static("outer"),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(wrapped_unshared.own_bytes - wrapped.own_bytes, expected);
+
+        // Unique `a11y.more` leaves `shared_extra_seen` unallocated (zero map overhead).
+        let mut unique = el().position_in_set(1, 5);
+        let mut hashes = Vec::new();
+        let mut seen = rune_core::HashSet::default();
+        let mut extra_seen = rune_core::HashMap::default();
+        let unique_seal =
+            seal_memo_el(&mut unique, 1.0, None, &mut hashes, &mut seen, &mut extra_seen);
+        assert!(unique_seal.own_bytes >= unique.cold.a11y.heap_bytes());
+        assert_eq!(extra_seen.capacity(), 0);
     }
 }
 

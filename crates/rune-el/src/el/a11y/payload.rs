@@ -471,7 +471,7 @@ fn cow_owned_bytes(c: Option<&Cow<'_, str>>) -> usize {
 }
 
 impl A11yMore {
-    pub(super) const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         description: None,
         role_description: None,
         value: None,
