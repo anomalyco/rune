@@ -1,11 +1,12 @@
-//! Direction in a document: each block reads the way its own words do, and the runs inside a line
-//! that must keep their own order (inline code, a URL) are isolated from the words around them.
+//! Direction in a document: each block reads the way its own prose does, and the runs inside a
+//! line that must keep their own order (inline code, a URL, paths) are isolated from the words
+//! around them.
 //!
-//! A block's direction is its first strong character's outside those runs (UAX #9 P2, as
-//! `dir="auto"` reads it). A block with none (a number, a code chip alone) takes the direction
-//! around it. While a reply streams in, a block's first strong character only ever arrives once
-//! and never changes after, so a block turns at most once: from the direction around it to its
-//! own, when its first letter arrives.
+//! Strict UAX #9 P2/P3 first-strong lookup stays in [`Direction::of`]. Markdown prose blocks and
+//! tables resolve from the strong letters, words, leading label separators, and leading explicit
+//! BiDi marks outside isolated runs, so Arabic/RTL blocks that open with a Latin brand, API name,
+//! code span, URL, or short label (for example `**Error:** …` or `API: …`) still lay out RTL,
+//! while blocks with no strong prose (a number, a code chip alone) inherit their surroundings.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -139,40 +140,291 @@ fn has_rtl_or_bidi_controls(text: &str) -> bool {
     })
 }
 
-/// The direction of `text`'s first strong character outside the sorted `runs`.
-fn dir_outside(text: &str, runs: &[Range<usize>]) -> Option<Direction> {
+#[derive(Default)]
+struct ProseScore {
+    rtl_chars: usize,
+    ltr_chars: usize,
+    rtl_words: usize,
+    ltr_words: usize,
+    ltr_words_before_rtl: usize,
+    ltr_words_after_rtl: usize,
+    first: Option<Direction>,
+    last: Option<Direction>,
+    leading_mark: Option<Direction>,
+    sep_before_first_rtl: bool,
+}
+
+impl ProseScore {
+    fn dir(&self) -> Option<Direction> {
+        if let Some(mark) = self.leading_mark {
+            return Some(mark);
+        }
+        if self.rtl_chars == 0 && self.ltr_chars == 0 {
+            return None;
+        }
+        if self.rtl_chars == 0 {
+            return Some(Direction::Ltr);
+        }
+        if self.first == Some(Direction::Rtl) {
+            return Some(Direction::Rtl);
+        }
+        if self.rtl_chars >= self.ltr_chars
+            || self.rtl_words > self.ltr_words
+            || (self.rtl_words == self.ltr_words && self.last == Some(Direction::Rtl))
+            || (self.sep_before_first_rtl
+                && self.ltr_words_before_rtl <= 4
+                && self.rtl_words > self.ltr_words_after_rtl)
+        {
+            Some(Direction::Rtl)
+        } else {
+            Some(Direction::Ltr)
+        }
+    }
+}
+
+fn has_dir_candidate(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_alphabetic() || b >= 0x80)
+}
+
+fn has_ascii_alpha_outside(text: &str, runs: &[Range<usize>]) -> bool {
     let mut at = 0;
     for r in runs {
-        if let Some(d) = text.get(at..r.start).and_then(Direction::of) {
-            return Some(d);
+        if text.get(at..r.start).is_some_and(|s| s.bytes().any(|b| b.is_ascii_alphabetic())) {
+            return true;
         }
         at = at.max(r.end);
     }
-    text.get(at..).and_then(Direction::of)
+    text.get(at..).is_some_and(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+fn is_word_sep(c: char) -> bool {
+    matches!(
+        c,
+        ':' | '\u{2014}' | '\u{2013}' | '-' | '/' | ',' | ';' | '\u{061B}' | '\u{060C}'
+            | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '\u{00AB}' | '\u{00BB}'
+    )
+}
+
+fn for_each_gap(text: &str, runs: &[Range<usize>], mut f: impl FnMut(&str)) {
+    let mut at = 0;
+    for r in runs {
+        if let Some(seg) = text.get(at..r.start).filter(|s| !s.is_empty()) {
+            f(seg);
+        }
+        at = at.max(r.end);
+    }
+    if let Some(seg) = text.get(at..).filter(|s| !s.is_empty()) {
+        f(seg);
+    }
+}
+
+fn score_outside(text: &str, runs: &[Range<usize>]) -> ProseScore {
+    let mut score = ProseScore::default();
+    if text.is_ascii() {
+        let mut ltr_chars = 0;
+        for_each_gap(text, runs, |seg| {
+            ltr_chars += seg.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+        });
+        if ltr_chars > 0 {
+            score.ltr_chars = ltr_chars;
+            score.first = Some(Direction::Ltr);
+            score.last = Some(Direction::Ltr);
+        }
+        return score;
+    }
+
+    let mut isolates = 0u32;
+    let mut saw_rtl = false;
+    let mut seen_ltr_before_rtl = false;
+    let mut pending_sep = false;
+    let mut word_ltr = false;
+    let mut word_rtl = false;
+    let flush_word = |score: &mut ProseScore, saw_rtl: bool, word_ltr: &mut bool, word_rtl: &mut bool| {
+        if *word_rtl {
+            score.rtl_words += 1;
+            *word_rtl = false;
+        } else if *word_ltr {
+            score.ltr_words += 1;
+            if saw_rtl {
+                score.ltr_words_after_rtl += 1;
+            } else {
+                score.ltr_words_before_rtl += 1;
+            }
+            *word_ltr = false;
+        }
+    };
+
+    for_each_gap(text, runs, |seg| {
+        for c in seg.chars() {
+            let cls = rune_unicode::bidi_class(c);
+            match cls {
+                BidiClass::LeftToRightIsolate | BidiClass::RightToLeftIsolate | BidiClass::FirstStrongIsolate => {
+                    isolates += 1;
+                    continue;
+                }
+                BidiClass::PopDirectionalIsolate => {
+                    isolates = isolates.saturating_sub(1);
+                    continue;
+                }
+                BidiClass::ParagraphSeparator => {
+                    flush_word(&mut score, saw_rtl, &mut word_ltr, &mut word_rtl);
+                    isolates = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if isolates > 0 {
+                continue;
+            }
+            if matches!(c, '\u{200F}' | '\u{061C}') {
+                if score.first.is_none() && score.leading_mark.is_none() {
+                    score.leading_mark = Some(Direction::Rtl);
+                }
+                continue;
+            }
+            if c == '\u{200E}' {
+                if score.first.is_none() && score.leading_mark.is_none() {
+                    score.leading_mark = Some(Direction::Ltr);
+                }
+                continue;
+            }
+            if c.is_whitespace() || is_word_sep(c) {
+                flush_word(&mut score, saw_rtl, &mut word_ltr, &mut word_rtl);
+                if !saw_rtl && seen_ltr_before_rtl && matches!(c, ':' | '\u{2014}' | '\u{2013}' | '-') {
+                    pending_sep = true;
+                }
+                continue;
+            }
+            match cls {
+                BidiClass::RightToLeft | BidiClass::ArabicLetter => {
+                    if word_ltr {
+                        flush_word(&mut score, saw_rtl, &mut word_ltr, &mut word_rtl);
+                    }
+                    if !saw_rtl {
+                        if seen_ltr_before_rtl && pending_sep {
+                            score.sep_before_first_rtl = true;
+                        }
+                        saw_rtl = true;
+                    }
+                    score.first.get_or_insert(Direction::Rtl);
+                    score.last = Some(Direction::Rtl);
+                    score.rtl_chars += 1;
+                    word_rtl = true;
+                }
+                BidiClass::LeftToRight => {
+                    if word_rtl {
+                        flush_word(&mut score, saw_rtl, &mut word_ltr, &mut word_rtl);
+                    }
+                    score.first.get_or_insert(Direction::Ltr);
+                    score.last = Some(Direction::Ltr);
+                    score.ltr_chars += 1;
+                    word_ltr = true;
+                    if !saw_rtl {
+                        seen_ltr_before_rtl = true;
+                        pending_sep = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_word(&mut score, saw_rtl, &mut word_ltr, &mut word_rtl);
+    });
+    score
+}
+
+/// Resolves the prose direction of `text` outside the sorted `runs`.
+fn dir_outside(text: &str, runs: &[Range<usize>]) -> Option<Direction> {
+    if text.is_ascii() {
+        return has_ascii_alpha_outside(text, runs).then_some(Direction::Ltr);
+    }
+    score_outside(text, runs).dir()
+}
+
+/// Resolves the prose direction of plain `text`, ignoring inline left-to-right units (such as
+/// paths, URLs, flags, and file names) reported by `rune::text::ltr_units`.
+pub fn prose_dir(text: &str) -> Option<Direction> {
+    if !has_dir_candidate(text) {
+        return None;
+    }
+    let runs = rune::text::ltr_units(text);
+    if text.is_ascii() {
+        return has_ascii_alpha_outside(text, &runs).then_some(Direction::Ltr);
+    }
+    dir_outside(text, &runs)
 }
 
 /// Computes `inl`'s direction and its isolated runs in a single [`units`] pass.
 pub(super) fn inline_dir_and_units(inl: &Inline) -> (Option<Direction>, Vec<Range<usize>>) {
     let runs = units(inl);
-    let dir = if inl.text.bytes().any(|b| b.is_ascii_alphabetic() || b >= 0x80) {
-        dir_outside(&inl.text, &runs)
-    } else {
-        None
-    };
+    let dir = if has_dir_candidate(&inl.text) { dir_outside(&inl.text, &runs) } else { None };
     (dir, runs)
 }
 
-/// The direction of `inl`'s first strong character outside its isolated runs.
-pub(super) fn inline_dir(inl: &Inline) -> Option<Direction> {
-    if !inl.text.bytes().any(|b| b.is_ascii_alphabetic() || b >= 0x80) {
+/// Resolves `inl`'s prose direction outside its isolated runs.
+pub fn inline_dir(inl: &Inline) -> Option<Direction> {
+    if !has_dir_candidate(&inl.text) {
         return None;
     }
     dir_outside(&inl.text, &units(inl))
 }
 
-/// A table's direction (which side its first column sits on): its header's, else its rows'.
-pub(super) fn table_dir(t: &Table) -> Option<Direction> {
-    t.head.iter().chain(t.rows.iter().flatten()).find_map(inline_dir)
+/// Resolves a table's direction (which side its first column sits on) by majority of directed
+/// cells across its header and body rows, breaking ties by total strong-character count.
+pub fn table_dir(t: &Table) -> Option<Direction> {
+    let (mut ltr_cells, mut rtl_cells) = (0usize, 0usize);
+    let (mut total_ltr_chars, mut total_rtl_chars) = (0usize, 0usize);
+    for cell in t.head.iter().chain(t.rows.iter().flatten()) {
+        if !has_dir_candidate(&cell.text) {
+            continue;
+        }
+        let score = score_outside(&cell.text, &units(cell));
+        match score.dir() {
+            Some(Direction::Rtl) => rtl_cells += 1,
+            Some(Direction::Ltr) => ltr_cells += 1,
+            _ => continue,
+        }
+        total_ltr_chars += score.ltr_chars;
+        total_rtl_chars += score.rtl_chars;
+    }
+    if rtl_cells == 0 && ltr_cells == 0 {
+        None
+    } else if rtl_cells > ltr_cells {
+        Some(Direction::Rtl)
+    } else if ltr_cells > rtl_cells {
+        Some(Direction::Ltr)
+    } else if total_rtl_chars >= total_ltr_chars {
+        Some(Direction::Rtl)
+    } else {
+        Some(Direction::Ltr)
+    }
+}
+
+/// Resolves `b`'s prose direction via an iterative pre-order walk, returning the first descendant
+/// paragraph, heading, or table with a resolved direction.
+pub fn block_dir(b: &Block) -> Option<Direction> {
+    let mut stack = vec![b];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Block::Para(inl) | Block::Heading(_, inl) => {
+                if let Some(d) = inline_dir(inl) {
+                    return Some(d);
+                }
+            }
+            Block::Table(t) => {
+                if let Some(d) = table_dir(t) {
+                    return Some(d);
+                }
+            }
+            Block::Quote(inner) => stack.extend(inner.iter().rev()),
+            Block::List { items, .. } => {
+                for item in items.iter().rev() {
+                    stack.extend(item.iter().rev());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `e` in `dir` when it has one; otherwise it keeps the direction around it.
@@ -287,9 +539,11 @@ mod tests {
             ("Run `test`", Direction::Ltr),
             ("See [`foo`](https://example.com)", Direction::Ltr),
             ("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} `foo`", Direction::Rtl),
-            ("Run `foo` \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", Direction::Ltr),
+            ("Run `foo` \u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", Direction::Rtl),
+            ("Run `foo` in \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} mode", Direction::Ltr),
             ("\u{05E9}\u{05DC}\u{05D5}\u{05DD} `foo`", Direction::Rtl),
-            ("Run `foo` \u{05E9}\u{05DC}\u{05D5}\u{05DD}", Direction::Ltr),
+            ("Run `foo` \u{05E9}\u{05DC}\u{05D5}\u{05DD}", Direction::Rtl),
+            ("Run `foo` in \u{05E9}\u{05DC}\u{05D5}\u{05DD} mode", Direction::Ltr),
             ("Run `\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}` now", Direction::Ltr),
             ("Run `foo` \u{202E}abc", Direction::Ltr),
             ("Run src/app.ts \u{202E}abc", Direction::Ltr),
@@ -303,5 +557,73 @@ mod tests {
             assert_eq!(dir, Some(expected_dir), "{src:?} direction mismatch");
             assert!(!isolates.is_empty(), "{src:?} must keep its LTR isolates");
         }
+    }
+
+    #[test]
+    fn mixed_rtl_prose_with_leading_latin_code_urls_and_labels_resolves_rtl() {
+        let first_dir = |src: &str| block_dir(&parse(src)[0]);
+        for rtl in [
+            "مرحبا بالعالم",
+            "مرحبا",
+            "OpenCode هو أداة برمجة رائعة",
+            "`useState` يُستخدم لإدارة الحالة",
+            "**Error:** حدث خطأ غير متوقع",
+            "`src/main.rs`: نقطة البداية",
+            "https://example.com رابط مهم",
+            "API: مرحبا",
+            "API:مرحبا",
+            "foo مرحبا",
+            "Serverless: مرحبا",
+            "## Bigger and Better — عنوان يبدأ بالإنجليزية",
+            "- **Bigger and Better** — لعبة قديمة تبدأ بمشبك ورق.",
+            "1. **Save Karyn** — بند مرقم يبدأ بإنجليزية.",
+            "**Potato Salad Kickstarter** — فقرة تبدأ باسم إنجليزي.",
+            "> **Forehead ad auction** — اقتباس يبدأ باسم إنجليزي.",
+            "**Model Context Protocol** — بروتوكول سياق.",
+            "React Server Components — شرح",
+            "\u{200F}Bigger and Better and more English — شرح",
+            "\u{061C}Hello",
+        ] {
+            assert_eq!(first_dir(rtl), Some(Direction::Rtl), "{rtl:?} must resolve to RTL");
+        }
+        for ltr in [
+            "\u{200E}مرحبا بالعالم",
+            "The Arabic word مرحبا means hello",
+            "English bullet with Arabic \"مرحباً بالعالم (اختبار)\" inside",
+            "The Arabic word for hello is مرحبا.",
+            "Translate the following word into English: مرحبا",
+            "Note: English explanation with مرحبا inside.",
+            "Use `fn main()` to run the app",
+            "Run src/app.ts \u{200F}now",
+            "Run src/app.ts \u{0661}2",
+        ] {
+            assert_eq!(first_dir(ltr), Some(Direction::Ltr), "{ltr:?} must resolve to LTR");
+        }
+        for neutral in ["12345", "`foo`", "--no-verify"] {
+            assert_eq!(first_dir(neutral), None, "{neutral:?} must remain neutral");
+        }
+
+        assert_eq!(prose_dir("OpenCode هو أداة"), Some(Direction::Rtl));
+        assert_eq!(prose_dir("src/main.rs"), None);
+        assert_eq!(prose_dir("The word مرحبا"), Some(Direction::Ltr));
+
+        let parse_table = |src: &str| match parse(src).into_iter().next() {
+            Some(Block::Table(t)) => t,
+            other => panic!("expected table for {src:?}, got {other:?}"),
+        };
+        assert_eq!(table_dir(&parse_table("| API | الوصف | الحالة |\n| --- | --- | --- |")), Some(Direction::Rtl));
+        assert_eq!(
+            table_dir(&parse_table("| Term | Script | Example |\n| --- | --- | --- |\n| سلام | Arabic | مرحبا |")),
+            Some(Direction::Ltr),
+        );
+        assert_eq!(table_dir(&parse_table("| API | الوصف |\n| --- | --- |")), Some(Direction::Rtl));
+        assert_eq!(table_dir(&parse_table("| Description | وصف |\n| --- | --- |")), Some(Direction::Ltr));
+        assert_eq!(table_dir(&parse_table("| 1 | 2 |\n| --- | --- |")), None);
+
+        assert_eq!(first_dir("| API | الوصف | الحالة |\n| --- | --- | --- |"), Some(Direction::Rtl));
+        assert_eq!(first_dir("```rust\nfn main() {}\n```"), None);
+        assert_eq!(block_dir(&Block::Para(Inline::default())), None);
+        assert_eq!(block_dir(&Block::Quote(Vec::new())), None);
+        assert_eq!(block_dir(&Block::List { start: None, items: vec![Vec::new()] }), None);
     }
 }

@@ -96,6 +96,7 @@ mod task;
 mod text_links;
 mod transform;
 
+pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};

@@ -513,7 +513,7 @@ impl Renderer<'_> {
         };
         // The card sits in a bare holder, so a fence that draws nothing yet holds its place
         // and the card mounts into it (fading in) rather than the block turning into one.
-        let holder = || col().w_full().transition(rune::Transition::none());
+        let holder = || col().dir(rune::Direction::Ltr).w_full().transition(rune::Transition::none());
         match rendered {
             Some((_, Some(d))) => {
                 // Motion off: every change lands at once, and so does every node, edge and frame

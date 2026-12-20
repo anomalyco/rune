@@ -519,3 +519,84 @@ fn readonly_task_marker_drag_works_inside_chunked_streaming_list() {
     rt.frame(1.0 / 60.0);
     assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some("- [ ] Task 00"));
 }
+
+#[test]
+fn arabic_reply_with_latin_first_headings_lists_quotes_tables_and_code_lays_out_rtl() {
+    let src = concat!(
+        "## Bigger and Better — عنوان يبدأ بالإنجليزية\n\n",
+        "- **Bigger and Better** — لعبة قديمة تبدأ بمشبك ورق.\n\n",
+        "1. **Save Karyn** — بند مرقم يبدأ بإنجليزية.\n\n",
+        "**Potato Salad Kickstarter** — فقرة تبدأ باسم إنجليزي.\n\n",
+        "> **Forehead ad auction** — اقتباس يبدأ باسم إنجليزي.\n\n",
+        "| API | الوصف | الحالة |\n",
+        "| --- | --- | --- |\n",
+        "| /v1/chat | إرسال رسالة جديدة | نشط |\n\n",
+        "```rust\n",
+        "fn main() {}\n",
+        "```\n",
+    );
+    fn view(s: &String, _: &mut Cx<String>) -> El {
+        let k = Kit::neutral(true);
+        let md = Markdown::new(s.as_str())
+            .code_frame(|card, c| {
+                col()
+                    .key(format!("code-{}", c.index))
+                    .w_full()
+                    .child(rune::row().w_full().justify_end().child(rune::el().key("copy").size(24.0, 24.0)))
+                    .child(card)
+            })
+            .build(&k)
+            .key("note");
+        col().w_full().padding(10.0).dir(rune::Direction::Ltr).child(md)
+    }
+    let mut rt = Runtime::new(src.to_owned(), view, (960.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let ink_x = |rect: [f32; 4]| -> [f32; 2] {
+        rt.instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
+            .filter(|i| {
+                let (x, y) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
+                x >= rect[0] - 1.0 && x <= rect[0] + rect[2] + 1.0 && y >= rect[1] - 1.0 && y <= rect[1] + rect[3] + 1.0
+            })
+            .fold([f32::MAX, f32::MIN], |[l, r], i| [l.min(i.rect[0]), r.max(i.rect[0] + i.rect[2])])
+    };
+    for (label, suffix) in [("heading", "note/b0"), ("paragraph", "note/b3")] {
+        let rect = elem(&rt, suffix).rect;
+        let [left, right] = ink_x(rect);
+        assert!(left < right, "{label} must draw glyphs inside {rect:?}");
+        assert!(
+            (rect[0] + rect[2]) - right < left - rect[0],
+            "{label} must align to physical right in RTL: rect={rect:?} ink=[{left}, {right}]"
+        );
+    }
+    for (label, item_sfx, body_sfx) in [
+        ("unordered", "note/b1/i0", "note/b1/i0/#1/b0"),
+        ("ordered", "note/b2/i0", "note/b2/i0/#1/b0"),
+    ] {
+        let li = elem(&rt, item_sfx).rect;
+        let body = elem(&rt, body_sfx).rect;
+        assert!(
+            (li[0] + li[2]) > (body[0] + body[2]) + 1.0 && (body[0] - li[0]).abs() < 1.0,
+            "{label} Latin-first Arabic item marker must sit on right: li={li:?} body={body:?}"
+        );
+    }
+    let q_row = elem(&rt, "note/b4").rect;
+    let q_rule = elem(&rt, "note/b4/#0").rect;
+    let q_body = elem(&rt, "note/b4/#1/b0").rect;
+    assert!(
+        q_rule[0] >= q_body[0] + q_body[2] - 0.5 && (q_row[0] + q_row[2]) - (q_body[0] + q_body[2]) > 1.0,
+        "Latin-first Arabic blockquote rule must sit on right: row={q_row:?} rule={q_rule:?} body={q_body:?}"
+    );
+    let c0 = elem(&rt, "/th/c0").rect;
+    let c1 = elem(&rt, "/th/c1").rect;
+    assert!(c0[0] > c1[0] + c1[2] - 1.0, "RTL table places c0 to the right of c1: c0={c0:?} c1={c1:?}");
+
+    let code_box = elem(&rt, "note/b6/code-0").rect;
+    let copy_btn = elem(&rt, "/copy").rect;
+    assert!(
+        copy_btn[0] > code_box[0] + code_box[2] * 0.5,
+        "code_frame toolbar must stay on physical right inside RTL reply: frame={code_box:?} copy={copy_btn:?}"
+    );
+}

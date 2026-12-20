@@ -346,7 +346,8 @@ impl Renderer<'_> {
                             pad_x: self.s.code_block_pad[0],
                         }),
                         source,
-                    ),
+                    )
+                    .dir(rune::Direction::Ltr),
                     None if self.code_frame.as_ref().is_some_and(|w| w.wrap.is_some()) => {
                         let inline_lang = self.scroll_wide && super::code::code_lang(source).is_some();
                         let card = cached_card(inline_lang);
@@ -368,7 +369,7 @@ impl Renderer<'_> {
                             }),
                             None => self.diff(src, open, code_map).key("card"),
                         };
-                        f(card, &DiffFrame { index: n, source: src, open })
+                        f(card, &DiffFrame { index: n, source: src, open }).dir(rune::Direction::Ltr)
                     }
                     None => self.diff(src, open, code_map),
                 }
