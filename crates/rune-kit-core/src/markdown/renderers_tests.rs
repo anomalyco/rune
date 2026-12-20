@@ -490,12 +490,12 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     let base = digest_of(&base_md, &style, 5, src_d, false, None, None, false, 0);
     assert_eq!(base, digest_of(&base_md, &style, 5, src_d, false, None, Some(42), false, 0));
 
-    let mut seen = HashSet::new();
-    seen.insert(base);
-    let mut push = |label: &str, d: (u64, u64)| {
-        assert!(seen.insert(d), "packed digest collided on {label}");
+    let seen = RefCell::new(HashSet::new());
+    seen.borrow_mut().insert(base);
+    let push = |label: &str, d: (u64, u64)| {
+        assert!(seen.borrow_mut().insert(d), "packed digest collided on {label}");
     };
-    let mut flip = |label: &str, f: fn(&mut Markdown)| {
+    let flip = |label: &str, f: fn(&mut Markdown)| {
         let mut m = Markdown::new("hello");
         f(&mut m);
         push(label, digest_of(&m, &style, 5, src_d, false, None, None, false, 0));
