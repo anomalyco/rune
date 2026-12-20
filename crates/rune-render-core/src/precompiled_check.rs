@@ -603,8 +603,8 @@ pub fn check_metallib(
             missing_metallibs.push("src/shaders/uber_windfoil_native.metallib");
         }
         decls.push_str(&format!(
-            "#[cfg(all(target_os = \"macos\", feature = \"metal-backend\"))]\npub(crate) const UBER_NATIVE_METALLIB_BYTES: &[u8] = {nat_expr};\n\
-             #[cfg(all(target_os = \"macos\", feature = \"metal-backend\"))]\npub(crate) const UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = {wf_nat_expr};\n"
+            "#[cfg(all(target_os = \"macos\", feature = \"metal-backend\"))]\n#[doc(hidden)]\npub static UBER_NATIVE_METALLIB_BYTES: &[u8] = {nat_expr};\n\
+             #[cfg(all(target_os = \"macos\", feature = \"metal-backend\"))]\npub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = {wf_nat_expr};\n"
         ));
     }
     if !missing_metallibs.is_empty() {

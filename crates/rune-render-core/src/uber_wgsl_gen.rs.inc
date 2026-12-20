@@ -142,9 +142,10 @@ pub(crate) const PINNED_DXBC_FS_KEYS: [&str; 7] = [
 "4dec68615cfbd8b55232e17497a58809:fs",
 ];
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub(crate) const UBER_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_native.metallib"));
+#[doc(hidden)]
+pub static UBER_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_native.metallib"));
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub(crate) const UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_windfoil_native.metallib"));
+pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_windfoil_native.metallib"));
 #[cfg(target_os = "windows")]
 pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = ["1548631eb304e885274397b2603d2ee870472eb23f851f84cb5742f9f8b4b465", "8e061f68107fdd2dcece57e3973e90b8811dc604e871f94a488fd2a7f167b5f6", "3a93940b6f5f2dc889caf3fc4935f3b5975d562de37ae54387de3a1ea2cb320c", "97b40006e61e6b5e41478670616005286b6bfed4ac8433aeaae191ad5e7fdea0", "2ca0fc7e62da4a70024182720aa2ab2441f29da2477d0191d5d34b17fcc3c985", "ee6aa54d14751aed4716aa1e3d0d82516603245d8db07e4a3957dbcbdf49e530", "4dec68615cfbd8b55232e17497a58809416d451a446d3820acfcf8e40e9d3840"];
 #[cfg(target_os = "windows")]
@@ -230,9 +231,9 @@ const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/glyph_compact_lcd_unfaded.wgsl")) == 0x6a8a0cc019480a45, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/glyph_compact_lcd_unfaded.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/glyph_lcd_atlas.wgsl")) == 0xb47bd19d64fcf20e, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/glyph_lcd_atlas.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(UBER_NATIVE_METALLIB_BYTES) == 0x2b53beeddf97c45c, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
+const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_native.metallib"))) == 0x2b53beeddf97c45c, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(UBER_WINDFOIL_NATIVE_METALLIB_BYTES) == 0x049dd6e5b75c8734, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_windfoil_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
+const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_windfoil_native.metallib"))) == 0x049dd6e5b75c8734, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_windfoil_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 #[cfg(target_os = "windows")]
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.vs.dxbc"))) == 0x89613307834f9dda, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/alpha.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 #[cfg(target_os = "windows")]

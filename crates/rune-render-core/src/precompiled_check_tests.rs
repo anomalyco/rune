@@ -439,6 +439,7 @@ mod fs_tests {
         tree.remove("src/shaders/uber_windfoil_native.metallib");
         let (metal_report, metal_decls) = run_metallib(tree.path(), true, false, &[]);
         assert!(metal_report.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
-        assert!(metal_decls.contains("UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = b\"\";"));
+        assert!(metal_decls.contains("pub static UBER_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!("));
+        assert!(metal_decls.contains("pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = b\"\";"));
     }
 }

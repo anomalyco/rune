@@ -6,9 +6,6 @@
 
 include!("uber/windfoil_hash.rs");
 
-#[cfg(feature = "metal-backend")]
-const NATIVE_LIBRARY: &[u8] = super::uber_wgsl::UBER_WINDFOIL_NATIVE_METALLIB_BYTES;
-
 /// Whether they were built for Windfoil's layout as this build has it.
 const ABI_MATCHES: bool = super::variant::windfoil_abi_hash() == WINDFOIL_ABI_FNV64;
 #[cfg(any(feature = "metal-backend", feature = "wgpu-metal-fallback"))]
@@ -32,7 +29,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     #[cfg(not(feature = "metal-backend"))]
     let native = false;
     #[cfg(feature = "metal-backend")]
-    let library = if native { NATIVE_LIBRARY } else { &[] };
+    let library = if native { super::uber_wgsl::UBER_WINDFOIL_NATIVE_METALLIB_BYTES } else { &[] };
     #[cfg(not(feature = "metal-backend"))]
     let library: &[u8] = &[];
     if !super::metallib::metallib_enabled() {
