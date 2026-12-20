@@ -27,6 +27,8 @@ pub(crate) const MASK_DNOM: u64 = 1 << 2;
 pub(crate) const MASK_FRAC_ALL: u64 = MASK_FRAC | MASK_NUMR | MASK_DNOM;
 const FIRST_DYNAMIC_BIT: u32 = 3;
 const MAX_DYNAMIC_BITS: u32 = 64;
+const MAX_INLINE_TAGS: usize = u64::BITS as usize;
+const MONOTONIC_SCAN_THRESHOLD: usize = 8;
 
 /// Ranged OpenType feature setting spanning caller-assigned clusters `start..end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -131,12 +133,34 @@ pub(crate) struct RangedSlot {
     pub bit: u64,
 }
 
+/// Sorted per-tag slice bounds into [`RangedPlan::slots`] and combined clear mask.
+///
+/// `slots.len()` is capped at `MAX_DYNAMIC_BITS - FIRST_DYNAMIC_BITS` (61), so `u8` offsets cover
+/// every possible slot index while handling `ranged_tags.len() > 64` without losing tail slots.
+#[derive(Clone, Copy, Debug)]
+struct RangedTagMeta {
+    clear_mask: u64,
+    tag: Tag,
+    slot_start: u8,
+    slot_end: u8,
+}
+
+#[derive(Clone, Copy)]
+enum ClusterOrder {
+    Ascending,
+    Descending,
+    Unsorted,
+}
+
 /// Compiled ranged-feature bit assignment plus automatic `U+2044` fraction flag.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RangedPlan {
     pub slots: Vec<RangedSlot>,
     pub ranged_tags: Vec<Tag>,
     pub auto_frac: bool,
+    tag_meta: Vec<RangedTagMeta>,
+    default_mask_ltr: u64,
+    default_mask_rtl: u64,
 }
 
 impl RangedPlan {
@@ -155,21 +179,30 @@ impl RangedPlan {
             }
         }
         let mut slots: Vec<RangedSlot> = Vec::new();
+        let mut tag_meta: Vec<RangedTagMeta> = Vec::new();
+        try_reserve(&mut tag_meta, ranged_tags.len())?;
         let mut next_bit = FIRST_DYNAMIC_BIT;
+        let mut default_mask_ltr = 0u64;
+        let mut default_mask_rtl = 0u64;
         for &tag in &ranged_tags {
+            let slot_start_idx = slots.len();
+            let slot_start = u8::try_from(slot_start_idx).map_err(|_| FontError::Overflow)?;
+            let mut clear_mask = 0u64;
             let mut add_value = |val: u32| -> Result<(), FontError> {
                 if val == 0 || next_bit >= MAX_DYNAMIC_BITS {
                     return Ok(());
                 }
-                if slots.iter().any(|s| s.tag == tag && s.value == val) {
+                if slots[slot_start_idx..].iter().any(|s| s.value == val) {
                     return Ok(());
                 }
                 try_reserve(&mut slots, 1)?;
+                let bit = 1u64 << next_bit;
                 slots.push(RangedSlot {
                     tag,
                     value: val,
-                    bit: 1u64 << next_bit,
+                    bit,
                 });
+                clear_mask |= bit;
                 next_bit += 1;
                 Ok(())
             };
@@ -179,6 +212,32 @@ impl RangedPlan {
                     add_value(f.value)?;
                 }
             }
+            let slot_end_idx = slots.len();
+            let slot_end = u8::try_from(slot_end_idx).map_err(|_| FontError::Overflow)?;
+            let group = &slots[slot_start_idx..slot_end_idx];
+            if !group.is_empty() {
+                let ltr_val = resolve_feature_value(tag, false, false, &[]);
+                if ltr_val != 0
+                    && let Some(slot) = group.iter().find(|s| s.value == ltr_val)
+                {
+                    default_mask_ltr |= slot.bit;
+                }
+                let rtl_val = resolve_feature_value(tag, false, true, &[]);
+                if rtl_val != 0
+                    && let Some(slot) = group.iter().find(|s| s.value == rtl_val)
+                {
+                    default_mask_rtl |= slot.bit;
+                }
+            }
+            tag_meta.push(RangedTagMeta {
+                clear_mask,
+                tag,
+                slot_start,
+                slot_end,
+            });
+        }
+        if !tag_meta.is_sorted_by_key(|m| m.tag) {
+            tag_meta.sort_unstable_by_key(|m| m.tag);
         }
         let explicit_frac = features
             .iter()
@@ -187,12 +246,37 @@ impl RangedPlan {
             slots,
             ranged_tags,
             auto_frac: enable_auto_frac && !explicit_frac,
+            tag_meta,
+            default_mask_ltr,
+            default_mask_rtl,
         })
     }
 
     #[inline]
+    fn find_tag_index(&self, tag: Tag) -> Option<(usize, RangedTagMeta)> {
+        let idx = self.tag_meta.binary_search_by_key(&tag, |m| m.tag).ok()?;
+        Some((idx, self.tag_meta[idx]))
+    }
+
+    #[inline]
+    fn tag_slots(&self, meta: RangedTagMeta) -> &[RangedSlot] {
+        &self.slots[meta.slot_start as usize..meta.slot_end as usize]
+    }
+
+    #[inline]
+    fn slot_bit(&self, meta: RangedTagMeta, value: u32) -> u64 {
+        if value == 0 || meta.clear_mask == 0 {
+            return 0;
+        }
+        self.tag_slots(meta)
+            .iter()
+            .find(|s| s.value == value)
+            .map_or(0, |s| s.bit)
+    }
+
+    #[inline]
     pub fn is_ranged_tag(&self, tag: Tag) -> bool {
-        self.ranged_tags.contains(&tag)
+        self.find_tag_index(tag).is_some()
     }
 
     #[inline]
@@ -226,11 +310,9 @@ impl RangedPlan {
         features: &[FeatureSetting],
         mut emit: impl FnMut(u32, u64) -> Result<(), FontError>,
     ) -> Result<(), FontError> {
-        if self.is_ranged_tag(tag) {
-            for slot in &self.slots {
-                if slot.tag == tag {
-                    emit(slot.value, slot.bit)?;
-                }
+        if let Some((_, meta)) = self.find_tag_index(tag) {
+            for slot in self.tag_slots(meta) {
+                emit(slot.value, slot.bit)?;
             }
             return Ok(());
         }
@@ -248,36 +330,27 @@ impl RangedPlan {
     /// Returns `true` when every non-global entry in `features` already has its `(tag, value)`
     /// slot recorded in this plan and no extra ranged tags exist.
     pub fn covers_ranged(&self, features: &[Feature]) -> bool {
-        let mut count = 0usize;
+        let mut seen = 0u64;
         for f in features {
-            if !f.is_global() {
-                if !self.is_ranged_tag(f.tag) {
+            if let Some((mi, meta)) = self.find_tag_index(f.tag) {
+                if !f.is_global() && mi < MAX_INLINE_TAGS {
+                    seen |= 1u64 << mi;
+                }
+                if f.value != 0 && self.slot_bit(meta, f.value) == 0 {
                     return false;
                 }
-                if f.value != 0
-                    && !self
-                        .slots
-                        .iter()
-                        .any(|s| s.tag == f.tag && s.value == f.value)
-                {
-                    return false;
-                }
-            } else if self.is_ranged_tag(f.tag)
-                && f.value != 0
-                && !self
-                    .slots
-                    .iter()
-                    .any(|s| s.tag == f.tag && s.value == f.value)
-            {
+            } else if !f.is_global() {
                 return false;
             }
         }
-        for &tag in &self.ranged_tags {
-            if features.iter().any(|f| f.tag == tag && !f.is_global()) {
-                count += 1;
-            }
+        if self.tag_meta.len() <= MAX_INLINE_TAGS {
+            seen.count_ones() as usize == self.tag_meta.len()
+        } else {
+            seen == u64::MAX
+                && self.tag_meta[MAX_INLINE_TAGS..]
+                    .iter()
+                    .all(|m| features.iter().any(|f| !f.is_global() && f.tag == m.tag))
         }
-        count == self.ranged_tags.len()
     }
 
     /// Applies ranged-feature and `U+2044` fraction bits to `glyphs`, returning `true` when at
@@ -293,34 +366,118 @@ impl RangedPlan {
         target_rtl: bool,
         shaping_rtl: bool,
     ) -> bool {
-        for g in glyphs.iter_mut() {
-            g.feat_mask = 0;
+        if glyphs.is_empty() {
+            return false;
         }
-        if !self.ranged_tags.is_empty() {
-            for &tag in &self.ranged_tags {
-                let base_val = resolve_feature_value(tag, false, target_rtl, &[]);
-                for g in glyphs.iter_mut() {
-                    let cluster = g.cluster as usize;
-                    let mut val = base_val;
-                    for f in features {
-                        if f.tag == tag && f.contains_cluster(cluster) {
-                            val = f.value;
-                        }
-                    }
-                    if val != 0
-                        && let Some(slot) =
-                            self.slots.iter().find(|s| s.tag == tag && s.value == val)
-                    {
-                        g.feat_mask |= slot.bit;
-                    }
-                }
+        let mut base_mask = if target_rtl {
+            self.default_mask_rtl
+        } else {
+            self.default_mask_ltr
+        };
+        if self.slots.is_empty() || features.is_empty() {
+            for g in glyphs.iter_mut() {
+                g.feat_mask = base_mask;
+            }
+            return self.auto_frac && apply_fraction_masks(glyphs, shaping_rtl);
+        }
+        // Track the 1-based index of the last global override per inline tag so earlier global and
+        // ranged entries for that tag fold into the single initial `base_mask` fill.
+        let mut last_global = [0usize; MAX_INLINE_TAGS];
+        let mut has_remaining = false;
+        for (i, f) in features.iter().enumerate() {
+            let Some((mi, meta)) = self.find_tag_index(f.tag) else {
+                continue;
+            };
+            if meta.clear_mask == 0 {
+                continue;
+            }
+            if f.is_global() && mi < MAX_INLINE_TAGS {
+                last_global[mi] = i + 1;
+                base_mask = (base_mask & !meta.clear_mask) | self.slot_bit(meta, f.value);
+            } else if f.is_global() || f.start < f.end {
+                has_remaining = true;
             }
         }
-        if self.auto_frac {
-            apply_fraction_masks(glyphs, shaping_rtl)
-        } else {
-            false
+        for g in glyphs.iter_mut() {
+            g.feat_mask = base_mask;
         }
+        if has_remaining {
+            let mut order: Option<ClusterOrder> = None;
+            for (i, f) in features.iter().enumerate() {
+                if !f.is_global() && f.start >= f.end {
+                    continue;
+                }
+                let Some((mi, meta)) = self.find_tag_index(f.tag) else {
+                    continue;
+                };
+                if meta.clear_mask == 0 {
+                    continue;
+                }
+                if mi < MAX_INLINE_TAGS && (f.is_global() || i < last_global[mi]) {
+                    continue;
+                }
+                let keep = !meta.clear_mask;
+                let set_bit = self.slot_bit(meta, f.value);
+                if f.is_global() {
+                    for g in glyphs.iter_mut() {
+                        g.feat_mask = (g.feat_mask & keep) | set_bit;
+                    }
+                    continue;
+                }
+                let cluster_order = *order.get_or_insert_with(|| classify_clusters(glyphs));
+                apply_feature_range(glyphs, cluster_order, f.start, f.end, keep, set_bit);
+            }
+        }
+        self.auto_frac && apply_fraction_masks(glyphs, shaping_rtl)
+    }
+}
+
+#[inline]
+fn classify_clusters(glyphs: &[GlyphInfo]) -> ClusterOrder {
+    if glyphs.len() <= MONOTONIC_SCAN_THRESHOLD {
+        return ClusterOrder::Unsorted;
+    }
+    if glyphs.is_sorted_by_key(|g| g.cluster) {
+        ClusterOrder::Ascending
+    } else if glyphs.is_sorted_by(|a, b| a.cluster >= b.cluster) {
+        ClusterOrder::Descending
+    } else {
+        ClusterOrder::Unsorted
+    }
+}
+
+#[inline]
+fn apply_feature_range(
+    glyphs: &mut [GlyphInfo],
+    order: ClusterOrder,
+    start: usize,
+    end: usize,
+    keep: u64,
+    set_bit: u64,
+) {
+    let slice = match order {
+        ClusterOrder::Ascending => {
+            let lo = glyphs.partition_point(|g| (g.cluster as usize) < start);
+            let hi = lo + glyphs[lo..].partition_point(|g| (g.cluster as usize) < end);
+            &mut glyphs[lo..hi]
+        }
+        ClusterOrder::Descending => {
+            let lo = glyphs.partition_point(|g| (g.cluster as usize) >= end);
+            let hi = lo + glyphs[lo..].partition_point(|g| (g.cluster as usize) >= start);
+            &mut glyphs[lo..hi]
+        }
+        ClusterOrder::Unsorted => {
+            for g in glyphs.iter_mut() {
+                let cluster = g.cluster as usize;
+                if start <= cluster && cluster < end {
+                    g.feat_mask = (g.feat_mask & keep) | set_bit;
+                }
+            }
+            return;
+        }
+    };
+    for g in slice {
+        g.feat_mask = (g.feat_mask & keep) | set_bit;
     }
 }
 
