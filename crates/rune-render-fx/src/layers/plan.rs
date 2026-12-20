@@ -222,51 +222,37 @@ pub use rune_paint::is_scissor_clip;
 /// of waiting one frame for `SurfaceRenderer::drew_isolated`.
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[inline]
 pub fn isolated_surfaces<S>(
     draws: &[rune_image::place::SurfaceDraw<S>],
     instances: &[Instance],
 ) -> Vec<bool> {
-    let mut out = vec![false; draws.len()];
     if draws.is_empty() || instances.is_empty() {
-        return out;
+        return vec![false; draws.len()];
     }
     let mut order: rune_alloc::SmallVec<(u32, usize), 8> = draws
         .iter()
         .enumerate()
         .map(|(i, d)| (d.before_instance, i))
         .collect();
-    rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |a, b| a.0 < b.0);
+    isolated_surfaces_inner(order.as_mut_slice(), instances)
+}
 
-    // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: mark each
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
+#[inline(never)]
+fn isolated_surfaces_inner(order: &mut [(u32, usize)], instances: &[Instance]) -> Vec<bool> {
+    let mut out = vec![false; order.len()];
+    rune_core::sort::small_sort_unstable_by(order, |a, b| a.0 < b.0);
+
+    // Pre-scan only when at least one `Kind::Layer` carries a non-normal `BlendMode`: record each
     // direct parent `Kind::Layer` whose visible child has `!blend_mode.is_normal()` so it isolates
-    // in lockstep with `Planner::decide_with_target_cap`.
-    let scopes_blend: Option<Vec<bool>> = instances
+    // in lockstep with `Planner::decide_with_target_cap`, staying inline for up to 8 parents.
+    let scopes_blend = instances
         .iter()
         .any(|i| !i.layer_blend_mode().is_normal())
-        .then(|| {
-            let mut flags = vec![false; instances.len()];
-            let mut open: rune_alloc::SmallVec<(usize, bool), 16> = rune_alloc::SmallVec::new();
-            for (idx, inst) in instances.iter().enumerate() {
-                match inst.kind() {
-                    Some(Kind::Layer) => {
-                        let parent_hidden = open.last().is_some_and(|&(_, h)| h);
-                        let hidden = parent_hidden || super::policy::sanitize_layer_opacity(inst.fill[3]) == 0.0;
-                        if !hidden
-                            && !inst.layer_blend_mode().is_normal()
-                            && let Some(&(parent_idx, _)) = open.last()
-                        {
-                            flags[parent_idx] = true;
-                        }
-                        open.push((idx, hidden));
-                    }
-                    Some(Kind::LayerEnd) => {
-                        open.pop();
-                    }
-                    _ => {}
-                }
-            }
-            flags
-        });
+        .then(|| collect_blend_scope_parents(instances));
+    let blend_parents = scopes_blend.as_deref().unwrap_or(&[]);
+    let mut blend_cursor = 0usize;
 
     let mut stack: rune_alloc::SmallVec<(bool, bool), 16> = rune_alloc::SmallVec::new();
     let mut isolated_depth = 0usize;
@@ -287,8 +273,11 @@ pub fn isolated_surfaces<S>(
                 let opacity = super::policy::sanitize_layer_opacity(inst.fill[3]);
                 let additive = inst.layer_blend() == Blend::PlusLighter;
                 let has_blend_mode = !inst.layer_blend_mode().is_normal();
-                let explicit_isolated = inst.layer_isolated()
-                    || scopes_blend.as_ref().is_some_and(|f| f[idx]);
+                let has_blend_child = blend_parents.get(blend_cursor) == Some(&idx);
+                if has_blend_child {
+                    blend_cursor += 1;
+                }
+                let explicit_isolated = inst.layer_isolated() || has_blend_child;
                 let blur = layer_blur::sigma(inst.params[2]);
                 let cache = inst.params[3] == 1.0;
                 let shader = inst.params[3] == LAYER_SHADER_PARAM;
@@ -336,6 +325,41 @@ pub fn isolated_surfaces<S>(
         cursor += 1;
     }
     out
+}
+
+/// Collects strictly ascending, unique indices of direct parent `Kind::Layer` entries in
+/// `instances` that enclose at least one visible `Kind::Layer` with a non-normal `BlendMode`.
+#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
+#[inline(never)]
+fn collect_blend_scope_parents(instances: &[Instance]) -> rune_alloc::SmallVec<usize, 8> {
+    let mut parents: rune_alloc::SmallVec<usize, 8> = rune_alloc::SmallVec::new();
+    let mut open: rune_alloc::SmallVec<(usize, bool, bool), 16> = rune_alloc::SmallVec::new();
+    for (idx, inst) in instances.iter().enumerate() {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let parent_hidden = open.last().is_some_and(|parent| parent.1);
+                let hidden =
+                    parent_hidden || super::policy::sanitize_layer_opacity(inst.fill[3]) == 0.0;
+                if !hidden
+                    && !inst.layer_blend_mode().is_normal()
+                    && let Some(parent) = open.last_mut()
+                    && !parent.2
+                {
+                    parent.2 = true;
+                    parents.push(parent.0);
+                }
+                open.push((idx, hidden, false));
+            }
+            Some(Kind::LayerEnd) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    if parents.len() > 1 {
+        rune_core::sort::sort_usize(parents.as_mut_slice());
+    }
+    parents
 }
 
 /// A layer's bounds, from the edges of what it draws.
@@ -477,5 +501,107 @@ impl Planner {
             self.kept.order.capacity(),
             self.parked.order.capacity(),
         ]
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "media")]
+mod blend_scope_tests {
+    use rune_image::place::SurfaceDraw;
+
+    use super::{collect_blend_scope_parents, isolated_surfaces};
+    use crate::{BlendMode, Instance, LayerSpec, NO_CLIP};
+
+    fn draw_at(before_instance: u32) -> SurfaceDraw<u32> {
+        let mut draw = SurfaceDraw::new(0u32, [0.0, 0.0, 16.0, 16.0]);
+        draw.before_instance = before_instance;
+        draw
+    }
+
+    fn plain_layer() -> Instance {
+        Instance::begin_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP, LayerSpec::default())
+    }
+
+    fn blend_layer() -> Instance {
+        plain_layer().with_blend_mode(BlendMode::Multiply)
+    }
+
+    #[test]
+    fn collect_blend_parents_inline_dedup_and_spill() {
+        // 16 visible blend children under one parent stay deduplicated and inline.
+        let mut single = vec![plain_layer()];
+        for _ in 0..16 {
+            single.push(blend_layer());
+            single.push(Instance::end_layer());
+        }
+        single.push(Instance::end_layer());
+        let parents = collect_blend_scope_parents(&single);
+        assert_eq!(parents.as_slice(), &[0]);
+        assert!(!parents.spilled());
+
+        // 8 distinct parents remain inline; 9 spill past the inline cap.
+        for (count, expect_spilled) in [(0usize, false), (1, false), (8, false), (9, true)] {
+            let mut instances = Vec::with_capacity(count * 4);
+            let mut expected = Vec::with_capacity(count);
+            for i in 0..count {
+                expected.push(i * 4);
+                instances.push(plain_layer());
+                instances.push(blend_layer());
+                instances.push(Instance::end_layer());
+                instances.push(Instance::end_layer());
+            }
+            let got = collect_blend_scope_parents(&instances);
+            assert_eq!(got.as_slice(), expected.as_slice());
+            assert_eq!(got.spilled(), expect_spilled);
+        }
+
+        // Hidden, NaN, and top-level blend layers plus stray LayerEnd record no parent.
+        let mut hidden_child = blend_layer();
+        hidden_child.fill[3] = 0.0;
+        let mut nan_child = blend_layer();
+        nan_child.fill[3] = f32::NAN;
+        let none = [
+            Instance::end_layer(),
+            blend_layer(),
+            Instance::end_layer(),
+            plain_layer(),
+            hidden_child,
+            Instance::end_layer(),
+            nan_child,
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ];
+        let got_none = collect_blend_scope_parents(&none);
+        assert!(got_none.is_empty());
+        assert!(!got_none.spilled());
+
+        // An unclosed parent with a visible blend child is still recorded.
+        let unclosed = collect_blend_scope_parents(&[plain_layer(), blend_layer()]);
+        assert_eq!(unclosed.as_slice(), &[0]);
+        assert!(!unclosed.spilled());
+    }
+
+    #[test]
+    fn isolated_surfaces_advances_blend_cursor_across_out_of_order_and_isolated_parents() {
+        // Inner parent (1) is discovered at index 2 before outer isolated parent (0) at index 5.
+        // Parent (0) already sets `with_isolated(true)`, so the blend cursor must still advance
+        // past 0 to match parent (1) and the subsequent plain parent (8).
+        let instances = [
+            plain_layer().with_isolated(true),
+            plain_layer(),
+            blend_layer(),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            blend_layer(),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            plain_layer(),
+            blend_layer(),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ];
+        assert_eq!(collect_blend_scope_parents(&instances).as_slice(), &[0, 1, 8]);
+        let draws = [draw_at(0), draw_at(8), draw_at(9), draw_at(11), draw_at(12)];
+        assert_eq!(isolated_surfaces(&draws, &instances), vec![false, false, true, true, false]);
     }
 }
