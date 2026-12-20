@@ -294,15 +294,23 @@ export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 
 PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Cargo.toml")"
 LIB_STEM="${PKG//-/_}"
+CARGO_BIN="${CARGO:-cargo}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT/target}}"
+if [[ "$TARGET_DIR" != /* ]]; then
+  TARGET_DIR="$(pwd)/$TARGET_DIR"
+fi
+while [ "$TARGET_DIR" != "/" ] && [[ "$TARGET_DIR" == */ ]]; do
+  TARGET_DIR="${TARGET_DIR%/}"
+done
 
 echo "Building $PKG ($TARGET, $PROFILE)..."
 if [ "$PROFILE" = "release" ] && [ "$STRIP_MODE" = "none" ]; then
-  CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+  CARGO_PROFILE_RELEASE_STRIP=none "$CARGO_BIN" build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 else
-  cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+  "$CARGO_BIN" build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 fi
 
-SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
+SO_PATH="$TARGET_DIR/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then
   echo "expected shared library not found: $SO_PATH" >&2
   exit 1
@@ -316,7 +324,7 @@ python3 "$ROOT/scripts/check_android_so.py" \
   --require-symbol JNI_OnLoad \
   --max-tls-keys 24
 
-OUT="$ROOT/target/android/$PKG/$ABI"
+OUT="$TARGET_DIR/android/$PKG/$ABI"
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/$ABI"
 
