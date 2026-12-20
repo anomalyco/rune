@@ -1,6 +1,5 @@
 //! Sparse eligibility and cleared-cache run tracking for culled vertical flex columns.
 
-#[cfg(debug_assertions)]
 use crate::cache::NO_OVERFLOW;
 use crate::types::AlignItems;
 
