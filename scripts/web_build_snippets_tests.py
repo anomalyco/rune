@@ -811,5 +811,116 @@ cp "$in_file" "$out_file"
             self.assertNotIn(f"./app_bg.wasm?v={unpatched_hash}", html)
 
 
+class WebBuildWatchTests(unittest.TestCase):
+    @staticmethod
+    def _load_scan(meta: dict[str, object], out: Path, cwd: Path):
+        script = WEB_BUILD_SH.read_text(encoding="utf-8")
+        match = re.search(
+            r"wait_for_change\(\)\s*\{.*?<<'PY'\r?\n(.*?)\r?\nPY\r?\n\}",
+            script,
+            re.DOTALL,
+        )
+        if match is None:
+            raise AssertionError(f"could not locate wait_for_change Python heredoc in {WEB_BUILD_SH}")
+        header = match.group(1).split("\nfirst = scan()", 1)[0]
+        ns: dict[str, object] = {}
+        prev_argv = sys.argv
+        prev_meta = os.environ.get("META")
+        try:
+            sys.argv = ["-", str(out), "0"]
+            os.environ["META"] = json.dumps(meta)
+            exec(compile(header, f"{WEB_BUILD_SH}:wait_for_change", "exec"), ns)
+        finally:
+            sys.argv = prev_argv
+            if prev_meta is None:
+                os.environ.pop("META", None)
+            else:
+                os.environ["META"] = prev_meta
+        raw_scan = ns["scan"]
+
+        def scan() -> set[str]:
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(cwd)
+                return {os.path.relpath(p, cwd).replace("\\", "/") for p in raw_scan()}
+            finally:
+                os.chdir(prev_cwd)
+
+        return scan
+
+    def test_wait_for_change_excludes_custom_target_dir_without_hiding_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def make_ws(name: str, target_rel: str, out_rel: str = "dist", pkg_sub: str = ""):
+                ws = root / name
+                pkg = ws / pkg_sub if pkg_sub else ws
+                (pkg / "src").mkdir(parents=True)
+                (ws / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+                (ws / "Cargo.lock").write_text("", encoding="utf-8")
+                (pkg / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+                if pkg_sub:
+                    (pkg / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+                meta = {
+                    "workspace_root": str(ws),
+                    "target_directory": str(ws / target_rel),
+                    "packages": [{"name": "demo", "manifest_path": str(pkg / "Cargo.toml")}],
+                }
+                return ws, pkg, meta, ws / out_rel
+
+            def touch(path: Path) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x", encoding="utf-8")
+
+            # Custom target dir + prefix collision sibling + default target/out/dot exclusions.
+            ws, _, meta, out = make_ws("prefix", "build-cache")
+            touch(ws / "build-cache" / "demo.wasm")
+            touch(ws / "build-cache-2" / "keep.rs")
+            touch(ws / "target" / "ignored.rlib")
+            touch(ws / "dist" / "app.js")
+            touch(ws / ".git" / "HEAD")
+            self.assertEqual(
+                self._load_scan(meta, out, ws)(),
+                {"Cargo.toml", "Cargo.lock", "src/main.rs", "build-cache-2/keep.rs"},
+            )
+
+            # Custom target dir with spaces.
+            ws, _, meta, out = make_ws("spaces", "my target")
+            touch(ws / "my target" / "demo.wasm")
+            touch(ws / "my target-2" / "keep.rs")
+            self.assertEqual(
+                self._load_scan(meta, out, ws)(),
+                {"Cargo.toml", "Cargo.lock", "src/main.rs", "my target-2/keep.rs"},
+            )
+
+            # Late-created (initially non-existent) custom target dir.
+            ws, _, meta, out = make_ws("late", "lazy target")
+            scan = self._load_scan(meta, out, ws)
+            before = scan()
+            touch(ws / "lazy target" / "late.wasm")
+            self.assertEqual(scan(), before)
+
+            # target_directory == package root and --out == package root still watch src/main.rs,
+            # while pruning excluded subdirectories.
+            ws, pkg, meta, out = make_ws("eq-target", "pkg", out_rel="pkg/dist", pkg_sub="pkg")
+            touch(pkg / "dist" / "app.js")
+            seen = self._load_scan(meta, out, ws)()
+            self.assertIn("pkg/src/main.rs", seen)
+            self.assertNotIn("pkg/dist/app.js", seen)
+
+            ws, pkg, meta, out = make_ws("eq-out", "pkg/build-cache", out_rel="pkg", pkg_sub="pkg")
+            touch(pkg / "build-cache" / "demo.wasm")
+            seen = self._load_scan(meta, out, ws)()
+            self.assertIn("pkg/src/main.rs", seen)
+            self.assertNotIn("pkg/build-cache/demo.wasm", seen)
+
+            # target_directory as strict parent of package root still watches src/main.rs.
+            ws, _, meta, out = make_ws("parent", ".", pkg_sub="pkg")
+            touch(ws / "debug" / "outside.o")
+            seen = self._load_scan(meta, out, ws)()
+            self.assertIn("pkg/src/main.rs", seen)
+            self.assertNotIn("debug/outside.o", seen)
+
+
 if __name__ == "__main__":
     unittest.main()

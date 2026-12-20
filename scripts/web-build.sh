@@ -3110,8 +3110,6 @@ def scan():
     seen = {}
     paths = [os.path.join(root, "Cargo.toml"), os.path.join(root, "Cargo.lock")]
     for top in dirs:
-        if canon(top) in excluded:
-            continue
         for here, subdirs, files in os.walk(top):
             subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules") and not d.startswith(".")
                           and canon(os.path.join(here, d)) not in excluded]
