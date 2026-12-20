@@ -39,6 +39,42 @@ pub(super) fn item_counts(item: &[Block], ipre: Option<&memo::PreItem>) -> (usiz
     (src_n, diff_n, task_n)
 }
 
+/// Yields the first child of a block or list container while advertising the remaining child count
+/// in `size_hint` so [`El::extend_children`] pulls a right-sized recycled `Vec<El>` from `EL_POOL`
+/// (or reserves `remaining_hint` once on a pool miss) instead of bypassing pooling. Safe without
+/// `TrustedLen`; if `El` exposes a pooled `reserve_children` helper later, callers can drop this.
+struct SeedChild {
+    first: Option<El>,
+    remaining_hint: usize,
+}
+
+impl Iterator for SeedChild {
+    type Item = El;
+
+    #[inline]
+    fn next(&mut self) -> Option<El> {
+        let item = self.first.take()?;
+        self.remaining_hint = self.remaining_hint.saturating_sub(1);
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining_hint, None)
+    }
+}
+
+/// Appends `child` to `parent` in place, seeding capacity for `remaining` children (including
+/// `child`) through `EL_POOL` when `parent` still holds an unallocated empty `children` buffer.
+#[inline]
+fn push_child_hinted(parent: &mut El, child: El, remaining: usize) {
+    if parent.children.capacity() == 0 && remaining > 1 {
+        parent.extend_children(SeedChild { first: Some(child), remaining_hint: remaining });
+    } else {
+        parent.push_child(child);
+    }
+}
+
 fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
@@ -333,7 +369,7 @@ impl Renderer<'_> {
                             key,
                             top,
                         );
-                        *cur_col = std::mem::replace(cur_col, el()).child(drawn);
+                        push_child_hinted(cur_col, drawn, blocks.len().saturating_sub(idx.saturating_sub(1)));
                         continue;
                     }
                     let mut descended = false;
@@ -428,7 +464,7 @@ impl Renderer<'_> {
                                 self.next_diff.set(diff_at + diff_n);
                                 self.next_task.set(task_at + task_n);
                                 if own.is_some() { *last_dir = own; }
-                                *cur_col = std::mem::replace(cur_col, el()).child(cached_el);
+                                push_child_hinted(cur_col, cached_el, blocks_slice.len() - i);
                                 continue;
                             }
                         }
@@ -473,7 +509,7 @@ impl Renderer<'_> {
                                     top,
                                 );
                                 if own.is_some() { *last_dir = own; }
-                                *cur_col = std::mem::replace(cur_col, el()).child(drawn);
+                                push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
                             }
                         }
                     }
@@ -539,7 +575,7 @@ impl Renderer<'_> {
                         let item_el = self.finish_list_item(
                             *start, k, *indent, space, gap_mt, &items[k], item_body, item_dir, task, is_deep_tail, set_size,
                         );
-                        *list_col = std::mem::replace(list_col, el()).child(item_el);
+                        push_child_hinted(list_col, item_el, n - k);
                         continue;
                     }
                     if *idx < n {
@@ -598,7 +634,7 @@ impl Renderer<'_> {
                                     self.next_source.set(src_at + src_n);
                                     self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);
-                                    *list_col = std::mem::replace(list_col, el()).child(item_el);
+                                    push_child_hinted(list_col, item_el, n - k);
                                     continue;
                                 }
                             }
@@ -621,7 +657,11 @@ impl Renderer<'_> {
 mod tests {
     use std::borrow::Cow;
 
-    use super::item_key;
+    use rune::{col, el};
+
+    use crate::markdown::{Markdown, MarkdownStyle};
+
+    use super::{item_key, push_child_hinted};
 
     #[test]
     fn list_item_keys_match_formatted_strings() {
@@ -631,5 +671,105 @@ mod tests {
             assert_eq!(&*got, expected);
             assert_eq!(matches!(got, Cow::Borrowed(_)), k < 64);
         }
+    }
+
+    #[test]
+    fn push_child_hinted_pre_sizes_once_reuses_pool_and_matches_flags() {
+        std::thread::spawn(|| {
+            let mut parent = col().w_full();
+            let mut baseline = col().w_full();
+            let mut first_ptr = 0usize;
+            for i in 0..12 {
+                let key = format!("k{i}");
+                let child = if i == 0 { el().key(key.clone()).inert() } else { el().key(key.clone()) };
+                let base_child = if i == 0 { el().key(key).inert() } else { el().key(key) };
+                push_child_hinted(&mut parent, child, 12 - i);
+                baseline = baseline.child(base_child);
+                if i == 0 {
+                    first_ptr = parent.children.as_ptr().addr();
+                    assert_eq!(parent.children.capacity(), 12);
+                } else {
+                    assert_eq!(parent.children.as_ptr().addr(), first_ptr);
+                }
+            }
+            assert_eq!(parent.children.len(), 12);
+            assert!(parent.flags == baseline.flags);
+            for (i, c) in parent.children.iter().enumerate() {
+                assert_eq!(c.key_ref(), Some(format!("k{i}").as_str()));
+            }
+            // Drop `parent` while keeping `baseline` (capacity 16, same LIFO bucket) alive so the
+            // next 12-child container pops `parent`'s exact capacity-12 buffer from `EL_POOL`.
+            drop(parent);
+
+            let mut reused = col().w_full();
+            for i in 0..12 {
+                push_child_hinted(&mut reused, el().key(format!("r{i}")), 12 - i);
+                assert_eq!(reused.children.as_ptr().addr(), first_ptr);
+            }
+            assert_eq!(reused.children.len(), 12);
+            assert_eq!(reused.children.capacity(), 12);
+            for (i, c) in reused.children.iter().enumerate() {
+                assert_eq!(c.key_ref(), Some(format!("r{i}").as_str()));
+            }
+            drop(baseline);
+
+            // Single-child containers stay on `push_child` directly.
+            let mut single = col().w_full();
+            push_child_hinted(&mut single, el().key("only"), 1);
+            assert_eq!(single.children.len(), 1);
+            assert_eq!(single.children[0].key_ref(), Some("only"));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn blocks_quotes_and_lists_pre_size_columns_and_preserve_order() {
+        std::thread::spawn(|| {
+            let style = MarkdownStyle::neutral(false);
+
+            let empty = Markdown::new("").render(&style);
+            assert!(empty.children.is_empty());
+            assert_eq!(empty.children.capacity(), 0);
+
+            let open_fence = Markdown::new("```\n").streaming(true).streaming_motion(false).render(&style);
+            assert!(open_fence.children.is_empty());
+            assert_eq!(open_fence.children.capacity(), 0);
+
+            let mut src = String::new();
+            for i in 0..8 {
+                src.push_str(&format!("Paragraph {i}\n\n"));
+            }
+            for i in 0..6 {
+                src.push_str(&format!("> Quote {i}\n>\n"));
+            }
+            src.push('\n');
+            for i in 0..10 {
+                src.push_str(&format!("- Item {i}\n"));
+            }
+
+            let root = Markdown::new(&src).render(&style);
+            assert_eq!(root.children.len(), 10);
+            assert!(root.children.capacity() >= 10);
+            for (i, block) in root.children.iter().enumerate() {
+                assert_eq!(block.key_ref(), Some(format!("b{i}").as_str()));
+            }
+
+            let quote_body = &root.children[8].children[1];
+            assert_eq!(quote_body.children.len(), 6);
+            assert!(quote_body.children.capacity() >= 6);
+            for (i, block) in quote_body.children.iter().enumerate() {
+                assert_eq!(block.key_ref(), Some(format!("b{i}").as_str()));
+            }
+
+            let list = &root.children[9];
+            assert_eq!(list.children.len(), 10);
+            assert!(list.children.capacity() >= 10);
+            for (i, item) in list.children.iter().enumerate() {
+                assert_eq!(item.key_ref(), Some(format!("i{i}").as_str()));
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

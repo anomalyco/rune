@@ -27,6 +27,7 @@ struct SideStacks {
     memo_records: Vec<MemoRecord>,
     retained_siblings: Vec<RetainedSiblingsState>,
     plain_kids: Vec<SlotId>,
+    borrowed_stack: Vec<FlattenFrame<'static>>,
     #[cfg(not(target_arch = "wasm32"))]
     saved_defer_patch: bool,
 }
@@ -37,6 +38,7 @@ impl SideStacks {
             memo_records: Vec::new(),
             retained_siblings: Vec::new(),
             plain_kids: Vec::new(),
+            borrowed_stack: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             saved_defer_patch: false,
         }
@@ -47,6 +49,7 @@ impl SideStacks {
         self.memo_records.clear();
         self.retained_siblings.clear();
         self.plain_kids.clear();
+        self.borrowed_stack.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.saved_defer_patch = false;
@@ -58,6 +61,7 @@ impl SideStacks {
         if self.memo_records.capacity() > MAX_RETAINED_SIDE_CAP { self.memo_records.shrink_to(MAX_RETAINED_SIDE_CAP); }
         if self.retained_siblings.capacity() > MAX_RETAINED_SIDE_CAP { self.retained_siblings.shrink_to(MAX_RETAINED_SIDE_CAP); }
         if self.plain_kids.capacity() > MAX_RETAINED_PLAIN_KIDS_CAP { self.plain_kids.shrink_to(MAX_RETAINED_PLAIN_KIDS_CAP); }
+        if self.borrowed_stack.capacity() > MAX_RETAINED_STACK_CAP { self.borrowed_stack.shrink_to(MAX_RETAINED_STACK_CAP); }
     }
 
     #[inline]
@@ -65,11 +69,15 @@ impl SideStacks {
         self.memo_records.capacity().saturating_mul(std::mem::size_of::<MemoRecord>())
             .saturating_add(self.retained_siblings.capacity().saturating_mul(std::mem::size_of::<RetainedSiblingsState>()))
             .saturating_add(self.plain_kids.capacity().saturating_mul(std::mem::size_of::<SlotId>()))
+            .saturating_add(self.borrowed_stack.capacity().saturating_mul(std::mem::size_of::<FlattenFrame<'static>>()))
     }
 
     #[inline]
     fn has_capacity(&self) -> bool {
-        self.memo_records.capacity() > 0 || self.retained_siblings.capacity() > 0 || self.plain_kids.capacity() > 0
+        self.memo_records.capacity() > 0
+            || self.retained_siblings.capacity() > 0
+            || self.plain_kids.capacity() > 0
+            || self.borrowed_stack.capacity() > 0
     }
 }
 
@@ -184,6 +192,7 @@ impl Drop for FlattenScratchGuard {
                 if side.memo_records.capacity() > slot.side.memo_records.capacity() { slot.side.memo_records = side.memo_records; }
                 if side.retained_siblings.capacity() > slot.side.retained_siblings.capacity() { slot.side.retained_siblings = side.retained_siblings; }
                 if side.plain_kids.capacity() > slot.side.plain_kids.capacity() { slot.side.plain_kids = side.plain_kids; }
+                if side.borrowed_stack.capacity() > slot.side.borrowed_stack.capacity() { slot.side.borrowed_stack = side.borrowed_stack; }
                 slot.sync_gauge();
             }
         }).ok();
@@ -312,6 +321,15 @@ enum EnterStep<'e> {
     Push(FlattenFrame<'e>),
 }
 
+/// Reuses an empty `FlattenFrame` allocation across lifetimes with zero `unsafe` via `alloc::vec`'s
+/// in-place collect specialization (identical layout for all lifetimes of `FlattenFrame`).
+#[inline]
+fn recycle_frame_vec<'a, 'b>(mut v: Vec<FlattenFrame<'a>>) -> Vec<FlattenFrame<'b>> {
+    debug_assert!(v.is_empty());
+    v.clear();
+    v.into_iter().filter_map(|_| None).collect()
+}
+
 #[inline]
 #[doc(hidden)] pub fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
     let mut guard = FlattenScratchGuard::take();
@@ -350,11 +368,14 @@ enum EnterStep<'e> {
     let exit = attach_memo_record(exit, memo_record, &mut guard.side);
     let memo: &[El] = child_el.memo_children().map_or(&[], |m| &m.children[..]);
     let own = child_el.children.as_slice();
-    let mut stack = vec![FlattenFrame::Node {
+    let mut stack = recycle_frame_vec(std::mem::take(&mut guard.stack));
+    stack.push(FlattenFrame::Node {
         exit,
         children: PendingChildren::Borrowed { memo, memo_idx: 0, own, own_idx: 0 },
-    }];
-    run_loop(&mut stack, &mut guard.side, t, 1)
+    });
+    let res = run_loop(&mut stack, &mut guard.side, t, 1);
+    guard.stack = recycle_frame_vec(stack);
+    res
 }
 
 fn owned_children_pending(
@@ -394,8 +415,11 @@ fn drive_borrowed_slice(
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
 ) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
     let mut dirty = false;
-    let mut stack: Vec<FlattenFrame<'_>> = Vec::new();
+    let mut stack = recycle_frame_vec(std::mem::take(&mut side.borrowed_stack));
     for (i, child) in slice.iter().enumerate() {
         let (kid, kid_dirty) = drive_with_stack(
             FlattenInput::Borrowed(child),
@@ -411,6 +435,7 @@ fn drive_borrowed_slice(
         }
         dirty |= kid_dirty;
     }
+    side.borrowed_stack = recycle_frame_vec(stack);
     dirty
 }
 
@@ -794,4 +819,238 @@ fn advance_retained_siblings(
         crate::el::pool::recycle_children(Vec::from(std::mem::take(&mut st.children)));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::el::{col, el};
+    use crate::memo::Built;
+
+    fn nested_chain(prefix: &str, depth: usize) -> El {
+        let mut cur = el().key(format!("{prefix}-leaf"));
+        for d in (0..depth).rev() {
+            cur = col().key(format!("{prefix}-{d}")).child(cur);
+        }
+        cur
+    }
+
+    fn memo_placeholder(tree: El) -> El {
+        let (built, key) = Built::new(tree, 1.0, false, None);
+        built.placeholder(key)
+    }
+
+    fn flatten_with<R>(f: impl FnOnce(&mut FlattenTarget<'_, '_>) -> R) -> Vec<(String, Option<usize>)> {
+        let mut taffy = LayoutEngine::with_capacity(32);
+        taffy.begin_commit();
+        let mut nodes = Vec::new();
+        let mut tables = types::NodeTables::default();
+        let mut path_buf = String::new();
+        let mut old_nodes = Vec::new();
+        let old_index = NodeIndex::default();
+        let committed = HashMap::default();
+        let mut path_ids = HashMap::default();
+        let mut next_id = 1u64;
+        let mut memo_ctx = memo_reuse::MemoFlattenCtx {
+            old_nodes: &mut old_nodes,
+            old_present_len: 0,
+            old_node_index: &old_index,
+            old_cursor: 0,
+            committing: true,
+            committed: &committed,
+            committed_lists: &committed,
+            committed_siblings: None,
+            parked: None,
+            retained: None,
+            pending: Vec::new(),
+            reused: Vec::new(),
+            path_ids: &mut path_ids,
+            next_id: &mut next_id,
+            tables: &mut tables,
+            prev_overrides: None,
+            hidden_boxes: &[],
+            foreground: None,
+            live_clock: None,
+            lands: false,
+            missed_virtual_memo: false,
+            frozen_texts: None,
+            frozen_applied: 0,
+        };
+        let mut target = FlattenTarget {
+            path_buf: &mut path_buf,
+            taffy: &mut taffy,
+            nodes: &mut nodes,
+            scale: 1.0,
+            memo_ctx: &mut memo_ctx,
+        };
+        let _ = f(&mut target);
+        taffy.finish_flatten();
+        nodes.iter().map(|n| (n.path.as_str().to_owned(), n.parent())).collect()
+    }
+
+    fn scratch_snapshot() -> (usize, usize, usize, usize, usize, bool) {
+        FLATTEN_SCRATCH.with(|cell| {
+            let slot = cell.borrow();
+            assert!(slot.stack.is_empty());
+            assert!(slot.side.borrowed_stack.is_empty());
+            (
+                slot.stack.capacity(),
+                slot.stack.as_ptr().addr(),
+                slot.side.borrowed_stack.capacity(),
+                slot.side.borrowed_stack.as_ptr().addr(),
+                slot.side.heap_bytes(),
+                slot.side.has_capacity(),
+            )
+        })
+    }
+
+    #[test]
+    fn recycle_frame_vec_preserves_allocation_across_lifetimes() {
+        let empty: Vec<FlattenFrame<'static>> = recycle_frame_vec(Vec::new());
+        assert_eq!(empty.capacity(), 0);
+
+        let initial: Vec<FlattenFrame<'static>> = Vec::with_capacity(8);
+        let cap = initial.capacity();
+        let ptr = initial.as_ptr().addr();
+        assert!(cap >= 8);
+
+        fn tie<'a>(_: &'a El, v: Vec<FlattenFrame<'a>>) -> Vec<FlattenFrame<'a>> {
+            v
+        }
+        let back: Vec<FlattenFrame<'static>> = {
+            let local = el();
+            let borrowed = tie(&local, recycle_frame_vec(initial));
+            assert!(borrowed.is_empty());
+            assert_eq!(borrowed.capacity(), cap);
+            assert_eq!(borrowed.as_ptr().addr(), ptr);
+            recycle_frame_vec(borrowed)
+        };
+        assert!(back.is_empty());
+        assert_eq!(back.capacity(), cap);
+        assert_eq!(back.as_ptr().addr(), ptr);
+    }
+
+    #[test]
+    fn borrowed_slice_and_ref_node_reuse_scratch_and_match_owned_order() {
+        std::thread::spawn(|| {
+            let build_plain = |tag: &str| {
+                col().key("root").child(
+                    col()
+                        .key("outer")
+                        .child(
+                            col()
+                                .key("wrap")
+                                .child(nested_chain(&format!("{tag}-a"), 6))
+                                .child(col().key("inner").child(nested_chain(&format!("{tag}-b"), 3))),
+                        )
+                        .child(el().key("tail")),
+                )
+            };
+            let build_memo = |tag: &str| {
+                let inner = memo_placeholder(
+                    col().key("inner").child(nested_chain(&format!("{tag}-b"), 3)),
+                );
+                let outer = memo_placeholder(
+                    col().key("outer").child(
+                        col()
+                            .key("wrap")
+                            .child(nested_chain(&format!("{tag}-a"), 6))
+                            .child(inner),
+                    ),
+                )
+                .child(el().key("tail"));
+                col().key("root").child(outer)
+            };
+
+            // Warm `guard.stack` directly from `drive_ref_node` on a cold thread and verify reuse.
+            let plain_one = build_plain("one");
+            let plain_two = build_plain("two");
+            let ref_one = flatten_with(|t| flatten_node(&plain_one, Place::root(), t));
+            let (ref_cap1, ref_ptr1, ref_bor1, _, _, _) = scratch_snapshot();
+            assert!(ref_cap1 > 0);
+            assert_eq!(ref_bor1, 0);
+
+            let ref_two = flatten_with(|t| flatten_node(&plain_two, Place::root(), t));
+            let (ref_cap2, ref_ptr2, _, _, _, _) = scratch_snapshot();
+            assert_eq!((ref_cap2, ref_ptr2), (ref_cap1, ref_ptr1));
+
+            let expected_one = flatten_with(|t| flatten_owned(plain_one, Place::root(), t));
+            let expected_two = flatten_with(|t| flatten_owned(plain_two, Place::root(), t));
+            assert_eq!(ref_one, expected_one);
+            assert_eq!(ref_two, expected_two);
+
+            // Nested memoized traversal warms `side.borrowed_stack` and matches owned DFS order.
+            let memo_one = flatten_with(|t| flatten_owned(build_memo("one"), Place::root(), t));
+            assert_eq!(memo_one, expected_one);
+            let (_, _, bor_cap1, bor_ptr1, heap1, has_cap1) = scratch_snapshot();
+            assert!(bor_cap1 > 0);
+            assert!(heap1 >= bor_cap1 * std::mem::size_of::<FlattenFrame<'static>>());
+            assert!(has_cap1);
+
+            let memo_two = flatten_with(|t| flatten_owned(build_memo("two"), Place::root(), t));
+            assert_eq!(memo_two, expected_two);
+            let (_, _, bor_cap2, bor_ptr2, _, _) = scratch_snapshot();
+            assert_eq!((bor_cap2, bor_ptr2), (bor_cap1, bor_ptr1));
+
+            // Empty memo slice with an owned tail returns early without disturbing scratch.
+            let empty_memo = col().key("root").child(
+                memo_placeholder(col().key("empty")).child(el().key("tail")),
+            );
+            let empty_plain = col().key("root").child(col().key("empty").child(el().key("tail")));
+            let empty_paths = flatten_with(|t| flatten_owned(empty_memo, Place::root(), t));
+            let empty_expected = flatten_with(|t| flatten_owned(empty_plain, Place::root(), t));
+            assert_eq!(empty_paths, empty_expected);
+            let (_, _, bor_cap3, bor_ptr3, _, _) = scratch_snapshot();
+            assert_eq!((bor_cap3, bor_ptr3), (bor_cap1, bor_ptr1));
+
+            // Deep borrowed subtree grows past the soft cap; trim bounds it and rest releases it.
+            let deep_depth = MAX_RETAINED_STACK_CAP + 16;
+            let deep_memo = col().key("root").child(memo_placeholder(
+                col().key("deep").child(nested_chain("d", deep_depth)),
+            ));
+            let deep_paths = flatten_with(|t| flatten_owned(deep_memo, Place::root(), t));
+            assert_eq!(deep_paths.len(), deep_depth + 3);
+
+            let (_, _, deep_cap, _, _, _) = scratch_snapshot();
+            assert!(deep_cap > MAX_RETAINED_STACK_CAP);
+
+            on_thread_trim_flatten_scratch();
+            let (trim_stack_cap, _, trim_bor_cap, _, _, trim_has_cap) = scratch_snapshot();
+            assert!(trim_stack_cap <= MAX_RETAINED_STACK_CAP);
+            assert!(trim_bor_cap > 0 && trim_bor_cap <= MAX_RETAINED_STACK_CAP);
+            assert!(trim_has_cap);
+
+            on_thread_rest_flatten_scratch();
+            let (rest_stack_cap, _, rest_bor_cap, _, rest_heap, rest_has_cap) = scratch_snapshot();
+            assert_eq!((rest_stack_cap, rest_bor_cap, rest_heap, rest_has_cap), (0, 0, 0, false));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn borrowed_stack_honors_trim_and_rest_while_guard_is_live() {
+        std::thread::spawn(|| {
+            let mut guard = FlattenScratchGuard::take();
+            guard.side.borrowed_stack = Vec::with_capacity(MAX_RETAINED_STACK_CAP + 8);
+            on_thread_trim_flatten_scratch();
+            drop(guard);
+
+            let (stack_cap, _, bor_cap, _, heap, has_cap) = scratch_snapshot();
+            assert_eq!(stack_cap, 0);
+            assert!(bor_cap > 0 && bor_cap <= MAX_RETAINED_STACK_CAP);
+            assert_eq!(heap, bor_cap * std::mem::size_of::<FlattenFrame<'static>>());
+            assert!(has_cap);
+
+            let guard = FlattenScratchGuard::take();
+            assert_eq!(guard.side.borrowed_stack.capacity(), bor_cap);
+            on_thread_rest_flatten_scratch();
+            drop(guard);
+
+            let (stack_cap, _, bor_cap, _, heap, has_cap) = scratch_snapshot();
+            assert_eq!((stack_cap, bor_cap, heap, has_cap), (0, 0, 0, false));
+        })
+        .join()
+        .unwrap();
+    }
 }
