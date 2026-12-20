@@ -25,6 +25,8 @@ pub(crate) trait DragSource {
     ) -> ResolvedDragTarget;
 }
 
+const _: Option<&dyn DragSource> = None;
+
 pub(crate) struct LayoutDragSource<'a> {
     pub layout: &'a SortableLayout,
     pub drop_onto_flags: &'a [Vec<bool>],

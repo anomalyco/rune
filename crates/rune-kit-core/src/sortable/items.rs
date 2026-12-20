@@ -708,8 +708,9 @@ pub(crate) fn build_empty_group_el(
     empty_wrap
 }
 
+#[inline(never)]
 pub(crate) fn collect_selected_ids_from<'a>(
-    items: impl Iterator<Item = &'a SortableItem>,
+    items: &mut dyn Iterator<Item = &'a SortableItem>,
 ) -> Option<std::rc::Rc<[String]>> {
     let mut refs: Vec<&'a str> = Vec::new();
     let mut seen: Option<std::collections::HashSet<&'a str>> = None;
