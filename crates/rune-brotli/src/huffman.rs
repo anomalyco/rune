@@ -11,6 +11,8 @@ const ROOT_BITS_USIZE: usize = ROOT_BITS as usize;
 const ROOT_SIZE: usize = 1 << ROOT_BITS;
 const ROOT_MASK: usize = ROOT_SIZE - 1;
 const MAX_CODE_LEN: usize = 15;
+const MAX_CODE_LEN_U32: u32 = MAX_CODE_LEN as u32;
+const TWO_SYMBOL_BITS: u32 = MAX_CODE_LEN_U32 * 2;
 const MAX_CL_LEN: usize = 5;
 const CL_TABLE_SIZE: usize = 1 << MAX_CL_LEN;
 const CL_TABLE_MASK: usize = CL_TABLE_SIZE - 1;
@@ -76,6 +78,13 @@ impl HuffmanTreeGroup {
     }
 
     #[inline]
+    pub(crate) fn tree(&self, tree_idx: usize) -> HuffmanTreeRef<'_> {
+        HuffmanTreeRef {
+            entries: &self.entries[self.offsets[tree_idx]..],
+        }
+    }
+
+    #[inline]
     pub(crate) fn decode(
         &self,
         tree_idx: usize,
@@ -85,31 +94,99 @@ impl HuffmanTreeGroup {
     }
 }
 
-#[inline]
-fn decode_from(entries: &[Entry], bits: &mut BitReader<'_>) -> Result<u16, BrotliError> {
-    if bits.available() < MAX_CODE_LEN as u32 {
-        bits.refill();
+/// Borrowed handle to a single prefix-code table inside a [`HuffmanTreeGroup`].
+#[derive(Clone, Copy)]
+pub(crate) struct HuffmanTreeRef<'a> {
+    entries: &'a [Entry],
+}
+
+impl HuffmanTreeRef<'_> {
+    #[inline]
+    pub(crate) fn decode(self, bits: &mut BitReader<'_>) -> Result<u16, BrotliError> {
+        decode_from(self.entries, bits)
     }
-    let peek = bits.peek_raw() as usize;
-    let entry = entries[peek & ROOT_MASK];
-    let ebits = u32::from(entry.bits);
-    if ebits <= ROOT_BITS {
-        if bits.available() < ebits {
-            return Err(BrotliError::UnexpectedEof);
+
+    /// Decodes `count` literal bytes from this tree into `out`.
+    ///
+    /// Callers must reserve at least `count` spare bytes in `out` and pass a literal tree whose
+    /// symbols lie in `0..=255`. Single-symbol trees (`bits == 0`) fill directly without reading
+    /// bits; multi-symbol trees decode two literals per refill check and `extend_from_slice` while
+    /// at least `TWO_SYMBOL_BITS` (30) buffered bits remain (covering two worst-case 15-bit codes),
+    /// then fall back to single-symbol decoding for an odd trailing literal or the final tail.
+    #[inline]
+    pub(crate) fn decode_literals(
+        self,
+        count: usize,
+        bits: &mut BitReader<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), BrotliError> {
+        let mut remaining = count;
+        if let Some(root) = self.entries.first_chunk::<ROOT_SIZE>() {
+            if root[0].bits == 0 {
+                debug_assert!(root[0].value <= u16::from(u8::MAX));
+                out.resize(out.len() + remaining, root[0].value as u8);
+                return Ok(());
+            }
+            while remaining >= 2 {
+                if bits.available() < TWO_SYMBOL_BITS {
+                    bits.refill();
+                    if bits.available() < TWO_SYMBOL_BITS {
+                        break;
+                    }
+                }
+                let peek = bits.peek_raw();
+                let (sym0, len0) = decode_symbol_ready(root, self.entries, peek);
+                let (sym1, len1) = decode_symbol_ready(root, self.entries, peek >> len0);
+                bits.drop_bits(len0 + len1);
+                out.extend_from_slice(&[sym0 as u8, sym1 as u8]);
+                remaining -= 2;
+            }
         }
-        bits.drop_bits(ebits);
-        return Ok(entry.value);
+        for _ in 0..remaining {
+            out.push(decode_from(self.entries, bits)? as u8);
+        }
+        Ok(())
     }
+}
+
+#[inline]
+fn decode_sub(entries: &[Entry], peek: u64, entry: Entry, ebits: u32) -> (u16, u32) {
     let sub_bits = ebits - ROOT_BITS;
     let sub_mask = (1usize << sub_bits) - 1;
     let sub_off = usize::from(entry.value);
-    let sub = entries[sub_off + ((peek >> ROOT_BITS) & sub_mask)];
-    let total_bits = ROOT_BITS + u32::from(sub.bits);
+    let sub = entries[sub_off + (((peek >> ROOT_BITS) as usize) & sub_mask)];
+    (sub.value, ROOT_BITS + u32::from(sub.bits))
+}
+
+#[inline]
+fn decode_symbol_ready(root: &[Entry; ROOT_SIZE], entries: &[Entry], peek: u64) -> (u16, u32) {
+    let entry = root[(peek as usize) & ROOT_MASK];
+    let ebits = u32::from(entry.bits);
+    if ebits <= ROOT_BITS {
+        (entry.value, ebits)
+    } else {
+        decode_sub(entries, peek, entry, ebits)
+    }
+}
+
+#[inline]
+fn decode_from(entries: &[Entry], bits: &mut BitReader<'_>) -> Result<u16, BrotliError> {
+    if bits.available() < MAX_CODE_LEN_U32 {
+        bits.refill();
+    }
+    let peek = bits.peek_raw();
+    let entry = entries[(peek as usize) & ROOT_MASK];
+    let ebits = u32::from(entry.bits);
+    let (value, total_bits) = if ebits <= ROOT_BITS {
+        (entry.value, ebits)
+    } else {
+        decode_sub(entries, peek, entry, ebits)
+    };
     if bits.available() < total_bits {
         return Err(BrotliError::UnexpectedEof);
     }
     bits.drop_bits(total_bits);
-    Ok(sub.value)
+    Ok(value)
 }
 
 fn read_tree_into(

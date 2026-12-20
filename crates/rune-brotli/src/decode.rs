@@ -16,6 +16,9 @@ use crate::tables::{
     distance_alphabet_size,
 };
 
+const LITERAL_CONTEXT_SIZE: usize = 1 << LITERAL_CONTEXT_BITS;
+const MAX_BLOCK_TYPES: usize = 256;
+
 /// Decompresses an RFC 7932 Brotli stream into a newly allocated `Vec<u8>` with no explicit
 /// output limit (`usize::MAX`).
 ///
@@ -289,6 +292,30 @@ impl BlockStream {
         Ok(self.curr_type)
     }
 
+    /// Consumes up to `want` (`>= 1`) symbols from the active block in one step, switching blocks
+    /// first when a multi-block stream has `remaining == 0`.
+    ///
+    /// Returns `(block_type, run)` with `1 <= run <= want`.
+    #[inline]
+    fn take_run(
+        &mut self,
+        want: usize,
+        bits: &mut BitReader<'_>,
+    ) -> Result<(usize, usize), BrotliError> {
+        debug_assert!(want >= 1);
+        if !self.is_multi() {
+            return Ok((self.curr_type, want));
+        }
+        if self.remaining == 0 {
+            self.advance_block(bits)?;
+        }
+        let run = want.min(self.remaining as usize);
+        self.remaining -= run as u32;
+        Ok((self.curr_type, run))
+    }
+
+    #[cold]
+    #[inline(never)]
     fn advance_block(&mut self, bits: &mut BitReader<'_>) -> Result<(), BrotliError> {
         let BlockSwitch::Multi {
             num_types,
@@ -313,6 +340,15 @@ impl BlockStream {
         self.remaining = read_block_length(bits, len_tree)?;
         Ok(())
     }
+}
+
+#[inline]
+fn uniform_context_tree(block: &[u8; LITERAL_CONTEXT_SIZE]) -> Option<u8> {
+    let first = block[0];
+    block[1..]
+        .iter()
+        .all(|&entry| entry == first)
+        .then_some(first)
 }
 
 #[inline]
@@ -379,13 +415,37 @@ fn decode_compressed_metablock(
     let cmd_trees = HuffmanTreeGroup::read(bits, cmd_block.num_types(), NUM_INSERT_AND_COPY_CODES)?;
     let dist_trees = HuffmanTreeGroup::read(bits, num_dist_trees, num_dist_syms)?;
 
+    let lit_cmap_blocks = lit_cmap.as_chunks::<LITERAL_CONTEXT_SIZE>().0;
+    debug_assert_eq!(lit_cmap_blocks.len(), num_lit_types);
+    let mut uniform_lit_trees: [Option<u8>; MAX_BLOCK_TYPES] = [None; MAX_BLOCK_TYPES];
+    if num_lit_trees == 1 {
+        uniform_lit_trees[..num_lit_types].fill(Some(0));
+    } else {
+        for (slot, block) in uniform_lit_trees[..num_lit_types]
+            .iter_mut()
+            .zip(lit_cmap_blocks)
+        {
+            *slot = uniform_context_tree(block);
+        }
+    }
+    let mut lit_type = lit_block.curr_type;
+    let mut ctx_lut = context_lookup(ctx_modes[lit_type]);
+    let mut lit_cmap_block = &lit_cmap_blocks[lit_type];
+    let mut lit_uniform = uniform_lit_trees[lit_type].map(|id| lit_trees.tree(usize::from(id)));
+    let mut cmd_type = cmd_block.curr_type;
+    let mut cmd_tree = cmd_trees.tree(cmd_type);
+
     let mut word_buf = [0u8; MAX_TRANSFORMED_WORD_LEN];
     let mut meta_remaining = mlen;
 
     while meta_remaining > 0 {
         let bit_start = bits.bit_pos();
-        let cmd_type = cmd_block.next_type(bits)?;
-        let cmd_code = usize::from(cmd_trees.decode(cmd_type, bits)?);
+        let next_cmd_type = cmd_block.next_type(bits)?;
+        if next_cmd_type != cmd_type {
+            cmd_type = next_cmd_type;
+            cmd_tree = cmd_trees.tree(cmd_type);
+        }
+        let cmd_code = usize::from(cmd_tree.decode(bits)?);
 
         let cmd = CMD_LUT[cmd_code];
         let insert_len =
@@ -398,25 +458,36 @@ fn decode_compressed_metablock(
         }
         if insert_len != 0 {
             ensure_capacity(out, insert_len, target_len)?;
-            let emitted = out.len() - out_base;
-            let mut p1 = if emitted >= 1 { out[out.len() - 1] } else { 0 };
-            let mut p2 = if emitted >= 2 { out[out.len() - 2] } else { 0 };
-            let mut lit_type = lit_block.curr_type;
-            let mut ctx_lut = context_lookup(ctx_modes[lit_type]);
-            let mut cmap_off = lit_type << LITERAL_CONTEXT_BITS;
-            for _ in 0..insert_len {
-                let next_lit_type = lit_block.next_type(bits)?;
+            let mut lit_remaining = insert_len;
+            while lit_remaining > 0 {
+                let (next_lit_type, run) = lit_block.take_run(lit_remaining, bits)?;
                 if next_lit_type != lit_type {
                     lit_type = next_lit_type;
                     ctx_lut = context_lookup(ctx_modes[lit_type]);
-                    cmap_off = lit_type << LITERAL_CONTEXT_BITS;
+                    lit_cmap_block = &lit_cmap_blocks[lit_type];
+                    lit_uniform =
+                        uniform_lit_trees[lit_type].map(|id| lit_trees.tree(usize::from(id)));
                 }
-                let ctx = usize::from(ctx_lut[usize::from(p1)] | ctx_lut[usize::from(p2) | 256]);
-                let tree_idx = usize::from(lit_cmap[cmap_off + ctx]);
-                let lit = lit_trees.decode(tree_idx, bits)? as u8;
-                out.push(lit);
-                p2 = p1;
-                p1 = lit;
+                if let Some(tree) = lit_uniform {
+                    tree.decode_literals(run, bits, out)?;
+                } else {
+                    // Reload `p1`/`p2` from `out` so a preceding uniform run or copy preserves the
+                    // exact RFC 7932 literal context without reading before `out_base`.
+                    let emitted = out.len() - out_base;
+                    let mut p1 = if emitted >= 1 { out[out.len() - 1] } else { 0 };
+                    let mut p2 = if emitted >= 2 { out[out.len() - 2] } else { 0 };
+                    for _ in 0..run {
+                        let ctx =
+                            usize::from(ctx_lut[usize::from(p1)] | ctx_lut[usize::from(p2) | 256]);
+                        let tree_idx =
+                            usize::from(lit_cmap_block[ctx & (LITERAL_CONTEXT_SIZE - 1)]);
+                        let lit = lit_trees.decode(tree_idx, bits)? as u8;
+                        out.push(lit);
+                        p2 = p1;
+                        p1 = lit;
+                    }
+                }
+                lit_remaining -= run;
             }
             meta_remaining -= insert_len;
             if meta_remaining == 0 {
