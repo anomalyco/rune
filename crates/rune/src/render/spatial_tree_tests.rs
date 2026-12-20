@@ -12,6 +12,7 @@ use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 use rune_paint::MAX_SPATIAL_NODES;
 
 use super::cpu_boot::{self, Scene, Target};
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
 use crate::{Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, Shadow, col, el, row};
 
