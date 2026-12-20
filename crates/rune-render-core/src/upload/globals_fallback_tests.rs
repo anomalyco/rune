@@ -56,6 +56,66 @@ fn should_use_warp_pinned_layer_composite_gates_adapter_shader_and_format() {
     assert!(!should_use(true, true, true, true, TextureFormat::Rgba16Float, Some(false)));
 }
 
+#[test]
+fn warp_layer_composite_build_skips_publish_on_any_scope_error_or_none() {
+    use crate::pipelines::descriptors::finish_warp_layer_composite_build as finish;
+    use rune_gpu::health::ScopeErrors;
+
+    let mut cached: Option<u32> = None;
+    let mut publishes = 0usize;
+
+    for errors in [
+        ScopeErrors { memory: Some("oom"), internal: None, validation: None },
+        ScopeErrors { memory: None, internal: Some("internal"), validation: None },
+        ScopeErrors { memory: None, internal: None, validation: Some("validation") },
+    ] {
+        let got = finish(Some(42), errors, |&v| {
+            publishes += 1;
+            cached = Some(v);
+        });
+        assert_eq!(got, None);
+        assert_eq!(cached, None);
+        assert_eq!(publishes, 0);
+    }
+
+    let missing = finish::<u32, &str>(
+        None,
+        ScopeErrors { memory: None, internal: None, validation: None },
+        |&v| {
+            publishes += 1;
+            cached = Some(v);
+        },
+    );
+    assert_eq!(missing, None);
+    assert_eq!(cached, None);
+    assert_eq!(publishes, 0);
+
+    let ok = finish::<u32, &str>(
+        Some(42),
+        ScopeErrors { memory: None, internal: None, validation: None },
+        |&v| {
+            publishes += 1;
+            cached = Some(v);
+        },
+    );
+    assert_eq!(ok, Some(42));
+    assert_eq!(cached, Some(42));
+    assert_eq!(publishes, 1);
+
+    // A later OOM must neither return the failed pipeline nor overwrite a valid cached entry.
+    let after_oom = finish(
+        Some(99),
+        ScopeErrors { memory: Some("oom"), internal: None, validation: None },
+        |&v| {
+            publishes += 1;
+            cached = Some(v);
+        },
+    );
+    assert_eq!(after_oom, None);
+    assert_eq!(cached, Some(42));
+    assert_eq!(publishes, 1);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu {
     use std::sync::atomic::Ordering;
@@ -78,7 +138,7 @@ mod gpu {
     const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     const RECYCLE_SLOTS: usize = 16;
 
-    fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    fn test_gpu_with_adapter() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
         let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
         #[cfg(target_os = "windows")]
         {
@@ -105,6 +165,11 @@ mod gpu {
                 ..Default::default()
             }))
             .expect("request_device failed for selected adapter");
+        Some((pick.adapter, device, queue))
+    }
+
+    fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let (_, device, queue) = test_gpu_with_adapter()?;
         Some((device, queue))
     }
 
@@ -626,5 +691,57 @@ mod gpu {
             renderer.layers.clear_all();
             assert!(renderer.layers.core_composites.is_empty());
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn warp_layer_composite_cache_is_not_poisoned_by_failed_build() {
+        use crate::pipelines::cache::{self, DevicePipelineGuard};
+        use crate::pipelines::descriptors::finish_warp_layer_composite_build as finish;
+        use rune_gpu::health::ScopeErrors;
+
+        let Some((adapter, device, _queue)) = test_gpu_with_adapter() else { return };
+        let _guard = DevicePipelineGuard::register(&adapter, &device);
+        let cache = cache::for_device(&device).expect("registered cache");
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        renderer.wait_pinned();
+        let format = rune_gpu::TextureFormat::Rgba8Unorm;
+        let blend = crate::blend_state(crate::Blend::SourceOver);
+        let before = cache.total_entries();
+        assert!(cache.get_warp_layer_composite(format, blend).is_none());
+
+        assert!(
+            renderer
+                .warp_pinned_layer_composite(
+                    &device,
+                    rune_gpu::TextureFormat::Rgba8Snorm,
+                    "test",
+                    blend,
+                )
+                .is_none()
+        );
+        assert_eq!(cache.total_entries(), before);
+
+        for errors in [
+            ScopeErrors { memory: Some("oom"), internal: None, validation: None },
+            ScopeErrors { memory: None, internal: Some("internal"), validation: None },
+            ScopeErrors { memory: None, internal: None, validation: Some("validation") },
+        ] {
+            let got = finish(Some(renderer.pipeline.clone()), errors, |pipe| {
+                cache.put_warp_layer_composite(format, blend, pipe.clone());
+            });
+            assert!(got.is_none());
+            assert!(cache.get_warp_layer_composite(format, blend).is_none());
+            assert_eq!(cache.total_entries(), before);
+        }
+
+        let ok = finish::<_, &str>(
+            Some(renderer.pipeline.clone()),
+            ScopeErrors { memory: None, internal: None, validation: None },
+            |pipe| cache.put_warp_layer_composite(format, blend, pipe.clone()),
+        );
+        assert!(ok.is_some());
+        assert_eq!(cache.get_warp_layer_composite(format, blend).as_ref(), Some(&renderer.pipeline));
+        assert_eq!(cache.total_entries(), before + 1);
     }
 }

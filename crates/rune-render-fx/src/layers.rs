@@ -18,6 +18,9 @@ pub mod plan;
 pub use crate::layers_core::policy;
 pub(crate) mod fx_ext;
 pub(crate) mod fx_table;
+// Kept in `layers` so submodules using `use super::*;` (such as `prepare.rs`) see `LayersEncodeFxExt`.
+#[allow(unused_imports)]
+use fx_ext::LayersEncodeFxExt as _;
 pub(crate) mod prepare;
 pub mod rest;
 pub mod scan;
