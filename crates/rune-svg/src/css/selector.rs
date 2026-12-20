@@ -143,7 +143,7 @@ impl Selector {
         if last_idx == 0 {
             return Ok(true);
         }
-        let mut stack: Vec<(usize, usize, NodeId)> = vec![(last_idx - 1, ancestors.len() - 1, elem)];
+        let mut stack = SmallMatchStack::with_first((last_idx - 1, ancestors.len() - 1, elem));
         while let Some((p_idx, anc_idx, right_node)) = stack.pop() {
             let comb = self.combinators[p_idx];
             match comb {
@@ -452,4 +452,49 @@ fn is_ident_start(b: u8) -> bool {
 #[inline]
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b >= 0x80
+}
+
+const INLINE_MATCH_STACK: usize = 16;
+
+type MatchFrame = (usize, usize, NodeId);
+
+struct SmallMatchStack {
+    inline: [MatchFrame; INLINE_MATCH_STACK],
+    len: usize,
+    overflow: Vec<MatchFrame>,
+}
+
+impl SmallMatchStack {
+    #[inline]
+    fn with_first(first: MatchFrame) -> Self {
+        let mut inline = [(0, 0, 0); INLINE_MATCH_STACK];
+        inline[0] = first;
+        Self {
+            inline,
+            len: 1,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: MatchFrame) {
+        if self.overflow.is_empty() && self.len < INLINE_MATCH_STACK {
+            self.inline[self.len] = frame;
+            self.len += 1;
+        } else {
+            self.overflow.push(frame);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<MatchFrame> {
+        if let Some(frame) = self.overflow.pop() {
+            return Some(frame);
+        }
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.inline[self.len])
+    }
 }

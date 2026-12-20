@@ -112,7 +112,7 @@ pub(crate) fn parse_stylesheet(
 
         let decls = parse_declarations(body, false, budget)?;
         let mut sel_count = 0usize;
-        for raw_sel in split_top_level(sel_list, b',') {
+        for raw_sel in SplitTopLevel::new(sel_list, b',') {
             let Some(sel) = Selector::parse(raw_sel)? else {
                 continue;
             };
@@ -143,20 +143,46 @@ pub(crate) fn parse_stylesheet(
     Ok(())
 }
 
-/// Parses an inline `style="..."` attribute value with strict per-attribute caps.
-pub(crate) fn parse_inline_style(raw: &str) -> Result<Vec<Declaration>, SvgError> {
+/// Validates one inline `style="..."` attribute length against `MAX_INLINE_STYLE_BYTES`.
+#[inline]
+pub(crate) fn check_inline_style_len(raw: &str) -> Result<(), SvgError> {
     if raw.len() > MAX_INLINE_STYLE_BYTES {
         return Err(SvgError::new(format!(
             "SVG inline style exceeds maximum size of {MAX_INLINE_STYLE_BYTES} bytes"
         )));
     }
-    let clean = if raw.contains("/*") {
-        std::borrow::Cow::Owned(strip_css_comments(raw))
+    Ok(())
+}
+
+/// Validates one inline `style="..."` attribute against per-attribute byte, declaration, and
+/// value-term budgets without allocating declarations, returning the emitted declaration count
+/// (including unknown properties). Comment-free attributes never touch `comment_buf`.
+pub(crate) fn validate_inline_style_budget(
+    raw: &str,
+    budget: &mut SheetBudget,
+    comment_buf: &mut String,
+) -> Result<usize, SvgError> {
+    check_inline_style_len(raw)?;
+    *budget = SheetBudget::default();
+    if raw.contains("/*") {
+        strip_css_comments_into(raw, comment_buf);
+        visit_declarations(comment_buf.as_str(), true, budget, |_, _, _| {})
     } else {
-        std::borrow::Cow::Borrowed(raw)
-    };
+        visit_declarations(raw, true, budget, |_, _, _| {})
+    }
+}
+
+/// Parses an inline `style="..."` attribute value with strict per-attribute caps.
+#[cfg(test)]
+pub(crate) fn parse_inline_style(raw: &str) -> Result<Vec<Declaration>, SvgError> {
+    check_inline_style_len(raw)?;
     let mut local = SheetBudget::default();
-    parse_declarations(&clean, true, &mut local)
+    if raw.contains("/*") {
+        let clean = strip_css_comments(raw);
+        parse_declarations(&clean, true, &mut local)
+    } else {
+        parse_declarations(raw, true, &mut local)
+    }
 }
 
 fn parse_declarations(
@@ -165,7 +191,39 @@ fn parse_declarations(
     budget: &mut SheetBudget,
 ) -> Result<Vec<Declaration>, SvgError> {
     let mut out = Vec::new();
-    for item in split_top_level(body, b';') {
+    visit_declarations(body, inline, budget, |prop, val, important| {
+        out.push(Declaration {
+            property: prop.to_ascii_lowercase().into_boxed_str(),
+            value: val.into(),
+            important,
+        });
+    })?;
+    Ok(out)
+}
+
+/// Visits every valid declaration in a comment-free CSS declaration `body`, enforcing
+/// declaration and value-term budgets without heap allocation.
+///
+/// `prop` keeps its original ASCII casing (after trimming whitespace and one optional leading
+/// `*`). Returns the number of emitted declarations passed to `on_decl`.
+pub(crate) fn visit_declarations<'a>(
+    body: &'a str,
+    inline: bool,
+    budget: &mut SheetBudget,
+    mut on_decl: impl FnMut(&'a str, &'a str, bool),
+) -> Result<usize, SvgError> {
+    let decl_cap = if inline {
+        MAX_INLINE_STYLE_DECLARATIONS
+    } else {
+        MAX_CSS_DECLARATIONS
+    };
+    let term_cap = if inline {
+        MAX_INLINE_STYLE_TERMS
+    } else {
+        MAX_CSS_DECL_TERMS
+    };
+    let mut emitted = 0usize;
+    for item in SplitTopLevel::new(body, b';') {
         let trimmed = item.trim();
         if trimmed.is_empty() {
             continue;
@@ -180,11 +238,6 @@ fn parse_declarations(
             continue;
         }
         budget.decls = budget.decls.saturating_add(1);
-        let decl_cap = if inline {
-            MAX_INLINE_STYLE_DECLARATIONS
-        } else {
-            MAX_CSS_DECLARATIONS
-        };
         if budget.decls > decl_cap {
             return Err(SvgError::new(format!(
                 "SVG CSS exceeds maximum declaration count of {decl_cap}"
@@ -203,24 +256,16 @@ fn parse_declarations(
         }
         let terms = count_value_terms(val);
         budget.terms = budget.terms.saturating_add(terms);
-        let term_cap = if inline {
-            MAX_INLINE_STYLE_TERMS
-        } else {
-            MAX_CSS_DECL_TERMS
-        };
         if budget.terms > term_cap {
             return Err(SvgError::new(format!(
                 "SVG CSS exceeds maximum value term budget of {term_cap}"
             )));
         }
 
-        out.push(Declaration {
-            property: prop.to_ascii_lowercase().into_boxed_str(),
-            value: val.into(),
-            important,
-        });
+        on_decl(prop, val, important);
+        emitted += 1;
     }
-    Ok(out)
+    Ok(emitted)
 }
 
 fn count_value_terms(val: &str) -> usize {
@@ -239,11 +284,21 @@ fn count_value_terms(val: &str) -> usize {
 }
 
 fn strip_css_comments(css: &str) -> String {
+    let mut out = String::new();
+    strip_css_comments_into(css, &mut out);
+    out
+}
+
+/// Writes `css` with unquoted `/* ... */` comments replaced by single ASCII spaces into `out`,
+/// preserving quoted UTF-8 text and reusing `out`'s allocation.
+pub(crate) fn strip_css_comments_into(css: &str, out: &mut String) {
+    out.clear();
     if !css.contains("/*") {
-        return css.to_string();
+        out.push_str(css);
+        return;
     }
+    out.reserve(css.len());
     let bytes = css.as_bytes();
-    let mut out = String::with_capacity(css.len());
     let mut i = 0usize;
     let mut quote = 0u8;
     while i < bytes.len() {
@@ -292,7 +347,6 @@ fn strip_css_comments(css: &str) -> String {
         }
         i += ch_len;
     }
-    out
 }
 
 #[inline]
@@ -340,44 +394,67 @@ fn skip_at_rule(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn split_top_level(s: &str, delim: u8) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut quote = 0u8;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quote != 0 {
-            if c == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if c == quote {
-                quote = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b'(' {
-            paren += 1;
-        } else if c == b')' {
-            paren = paren.saturating_sub(1);
-        } else if c == b'[' {
-            bracket += 1;
-        } else if c == b']' {
-            bracket = bracket.saturating_sub(1);
-        } else if c == delim && paren == 0 && bracket == 0 {
-            out.push(&s[start..i]);
-            start = i + 1;
+struct SplitTopLevel<'a> {
+    s: &'a str,
+    delim: u8,
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> SplitTopLevel<'a> {
+    #[inline]
+    fn new(s: &'a str, delim: u8) -> Self {
+        Self {
+            s,
+            delim,
+            pos: 0,
+            done: false,
         }
-        i += 1;
     }
-    if start <= s.len() {
-        out.push(&s[start..]);
+}
+
+impl<'a> Iterator for SplitTopLevel<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let bytes = self.s.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        let mut quote = 0u8;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if quote != 0 {
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'(' {
+                paren += 1;
+            } else if c == b')' {
+                paren = paren.saturating_sub(1);
+            } else if c == b'[' {
+                bracket += 1;
+            } else if c == b']' {
+                bracket = bracket.saturating_sub(1);
+            } else if c == self.delim && paren == 0 && bracket == 0 {
+                self.pos = i + 1;
+                return Some(&self.s[start..i]);
+            }
+            i += 1;
+        }
+        self.done = true;
+        Some(&self.s[start..])
     }
-    out
 }
 
 #[inline]

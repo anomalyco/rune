@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rune_core::HashMap as FxHashMap;
 use crate::geom::Transform;
 
-use crate::css::Stylesheet;
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::css::color::parse_color;
 use crate::limits::{CompileBudget, SvgError};
 use crate::xml::{Length, NodeId, NsKind, PreserveAspectRatio, ViewBox, XmlDoc, parse_view_box};
@@ -402,6 +402,7 @@ fn collect_stops(
     let mut stops = Vec::new();
     let mut prev_offset = 0.0f32;
     let mut ancestors = ancestor_chain(doc, grad_node);
+    let mut props = ResolvedProps::new();
 
     for child in doc.children(grad_node) {
         if !matches!(doc.element_tag(child), Some((NsKind::Svg, "stop"))) {
@@ -409,7 +410,7 @@ fn collect_stops(
         }
         budget.charge_nodes(1)?;
         ancestors.push(child);
-        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+        sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
         ancestors.pop();
 
         let raw_off = doc.attr(child, "offset").unwrap_or("0").trim();
@@ -425,10 +426,10 @@ fn collect_stops(
         };
         prev_offset = offset;
 
-        let raw_stop_col = props.get("stop-color").map(|v| v.trim());
+        let raw_stop_col = props.get(PropId::StopColor).map(str::trim);
         let is_current = raw_stop_col.is_some_and(|v| v.eq_ignore_ascii_case("currentColor"));
         let stop_op = props
-            .get("stop-opacity")
+            .get(PropId::StopOpacity)
             .map_or(1.0, |v| parse_opacity(v, 1.0));
         let mut col = raw_stop_col
             .and_then(|v| parse_color(v, current_color))

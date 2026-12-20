@@ -2,6 +2,7 @@
 
 use crate::geom::Transform;
 
+use crate::css::PropId;
 use crate::filter::parse::PendingFeImage;
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::path_stroke::PathBuf;
@@ -80,11 +81,15 @@ impl CompileEngine {
         if let Some(sp) = self.docs[doc_idx].doc.xml_attr(node, "space") {
             style.xml_space_preserve = sp == "preserve";
         }
-        let props =
-            self.docs[doc_idx]
-                .sheet
-                .resolve_props(&self.docs[doc_idx].doc, &self.ancestors, budget)?;
+        let props = self.docs[doc_idx].sheet.resolve_props_with(
+            &self.docs[doc_idx].doc,
+            &self.ancestors,
+            budget,
+            std::mem::take(&mut self.css_scratch),
+        )?;
         let local = style.apply_props(&props, parent_local.as_ref(), vp);
+        let overflow_visible = props.get(PropId::Overflow).is_some_and(|v| v.trim() == "visible");
+        self.css_scratch = props.into_scratch();
         if local.display_none {
             self.ancestors.pop();
             if use_target.is_some() {
@@ -132,7 +137,6 @@ impl CompileEngine {
             }
             ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, sx, sy));
             let clip_ok = tf_is_finite(ctm);
-            let overflow_visible = props.get("overflow").is_some_and(|v| v.trim() == "visible");
             if clip_ok && !overflow_visible {
                 rect_clip = Some(([0.0, 0.0, sw, sh], ctm));
             }
@@ -198,8 +202,9 @@ impl CompileEngine {
 
         match tag.as_ref() {
             "g" | "a" | "svg" | "symbol" => {
-                let children: Vec<NodeId> = self.docs[doc_idx].doc.children(node).collect();
-                for cid in children.into_iter().rev() {
+                let mut child = self.docs[doc_idx].doc.node(node).last_child;
+                while let Some(cid) = child {
+                    child = self.docs[doc_idx].doc.node(cid).prev_sibling;
                     self.tasks.push(WalkTask::Enter {
                         doc_idx,
                         node: cid,
@@ -640,9 +645,10 @@ impl CompileEngine {
             cmd_idx,
             is_stroke,
         });
-        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(pat.content_node).collect();
         let pstyle = InheritedStyle::root(pat.current_color);
-        for cid in children.into_iter().rev() {
+        let mut child = self.docs[doc_idx].doc.node(pat.content_node).last_child;
+        while let Some(cid) = child {
+            child = self.docs[doc_idx].doc.node(cid).prev_sibling;
             self.tasks.push(WalkTask::Enter {
                 doc_idx,
                 node: cid,

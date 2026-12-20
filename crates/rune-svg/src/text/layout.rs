@@ -4,7 +4,7 @@ use crate::geom::Transform;
 
 use crate::compile::defs::DefsTable;
 use crate::compile::style::{DominantBaseline, InheritedStyle, TextAnchor};
-use crate::css::Stylesheet;
+use crate::css::{ResolvedProps, Stylesheet};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 use crate::xml::{Length, NodeId, NodeKind, NsKind, XmlDoc};
@@ -194,6 +194,7 @@ pub(crate) fn collect_text_runs(
 
     let mut ws_state = WsStreamState::default();
     let mut pending = PendingPos::default();
+    let mut props = ResolvedProps::new();
 
     while let Some(frame) = stack.pop() {
         match frame {
@@ -231,7 +232,7 @@ pub(crate) fn collect_text_runs(
                         if let Some(sp) = doc.xml_attr(nid, "space") {
                             style.xml_space_preserve = sp == "preserve";
                         }
-                        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+                        sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
                         let local = style.apply_props(&props, None, vp);
                         if local.display_none || !style.visible {
                             ancestors.pop();

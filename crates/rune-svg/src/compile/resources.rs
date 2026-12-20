@@ -3,7 +3,7 @@
 
 use crate::geom::Transform;
 
-use crate::css::Stylesheet;
+use crate::css::{PropId, Stylesheet};
 use crate::css::color::{PaintValue, parse_url_ref};
 use crate::limits::{
     CompileBudget, MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, SvgError, decompress_svgz,
@@ -525,7 +525,7 @@ pub(crate) fn prepare_mask_level(
             return Err(e);
         }
     };
-    let mask_type = match mprops.get("mask-type").map(|s| s.trim()) {
+    let mask_type = match mprops.get(PropId::MaskType).map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("alpha") => MaskType::Alpha,
         _ => MaskType::Luminance,
     };
@@ -592,7 +592,7 @@ pub(crate) fn prepare_mask_level(
         ),
         _ => owner_ctm,
     };
-    let parent_mask_id = mprops.get("mask").and_then(|s| parse_url_ref(s)).map(Into::into);
+    let parent_mask_id = mprops.get(PropId::Mask).and_then(parse_url_ref).map(Into::into);
 
     Ok(Some(PreparedMask {
         mask_node: mnode,
