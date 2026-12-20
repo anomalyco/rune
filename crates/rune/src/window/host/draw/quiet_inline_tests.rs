@@ -399,3 +399,51 @@ fn settle_unchanged_core_preserves_valid_on_resting_hold_and_promotes_shown_on_s
     Presented::mark_valid(&mut presented);
     assert!(!Presented::is_valid(&presented) && !Presented::has_shown(&presented));
 }
+
+#[test]
+fn quiet_tick_wake_admitted_and_idle_tick_skip_fail_closed_for_opacity() {
+    use super::settle_pace::idle_gesture_tick_allows_skip;
+    use super::quiet_tick_wake_admitted;
+    use crate::window::surface::FrameDecision;
+    use crate::{Color, Env, Runtime, col, el};
+
+    // No wake source admits `quiet_tick` on its own.
+    assert!(!quiet_tick_wake_admitted(false, false, false, false, false, true, false));
+
+    // Active/pending opacity admits `quiet_tick` even off `DisplayTick` and off desktop-quiet
+    // platforms (e.g. macOS first fade tick), failing closed on async pipelines, expose, or X11.
+    assert!(quiet_tick_wake_admitted(false, false, false, true, false, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, true, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, false, false, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, false, true, true));
+
+    // Existing display-tick, desktop-quiet, and sole virtual-fill clauses stay unchanged.
+    assert!(quiet_tick_wake_admitted(true, false, false, false, true, true, true));
+    assert!(!quiet_tick_wake_admitted(true, false, false, false, false, false, false));
+    assert!(quiet_tick_wake_admitted(false, true, false, false, false, false, true));
+    assert!(!quiet_tick_wake_admitted(false, true, false, false, true, true, false));
+    assert!(quiet_tick_wake_admitted(false, false, true, false, true, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, true, false, false, false, false));
+    assert!(!quiet_tick_wake_admitted(false, false, true, false, false, true, true));
+
+    // Armed-pose / compositor idle `DisplayTick` must not skip while opacity is moving or pending.
+    assert!(idle_gesture_tick_allows_skip(true, false, false));
+    assert!(!idle_gesture_tick_allows_skip(true, true, false));
+    assert!(!idle_gesture_tick_allows_skip(true, false, true));
+    assert!(!idle_gesture_tick_allows_skip(true, true, true));
+    assert!(!idle_gesture_tick_allows_skip(false, false, false));
+
+    // `PoseOnly` and `host_ready = false` (e.g. `!Presented::has_shown`) stay off `quiet_tick`.
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| col().size(80.0, 40.0).child(el().size(20.0, 20.0).fill(Color::WHITE)),
+        (80.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    let srgb = rt.core().srgb_blend();
+    assert!(!quiet_tick_eligible(rt.core(), FrameDecision::PoseOnly, true, srgb));
+    assert!(!quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, false, srgb));
+    assert!(quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb));
+}
