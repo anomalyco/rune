@@ -192,7 +192,7 @@ impl LayoutStore {
         remap_key_map(&mut self.grid_infos, &remap_table, idle_rest, 8);
         self.uniform_grids.clear();
         shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
-        self.cull_column_caches.clear();
+        self.clear_cull_column_caches();
         shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
         for (cache, ov) in new_caches.iter_mut().zip(new_ov.iter_mut()) {
             if *ov != NO_OVERFLOW {
@@ -266,7 +266,7 @@ impl LayoutStore {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
             if idle_rest {
                 self.uniform_grids.clear();
-                self.cull_column_caches.clear();
+                self.clear_cull_column_caches();
             }
             shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
             shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
@@ -471,7 +471,7 @@ impl LayoutStore {
             self.oof_only_slots.clear();
             self.dirty_child_positions.clear();
             self.uniform_grids.clear();
-            self.cull_column_caches.clear();
+            self.clear_cull_column_caches();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
             self.box_written_slots.clear();
@@ -567,7 +567,7 @@ impl LayoutStore {
             copy_slot(s);
         }
         self.curr_children = next;
-        self.cull_column_caches.clear();
+        self.clear_cull_column_caches();
         for free in &mut self.child_free {
             free.clear();
         }
@@ -610,6 +610,7 @@ impl LayoutStore {
             self.node_idx.truncate(n);
             self.slot_keys.truncate(n);
             self.parents.truncate(n);
+            self.scratch.height_mono.truncate(n);
             let committed_len = self.committed_free_len.min(self.free.len());
             let mut kept_committed = 0usize;
             let mut idx = 0usize;

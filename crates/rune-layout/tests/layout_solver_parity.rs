@@ -170,7 +170,8 @@ fn deferred_min_content_skips_non_shrinking_column_and_matches_eager() {
     assert_eq!(h, 200.0);
     assert_eq!(probes, 0);
 
-    // `max_height >= flex_basis` still skips `MinContent`; `max_height < flex_basis` stays eager.
+    // `max_height >= flex_basis` skips `MinContent` (note: a flex container's own `max_height`
+    // already clamps its `ComputeSize` `flex_basis` to 100.0, so 100.0 >= 100.0 also defers).
     let (_, probes_ge) = run_min_content_case(
         100.0,
         FlexWrap::NoWrap,
@@ -182,7 +183,7 @@ fn deferred_min_content_skips_non_shrinking_column_and_matches_eager() {
         0.0,
     );
     assert_eq!(probes_ge, 0);
-    let (h_lt, probes_lt) = run_min_content_case(
+    let (h_clamped, probes_clamped) = run_min_content_case(
         100.0,
         FlexWrap::NoWrap,
         FlexWrap::NoWrap,
@@ -192,8 +193,63 @@ fn deferred_min_content_skips_non_shrinking_column_and_matches_eager() {
         length(100.0),
         0.0,
     );
-    assert_eq!(h_lt, 100.0);
-    assert!(probes_lt >= 1);
+    assert_eq!(h_clamped, 100.0);
+    assert_eq!(probes_clamped, 0);
+
+    // When `flex_basis` strictly exceeds `t_max` (a direct leaf under `ContentSize` returns 200,
+    // or a padded container has `pb_main = 120 > max_height = 100`), `MinContent` stays eager.
+    for is_leaf in [true, false] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+        leaf_s.set_width(percent(1.0));
+        if is_leaf {
+            leaf_s.set_max_height(length(100.0));
+        }
+        let leaf = add_node(&mut st, 3, 2, leaf_s, Some(1), &[]);
+        let child = if is_leaf {
+            leaf
+        } else {
+            let mut cs = LayoutStyle::rune_base(FlexDirection::Column);
+            cs.set_width(percent(1.0));
+            cs.set_max_height(length(100.0));
+            cs.set_pad_top(120.0);
+            add_node(&mut st, 2, 1, cs, None, &[leaf])
+        };
+        let root = add_node(
+            &mut st,
+            1,
+            0,
+            fixed(FlexDirection::Column, 300.0, 100.0),
+            None,
+            &[child],
+        );
+        st.finish_flatten();
+        let probes = Cell::new(0usize);
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(2)
+                && inp.run_mode == RunMode::ComputeSize
+                && inp.available_space.height == AvailableSpace::MinContent
+            {
+                probes.set(probes.get() + 1);
+            }
+            compute_leaf_layout(inp, s, |_, avail| {
+                Size::new(
+                    120.0,
+                    if avail.height == AvailableSpace::MinContent {
+                        60.0
+                    } else {
+                        200.0
+                    },
+                )
+            })
+        });
+        assert_eq!(st.box_layout(child).h, if is_leaf { 100.0 } else { 120.0 });
+        assert!(
+            probes.get() >= 1,
+            "is_leaf={is_leaf}: expected eager MinContent when t_max < flex_basis"
+        );
+    }
 
     // `flex_shrink = 1.0` lazily probes `MinContent` only when actually shrinking.
     let (h_fit, probes_fit) = run_min_content_case(
@@ -359,7 +415,7 @@ fn definite_height_fast_col_perform_layout_parity_and_single_measure() {
                 fx.set_min_height(length(10.0));
                 fx.set_max_height(length(20.0));
                 fx.set_margin_top(4.0);
-                let l1 = add_node(st, 3, 1, fx, None, &[]);
+                let l1 = add_node(st, 3, 1, maybe_fallback(fx, fb), None, &[]);
                 let mut rs = fixed(FlexDirection::Column, 180.0, 150.0);
                 rs.set_align_items(align);
                 rs.set_gap(0.0, 6.0);
@@ -457,7 +513,7 @@ fn definite_height_fast_col_perform_layout_parity_and_single_measure() {
                     st,
                     3,
                     1,
-                    LayoutStyle::rune_base(FlexDirection::Row),
+                    maybe_fallback(LayoutStyle::rune_base(FlexDirection::Row), fb),
                     Some(1),
                     &[],
                 );
@@ -480,7 +536,7 @@ fn definite_height_fast_col_perform_layout_parity_and_single_measure() {
                 st,
                 3,
                 1,
-                LayoutStyle::rune_base(FlexDirection::Row),
+                maybe_fallback(LayoutStyle::rune_base(FlexDirection::Row), fb),
                 Some(1),
                 &[],
             );

@@ -486,3 +486,154 @@ fn uniform_grids_present_forces_fallback_subtree_clear() {
         [(0, 0); 2]
     );
 }
+
+#[test]
+fn height_mono_persists_across_resize_and_invalidates_on_mutations() {
+    let fixed = |dir: FlexDirection, w: f32, h: f32| {
+        let mut s = LayoutStyle::rune_base(dir);
+        s.set_size(Size::new(length(w), length(h)));
+        s
+    };
+    let sync = |st: &mut LayoutStore, key: u64, s: LayoutStyle, kids: &[(SlotId, bool)]| {
+        let m = st.begin_children();
+        let mut dirty = false;
+        for &(k, d) in kids {
+            st.push_child(k);
+            dirty |= d;
+        }
+        let (id, self_d) = st.sync_node(key, key as u32, s, None, false, m, dirty);
+        (id, self_d || dirty)
+    };
+    let build = |st: &mut LayoutStore,
+                 root_w: f32,
+                 g_wrap: FlexWrap,
+                 t_wrap: FlexWrap,
+                 extra_wrap: bool,
+                 leaf_aspect: Option<f32>,
+                 leaf_mt: f32,
+                 oof_pos: Position| {
+        st.begin_commit();
+        let mut g0s = fixed(FlexDirection::Row, 80.0, 20.0);
+        g0s.set_aspect_ratio(leaf_aspect);
+        g0s.set_margin_top(leaf_mt);
+        let g0 = sync(st, 10, g0s, &[]);
+        let g1 = sync(st, 11, fixed(FlexDirection::Row, 80.0, 20.0), &[]);
+        let mut g_s = LayoutStyle::rune_base(FlexDirection::Column);
+        g_s.set_flex_wrap(g_wrap);
+        let g = sync(st, 12, g_s, &[g0, g1]);
+
+        let t_kids: Vec<_> =
+            (0..4u64).map(|i| sync(st, 20 + i, fixed(FlexDirection::Row, 40.0, 30.0), &[])).collect();
+        let mut t_s = LayoutStyle::rune_base(FlexDirection::Row);
+        t_s.set_flex_wrap(t_wrap);
+        t_s.set_flex_shrink(1.0);
+        t_s.set_min_width(length(0.0));
+        let t = sync(st, 25, t_s, &t_kids);
+
+        let oof_child = sync(st, 26, LayoutStyle::rune_base(FlexDirection::Column), &[]);
+        let mut oof_wrap_s = LayoutStyle::rune_base(FlexDirection::Column);
+        oof_wrap_s.set_flex_wrap(FlexWrap::Wrap);
+        oof_wrap_s.set_position(oof_pos);
+        let oof = sync(st, 27, oof_wrap_s, &[oof_child]);
+
+        let mut c_kids = vec![g, t, oof];
+        if extra_wrap {
+            let ek = sync(st, 28, fixed(FlexDirection::Row, 10.0, 10.0), &[]);
+            let mut es = LayoutStyle::rune_base(FlexDirection::Row);
+            es.set_flex_wrap(FlexWrap::Wrap);
+            c_kids.push(sync(st, 29, es, &[ek]));
+        }
+        let mut c_s = LayoutStyle::rune_base(FlexDirection::Row);
+        c_s.set_flex_shrink(1.0);
+        c_s.set_order(1);
+        let c = sync(st, 30, c_s, &c_kids);
+        let p = sync(st, 1, fixed(FlexDirection::Column, root_w, 500.0), &[c]);
+        st.finish_flatten();
+        (p.0, c.0, g0.0, g.0, oof.0)
+    };
+
+    let mut st = LayoutStore::new();
+    let (p, c, _, g, oof) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(st.scratch.height_mono[g.0 as usize], 1);
+    assert_eq!(st.scratch.height_mono[oof.0 as usize], 0, "OOF child is skipped");
+
+    // Resizing root width (without mutating `c` or descendants) keeps `height_mono[c] == 1`.
+    let (p, c, _, _, _) =
+        build(&mut st, 240.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+
+    // Non-idle `trim_in_place(false)` preserves warm memo entries.
+    st.trim_in_place(false);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+
+    // Promoting a skipped `Position::Absolute` (memo == 0) `Wrap` child to `Relative` must still
+    // walk up and invalidate `c` (not stop at `oof`'s 0 entry).
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Relative);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+
+    // `aspect_ratio`, negative `margin_top`, and inserting a `Wrap` grandchild each invalidate `c`.
+    let (p, c, g0, g, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+
+    let mut ar_s = fixed(FlexDirection::Row, 80.0, 20.0);
+    ar_s.set_aspect_ratio(Some(1.0));
+    st.set_style_and_mark_ancestors(g0, ar_s, [g, c, p]);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, -10.0, Position::Absolute);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, true, None, 0.0, Position::Absolute);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+
+    // Mutating `G` and `T` from `NoWrap` -> `Wrap` switches cached `1` -> `2` and yields `h == 120.0`.
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    let (p, c, _, _, _) =
+        build(&mut st, 200.0, FlexWrap::Wrap, FlexWrap::Wrap, false, None, 0.0, Position::Absolute);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(st.box_layout(c).h, 120.0);
+
+    // `abort_partial_commit` and `trim_in_place(true)` clear `height_mono`.
+    st.begin_partial_commit([p]);
+    st.abort_partial_commit();
+    assert!(st.scratch.height_mono.is_empty());
+    st.mark_all_dirty();
+    st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    st.trim_in_place(true);
+    assert!(st.scratch.height_mono.is_empty());
+    assert_eq!(st.scratch.height_mono.capacity(), 0);
+}

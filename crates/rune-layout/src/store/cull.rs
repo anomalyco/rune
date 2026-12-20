@@ -259,7 +259,33 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn clear_cull_column_caches(&mut self) {
+        self.scratch.height_mono.clear();
         self.cull_column_caches.clear();
+    }
+
+    /// Clears `height_mono` for `slot_id` and every cached ancestor, stepping past `slot_id` even
+    /// when its own entry is `0` (e.g. a previously skipped `Absolute` or `Display::None` child
+    /// promoted into flow).
+    #[inline]
+    fn invalidate_height_mono_slot(&mut self, slot_id: u32) {
+        let memo = &mut self.scratch.height_mono;
+        if memo.is_empty() {
+            return;
+        }
+        let start = slot_id as usize;
+        if let Some(entry) = memo.get_mut(start) {
+            *entry = 0;
+        }
+        let mut cur = self.parents.get(start).copied().unwrap_or(UNMOUNTED);
+        while cur != UNMOUNTED {
+            let idx = cur as usize;
+            let Some(entry) = memo.get_mut(idx) else { break };
+            if *entry == 0 {
+                break;
+            }
+            *entry = 0;
+            cur = self.parents.get(idx).copied().unwrap_or(UNMOUNTED);
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -288,6 +314,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn invalidate_cull_column_slot(&mut self, slot: u32) {
+        self.invalidate_height_mono_slot(slot);
         if self.cull_column_caches.is_empty() {
             return;
         }

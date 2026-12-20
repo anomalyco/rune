@@ -386,7 +386,8 @@ fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> bool {
 }
 
 /// Returns whether `root`'s in-flow subtree is guaranteed monotonic in vertical available space
-/// (`MinContent <= MaxContent`), memoized per solve in `SolverScratch::height_mono` (`O(N)` total).
+/// (`MinContent <= MaxContent`), memoized across solves in `SolverScratch::height_mono` and
+/// invalidated via `LayoutStore::invalidate_cull_column_slot` / `clear_cull_column_caches`.
 ///
 /// Rejects non-flex containers (`Grid` / `Block`), wrapped flex containers (preventing cross-axis
 /// wrap coupling), `aspect_ratio`, `whole_rows_column`, `baseline` alignment, non-finite/negative

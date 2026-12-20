@@ -269,7 +269,8 @@ pub(crate) struct SolverScratch {
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
     pub(crate) order_keys: Vec<(u64, u32)>,
-    /// Per-solve memo for `subtree_height_monotonic`: `0 = unknown, 1 = monotonic, 2 = non-monotonic`.
+    /// Persistent memo for `subtree_height_monotonic` (`0 = unknown, 1 = monotonic, 2 = non-monotonic`),
+    /// invalidated on store mutations and cleared on clear/compaction/idle trim.
     pub(crate) height_mono: Vec<u8>,
     pub(crate) height_mono_stack: Vec<(u32, u32)>,
     #[cfg(any(feature = "css-grid", test))]
@@ -470,7 +471,6 @@ impl SolverScratch {
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
         self.order_keys.clear();
-        self.height_mono.clear();
         self.height_mono_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
@@ -580,7 +580,14 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
             shrink_scratch_vec(&mut self.order_keys, &mut self.peak_order_keys, 16);
-            shrink_scratch_vec(&mut self.height_mono, &mut self.peak_height_mono, 64);
+            if self.height_mono.is_empty() {
+                shrink_scratch_vec(&mut self.height_mono, &mut self.peak_height_mono, 64);
+            } else {
+                let keep = self.height_mono.len().saturating_mul(2).max(64);
+                if self.height_mono.capacity() > keep {
+                    self.height_mono.shrink_to(keep);
+                }
+            }
             self.height_mono_stack.clear();
             if self.height_mono_stack.capacity() > 64 {
                 self.height_mono_stack.shrink_to(64);
