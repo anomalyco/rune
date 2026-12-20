@@ -216,6 +216,31 @@ impl Buffer {
     }
 }
 
+#[inline(never)]
+fn finish_map_after_work(
+    tracker: &MetalMapState,
+    my_gen: u64,
+    mode: MapMode,
+    range: Range<u64>,
+    res: Result<(), BufferAsyncError>,
+) -> Result<(), BufferAsyncError> {
+    let mut guard = tracker.lock();
+    if guard.map_gen != my_gen {
+        // Cancelled by `unmap()` or `destroy()` while pending (P0-2).
+        return Err(BufferAsyncError);
+    }
+    guard.pending_map = false;
+    let out = match res {
+        Ok(()) if guard.mapped.is_none() => {
+            guard.mapped = Some((mode, range));
+            Ok(())
+        }
+        _ => Err(BufferAsyncError),
+    };
+    tracker.sync_mapped_or_pending(&guard);
+    out
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BufferSlice<'a> {
     pub(crate) buffer: &'a Buffer,
@@ -228,55 +253,38 @@ impl<'a> BufferSlice<'a> {
     #[inline] #[must_use] pub fn offset(&self) -> BufferAddress { self.offset }
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
 
+    #[inline]
     pub fn map_async(
         &self,
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
-        if !self.buffer.raw.store.is_valid() {
+        let Some((tracker, my_gen, range)) = self.prepare_map_async() else {
             callback(Err(BufferAsyncError));
             return;
-        }
-        let Some(map_tracker) = &self.buffer.map_tracker else {
-            callback(Err(BufferAsyncError));
-            return;
-        };
-        let end = self.offset.saturating_add(self.size);
-        let range = self.offset..end;
-        let tracker = Arc::clone(map_tracker);
-        let my_gen = {
-            let mut guard = tracker.lock();
-            if guard.is_mapped_or_pending() {
-                drop(guard);
-                callback(Err(BufferAsyncError));
-                return;
-            }
-            guard.map_gen = guard.map_gen.wrapping_add(1);
-            guard.pending_map = true;
-            tracker.sync_mapped_or_pending(&guard);
-            guard.map_gen
         };
         self.buffer.raw.shared.map_after_work(Box::new(move |res| {
-            let mapped_res = {
-                let mut guard = tracker.lock();
-                if guard.map_gen != my_gen {
-                    // Cancelled by `unmap()` or `destroy()` while pending (P0-2).
-                    Err(BufferAsyncError)
-                } else {
-                    guard.pending_map = false;
-                    let out = match res {
-                        Ok(()) if guard.mapped.is_none() => {
-                            guard.mapped = Some((mode, range));
-                            Ok(())
-                        }
-                        _ => Err(BufferAsyncError),
-                    };
-                    tracker.sync_mapped_or_pending(&guard);
-                    out
-                }
-            };
-            callback(mapped_res);
+            callback(finish_map_after_work(&tracker, my_gen, mode, range, res));
         }));
+    }
+
+    #[inline(never)]
+    fn prepare_map_async(&self) -> Option<(Arc<MetalMapState>, u64, Range<u64>)> {
+        if !self.buffer.raw.store.is_valid() {
+            return None;
+        }
+        let map_tracker = self.buffer.map_tracker.as_ref()?;
+        let range = self.offset..self.offset.saturating_add(self.size);
+        let mut guard = map_tracker.lock();
+        if guard.is_mapped_or_pending() {
+            return None;
+        }
+        guard.map_gen = guard.map_gen.wrapping_add(1);
+        guard.pending_map = true;
+        map_tracker.sync_mapped_or_pending(&guard);
+        let my_gen = guard.map_gen;
+        drop(guard);
+        Some((Arc::clone(map_tracker), my_gen, range))
     }
 
     pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {

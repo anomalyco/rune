@@ -618,14 +618,15 @@ impl WebGpuQueue {
     /// Submits command buffers, tracks in-flight queue completion accurately (including render-only
     /// and texture-only submits), triggers deferred `map_buffer_on_submit` mappings, and retires
     /// deferred buffer `.destroy()` requests + `on_submitted_work_done` callbacks on completion.
-    pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
+    #[inline] pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_batch(command_buffers.into_iter().collect()) }
+    #[inline(never)] fn submit_batch(&self, batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
         let js_arr = Array::new();
         let mut pending_maps = Vec::new();
         let mut work_done = Vec::new();
         let mut retained_buffers = Vec::new();
         let mut cmd_count = 0u32;
 
-        for mut cmd in command_buffers {
+        for mut cmd in batch {
             let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
             js_arr.push(raw.as_ref());
             pending_maps.extend(maps);
