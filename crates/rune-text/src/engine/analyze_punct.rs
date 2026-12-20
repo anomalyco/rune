@@ -402,6 +402,12 @@ impl Analyzer {
                 i += 1;
             } else {
                 let (slot, len) = decode_punct_at(bytes, i).expect("verified punct scalar");
+                if slot > SLOT_NNBSP {
+                    out.l1_count += 1;
+                    if slot != SLOT_ZWSP {
+                        out.isolate_count += 1;
+                    }
+                }
                 prev_cr = false;
                 let mut info = punct_base_info(slot);
                 info.flags |= F_GRAPHEME_START;
@@ -581,6 +587,12 @@ impl Analyzer {
                 info.flags |= F_GRAPHEME_START;
                 if slot >= UI_PUNCT_COUNT {
                     saw_ext_punct = true;
+                    if slot > SLOT_NNBSP {
+                        out.l1_count += 1;
+                        if slot != SLOT_ZWSP {
+                            out.isolate_count += 1;
+                        }
+                    }
                     if slot == SLOT_LRI {
                         saw_lri = true;
                         if track_iso && iso_state.is_none() {

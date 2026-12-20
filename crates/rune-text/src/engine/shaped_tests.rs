@@ -700,3 +700,139 @@ fn multi_span_paragraph_single_span_runs_match_slow_breaker() {
         assert_eq!(got.glyph_slices, exp.glyph_slices, "max_width={max_width:?}: slices");
     }
 }
+
+#[test]
+fn family_stack_eq_and_same_font_query_as_parity() {
+    use crate::fonts::locale::FontStyle;
+
+    let ids: Vec<FamilyId> = (1..=9).map(FamilyId::new).collect();
+    let inline = FamilyStack::from_slice(&ids[..2]);
+    let mut heap = FamilyStack::from_slice(&ids);
+    heap.set_explicit_len(4);
+    let shared = heap.clone().into_shared();
+    let shared_clone = shared.clone();
+    let mut shared_diff_explicit = shared.clone();
+    shared_diff_explicit.set_explicit_len(2);
+    let mut shared_distinct = FamilyStack::from_slice(&ids).into_shared();
+    shared_distinct.set_explicit_len(4);
+    let mut diff_ids = ids.clone();
+    diff_ids[8] = FamilyId::new(99);
+    let mut shared_diff_elem = FamilyStack::from_slice(&diff_ids).into_shared();
+    shared_diff_elem.set_explicit_len(4);
+    let empty_inline = FamilyStack::new();
+    let empty_shared = FamilyStack::Shared { items: Arc::<[FamilyId]>::from([]), explicit_len: 0 };
+
+    let all = [
+        &inline,
+        &heap,
+        &shared,
+        &shared_clone,
+        &shared_diff_explicit,
+        &shared_distinct,
+        &shared_diff_elem,
+        &empty_inline,
+        &empty_shared,
+    ];
+    for a in &all {
+        for b in &all {
+            let expected = a.as_slice() == b.as_slice() && a.explicit_len() == b.explicit_len();
+            assert_eq!(a == b, expected, "a={a:?}, b={b:?}");
+        }
+    }
+    assert!(std::ptr::eq(shared.as_slice().as_ptr(), shared_clone.as_slice().as_ptr()));
+    assert!(std::ptr::eq(shared.as_slice().as_ptr(), shared_diff_explicit.as_slice().as_ptr()));
+    assert_eq!(shared, shared_clone);
+    assert_ne!(shared, shared_diff_explicit);
+    assert_eq!(heap, shared);
+    assert_eq!(empty_inline, empty_shared);
+
+    let base = SpanInput::plain(shared.clone(), 14.0);
+    assert!(base.same_font_query_as(&base));
+    let mut same_query = base.clone();
+    same_query.span_id = 42;
+    same_query.font_size = 18.0;
+    same_query.letter_spacing = 0.25;
+    assert!(base.same_font_query_as(&same_query));
+    let mut diff_weight = base.clone();
+    diff_weight.weight = FontWeight::new(600.0);
+    assert!(!base.same_font_query_as(&diff_weight));
+    let mut diff_style = base.clone();
+    diff_style.font_style = FontStyle::Italic;
+    assert!(!base.same_font_query_as(&diff_style));
+    let mut diff_fam = base.clone();
+    diff_fam.families = shared_diff_explicit;
+    assert!(!base.same_font_query_as(&diff_fam));
+}
+
+#[test]
+fn fresh_inline_code_paragraph_has_exact_l1_isolate_and_run_capacities() {
+    let (col, inter, mono) = make_collection();
+    let plain = SpanInput::plain(FamilyStack::from_slice(&[inter]), 14.0);
+    let mut link = plain.clone();
+    link.span_id = 3;
+    let mut fast = EngineScratch::new();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+
+    // Warm the ASCII and punct tables so `emit_clean_ascii_punct_slice` runs.
+    let _ = shape_fresh(&mut fast, &col, "Warm ASCII shaping table.", &plain, &[], &[]);
+    let _ = shape_fresh(&mut fast, &col, "a\u{202F}b", &plain, &[], &[]);
+
+    let nested = "Paragraph \u{2066}1.0\u{2069} and \u{200B}\u{202F}\u{2066}outer \u{2066}inner\u{2069} end\u{2069}\u{202F}\u{200B}.";
+    let (multi_text, multi_plain, multi_overrides) = build_multi_run_prose(inter, mono);
+    for no_wrap in [false, true] {
+        let mode = AnalysisMode { byte_order_ltr: false, no_wrap };
+        for (label, text, def, ovs, expect_l1, expect_iso) in [
+            ("nested", nested, &plain, &[][..], 8_usize, 6_usize),
+            ("multi", multi_text.as_str(), &multi_plain, multi_overrides.as_slice(), 6_usize, 6_usize),
+        ] {
+            let shaped = fast.shape_paragraph(
+                text, def, ovs, &[], &[], BaseDirection::Ltr, mode, LineBreakConfig::default(), true, &col,
+            );
+            assert_eq!(fast.analysis.l1_count as usize, expect_l1, "{label} no_wrap={no_wrap}");
+            assert_eq!(fast.analysis.isolate_count as usize, expect_iso, "{label} no_wrap={no_wrap}");
+            assert_eq!(shaped.runs.capacity(), shaped.runs.len(), "{label} runs cap");
+            assert_eq!(shaped.run_style_indices.capacity(), shaped.run_style_indices.len(), "{label} run_style cap");
+            assert_eq!(shaped.isolate_events.len(), expect_iso, "{label} iso len");
+            assert_eq!(shaped.isolate_events.capacity(), expect_iso, "{label} iso cap");
+            let rare = shaped.rare.as_deref().expect("expected ShapedRare for L1 entries");
+            assert_eq!(rare.l1_resettable_clusters.len(), expect_l1, "{label} l1 len");
+            assert_eq!(rare.l1_resettable_clusters.capacity(), expect_l1, "{label} l1 cap");
+            assert_eq!(shaped.heap_bytes(), expected_shaped_heap_bytes(&shaped));
+        }
+    }
+
+    // Recycled paragraphs keep existing headroom rather than calling `reserve_exact`.
+    let mut big = shape_fresh(&mut fast, &col, nested, &plain, &[], &[]);
+    {
+        let inner = Arc::get_mut(&mut big).expect("unique");
+        inner.runs.reserve(32);
+        inner.isolate_events.reserve(16);
+        inner.rare.as_mut().expect("rare").l1_resettable_clusters.reserve(16);
+    }
+    let runs_cap = big.runs.capacity();
+    let iso_cap = big.isolate_events.capacity();
+    let l1_cap = big.rare.as_deref().expect("rare").l1_resettable_clusters.capacity();
+    let reused = fast.shape_paragraph_with_recycled(
+        "a\u{2066}b\u{2069}\u{200B}c", &plain, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &col, Some(big),
+    );
+    assert!(reused.runs.capacity() >= runs_cap);
+    assert!(reused.isolate_events.capacity() >= iso_cap);
+    assert!(reused.rare.as_deref().expect("rare").l1_resettable_clusters.capacity() >= l1_cap);
+
+    // Multi-style alternating link + CRLF stays parity-matched under bulk style copy & CRLF path.
+    for sample in ["alpha beta\ngamma delta", "alpha beta\r\ngamma delta", "a\u{202F}b\r\nc\u{202F}d"] {
+        let mut l1 = link.clone();
+        l1.range = 0..sample.len().min(5);
+        let got = shape_fresh(&mut fast, &col, sample, &plain, &[l1.clone()], &[]);
+        let exp = shape_fresh(&mut reference, &col, sample, &plain, &[l1], &[]);
+        assert_eq!(got.cluster_style_indices(), exp.cluster_style_indices(), "sample={sample:?}");
+        assert_eq!(got.clusters.len(), exp.clusters.len(), "sample={sample:?}");
+        assert_eq!(
+            got.runs.iter().map(|r| (r.has_multi_span(), r.advance.to_bits())).collect::<Vec<_>>(),
+            exp.runs.iter().map(|r| (r.has_multi_span(), r.advance.to_bits())).collect::<Vec<_>>(),
+            "sample={sample:?}",
+        );
+    }
+}

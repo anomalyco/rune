@@ -8,7 +8,8 @@ use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
-use crate::fonts::locale::Attributes;
+use crate::fonts::active_ids::NnbspCovKey;
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 #[cfg(any(
     all(unix, not(target_vendor = "apple"), not(target_os = "android")),
     all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
@@ -224,6 +225,62 @@ impl FontState {
         ids.into_iter()
             .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
+    }
+
+    /// Whether the active non-emoji stack for `family` (or the mono-span stack when `mono_span`
+    /// is true) covers `U+202F` (NNBSP) for `(weight, italic)`.
+    ///
+    /// Returns `false` for `Family::Named` so callers fall through to full `load_fallbacks`.
+    /// Cached inline in [`ActiveFamilyIdCache`] and invalidated on slot, alias, epoch, and
+    /// `FontCollection::cache_identity` changes.
+    pub fn active_covers_nnbsp_cached(
+        &mut self,
+        slot: (&str, &str),
+        family: rune_core::tok::Family,
+        weight: f32,
+        italic: bool,
+        mono_span: bool,
+    ) -> bool {
+        let stack_kind = if mono_span {
+            1
+        } else {
+            match family {
+                rune_core::tok::Family::Sans => 0,
+                rune_core::tok::Family::Mono => 1,
+                rune_core::tok::Family::SystemMono => 2,
+                rune_core::tok::Family::Named(_) => return false,
+            }
+        };
+        let key = NnbspCovKey {
+            stack_kind,
+            weight_bits: if weight == 0.0 { 0.0_f32.to_bits() } else { weight.to_bits() },
+            italic,
+        };
+        self.sync_active_ids(slot);
+        let identity = self.fonts.cache_identity();
+        if let Some(covered) = self.active_ids.nnbsp_covered(identity, key) {
+            return covered;
+        }
+        let ids = self.active_family_ids(slot, family, mono_span);
+        let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+        let attrs = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
+        let covered = FamilyCoverage::from_ids(ids, attrs).covers(&self.fonts, '\u{202F}');
+        self.active_ids.set_nnbsp_covered(self.fonts.cache_identity(), key, covered);
+        covered
+    }
+
+    /// Whether Windows' `Segoe UI` direct fast-path style-upgrade check must run in
+    /// `load_fallbacks` (always `false` off Windows without `test-hooks` and on `wasm32`).
+    #[inline]
+    pub fn needs_segoe_upgrade_check(&self) -> bool {
+        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+        {
+            !self.fallbacks.text_symbols && self.fallbacks.windows_fast.segoe.has_loaded()
+        }
+        #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+        {
+            false
+        }
     }
 
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when

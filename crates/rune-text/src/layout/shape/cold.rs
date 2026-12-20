@@ -24,6 +24,15 @@ pub(crate) use ascii::take_plain_ascii_fast_hits;
 
 type Spacings = [(Range<usize>, f32)];
 
+const EXT_NNBSP_BIT: u16 = 1 << 10;
+const EXT_ZW_FMT_MASK: u16 = (1 << 11) | (1 << 12) | (1 << 13);
+const EXT_FMT_MASK: u16 = EXT_NNBSP_BIT | EXT_ZW_FMT_MASK;
+const _: () = {
+    use crate::engine::ascii_table::PUNCT_CHARS;
+    assert!(PUNCT_CHARS[10] == '\u{202F}' && PUNCT_CHARS[11] == '\u{200B}');
+    assert!(PUNCT_CHARS[12] == '\u{2066}' && PUNCT_CHARS[13] == '\u{2069}');
+};
+
 struct BuildPass<'a> {
     exact: &'a Spacings,
     weights: &'a Spacings,
@@ -137,7 +146,7 @@ impl TextSystem {
         {
             return l;
         }
-        if !scan.is_ascii {
+        if !scan.is_ascii_or_ext_punct {
             self.ensure_lazy_pua_fonts(text);
         }
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
@@ -154,7 +163,7 @@ impl TextSystem {
         } else {
             text
         };
-        if !scan.is_ascii {
+        if !scan.is_ascii_or_ext_punct || (scan.ext_punct_mask & EXT_ZW_FMT_MASK) != 0 {
             zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
             if !scratch.zero_spacing.is_empty() {
                 scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING;
@@ -175,7 +184,8 @@ impl TextSystem {
         if !flat_styles.is_empty() || !script_runs.is_empty() {
             self.load_span_and_script_families(&flat_styles, &script_runs);
         }
-        if !scan.is_ascii {
+        let only_ext_fmt = scan.is_ascii_or_ext_punct && (scan.ext_punct_mask & !EXT_FMT_MASK) == 0;
+        if !only_ext_fmt {
             Self::populate_non_ascii_routes(text, style.family, allow_keyboard_route, &flat_styles, scratch);
         }
         let language = match spec.language {
@@ -189,7 +199,21 @@ impl TextSystem {
         } else {
             SpanMap::empty()
         };
-        if !scan.is_ascii {
+        if !scan.is_ascii
+            && !(only_ext_fmt
+                && ((scan.ext_punct_mask & EXT_NNBSP_BIT) == 0
+                    || (self.font_state.script_fallbacks.is_empty()
+                        && flat_styles.iter().all(|s| s.span_family().is_none())
+                        && !self.font_state.needs_segoe_upgrade_check()
+                        && self.font_state.active_covers_nnbsp_cached(
+                            (&self.sans, &self.mono), style.family, style.weight, style.italic, false,
+                        )
+                        && (!has_mono_span
+                            || style.family == Family::Mono
+                            || self.font_state.active_covers_nnbsp_cached(
+                                (&self.sans, &self.mono), style.family, style.weight, style.italic, true,
+                            )))))
+        {
             self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
             if !scratch.lang_overrides.is_empty() {
                 self.load_cjk_overrides(text, style, &scratch.lang_overrides);
@@ -768,3 +792,114 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "cold_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fallback_skip_tests {
+    use super::prepare::TextScanFlags;
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts::collection::FontCollection;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+    use crate::{Family, FontConfig, RichLayoutOptions, Span, SpanStyle, TextStyle, TextSystem};
+
+    #[test]
+    fn text_scan_flags_tracks_ext_punct_without_widening_ui_punct() {
+        let ext = TextScanFlags::scan("a\u{202F}\u{200B}\u{2066}\u{2069}b");
+        assert!(!ext.is_ascii);
+        assert!(!ext.is_ascii_or_ui_punct);
+        assert_eq!(ext.ui_punct_mask, 0);
+        assert!(ext.is_ascii_or_ext_punct);
+        assert_eq!(ext.ext_punct_mask, (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13));
+
+        let ui = TextScanFlags::scan("a\u{00B7}\u{2022}b");
+        assert!(ui.is_ascii_or_ui_punct);
+        assert!(ui.is_ascii_or_ext_punct);
+        assert_eq!(ui.ui_punct_mask, (1 << 0) | (1 << 1));
+        assert_eq!(ui.ext_punct_mask, (1 << 0) | (1 << 1));
+
+        let mixed = TextScanFlags::scan("a\u{202F}é");
+        assert!(!mixed.is_ascii_or_ui_punct);
+        assert!(!mixed.is_ascii_or_ext_punct);
+    }
+
+    #[test]
+    fn load_fallbacks_skipped_only_when_nnbsp_covered_and_no_overrides() {
+        let ascii: Vec<char> = (b' '..=b'~').map(char::from).collect();
+        let mut with_nnbsp = ascii.clone();
+        with_nnbsp.push('\u{202F}');
+        let has_sans = make_test_font("HasNnbspSans", &with_nnbsp, false);
+        let has_mono = make_test_font("HasNnbspMono", &with_nnbsp, false);
+        let no_nnbsp = make_test_font("NoNnbspSans", &ascii, false);
+        let swapped_sans = make_test_font("HasNnbspSans", &ascii, false);
+
+        let mut ts = TextSystem::with_config(
+            FontConfig::new()
+                .families("HasNnbspSans", "HasNnbspMono")
+                .bundled_fonts(false)
+                .system_fonts(false)
+                .with_font(has_sans)
+                .with_font(has_mono)
+                .with_font(no_nnbsp),
+        );
+        let style = TextStyle::new(14.0, 400.0);
+
+        // ZWSP/LRI/PDI alone skip load_fallbacks without querying NNBSP coverage.
+        let _ = ts.layout_rich("a\u{200B}\u{2066}b\u{2069}c", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 0);
+        assert_eq!(ts.font_state.active_ids.nnbsp_cov_misses(), 0);
+
+        // Covered NNBSP probes once, then hits cache without calling load_fallbacks.
+        let _ = ts.layout_rich("a\u{202F}b", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 0);
+        assert_eq!(ts.font_state.active_ids.nnbsp_cov_misses(), 1);
+        let _ = ts.layout_rich("c\u{202F}d", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 0);
+        assert_eq!(ts.font_state.active_ids.nnbsp_cov_misses(), 1);
+        assert!(ts.font_state.active_ids.nnbsp_cov_hits() >= 1);
+
+        // Mono span also covered skips load_fallbacks.
+        let _ = ts.layout_rich("e\u{202F}f", &[Span::new(0, 1).mono()], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 0);
+
+        // SpanStyle::family forces load_fallbacks when NNBSP is present.
+        let _ = ts.layout_rich_styled(
+            "g\u{202F}h",
+            &[],
+            &[SpanStyle::new(0, 1).family("NoNnbspSans")],
+            style,
+            1.0,
+            None,
+            RichLayoutOptions::default(),
+        );
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 1);
+
+        // Family::Named forces load_fallbacks.
+        let named = TextStyle { family: Family::Named("HasNnbspSans"), ..style };
+        let _ = ts.layout_rich("i\u{202F}j", &[], named, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 2);
+
+        // Mono slot lacking NNBSP forces load_fallbacks when a mono span is present.
+        ts.set_families("HasNnbspSans", "NoNnbspSans");
+        let _ = ts.layout_rich("k\u{202F}l", &[Span::new(0, 1).mono()], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 3);
+
+        // Custom sans font lacking NNBSP forces load_fallbacks.
+        ts.set_families("NoNnbspSans", "HasNnbspMono");
+        let _ = ts.layout_rich("m\u{202F}n", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 4);
+
+        // Distinct FontCollection with the same family name & family_count invalidates cache.
+        ts.set_families("HasNnbspSans", "HasNnbspMono");
+        let mut col1 = FontCollection::new();
+        col1.register_fonts(FontBlob::from_vec(make_test_font("HasNnbspSans", &with_nnbsp, false)), None);
+        ts.font_state.fonts = col1;
+        let _ = ts.layout_rich("o\u{202F}p", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 4);
+
+        let mut col2 = FontCollection::new();
+        col2.register_fonts(FontBlob::from_vec(swapped_sans), None);
+        assert_eq!(col2.family_count(), ts.font_state.fonts.family_count());
+        ts.font_state.fonts = col2;
+        let _ = ts.layout_rich("q\u{202F}r", &[], style, 1.0, None);
+        assert_eq!(ts.font_state.active_ids.load_fallbacks_calls(), 5);
+    }
+}

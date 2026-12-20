@@ -11,7 +11,9 @@ use super::*;
 pub(crate) struct TextScanFlags {
     pub(crate) is_ascii: bool,
     pub(crate) is_ascii_or_ui_punct: bool,
+    pub(crate) is_ascii_or_ext_punct: bool,
     pub(crate) ui_punct_mask: u16,
+    pub(crate) ext_punct_mask: u16,
     pub(crate) has_ctrl: bool,
     pub(crate) first_tab: Option<usize>,
     pub(crate) has_newline: bool,
@@ -27,7 +29,8 @@ impl TextScanFlags {
         let (mut non_ascii, mut has_ctrl, mut first_tab) = (0u8, false, None);
         let (mut has_newline, mut has_para_sep) = (false, false);
         let (mut may_have_cjk_lang, mut may_have_guarded_symbol) = (false, false);
-        let (mut non_punct_non_ascii, mut ui_punct_mask) = (false, 0u16);
+        let (mut non_ui_punct, mut non_ext_punct) = (false, false);
+        let (mut ui_punct_mask, mut ext_punct_mask) = (0u16, 0u16);
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -42,12 +45,19 @@ impl TextScanFlags {
                 i += 1;
             } else {
                 non_ascii = 0x80;
-                if let Some((slot, len)) = crate::engine::ascii_table::decode_ui_punct_at(bytes, i) {
-                    ui_punct_mask |= 1u16 << slot;
+                if let Some((slot, len)) = crate::engine::ascii_table::decode_punct_at(bytes, i) {
+                    let bit = 1u16 << slot;
+                    ext_punct_mask |= bit;
+                    if slot < crate::engine::ascii_table::UI_PUNCT_COUNT {
+                        ui_punct_mask |= bit;
+                    } else {
+                        non_ui_punct = true;
+                    }
                     i += len;
                     continue;
                 }
-                non_punct_non_ascii = true;
+                non_ui_punct = true;
+                non_ext_punct = true;
                 if b >= 0xE1 {
                     if b == 0xE2 {
                         if let Some(&b1) = bytes.get(i + 1) {
@@ -66,8 +76,10 @@ impl TextScanFlags {
         }
         Self {
             is_ascii: non_ascii == 0,
-            is_ascii_or_ui_punct: !non_punct_non_ascii,
+            is_ascii_or_ui_punct: !non_ui_punct,
+            is_ascii_or_ext_punct: !non_ext_punct,
             ui_punct_mask,
+            ext_punct_mask,
             has_ctrl, first_tab, has_newline,
             has_para_break: has_newline || has_para_sep, may_have_cjk_lang, may_have_guarded_symbol,
         }

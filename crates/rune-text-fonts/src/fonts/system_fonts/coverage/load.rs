@@ -114,6 +114,8 @@ impl FontState {
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<crate::fonts::locale::Language>,
     ) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.active_ids.record_load_fallbacks_call();
         if text.is_ascii() || !self.allows_system_fonts() {
             return;
         }
@@ -180,6 +182,13 @@ impl FontState {
                 route_cursor += 1;
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            if needs_no_font(ch)
+                && ch != '\u{FE0F}'
+                && route != Some(fallback::Route::Math)
+                && !matches!(ch as u32, 0xE0020..=0xE007F)
+            {
+                continue;
+            }
             let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
             let cjk_ch = is_cjk(ch);
             let script_idx = if cjk_ch {

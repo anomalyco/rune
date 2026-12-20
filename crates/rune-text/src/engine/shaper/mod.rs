@@ -301,10 +301,14 @@ impl Shaper {
             .then(|| scan_run_ascii(seg_text.as_bytes(), byte_range.len() == char_range.len(), win_policy.is_none())).flatten();
 
         if let Some(used_mask) = ascii_mask {
+            let mut last_ok = style_index;
             let uniform_font = !flattened.has_multiple_styles
-                || flattened.char_style_indices[char_range.clone()]
-                    .iter()
-                    .all(|&si| flattened.styles[si as usize].same_font_query_as(style));
+                || flattened.char_style_indices[char_range.clone()].iter().all(|&si| {
+                    if si == last_ok || si == style_index { return true; }
+                    let ok = flattened.styles[si as usize].same_font_query_as(style);
+                    if ok { last_ok = si; }
+                    ok
+                });
             if uniform_font {
                 if let Some(matched) = self.select_ascii_face(collection, style, used_mask) {
                     let Some(req_ascii) = face_select::face_allowed(win_policy, matched.face.blob(), matched.face.index()) else { return false; };

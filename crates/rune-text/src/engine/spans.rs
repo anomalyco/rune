@@ -85,7 +85,8 @@ impl<'a> SpanInput<'a> {
 
     #[inline]
     pub fn same_font_query_as(&self, other: &Self) -> bool {
-        self.families == other.families && self.attributes() == other.attributes()
+        std::ptr::eq(self, other)
+            || (self.attributes() == other.attributes() && self.families == other.families)
     }
 }
 
