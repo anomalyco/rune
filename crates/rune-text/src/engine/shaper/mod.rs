@@ -762,7 +762,7 @@ fn emit_platform_run(
         let b_end = graphemes.get(gi + 1).map_or(byte_range.end, |&n| byte_range.start + n as usize);
         let info = infos[char_range.start + g_char_starts[gi]];
         let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_range.start + g_char_starts[gi]] };
-        if c_style != run_style_idx { run_multi_span = true; builder.has_multi_span_cluster = true; }
+        builder.push_cluster_style(!char_style_indices.is_empty(), builder.clusters.len(), run_style_idx, c_style, &mut run_multi_span);
         let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
         let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
         builder.has_notdef |= !is_nl && gid == 0;
@@ -781,9 +781,6 @@ fn emit_platform_run(
             if is_nl { 0 } else { 1 }, !is_nl, info.whitespace, info.is_soft_wrap_before(),
             info.is_word_boundary(), false, true,
         ));
-        if !char_style_indices.is_empty() {
-            builder.cluster_style_indices.push(c_style);
-        }
     }
     let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);

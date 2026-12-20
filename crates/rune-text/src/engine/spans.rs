@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
+use std::borrow::Cow;
+use std::ops::{Index, Range};
 
 use rune_font::{FontRef, Tag};
 
@@ -157,29 +158,67 @@ impl SpanScratch {
     }
 }
 
-/// Inline single-style or heap multi-style storage for [`FlattenedSpans`], avoiding a `Vec`
-/// allocation on plain (single-style) paragraphs.
-pub enum FlattenedStyles<'a> {
+/// Inline single-style or borrowed multi-style storage for [`FlattenedSpans`], avoiding a `Vec`
+/// allocation and [`SpanInput`] / [`FamilyStack`] clones on every flattened paragraph.
+pub enum FlattenedStyles<'a, 's> {
     Single([SpanInput<'a>; 1]),
-    Many(Vec<SpanInput<'a>>),
+    Borrowed {
+        default: &'s SpanInput<'a>,
+        overrides: &'s [SpanInput<'a>],
+    },
 }
 
-impl<'a> std::ops::Deref for FlattenedStyles<'a> {
-    type Target = [SpanInput<'a>];
+impl<'a> FlattenedStyles<'a, '_> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Borrowed { overrides, .. } => 1 + overrides.len(),
+        }
+    }
 
     #[inline]
-    fn deref(&self) -> &[SpanInput<'a>] {
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&SpanInput<'a>> {
         match self {
-            Self::Single(one) => one,
-            Self::Many(many) => many,
+            Self::Single(one) => one.get(idx),
+            Self::Borrowed { default, overrides } => {
+                if idx == 0 {
+                    Some(*default)
+                } else {
+                    overrides.get(idx - 1)
+                }
+            }
         }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &SpanInput<'a>> {
+        let (first, rest): (&SpanInput<'a>, &[SpanInput<'a>]) = match self {
+            Self::Single(one) => (&one[0], &[]),
+            Self::Borrowed { default, overrides } => (*default, *overrides),
+        };
+        std::iter::once(first).chain(rest.iter())
+    }
+}
+
+impl<'a> Index<usize> for FlattenedStyles<'a, '_> {
+    type Output = SpanInput<'a>;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.get(idx).expect("FlattenedStyles index out of bounds")
     }
 }
 
 /// Flattened, sorted non-overlapping span table and per-char style map borrowed from
 /// [`SpanScratch`]. When `char_style_indices` is empty, every character belongs to style `0`.
 pub struct FlattenedSpans<'a, 's> {
-    pub styles: FlattenedStyles<'a>,
+    pub styles: FlattenedStyles<'a, 's>,
     pub runs: &'s [StyleRun],
     pub char_style_indices: &'s [u32],
     pub has_multiple_styles: bool,
@@ -199,20 +238,102 @@ impl FlattenedSpans<'_, '_> {
 }
 
 /// Flattens `default_span` and `override_spans` (last-writer-wins on overlaps) in one sweep line,
-/// borrowing reusable output slices from `scratch` (zero allocations when `override_spans` is
-/// empty once `scratch` is warm).
+/// borrowing reusable output slices from `scratch` and caller-owned styles (zero allocations once
+/// `scratch` is warm).
 pub fn flatten_spans<'a, 's>(
     text: &str,
-    default_span: &SpanInput<'a>,
-    override_spans: &[SpanInput<'a>],
+    default_span: &'s SpanInput<'a>,
+    override_spans: &'s [SpanInput<'a>],
     scratch: &'s mut SpanScratch,
 ) -> FlattenedSpans<'a, 's> {
+    let char_count = if text.is_ascii() { text.len() } else { text.chars().count() };
+    flatten_spans_analyzed(text, char_count, default_span, override_spans, scratch)
+}
+
+/// Like [`flatten_spans`], reusing the precomputed scalar count from paragraph analysis and taking
+/// a single-pass fast path when `override_spans` are strictly sorted, disjoint, non-empty, and
+/// char-boundary-aligned.
+pub(super) fn flatten_spans_analyzed<'a, 's>(
+    text: &str,
+    char_count: usize,
+    default_span: &'s SpanInput<'a>,
+    override_spans: &'s [SpanInput<'a>],
+    scratch: &'s mut SpanScratch,
+) -> FlattenedSpans<'a, 's> {
+    debug_assert_eq!(char_count, text.chars().count(), "char_count must match text scalar count");
     let text_len = text.len();
     scratch.style_runs.clear();
     scratch.char_style_indices.clear();
 
     if override_spans.is_empty() || text_len == 0 {
-        return single_style_spans(text, default_span, scratch);
+        return single_style_spans(text_len, char_count, default_span, scratch);
+    }
+
+    let is_ascii = text_len == char_count;
+    let mut prev_end = 0_usize;
+    let mut sorted_disjoint = true;
+    for ov in override_spans {
+        let (s, e) = (ov.range.start, ov.range.end);
+        if prev_end > s
+            || s >= e
+            || e > text_len
+            || (!is_ascii && (!text.is_char_boundary(s) || !text.is_char_boundary(e)))
+        {
+            sorted_disjoint = false;
+            break;
+        }
+        prev_end = e;
+    }
+    if sorted_disjoint {
+        scratch.char_style_indices.reserve(char_count);
+        scratch.style_runs.reserve(1 + 2 * override_spans.len());
+        let mut byte_cursor = 0_usize;
+        let mut char_cursor = 0_usize;
+        for (idx, ov) in override_spans.iter().enumerate() {
+            let (s, e) = (ov.range.start, ov.range.end);
+            if byte_cursor < s {
+                let seg_chars =
+                    if is_ascii { s - byte_cursor } else { text[byte_cursor..s].chars().count() };
+                let next_char = char_cursor + seg_chars;
+                scratch.char_style_indices.resize(next_char, 0);
+                scratch.style_runs.push(StyleRun {
+                    byte_range: byte_cursor..s,
+                    char_range: char_cursor..next_char,
+                    style_index: 0,
+                    span_id: default_span.span_id,
+                });
+                char_cursor = next_char;
+            }
+            let seg_chars = if is_ascii { e - s } else { text[s..e].chars().count() };
+            let next_char = char_cursor + seg_chars;
+            let style_index = (idx + 1) as u32;
+            scratch.char_style_indices.resize(next_char, style_index);
+            scratch.style_runs.push(StyleRun {
+                byte_range: s..e,
+                char_range: char_cursor..next_char,
+                style_index,
+                span_id: ov.span_id,
+            });
+            byte_cursor = e;
+            char_cursor = next_char;
+        }
+        if byte_cursor < text_len {
+            scratch.char_style_indices.resize(char_count, 0);
+            scratch.style_runs.push(StyleRun {
+                byte_range: byte_cursor..text_len,
+                char_range: char_cursor..char_count,
+                style_index: 0,
+                span_id: default_span.span_id,
+            });
+        }
+        debug_assert_eq!(scratch.char_style_indices.len(), char_count);
+        let has_multiple = scratch.style_runs.len() > 1;
+        return FlattenedSpans {
+            styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
+            runs: &scratch.style_runs,
+            char_style_indices: &scratch.char_style_indices,
+            has_multiple_styles: has_multiple,
+        };
     }
 
     scratch.boundaries.clear();
@@ -233,16 +354,14 @@ pub fn flatten_spans<'a, 's>(
         }
     }
     if scratch.events.is_empty() {
-        return single_style_spans(text, default_span, scratch);
+        return single_style_spans(text_len, char_count, default_span, scratch);
     }
 
-    let char_count = text.chars().count();
-    let mut styles = Vec::with_capacity(1 + override_spans.len());
-    styles.push(default_span.clone());
-    styles.extend(override_spans.iter().cloned());
     rune_core::sort::sort_usize(&mut scratch.boundaries);
     scratch.boundaries.dedup();
-    rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+    rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| {
+        (sa, ia) < (sb, ib)
+    });
 
     scratch.char_style_indices.reserve(char_count);
     scratch.active.clear();
@@ -262,10 +381,11 @@ pub fn flatten_spans<'a, 's>(
             }
         }
         let chosen = scratch.active.iter().map(|&(id, _)| id).max().unwrap_or(0);
-        let seg_chars = text[seg_s..seg_e].chars().count();
+        let seg_chars = if is_ascii { seg_e - seg_s } else { text[seg_s..seg_e].chars().count() };
         let next_char = char_cursor + seg_chars;
         scratch.char_style_indices.resize(next_char, chosen);
-        let span_id = styles[chosen as usize].span_id;
+        let span_id =
+            if chosen == 0 { default_span.span_id } else { override_spans[chosen as usize - 1].span_id };
         match scratch.style_runs.last_mut() {
             Some(prev) if prev.style_index == chosen => {
                 prev.byte_range.end = seg_e;
@@ -283,7 +403,7 @@ pub fn flatten_spans<'a, 's>(
 
     let has_multiple = scratch.style_runs.len() > 1;
     FlattenedSpans {
-        styles: FlattenedStyles::Many(styles),
+        styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
         runs: &scratch.style_runs,
         char_style_indices: &scratch.char_style_indices,
         has_multiple_styles: has_multiple,
@@ -291,14 +411,15 @@ pub fn flatten_spans<'a, 's>(
 }
 
 fn single_style_spans<'a, 's>(
-    text: &str,
+    text_len: usize,
+    char_count: usize,
     default_span: &SpanInput<'a>,
     scratch: &'s mut SpanScratch,
 ) -> FlattenedSpans<'a, 's> {
-    if !text.is_empty() {
+    if text_len != 0 {
         scratch.style_runs.push(StyleRun {
-            byte_range: 0..text.len(),
-            char_range: 0..text.chars().count(),
+            byte_range: 0..text_len,
+            char_range: 0..char_count,
             style_index: 0,
             span_id: default_span.span_id,
         });
@@ -365,17 +486,37 @@ pub(super) fn finalize_span_metrics_cached(
     let mut root_ascent = 0.0_f32;
     let mut root_descent = 0.0_f32;
     let mut root_font_size = 0.0_f32;
+    let mut seen = [(0_usize, FontMetrics::default()); 8];
+    let mut seen_len = 0_usize;
 
     for (idx, style) in flattened.styles.iter().enumerate() {
-        let font_metrics = first_available_font_metrics(
-            idx as u32,
-            style,
-            flattened,
-            collection,
-            builder,
-            first_face.as_deref_mut(),
-        )
-        .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
+        let size_bits = style.font_size.to_bits();
+        let cached = seen[..seen_len].iter().find_map(|&(prev_idx, m)| {
+            let prev = &flattened.styles[prev_idx];
+            (prev.font_size.to_bits() == size_bits
+                && prev.same_font_query_as(style)
+                && prev.variations == style.variations)
+                .then_some(m)
+        });
+        let font_metrics = match cached {
+            Some(m) => m,
+            None => {
+                let m = first_available_font_metrics(
+                    idx as u32,
+                    style,
+                    flattened,
+                    collection,
+                    builder,
+                    first_face.as_deref_mut(),
+                )
+                .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
+                if seen_len < seen.len() && idx + 1 < style_count {
+                    seen[seen_len] = (idx, m);
+                    seen_len += 1;
+                }
+                m
+            }
+        };
         let line_height = style.line_height.resolve(style.font_size, &font_metrics, quantize);
         let (ascent, descent) = if quantize {
             (font_metrics.ascent.round(), font_metrics.descent.round())
@@ -455,9 +596,9 @@ fn first_available_font_metrics(
     first_face: Option<&mut FirstFaceCache>,
 ) -> Option<FontMetrics> {
     let matched = match first_face {
-        Some(cache) => cache.get_or_insert(collection, &style.families, style.attributes()),
-        None => collection.first_matching_face(&style.families, style.attributes()),
-    }?;
+        Some(cache) => cache.get_or_insert_ref(collection, &style.families, style.attributes())?,
+        None => Cow::Owned(collection.first_matching_face(&style.families, style.attributes())?),
+    };
     let matched_blob_id = matched.face.blob().id();
     let matched_index = matched.face.index();
     let target_size_bits = style.font_size.to_bits();
@@ -490,4 +631,113 @@ fn first_available_font_metrics(
     }
     let m = font_ref.scaled_metrics(Some(style.font_size), &coords);
     Some(crate::engine::font_metrics_from_scaled(&m, style.font_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_matches_naive(text: &str, default: &SpanInput<'_>, overrides: &[SpanInput<'_>]) {
+        let len = text.len();
+        let char_offsets: Vec<(usize, usize)> =
+            text.char_indices().map(|(b, c)| (b, b + c.len_utf8())).collect();
+        let char_count = char_offsets.len();
+        let mut expected_csi = vec![0_u32; char_count];
+        let mut any_live = false;
+        for (idx, ov) in overrides.iter().enumerate() {
+            let s = snap_char_boundary(text, ov.range.start.min(len));
+            let e = snap_char_boundary(text, ov.range.end.min(len));
+            if s < e {
+                any_live = true;
+                for (ci, &(cb, _)) in char_offsets.iter().enumerate() {
+                    if cb >= s && cb < e {
+                        expected_csi[ci] = (idx + 1) as u32;
+                    }
+                }
+            }
+        }
+
+        let mut s1 = SpanScratch::default();
+        let mut s2 = SpanScratch::default();
+        let f1 = flatten_spans(text, default, overrides, &mut s1);
+        let f2 = flatten_spans_analyzed(text, char_count, default, overrides, &mut s2);
+        assert_eq!(f1.styles.len(), f2.styles.len());
+        assert_eq!(f1.has_multiple_styles, f2.has_multiple_styles);
+        assert_eq!(f1.char_style_indices, f2.char_style_indices);
+        assert_eq!(f1.runs.len(), f2.runs.len());
+        for (a, b) in f1.runs.iter().zip(f2.runs) {
+            assert_eq!(
+                (&a.byte_range, &a.char_range, a.style_index, a.span_id),
+                (&b.byte_range, &b.char_range, b.style_index, b.span_id),
+            );
+        }
+
+        assert!(!f2.styles.is_empty());
+        assert_eq!(f2.styles.iter().count(), f2.styles.len());
+        assert!(f2.styles.get(f2.styles.len()).is_none());
+        if !any_live || text.is_empty() {
+            assert!(matches!(f2.styles, FlattenedStyles::Single(_)));
+            assert_eq!(f2.styles.len(), 1);
+            assert!(f2.char_style_indices.is_empty());
+            assert!(!f2.has_multiple_styles);
+        } else {
+            assert!(matches!(f2.styles, FlattenedStyles::Borrowed { .. }));
+            assert_eq!(f2.styles.len(), 1 + overrides.len());
+            assert_eq!(f2.char_style_indices, expected_csi.as_slice());
+            for (i, ov) in overrides.iter().enumerate() {
+                assert_eq!(f2.styles[i + 1].span_id, ov.span_id);
+                assert_eq!(f2.styles.get(i + 1).map(|s| s.span_id), Some(ov.span_id));
+            }
+        }
+        assert_eq!(f2.styles[0].span_id, default.span_id);
+
+        let mut covered = 0_usize;
+        for (ri, run) in f2.runs.iter().enumerate() {
+            assert_eq!(run.char_range.start, covered);
+            assert!(!run.char_range.is_empty());
+            assert_eq!(run.byte_range.start, char_offsets[run.char_range.start].0);
+            assert_eq!(run.byte_range.end, char_offsets[run.char_range.end - 1].1);
+            for ci in run.char_range.clone() {
+                assert_eq!(f2.char_style_index(ci), expected_csi[ci]);
+                assert_eq!(expected_csi[ci], run.style_index);
+            }
+            if ri > 0 {
+                assert_ne!(f2.runs[ri - 1].style_index, run.style_index);
+            }
+            covered = run.char_range.end;
+        }
+        assert_eq!(covered, char_count);
+    }
+
+    #[test]
+    fn flatten_spans_analyzed_parity_across_fast_and_sweep_paths() {
+        let default = SpanInput::plain(FamilyStack::new(), 14.0);
+        let mk = |range: Range<usize>, id: u32| SpanInput { range, span_id: id, ..default.clone() };
+
+        assert_matches_naive("", &default, &[]);
+        assert_matches_naive("", &default, &[mk(0..4, 1)]);
+        assert_matches_naive("hello", &default, &[]);
+        assert_matches_naive("café—日本語", &default, &[]);
+
+        // Sorted-disjoint fast path: full-span, adjacent, gapped, and multi-byte UTF-8.
+        let utf8 = "aé—\u{202F}b";
+        assert_eq!(utf8.len(), 10);
+        assert_matches_naive("abcdef", &default, &[mk(0..6, 1)]);
+        assert_matches_naive("abcdef", &default, &[mk(0..2, 1), mk(2..4, 2), mk(4..6, 3)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(1..3, 1), mk(5..7, 2)]);
+        assert_matches_naive(utf8, &default, &[mk(1..3, 1), mk(3..9, 2)]);
+        assert_matches_naive(utf8, &default, &[mk(0..1, 1), mk(9..10, 2)]);
+
+        // Sweep-line slow path: unsorted, overlapping, duplicate, empty, inverted, OOB, mid-UTF-8.
+        #[allow(clippy::reversed_empty_ranges)]
+        let inv = mk(5..2, 1);
+        assert_matches_naive("abcdefgh", &default, &[mk(5..7, 1), mk(1..3, 2)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(1..6, 1), mk(3..8, 2)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(1..7, 1), mk(3..5, 2)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(2..4, 1), mk(2..4, 2)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(2..2, 1), mk(3..5, 2), mk(5..5, 3)]);
+        assert_matches_naive("abcdefgh", &default, &[inv, mk(1..3, 2), mk(6..999, 3)]);
+        assert_matches_naive("abcdefgh", &default, &[mk(2..2, 1), mk(99..120, 2)]);
+        assert_matches_naive(utf8, &default, &[mk(2..5, 1), mk(4..8, 2)]);
+    }
 }

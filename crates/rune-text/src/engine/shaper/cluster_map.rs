@@ -404,10 +404,7 @@ fn emit_shaped_slice(
             };
             let info = infos[char_start_abs + gs_c];
             let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_start_abs + gs_c] };
-            if c_style != run_style_idx {
-                *run_multi_span = true;
-                builder.has_multi_span_cluster = true;
-            }
+            builder.push_cluster_style(!char_style_indices.is_empty(), cluster_idx as usize, run_style_idx, c_style, run_multi_span);
             let c_ch = text[b_start as usize..].chars().next().unwrap_or('\0');
             record_cluster_l1(builder, cluster_idx, info, c_ch);
             let (glyph_data, glyph_len, is_inline) = if gi == 0 && !is_newline {
@@ -436,9 +433,6 @@ fn emit_shaped_slice(
                 gi > 0,
                 true,
             ));
-            if !char_style_indices.is_empty() {
-                builder.cluster_style_indices.push(c_style);
-            }
             gs_c = ge_c;
         }
     };
@@ -583,9 +577,6 @@ pub fn emit_ascii_run(
     let char_len = char_range.len();
 
     builder.clusters.reserve(char_len);
-    if !char_style_indices.is_empty() {
-        builder.cluster_style_indices.reserve(char_len);
-    }
     if bytes.len() == char_len {
         emit_clean_ascii_slice(
             builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
@@ -653,20 +644,23 @@ fn emit_clean_ascii_slice(
     let mut adv_acc = *run_advance;
     let mut multi = *run_multi_span || (!track_styles && clean_start < clean_end && run_style_idx != 0);
     if bulk_styles && !multi { multi = sub_styles.iter().any(|&s| s != run_style_idx); }
+    if bulk_styles && (multi || builder.has_multi_span_cluster) {
+        if !builder.has_multi_span_cluster {
+            builder.enable_cluster_styles(builder.clusters.len(), run_style_idx);
+        }
+        builder.cluster_style_indices.extend_from_slice(sub_styles);
+    }
     let glyph_len = builder.glyphs.len() as u32;
-    let (clusters, cluster_styles) = (&mut builder.clusters, &mut builder.cluster_style_indices);
     let mut i = clean_start;
     while i < clean_end {
         let b = bytes[i];
         let info = sub_infos[i - clean_start];
         if track_styles && !bulk_styles {
-            let c_style = sub_styles[i - clean_start];
-            if !multi && c_style != run_style_idx { multi = true; }
-            cluster_styles.push(c_style);
+            builder.push_cluster_style(true, builder.clusters.len(), run_style_idx, sub_styles[i - clean_start], &mut multi);
         }
         if has_nl && (b == b'\r' || b == b'\n') {
             let step = if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' { 2 } else { 1 };
-            clusters.push(ShapedCluster::new(
+            builder.clusters.push(ShapedCluster::new(
                 (byte_base + i) as u32, step as u16, 0.0, glyph_len, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
@@ -681,13 +675,12 @@ fn emit_clean_ascii_slice(
         if has_ws && b == b' ' { extra += word_spacing; }
         let adv = (x_adv as f32) * scale + extra;
         adv_acc += adv;
-        clusters.push(ShapedCluster::new(
+        builder.clusters.push(ShapedCluster::new(
             (byte_base + i) as u32, 1, adv, gid, 1, true,
             info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
         ));
         i += 1;
     }
-    if bulk_styles { cluster_styles.extend_from_slice(sub_styles); }
     *run_advance = adv_acc;
     if multi { *run_multi_span = true; builder.has_multi_span_cluster = true; }
 }
@@ -727,9 +720,6 @@ pub fn emit_segmented_ascii_run(
     let mut run_multi_span = false;
 
     builder.clusters.reserve(bytes.len());
-    if !char_style_indices.is_empty() {
-        builder.cluster_style_indices.reserve(bytes.len());
-    }
 
     let mut cursor = 0_usize;
     let mut glyph_cursor = 0_usize;

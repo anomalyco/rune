@@ -311,22 +311,37 @@ impl ContextRuleSet {
     /// Returns `(active_rule_bits, active_in0_mask)` for a run with byte-presence `used_mask`.
     #[inline]
     pub(super) fn active_for(&self, used_mask: u128) -> (u64, u128) {
-        let used = if has_byte(used_mask, b'\t') {
-            used_mask | (1_u128 << b' ')
-        } else {
-            used_mask
-        };
-        if (used & self.anchor_mask) == 0 || (used & self.adj_union_mask) == 0 {
-            return (0, 0);
-        }
-        self.active_for_slow(used)
+        self.active_for_anchored(used_mask, used_mask)
     }
 
-    fn active_for_slow(&self, used: u128) -> (u64, u128) {
+    /// Like [`Self::active_for`], requiring candidate anchors (`rule.in0`) in `anchor_mask` while
+    /// permitting backtrack, remaining-input, and lookahead slots anywhere in `ctx_mask`.
+    #[inline]
+    pub(super) fn active_for_anchored(&self, anchor_mask: u128, ctx_mask: u128) -> (u64, u128) {
+        let anchor = if has_byte(anchor_mask, b'\t') {
+            anchor_mask | (1_u128 << b' ')
+        } else {
+            anchor_mask
+        };
+        if (anchor & self.anchor_mask) == 0 {
+            return (0, 0);
+        }
+        let used = if has_byte(ctx_mask, b'\t') {
+            ctx_mask | (1_u128 << b' ')
+        } else {
+            ctx_mask
+        };
+        if (used & self.adj_union_mask) == 0 {
+            return (0, 0);
+        }
+        self.active_for_slow(anchor, used)
+    }
+
+    fn active_for_slow(&self, anchor: u128, used: u128) -> (u64, u128) {
         let mut active = 0_u64;
         let mut active_in0 = 0_u128;
         for (idx, rule) in self.rules.iter().enumerate() {
-            if (used & rule.in0) == 0 || (used & rule.adj_mask) == 0 {
+            if (anchor & rule.in0) == 0 || (used & rule.adj_mask) == 0 {
                 continue;
             }
             let bl = usize::from(rule.back_len);

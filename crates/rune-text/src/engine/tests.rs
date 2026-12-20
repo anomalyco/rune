@@ -879,9 +879,8 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     let mut dead_mid = default.clone();
     dead_mid.range = 3..4;
     let mut dead_scratch = SpanScratch::default();
-    let dead_flat = flatten_spans(
-        "café", &default, &[dead_empty, dead_oob, dead_inv, dead_mid], &mut dead_scratch,
-    );
+    let dead_overrides = [dead_empty, dead_oob, dead_inv, dead_mid];
+    let dead_flat = flatten_spans("café", &default, &dead_overrides, &mut dead_scratch);
     assert!(matches!(dead_flat.styles, FlattenedStyles::Single(_)));
     assert!(!dead_flat.has_multiple_styles);
     assert!(dead_flat.char_style_indices.is_empty());

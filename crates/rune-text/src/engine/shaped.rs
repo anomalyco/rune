@@ -613,6 +613,7 @@ pub struct ShapedParagraphBuilder {
     pub style_span_ids: Vec<u32>,
     pub cluster_style_indices: Vec<u32>,
     pub has_multi_span_cluster: bool,
+    pub(super) expected_clusters: u32,
     pub ligature_advances: Vec<(u32, f32)>,
     pub large_cluster_byte_lens: Vec<(u32, u32)>,
     pub large_cluster_glyph_lens: Vec<(u32, u32)>,
@@ -641,6 +642,7 @@ impl ShapedParagraphBuilder {
             style_span_ids: Vec::new(),
             cluster_style_indices: Vec::new(),
             has_multi_span_cluster: false,
+            expected_clusters: 0,
             ligature_advances: Vec::new(),
             large_cluster_byte_lens: Vec::new(),
             large_cluster_glyph_lens: Vec::new(),
@@ -703,6 +705,7 @@ impl ShapedParagraphBuilder {
             style_span_ids: std::mem::take(&mut inner.style_span_ids),
             cluster_style_indices,
             has_multi_span_cluster: false,
+            expected_clusters: 0,
             ligature_advances,
             large_cluster_byte_lens,
             large_cluster_glyph_lens,
@@ -714,6 +717,61 @@ impl ShapedParagraphBuilder {
         let inline_boxes = std::mem::take(&mut inner.inline_boxes);
         let logical_items = std::mem::take(&mut inner.logical_items);
         (builder, Some(arc), inline_boxes, logical_items)
+    }
+
+    /// Materializes `cluster_style_indices` on the first per-cluster style mismatch, backfilling
+    /// completed runs from `run_style_indices` and the active run's `0..cur_clusters` prefix with
+    /// `cur_run_style`. Preserves existing capacity on recycled builders and sizes fresh builders
+    /// exactly to `expected_clusters`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn enable_cluster_styles(&mut self, cur_clusters: usize, cur_run_style: u32) {
+        debug_assert!(!self.has_multi_span_cluster);
+        debug_assert!(self.cluster_style_indices.is_empty());
+        debug_assert_eq!(self.runs.len(), self.run_style_indices.len());
+        debug_assert!(self.runs.last().map_or(0, |r| r.cluster_end as usize) <= cur_clusters);
+        let expected = self.expected_clusters as usize;
+        if expected > 0 {
+            let target = expected.max(cur_clusters);
+            if self.cluster_style_indices.capacity() < target {
+                self.cluster_style_indices
+                    .reserve_exact(target - self.cluster_style_indices.len());
+            }
+        } else if self.cluster_style_indices.capacity() < cur_clusters {
+            self.cluster_style_indices
+                .reserve(cur_clusters - self.cluster_style_indices.len());
+        }
+        for (run, &style_idx) in self.runs.iter().zip(&self.run_style_indices) {
+            self.cluster_style_indices.resize(run.cluster_end as usize, style_idx);
+        }
+        self.cluster_style_indices.resize(cur_clusters, cur_run_style);
+        self.has_multi_span_cluster = true;
+    }
+
+    /// Records `c_style` for the cluster appended at `cluster_idx`, lazily backfilling prior
+    /// clusters on the first mismatch against `run_style_idx` when `track_styles` is enabled.
+    #[inline]
+    pub(super) fn push_cluster_style(
+        &mut self,
+        track_styles: bool,
+        cluster_idx: usize,
+        run_style_idx: u32,
+        c_style: u32,
+        run_multi_span: &mut bool,
+    ) {
+        if c_style != run_style_idx {
+            *run_multi_span = true;
+            if !self.has_multi_span_cluster {
+                if track_styles {
+                    self.enable_cluster_styles(cluster_idx, run_style_idx);
+                } else {
+                    self.has_multi_span_cluster = true;
+                }
+            }
+        }
+        if track_styles && self.has_multi_span_cluster {
+            self.cluster_style_indices.push(c_style);
+        }
     }
 
     pub fn intern_face(&mut self, face: ShapedFace) -> u32 {

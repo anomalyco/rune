@@ -633,3 +633,120 @@ fn synthetic_sfnt_hidden_ignorable_guards_and_empty_gpos_cache() {
     assert!(!t.can_shape_or_punct_in_context("\u{00B7}\u{200b}A".as_bytes(), 2..6, scan_plain_ascii_or_punct("\u{200b}A".as_bytes()).unwrap(), false, true, false));
     assert!(t.can_shape_or_punct_in_context("     A".as_bytes(), 5..6, 1_u128 << b'A', false, true, false));
 }
+
+#[test]
+fn anchored_punct_context_and_long_backtrack_fail_closed_0ulp() {
+    let build_ssub = |from: u16, to: u16| {
+        let mut s = vec![0_u8, 2, 0, 8, 0, 1];
+        pu16(&mut s, to);
+        s.extend_from_slice(&cov1(&[from]));
+        s
+    };
+
+    // (a) Inter-Regular: pure-punct CodePad runs and long pure-ASCII runs adjacent to ASCII
+    // ligatures/contextual rules and `U+202F`/`U+200B`/`U+2066`/`U+2069` match 0-ULP.
+    let (col, fam) = make_col(&[INTER_REG], "Inter");
+    let base = SpanInput::plain(FamilyStack::from_slice(&[fam]), 14.0);
+    let mut fast = EngineScratch::new();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+    drop(shape_spans(&mut fast, &col, &base, &[], WARM_ASCII, BaseDirection::Ltr));
+    drop(shape_spans(&mut fast, &col, &base, &[], "a\u{202f}b", BaseDirection::Ltr));
+    let pad = "\u{202f}\u{202f}\u{2066}";
+    let close = "\u{2069}\u{202f}\u{202f}";
+    let long_tail = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let prose = format!("fi {pad}fl{close} A -> B {pad}1:2{close} {long_tail}");
+    let p1 = prose.find(pad).expect("pad");
+    let pad_ov = SpanInput { range: p1..p1 + pad.len(), font_size: 9.6, ..base.clone() };
+    let p2 = prose.find(close).expect("close");
+    let close_ov = SpanInput { range: p2..p2 + close.len(), font_size: 9.6, ..base.clone() };
+    let ovs = [pad_ov, close_ov];
+    let got = shape_spans(&mut fast, &col, &base, &ovs, &prose, BaseDirection::Ltr);
+    let exp = shape_spans(&mut reference, &col, &base, &ovs, &prose, BaseDirection::Ltr);
+    assert_shaped_0ulp(&exp, &got, "Inter anchored codepad + long tail");
+
+    // (b) `bc = 7 > MAX_CTX_BACK` and `lc = 7 > MAX_CTX_LOOK` with `U+202F` in context and `A` as
+    // `in0` fail closed whenever `A` is in the run.
+    let mut chain_b7 = Vec::new();
+    for v in [3_u16, 7, 30, 36, 36, 36, 36, 36, 36, 1, 42, 0, 1, 0, 1] { pu16(&mut chain_b7, v); }
+    chain_b7.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_b7.extend_from_slice(&cov1(&[ascii_gid(b'x')]));
+    chain_b7.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let ssub_a = build_ssub(ascii_gid(b'A'), GID_LIG);
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_b7]), build_lookup(1, &[&ssub_a])])));
+    let tb7 = build_table(&build_sfnt(ts));
+    assert_eq!(tb7.punct_eligible_mask() & (1 << 10), 0);
+    assert!(!tb7.can_shape_or_punct_in_context("xxxxxx\u{202f}A".as_bytes(), 9..10, 1_u128 << b'A', false, false, false));
+
+    let mut chain_l7 = Vec::new();
+    for v in [3_u16, 0, 1, 30, 7, 36, 42, 42, 42, 42, 42, 42, 1, 0, 1] { pu16(&mut chain_l7, v); }
+    chain_l7.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    chain_l7.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_l7.extend_from_slice(&cov1(&[ascii_gid(b'x')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_l7]), build_lookup(1, &[&ssub_a])])));
+    let tl7 = build_table(&build_sfnt(ts));
+    assert_eq!(tl7.punct_eligible_mask() & (1 << 10), 0);
+    assert!(!tl7.can_shape_or_punct_in_context("A\u{202f}xxxxxx".as_bytes(), 0..1, 1_u128 << b'A', false, false, false));
+
+    // (c) Space-flanked `U+202F` `PunctContextRuleSet` rule (`sub ' ' U+202F ' ' A' by LIG`):
+    // rejects when anchor `A` is in `local`, admits when `A` appears only in `pre`.
+    let mut chain_b3 = Vec::new();
+    for v in [3_u16, 3, 22, 28, 22, 1, 34, 0, 1, 0, 1] { pu16(&mut chain_b3, v); }
+    chain_b3.extend_from_slice(&cov1(&[ascii_gid(b' ')]));
+    chain_b3.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_b3.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_b3]), build_lookup(1, &[&ssub_a])])));
+    let tb3 = build_table(&build_sfnt(ts));
+    assert_ne!(tb3.punct_eligible_mask() & (1 << 10), 0);
+    assert!(!tb3.can_shape_or_punct_in_context(" \u{202f} A".as_bytes(), 5..6, 1_u128 << b'A', false, false, false));
+    let s_pre_only = format!(" \u{202f} A{long_tail}");
+    assert!(tb3.can_shape_or_punct_in_context(s_pre_only.as_bytes(), 6..s_pre_only.len(), 1_u128 << b'b', false, false, false));
+    let nnbsp_mask = scan_plain_ascii_or_punct("\u{202f}".as_bytes()).unwrap();
+    assert!(tb3.can_shape_or_punct_in_context(" \u{202f} A\u{202f}".as_bytes(), 6..9, nnbsp_mask, false, false, false));
+
+    // (d) Projected punct pair (`sub U+202F A' by LIG`): pure-ASCII fast path skips interior while
+    // still rejecting a punct-pair trigger inside `pre` or `post` and admitting clean context.
+    let mut chain_p = Vec::new();
+    for v in [3_u16, 1, 18, 1, 24, 0, 1, 0, 1] { pu16(&mut chain_p, v); }
+    chain_p.extend_from_slice(&cov1(&[GID_NNBSP]));
+    chain_p.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GSUB, build_ot_latn(tags::CALT, &[0], &[build_lookup(6, &[&chain_p]), build_lookup(1, &[&ssub_a])])));
+    let tp = build_table(&build_sfnt(ts));
+    let loc_mask = (1_u128 << b'b') | (1_u128 << b'A');
+    let pre_trig = format!("\u{202f}A{long_tail}A");
+    assert!(!tp.can_shape_or_punct_in_context(pre_trig.as_bytes(), 4..pre_trig.len(), loc_mask, false, false, false));
+    let post_trig = format!("A{long_tail}\u{202f}A");
+    assert!(!tp.can_shape_or_punct_in_context(post_trig.as_bytes(), 0..1 + long_tail.len(), loc_mask, false, false, false));
+    let pre_safe = format!("x\u{202f}y{long_tail}A");
+    assert!(tp.can_shape_or_punct_in_context(pre_safe.as_bytes(), 5..pre_safe.len(), loc_mask, false, false, false));
+
+    // (e) Synthetic contextual `GPOS` (`pos A V' B <+200>`) with hidden ignorable `U+200B`.
+    let mut gchain = Vec::new();
+    for v in [3_u16, 1, 20, 1, 26, 1, 32, 1, 0, 1] { pu16(&mut gchain, v); }
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'A')]));
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'V')]));
+    gchain.extend_from_slice(&cov1(&[ascii_gid(b'B')]));
+    let mut sp_v = vec![0_u8, 1, 0, 8, 0, 4];
+    pi16(&mut sp_v, 200);
+    sp_v.extend_from_slice(&cov1(&[ascii_gid(b'V')]));
+    let mut ts = synth_base_tables(true, 500);
+    ts.push((tags::GPOS, build_ot_latn(tags::KERN, &[0], &[build_lookup(8, &[&gchain]), build_lookup(1, &[&sp_v])])));
+    let tg = build_table(&build_sfnt(ts));
+    assert!(tg.punct_table().expect("punct").has_contextual_gpos);
+    let hid_only = "A\u{200b}\u{200b}VB";
+    assert!(tg.can_shape_or_punct_in_context(hid_only.as_bytes(), 1..7, scan_plain_ascii_or_punct("\u{200b}\u{200b}".as_bytes()).unwrap(), false, false, false));
+    let hid_hit = "A\u{200b}V\u{200b}B";
+    assert!(!tg.can_shape_or_punct_in_context(hid_hit.as_bytes(), 1..8, scan_plain_ascii_or_punct("\u{200b}V\u{200b}".as_bytes()).unwrap(), false, false, false));
+    let hid_wide_hit = format!("A\u{200b}{long_tail}A\u{200b}V\u{200b}B");
+    let wide_hit_m = scan_plain_ascii_or_punct(hid_wide_hit[1..hid_wide_hit.len() - 1].as_bytes()).unwrap();
+    assert!(!tg.can_shape_or_punct_in_context(hid_wide_hit.as_bytes(), 1..hid_wide_hit.len() - 1, wide_hit_m, false, false, false));
+    let hid_wide_miss = format!("A\u{200b}{long_tail}\u{200b}V\u{200b}B");
+    let wide_miss_m = scan_plain_ascii_or_punct(hid_wide_miss[1..hid_wide_miss.len() - 1].as_bytes()).unwrap();
+    assert!(tg.can_shape_or_punct_in_context(hid_wide_miss.as_bytes(), 1..hid_wide_miss.len() - 1, wide_miss_m, false, false, false));
+    let hid_pre = "AVB\u{200b}z\u{200b}B";
+    assert!(tg.can_shape_or_punct_in_context(hid_pre.as_bytes(), 3..10, scan_plain_ascii_or_punct("\u{200b}z\u{200b}".as_bytes()).unwrap(), false, false, false));
+}

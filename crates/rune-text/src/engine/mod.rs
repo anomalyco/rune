@@ -438,8 +438,10 @@ impl EngineScratch {
             Some(text.len()),
             "shape_analyzed_paragraph requires analyze_paragraph for the same text",
         );
-        let flattened = spans::flatten_spans(
+        let char_count = self.analysis.char_info().len();
+        let flattened = spans::flatten_spans_analyzed(
             text,
+            char_count,
             default_span,
             override_spans,
             &mut self.span_scratch,
@@ -461,10 +463,9 @@ impl EngineScratch {
         }
         if !text.is_empty() {
             if recycled_arc.is_none() {
-                let char_count = self.analysis.char_info().len();
                 builder.clusters.reserve_exact(char_count);
                 if !flattened.char_style_indices.is_empty() {
-                    builder.cluster_style_indices.reserve_exact(char_count);
+                    builder.expected_clusters = char_count as u32;
                 }
                 let levels = self.analysis.bidi_levels();
                 let mut est_runs = 0_usize;

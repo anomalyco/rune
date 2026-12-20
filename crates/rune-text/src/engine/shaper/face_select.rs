@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
 
@@ -74,6 +75,37 @@ impl FirstFaceCache {
         }
     }
 
+    /// Like [`Self::get_or_insert`], borrowing the cached [`MatchedFace`] without cloning its
+    /// `Arc<FontBlob>` on hits or cacheable inserts, returning `Cow::Owned` only when an entry
+    /// bypasses the inline prefix cap or `collection` changed identity during lookup.
+    #[inline]
+    pub(in crate::engine) fn get_or_insert_ref(
+        &mut self,
+        collection: &FontCollection,
+        families: &[FamilyId],
+        attrs: Attributes,
+    ) -> Option<Cow<'_, MatchedFace>> {
+        if families.is_empty() { return None; }
+        let identity = collection.cache_identity();
+        self.sync_identity(identity);
+        let attrs = matching::sanitize_attributes(attrs);
+        let hit_idx = (0..usize::from(self.len)).find(|&i| {
+            let Some(entry) = self.entries[i].as_ref() else { return false };
+            if entry.attrs != attrs { return false; }
+            let plen = usize::from(entry.prefix_len);
+            if entry.matched.is_some() {
+                families.len() >= plen && families[..plen] == entry.prefix[..plen]
+            } else {
+                families == &entry.prefix[..plen]
+            }
+        });
+        if let Some(i) = hit_idx {
+            if i > 0 { self.entries[..=i].rotate_right(1); }
+            return self.entries[0].as_ref()?.matched.as_ref().map(Cow::Borrowed);
+        }
+        self.insert_slow_ref(collection, identity, families, attrs)
+    }
+
     #[inline]
     pub(in crate::engine) fn get_or_insert(
         &mut self,
@@ -81,46 +113,27 @@ impl FirstFaceCache {
         families: &[FamilyId],
         attrs: Attributes,
     ) -> Option<MatchedFace> {
-        if families.is_empty() { return None; }
-        let identity = collection.cache_identity();
-        self.sync_identity(identity);
-        let attrs = matching::sanitize_attributes(attrs);
-        for i in 0..usize::from(self.len) {
-            let Some(entry) = self.entries[i].as_ref() else { continue };
-            if entry.attrs != attrs { continue; }
-            let plen = usize::from(entry.prefix_len);
-            let hit = if entry.matched.is_some() {
-                families.len() >= plen && families[..plen] == entry.prefix[..plen]
-            } else {
-                families == &entry.prefix[..plen]
-            };
-            if hit {
-                let matched = entry.matched.clone();
-                if i > 0 { self.entries[..=i].rotate_right(1); }
-                return matched;
-            }
-        }
-        self.insert_slow(collection, identity, families, attrs)
+        self.get_or_insert_ref(collection, families, attrs).map(Cow::into_owned)
     }
 
     #[cold]
-    fn insert_slow(
+    fn insert_slow_ref(
         &mut self, collection: &FontCollection, identity: (u64, u64), families: &[FamilyId], attrs: Attributes,
-    ) -> Option<MatchedFace> {
+    ) -> Option<Cow<'_, MatchedFace>> {
         #[cfg(test)]
         { self.misses = self.misses.saturating_add(1); }
         let matched = collection.first_matching_face(families, attrs);
-        if collection.cache_identity() != identity { return matched; }
+        if collection.cache_identity() != identity { return matched.map(Cow::Owned); }
         let prefix_len = match &matched {
             Some(m) => {
                 let Some(pos) = families.iter().position(|&id| id == m.family) else {
-                    return matched;
+                    return matched.map(Cow::Owned);
                 };
-                if pos >= FIRST_FACE_MAX_PREFIX { return matched; }
+                if pos >= FIRST_FACE_MAX_PREFIX { return matched.map(Cow::Owned); }
                 pos + 1
             }
             None => {
-                if families.len() > FIRST_FACE_MAX_PREFIX { return matched; }
+                if families.len() > FIRST_FACE_MAX_PREFIX { return None; }
                 families.len()
             }
         };
@@ -128,11 +141,11 @@ impl FirstFaceCache {
         prefix[..prefix_len].copy_from_slice(&families[..prefix_len]);
         let keep = usize::from(self.len).min(FIRST_FACE_CACHE_SLOTS - 1);
         self.entries[keep] = Some(FirstFaceEntry {
-            attrs, prefix, prefix_len: prefix_len as u8, matched: matched.clone(),
+            attrs, prefix, prefix_len: prefix_len as u8, matched,
         });
         if keep > 0 { self.entries[..=keep].rotate_right(1); }
         self.len = (keep + 1) as u8;
-        matched
+        self.entries[0].as_ref()?.matched.as_ref().map(Cow::Borrowed)
     }
 
     #[cfg(test)]

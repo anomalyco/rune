@@ -65,22 +65,26 @@ pub(super) fn emit_clean_ascii_punct_slice(
     if bulk_styles && !multi {
         multi = styles.iter().any(|&s| s != run_style_idx);
     }
+    if bulk_styles && (multi || builder.has_multi_span_cluster) {
+        if !builder.has_multi_span_cluster {
+            builder.enable_cluster_styles(builder.clusters.len(), run_style_idx);
+        }
+        builder.cluster_style_indices.extend_from_slice(styles);
+    }
     let glyph_len = builder.glyphs.len() as u32;
-    let clusters = &mut builder.clusters;
-    let cluster_styles = &mut builder.cluster_style_indices;
-    let l1_clusters = &mut builder.l1_resettable_clusters;
-    let isolate_events = &mut builder.isolate_events;
     let mut i = 0_usize;
     let mut ci = 0_usize;
     while i < bytes.len() {
         let b = bytes[i];
         let info = infos[ci];
         if track_styles && !bulk_styles {
-            let c_style = styles[ci];
-            if !multi && c_style != run_style_idx {
-                multi = true;
-            }
-            cluster_styles.push(c_style);
+            builder.push_cluster_style(
+                true,
+                builder.clusters.len(),
+                run_style_idx,
+                styles[ci],
+                &mut multi,
+            );
         }
         if has_nl && (b == b'\r' || b == b'\n') {
             let step = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
@@ -88,7 +92,7 @@ pub(super) fn emit_clean_ascii_punct_slice(
             } else {
                 1
             };
-            clusters.push(ShapedCluster::new(
+            builder.clusters.push(ShapedCluster::new(
                 (byte_base + i) as u32,
                 step as u16,
                 0.0,
@@ -117,17 +121,17 @@ pub(super) fn emit_clean_ascii_punct_slice(
         } else {
             let (slot, len) = decode_punct_at(bytes, i).expect("verified UI punctuation");
             if slot > SLOT_NNBSP {
-                let idx = clusters.len() as u32;
+                let idx = builder.clusters.len() as u32;
                 let masked = idx & L1_ENTRY_INDEX_MASK;
                 match slot {
-                    SLOT_ZWSP => l1_clusters.push(masked | L1_ENTRY_X9_BIT),
+                    SLOT_ZWSP => builder.l1_resettable_clusters.push(masked | L1_ENTRY_X9_BIT),
                     SLOT_LRI => {
-                        l1_clusters.push(masked);
-                        isolate_events.push((idx, 1));
+                        builder.l1_resettable_clusters.push(masked);
+                        builder.isolate_events.push((idx, 1));
                     }
                     SLOT_PDI => {
-                        l1_clusters.push(masked);
-                        isolate_events.push((idx, -1));
+                        builder.l1_resettable_clusters.push(masked);
+                        builder.isolate_events.push((idx, -1));
                     }
                     _ => {}
                 }
@@ -189,7 +193,7 @@ pub(super) fn emit_clean_ascii_punct_slice(
         }
         let adv = (x_adv as f32) * scale + extra;
         adv_acc += adv;
-        clusters.push(ShapedCluster::new(
+        builder.clusters.push(ShapedCluster::new(
             (byte_base + i) as u32,
             len as u16,
             adv,
@@ -204,9 +208,6 @@ pub(super) fn emit_clean_ascii_punct_slice(
         ));
         i = next_i;
         ci += 1;
-    }
-    if bulk_styles {
-        cluster_styles.extend_from_slice(styles);
     }
     *run_advance = adv_acc;
     if multi {
