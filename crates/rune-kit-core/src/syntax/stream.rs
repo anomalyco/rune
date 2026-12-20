@@ -594,17 +594,21 @@ impl CachedStream {
         theme: &SyntaxTheme,
         offset: usize,
     ) -> (&rune::text::CertifiedSpans, &mut Option<Rc<[rune::Span]>>) {
-        let slot = match &mut self.themed {
-            Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Full { .. }) => t,
-            slot => slot.insert(ThemedStreamSpans {
+        if !self
+            .themed
+            .as_ref()
+            .is_some_and(|t| t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Full { .. }))
+        {
+            self.themed = Some(ThemedStreamSpans {
                 theme: *theme,
                 offset,
                 buf: StreamSpanBuf::Full {
                     spans: rune::text::CertifiedSpans::with_capacity(self.highlights.len()),
                     rc: None,
                 },
-            }),
-        };
+            });
+        }
+        let Some(slot) = self.themed.as_mut() else { unreachable!() };
         let StreamSpanBuf::Full { spans, rc } = &mut slot.buf else { unreachable!() };
         if spans.len() > self.highlights.len() {
             spans.clear();

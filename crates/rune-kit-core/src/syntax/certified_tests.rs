@@ -748,9 +748,7 @@ fn verified_themed_spans_streaming_skips_prefix_rehash_reuses_full_rc_and_rechec
         after_new_line.len() - before_new_line.len(),
         "new line must convert only delta weighted spans",
     );
-    assert_eq!(after_new_line.as_ref(), fresh_spans("rust", &live, &kw_bold).as_slice());
-
-    // Gauge accounts for cached Full Rc<[Span]> bytes alongside CertifiedSpans capacity.
+    // Gauge accounts for cached Full Rc<[Span]> bytes immediately, before `fresh_spans` re-syncs it.
     LEXERS.with_borrow(|l| {
         if procwatch::gauges_enabled() {
             let expected: usize = l.whole.heap_bytes()
@@ -760,6 +758,7 @@ fn verified_themed_spans_streaming_skips_prefix_rehash_reuses_full_rc_and_rechec
             assert_eq!(l.gauge.bytes(), expected);
         }
     });
+    assert_eq!(after_new_line.as_ref(), fresh_spans("rust", &live, &kw_bold).as_slice());
 
     // 2. Unused weight stays ColorSpan; adding a weighted tail switches to Full; replacing it reverts.
     rest_syntax_cache();
