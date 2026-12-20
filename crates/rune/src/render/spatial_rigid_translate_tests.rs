@@ -13,7 +13,7 @@ use rune_runtime::runtime::paint::spatial::{
 use super::cpu_boot::{self, Scene, Target};
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint_ext::PaintBuildSpatialScopeCoreExt;
-use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, Spring, col, el, row};
+use crate::{Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollSpec, Spring, col, el, row};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -576,4 +576,35 @@ fn rigid_translate_comoving_scroll_blit_and_offscreen_safety() {
     apply_hints(&mut retained, &fresh, 240, &hints);
     assert_pixels_eq(&retained, &fresh, 240, "comoving scroll blit");
     assert_pixels_eq(&fresh, &render_cpu(&off, 240, 120), 240, "comoving scroll parity");
+}
+
+#[test]
+fn growth_stack_settled_at_nonpow2_leaves_row_dy_empty_and_opens_spatial_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..10).map(|i| {
+            el().key(format!("g{i}")).size(200.0, 56.0).shrink_by(0.0).fill(palette(i))
+        });
+        col()
+            .key("vp")
+            .size(400.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().growth(GrowthSpec::default()).gap(8.0).children(rows))
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0520834));
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(rt.core().paint.row_dy.is_empty(), "settled growth stack must leave row_dy empty");
+        assert!(!rt.core().motion.growth_active(), "growth stack must be settled");
+        // Settling clears `growth_active` on an idle frame without forcing a repaint; the next
+        // scroll runs `build()` and promotes `vp` into `SpatialKind::Scroll`.
+        set_scroll(&mut rt, "vp", 4.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.row_dy.is_empty());
+        assert_eq!(entry_sid_of(&rt, "vp").map(|(_, k, _)| k), Some(SpatialKind::Scroll));
+    });
 }

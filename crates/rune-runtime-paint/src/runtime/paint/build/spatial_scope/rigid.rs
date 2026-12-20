@@ -185,7 +185,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let cap_thin = !n.in_flow();
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
-    let inh_bad = if self_origin && (p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED)) == 0 && !n.has_press_scale() {
+    let inh_bad = if self_origin && !n.has_press_scale() && (!pcold.in_scroll || super::super::motion_cold::in_scroll_rest_fallback(&rt.scene, id, s).is_none()) {
         let mut pc_check = pcold;
         pc_check.clear_scroll_snap();
         pc_check.snap_offset = [0.0; 2];

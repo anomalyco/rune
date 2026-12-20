@@ -578,12 +578,12 @@ impl RuntimeCore {
         if store.is_node_animating(cn.id) {
             return false;
         }
-        let Some(cp) = self.scene.presented(cn.id) else {
+        let Some(cp) = self.scene.exact_rect(cn.id) else {
             return false;
         };
         let ct = self.node_target(ci);
         let c_layout_h = ct[3] - ct[1];
-        if (cp.rect.h - c_layout_h).abs() > 1e-4 {
+        if (cp.h - c_layout_h).abs() > 1e-4 {
             return false;
         }
         let scene_before = self.commit.virtuals
@@ -629,14 +629,14 @@ impl RuntimeCore {
             if store.is_node_animating(rn.id) {
                 return false;
             }
-            let Some(rp) = self.scene.presented(rn.id) else {
+            let Some(rp) = self.scene.exact_rect(rn.id) else {
                 return false;
             };
             let rt = self.node_target(ri);
             let target_h = rt[3] - rt[1];
             if (g.h - g.target).abs() > 1e-4
                 || (g.h - target_h).abs() > 1e-4
-                || (rp.rect.h - g.h).abs() > 1e-4
+                || (rp.h - g.h).abs() > 1e-4
                 || (stack.pending_heights.contains_key(id) && self.node_h(rn) > g.h + 0.01)
             {
                 return false;
@@ -646,14 +646,14 @@ impl RuntimeCore {
             if !is_within_settled_top_tol(diff, y, top_rel) {
                 return false;
             }
-            let rel_y = f64::from(rp.rect.y) - f64::from(cp.rect.y);
+            let rel_y = f64::from(rp.y) - f64::from(cp.y);
             if (rel_y - top_rel).abs() > 1e-3 && (rel_y - y).abs() > 1e-3 {
                 return false;
             }
             y += f64::from(g.h) + f64::from(mb);
         }
         let stack_h = (y + f64::from(stack.pad_bottom) + scene_before) as f32;
-        (stack_h - c_layout_h).abs() <= 1e-4 && (stack_h - cp.rect.h).abs() <= 1e-4
+        (stack_h - c_layout_h).abs() <= 1e-4 && (stack_h - cp.h).abs() <= 1e-4
     }
 
     /// Restores frozen `El::ride_bottom` offsets for exiting nodes (even once stacks settle or

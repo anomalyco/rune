@@ -222,14 +222,14 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub local_bounds: [i32; 4],
 }
 
-/// Prior-frame content digest matching unchanged [`DrawChunk`] revisions across full builds.
+/// Prior-frame 128-bit non-cryptographic content digest matching unchanged [`DrawChunk`] revisions across full builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct PrevDrawChunk {
     #[doc(hidden)] pub chunk_id: u64,
     #[doc(hidden)] pub revision: u64,
     #[doc(hidden)] pub spatial_id: u16,
     #[doc(hidden)] pub len: usize,
-    #[doc(hidden)] pub digest: [u8; 32],
+    #[doc(hidden)] pub digest: [u64; 2],
     #[doc(hidden)] pub local_bounds: [i32; 4],
 }
 
