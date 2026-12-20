@@ -552,13 +552,8 @@ fn patch_visible_clips_xy(clip: &mut [f32; 4], paint_clip: &mut [f32; 4], sp: &s
 
 #[inline(always)]
 fn intern_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: InhCold) -> u32 {
-    if val == InhCold::DEFAULT { return 0; }
     let pc = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
-    if pc != 0 && inh_cold.get(pc as usize - 1) == Some(&val) { return pc; }
-    let start = inh_cold.len().saturating_sub(8);
-    if let Some(off) = inh_cold[start..].iter().rposition(|c| *c == val) { return (start + off) as u32 + 1; }
-    inh_cold.push(val);
-    inh_cold.len() as u32
+    inh::store_inh_cold_in(inh_cold, pc, &val, true)
 }
 
 #[inline(always)]

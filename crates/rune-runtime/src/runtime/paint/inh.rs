@@ -301,6 +301,24 @@ impl InhCold {
         clip_spill: None,
     };
 
+    /// Fast inline pre-filter for `PartialEq`: `false` guarantees `*self != *other` (using `==`
+    /// so `-0.0` and `NaN` match IEEE semantics). Checks `y0`/`x0` of `group_rect`, scroll/hover
+    /// flags, and `snap_parent` presence and resting origin before calling full `PartialEq`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn may_eq(&self, other: &Self) -> bool {
+        self.group_rect[1] == other.group_rect[1]
+            && self.group_rect[0] == other.group_rect[0]
+            && self.in_scroll == other.in_scroll
+            && self.group_hidden == other.group_hidden
+            && match (&self.snap_parent, &other.snap_parent) {
+                (Some(a), Some(b)) => {
+                    a.rest.exact[1] == b.rest.exact[1] && a.rest.exact[0] == b.rest.exact[0]
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
     #[inline]
     #[doc(hidden)] pub fn contain_at(&mut self, rigid: &mut [f32; 2], o: [f32; 2]) {
@@ -650,6 +668,39 @@ fn clip_pair_bits_eq(a: ([f32; 4], [f32; 4]), b: ([f32; 4], [f32; 4])) -> bool {
     mods.len() as u32
 }
 
+/// Interns `cold` into `inh_cold` (1-based), returning `0` for `InhCold::DEFAULT` when
+/// `check_default` is true and reusing `parent_cold` or a matching slot in the 8-entry tail
+/// window. Takes `&InhCold` so the struct is copied only when pushing a new slot.
+#[inline(always)]
+#[doc(hidden)] pub fn store_inh_cold_in(
+    inh_cold: &mut Vec<InhCold>,
+    parent_cold: u32,
+    cold: &InhCold,
+    check_default: bool,
+) -> u32 {
+    if check_default {
+        if cold.may_eq(&InhCold::DEFAULT) && *cold == InhCold::DEFAULT {
+            return 0;
+        }
+    } else {
+        debug_assert!(*cold != InhCold::DEFAULT, "caller guaranteed non-default InhCold");
+    }
+    if parent_cold != 0
+        && inh_cold.get(parent_cold as usize - 1).is_some_and(|p| cold.may_eq(p) && p == cold)
+    {
+        return parent_cold;
+    }
+    let start = inh_cold.len().saturating_sub(8);
+    for (off, entry) in inh_cold[start..].iter().enumerate().rev() {
+        let id = (start + off) as u32 + 1;
+        if id != parent_cold && cold.may_eq(entry) && entry == cold {
+            return id;
+        }
+    }
+    inh_cold.push(*cold);
+    inh_cold.len() as u32
+}
+
 #[path = "inh/keys.rs"]
 mod keys;
 
@@ -659,3 +710,83 @@ mod keys;
     inh_key_from_base, inh_keys, mix_growth_bottom, mix_rigid_glide, rigid_glide_mask,
 };
 #[doc(hidden)] pub use super::state::StickyFrameTable;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap_parent(x: f32, y: f32) -> state::pixel_snap::Parent {
+        let rest = state::pixel_snap::Rest { exact: [x, y, x + 10.0, y + 10.0], at: [0.0; 4] };
+        state::pixel_snap::Parent { rest, now: rest, left: [0.0; 4] }
+    }
+
+    #[test]
+    fn may_eq_matches_partial_eq_semantics_including_signed_zero_and_nan() {
+        let base = InhCold {
+            group_rect: [0.0, 0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(0.0, 0.0)),
+            ..InhCold::DEFAULT
+        };
+        let neg_zero = InhCold {
+            group_rect: [-0.0, -0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(-0.0, -0.0)),
+            ..InhCold::DEFAULT
+        };
+        assert!(base == neg_zero && base.may_eq(&neg_zero));
+
+        for other in [
+            InhCold { group_rect: [0.0, 1.0, 100.0, 20.0], ..base },
+            InhCold { group_rect: [1.0, 0.0, 100.0, 20.0], ..base },
+            InhCold { in_scroll: true, ..base },
+            InhCold { group_hidden: true, ..base },
+            InhCold { snap_parent: None, ..base },
+            InhCold { snap_parent: Some(snap_parent(0.0, 1.0)), ..base },
+            InhCold { snap_parent: Some(snap_parent(1.0, 0.0)), ..base },
+        ] {
+            assert!(!base.may_eq(&other) && base != other);
+        }
+
+        for other in [
+            InhCold { group_rect: [0.0, 0.0, 101.0, 20.0], ..base },
+            InhCold { blur: 2.0, ..base },
+            InhCold { blur: f32::NAN, ..base },
+        ] {
+            assert!(base.may_eq(&other) && base != other);
+        }
+
+        let nan_gr = InhCold { group_rect: [0.0, f32::NAN, 100.0, 20.0], ..base };
+        let nan_gr_copy = nan_gr;
+        let nan_sp = InhCold { snap_parent: Some(snap_parent(f32::NAN, 0.0)), ..base };
+        let nan_sp_copy = nan_sp;
+        assert!(!nan_gr.may_eq(&nan_gr_copy) && nan_gr != nan_gr_copy);
+        assert!(!nan_sp.may_eq(&nan_sp_copy) && nan_sp != nan_sp_copy);
+    }
+
+    #[test]
+    fn store_inh_cold_in_dedups_default_parent_and_tail_window() {
+        let mut table = Vec::new();
+        assert_eq!(store_inh_cold_in(&mut table, 0, &InhCold::DEFAULT, true), 0);
+        let neg_default = InhCold { blur: -0.0, ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &neg_default, true), 0);
+        assert!(table.is_empty());
+
+        let first = InhCold { group_rect: [0.0, 10.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, true), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 1);
+
+        for row in 1u32..=8 {
+            let entry = InhCold {
+                group_rect: [0.0, row as f32 * 20.0, 100.0, 20.0],
+                ..InhCold::DEFAULT
+            };
+            assert_eq!(store_inh_cold_in(&mut table, 0, &entry, false), row + 1);
+        }
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        let last = InhCold { group_rect: [0.0, 160.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 8, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 99, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 10);
+        assert_eq!(table.len(), 10);
+    }
+}
