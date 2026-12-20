@@ -1,9 +1,16 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use rune::Icon;
 
 use super::TreeModel;
+
+/// Sentinel index for empty intrusive-list links and unindexed directory slots.
+const NONE: usize = usize::MAX;
+/// Sibling-directory count above which a directory spills to a per-directory SipHash map.
+const SMALL_DIR_LIMIT: usize = 8;
+/// Upper bound on upfront capacity reserved from an iterator's `size_hint().0`.
+const MAX_PREALLOC: usize = 1 << 20;
 
 /// A node of a file tree: a folder (`dir`) or a file carrying the app's data.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,7 +71,7 @@ pub fn file_icon(name: &str) -> &'static Icon {
 pub struct FileTree {
     compact: bool,
     dirs_first: bool,
-    key: String,
+    key: Option<String>,
     dirs: Vec<String>,
 }
 
@@ -76,7 +83,7 @@ impl Default for FileTree {
 
 impl FileTree {
     pub fn new() -> FileTree {
-        FileTree { compact: true, dirs_first: true, key: "files".into(), dirs: Vec::new() }
+        FileTree { compact: true, dirs_first: true, key: None, dirs: Vec::new() }
     }
     /// Show a chain of single-folder folders as one `a/b/c` row (on by default).
     pub fn compact_folders(mut self, on: bool) -> Self {
@@ -90,14 +97,17 @@ impl FileTree {
     }
     /// The model's row-key prefix ([`TreeModel::key`], `"files"` here).
     pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = key.into();
+        self.key = Some(key.into());
         self
     }
     /// Ensures folder `path` (and its parent folders) exist in the built tree even when empty.
     /// Leading, trailing, and repeated `/` separators are ignored.
     pub fn dir(mut self, path: impl AsRef<str>) -> Self {
-        self.dirs.push(path.as_ref().to_owned());
+        self.push_dir_str(path.as_ref());
         self
+    }
+    fn push_dir_str(&mut self, path: &str) {
+        self.dirs.push(path.to_owned());
     }
     /// Ensures every folder in `paths` exists in the built tree even when empty.
     pub fn dirs<P: AsRef<str>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
@@ -122,114 +132,21 @@ impl FileTree {
         self,
         entries: impl IntoIterator<Item = (P, Option<D>)>,
     ) -> TreeModel<FileNode<D>> {
-        // A trie of folders; files hang off their folder.
-        struct Dir<D> {
-            dirs: Vec<(String, Dir<D>)>,
-            files: Vec<(String, D)>,
-        }
-        impl<D> Dir<D> {
-            fn dir(&mut self, name: &str) -> &mut Dir<D> {
-                let i = match self.dirs.iter().position(|(n, _)| n == name) {
-                    Some(i) => i,
-                    None => {
-                        self.dirs.push((name.to_owned(), Dir { dirs: Vec::new(), files: Vec::new() }));
-                        self.dirs.len() - 1
-                    }
-                };
-                &mut self.dirs[i].1
-            }
-            fn insert_dir_path(&mut self, path: &str) {
-                let mut cur = self;
-                for seg in path.split('/').filter(|p| !p.is_empty()) {
-                    cur = cur.dir(seg);
-                }
-            }
-        }
-        let mut root: Dir<D> = Dir { dirs: Vec::new(), files: Vec::new() };
+        let iter = entries.into_iter();
+        let mut trie = FileTrie::with_capacity(self.dirs.len(), iter.size_hint().0);
         for dir_path in &self.dirs {
-            root.insert_dir_path(dir_path);
+            trie.dirs.ensure_dir_path(dir_path);
         }
-        for (path, data) in entries {
+        for (path, data) in iter {
             match data {
-                None => root.insert_dir_path(path.as_ref()),
-                Some(data) => {
-                    let mut parts = path.as_ref().split('/').filter(|p| !p.is_empty());
-                    let Some(mut cur) = parts.next() else {
-                        continue;
-                    };
-                    let mut dir = &mut root;
-                    for next in parts {
-                        dir = dir.dir(cur);
-                        cur = next;
-                    }
-                    dir.files.push((cur.to_owned(), data));
+                None => {
+                    trie.dirs.ensure_dir_path(path.as_ref());
                 }
+                Some(data) => trie.insert_file_path(path.as_ref(), data),
             }
         }
-        let mut model = TreeModel::new().key(self.key);
-        fn prune_collisions<D>(root: &mut Dir<D>) {
-            // Drop any file colliding with a sibling directory name before compacting merges
-            // single-child folders into `a/b`, so the folder branch always wins cleanly.
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                if !dir.dirs.is_empty() && !dir.files.is_empty() {
-                    if dir.dirs.len() <= 8 {
-                        dir.files.retain(|(name, _)| !dir.dirs.iter().any(|(d, _)| d == name));
-                    } else {
-                        let dir_names: HashSet<&str> = dir.dirs.iter().map(|(d, _)| d.as_str()).collect();
-                        dir.files.retain(|(name, _)| !dir_names.contains(name.as_str()));
-                    }
-                }
-                for (_, child) in &mut dir.dirs {
-                    stack.push(child);
-                }
-            }
-        }
-        fn emit<D>(
-            model: &mut TreeModel<FileNode<D>>,
-            compact: bool,
-            parent: Option<&str>,
-            prefix: &str,
-            dir: Dir<D>,
-        ) {
-            for (mut name, mut d) in dir.dirs {
-                let mut path = join(prefix, &name);
-                while compact && d.files.is_empty() && d.dirs.len() == 1 {
-                    let (n, inner) = d.dirs.pop().unwrap();
-                    name.push('/');
-                    name.push_str(&n);
-                    if !path.is_empty() {
-                        path.push('/');
-                    }
-                    path.push_str(&n);
-                    d = inner;
-                }
-                model.insert_branch(parent, path.clone(), FileNode { name, path: path.clone(), dir: true, data: None });
-                emit(model, compact, Some(&path), &path, d);
-            }
-            for (name, data) in dir.files {
-                let path = join(prefix, &name);
-                model.insert(parent, path.clone(), FileNode { name, path, dir: false, data: Some(data) });
-            }
-        }
-        fn join(a: &str, b: &str) -> String {
-            if a.is_empty() {
-                return b.to_owned();
-            }
-            let mut out = String::with_capacity(a.len() + 1 + b.len());
-            out.push_str(a);
-            out.push('/');
-            out.push_str(b);
-            out
-        }
-        prune_collisions(&mut root);
-        emit(&mut model, self.compact, None, "", root);
-        let dirs_first = self.dirs_first;
-        model.sort_by(|a, b| {
-            let by_kind = if dirs_first { b.dir.cmp(&a.dir) } else { Ordering::Equal };
-            by_kind.then_with(|| natural_cmp(&a.name, &b.name))
-        });
-        model
+        let key = self.key.unwrap_or_else(|| "files".to_owned());
+        trie.finish(self.compact, self.dirs_first, key)
     }
 
     /// Convenience builder over `(path, is_dir)` pairs (`true` for a folder, `false` for a file)
@@ -248,5 +165,519 @@ impl FileTree {
 /// locale-tailored Latin natural fallback when no system collator or non-POSIX locale data is
 /// present). Ties fall back to the exact text so the order is total.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
     rune::text::compare_names(a, b)
 }
+
+struct DirNode {
+    /// Segment name, moved into the parent's SipHash lookup map while indexed and moved back once
+    /// insertion finishes (and finally extended in place when compacting a single-child chain).
+    name: String,
+    first_dir: usize,
+    last_dir: usize,
+    dir_count: usize,
+    next_sibling: usize,
+    first_file: usize,
+    last_file: usize,
+    file_count: usize,
+    /// Slot in `DirArena::indices`, populated once `dir_count > SMALL_DIR_LIMIT`.
+    index_slot: usize,
+}
+
+impl DirNode {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            first_dir: NONE,
+            last_dir: NONE,
+            dir_count: 0,
+            next_sibling: NONE,
+            first_file: NONE,
+            last_file: NONE,
+            file_count: 0,
+            index_slot: NONE,
+        }
+    }
+}
+
+struct FileEntry<D> {
+    name: String,
+    data: Option<D>,
+    next: usize,
+}
+
+/// Non-generic flat directory trie arena backed by intrusive sibling lists and lazy per-directory
+/// SipHash (`std::collections::HashMap`) lookup tables for directories with more than
+/// [`SMALL_DIR_LIMIT`] direct subdirectories.
+struct DirArena {
+    nodes: Vec<DirNode>,
+    /// Uses `std`'s default `RandomState` (SipHash) because directory names come from untrusted paths.
+    indices: Vec<HashMap<String, usize>>,
+    /// Single-slot cache for the most recently resolved trimmed directory path.
+    last_dir_raw: String,
+    last_dir_idx: usize,
+}
+
+impl DirArena {
+    fn with_capacity(dir_hint: usize) -> Self {
+        let mut nodes = Vec::with_capacity(dir_hint.min(MAX_PREALLOC).saturating_add(1));
+        nodes.push(DirNode::new(String::new()));
+        Self { nodes, indices: Vec::new(), last_dir_raw: String::new(), last_dir_idx: 0 }
+    }
+
+    fn ensure_dir_path(&mut self, path: &str) -> usize {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if self.last_dir_raw == trimmed {
+            return self.last_dir_idx;
+        }
+        let mut cur = 0usize;
+        for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+            cur = self.ensure_child_dir(cur, seg);
+        }
+        self.last_dir_raw.clear();
+        self.last_dir_raw.push_str(trimmed);
+        self.last_dir_idx = cur;
+        cur
+    }
+
+    fn ensure_child_dir(&mut self, parent: usize, seg: &str) -> usize {
+        let slot = self.nodes[parent].index_slot;
+        if slot != NONE {
+            if let Some(&idx) = self.indices[slot].get(seg) {
+                return idx;
+            }
+            let idx = self.push_dir(parent, String::new());
+            self.indices[slot].insert(seg.to_owned(), idx);
+            return idx;
+        }
+        let mut cur = self.nodes[parent].first_dir;
+        while cur != NONE {
+            if self.nodes[cur].name == seg {
+                return cur;
+            }
+            cur = self.nodes[cur].next_sibling;
+        }
+        if self.nodes[parent].dir_count < SMALL_DIR_LIMIT {
+            return self.push_dir(parent, seg.to_owned());
+        }
+        // Move existing segment names into the SipHash map without cloning them.
+        let mut map: HashMap<String, usize> = HashMap::with_capacity(SMALL_DIR_LIMIT * 2);
+        let mut cur = self.nodes[parent].first_dir;
+        while cur != NONE {
+            let existing = std::mem::take(&mut self.nodes[cur].name);
+            map.insert(existing, cur);
+            cur = self.nodes[cur].next_sibling;
+        }
+        let idx = self.push_dir(parent, String::new());
+        map.insert(seg.to_owned(), idx);
+        let slot = self.indices.len();
+        self.indices.push(map);
+        self.nodes[parent].index_slot = slot;
+        idx
+    }
+
+    fn push_dir(&mut self, parent: usize, name: String) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(DirNode::new(name));
+        let last = self.nodes[parent].last_dir;
+        if last == NONE {
+            self.nodes[parent].first_dir = idx;
+        } else {
+            self.nodes[last].next_sibling = idx;
+        }
+        self.nodes[parent].last_dir = idx;
+        self.nodes[parent].dir_count += 1;
+        idx
+    }
+}
+
+struct FileTrie<D> {
+    dirs: DirArena,
+    files: Vec<FileEntry<D>>,
+}
+
+impl<D> FileTrie<D> {
+    fn with_capacity(dir_hint: usize, file_hint: usize) -> Self {
+        Self {
+            dirs: DirArena::with_capacity(dir_hint),
+            files: Vec::with_capacity(file_hint.min(MAX_PREALLOC)),
+        }
+    }
+
+    fn insert_file_path(&mut self, path: &str, data: D) {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let (dir_idx, file_name) = match trimmed.rsplit_once('/') {
+            Some((dir_part, name)) => (self.dirs.ensure_dir_path(dir_part), name),
+            None => (0, trimmed),
+        };
+        let idx = self.files.len();
+        self.files.push(FileEntry { name: file_name.to_owned(), data: Some(data), next: NONE });
+        let dir = &mut self.dirs.nodes[dir_idx];
+        let last = dir.last_file;
+        if last == NONE {
+            dir.first_file = idx;
+        } else {
+            self.files[last].next = idx;
+        }
+        dir.last_file = idx;
+        dir.file_count += 1;
+    }
+
+    fn finish(mut self, compact: bool, dirs_first: bool, key: String) -> TreeModel<FileNode<D>> {
+        let mut model = TreeModel::new().key(key);
+        if self.dirs.nodes[0].dir_count == 0 && self.dirs.nodes[0].file_count == 0 {
+            return model;
+        }
+        self.dirs.last_dir_raw = String::new();
+        // Drop any file colliding with a sibling directory name before compacting merges
+        // single-child folders into `a/b`, reusing any existing SipHash `dir_index` and moving
+        // indexed child names back onto `DirNode::name` (parent indices are always `< child`).
+        for dir_idx in 0..self.dirs.nodes.len() {
+            prune_dir_files(&mut self.dirs.nodes, &self.dirs.indices, &mut self.files, dir_idx);
+            let slot = self.dirs.nodes[dir_idx].index_slot;
+            if slot != NONE {
+                for (name, child_idx) in std::mem::take(&mut self.dirs.indices[slot]) {
+                    self.dirs.nodes[child_idx].name = name;
+                }
+                self.dirs.nodes[dir_idx].index_slot = NONE;
+            }
+        }
+        self.dirs.indices = Vec::new();
+
+        let mut scratch = EmitScratch {
+            compact,
+            dirs_first,
+            path_buf: String::new(),
+            work: Vec::new(),
+            dir_buf: Vec::new(),
+            file_buf: Vec::new(),
+            mixed_buf: Vec::new(),
+        };
+        scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, 0, None, &mut model);
+        while let Some(item) = scratch.work.pop() {
+            match item {
+                EmitWork::Truncate(len) => scratch.path_buf.truncate(len),
+                EmitWork::File(file_idx) => {
+                    emit_file(&mut self.files, file_idx, &mut model, &mut scratch.path_buf);
+                }
+                EmitWork::Dir(dir_idx) => {
+                    let prefix_len = scratch.path_buf.len();
+                    let name = std::mem::take(&mut self.dirs.nodes[dir_idx].name);
+                    let has_children = self.dirs.nodes[dir_idx].dir_count > 0 || self.dirs.nodes[dir_idx].file_count > 0;
+                    if !has_children {
+                        emit_empty_dir(name, &mut model, &mut scratch.path_buf);
+                        continue;
+                    }
+                    if prefix_len == 0 {
+                        scratch.path_buf.push_str(&name);
+                        let id = name.clone();
+                        let path = name.clone();
+                        model.insert_branch(None, id, FileNode { name, path, dir: true, data: None });
+                    } else {
+                        scratch.path_buf.push('/');
+                        scratch.path_buf.push_str(&name);
+                        let id = scratch.path_buf.clone();
+                        let path = scratch.path_buf.clone();
+                        model.insert_branch(
+                            Some(&scratch.path_buf[..prefix_len]),
+                            id,
+                            FileNode { name, path, dir: true, data: None },
+                        );
+                    }
+                    scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, dir_idx, Some(prefix_len), &mut model);
+                }
+            }
+        }
+        model
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Child {
+    Dir(usize),
+    File(usize),
+}
+
+#[derive(Clone, Copy)]
+enum EmitWork {
+    Dir(usize),
+    File(usize),
+    Truncate(usize),
+}
+
+struct EmitScratch {
+    compact: bool,
+    dirs_first: bool,
+    path_buf: String,
+    work: Vec<EmitWork>,
+    dir_buf: Vec<usize>,
+    file_buf: Vec<usize>,
+    mixed_buf: Vec<Child>,
+}
+
+impl EmitScratch {
+    fn schedule_children<D>(
+        &mut self,
+        dirs: &mut [DirNode],
+        files: &mut [FileEntry<D>],
+        dir_idx: usize,
+        truncate_to: Option<usize>,
+        model: &mut TreeModel<FileNode<D>>,
+    ) {
+        let dir_count = dirs[dir_idx].dir_count;
+        let file_count = dirs[dir_idx].file_count;
+
+        // Emit leaf-directory files inline so `work` stays empty for file-only folders.
+        if dir_count == 0 {
+            if file_count == 1 {
+                let file_idx = dirs[dir_idx].first_file;
+                if file_idx != NONE {
+                    emit_file(files, file_idx, model, &mut self.path_buf);
+                }
+            } else if file_count > 1 {
+                collect_and_sort_files(files, dirs[dir_idx].first_file, file_count, &mut self.file_buf);
+                for &file_idx in &self.file_buf {
+                    emit_file(files, file_idx, model, &mut self.path_buf);
+                }
+            }
+            if let Some(len) = truncate_to {
+                self.path_buf.truncate(len);
+            }
+            return;
+        }
+
+        if let Some(len) = truncate_to {
+            self.work.push(EmitWork::Truncate(len));
+        }
+
+        if self.dirs_first || file_count == 0 {
+            if file_count == 1 {
+                let file_idx = dirs[dir_idx].first_file;
+                if file_idx != NONE {
+                    self.work.push(EmitWork::File(file_idx));
+                }
+            } else if file_count > 1 {
+                collect_and_sort_files(files, dirs[dir_idx].first_file, file_count, &mut self.file_buf);
+                self.work.extend(self.file_buf.iter().rev().map(|&idx| EmitWork::File(idx)));
+            }
+            if dir_count == 1 {
+                let child = dirs[dir_idx].first_dir;
+                if child != NONE {
+                    let terminal = compact_dir(dirs, child, self.compact);
+                    self.work.push(EmitWork::Dir(terminal));
+                }
+            } else {
+                collect_and_sort_dirs(dirs, dirs[dir_idx].first_dir, dir_count, self.compact, &mut self.dir_buf);
+                self.work.extend(self.dir_buf.iter().rev().map(|&idx| EmitWork::Dir(idx)));
+            }
+            return;
+        }
+
+        // Mixed order (`dirs_first == false`): compact child dirs first so sorting sees the final
+        // display names, then sort dirs and files together.
+        self.mixed_buf.clear();
+        self.mixed_buf.reserve(dir_count + file_count);
+        let mut child = dirs[dir_idx].first_dir;
+        while child != NONE {
+            let next = dirs[child].next_sibling;
+            let terminal = compact_dir(dirs, child, self.compact);
+            self.mixed_buf.push(Child::Dir(terminal));
+            child = next;
+        }
+        let mut file = dirs[dir_idx].first_file;
+        while file != NONE {
+            self.mixed_buf.push(Child::File(file));
+            file = files[file].next;
+        }
+        let dirs_ref: &[DirNode] = dirs;
+        let files_ref: &[FileEntry<D>] = files;
+        self.mixed_buf.sort_unstable_by(|a, b| {
+            let (na, ka, ia) = child_sort_key(*a, dirs_ref, files_ref);
+            let (nb, kb, ib) = child_sort_key(*b, dirs_ref, files_ref);
+            natural_cmp(na, nb).then_with(|| ka.cmp(&kb)).then_with(|| ia.cmp(&ib))
+        });
+        self.mixed_buf.dedup_by(|later, first| {
+            matches!((*later, *first), (Child::File(l), Child::File(f)) if files_ref[l].name == files_ref[f].name)
+        });
+        self.work.reserve(self.mixed_buf.len());
+        for &child in self.mixed_buf.iter().rev() {
+            match child {
+                Child::Dir(idx) => self.work.push(EmitWork::Dir(idx)),
+                Child::File(idx) => self.work.push(EmitWork::File(idx)),
+            }
+        }
+    }
+}
+
+fn prune_dir_files<D>(
+    dirs: &mut [DirNode],
+    indices: &[HashMap<String, usize>],
+    files: &mut [FileEntry<D>],
+    dir_idx: usize,
+) {
+    if dirs[dir_idx].dir_count == 0 || dirs[dir_idx].file_count == 0 {
+        return;
+    }
+    let slot = dirs[dir_idx].index_slot;
+    let mut cur = dirs[dir_idx].first_file;
+    let mut new_first = NONE;
+    let mut prev = NONE;
+    let mut kept = 0usize;
+    while cur != NONE {
+        let next = files[cur].next;
+        let collides = {
+            let name = files[cur].name.as_str();
+            if slot != NONE {
+                indices[slot].contains_key(name)
+            } else {
+                let mut child = dirs[dir_idx].first_dir;
+                let mut found = false;
+                while child != NONE {
+                    if dirs[child].name == name {
+                        found = true;
+                        break;
+                    }
+                    child = dirs[child].next_sibling;
+                }
+                found
+            }
+        };
+        if collides {
+            files[cur].data = None;
+        } else {
+            if prev == NONE {
+                new_first = cur;
+            } else {
+                files[prev].next = cur;
+            }
+            prev = cur;
+            kept += 1;
+        }
+        cur = next;
+    }
+    if prev != NONE {
+        files[prev].next = NONE;
+    }
+    dirs[dir_idx].first_file = new_first;
+    dirs[dir_idx].last_file = prev;
+    dirs[dir_idx].file_count = kept;
+}
+
+fn compact_dir(dirs: &mut [DirNode], start: usize, compact: bool) -> usize {
+    if !compact || dirs[start].file_count != 0 || dirs[start].dir_count != 1 {
+        return start;
+    }
+    // Measure the compacted chain first so `name` reallocates at most once with exact capacity.
+    let mut extra = 0usize;
+    let mut cur = start;
+    while dirs[cur].file_count == 0 && dirs[cur].dir_count == 1 && dirs[cur].first_dir != NONE {
+        let next = dirs[cur].first_dir;
+        extra += 1 + dirs[next].name.len();
+        cur = next;
+    }
+    let terminal = cur;
+    if terminal == start {
+        return start;
+    }
+    let mut name = std::mem::take(&mut dirs[start].name);
+    name.reserve_exact(extra);
+    cur = start;
+    while cur != terminal {
+        let next = dirs[cur].first_dir;
+        name.push('/');
+        name.push_str(&dirs[next].name);
+        cur = next;
+    }
+    dirs[terminal].name = name;
+    terminal
+}
+
+fn child_sort_key<'a, D>(child: Child, dirs: &'a [DirNode], files: &'a [FileEntry<D>]) -> (&'a str, u8, usize) {
+    match child {
+        Child::Dir(idx) => (dirs[idx].name.as_str(), 0, idx),
+        Child::File(idx) => (files[idx].name.as_str(), 1, idx),
+    }
+}
+
+fn collect_and_sort_dirs(dirs: &mut [DirNode], first: usize, count: usize, compact: bool, buf: &mut Vec<usize>) {
+    buf.clear();
+    buf.reserve(count);
+    let mut child = first;
+    while child != NONE {
+        let next = dirs[child].next_sibling;
+        let terminal = compact_dir(dirs, child, compact);
+        buf.push(terminal);
+        child = next;
+    }
+    if buf.len() > 1 {
+        buf.sort_unstable_by(|&a, &b| natural_cmp(&dirs[a].name, &dirs[b].name).then_with(|| a.cmp(&b)));
+    }
+}
+
+fn collect_and_sort_files<D>(files: &[FileEntry<D>], first: usize, count: usize, buf: &mut Vec<usize>) {
+    buf.clear();
+    buf.reserve(count);
+    let mut file = first;
+    while file != NONE {
+        buf.push(file);
+        file = files[file].next;
+    }
+    if buf.len() > 1 {
+        buf.sort_unstable_by(|&a, &b| natural_cmp(&files[a].name, &files[b].name).then_with(|| a.cmp(&b)));
+        // `file` indices grow in insertion order, so keeping the first element preserves first-wins.
+        buf.dedup_by(|later, first| files[*later].name == files[*first].name);
+    }
+}
+
+fn emit_file<D>(
+    files: &mut [FileEntry<D>],
+    file_idx: usize,
+    model: &mut TreeModel<FileNode<D>>,
+    path_buf: &mut String,
+) {
+    let Some(data) = files[file_idx].data.take() else {
+        return;
+    };
+    let name = std::mem::take(&mut files[file_idx].name);
+    let prefix_len = path_buf.len();
+    if prefix_len == 0 {
+        let id = name.clone();
+        let path = name.clone();
+        model.insert(None, id, FileNode { name, path, dir: false, data: Some(data) });
+        return;
+    }
+    path_buf.push('/');
+    path_buf.push_str(&name);
+    let id = path_buf.clone();
+    let path = path_buf.clone();
+    model.insert(Some(&path_buf[..prefix_len]), id, FileNode { name, path, dir: false, data: Some(data) });
+    path_buf.truncate(prefix_len);
+}
+
+fn emit_empty_dir<D>(name: String, model: &mut TreeModel<FileNode<D>>, path_buf: &mut String) {
+    let prefix_len = path_buf.len();
+    if prefix_len == 0 {
+        let id = name.clone();
+        let path = name.clone();
+        model.insert_branch(None, id, FileNode { name, path, dir: true, data: None });
+        return;
+    }
+    path_buf.push('/');
+    path_buf.push_str(&name);
+    let id = path_buf.clone();
+    let path = path_buf.clone();
+    model.insert_branch(Some(&path_buf[..prefix_len]), id, FileNode { name, path, dir: true, data: None });
+    path_buf.truncate(prefix_len);
+}
+
+#[cfg(test)]
+#[path = "file_tree_tests.rs"]
+mod tests;
