@@ -28,11 +28,16 @@ const GRID_IDEMPOTENT_SCALE_Q_MAX: f32 = 1.0e30;
     }
     let q = snap_scale.q();
     let can_skip = skip_snapped_grid && q > 0.0 && q <= GRID_IDEMPOTENT_SCALE_Q_MAX;
-    let r_exact: [f32; 4] = core::array::from_fn(|k| {
+    let edge = |k: usize| {
         let v = rect_pt[k];
-        let g = if can_skip && v.to_bits() == snapped_edges[k].to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT { v } else { snap_scale.grid(v) };
+        let g = if can_skip && v.to_bits() == snapped_edges[k].to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT {
+            v
+        } else {
+            snap_scale.grid(v)
+        };
         g * s
-    });
+    };
+    let r_exact: [f32; 4] = [edge(0), edge(1), edge(2), edge(3)];
     (rect_pt, [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])])
 }
 

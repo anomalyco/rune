@@ -72,7 +72,10 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty();
-    let released_prior = released_text.as_deref_mut().and_then(|m| m.remove(&i));
+    let released_prior = released_text
+        .as_deref_mut()
+        .filter(|m| !m.is_empty())
+        .and_then(|m| m.remove(&i));
     let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]], released: Option<&mut text_layout::ReleasedTextMap>| {
         if let Some(released) = released {
             inline::place_inline_children_recording(taffy, text, nodes, tables, overrides, origins, i, scale, released);

@@ -174,6 +174,7 @@ impl EagerCullViewport {
 #[doc(hidden)] pub struct EagerScrollCullState {
     #[doc(hidden)] pub viewports: Vec<EagerCullViewport>,
     #[doc(hidden)] pub release_gen: u64,
+    mutation_gen: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub disable_for_test: bool,
 }
@@ -182,6 +183,18 @@ impl EagerScrollCullState {
     #[inline]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.viewports.is_empty()
+    }
+
+    /// Monotonic generation bumped on every mutation to active cull entries, row defer flags,
+    /// or materialized row geometry.
+    #[inline]
+    #[doc(hidden)] pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     #[inline]
@@ -203,11 +216,17 @@ impl EagerScrollCullState {
 
     #[inline]
     #[doc(hidden)] pub fn viewports_mut(&mut self) -> &mut [EagerCullViewport] {
+        if !self.viewports.is_empty() {
+            self.bump_mutation_gen();
+        }
         &mut self.viewports
     }
 
     #[inline]
     #[doc(hidden)] pub fn set(&mut self, viewports: Vec<EagerCullViewport>) {
+        if !self.viewports.is_empty() || !viewports.is_empty() {
+            self.bump_mutation_gen();
+        }
         self.viewports = viewports;
     }
 
@@ -254,11 +273,14 @@ impl EagerScrollCullState {
         nodes: &[Node],
         present_len: usize,
     ) {
+        let mut changed = false;
         self.viewports.retain_mut(|v| {
             let Some(&vp_idx) = node_index.get(&v.vp_id).filter(|&&i| i < present_len) else {
+                changed = true;
                 return false;
             };
             let Some(&list_idx) = node_index.get(&v.list_id).filter(|&&i| i < present_len) else {
+                changed = true;
                 return false;
             };
             if v.cache.nodes_len != present_len
@@ -268,10 +290,13 @@ impl EagerScrollCullState {
                 || v.cache.has_nested_virtual
                 || nodes.get(list_idx).is_none_or(|n| n.parent() != v.cache.list_parent)
             {
-                v.cache.indices_fresh = false;
+                changed |= std::mem::take(&mut v.cache.indices_fresh);
             }
             true
         });
+        if changed {
+            self.bump_mutation_gen();
+        }
     }
 }
 
