@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use rune::Icon;
+use rune_headless::tree::TreeState;
 
 use super::TreeModel;
 
@@ -32,12 +33,17 @@ impl<D> FileNode<D> {
         &self.name
     }
     /// The folder or file icon for this node ([`file_icon`]).
+    #[inline]
     pub fn icon(&self, open: bool) -> &'static Icon {
-        if self.dir {
-            if open { &crate::glyphs::FOLDER_OPEN } else { &crate::glyphs::FOLDER }
-        } else {
-            file_icon(&self.name)
-        }
+        node_icon(self.dir, open, &self.name)
+    }
+}
+
+fn node_icon(dir: bool, open: bool, name: &str) -> &'static Icon {
+    if dir {
+        if open { &crate::glyphs::FOLDER_OPEN } else { &crate::glyphs::FOLDER }
+    } else {
+        file_icon(name)
     }
 }
 
@@ -109,17 +115,24 @@ impl FileTree {
         self.push_dir_str(path.as_ref());
         self
     }
+    #[inline(never)]
     fn push_dir_str(&mut self, path: &str) {
         self.dirs.push(path.to_owned());
     }
     /// Ensures every folder in `paths` exists in the built tree even when empty.
+    #[inline]
     pub fn dirs<P: AsRef<str>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
-        self.dirs.extend(paths.into_iter().map(|p| p.as_ref().to_owned()));
+        let iter = paths.into_iter();
+        speculative_reserve(&mut self.dirs, iter.size_hint().0);
+        for path in iter {
+            self.push_dir_str(path.as_ref());
+        }
         self
     }
 
     /// Builds a file tree from `(path, data)` file entries plus any folders registered with
     /// [`Self::dir`] / [`Self::dirs`].
+    #[inline]
     pub fn build<P: AsRef<str>, D>(self, files: impl IntoIterator<Item = (P, D)>) -> TreeModel<FileNode<D>> {
         self.build_entries(files.into_iter().map(|(p, d)| (p, Some(d))))
     }
@@ -131,30 +144,35 @@ impl FileTree {
     /// Empty or slash-only paths are ignored, repeated `/` segments are collapsed, duplicate
     /// folders are deduplicated, and when a file and a folder share the same path the folder
     /// branch is preserved cleanly.
+    #[inline]
     pub fn build_entries<P: AsRef<str>, D>(
         self,
         entries: impl IntoIterator<Item = (P, Option<D>)>,
     ) -> TreeModel<FileNode<D>> {
         let iter = entries.into_iter();
-        let mut trie = FileTrie::with_capacity(self.dirs.len(), iter.size_hint().0);
-        for dir_path in &self.dirs {
-            trie.dirs.ensure_dir_path(dir_path);
-        }
+        let mut trie = FileTrie::from_dirs(&self.dirs, iter.size_hint().0);
+        let mut file_data = Vec::new();
         for (path, data) in iter {
             match data {
-                None => {
-                    trie.file_hint = trie.file_hint.saturating_sub(1);
-                    trie.dirs.ensure_dir_path(path.as_ref());
+                None => trie.ensure_dir_entry(path.as_ref()),
+                Some(data) => {
+                    if let Some(hint) = trie.insert_file_path(path.as_ref()) {
+                        if hint > 0 {
+                            speculative_reserve(&mut file_data, hint);
+                        }
+                        file_data.push(Some(data));
+                    }
                 }
-                Some(data) => trie.insert_file_path(path.as_ref(), data),
             }
         }
-        let key = self.key.unwrap_or_else(|| "files".to_owned());
-        trie.finish(self.compact, self.dirs_first, key)
+        let mut sink = ModelSink { file_data, nodes: Vec::new() };
+        let meta = trie.finish(self.compact, self.dirs_first, self.key, &mut sink);
+        TreeModel { meta, data: sink.nodes }
     }
 
     /// Convenience builder over `(path, is_dir)` pairs (`true` for a folder, `false` for a file)
     /// when file rows carry no extra payload data.
+    #[inline]
     pub fn build_paths<P: AsRef<str>>(
         self,
         entries: impl IntoIterator<Item = (P, bool)>,
@@ -206,10 +224,43 @@ impl DirNode {
     }
 }
 
-struct FileEntry<D> {
+/// Non-generic file metadata stored parallel to `ModelSink::file_data` (`Vec<Option<D>>`).
+struct FileMeta {
     name: String,
-    data: Option<D>,
     next: usize,
+}
+
+trait TrieSink {
+    fn prune(&mut self, file_idx: usize);
+    fn emit(&mut self, meta: &mut TreeState, parent: Option<&str>, name: String, path: String, file_idx: Option<usize>);
+}
+
+const _: Option<&dyn TrieSink> = None;
+
+struct ModelSink<D> {
+    file_data: Vec<Option<D>>,
+    nodes: Vec<FileNode<D>>,
+}
+
+impl<D> TrieSink for ModelSink<D> {
+    fn prune(&mut self, file_idx: usize) {
+        self.file_data[file_idx] = None;
+    }
+
+    fn emit(&mut self, meta: &mut TreeState, parent: Option<&str>, name: String, path: String, file_idx: Option<usize>) {
+        let (dir, data) = match file_idx {
+            Some(idx) => {
+                let Some(d) = self.file_data[idx].take() else {
+                    return;
+                };
+                (false, Some(d))
+            }
+            None => (true, None),
+        };
+        if meta.insert(parent, path.clone(), dir) {
+            self.nodes.push(FileNode { name, path, dir, data });
+        }
+    }
 }
 
 /// Non-generic flat directory trie arena backed by intrusive sibling lists and lazy per-directory
@@ -301,6 +352,7 @@ impl DirArena {
     }
 }
 
+#[inline]
 fn speculative_reserve<T>(buf: &mut Vec<T>, hint: usize) {
     let elem = std::mem::size_of::<T>().max(1);
     let cap = hint.min(MAX_PREALLOC).min(MAX_PREALLOC_BYTES / elem);
@@ -309,25 +361,39 @@ fn speculative_reserve<T>(buf: &mut Vec<T>, hint: usize) {
     }
 }
 
-struct FileTrie<D> {
+struct FileTrie {
     dirs: DirArena,
-    files: Vec<FileEntry<D>>,
+    files: Vec<FileMeta>,
     /// Remaining speculative file count; reserved lazily on the first non-empty file entry.
     file_hint: usize,
 }
 
-impl<D> FileTrie<D> {
-    fn with_capacity(dir_hint: usize, file_hint: usize) -> Self {
-        Self { dirs: DirArena::with_capacity(dir_hint), files: Vec::new(), file_hint }
+impl FileTrie {
+    #[inline(never)]
+    fn from_dirs(dirs: &[String], file_hint: usize) -> Self {
+        let mut trie = Self { dirs: DirArena::with_capacity(dirs.len()), files: Vec::new(), file_hint };
+        for dir_path in dirs {
+            trie.dirs.ensure_dir_path(dir_path);
+        }
+        trie
     }
 
-    fn insert_file_path(&mut self, path: &str, data: D) {
+    #[inline(never)]
+    fn ensure_dir_entry(&mut self, path: &str) {
+        self.file_hint = self.file_hint.saturating_sub(1);
+        self.dirs.ensure_dir_path(path);
+    }
+
+    /// Inserts a non-empty file path and returns the speculative reserve hint on the first
+    /// inserted file (`Some(0)` thereafter), or `None` when `path` is empty or slash-only.
+    #[inline(never)]
+    fn insert_file_path(&mut self, path: &str) -> Option<usize> {
         let trimmed = path.trim_matches('/');
         if trimmed.is_empty() {
-            return;
+            return None;
         }
-        if self.file_hint > 0 {
-            let hint = std::mem::take(&mut self.file_hint);
+        let hint = std::mem::take(&mut self.file_hint);
+        if hint > 0 {
             speculative_reserve(&mut self.files, hint);
         }
         let (dir_idx, file_name) = match trimmed.rsplit_once('/') {
@@ -335,7 +401,7 @@ impl<D> FileTrie<D> {
             None => (0, trimmed),
         };
         let idx = self.files.len();
-        self.files.push(FileEntry { name: file_name.to_owned(), data: Some(data), next: NONE });
+        self.files.push(FileMeta { name: file_name.to_owned(), next: NONE });
         let dir = &mut self.dirs.nodes[dir_idx];
         let last = dir.last_file;
         if last == NONE {
@@ -345,19 +411,28 @@ impl<D> FileTrie<D> {
         }
         dir.last_file = idx;
         dir.file_count += 1;
+        Some(hint)
     }
 
-    fn finish(mut self, compact: bool, dirs_first: bool, key: String) -> TreeModel<FileNode<D>> {
-        let mut model = TreeModel::new().key(key);
+    #[inline(never)]
+    fn finish(
+        mut self,
+        compact: bool,
+        dirs_first: bool,
+        key: Option<String>,
+        sink: &mut dyn TrieSink,
+    ) -> TreeState {
+        let mut meta = TreeState::new();
+        meta.set_key(key.unwrap_or_else(|| "files".to_owned()));
         if self.dirs.nodes[0].dir_count == 0 && self.dirs.nodes[0].file_count == 0 {
-            return model;
+            return meta;
         }
         self.dirs.last_dir_raw = String::new();
         // Drop any file colliding with a sibling directory name before compacting merges
         // single-child folders into `a/b`, reusing any existing SipHash `dir_index` and moving
         // indexed child names back onto `DirNode::name` (parent indices are always `< child`).
         for dir_idx in 0..self.dirs.nodes.len() {
-            prune_dir_files(&mut self.dirs.nodes, &self.dirs.indices, &mut self.files, dir_idx);
+            prune_dir_files(&mut self.dirs.nodes, &self.dirs.indices, &mut self.files, dir_idx, sink);
             let slot = self.dirs.nodes[dir_idx].index_slot;
             if slot != NONE {
                 for (name, child_idx) in std::mem::take(&mut self.dirs.indices[slot]) {
@@ -377,42 +452,43 @@ impl<D> FileTrie<D> {
             file_buf: Vec::new(),
             mixed_buf: Vec::new(),
         };
-        scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, 0, None, &mut model);
+        scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, 0, None, &mut meta, sink);
         while let Some(item) = scratch.work.pop() {
             match item {
                 EmitWork::Truncate(len) => scratch.path_buf.truncate(len),
                 EmitWork::File(file_idx) => {
-                    emit_file(&mut self.files, file_idx, &mut model, &mut scratch.path_buf);
+                    emit_file(&mut self.files, file_idx, &mut meta, &mut scratch.path_buf, sink);
                 }
                 EmitWork::Dir(dir_idx) => {
                     let prefix_len = scratch.path_buf.len();
                     let name = std::mem::take(&mut self.dirs.nodes[dir_idx].name);
                     let has_children = self.dirs.nodes[dir_idx].dir_count > 0 || self.dirs.nodes[dir_idx].file_count > 0;
                     if !has_children {
-                        emit_empty_dir(name, &mut model, &mut scratch.path_buf);
+                        emit_entry(name, None, &mut meta, &mut scratch.path_buf, sink);
                         continue;
                     }
                     if prefix_len == 0 {
                         scratch.path_buf.push_str(&name);
-                        let id = name.clone();
                         let path = name.clone();
-                        model.insert_branch(None, id, FileNode { name, path, dir: true, data: None });
+                        sink.emit(&mut meta, None, name, path, None);
                     } else {
                         scratch.path_buf.push('/');
                         scratch.path_buf.push_str(&name);
-                        let id = scratch.path_buf.clone();
                         let path = scratch.path_buf.clone();
-                        model.insert_branch(
-                            Some(&scratch.path_buf[..prefix_len]),
-                            id,
-                            FileNode { name, path, dir: true, data: None },
-                        );
+                        sink.emit(&mut meta, Some(&scratch.path_buf[..prefix_len]), name, path, None);
                     }
-                    scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, dir_idx, Some(prefix_len), &mut model);
+                    scratch.schedule_children(
+                        &mut self.dirs.nodes,
+                        &mut self.files,
+                        dir_idx,
+                        Some(prefix_len),
+                        &mut meta,
+                        sink,
+                    );
                 }
             }
         }
-        model
+        meta
     }
 }
 
@@ -440,13 +516,15 @@ struct EmitScratch {
 }
 
 impl EmitScratch {
-    fn schedule_children<D>(
+    #[inline(never)]
+    fn schedule_children(
         &mut self,
         dirs: &mut [DirNode],
-        files: &mut [FileEntry<D>],
+        files: &mut [FileMeta],
         dir_idx: usize,
         truncate_to: Option<usize>,
-        model: &mut TreeModel<FileNode<D>>,
+        meta: &mut TreeState,
+        sink: &mut dyn TrieSink,
     ) {
         let dir_count = dirs[dir_idx].dir_count;
         let file_count = dirs[dir_idx].file_count;
@@ -456,12 +534,12 @@ impl EmitScratch {
             if file_count == 1 {
                 let file_idx = dirs[dir_idx].first_file;
                 if file_idx != NONE {
-                    emit_file(files, file_idx, model, &mut self.path_buf);
+                    emit_file(files, file_idx, meta, &mut self.path_buf, sink);
                 }
             } else if file_count > 1 {
                 collect_and_sort_files(files, dirs[dir_idx].first_file, file_count, &mut self.file_buf);
                 for &file_idx in &self.file_buf {
-                    emit_file(files, file_idx, model, &mut self.path_buf);
+                    emit_file(files, file_idx, meta, &mut self.path_buf, sink);
                 }
             }
             if let Some(len) = truncate_to {
@@ -514,7 +592,7 @@ impl EmitScratch {
             file = files[file].next;
         }
         let dirs_ref: &[DirNode] = dirs;
-        let files_ref: &[FileEntry<D>] = files;
+        let files_ref: &[FileMeta] = files;
         self.mixed_buf.sort_unstable_by(|a, b| {
             let (na, ka, ia) = child_sort_key(*a, dirs_ref, files_ref);
             let (nb, kb, ib) = child_sort_key(*b, dirs_ref, files_ref);
@@ -533,11 +611,12 @@ impl EmitScratch {
     }
 }
 
-fn prune_dir_files<D>(
+fn prune_dir_files(
     dirs: &mut [DirNode],
     indices: &[HashMap<String, usize>],
-    files: &mut [FileEntry<D>],
+    files: &mut [FileMeta],
     dir_idx: usize,
+    sink: &mut dyn TrieSink,
 ) {
     if dirs[dir_idx].dir_count == 0 || dirs[dir_idx].file_count == 0 {
         return;
@@ -567,7 +646,7 @@ fn prune_dir_files<D>(
             }
         };
         if collides {
-            files[cur].data = None;
+            sink.prune(cur);
         } else {
             if prev == NONE {
                 new_first = cur;
@@ -616,7 +695,7 @@ fn compact_dir(dirs: &mut [DirNode], start: usize, compact: bool) -> usize {
     terminal
 }
 
-fn child_sort_key<'a, D>(child: Child, dirs: &'a [DirNode], files: &'a [FileEntry<D>]) -> (&'a str, u8, usize) {
+fn child_sort_key<'a>(child: Child, dirs: &'a [DirNode], files: &'a [FileMeta]) -> (&'a str, u8, usize) {
     match child {
         Child::Dir(idx) => (dirs[idx].name.as_str(), 0, idx),
         Child::File(idx) => (files[idx].name.as_str(), 1, idx),
@@ -638,7 +717,7 @@ fn collect_and_sort_dirs(dirs: &mut [DirNode], first: usize, count: usize, compa
     }
 }
 
-fn collect_and_sort_files<D>(files: &[FileEntry<D>], first: usize, count: usize, buf: &mut Vec<usize>) {
+fn collect_and_sort_files(files: &[FileMeta], first: usize, count: usize, buf: &mut Vec<usize>) {
     buf.clear();
     buf.reserve(count);
     let mut file = first;
@@ -653,44 +732,34 @@ fn collect_and_sort_files<D>(files: &[FileEntry<D>], first: usize, count: usize,
     }
 }
 
-fn emit_file<D>(
-    files: &mut [FileEntry<D>],
+fn emit_file(
+    files: &mut [FileMeta],
     file_idx: usize,
-    model: &mut TreeModel<FileNode<D>>,
+    meta: &mut TreeState,
     path_buf: &mut String,
+    sink: &mut dyn TrieSink,
 ) {
-    let Some(data) = files[file_idx].data.take() else {
-        return;
-    };
     let name = std::mem::take(&mut files[file_idx].name);
-    let prefix_len = path_buf.len();
-    if prefix_len == 0 {
-        let id = name.clone();
-        let path = name.clone();
-        model.insert(None, id, FileNode { name, path, dir: false, data: Some(data) });
-        return;
-    }
-    path_buf.push('/');
-    path_buf.push_str(&name);
-    let id = path_buf.clone();
-    let path = path_buf.clone();
-    model.insert(Some(&path_buf[..prefix_len]), id, FileNode { name, path, dir: false, data: Some(data) });
-    path_buf.truncate(prefix_len);
+    emit_entry(name, Some(file_idx), meta, path_buf, sink);
 }
 
-fn emit_empty_dir<D>(name: String, model: &mut TreeModel<FileNode<D>>, path_buf: &mut String) {
+fn emit_entry(
+    name: String,
+    file_idx: Option<usize>,
+    meta: &mut TreeState,
+    path_buf: &mut String,
+    sink: &mut dyn TrieSink,
+) {
     let prefix_len = path_buf.len();
     if prefix_len == 0 {
-        let id = name.clone();
         let path = name.clone();
-        model.insert_branch(None, id, FileNode { name, path, dir: true, data: None });
+        sink.emit(meta, None, name, path, file_idx);
         return;
     }
     path_buf.push('/');
     path_buf.push_str(&name);
-    let id = path_buf.clone();
     let path = path_buf.clone();
-    model.insert_branch(Some(&path_buf[..prefix_len]), id, FileNode { name, path, dir: true, data: None });
+    sink.emit(meta, Some(&path_buf[..prefix_len]), name, path, file_idx);
     path_buf.truncate(prefix_len);
 }
 
