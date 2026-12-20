@@ -42,18 +42,30 @@ impl<'a> ScratchWriter<'a> {
 
 impl Write for ScratchWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.write_all(data)?;
+        if data.len() >= self.buf.len() {
+            if self.len > 0 {
+                self.flush_buf()?;
+            }
+            return self.inner.write(data);
+        }
+        if data.len() > self.buf.len() - self.len {
+            self.flush_buf()?;
+        }
+        let end = self.len + data.len();
+        self.buf[self.len..end].copy_from_slice(data);
+        self.len = end;
         Ok(data.len())
     }
 
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        if data.len() > self.buf.len() - self.len {
+        if data.len() >= self.buf.len() {
             if self.len > 0 {
                 self.flush_buf()?;
             }
-            if data.len() >= self.buf.len() {
-                return self.inner.write_all(data);
-            }
+            return self.inner.write_all(data);
+        }
+        if data.len() > self.buf.len() - self.len {
+            self.flush_buf()?;
         }
         let end = self.len + data.len();
         self.buf[self.len..end].copy_from_slice(data);
