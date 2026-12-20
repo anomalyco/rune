@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{
-    Anim, BoolHandler, Color, Drag, DragHandler, El, GrowthSpec, KeyEvent, KeyHandler, PointerEvent, PointerHandler,
+    Anim, BoolHandler, Color, Drag, DragHandler, El, GrowthSpec, KeyEvent, KeyHandler, LayoutHandler, PointerEvent, PointerHandler,
     PointerPress, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col,
 };
 use rune_core::SmallVec;
@@ -106,48 +106,39 @@ pub(super) struct TableHandlers<S> {
     on_reorder: Option<ReorderFn<S>>,
 }
 
-impl<S: 'static> TableBind for TableHandlers<S> {
-    fn can_mutate_state(&self) -> bool {
-        self.get_mut.is_some()
+impl<S: 'static> TableHandlers<S> {
+    #[track_caller]
+    fn bind_layout(&self, el: El, kind: TableLayoutBind) -> El {
+        let Some(get_mut) = self.get_mut.clone() else { return el };
+        el.on_layout_handler(LayoutHandler::from_erased(move |s: StateAccess<'_>, r, tx| {
+            if let Some(st) = get_mut(s.downcast::<S>()) {
+                apply_table_layout(st, r, &kind, tx);
+            }
+        }))
     }
+}
+
+impl<S: 'static> TableBind for TableHandlers<S> {
+    fn can_mutate_state(&self) -> bool { self.get_mut.is_some() }
 
     fn bind_header_row_layout(&self, header: El) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return header;
-        };
-        header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            if let Some(st) = get_mut(s) {
-                st.report_header_width(r[2], tx);
-            }
-        })
+        self.bind_layout(header, TableLayoutBind::HeaderRow)
     }
 
     fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return cell;
-        };
-        cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            if let Some(st) = get_mut(s) {
-                st.report_column_width(&columns[idx].id, r[2], live_only, tx);
-            }
-        })
+        self.bind_layout(cell, TableLayoutBind::Header { columns, idx, live_only })
     }
 
     fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return cell;
-        };
+        let Some(get_mut) = self.get_mut.clone() else { return cell };
         let on_sort = self.on_sort.clone();
-        cell.on_press(move |s: &mut S, tx: &mut Tx| {
+        cell.on_press(TxHandler::from_erased(move |s: StateAccess<'_>, tx: &mut Tx| {
+            let s = s.downcast::<S>();
             let id = &columns[idx].id;
-            let Some(st) = get_mut(s) else {
-                return;
-            };
+            let Some(st) = get_mut(s) else { return };
             let dir = st.sort_click(id);
-            if let Some(f) = &on_sort {
-                f(s, id, dir, tx);
-            }
-        })
+            if let Some(f) = &on_sort { f(s, id, dir, tx); }
+        }))
     }
 
     fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El {
@@ -191,23 +182,20 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         fit: FitTarget,
         keyboard_resize: bool,
     ) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return handle;
-        };
+        let Some(get_mut) = self.get_mut.clone() else { return handle };
         let cols = Rc::clone(&columns);
-        let run_fit: Rc<dyn Fn(&mut S, &mut Tx)> = if self.needs_fit_measure()
-            && let Some(fit_dc) = FitDoubleClick::from_handlers(self)
-        {
-            Rc::new(move |s: &mut S, tx: &mut Tx| fit_dc.clone().run(s, cols[left_idx].clone(), fit.clone(), tx))
+        let mode = if self.needs_fit_measure() && let Some(fit_dc) = FitDoubleClick::from_handlers(self) {
+            ResizeFit::Measure(fit_dc, fit)
         } else if let Some(on_fit) = self.on_column_fit.clone() {
-            let gm = get_mut.clone();
-            Rc::new(move |s: &mut S, tx: &mut Tx| {
-                if gm(s).is_some() { on_fit(s, &cols[left_idx].id, tx); }
-            })
+            ResizeFit::Callback(get_mut.clone(), on_fit)
         } else {
-            let gm = get_mut.clone();
-            Rc::new(move |s: &mut S, _: &mut Tx| reset_divider_at(&cols, left_idx, right_idx, gm(s)))
+            ResizeFit::Reset(get_mut.clone(), right_idx)
         };
+        let run_fit: Rc<dyn Fn(&mut S, &mut Tx)> = Rc::new(move |s: &mut S, tx: &mut Tx| match &mode {
+            ResizeFit::Measure(dc, target) => dc.clone().run(s, cols[left_idx].clone(), target.clone(), tx),
+            ResizeFit::Callback(gm, on_fit) => if gm(s).is_some() { on_fit(s, &cols[left_idx].id, tx); },
+            ResizeFit::Reset(gm, ri) => reset_divider_at(&cols, left_idx, *ri, gm(s)),
+        });
         super::resize::bind_resize_handle(
             handle, columns, left_idx, right_idx, keyboard_resize, get_mut, self.on_column_resize_end.clone(), run_fit,
         )
@@ -225,27 +213,13 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     }
 
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return viewport;
-        };
         // Inside a scrolling page this reports every frame of the scroll; only a new height
         // changes what the view reads.
-        viewport.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            if let Some(st) = get_mut(s) {
-                st.update_viewport(r[0], r[2], (r[3] - header_inset).max(0.0), row_height, tx);
-            }
-        })
+        self.bind_layout(viewport, TableLayoutBind::Viewport { header_inset, row_height })
     }
 
     fn bind_content_layout(&self, content: El, band: BandParams) -> El {
-        let Some(get_mut) = self.get_mut.clone() else {
-            return content;
-        };
-        content.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            if let Some(st) = get_mut(s) {
-                st.update_scroll_x(r[0], band, tx);
-            }
-        })
+        self.bind_layout(content, TableLayoutBind::Content { band })
     }
 
     fn bind_root_key(&self, root: El, table_key: String, wide_scroll: Option<(String, f32)>) -> El {
@@ -261,6 +235,31 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         let ops: Rc<dyn RootKeyOps> = Rc::new(TypedRootKey { get, get_mut, len, row_id, on_select, on_open, tree_ctx });
         bind_root_key_inner(root, table_key, wide_scroll, ops)
     }
+}
+
+enum TableLayoutBind {
+    HeaderRow,
+    Header { columns: Rc<[TableColumn]>, idx: usize, live_only: bool },
+    Viewport { header_inset: f32, row_height: f32 },
+    Content { band: BandParams },
+}
+
+#[inline(never)]
+fn apply_table_layout(st: &mut TableState, r: [f32; 4], kind: &TableLayoutBind, tx: &mut Tx) {
+    match kind {
+        TableLayoutBind::HeaderRow => st.report_header_width(r[2], tx),
+        TableLayoutBind::Header { columns, idx, live_only } => st.report_column_width(&columns[*idx].id, r[2], *live_only, tx),
+        TableLayoutBind::Viewport { header_inset, row_height } => {
+            st.update_viewport(r[0], r[2], (r[3] - *header_inset).max(0.0), *row_height, tx);
+        }
+        TableLayoutBind::Content { band } => st.update_scroll_x(r[0], *band, tx),
+    }
+}
+
+enum ResizeFit<S> {
+    Measure(FitDoubleClick<S>, FitTarget),
+    Callback(GetMutFn<S>, RowActFn<S>),
+    Reset(GetMutFn<S>, Option<usize>),
 }
 
 trait ReorderOps: 'static {
