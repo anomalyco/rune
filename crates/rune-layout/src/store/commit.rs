@@ -6,8 +6,8 @@ use crate::style::LayoutStyle;
 use crate::types::Display;
 
 use super::slot::{
-    ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT,
-    OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
+    ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT,
+    HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
 };
 use super::{
     CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
@@ -413,6 +413,7 @@ impl LayoutStore {
         let ancestors_stale = self.meta[idx].has_ancestors_stale();
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
         let was_oof_only = self.meta[idx].is_oof_only_dirty();
+        let was_hidden_cleared = self.meta[idx].is_hidden_cleared();
         let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
         let track_grids = !self.uniform_grids.is_empty();
 
@@ -514,6 +515,16 @@ impl LayoutStore {
             }
         };
 
+        let now_hidden_cleared = matches!(mode, ReconcileMode::Live { .. })
+            && was_hidden_cleared
+            && !dirty
+            && !was_parked
+            && !was_staged
+            && self.styles[idx].is_hidden();
+        if was_hidden_cleared && !now_hidden_cleared {
+            debug_assert!(self.hidden_cleared_count > 0);
+            self.hidden_cleared_count = self.hidden_cleared_count.saturating_sub(1);
+        }
         self.meta[idx] = SlotMeta {
             child_start,
             len_and_flags: child_len
@@ -521,7 +532,8 @@ impl LayoutStore {
                 | if now_mutated { MUTATED_BIT } else { 0 }
                 | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
                 | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
-                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 },
+                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 }
+                | if now_hidden_cleared { HIDDEN_CLEARED_BIT } else { 0 },
         };
         if now_mutated && !was_mutated {
             self.mutated_slots.push(s);
@@ -531,6 +543,9 @@ impl LayoutStore {
         }
         if now_oof_only && !was_oof_only {
             self.oof_only_slots.push(s);
+        }
+        if (kids_changed && child_len > 0) || matches!(mode, ReconcileMode::Parked(_)) {
+            self.clear_hidden_cleared_ancestors(s);
         }
 
         match mode {

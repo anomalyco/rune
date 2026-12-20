@@ -140,6 +140,7 @@ pub struct LayoutStore {
     pub(super) dead_children: usize,
     pub(super) parked_count: usize,
     pub(super) staged_parked_count: usize,
+    pub(super) hidden_cleared_count: usize,
     pub(super) adopted_parked: bool,
     pub(super) partial: PartialCommitLog,
     pub(super) child_scratch: Vec<u32>,
@@ -205,6 +206,7 @@ impl LayoutStore {
             dead_children: 0,
             parked_count: 0,
             staged_parked_count: 0,
+            hidden_cleared_count: 0,
             adopted_parked: false,
             partial: PartialCommitLog::default(),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
@@ -263,6 +265,7 @@ impl LayoutStore {
         self.dead_children = 0;
         self.parked_count = 0;
         self.staged_parked_count = 0;
+        self.hidden_cleared_count = 0;
         self.adopted_parked = false;
         self.partial.clear();
         self.child_scratch.clear();
@@ -450,6 +453,10 @@ impl LayoutStore {
             self.uniform_grids.remove(&(slot_id as u64));
         }
         let m = self.meta[idx];
+        if m.is_hidden_cleared() {
+            debug_assert!(self.hidden_cleared_count > 0);
+            self.hidden_cleared_count = self.hidden_cleared_count.saturating_sub(1);
+        }
         let child_len = m.child_len();
         detach_children(
             &mut self.parents,
@@ -576,6 +583,7 @@ impl LayoutStore {
         measure: MeasureFn<'_>,
         leaf_parent_independent: bool,
     ) {
+        self.clear_hidden_cleared_ancestors(root.0);
         let computed = crate::solver::solve_root(
             self,
             root,
@@ -595,6 +603,7 @@ impl LayoutStore {
         measure: MeasureFn<'_>,
         leaf_parent_independent: bool,
     ) {
+        self.clear_hidden_cleared_ancestors(subroot.0);
         self.overflow_uniform_grids_for_subtree(subroot);
         let orig = self.boxes[subroot.0 as usize];
         let computed = crate::solver::solve_root(
@@ -607,6 +616,9 @@ impl LayoutStore {
         self.scratch.sync_gauge();
         self.boxes[subroot.0 as usize].x = orig.x;
         self.boxes[subroot.0 as usize].y = orig.y;
+        if orig.x.to_bits() != 0 || orig.y.to_bits() != 0 {
+            self.clear_hidden_cleared(subroot.0 as usize);
+        }
         self.last_computed = computed;
         self.total_computed = self.total_computed.saturating_add(computed);
     }

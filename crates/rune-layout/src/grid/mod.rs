@@ -18,7 +18,7 @@ use crate::store::SlotId;
 use crate::types::{
     AlignContent, AlignItemsKeyword, AxisStaticAlign, AxisStaticEdge,
     AxisStaticPosition, Baselines, BoxGenerationMode, DetailedLayoutInfo, Direction,
-    Layout, LayoutInput, LayoutOutput, OofCandidate, OofCandidates,
+    LayoutInput, LayoutOutput, OofCandidate, OofCandidates,
     OofPositioningArea, RequestedAxis, RunMode,
 };
 
@@ -321,7 +321,6 @@ pub(crate) fn step_grid(
                     let child = SlotId(solver.store.curr_children[c_start + order]);
                     let cs = &solver.store.styles[child.0 as usize];
                     if cs.box_generation_mode() == BoxGenerationMode::None {
-                        solver.store.set_box_layout(child.0 as usize, &Layout::with_order(order as u32));
                         clear_hidden_subtree(solver.store, child);
                         continue;
                     }

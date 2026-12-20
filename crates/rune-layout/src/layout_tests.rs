@@ -728,3 +728,58 @@ fn detailed_grid_info_reuses_allocations_and_clears_stale_fields() {
     assert_eq!(upgraded.columns.explicit_tracks, 2);
     assert_eq!(upgraded.items.len(), 1);
 }
+
+#[test]
+fn hidden_cleared_bit_skips_walk_without_allocating_hidden_stack() {
+    let mut st = LayoutStore::new();
+    let leaf = |inp, _ctx: Option<usize>, s: &LayoutStyle| {
+        crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    };
+    let mut gc_s = LayoutStyle::rune_base(FlexDirection::Row);
+    gc_s.set_size(Size::new(length(40.0), length(20.0)));
+    let mut panel_s = LayoutStyle::rune_base(FlexDirection::Row);
+    panel_s.set_size(Size::new(length(100.0), length(60.0)));
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(300.0), length(200.0)));
+
+    st.begin_commit();
+    let m = st.begin_children();
+    let (gc, _) = st.sync_node(3, 2, gc_s, None, false, m, false);
+    let m = st.begin_children();
+    st.push_child(gc);
+    let (panel, _) = st.sync_node(2, 1, panel_s.clone(), None, false, m, true);
+    let m = st.begin_children();
+    st.push_child(panel);
+    let (root, _) = st.sync_node(1, 0, root_s, None, false, m, true);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    let mut hidden_s = panel_s;
+    hidden_s.set_hidden(true);
+    st.set_style_and_mark_ancestors(panel, hidden_s.clone(), [root]);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+    assert!(!st.meta[gc.0 as usize].is_hidden_cleared());
+
+    // Dropping `hidden_stack` proves the repeat relayout exits in O(1) before pushing `panel`.
+    st.scratch.hidden_stack = Vec::new();
+    st.clear_box_written();
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.scratch.hidden_stack.capacity(), 0);
+    assert!(!st.has_any_box_written());
+
+    // Solving a descendant directly invalidates the enclosing `HIDDEN_CLEARED_BIT`.
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+
+    // Root-level `commit_root_layout` writing non-zero inset also clears `HIDDEN_CLEARED_BIT`.
+    hidden_s.set_padding_all(6.0);
+    st.set_style_and_mark_ancestors(panel, hidden_s, [root]);
+    st.compute_layout(panel, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+}

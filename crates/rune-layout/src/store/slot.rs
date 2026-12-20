@@ -35,15 +35,20 @@ pub(super) const MUTATED_BIT: u32 = 1 << 30;
 pub(super) const COMMIT_DIRTY_BIT: u32 = 1 << 29;
 pub(super) const ANCESTORS_STALE_BIT: u32 = 1 << 28;
 pub(super) const OOF_ONLY_DIRTY_BIT: u32 = 1 << 27;
-pub(super) const CHILD_LEN_MASK: u32 =
-    !(HAS_CTX_BIT | MUTATED_BIT | COMMIT_DIRTY_BIT | ANCESTORS_STALE_BIT | OOF_ONLY_DIRTY_BIT);
+pub(super) const HIDDEN_CLEARED_BIT: u32 = 1 << 26;
+pub(super) const CHILD_LEN_MASK: u32 = !(HAS_CTX_BIT
+    | MUTATED_BIT
+    | COMMIT_DIRTY_BIT
+    | ANCESTORS_STALE_BIT
+    | OOF_ONLY_DIRTY_BIT
+    | HIDDEN_CLEARED_BIT);
 
 /// 8-byte hot topology and dirty metadata (8 nodes per 64-byte cache line).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct SlotMeta {
     pub(crate) child_start: u32,
-    /// Bits `0..27`: `child_len`. Bit `27`: `OOF_ONLY_DIRTY`. Bit `28`: `ANCESTORS_STALE`. Bit `29`: `COMMIT_DIRTY`. Bit `30`: `MUTATED`. Bit `31`: `HAS_CTX`.
+    /// Bits `0..26`: `child_len`. Bit `26`: `HIDDEN_CLEARED`. Bit `27`: `OOF_ONLY_DIRTY`. Bit `28`: `ANCESTORS_STALE`. Bit `29`: `COMMIT_DIRTY`. Bit `30`: `MUTATED`. Bit `31`: `HAS_CTX`.
     pub(crate) len_and_flags: u32,
 }
 
@@ -80,6 +85,11 @@ impl SlotMeta {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) const fn is_oof_only_dirty(self) -> bool {
         (self.len_and_flags & OOF_ONLY_DIRTY_BIT) != 0
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) const fn is_hidden_cleared(self) -> bool {
+        (self.len_and_flags & HIDDEN_CLEARED_BIT) != 0
     }
 }
 
