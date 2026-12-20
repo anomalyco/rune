@@ -329,7 +329,7 @@ mod tests {
 
         let populated = text(MIXED)
             .text_help(0..5, "tip")
-            .strike(0..5, None)
+            .strike(0, 5, None)
             .line_layouts(vec![
                 LineLayout { first_line_x: 8.0, wrap_x: 0.0, nowrap: false },
                 LineLayout::default(),
