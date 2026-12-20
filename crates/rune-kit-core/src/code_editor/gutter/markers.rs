@@ -10,6 +10,7 @@ use rune::{
     Color, Cursor, El, IconSource, MotionIntent, Side, Spring, StateAccess, TextStyle, Tx, TxHandler, el, icon,
 };
 
+use super::fills::{StackBuf, StackKey};
 use super::plan::GutterPlan;
 use super::{FOLD_LANE_WIDTH, GUTTER_PAD_X};
 use crate::Kit;
@@ -275,16 +276,75 @@ pub(in crate::code_editor) fn resolve_visible_markers<'a>(
     out
 }
 
+/// Stack-backed marker anchor key with a lossless heap fallback for unusually long user prefixes.
+/// `96` bytes holds every unprefixed key through `u64::MAX` (`<= 60` B) and typical prefixed keys
+/// without heap allocation.
+enum MarkerAnchorKey {
+    Inline(StackBuf<96>),
+    Owned(String),
+}
+
+impl MarkerAnchorKey {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf) => buf.as_str(),
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        match self {
+            Self::Inline(buf) => buf.as_str().to_owned(),
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+fn format_marker_anchor_key(prefix: Option<&str>, first_line: usize, lane: u8, line: usize) -> MarkerAnchorKey {
+    let lane_usize = usize::from(lane);
+    let prefix = prefix.filter(|s| !s.is_empty());
+    let mut buf = StackBuf::<96>::new();
+    let fits = match prefix {
+        Some(p) => {
+            buf.try_push_str("gutter-marker-p")
+                && buf.try_push_usize(p.len())
+                && buf.try_push_str(":")
+                && buf.try_push_str(p)
+                && buf.try_push_str(":l")
+                && buf.try_push_usize(first_line)
+                && buf.try_push_str(":")
+                && buf.try_push_usize(lane_usize)
+                && buf.try_push_str(":")
+                && buf.try_push_usize(line)
+        }
+        None => {
+            buf.try_push_str("gutter-marker-l")
+                && buf.try_push_usize(first_line)
+                && buf.try_push_str(":")
+                && buf.try_push_usize(lane_usize)
+                && buf.try_push_str(":")
+                && buf.try_push_usize(line)
+        }
+    };
+    if fits {
+        return MarkerAnchorKey::Inline(buf);
+    }
+    MarkerAnchorKey::Owned(match prefix {
+        Some(p) => format!("gutter-marker-p{}:{p}:l{first_line}:{lane}:{line}", p.len()),
+        None => format!("gutter-marker-l{first_line}:{lane}:{line}"),
+    })
+}
+
+#[cfg(test)]
 pub(in crate::code_editor) fn marker_anchor_key(
     prefix: Option<&str>,
     first_line: usize,
     lane: u8,
     line: usize,
 ) -> String {
-    match prefix.filter(|s| !s.is_empty()) {
-        Some(p) => format!("gutter-marker-p{}:{p}:l{first_line}:{lane}:{line}", p.len()),
-        None => format!("gutter-marker-l{first_line}:{lane}:{line}"),
-    }
+    format_marker_anchor_key(prefix, first_line, lane, line).into_string()
 }
 
 /// Builds pinned marker buttons (when `on_press` is set) or labeled images (when unset) aligned to
@@ -308,12 +368,15 @@ pub(in crate::code_editor) fn build_marker_controls(
         let m_disabled = disabled || m.disabled;
         let has_handler = on_press.is_some();
         let interactive = !m_disabled && has_handler;
-        let anchor_key = marker_anchor_key(key_prefix, first_line, pm.lane, pm.line);
-        let label = m
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(|| format!("Marker at line {}", pm.line_number), str::to_owned);
+        let anchor_key = format_marker_anchor_key(key_prefix, first_line, pm.lane, pm.line);
+        let fallback_label;
+        let label = match m.label.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(custom) => custom,
+            None => {
+                fallback_label = StackKey::prefixed("Marker at line ", pm.line_number);
+                fallback_label.as_str()
+            }
+        };
         let tint = m.color.unwrap_or_else(|| m.tone.color(k));
         let x = MARKER_EDGE_INSET + (pm.lane as f32) * MARKER_LANE_WIDTH;
         let mut node = el()
@@ -338,7 +401,7 @@ pub(in crate::code_editor) fn build_marker_controls(
         }
         if !m_disabled && let Some(cb) = on_press {
             let cb = cb.clone();
-            let ev = MarkerEvent { id: m.id.clone(), line: pm.line, anchor_key };
+            let ev = MarkerEvent { id: m.id.clone(), line: pm.line, anchor_key: anchor_key.into_string() };
             node =
                 k.focus_ring(node, 2.0, -2.0).press_on_return().cursor(Cursor::Pointer).hover_fill(k.c.hover).on_press(
                     TxHandler::from_erased(move |s, tx| {
@@ -357,4 +420,188 @@ pub(in crate::code_editor) fn build_marker_controls(
         out.push(node);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::{
+        GutterMarker, Kit, MarkerAnchorKey, MarkerEvent, PlacedMarker, build_marker_controls, el, erase_marker_press,
+        format_marker_anchor_key, marker_anchor_key,
+    };
+
+    #[test]
+    fn marker_keys_and_labels_match_formatted_strings_across_boundaries() {
+        let long_prefix = "p".repeat(120);
+        for line in (0..=200usize).chain([1000, usize::MAX]) {
+            for (prefix, first_line, lane, expect_inline) in [
+                (None, 1usize, 0u8, true),
+                (Some(""), 1, 0, true),
+                (Some("ed"), 101, 2, true),
+                (Some("é:l1"), 0, u8::MAX, true),
+                (Some(long_prefix.as_str()), 1, 0, false),
+            ] {
+                let got = format_marker_anchor_key(prefix, first_line, lane, line);
+                let expected = match prefix.filter(|s| !s.is_empty()) {
+                    Some(p) => format!("gutter-marker-p{}:{p}:l{first_line}:{lane}:{line}", p.len()),
+                    None => format!("gutter-marker-l{first_line}:{lane}:{line}"),
+                };
+                assert_eq!(got.as_str(), expected);
+                assert_eq!(marker_anchor_key(prefix, first_line, lane, line), expected);
+                if expect_inline {
+                    assert!(matches!(got, MarkerAnchorKey::Inline(_)), "expected inline for {expected:?}");
+                } else {
+                    assert!(matches!(got, MarkerAnchorKey::Owned(_)), "expected owned fallback for len={}", expected.len());
+                }
+            }
+        }
+        let max_unprefixed = format_marker_anchor_key(None, usize::MAX, u8::MAX, usize::MAX);
+        assert!(matches!(max_unprefixed, MarkerAnchorKey::Inline(_)));
+        assert_eq!(max_unprefixed.as_str(), format!("gutter-marker-l{}:{}:{}", usize::MAX, u8::MAX, usize::MAX));
+
+        let k = Kit::neutral(true);
+        let glyph = k.glyph.triangle_right;
+        let cb = erase_marker_press(|_: &mut (), _, _| {});
+        let lines: Vec<usize> = (0..=200).chain([1000, usize::MAX]).collect();
+        let markers: Vec<GutterMarker> = lines.iter().map(|&n| GutterMarker::new("m", n, glyph)).collect();
+        let placed: Vec<PlacedMarker<'_>> = markers
+            .iter()
+            .zip(&lines)
+            .map(|(marker, &n)| PlacedMarker { marker, line: n, lane: 0, line_number: n, y: 0.0, height: 18.0 })
+            .collect();
+        for (on_press, disabled) in [(None, false), (Some(&cb), false), (Some(&cb), true)] {
+            let nodes = build_marker_controls(&k, &placed, k.ty.mono, 0.0, 1, Some("ed"), on_press, true, disabled);
+            assert_eq!(nodes.len(), lines.len());
+            for (node, &n) in nodes.iter().zip(&lines) {
+                assert_eq!(node.key_ref(), Some(format!("gutter-marker-p2:ed:l1:0:{n}").as_str()));
+                assert_eq!(node.label_ref(), Some(format!("Marker at line {n}").as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn marker_controls_interactive_disabled_and_readonly_events() {
+        let mut rt = Runtime::new(
+            Vec::<MarkerEvent>::new(),
+            |_, _| {
+                let k = Kit::neutral(true);
+                let g = k.glyph.triangle_right;
+                let long_prefix = "p".repeat(120);
+                let cb = erase_marker_press(|s: &mut Vec<MarkerEvent>, ev, _| s.push(ev));
+                let m_int = GutterMarker::new("int-64", 64, g);
+                let m_ws = GutterMarker::new("ws-1000", 1000, g).label("  \t ");
+                let m_dis = GutterMarker::new("dis-65", 65, g).disabled(true);
+                let m_long = GutterMarker::new("long-1", 1, g).label("Keep me").lane(2);
+                let m_ro = GutterMarker::new("ro-0", 0, g);
+                let m_gdis = GutterMarker::new("gdis-2", 2, g);
+                let mut nodes = build_marker_controls(
+                    &k,
+                    &[
+                        PlacedMarker { marker: &m_int, line: 64, lane: 0, line_number: 65, y: 0.0, height: 20.0 },
+                        PlacedMarker { marker: &m_ws, line: 1000, lane: 0, line_number: 1001, y: 20.0, height: 20.0 },
+                        PlacedMarker { marker: &m_dis, line: 65, lane: 0, line_number: 66, y: 40.0, height: 20.0 },
+                    ],
+                    k.ty.mono,
+                    0.0,
+                    1,
+                    Some("ed"),
+                    Some(&cb),
+                    true,
+                    false,
+                );
+                nodes.extend(build_marker_controls(
+                    &k,
+                    &[PlacedMarker { marker: &m_long, line: 1, lane: 2, line_number: 2, y: 60.0, height: 20.0 }],
+                    k.ty.mono,
+                    0.0,
+                    1,
+                    Some(long_prefix.as_str()),
+                    Some(&cb),
+                    true,
+                    false,
+                ));
+                nodes.extend(build_marker_controls(
+                    &k,
+                    &[PlacedMarker { marker: &m_ro, line: 0, lane: 0, line_number: 1, y: 80.0, height: 20.0 }],
+                    k.ty.mono,
+                    0.0,
+                    1,
+                    None,
+                    None,
+                    true,
+                    false,
+                ));
+                nodes.extend(build_marker_controls(
+                    &k,
+                    &[PlacedMarker { marker: &m_gdis, line: 2, lane: 0, line_number: 3, y: 100.0, height: 20.0 }],
+                    k.ty.mono,
+                    0.0,
+                    1,
+                    Some("ed"),
+                    Some(&cb),
+                    true,
+                    true,
+                ));
+                el().size(400.0, 200.0).children(nodes)
+            },
+            (400.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let find = |rt: &Runtime<Vec<MarkerEvent>>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("missing marker {key:?}"))
+        };
+        let click = |rt: &mut Runtime<Vec<MarkerEvent>>, key: &str| {
+            let r = find(rt, key).rect;
+            let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            rt.pointer_move(cx, cy);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_down(cx, cy);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        };
+
+        let long_key = format!("gutter-marker-p120:{}:l1:2:1", "p".repeat(120));
+        for (key, role, label, focusable, disabled) in [
+            ("gutter-marker-p2:ed:l1:0:64", "button", "Marker at line 65", true, false),
+            ("gutter-marker-p2:ed:l1:0:1000", "button", "Marker at line 1001", true, false),
+            ("gutter-marker-p2:ed:l1:0:65", "button", "Marker at line 66", false, true),
+            (long_key.as_str(), "button", "Keep me", true, false),
+            ("gutter-marker-l1:0:0", "image", "Marker at line 1", false, false),
+            ("gutter-marker-p2:ed:l1:0:2", "button", "Marker at line 3", false, true),
+        ] {
+            let info = find(&rt, key);
+            assert_eq!(info.role, role, "key={key}");
+            assert_eq!(info.label.as_deref(), Some(label), "key={key}");
+            assert_eq!(info.focusable, focusable, "key={key}");
+            assert_eq!(info.disabled, disabled, "key={key}");
+        }
+
+        click(&mut rt, "gutter-marker-p2:ed:l1:0:65");
+        click(&mut rt, "gutter-marker-l1:0:0");
+        click(&mut rt, "gutter-marker-p2:ed:l1:0:2");
+        assert!(rt.state.is_empty(), "disabled and read-only markers must not emit MarkerEvent");
+
+        click(&mut rt, "gutter-marker-p2:ed:l1:0:64");
+        click(&mut rt, "gutter-marker-p2:ed:l1:0:1000");
+        click(&mut rt, long_key.as_str());
+        assert_eq!(
+            rt.state,
+            vec![
+                MarkerEvent { id: "int-64".into(), line: 64, anchor_key: "gutter-marker-p2:ed:l1:0:64".into() },
+                MarkerEvent { id: "ws-1000".into(), line: 1000, anchor_key: "gutter-marker-p2:ed:l1:0:1000".into() },
+                MarkerEvent { id: "long-1".into(), line: 1, anchor_key: long_key },
+            ]
+        );
+    }
 }
