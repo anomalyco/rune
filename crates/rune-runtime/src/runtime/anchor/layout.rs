@@ -696,7 +696,7 @@ impl Measurement<'_> {
                 }
             {
                 let k = self.copy_deferred_span_children(
-                    nodes,
+                    taffy, nodes,
                     span,
                     i,
                     reuse_index,

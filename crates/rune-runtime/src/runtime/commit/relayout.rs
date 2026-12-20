@@ -67,6 +67,10 @@ use super::*;
     #[doc(hidden)] pub force_full_remount_solve: bool,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub inject_mid_pass_epoch_bump: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_hits: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub layout_scan_seeds: u64,
 }
 
 impl CommitState {
@@ -379,20 +383,12 @@ impl RuntimeCore {
             let has_secure_nodes = self.tree.has_secure_nodes;
             let (commit, nodes_gen_before, node_count) =
                 (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
-            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
-                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
-            });
-            let (m, text) = self.reused_measurement(app, false);
+            let (prev_scan, has_inputs, no_above_or_span_y) =
+                spans::relayout_scan_and_flags(self, commit, nodes_gen_before, node_count);
+            let (mut m, text) = self.reused_measurement(app, false);
+            m.no_above_or_span_y = no_above_or_span_y;
             let state_unchanged = m.state_unchanged;
-            let relayout_out = m.relayout(
-                text,
-                &prev_above_fit,
-                prev_root_height,
-                committed_text_epoch,
-                has_secure_nodes,
-                prev_scan,
-                tx,
-            );
+            let relayout_out = m.relayout(text, &prev_above_fit, prev_root_height, committed_text_epoch, has_secure_nodes, has_inputs, prev_scan, tx);
             let nodes_gen_after_measure = self.tree.nodes_gen();
             return match relayout_out {
                 Some((measured, scan)) => {

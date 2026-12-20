@@ -6,6 +6,7 @@ use super::{
     clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
     rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, types, zoomed_gap, zoomed_rect,
 };
+use crate::el::Flow;
 use crate::runtime::memo_reuse::ReusedSpan;
 
 /// Reusable scratch buffers for [`Measurement::place_in_place`].
@@ -137,8 +138,10 @@ impl Measurement<'_> {
     /// of nodes covered (including `root_i`) and records clean deferred tails in
     /// `clean_text_spans`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn copy_deferred_span_children(
         &mut self,
+        taffy: &LayoutEngine,
         nodes: &mut [Node],
         span: ReusedSpan,
         root_i: usize,
@@ -149,38 +152,145 @@ impl Measurement<'_> {
         let span_end = span.new_start + span.len;
         debug_assert_eq!(self.next_origins.len(), root_i + 1);
         let old_root = span.old_start + (root_i - span.new_start);
+        let identity_reused =
+            reuse_index && span.same_path && span.moved && span.new_start == span.old_start;
+        let no_overlay_or_span = self.no_above_or_span_y;
+        let root_origin = self.next_origins[root_i];
+        let root_origin_bits = root_origin.map(f32::to_bits);
+        let coalesce_parent = if identity_reused
+            && no_overlay_or_span
+            && self.prev_overrides.is_empty()
+            && span_end <= self.prev_origins.len()
+            && let Some(rp) = nodes[root_i].parent()
+            && rp < span.new_start
+            && nodes[rp].flow() != Flow::Rtl
+            && self.prev_origins[rp].map(f32::to_bits) == self.next_origins[rp].map(f32::to_bits)
+        {
+            Some((rp, self.next_origins[rp]))
+        } else {
+            None
+        };
+        let mut row0_prev_ok = coalesce_parent.is_some();
         let mut k = 1usize;
         while root_i + k < span_end {
-            let (ni, oi) = (root_i + k, old_root + k);
-            let (old, n) = (&self.nodes[oi], &nodes[ni]);
-            let can_copy = n.deferred_offscreen()
-                && n.id != NodeId(0)
-                && n.id == old.id
-                && n.taffy == old.taffy
-                && n.parent().is_some_and(|p| p >= root_i && p < ni)
-                && n.cold
-                    .get()
-                    .and_then(|c| c.rare.get())
-                    .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
-            if !can_copy {
+            let ni = root_i + k;
+            let n = &nodes[ni];
+            if !n.deferred_offscreen() || !n.parent().is_some_and(|p| p >= root_i && p < ni) {
+                break;
+            }
+            if identity_reused {
+                debug_assert!(n.id != NodeId(0) && n.id == self.nodes[ni].id);
+            } else {
+                let old = &self.nodes[old_root + k];
+                if n.id == NodeId(0) || n.id != old.id || n.taffy != old.taffy {
+                    break;
+                }
+            }
+            if no_overlay_or_span {
+                debug_assert!(
+                    n.cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+                );
+            } else if n
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some())
+            {
                 break;
             }
             let id = n.id;
             debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
-            let p = nodes[ni].parent().expect("can_copy requires Some(parent)");
-            let origin = self.next_origins[p];
-            crate::runtime::types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
-            self.next_origins.push(origin);
+            if row0_prev_ok && self.prev_origins[ni].map(f32::to_bits) != root_origin_bits {
+                row0_prev_ok = false;
+            }
+            if nodes[ni].geom_flags != types::NodeGeomFlags::ZERO {
+                types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
+            }
             if !reuse_index {
                 self.node_index.insert(id, ni);
             }
-            #[cfg(any(test, feature = "test-helpers"))]
-            DEFERRED_SPAN_FAST_COPIES.with(|c| c.set(c.get().wrapping_add(1)));
             k += 1;
         }
-        if track_text && k > 1 {
+        if k == 1 {
+            return 1;
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        let mut fast_copies = (k - 1) as u64;
+        if let Some((row_parent, [px, py])) = coalesce_parent
+            && row0_prev_ok
+        {
+            while root_i + k < span_end {
+                let nr = root_i + k;
+                let nr_node = &nodes[nr];
+                if nr_node.parent() != Some(row_parent)
+                    || nr_node.deferred_offscreen()
+                    || nr_node.flow() == Flow::Rtl
+                    || nr_node.cold.text_ref().is_some()
+                {
+                    break;
+                }
+                let l = taffy.box_layout(nr_node.taffy);
+                if !(l.w > 0.0 && l.h > 0.0) {
+                    break;
+                }
+                let row_origin_bits = [px + l.x, py + l.y].map(f32::to_bits);
+                if self.prev_origins[nr].map(f32::to_bits) != row_origin_bits {
+                    break;
+                }
+                debug_assert!(nr_node.id != NodeId(0) && nr_node.id == self.nodes[nr].id);
+                debug_assert_eq!(self.path_ids.get(nr_node.path.as_str()).copied(), Some(nr_node.id));
+                debug_assert!(
+                    nr_node
+                        .cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+                );
+                if nodes[nr].geom_flags != types::NodeGeomFlags::EMPTY {
+                    types::set_placed_geom(&mut self.next_overrides, &mut nodes[nr], false);
+                }
+                let mut ck = 1usize;
+                while nr + ck < span_end {
+                    let ni = nr + ck;
+                    let n = &nodes[ni];
+                    if !n.deferred_offscreen()
+                        || !n.parent().is_some_and(|p| p >= nr && p < ni)
+                        || self.prev_origins[ni].map(f32::to_bits) != row_origin_bits
+                    {
+                        break;
+                    }
+                    debug_assert!(n.id != NodeId(0) && n.id == self.nodes[ni].id);
+                    debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(n.id));
+                    debug_assert!(
+                        n.cold
+                            .get()
+                            .and_then(|c| c.rare.get())
+                            .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+                    );
+                    if nodes[ni].geom_flags != types::NodeGeomFlags::ZERO {
+                        types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
+                    }
+                    ck += 1;
+                }
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    fast_copies = fast_copies.wrapping_add((ck - 1) as u64);
+                }
+                k += ck;
+            }
+            self.next_origins.extend_from_slice(&self.prev_origins[root_i + 1..root_i + k]);
+        } else {
+            self.next_origins.resize(root_i + k, root_origin);
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        DEFERRED_SPAN_FAST_COPIES.with(|c| c.set(c.get().wrapping_add(fast_copies)));
+        if track_text {
             // Only skip `root_i` in the text pass when it carries no text of its own (its width
-            // or height changed on this commit).
+            // or height changed on this commit). Every coalesced sibling row above already verified
+            // `cold.text_ref().is_none()`, and every coalesced child is `deferred_offscreen()`.
             let start = if nodes[root_i].cold.text_ref().is_none() {
                 root_i
             } else {

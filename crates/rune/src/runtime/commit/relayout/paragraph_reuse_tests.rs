@@ -7,7 +7,7 @@ use super::super::memo_reuse::{ReusedSpan, restore_moved_nodes};
 use super::super::text_layout::FIT_SLACK;
 use crate::runtime::types::Node;
 use crate::text::{Alignment, ParagraphLayout, TextHighlight, TextLayout, TextSystem};
-use crate::{Align, Color, Cx, El, Env, Runtime, TextStyle, col, el, row, text};
+use crate::{Align, Color, Cx, El, Env, Runtime, ScrollSpec, TextEdit, TextStyle, col, el, row, text, text_input};
 
 const INTER: &[u8] = include_bytes!("../../../../assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../assets/IBMPlexMono-Regular.ttf");
@@ -366,4 +366,131 @@ fn resize_rebuild_reading_window_width_preserves_unchanged_chrome_epochs() {
     assert_ne!(node_of(&rt, "sidebar").epoch(), sidebar_e0);
     assert_ne!(node_of(&rt, "nav-title").epoch(), title_e0);
     assert_ne!(node_of(&rt, "nav-code").epoch(), code_e0);
+}
+
+#[test]
+fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
+    struct S {
+        with_input: bool,
+        edit: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().key("root").w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children((0..64).map(|i| {
+                    if s.with_input && i == 6 {
+                        row().key(format!("r{i}")).w_full().h(32.0).child(
+                            text_input(&s.edit, TextStyle::new(13.0, 400.0))
+                                .key("field")
+                                .grow(1.0)
+                                .h(24.0)
+                                .single_line()
+                                .on_edit(|st: &mut S| &mut st.edit),
+                        )
+                    } else {
+                        row()
+                            .key(format!("r{i}"))
+                            .w_full()
+                            .h(32.0)
+                            .child(text(format!("row-{i:02}")))
+                            .child(text("meta"))
+                    }
+                }))),
+        )
+    }
+
+    let make = || {
+        Runtime::new(
+            S { with_input: false, edit: TextEdit::new("hello") },
+            view,
+            (600.0, 240.0),
+            Env::new(true, 1.0),
+        )
+    };
+    let mut culled = make();
+    let mut unculled = make();
+    unculled.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    culled.set_paint_keep_strict(true);
+    culled.frame(0.0);
+    unculled.frame(0.0);
+    assert!(culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
+
+    let mut t = DT;
+    for (w, invalidate) in [(760.0f32, false), (520.0, false), (680.0, true)] {
+        if invalidate {
+            culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
+        }
+        culled.set_viewport((w, 240.0), 1.0);
+        unculled.set_viewport((w, 240.0), 1.0);
+        culled.frame(t);
+        unculled.frame(t);
+        t += DT;
+        assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
+        assert_eq!(culled.paint_keep_mismatches(), 0);
+        let r50 = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
+        assert_eq!(culled.node_local(r50), unculled.node_local(r50));
+        assert_eq!(culled.node_target(r50), unculled.node_target(r50));
+    }
+
+    let check_spans = |rt: &Runtime<S>| {
+        let core = rt.core();
+        let nodes = &core.tree.nodes;
+        let stubs: Vec<Node> = nodes.iter().map(Node::moved_stub).collect();
+        let (mut fast, mut slow, mut split_fast, mut split_slow) = (Vec::new(), Vec::new(), vec![true; 3], Vec::new());
+        super::spans::build_relayout_spans(&stubs, nodes, &core.commit.virtuals, &core.tree.path_ids, &core.tree.node_index, core.commit.eager_scroll_cull.viewports(), true, &mut split_fast, &mut fast);
+        super::spans::build_relayout_spans(&stubs, nodes, &core.commit.virtuals, &core.tree.path_ids, &core.tree.node_index, core.commit.eager_scroll_cull.viewports(), false, &mut split_slow, &mut slow);
+        assert_eq!(split_fast, vec![true; 3], "all_moved must skip touching split buffer");
+        let map = |v: &[ReusedSpan]| -> Vec<_> { v.iter().map(|s| (s.new_start, s.old_start, s.len, s.same_path, s.moved)).collect() };
+        assert_eq!(map(&fast), map(&slow));
+    };
+    check_spans(&culled);
+
+    // Shallow list (`list_idx == 1`, parent == root) with an empty leaf row before a childed row
+    // exercises the `!list_deep` split scan in `build_relayout_spans`.
+    fn shallow_view(_: &S, _: &mut Cx<S>) -> El {
+        col().key("root").w_full().h_full().child(
+            col().key("list").w_full().h_full().scroll(ScrollSpec::default()).children((0..48).map(|i| {
+                if i == 30 {
+                    row().key("r30").w_full().h(32.0)
+                } else {
+                    row().key(format!("r{i}")).w_full().h(32.0).child(text("x"))
+                }
+            })),
+        )
+    }
+    let mut shallow = Runtime::new(S { with_input: false, edit: TextEdit::new("") }, shallow_view, (400.0, 160.0), Env::new(true, 1.0));
+    shallow.frame(0.0);
+    check_spans(&shallow);
+
+    // Adding a text input sets `has_inputs == true` (and fails closed when `prev_summary` is invalid).
+    culled.update(|s, _| s.with_input = true);
+    unculled.update(|s, _| s.with_input = true);
+    culled.frame(t);
+    unculled.frame(t);
+    t += DT;
+    assert!(!culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
+    let field_i = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
+    let w0 = culled.node_local(field_i).w;
+    for (w, invalidate) in [(780.0f32, false), (620.0, true)] {
+        if invalidate {
+            culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
+        }
+        culled.set_viewport((w, 240.0), 1.0);
+        unculled.set_viewport((w, 240.0), 1.0);
+        culled.frame(t);
+        unculled.frame(t);
+        t += DT;
+        assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
+        assert_eq!(culled.paint_keep_mismatches(), 0);
+        let f = node_of(&culled, "field");
+        assert!(f.input.is_some() && f.text_layout().is_some());
+        if !invalidate {
+            assert!(culled.node_local(field_i).w > w0);
+        }
+        assert_eq!(culled.node_local(field_i), unculled.node_local(field_i));
+    }
 }
