@@ -370,6 +370,7 @@ impl FontState {
     }
 
     pub fn sync_active_ids(&mut self, slot: (&str, &str)) {
+        let collection_identity = self.fonts.cache_identity();
         let collection_families = self.fonts.family_count();
         let full_faces_count = if self.isolated {
             self.faces_taken
@@ -404,6 +405,7 @@ impl FontState {
             self.invalidation_epoch,
             shared_epoch,
             self.font_files.len(),
+            collection_identity,
             collection_families,
             full_faces_count,
             self.emoji,

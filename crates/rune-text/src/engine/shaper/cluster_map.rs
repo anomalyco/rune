@@ -589,13 +589,14 @@ pub fn emit_ascii_run(
     if bytes.len() == char_len {
         emit_clean_ascii_slice(
             builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
-            char_style_indices, style, run_style_idx, scale, table, has_kern,
+            char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
             &mut run_advance, &mut run_multi_span,
         );
     } else {
         super::emit_punct::emit_clean_ascii_punct_slice(
-            builder, bytes, byte_range.start, char_range.start, infos, char_style_indices, style,
-            run_style_idx, scale, table, has_kern, &mut run_advance, &mut run_multi_span,
+            builder, bytes, char_len, byte_range.start, char_range.start, infos, char_style_indices,
+            style, run_style_idx, scale, table, used_mask, has_kern, &mut run_advance,
+            &mut run_multi_span,
         );
     }
 
@@ -636,65 +637,59 @@ fn emit_clean_ascii_slice(
     run_style_idx: u32,
     scale: f32,
     table: &AsciiShapeTable,
+    used_mask: u128,
     has_kern: bool,
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
     let track_styles = !char_style_indices.is_empty();
+    let has_cr = (used_mask & (1_u128 << b'\r')) != 0;
+    let has_nl = has_cr || (used_mask & (1_u128 << b'\n')) != 0;
+    let bulk_styles = track_styles && !has_cr;
+    let (letter_spacing, word_spacing) = (style.letter_spacing, style.word_spacing);
+    let (has_ls, has_ws) = (letter_spacing != 0.0, word_spacing != 0.0);
+    let sub_infos = &infos[char_base + clean_start..char_base + clean_end];
+    let sub_styles = if track_styles { &char_style_indices[char_base + clean_start..char_base + clean_end] } else { &[] };
+    let mut adv_acc = *run_advance;
+    let mut multi = *run_multi_span || (!track_styles && clean_start < clean_end && run_style_idx != 0);
+    if bulk_styles && !multi { multi = sub_styles.iter().any(|&s| s != run_style_idx); }
+    let glyph_len = builder.glyphs.len() as u32;
+    let (clusters, cluster_styles) = (&mut builder.clusters, &mut builder.cluster_style_indices);
     let mut i = clean_start;
     while i < clean_end {
         let b = bytes[i];
-        let info = infos[char_base + i];
-        let c_style = if track_styles { char_style_indices[char_base + i] } else { 0 };
-        if c_style != run_style_idx {
-            *run_multi_span = true;
-            builder.has_multi_span_cluster = true;
+        let info = sub_infos[i - clean_start];
+        if track_styles && !bulk_styles {
+            let c_style = sub_styles[i - clean_start];
+            if !multi && c_style != run_style_idx { multi = true; }
+            cluster_styles.push(c_style);
         }
-        if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' {
-            builder.clusters.push(ShapedCluster::new(
-                (byte_base + i) as u32, 2, 0.0, builder.glyphs.len() as u32, 0, false,
+        if has_nl && (b == b'\r' || b == b'\n') {
+            let step = if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' { 2 } else { 1 };
+            clusters.push(ShapedCluster::new(
+                (byte_base + i) as u32, step as u16, 0.0, glyph_len, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
-            if track_styles {
-                builder.cluster_style_indices.push(c_style);
-            }
-            i += 2;
-            continue;
-        }
-        if b == b'\r' || b == b'\n' {
-            builder.clusters.push(ShapedCluster::new(
-                (byte_base + i) as u32, 1, 0.0, builder.glyphs.len() as u32, 0, false,
-                Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
-            ));
-            if track_styles {
-                builder.cluster_style_indices.push(c_style);
-            }
-            i += 1;
+            i += step;
             continue;
         }
         let gid = u32::from(table.glyph_id(b));
         let mut x_adv = table.base_x_advance(b);
-        if has_kern && i + 1 < bytes.len() {
-            x_adv += table.pair_delta(b, bytes[i + 1]);
-        }
+        if has_kern && i + 1 < bytes.len() { x_adv += table.pair_delta(b, bytes[i + 1]); }
         let mut extra = 0.0_f32;
-        if style.letter_spacing != 0.0 {
-            extra += style.letter_spacing;
-        }
-        if style.word_spacing != 0.0 && b == b' ' {
-            extra += style.word_spacing;
-        }
+        if has_ls { extra += letter_spacing; }
+        if has_ws && b == b' ' { extra += word_spacing; }
         let adv = (x_adv as f32) * scale + extra;
-        *run_advance += adv;
-        builder.clusters.push(ShapedCluster::new(
+        adv_acc += adv;
+        clusters.push(ShapedCluster::new(
             (byte_base + i) as u32, 1, adv, gid, 1, true,
             info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
         ));
-        if track_styles {
-            builder.cluster_style_indices.push(c_style);
-        }
         i += 1;
     }
+    if bulk_styles { cluster_styles.extend_from_slice(sub_styles); }
+    *run_advance = adv_acc;
+    if multi { *run_multi_span = true; builder.has_multi_span_cluster = true; }
 }
 
 /// Emits a mixed clean+dirty plain-ASCII LTR run, stitching `AsciiShapeTable` clean slices with
@@ -743,7 +738,7 @@ pub fn emit_segmented_ascii_run(
         if cursor < d_start {
             emit_clean_ascii_slice(
                 builder, bytes, cursor, d_start, byte_range.start, char_range.start, infos,
-                char_style_indices, style, run_style_idx, scale, table, has_kern,
+                char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
                 &mut run_advance, &mut run_multi_span,
             );
         }
@@ -770,7 +765,7 @@ pub fn emit_segmented_ascii_run(
     if cursor < bytes.len() {
         emit_clean_ascii_slice(
             builder, bytes, cursor, bytes.len(), byte_range.start, char_range.start, infos,
-            char_style_indices, style, run_style_idx, scale, table, has_kern,
+            char_style_indices, style, run_style_idx, scale, table, used_mask, has_kern,
             &mut run_advance, &mut run_multi_span,
         );
     }

@@ -627,14 +627,18 @@ impl Shaper {
         while c < len {
             let sub_si = style_indices[c];
             let sub_style = &flattened.styles[sub_si as usize];
+            let mut last_ok_si = sub_si;
             let (first_bit, first_len) = step_scalar(seg_bytes, b, is_ascii);
             let mut sub_mask = first_bit;
             let (mut sub_end_c, mut sub_end_b) = (c + 1, b + first_len);
             while sub_end_c < len {
                 if infos[char_range.start + sub_end_c].is_grapheme_start() {
                     let si = style_indices[sub_end_c];
-                    if si != sub_si && !flattened.styles[si as usize].same_font_query_as(sub_style) {
-                        break;
+                    if si != sub_si && si != last_ok_si {
+                        if !flattened.styles[si as usize].same_font_query_as(sub_style) {
+                            break;
+                        }
+                        last_ok_si = si;
                     }
                 }
                 let (bit, step) = step_scalar(seg_bytes, sub_end_b, is_ascii);
@@ -830,10 +834,18 @@ impl Shaper {
                 .then(|| scan_plain_ascii(seg_text.as_bytes()))
                 .flatten();
             if let Some(used_mask) = ascii_mask {
+                let mut last_ok_si = seg.style_index;
                 let uniform_font = !flattened.has_multiple_styles
-                    || flattened.char_style_indices[char_range.clone()]
-                        .iter()
-                        .all(|&si| flattened.styles[si as usize].same_font_query_as(style));
+                    || flattened.char_style_indices[char_range.clone()].iter().all(|&si| {
+                        if si == last_ok_si || si == seg.style_index {
+                            return true;
+                        }
+                        let ok = flattened.styles[si as usize].same_font_query_as(style);
+                        if ok {
+                            last_ok_si = si;
+                        }
+                        ok
+                    });
                 if uniform_font
                     && let Some(matched) = self.select_ascii_face(collection, style, used_mask)
                 {

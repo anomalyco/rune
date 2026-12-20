@@ -8,6 +8,20 @@ use rune_core::HashMap as FxHashMap;
 use super::collection::FamilyId;
 
 const MAX_NAMED_IDS: usize = 32;
+const MAX_NNBSP_COV: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NnbspCovKey {
+    pub stack_kind: u8,
+    pub weight_bits: u32,
+    pub italic: bool,
+}
+
+const EMPTY_NNBSP_KEY: NnbspCovKey = NnbspCovKey {
+    stack_kind: 0,
+    weight_bits: 0,
+    italic: false,
+};
 
 #[inline]
 fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
@@ -48,6 +62,7 @@ pub struct ActiveFamilyIdCache {
     invalidation_epoch: u64,
     shared_epoch: u64,
     font_files_len: usize,
+    collection_identity: (u64, u64),
     collection_families: usize,
     full_faces_count: usize,
     emoji_key: Option<&'static str>,
@@ -56,6 +71,15 @@ pub struct ActiveFamilyIdCache {
     mono_ids: Option<Rc<[FamilyId]>>,
     system_mono_ids: Option<Rc<[FamilyId]>>,
     named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    nnbsp_cov_identity: (u64, u64),
+    nnbsp_cov_len: u8,
+    nnbsp_cov: [(NnbspCovKey, bool); MAX_NNBSP_COV],
+    #[cfg(any(test, feature = "test-hooks"))]
+    nnbsp_cov_hits: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    nnbsp_cov_misses: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    load_fallbacks_calls: u32,
     lease: procwatch::Lease,
 }
 
@@ -73,6 +97,7 @@ impl Default for ActiveFamilyIdCache {
             invalidation_epoch: 0,
             shared_epoch: 0,
             font_files_len: 0,
+            collection_identity: (0, 0),
             collection_families: 0,
             full_faces_count: 0,
             emoji_key: None,
@@ -81,6 +106,15 @@ impl Default for ActiveFamilyIdCache {
             mono_ids: None,
             system_mono_ids: None,
             named_ids: FxHashMap::default(),
+            nnbsp_cov_identity: (0, 0),
+            nnbsp_cov_len: 0,
+            nnbsp_cov: [(EMPTY_NNBSP_KEY, false); MAX_NNBSP_COV],
+            #[cfg(any(test, feature = "test-hooks"))]
+            nnbsp_cov_hits: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            nnbsp_cov_misses: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            load_fallbacks_calls: 0,
             lease: procwatch::Lease::empty(&super::FONTS_GAUGE),
         }
     }
@@ -138,6 +172,7 @@ impl ActiveFamilyIdCache {
         self.invalidation_epoch = 0;
         self.shared_epoch = 0;
         self.font_files_len = 0;
+        self.collection_identity = (0, 0);
         self.collection_families = 0;
         self.full_faces_count = 0;
         self.emoji_key = None;
@@ -146,6 +181,8 @@ impl ActiveFamilyIdCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids = FxHashMap::default();
+        self.nnbsp_cov_identity = (0, 0);
+        self.nnbsp_cov_len = 0;
         self.sync_gauge();
     }
 
@@ -169,6 +206,7 @@ impl ActiveFamilyIdCache {
         invalidation_epoch: u64,
         shared_epoch: u64,
         font_files_len: usize,
+        collection_identity: (u64, u64),
         collection_families: usize,
         full_faces_count: usize,
         emoji: Option<&'static str>,
@@ -179,6 +217,7 @@ impl ActiveFamilyIdCache {
             && self.invalidation_epoch == invalidation_epoch
             && self.shared_epoch == shared_epoch
             && self.font_files_len == font_files_len
+            && self.collection_identity == collection_identity
             && self.collection_families == collection_families
             && self.full_faces_count == full_faces_count
             && self.emoji_key == emoji
@@ -209,6 +248,7 @@ impl ActiveFamilyIdCache {
         self.invalidation_epoch = invalidation_epoch;
         self.shared_epoch = shared_epoch;
         self.font_files_len = font_files_len;
+        self.collection_identity = collection_identity;
         self.collection_families = collection_families;
         self.full_faces_count = full_faces_count;
         self.emoji_key = emoji;
@@ -217,6 +257,8 @@ impl ActiveFamilyIdCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids.clear();
+        self.nnbsp_cov_identity = (0, 0);
+        self.nnbsp_cov_len = 0;
         self.sync_gauge();
     }
 
@@ -258,6 +300,63 @@ impl ActiveFamilyIdCache {
         }
         self.named_ids.insert(Box::from(list), ids);
         self.sync_gauge();
+    }
+    #[inline]
+    pub(crate) fn nnbsp_covered(&mut self, identity: (u64, u64), key: NnbspCovKey) -> Option<bool> {
+        if self.nnbsp_cov_identity != identity {
+            self.nnbsp_cov_identity = identity;
+            self.nnbsp_cov_len = 0;
+            return None;
+        }
+        for &(k, covered) in &self.nnbsp_cov[..usize::from(self.nnbsp_cov_len)] {
+            if k == key {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.nnbsp_cov_hits = self.nnbsp_cov_hits.saturating_add(1);
+                }
+                return Some(covered);
+            }
+        }
+        None
+    }
+    #[inline]
+    pub(crate) fn set_nnbsp_covered(&mut self, identity: (u64, u64), key: NnbspCovKey, covered: bool) {
+        if self.nnbsp_cov_identity != identity {
+            self.nnbsp_cov_identity = identity;
+            self.nnbsp_cov_len = 0;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.nnbsp_cov_misses = self.nnbsp_cov_misses.saturating_add(1);
+        }
+        let len = usize::from(self.nnbsp_cov_len);
+        if len >= MAX_NNBSP_COV {
+            self.nnbsp_cov[0] = (key, covered);
+            self.nnbsp_cov_len = 1;
+        } else {
+            self.nnbsp_cov[len] = (key, covered);
+            self.nnbsp_cov_len = (len + 1) as u8;
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub(crate) fn record_load_fallbacks_call(&mut self) {
+        self.load_fallbacks_calls = self.load_fallbacks_calls.saturating_add(1);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn nnbsp_cov_hits(&self) -> u32 {
+        self.nnbsp_cov_hits
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn nnbsp_cov_misses(&self) -> u32 {
+        self.nnbsp_cov_misses
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn load_fallbacks_calls(&self) -> u32 {
+        self.load_fallbacks_calls
     }
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]

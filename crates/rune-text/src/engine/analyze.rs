@@ -92,6 +92,8 @@ pub struct Analysis {
     pub para_byte_levels: Vec<(u32, BidiLevel)>,
     pub is_plain_ascii: bool,
     pub(crate) is_plain_ascii_or_ui_punct: bool,
+    pub(crate) l1_count: u32,
+    pub(crate) isolate_count: u32,
     analyzed_text_len: Option<usize>,
 }
 
@@ -104,6 +106,8 @@ impl Analysis {
         self.para_byte_levels.clear();
         self.is_plain_ascii = false;
         self.is_plain_ascii_or_ui_punct = false;
+        self.l1_count = 0;
+        self.isolate_count = 0;
         self.analyzed_text_len = None;
     }
     #[inline] pub fn char_info(&self) -> &[CharInfo] { &self.info }

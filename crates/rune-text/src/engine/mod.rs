@@ -201,7 +201,11 @@ const _: () = assert!(std::mem::size_of::<FamilyStack>() <= 40);
 impl PartialEq for FamilyStack {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice() && self.explicit_len() == other.explicit_len()
+        if self.explicit_len() != other.explicit_len() {
+            return false;
+        }
+        let (a, b) = (self.as_slice(), other.as_slice());
+        a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
     }
 }
 
@@ -462,17 +466,30 @@ impl EngineScratch {
                 if !flattened.char_style_indices.is_empty() {
                     builder.cluster_style_indices.reserve_exact(char_count);
                 }
+                let levels = self.analysis.bidi_levels();
                 let mut est_runs = 0_usize;
-                let mut prev: Option<(&SpanInput<'_>, BidiLevel)> = None;
+                let mut prev: Option<(u32, &SpanInput<'_>, BidiLevel)> = None;
                 for run in flattened.runs {
+                    if run.char_range.is_empty() {
+                        continue;
+                    }
                     let style = &flattened.styles[run.style_index as usize];
-                    let level = self.analysis.level_at(run.char_range.start);
-                    if prev.is_none_or(|(ps, pl)| {
-                        !ps.same_shaping_as(style) || !ps.same_font_query_as(style) || pl != level
+                    let (first_lvl, last_lvl) = if levels.len() >= run.char_range.end {
+                        let run_levels = &levels[run.char_range.clone()];
+                        est_runs += run_levels.windows(2).filter(|w| w[0] != w[1]).count();
+                        (run_levels[0], run_levels[run_levels.len() - 1])
+                    } else {
+                        let lvl = self.analysis.paragraph_level();
+                        (lvl, lvl)
+                    };
+                    if prev.is_none_or(|(psi, ps, pl)| {
+                        pl != first_lvl
+                            || (psi != run.style_index
+                                && (!ps.same_shaping_as(style) || !ps.same_font_query_as(style)))
                     }) {
                         est_runs += 1;
                     }
-                    prev = Some((style, level));
+                    prev = Some((run.style_index, style, last_lvl));
                 }
                 est_runs += inline_boxes
                     .iter()
@@ -480,6 +497,12 @@ impl EngineScratch {
                     .count();
                 builder.runs.reserve_exact(est_runs);
                 builder.run_style_indices.reserve_exact(est_runs);
+                if self.analysis.l1_count > 0 {
+                    builder.l1_resettable_clusters.reserve_exact(self.analysis.l1_count as usize);
+                }
+                if self.analysis.isolate_count > 0 {
+                    builder.isolate_events.reserve_exact(self.analysis.isolate_count as usize);
+                }
                 if !flattened.has_multiple_styles {
                     builder.faces.reserve_exact(1);
                     builder.font_metrics.reserve_exact(1);
