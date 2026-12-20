@@ -11,7 +11,7 @@
 //! strictly disjoint integer rectangles (`any(p < 0.0) || any(p >= rect.zw)` discards outside each
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
-use rune_core::HashMap;
+use rune_core::{FxHashSet, HashMap};
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -37,6 +37,11 @@ pub use rune_paint::subtree_capture::{
 const MAX_RESIDENT_COORD_POOL: usize = 16;
 /// Capacity ceiling per pooled coord buffer retained after an unusually wide tile burst.
 const MAX_RESIDENT_COORD_CAP: usize = MAX_VISIBLE_TILES_PER_LAYER;
+/// Pool count and per-buffer capacity ceilings for recycled dirty-tile `visible_runs` buffers.
+const MAX_VISIBLE_RUNS_POOL: usize = MAX_VISIBLE_TILES_PER_LAYER;
+const MAX_VISIBLE_RUNS_CAP: usize = 128;
+/// `TiledLayers::layer_flags` bit marking a layer slot accepted for tiled backing.
+const LAYER_TILED_ACCEPTED: u8 = 1 << 2;
 /// Retained-tile count above which pooled lookup slices sort by `(node, sig, row, col, index)`.
 const RETAINED_SORT_THRESHOLD: usize = 8;
 /// Combined active + retained count above which `sync_resident_tiles` indexes node IDs.
@@ -45,12 +50,6 @@ const SYNC_NODE_INDEX_THRESHOLD: usize = 16;
 #[inline]
 fn sort_dedup_u64(v: &mut Vec<u64>) {
     if v.len() > 1 { rune_core::sort::sort_u64(v); v.dedup(); }
-}
-
-#[inline]
-fn shrink_cleared<T>(v: &mut Vec<T>, keep: usize) {
-    v.clear();
-    if v.capacity() > keep.saturating_mul(2) { v.shrink_to(keep); }
 }
 
 #[inline]
@@ -69,15 +68,19 @@ fn take_coord_buf(pool: &mut Vec<Vec<u64>>, min_cap: usize) -> Vec<u64> {
     Vec::with_capacity(min_cap)
 }
 
-fn recycle_coord_buf(pool: &mut Vec<Vec<u64>>, mut buf: Vec<u64>) {
-    if buf.capacity() == 0 || pool.len() >= MAX_RESIDENT_COORD_POOL {
-        return;
-    }
+fn recycle_buf<T>(pool: &mut Vec<Vec<T>>, mut buf: Vec<T>, max_pool: usize, max_cap: usize) {
+    if buf.capacity() == 0 || pool.len() >= max_pool { return; }
     buf.clear();
-    if buf.capacity() > MAX_RESIDENT_COORD_CAP * 2 {
-        buf.shrink_to(MAX_RESIDENT_COORD_CAP);
-    }
+    if buf.capacity() > max_cap * 2 { buf.shrink_to(max_cap); }
     pool.push(buf);
+}
+
+fn recycle_coord_buf(pool: &mut Vec<Vec<u64>>, buf: Vec<u64>) {
+    recycle_buf(pool, buf, MAX_RESIDENT_COORD_POOL, MAX_RESIDENT_COORD_CAP);
+}
+
+fn recycle_runs_buf(pool: &mut Vec<Vec<Range<u32>>>, buf: Vec<Range<u32>>) {
+    recycle_buf(pool, buf, MAX_VISIBLE_RUNS_POOL, MAX_VISIBLE_RUNS_CAP);
 }
 
 /// Lightweight descriptor of a retained tile for pure, device-free admission checks.
@@ -118,6 +121,11 @@ fn retained_has_node_sig(retained: &[RetainedTileSlot], node: u64, sig: u64) -> 
     }
     let idx = retained.partition_point(|s| (s.info.key.node, s.info.key.sig) < (node, sig));
     retained.get(idx).is_some_and(|s| s.info.key.node == node && s.info.key.sig == sig)
+}
+
+#[inline]
+fn retained_has_tile(retained: &[RetainedTileSlot], key: TileKey, grid: &TileGrid, want: [u32; 2]) -> bool {
+    find_retained_bytes(retained, retained.len() > RETAINED_SORT_THRESHOLD, key, grid, want, slot_info).is_some()
 }
 
 #[inline]
@@ -253,9 +261,9 @@ pub struct ActiveTile {
     pub rect: [f32; 4],
     pub needs_render: bool,
     /// Sorted, disjoint, coalesced drawable instance runs conservatively intersecting `rect`.
-    /// Populated only for dirty tiles (`needs_render == true`); frozen to `Box<[_]>` so clean
-    /// tiles pay 16 B with zero heap allocation and dirty tiles carry zero slack capacity.
-    pub visible_runs: Box<[Range<u32>]>,
+    /// Populated only for dirty tiles (`needs_render == true`); clean tiles stay empty (0 B heap)
+    /// and dirty-tile buffers recycle back into `TiledLayers::visible_runs_pool` on park.
+    pub visible_runs: Vec<Range<u32>>,
     pub target: Target,
 }
 
@@ -292,6 +300,8 @@ impl RetainedTile {
     }
 }
 
+struct StagedTiled { cand: TiledCandidate, tiles: Vec<ActiveTile>, missing: Range<usize> }
+
 /// Per-renderer storage for active and retained tiled `El::cache` targets.
 #[derive(Default)]
 pub struct TiledLayers {
@@ -302,10 +312,17 @@ pub struct TiledLayers {
     /// Reusable `Vec<u64>` coord buffers recycled from `Atlas::resident_cache_tiles` so
     /// `sync_resident_cache_tiles` avoids per-frame heap allocations at 160 Hz.
     resident_coords_pool: Vec<Vec<u64>>,
+    /// Pooled `visible_runs` buffers (also used as dirty-tile cull scratch) and commit scratch.
+    visible_runs_pool: Vec<Vec<Range<u32>>>,
+    recycled_scratch: Vec<Target>,
+    staged_scratch: Vec<StagedTiled>,
+    missing_scratch: Vec<TilePlacement>,
     /// Pooled planning, commit-lookup, and `sync_resident_tiles` scratch buffers.
     retained_info: Vec<RetainedTileSlot>,
     layer_flags: Vec<u8>,
     retained_taken: Vec<bool>,
+    accepted_nodes: FxHashSet<u64>,
+    retained_keys: FxHashSet<(u64, u64)>,
     sync_incomplete: Vec<u64>,
     sync_keep: Vec<u64>,
     resize: resize::TileResizeTracker,
@@ -332,9 +349,15 @@ impl TiledLayers {
         self.retained.clear();
         self.by_layer.clear();
         self.resident_coords_pool.clear();
+        self.visible_runs_pool.clear();
+        self.recycled_scratch.clear();
+        self.staged_scratch.clear();
+        self.missing_scratch.clear();
         self.retained_info.clear();
         self.layer_flags.clear();
         self.retained_taken.clear();
+        self.accepted_nodes.clear();
+        self.retained_keys.clear();
         self.sync_incomplete.clear();
         self.sync_keep.clear();
         self.resize.clear();
@@ -462,12 +485,14 @@ impl TiledLayers {
             .sum();
         // One reservation for every confirmed parked tile instead of regrowing `retained` push by push.
         self.retained.reserve(confirmed);
-        for layer in self.active.drain(..) {
+        let (active, retained, runs_pool) = (&mut self.active, &mut self.retained, &mut self.visible_runs_pool);
+        for layer in active.drain(..) {
             for tile in layer.tiles {
+                recycle_runs_buf(runs_pool, tile.visible_runs);
                 if !tile.target.encode_sync.is_confirmed() {
                     continue;
                 }
-                self.retained.push(RetainedTile {
+                retained.push(RetainedTile {
                     key: tile.key,
                     tile_size: layer.tile_size,
                     layer_size: layer.layer_size,
@@ -693,27 +718,7 @@ impl TiledLayers {
     }
 
     pub fn shrink_scratch(&mut self, plan_len: usize) {
-        let keep = plan_len.max(64);
-        if self.by_layer.capacity() > 2 * keep { self.by_layer.shrink_to(keep); }
-        let keep_retained = self.retained.len().max(64);
-        let keep_nodes = self.active.len().max(self.retained.len()).max(32);
-        shrink_cleared(&mut self.layer_flags, keep);
-        shrink_cleared(&mut self.retained_info, keep_retained);
-        shrink_cleared(&mut self.retained_taken, keep_retained);
-        shrink_cleared(&mut self.sync_incomplete, keep_nodes);
-        shrink_cleared(&mut self.sync_keep, keep_nodes);
-        let keep_pool = self
-            .active
-            .len()
-            .max(self.retained.len())
-            .min(MAX_RESIDENT_COORD_POOL);
-        if self.resident_coords_pool.len() > keep_pool {
-            self.resident_coords_pool.truncate(keep_pool);
-        }
-        if self.resident_coords_pool.capacity() > MAX_RESIDENT_COORD_POOL {
-            self.resident_coords_pool.shrink_to(MAX_RESIDENT_COORD_POOL);
-        }
-        self.resize.shrink();
+        over_budget::shrink_tiled_scratch(self, plan_len);
     }
 }
 
