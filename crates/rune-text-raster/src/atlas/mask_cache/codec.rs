@@ -120,7 +120,8 @@ impl Snapshot {
     }
 
     fn encode_inner(mut self, budget: usize, mut gpu_reconstructed: Option<&mut usize>) -> Vec<u8> {
-        let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
+        let mut filled_bytes: Vec<u8> = Vec::new();
+        let mut filled_ranges: Vec<(usize, usize)> = vec![(0, 0); self.fills.len()];
         let mut active_indices: Option<Vec<usize>> = None;
         let mut active_fills: Vec<QueuedFill> = Vec::new();
         if self.store.is_none()
@@ -168,12 +169,21 @@ impl Snapshot {
         }
         if let Some(store) = self.store.take() {
             let fills_slice: &[QueuedFill] = if active_indices.is_some() { &active_fills } else { &self.fills };
-            for group in outline::share_rows(fills_slice) {
-                let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F8>(&store, fills_slice, &group, &mut outs, None);
-                for (&i, bytes) in group.iter().zip(outs) {
-                    let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
-                    filled[dst] = bytes;
+            if !fills_slice.is_empty() {
+                if let Some(total) = fills_slice.iter().try_fold(0usize, |acc, q| {
+                    acc.checked_add((q.rect[2] as usize).checked_mul(q.rect[3] as usize)?)
+                }) {
+                    filled_bytes.reserve_exact(total);
+                }
+                let mut groups = outline::RowGroupsScratch::default();
+                let mut offsets: Vec<usize> = Vec::new();
+                outline::share_rows_into(fills_slice, &mut groups);
+                for group in groups.iter() {
+                    outline::fill_shared_arena::<outline::F8>(&store, fills_slice, group, &mut filled_bytes, &mut offsets, None);
+                    for (k, &i) in group.iter().enumerate() {
+                        let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
+                        filled_ranges[dst] = (offsets[k], offsets[k + 1]);
+                    }
                 }
             }
         }
@@ -202,8 +212,10 @@ impl Snapshot {
                 Item::Blank => push_entry(budget, &mut seen, &mut table, &mut data, stable, None, &[]),
                 Item::Bytes(m, bytes) => push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), bytes),
                 Item::Fill(m, i) => {
-                    if filled[*i].len() == (m.w as usize).saturating_mul(m.h as usize) {
-                        push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), &filled[*i]);
+                    let (start, end) = filled_ranges[*i];
+                    let bytes = &filled_bytes[start..end];
+                    if bytes.len() == (m.w as usize).saturating_mul(m.h as usize) {
+                        push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), bytes);
                     }
                 }
                 Item::GpuMask(m) => {

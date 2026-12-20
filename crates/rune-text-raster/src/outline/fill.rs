@@ -168,25 +168,55 @@ pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
     scratch.iter().map(<[u32]>::to_vec).collect()
 }
 
+#[inline]
+fn fill_shared_one<L: Lanes>(
+    s: &mut Scratch, store: &OutlineStore, q: &QueuedFill, rows_ready: &mut bool, out: &mut Vec<u8>, mut census: Option<&mut Census>,
+) {
+    let [x, y, w, h] = q.rect;
+    let pen_y = y as f32 + q.fill.pen[1];
+    let same = *rows_ready && (0..h).all(|row| pen_y - ((y + row) as f32 + 0.5) == s.ly[row as usize]);
+    if !same {
+        rows_in::<L>(s, store, &q.fill, y, h);
+        *rows_ready = true;
+        if let Some(c) = census.as_deref_mut() { c.pieces += s.pieces.len() as u64; c.row_sets += 1; }
+    }
+    texels_in::<L>(s, q.fill.coverage, q.fill.pen[0], x, w, h, out, census);
+}
+
 /// Fills one group of [`share_rows`] (`group` indexes `fills`), each mask into its `outs` entry
 /// (cleared first): the rows once, then each mask's texels. A mask whose rows land elsewhere
 /// (its pen y rounds otherwise on its page) takes rows of its own.
 #[doc(hidden)]
 pub fn fill_shared<L: Lanes>(store: &OutlineStore, fills: &[QueuedFill], group: &[u32], outs: &mut [Vec<u8>], mut census: Option<&mut Census>) {
     SCRATCH.with_borrow_mut(|s| {
-        let mut rows_for: Option<usize> = None;
+        let mut rows_ready = false;
         for (&i, out) in group.iter().zip(outs.iter_mut()) {
-            let q = &fills[i as usize];
-            let [x, y, w, h] = q.rect;
-            let pen_y = y as f32 + q.fill.pen[1];
-            let same = rows_for.is_some() && (0..h).all(|row| pen_y - ((y + row) as f32 + 0.5) == s.ly[row as usize]);
-            if !same {
-                rows_in::<L>(s, store, &q.fill, y, h);
-                rows_for = Some(i as usize);
-                if let Some(c) = census.as_deref_mut() { c.pieces += s.pieces.len() as u64; c.row_sets += 1; }
-            }
             out.clear();
-            texels_in::<L>(s, q.fill.coverage, q.fill.pen[0], x, w, h, out, census.as_deref_mut());
+            fill_shared_one::<L>(s, store, &fills[i as usize], &mut rows_ready, out, census.as_deref_mut());
+        }
+    });
+}
+
+/// Fills one group of [`share_rows`] (`group` indexes `fills`) contiguously into `bytes`
+/// (appending to any existing prefix) and replaces `offsets` with `group.len() + 1` byte bounds
+/// so mask `k` is `&bytes[offsets[k]..offsets[k + 1]]`.
+#[doc(hidden)]
+pub fn fill_shared_arena<L: Lanes>(
+    store: &OutlineStore, fills: &[QueuedFill], group: &[u32], bytes: &mut Vec<u8>, offsets: &mut Vec<usize>, mut census: Option<&mut Census>,
+) {
+    offsets.clear();
+    offsets.reserve(group.len().saturating_add(1));
+    offsets.push(bytes.len());
+    if group.is_empty() { return; }
+    if let Some(extra) = group.iter().try_fold(0usize, |acc, &i| {
+        let r = fills[i as usize].rect;
+        acc.checked_add((r[2] as usize).checked_mul(r[3] as usize)?)
+    }) { bytes.reserve(extra); }
+    SCRATCH.with_borrow_mut(|s| {
+        let mut rows_ready = false;
+        for &i in group {
+            fill_shared_one::<L>(s, store, &fills[i as usize], &mut rows_ready, bytes, census.as_deref_mut());
+            offsets.push(bytes.len());
         }
     });
 }
