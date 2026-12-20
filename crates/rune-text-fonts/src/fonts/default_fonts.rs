@@ -116,13 +116,33 @@ const DEFAULT_FONTS_CAPACITY: usize =
     (if cfg!(any(any(test, feature = "test-hooks"), feature = "embedded-sans")) { 3 } else { 0 })
         + (if cfg!(any(any(test, feature = "test-hooks"), feature = "embedded-mono")) { 1 } else { 0 });
 
+// Back each embedded font payload with a single `static` byte array so every `const` reference
+// across CGUs and crates shares one `.rodata` symbol without altering `pub const` signatures.
+#[cfg(any(
+    any(test, feature = "test-hooks"),
+    feature = "embedded-sans",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"),
+))]
+macro_rules! static_bytes {
+    ($name:ident, $bytes:expr) => {
+        static $name: [u8; $bytes.len()] = *$bytes;
+    };
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf.deflate"));
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf.deflate"));
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+static_bytes!(PACKED_NATIVE_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"));
+
 /// Pre-packed raw RFC 1951 DEFLATE level-9 payloads of the three native bundled Inter faces
 /// (Regular, Medium, SemiBold).
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
 pub const PACKED_NATIVE_INTER: [&[u8]; 3] = [
-    include_bytes!("../../assets/Inter-Regular.ttf.deflate"),
-    include_bytes!("../../assets/Inter-Medium.ttf.deflate"),
-    include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
+    &PACKED_NATIVE_INTER_REGULAR,
+    &PACKED_NATIVE_INTER_MEDIUM,
+    &PACKED_NATIVE_INTER_SEMIBOLD,
 ];
 
 /// Exact uncompressed byte lengths of [`PACKED_NATIVE_INTER`] (Regular, Medium, SemiBold), kept in
@@ -131,14 +151,21 @@ pub const PACKED_NATIVE_INTER: [&[u8]; 3] = [
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
 pub const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [411_640, 417_300, 419_744];
 
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_REGULAR, include_bytes!("../../assets/Inter-Regular.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_MEDIUM, include_bytes!("../../assets/Inter-Medium.ttf"));
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+static_bytes!(DEFAULT_INTER_SEMIBOLD, include_bytes!("../../assets/Inter-SemiBold.ttf"));
+
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
 /// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never
 /// compiled into non-test binaries.
 #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub const DEFAULT_FONTS: &[&[u8]] = &[
-    include_bytes!("../../assets/Inter-Regular.ttf"),
-    include_bytes!("../../assets/Inter-Medium.ttf"),
-    include_bytes!("../../assets/Inter-SemiBold.ttf"),
+    &DEFAULT_INTER_REGULAR,
+    &DEFAULT_INTER_MEDIUM,
+    &DEFAULT_INTER_SEMIBOLD,
 ];
 
 // Inter without TrueType hinting or glyph names (`scripts/web-fonts.sh`): the web rasterizes
@@ -146,23 +173,33 @@ pub const DEFAULT_FONTS: &[&[u8]] = &[
 // half the full faces, which the app fetches on demand once shaped text actually uses them
 // (`full_faces`).
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
-const EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [
-    include_bytes!("../../assets/web/first/Inter-Regular.ttf"),
-    include_bytes!("../../assets/web/first/Inter-Medium.ttf"),
-    include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"),
+static_bytes!(EMBEDDED_INTER_REGULAR, include_bytes!("../../assets/web/first/Inter-Regular.ttf"));
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_INTER_MEDIUM, include_bytes!("../../assets/web/first/Inter-Medium.ttf"));
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_INTER_SEMIBOLD, include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"));
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+static EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [
+    &EMBEDDED_INTER_REGULAR,
+    &EMBEDDED_INTER_MEDIUM,
+    &EMBEDDED_INTER_SEMIBOLD,
 ];
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"), any(test, feature = "test-hooks")))]
+static_bytes!(EMBEDDED_MONO_REGULAR, include_bytes!("../../assets/IBMPlexMono-Regular.ttf"));
 
 /// Bundled web monospace face (`IBMPlexMono-Regular.ttf`, ~152 KiB), gated on `embedded-mono` so
 /// web apps using bundled Inter with a custom or browser monospace font omit these bytes.
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"), any(test, feature = "test-hooks")))]
-const EMBEDDED_MONO_BYTES: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+static EMBEDDED_MONO_BYTES: &[u8] = &EMBEDDED_MONO_REGULAR;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "test-hooks")))]
 pub const DEFAULT_FONTS: &[&[u8]] = &[
-    EMBEDDED_INTER_BYTES[0],
-    EMBEDDED_INTER_BYTES[1],
-    EMBEDDED_INTER_BYTES[2],
-    EMBEDDED_MONO_BYTES,
+    &EMBEDDED_INTER_REGULAR,
+    &EMBEDDED_INTER_MEDIUM,
+    &EMBEDDED_INTER_SEMIBOLD,
+    &EMBEDDED_MONO_REGULAR,
 ];
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
