@@ -19,7 +19,7 @@ use super::super::ascii_table::{
 use super::super::shaped::ShapedParagraphBuilder;
 use super::super::spans::FlattenedSpans;
 use super::cluster_map::{Coverage, GraphemeCluster, SelectedFace};
-use super::{Shaper, window};
+use super::{Shaper, cache::HotProbe, window};
 
 pub(super) const FIRST_FACE_CACHE_SLOTS: usize = 16;
 const FIRST_FACE_MAX_PREFIX: usize = 4;
@@ -69,7 +69,8 @@ struct FirstFaceEntry {
 /// sanitized [`Attributes`] and winning family prefix (`<= 4`), validated against `(collection_id, mutation_epoch)`.
 pub(in crate::engine) struct FirstFaceCache {
     entries: [Option<FirstFaceEntry>; FIRST_FACE_CACHE_SLOTS], stamps: [u64; FIRST_FACE_CACHE_SLOTS],
-    tick: u64, len: u8, last: u8, identity: (u64, u64),
+    tick: u64, evictions: u64, len: u8, last: u8, identity: (u64, u64),
+    pub(in crate::engine) style_metrics: super::fast_ltr::StyleMetricsHint,
     #[cfg(test)] misses: usize,
 }
 
@@ -78,7 +79,8 @@ impl Default for FirstFaceCache {
     fn default() -> Self {
         Self {
             entries: [const { None }; FIRST_FACE_CACHE_SLOTS], stamps: [0; FIRST_FACE_CACHE_SLOTS],
-            tick: 0, len: 0, last: 0, identity: EMPTY_CACHE_IDENTITY,
+            tick: 0, evictions: 0, len: 0, last: 0, identity: EMPTY_CACHE_IDENTITY,
+            style_metrics: super::fast_ltr::StyleMetricsHint::default(),
             #[cfg(test)] misses: 0,
         }
     }
@@ -87,14 +89,15 @@ impl Default for FirstFaceCache {
 impl FirstFaceCache {
     #[inline]
     fn clear(&mut self) {
+        if self.len > 0 { self.evictions = self.evictions.wrapping_add(1); }
         for slot in &mut self.entries[..usize::from(self.len)] { *slot = None; }
         (self.len, self.last, self.tick, self.identity) = (0, 0, 0, EMPTY_CACHE_IDENTITY);
+        self.style_metrics.clear();
     }
 
-    #[inline]
-    fn sync_identity(&mut self, identity: (u64, u64)) {
-        if self.identity != identity { self.clear(); self.identity = identity; }
-    }
+    #[inline] pub(super) fn sync_identity(&mut self, identity: (u64, u64)) { if self.identity != identity { self.clear(); self.identity = identity; } }
+    #[inline] pub(super) fn evictions(&self) -> u64 { self.evictions }
+    #[inline] pub(super) fn entry_cov(&self, slot: u8) -> Option<Option<(u128, u16)>> { self.entries[usize::from(slot)].as_ref().expect("live slot").cov }
 
     #[inline]
     fn matches_entry(e: &FirstFaceEntry, families: &[FamilyId], attrs: Attributes) -> bool {
@@ -135,9 +138,8 @@ impl FirstFaceCache {
     }
 
     /// Borrows the cached [`MatchedFace`] without cloning `Arc<FontBlob>` on cacheable hits/inserts.
-    #[inline]
-    pub(in crate::engine) fn get_or_insert_ref(&mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes) -> Option<Cow<'_, MatchedFace>> {
-        let identity = collection.cache_identity();
+    #[inline] pub(in crate::engine) fn get_or_insert_ref(&mut self, collection: &FontCollection, families: &[FamilyId], attrs: Attributes) -> Option<Cow<'_, MatchedFace>> { self.get_or_insert_ref_with_identity(collection, collection.cache_identity(), families, attrs) }
+    #[inline] pub(in crate::engine) fn get_or_insert_ref_with_identity(&mut self, collection: &FontCollection, identity: (u64, u64), families: &[FamilyId], attrs: Attributes) -> Option<Cow<'_, MatchedFace>> {
         match self.get_or_insert_slot_with_identity(collection, identity, families, attrs, None)? {
             FirstFacePick::Slot(slot) => Some(Cow::Borrowed(self.matched_at(slot))),
             FirstFacePick::Owned(m) => Some(Cow::Owned(m)),
@@ -170,7 +172,7 @@ impl FirstFaceCache {
         prefix[..prefix_len].copy_from_slice(&families[..prefix_len]);
         let len = usize::from(self.len);
         let slot = if len < FIRST_FACE_CACHE_SLOTS { self.len = (len + 1) as u8; len }
-        else { super::cache::oldest_slot(&self.stamps, self.tick, pin) };
+        else { self.evictions = self.evictions.wrapping_add(1); super::cache::oldest_slot(&self.stamps, self.tick, pin) };
         let has = matched.is_some();
         self.entries[slot] = Some(FirstFaceEntry { attrs, prefix, prefix_len: prefix_len as u8, matched, cov: None });
         let t = self.tick.wrapping_add(1);
@@ -303,6 +305,7 @@ impl FaceBucketCache {
         self.faces.clear();
         self.last_query = None;
         self.collection_epoch = None;
+        self.first_face.style_metrics.clear();
     }
 
     pub(super) fn clear_and_shrink(&mut self) {
@@ -315,6 +318,7 @@ impl FaceBucketCache {
         self.cov_collection_id = 0;
         self.ascii_cov.clear();
         self.first_face.clear();
+        self.first_face.style_metrics.clear_and_shrink();
     }
 
     #[inline]
@@ -375,6 +379,7 @@ impl FaceBucketCache {
     pub(super) fn retained_bytes(&self) -> usize {
         self.buckets.capacity() * std::mem::size_of::<(FamilyId, Attributes, u32, u32)>()
             + self.faces.capacity() * std::mem::size_of::<FaceInfo>()
+            + self.first_face.style_metrics.retained_bytes()
     }
 
     #[cfg(test)]
@@ -415,7 +420,7 @@ impl FaceBucketCache {
 }
 
 #[inline(always)]
-fn masks_cover(cov: Option<(u128, u16)>, used_mask: u128, punct_bits: u16, ascii_covered: bool) -> bool {
+pub(super) fn masks_cover(cov: Option<(u128, u16)>, used_mask: u128, punct_bits: u16, ascii_covered: bool) -> bool {
     cov.is_some_and(|(m, pm)| ((if ascii_covered { 0 } else { used_mask & PRINTABLE_MASK }) & !m) == 0 && (punct_bits & !pm) == 0)
 }
 
@@ -696,25 +701,24 @@ impl Shaper {
         let mut cur_face: Option<CachedFace> = None;
         let mut cur_req_ascii = false;
         let mut cur_mask: Option<u128> = None;
+        let mut cur_single_style = false;
         let (mut c, mut b) = (0_usize, 0_usize);
 
         while c < len {
             let sub_si = style_indices[c];
             let sub_style = &flattened.styles[sub_si as usize];
             let mut last_ok_si = sub_si;
+            let mut sub_single_style = true;
             let (first_bit, first_len) = step_scalar(seg_bytes, b, is_ascii);
             let mut sub_mask = first_bit;
             let (mut sub_end_c, mut sub_end_b) = (c + 1, b + first_len);
             while sub_end_c < len {
-                if infos[char_range.start + sub_end_c].is_grapheme_start() {
-                    let si = style_indices[sub_end_c];
-                    if si != sub_si && si != last_ok_si {
-                        if !flattened.styles[si as usize].same_font_query_as(sub_style) {
-                            break;
-                        }
-                        last_ok_si = si;
-                    }
+                let si = style_indices[sub_end_c];
+                if infos[char_range.start + sub_end_c].is_grapheme_start() && si != sub_si && si != last_ok_si {
+                    if !flattened.styles[si as usize].same_font_query_as(sub_style) { break; }
+                    last_ok_si = si;
                 }
+                sub_single_style &= si == sub_si;
                 let (bit, step) = step_scalar(seg_bytes, sub_end_b, is_ascii);
                 sub_mask |= bit;
                 sub_end_c += 1;
@@ -734,6 +738,7 @@ impl Shaper {
                 });
                 if same {
                     if let Some(m) = &mut cur_mask { *m |= sub_mask; }
+                    cur_single_style &= sub_single_style && sub_si == style_indices[run_start_c];
                 } else {
                     if let Some(face) = cur_face.take() {
                         let rb = (byte_range.start + run_start_b)..(byte_range.start + b);
@@ -741,11 +746,11 @@ impl Shaper {
                         let rs = style_indices[run_start_c];
                         if !self.shape_single_run(
                             text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
-                            script, bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                            script, bidi_level, face, cur_mask, cur_single_style, builder, grew, allow_segmented_ascii, cur_req_ascii, HotProbe::Lookup,
                         ) { return false; }
                     }
                     (run_start_c, run_start_b) = (c, b);
-                    (cur_face, cur_req_ascii, cur_mask) = (Some(next_face), next_req, Some(sub_mask));
+                    (cur_face, cur_req_ascii, cur_mask, cur_single_style) = (Some(next_face), next_req, Some(sub_mask), sub_single_style);
                 }
                 (c, b) = (sub_end_c, sub_end_b);
                 continue;
@@ -783,9 +788,7 @@ impl Shaper {
                     &mut self.family_scratch,
                     &mut self.face_buckets,
                 ) else {
-                    cur_mask = None;
-                    gc = g_end_c;
-                    gb = g_end_b;
+                    (cur_mask, cur_single_style, gc, gb) = (None, false, g_end_c, g_end_b);
                     continue;
                 };
                 let Some(next_req) =
@@ -798,20 +801,18 @@ impl Shaper {
                     let pr = prev.as_ref(self.face_buckets.first_face());
                     pr.same_instance(next_ref) && pr.is_emoji == next_ref.is_emoji
                 });
-                if same {
-                    cur_mask = None;
-                } else {
+                if same { (cur_mask, cur_single_style) = (None, false); } else {
                     if let Some(face) = cur_face.take() {
                         let rb = (byte_range.start + run_start_b)..(byte_range.start + gb);
                         let rc = (char_range.start + run_start_c)..(char_range.start + gc);
                         let rs = style_indices[run_start_c];
                         if !self.shape_single_run(
                             text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc,
-                            script, bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                            script, bidi_level, face, cur_mask, cur_single_style, builder, grew, allow_segmented_ascii, cur_req_ascii, HotProbe::Lookup,
                         ) { return false; }
                     }
                     (run_start_c, run_start_b) = (gc, gb);
-                    (cur_face, cur_req_ascii, cur_mask) = (Some(CachedFace::Owned(next_face)), next_req, None);
+                    (cur_face, cur_req_ascii, cur_mask, cur_single_style) = (Some(CachedFace::Owned(next_face)), next_req, None, false);
                 }
                 gc = g_end_c;
                 gb = g_end_b;
@@ -828,7 +829,7 @@ impl Shaper {
             let rs = style_indices[run_start_c];
             return self.shape_single_run(
                 text, analysis, flattened, &flattened.styles[rs as usize], rs, rb, rc, script,
-                bidi_level, face, cur_mask, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                bidi_level, face, cur_mask, cur_single_style, builder, grew, allow_segmented_ascii, cur_req_ascii, HotProbe::Lookup,
             );
         }
         true

@@ -387,11 +387,16 @@ struct AsciiHotEntry { key: AsciiHotKey, ascii_slot: u8, metrics_slot: u8 }
 #[derive(Default)]
 pub(super) struct AsciiHotCache {
     hashes: [u64; ASCII_HOT_SLOTS], stamps: [u64; ASCII_HOT_SLOTS],
-    entries: [AsciiHotEntry; ASCII_HOT_SLOTS], tick: u64, len: u8, last: u8,
+    entries: [AsciiHotEntry; ASCII_HOT_SLOTS], tick: u64, generation: u64, len: u8, last: u8,
 }
 
 impl AsciiHotCache {
-    #[inline] pub(super) fn clear(&mut self) { (self.len, self.last, self.tick) = (0, 0, 0); }
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        (self.len, self.last, self.tick) = (0, 0, 0);
+        self.generation = self.generation.wrapping_add(1);
+    }
+    #[inline] pub(super) fn generation(&self) -> u64 { self.generation }
     #[cfg(test)] #[inline] pub(super) fn len(&self) -> usize { usize::from(self.len) }
 
     #[inline]
@@ -439,7 +444,19 @@ impl AsciiHotCache {
     }
 }
 
-pub(super) enum HotOutcome { Hit, RejectedByContext(usize), Miss }
+#[derive(Clone, Copy)]
+pub(super) struct HotHit {
+    pub(super) ascii_slot: usize,
+    pub(super) metrics_slot: usize,
+    pub(super) face_id: u32,
+    pub(super) metrics_index: u32,
+    pub(super) upem: f32,
+}
+
+pub(super) enum HotOutcome { Hit(HotHit), RejectedByContext(usize), Miss }
+
+#[derive(Clone, Copy)]
+pub(super) enum HotProbe { Lookup, Skip, Rejected(usize) }
 
 /// Interns `selected` into `builder.faces`, cloning `FontBlob` only when the face instance is new.
 #[inline]
@@ -700,7 +717,7 @@ impl Shaper {
         self.ascii_cache.touch(ascii_slot);
         self.metrics_cache.touch(metrics_slot);
         self.ascii_hits += 1;
-        HotOutcome::Hit
+        HotOutcome::Hit(HotHit { ascii_slot, metrics_slot, face_id, metrics_index, upem })
     }
 
     pub(super) fn lru_retained_bytes(&self) -> usize {
@@ -743,6 +760,7 @@ impl Shaper {
             + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
             + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
             + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
+            + self.fused_runs_scratch.capacity() * std::mem::size_of::<super::fast_ltr::FusedRun>()
             + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
             + self.pre_trak_scratch.capacity() * std::mem::size_of::<(Range<usize>, f32)>()
             + unicode_buffer_bytes
@@ -825,7 +843,7 @@ pub(super) mod test_counters {
     pub(super) fn take_hot_owned() -> usize { HOT_OWNED.with(|c| c.replace(0)) }
     pub(in crate::engine::shaper) fn note_ctx_check() { CTX_CHECKS.with(|c| c.set(c.get().saturating_add(1))); }
     pub(super) fn take_ctx_checks() -> usize { CTX_CHECKS.with(|c| c.replace(0)) }
-    pub(super) fn note_hot_reject() { HOT_REJECTS.with(|c| c.set(c.get().saturating_add(1))); }
+    pub(in crate::engine::shaper) fn note_hot_reject() { HOT_REJECTS.with(|c| c.set(c.get().saturating_add(1))); }
     pub(super) fn take_hot_rejects() -> usize { HOT_REJECTS.with(|c| c.replace(0)) }
 
     pub(super) fn note_lru_retained_walk() {

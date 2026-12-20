@@ -33,6 +33,7 @@ mod emit_punct;
 mod face_select;
 #[cfg(test)]
 mod face_select_tests;
+mod fast_ltr;
 mod segmented;
 #[cfg(test)]
 mod segmented_tests;
@@ -40,10 +41,11 @@ mod window;
 
 pub(crate) use cache::note_ascii_exact_masks_init;
 pub(super) use face_select::FirstFaceCache;
+pub(super) use fast_ltr::StyleMetricsHint;
 pub(crate) use window::AsciiCert;
 
 use cache::{
-    AsciiHotCache, AsciiHotKeyRef, DataKey, HotOutcome, InstanceKey, InstanceKeyRef, MetricsKey,
+    AsciiHotCache, AsciiHotKeyRef, DataKey, HotOutcome, HotProbe, InstanceKey, InstanceKeyRef, MetricsKey,
     NormalizedCoords, PlanKey, PlanKeyRef, SmallLru, intern_selected_face, resolve_metrics_in,
 };
 use cluster_map::{
@@ -97,6 +99,7 @@ pub struct Shaper {
     char_bytes_scratch: Vec<u32>,
     char_offsets_scratch: Vec<usize>,
     segments_scratch: Vec<window::ItemizedSegment>,
+    fused_runs_scratch: Vec<fast_ltr::FusedRun>,
     box_splits_scratch: Vec<usize>,
     pub(super) window_builder: Option<Box<ShapedParagraphBuilder>>,
     pub(crate) pre_trak_scratch: Vec<(Range<usize>, f32)>,
@@ -144,6 +147,7 @@ impl Shaper {
             char_bytes_scratch: Vec::new(),
             char_offsets_scratch: Vec::new(),
             segments_scratch: Vec::new(),
+            fused_runs_scratch: Vec::new(),
             box_splits_scratch: Vec::new(),
             window_builder: None,
             pre_trak_scratch: Vec::new(),
@@ -232,6 +236,7 @@ impl Shaper {
         drop_vec(&mut self.char_bytes_scratch);
         drop_vec(&mut self.char_offsets_scratch);
         drop_vec(&mut self.segments_scratch);
+        drop_vec(&mut self.fused_runs_scratch);
         drop_vec(&mut self.box_splits_scratch);
         self.window_builder = None;
         drop_vec(&mut self.pre_trak_scratch);
@@ -259,6 +264,11 @@ impl Shaper {
         self.face_buckets.begin_shape();
         let identity = collection.cache_identity();
         self.seg_scratch.on_shape_text_start(char_count);
+        if self.try_shape_fast_ltr(text, analysis, flattened, inline_boxes, collection, identity, builder) {
+            let _ = self.seg_scratch.on_shape_text_end(char_count);
+            self.sync_retained_bytes();
+            return;
+        }
         let mut segments = std::mem::take(&mut self.segments_scratch);
         let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
         window::itemize_segments_into(
@@ -313,7 +323,7 @@ impl Shaper {
                 if let Some(matched) = self.face_buckets.select_ascii_face_cached(collection, identity, &style.families, style.attributes(), used_mask, self.ascii_font_hint, None) {
                     let sel = matched.as_ref(self.face_buckets.first_face());
                     let Some(req_ascii) = face_select::face_allowed(win_policy, sel.face.blob(), sel.face.index()) else { return false; };
-                    return self.shape_single_run(text, analysis, flattened, style, style_index, byte_range, char_range, script, bidi_level, matched, Some(used_mask), seg.single_style, builder, grew, allow_segmented_ascii, req_ascii);
+                    return self.shape_single_run(text, analysis, flattened, style, style_index, byte_range, char_range, script, bidi_level, matched, Some(used_mask), seg.single_style, builder, grew, allow_segmented_ascii, req_ascii, HotProbe::Lookup);
                 }
             } else {
                 return self.shape_ascii_font_runs(text, analysis, flattened, byte_range, char_range, script, bidi_level, collection, identity, builder, grew, allow_segmented_ascii, win_policy);
@@ -353,7 +363,7 @@ impl Shaper {
                     let rs = flattened.char_style_index(rc.start);
                     if !self.shape_single_run(
                         text, analysis, flattened, &flattened.styles[rs as usize], rs,
-                        rb, rc, script, bidi_level, CachedFace::Owned(face), None, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                        rb, rc, script, bidi_level, CachedFace::Owned(face), None, false, builder, grew, allow_segmented_ascii, cur_req_ascii, HotProbe::Lookup,
                     ) {
                         self.char_offsets_scratch = char_offsets;
                         return false;
@@ -370,7 +380,7 @@ impl Shaper {
             let rs = flattened.char_style_index(rc.start);
             ok = self.shape_single_run(
                 text, analysis, flattened, &flattened.styles[rs as usize], rs,
-                rb, rc, script, bidi_level, CachedFace::Owned(face), None, false, builder, grew, allow_segmented_ascii, cur_req_ascii,
+                rb, rc, script, bidi_level, CachedFace::Owned(face), None, false, builder, grew, allow_segmented_ascii, cur_req_ascii, HotProbe::Lookup,
             );
         }
         self.char_offsets_scratch = char_offsets;
@@ -396,6 +406,7 @@ impl Shaper {
         grew: &mut bool,
         allow_segmented_ascii: bool,
         require_ascii_table: bool,
+        hot_probe: HotProbe,
     ) -> bool {
         self.last_certified_ascii_table = None;
         let direction = if bidi_level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
@@ -413,13 +424,17 @@ impl Shaper {
         let whole_text = byte_range.start == 0 && byte_range.end == text.len();
         let hot_key = (run_ascii_mask.is_some() && !self.capture_last_ascii_table && is_latn && style.locale.is_none())
             .then(|| AsciiHotKeyRef::try_new(blob_id, face_index, style.font_size.to_bits(), style.letter_spacing.abs() > 1e-6, synth, style.variations, style.features)).flatten();
-        let rejected_slot = if let (Some(hk), Some(used_mask)) = (&hot_key, run_ascii_mask) {
-            match self.try_shape_ascii_hot(hk, text, analysis, flattened, style, run_style_idx, &byte_range, &char_range, bidi_level, &selected, used_mask, whole_text, require_ascii_table, single_style, builder) {
-                HotOutcome::Hit => return true,
-                HotOutcome::RejectedByContext(slot) => Some(slot),
-                HotOutcome::Miss => None,
-            }
-        } else { None };
+        let rejected_slot = match hot_probe {
+            HotProbe::Rejected(slot) => Some(slot),
+            HotProbe::Skip => None,
+            HotProbe::Lookup => if let (Some(hk), Some(used_mask)) = (&hot_key, run_ascii_mask) {
+                match self.try_shape_ascii_hot(hk, text, analysis, flattened, style, run_style_idx, &byte_range, &char_range, bidi_level, &selected, used_mask, whole_text, require_ascii_table, single_style, builder) {
+                    HotOutcome::Hit(_) => return true,
+                    HotOutcome::RejectedByContext(slot) => Some(slot),
+                    HotOutcome::Miss => None,
+                }
+            } else { None },
+        };
         let hb_script = hb_non_latn.unwrap_or_else(|| script_to_opentype(script));
         let sel = selected.as_ref(self.face_buckets.first_face());
         let blob = sel.face.blob();
