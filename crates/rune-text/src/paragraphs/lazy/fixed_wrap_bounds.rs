@@ -152,7 +152,7 @@ impl FixedWrapCfg {
             return None;
         }
         let plan = ascii.shape_plan.as_ref().filter(|p| p.face.is_some())?;
-        let bounds = plan.table.advance_bounds().filter(|b| !b.has_pair_value2)?;
+        let bounds = plan.advance_bounds().filter(|b| !b.has_pair_value2)?;
         let mask = printable_ascii_mask(bytes)?;
         if (mask & !plan.table.eligible_mask) != 0 {
             return None;

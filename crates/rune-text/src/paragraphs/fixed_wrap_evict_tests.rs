@@ -823,8 +823,9 @@ fn wide_layout_skips_exact_pair_mask_until_narrow_midword_break_needs_it() {
     ));
     assert_eq!(pl_wide.total_visual_lines(), 160);
     let ascii = ts.ascii_line_with(style, 1.333, true, &[]).expect("inter ascii");
-    let table = &ascii.shape_plan.as_ref().expect("shape_plan").table;
-    let bounds = table.advance_bounds().expect("advance_bounds");
+    let sp = ascii.shape_plan.as_ref().expect("shape_plan");
+    let table = &sp.table;
+    let bounds = sp.advance_bounds().expect("advance_bounds");
     assert!(
         bounds.exact_masks_if_init().is_none(),
         "wide 1100 pt layout must not initialize exact_pair_mask"

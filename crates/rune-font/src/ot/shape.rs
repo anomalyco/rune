@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 use crate::be::{F2Dot14, Tag, round_f32_to_i32, tags, try_reserve};
 use crate::cmap::Cmap;
@@ -251,9 +252,11 @@ pub struct ShapePlan {
     has_rphf: bool,
     has_thai_ot: bool,
     pub(super) gsub_digests: super::digest::TableDigests,
-    pub(super) gsub_lig_luts: super::gsub_lig::GsubLigLuts,
+    gsub_sig: Option<super::digest::TableSig>,
+    pub(super) gsub_lig_luts: OnceCell<super::gsub_lig::GsubLigLuts>,
     pub(super) gpos_digests: super::digest::TableDigests,
-    pub(super) gpos_pair_luts: super::gpos_pair::GposPairLuts,
+    gpos_sig: Option<super::digest::TableSig>,
+    pub(super) gpos_pair_luts: OnceCell<super::gpos_pair::GposPairLuts>,
     pub(super) gsub_lookups: Vec<LookupEntry>,
     pub(super) gpos_lookups: Vec<LookupEntry>,
     global_features: Vec<FeatureSetting>,
@@ -417,27 +420,16 @@ impl ShapePlan {
         let active_gsub = gsub.filter(|_| !use_morx);
         let active_gpos = gpos.filter(|_| !use_kerx);
         let gsub_digests = super::digest::TableDigests::build_gsub(active_gsub, tv, &mut gsub_lookups)?;
-        let gsub_lig_luts = super::gsub_lig::GsubLigLuts::build(active_gsub, tv, gsub_digests.sig(), &gsub_lookups)?;
         let gpos_digests = super::digest::TableDigests::build_gpos(active_gpos, tv, &mut gpos_lookups)?;
-        let gpos_pair_luts = super::gpos_pair::GposPairLuts::build(active_gpos, tv, gpos_digests.sig(), &gpos_lookups)?;
+        let (gsub_sig, gpos_sig) = (gsub_digests.sig().or_else(|| active_gsub.and_then(|_| tv.data?.gsub_sig)), gpos_digests.sig().or_else(|| active_gpos.and_then(|_| tv.data?.gpos_sig)));
         Ok(Self {
-            script,
-            direction,
-            complex,
-            has_rphf,
-            has_thai_ot,
-            gsub_digests,
-            gsub_lig_luts,
-            gpos_digests,
-            gpos_pair_luts,
-            gsub_lookups,
-            gpos_lookups,
-            global_features,
-            ranged,
+            script, direction, complex, has_rphf, has_thai_ot,
+            gsub_digests, gsub_sig, gsub_lig_luts: OnceCell::new(),
+            gpos_digests, gpos_sig, gpos_pair_luts: OnceCell::new(),
+            gsub_lookups, gpos_lookups, global_features, ranged,
             #[cfg(feature = "aat")]
             aat,
-            kern_enabled,
-            use_legacy_kern,
+            kern_enabled, use_legacy_kern,
         })
     }
 
@@ -667,9 +659,10 @@ impl ShapePlan {
                 &mut buf.complex_scratch, self.has_thai_ot, max_len,
             )?;
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
+            let lig_luts = lazy_lut(&self.gsub_lig_luts, buf.glyphs.len() >= 2 && gsub.is_some(), tv.data.and_then(|d| d.gsub_sig), self.gsub_sig, |s| super::gsub_lig::GsubLigLuts::build(gsub, tv, Some(s), &self.gsub_lookups))?.and_then(|l| l.for_view(tv));
             complex::run_gsub(
                 self.complex, self.script, cmap, gsub, &self.gsub_lookups,
-                self.gsub_digests.for_view(tv), self.gsub_lig_luts.for_view(tv), gdef.as_ref(),
+                self.gsub_digests.for_view(tv), lig_luts, gdef.as_ref(),
                 ascii_luts, outer, has_fraction, &mut buf.glyphs, &mut buf.complex_scratch,
                 &mut buf.next_lig_id, &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
             )?
@@ -715,9 +708,10 @@ impl ShapePlan {
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() && let Some(gpos) = tv.gpos()? {
+            let pair_luts = lazy_lut(&self.gpos_pair_luts, buf.glyphs.len() >= 2 && !self.has_kerx(), tv.data.and_then(|d| d.gpos_sig), self.gpos_sig, |s| super::gpos_pair::GposPairLuts::build(Some(gpos), tv, Some(s), &self.gpos_lookups))?.and_then(|l| l.for_view(tv));
             gpos.run_lookups(
                 &self.gpos_lookups, self.gpos_digests.for_view_gpos(tv),
-                self.gpos_pair_luts.for_view(tv), shaping_dir, gdef.as_ref(), ascii_luts,
+                pair_luts, shaping_dir, gdef.as_ref(), ascii_luts,
                 cached_gdef, outer, ivs, coords, &mut buf.prev_non_mark, &mut buf.glyphs,
                 &mut buf.attach_stack, &mut gpos_budget,
             )?;
@@ -780,16 +774,39 @@ impl ShapePlan {
             }
         }
 
-        resolve_attachments(
-            &mut buf.glyphs,
-            is_rtl,
-            &mut buf.adv_prefix,
-            &mut buf.attach_stack,
-        )?;
+        resolve_attachments(&mut buf.glyphs, is_rtl, &mut buf.adv_prefix, &mut buf.attach_stack)?;
         if has_hidden_ignorables {
             hide_default_ignorables(cmap, &mut buf.glyphs);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_gsub_lig_luts(
+        &self,
+        font: &FontRef<'_>,
+        data: &ShaperData,
+    ) -> &super::gsub_lig::GsubLigLuts {
+        let tv = TableView::new(font, Some(data));
+        let gsub = if self.has_morx() { None } else { tv.gsub().unwrap() };
+        self.gsub_lig_luts.get_or_init(|| {
+            super::gsub_lig::GsubLigLuts::build(gsub, tv, data.gsub_sig, &self.gsub_lookups)
+                .unwrap()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_gpos_pair_luts(
+        &self,
+        font: &FontRef<'_>,
+        data: &ShaperData,
+    ) -> &super::gpos_pair::GposPairLuts {
+        let tv = TableView::new(font, Some(data));
+        let gpos = if self.has_kerx() { None } else { tv.gpos().unwrap() };
+        self.gpos_pair_luts.get_or_init(|| {
+            super::gpos_pair::GposPairLuts::build(gpos, tv, data.gpos_sig, &self.gpos_lookups)
+                .unwrap()
+        })
     }
 
     #[cfg(test)]
@@ -826,4 +843,13 @@ impl ShapePlan {
             buf,
         )
     }
+}
+
+#[inline]
+fn lazy_lut<'a, T>(cell: &'a OnceCell<T>, on: bool, tv: Option<super::digest::TableSig>, plan: Option<super::digest::TableSig>, build: impl FnOnce(super::digest::TableSig) -> Result<T, FontError>) -> Result<Option<&'a T>, FontError> {
+    if !on { return Ok(None); }
+    if let Some(v) = cell.get() { return Ok(Some(v)); }
+    let Some(s) = tv.filter(|&s| plan == Some(s)) else { return Ok(None); };
+    let v = build(s)?;
+    Ok(Some(cell.get_or_init(|| v)))
 }

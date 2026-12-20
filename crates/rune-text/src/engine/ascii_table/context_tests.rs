@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use rune_font::{Direction, FontRef, ShapePlan, ShaperData, UnicodeBuffer, tags};
 
@@ -90,12 +90,15 @@ fn synthetic_table(
         pair_second_mask,
         fallback_next_mask,
         context_rules,
+        closed_anchor_unsafe_mask: u128::MAX,
+        closed_neighbor_unsafe_mask: u128::MAX,
         kern_first_mask: 0,
         kern_second_mask: 0,
         glyph_id: [1; ASCII_COUNT],
         notdef_mask: 0,
         base_x_advance: [1; ASCII_COUNT],
-        advance_bounds: None,
+        advance_bounds: OnceLock::from(None),
+        bounds_seed: Mutex::new(None),
         kern_offsets: [0; ASCII_COUNT + 1],
         kern_right: Box::default(),
         kern_delta: Box::default(),
@@ -326,4 +329,319 @@ fn pair_delta_dense_matches_csr_across_boundaries_and_overflow_fallback() {
         one_dense.heap_bytes(),
         one_csr.heap_bytes() + std::mem::size_of::<[i16; ASCII_COUNT * ASCII_COUNT]>(),
     );
+}
+
+const INTER_SEMI: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+const IBM_MONO: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+
+fn pu16(out: &mut Vec<u8>, v: u16) { out.extend_from_slice(&v.to_be_bytes()); }
+fn pi16(out: &mut Vec<u8>, v: i16) { out.extend_from_slice(&v.to_be_bytes()); }
+fn pu32(out: &mut Vec<u8>, v: u32) { out.extend_from_slice(&v.to_be_bytes()); }
+
+fn build_synth_sfnt(mut tables: Vec<(rune_font::Tag, Vec<u8>)>) -> Vec<u8> {
+    tables.sort_unstable_by_key(|(t, _)| t.to_u32());
+    let mut out = Vec::new();
+    pu32(&mut out, rune_font::SFNT_TRUETYPE);
+    pu16(&mut out, tables.len() as u16);
+    for _ in 0..3 { pu16(&mut out, 0); }
+    let mut off = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(&tag.to_bytes());
+        pu32(&mut out, 0);
+        pu32(&mut out, off as u32);
+        pu32(&mut out, data.len() as u32);
+        off += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 { out.push(0); }
+    }
+    out
+}
+
+fn synth_ascii_base() -> Vec<(rune_font::Tag, Vec<u8>)> {
+    let n: u16 = 98; // 0=.notdef, 1..=95 printable ASCII, 96..=97 alt glyphs
+    let mut head = vec![0_u8; 54];
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    let mut hhea = vec![0_u8; 36];
+    hhea[34..36].copy_from_slice(&n.to_be_bytes());
+    let mut maxp = Vec::new();
+    pu32(&mut maxp, 0x0000_5000);
+    pu16(&mut maxp, n);
+    let mut hmtx = Vec::new();
+    for g in 0..n {
+        pu16(&mut hmtx, 500 + (g % 7) * 10);
+        pi16(&mut hmtx, 0);
+    }
+    let mut sub12 = Vec::new();
+    pu16(&mut sub12, 12); pu16(&mut sub12, 0); pu32(&mut sub12, 28); pu32(&mut sub12, 0);
+    pu32(&mut sub12, 1); pu32(&mut sub12, u32::from(b' ')); pu32(&mut sub12, u32::from(b'~')); pu32(&mut sub12, 1);
+    let mut cmap = Vec::new();
+    for v in [0_u16, 1, 3, 10] { pu16(&mut cmap, v); }
+    pu32(&mut cmap, 12);
+    cmap.extend_from_slice(&sub12);
+    vec![(tags::HEAD, head), (tags::HHEA, hhea), (tags::MAXP, maxp), (tags::HMTX, hmtx), (tags::CMAP, cmap)]
+}
+
+fn synth_cov1(gids: &[u16]) -> Vec<u8> {
+    let mut o = Vec::new();
+    pu16(&mut o, 1); pu16(&mut o, gids.len() as u16);
+    for &g in gids { pu16(&mut o, g); }
+    o
+}
+
+fn synth_lookup(ltype: u16, flag: u16, subs: &[&[u8]]) -> Vec<u8> {
+    let mut o = Vec::new();
+    pu16(&mut o, ltype); pu16(&mut o, flag); pu16(&mut o, subs.len() as u16);
+    let mut off = 6 + subs.len() * 2;
+    for s in subs { pu16(&mut o, off as u16); off += s.len(); }
+    for s in subs { o.extend_from_slice(s); }
+    o
+}
+
+fn synth_layout(feat_tag: rune_font::Tag, feat_lookups: &[u16], lookups: &[Vec<u8>]) -> Vec<u8> {
+    let mut sl = Vec::new();
+    pu16(&mut sl, 1); sl.extend_from_slice(b"latn");
+    for v in [8_u16, 4, 0, 0, 0xFFFF, 1, 0] { pu16(&mut sl, v); }
+    let mut fl = Vec::new();
+    pu16(&mut fl, 1); fl.extend_from_slice(&feat_tag.to_bytes());
+    pu16(&mut fl, 8); pu16(&mut fl, 0); pu16(&mut fl, feat_lookups.len() as u16);
+    for &li in feat_lookups { pu16(&mut fl, li); }
+    let mut ll = Vec::new();
+    pu16(&mut ll, lookups.len() as u16);
+    let mut off = 2 + lookups.len() * 2;
+    for l in lookups { pu16(&mut ll, off as u16); off += l.len(); }
+    for l in lookups { ll.extend_from_slice(l); }
+    let mut o = Vec::new();
+    for v in [1_u16, 0, 10, (10 + sl.len()) as u16, (10 + sl.len() + fl.len()) as u16] { pu16(&mut o, v); }
+    o.extend_from_slice(&sl); o.extend_from_slice(&fl); o.extend_from_slice(&ll);
+    o
+}
+
+#[test]
+fn lazy_advance_bounds_defers_init_drops_seed_and_tracks_heap_bytes() {
+    let font = FontRef::from_index(INTER_REG, 0).expect("Inter");
+    let table = build_default_table(INTER_REG);
+    assert!(table.advance_bounds().is_none(), "advance_bounds must stay cold after build");
+    assert!(table.advance_bounds_state().is_none());
+    assert!(table.has_bounds_seed(), "eligible table must retain BoundsSeed until first read");
+    let heap_cold = table.heap_bytes();
+
+    let bounds = table.advance_bounds_with(&font).expect("Inter advance_bounds");
+    assert!(bounds.max[slot(b'*')] >= 1321);
+    assert!(!table.has_bounds_seed(), "BoundsSeed must be dropped after first init");
+    assert!(table.advance_bounds().is_some());
+    assert!(matches!(table.advance_bounds_state(), Some(Some(_))));
+    assert_ne!(table.heap_bytes(), heap_cold);
+
+    // Nonzero variable coordinates fail closed to `Some(None)` immediately with no `BoundsSeed`.
+    let iv_font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
+    let iv_data = ShaperData::new(&iv_font);
+    let iv_inst = rune_font::ShaperInstance::from_variations(
+        &iv_font,
+        [rune_font::Variation { tag: tags::WGHT, value: 650.0 }],
+    );
+    let iv_shaper = iv_data.shaper(&iv_font).instance(Some(&iv_inst)).build();
+    let iv_plan = ShapePlan::for_shaper(&iv_shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
+    let iv_table = AsciiShapeTable::build(INTER_VAR, 0, &iv_shaper, &iv_plan, None, &[], UnicodeBuffer::new()).0.unwrap();
+    assert!(!iv_table.has_bounds_seed());
+    assert!(matches!(iv_table.advance_bounds_state(), Some(None)));
+    assert!(iv_table.advance_bounds_with(&iv_font).is_none());
+}
+
+#[test]
+fn probe_one_bypass_matches_direct_shaper_on_real_and_synthetic_single_subst_pos_fonts() {
+    let assert_all_ascii_0ulp = |label: &str, bytes: &[u8]| {
+        let font = FontRef::from_index(bytes, 0).expect(label);
+        let data = ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
+        let table = AsciiShapeTable::build(bytes, 0, &shaper, &plan, None, &[], UnicodeBuffer::new()).0.expect(label);
+        for b in ASCII_START..=ASCII_END {
+            let mut ub = UnicodeBuffer::new();
+            ub.set_cluster_level(rune_font::BufferClusterLevel::MonotoneCharacters);
+            ub.add(char::from(b), 0);
+            ub.set_direction(Direction::LeftToRight);
+            ub.set_script(tags::LATN);
+            let gb = shaper.shape(ub, rune_font::ShapeOptions::new().plan(Some(&plan)));
+            let (infos, pos) = (gb.glyph_infos(), gb.glyph_positions());
+            let want_ok = infos.len() == 1 && pos[0].x_offset == 0 && pos[0].y_offset == 0 && pos[0].y_advance == 0;
+            if has_byte(table.eligible_mask, b) && want_ok {
+                assert_eq!(u32::from(table.glyph_id(b)), infos[0].glyph_id, "{label}: gid for {b:#x}");
+                assert_eq!(table.base_x_advance(b), pos[0].x_advance, "{label}: adv for {b:#x}");
+            }
+        }
+        table
+    };
+
+    for (label, bytes) in [("Inter-Regular", INTER_REG), ("Inter-SemiBold", INTER_SEMI), ("IBMPlexMono", IBM_MONO)] {
+        let _ = assert_all_ascii_0ulp(label, bytes);
+    }
+    for (label, bytes) in [("Inter-SemiBold", INTER_SEMI), ("IBMPlexMono", IBM_MONO)] {
+        let font = FontRef::from_index(bytes, 0).unwrap();
+        let data = ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
+        let cm = font.cmap().unwrap();
+        let cids: [rune_font::GlyphId; ASCII_COUNT] =
+            std::array::from_fn(|s| cm.map(char::from(super::slot_to_byte(s))).unwrap_or(rune_font::GlyphId::NOTDEF));
+        let gs = rune_font::audit::Gsub::from_font(&font).unwrap();
+        let gp = rune_font::audit::Gpos::from_font(&font).unwrap();
+        let m = super::audit::single_glyph_probe_mask(
+            &plan, gs.as_ref(), gp.as_ref(), &cids, super::slot_to_byte, PRINTABLE_MASK,
+        ).unwrap();
+        assert_eq!(m, 0, "{label}: all printable ASCII should bypass 1-glyph probe_one");
+    }
+    // Explicit global `numr = 1` (`feat_mask == 0`) exposes the exact 18 covered ASCII chars.
+    {
+        let font = FontRef::from_index(INTER_SEMI, 0).unwrap();
+        let data = ShaperData::new(&font);
+        let shaper = data.shaper(&font).build();
+        let numr = [rune_font::Feature::new(rune_font::Tag::new(*b"numr"), 1)];
+        let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &numr).unwrap();
+        let cm = font.cmap().unwrap();
+        let cids: [rune_font::GlyphId; ASCII_COUNT] =
+            std::array::from_fn(|s| cm.map(char::from(super::slot_to_byte(s))).unwrap_or(rune_font::GlyphId::NOTDEF));
+        let gs = rune_font::audit::Gsub::from_font(&font).unwrap();
+        let gp = rune_font::audit::Gpos::from_font(&font).unwrap();
+        let m = super::audit::single_glyph_probe_mask(
+            &plan, gs.as_ref(), gp.as_ref(), &cids, super::slot_to_byte, PRINTABLE_MASK,
+        ).unwrap();
+        assert_eq!(m, 0x4200_0000_0000_23ff_5b00_0000_0000);
+        assert_eq!(m.count_ones(), 18);
+    }
+
+    // Synthetic font with GSUB SingleSubst (format 2: 'A' -> gid 96) + GPOS SinglePos (format 1: 'B' dx=-45)
+    // plus an empty GDEF so `can_cache_probe` and the direct 1-glyph bypass are active.
+    let gid_a = (b'A' - b' ') as u16 + 1;
+    let gid_b = (b'B' - b' ') as u16 + 1;
+    let mut ssub = Vec::new();
+    pu16(&mut ssub, 2); pu16(&mut ssub, 8); pu16(&mut ssub, 1); pu16(&mut ssub, 96);
+    ssub.extend_from_slice(&synth_cov1(&[gid_a]));
+    let mut spos = Vec::new();
+    pu16(&mut spos, 1); pu16(&mut spos, 8); pu16(&mut spos, 0x0004); pi16(&mut spos, -45);
+    spos.extend_from_slice(&synth_cov1(&[gid_b]));
+    let mut gdef = Vec::new();
+    for v in [1_u16, 0, 0, 0, 0, 0] { pu16(&mut gdef, v); }
+    let mut tables = synth_ascii_base();
+    tables.push((tags::GDEF, gdef));
+    tables.push((tags::GSUB, synth_layout(tags::CALT, &[0], &[synth_lookup(1, 0, &[&ssub])])));
+    tables.push((tags::GPOS, synth_layout(tags::KERN, &[0], &[synth_lookup(1, 0, &[&spos])])));
+    let sfnt = build_synth_sfnt(tables);
+    let sfont = FontRef::from_index(&sfnt, 0).unwrap();
+    let sdata = ShaperData::new(&sfont);
+    let sshaper = sdata.shaper(&sfont).build();
+    let splan = ShapePlan::for_shaper(&sshaper, Direction::LeftToRight, Some(tags::LATN), None, &[]).unwrap();
+    let scids: [rune_font::GlyphId; ASCII_COUNT] =
+        std::array::from_fn(|s| rune_font::GlyphId::new((s + 1) as u16));
+    let sgs = rune_font::audit::Gsub::from_font(&sfont).unwrap();
+    let sgp = rune_font::audit::Gpos::from_font(&sfont).unwrap();
+    assert_eq!(
+        super::audit::single_glyph_probe_mask(
+            &splan, sgs.as_ref(), sgp.as_ref(), &scids, super::slot_to_byte, PRINTABLE_MASK,
+        ),
+        Some(bit(b'A') | bit(b'B')),
+    );
+    let synth = assert_all_ascii_0ulp("synth-single", &sfnt);
+    assert_eq!(synth.glyph_id(b'A'), 96);
+    assert_eq!(synth.base_x_advance(b'A'), 500 + (96 % 7) * 10);
+    assert_eq!(synth.base_x_advance(b'B'), (500 + (gid_b as i32 % 7) * 10) - 45);
+}
+
+#[test]
+fn closed_span_bounds_shrink_isolated_colon_and_fail_closed_on_overflow_and_ignore_marks() {
+    let semi = build_default_table(INTER_SEMI);
+    let heading = b"Section 123: Subsystem Design and Invariants";
+    let mask = scan_plain_ascii(heading).unwrap();
+    let plan = semi.plan_segments_in_context(heading, 0..heading.len(), mask, true).expect("heading plan");
+    assert_eq!(plan.dirty_spans(), [(10, 14)].as_slice(), "expected closed 4-byte span \"3: S\"");
+    assert!(plan.is_closed(0));
+
+    // Closing bracket `)` has an overflowed `max_back = 7` ignore rule in Inter and must not close.
+    assert!(has_byte(semi.closed_anchor_unsafe_mask, b')'));
+    assert!(has_byte(semi.closed_anchor_unsafe_mask, b']'));
+    assert!(has_byte(semi.closed_anchor_unsafe_mask, b'}'));
+    assert!(!has_byte(semi.closed_anchor_unsafe_mask, b':'));
+    // Pre-calt ccmp dotless-i/j (L3 Format 2) cannot be triggered by L52 outputs.
+    assert!(!has_byte(semi.closed_neighbor_unsafe_mask, b'i'));
+    assert!(!has_byte(semi.closed_neighbor_unsafe_mask, b'j'));
+    let bracketed = b"amber lantern orchard foo(123456: S) quiet harbor copper meadow";
+    let bmask = scan_plain_ascii(bracketed).unwrap();
+    if let Some(bplan) = semi.plan_segments_in_context(bracketed, 0..bracketed.len(), bmask, true) {
+        for idx in 0..bplan.dirty_spans().len() {
+            assert!(!bplan.is_closed(idx), "span touching `(` / `)` must stay unclosed");
+        }
+    }
+
+    let synth_chain3 = |backs: &[u16], ins: &[u16], looks: &[u16], recs: &[(u16, u16)]| {
+        let hdr = 10 + (backs.len() + ins.len() + looks.len()) * 2 + recs.len() * 4;
+        let (mut o, mut covs, mut off) = (Vec::new(), Vec::new(), hdr);
+        pu16(&mut o, 3);
+        for seq in [backs, ins, looks] {
+            pu16(&mut o, seq.len() as u16);
+            for &g in seq {
+                let c = synth_cov1(&[g]);
+                pu16(&mut o, off as u16);
+                off += c.len();
+                covs.push(c);
+            }
+        }
+        pu16(&mut o, recs.len() as u16);
+        for &(si, li) in recs { pu16(&mut o, si); pu16(&mut o, li); }
+        for c in covs { o.extend_from_slice(&c); }
+        o
+    };
+    let make_gdef = || {
+        let mut g = Vec::new();
+        for v in [1_u16, 0, 0, 0, 0, 0] { pu16(&mut g, v); }
+        g
+    };
+    let gid = |b: u8| (b - b' ') as u16 + 1;
+    let mut ssub = Vec::new();
+    pu16(&mut ssub, 2); pu16(&mut ssub, 8); pu16(&mut ssub, 1); pu16(&mut ssub, 96);
+    ssub.extend_from_slice(&synth_cov1(&[gid(b':')]));
+
+    // Synthetic 3-pos contextual lookup (`A : B`) with `IGNORE_MARKS` (flag = 8) fails closed.
+    let chain_ab = synth_chain3(&[gid(b'A')], &[gid(b':')], &[gid(b'B')], &[(0, 0)]);
+    let mut tables = synth_ascii_base();
+    tables.push((tags::GDEF, make_gdef()));
+    tables.push((tags::GSUB, synth_layout(tags::CALT, &[1], &[synth_lookup(1, 0, &[&ssub]), synth_lookup(6, 8, &[&chain_ab])])));
+    let sfnt = build_synth_sfnt(tables);
+    let ign_table = build_default_table(&sfnt);
+    assert!(ign_table.context_rules.is_some() && has_byte(ign_table.closed_anchor_unsafe_mask, b':'));
+    let sample = b"amber lantern A:B quiet harbor copper meadow";
+    if let Some(splan) = ign_table.plan_segments_in_context(sample, 0..sample.len(), scan_plain_ascii(sample).unwrap(), true) {
+        assert!(!splan.is_closed(0), "IGNORE_MARKS lookup must fail closed to full segment_pad");
+    }
+
+    // Active GPOS PairPos with `value_format2 != 0` covering a non-ASCII GSUB output (gid 96) fails closed.
+    let mut ppos = Vec::new();
+    for v in [1_u16, 12, 0, 0x0004, 1, 18] { pu16(&mut ppos, v); }
+    ppos.extend_from_slice(&synth_cov1(&[96]));
+    for v in [1_u16, gid(b'B'), 0] { pu16(&mut ppos, v); }
+    let mut t_vf2 = synth_ascii_base();
+    t_vf2.push((tags::GDEF, make_gdef()));
+    t_vf2.push((tags::GSUB, synth_layout(tags::CALT, &[1], &[synth_lookup(1, 0, &[&ssub]), synth_lookup(6, 0, &[&chain_ab])])));
+    t_vf2.push((tags::GPOS, synth_layout(tags::KERN, &[0], &[synth_lookup(2, 0, &[&ppos])])));
+    let sfnt_vf2 = build_synth_sfnt(t_vf2);
+    let vf2_table = build_default_table(&sfnt_vf2);
+    assert!(vf2_table.context_rules.is_some());
+    assert_eq!(vf2_table.closed_anchor_unsafe_mask, u128::MAX);
+
+    // Multi-input `ignore sub 'x' ['a', ':']` before `sub 'a' [':'] 'b'` marks both `'a'` and `':'` unsafe.
+    let ign_multi = synth_chain3(&[gid(b'x')], &[gid(b'a'), gid(b':')], &[], &[]);
+    let chain_low = synth_chain3(&[gid(b'a')], &[gid(b':')], &[gid(b'b')], &[(0, 0)]);
+    let mut t_mi = synth_ascii_base();
+    t_mi.push((tags::GDEF, make_gdef()));
+    t_mi.push((tags::GSUB, synth_layout(tags::CALT, &[1], &[synth_lookup(1, 0, &[&ssub]), synth_lookup(6, 0, &[&ign_multi, &chain_low])])));
+    let sfnt_mi = build_synth_sfnt(t_mi);
+    let mi_table = build_default_table(&sfnt_mi);
+    assert!(mi_table.context_rules.is_some());
+    assert!(has_byte(mi_table.closed_anchor_unsafe_mask, b':'));
+    assert!(has_byte(mi_table.closed_neighbor_unsafe_mask, b'a'));
+    assert!(has_byte(mi_table.closed_neighbor_unsafe_mask, b':'));
+    let ms = b"amber lantern xa:b quiet harbor copper meadow";
+    if let Some(mp) = mi_table.plan_segments_in_context(ms, 0..ms.len(), scan_plain_ascii(ms).unwrap(), true) {
+        assert!(!mp.is_closed(0), "multi-input ignore sub must fail closed");
+    }
 }

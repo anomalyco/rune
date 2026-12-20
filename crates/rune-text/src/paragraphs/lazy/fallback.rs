@@ -193,6 +193,17 @@ impl AsciiFallbackFace {
         }
     }
 
+    pub(super) fn advance_bounds<'a>(
+        &self,
+        table: &'a crate::engine::ascii_table::AsciiShapeTable,
+    ) -> Option<&'a crate::engine::ascii_table::AdvanceBounds> {
+        if let Some(cached) = table.advance_bounds_state() {
+            return cached;
+        }
+        let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
+        table.advance_bounds_with(&font_ref)
+    }
+
     pub(super) fn exact_masks<'a>(
         &self,
         table: &'a crate::engine::ascii_table::AsciiShapeTable,

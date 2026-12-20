@@ -216,7 +216,7 @@ impl Latin1Table {
     ) -> Option<Self> {
         // `advance_bounds()` guarantees `!has_language`, `!has_nonzero_coords`, `!has_legacy_kern_active`,
         // `!any_skip_non_marks`, and `!nested_unsafe`.
-        ascii.advance_bounds().filter(|b| !b.has_pair_value2)?;
+        ascii.advance_bounds_with(font_ref).filter(|b| !b.has_pair_value2)?;
         if features.iter().any(|f| !f.is_global()) {
             return None;
         }

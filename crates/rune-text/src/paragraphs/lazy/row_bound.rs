@@ -73,8 +73,9 @@ pub(in crate::paragraphs) fn with_row_bound_disabled<R>(f: impl FnOnce() -> R) -
 /// [`UNBOUNDED_ADVANCE`] remain [`UNSUPPORTED_BOUND`] so any row containing them falls back to the
 /// ordinary reader. Returns `None` if `max_x_advance` is unavailable, any printable base or pair
 /// advance is non-positive or overflows `i32`, or no byte is bounded.
-fn build_upper_table(table: &AsciiShapeTable) -> Option<[u32; 256]> {
-    let fb_max = table.max_x_advance()?;
+fn build_upper_table(plan: &AsciiShapePlan) -> Option<[u32; 256]> {
+    let table: &AsciiShapeTable = &plan.table;
+    let fb_max = plan.max_x_advance()?;
     let mut upper = [UNSUPPORTED_BOUND; 256];
     let mut any = false;
     for (s1, &fb) in fb_max.iter().enumerate() {
@@ -147,7 +148,7 @@ impl AsciiRowBound {
         {
             return None;
         }
-        let upper = build_upper_table(&plan.table)?;
+        let upper = build_upper_table(plan)?;
         #[cfg(test)]
         ROW_BOUND_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
         Some(Self { upper, px_scale: f64::from(plan.px_scale), misses: 0 })
