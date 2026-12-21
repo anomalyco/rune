@@ -15,8 +15,8 @@
 //! with Menlo (system fonts on macOS), the note scrolled to the top: the frame that follows
 //! re-shapes and lays out every text.
 //!
-//! cargo build --profile perf -p rune-kit --example markdown_resize --features markdown,frame-profile
-//! target/perf/examples/markdown_resize [--sizes 5,50] [--only resize] [--step 1] [--memo]
+//! cargo build --profile perf -p kit-bench --bin markdown_resize --features frame-profile
+//! target/perf/markdown_resize [--sizes 5,50] [--only resize] [--step 1] [--memo]
 //!
 //! Prints `METRIC size=.. case=.. metric=.. median=.. p95=.. max=..` per measurement. `cpu_ms` is
 //! thread CPU of the frame; phases are thread CPU and overlap: commit includes layout, layout
@@ -28,7 +28,7 @@ use std::fmt::Write as _;
 
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, col};
-use rune_kit::{Highlight, Markdown, MarkdownStyle};
+use rune_kit_core::{Highlight, Markdown, MarkdownStyle};
 
 const HEIGHT: f32 = 900.0;
 const BG: Color = Color { r: 0.008, g: 0.008, b: 0.009, a: 1.0 };

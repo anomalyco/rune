@@ -15,15 +15,15 @@ above Parley could avoid that without replacing it.
 
 ## How it was measured
 
-`crates/rune-kit/examples/layout_text_cost`, headless, no window:
+`examples/kit-bench/src/layout_text_cost`, headless, no window:
 
 ```
-CARGO_PROFILE_PERF_DEBUG=limited cargo build --profile perf -p rune-kit \
-  --example layout_text_cost --features markdown,frame-profile
-target/perf/examples/layout_text_cost                                  # timing
-target/perf/examples/layout_text_cost --mode sample --repeat 3 --out s.txt   # CPU profile
-target/perf/examples/layout_text_cost --mode heap --out h.txt          # allocation stacks
-python3 scripts/cost-attribution.py symbolize s.txt --exe target/perf/examples/layout_text_cost > s.syms
+CARGO_PROFILE_PERF_DEBUG=limited cargo build --profile perf -p kit-bench \
+  --bin layout_text_cost --features frame-profile,text-edit
+target/perf/layout_text_cost                                           # timing
+target/perf/layout_text_cost --mode sample --repeat 3 --out s.txt      # CPU profile
+target/perf/layout_text_cost --mode heap --out h.txt                   # allocation stacks
+python3 scripts/cost-attribution.py symbolize s.txt --exe target/perf/layout_text_cost > s.syms
 python3 scripts/cost-attribution.py report s.txt s.syms --top 12
 ```
 
