@@ -157,28 +157,74 @@ exit 1
     wait_var: &str,
     args: Vec<std::ffi::OsString>,
 ) -> std::io::Result<()> {
-    build_macos_bundle_relaunch_command(pid, bundle, wait_var, args)
-        .spawn()
-        .map(drop)
+    let cmd = build_macos_bundle_relaunch_command(pid, bundle, wait_var, args);
+    #[cfg(any(test, feature = "test-hooks"))]
+    let Err(mut cmd) = record_test_launch(cmd) else { return Ok(()); };
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut cmd = cmd;
+    cmd.spawn().map(drop)
+}
+
+/// Resolves the executable path used when relaunching on Linux.
+///
+/// Inside an AppImage, `std::env::current_exe()` points into the temporary mount (such as
+/// `/tmp/.mount_AppXXXXXX/usr/bin/app`) that unmounts when the current process exits. Prefer a
+/// POSIX-absolute, non-directory, NUL-free `$APPIMAGE` path over `current_exe` without searching
+/// `$PATH`, resolving relative to `cwd`, or requiring UTF-8.
+#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn resolve_linux_relaunch_exe(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> std::io::Result<std::path::PathBuf> {
+    if let Some(appimage) = var("APPIMAGE") {
+        let bytes = appimage.as_encoded_bytes();
+        if bytes.starts_with(b"/") && !bytes.ends_with(b"/") && !bytes.contains(&0) {
+            return Ok(std::path::PathBuf::from(appimage));
+        }
+    }
+    current_exe()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 rune_core::tls::thread_local! {
-    static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_LAUNCH_ATTEMPTS: std::cell::RefCell<Option<Vec<std::process::Command>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn record_test_launch(cmd: std::process::Command) -> Result<(), std::process::Command> {
+    TEST_LAUNCH_ATTEMPTS.with_borrow_mut(|slot| match slot {
+        Some(cmds) => {
+            cmds.push(cmd);
+            Ok(())
+        }
+        None => Err(cmd),
+    })
+}
+
+/// Records every configured relaunch command on the current thread during `f` without spawning.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn with_launch_commands_probe<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<std::process::Command>) {
+    struct Restore(Option<Vec<std::process::Command>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LAUNCH_ATTEMPTS.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(Vec::new())));
+    let result = f();
+    let cmds = TEST_LAUNCH_ATTEMPTS.take().unwrap_or_default();
+    (result, cmds)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn with_launch_attempt_probe<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    struct Restore(Option<usize>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_LAUNCH_ATTEMPTS.set(self.0);
-        }
-    }
-    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(0)));
-    let result = f();
-    let attempts = TEST_LAUNCH_ATTEMPTS.get().unwrap_or(0);
-    (result, attempts)
+    let (result, cmds) = with_launch_commands_probe(f);
+    (result, cmds.len())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,11 +233,9 @@ rune_core::tls::thread_local! {
     if !allows_relaunch(super::quit_reason()) {
         return Ok(());
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(count) = TEST_LAUNCH_ATTEMPTS.get() {
-        TEST_LAUNCH_ATTEMPTS.set(Some(count + 1));
-        return Ok(());
-    }
+    #[cfg(target_os = "linux")]
+    let exe = resolve_linux_relaunch_exe(rune_core::env::var_os, std::env::current_exe)?;
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe()?;
     let pid_num = std::process::id();
     #[cfg(target_os = "macos")]
@@ -211,6 +255,8 @@ rune_core::tls::thread_local! {
     cmd.env(wait_var, &pid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(token) = token { cmd.env("XDG_ACTIVATION_TOKEN", token).env_remove("DESKTOP_STARTUP_ID"); }
     if let Some(dir) = cwd.or_else(|| std::env::current_dir().ok()) { cmd.current_dir(dir); }
+    #[cfg(any(test, feature = "test-hooks"))]
+    let Err(mut cmd) = record_test_launch(cmd) else { return Ok(()); };
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
