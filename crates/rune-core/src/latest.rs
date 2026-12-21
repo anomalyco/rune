@@ -705,6 +705,8 @@ impl<T: Send + 'static> Latest<T> {
 }
 
 impl<T: Send + 'static> Drop for Latest<T> {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         let (old_key, old_request, waker) = {
             let mut slot = guard(&self.inner.slot);
