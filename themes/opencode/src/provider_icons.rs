@@ -236,18 +236,36 @@ pub fn export_extra_json() -> String {
 }
 
 #[cfg(not(feature = "slim-web-icons"))]
+fn extra_entry(index: usize) -> Option<(&'static Icon, Option<&'static str>)> {
+    let start = usize::from(*catalog::EXTRA_OFFS.get(index)?);
+    let end = usize::from(*catalog::EXTRA_OFFS.get(index + 1)?);
+    let id = core::str::from_utf8(catalog::EXTRA_KEYS.get(start..end)?).ok()?;
+    let icon = catalog::inline_named(id)?;
+    let alias_start = usize::from(*catalog::EXTRA_ALIAS_OFFS.get(index)?);
+    let alias_end = usize::from(*catalog::EXTRA_ALIAS_OFFS.get(index + 1)?);
+    let alias = if alias_start == alias_end {
+        None
+    } else {
+        Some(core::str::from_utf8(catalog::EXTRA_ALIAS_KEYS.get(alias_start..alias_end)?).ok()?)
+    };
+    Some((icon, alias))
+}
+
+#[cfg(not(feature = "slim-web-icons"))]
 fn write_extra_json(out: &mut String) -> Result<(), rune_json::JsonError> {
     let mut w = rune_json::JsonWriter::compact(out);
     w.begin_object()?;
-    for &(icon, alias) in catalog::EXTRA_ICONS {
-        match alias {
-            Some(target) => w.field_str(icon.name, target)?,
-            None => {
-                w.key(icon.name)?;
-                w.begin_object()?;
-                w.field_str("body", icon.body)?;
-                w.field_f64("view", f64::from(icon.view))?;
-                w.end_object()?;
+    for index in 0..catalog::EXTRA_OFFS.len().saturating_sub(1) {
+        if let Some((icon, alias)) = extra_entry(index) {
+            match alias {
+                Some(target) => w.field_str(icon.name, target)?,
+                None => {
+                    w.key(icon.name)?;
+                    w.begin_object()?;
+                    w.field_str("body", icon.body)?;
+                    w.field_f64("view", f64::from(icon.view))?;
+                    w.end_object()?;
+                }
             }
         }
     }

@@ -276,3 +276,21 @@ fn streaming_provider_parser_handles_escapes_unknown_fields_and_rejects_trailing
     );
     assert!(register_into(&mut state, &deep_unknown).is_err());
 }
+
+#[cfg(not(feature = "slim-web-icons"))]
+#[test]
+fn packed_extra_icons_match_reference_slice() {
+    use super::catalog;
+
+    assert_eq!(catalog::EXTRA_ICONS.len(), 88);
+    assert_eq!(catalog::EXTRA_OFFS.len(), catalog::EXTRA_ICONS.len() + 1);
+    assert_eq!(catalog::EXTRA_ALIAS_OFFS.len(), catalog::EXTRA_ICONS.len() + 1);
+    assert_eq!(usize::from(*catalog::EXTRA_OFFS.last().unwrap()), catalog::EXTRA_KEYS.len());
+    assert_eq!(usize::from(*catalog::EXTRA_ALIAS_OFFS.last().unwrap()), catalog::EXTRA_ALIAS_KEYS.len());
+    for (index, &(expected_icon, expected_alias)) in catalog::EXTRA_ICONS.iter().enumerate() {
+        let (icon, alias) = super::extra_entry(index).expect("packed extra icon entry");
+        assert!(std::ptr::eq(icon, expected_icon), "extra icon {} pointer mismatch", expected_icon.name);
+        assert_eq!(alias, expected_alias, "extra icon {} alias mismatch", expected_icon.name);
+    }
+    assert!(super::extra_entry(catalog::EXTRA_ICONS.len()).is_none());
+}

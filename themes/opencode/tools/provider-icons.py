@@ -193,16 +193,25 @@ def main():
         print(f'        "{entry["name"]}",')
     print("    ];")
     print()
+    print("    #[cfg(test)]")
     print("    pub(in crate::provider_icons) static EXTRA_ICONS: &[(&Icon, Option<&str>)] = &[")
+    extra_rows = []
     for entry in extra_entries:
         shared = shared_for.get(entry["name"])
-        alias = f'Some("{shared[1]}")' if (shared and shared[1] is not None) else "None"
+        alias_val = shared[1] if (shared and shared[1] is not None) else None
+        extra_rows.append((entry["name"], alias_val))
+        alias = f'Some("{alias_val}")' if alias_val is not None else "None"
         print(f'        (&{entry["ident"]}, {alias}),')
     print("    ];")
+    print()
+    for line in emit_packed_extra_tables(extra_rows):
+        print(line)
     print("}")
     print()
+    print('#[cfg(all(test, not(feature = "slim-web-icons")))]')
+    print("pub(super) use full::EXTRA_ICONS;")
     print('#[cfg(not(feature = "slim-web-icons"))]')
-    print("pub(super) use full::{EXTRA_ICONS, NAMES, inline_named};")
+    print("pub(super) use full::{EXTRA_ALIAS_KEYS, EXTRA_ALIAS_OFFS, EXTRA_KEYS, EXTRA_OFFS, NAMES, inline_named};")
 
 
 def canonicalize_scaled_duplicates(entries):
@@ -754,6 +763,91 @@ def num(v):
 
 def fmt_view(v):
     return f"{v:.6f}".rstrip("0") if v != int(v) else f"{v:.1f}"
+
+
+def escape_rust_byte_chunk(chunk):
+    out = []
+    for i, b in enumerate(chunk):
+        if b == 0x5C:
+            out.append("\\\\")
+        elif b == 0x22:
+            out.append('\\"')
+        elif b == 0x0A:
+            out.append("\\n")
+        elif b == 0x0D:
+            out.append("\\r")
+        elif b == 0x09:
+            out.append("\\t")
+        elif b == 0x00:
+            out.append("\\0")
+        elif b == 0x20 and i == 0:
+            out.append("\\x20")
+        elif 0x20 <= b <= 0x7E:
+            out.append(chr(b))
+        else:
+            out.append(f"\\x{b:02x}")
+    return "".join(out)
+
+
+def pack_strings(strings):
+    buf = bytearray()
+    offs = [0]
+    for s in strings:
+        if s is not None:
+            buf.extend(s.encode("utf-8"))
+        assert len(buf) <= 0xFFFE, f"packed string pool exceeds u16 range: {len(buf)}"
+        offs.append(len(buf))
+    return bytes(buf), offs
+
+
+def wrap_items(items, per_line, indent):
+    return [f"{indent}{', '.join(items[i : i + per_line])}," for i in range(0, len(items), per_line)]
+
+
+def format_packed_bytes(vis, name, blob, indent="    ", chunk_size=64):
+    if not blob:
+        return [f'{indent}{vis} static {name}: [u8; 0] = *b"";']
+    lines = [f'{indent}{vis} static {name}: [u8; {len(blob)}] = *b"\\']
+    for off in range(0, len(blob), chunk_size):
+        lines.append(f"{indent}    {escape_rust_byte_chunk(blob[off : off + chunk_size])}\\")
+    lines.append(f'{indent}";')
+    return lines
+
+
+def format_packed_u16(vis, name, values, indent="    ", per_line=16):
+    for v in values:
+        assert 0 <= v <= 0xFFFE, f"{name} value out of u16 range: {v}"
+    lines = [f"{indent}{vis} static {name}: [u16; {len(values)}] = ["]
+    lines.extend(wrap_items([str(v) for v in values], per_line, indent + "    "))
+    lines.append(f"{indent}];")
+    return lines
+
+
+def emit_packed_extra_tables(extra_rows):
+    vis = "pub(in crate::provider_icons)"
+    names = []
+    aliases = []
+    for name, alias in extra_rows:
+        assert name, "provider icon id must be non-empty"
+        if alias is not None:
+            assert alias != "", f"provider icon {name!r} has empty alias (collides with None sentinel)"
+        names.append(name)
+        aliases.append(alias)
+    key_blob, key_offs = pack_strings(names)
+    alias_blob, alias_offs = pack_strings(aliases)
+    lines = []
+    lines.append("    /// Concatenated UTF-8 provider IDs for `EXTRA_ICONS`, indexed by `EXTRA_OFFS`.")
+    lines.extend(format_packed_bytes(vis, "EXTRA_KEYS", key_blob))
+    lines.append("")
+    lines.append("    /// Byte offsets into `EXTRA_KEYS` (`EXTRA_KEYS[offs[i]..offs[i + 1]]`).")
+    lines.extend(format_packed_u16(vis, "EXTRA_OFFS", key_offs))
+    lines.append("")
+    lines.append("    /// Concatenated UTF-8 alias targets for `EXTRA_ICONS`, indexed by `EXTRA_ALIAS_OFFS`.")
+    lines.extend(format_packed_bytes(vis, "EXTRA_ALIAS_KEYS", alias_blob))
+    lines.append("")
+    lines.append("    /// Byte offsets into `EXTRA_ALIAS_KEYS`; `offs[i] == offs[i + 1]` encodes `None`.")
+    lines.extend(format_packed_u16(vis, "EXTRA_ALIAS_OFFS", alias_offs))
+    return lines
 
 
 if __name__ == "__main__":

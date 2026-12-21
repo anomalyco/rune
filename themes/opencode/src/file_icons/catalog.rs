@@ -1590,6 +1590,7 @@ mod full {
     };
 
     /// Sorted whole lower-case file name mappings (`fileNames`).
+    #[cfg(test)]
     pub(in crate::file_icons) static FILE_NAMES: &[(&str, &Icon)] = &[
         (".babelrc", &BABEL),
         (".circleci", &CIRCLECI),
@@ -1700,6 +1701,7 @@ mod full {
     ];
 
     /// Sorted lower-case dotted suffix mappings (`fileExtensions`), `d.ts` as well as `ts`.
+    #[cfg(test)]
     pub(in crate::file_icons) static EXTENSIONS: &[(&str, &Icon)] = &[
         ("7z", &ZIP),
         ("avi", &VIDEO),
@@ -1829,6 +1831,7 @@ mod full {
     ];
 
     /// Sorted lower-case folder name mappings (`folderNames`).
+    #[cfg(test)]
     pub(in crate::file_icons) static FOLDER_NAMES: &[(&str, &Icon, &Icon)] = &[
         (".ci", &FOLDER_CI, &FOLDER_CI_OPEN),
         (".circleci", &FOLDER_CIRCLECI, &FOLDER_CIRCLECI_OPEN),
@@ -2006,19 +2009,184 @@ mod full {
         ("workflows", &FOLDER_GH_WORKFLOWS, &FOLDER_GH_WORKFLOWS_OPEN),
     ];
 
+    /// Concatenated UTF-8 file name keys (`fileNames`), indexed by `FILE_NAME_OFFS`.
+    pub(in crate::file_icons) static FILE_NAME_KEYS: [u8; 1296] = *b"\
+        .babelrc.circleci.devcontainer.dockerignore.editorconfig.env.env\
+        .development.env.example.env.local.env.production.eslintrc.eslin\
+        trc.js.eslintrc.json.gitattributes.gitignore.gitpod.yml.node-ver\
+        sion.nvmrc.prettierrc.prettierrc.js.prettierrc.json.storybookang\
+        ular.jsonappveyor.ymlastro.config.jsastro.config.mjsauthorsbabel\
+        .config.jsbrowserlistbuild.gradlebun.lockbun.lockbbunfig.tomlcap\
+        acitor.config.jsoncargo.tomlchangelog.mdcmakecomposer.jsonconduc\
+        t.mdcontributing.mdcreditscypress.config.jsdeno.jsondeno.jsoncde\
+        pendabot.ymldocker-compose.yamldocker-compose.ymldockerfilefavic\
+        on.icofirebase.jsongatsby-config.jsgemfilego.modgo.sumgruntfile.\
+        jsgulpfile.jsinstallionic.config.jsonjest.config.jsjest.config.m\
+        jsjest.config.tsjsconfig.jsonkuberneteslerna.jsonlicensemakefile\
+        netlify.tomlnext.config.jsnext.config.mjsnuxt.config.jsnuxt.conf\
+        ig.tsnx.jsonpackage-lock.jsonpackage.jsonpipfileplaywright.confi\
+        g.jspnpm-lock.yamlpoetry.lockpom.xmlprisma.schemapuppeteer.confi\
+        g.jspyproject.tomlrakefilereadme.mdremix.config.jsrenovate.jsonr\
+        equirements.txtrobots.txtrollup.config.jsstorybook.config.jssupa\
+        basesvelte.config.jstailwind.config.jstailwind.config.tsterrafor\
+        mtravis.ymltsconfig.jsonturbo.jsonvercel.jsonvite.config.jsvite.\
+        config.tsvitest.config.jsvitest.config.tswebpack.config.jswrangl\
+        er.tomlyarn.lock\
+    ";
+
+    /// Byte offsets into `FILE_NAME_KEYS` (`FILE_NAME_KEYS[offs[i]..offs[i + 1]]`).
+    pub(in crate::file_icons) static FILE_NAME_OFFS: [u16; 107] = [
+        0, 8, 17, 30, 43, 56, 60, 76, 88, 98, 113, 122, 134, 148, 162, 172,
+        183, 196, 202, 213, 227, 243, 253, 265, 277, 292, 308, 315, 330, 341, 353, 361,
+        370, 381, 402, 412, 424, 429, 442, 452, 467, 474, 491, 500, 510, 524, 543, 561,
+        571, 582, 595, 611, 618, 624, 630, 642, 653, 660, 677, 691, 706, 720, 733, 743,
+        753, 760, 768, 780, 794, 809, 823, 837, 844, 861, 873, 880, 900, 914, 925, 932,
+        945, 964, 978, 986, 995, 1010, 1023, 1039, 1049, 1065, 1084, 1092, 1108, 1126, 1144, 1153,
+        1163, 1176, 1186, 1197, 1211, 1225, 1241, 1257, 1274, 1287, 1296,
+    ];
+
+    /// Indices into `ALL` corresponding to `FILE_NAME_OFFS`.
+    pub(in crate::file_icons) static FILE_NAME_ICONS: [u16; 106] = [
+        5, 12, 304, 27, 29, 294, 294, 294, 294, 294, 33, 33, 33, 205, 205, 206,
+        245, 245, 260, 260, 260, 279, 0, 1, 2, 2, 4, 5, 6, 210, 7, 7,
+        7, 9, 275, 11, 14, 254, 15, 17, 19, 22, 25, 25, 26, 27, 27, 27,
+        34, 35, 203, 204, 209, 209, 213, 214, 221, 222, 226, 226, 226, 227, 232, 233,
+        10, 238, 242, 243, 243, 246, 246, 247, 245, 245, 264, 255, 256, 257, 240, 261,
+        263, 264, 274, 268, 269, 270, 264, 271, 273, 279, 281, 282, 285, 285, 286, 292,
+        293, 295, 298, 301, 301, 302, 302, 306, 308, 311,
+    ];
+
+    /// Concatenated UTF-8 dotted suffix keys (`fileExtensions`), indexed by `EXTENSION_OFFS`.
+    pub(in crate::file_icons) static EXTENSION_KEYS: [u8; 442] = *b"\
+        7zavibashbmpccccfgcjscljcljsconfcppcrtcscsscxxd.tsdartdbdocdocke\
+        rfiledocxelmenverlexexsfishflacfsgifgleamgogqlgraingraphqlgzhhjs\
+        onhpphshtmhtmlicoinijavajljpegjpgjsjs.mapjsonjsoncjsxkeyktlesslo\
+        cklogluammdmdxmjsmlmmmovmp3mp4nimodinpdfpemphpplpngpptpptxproper\
+        tiesprotops1pypywpyxrrarrbrocrssassscalascssshspec.jsspec.jsxspe\
+        c.tsspec.tsxsqlsqlitestylsvgswifttartest.jstest.jsxtest.tstest.t\
+        sxtextomltstsxvvbwasmwavwebmwebpxlsxlsxxmlyamlymlzigzipzsh\
+    ";
+
+    /// Byte offsets into `EXTENSION_KEYS` (`EXTENSION_KEYS[offs[i]..offs[i + 1]]`).
+    pub(in crate::file_icons) static EXTENSION_OFFS: [u16; 126] = [
+        0, 2, 5, 9, 12, 13, 15, 18, 21, 24, 28, 32, 35, 38, 40, 43,
+        46, 50, 54, 56, 59, 69, 73, 76, 79, 82, 84, 87, 91, 95, 97, 100,
+        105, 107, 110, 115, 122, 124, 125, 130, 133, 135, 138, 142, 145, 148, 152, 154,
+        158, 161, 163, 169, 173, 178, 181, 184, 186, 190, 194, 197, 200, 201, 203, 206,
+        209, 211, 213, 216, 219, 222, 225, 229, 232, 235, 238, 240, 243, 246, 250, 260,
+        265, 268, 270, 273, 276, 277, 280, 282, 285, 287, 291, 296, 300, 302, 309, 317,
+        324, 332, 335, 341, 345, 348, 353, 356, 363, 371, 378, 386, 389, 393, 395, 398,
+        399, 401, 405, 408, 412, 416, 419, 423, 426, 430, 433, 436, 439, 442,
+    ];
+
+    /// Indices into `ALL` corresponding to `EXTENSION_OFFS`.
+    pub(in crate::file_icons) static EXTENSION_ICONS: [u16; 125] = [
+        313, 299, 16, 220, 8, 18, 278, 224, 13, 13, 278, 18, 10, 20, 21, 18,
+        297, 23, 24, 307, 27, 307, 31, 294, 32, 30, 30, 16, 3, 202, 220, 207,
+        208, 212, 211, 212, 313, 215, 217, 218, 216, 219, 219, 34, 278, 223, 229, 220,
+        220, 224, 225, 228, 228, 266, 230, 231, 234, 235, 236, 237, 248, 239, 241, 224,
+        250, 249, 299, 3, 299, 244, 251, 252, 10, 254, 253, 220, 258, 258, 278, 262,
+        259, 264, 264, 264, 265, 313, 274, 272, 275, 276, 277, 276, 16, 287, 288, 289,
+        288, 24, 24, 280, 283, 284, 313, 287, 288, 289, 288, 290, 291, 296, 267, 303,
+        300, 305, 3, 299, 220, 28, 28, 309, 310, 310, 312, 313, 16,
+    ];
+
+    /// Concatenated UTF-8 folder name keys (`folderNames`), indexed by `FOLDER_NAME_OFFS`.
+    pub(in crate::file_icons) static FOLDER_NAME_KEYS: [u8; 1108] = *b"\
+        .ci.circleci.cursor.devcontainer.git.github.gitlab.idea.storyboo\
+        k.vscode@types__tests__androidapiapisarticlesassetsauthauthentic\
+        ationauthorizationawsazurebackupbackupsblogbuildcertificatescert\
+        scicomponentcomponentsconfigconfigsconfigurationcontainersconten\
+        tcontrollercontrollerscroncsscypressdatadatabasedbdemodemosdepsd\
+        esktopdistdocdockerdockerfilesdocsdocumentationdrizzlee2eenvenvi\
+        ronmentsexampleexamplesfirebasefixturesflutterfontsfunctionfunct\
+        ionshelpershookhooksi18niconsimagesimgintegrationinterfaceinterf\
+        acesiosjobjobsk8skeyskuberneteslambdalambdaslanglanguageslayoutl\
+        ayoutslessliblibslinuxlocalelocalesloglogsmacosmediamiddlewaremi\
+        ddlewaresmigrationmigrationsmobilemockmocksmodelmodelsnetlifynod\
+        e_modulesoutoutputpackagespostsprismapublicqueuequeuesreadmeredu\
+        cerreducersrouteroutesroutingsamplesamplessassschemaschemasscrip\
+        tscriptsscsssecurityseederseedersserverlessserviceservicessettin\
+        gssourcespecspecssqlsrcstatestaticstorestoresstylesstylesheetssu\
+        pabasetargettasktaskstemptemplatetemplatesterraformtesttestingte\
+        ststmptoolstypestypingtypingsunitutilitiesutilsvendorvercelviewv\
+        iewswindowsworkflows\
+    ";
+
+    /// Byte offsets into `FOLDER_NAME_KEYS` (`FOLDER_NAME_KEYS[offs[i]..offs[i + 1]]`).
+    pub(in crate::file_icons) static FOLDER_NAME_OFFS: [u16; 175] = [
+        0, 3, 12, 19, 32, 36, 43, 50, 55, 65, 72, 78, 87, 94, 97, 101,
+        109, 115, 119, 133, 146, 149, 154, 160, 167, 171, 176, 188, 193, 195, 204, 214,
+        220, 227, 240, 250, 257, 267, 278, 282, 285, 292, 296, 304, 306, 310, 315, 319,
+        326, 330, 333, 339, 350, 354, 367, 374, 377, 380, 392, 399, 407, 415, 423, 430,
+        435, 443, 452, 459, 463, 468, 472, 477, 483, 486, 497, 506, 516, 519, 522, 526,
+        529, 533, 543, 549, 556, 560, 569, 575, 582, 586, 589, 593, 598, 604, 611, 614,
+        618, 623, 628, 638, 649, 658, 668, 674, 678, 683, 688, 694, 701, 713, 716, 722,
+        730, 735, 741, 747, 752, 758, 764, 771, 779, 784, 790, 797, 803, 810, 814, 820,
+        827, 833, 840, 844, 852, 858, 865, 875, 882, 890, 898, 904, 908, 913, 916, 919,
+        924, 930, 935, 941, 947, 958, 966, 972, 976, 981, 985, 993, 1002, 1011, 1015, 1022,
+        1027, 1030, 1035, 1040, 1046, 1053, 1057, 1066, 1071, 1077, 1083, 1087, 1092, 1099, 1108,
+    ];
+
+    /// `(closed, open)` indices into `ALL` corresponding to `FOLDER_NAME_OFFS`.
+    pub(in crate::file_icons) static FOLDER_NAME_ICONS: [(u16, u16); 174] = [
+        (49, 52), (50, 51), (65, 66), (57, 58), (95, 100), (96, 97), (98, 99), (109, 110),
+        (172, 173), (198, 199), (190, 191), (186, 187), (37, 38), (39, 40), (39, 40), (59, 60),
+        (107, 108), (162, 163), (162, 163), (162, 163), (41, 42), (43, 44), (45, 46), (45, 46),
+        (59, 60), (47, 48), (117, 118), (117, 118), (49, 52), (53, 54), (53, 54), (55, 56),
+        (55, 56), (55, 56), (75, 76), (59, 60), (61, 62), (61, 62), (178, 179), (63, 64),
+        (67, 68), (69, 70), (69, 70), (69, 70), (83, 84), (83, 84), (146, 147), (71, 72),
+        (73, 74), (77, 78), (75, 76), (75, 76), (77, 78), (77, 78), (79, 80), (186, 187),
+        (81, 82), (81, 82), (83, 84), (83, 84), (85, 86), (186, 187), (87, 88), (89, 90),
+        (91, 92), (91, 92), (101, 102), (103, 104), (103, 104), (105, 106), (107, 108), (107, 108),
+        (107, 108), (186, 187), (111, 112), (111, 112), (113, 114), (115, 116), (115, 116), (119, 120),
+        (117, 118), (119, 120), (91, 92), (91, 92), (105, 106), (105, 106), (121, 122), (121, 122),
+        (123, 124), (125, 126), (125, 126), (127, 128), (105, 106), (105, 106), (129, 130), (129, 130),
+        (131, 132), (107, 108), (133, 134), (133, 134), (69, 70), (69, 70), (135, 136), (137, 138),
+        (137, 138), (69, 70), (69, 70), (139, 140), (143, 144), (73, 74), (73, 74), (146, 147),
+        (59, 60), (148, 149), (150, 151), (152, 153), (152, 153), (77, 78), (154, 155), (154, 155),
+        (156, 157), (156, 157), (156, 157), (83, 84), (83, 84), (158, 159), (69, 70), (69, 70),
+        (160, 161), (160, 161), (158, 159), (162, 163), (164, 165), (164, 165), (166, 167), (39, 40),
+        (39, 40), (55, 56), (168, 169), (186, 187), (186, 187), (69, 70), (168, 169), (141, 142),
+        (150, 151), (170, 171), (170, 171), (63, 64), (63, 64), (174, 175), (176, 177), (178, 179),
+        (178, 179), (180, 183), (181, 182), (181, 182), (184, 185), (186, 187), (186, 187), (186, 187),
+        (180, 183), (188, 189), (190, 191), (190, 191), (190, 191), (186, 187), (192, 193), (192, 193),
+        (146, 147), (194, 195), (196, 197), (196, 197), (200, 201), (93, 94),
+    ];
+
+    fn packed_index(keys: &[u8], offs: &[u16], needle: &[u8]) -> Option<usize> {
+        let mut lo = 0usize;
+        let mut hi = offs.len().saturating_sub(1);
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            let start = usize::from(*offs.get(mid)?);
+            let end = usize::from(*offs.get(mid + 1)?);
+            match keys.get(start..end)?.cmp(needle) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
     /// A whole lower-case file name's badge (`fileNames`).
     pub(in crate::file_icons) fn by_file_name(key: &str) -> Option<&'static Icon> {
-        FILE_NAMES.binary_search_by(|&(k, _)| k.cmp(key)).ok().map(|i| FILE_NAMES[i].1)
+        let idx = packed_index(&FILE_NAME_KEYS, &FILE_NAME_OFFS, key.as_bytes())?;
+        ALL.get(usize::from(*FILE_NAME_ICONS.get(idx)?)).copied()
     }
 
     /// A lower-case dotted suffix's badge (`fileExtensions`), `d.ts` as well as `ts`.
     pub(in crate::file_icons) fn by_extension(key: &str) -> Option<&'static Icon> {
-        EXTENSIONS.binary_search_by(|&(k, _)| k.cmp(key)).ok().map(|i| EXTENSIONS[i].1)
+        let idx = packed_index(&EXTENSION_KEYS, &EXTENSION_OFFS, key.as_bytes())?;
+        ALL.get(usize::from(*EXTENSION_ICONS.get(idx)?)).copied()
     }
 
     /// A lower-case folder name's closed and open icons (`folderNames`).
     pub(in crate::file_icons) fn by_folder_name(key: &str) -> Option<(&'static Icon, &'static Icon)> {
-        FOLDER_NAMES.binary_search_by(|&(k, _, _)| k.cmp(key)).ok().map(|i| (FOLDER_NAMES[i].1, FOLDER_NAMES[i].2))
+        let idx = packed_index(&FOLDER_NAME_KEYS, &FOLDER_NAME_OFFS, key.as_bytes())?;
+        let &(closed, open) = FOLDER_NAME_ICONS.get(idx)?;
+        Some((*ALL.get(usize::from(closed))?, *ALL.get(usize::from(open))?))
     }
 
     /// Every badge, for a gallery.
@@ -2340,5 +2508,10 @@ mod full {
     ];
 }
 
+#[cfg(all(test, not(feature = "slim-web-icons")))]
+pub(super) use full::{EXTENSIONS, FILE_NAMES, FOLDER_NAMES};
 #[cfg(not(feature = "slim-web-icons"))]
-pub(super) use full::{ALL, EXTENSIONS, FILE_NAMES, FOLDER_NAMES, by_extension, by_file_name, by_folder_name};
+pub(super) use full::{
+    ALL, EXTENSION_ICONS, EXTENSION_KEYS, EXTENSION_OFFS, FILE_NAME_ICONS, FILE_NAME_KEYS, FILE_NAME_OFFS,
+    FOLDER_NAME_ICONS, FOLDER_NAME_KEYS, FOLDER_NAME_OFFS, by_extension, by_file_name, by_folder_name,
+};
