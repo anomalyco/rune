@@ -288,8 +288,6 @@ pub mod input {
 #[path = "runtime"]
 pub mod paint {
     #[allow(unused_imports)]
-    use super::*;
-    #[allow(unused_imports)]
     pub use rune_runtime_paint::runtime::paint::*;
     #[doc(hidden)]
     #[path = "."]
