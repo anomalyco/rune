@@ -57,6 +57,15 @@ pub(crate) struct Selector {
     pub(crate) specificity: (u32, u32, u32),
 }
 
+/// Pre-extracted case-sensitive identity of the rightmost candidate element, avoiding repeated
+/// `XmlDoc` attribute scans across candidate rules.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ElementKey<'a> {
+    pub(crate) tag: &'a str,
+    pub(crate) id: Option<&'a str>,
+    pub(crate) class: Option<&'a str>,
+}
+
 impl Selector {
     /// Parses one selector (without top-level commas) enforcing component & descendant combinator caps.
     pub(crate) fn parse(raw: &str) -> Result<Option<Self>, SvgError> {
@@ -125,11 +134,13 @@ impl Selector {
         }))
     }
 
-    /// Matches this selector iteratively against `ancestors` (root..=element), charging `budget`.
+    /// Matches this selector iteratively against `ancestors` (root..=element), reusing `target`'s
+    /// pre-extracted `(tag, id, class)` for the rightmost compound and charging `budget`.
     pub(crate) fn matches(
         &self,
         doc: &XmlDoc,
         ancestors: &[NodeId],
+        target: ElementKey<'_>,
         budget: &mut CompileBudget,
     ) -> Result<bool, SvgError> {
         let Some(&elem) = ancestors.last() else {
@@ -137,7 +148,7 @@ impl Selector {
         };
         let last_idx = self.parts.len() - 1;
         budget.charge_css_work(1)?;
-        if !matches_compound(doc, elem, &self.parts[last_idx], budget)? {
+        if !matches_compound_with_key(doc, elem, target, &self.parts[last_idx], budget)? {
             return Ok(false);
         }
         if last_idx == 0 {
@@ -205,6 +216,25 @@ impl Selector {
     }
 }
 
+#[inline]
+fn matches_compound_with_key(
+    doc: &XmlDoc,
+    node: NodeId,
+    key: ElementKey<'_>,
+    c: &CompoundSelector,
+    budget: &mut CompileBudget,
+) -> Result<bool, SvgError> {
+    if c.unsupported {
+        return Ok(false);
+    }
+    if let Some(ref want) = c.tag
+        && key.tag != want.as_ref()
+    {
+        return Ok(false);
+    }
+    matches_compound_tail(doc, node, key.id, key.class, c, budget)
+}
+
 fn matches_compound(
     doc: &XmlDoc,
     node: NodeId,
@@ -222,16 +252,38 @@ fn matches_compound(
     {
         return Ok(false);
     }
-    if !c.ids.is_empty() {
+    let id = if c.ids.is_empty() {
+        None
+    } else {
         let Some(id) = doc.attr(node, "id") else {
             return Ok(false);
         };
-        if !c.ids.iter().all(|want| id == want.as_ref()) {
+        Some(id)
+    };
+    let class = if c.classes.is_empty() {
+        None
+    } else {
+        let Some(cls) = doc.attr(node, "class") else {
             return Ok(false);
-        }
+        };
+        Some(cls)
+    };
+    matches_compound_tail(doc, node, id, class, c, budget)
+}
+
+fn matches_compound_tail(
+    doc: &XmlDoc,
+    node: NodeId,
+    id: Option<&str>,
+    class: Option<&str>,
+    c: &CompoundSelector,
+    budget: &mut CompileBudget,
+) -> Result<bool, SvgError> {
+    if !c.ids.is_empty() && !id.is_some_and(|v| c.ids.iter().all(|want| v == want.as_ref())) {
+        return Ok(false);
     }
     if !c.classes.is_empty() {
-        let Some(cls) = doc.attr(node, "class") else {
+        let Some(cls) = class else {
             return Ok(false);
         };
         for want in &c.classes {

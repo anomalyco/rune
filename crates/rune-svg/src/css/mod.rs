@@ -7,20 +7,28 @@ pub(crate) mod parse;
 mod props_tests;
 pub(crate) mod selector;
 
+use std::collections::HashMap;
+
 use crate::limits::{
-    CompileBudget, MAX_TOTAL_INLINE_STYLE_BYTES, MAX_TOTAL_INLINE_STYLE_DECLARATIONS, SvgError,
+    CompileBudget, MAX_CSS_RULES, MAX_TOTAL_INLINE_STYLE_BYTES,
+    MAX_TOTAL_INLINE_STYLE_DECLARATIONS, SvgError,
 };
 use crate::xml::{NodeId, NsKind, XmlDoc};
 use parse::{
     SheetBudget, StyleRule, check_inline_style_len, parse_stylesheet, strip_css_comments_into,
     validate_inline_style_budget, visit_declarations,
 };
+use selector::ElementKey;
 
 /// Upper bound on byte length of any known [`PropId`] name (`"color-interpolation-filters"` = 27).
 const MAX_PROP_NAME_LEN: usize = 32;
 
 /// Number of matched `<style>` rule indices stored inline on the stack before spilling to `Vec`.
 const INLINE_MATCHED_RULES: usize = 16;
+
+/// Stack bitset width (in 64-bit words) for deduplicating repeated class-bucket hits across
+/// up to [`MAX_CSS_RULES`] parsed rules without heap allocation.
+const CLASS_SEEN_WORDS: usize = MAX_CSS_RULES.div_ceil(64);
 
 macro_rules! define_props {
     ($( $variant:ident = $idx:literal => $name:literal, )*) => {
@@ -156,6 +164,7 @@ enum PropVal<'a> {
 pub(crate) struct CssScratch {
     owned_inline: String,
     matched: Vec<u32>,
+    candidates: Vec<u32>,
 }
 
 impl CssScratch {
@@ -164,6 +173,7 @@ impl CssScratch {
         Self {
             owned_inline: String::new(),
             matched: Vec::new(),
+            candidates: Vec::new(),
         }
     }
 }
@@ -286,10 +296,146 @@ fn apply_inline_slot<'a>(
     }
 }
 
+/// SipHash-backed rule index partitioning each matchable rule into at most one narrowest
+/// rightmost-compound bucket (`id` > `class` > `tag` > `universal`).
+///
+/// Uses `std::collections::HashMap` (SipHash) because selector keys, IDs, classes, and tags come
+/// from untrusted SVG input. Every bucket preserves ascending `rule_idx` (`source_order`) and keys
+/// keep exact XML case sensitivity to match `selector::matches_compound_tail`.
+#[derive(Default)]
+struct RuleIndex {
+    by_id: HashMap<Box<str>, Vec<u32>>,
+    by_class: HashMap<Box<str>, Vec<u32>>,
+    by_tag: HashMap<Box<str>, Vec<u32>>,
+    universal: Vec<u32>,
+}
+
+impl RuleIndex {
+    fn build(rules: &[StyleRule]) -> Self {
+        let mut index = Self::default();
+        for (idx, rule) in rules.iter().enumerate() {
+            let Some(last) = rule.selector.parts.last() else {
+                continue;
+            };
+            if last.unsupported || rule.selector.parts.iter().any(|p| p.unsupported) {
+                continue;
+            }
+            let rule_idx = idx as u32;
+            if let Some(id) = last.ids.first() {
+                insert_bucket(&mut index.by_id, id, rule_idx);
+            } else if let Some(class) = last.classes.first() {
+                insert_bucket(&mut index.by_class, class, rule_idx);
+            } else if let Some(tag) = last.tag.as_ref() {
+                insert_bucket(&mut index.by_tag, tag, rule_idx);
+            } else {
+                index.universal.push(rule_idx);
+            }
+        }
+        index
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+            && self.by_class.is_empty()
+            && self.by_tag.is_empty()
+            && self.universal.is_empty()
+    }
+
+    fn collect_candidates(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        class: Option<&str>,
+        candidates: &mut Vec<u32>,
+    ) {
+        candidates.clear();
+        let mut needs_sort = false;
+        let mut needs_dedup = false;
+
+        if let Some(id) = id
+            && !id.is_empty()
+            && !self.by_id.is_empty()
+            && let Some(bucket) = self.by_id.get(id)
+        {
+            append_bucket(candidates, bucket, &mut needs_sort);
+        }
+        if let Some(cls) = class
+            && !cls.is_empty()
+            && !self.by_class.is_empty()
+        {
+            if cls.as_bytes().iter().any(u8::is_ascii_whitespace) {
+                // Class buckets are pairwise disjoint and non-empty, so `bucket[0]` uniquely
+                // identifies each bucket and guards against repeated tokens like `class="a a"`
+                // without allocating or amplifying `candidates`.
+                let mut seen = [0u64; CLASS_SEEN_WORDS];
+                for tok in cls.split_ascii_whitespace() {
+                    let Some(bucket) = self.by_class.get(tok) else {
+                        continue;
+                    };
+                    let Some(&first) = bucket.first() else {
+                        continue;
+                    };
+                    let bit_idx = first as usize;
+                    if let Some(word) = seen.get_mut(bit_idx >> 6) {
+                        let bit = 1u64 << (bit_idx & 63);
+                        if *word & bit != 0 {
+                            continue;
+                        }
+                        *word |= bit;
+                    } else {
+                        needs_dedup = true;
+                    }
+                    append_bucket(candidates, bucket, &mut needs_sort);
+                }
+            } else if let Some(bucket) = self.by_class.get(cls) {
+                append_bucket(candidates, bucket, &mut needs_sort);
+            }
+        }
+        if !self.by_tag.is_empty()
+            && let Some(bucket) = self.by_tag.get(tag)
+        {
+            append_bucket(candidates, bucket, &mut needs_sort);
+        }
+        if !self.universal.is_empty() {
+            append_bucket(candidates, &self.universal, &mut needs_sort);
+        }
+
+        if needs_sort || needs_dedup {
+            rune_core::sort::sort_u32(candidates);
+            if needs_dedup {
+                candidates.dedup();
+            }
+        }
+    }
+}
+
+fn insert_bucket(map: &mut HashMap<Box<str>, Vec<u32>>, key: &str, rule_idx: u32) {
+    if let Some(bucket) = map.get_mut(key) {
+        bucket.push(rule_idx);
+    } else {
+        map.insert(Box::from(key), vec![rule_idx]);
+    }
+}
+
+#[inline]
+fn append_bucket(candidates: &mut Vec<u32>, bucket: &[u32], needs_sort: &mut bool) {
+    let Some(&first) = bucket.first() else {
+        return;
+    };
+    if let Some(&prev) = candidates.last()
+        && prev >= first
+    {
+        *needs_sort = true;
+    }
+    candidates.extend_from_slice(bucket);
+}
+
 /// Parsed document stylesheet collected from all SVG `<style>` elements.
 #[derive(Default)]
 pub(crate) struct Stylesheet {
     pub(crate) rules: Vec<StyleRule>,
+    index: RuleIndex,
     pub(crate) total_inline_bytes: usize,
     pub(crate) total_inline_decls: usize,
 }
@@ -334,6 +480,9 @@ impl Stylesheet {
                     }
                 }
             }
+        }
+        if !sheet.rules.is_empty() {
+            sheet.index = RuleIndex::build(&sheet.rules);
         }
         Ok(sheet)
     }
@@ -382,40 +531,82 @@ impl Stylesheet {
             return Ok(());
         };
 
-        // 1. Presentation attributes (XML local names are case-sensitive).
+        let mut elem_id: Option<&'a str> = None;
+        let mut elem_class: Option<&'a str> = None;
+        let mut inline_style: Option<&'a str> = None;
+        // 1. Presentation attributes (XML local names are case-sensitive), capturing the first
+        //    unprefixed `id`, `class`, and `style` attributes in the same pass to match `doc.attr`.
         for a in doc.attrs(node) {
             if a.ns != NsKind::Svg {
                 continue;
             }
-            if let Some(id) = PropId::from_name(doc.str(a.local)) {
-                out.set_borrowed(id, doc.str(a.value));
+            let local = doc.str(a.local);
+            match local {
+                "style" => {
+                    if inline_style.is_none() {
+                        inline_style = Some(doc.str(a.value));
+                    }
+                }
+                "id" => {
+                    if elem_id.is_none() {
+                        elem_id = Some(doc.str(a.value));
+                    }
+                }
+                "class" => {
+                    if elem_class.is_none() {
+                        elem_class = Some(doc.str(a.value));
+                    }
+                }
+                _ => {
+                    if let Some(id) = PropId::from_name(local) {
+                        out.set_borrowed(id, doc.str(a.value));
+                    }
+                }
             }
+        }
+
+        let inline_style = inline_style.filter(|s| !s.trim().is_empty());
+        if self.rules.is_empty() && inline_style.is_none() {
+            return Ok(());
         }
 
         let out_mask = &mut out.mask;
         let out_vals = &mut out.vals;
         let matched_buf = &mut out.scratch.matched;
+        let candidates_buf = &mut out.scratch.candidates;
         let owned_inline = &mut out.scratch.owned_inline;
 
         // 2 & 4. Matching `<style>` rules (inline stack buffer for up to 16 matches).
         let mut inline_matched = [0u32; INLINE_MATCHED_RULES];
         let mut inline_len = 0usize;
         let mut overflowed = false;
-        if !self.rules.is_empty() {
-            matched_buf.clear();
-            for (idx, rule) in self.rules.iter().enumerate() {
-                if rule.selector.matches(doc, ancestors, budget)? {
-                    budget.charge_css_work(rule.declarations.len())?;
-                    let idx = idx as u32;
-                    if overflowed {
-                        matched_buf.push(idx);
-                    } else if inline_len < INLINE_MATCHED_RULES {
-                        inline_matched[inline_len] = idx;
-                        inline_len += 1;
-                    } else {
-                        matched_buf.extend_from_slice(&inline_matched);
-                        matched_buf.push(idx);
-                        overflowed = true;
+        if !self.rules.is_empty()
+            && !self.index.is_empty()
+            && let Some((_, tag)) = doc.element_tag(node)
+        {
+            self.index
+                .collect_candidates(tag, elem_id, elem_class, candidates_buf);
+            if !candidates_buf.is_empty() {
+                matched_buf.clear();
+                let target = ElementKey {
+                    tag,
+                    id: elem_id,
+                    class: elem_class,
+                };
+                for &idx in candidates_buf.as_slice() {
+                    let rule = &self.rules[idx as usize];
+                    if rule.selector.matches(doc, ancestors, target, budget)? {
+                        budget.charge_css_work(rule.declarations.len())?;
+                        if overflowed {
+                            matched_buf.push(idx);
+                        } else if inline_len < INLINE_MATCHED_RULES {
+                            inline_matched[inline_len] = idx;
+                            inline_len += 1;
+                        } else {
+                            matched_buf.extend_from_slice(&inline_matched);
+                            matched_buf.push(idx);
+                            overflowed = true;
+                        }
                     }
                 }
             }
@@ -441,7 +632,7 @@ impl Stylesheet {
             for d in &self.rules[idx as usize].declarations {
                 if d.important {
                     has_important_rule_decl = true;
-                } else if let Some(id) = PropId::from_name(&d.property) {
+                } else if let Some(id) = d.prop {
                     set_slot(out_mask, out_vals, id, PropVal::Borrowed(&d.value));
                 }
             }
@@ -451,9 +642,7 @@ impl Stylesheet {
         // `!important` inline declaration is never overwritten by a later normal inline one or
         // by `!important` `<style>` rules in step 4.
         let mut inline_important_mask = 0u64;
-        if let Some(s) = doc.attr(node, "style")
-            && !s.trim().is_empty()
-        {
+        if let Some(s) = inline_style {
             check_inline_style_len(s)?;
             let mut local_budget = SheetBudget::default();
             let decl_count = if s.contains("/*") {
@@ -497,7 +686,7 @@ impl Stylesheet {
             for &idx in matched {
                 for d in &self.rules[idx as usize].declarations {
                     if d.important
-                        && let Some(id) = PropId::from_name(&d.property)
+                        && let Some(id) = d.prop
                         && inline_important_mask & id.bit() == 0
                     {
                         set_slot(out_mask, out_vals, id, PropVal::Borrowed(&d.value));
@@ -507,5 +696,232 @@ impl Stylesheet {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::{PropId, Stylesheet};
+    use crate::compile::defs::ancestor_chain;
+    use crate::limits::CompileBudget;
+    use crate::xml::{NodeId, NsKind, XmlDoc};
+
+    fn find_by_id(doc: &XmlDoc, want: &str) -> NodeId {
+        (0..doc.nodes.len() as NodeId)
+            .find(|&id| {
+                matches!(doc.element_tag(id), Some((NsKind::Svg, _)))
+                    && doc.attr(id, "id") == Some(want)
+            })
+            .expect("element with requested id")
+    }
+
+    #[test]
+    fn duplicate_class_tokens_and_multi_class_selectors() {
+        let svg = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><style>"##,
+            r##".a { fill: #111; } .a.b { stroke: #222; } .b { opacity: 0.5; }"##,
+            r##"</style>"##,
+            r##"<rect id="dup" class="a a"/>"##,
+            r##"<rect id="both" class="b a b"/>"##,
+            r##"<rect id="only_b" class="b"/>"##,
+            "<rect id=\"ws\" class=\"  a\t\nb  \"/>",
+            r##"<rect id="" class=""/>"##,
+            r##"</svg>"##,
+        );
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(svg, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+
+        let dup_anc = ancestor_chain(&doc, find_by_id(&doc, "dup"));
+        let before = budget.css_match_work_used;
+        let dup = sheet.resolve_props(&doc, &dup_anc, &mut budget).unwrap();
+        // `.a` matches (1 selector + 1 decl), `.a.b` misses (1 selector), `.b` is skipped.
+        assert_eq!(budget.css_match_work_used - before, 3);
+        assert_eq!(dup.get(PropId::Fill), Some("#111"));
+        assert_eq!(dup.get(PropId::Stroke), None);
+        assert_eq!(dup.get(PropId::Opacity), None);
+
+        for id in ["both", "ws"] {
+            let anc = ancestor_chain(&doc, find_by_id(&doc, id));
+            let props = sheet.resolve_props(&doc, &anc, &mut budget).unwrap();
+            assert_eq!(props.get(PropId::Fill), Some("#111"), "id={id}");
+            assert_eq!(props.get(PropId::Stroke), Some("#222"), "id={id}");
+            assert_eq!(props.get(PropId::Opacity), Some("0.5"), "id={id}");
+        }
+
+        let only_b_anc = ancestor_chain(&doc, find_by_id(&doc, "only_b"));
+        let only_b = sheet.resolve_props(&doc, &only_b_anc, &mut budget).unwrap();
+        assert_eq!(only_b.get(PropId::Fill), None);
+        assert_eq!(only_b.get(PropId::Stroke), None);
+        assert_eq!(only_b.get(PropId::Opacity), Some("0.5"));
+
+        let empty_anc = ancestor_chain(&doc, find_by_id(&doc, ""));
+        let before_empty = budget.css_match_work_used;
+        let empty = sheet.resolve_props(&doc, &empty_anc, &mut budget).unwrap();
+        assert_eq!(budget.css_match_work_used, before_empty);
+        assert_eq!(empty.mask(), 0);
+    }
+
+    #[test]
+    fn specificity_source_order_and_universal_buckets() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            * { fill: #000; stroke: #000; opacity: 0.1; color: #000; }
+            #hero { fill: #f00; }
+            #hero#other { fill: #999; }
+            .c1 { fill: #0f0; stroke: #111; color: #111; }
+            .c2 { stroke: #222; }
+            rect { fill: #00f; stroke: #00f; opacity: 0.5; }
+            .c1 { color: #333; }
+            [data-k="v"] { visibility: hidden; }
+        </style>
+        <rect id="hero" class="c2 c1" data-k="v"/>
+        <rect id="plain"/>
+        <circle id="other"/>
+        </svg>"##;
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(svg, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+
+        let hero_anc = ancestor_chain(&doc, find_by_id(&doc, "hero"));
+        let hero = sheet.resolve_props(&doc, &hero_anc, &mut budget).unwrap();
+        assert_eq!(hero.get(PropId::Fill), Some("#f00"));
+        assert_eq!(hero.get(PropId::Stroke), Some("#222"));
+        assert_eq!(hero.get(PropId::Color), Some("#333"));
+        assert_eq!(hero.get(PropId::Opacity), Some("0.5"));
+        assert_eq!(hero.get(PropId::Visibility), Some("hidden"));
+
+        let plain_anc = ancestor_chain(&doc, find_by_id(&doc, "plain"));
+        let plain = sheet.resolve_props(&doc, &plain_anc, &mut budget).unwrap();
+        assert_eq!(plain.get(PropId::Fill), Some("#00f"));
+        assert_eq!(plain.get(PropId::Stroke), Some("#00f"));
+        assert_eq!(plain.get(PropId::Opacity), Some("0.5"));
+        assert_eq!(plain.get(PropId::Color), Some("#000"));
+        assert_eq!(plain.get(PropId::Visibility), None);
+
+        let other_anc = ancestor_chain(&doc, find_by_id(&doc, "other"));
+        let other = sheet.resolve_props(&doc, &other_anc, &mut budget).unwrap();
+        assert_eq!(other.get(PropId::Fill), Some("#000"));
+        assert_eq!(other.get(PropId::Opacity), Some("0.1"));
+    }
+
+    #[test]
+    fn combinators_and_case_sensitivity() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            div > .a { fill: #101; }
+            .p .c { stroke: #202; }
+            Rect { fill: #bad; }
+            rect { opacity: 0.4; }
+            .Case { color: #303; }
+            #MyId { visibility: collapse; }
+        </style>
+        <div><rect id="direct" class="a"/><g><rect id="nested" class="a"/></g></div>
+        <g class="p"><g><rect id="desc" class="c"/></g></g>
+        <rect id="no_anc" class="c"/>
+        <Rect id="upper_tag" class="case"/>
+        <rect id="myid" class="Case"/>
+        <rect id="MyId"/>
+        </svg>"##;
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(svg, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+
+        let direct = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "direct")), &mut budget)
+            .unwrap();
+        assert_eq!(direct.get(PropId::Fill), Some("#101"));
+        assert_eq!(direct.get(PropId::Opacity), Some("0.4"));
+
+        let nested = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "nested")), &mut budget)
+            .unwrap();
+        assert_eq!(nested.get(PropId::Fill), None);
+
+        let desc = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "desc")), &mut budget)
+            .unwrap();
+        assert_eq!(desc.get(PropId::Stroke), Some("#202"));
+
+        let no_anc = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "no_anc")), &mut budget)
+            .unwrap();
+        assert_eq!(no_anc.get(PropId::Stroke), None);
+
+        let upper = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "upper_tag")), &mut budget)
+            .unwrap();
+        assert_eq!(upper.get(PropId::Fill), Some("#bad"));
+        assert_eq!(upper.get(PropId::Opacity), None);
+        assert_eq!(upper.get(PropId::Color), None);
+
+        let lower_id = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "myid")), &mut budget)
+            .unwrap();
+        assert_eq!(lower_id.get(PropId::Color), Some("#303"));
+        assert_eq!(lower_id.get(PropId::Visibility), None);
+
+        let exact_id = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "MyId")), &mut budget)
+            .unwrap();
+        assert_eq!(exact_id.get(PropId::Visibility), Some("collapse"));
+    }
+
+    #[test]
+    fn unsupported_selectors_are_skipped_and_props_preresolved() {
+        let only_unsup = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            rect:hover { fill: #f00; }
+            .a::before { stroke: #0f0; }
+            rect:nth-child(2) { opacity: 0.1; }
+            :hover .a { color: #00f; }
+        </style><rect id="t" class="a"/></svg>"##;
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(only_unsup, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+        assert_eq!(sheet.rules.len(), 4);
+        assert!(sheet.index.is_empty());
+        let props = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "t")), &mut budget)
+            .unwrap();
+        assert_eq!(props.mask(), 0);
+        assert_eq!(budget.css_match_work_used, 0);
+
+        let mixed = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            rect:hover { fill: #f00; }
+            .a { FILL: #0a0; unknown-prop: 123; *stroke: #00a !important; }
+            .other { fill: #fff; }
+        </style><rect id="t" class="a"/></svg>"##;
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(mixed, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+        assert_eq!(sheet.index.by_class.get("a").map(Vec::as_slice), Some([1u32].as_slice()));
+        let decls = &sheet.rules[1].declarations;
+        assert_eq!(decls.len(), 3);
+        assert_eq!(decls[0].prop, Some(PropId::Fill));
+        assert_eq!(decls[1].prop, None);
+        assert_eq!(decls[2].prop, Some(PropId::Stroke));
+        assert!(decls[2].important);
+        let props = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "t")), &mut budget)
+            .unwrap();
+        assert_eq!(props.get(PropId::Fill), Some("#0a0"));
+        assert_eq!(props.get(PropId::Stroke), Some("#00a"));
+        assert_eq!(budget.css_match_work_used, 4);
+
+        let no_style = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="urn:x">
+            <rect id="r" fill="#111" x:style="fill:#bad" style="stroke:#222"/>
+            <rect id="plain" fill="#333"/>
+        </svg>"##;
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(no_style, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+        assert!(sheet.rules.is_empty());
+        let r_props = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "r")), &mut budget)
+            .unwrap();
+        assert_eq!(r_props.get(PropId::Fill), Some("#111"));
+        assert_eq!(r_props.get(PropId::Stroke), Some("#222"));
+        let p_props = sheet
+            .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "plain")), &mut budget)
+            .unwrap();
+        assert_eq!(p_props.get(PropId::Fill), Some("#333"));
     }
 }

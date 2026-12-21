@@ -6,12 +6,15 @@ use crate::limits::{
     MAX_INLINE_STYLE_TERMS, SvgError,
 };
 
+use super::PropId;
 use super::selector::Selector;
 
 /// A single CSS `property: value [!important]` declaration.
 #[derive(Clone, Debug)]
 pub(crate) struct Declaration {
+    #[cfg(test)]
     pub(crate) property: Box<str>,
+    pub(crate) prop: Option<PropId>,
     pub(crate) value: Box<str>,
     pub(crate) important: bool,
 }
@@ -193,7 +196,9 @@ fn parse_declarations(
     let mut out = Vec::new();
     visit_declarations(body, inline, budget, |prop, val, important| {
         out.push(Declaration {
+            #[cfg(test)]
             property: prop.to_ascii_lowercase().into_boxed_str(),
+            prop: PropId::from_name_ascii_case_insensitive(prop),
             value: val.into(),
             important,
         });
