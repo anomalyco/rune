@@ -403,7 +403,7 @@ impl Renderer {
             && self.vertex_entry == "vs"
         {
             let key = PinnedKey { format, precompiled: true, windfoil: true };
-            if self.start_pinned_with(device, key, defer_bg, false, make_pinned_windows) {
+            if self.start_pinned_with(device, key, defer_bg, true, make_pinned_windows) {
                 return;
             }
         }
@@ -611,7 +611,7 @@ fn make_pinned(
     let built = compile_slots(DXBC_PINNED.len(), cancel, |i| {
         let spec = DXBC_PINNED[i];
         dxbc::uber_pinned_slot(device, spec.slot, |shader| {
-            Renderer::pipeline(device, layout, shader, format, "vs", Blend::SourceOver)
+            Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber", Some(super::super::blend_state(Blend::SourceOver)))
         })
         .map(|(_, p)| p)
     })?;
@@ -620,7 +620,7 @@ fn make_pinned(
         return None;
     }
     let make_opaque = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with_blend(device, layout, shader, format, "vs", "uber pinned rect opaque", None)
+        Renderer::pipeline_with_aux_blend(device, layout, shader, format, "vs", "uber pinned rect opaque", None)
     };
     pinned[PINNED_SLOT_RECT_OPAQUE] = dxbc::rect_opaque(device, rect_opaque_wgsl(), &make_opaque)
         .map(|(_, p)| p)
@@ -629,14 +629,14 @@ fn make_pinned(
         return None;
     }
     let make_fast = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with(
+        Renderer::pipeline_with_aux_blend(
             device,
             layout,
             shader,
             format,
             "vs",
             "uber pinned rect fast",
-            super::super::blend_state(Blend::SourceOver),
+            Some(super::super::blend_state(Blend::SourceOver)),
         )
     };
     pinned[PINNED_SLOT_RECT_FAST] = dxbc::rect_fast(device, rect_fast_wgsl(), &make_fast)
@@ -646,14 +646,14 @@ fn make_pinned(
         return None;
     }
     let make_image_fast = |shader: &dxbc::Shaders| {
-        Renderer::pipeline_with(
+        Renderer::pipeline_with_aux_blend(
             device,
             layout,
             shader,
             format,
             "vs",
             "uber pinned image fast",
-            super::super::blend_state(Blend::SourceOver),
+            Some(super::super::blend_state(Blend::SourceOver)),
         )
     };
     pinned[PINNED_SLOT_IMAGE_FAST] = dxbc::image_fast(device, image_fast_wgsl(), &make_image_fast)

@@ -43,8 +43,8 @@
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rune_core::com::{ComServer, iunknown_vtbl_for_slot};
 
@@ -78,6 +78,59 @@ pub(crate) const PSO_NAME_LEN: usize = 5 + 32 + 1;
 
 /// Private-data GUID tying a [`BlobOwner`] to its `ID3D12PipelineLibrary`.
 const BLOB_OWNER_GUID: Guid = Guid::from_u128(0x9b4f_7c21_6e03_4a8d_92c5_1f84_3d7a_e612);
+
+/// Zero-COM-call probe returning the monotonic `stored_count` of a tracked DX12 cache:
+/// `[EPOCH_PROBE_MAGIC | cache_id(8 LE)]`.
+const EPOCH_PROBE_MAGIC: &[u8; 8] = b"RUNEDXE1";
+
+/// Label suffix carrying a caller-assigned `cache_id` so `RUNEDXE1` probes attach without copying
+/// multi-megabyte `RUNEDXC1` initial-data buffers.
+const EPOCH_LABEL_TAG: &str = "#rune-epoch=";
+
+static CACHE_EPOCHS: LazyLock<Mutex<Vec<((types::DeviceKey, u64), Weak<AtomicU64>)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn parse_epoch_probe(data: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = data.strip_prefix(EPOCH_PROBE_MAGIC.as_slice())?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn parse_epoch_label(label: types::Label<'_>) -> (types::Label<'_>, u64) {
+    let Some(raw) = label else { return (None, 0) };
+    let Some((clean, id_str)) = raw.rsplit_once(EPOCH_LABEL_TAG) else { return (Some(raw), 0) };
+    match id_str.parse::<u64>() {
+        Ok(id) if id != 0 => (Some(clean).filter(|s| !s.is_empty()), id),
+        _ => (Some(raw), 0),
+    }
+}
+
+fn register_epoch(device_key: types::DeviceKey, cache_id: u64, counter: Weak<AtomicU64>) {
+    if cache_id == 0 { return; }
+    let key = (device_key, cache_id);
+    let mut table = CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = table.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = counter;
+    } else {
+        table.push((key, counter));
+    }
+}
+
+fn lookup_epoch_counter(device_key: types::DeviceKey, cache_id: u64) -> Option<Weak<AtomicU64>> {
+    if cache_id == 0 { return None; }
+    let key = (device_key, cache_id);
+    let table = CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
+    table
+        .iter()
+        .find(|(k, _)| *k == key)
+        .filter(|(_, counter)| counter.strong_count() > 0)
+        .map(|(_, counter)| Weak::clone(counter))
+}
+
+fn unregister_epoch(device_key: types::DeviceKey, cache_id: u64, owner: &Weak<AtomicU64>) {
+    if cache_id == 0 { return; }
+    let key = (device_key, cache_id);
+    CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, c)| *k != key || !Weak::ptr_eq(c, owner));
+}
 
 /// Stable adapter and driver identity encoded inside the `RUNEDXC1` cache header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,13 +308,21 @@ pub(crate) struct AlignedBlob {
 
 impl AlignedBlob {
     pub(crate) fn from_slice(src: &[u8]) -> Self {
-        let word_count = src.len().div_ceil(size_of::<u128>());
-        let mut words = vec![0u128; word_count].into_boxed_slice();
-        bytemuck::cast_slice_mut::<u128, u8>(&mut words)[..src.len()].copy_from_slice(src);
-        Self {
-            words,
-            len: src.len(),
+        const WORD: usize = size_of::<u128>();
+        let mut words = Vec::with_capacity(src.len().div_ceil(WORD));
+        let chunks = src.chunks_exact(WORD);
+        let rem = chunks.remainder();
+        words.extend(chunks.map(|chunk| {
+            let mut buf = [0u8; WORD];
+            buf.copy_from_slice(chunk);
+            u128::from_ne_bytes(buf)
+        }));
+        if !rem.is_empty() {
+            let mut tail = [0u8; WORD];
+            tail[..rem.len()].copy_from_slice(rem);
+            words.push(u128::from_ne_bytes(tail));
         }
+        Self { words: words.into_boxed_slice(), len: src.len() }
     }
 
     #[inline]
@@ -317,9 +378,9 @@ struct LibraryState {
     /// Original immutable payload passed to `CreatePipelineLibrary`, retained so `get_data` can
     /// skip `ID3D12PipelineLibrary::Serialize` when no new pipelines have been stored.
     backing: Option<Arc<AlignedBlob>>,
-    /// Set once `StorePipeline` inserts a pipeline; never cleared so later `get_data` calls
-    /// serialize the live library instead of returning stale `backing` bytes.
-    has_stored: bool,
+    /// Monotonic count of pipelines stored via `StorePipeline`; shared with `RUNEDXE1` probes so
+    /// callers skip dirtying and serializing on 100% cache hits.
+    stored_count: Arc<AtomicU64>,
 }
 
 /// Corruption-safe DX12 pipeline library cache (`ID3D12PipelineLibrary`).
@@ -333,6 +394,10 @@ pub struct Dx12PipelineCache {
     /// Lock ordering: always acquired *after* `DX12_PSO_LOCK` when both are held; [`Self::get_data`]
     /// acquires only this mutex and never acquires `DX12_PSO_LOCK`.
     inner: Option<Mutex<LibraryState>>,
+    /// Present while registered in `CACHE_EPOCHS` for `RUNEDXE1` miss tracking (`(cache_id, owner)`).
+    registry: Option<(u64, Weak<AtomicU64>)>,
+    /// Present only on lightweight `RUNEDXE1` epoch probe handles; holds no D3D12 resources.
+    probe_epoch: Option<Weak<AtomicU64>>,
 }
 
 const _: () = {
@@ -343,12 +408,51 @@ const _: () = {
 impl fmt::Debug for Dx12PipelineCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dx12PipelineCache")
-            .field("valid", &self.inner.is_some())
+            .field("valid", &self.is_valid())
             .finish()
     }
 }
 
+impl Drop for Dx12PipelineCache {
+    fn drop(&mut self) {
+        // Runs before `self.inner` drops; `unregister_epoch` releases `CACHE_EPOCHS` before any COM release.
+        if let Some((cache_id, owner)) = self.registry.take() {
+            unregister_epoch(self.device_key, cache_id, &owner);
+        }
+    }
+}
+
 impl Dx12PipelineCache {
+    fn without_library(
+        device_key: types::DeviceKey,
+        identity: PipelineCacheIdentity,
+        probe_epoch: Option<Weak<AtomicU64>>,
+    ) -> Self {
+        Self { device_key, identity, inner: None, registry: None, probe_epoch }
+    }
+
+    fn from_library(
+        device_key: types::DeviceKey,
+        identity: PipelineCacheIdentity,
+        raw: ID3D12PipelineLibrary,
+        backing: Option<Arc<AlignedBlob>>,
+        label: types::Label<'_>,
+        cache_id: u64,
+    ) -> Self {
+        set_debug_name(&raw, label);
+        let stored_count = Arc::new(AtomicU64::new(0));
+        let registry = if cache_id != 0 {
+            let owner = Arc::downgrade(&stored_count);
+            register_epoch(device_key, cache_id, Weak::clone(&owner));
+            Some((cache_id, owner))
+        } else {
+            None
+        };
+        Self {
+            device_key, identity, inner: Some(Mutex::new(LibraryState { raw, backing, stored_count })), registry, probe_epoch: None,
+        }
+    }
+
     /// Creates a pipeline library cache on `device`.
     ///
     /// Returns `(cache, rejected_initial_data)` where `rejected_initial_data` is `true` if
@@ -363,25 +467,22 @@ impl Dx12PipelineCache {
         initial_data: Option<&[u8]>,
         label: types::Label<'_>,
     ) -> (Self, bool) {
-        if !supports_pipeline_library {
+        if let Some(cache_id) = initial_data.and_then(parse_epoch_probe) {
             return (
-                Self {
+                Self::without_library(
                     device_key,
                     identity,
-                    inner: None,
-                },
-                initial_data.is_some(),
+                    lookup_epoch_counter(device_key, cache_id),
+                ),
+                false,
             );
         }
+        let (debug_label, cache_id) = parse_epoch_label(label);
+        if !supports_pipeline_library {
+            return (Self::without_library(device_key, identity, None), initial_data.is_some());
+        }
         let Ok(dev1) = device.cast::<ID3D12Device1>() else {
-            return (
-                Self {
-                    device_key,
-                    identity,
-                    inner: None,
-                },
-                initial_data.is_some(),
-            );
+            return (Self::without_library(device_key, identity, None), initial_data.is_some());
         };
         let mut rejected = false;
         if let Some(bytes) = initial_data {
@@ -395,18 +496,15 @@ impl Dx12PipelineCache {
                 } {
                     Ok(raw) => {
                         if attach_blob_owner(&raw, Arc::clone(&backing)) {
-                            set_debug_name(&raw, label);
-                            let state = LibraryState {
-                                raw,
-                                backing: Some(backing),
-                                has_stored: false,
-                            };
                             return (
-                                Self {
+                                Self::from_library(
                                     device_key,
                                     identity,
-                                    inner: Some(Mutex::new(state)),
-                                },
+                                    raw,
+                                    Some(backing),
+                                    debug_label,
+                                    cache_id,
+                                ),
                                 false,
                             );
                         }
@@ -415,14 +513,7 @@ impl Dx12PipelineCache {
                     }
                     Err(hr) => {
                         if is_library_fatal_or_unsupported(hr) {
-                            return (
-                                Self {
-                                    device_key,
-                                    identity,
-                                    inner: None,
-                                },
-                                true,
-                            );
+                            return (Self::without_library(device_key, identity, None), true);
                         }
                         // `D3D12_ERROR_DRIVER_VERSION_MISMATCH`, `D3D12_ERROR_ADAPTER_NOT_FOUND`,
                         // `E_INVALIDARG`, or corrupt payload: fall back to an empty library below.
@@ -435,33 +526,16 @@ impl Dx12PipelineCache {
         }
         // SAFETY: passing `&[]` forwards `(NULL, 0)` to `CreatePipelineLibrary`, creating an empty
         // library with no borrowed blob pointer.
-        let inner = unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]) }
-            .ok()
-            .map(|raw| {
-                set_debug_name(&raw, label);
-                Mutex::new(LibraryState {
-                    raw,
-                    backing: None,
-                    has_stored: false,
-                })
-            });
-        (
-            Self {
-                device_key,
-                identity,
-                inner,
-            },
-            rejected,
-        )
+        let cache = match unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]) } {
+            Ok(raw) => Self::from_library(device_key, identity, raw, None, debug_label, cache_id),
+            Err(_) => Self::without_library(device_key, identity, None),
+        };
+        (cache, rejected)
     }
 
     #[cfg(test)]
     pub(crate) fn inert(device_key: types::DeviceKey, identity: PipelineCacheIdentity) -> Self {
-        Self {
-            device_key,
-            identity,
-            inner: None,
-        }
+        Self::without_library(device_key, identity, None)
     }
 
     /// Returns the owning DX12 device's unique key for same-device validation.
@@ -471,11 +545,11 @@ impl Dx12PipelineCache {
         self.device_key
     }
 
-    /// Returns `true` when this cache wraps a live `ID3D12PipelineLibrary`.
+    /// Returns `true` when this cache wraps a live `ID3D12PipelineLibrary` or `RUNEDXE1` probe.
     #[inline]
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.inner.is_some()
+        self.inner.is_some() || self.probe_epoch.as_ref().is_some_and(|w| w.strong_count() > 0)
     }
 
     /// Attempts to load a cached graphics PSO named `name` matching `desc`.
@@ -518,11 +592,11 @@ impl Dx12PipelineCache {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
-        let mut state = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = inner.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `format_pso_name` guarantees a trailing NUL in `name`, `pso` is a live pipeline
         // created on the same device, and `state` serializes mutation against loads and `Serialize`.
         if let Ok(()) = unsafe { state.raw.StorePipeline(name.as_ptr(), pso) } {
-            state.has_stored = true;
+            state.stored_count.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -537,9 +611,12 @@ impl Dx12PipelineCache {
     ///   serialization fails.
     #[must_use]
     pub fn get_data(&self) -> Option<Vec<u8>> {
+        if let Some(counter) = &self.probe_epoch {
+            return counter.upgrade().map(|c| c.load(Ordering::Acquire).to_le_bytes().to_vec());
+        }
         let inner = self.inner.as_ref()?;
         let state = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.has_stored {
+        if state.stored_count.load(Ordering::Acquire) == 0 {
             let Some(backing) = state.backing.as_ref() else {
                 return Some(Vec::new());
             };

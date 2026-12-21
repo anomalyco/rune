@@ -163,10 +163,11 @@ fn acquire_disk_cache(
         if cache.is_evicted() {
             return None;
         }
-        let mut fresh = Some(DeviceDiskCache::reopen_handle(device, &key, tier));
+        let mut fresh = Some(DeviceDiskCache::reopen_handle_with_probe(device, &key, tier));
         let res = cache.write_disk_cache(tier, |dc| {
             let dc = dc?;
-            Some(dc.install_reopened(fresh.take()?, observed_reopen_gen, mode))
+            let (reopened, probe) = fresh.take()?;
+            Some(dc.install_reopened_with_probe(reopened, probe, observed_reopen_gen, mode))
         });
         match res {
             Some(Some(InstallReopenedResult::Installed { cache: pc, coordinator, discard })) => {

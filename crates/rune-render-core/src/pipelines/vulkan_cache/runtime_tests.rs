@@ -1,13 +1,16 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::{
-    METAL_DIRECT_MAGIC, METAL_SIDECAR_LEN, parse_metal_direct_sidecar, verify_direct_metalar,
+    AcquireMode, DeviceDiskCache, DiskReleaseAction, METAL_DIRECT_MAGIC, METAL_SIDECAR_LEN,
+    parse_metal_direct_sidecar, verify_direct_metalar,
 };
 use crate::pipelines::vulkan_cache::{
-    MAX_CACHE_BYTES, METAL_FILE_PREFIX, PrunePolicy, cache_file_path_in_dir_with_prefix,
-    read_cache_file, storage::write_cache_file_atomic_in_dir_with_prefix,
+    MAX_CACHE_BYTES, METAL_FILE_PREFIX, PrunePolicy, VulkanCacheTier,
+    cache_file_path_in_dir_with_prefix, read_cache_file,
+    storage::write_cache_file_atomic_in_dir_with_prefix,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -165,4 +168,55 @@ fn sidecar_envelope_key_mismatch_and_end_to_end_validation() {
     assert!(verify_direct_metalar(&archive, parsed_key, parsed_len));
 
     drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn released_disk_cache_starts_closed_and_requests_reopen() {
+    let key = [0xAB; 32];
+    let mut dc = DeviceDiskCache::new_released(key);
+    assert!(!dc.is_handle_open());
+    assert!(!dc.has_loaded_blob());
+    assert!(!dc.has_pending());
+    assert!(dc.snapshot_if_open().is_none());
+    assert_eq!(dc.save_handle().0, key);
+    assert!(matches!(dc.request_release(), DiskReleaseAction::None));
+    assert!(dc.release_for_ticket(0).is_none());
+    assert!(!dc.sync_metal_epoch());
+    assert_eq!(dc.try_acquire(AcquireMode::InternalBorrow).err(), Some((key, 0)));
+    assert_eq!(dc.try_acquire(AcquireMode::ExternalPin).err(), Some((key, 0)));
+    assert!(!dc.has_pending());
+    assert!(!dc.coordinator().is_shutdown());
+}
+
+#[test]
+fn note_compiled_on_released_disk_cache_does_not_mark_dirty_or_flush() {
+    let key = [0xCD; 32];
+    let mut dc = DeviceDiskCache::new_released(key);
+    dc.note_compiled();
+    assert!(!dc.is_handle_open());
+    assert!(!dc.has_pending());
+    assert_eq!(dc.coordinator().try_begin_spawn(), None);
+    assert!(matches!(dc.request_release(), DiskReleaseAction::None));
+
+    let snapped = Arc::new(AtomicUsize::new(0));
+    let snapped_w = Arc::clone(&snapped);
+    let released = Arc::new(AtomicUsize::new(0));
+    let released_w = Arc::clone(&released);
+    DeviceDiskCache::flush_async_with_release(
+        VulkanCacheTier::Auxiliary,
+        key,
+        dc.coordinator(),
+        None,
+        move || {
+            snapped_w.fetch_add(1, Ordering::Relaxed);
+            None
+        },
+        move |_| {
+            released_w.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+    dc.coordinator().shutdown_and_join();
+    assert_eq!(snapped.load(Ordering::Relaxed), 0);
+    assert_eq!(released.load(Ordering::Relaxed), 0);
+    assert!(!dc.has_pending());
 }
