@@ -10,7 +10,7 @@
 /// Shares group 0 (`Renderer::bind_layout`, bound via `Renderer::bind_group` / `Renderer::images`
 /// or enclosing `Target::base` / `Target::images`) and vertex buffer 0 (`Instance`, 128 bytes)
 /// with the uber shader; group 1 binding 0 holds the dynamic-offset `InlineCutoutUniforms` block.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -289,6 +289,6 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return source;
 }
 "#;
-/// Inline cutout leaf shader body (pre-minified on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Inline cutout leaf shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
 pub const WGSL: &str = crate::fx_wgsl::CUTOUT;

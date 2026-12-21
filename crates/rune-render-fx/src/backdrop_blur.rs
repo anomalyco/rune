@@ -37,7 +37,7 @@ pub use rune_paint::backdrop_math::{
 pub const BLUR_WGSL: &str = super::fx_wgsl::BACKDROP_BLUR;
 
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
-pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::fx_wgsl::BACKDROP_COMPOSITE].concat() }
+pub fn composite_wgsl() -> String { super::fx_wgsl::clip_with(super::fx_wgsl::BACKDROP_COMPOSITE) }
 
 #[repr(C)]
 #[derive(Clone, Copy)]

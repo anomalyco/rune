@@ -93,7 +93,7 @@ crate::pod::impl_pod_zeroable!(InlineCutoutUniforms {
 
 /// Full WGSL source (`clip.wgsl` + inline cutout leaf shader).
 pub fn source() -> String {
-    format!("{}\n{}", crate::CLIP_WGSL, wgsl::WGSL)
+    crate::fx_wgsl::clip_with(wgsl::WGSL)
 }
 
 #[inline]
