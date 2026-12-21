@@ -656,3 +656,89 @@ fn shape_with_families_splits_merged_platform_run_across_css_boundaries() {
     assert_eq!(units.get(out[1].id).unwrap().family, "emoji, \"OpenMono\", ui-monospace, monospace");
     assert_eq!(units.get(out[2].id).unwrap().family, "\"SpanColor\", emoji, system-ui, sans-serif");
 }
+
+#[test]
+fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
+    let cases = [
+        ("中文", Some("en"), 440.0, 400u16, "400 16px system-ui, sans-serif"),
+        ("中文", Some("zh-CN"), 530.0, 500u16, "500 16px system-ui, sans-serif"),
+        ("。", Some("ja"), 440.0, 400u16, "400 16px system-ui, sans-serif"),
+        ("Hello", Some("zh-CN"), 440.0, 440u16, "440 16px system-ui, sans-serif"),
+        ("Hello", Some("en"), 530.0, 530u16, "530 16px system-ui, sans-serif"),
+    ];
+    let mut cache = WidthCache::default();
+    let mut units = Units::default();
+    let mut scratch = ShapeScratch::default();
+
+    for (text, language, weight, expected_weight, expected_font) in cases {
+        let graphemes: Vec<u32> = text.char_indices().map(|(i, _)| i as u32).collect();
+        let unit_starts = [0u32];
+        let run = PlatformText {
+            text,
+            size: 16.0,
+            weight,
+            italic: false,
+            rtl: false,
+            language,
+            units: &unit_starts,
+            graphemes: &graphemes,
+        };
+        let mut measured_font = None;
+        let mut out = Vec::new();
+        let mut store = DirectStore { cache: &mut cache, units: &mut units };
+        shape_with(
+            &run,
+            "system-ui, sans-serif",
+            0,
+            &mut scratch,
+            &mut store,
+            |font, _spans, ends| {
+                measured_font = Some(font.to_owned());
+                vec![16.0; ends.len()]
+            },
+            &mut out,
+        );
+        scratch.clear_and_trim();
+
+        assert_eq!(measured_font.as_deref(), Some(expected_font), "{text} @ {weight}");
+        assert!(!out.is_empty());
+        for glyph in &out {
+            let unit = units.get(glyph.id).expect("interned platform unit");
+            assert_eq!(unit.weight, expected_weight, "{text} @ {weight}");
+            assert_eq!(
+                format_canvas_font(16.0, unit.weight, unit.italic, &unit.family),
+                expected_font,
+                "raster font matches measured font for {text} @ {weight}",
+            );
+        }
+    }
+
+    // Repeated CJK run at exact 400 reuses the snapped 440 width-cache entry without re-measuring.
+    let mut remeasured = false;
+    let mut out = Vec::new();
+    let graphemes: Vec<u32> = "中文".char_indices().map(|(i, _)| i as u32).collect();
+    let run = PlatformText {
+        text: "中文",
+        size: 16.0,
+        weight: 400.0,
+        italic: false,
+        rtl: false,
+        language: Some("en"),
+        units: &[0],
+        graphemes: &graphemes,
+    };
+    let mut store = DirectStore { cache: &mut cache, units: &mut units };
+    shape_with(
+        &run,
+        "system-ui, sans-serif",
+        0,
+        &mut scratch,
+        &mut store,
+        |_font, _spans, ends| {
+            remeasured = true;
+            vec![16.0; ends.len()]
+        },
+        &mut out,
+    );
+    assert!(!remeasured, "exact 400 CJK run should hit the snapped 440 width-cache bucket");
+}
