@@ -6,6 +6,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 use crate::fonts::blob::FontBlob;
 
@@ -33,7 +35,8 @@ pub fn checked_font_file_len(byte_len: u64) -> Option<usize> {
 }
 
 /// Returns whether `path` is a normalized Apple OS-managed font path suitable for read-only
-/// `mmap` (callers must resolve symlinks and `..` via `std::fs::canonicalize` first):
+/// `mmap` (callers must resolve symlinks and `..` via `std::fs::canonicalize` or the live
+/// descriptor/handle first):
 ///
 /// - `/System/Library/Fonts` (and descendants): resides on the read-only, SIP-protected sealed
 ///   system volume.
@@ -117,7 +120,6 @@ fn is_immutable_canonical_system_font_path(canonical: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::path::PathBuf;
         use std::sync::OnceLock;
         static SYS_FONTS_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
         let dir = SYS_FONTS_DIR.get_or_init(|| {
@@ -191,19 +193,141 @@ fn open_readonly_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+/// Returns whether `meta` (from an open handle) has Windows' `FILE_ATTRIBUTE_REPARSE_POINT` flag.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(any(windows, target_arch = "wasm32")))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool { false }
+
 /// Returns whether `meta` (queried from an already-opened handle) describes a regular file that is
 /// not a Windows reparse point (symlink, junction, or compressed placeholder).
 #[cfg(not(target_arch = "wasm32"))]
 fn is_regular_non_reparse(meta: &std::fs::Metadata) -> bool {
+    !is_reparse_point(meta) && meta.file_type().is_file()
+}
+
+/// Returns whether an [`open_readonly_no_follow`] error indicates a final-component symlink or
+/// unhandled reparse point that should retry through [`load_via_canonical_fallback`].
+#[cfg(any(unix, windows))]
+fn is_nofollow_symlink_error(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    { err.raw_os_error() == Some(libc::EMLINK) }
+    #[cfg(target_os = "netbsd")]
+    { err.raw_os_error() == Some(libc::EFTYPE) }
+    #[cfg(all(unix, not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd"))))]
+    { err.raw_os_error() == Some(libc::ELOOP) }
     #[cfg(windows)]
-    {
-        use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+    { err.raw_os_error() == Some(1920) } // ERROR_CANT_ACCESS_FILE
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn is_nofollow_symlink_error(_err: &std::io::Error) -> bool { false }
+
+/// Returns whether a Linux/Android `/proc/self/fd/<fd>` link target is a live absolute path
+/// (rejecting `" (deleted)"` suffixes, unreachable `"//deleted"` prefixes, and pseudo-files).
+#[cfg(any(target_os = "linux", target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn is_live_proc_fd_target(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"/") && !bytes.starts_with(b"//") && !bytes.ends_with(b" (deleted)")
+}
+
+/// Canonicalizes `path` and verifies it matches `meta`'s `(st_dev, st_ino)` without following a
+/// final-component symlink after canonicalization.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn canonical_path_matching_inode(path: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() == 0 { return None; }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let can_meta = std::fs::symlink_metadata(&canonical).ok()?;
+    if can_meta.file_type().is_file() && can_meta.dev() == meta.dev() && can_meta.ino() == meta.ino() {
+        Some(canonical)
+    } else {
+        None
     }
-    meta.file_type().is_file()
+}
+
+/// Resolves the canonical path of an open handle via `GetFinalPathNameByHandleW` (flags `0` =
+/// `FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`, matching `std::fs::canonicalize`'s `\\?\` and
+/// `\\?\UNC\` output) without opening a second handle.
+#[cfg(windows)]
+fn canonical_path_of_file(file: &std::fs::File, _path: &Path, _meta: &std::fs::Metadata) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use rune_win32::Win32::Foundation::HANDLE;
+    const STACK_UTF16_LEN: usize = 512;
+    const MAX_UTF16_LEN: usize = 65_536;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, len: u32, flags: u32) -> u32;
+    }
+    let handle = file.as_raw_handle();
+    let query = |buf: &mut [u16]| -> usize {
+        let Ok(cap) = u32::try_from(buf.len()) else { return 0 };
+        // SAFETY: `handle` stays live for this call; `buf` holds `cap` writable UTF-16 code units.
+        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap, 0) } as usize
+    };
+    let mut stack_buf = [0u16; STACK_UTF16_LEN];
+    let len = query(&mut stack_buf);
+    if len == 0 { return None; }
+    if len < stack_buf.len() {
+        return Some(PathBuf::from(OsString::from_wide(&stack_buf[..len])));
+    }
+    let mut heap_buf = Vec::new();
+    let mut needed = len.saturating_add(1);
+    for _ in 0..4 {
+        if needed > MAX_UTF16_LEN { return None; }
+        heap_buf.resize(needed, 0);
+        let got = query(&mut heap_buf);
+        if got == 0 { return None; }
+        if got < heap_buf.len() {
+            return Some(PathBuf::from(OsString::from_wide(&heap_buf[..got])));
+        }
+        needed = got.saturating_add(1);
+    }
+    None
+}
+
+/// Resolves the canonical path of an open descriptor via `fcntl(F_GETPATH)` (preserving APFS
+/// firmlinks so `/System/Library/AssetsV2/...` matches `std::fs::canonicalize`).
+#[cfg(target_vendor = "apple")]
+fn canonical_path_of_file(file: &std::fs::File, _path: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd};
+    if meta.nlink() == 0 { return None; }
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `file` stays live for this call; `F_GETPATH` writes a NUL-terminated path into a
+    // caller-supplied buffer of at least `PATH_MAX` bytes.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr().cast::<libc::c_char>()) };
+    if rc < 0 { return None; }
+    let bytes = CStr::from_bytes_until_nul(&buf).ok()?.to_bytes();
+    if bytes.is_empty() { return None; }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+/// Resolves the canonical path of an open descriptor via `/proc/self/fd/<fd>`, rejecting unlinked
+/// entries and falling back to `(st_dev, st_ino)`-verified `std::fs::canonicalize` without `/proc`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn canonical_path_of_file(file: &std::fs::File, path: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd};
+    if meta.nlink() == 0 { return None; }
+    match std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+        Ok(target) => if is_live_proc_fd_target(target.as_os_str().as_bytes()) { Some(target) } else { None },
+        Err(_) => canonical_path_matching_inode(path, meta),
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(any(target_os = "linux", target_os = "android"))))]
+fn canonical_path_of_file(_file: &std::fs::File, path: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    canonical_path_matching_inode(path, meta)
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn canonical_path_of_file(_file: &std::fs::File, _path: &Path, _meta: &std::fs::Metadata) -> Option<PathBuf> {
+    None
 }
 
 /// Opens `path` read-only and copies it into a bounded owned [`FontBlob`], returning `None` if it
@@ -212,42 +336,74 @@ fn is_regular_non_reparse(meta: &std::fs::Metadata) -> bool {
 fn read_file_bounded(path: &Path) -> Option<FontBlob> {
     let file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let len = checked_font_file_len(meta.len())?;
-    read_bounded(&file, len)
+    if !meta.file_type().is_file() { return None; }
+    read_bounded(&file, checked_font_file_len(meta.len())?)
 }
 
-/// Loads `path` read-only into a [`FontBlob`].
-///
-/// Files `> 256 MiB` or empty are rejected before mapping or allocating. To prevent symlink-swap
-/// TOCTOU races, `path` is canonicalized before checking whether it lies inside an immutable OS
-/// system font directory, and the verified canonical path is then opened directly without
-/// following a final-component symlink (`O_NOFOLLOW | O_NONBLOCK` on Unix,
-/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows). Large (`>= 16 KiB`) regular files opened that way
-/// use read-only OS file mapping (`mmap` / `MapViewOfFile`); small files, mutable paths, and any
-/// symlink/reparse fallback are read safely into bounded owned memory to avoid SIGBUS or undefined
-/// behaviour from concurrent external truncation.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load_file(path: &Path) -> Option<FontBlob> {
+fn map_or_read_bounded(file: &std::fs::File, len: usize, allow_mmap: bool) -> Option<FontBlob> {
+    if allow_mmap {
+        if let Some(blob) = map_readonly(file, len) { return Some(blob); }
+    }
+    read_bounded(file, len)
+}
+
+/// Loads an already-opened regular non-reparse file, skipping canonical-path lookup below
+/// [`MMAP_THRESHOLD`] and verifying immutability from the live handle at or above it.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_opened_regular(file: &std::fs::File, path: &Path, meta: &std::fs::Metadata) -> Option<FontBlob> {
+    let len = checked_font_file_len(meta.len())?;
+    let allow_mmap = meta.len() >= MMAP_THRESHOLD
+        && canonical_path_of_file(file, path, meta)
+            .as_deref()
+            .is_some_and(is_immutable_canonical_system_font_path);
+    map_or_read_bounded(file, len, allow_mmap)
+}
+
+/// Fallback for final-component symlinks and Windows reparse points: canonicalizes `path` first so
+/// links to immutable OS system fonts still map after re-opening with [`open_readonly_no_follow`].
+#[cfg(not(target_arch = "wasm32"))]
+fn load_via_canonical_fallback(path: &Path) -> Option<FontBlob> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         if is_immutable_canonical_system_font_path(&canonical) {
             if let Ok(file) = open_readonly_no_follow(&canonical) {
                 let meta = file.metadata().ok()?;
                 if is_regular_non_reparse(&meta) {
                     let len = checked_font_file_len(meta.len())?;
-                    if meta.len() >= MMAP_THRESHOLD {
-                        if let Some(blob) = map_readonly(&file, len) {
-                            return Some(blob);
-                        }
-                    }
-                    return read_bounded(&file, len);
+                    return map_or_read_bounded(&file, len, meta.len() >= MMAP_THRESHOLD);
                 }
             }
         }
     }
     read_file_bounded(path)
+}
+
+/// Loads `path` read-only into a [`FontBlob`].
+///
+/// Opens `path` once without following a final-component symlink (`O_NOFOLLOW | O_NONBLOCK` on
+/// Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) and rejects empty, non-regular, or `> 256 MiB`
+/// files from handle metadata. Regular files `< 16 KiB` read directly without canonicalization.
+/// Files `>= 16 KiB` resolve their canonical path from the live handle (`GetFinalPathNameByHandleW`
+/// on Windows, `F_GETPATH` on Apple, `/proc/self/fd` with `(st_dev, st_ino)` fallback on
+/// Linux/Android, and `(st_dev, st_ino)`-verified canonicalization on other Unix) and map read-only
+/// only inside immutable OS system font directories. Final-component symlinks and Windows reparse
+/// points retry via [`load_via_canonical_fallback`]; mutable, unlinked, or unmappable files copy
+/// into bounded owned memory to avoid SIGBUS or UB from external truncation.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_file(path: &Path) -> Option<FontBlob> {
+    match open_readonly_no_follow(path) {
+        Ok(file) => {
+            let meta = file.metadata().ok()?;
+            if is_regular_non_reparse(&meta) {
+                return load_opened_regular(&file, path, &meta);
+            }
+            let retry_reparse = is_reparse_point(&meta);
+            drop(file);
+            if retry_reparse { load_via_canonical_fallback(path) } else { None }
+        }
+        Err(err) if is_nofollow_symlink_error(&err) => load_via_canonical_fallback(path),
+        Err(_) => None,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -267,9 +423,10 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         len: usize,
     }
 
-    // SAFETY: `load_file` only calls `map_readonly` on a descriptor opened directly from an
-    // already-canonicalized path verified by `is_immutable_canonical_system_font_path` using
-    // `O_NOFOLLOW | O_NONBLOCK` and confirmed to be a regular file via `fstat` (`file.metadata()`),
+    // SAFETY: `load_file` only calls `map_readonly` on a descriptor opened with
+    // `O_NOFOLLOW | O_NONBLOCK`, confirmed regular via `fstat` (`file.metadata()`), whose canonical
+    // path—resolved from the live descriptor (or pre-open on the symlink fallback)—passed
+    // `is_immutable_canonical_system_font_path`,
     // preventing a mutable symlink swap at the caller's path from redirecting `mmap` to a
     // user-writable file. Because the canonical directory tree is OS-owned (a read-only system
     // volume, SIP-protected tree, or root-owned atomically replaced directory such as Apple
@@ -300,8 +457,9 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         }
     }
 
-    // SAFETY: `file` is a valid open descriptor obtained by opening the verified canonical path
-    // with `O_NOFOLLOW | O_NONBLOCK` and confirmed to be a regular file via `fstat`;
+    // SAFETY: `file` is a valid open descriptor opened with `O_NOFOLLOW | O_NONBLOCK`, confirmed
+    // regular via `fstat`, and verified immutable via its live canonical path (or pre-open on the
+    // symlink fallback);
     // `0 < len <= MAX_FONT_FILE_BYTES` matches that descriptor's size at `metadata` time.
     let raw = unsafe {
         libc::mmap(
@@ -337,10 +495,10 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         len: usize,
     }
 
-    // SAFETY: `load_file` only calls `map_readonly` on a handle opened directly from an
-    // already-canonicalized `%SystemRoot%\Fonts` path verified by
-    // `is_immutable_canonical_system_font_path` using `FILE_FLAG_OPEN_REPARSE_POINT` and
-    // confirmed to be a regular non-reparse file via handle metadata (`file.metadata()`),
+    // SAFETY: `load_file` only calls `map_readonly` on a handle opened with
+    // `FILE_FLAG_OPEN_REPARSE_POINT`, confirmed regular non-reparse via `file.metadata()`, whose
+    // canonical `%SystemRoot%\Fonts` path—resolved from the live handle (or pre-open on the
+    // reparse-point fallback)—passed `is_immutable_canonical_system_font_path`,
     // preventing a mutable symlink or junction swap from redirecting the mapping. The view is
     // read-only (`PAGE_READONLY` / `FILE_MAP_READ`) and stays mapped until `Drop`; Windows also
     // prevents truncation of a file with an active section mapping.
@@ -368,9 +526,9 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         }
     }
 
-    // SAFETY: `file` is a valid open file handle obtained by opening the verified canonical
-    // `%SystemRoot%\Fonts` path with `FILE_FLAG_OPEN_REPARSE_POINT` and confirmed to be a regular
-    // non-reparse file; `0 < len <= MAX_FONT_FILE_BYTES` matches its size.
+    // SAFETY: `file` is a valid open file handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`,
+    // confirmed regular non-reparse, and verified immutable via its live canonical
+    // `%SystemRoot%\Fonts` path (or pre-open on the reparse-point fallback); `0 < len <= MAX_FONT_FILE_BYTES`.
     let mapping = unsafe {
         CreateFileMappingW(
             file.as_raw_handle(),
@@ -403,3 +561,180 @@ fn map_readonly(_file: &std::fs::File, _len: usize) -> Option<FontBlob> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "mmap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod single_open_tests {
+    use std::path::PathBuf;
+
+    use super::{MMAP_THRESHOLD, is_live_proc_fd_target, load_file};
+
+    fn fresh_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rune-mmap-{tag}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn canonical_path_of_file_matches_canonicalize_for_regular_file() {
+        use super::{canonical_path_of_file, is_regular_non_reparse, open_readonly_no_follow};
+
+        let dir = fresh_temp_dir("canonical");
+        let file_path = dir.join("regular.ttf");
+        std::fs::write(&file_path, [0x3Cu8; 64]).expect("write regular file");
+
+        let file = open_readonly_no_follow(&file_path).expect("open regular file");
+        let meta = file.metadata().expect("read file metadata");
+        assert!(is_regular_non_reparse(&meta));
+        let expected = std::fs::canonicalize(&file_path).expect("canonicalize regular file");
+        assert_eq!(canonical_path_of_file(&file, &file_path, &meta), Some(expected));
+
+        drop(file);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn proc_fd_deleted_and_pseudo_targets_are_rejected() {
+        for accepted in [
+            b"/usr/share/fonts/DejaVuSans.ttf".as_slice(),
+            b"/system/fonts/Roboto-Regular.ttf".as_slice(),
+            b"/tmp/font.otf".as_slice(),
+        ] {
+            assert!(is_live_proc_fd_target(accepted));
+        }
+        for rejected in [
+            b"/usr/share/fonts/DejaVuSans.ttf (deleted)".as_slice(),
+            b"/ (deleted)".as_slice(),
+            b" (deleted)".as_slice(),
+            b"//deleted".as_slice(),
+            b"".as_slice(),
+            b"relative/font.ttf".as_slice(),
+            b"anon_inode:[eventfd]".as_slice(),
+            b"pipe:[12345]".as_slice(),
+            b"memfd:font (deleted)".as_slice(),
+        ] {
+            assert!(!is_live_proc_fd_target(rejected));
+        }
+    }
+
+    #[test]
+    fn small_empty_missing_and_dir_paths_behave_as_expected() {
+        let dir = fresh_temp_dir("small");
+        let small_path = dir.join("small.ttf");
+        let empty_path = dir.join("empty.ttf");
+        let small_bytes = vec![0x42u8; (MMAP_THRESHOLD as usize) - 1];
+        std::fs::write(&small_path, &small_bytes).expect("write small file");
+        std::fs::write(&empty_path, b"").expect("write empty file");
+
+        let loaded = load_file(&small_path).expect("small file loads");
+        assert_eq!(loaded.data(), small_bytes.as_slice());
+        assert!(load_file(&empty_path).is_none());
+        assert!(load_file(&dir).is_none());
+        assert!(load_file(&dir.join("missing.ttf")).is_none());
+
+        #[cfg(unix)]
+        {
+            use super::{canonical_path_of_file, load_opened_regular, open_readonly_no_follow};
+
+            // Unlinking proves `< MMAP_THRESHOLD` reads directly from the open descriptor without
+            // resolving a canonical path.
+            let file = open_readonly_no_follow(&small_path).expect("open small file");
+            std::fs::remove_file(&small_path).expect("unlink small file");
+            let meta = file.metadata().expect("metadata after unlink");
+            assert!(canonical_path_of_file(&file, &small_path, &meta).is_none());
+            let direct = load_opened_regular(&file, &small_path, &meta)
+                .expect("small unlinked descriptor still reads");
+            assert_eq!(direct.data(), small_bytes.as_slice());
+            drop(file);
+        }
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_unlinked_large_descriptor_rejects_canonical_and_reads_owned() {
+        use super::{canonical_path_of_file, load_opened_regular, open_readonly_no_follow};
+
+        let dir = fresh_temp_dir("unlinked-large");
+        let file_path = dir.join("large.ttf");
+        let payload = vec![0x7Eu8; (MMAP_THRESHOLD as usize) + 64];
+        std::fs::write(&file_path, &payload).expect("write large file");
+
+        let file = open_readonly_no_follow(&file_path).expect("open large file");
+        std::fs::remove_file(&file_path).expect("unlink large file");
+        let meta = file.metadata().expect("metadata after unlink");
+        assert!(canonical_path_of_file(&file, &file_path, &meta).is_none());
+        let loaded = load_opened_regular(&file, &file_path, &meta)
+            .expect("unlinked large file falls back to bounded read");
+        assert_eq!(loaded.data(), payload.as_slice());
+
+        drop(file);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_final_and_intermediate_symlinks_load_expected_bytes() {
+        use std::os::unix::fs::symlink;
+
+        use super::{canonical_path_of_file, open_readonly_no_follow};
+
+        let dir = fresh_temp_dir("symlink-fallback");
+        let sub = dir.join("sub");
+        let sub_link = dir.join("sub-link");
+        std::fs::create_dir_all(&sub).expect("create subdir");
+        symlink(&sub, &sub_link).expect("create dir symlink");
+
+        let small_target = sub.join("small.ttf");
+        let large_target = sub.join("large.ttf");
+        let small_link = dir.join("small-link.ttf");
+        let large_link = dir.join("large-link.ttf");
+        let dangling_link = dir.join("dangling.ttf");
+        let small_bytes = vec![0x11u8; 128];
+        let large_bytes = vec![0x22u8; (MMAP_THRESHOLD as usize) + 128];
+        std::fs::write(&small_target, &small_bytes).expect("write small target");
+        std::fs::write(&large_target, &large_bytes).expect("write large target");
+        symlink(&small_target, &small_link).expect("symlink small");
+        symlink(&large_target, &large_link).expect("symlink large");
+        symlink(dir.join("absent.ttf"), &dangling_link).expect("symlink dangling");
+
+        // Intermediate symlink opens directly in one call without hitting the fallback.
+        let via_dir = sub_link.join("large.ttf");
+        let file = open_readonly_no_follow(&via_dir).expect("open through dir symlink");
+        let meta = file.metadata().expect("metadata through dir symlink");
+        let expected = std::fs::canonicalize(&via_dir).expect("canonicalize via dir symlink");
+        assert_eq!(canonical_path_of_file(&file, &via_dir, &meta), Some(expected));
+        drop(file);
+
+        assert_eq!(load_file(&via_dir).expect("load via dir symlink").data(), large_bytes.as_slice());
+        assert_eq!(load_file(&small_link).expect("load small symlink").data(), small_bytes.as_slice());
+        assert_eq!(load_file(&large_link).expect("load large symlink").data(), large_bytes.as_slice());
+        assert!(load_file(&dangling_link).is_none());
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[test]
+    fn unix_inode_fallback_matches_same_file_and_rejects_mismatch() {
+        use super::{canonical_path_matching_inode, open_readonly_no_follow};
+
+        let dir = fresh_temp_dir("inode-fallback");
+        let a = dir.join("a.ttf");
+        let b = dir.join("b.ttf");
+        std::fs::write(&a, [1u8; 32]).expect("write a");
+        std::fs::write(&b, [2u8; 32]).expect("write b");
+
+        let file_a = open_readonly_no_follow(&a).expect("open a");
+        let meta_a = file_a.metadata().expect("metadata a");
+        let expected_a = std::fs::canonicalize(&a).expect("canonicalize a");
+        assert_eq!(canonical_path_matching_inode(&a, &meta_a), Some(expected_a));
+        assert!(canonical_path_matching_inode(&b, &meta_a).is_none());
+
+        drop(file_a);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+}
