@@ -13127,6 +13127,182 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
     }
 });
 
+test('keydown defers preventDefault on unconsumed macOS Control chords in active text fields', () => {
+    const mountWith = ({ platform, automation = false }) => {
+        const { doc, body } = installDom({ platform });
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        let consumeCtrlW = false;
+        let h;
+        h = bridge.mount(canvas, msg => {
+            const ev = JSON.parse(msg);
+            events.push(ev);
+            if (ev.kind === 'key' && consumeCtrlW && ev.ctrl && (ev.key.toLowerCase() === 'w' || ev.code === 'KeyW')) {
+                bridge.syncKey(h, true);
+            }
+        }, false, false, false, 'data-testid', automation);
+        return { doc, canvas, events, h, setConsume(v) { consumeCtrlW = v; } };
+    };
+
+    // 1. macOS text proxy: unconsumed non-built-in Ctrl chords stay un-prevented and still forward.
+    const mac = mountWith({ platform: 'MacIntel' });
+    try {
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+
+        // Stale syncKey(true) before keydown must not leak into an unconsumed chord.
+        bridge.syncKey(mac.h, true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.deepEqual(mac.events, [
+            { kind: 'key', key: 'w', code: 'KeyW', shift: false, ctrl: true, alt: false, meta: false, repeat: false },
+        ]);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'W', code: 'KeyW', ctrlKey: true, shiftKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true, altKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'a', code: 'KeyA', ctrlKey: true, altKey: true }), false);
+
+        // Single-line input shares the same deferred pass-through.
+        bridge.sync(mac.h, 'single', 'one two', 0, 7, 7, false, true, 'text', '');
+        bridge.activate(mac.h);
+        assert.equal(dispatchKeydown(mac.h.input, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+
+        // 2. Consumed Ctrl+W prevents default synchronously, then resets for the next press.
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.setConsume(true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        mac.setConsume(false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+
+        // 3. Built-in macOS control_binding_on chords (held & !SHIFT == CTRL) stay prevented.
+        for (const ch of ['a', 'b', 'e', 'f', 'p', 'n', 'd', 'h', 'k']) {
+            assert.equal(
+                dispatchKeydown(mac.h.textarea, { key: ch, code: `Key${ch.toUpperCase()}`, ctrlKey: true }),
+                true,
+                `Ctrl+${ch} must stay prevented`,
+            );
+            assert.equal(
+                dispatchKeydown(mac.h.textarea, { key: ch.toUpperCase(), code: `Key${ch.toUpperCase()}`, ctrlKey: true, shiftKey: true }),
+                true,
+                `Ctrl+Shift+${ch} must stay prevented`,
+            );
+        }
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'K', code: 'KeyK', ctrlKey: true }), true);
+        // Non-ASCII layouts fall back to physical KeyA-KeyZ (matching Rust `web_key`), while ASCII
+        // layouts preserve logical `event.key` (e.g. Dvorak/Colemak).
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ф', code: 'KeyA', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), false);
+        mac.setConsume(true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), true);
+        mac.setConsume(false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyA', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'a', code: 'KeyQ', ctrlKey: true }), true);
+
+        // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
+        for (const ev of [
+            { key: 'Enter', code: 'Enter', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+            { key: 'Backspace', code: 'Backspace', ctrlKey: true },
+            { key: 'Delete', code: 'Delete', ctrlKey: true },
+            { key: 'F1', code: 'F1', ctrlKey: true },
+            { key: 'MediaPlayPause', code: 'MediaPlayPause', ctrlKey: true },
+            { key: 'Control', code: 'ControlLeft', ctrlKey: true },
+            { key: 'Dead', code: 'KeyW', ctrlKey: true },
+            { key: 'Process', code: 'KeyW', ctrlKey: true },
+            { key: 'w', code: 'KeyW', ctrlKey: true, metaKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(mac.h.textarea, ev), true, `${JSON.stringify(ev)} must stay prevented`);
+        }
+
+        // 5. appImeField (El::ime_cursor, !inField), stray proxy, and canvas keep Ctrl+W prevented.
+        bridge.sync(mac.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(mac.h.appIme, true);
+        assert.equal(mac.doc.activeElement, mac.h.textarea);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        bridge.sync(mac.h, '', '', 0, 0, 0, false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.canvas, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+
+        // 6. End-to-end deleteWordBackward after unconsumed Ctrl+W (mid-field, offset 0, secure).
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.textarea, { inputType: 'deleteWordBackward' }), false);
+        mac.h.textarea.value = 'one ';
+        mac.h.textarea.setSelectionRange(4, 4, 'forward');
+        mac.h.textarea.dispatchEvent({ type: 'input', inputType: 'deleteWordBackward', isComposing: false });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'edit', key: 'field', base: 0, expected: 'one two', start: 4, end: 7, text: '', anchor: 4, focus: 4,
+        });
+
+        bridge.sync(mac.h, 'field', 'one two', 0, 0, 0, false);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.textarea, { inputType: 'deleteWordBackward' }), true);
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'key', key: 'Backspace', code: 'Backspace', shift: false, ctrl: false, alt: true, meta: false, repeat: false,
+        });
+
+        bridge.sync(mac.h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.password, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.password, { inputType: 'deleteWordBackward' }), true);
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'key', key: 'Backspace', code: 'Backspace', shift: false, ctrl: false, alt: true, meta: false, repeat: false,
+        });
+    } finally {
+        bridge.destroy(mac.h);
+    }
+
+    // 7. macOS automation mirror textbox (_autoTextbox) defers Ctrl+W identically.
+    const auto = mountWith({ platform: 'MacIntel', automation: true });
+    try {
+        bridge.syncA11y(auto.h, JSON.stringify([{ k: 'textbox', p: 'mirror-1', t: 'Prompt', r: [0, 0, 120, 32] }]));
+        const mirrorEl = auto.h.a11y.children.find(el => el._autoTextbox);
+        assert.ok(mirrorEl);
+        bridge.sync(auto.h, 'mirror-1', 'one two', 0, 7, 7, false);
+        bridge.activate(auto.h);
+        auto.events.length = 0;
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.deepEqual(auto.events, [
+            { kind: 'key', key: 'w', code: 'KeyW', shift: false, ctrl: true, alt: false, meta: false, repeat: false },
+        ]);
+        auto.setConsume(true);
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        auto.setConsume(false);
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'f', code: 'KeyF', ctrlKey: true }), true);
+    } finally {
+        bridge.destroy(auto.h);
+    }
+
+    // 8. Non-macOS keeps existing contract (Ctrl+U/B prevented; Ctrl+W is browser shortcut outside PWA).
+    const lin = mountWith({ platform: 'Linux x86_64' });
+    try {
+        bridge.sync(lin.h, 'field', 'hello', 0, 5, 5, false);
+        bridge.activate(lin.h);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'b', code: 'KeyB', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { platform: 'Linux x86_64', standalone: true },
+            configurable: true,
+        });
+        try {
+            assert.equal(dispatchKeydown(lin.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        }
+    } finally {
+        bridge.destroy(lin.h);
+    }
+});
+
 test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & proxy bounds, and integrates print/tab-exit (#7477)', async () => {
     // 1. Embedded island: absolute overlay sibling alongside a11y with immediate + resize box sync.
     {

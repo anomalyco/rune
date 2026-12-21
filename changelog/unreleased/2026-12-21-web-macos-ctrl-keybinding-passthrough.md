@@ -1,0 +1,1 @@
+- Defer `preventDefault()` on unconsumed, non-built-in macOS Control chords inside focused web text fields and automation mirror textboxes so Cocoa `DefaultKeyBinding.dict` bindings such as `Ctrl-W` (`deleteWordBackward:`) still reach the browser unless Rune consumes the key (refs anomalyco/opencode#74337).
