@@ -9,6 +9,14 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
     }
 }
 
+fn opt_rc_val_eq<T: ?Sized + PartialEq>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+        _ => false,
+    }
+}
+
 fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -109,7 +117,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
             _ => false,
         }
-        && opt_box_eq(&a.gradient, gradient)
+        && opt_rc_val_eq(&a.gradient, gradient)
         && opt_box_eq(&a.radial, radial)
         && a.border_sides == *border_sides
         && a.border_layout == *border_layout

@@ -478,12 +478,35 @@ pub(crate) fn settled_metrics_key(pre_epoch: u64) -> Option<MetricsKey> {
     (post_epoch == pre_epoch || (pre_epoch == 0 && post_epoch == 1)).then_some((post_epoch, stamp))
 }
 
-/// Paints a list of box-shadow layers on `e`.
-pub(crate) fn shadows(k: &Kit, mut e: El, list: &[Shadow]) -> El {
-    for s in k.shadow_layers(list) {
-        e = e.box_shadow(s);
+/// Paints a list of box-shadow layers on `e`, optionally appending `extra` (such as an inset
+/// border ring) in the same slice so up to 8 total layers share one interned `Rc<[Shadow]>`.
+pub(crate) fn shadows_with_extra(k: &Kit, mut e: El, list: &[Shadow], extra: Option<Shadow>) -> El {
+    let mut buf = [Shadow::default(); 8];
+    let mut n = 0usize;
+    let mut overflowed = false;
+    for s in k.shadow_layers(list).chain(extra) {
+        if overflowed {
+            e = e.box_shadow(s);
+        } else if n < buf.len() {
+            buf[n] = s;
+            n += 1;
+        } else {
+            overflowed = true;
+            for prev in buf {
+                e = e.box_shadow(prev);
+            }
+            e = e.box_shadow(s);
+        }
+    }
+    if !overflowed && n > 0 {
+        e = e.box_shadows_slice(&buf[..n]);
     }
     e
+}
+
+/// Paints a list of box-shadow layers on `e`.
+pub(crate) fn shadows(k: &Kit, e: El, list: &[Shadow]) -> El {
+    shadows_with_extra(k, e, list, None)
 }
 
 /// The press overlay that, composited over the hover overlay the runtime already shows, gives

@@ -371,13 +371,13 @@ fn apply_color_bound(property: Property, target: cold::BoundTarget<'_>, scene: &
         }
         Property::Border => { target.vis.set_border_color(c); P_BORDER }
         Property::Shadow => {
-            if target.vis.shadows.first().is_some_and(|s| s.color != c) { target.vis.cold_mut().shadows[0].color = c; }
+            if target.vis.shadows.first().is_some_and(|s| s.color != c) { target.vis.cold_mut().shadows.make_mut()[0].color = c; }
             P_SHADOWS[0]
         }
         _ => {
             let k = usize::from(property == Property::GradientBottom);
             if target.vis.gradient.as_deref().is_some_and(|g| g[k] != c)
-                && let Some(g) = target.vis.cold_mut().gradient.as_deref_mut() { g[k] = c; }
+                && let Some(g) = target.vis.cold_mut().gradient.as_mut().map(std::rc::Rc::make_mut) { g[k] = c; }
             P_GRADIENT[k]
         }
     };

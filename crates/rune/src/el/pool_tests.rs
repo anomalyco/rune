@@ -924,3 +924,63 @@ fn inherited_secure_child_and_portal_owned_text_are_zeroed_and_unpooled() {
     assert_eq!(pool::text_spec_pool_len(), 1);
     pool::clear_pool();
 }
+
+#[test]
+fn push_and_extend_children_grow_via_pool_and_preserve_on_miss() {
+    pool::clear_pool();
+    let cap4: Vec<El> = Vec::with_capacity(4);
+    let cap8: Vec<El> = Vec::with_capacity(8);
+    let ptr4 = cap4.as_ptr().addr();
+    let ptr8 = cap8.as_ptr().addr();
+    pool::recycle_children(cap4);
+    pool::recycle_children(cap8);
+
+    // Growing 0 -> 4 -> 8 via push_child reuses both parked buffers and parks cap 4 back.
+    let mut buf = Vec::new();
+    for i in 0..8 {
+        pool::push_child(&mut buf, row().opacity(i as f32 * 0.1));
+    }
+    assert_eq!(buf.len(), 8);
+    assert_eq!(buf.as_ptr().addr(), ptr8);
+    assert_eq!(buf[0].vis.opacity, 0.0);
+    assert_eq!(buf[7].vis.opacity, 0.7);
+    let mut check4 = row();
+    check4.reserve_children_pooled(4);
+    assert_eq!(check4.children.as_ptr().addr(), ptr4);
+    drop(check4);
+
+    // Growing 2/4 -> 10 via extend_children reuses a parked cap-10 buffer and parks cap 4 back.
+    pool::clear_pool();
+    let cap10: Vec<El> = Vec::with_capacity(10);
+    let ptr10 = cap10.as_ptr().addr();
+    pool::recycle_children(cap10);
+    let mut ext: Vec<El> = Vec::with_capacity(4);
+    let old_ext_ptr = ext.as_ptr().addr();
+    ext.push(row().opacity(0.25));
+    ext.push(row().opacity(0.5));
+    pool::extend_children(&mut ext, (0..8).map(|_| row()));
+    assert_eq!(ext.len(), 10);
+    assert_eq!(ext.as_ptr().addr(), ptr10);
+    assert_eq!(ext[0].vis.opacity, 0.25);
+    assert_eq!(ext[1].vis.opacity, 0.5);
+    let mut check_old = row();
+    check_old.reserve_children_pooled(4);
+    assert_eq!(check_old.children.as_ptr().addr(), old_ext_ptr);
+
+    // Pool miss on growth leaves elements intact and lets Vec grow without discarding entries.
+    pool::clear_pool();
+    pool::recycle_children(Vec::with_capacity(4));
+    let mut miss = Vec::with_capacity(4);
+    for i in 0..5 {
+        pool::push_child(&mut miss, row().opacity(i as f32 * 0.2));
+    }
+    assert_eq!(miss.len(), 5);
+    assert!(miss.capacity() >= 5);
+    assert_eq!(miss[0].vis.opacity, 0.0);
+    assert_eq!(miss[4].vis.opacity, 0.8);
+    drop(buf);
+    drop(ext);
+    drop(check_old);
+    drop(miss);
+    pool::clear_pool();
+}

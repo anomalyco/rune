@@ -644,22 +644,52 @@ fn take_children_one() -> Vec<El> {
     popped.unwrap_or_default()
 }
 
+/// Grows a non-empty `children` buffer to at least `needed` elements using a larger recycled
+/// buffer from `EL_POOL` when available, parking the emptied old buffer back into `EL_POOL`.
+/// Leaves `children` untouched (with no allocation) on a pool miss.
+#[inline(never)]
+fn grow_children_pooled(children: &mut Vec<El>, needed: usize) {
+    let mask = if needed <= MAX_CHILDREN_CAP {
+        HAS_CHILDREN
+    } else {
+        HAS_LARGE_CHILDREN
+    };
+    if state_bits() & mask == 0 {
+        return;
+    }
+    let mut new_buf = take_children(needed);
+    if new_buf.capacity() >= needed {
+        new_buf.append(children);
+        let old = std::mem::replace(children, new_buf);
+        recycle_children(old);
+    } else {
+        debug_assert_eq!(new_buf.capacity(), 0);
+    }
+}
+
 /// Pushes `child` into `children`, popping a recycled child buffer from `EL_POOL` when
-/// transitioning from an empty unallocated `Vec::new()`.
+/// transitioning from an empty unallocated `Vec::new()` or when growing past capacity.
 #[inline]
 #[doc(hidden)] pub fn push_child(children: &mut Vec<El>, child: El) {
-    if children.capacity() == 0 {
+    let cap = children.capacity();
+    if cap == 0 {
         *children = take_children_one();
+    } else if children.len() == cap
+        && let Some(needed) = cap.checked_add(1)
+    {
+        grow_children_pooled(children, needed);
     }
     children.push(child);
 }
 
 /// Extends `children` with `iter`, popping a size-classed or large recycled child buffer from
-/// `EL_POOL` when transitioning from an empty unallocated `Vec::new()` to a non-empty buffer.
+/// `EL_POOL` when transitioning from an empty unallocated `Vec::new()` or when `len + lower`
+/// exceeds the current capacity.
 #[inline]
 #[doc(hidden)] pub fn extend_children(children: &mut Vec<El>, iter: impl IntoIterator<Item = El>) {
     let mut iter = iter.into_iter();
-    if children.capacity() == 0 {
+    let cap = children.capacity();
+    if cap == 0 {
         let (lower, upper) = iter.size_hint();
         if lower > 0 {
             *children = take_children(lower);
@@ -671,6 +701,14 @@ fn take_children_one() -> Vec<El> {
             } else {
                 return;
             }
+        }
+    } else {
+        let (lower, _) = iter.size_hint();
+        if lower > 0
+            && let Some(needed) = children.len().checked_add(lower)
+            && needed > cap
+        {
+            grow_children_pooled(children, needed);
         }
     }
     children.extend(iter);

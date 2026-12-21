@@ -308,7 +308,7 @@ fn first_strong(el: &El) -> Option<Direction> {
         cold.icon_turn = -cold.icon_turn;
     }
     if shadows {
-        mirror_shadows(&mut cold.shadows);
+        mirror_shadows(cold.shadows.make_mut());
     }
     if let Some(r) = &mut cold.radial
         && let GradientGeometry::Linear { angle } = &mut r.geometry

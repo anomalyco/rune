@@ -229,9 +229,9 @@ impl std::ops::DerefMut for ElCold {
 const MAX_EL_COLD_POOL_LEN: usize = 1_024;
 
 /// Maximum recycled `Rc<ElColdSlotInner>` allocations retained in TLS for `El::cold` (`~248 B`
-/// payload + `16 B` `Rc` header + `8 B` `Vec` slot, `<= 640 KiB` on 64-bit; drained to `0 B` on
+/// payload + `16 B` `Rc` header + `8 B` `Vec` slot, `~1.1 MiB` on 64-bit; trimmed to `64` on `trim_unused` and drained to `0 B` on
 /// idle `rest()`).
-const MAX_EL_COLD_SLOT_POOL_LEN: usize = 2_048;
+const MAX_EL_COLD_SLOT_POOL_LEN: usize = 4_096;
 
 /// Maximum recycled `Rc<ElRare>` allocations retained in TLS (`~1,136 B` payload + `16 B` `Rc`
 /// header + `8 B` `Vec` slot, `<= 640 KiB` on 64-bit; drained to `0 B` on idle `rest()`).
@@ -1871,7 +1871,7 @@ mod pool_tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert!(c_ret <= 256 * 1024);
-            assert!(s_ret <= 1024 * 1024);
+            assert!(s_ret <= 2 * 1024 * 1024);
             assert!(r_ret <= 1024 * 1024);
         }
         if procwatch::gauges_enabled() {
