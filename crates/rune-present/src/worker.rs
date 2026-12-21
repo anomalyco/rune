@@ -15,6 +15,16 @@ use super::machine::PresentState;
 use super::threaded::{Command, FrameObserver, Inbox, Published, ThreadedPacing};
 use super::types::ResourceFence;
 
+/// Maximum single `Condvar::wait_timeout` duration (one year, matching `MAX_WAKE_SECS` in
+/// `rune-el`) so finite far-future deadlines stay within [`Duration`]'s range while sleeping
+/// straight to `due_s` instead of waking every second.
+const MAX_WAKE_SECS: f64 = 31_536_000.0;
+
+#[inline]
+fn clamp_wait_duration(remaining_s: f64) -> Duration {
+    Duration::try_from_secs_f64(remaining_s.clamp(0.0, MAX_WAKE_SECS)).unwrap_or(Duration::ZERO)
+}
+
 /// RAII guard ensuring any worker-thread exit (including a panic inside `FrameObserver`) marks
 /// both `inbox` and `published` stopped and wakes every waiting `sync()` call without ever
 /// holding both locks simultaneously.
@@ -71,8 +81,7 @@ pub(super) fn run_worker(
                         if !due_s.is_finite() || cur_s + 1e-6 >= due_s {
                             break (false, Some((attempt, cur_s)));
                         }
-                        let wait = Duration::try_from_secs_f64((due_s - cur_s).clamp(0.0, 1.0))
-                            .unwrap_or(Duration::ZERO);
+                        let wait = clamp_wait_duration(due_s - cur_s);
                         let (next_guard, _) = match inbox.wake.wait_timeout(guard, wait) {
                             Ok(pair) => pair,
                             Err(poisoned) => poisoned.into_inner(),
@@ -277,8 +286,33 @@ fn publish_state(
             guard.stopped = true;
         }
     }
-    published.changed.notify_all();
+    // `ThreadedPresenter::sync` is the sole waiter and only checks `sync_done` and `stopped`.
+    if highest_sync.is_some() || stopped {
+        published.changed.notify_all();
+    }
     drop(retired_targets);
     reset_publish_scratch(new_feedback);
     reset_publish_scratch(new_fences);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{MAX_WAKE_SECS, clamp_wait_duration};
+
+    #[test]
+    fn clamp_wait_duration_handles_bounds_and_non_finite() {
+        let max = Duration::from_secs(31_536_000);
+        assert_eq!(clamp_wait_duration(-5.0), Duration::ZERO);
+        assert_eq!(clamp_wait_duration(-0.0), Duration::ZERO);
+        assert_eq!(clamp_wait_duration(0.0), Duration::ZERO);
+        assert_eq!(clamp_wait_duration(0.5), Duration::from_millis(500));
+        assert_eq!(clamp_wait_duration(30.0), Duration::from_secs(30));
+        assert_eq!(clamp_wait_duration(MAX_WAKE_SECS), max);
+        assert_eq!(clamp_wait_duration(1e12), max);
+        assert_eq!(clamp_wait_duration(f64::INFINITY), max);
+        assert_eq!(clamp_wait_duration(f64::NEG_INFINITY), Duration::ZERO);
+        assert_eq!(clamp_wait_duration(f64::NAN), Duration::ZERO);
+    }
 }
