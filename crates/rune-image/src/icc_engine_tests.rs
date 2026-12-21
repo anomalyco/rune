@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 
 use crate::ColorGamut;
-use crate::icc::math::{D50_XYZ, D65_XY, bradford_adapt, mat3_mul, mat3_vec, rgb_to_xyz_d50, xy_to_xyz, xyz_d50_to_lab};
+use crate::icc::math::{
+    D50_XYZ, D65_XY, bradford_adapt, colorants_to_xyz_d50, mat3_mul, mat3_to_f32, mat3_vec,
+    rgb_to_xyz_d50, xy_to_xyz, xyz_d50_to_display_p3, xyz_d50_to_lab, xyz_d50_to_srgb,
+};
 use crate::icc::parse::{Intent, ToneCurve, parse_profile};
 use crate::icc::transform::{
     CompiledTransform, F32Transform, GrayTransform, TargetSpace, build_inverse_trc_lut,
@@ -718,4 +721,95 @@ fn inverse_trc_lut_matches_bisection_and_deduplicates_rgb_channels() {
     assert!(matches!(&a2b2.b_curves.as_ref().unwrap()[0], ToneCurve::Lut(v) if v.len() == 4));
     let p2_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2[..mft2.len() - 1])])).unwrap();
     assert!(p2_trunc.a2b0.is_none());
+}
+
+#[test]
+fn matrix_shaper_column_luts_match_reference_and_edge_cases() {
+    assert!(std::mem::size_of::<CompiledTransform>() <= 512);
+
+    // `encode_linear_clamped` maps NaN/-Inf/<=0.0 to 0 and >=1.0/+Inf to 255;
+    // `srgb_encode_linear` matches on finite values and NaN/-Inf while mapping +Inf to 0.
+    let srgb = crate::mips::srgb_table();
+    for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 0.0f32.next_up(), f32::MIN_POSITIVE] {
+        assert_eq!(srgb.encode_linear_clamped(v), 0, "clamped({v:?})");
+        assert_eq!(crate::mips::srgb_encode_linear(v), 0, "linear({v:?})");
+    }
+    for v in [1.0f32.next_down(), 1.0, 1.5, f32::MAX] {
+        assert_eq!(srgb.encode_linear_clamped(v), 255, "clamped({v:?})");
+        assert_eq!(crate::mips::srgb_encode_linear(v), 255, "linear({v:?})");
+    }
+    assert_eq!(srgb.encode_linear_clamped(f32::INFINITY), 255);
+    assert_eq!(crate::mips::srgb_encode_linear(f32::INFINITY), 0);
+    for i in 0..=4096u32 {
+        let base = i as f32 / 4096.0;
+        for v in [base.next_down(), base, base.next_up()] {
+            let ref_u8 = crate::mips::srgb_encode_straight(v);
+            assert_eq!(srgb.encode_linear_clamped(v), ref_u8, "clamped({v:?})");
+            assert_eq!(crate::mips::srgb_encode_linear(v), ref_u8, "linear({v:?})");
+        }
+    }
+
+    let mut samples: Vec<[u8; 3]> = Vec::with_capacity(256 * 4 + 4096);
+    for v in 0..=u8::MAX {
+        samples.push([v, 0, 0]);
+        samples.push([0, v, 0]);
+        samples.push([0, 0, v]);
+        samples.push([v, v, v]);
+    }
+    for ri in 0..16u8 {
+        for gi in 0..16u8 {
+            for bi in 0..16u8 {
+                samples.push([ri * 17, gi * 17, bi * 17]);
+            }
+        }
+    }
+
+    for bytes in [icc_display_p3(), icc_prophoto()] {
+        let profile = parse_profile(&bytes).expect("valid matrix profile");
+        let rm = profile.rgb_matrix.as_ref().expect("rgb_matrix");
+        let src_to_xyz =
+            colorants_to_xyz_d50(rm.r_xyz, rm.g_xyz, rm.b_xyz, profile.wtpt, profile.chad).unwrap();
+        let m = mat3_to_f32(mat3_mul(xyz_d50_to_srgb(), src_to_xyz));
+        assert!(m[0][0] > 1.0 && m[1][0] < 0.0, "expected out-of-gamut matrix coefficients");
+        let lut_r: [f32; 256] = std::array::from_fn(|i| rm.r_trc.eval(i as f64 / 255.0) as f32);
+        let lut_g: [f32; 256] = std::array::from_fn(|i| rm.g_trc.eval(i as f64 / 255.0) as f32);
+        let lut_b: [f32; 256] = std::array::from_fn(|i| rm.b_trc.eval(i as f64 / 255.0) as f32);
+        let compiled = CompiledTransform::compile_rgb(&profile, TargetSpace::Srgb).unwrap();
+
+        let mut rgb = Vec::with_capacity(samples.len() * 3);
+        let mut rgba = Vec::with_capacity(samples.len() * 4 + 2);
+        let mut expected = Vec::with_capacity(samples.len() * 3);
+        for (idx, &[r, g, b]) in samples.iter().enumerate() {
+            rgb.extend_from_slice(&[r, g, b]);
+            rgba.extend_from_slice(&[r, g, b, (idx.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8]);
+            let (lr, lg, lb) = (lut_r[r as usize], lut_g[g as usize], lut_b[b as usize]);
+            expected.push(crate::mips::srgb_encode_straight(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb));
+            expected.push(crate::mips::srgb_encode_straight(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb));
+            expected.push(crate::mips::srgb_encode_straight(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb));
+        }
+        rgba.extend_from_slice(&[0xAA, 0x55]);
+
+        compiled.apply_rgb_in_place(&mut rgb);
+        compiled.apply_rgba_in_place(&mut rgba);
+        assert_eq!(rgb, expected, "apply_rgb_in_place must match reference with 0 LSB drift");
+        for idx in 0..samples.len() {
+            assert_eq!(&rgba[idx * 4..idx * 4 + 3], &expected[idx * 3..idx * 3 + 3]);
+            assert_eq!(rgba[idx * 4 + 3], (idx.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8);
+        }
+        assert_eq!(&rgba[samples.len() * 4..], &[0xAA, 0x55]);
+
+        let mp = mat3_to_f32(mat3_mul(xyz_d50_to_display_p3(), src_to_xyz));
+        let mut retarget: Vec<u8> = (0..=u8::MAX).flat_map(|v| [v, 255 - v, v / 2]).collect();
+        assert!(compiled.apply_rgb_retargeted(&profile, TargetSpace::DisplayP3, &mut retarget));
+        for v in 0..=u8::MAX {
+            let (lr, lg, lb) = (lut_r[v as usize], lut_g[(255 - v) as usize], lut_b[(v / 2) as usize]);
+            let want = [
+                crate::mips::srgb_encode_straight(mp[0][0] * lr + mp[0][1] * lg + mp[0][2] * lb),
+                crate::mips::srgb_encode_straight(mp[1][0] * lr + mp[1][1] * lg + mp[1][2] * lb),
+                crate::mips::srgb_encode_straight(mp[2][0] * lr + mp[2][1] * lg + mp[2][2] * lb),
+            ];
+            let off = v as usize * 3;
+            assert_eq!(&retarget[off..off + 3], &want, "retargeted mismatch at {v}");
+        }
+    }
 }

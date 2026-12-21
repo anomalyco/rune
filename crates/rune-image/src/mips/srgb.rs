@@ -3,7 +3,7 @@
 use super::byte;
 
 /// sRGB transfer tables, so mip generation runs no `powf` per pixel.
-pub(super) struct Srgb {
+pub(crate) struct Srgb {
     /// Linear light of each sRGB byte in `[0.0, 1.0]`.
     pub(super) decode: [f32; 256],
     /// `up[k]`: the linear value at and above which the sRGB encoding rounds past byte `k`.
@@ -53,6 +53,27 @@ impl Srgb {
         let v = v.clamp(0.0, a as f32 / 255.0);
         let b = self.coarse[(v * STEPS as f32) as usize];
         b + u8::from(v >= self.up[b as usize])
+    }
+
+    /// The sRGB byte of linear `v`, mapping `NaN`, `-Inf`, and `<= 0.0` to `0`, and `>= 1.0`
+    /// (including `+Inf`) to `255`.
+    #[cfg(any(
+        test,
+        feature = "icc",
+        all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))
+    ))]
+    #[inline(always)]
+    pub(crate) fn encode_linear_clamped(&self, v: f32) -> u8 {
+        if v > 0.0 {
+            if v >= 1.0 {
+                255
+            } else {
+                let b = self.coarse[(v * STEPS as f32) as usize];
+                b + u8::from(v >= self.up[b as usize])
+            }
+        } else {
+            0
+        }
     }
 
     /// The sRGB byte of opaque linear `v` (`0..=65535`), using pure integer bit-shift + LUT.
