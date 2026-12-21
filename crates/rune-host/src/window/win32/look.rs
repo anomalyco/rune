@@ -85,6 +85,7 @@ impl crate::window::host::Host {
     #[doc(hidden)] pub fn look(&mut self) {
         if !self.life.shown() { return; }
         let Some(w) = self.win.as_mut() else { return };
+        if w.minimized() { return; }
         let now = crate::time::now();
         let (look, effect) = w.native.look.step(LookEvent::Frame { now });
         w.native.look = look;

@@ -441,7 +441,10 @@ impl Host {
         }
         if size.width == 0 || size.height == 0 {
             #[cfg(target_os = "windows")]
-            l.native.tooltip.hide();
+            {
+                l.native.tooltip.hide();
+                l.native.look = crate::window::win32::look::Look::Due;
+            }
             self.secure_input.set(false);
             #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))]
             l.clear_pending_surface_resize();
