@@ -4,6 +4,12 @@
 #[allow(unused_extern_crates)]
 extern crate rune;
 
+// Pin `rune::ensure_el_hooks` (which references `host_hooks_bootstrap::register_bootstraps`)
+// so archive linkers (`mold`, `rust-lld`, `ld-prime`) extract the pre-main ctor CGU even when
+// a split harness only references re-exports from sub-crates under `codegen-units = 32`.
+#[used]
+static _KEEP_HOST_HOOK_BOOTSTRAPS: fn() = rune::ensure_el_hooks;
+
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
