@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::retire::{CallbackRetireGuard, CallbackRetireTracker, run_sorted_batches};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, lock_unpoison};
+use super::{VulkanError, lock_unpoison, try_lock_unpoison};
 use super::allocator::VulkanAllocation;
 use super::buffer::UploadSlab;
 use super::command::VulkanCommandPool;
@@ -27,6 +27,9 @@ mod pending_writes_tests;
 mod submit;
 #[cfg(test)]
 mod tests;
+mod trim;
+#[cfg(test)]
+mod trim_tests;
 mod write_plan;
 
 pub(crate) use pending_writes::{
@@ -176,7 +179,7 @@ struct SyncState {
     retained: RetainedResources,
 }
 
-type CompletedPoll<'a> = (u64, Vec<(u64, Vec<RetainedObject>)>, Option<CallbackRetireGuard<'a>>);
+type CompletedPoll<'a> = (u64, Vec<(u64, Vec<RetainedObject>)>, Option<CallbackRetireGuard<'a>>, Option<InFlightGuard<'a>>);
 
 pub(crate) enum SubmitSignal {
     Timeline { semaphore: vk::Semaphore, value: u64 },
@@ -201,6 +204,7 @@ pub struct VulkanSync {
     fb_destroy_lock: Mutex<()>,
     state: Mutex<SyncState>,
     callback_retires: CallbackRetireTracker,
+    trim: trim::TrimState,
 }
 
 impl VulkanSync {
@@ -208,7 +212,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() }
     }
 
     /// # Safety
@@ -221,7 +225,7 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default() })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() })
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -273,7 +277,7 @@ impl VulkanSync {
             }
         };
         state.retained.push(serial, retained);
-        self.last_submitted.store(serial, Ordering::Release);
+        self.last_submitted.store(serial, Ordering::Release); self.trim.cancel(serial);
     }
 
     pub(crate) fn rollback_submit(&self, signal: SubmitSignal) {
@@ -450,14 +454,16 @@ impl VulkanSync {
         self.poll_completed_up_to(shared, u64::MAX)
     }
 
-    pub fn poll_completed_up_to(&self, shared: &VulkanDeviceShared, max_serial: u64) -> Result<u64, VulkanError> {
+    pub fn poll_completed_up_to(&self, shared: &VulkanDeviceShared, max_serial: u64) -> Result<u64, VulkanError> { self.poll_completed_inner(shared, max_serial, true).map(Option::unwrap_or_default) }
+    fn poll_completed_inner(&self, shared: &VulkanDeviceShared, max_serial: u64, run_callbacks: bool) -> Result<Option<u64>, VulkanError> {
         if shared.is_hardware_lost() {
-            self.drain_hardware_lost(shared);
+            if run_callbacks { self.drain_hardware_lost(shared); }
             return Err(VulkanError::DeviceLost);
         }
 
         let poll_res: Result<CompletedPoll<'_>, (VulkanError, Vec<RetainedObject>)> = {
-            let mut state = lock_unpoison(&self.state);
+            let Some(mut state) = (if run_callbacks { Some(lock_unpoison(&self.state)) } else { try_lock_unpoison(&self.state) }) else { return Ok(None); };
+            let Some(max_serial) = (if run_callbacks { Some(max_serial) } else { state.retained.trim_reap_cap().map(|cap| max_serial.min(cap)) }) else { return Ok(Some(self.last_completed.load(Ordering::Acquire))); };
             let completed_res: Result<u64, VulkanError> = match &mut state.backend {
                 SyncBackend::Timeline { semaphore } => {
                     // SAFETY: `semaphore` is a live timeline semaphore on `shared.raw`.
@@ -498,10 +504,10 @@ impl VulkanSync {
                     self.advance_completed(capped);
                     let batches = state.retained.take_completed_batches(capped);
                     let guard = batches.iter().find(|(_, b)| b.iter().any(|o| matches!(o, RetainedObject::Callback(_)))).map(|(s, _)| self.callback_retires.begin(*s));
-                    Ok((capped, batches, guard))
+                    let reap_guard = self.trim.begin_reap(!batches.is_empty()); Ok((capped, batches, guard, reap_guard))
                 }
                 Err(err) => {
-                    let drained = if matches!(err, VulkanError::DeviceLost) {
+                    let drained = if run_callbacks && matches!(err, VulkanError::DeviceLost) {
                         shared.mark_hardware_lost_locked();
                         state.retained.drain_all()
                     } else {
@@ -511,18 +517,18 @@ impl VulkanSync {
                 }
             }
         };
-        let (completed, to_release, retire_guard) = match poll_res {
-            Ok(triple) => triple,
+        let (completed, to_release, retire_guard, reap_guard) = match poll_res {
+            Ok(tuple) => tuple,
             Err((err, drained)) => {
-                if matches!(err, VulkanError::DeviceLost) { self.flush_views_and_framebuffers(shared, None); }
+                if run_callbacks && matches!(err, VulkanError::DeviceLost) { self.flush_views_and_framebuffers(shared, None); }
                 if !drained.is_empty() { release_retained(shared, drained); }
-                if matches!(err, VulkanError::DeviceLost) { shared.notify_hardware_lost(); }
+                if run_callbacks && matches!(err, VulkanError::DeviceLost) { shared.notify_hardware_lost(); }
                 return Err(err);
             }
         };
         self.flush_views_and_framebuffers(shared, Some(completed));
-        run_sorted_batches(retire_guard, to_release, |b| b.iter().any(|o| matches!(o, RetainedObject::Callback(_))), |b| release_retained(shared, b));
-        Ok(completed)
+        run_sorted_batches(retire_guard, to_release, |b| b.iter().any(|o| matches!(o, RetainedObject::Callback(_))), |b| release_retained(shared, b)); drop(reap_guard);
+        if run_callbacks { self.finish_pending_trim(shared); } Ok(Some(completed))
     }
 
     pub fn wait_for_serial(
@@ -663,6 +669,7 @@ impl VulkanSync {
     /// `false` if waiting failed with a non-device-loss error and live GPU objects were leaked.
     #[must_use]
     pub(crate) fn shutdown(&self, shared: &VulkanDeviceShared) -> bool {
+        self.trim.unregister();
         if !super::surface::wait_graphics_queue_idle(shared) {
             // Non-device-loss idle wait failure: leak pending retained objects (including deferred
             // swapchains + `Arc<VulkanSurfaceHandle>`), framebuffers, semaphores, and fences so

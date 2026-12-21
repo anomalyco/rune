@@ -51,6 +51,7 @@ impl Drop for VulkanQueue {
 
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
+        super::trim::register_device(&shared);
         let pending_writes = Some(shared.pending_writes.attach());
         Self { shared, pending_writes }
     }

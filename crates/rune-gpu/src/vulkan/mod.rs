@@ -88,6 +88,17 @@ pub(crate) fn lock_unpoison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexG
 }
 
 #[inline]
+pub(crate) fn try_lock_unpoison<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[inline]
 pub(crate) fn check_same_device(
     a: &std::sync::Arc<VulkanDeviceShared>,
     b: &std::sync::Arc<VulkanDeviceShared>,

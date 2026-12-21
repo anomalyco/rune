@@ -12,7 +12,7 @@ use crate::vulkan::allocator::{
     AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up,
 };
 use crate::vulkan::vk_ffi as vk;
-use crate::vulkan::{VulkanError, lock_unpoison};
+use crate::vulkan::{VulkanError, lock_unpoison, try_lock_unpoison};
 
 pub(crate) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
@@ -159,6 +159,13 @@ impl Drop for UploadSliceGuard<'_> {
         let mut m = lock_unpoison(&self.slab.meta);
         m.active_leases = m.active_leases.saturating_sub(1);
     }
+}
+
+/// Outcome flags returned by a non-blocking [`UploadRing::trim_to`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::vulkan) struct UploadTrimOutcome {
+    pub(crate) contended: bool,
+    pub(crate) has_pinned: bool,
 }
 
 struct UploadRingState {
@@ -437,6 +444,75 @@ impl UploadRing {
         }
     }
 
+    /// Removes idle oversized slabs and excess idle standard slabs beyond `retain` without
+    /// blocking on `self.state` or `slab.meta`, returning them for [`UploadSlab::destroy_raw`]
+    /// strictly outside both mutexes.
+    ///
+    /// Callers must destroy every returned slab even when `outcome.contended` is `true`, because
+    /// `UploadSlab` holds no `VkDevice` back-reference.
+    pub(in crate::vulkan) fn take_idle_for_trim(
+        &self,
+        retain: usize,
+    ) -> (SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS>, UploadTrimOutcome) {
+        let mut to_destroy: SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS> = SmallBuf::new();
+        let mut outcome = UploadTrimOutcome::default();
+        let Some(mut state) = try_lock_unpoison(&self.state) else {
+            outcome.contended = true;
+            return (to_destroy, outcome);
+        };
+        let mut idle_standard = 0usize;
+        let mut idx = 0;
+        while idx < state.slabs.len() {
+            let remove = {
+                let slab = &state.slabs[idx];
+                match try_lock_unpoison(&slab.meta) {
+                    Some(mut meta) => {
+                        if is_slab_idle(slab, &meta, 0) {
+                            if slab.oversized {
+                                true
+                            } else {
+                                meta.cursor = 0;
+                                idle_standard += 1;
+                                idle_standard > retain
+                            }
+                        } else {
+                            outcome.has_pinned |= meta.pinned_submissions != 0;
+                            false
+                        }
+                    }
+                    None => {
+                        outcome.contended = true;
+                        false
+                    }
+                }
+            };
+            if remove {
+                to_destroy.push(state.slabs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if state.slabs.is_empty() {
+            state.slabs.shrink_to_fit();
+        }
+        (to_destroy, outcome)
+    }
+
+    /// Trims idle oversized slabs and excess idle standard slabs beyond `retain` without blocking
+    /// on `self.state` or `slab.meta`, destroying removed Vulkan handles strictly outside locks.
+    pub(in crate::vulkan) fn trim_to(
+        &self,
+        raw: &vk::Device,
+        allocator: &VulkanAllocator,
+        retain: usize,
+    ) -> UploadTrimOutcome {
+        let (to_destroy, outcome) = self.take_idle_for_trim(retain);
+        for dead in to_destroy {
+            dead.destroy_raw(raw, allocator);
+        }
+        outcome
+    }
+
     pub(crate) fn destroy_all(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
         let slabs = core::mem::take(&mut lock_unpoison(&self.state).slabs);
         for slab in slabs {
@@ -481,6 +557,43 @@ mod tests {
             oversized: false,
             meta: Mutex::new(UploadSlabMeta::default()),
         })
+    }
+
+    impl UploadRing {
+        pub(crate) fn push_test_slab(
+            &self,
+            oversized: bool,
+            active_leases: u32,
+            pinned_submissions: u32,
+        ) -> Arc<UploadSlab> {
+            let mut state = lock_unpoison(&self.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            let slab = Arc::new(UploadSlab {
+                id,
+                buffer: vk::Buffer::from_raw(id),
+                allocation: Mutex::new(None),
+                size: if oversized { UPLOAD_SLAB_SIZE + 256 } else { UPLOAD_SLAB_SIZE },
+                oversized,
+                meta: Mutex::new(UploadSlabMeta { cursor: 64, active_leases, pinned_submissions }),
+            });
+            state.slabs.push(Arc::clone(&slab));
+            slab
+        }
+
+        pub(crate) fn with_locked_state_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.state);
+            f()
+        }
+    }
+
+    impl UploadSlab {
+        pub(crate) fn test_cursor(&self) -> u64 { lock_unpoison(&self.meta).cursor }
+
+        pub(crate) fn with_locked_meta_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.meta);
+            f()
+        }
     }
 
     #[test]
