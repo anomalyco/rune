@@ -190,9 +190,9 @@ mod overlay_panel {
         if this.is_null() { return; }
         // SAFETY: Valid `OverlayPanel` receiver on the main thread.
         let p = unsafe { panel_ref(this) };
-        if p.is_some_and(OverlayPanel::reattach_view) {
-            eprintln!("rune: panel lost its view; reattached on input");
-        }
+        if p.is_some_and(OverlayPanel::reattach_view) { eprintln!("rune: panel lost its view; reattached on input"); }
+        // SAFETY: `this` subclasses `NSPanel` (`NSWindow`); `event` is checked non-null before deref.
+        if unsafe { !event.is_null() && winit::platform::macos::handle_macos_ctrl_key_down(&*this.cast(), &*event) } { return; }
         // SAFETY: `OverlayPanel` subclasses `NSPanel`; `event` is passed through from AppKit.
         unsafe { let (): () = msg_send_super![this, class!(NSPanel), sendEvent: event]; }
     }
