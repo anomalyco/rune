@@ -1,10 +1,9 @@
 //! Bounded per-viewport `onScroll` deduplication/coalescing and `virtualList` `scrollToIndex` tracking.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use rune::ScrollPos;
-use rune_core::fx::FxHashMap;
 
 use crate::ui::Callback;
 
@@ -42,11 +41,11 @@ pub(crate) struct PendingScrollTo {
 
 #[derive(Default)]
 pub(crate) struct ScrollState {
-    last: FxHashMap<Box<str>, (ScrollSnapshot, u64)>,
-    pending: FxHashMap<Box<str>, PendingScroll>,
+    last: HashMap<Box<str>, (ScrollSnapshot, u64)>,
+    pending: HashMap<Box<str>, PendingScroll>,
     order: VecDeque<Box<str>>,
     seq: u64,
-    last_scroll_to: FxHashMap<String, usize>,
+    last_scroll_to: HashMap<String, usize>,
     pending_scroll_to: Vec<PendingScrollTo>,
 }
 
@@ -61,7 +60,7 @@ impl ScrollState {
     }
 
     pub(crate) fn trim(&mut self) {
-        fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, min_cap: usize) {
+        fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, min_cap: usize) {
             if map.is_empty() {
                 if map.capacity() > 0 {
                     map.shrink_to_fit();
@@ -199,14 +198,17 @@ impl ScrollState {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        let order = std::mem::take(&mut self.order);
-        let mut pending = std::mem::take(&mut self.pending);
-        let mut out = Vec::with_capacity(order.len().min(pending.len()));
-        for path in order {
-            if let Some(item) = pending.remove(&path) {
+        if self.pending.len() == 1 {
+            self.order.clear();
+            return self.pending.drain().collect();
+        }
+        let mut out = Vec::with_capacity(self.order.len().min(self.pending.len()));
+        for path in self.order.drain(..) {
+            if let Some(item) = self.pending.remove(&path) {
                 out.push((path, item));
             }
         }
+        self.pending.clear();
         out
     }
 

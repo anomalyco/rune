@@ -13,7 +13,7 @@
 //! - Exceeding [`MAX_ABSENT_TOTAL`] total keys or hashes across a script signals the caller to bump
 //!   the script's memo `salt` and clear the cache, invalidating every old placeholder atomically.
 
-use rune_core::fx::FxHashMap;
+use std::collections::HashMap;
 
 const MAX_ABSENT_PER_SURFACE: usize = 64;
 const MAX_ABSENT_TOTAL: usize = 256;
@@ -71,7 +71,7 @@ struct AbsentEntry {
 
 #[derive(Default)]
 pub(crate) struct AbsentCache {
-    entries: FxHashMap<Box<str>, AbsentEntry>,
+    entries: HashMap<Box<str>, AbsentEntry>,
     total: usize,
 }
 
