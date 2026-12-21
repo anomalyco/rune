@@ -9,7 +9,6 @@ use rune_core::com::{ComPtr, ComResult, IUnknown};
 use rune_core::fx::FxHashMap;
 use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 
-use crate::tree::TreeView;
 use crate::{Action, NodeId, NodeRef, Role, ScrollUnit, common_filter as filter};
 
 use super::context::Context;
@@ -319,15 +318,9 @@ fn build_table_index(table: &NodeRef<'_>, max_coords: usize) -> WindowsTableInde
 }
 
 fn cache_key(context: &Context, table: &NodeRef<'_>) -> Option<TableCacheKey> {
-    // Bypass while dormant or awaiting a full post-wake snapshot because dormant `CommitHandle`
-    // writes can mutate an aliased `SharedA11yTree` without going through `Context::write_tree`.
     if context.is_dormant() || context.is_awaiting_snapshot() { return None; }
-    match table.tree {
-        TreeView::Live(tree) => Some(TableCacheKey {
-            rev: context.tree_rev(), focus: tree.focus_id(), host_focused: tree.is_host_focused(), table: table.id(),
-        }),
-        TreeView::Delta { .. } => None,
-    }
+    let (rev, focus, host_focused) = table.table_cache_key()?;
+    Some(TableCacheKey { rev, focus, host_focused, table: table.id() })
 }
 
 fn with_table_index_capped<R>(
@@ -340,7 +333,7 @@ fn with_table_index_capped<R>(
     let built = build_table_index(table, max_coords);
     if !built.is_cacheable(max_coords) { return query(&built); }
     let index = Arc::new(built);
-    if !context.is_dormant() && !context.is_awaiting_snapshot() && context.tree_rev() == key.rev {
+    if !context.is_dormant() && !context.is_awaiting_snapshot() {
         let evicted = context.table_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Arc::clone(&index));
         drop(evicted);
     }
@@ -863,34 +856,80 @@ mod tests {
             assert_eq!(index_builds(), base + 4);
         }
 
-        // `focus_id` in cache key: mutate via `ctx.tree.write()` (no `tree_rev` bump).
-        let rev0 = ctx.tree_rev();
+        // `focus_id` change exposes hidden focused cell and invalidates cached entry.
         ctx.tree.write().apply_focus_only(NodeId(13), &mut NoopChangeHandler);
-        assert_eq!(ctx.tree_rev(), rev0);
-        {
+        let rev_after_focus = {
             let tree = ctx.read_tree();
             let t1 = tree.node_by_id(NodeId(1)).unwrap();
+            let (rev, focus, host) = t1.table_cache_key().unwrap();
+            assert_eq!((focus, host), (NodeId(13), true));
             let c13 = tree.node_by_id(NodeId(13)).unwrap();
             assert_eq!(grid_item_cached(&ctx, &t1, 1, 1), Some(NodeId(13)));
             assert_eq!(cell_column_headers_cached(&ctx, &c13), vec![NodeId(10)]);
             assert_eq!(cell_row_headers_cached(&ctx, &c13), vec![NodeId(11)]);
             assert_eq!(index_builds(), base + 5);
-        }
+            rev
+        };
 
-        // `is_host_focused` in cache key: mutate via `ctx.tree.write()` (no `tree_rev` bump).
+        // `is_host_focused` independently invalidates without bumping `StructuralRev`.
         ctx.tree.write().set_host_focused(false);
-        assert_eq!(ctx.tree_rev(), rev0);
         {
             let tree = ctx.read_tree();
             let t1 = tree.node_by_id(NodeId(1)).unwrap();
+            assert_eq!(t1.table_cache_key(), Some((rev_after_focus, NodeId(13), false)));
             assert_eq!(grid_item_cached(&ctx, &t1, 1, 1), None);
             assert_eq!(index_builds(), base + 6);
         }
 
-        // `write_tree` bumps `tree_rev` and invalidates cached entries.
+        // Structural update keeps `focus_id` and `is_host_focused` unchanged to isolate revision invalidation.
         ctx.write_tree().apply_update(
             TreeUpdate {
-                nodes: vec![(NodeId(1), make_table(2, 2, vec![NodeId(12)]))],
+                nodes: vec![(NodeId(1), make_table(2, 2, vec![NodeId(11), NodeId(12), NodeId(13)]))],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(13),
+                kind: UpdateKind::Incremental,
+            },
+            &mut NoopChangeHandler,
+        );
+        let tree = ctx.read_tree();
+        let t1 = tree.node_by_id(NodeId(1)).unwrap();
+        let (rev_after_mut, focus, host) = t1.table_cache_key().unwrap();
+        assert_ne!(rev_after_mut, rev_after_focus);
+        assert_eq!((focus, host), (NodeId(13), false));
+        assert!(table_column_headers_cached(&ctx, &t1).is_empty());
+        assert_eq!(index_builds(), base + 7);
+    }
+
+    #[test]
+    fn aliased_shared_tree_write_invalidates_without_write_tree() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let ctx = make_context(vec![
+            (NodeId(0), root.clone()),
+            (NodeId(1), make_table(1, 2, vec![NodeId(10), NodeId(12)])),
+            (NodeId(10), make_cell(Role::ColumnHeader, 0, 0, 1, 1)),
+            (NodeId(12), make_cell(Role::Cell, 0, 1, 1, 1)),
+        ]);
+        let aliased = ctx.tree.clone();
+
+        let (rev0, base) = {
+            let tree = ctx.read_tree();
+            let t1 = tree.node_by_id(NodeId(1)).unwrap();
+            let (rev, focus, host) = t1.table_cache_key().unwrap();
+            assert_eq!((focus, host), (NodeId(0), true));
+            assert_eq!(table_column_headers_cached(&ctx, &t1), vec![NodeId(10)]);
+            assert_eq!(grid_item_cached(&ctx, &t1, 0, 1), Some(NodeId(12)));
+            (rev, index_builds())
+        };
+
+        // Mutate through aliased `SharedA11yTree::write()` with identical focus and host focus.
+        aliased.write().apply_update(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(1), make_table(1, 2, vec![NodeId(14)])),
+                    (NodeId(14), make_cell(Role::Cell, 0, 1, 1, 1)),
+                ],
                 tree: None,
                 tree_id: TreeId::ROOT,
                 focus: NodeId(0),
@@ -898,11 +937,41 @@ mod tests {
             },
             &mut NoopChangeHandler,
         );
-        assert_eq!(ctx.tree_rev(), rev0 + 1);
+        let rev1 = {
+            let tree = ctx.read_tree();
+            let t1 = tree.node_by_id(NodeId(1)).unwrap();
+            let (rev, focus, host) = t1.table_cache_key().unwrap();
+            assert_ne!(rev, rev0);
+            assert_eq!((focus, host), (NodeId(0), true));
+            assert!(table_column_headers_cached(&ctx, &t1).is_empty());
+            assert_eq!(grid_item_cached(&ctx, &t1, 0, 1), Some(NodeId(14)));
+            assert_eq!(index_builds(), base + 1);
+            rev
+        };
+
+        // Full replacement through the alias also yields a distinct `StructuralRev`.
+        *aliased.write() = A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), make_table(1, 2, vec![NodeId(15)])),
+                    (NodeId(15), make_cell(Role::Cell, 0, 0, 1, 1)),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
         let tree = ctx.read_tree();
         let t1 = tree.node_by_id(NodeId(1)).unwrap();
-        assert!(table_column_headers_cached(&ctx, &t1).is_empty());
-        assert_eq!(index_builds(), base + 7);
+        let (rev2, focus, host) = t1.table_cache_key().unwrap();
+        assert!(rev2 != rev0 && rev2 != rev1);
+        assert_eq!((focus, host), (NodeId(0), true));
+        assert_eq!(grid_item_cached(&ctx, &t1, 0, 0), Some(NodeId(15)));
+        assert_eq!(grid_item_cached(&ctx, &t1, 0, 1), None);
+        assert_eq!(index_builds(), base + 2);
     }
 
     #[test]
