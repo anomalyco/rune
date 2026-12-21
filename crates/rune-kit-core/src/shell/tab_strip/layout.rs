@@ -47,6 +47,7 @@ pub(super) struct ListKeyCtx {
 pub(super) trait TabBind {
     fn has_close(&self) -> bool;
     fn has_access(&self) -> bool;
+    fn tab_handler_mask(&self) -> u16;
     fn bind_root_hover(&self, root: El) -> El;
     fn bind_incoming_dwell(&self, sentinel: El) -> El;
     fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El;
@@ -77,6 +78,7 @@ pub(super) struct TabItemCore<'a> {
     pub allow_drop_onto: Option<bool>,
     pub width: Option<f32>,
     pub wrap: Option<Wrap<'a>>,
+    pub memo_version: Option<u64>,
 }
 
 impl<'a> TabItemCore<'a> {
@@ -101,6 +103,7 @@ impl<'a> TabItemCore<'a> {
             allow_drop_onto: None,
             width: None,
             wrap: None,
+            memo_version: None,
         }
     }
 }
@@ -143,6 +146,7 @@ pub(super) struct Strip {
     /// `TabStrip::help_when_truncated`.
     pub help_when_truncated: bool,
     pub busy: fn(&Kit) -> El,
+    pub custom_busy: bool,
     pub words: TabWords,
     pub scroll_key: String,
     pub list_key: String,
@@ -150,6 +154,8 @@ pub(super) struct Strip {
     pub layered: bool,
     /// Where the scroll viewport is, for scrolling it while a tab is dragged near an end.
     pub auto: Rc<auto_scroll::View>,
+    /// Precomputed 128-bit memo digests shared across all tabs of this strip build.
+    pub memo: tab::StripMemo,
 }
 
 /// OpenCode's activity ring: the kit's spinner at 14 points in the muted icon colour, the
@@ -373,7 +379,7 @@ impl<'a> TabStripCore<'a> {
         } else {
             cold::layout_groups(&prepared, &pitches, pinned, broken, (gap, self.tear, drag_slop), (group_unit, barrier))
         };
-        let st = Strip {
+        let mut st = Strip {
             base: self.fill.unwrap_or(k.c.bg_deep),
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
             gap, row_height,
@@ -387,8 +393,14 @@ impl<'a> TabStripCore<'a> {
             close_icon: self.close_icon, close_tab_stop: self.close_tab_stop,
             hover_none: self.hover_none, help_when_truncated: self.help_when_truncated,
             busy: self.busy.unwrap_or_else(|| default_busy(self.busy_essential)),
+            custom_busy: self.busy.is_some(),
             words: self.words, auto, scroll_key, list_key, layered: layer.is_some(), drag,
+            memo: tab::StripMemo::default(),
         };
+        if count > 0 {
+            st.memo = tab::StripMemo::new(&st, &pitches, self.busy_essential, bind, k);
+        }
+        let st = st;
         let active = self.active;
         let tear = self.tear.filter(|t| count > 1 || t.lone);
         // Which tabs are built: past `BAND_PAST`, those near what the strip shows, and the ones a
@@ -458,7 +470,7 @@ impl<'a> TabStripCore<'a> {
             let at = tab::Place {
                 index: i,
                 lane: Lane {
-                    index: i, lo, hi, pitch: tab_pitch, gap, lead_pad, pitches: pitches.clone(),
+                    index: i, lo, hi, pitch: tab_pitch, gap, lead_pad, pitches: Rc::clone(&pitches),
                     drop_onto_dwell: self.drop_onto_dwell, pinned: pin, tear, slop: drag_slop,
                 },
                 unit: group_layout.tab_unit[i],

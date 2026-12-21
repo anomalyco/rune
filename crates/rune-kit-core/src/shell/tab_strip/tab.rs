@@ -2,13 +2,18 @@
 //! button, with the press, drag, hover and middle-click handlers on its slot.
 
 use std::borrow::Cow;
+use std::hash::Hash;
 use std::rc::Rc;
 
+use rune::memo::{PairHasher, cached};
 use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
 
-use super::drag::{DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
+use super::drag::{
+    DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane,
+    TearOutSpec,
+};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
-use super::{TabDensity, TabItemStatus};
+use super::{TabDensity, TabItemStatus, TabWords};
 use crate::{ControlSize, FocusRingMetrics, Kit};
 
 mod heading;
@@ -128,6 +133,20 @@ fn keyed_joined(a: &str, b: &str, c: &str) -> El {
 /// the separators either side) is drawn by Rune's hover groups, not from state, so a hover runs
 /// no view.
 pub(super) fn build(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &Strip, bind: &dyn TabBind, k: &Kit) -> (El, Option<El>) {
+    let lifted = st.drag.dragging() == Some(at.index)
+        || (at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit);
+    let opaque_unversioned = item.memo_version.is_none()
+        && (item.wrap.is_some() || item.avatar.is_some() || (item.status == Some(TabItemStatus::Busy) && st.custom_busy));
+    if lifted || item.editor.is_some() || opaque_unversioned {
+        return build_inner(id, item, at, prev, st, bind, k);
+    }
+    let digest = tab_memo_digest(id, &item, &at, prev, st);
+    // `ghost` is only produced when `torn` (which requires `lifted`), so it is always `None` here.
+    (cached(digest, move || build_inner(id, item, at, prev, st, bind, k).0), None)
+}
+
+fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &Strip, bind: &dyn TabBind, k: &Kit) -> (El, Option<El>) {
+    note_tab_build();
     let c = &k.c;
     let vertical = at.width.is_none();
     let tab_lifted = st.drag.dragging() == Some(at.index);
@@ -552,4 +571,425 @@ fn hidden(e: El) -> El {
 #[inline(never)]
 fn grounded(e: El, ground: [Color; 2], radius: f32) -> El {
     e.fill(ground[0]).child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).fill(ground[1]))
+}
+
+const TAB_MEMO_DOMAIN: &[u8] = b"rune-kit-core::tab_strip::tab::v1";
+
+#[inline]
+fn f32_bits(x: f32) -> u32 {
+    if x == 0.0 {
+        0
+    } else if x.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAB_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_tab_build() {
+    #[cfg(test)]
+    TAB_BUILDS.set(TAB_BUILDS.get() + 1);
+}
+
+#[cfg(test)]
+fn take_tab_builds() -> usize {
+    TAB_BUILDS.replace(0)
+}
+
+/// Precomputed 128-bit SipHash-1-3 digests shared across all tabs of one [`Strip`] build.
+///
+/// Uses [`PairHasher`] (two independently keyed `DefaultHasher` lanes) so untrusted tab titles
+/// and IDs never pass through `FxHash`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StripMemo {
+    strip: (u64, u64),
+    pitches: (u64, u64),
+    has_access: bool,
+}
+
+impl StripMemo {
+    pub(super) fn new(st: &Strip, pitches: &[f32], busy_essential: bool, bind: &dyn TabBind, k: &Kit) -> Self {
+        let Strip {
+            drag, base, separator, gap, row_height, tab_radius, two_line_height, link_inset, count, spring,
+            select_on_drag_start, allow_drop_onto, horizontal_lock, shrink_ratio, drag_threshold, matched,
+            close_icon, close_tab_stop, hover_none, help_when_truncated, busy, custom_busy, words,
+            scroll_key, list_key, layered: _, auto, memo: _,
+        } = st;
+        let mut h = PairHasher::new();
+        TAB_MEMO_DOMAIN.hash(&mut h);
+        let reordering = drag.gap_open() || drag.reordering_or_pressed();
+        let has_access = bind.has_access();
+        (reordering, bind.tab_handler_mask(), rune::labels::epoch(), rune::text::font_epoch()).hash(&mut h);
+        (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius)).hash(&mut h);
+        (f32_bits(*two_line_height), f32_bits(*link_inset), *count, f32_bits(spring.duration), f32_bits(spring.bounce)).hash(&mut h);
+        (*select_on_drag_start, *allow_drop_onto, *horizontal_lock, shrink_ratio.map(f32_bits), drag_threshold.map(f32_bits)).hash(&mut h);
+        (matched.as_deref(), close_icon.map(std::ptr::from_ref::<rune::Icon>), *close_tab_stop, *hover_none, *help_when_truncated).hash(&mut h);
+        let custom = *custom_busy;
+        (custom, !custom && busy_essential).hash(&mut h);
+        if custom {
+            (*busy as *const ()).hash(&mut h);
+        }
+        let TabWords { close, busy: w_busy, attention, unread, failed, saved } = *words;
+        (close, w_busy, attention, unread, failed, saved).hash(&mut h);
+        (scroll_key.as_str(), list_key.as_str(), Rc::as_ptr(auto)).hash(&mut h);
+        hash_kit(k, &mut h);
+        let pitches_digest = if has_access {
+            let mut ph = PairHasher::new();
+            pitches.len().hash(&mut ph);
+            for &p in pitches {
+                f32_bits(p).hash(&mut ph);
+            }
+            ph.finish128()
+        } else {
+            (0, 0)
+        };
+        Self { strip: h.finish128(), pitches: pitches_digest, has_access }
+    }
+}
+
+fn hash_kit(k: &Kit, h: &mut PairHasher) {
+    let Kit {
+        dark, c, elevation: _, glyph, ty, radius, motion, blend_over, ring, invalid_text: _,
+        segments_fit_labels: _, popover_escape: _, forced, metrics: _, roles, extensions: _,
+    } = k;
+    (*dark, c, ty, radius, motion, *blend_over, *forced, roles).hash(h);
+    (std::ptr::from_ref::<rune::Icon>(glyph.check), std::ptr::from_ref::<rune::Icon>(glyph.close)).hash(h);
+    ring.map(|f| f as *const ()).hash(h);
+    let ibm = k.icon_button_metrics(ControlSize::Small);
+    let fr_tab = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+    let fr_btn = k.focus_ring_metrics();
+    (
+        f32_bits(k.text_scale()), k.touch_controls(), f32_bits(ibm.size), f32_bits(ibm.radius), f32_bits(ibm.icon),
+        f32_bits(fr_tab.width), f32_bits(fr_tab.offset), f32_bits(fr_btn.width), f32_bits(fr_btn.offset),
+    ).hash(h);
+}
+
+fn hash_lane(lane: &Lane, pitches_digest: (u64, u64), h: &mut PairHasher) {
+    let Lane { index, lo, hi, pitch, gap, lead_pad, pitches: _, drop_onto_dwell, pinned, tear, slop } = lane;
+    (*index, *lo, *hi, f32_bits(*pitch), f32_bits(*gap), f32_bits(*lead_pad)).hash(h);
+    (pitches_digest, *drop_onto_dwell, *pinned, f32_bits(*slop)).hash(h);
+    match *tear {
+        Some(TearOutSpec { detach_distance, reattach_distance, lone }) => {
+            (1u8, f32_bits(detach_distance), f32_bits(reattach_distance), lone).hash(h);
+        }
+        None => 0u8.hash(h),
+    }
+}
+
+fn tab_memo_digest(id: &str, item: &TabItemCore<'_>, at: &Place, prev: Option<&str>, st: &Strip) -> (u64, u64) {
+    let mut h = PairHasher::new();
+    (st.memo.strip, id).hash(&mut h);
+    let TabItemCore {
+        id: _, title, subtitle, help, help_detail, avatar, icon, status, pinned, closable, close_label,
+        marked, pulse_seq, editor: _, window_drag, drag_out, allow_drop_onto, width: item_width, wrap, memo_version,
+    } = item;
+    (*memo_version, title, subtitle.as_deref(), help.as_deref(), help_detail.as_deref(), avatar.is_some()).hash(&mut h);
+    (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked).hash(&mut h);
+    (*pulse_seq, *window_drag, *drag_out, *allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
+    let Place {
+        index, lane, unit, in_group, group_accent, width, content_width, density, active, separator, reach, virtual_band,
+    } = at;
+    let vertical = width.is_none();
+    let drop_onto_target = allow_drop_onto.unwrap_or(st.allow_drop_onto)
+        && (st.drag.drop_onto_target() == Some(*index) || st.drag.incoming_target() == Some(*index));
+    let shift = st.drag.tab_shift(*index, *unit, vertical);
+    let prev_sep = if *separator { prev } else { None };
+    (*index, *unit, *in_group, *group_accent, width.map(f32_bits), *content_width, *density).hash(&mut h);
+    (*active, *separator, prev_sep, *reach, *virtual_band, drop_onto_target, [f32_bits(shift[0]), f32_bits(shift[1])]).hash(&mut h);
+    let binds_lane = st.memo.has_access && !*window_drag && !*drag_out;
+    binds_lane.hash(&mut h);
+    if binds_lane {
+        hash_lane(lane, st.memo.pitches, &mut h);
+    }
+    h.finish128()
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use std::borrow::Cow;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use rune::{Color, Cx, El, Env, Runtime, TextEdit, col, el, text_input};
+
+    use super::super::auto_scroll;
+    use super::super::group::GroupBindCtx;
+    use super::super::layout::{ListKeyCtx, TabBind, TabBindCtx, TabItemCore, TabStripCore};
+    use super::super::{TabDragState, TabItem, TabOrientation, TabStrip};
+    use super::take_tab_builds;
+    use crate::{IconButton, Kit};
+
+    const DT: f64 = 1.0 / 60.0;
+
+    struct CaptureBind {
+        pitches: RefCell<Vec<Rc<[f32]>>>,
+    }
+
+    impl TabBind for CaptureBind {
+        fn has_close(&self) -> bool { false }
+        fn has_access(&self) -> bool { true }
+        fn tab_handler_mask(&self) -> u16 { 1 }
+        fn bind_root_hover(&self, root: El) -> El { root }
+        fn bind_incoming_dwell(&self, sentinel: El) -> El { sentinel }
+        fn bind_reconcile_drag(&self, sentinel: El, _: &Rc<auto_scroll::View>) -> El { sentinel }
+        fn bind_torn_anchor(&self, place: El) -> El { place }
+        fn bind_close_button(&self, button: IconButton, _: String, _: f32, _: Option<f32>) -> IconButton { button }
+        fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El {
+            self.pitches.borrow_mut().push(ctx.lane.pitches);
+            slot
+        }
+        fn bind_group_header(&self, header: El, _: GroupBindCtx<'_>) -> El { header }
+        fn bind_list_key(&self, list: El, _: ListKeyCtx) -> El { list }
+    }
+
+    #[test]
+    fn lane_pitches_share_single_rc_allocation() {
+        let mut core = TabStripCore::new("strip".into(), TabOrientation::Horizontal);
+        core.viewport = Some(600.0);
+        core.items = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| TabItemCore::new(Cow::Borrowed(id), Cow::Borrowed(id)))
+            .collect();
+        let bind = CaptureBind { pitches: RefCell::new(Vec::new()) };
+        drop(core.assemble(&Kit::neutral(true), None, &bind));
+        let captured = bind.pitches.borrow();
+        assert_eq!(captured.len(), 3);
+        assert!(Rc::ptr_eq(&captured[0], &captured[1]));
+        assert!(Rc::ptr_eq(&captured[1], &captured[2]));
+    }
+
+    #[test]
+    fn memo_version_hits_and_invalidates_on_version_place_and_theme() {
+        struct App {
+            ver_a: u64,
+            active: &'static str,
+            width: f32,
+            dark: bool,
+            tint: bool,
+            tick: u64,
+            views: Rc<Cell<usize>>,
+            decorates: Rc<Cell<usize>>,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            s.views.set(s.views.get() + 1);
+            let mut k = Kit::neutral(s.dark);
+            if s.tint {
+                k.c.text_base = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+            }
+            let items = [("a", "Alpha", s.ver_a), ("b", "Beta", 1), ("c", "Gamma", 1), ("d", "Delta", 1)]
+                .into_iter()
+                .map(|(id, title, ver)| {
+                    let dec = Rc::clone(&s.decorates);
+                    TabItem::new(id, title).memo_version(Some(ver)).decorate(move |slot, _| {
+                        dec.set(dec.get() + 1);
+                        slot
+                    })
+                });
+            let strip = TabStrip::<App>::new("strip", TabOrientation::Horizontal)
+                .tabs(items)
+                .active(Some(s.active))
+                .viewport_width(Some(s.width))
+                .overflow_chevrons(false)
+                .build(&k);
+            col().size(s.width, 80.0).child(strip)
+        }
+
+        let views = Rc::new(Cell::new(0));
+        let decorates = Rc::new(Cell::new(0));
+        let app = App {
+            ver_a: 1, active: "a", width: 600.0, dark: true, tint: false, tick: 0,
+            views: Rc::clone(&views), decorates: Rc::clone(&decorates),
+        };
+        let mut t = 0.0;
+        let mut rt = Runtime::new(app, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 4);
+        assert!(decorates.replace(0) >= 4);
+        views.set(0);
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(views.replace(0), 1);
+        assert_eq!(take_tab_builds(), 0);
+        assert_eq!(decorates.replace(0), 0);
+
+        t += DT;
+        rt.update(|s, _| s.ver_a += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        assert_eq!(decorates.replace(0), 1);
+
+        t += DT;
+        rt.update(|s, _| s.width = 420.0);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 4);
+        assert_eq!(decorates.replace(0), 4);
+
+        t += DT;
+        rt.update(|s, _| s.active = "b");
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 3);
+        assert_eq!(decorates.replace(0), 3);
+
+        t += DT;
+        rt.update(|s, _| s.dark = false);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 4);
+        assert_eq!(decorates.replace(0), 4);
+
+        t += DT;
+        rt.update(|s, _| s.tint = true);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 4);
+        assert_eq!(decorates.replace(0), 4);
+    }
+
+    #[test]
+    fn memo_bypasses_lifted_editing_and_unversioned_opaque() {
+        struct App {
+            drag: TabDragState,
+            edit: TextEdit,
+            tick: u64,
+            cached_dec: Rc<Cell<usize>>,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let cached_dec = Rc::clone(&s.cached_dec);
+            let items = [
+                TabItem::new("drag", "Drag").closable(false).memo_version(Some(1)),
+                TabItem::new("edit", "Edit")
+                    .memo_version(Some(1))
+                    .editor(text_input(&s.edit, k.ty.ui_compact).key("ed")),
+                TabItem::new("dec", "Decorated").decorate(|slot, _| slot),
+                TabItem::new("av", "Avatar").avatar(el().size(16.0, 16.0)),
+                TabItem::new("cached", "Cached").memo_version(Some(1)).decorate(move |slot, _| {
+                    cached_dec.set(cached_dec.get() + 1);
+                    slot
+                }),
+            ];
+            let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+                .tabs(items)
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false)
+                .drag_state(&s.drag, |s: &mut App| &mut s.drag)
+                .on_reorder(|_: &mut App, _, _| {})
+                .build(&k);
+            col().size(600.0, 80.0).child(strip)
+        }
+
+        let cached_dec = Rc::new(Cell::new(0));
+        let app = App {
+            drag: TabDragState::default(),
+            edit: TextEdit::new("Edit"),
+            tick: 0,
+            cached_dec: Rc::clone(&cached_dec),
+        };
+        let mut t = 0.0;
+        let mut rt = Runtime::new(app, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 5);
+        cached_dec.set(0);
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 3);
+        assert_eq!(cached_dec.get(), 0);
+
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t-drag")).expect("t-drag").rect;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        t += DT;
+        rt.frame(t);
+        rt.pointer_move(x + 20.0, y);
+        t += DT;
+        rt.frame(t);
+        assert_eq!(rt.state.drag.dragging(), Some(0));
+        assert!(take_tab_builds() >= 1);
+        cached_dec.set(0);
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 4);
+        assert_eq!(cached_dec.get(), 0);
+    }
+
+    #[test]
+    fn auto_memo_invalidates_on_title_active_and_isolates_strips() {
+        struct App {
+            left_title: &'static str,
+            active: &'static str,
+            tick: u64,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let left = TabStrip::<App>::new("left", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("a", s.left_title),
+                    TabItem::new("b", "Beta"),
+                    TabItem::new("c", "Gamma"),
+                    TabItem::new("d", "Delta"),
+                ])
+                .active(Some(s.active))
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false)
+                .build(&k);
+            let right = TabStrip::<App>::new("right", TabOrientation::Horizontal)
+                .tabs([TabItem::new("a", "Right A"), TabItem::new("", "E1"), TabItem::new("", "E2")])
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false)
+                .build(&k);
+            col().size(600.0, 160.0).child(left).child(right)
+        }
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(
+            App { left_title: "Left A", active: "a", tick: 0 },
+            view,
+            (600.0, 160.0),
+            Env::new(true, 1.0),
+        )
+        .strict_keys(false);
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 7);
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
+
+        t += DT;
+        rt.update(|s, _| s.left_title = "Left A2");
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        let labels: Vec<String> = rt.elements().into_iter().filter_map(|e| if e.role == "tab" { e.label } else { None }).collect();
+        assert!(labels.iter().any(|l| l == "Left A2"));
+        assert!(labels.iter().any(|l| l == "Right A"));
+        assert!(labels.iter().any(|l| l == "E1"));
+        assert!(labels.iter().any(|l| l == "E2"));
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("t-b")));
+
+        t += DT;
+        rt.update(|s, _| s.active = "b");
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 3);
+    }
 }

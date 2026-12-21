@@ -208,6 +208,20 @@ impl<'a, S: 'static> TabItem<'a, S> {
         self.core.width = Some(crate::tokens::metrics::non_neg(points));
         self
     }
+    /// Enables per-tab memoization keyed on `ver` together with this tab's non-opaque fields,
+    /// placement, and strip styling, skipping pill construction, handler binding, and
+    /// [`Self::decorate`] when nothing changes.
+    ///
+    /// When `None` (the default), undecorated, avatar-free tabs using the built-in busy indicator
+    /// are memoized automatically, while tabs with [`Self::avatar`] or [`Self::decorate`] rebuild
+    /// each frame because those inputs are opaque. Bump `ver` whenever an attached
+    /// [`Self::avatar`], state captured by [`Self::decorate`], or external state read by a custom
+    /// [`TabStrip::busy_indicator`] changes. Memoization is bypassed while the tab is lifted
+    /// during a drag or inline-editing via [`Self::editor`].
+    pub fn memo_version(mut self, ver: Option<u64>) -> Self {
+        self.core.memo_version = ver;
+        self
+    }
     /// Wraps the built tab: a context menu handler, a hover card's anchor, or a pane chip with
     /// `.on_drag(...).claims_drag_axis(vertical).touch_drag_axis(vertical)`.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
@@ -245,6 +259,17 @@ struct TabHandlers<S> {
 impl<S: 'static> TabBind for TabHandlers<S> {
     fn has_close(&self) -> bool { self.close.is_some() }
     fn has_access(&self) -> bool { self.access.is_some() }
+    fn tab_handler_mask(&self) -> u16 {
+        u16::from(self.access.is_some())
+            | (u16::from(self.select.is_some()) << 1)
+            | (u16::from(self.close.is_some()) << 2)
+            | (u16::from(self.double.is_some()) << 3)
+            | (u16::from(self.hover.is_some()) << 4)
+            | (u16::from(self.reorder.is_some()) << 5)
+            | (u16::from(self.drop_onto.is_some()) << 6)
+            | (u16::from(self.tear_out.is_some()) << 7)
+            | (u16::from(self.tear_move.is_some()) << 8)
+    }
 
     fn bind_root_hover(&self, root: El) -> El {
         let Some(access) = self.access.clone() else { return root };

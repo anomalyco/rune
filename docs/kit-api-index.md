@@ -8896,6 +8896,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub struct TabItem<'a, S: 'static>` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabItem::close_label(self, label: impl Into<String>) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabItem::decorate(self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
+- `pub fn TabItem::memo_version(self, ver: Option<u64>) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabItem::new(id: impl Into<Cow<'a, str>>, title: impl Into<Cow<'a, str>>) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabItem::width(self, points: f32) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub enum TabItemStatus` [crates/rune-kit-core/src/shell/tab_strip/types.rs]
