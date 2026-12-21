@@ -226,7 +226,14 @@ const WEBP_DECODE_SCRATCH_BYTES: u64 = 64 * 1024;
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 #[inline]
-fn map_webp_err(err: rune_webp::WebpError) -> ImageError {
+pub(super) fn webp_decode_limits(max_side: u32, max_pixels: u64, max_alloc: u64) -> rune_webp::DecodeLimits {
+    let cap = max_alloc.saturating_add(max_alloc / 2).saturating_add(WEBP_DECODE_SCRATCH_BYTES);
+    rune_webp::DecodeLimits::new(max_side, max_side, max_pixels, usize::try_from(cap).unwrap_or(usize::MAX))
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[inline]
+pub(super) fn map_webp_err(err: rune_webp::WebpError) -> ImageError {
     match err {
         rune_webp::WebpError::DimensionsExceeded { .. }
         | rune_webp::WebpError::PixelsExceeded { .. }
@@ -276,14 +283,7 @@ impl WebPFrames {
             return Err(over_budget());
         }
 
-        let decode_max_bytes = usize::try_from(
-            max_alloc
-                .saturating_add(max_alloc / 2)
-                .saturating_add(WEBP_DECODE_SCRATCH_BYTES),
-        )
-        .unwrap_or(usize::MAX);
-        let webp_limits =
-            rune_webp::DecodeLimits::new(max_side, max_side, max_pixels, decode_max_bytes);
+        let webp_limits = webp_decode_limits(max_side, max_pixels, max_alloc);
         let info = rune_webp::decode_info(&bytes, webp_limits).map_err(map_webp_err)?;
         if !info.is_animated {
             return Ok(None);
@@ -296,7 +296,7 @@ impl WebPFrames {
             rune_webp::LoopCount::Forever => None,
             rune_webp::LoopCount::Times(n) => Some(u32::from(n.get())),
         };
-        let num_frames = info.num_frames;
+        let num_frames = if limits.first_frame_only() { info.num_frames.min(1) } else { info.num_frames };
         let mut orientation = info
             .exif
             .as_deref()
@@ -453,97 +453,121 @@ impl WebPFrames {
             }
         };
 
-        let cw = self.width as usize;
-        match self.state {
-            WebPFrameState::Start => {
-                if self.canvas.try_reserve_exact(canvas_len).is_err() {
-                    self.state = WebPFrameState::Done;
-                    return Some(Err(over_budget()));
-                }
-                self.canvas.resize(canvas_len, 0);
-            }
-            WebPFrameState::Ready => {}
-            WebPFrameState::PendingDispose { x, y, width, height } => {
-                let (rx, ry, rw, rh) = (x as usize, y as usize, width as usize, height as usize);
-                for row in 0..rh {
-                    let start = ((ry + row) * cw + rx) * 4;
-                    self.canvas[start..start + rw * 4].fill(0);
-                }
-            }
-            WebPFrameState::Done => return None,
-        }
-
         let info = decoded.info;
-        let src = decoded.pixels;
+        let mut src = decoded.pixels;
+        let (cw, ch) = (self.width as usize, self.height as usize);
         let (fx, fy, fw, fh) =
             (info.x as usize, info.y as usize, info.width as usize, info.height as usize);
-        for row in 0..fh {
-            let dst_start = ((fy + row) * cw + fx) * 4;
-            let src_start = row * fw * 4;
-            let dst_row = &mut self.canvas[dst_start..dst_start + fw * 4];
-            let src_row = &src[src_start..src_start + fw * 4];
-            match info.blend {
-                rune_webp::BlendOp::None => dst_row.copy_from_slice(src_row),
-                rune_webp::BlendOp::Alpha => {
-                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                        webp_blend_over(d, s);
+        let is_last = self.current + 1 == self.num_frames;
+        let is_start = matches!(self.state, WebPFrameState::Start);
+        let full = fx == 0 && fy == 0 && fw == cw && fh == ch;
+        let delay_ms = f64::from(info.duration_ms);
+        if is_last && full && (is_start || info.blend == rune_webp::BlendOp::None) {
+            if info.blend == rune_webp::BlendOp::Alpha { zero_transparent_rgb(&mut src); }
+            (self.canvas, self.frame_buf, self.state) = (Vec::new(), Vec::new(), WebPFrameState::Done);
+            self.current += 1;
+            return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: src, delay_ms }));
+        }
+
+        if is_start && full {
+            if info.blend == rune_webp::BlendOp::Alpha { zero_transparent_rgb(&mut src); }
+            self.canvas = src;
+        } else {
+            match self.state {
+                WebPFrameState::Start => {
+                    if self.canvas.try_reserve_exact(canvas_len).is_err() {
+                        self.state = WebPFrameState::Done;
+                        return Some(Err(over_budget()));
+                    }
+                    self.canvas.resize(canvas_len, 0);
+                }
+                WebPFrameState::Ready => {}
+                WebPFrameState::PendingDispose { x, y, width, height } => {
+                    let (rx, ry, rw, rh) =
+                        (x as usize, y as usize, width as usize, height as usize);
+                    for row in 0..rh {
+                        let start = ((ry + row) * cw + rx) * 4;
+                        self.canvas[start..start + rw * 4].fill(0);
+                    }
+                }
+                WebPFrameState::Done => return None,
+            }
+            for row in 0..fh {
+                let dst_start = ((fy + row) * cw + fx) * 4;
+                let src_start = row * fw * 4;
+                let dst_row = &mut self.canvas[dst_start..dst_start + fw * 4];
+                let src_row = &src[src_start..src_start + fw * 4];
+                match info.blend {
+                    rune_webp::BlendOp::None => dst_row.copy_from_slice(src_row),
+                    rune_webp::BlendOp::Alpha => {
+                        for (d, s) in
+                            dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0)
+                        {
+                            blend_over(d, *s);
+                        }
                     }
                 }
             }
         }
 
-        self.state = match info.dispose {
-            rune_webp::DisposeOp::None => WebPFrameState::Ready,
-            rune_webp::DisposeOp::Background => WebPFrameState::PendingDispose {
-                x: info.x,
-                y: info.y,
-                width: info.width,
-                height: info.height,
-            },
-        };
         self.current += 1;
-
-        let mut out = Vec::new();
-        if out.try_reserve_exact(canvas_len).is_err() {
+        let out = if is_last {
             self.state = WebPFrameState::Done;
-            return Some(Err(over_budget()));
-        }
-        out.extend_from_slice(&self.canvas);
-        Some(Ok(RawAnimFrame {
-            width: self.width,
-            height: self.height,
-            rgba: out,
-            delay_ms: f64::from(info.duration_ms),
-        }))
+            self.frame_buf = Vec::new();
+            core::mem::take(&mut self.canvas)
+        } else {
+            self.state = match info.dispose {
+                rune_webp::DisposeOp::None => WebPFrameState::Ready,
+                rune_webp::DisposeOp::Background => WebPFrameState::PendingDispose {
+                    x: info.x,
+                    y: info.y,
+                    width: info.width,
+                    height: info.height,
+                },
+            };
+            let mut out = Vec::new();
+            if out.try_reserve_exact(canvas_len).is_err() {
+                self.state = WebPFrameState::Done;
+                return Some(Err(over_budget()));
+            }
+            out.extend_from_slice(&self.canvas);
+            out
+        };
+        Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: out, delay_ms }))
     }
 }
 
-/// Non-premultiplied Porter-Duff source-over blending (RFC 9649 Section 2.7.1.2).
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp")))]
 #[inline]
-fn webp_blend_over(dst: &mut [u8], src: &[u8]) {
+fn zero_transparent_rgb(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] == 0 { *px = [0, 0, 0, 0]; }
+    }
+}
+
+/// Non-premultiplied Porter-Duff source-over blending (RFC 9649 Section 2.7.1.2 / APNG `Over`).
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp")
+))]
+#[inline]
+pub(super) fn blend_over(dst: &mut [u8; 4], src: [u8; 4]) {
     let sa = u32::from(src[3]);
     if sa == 0 {
         return;
     }
-    if sa == 255 {
-        dst.copy_from_slice(src);
+    if sa == 255 || dst[3] == 0 {
+        *dst = src;
         return;
     }
-    let da = u32::from(dst[3]);
-    if da == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let da_eff = da * (255 - sa);
-    let out_a_255 = sa * 255 + da_eff;
-    let out_a = (out_a_255 + 127) / 255;
-    let half = out_a_255 / 2;
+    let da_eff = u32::from(dst[3]) * (255 - sa);
     let sa_255 = sa * 255;
+    let out_a_255 = sa_255 + da_eff;
+    let half = out_a_255 / 2;
     dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + half) / out_a_255) as u8;
     dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + half) / out_a_255) as u8;
     dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + half) / out_a_255) as u8;
-    dst[3] = out_a as u8;
+    dst[3] = ((out_a_255 + 127) / 255) as u8;
 }
 
 /// APNG frame iterator yielding straight-alpha RGBA8 canvases.
@@ -556,7 +580,7 @@ pub(crate) struct ApngFrames {
     width: u32,
     height: u32,
     current: Option<Vec<u8>>,
-    previous: Option<Vec<u8>>,
+    previous: Vec<u8>,
     dispose: rune_codecs::png::DisposeOp,
     dispose_region: Option<(u32, u32, u32, u32)>,
     remaining: u32,
@@ -600,7 +624,7 @@ impl ApngFrames {
             orientation = crate::scaled::png_exif_orientation(&bytes);
         }
         let plays = if actl.num_plays == 0 { None } else { Some(actl.num_plays) };
-        let remaining = actl.num_frames;
+        let remaining = if limits.first_frame_only() { actl.num_frames.min(1) } else { actl.num_frames };
 
         Ok(Some((
             Self {
@@ -608,7 +632,7 @@ impl ApngFrames {
                 width: w,
                 height: h,
                 current: None,
-                previous: None,
+                previous: Vec::new(),
                 dispose: rune_codecs::png::DisposeOp::Background,
                 dispose_region: None,
                 remaining,
@@ -633,15 +657,54 @@ impl ApngFrames {
             Some(n) if (n as u64) <= self.max_alloc => n,
             _ => return Some(Err(over_budget())),
         };
-        if self.previous.is_none() {
-            let mut prev = Vec::new();
-            if prev.try_reserve_exact(canvas_len).is_err() {
-                return Some(Err(over_budget()));
-            }
-            prev.resize(canvas_len, 0);
-            self.previous = Some(prev);
+        let frame = match self.reader.next_frame(rune_codecs::AlphaMode::Straight) {
+            Ok(Some(f)) => f,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(map_codec_err(e))),
+        };
+        let fc = frame.control;
+        let delay_ms = fc.delay_ms();
+        let (fw, fh, px, py, blend) = (fc.width, fc.height, fc.x_offset, fc.y_offset, fc.blend_op);
+        let mut src_rgba = frame.pixels;
+        let (fwu, fhu, pxu, pyu) = (fw as usize, fh as usize, px as usize, py as usize);
+        if pxu.checked_add(fwu).is_none_or(|e| e > w) || pyu.checked_add(fhu).is_none_or(|e| e > h) {
+            return Some(Err(ImageError("APNG frame rectangle exceeds canvas bounds".into())));
         }
-        if self.current.is_none() {
+        if fwu * fhu * 4 != src_rgba.len() {
+            return Some(Err(ImageError("APNG frame buffer length mismatch".into())));
+        }
+
+        let full = pxu == 0 && pyu == 0 && fwu == w && fhu == h;
+        if remaining == 0 && full && (self.current.is_none() || blend == BlendOp::Source) {
+            if blend == BlendOp::Over { zero_transparent_rgb(&mut src_rgba); }
+            (self.current, self.previous) = (None, Vec::new());
+            return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: src_rgba, delay_ms }));
+        }
+
+        let had_canvas = self.current.is_some();
+        if let Some(current) = self.current.as_mut() {
+            if let Some((dx, dy, dw, dh)) = self.dispose_region {
+                let (dx, dy, dw, dh) = (dx as usize, dy as usize, dw as usize, dh as usize);
+                match self.dispose {
+                    DisposeOp::None => {}
+                    DisposeOp::Background => {
+                        for y in dy..dy.saturating_add(dh).min(h) {
+                            let start = (y * w + dx) * 4;
+                            let end = (y * w + dx.saturating_add(dw).min(w)) * 4;
+                            current[start..end].fill(0);
+                        }
+                    }
+                    DisposeOp::Previous => {
+                        for y in 0..dh {
+                            let dst = ((dy + y) * w + dx) * 4;
+                            let src = y * dw * 4;
+                            current[dst..dst + dw * 4].copy_from_slice(&self.previous[src..src + dw * 4]);
+                        }
+                        self.previous.clear();
+                    }
+                }
+            }
+        } else if !full {
             let mut cur = Vec::new();
             if cur.try_reserve_exact(canvas_len).is_err() {
                 return Some(Err(over_budget()));
@@ -650,106 +713,58 @@ impl ApngFrames {
             self.current = Some(cur);
         }
 
-        let previous = self.previous.as_mut().unwrap();
-        let current = self.current.as_mut().unwrap();
-        match self.dispose {
-            DisposeOp::None => previous.copy_from_slice(current),
-            DisposeOp::Background => {
-                previous.copy_from_slice(current);
-                if let Some((px, py, rw, rh)) = self.dispose_region {
-                    let (px, py, rw, rh) = (px as usize, py as usize, rw as usize, rh as usize);
-                    for y in py..py.saturating_add(rh).min(h) {
-                        let start = (y * w + px) * 4;
-                        let end = (y * w + px.saturating_add(rw).min(w)) * 4;
-                        current[start..end].fill(0);
-                    }
-                } else {
-                    current.fill(0);
-                }
-            }
-            DisposeOp::Previous => {
-                if let Some((px, py, rw, rh)) = self.dispose_region {
-                    let (px, py, rw, rh) = (px as usize, py as usize, rw as usize, rh as usize);
-                    for y in py..py.saturating_add(rh).min(h) {
-                        let start = (y * w + px) * 4;
-                        let end = (y * w + px.saturating_add(rw).min(w)) * 4;
-                        current[start..end].copy_from_slice(&previous[start..end]);
-                    }
-                }
-            }
-        }
-
-        let frame = match self.reader.next_frame(rune_codecs::AlphaMode::Straight) {
-            Ok(Some(f)) => f,
-            Ok(None) => return None,
-            Err(e) => return Some(Err(map_codec_err(e))),
+        let next_dispose = if !had_canvas && fc.dispose_op == DisposeOp::Previous {
+            DisposeOp::Background
+        } else {
+            fc.dispose_op
         };
-        let fc = frame.control;
-        self.dispose = fc.dispose_op;
-        let delay_ms = fc.delay_ms();
-        let (fw, fh, px, py, blend) = (fc.width, fc.height, fc.x_offset, fc.y_offset, fc.blend_op);
-        self.dispose_region = Some((px, py, fw, fh));
-
-        let src_rgba = frame.pixels;
-        let (fwu, fhu, pxu, pyu) = (fw as usize, fh as usize, px as usize, py as usize);
-        if pxu.checked_add(fwu).is_none_or(|e| e > w) || pyu.checked_add(fhu).is_none_or(|e| e > h) {
-            return Some(Err(ImageError("APNG frame rectangle exceeds canvas bounds".into())));
-        }
-        let src_px = src_rgba.as_chunks::<4>().0;
-        let dst_px = current.as_chunks_mut::<4>().0;
-        match blend {
-            BlendOp::Source => {
+        if remaining > 0 && next_dispose == DisposeOp::Previous {
+            if let Some(current) = self.current.as_ref() {
+                self.previous.clear();
+                if self.previous.try_reserve_exact(fwu * fhu * 4).is_err() {
+                    return Some(Err(over_budget()));
+                }
                 for fy in 0..fhu {
-                    let s = fy * fwu;
-                    let d = (pyu + fy) * w + pxu;
-                    dst_px[d..d + fwu].copy_from_slice(&src_px[s..s + fwu]);
+                    let start = ((pyu + fy) * w + pxu) * 4;
+                    self.previous.extend_from_slice(&current[start..start + fwu * 4]);
                 }
             }
-            BlendOp::Over => {
-                for fy in 0..fhu {
-                    let s = fy * fwu;
-                    let d = (pyu + fy) * w + pxu;
-                    for fx in 0..fwu {
-                        blend_over(&mut dst_px[d + fx], src_px[s + fx]);
+        }
+
+        if let Some(current) = self.current.as_mut() {
+            let src_px = src_rgba.as_chunks::<4>().0;
+            let dst_px = current.as_chunks_mut::<4>().0;
+            for fy in 0..fhu {
+                let s = fy * fwu;
+                let d = (pyu + fy) * w + pxu;
+                match blend {
+                    BlendOp::Source => dst_px[d..d + fwu].copy_from_slice(&src_px[s..s + fwu]),
+                    BlendOp::Over => {
+                        for fx in 0..fwu {
+                            blend_over(&mut dst_px[d + fx], src_px[s + fx]);
+                        }
                     }
                 }
             }
+        } else {
+            if blend == BlendOp::Over { zero_transparent_rgb(&mut src_rgba); }
+            self.current = Some(src_rgba);
         }
 
+        self.dispose = next_dispose;
+        self.dispose_region = Some((px, py, fw, fh));
+        let Some(cur) = self.current.take() else { return Some(Err(over_budget())); };
+        let rgba = if remaining == 0 {
+            self.previous = Vec::new();
+            cur
+        } else {
+            let mut out = Vec::new();
+            if out.try_reserve_exact(canvas_len).is_err() { return Some(Err(over_budget())); }
+            out.extend_from_slice(&cur);
+            self.current = Some(cur);
+            out
+        };
         self.remaining = remaining;
-        Some(Ok(RawAnimFrame {
-            width: self.width,
-            height: self.height,
-            rgba: current.clone(),
-            delay_ms,
-        }))
+        Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba, delay_ms }))
     }
-}
-
-/// Straight-alpha Porter-Duff `SOURCE OVER` blending matching `image::Rgba::blend`.
-#[cfg(feature = "png")]
-#[inline]
-fn blend_over(dst: &mut [u8; 4], src: [u8; 4]) {
-    if src[3] == 0 {
-        return;
-    }
-    if src[3] == 255 {
-        *dst = src;
-        return;
-    }
-    let bg_a = f32::from(dst[3]) / 255.0;
-    let fg_a = f32::from(src[3]) / 255.0;
-    let out_a = bg_a + fg_a - bg_a * fg_a;
-    if out_a <= 0.0 {
-        return;
-    }
-    let inv_out = 1.0 / out_a;
-    let one_minus_fg = 1.0 - fg_a;
-    for c in 0..3 {
-        let bg = f32::from(dst[c]) / 255.0;
-        let fg = f32::from(src[c]) / 255.0;
-        let out_c = (fg * fg_a + bg * bg_a * one_minus_fg) * inv_out;
-        dst[c] = (out_c.clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
-    dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
 }
