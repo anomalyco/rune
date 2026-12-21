@@ -26,7 +26,7 @@ fn is_chunk_ineligible_instance(inst: &Instance) -> bool {
     )
 }
 
-fn has_duplicate_chunk_ids(chunks: &[DrawChunkRef<'_>]) -> bool {
+fn has_duplicate_chunk_ids(chunks: &[DrawChunkRef<'_>], ids: &mut Vec<u64>) -> bool {
     if chunks.len() <= 32 {
         for (i, c) in chunks.iter().enumerate() {
             if chunks[i + 1..].iter().any(|o| o.chunk_id == c.chunk_id) {
@@ -35,9 +35,12 @@ fn has_duplicate_chunk_ids(chunks: &[DrawChunkRef<'_>]) -> bool {
         }
         return false;
     }
-    let mut ids: Vec<u64> = chunks.iter().map(|c| c.chunk_id).collect();
+    ids.clear();
+    ids.extend(chunks.iter().map(|c| c.chunk_id));
     ids.sort_unstable();
-    ids.windows(2).any(|w| w[0] == w[1])
+    let dup = ids.windows(2).any(|w| w[0] == w[1]);
+    ids.clear();
+    dup
 }
 
 impl Renderer {
@@ -58,8 +61,21 @@ impl Renderer {
         if cfg!(not(any(feature = "uber-shaders", test)))
             || matches!(self.uber, variant::Uber::FlatCore)
             || !self.supports_first_instance
-            || has_duplicate_chunk_ids(chunks)
         {
+            self.prepare_chunks_fallback(device, queue, atlas, spatial_nodes, chunks, viewport);
+            return;
+        }
+        let (has_dup, id_scratch_changed) = if chunks.len() > 32
+            && let Some(arena) = self.uploads.chunks.as_deref_mut()
+        {
+            let prev_cap = arena.id_scratch.capacity();
+            let dup = has_duplicate_chunk_ids(chunks, &mut arena.id_scratch);
+            (dup, arena.id_scratch.capacity() != prev_cap)
+        } else {
+            let mut local = Vec::new();
+            (has_duplicate_chunk_ids(chunks, &mut local), false)
+        };
+        if has_dup {
             self.prepare_chunks_fallback(device, queue, atlas, spatial_nodes, chunks, viewport);
             return;
         }
@@ -182,7 +198,8 @@ impl Renderer {
                         !arena.is_hit_for_compact(c, compact_mode.ready, compact_mode.allow_lcd)
                     }
                 });
-            let mut demand = Vec::new();
+            let mut demand = std::mem::take(&mut arena.demand_scratch);
+            demand.clear();
             let mut pending = if any_dirty {
                 let _ = arena.evict_stale();
                 let mut scratch = arena.take_pending();
@@ -529,7 +546,10 @@ impl Renderer {
             } else {
                 pending.clear();
             }
-            newly_allocated
+            demand.clear();
+            arena.demand_scratch = demand;
+            id_scratch_changed
+                || newly_allocated
                 || arena.heap_bytes() != prev_heap
                 || promoted.capacity() != promoted_cap_before
         };

@@ -420,6 +420,8 @@ pub struct ChunkArena {
     frame: u64,
     active: bool,
     pub(crate) active_chunks: Vec<ActiveChunk>,
+    id_scratch: Vec<u64>,
+    demand_scratch: Vec<layout::ChunkDemand>,
     pub(crate) held_paint: Option<(u64, usize)>,
     pub chunk_hits: u64,
     pub chunk_misses: u64,
@@ -447,6 +449,8 @@ impl ChunkArena {
             frame: 0,
             active: false,
             active_chunks: Vec::new(),
+            id_scratch: Vec::new(),
+            demand_scratch: Vec::new(),
             held_paint: None,
             chunk_hits: 0,
             chunk_misses: 0,
@@ -559,12 +563,17 @@ impl ChunkArena {
     }
 
     #[inline]
-    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
-        self.slots.get(&chunk.chunk_id).is_some_and(|s| {
+    pub(super) fn hit_slot(&self, chunk: &DrawChunkRef<'_>) -> Option<&ChunkSlot> {
+        self.slots.get(&chunk.chunk_id).filter(|s| {
             s.epoch == self.global_chunk_epoch
                 && s.revision == chunk.revision
                 && s.len as usize == chunk.instances.len()
         })
+    }
+
+    #[inline]
+    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
+        self.hit_slot(chunk).is_some()
     }
 
     #[inline]
@@ -683,6 +692,10 @@ impl ChunkArena {
             }
         }
         active_chunks.shrink_to_fit();
+        self.id_scratch.clear();
+        self.id_scratch.shrink_to_fit();
+        self.demand_scratch.clear();
+        self.demand_scratch.shrink_to_fit();
     }
 
     /// Returns `true` when fragmentation exceeds 50% above `1 MiB` and no drawn encoder is
@@ -737,6 +750,8 @@ impl ChunkArena {
                 .active_chunks
                 .capacity()
                 .saturating_mul(size_of::<ActiveChunk>())
+            + self.id_scratch.capacity().saturating_mul(size_of::<u64>())
+            + self.demand_scratch.capacity().saturating_mul(size_of::<layout::ChunkDemand>())
     }
 
     #[inline]

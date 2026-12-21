@@ -63,15 +63,12 @@ pub(super) fn scan_chunk_candidates(
 ) -> (bool, bool) {
     let mut any_cand = false;
     let mut any_lcd = false;
+    let valid_arena = arena.filter(|a| a.last_atlas_resets == atlas_resets_now);
     for c in chunks {
         if c.instances.is_empty() {
             continue;
         }
-        let hit_flags = arena.and_then(|a| {
-            (a.last_atlas_resets == atlas_resets_now && a.is_hit(c))
-                .then(|| a.slots.get(&c.chunk_id).map(|s| s.compact_flags))
-                .flatten()
-        });
+        let hit_flags = valid_arena.and_then(|a| a.hit_slot(c)).map(|s| s.compact_flags);
         if let Some(flags) = hit_flags {
             any_cand |= (flags & COMPACT_FLAG_HAS_CANDIDATE) != 0;
             any_lcd |= (flags & COMPACT_FLAG_HAS_LCD_CANDIDATE) != 0;
