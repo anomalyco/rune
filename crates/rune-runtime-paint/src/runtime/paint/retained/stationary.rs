@@ -308,24 +308,27 @@ impl PaintRetainedStationaryCoreExt for RuntimeCore {
         {
             let drawn_y =
                 (!matches!(st.drawn, crate::runtime::PixelHold::Unseen)).then(|| st.drawn.y());
+            let viewport_idx = cap.node_index;
             let recorded = &cap.stationary.nodes[..n];
-            for j in (cap.node_index + 1)..self.tree.nodes.len() {
-                if !self.is_descendant_of(j, cap.node_index) {
-                    break;
-                }
+            if super::drawn_rects::for_each_sticky_descendant(self, viewport_idx, |j| {
                 let dn = &self.tree.nodes[j];
                 if dn.sticky.is_none() || dn.hidden() {
-                    continue;
+                    return Ok(());
                 }
                 if matches!(
-                    self.sticky_top_phase_for_node(cap.node_index, j, st.offset, drawn_y),
+                    self.sticky_top_phase_for_node(viewport_idx, j, st.offset, drawn_y),
                     Ok(StickyTopPhase::Clamped { .. })
                 ) && self.paint.seen.get(j).copied().unwrap_or(false)
                     && !recorded.contains(&j)
                 {
-                    cap.has_pose_blocking_descendants = true;
-                    return ([[0; 2]; POSE_MAX_STATIONARY_SPANS], 0, StationaryTargetSpans::EMPTY);
+                    return Err(());
                 }
+                Ok(())
+            })
+            .is_err()
+            {
+                cap.has_pose_blocking_descendants = true;
+                return ([[0; 2]; POSE_MAX_STATIONARY_SPANS], 0, StationaryTargetSpans::EMPTY);
             }
         }
         debug_assert!(stationary_spans_valid(&spans, span_count, 0, inst_len_u32));

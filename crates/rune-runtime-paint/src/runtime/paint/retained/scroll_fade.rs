@@ -597,16 +597,13 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                 let drawn_y = (!matches!(st.drawn, crate::runtime::PixelHold::Unseen))
                     .then(|| st.drawn.y());
                 let tb = &mut painted_coverage.threshold_bounds;
-                for j in (cap.node_index + 1)..self.tree.nodes.len() {
-                    if !self.is_descendant_of(j, cap.node_index) {
-                        break;
-                    }
+                super::drawn_rects::for_each_sticky_descendant(self, cap.node_index, |j| {
                     let dn = &self.tree.nodes[j];
                     let Some(sticky) = dn.sticky.as_deref().filter(|_| !dn.hidden()) else {
-                        continue;
+                        return Ok(());
                     };
                     let Some((StickyEdge::Top, inset, tail)) = sticky.vertical() else {
-                        continue;
+                        return Ok(());
                     };
                     match self.sticky_top_phase_for_node(cap.node_index, j, st.offset, drawn_y) {
                         Ok(StickyTopPhase::Unstuck { y_stick }) => {
@@ -637,7 +634,8 @@ impl PaintRetainedScrollFadeCoreExt for RuntimeCore {
                             return Err((FallbackReason::NonRectangularClip, false));
                         }
                     }
-                }
+                    Ok(())
+                })?;
                 if !tb.admits(st.offset) {
                     return Err((FallbackReason::NonRectangularClip, false));
                 }

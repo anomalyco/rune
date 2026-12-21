@@ -55,6 +55,51 @@ fn ordered_u64_to_f64(u: u64) -> f64 {
     ordered_u64_to_f64(hi)
 }
 
+/// Visits sticky descendant node indices (`n.sticky.is_some()`) strictly below `viewport_idx`.
+///
+/// Uses `StickyIndex` in `O(log S + K)` when the cached index matches `(nodes_gen, len, ptr)`:
+/// under preorder (`F_NON_PREORDER` clear), binary-searches past `viewport_idx` and stops at
+/// the first non-descendant; under non-preorder layouts (or when `fresh_input_indices()` is
+/// unavailable), scans all indexed sticky slots and filters with
+/// `j != viewport_idx && rt.tree.contains_descendant(viewport_idx, j)`. Falls back to the
+/// `(viewport_idx + 1)..nodes.len()` prefix scan when `indices_for` returns `None`.
+#[inline]
+pub(super) fn for_each_sticky_descendant<E>(
+    rt: &RuntimeCore,
+    viewport_idx: usize,
+    mut visit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let nodes = &rt.tree.nodes;
+    if let Some(indices) = rt.scroll.sticky_nodes.indices_for(rt.tree.nodes_gen(), nodes) {
+        if rt.tree.fresh_input_indices().is_some_and(|idx| idx.preorder) {
+            let start = indices.partition_point(|&j| j <= viewport_idx);
+            for &j in &indices[start..] {
+                if !rt.is_descendant_of(j, viewport_idx) {
+                    break;
+                }
+                visit(j)?;
+            }
+        } else {
+            for &j in indices {
+                if j != viewport_idx && rt.tree.contains_descendant(viewport_idx, j) {
+                    visit(j)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    for j in (viewport_idx + 1)..nodes.len() {
+        if !rt.is_descendant_of(j, viewport_idx) {
+            break;
+        }
+        if nodes[j].sticky.is_none() {
+            continue;
+        }
+        visit(j)?;
+    }
+    Ok(())
+}
+
 impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
     /// real scroll viewport, aligns each axis with the actual scroll pose baked into child
@@ -356,13 +401,10 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                 _ => Some(st.drawn.y()),
             });
             let mut clamped_count = 0usize;
-            for j in (viewport_idx + 1)..self.tree.nodes.len() {
-                if !self.is_descendant_of(j, viewport_idx) {
-                    break;
-                }
+            for_each_sticky_descendant(self, viewport_idx, |j| {
                 let dn = &self.tree.nodes[j];
                 if dn.sticky.is_none() || dn.hidden() {
-                    continue;
+                    return Ok(());
                 }
                 match self.sticky_top_phase_for_node(viewport_idx, j, ref_y, drawn_y) {
                     Ok(crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { y_stick }) => {
@@ -390,7 +432,8 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                         return Err(());
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
 
         if lo > hi || (lo == hi && !(lo_inc && hi_inc)) {

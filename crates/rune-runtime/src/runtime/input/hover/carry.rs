@@ -363,44 +363,62 @@ impl RuntimeCore {
         }
         let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
         let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
-        for i in 0..self.tree.nodes.len() {
-            let Some((enter, _)) = self.tree.node(i)
-                .vis
-                .cold
-                .get()
-                .and_then(|c| c.group_motion.as_deref())
-                .copied()
-            else {
-                continue;
-            };
-            let id = self.tree.node(i).id;
-            if self.scene.store().has(id, P_GROUP_LIT)
-                || self.subtree_exiting(i)
-                || !self.allowed(i)
-            {
-                continue;
+        if self.tree.fresh_node_lists(self.commit.commit_gen()).is_some() {
+            let lists = self.node_lists();
+            for &i in &lists.hover_group_members {
+                self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
             }
-            let focused = group_focused(
-                self.kbd.focus.keyboard(),
-                self.kbd.focus.path(),
-                self.tree.node(i),
-            );
-            let lit = !pointer_away
-                && self.group_above(i).is_some_and(|g| {
-                    self.scene
-                        .store()
-                        .target(self.tree.node(g).id, P_HOVER)
-                        .unwrap_or(0.0)
-                        > 0.0
-                });
-            if !(focused || lit) {
-                continue;
-            }
-            track_active_id(&mut active_tracks, id);
-            if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
-                self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
+        } else {
+            for i in 0..self.tree.nodes.len() {
+                self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
             }
         }
         self.pointer.hover_hold.active_tracks = active_tracks;
+    }
+
+    fn seed_mounted_group_motion_node(
+        &mut self,
+        i: usize,
+        pointer_away: bool,
+        active_tracks: &mut Vec<NodeId>,
+    ) {
+        let Some((enter, _)) = self
+            .tree
+            .node(i)
+            .vis
+            .cold
+            .get()
+            .and_then(|c| c.group_motion.as_deref())
+            .copied()
+        else {
+            return;
+        };
+        let id = self.tree.node(i).id;
+        if self.scene.store().has(id, P_GROUP_LIT)
+            || self.subtree_exiting(i)
+            || !self.allowed(i)
+        {
+            return;
+        }
+        let focused = group_focused(
+            self.kbd.focus.keyboard(),
+            self.kbd.focus.path(),
+            self.tree.node(i),
+        );
+        let lit = !pointer_away
+            && self.group_above(i).is_some_and(|g| {
+                self.scene
+                    .store()
+                    .target(self.tree.node(g).id, P_HOVER)
+                    .unwrap_or(0.0)
+                    > 0.0
+            });
+        if !(focused || lit) {
+            return;
+        }
+        track_active_id(active_tracks, id);
+        if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
+            self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
+        }
     }
 }
