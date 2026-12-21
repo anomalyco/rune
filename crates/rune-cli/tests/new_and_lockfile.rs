@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_cli::dev::hot::{ensure_workspace_lockfile, ensure_workspace_lockfile_with};
 use rune_cli::dev::mirror::{discover_layout, sync_mirror};
 use rune_cli::git_rev::{
-    is_upstream_rune_url, parse_ls_remote_rev, resolve_git_rev, resolve_git_rev_with_local,
-    resolve_local_upstream_dev_rev, resolve_remote_dev_rev, same_repo_url, upstream_dev_rev,
+    git_head_rev, is_upstream_rune_url, parse_ls_remote_rev, resolve_git_rev,
+    resolve_git_rev_with_local, resolve_local_upstream_dev_rev, resolve_remote_dev_rev,
+    same_repo_url, upstream_dev_rev,
 };
 use rune_cli::android::manifest::{parse_android_manifest, validate_android_package_id};
 use rune_cli::args::{Command as CliCommand, NewArgs, help_text, parse};
@@ -811,4 +812,134 @@ fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
         "rune check --pins-only failed: {}",
         String::from_utf8_lossy(&checked.stderr)
     );
+}
+
+#[test]
+fn git_rev_reads_dot_git_packed_refs_worktrees_and_watches_existing_dirs() -> std::io::Result<()> {
+    let tmp = TempDir::new("direct-git");
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let sha_c = "cccccccccccccccccccccccccccccccccccccccc";
+    let sha_256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Fake `.git` (no `objects/`): verifies direct `std::fs` resolution without spawning `git`.
+    let repo = tmp.path().join("repo");
+    let dot_git = repo.join(".git");
+    fs::create_dir_all(dot_git.join("refs/heads"))?;
+    fs::create_dir_all(dot_git.join("refs/remotes/upstream"))?;
+    fs::create_dir_all(dot_git.join("refs/remotes/alpha"))?;
+    fs::write(dot_git.join("HEAD"), "ref: refs/heads/alias\n")?;
+    fs::write(dot_git.join("refs/heads/alias"), "ref: refs/heads/dev\n")?;
+    fs::write(
+        dot_git.join("refs/heads/dev"),
+        format!("{}\n", sha_a.to_ascii_uppercase()),
+    )?;
+    fs::write(
+        dot_git.join("config"),
+        concat!(
+            "[core]\n\trepositoryformatversion = 1\n",
+            "[extensions]\n\tworktreeConfig = true\n",
+            "[remote \"zebra\"]\n\turl = https://github.com/anomalyco/rune.git\n",
+            "[remote \"alpha\"]\n\turl = https://github.com/anomalyco/rune.git\n",
+            "[remote \"origin\"]\n\turl = https://github.com/fork/rune.git\n",
+            "\turl = https://github.com/anomalyco/rune.git\n",
+            "[remote \"upstream\"]\n\turl = \"https://github.com/anomalyco/rune.git\" ; note\n",
+        ),
+    )?;
+    fs::write(dot_git.join("refs/remotes/upstream/dev"), format!("{sha_a}\n"))?;
+    fs::write(dot_git.join("refs/remotes/alpha/dev"), format!("{sha_b}\n"))?;
+
+    assert_eq!(git_head_rev(&repo).as_deref(), Some(sha_a));
+    assert_eq!(git_head_rev(&repo.join("missing")), None);
+    let loose = upstream_dev_rev(&repo);
+    assert_eq!(loose.rev.as_deref(), Some(sha_a));
+    assert!(loose.watch_paths.iter().all(|p| p.exists()));
+    assert!(loose.watch_paths.contains(&dot_git.join("refs/heads/dev")));
+    assert!(loose.watch_paths.contains(&dot_git.join("refs/remotes/upstream/dev")));
+
+    // Packed refs: ignores `#` comments and `^` peeled lines; watches deepest existing dir.
+    fs::remove_file(dot_git.join("refs/heads/dev"))?;
+    fs::remove_file(dot_git.join("refs/remotes/upstream/dev"))?;
+    fs::write(
+        dot_git.join("refs/remotes/upstream/HEAD"),
+        "ref: refs/remotes/upstream/main\n",
+    )?;
+    let packed_body = [
+        "# pack-refs with: peeled fully-peeled sorted".to_owned(),
+        format!("{sha_c} refs/heads/dev-other"),
+        format!("{sha_a} refs/heads/dev"),
+        format!("^{sha_b}"),
+        format!("{sha_a} refs/remotes/upstream/main"),
+        format!("{sha_a} refs/heads/feat/topic"),
+    ]
+    .join("\r\n");
+    fs::write(dot_git.join("packed-refs"), format!("{packed_body}\r\n"))?;
+    let packed = upstream_dev_rev(&repo);
+    assert_eq!(packed.rev.as_deref(), Some(sha_a));
+    assert!(packed.watch_paths.iter().all(|p| p.exists()));
+    assert!(packed.watch_paths.contains(&dot_git.join("packed-refs")));
+    assert!(packed.watch_paths.contains(&dot_git.join("refs/heads")));
+    assert!(packed.watch_paths.contains(&dot_git.join("refs/remotes/upstream")));
+    assert!(!packed.watch_paths.contains(&dot_git));
+
+    // Nested packed branch tracks `refs/heads` until `refs/heads/feat` exists.
+    fs::write(dot_git.join("HEAD"), "ref: refs/heads/feat/topic\n")?;
+    let nested_before = upstream_dev_rev(&repo);
+    assert_eq!(nested_before.rev.as_deref(), Some(sha_a));
+    assert!(nested_before.watch_paths.contains(&dot_git.join("refs/heads")));
+    fs::create_dir_all(dot_git.join("refs/heads/feat"))?;
+    let nested_after = upstream_dev_rev(&repo);
+    assert!(nested_after.watch_paths.contains(&dot_git.join("refs/heads/feat")));
+
+    // Worktree `gitdir:` + `commondir` + sparse-only `config.worktree`.
+    let wt_git = dot_git.join("worktrees/wt");
+    fs::create_dir_all(&wt_git)?;
+    fs::write(wt_git.join("commondir"), "../..\n")?;
+    fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/topic\n")?;
+    fs::write(wt_git.join("config.worktree"), "[core]\n\tsparseCheckout = true\n")?;
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&wt)?;
+    fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n")?;
+    assert_eq!(git_head_rev(&wt).as_deref(), Some(sha_a));
+    let wt_res = upstream_dev_rev(&wt);
+    assert_eq!(wt_res.rev.as_deref(), Some(sha_a));
+    assert!(wt_res.watch_paths.iter().all(|p| p.exists()));
+    let wt_canon: Vec<PathBuf> = wt_res
+        .watch_paths
+        .iter()
+        .map(fs::canonicalize)
+        .collect::<std::io::Result<_>>()?;
+    assert!(wt_canon.contains(&fs::canonicalize(wt_git.join("HEAD"))?));
+    assert!(wt_canon.contains(&fs::canonicalize(wt_git.join("config.worktree"))?));
+    assert!(wt_canon.contains(&fs::canonicalize(dot_git.join("packed-refs"))?));
+
+    // Detached 64-hex SHA-256 HEAD, plus symref cycle termination.
+    fs::write(dot_git.join("HEAD"), format!("{sha_256}\n"))?;
+    assert_eq!(git_head_rev(&repo).as_deref(), Some(sha_256));
+    fs::write(dot_git.join("HEAD"), "ref: refs/heads/cyc-a\n")?;
+    fs::write(dot_git.join("refs/heads/cyc-a"), "ref: refs/heads/cyc-b\n")?;
+    fs::write(dot_git.join("refs/heads/cyc-b"), "ref: refs/heads/cyc-a\n")?;
+    assert_eq!(git_head_rev(&repo), None);
+
+    // Real git repo with `git pack-refs --all` + ahead commit (`merge-base` fallback).
+    let real = tmp.path().join("real");
+    fs::create_dir_all(&real)?;
+    git_ok(&real, &["init", "-q", "-b", "dev"]);
+    fs::write(real.join("f.txt"), "one")?;
+    git_ok(&real, &["add", "f.txt"]);
+    git_ok(&real, &["commit", "-q", "-m", "one"]);
+    let base = git_ok(&real, &["rev-parse", "HEAD"]);
+    git_ok(&real, &["remote", "add", "origin", "https://github.com/anomalyco/rune.git"]);
+    git_ok(&real, &["update-ref", "refs/remotes/origin/dev", &base]);
+    fs::write(real.join("f.txt"), "two")?;
+    git_ok(&real, &["add", "f.txt"]);
+    git_ok(&real, &["commit", "-q", "-m", "two"]);
+    let tip = git_ok(&real, &["rev-parse", "HEAD"]);
+    git_ok(&real, &["pack-refs", "--all"]);
+    assert_eq!(git_head_rev(&real).as_deref(), Some(tip.as_str()));
+    let real_res = upstream_dev_rev(&real);
+    assert_eq!(real_res.rev.as_deref(), Some(base.as_str()));
+    assert!(real_res.watch_paths.iter().all(|p| p.exists()));
+    assert!(real_res.watch_paths.contains(&real.join(".git/packed-refs")));
+    Ok(())
 }
