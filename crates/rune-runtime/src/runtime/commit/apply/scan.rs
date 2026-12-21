@@ -2,6 +2,8 @@
 //! `memo_reused` subtrees instead of walking every `Node` across multiple passes.
 use super::*;
 
+mod cold;
+
 /// Sorted node indices (within `0..present_len`) of rare per-node properties from a committed
 /// tree. Carrying these sparse lists across `memo_reused` spans avoids repeated full-tree scans
 /// in `apply` (`virtual_mount`/`revealed`, `landing_holds`, `growth`, `time_scale`, `scroll`,
@@ -43,22 +45,22 @@ use super::*;
 }
 
 impl TreeScanSummary {
+    #[inline(always)]
+    fn sparse_lists_mut(&mut self) -> [&mut Vec<usize>; 13] {
+        [
+            &mut self.scroll, &mut self.hold_landing, &mut self.growth, &mut self.time_scale,
+            &mut self.revealed, &mut self.matched_or_loop, &mut self.reveal_text,
+            &mut self.virtual_list, &mut self.scale_track, &mut self.instant_animated,
+            &mut self.unkeyed_out_of_flow, &mut self.mount_whole, &mut self.sticky,
+        ]
+    }
+
     #[doc(hidden)] pub fn clear_lists(&mut self) {
         self.valid = false;
         self.ready_for_apply = false;
-        self.scroll.clear();
-        self.hold_landing.clear();
-        self.growth.clear();
-        self.time_scale.clear();
-        self.revealed.clear();
-        self.matched_or_loop.clear();
-        self.reveal_text.clear();
-        self.virtual_list.clear();
-        self.scale_track.clear();
-        self.instant_animated.clear();
-        self.unkeyed_out_of_flow.clear();
-        self.mount_whole.clear();
-        self.sticky.clear();
+        for v in self.sparse_lists_mut() {
+            v.clear();
+        }
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -80,13 +82,9 @@ impl TreeScanSummary {
 
     #[inline]
     #[doc(hidden)] pub fn advance_gen(&mut self, nodes_gen: u64, ready_for_apply: bool) {
-        if !self.valid {
-            return;
-        }
+        if !self.valid { return; }
         self.nodes_gen = nodes_gen;
-        if ready_for_apply {
-            self.ready_for_apply = true;
-        }
+        if ready_for_apply { self.ready_for_apply = true; }
     }
 
     #[inline]
@@ -113,12 +111,7 @@ impl TreeScanSummary {
         total_len: usize,
         nodes_ptr: usize,
     ) -> bool {
-        self.valid
-            && self.ready_for_apply
-            && self.nodes_gen == nodes_gen
-            && self.present_len == present_len
-            && self.total_len == total_len
-            && self.nodes_ptr == nodes_ptr
+        self.ready_for_apply && self.matches(nodes_gen, present_len, total_len, nodes_ptr)
     }
 
     #[inline]
@@ -140,123 +133,31 @@ impl TreeScanSummary {
         }
     }
 
-    #[doc(hidden)] pub fn rest(&mut self) {
-        use crate::runtime::rest::shrink_vec;
-        for v in [
-            &mut self.scroll,
-            &mut self.hold_landing,
-            &mut self.growth,
-            &mut self.time_scale,
-            &mut self.revealed,
-            &mut self.matched_or_loop,
-            &mut self.reveal_text,
-            &mut self.virtual_list,
-            &mut self.scale_track,
-            &mut self.instant_animated,
-            &mut self.unkeyed_out_of_flow,
-            &mut self.mount_whole,
-            &mut self.sticky,
-        ] {
-            shrink_vec(v, 16);
-        }
-        self.flags.rest();
-        self.node_lists.rest();
-    }
+    #[doc(hidden)] pub fn rest(&mut self) { self.rest_cold(); }
 
-    #[doc(hidden)] pub fn rest_clear(&mut self) {
-        use crate::runtime::rest::shrink_clear;
-        self.invalidate();
-        for v in [
-            &mut self.scroll,
-            &mut self.hold_landing,
-            &mut self.growth,
-            &mut self.time_scale,
-            &mut self.revealed,
-            &mut self.matched_or_loop,
-            &mut self.reveal_text,
-            &mut self.virtual_list,
-            &mut self.scale_track,
-            &mut self.instant_animated,
-            &mut self.unkeyed_out_of_flow,
-            &mut self.mount_whole,
-            &mut self.sticky,
-        ] {
-            shrink_clear(v, 16);
-        }
-        self.flags.rest_clear();
-        self.node_lists.rest_clear();
-    }
+    #[doc(hidden)] pub fn rest_clear(&mut self) { self.rest_clear_cold(); }
 
-    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
-        [
-            &self.scroll,
-            &self.hold_landing,
-            &self.growth,
-            &self.time_scale,
-            &self.revealed,
-            &self.matched_or_loop,
-            &self.reveal_text,
-            &self.virtual_list,
-            &self.scale_track,
-            &self.instant_animated,
-            &self.unkeyed_out_of_flow,
-            &self.mount_whole,
-            &self.sticky,
-        ]
-        .into_iter()
-        .map(|v| v.capacity() * size_of::<usize>())
-        .sum::<usize>()
-            + self.flags.estimated_bytes()
-            + self.node_lists.estimated_bytes()
-    }
+    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize { self.estimated_bytes_cold() }
 
     #[inline]
     fn record_node(&mut self, i: usize, n: &Node) {
         let mut instant_anim = n.in_row() == RowLayout::Horizontal && n.animated_changes();
         if let Some(c) = n.cold.get() {
-            if c.scroll.is_some() {
-                self.scroll.push(i);
-            }
-            if c.growth.is_some() {
-                self.growth.push(i);
-            }
-            if c.time_scale != 1.0 {
-                self.time_scale.push(i);
-            }
+            if c.scroll.is_some() { self.scroll.push(i); }
+            if c.growth.is_some() { self.growth.push(i); }
+            if c.time_scale != 1.0 { self.time_scale.push(i); }
             if let Some(r) = c.rare.get() {
-                if r.matched.is_some() || r.looping.is_some() {
-                    self.matched_or_loop.push(i);
-                }
-                if r.enter_in_instant {
-                    instant_anim = true;
-                }
-                if r.mount_whole { self.mount_whole.push(i); }
-                if r.sticky.is_some() { self.sticky.push(i); }
+                instant_anim |= self.record_node_rare_cold(i, r);
             }
         }
         if let Some(vr) = n.vis.cold.get().and_then(|vc| vc.rare.get()) {
-            if vr.hold_landing {
-                self.hold_landing.push(i);
-            }
-            if vr.reflow_motion {
-                instant_anim = true;
-            }
+            instant_anim |= self.record_vis_rare_cold(i, vr);
         }
-        if instant_anim {
-            self.instant_animated.push(i);
-        }
-        if is_revealed_node(n) {
-            self.revealed.push(i);
-        }
-        if n.text().is_some_and(|t| t.reveal >= 0.0) {
-            self.reveal_text.push(i);
-        }
-        if n.virtual_list() {
-            self.virtual_list.push(i);
-        }
-        if !n.in_flow() && n.key.is_none() {
-            self.unkeyed_out_of_flow.push(i);
-        }
+        if instant_anim { self.instant_animated.push(i); }
+        if is_revealed_node(n) { self.revealed.push(i); }
+        if n.text().is_some_and(|t| t.reveal >= 0.0) { self.reveal_text.push(i); }
+        if n.virtual_list() { self.virtual_list.push(i); }
+        if !n.in_flow() && n.key.is_none() { self.unkeyed_out_of_flow.push(i); }
         self.flags.record_node(i, n);
         self.node_lists.push_node(i, n);
     }
@@ -291,29 +192,32 @@ type LayerOrderDeps = [[u32; 4]; LAYER_ORDER_DEP_CAP];
 
 #[inline]
 fn has_any_in_range(sorted: &[usize], start: usize, end: usize) -> bool {
-    if sorted.is_empty() {
-        return false;
-    }
+    if sorted.is_empty() { return false; }
     let lo = sorted.partition_point(|&i| i < start);
     lo < sorted.len() && sorted[lo] < end
 }
 
-#[inline]
-fn carry_range(prev: &[usize], old_start: usize, old_end: usize, new_start: usize, out: &mut Vec<usize>) -> bool {
-    if prev.is_empty() {
-        return false;
-    }
+#[inline(never)]
+fn carry_range_non_empty(
+    prev: &[usize],
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    out: &mut Vec<usize>,
+) -> bool {
     let lo = prev.partition_point(|&i| i < old_start);
-    if lo >= prev.len() || prev[lo] >= old_end {
-        return false;
-    }
+    if lo >= prev.len() || prev[lo] >= old_end { return false; }
     for &oi in &prev[lo..] {
-        if oi >= old_end {
-            break;
-        }
+        if oi >= old_end { break; }
         out.push(new_start + (oi - old_start));
     }
     true
+}
+
+#[inline]
+fn carry_range(prev: &[usize], old_start: usize, old_end: usize, new_start: usize, out: &mut Vec<usize>) -> bool {
+    if prev.is_empty() { return false; }
+    carry_range_non_empty(prev, old_start, old_end, new_start, out)
 }
 
 #[inline]
@@ -323,6 +227,14 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
         && !scene.contains(nodes[p].id)
     {
         nodes[i].set_virtual_mount(true);
+    }
+}
+
+#[inline]
+fn scan_node_range(nodes: &mut [Node], scene: &Scene, start: usize, end: usize, next: &mut TreeScanSummary) {
+    for i in start..end {
+        propagate_virtual_mount_at(nodes, scene, i);
+        next.record_node(i, &nodes[i]);
     }
 }
 
@@ -339,10 +251,7 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
 ) {
     next.clear_lists();
     let Some(prev) = prev else {
-        for i in 0..nodes.len() {
-            propagate_virtual_mount_at(nodes, scene, i);
-            next.record_node(i, &nodes[i]);
-        }
+        scan_node_range(nodes, scene, 0, nodes.len(), next);
         return;
     };
     if !prev.mount_whole.is_empty() {
@@ -363,18 +272,12 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
         {
             continue;
         }
-        for i in cur..span.new_start {
-            propagate_virtual_mount_at(nodes, scene, i);
-            next.record_node(i, &nodes[i]);
-        }
+        scan_node_range(nodes, scene, cur, span.new_start, next);
         let r = span.new_start;
         if span.len <= 2 {
             // Wide flat relayouts can emit one tiny span per leaf; classifying 1–2 nodes directly
             // avoids binary-searching every sparse summary vector per leaf (O(N log N)).
-            for i in r..r + span.len {
-                propagate_virtual_mount_at(nodes, scene, i);
-                next.record_node(i, &nodes[i]);
-            }
+            scan_node_range(nodes, scene, r, r + span.len, next);
             cur = r + span.len;
             continue;
         }
@@ -400,16 +303,11 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
             && ((nodes[r].virtual_mount() && !scene.contains(nodes[r].id))
                 || (span_has_virtual_list && has_virtuals))
         {
-            for i in r + 1..r + span.len {
-                propagate_virtual_mount_at(nodes, scene, i);
-            }
+            cold::propagate_virtual_mount_range_cold(nodes, scene, r + 1, r + span.len);
         }
         cur = r + span.len;
     }
-    for i in cur..n {
-        propagate_virtual_mount_at(nodes, scene, i);
-        next.record_node(i, &nodes[i]);
-    }
+    scan_node_range(nodes, scene, cur, n, next);
 }
 
 /// Copies `scale_track` flags across a skipped `CleanApplySpan` and appends tracked indices to
@@ -422,31 +320,27 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
     prev: Option<&TreeScanSummary>,
     out: &mut Vec<usize>,
 ) {
-    if let Some(prev) = prev
-        && span.old_start + span.len <= prev.present_len
-    {
-        if prev.scale_track.is_empty() {
-            return;
-        }
-        let old_end = span.old_start + span.len;
-        let lo = prev.scale_track.partition_point(|&i| i < span.old_start);
-        for &oi in &prev.scale_track[lo..] {
-            if oi >= old_end {
-                break;
-            }
-            let ni = span.new_start + (oi - span.old_start);
-            nodes[ni].set_scale_track(true);
-            out.push(ni);
+    if let Some(prev) = prev && span.old_start + span.len <= prev.present_len {
+        if !prev.scale_track.is_empty() {
+            cold::sync_scale_tracks_sparse_cold(&prev.scale_track, nodes, span, out);
         }
         return;
     }
-    for k in 0..span.len {
-        let on = old_nodes[span.old_start + k].scale_track();
-        nodes[span.new_start + k].set_scale_track(on);
-        if on {
-            out.push(span.new_start + k);
-        }
-    }
+    cold::sync_scale_tracks_fallback_cold(old_nodes, nodes, span, out);
+}
+
+#[cold] #[inline(never)]
+fn any_landing_hold_changing_cold(
+    nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, hold_landing: &[usize],
+) -> bool {
+    hold_landing.iter().any(|&i| {
+        let n = &nodes[i];
+        !n.has_live_rect()
+            && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
+                let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
+                (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
+            })
+    })
 }
 
 /// O(1) guard for `MotionState::landing_holds`: checks only the sparse `hold_landing` indices
@@ -459,17 +353,29 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
     animated: bool,
     reduced_motion: bool,
 ) -> bool {
-    if !animated || reduced_motion || summary.hold_landing.is_empty() {
-        return false;
+    if !animated || reduced_motion || summary.hold_landing.is_empty() { return false; }
+    any_landing_hold_changing_cold(nodes, geom, scene, &summary.hold_landing)
+}
+
+#[inline]
+fn growth_child_instant(nodes: &[Node], growth_indices: &[usize], scroll_idx: usize, has_non_preorder: bool) -> bool {
+    let found = if !has_non_preorder {
+        let lo = growth_indices.partition_point(|&g| g <= scroll_idx);
+        growth_indices[lo..]
+            .iter()
+            .copied()
+            .take_while(|&g| nodes[g].parent() >= Some(scroll_idx))
+            .find(|&g| nodes[g].parent() == Some(scroll_idx))
+            .is_some_and(|g| nodes[g].instant_changes())
+    } else {
+        cold::growth_child_instant_non_preorder_cold(nodes, scroll_idx)
+    };
+    #[cfg(debug_assertions)]
+    if !has_non_preorder {
+        let expected = cold::growth_child_instant_non_preorder_cold(nodes, scroll_idx);
+        debug_assert_eq!(found, expected, "sparse growth lookup diverged for scrollport {scroll_idx}");
     }
-    summary.hold_landing.iter().any(|&i| {
-        let n = &nodes[i];
-        !n.has_live_rect()
-            && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
-                let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-                (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
-            })
-    })
+    found
 }
 
 /// Synchronizes `ScrollState` entries for every scroll viewport in `nodes` using the sparse
@@ -494,31 +400,11 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
         });
         e.x.flow = n.flow();
         if n.hidden() {
-            e.fold_range = None;
-            e.halt();
-            e.spring = None;
-            e.x.motion = XMotion::Rest;
-            e.clear_fling_axis(0);
-            e.clear_fling_axis(1);
-            e.still();
+            cold::reset_hidden_scroll_cold(e);
             continue;
         }
         if concealed.get(i).copied().unwrap_or(false) {
-            e.offset = 0.0;
-            e.halt();
-            e.max = 0.0;
-            e.held = false;
-            e.fold_range = None;
-            e.clear_fling_axis(0);
-            e.clear_fling_axis(1);
-            e.still();
-            let _ = e.snap_phase.step(SnapEvent::Concealed);
-            e.slack = scroll_bottom::Slack::landed(viewport);
-            e.x = AxisScroll::default();
-            e.prev_layout_overflow = None;
-            e.paint_drawn_y = 0.0;
-            e.paint_exact_y = 0.0;
-            e.paint_scroll_idx = None;
+            cold::reset_concealed_scroll_cold(e, viewport);
         }
         if !sp.stick_bottom {
             e.fold_range = None;
@@ -528,33 +414,7 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
             e.pin();
         }
         let instant_slack = n.instant_changes()
-            || (!growth_indices.is_empty() && {
-                let found = if !has_non_preorder {
-                    let lo = growth_indices.partition_point(|&g| g <= i);
-                    growth_indices[lo..]
-                        .iter()
-                        .copied()
-                        .take_while(|&g| nodes[g].parent() >= Some(i))
-                        .find(|&g| nodes[g].parent() == Some(i))
-                        .is_some_and(|g| nodes[g].instant_changes())
-                } else {
-                    nodes[i + 1..]
-                        .iter()
-                        .take_while(|m| m.parent() >= Some(i))
-                        .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
-                        .is_some_and(|m| m.instant_changes())
-                };
-                #[cfg(debug_assertions)]
-                if !has_non_preorder {
-                    let expected = nodes[i + 1..]
-                        .iter()
-                        .take_while(|m| m.parent() >= Some(i))
-                        .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
-                        .is_some_and(|m| m.instant_changes());
-                    debug_assert_eq!(found, expected, "sparse growth lookup diverged for scrollport {i}");
-                }
-                found
-            });
+            || (!growth_indices.is_empty() && growth_child_instant(nodes, growth_indices, i, has_non_preorder));
         // A window resize, a settle or an explicit instant change lands the slack: the rows go
         // straight to the bottom, not on a glide a moment later. Internal bookkeeping instant
         // passes (`preserve_scroll_slack`) leave active slack untouched.
@@ -632,22 +492,16 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
             continue;
         }
         for i in cur..span.new_start {
-            if !layer_order_node_same(&old_nodes[i], &nodes[i]) {
-                return false;
-            }
+            if !layer_order_node_same(&old_nodes[i], &nodes[i]) { return false; }
         }
         // In-place `same_path` spans keep every node's ordering attributes and internal parent
         // offsets identical; only the span root's parent outside the span can change.
         let r = span.new_start;
-        if nodes[r].parent() != old_nodes[r].parent() {
-            return false;
-        }
+        if nodes[r].parent() != old_nodes[r].parent() { return false; }
         cur = r + span.len;
     }
     for i in cur..n {
-        if !layer_order_node_same(&old_nodes[i], &nodes[i]) {
-            return false;
-        }
+        if !layer_order_node_same(&old_nodes[i], &nodes[i]) { return false; }
     }
     true
 }
@@ -680,11 +534,7 @@ pub fn layer_order_unchanged_slice(
         return false;
     }
     old_slice.iter().zip(new_slice).all(|(old, new)| {
-        if old.is_moved_stub() {
-            new.parent() == old.parent()
-        } else {
-            layer_order_node_same(old, new)
-        }
+        if old.is_moved_stub() { new.parent() == old.parent() } else { layer_order_node_same(old, new) }
     })
 }
 
@@ -697,29 +547,9 @@ pub fn layer_order_unchanged_slice(
     scene: &mut Scene,
     grows: &mut HashMap<NodeId, GrowTrack>,
     culled_scratch: &mut Vec<bool>,
-    mut landed: Option<&mut crate::runtime::motion::landed::Landed>,
+    landed: Option<&mut crate::runtime::motion::landed::Landed>,
 ) {
-    culled_scratch.clear();
-    culled_scratch.resize(old_nodes.len(), false);
-    for (i, n) in old_nodes.iter().enumerate() {
-        if virtual_culled.contains(n.path.as_str()) || n.parent().is_some_and(|p| culled_scratch[p]) {
-            culled_scratch[i] = true;
-            if let Some(l) = landed.as_mut() {
-                l.note_gone(n.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
-            }
-            scene.unmount(n.id);
-            grows.remove(&n.id);
-        }
-    }
-    for path in virtual_culled {
-        if let Some(id) = path_ids.get(path.as_str()) {
-            if let Some(l) = landed.as_mut() {
-                l.note_gone(path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
-            }
-            scene.unmount(*id);
-            grows.remove(id);
-        }
-    }
+    cold::retire_virtual_culled_cold(virtual_culled, old_nodes, path_ids, scene, grows, culled_scratch, landed);
 }
 
 /// Detects secure fields or redacted text transitioning from revealed to concealed so `apply`
@@ -735,24 +565,8 @@ pub fn layer_order_unchanged_slice(
         has_revealed || !old_nodes.iter().any(is_revealed_node),
         "apply: has_revealed flag missed a revealed secure node",
     );
-    let revealed: HashSet<_> = if has_revealed && kind != relayout::CommitKind::Relayout {
-        old_nodes.iter().filter(|n| is_revealed_node(n)).map(|n| n.id).collect()
-    } else {
-        HashSet::default()
-    };
-    if revealed.is_empty() {
-        return false;
-    }
-    concealed.resize(nodes.len(), false);
-    for (i, n) in nodes.iter().enumerate() {
-        let hidden_now = n.input.as_ref().is_some_and(|input| input.edit.is_hidden_multiline())
-            || (n.input.is_none() && n.text().is_some_and(|t| t.redacted && !t.cold.secure_revealed));
-        if hidden_now && revealed.contains(&n.id) {
-            concealed[i] = true;
-        }
-    }
-    mark_ancestors(nodes, concealed);
-    concealed.iter().any(|&hidden| hidden)
+    if !has_revealed || kind == relayout::CommitKind::Relayout { return false; }
+    cold::detect_concealing_cold(old_nodes, nodes, concealed)
 }
 
 /// Marks children that ride their parent's anchored vertical edge in a bottom/centre-anchored
@@ -768,39 +582,10 @@ pub fn layer_order_unchanged_slice(
     first: bool,
     rides_y: &mut Vec<bool>,
 ) {
-    let has_virtuals = !virtuals.is_empty();
-    if fit_ride != 0.0 && nodes.len() > 1 {
-        rides_y.resize(nodes.len(), false);
-        for idx in 1..nodes.len() {
-            let Some(p) = nodes[idx].parent() else { continue };
-            if (p == 0 || rides_y[p])
-                && nodes[p].growth.is_none()
-                && (!has_virtuals || !virtuals.contains_key(nodes[p].path.as_str()))
-                && nodes[idx].in_row() != RowLayout::Snaps
-                && nodes[idx].above.is_none()
-            {
-                rides_y[idx] = true;
-            }
-        }
-    }
-    if fit_ride != 0.0 || !anchor_unchanged {
-        for (idx, node) in nodes.iter().enumerate().skip(1) {
-            let id = node.id;
-            if scene.contains(id) {
-                let factor = if rides_y.get(idx).copied().unwrap_or(false) { fit_ride } else { 0.0 };
-                scene.set_ride_vertical(id, factor);
-            }
-        }
-    }
-    if !first
-        && fit_shift != 0.0
-        && let Some(root) = nodes.first()
-        && scene.contains(root.id)
-        && !matches!(scene.phase(root.id), Some(PresencePhase::Exiting { .. }))
-    {
-        scene.translate_root_y(root.id, fit_shift);
-    }
+    let fit = cold::FitRide { ride: fit_ride, shift: fit_shift, anchor_unchanged, first };
+    cold::sync_fit_ride_cold(nodes, virtuals, scene, fit, rides_y);
 }
+
 /// Like [`carry_versioned_shapes`] for a same-size in-place retained splice covering `start..end`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
@@ -814,24 +599,11 @@ pub fn carry_versioned_shapes_slice(
     scene: &mut Scene,
     paint: &mut crate::runtime::paint_state::PaintState,
 ) {
-    for &old_i in versioned_shape_nodes {
-        if old_i < start || old_i >= end {
-            continue;
-        }
-        let Some(old) = old_slice.get(old_i - start) else { continue };
-        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
-        let Some(&new_i) = node_index.get(&old.id) else { continue };
-        let new_sb = nodes[new_i].vis.shape_builder.as_ref();
-        if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
-            scene.store_mut().remove(old.id, P_SHAPE_MIX);
-        }
-        if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
-            let local = crate::runtime::hooks::paint::carry_painted_rev_epoch(paint, old.id, old.epoch, nodes[new_i].epoch);
-            if std::rc::Rc::strong_count(new_sb) == 1 {
-                new_sb.sync_carried_painted_rev(local);
-            }
-        }
-    }
+    if versioned_shape_nodes.is_empty() { return; }
+    cold::carry_versioned_shapes_cold(
+        versioned_shape_nodes, old_slice, Some((start, end)),
+        cold::ShapeCarryCtx { nodes, node_index, scene, paint },
+    );
 }
 
 /// Carry paint revisions and retire abandoned morphs on the old versioned shapes only.
@@ -843,150 +615,16 @@ pub fn carry_versioned_shapes_slice(
     scene: &mut Scene,
     paint: &mut crate::runtime::paint_state::PaintState,
 ) {
-    for &old_i in versioned_shape_nodes {
-        let Some(old) = old_nodes.get(old_i) else { continue };
-        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
-        // Exiting nodes still paint their link. Only a surviving node can drop it here.
-        let Some(&new_i) = node_index.get(&old.id) else { continue };
-        let new_sb = nodes[new_i].vis.shape_builder.as_ref();
-        if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
-            scene.store_mut().remove(old.id, P_SHAPE_MIX);
-        }
-        if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
-            let local = crate::runtime::hooks::paint::carry_painted_rev_epoch(paint, old.id, old.epoch, nodes[new_i].epoch);
-            if std::rc::Rc::strong_count(new_sb) == 1 {
-                new_sb.sync_carried_painted_rev(local);
-            }
-        }
-    }
+    if versioned_shape_nodes.is_empty() { return; }
+    cold::carry_versioned_shapes_cold(
+        versioned_shape_nodes, old_nodes, None,
+        cold::ShapeCarryCtx { nodes, node_index, scene, paint },
+    );
 }
 
 impl RuntimeCore {
     /// Updates `PaintState::layer_paint_order` (or clears it when no ordering feature is active),
     /// skipping the rebuild when `structurally_same` proved every input unchanged.
-    /// Snapshots the sorted `(node_idx, anchor_dep, boundary_dep, owner_dep)` tuples read by
-    /// `PaintState::update_layer_paint_order` for `above` and portal nodes when `prev_summary`
-    /// matches and at most `LAYER_ORDER_DEP_CAP` such nodes exist (with no exiting nodes).
-    fn snapshot_layer_order_deps(&mut self, present_len: usize) -> Option<(LayerOrderDeps, u8)> {
-        const NONE: u32 = u32::MAX;
-        let (overlays_len, backdrops_len, portals_len) = {
-            let summary = &self.commit.apply_scratch.prev_summary;
-            if !summary.matches(
-                self.tree.nodes_gen(),
-                present_len,
-                self.tree.nodes.len(),
-                self.tree.nodes.as_ptr() as usize,
-            ) {
-                return None;
-            }
-            (
-                summary.flags.above_overlays.len(),
-                summary.flags.above_backdrops.len(),
-                summary.flags.portal_roots.len(),
-            )
-        };
-        let mut indices = [0usize; LAYER_ORDER_DEP_CAP];
-        let mut len = 0usize;
-        let mut key_lookups = 0usize;
-        {
-            let f = &self.commit.apply_scratch.prev_summary.flags;
-            let (a, b, c) = (
-                f.above_overlays.as_slice(),
-                f.above_backdrops.as_slice(),
-                f.portal_roots.as_slice(),
-            );
-            let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
-            while ia < overlays_len || ib < backdrops_len || ic < portals_len {
-                let next = [a.get(ia).copied(), b.get(ib).copied(), c.get(ic).copied()]
-                    .into_iter()
-                    .flatten()
-                    .min()?;
-                if a.get(ia) == Some(&next) {
-                    ia += 1;
-                }
-                if b.get(ib) == Some(&next) {
-                    ib += 1;
-                }
-                if c.get(ic) == Some(&next) {
-                    ic += 1;
-                }
-                if len >= LAYER_ORDER_DEP_CAP {
-                    return None;
-                }
-                indices[len] = next;
-                if self.tree.nodes[next]
-                    .above
-                    .as_ref()
-                    .is_some_and(|anc| anc.scope_key().is_some() || anc.rect.is_some())
-                {
-                    key_lookups += 1;
-                }
-                len += 1;
-            }
-        }
-        if key_lookups > crate::runtime::key_index::SCAN_READS {
-            self.tree.prepare_key_index(self.commit.commit_gen(), key_lookups);
-        }
-        let key_index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
-        let mut deps = [[0u32; 4]; LAYER_ORDER_DEP_CAP];
-        for (slot, &i) in indices[..len].iter().enumerate() {
-            let node = &self.tree.nodes[i];
-            let anchor_dep = node
-                .above
-                .as_ref()
-                .and_then(|anc| {
-                    crate::runtime::anchor::scope_index_live_in(
-                        &self.tree.nodes,
-                        key_index,
-                        i,
-                        anc,
-                        |_| false,
-                    )
-                })
-                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
-            let boundary_dep = node
-                .above
-                .as_ref()
-                .filter(|anc| anc.rect.is_some())
-                .and_then(|_| {
-                    crate::runtime::anchor::boundary_index_live(
-                        &self.tree.nodes,
-                        key_index,
-                        i,
-                        |_| false,
-                    )
-                })
-                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
-            let owner_dep = node
-                .portal_owner_path()
-                .and_then(|owner| {
-                    self.tree
-                        .index_of_path(owner)
-                        .filter(|&j| j != i && !self.tree.is_descendant(j, i))
-                })
-                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
-            deps[slot] = [
-                u32::try_from(i).ok().filter(|&v| v != NONE)?,
-                anchor_dep.unwrap_or(NONE),
-                boundary_dep.unwrap_or(NONE),
-                owner_dep.unwrap_or(NONE),
-            ];
-        }
-        #[cfg(debug_assertions)]
-        {
-            let expected = self.tree.nodes[..present_len]
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.above.is_some() || n.portal_meta().is_some())
-                .map(|(i, _)| i);
-            debug_assert!(
-                indices[..len].iter().copied().eq(expected),
-                "sparse layer-order above/portal list diverged from present nodes",
-            );
-        }
-        Some((deps, len as u8))
-    }
-
     #[doc(hidden)] pub fn sync_layer_paint_order(&mut self, present_len: usize, landed: bool, structurally_same: bool) {
         let need = self.tree.nodes.len() > present_len
             || !self.motion.flying.is_empty()
@@ -1011,33 +649,26 @@ impl RuntimeCore {
                 && cur_flags == prev_guard.flags
                 && self.paint.layer_order_gen() == prev_guard.order_gen
                 && (!has_deps || {
-                    let snap = self.snapshot_layer_order_deps(present_len);
+                    let snap = self.snapshot_layer_order_deps_cold(present_len);
                     let matched = snap.is_some_and(|(d, l)| {
-                        l == prev_guard.deps_len
-                            && d[..usize::from(l)] == prev_guard.deps[..usize::from(l)]
+                        l == prev_guard.deps_len && d[..usize::from(l)] == prev_guard.deps[..usize::from(l)]
                     });
                     dep_snap = Some(snap);
                     matched
                 });
-            if !can_keep {
-                self.update_layer_paint_order();
-            }
+            if !can_keep { self.update_layer_paint_order(); }
             let (clean, deps, deps_len) = if !base_clean {
                 (false, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0)
             } else if !has_deps {
                 (true, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0)
             } else {
-                match dep_snap.unwrap_or_else(|| self.snapshot_layer_order_deps(present_len)) {
+                match dep_snap.unwrap_or_else(|| self.snapshot_layer_order_deps_cold(present_len)) {
                     Some((d, l)) => (true, d, l),
                     None => (false, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0),
                 }
             };
             self.commit.apply_scratch.layer_order_guard = LayerOrderGuard {
-                order_gen: self.paint.layer_order_gen(),
-                flags: cur_flags,
-                clean,
-                deps_len,
-                deps,
+                order_gen: self.paint.layer_order_gen(), flags: cur_flags, clean, deps_len, deps,
             };
         } else {
             self.paint.clear_layer_paint_order();
