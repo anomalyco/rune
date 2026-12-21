@@ -10,19 +10,23 @@
 #![forbid(unsafe_code)]
 
 use rune_paint::shader_consts::{GROW_RECT_PAD, GROW_RECT_SOFT};
-use rune_paint::{Instance, Kind, MAX_SPATIAL_NODES, SpatialNode, unpack_kind_spatial};
+use rune_paint::{Instance, Kind, MAX_SPATIAL_NODES, unpack_kind_spatial};
 use rune_runtime::runtime::RuntimeCore;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use rune_runtime::runtime::paint::damage_emit::{
-    DamageHintsStamp, FrameDamageHints, HintRects, next_generation, push_world,
+    DamageHintsStamp, FrameDamageHints, HintRects, next_generation, push_world, vp_to_size,
 };
 use rune_runtime::runtime::paint::damage_emit::{
-    EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS, bg_safe_set, exact_int_clip,
-    try_chunk_world_rect, union_local_bounds, union_local_bounds_exact, vp_to_size,
+    EMPTY_LOCAL_BOUNDS, UNBOUNDED_LOCAL_BOUNDS, union_local_bounds, union_local_bounds_exact,
 };
-use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialEntry, SpatialTree};
+use rune_runtime::runtime::paint::spatial::{DrawChunk, PrevDrawChunk, SpatialTree};
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use super::PaintKeep;
+
+// `#[path]` keeps resolution beside `keep/` from both `keep.rs` and `keep/stub.rs`.
+#[path = "chunks/bg_safe.rs"]
+mod bg_safe;
+use bg_safe::{ChunkIdSet, PrevChunkIndex, compute_scroll_bg_safe_mask, find_prev_by_start};
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
@@ -86,7 +90,6 @@ const ORD_K: u64 = 0x9e37_79b9_7f4a_7c15;
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const LOCAL_COORD_LIMIT: f32 = 1.0e8;
 const GLYPH_CLIP_LIMIT: f32 = LOCAL_COORD_LIMIT - 16.0;
-const MAX_BG_INSPECT_INSTANCES: usize = 1024;
 
 /// Deferred `f32` local-bounds accumulator with a single `floor`/`ceil` per chunk at finalize.
 struct LocalBoundsAcc { min_x: f32, min_y: f32, max_x: f32, max_y: f32, unbounded: bool }
@@ -188,10 +191,6 @@ const fn chunk_id_for(owner_node_id: u64, kind: u8, ordinal: u32) -> u64 {
     sp.draw_chunks.clear(); prev.clear(); next_prev.clear();
     (sp.draw_chunks_stamp, sp.has_layer_effects_in_chunks, sp.prev_draw_chunks, sp.prev_draw_chunks_scratch) = ((0, 0, 0, 0), has_layer, prev, next_prev);
 }
-#[inline] fn find_prev_revision(prev: &[PrevDrawChunk], ci: usize, chunk_id: u64, sid: u16, len: usize, digest: [u64; 2]) -> Option<u64> {
-    let matches = |p: &&PrevDrawChunk| p.chunk_id == chunk_id && p.spatial_id == sid && p.len == len && p.digest == digest;
-    prev.get(ci).filter(matches).or_else(|| prev.iter().find(matches)).map(|p| p.revision)
-}
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[inline] fn active_clean_spans<'a>(sp: &SpatialTree, keep: Option<&'a PaintKeep>, prev_stamp: (u64, u64, u64, usize)) -> &'a [(u32, u32, u32)] {
     if prev_stamp == (0, 0, 0, 0) || sp.retry_count != 0 { return &[]; }
@@ -208,7 +207,7 @@ const fn chunk_id_for(owner_node_id: u64, kind: u8, ordinal: u32) -> u64 {
     if sd > start { return None; }
     let (src, avail) = (ss + (start - sd), sl - (start - sd));
     if src == usize::MAX { return None; }
-    let p = prev.get(ci).filter(|p| p.start == src).or_else(|| prev.iter().find(|p| p.start == src))?;
+    let p = prev.get(ci).filter(|p| p.start == src).or_else(|| find_prev_by_start(prev, src))?;
     if p.len == 0 || p.len == usize::MAX || p.len > avail || p.spatial_id != sid || p.len > instances.len() - start { return None; }
     if start + p.len < instances.len() && unpack_kind_spatial(instances[start + p.len].params[1]).1 == sid { return None; }
     Some(p)
@@ -226,6 +225,7 @@ fn rebuild_spatial_draw_chunks_inner(
     next_prev.clear();
     sp.draw_chunks.clear();
     let mut ordinals = [0u32; MAX_SPATIAL_NODES];
+    let (mut used_ids, mut prev_index) = (ChunkIdSet::new(), PrevChunkIndex::new());
     let (mut span_cursor, mut start) = (0usize, 0usize);
 
     while start < instances.len() {
@@ -238,10 +238,7 @@ fn rebuild_spatial_draw_chunks_inner(
         let (owner_node_id, kind) = if sid == 0 { (0u64, 0u8) } else { let e = &sp.entries[sid_idx]; (e.node_id.0, e.kind as u8) };
         let ord = ordinals[sid_idx];
         ordinals[sid_idx] = ord.saturating_add(1);
-        let mut chunk_id = chunk_id_for(owner_node_id, kind, ord);
-        while sp.draw_chunks.iter().any(|c| c.chunk_id == chunk_id) {
-            chunk_id = chunk_id.wrapping_add(1).max(1);
-        }
+        let chunk_id = used_ids.claim(chunk_id_for(owner_node_id, kind, ord));
 
         let ci = sp.draw_chunks.len();
         let (end, local_bounds, digest, matched_rev) = if !clean_spans.is_empty()
@@ -252,7 +249,7 @@ fn rebuild_spatial_draw_chunks_inner(
             if let Some(prev_insts) = prev_keep_insts {
                 debug_assert_eq!(bytemuck::cast_slice::<Instance, u8>(&instances[start..next]), bytemuck::cast_slice::<Instance, u8>(&prev_insts[p.start..p.start + p.len]), "spatial draw chunk verbatim-copy span diverged at dst={start} src={} len={}", p.start, p.len);
             }
-            let rev = if p.chunk_id == chunk_id { Some(p.revision) } else { find_prev_revision(&prev, ci, chunk_id, sid, p.len, p.digest) };
+            let rev = if p.chunk_id == chunk_id { Some(p.revision) } else { prev_index.find_revision(&prev, ci, chunk_id, sid, p.len, p.digest) };
             (next, p.local_bounds, p.digest, rev)
         } else {
             let (mut bounds, mut hasher, mut end, mut cur_kind) = (LocalBoundsAcc::new(), ChunkHasher::new(), start, first_kind);
@@ -268,7 +265,7 @@ fn rebuild_spatial_draw_chunks_inner(
             }
             let len = end - start;
             let digest = hasher.finish(len);
-            (end, bounds.finish(), digest, find_prev_revision(&prev, ci, chunk_id, sid, len, digest))
+            (end, bounds.finish(), digest, prev_index.find_revision(&prev, ci, chunk_id, sid, len, digest))
         };
 
         let len = end - start;
@@ -339,12 +336,12 @@ fn accumulate_inst_local_bounds(acc: &mut [i32; 4], inst: &Instance) {
         *acc = UNBOUNDED_LOCAL_BOUNDS;
         return;
     }
-    if is_flat_rect_base(inst) && inst.rect.iter().all(|v| v.fract() == 0.0) {
+    if is_flat_rect_base(inst) && inst.rect.iter().all(|&v| v.trunc() == v) {
         let [rx, ry, rw, rh] = inst.rect;
         let clip_exact = inst
             .clip
             .iter()
-            .all(|v| v.abs() >= OPEN_EDGE || (v.is_finite() && v.fract() == 0.0));
+            .all(|&v| v.abs() >= OPEN_EDGE || (v.is_finite() && v.trunc() == v));
         if clip_exact {
             union_local_bounds_exact(acc, rx, ry, rx + rw, ry + rh, inst.clip);
         } else {
@@ -355,121 +352,6 @@ fn accumulate_inst_local_bounds(acc: &mut [i32; 4], inst: &Instance) {
     if let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() {
         union_local_bounds(acc, x0, y0, x1, y1, inst.clip);
     }
-}
-
-#[inline]
-fn is_uniform_cover_rect(inst: &Instance, target: [f32; 4]) -> bool {
-    if !is_flat_rect_base(inst)
-        || !inst.fill.iter().all(|v| v.is_finite())
-        || inst.clip.iter().any(|v| v.is_nan())
-    {
-        return false;
-    }
-    let edge_ok = |lo: f32, hi: f32, t0: f32, t1: f32| {
-        let lo_ok = if lo <= -OPEN_EDGE {
-            true
-        } else if lo.fract() == 0.0 {
-            lo <= t0
-        } else {
-            lo + 1.0 <= t0
-        };
-        let hi_ok = if hi >= OPEN_EDGE {
-            true
-        } else if hi.fract() == 0.0 {
-            hi >= t1
-        } else {
-            hi - 1.0 >= t1
-        };
-        lo_ok && hi_ok
-    };
-    let [rx, ry, rw, rh] = inst.rect;
-    edge_ok(rx, rx + rw, target[0], target[2])
-        && edge_ok(ry, ry + rh, target[1], target[3])
-        && edge_ok(inst.clip[0], inst.clip[2], target[0], target[2])
-        && edge_ok(inst.clip[1], inst.clip[3], target[1], target[3])
-}
-
-#[inline]
-fn is_disjoint_i32(b: [i32; 4], t: [i32; 4]) -> bool {
-    b != UNBOUNDED_LOCAL_BOUNDS
-        && (b[2] <= b[0] || b[3] <= b[1] || b[2] <= t[0] || b[0] >= t[2] || b[3] <= t[1] || b[1] >= t[3])
-}
-
-fn compute_scroll_bg_safe_mask(
-    instances: &[Instance],
-    chunks: &[DrawChunk],
-    entries: &[SpatialEntry],
-    nodes: &[SpatialNode],
-    vp: [f32; 4],
-) -> [u64; 4] {
-    let mut mask = [0u64; 4];
-    let Some(size) = vp_to_size(vp) else {
-        return mask;
-    };
-    let len = entries.len().min(nodes.len()).min(MAX_SPATIAL_NODES);
-    for sid in 1..len {
-        if !entries[sid].is_scroll() || entries[sid].parent != 0 {
-            continue;
-        }
-        let Some(clip_u) = exact_int_clip(nodes[sid].clip, size) else {
-            continue;
-        };
-        let target = [clip_u[0] as f32, clip_u[1] as f32, clip_u[2] as f32, clip_u[3] as f32];
-        let target_i = [clip_u[0] as i32, clip_u[1] as i32, clip_u[2] as i32, clip_u[3] as i32];
-        let sid_u16 = sid as u16;
-        let (mut safe, mut inspected) = (true, 0usize);
-        for ch in chunks {
-            let is_own = ch.spatial_id == sid_u16
-                || entries
-                    .get(usize::from(ch.spatial_id))
-                    .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16);
-            if is_own {
-                break;
-            }
-            if ch.spatial_id != 0 {
-                let overlaps = nodes
-                    .get(usize::from(ch.spatial_id))
-                    .and_then(|n| try_chunk_world_rect(ch.local_bounds, n, size))
-                    .is_none_or(|opt| {
-                        opt.is_some_and(|b| {
-                            b[0] < clip_u[2] && clip_u[0] < b[2] && b[1] < clip_u[3] && clip_u[1] < b[3]
-                        })
-                    });
-                if overlaps {
-                    safe = false;
-                }
-                continue;
-            }
-            if is_disjoint_i32(ch.local_bounds, target_i) {
-                continue;
-            }
-            for inst in &instances[ch.range.clone()] {
-                inspected += 1;
-                if inspected > MAX_BG_INSPECT_INSTANCES {
-                    safe = false;
-                    break;
-                }
-                if is_uniform_cover_rect(inst, target) {
-                    if inst.fill[3] >= 1.0 {
-                        safe = true;
-                    }
-                } else {
-                    let mut b = EMPTY_LOCAL_BOUNDS;
-                    accumulate_inst_local_bounds(&mut b, inst);
-                    if !is_disjoint_i32(b, target_i) {
-                        safe = false;
-                    }
-                }
-            }
-            if inspected > MAX_BG_INSPECT_INSTANCES {
-                break;
-            }
-        }
-        if safe {
-            bg_safe_set(&mut mask, sid);
-        }
-    }
-    mask
 }
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
