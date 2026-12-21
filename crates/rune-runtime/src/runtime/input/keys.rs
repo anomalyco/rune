@@ -124,7 +124,7 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
+        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && ev.key == crate::Key::Tab && focus::navigates(ev) {
             self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
         }
         // With no focused element, app-owned navigation (e.g. a toolbar)

@@ -537,12 +537,14 @@ impl RuntimeCore {
                 _ => None,
             };
             if let Some(delta) = delta {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 step(app.states(), delta, tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
             if matches!(ev.key, Key::Home | Key::End) {
                 let Some(f) = self.tree.node(i).focus.step_limit.clone() else { return Ignored };
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 f(app.states(), ev.key == Key::End, tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -609,6 +611,7 @@ impl RuntimeCore {
         } else if self.tree.node(i).role() == "combobox" && self.tree.node(i).input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return Local; }
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
             if !self.node_press_disabled(i)
                 && let Some(f) = self.tree.node(i).handlers.on_press.clone()
             {

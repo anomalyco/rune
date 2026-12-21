@@ -401,7 +401,7 @@ impl Popover {
     /// struct App { open: bool }
     /// let _popover = Popover::new("share").on_close_tx(|s: &mut App, tx: &mut Tx| {
     ///     s.open = false;
-    ///     tx.focus("after", true);
+    ///     tx.focus("after", tx.by_keys());
     /// });
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {

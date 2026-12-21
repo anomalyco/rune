@@ -886,3 +886,80 @@ fn tab_order_roving_focus_group_walks_ancestors_once_per_member() {
     assert_eq!(keys(&rt, &order_neg), vec!["before", "neg-item", "after"]);
     assert!(walks_neg <= N + 16, "expected linear ancestor walks with focused tab_index(-1), got {walks_neg}");
 }
+#[test]
+fn non_tab_nav_key_focus_ring_requires_movement_or_control_action() {
+    #[derive(Default)]
+    struct App { consumed: usize, open: bool, value: i32 }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col().key("root").size(300.0, 300.0)
+            .child(button("consume").on_key(|s: &mut App, ev, _| {
+                if ev.key == Key::Down { s.consumed += 1; true } else { false }
+            }))
+            .child(button("move-true").on_key(|_: &mut App, ev, tx| {
+                if ev.key == Key::Down { tx.focus("other", true); true } else { false }
+            }))
+            .child(button("move-keys").on_key(|_: &mut App, ev, tx| {
+                if ev.key == Key::Down { tx.focus("other", tx.by_keys()); true } else { false }
+            }))
+            .child(button("other"))
+            .child(col().role("radiogroup").focus_group()
+                .child(button("r0").role("radio")).child(button("r1").role("radio")))
+            .child(button("combo").role("combobox").on_press(|s: &mut App| s.open = true))
+            .child(button("slider").role("slider")
+                .on_step(|s: &mut App, d, _| s.value += d)
+                .on_step_limit(|s: &mut App, end, _| s.value = if end { 10 } else { 0 }));
+        if s.open {
+            root = root.child(col().key("popup").absolute(120.0, 0.0).focus_return("combo")
+                .modal(true, |s: &mut App| s.open = false)
+                .child(col().role("listbox").focus_group()
+                    .child(button("opt0").role("option").focus_highlight(crate::Color::WHITE))
+                    .child(button("opt1").role("option").focus_highlight(crate::Color::WHITE))));
+        }
+        root
+    }
+    let click = |rt: &mut Runtime<App>, k: &str| {
+        let (x, y) = rt.find(k).unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click(&mut rt, "consume");
+    press(&mut rt, Key::Down);
+    assert_eq!((rt.state.consumed, focused(&rt).as_str(), ring(&rt)), (1, "consume", false));
+
+    click(&mut rt, "move-true");
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("other", true));
+
+    click(&mut rt, "move-keys");
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("other", true));
+
+    click(&mut rt, "r0");
+    press(&mut rt, Key::Right);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("r1", true));
+
+    click(&mut rt, "consume");
+    press(&mut rt, Key::Tab);
+    assert!(ring(&rt));
+
+    click(&mut rt, "combo");
+    assert!((rt.state.open, focused(&rt).as_str(), ring(&rt)) == (true, "opt0", false));
+    press(&mut rt, Key::Down);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("opt0", true));
+    rt.pointer_down(290.0, 290.0); rt.pointer_up(290.0, 290.0); rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (false, "combo", false));
+
+    press(&mut rt, Key::Down);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (true, "opt0", true));
+    rt.pointer_down(290.0, 290.0); rt.pointer_up(290.0, 290.0); rt.frame(0.0);
+
+    click(&mut rt, "slider");
+    press(&mut rt, Key::Right);
+    assert_eq!((rt.state.value, ring(&rt)), (1, true));
+    click(&mut rt, "slider");
+    press(&mut rt, Key::End);
+    assert_eq!((rt.state.value, ring(&rt)), (10, true));
+}

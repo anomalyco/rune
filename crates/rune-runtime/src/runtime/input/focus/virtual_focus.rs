@@ -627,6 +627,7 @@ impl RuntimeCore {
                 _ => None,
             };
             if let Some(delta) = delta {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 step(app.states(), delta, tx);
                 if node_local {
                     tx.local_only = true;
@@ -637,6 +638,7 @@ impl RuntimeCore {
                 let Some(f) = vf.step_limit.clone() else {
                     return Ignored;
                 };
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 f(app.states(), ev.key == Key::End, tx);
                 if node_local {
                     tx.local_only = true;
@@ -696,6 +698,7 @@ impl RuntimeCore {
                 tx.local_only = true;
                 return Local;
             }
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
             if !press_disabled && let Some(f) = vf.on_press.clone() {
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if node_local {
