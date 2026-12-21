@@ -1,6 +1,7 @@
 use std::borrow::Cow;
+use std::rc::Rc;
 
-use crate::text::{BareIcon, CaseSource, PillChip, Replace};
+use crate::text::{BareIcon, CaseSource, ColorSpan, PillChip, Replace};
 use crate::{Color, TextCase};
 
 use super::*;
@@ -186,4 +187,163 @@ fn apply_case_ring_split_reuses_and_spills_inline_bounds() {
         expected.push((a, b, None, false, true));
     }
     assert_eq!(got, expected);
+}
+
+#[test]
+fn apply_case_preserves_shared_spans_when_rings_do_not_split() {
+    let (w, b) = (Color::WHITE, Color::BLACK);
+
+    // Aligned, spanning, boundary zero-width, boundary inverted, and disjoint rings keep ColorShared zero-copy.
+    let mut color_spec = TextSpec::new(TextStr::from("a".repeat(20)));
+    let shared_colors = SharedSpans::from_color_shared(Rc::from([
+        ColorSpan::new(0, 4, w),
+        ColorSpan::new(4, 10, b),
+    ]));
+    color_spec.spans = shared_colors.clone();
+    color_spec.cold.rings = vec![
+        (0, 4, w, 1.0),
+        (0, 10, w, 1.0),
+        (4, 4, w, 1.0),
+        (10, 4, w, 1.0),
+        (12, 18, w, 1.0),
+    ];
+    color_spec.apply_case();
+    assert!(color_spec.spans.is_color_shared());
+    assert!(color_spec.spans.ptr_eq(&shared_colors));
+
+    // Aligned rings combined with case projection also keep ColorShared compact.
+    let mut cased = TextSpec::new(TextStr::from("abcdefghij"));
+    cased.spans = shared_colors.clone();
+    cased.cold.rings = vec![(0, 4, w, 1.0), (4, 10, w, 1.0)];
+    cased.set_case(Some(TextCase::Uppercase));
+    cased.apply_case();
+    assert!(cased.spans.is_color_shared());
+    assert_eq!(cased.content_str(), "ABCDEFGHIJ");
+    let cased_ranges: Vec<(u32, u32)> = cased.spans.as_color_spans().unwrap().iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(cased_ranges, vec![(0, 4), (4, 10)]);
+
+    // Shared Rc<[Span]> stays zero-copy when no ring strictly splits a span.
+    let mut full_spec = TextSpec::new(TextStr::from("a".repeat(10)));
+    let shared_full = SharedSpans::from_shared(Rc::from([Span::new(0, 5).bold(), Span::new(5, 10).italic()]));
+    full_spec.spans = shared_full.clone();
+    full_spec.cold.rings = vec![(0, 5, w, 1.0), (5, 10, w, 1.0), (5, 5, w, 1.0)];
+    full_spec.apply_case();
+    assert!(full_spec.spans.ptr_eq(&shared_full));
+
+    // Empty spans with rings stay empty.
+    let mut empty = TextSpec::new(TextStr::from("a".repeat(10)));
+    empty.cold.rings = vec![(2, 6, w, 1.0)];
+    empty.apply_case();
+    assert!(empty.spans.is_empty());
+}
+
+#[test]
+fn apply_case_splits_color_shared_and_preserves_span_fields() {
+    let (w, b) = (Color::WHITE, Color::BLACK);
+
+    // Strictly splitting only the middle ColorSpan materializes exact sub-spans with colors intact.
+    let mut spec = TextSpec::new(TextStr::from("a".repeat(15)));
+    spec.spans = SharedSpans::from_color_shared(Rc::from([
+        ColorSpan::new(0, 3, w),
+        ColorSpan::new(3, 12, b),
+        ColorSpan::new(12, 15, w),
+    ]));
+    spec.cold.rings = vec![(6, 9, w, 1.0)];
+    spec.apply_case();
+    assert!(!spec.spans.is_color_shared());
+    let got: Vec<(u32, u32, Option<Color>)> = spec.spans.iter().map(|s| (s.start, s.end, s.color)).collect();
+    assert_eq!(
+        got,
+        vec![
+            (0, 3, Some(w)),
+            (3, 6, Some(b)),
+            (6, 9, Some(b)),
+            (9, 12, Some(b)),
+            (12, 15, Some(w)),
+        ]
+    );
+
+    // All styling fields are cloned onto every split sub-segment.
+    let styled = Span {
+        start: 0,
+        end: 12,
+        weight: Some(700.0),
+        mono: true,
+        size: Some(15.0),
+        color: Some(w),
+        bg: Some(b),
+        bg_pad: 2.5,
+        underline: Some(w),
+        italic: true,
+    };
+    let mut one = TextSpec::new(TextStr::from("a".repeat(12)));
+    one.spans = SharedSpans::from_vec(vec![styled.clone()]);
+    one.cold.rings = vec![(8, 10, w, 1.0), (2, 5, w, 1.0), (5, 8, w, 1.0)];
+    one.apply_case();
+    let expected: Vec<Span> = [(0, 2), (2, 5), (5, 8), (8, 10), (10, 12)]
+        .into_iter()
+        .map(|(start, end)| Span { start, end, ..styled.clone() })
+        .collect();
+    assert_eq!(one.spans.as_slice(), expected.as_slice());
+}
+
+#[test]
+fn apply_case_ring_split_handles_unsorted_overlapping_and_degenerate_ranges() {
+    let c = Color::WHITE;
+
+    // Zig-zag unsorted/overlapping spans + duplicate, zero-width, and inverted rings.
+    let mut spec = TextSpec::new(TextStr::from("a".repeat(30)));
+    spec.spans = SharedSpans::from_vec(vec![
+        Span::new(10, 20).bold(),
+        Span::new(0, 15).italic(),
+        Span::new(5, 12).mono(),
+        Span::new(20, 30),
+        Span::new(2, 4).bold(),
+    ]);
+    spec.cold.rings = vec![
+        (3, 7, c, 1.0),
+        (7, 3, c, 1.0),
+        (14, 18, c, 1.0),
+        (14, 18, c, 1.0),
+        (14, 14, c, 1.0),
+    ];
+    spec.apply_case();
+    let got: Vec<(u32, u32, Option<f32>, bool, bool)> = spec
+        .spans
+        .iter()
+        .map(|s| (s.start, s.end, s.weight, s.italic, s.mono))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (10, 14, Some(600.0), false, false),
+            (14, 18, Some(600.0), false, false),
+            (18, 20, Some(600.0), false, false),
+            (0, 3, None, true, false),
+            (3, 7, None, true, false),
+            (7, 14, None, true, false),
+            (14, 15, None, true, false),
+            (5, 7, None, false, true),
+            (7, 12, None, false, true),
+            (20, 30, None, false, false),
+            (2, 3, Some(600.0), false, false),
+            (3, 4, Some(600.0), false, false),
+        ]
+    );
+
+    // Zero-width and inverted rings inside a span still split at their endpoints (matching legacy bounds).
+    let mut inv_ring = TextSpec::new(TextStr::from("a".repeat(10)));
+    inv_ring.spans = SharedSpans::from_vec(vec![Span::new(0, 10).bold()]);
+    inv_ring.cold.rings = vec![(7, 3, c, 1.0), (5, 5, c, 1.0)];
+    inv_ring.apply_case();
+    let inv_ranges: Vec<(u32, u32)> = inv_ring.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(inv_ranges, vec![(0, 3), (3, 5), (5, 7), (7, 10)]);
+
+    // Zero-width spans drop and inverted spans normalize to (end, start) when rings are present.
+    let mut degen = TextSpec::new(TextStr::from("a".repeat(10)));
+    degen.spans = SharedSpans::from_vec(vec![Span::new(4, 4).bold(), Span::new(8, 2).italic()]);
+    degen.cold.rings = vec![(4, 6, c, 1.0)];
+    degen.apply_case();
+    let degen_got: Vec<(u32, u32, bool)> = degen.spans.iter().map(|s| (s.start, s.end, s.italic)).collect();
+    assert_eq!(degen_got, vec![(2, 8, true)]);
 }

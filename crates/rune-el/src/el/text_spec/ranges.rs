@@ -156,6 +156,59 @@ fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
     replacements.clear();
 }
 
+/// First index in strictly increasing `cuts` with `cuts[idx] > start` (cursor while sorted, else binary search).
+fn first_cut_after(cuts: &[u32], start: u32, prev: &mut u32, cursor: &mut usize, sorted: &mut bool) -> usize {
+    if *sorted && start >= *prev {
+        let mut lo = *cursor;
+        while lo < cuts.len() && cuts[lo] <= start { lo += 1; }
+        (*prev, *cursor) = (start, lo);
+        return lo;
+    }
+    *sorted = false;
+    cuts.partition_point(|&p| p <= start)
+}
+
+/// Splits `spans` at ring endpoints (and drops/normalizes empty/inverted spans to match) while
+/// leaving `spans` untouched so `ColorShared` and shared slices stay zero-copy when no cut splits a span.
+fn split_spans_at_rings(spans: &mut SharedSpans, rings: &[(u32, u32, crate::Color, f32)]) {
+    if spans.is_empty() || rings.is_empty() { return; }
+    let mut buf: SmallVec<u32, 16> = SmallVec::with_capacity(rings.len().saturating_mul(2));
+    for &(a, b, _, _) in rings { buf.push(a); buf.push(b); }
+    let slice = buf.as_mut_slice();
+    rune_core::sort::sort_u32(slice);
+    let mut write = 1usize;
+    for read in 1..slice.len() {
+        let p = slice[read];
+        if p != slice[write - 1] { slice[write] = p; write += 1; }
+    }
+    let cuts = &slice[..write];
+    let (full, colors) = match spans.as_color_spans() {
+        Some(c) => (&[][..], c),
+        None => (spans.as_slice(), &[][..]),
+    };
+    let (mut prev, mut cursor, mut sorted) = (0u32, 0usize, true);
+    if !full.iter().map(|s| (s.start, s.end)).chain(colors.iter().map(|s| (s.start, s.end))).any(|(s, e)| {
+        s >= e || cuts.get(first_cut_after(cuts, s, &mut prev, &mut cursor, &mut sorted)).is_some_and(|&p| p < e)
+    }) { return; }
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    (prev, cursor, sorted) = (0, 0, true);
+    for span in spans.iter_spans() {
+        let (start, end, mut base) = (span.start, span.end, span.into_owned());
+        if start >= end {
+            if start > end { (base.start, base.end) = (end, start); out.push(base); }
+            continue;
+        }
+        let mut cur = start;
+        for &p in &cuts[first_cut_after(cuts, start, &mut prev, &mut cursor, &mut sorted)..] {
+            if p >= end { break; }
+            out.push(Span { start: cur, end: p, ..base.clone() });
+            cur = p;
+        }
+        base.start = cur; out.push(base);
+    }
+    *spans = SharedSpans::from_vec(out);
+}
+
 impl Drop for TextSpec {
     fn drop(&mut self) {
         if self.redacted {
@@ -676,30 +729,7 @@ impl TextSpec {
         }
         // Ring boundaries need distinct brushes even when the surrounding styles match.
         // Do this once before shaping, not once per glyph run at paint time.
-        if !self.cold.rings.is_empty() {
-            if self.spans.is_color_shared() {
-                let _ = self.spans.as_mut_slice();
-            }
-            let mut spans = Vec::new();
-            let mut bounds: SmallVec<u32, 8> = SmallVec::new();
-            for span in &self.spans {
-                bounds.clear();
-                bounds.push(span.start);
-                bounds.push(span.end);
-                for &(a, b, _, _) in &self.cold.rings {
-                    bounds.extend([a, b].into_iter().filter(|&p| span.start < p && p < span.end));
-                }
-                rune_core::sort::sort_u32(bounds.as_mut_slice());
-                let mut prev = None;
-                bounds.retain(|&p| {
-                    let keep = prev != Some(p);
-                    prev = Some(p);
-                    keep
-                });
-                spans.extend(bounds.windows(2).map(|w| Span { start: w[0], end: w[1], ..span.clone() }));
-            }
-            self.spans = SharedSpans::from_vec(spans);
-        }
+        if !self.spans.is_empty() && !self.cold.rings.is_empty() { split_spans_at_rings(&mut self.spans, &self.cold.rings); }
         if !self.has_display_projection() {
             return;
         }
