@@ -273,6 +273,10 @@ fn metrics_stamp_returns_none_when_called_reentrantly() {
 fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
     use super::super::{lend, metrics_invalidation_epoch, metrics_scope_stamp, metrics_stamp};
 
+    if !crate::fonts::system_fonts::system_fonts_enabled() {
+        return;
+    }
+
     const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
     let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
@@ -360,4 +364,61 @@ fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
             assert_eq!(metrics_invalidation_epoch(), None);
         });
     });
+}
+
+#[test]
+fn cjk_fallback_reorder_advances_invalidation_epoch_while_tail_append_does_not() {
+    use std::path::PathBuf;
+
+    use super::super::{lend, metrics_invalidation_epoch};
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    let yahei = || FontBlob::from_vec(make_test_font("Microsoft YaHei Mock", &['中', '文'], false));
+    let tail = || FontBlob::from_vec(make_test_font("Generic Tail CJK Mock", &['字', '体'], false));
+    let jp = || FontBlob::from_vec(make_test_font("Noto Sans JP Mock", &['あ', 'い'], false));
+
+    // 1. Shared non-isolated windows: first-time registration and pure tail append keep
+    // `metrics_invalidation_epoch` flat; prepending a higher-priority Japanese font advances both.
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut w1 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let mut w2 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let e0_w1 = lend(&mut w1, metrics_invalidation_epoch).expect("w1 epoch");
+    let e0_w2 = lend(&mut w2, metrics_invalidation_epoch).expect("w2 epoch");
+
+    assert!(w1.register_cjk_entries(vec![(PathBuf::from("cjk-inv-yahei.ttf"), yahei())]));
+    assert_eq!(lend(&mut w1, metrics_invalidation_epoch), Some(e0_w1));
+    assert_eq!(lend(&mut w2, metrics_invalidation_epoch), Some(e0_w2));
+
+    assert!(w1.register_cjk_entries(vec![(PathBuf::from("cjk-inv-tail.ttf"), tail())]));
+    assert_eq!(lend(&mut w1, metrics_invalidation_epoch), Some(e0_w1));
+    assert_eq!(lend(&mut w2, metrics_invalidation_epoch), Some(e0_w2));
+
+    assert!(w1.register_cjk_entries(vec![(PathBuf::from("cjk-inv-jp.ttf"), jp())]));
+    assert_ne!(
+        lend(&mut w1, metrics_invalidation_epoch),
+        Some(e0_w1),
+        "reordering an existing CJK fallback list must advance metrics_invalidation_epoch on w1",
+    );
+    assert_ne!(
+        lend(&mut w2, metrics_invalidation_epoch),
+        Some(e0_w2),
+        "reordering an existing CJK fallback list must advance metrics_invalidation_epoch on sibling w2",
+    );
+
+    // 2. Isolated TextSystem: same prefix-preservation rule via local `invalidation_epoch`.
+    let mut iso = crate::TextSystem::with_config(
+        crate::FontConfig::new().families("Inter", "Inter").system_fonts(false),
+    );
+    let e0_iso = lend(&mut iso, metrics_invalidation_epoch).expect("iso epoch");
+    assert!(iso.register_cjk_entries(vec![(PathBuf::from("cjk-inv-iso-yahei.ttf"), yahei())]));
+    assert_eq!(lend(&mut iso, metrics_invalidation_epoch), Some(e0_iso));
+    assert!(iso.register_cjk_entries(vec![(PathBuf::from("cjk-inv-iso-tail.ttf"), tail())]));
+    assert_eq!(lend(&mut iso, metrics_invalidation_epoch), Some(e0_iso));
+    assert!(iso.register_cjk_entries(vec![(PathBuf::from("cjk-inv-iso-jp.ttf"), jp())]));
+    assert_ne!(
+        lend(&mut iso, metrics_invalidation_epoch),
+        Some(e0_iso),
+        "reordering an existing CJK fallback list must advance isolated metrics_invalidation_epoch",
+    );
 }
