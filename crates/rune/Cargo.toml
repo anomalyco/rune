@@ -471,7 +471,7 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "r
 wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render-core?/wgsl-compiler", "rune-render-fx?/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
-metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-media-surface?/metal-wgsl-compiler", "rune-media-av?/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
 # background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
 # and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and

@@ -13,7 +13,9 @@ use crate::pack::KINDS;
 // `tests::clip_wgsl_matches_rune`) so `rune-fx` builds without reaching outside its crate root
 // under name-version vendoring (e.g. Nix `importCargoLock`) or `cargo package`, while keeping
 // `rune-fx` free of a runtime dependency on `rune`.
+#[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
 pub(crate) const CLIP: &str = crate::wgsl::CLIP;
+#[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
 pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 pub(crate) const SOURCES: [(&str, &str); KINDS] = [
     ("glow", crate::wgsl::GLOW),
@@ -185,11 +187,15 @@ impl Pipes {
     fn module(&self, kind: usize) -> &rune_gpu::ShaderModule {
         self.modules[kind].get_or_init(|| {
             let (name, src) = SOURCES[kind];
+            #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
+            let source = std::borrow::Cow::Borrowed(src);
+            #[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
+            // One exact-size allocation for the joined shader text, instead of `format!` regrowing
+            // from zero capacity.
+            let source = std::borrow::Cow::Owned([CLIP, "\n", COMMON, "\n", src].concat());
             self.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some(name),
-                // One exact-size allocation for the joined shader text, instead of `format!` regrowing
-                // from zero capacity.
-                source: rune_gpu::ShaderSource::Wgsl([CLIP, "\n", COMMON, "\n", src].concat().into()),
+                source: rune_gpu::ShaderSource::Wgsl(source),
             })
         })
     }

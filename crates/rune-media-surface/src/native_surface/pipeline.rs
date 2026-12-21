@@ -35,9 +35,8 @@ use super::*;
 use importer::Imported;
 use rune_core::Blend;
 
-/// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
-pub(super) const WGSL: &str = include_str!("video.wgsl");
+include!("wgsl_gen.rs.inc");
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 #[doc(hidden)]
