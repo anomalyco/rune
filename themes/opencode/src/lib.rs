@@ -26,6 +26,11 @@ pub mod tree_icons;
 pub use file_icons::register_file_icons_json;
 pub use provider_icons::register_provider_icons_json;
 
+pub(crate) use kit_tokens::{
+    V2_BORDER_BORDER_MUTED, V2_ICON_ICON_MUTED, V2_OVERLAY_SIMPLE_OVERLAY_HOVER, V2_OVERLAY_SIMPLE_OVERLAY_PRESSED,
+    V2_TEXT_TEXT_BASE, V2_TEXT_TEXT_MUTED,
+};
+
 #[cfg(test)]
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -235,6 +240,13 @@ pub const GLYPHS: Glyphs = Glyphs {
     close: &icons::CLOSE,
     ..glyphs::DEFAULT
 };
+
+/// Resolves one prebaked `kit_tokens::KIT_COLORS` entry for `dark` and the active blend mode,
+/// matching `theme(dark).color(...)` without referencing `THEME_STATIC` or `Theme::from_json`.
+pub(crate) fn kit_color(dark: bool, idx: usize) -> Color {
+    let colors = &kit_tokens::KIT_COLORS[usize::from(dark)];
+    rune::theme::for_blend(Color::srgba(colors[idx]), Color::srgba(colors[kit_tokens::V2_BACKGROUND_BG_BASE]))
+}
 
 fn build(dark: bool) -> Kit {
     let mode = usize::from(dark);
