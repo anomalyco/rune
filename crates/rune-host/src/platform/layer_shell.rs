@@ -305,8 +305,8 @@ impl State {
             .pointer_over
             .iter()
             .filter(|(_, o)| o.inside_overlay())
-            .min_by_key(|(&s, _)| s)
-            .or_else(|| self.pointer_over.iter().min_by_key(|(&s, _)| s))
+            .min_by_key(|&(&s, _)| s)
+            .or_else(|| self.pointer_over.iter().min_by_key(|&(&s, _)| s))
         {
             self.pointer_seat = Some(seat);
             self.over = over;
