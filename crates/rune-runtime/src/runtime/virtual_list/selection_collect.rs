@@ -7,6 +7,7 @@
 #[path = "selection_collect/span.rs"]
 #[doc(hidden)] pub mod span;
 
+use self::pinned::{MountedRowIndex, PinnedTextIndex};
 use super::{
     EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, OrderStep, PinsEvent,
     Source, TreeOrder, collect_virtual_row_selection_with_state, offscreen_piece,
@@ -531,21 +532,26 @@ impl RuntimeCore {
         ctx: &mut CollectCtx<'_>,
     ) {
         let anc = self.list_ancestor_steps(list_node);
+        let span_rows = row_end.checked_sub(row_start).map_or(0, |d| d.saturating_add(1));
+        let mut mounted_rows =
+            MountedRowIndex::for_span(span_rows, v, row_start, row_end.saturating_add(1));
+        let mut pinned_texts = PinnedTextIndex::new(v.selection.pins.texts(), span_rows);
         for r in row_start..=row_end {
             if ctx.hit_cap {
                 break;
             }
             if v.is_mounted(r) {
-                let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
-                let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c)) else {
+                let Some(row_node) =
+                    mounted_rows.find(self, list_node, list_path, v.keys[r].as_str())
+                else {
                     continue;
                 };
                 self.walk_mounted_range_collect(row_node, ctx);
             } else {
                 ctx.prev_mounted = None;
                 let mut first_in_row = true;
-                if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
-                    for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
+                if let Some(row_texts) = v.keys.get(r).and_then(|rk| pinned_texts.get(rk.as_str())) {
+                    for t in row_texts {
                         if append_offscreen_piece(
                             &anc, list_node, r, t, &mut first_in_row,
                             ctx.g_path, ctx.base_path,
