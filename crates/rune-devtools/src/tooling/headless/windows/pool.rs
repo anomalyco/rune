@@ -53,7 +53,10 @@ impl WindowPool {
             wake, clipboard, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
-        pool.drain_opened(args, desktop, None, true)?;
+        if let Err(err) = pool.drain_opened(args, desktop, None, true) {
+            pool.shutdown_for_exit(args, desktop, 0.0);
+            return Err(err);
+        }
         // When `--window KEY` matched a window (initial or opened during startup), ensure it
         // starts active even if registered hidden or click-through.
         if let Some(cap) = pool.capture && pool.can_script_window(cap) {

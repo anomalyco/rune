@@ -349,6 +349,7 @@ fn finish_try_start_maps_help_to_ok_and_errors_to_err() {
 }
 
 const CHILD_MODE_ENV: &str = "RUNE_TRY_RUN_CHILD_MODE";
+const CHILD_SCRIPT_ENV: &str = "RUNE_TRY_RUN_CHILD_SCRIPT";
 
 #[test]
 fn child_app_run_exit_codes() {
@@ -364,6 +365,27 @@ fn child_app_run_exit_codes() {
                 .args(["--scene", "typo", "--tree", tree.to_str().unwrap()].map(String::from))
                 .run();
         }
+        "script-timeout" => {
+            struct LoggedState;
+            impl Drop for LoggedState {
+                fn drop(&mut self) {
+                    eprintln!("QUIT_LOG:drop");
+                }
+            }
+            let script = std::env::var_os(CHILD_SCRIPT_ENV).expect("script path env");
+            let script = script.to_string_lossy().into_owned();
+            App::new(AppSpec::new("child-timeout", (100.0, 60.0), || LoggedState, |_, _| el().key("root")))
+                .on_quit(|_, _| eprintln!("QUIT_LOG:on_quit"))
+                .on_quit_cleanup(std::time::Duration::from_secs(5), |_, tok, _| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        eprintln!("QUIT_LOG:cleanup_done");
+                        tok.finish();
+                    });
+                })
+                .args(["--script", &script, "--at", "0.1", "--fps", "10", "--scale", "1"].map(String::from))
+                .run();
+        }
         "check-failed" => {
             crate::app::finish_start(Err(crate::app::StartError::CheckFailed(
                 "loop check failed: synthetic".into(),
@@ -376,27 +398,44 @@ fn child_app_run_exit_codes() {
 #[test]
 fn app_run_preserves_exit_codes_in_child_process() {
     let exe = std::env::current_exe().expect("test binary path");
-    let run_mode = |mode: &str| {
-        std::process::Command::new(&exe)
-            .args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
-            .env(CHILD_MODE_ENV, mode)
-            .output()
-            .expect("spawn child test")
+    let run_mode = |mode: &str, script: Option<&std::path::Path>| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
+            .env(CHILD_MODE_ENV, mode);
+        if let Some(path) = script {
+            cmd.env(CHILD_SCRIPT_ENV, path);
+        }
+        cmd.output().expect("spawn child test")
     };
 
-    let help = run_mode("help");
+    let help = run_mode("help", None);
     assert_eq!(help.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&help.stderr));
     assert!(String::from_utf8_lossy(&help.stderr).contains("--snap"));
 
-    let bad_flag = run_mode("bad-flag");
+    let bad_flag = run_mode("bad-flag", None);
     assert_eq!(bad_flag.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&bad_flag.stderr));
     assert!(String::from_utf8_lossy(&bad_flag.stderr).contains("--size is WxH"));
 
-    let bad_scene = run_mode("bad-scene");
+    let bad_scene = run_mode("bad-scene", None);
     assert_eq!(bad_scene.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&bad_scene.stderr));
     assert!(String::from_utf8_lossy(&bad_scene.stderr).contains(r#"no scene "typo""#));
 
-    let check_failed = run_mode("check-failed");
+    if crate::render::Gpu::test_adapter_available() {
+        let dir = TempDir::new("child-timeout");
+        let script = dir.join("script.json");
+        std::fs::write(&script, r#"[{"t": 0.0, "type": "tap", "key": "missing", "wait_s": 0.05}]"#).unwrap();
+        let timeout = run_mode("script-timeout", Some(&script));
+        let stderr = String::from_utf8_lossy(&timeout.stderr);
+        assert_eq!(timeout.status.code(), Some(2), "stderr: {stderr}");
+        assert!(stderr.contains(r#"no element with key "missing" after 0.05 s"#), "stderr: {stderr}");
+        let events: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("QUIT_LOG:"))
+            .collect();
+        assert_eq!(events, vec!["on_quit", "cleanup_done", "drop"], "stderr: {stderr}");
+    }
+
+    let check_failed = run_mode("check-failed", None);
     assert_eq!(check_failed.status.code(), Some(3), "stderr: {}", String::from_utf8_lossy(&check_failed.stderr));
     assert!(
         !String::from_utf8_lossy(&check_failed.stderr).contains("synthetic"),

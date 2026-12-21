@@ -445,6 +445,29 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     })
 }
 
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+fn build_hosted_windows(
+    windows: Vec<crate::AnyWindowSpec>,
+    args: &Args,
+    scale: f32,
+    dark: bool,
+    wake: &HeadlessWake,
+    selected: impl Fn(usize) -> bool,
+    scene: impl Fn(usize) -> bool,
+) -> Result<Vec<HostedWindow>, StartError> {
+    let mut hosted = Vec::with_capacity(windows.len());
+    for (i, w) in windows.into_iter().enumerate() {
+        match w.into_headless(args, selected(i), scene(i), scale, dark, wake.clone()) {
+            Ok(win) => hosted.push(win),
+            Err(err) => {
+                windows::quit::shutdown_hosted_windows(hosted, args, scale, dark, wake.clone());
+                return Err(err);
+            }
+        }
+    }
+    Ok(hosted)
+}
+
 /// Runs a headless session with one or more initial windows when `--window KEY` is waiting for
 /// a window opened dynamically via `rune::open_window`.
 #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
@@ -455,11 +478,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     }
     let initial_size = args.size.unwrap_or((800.0, 600.0));
     run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
-        windows
-            .into_iter()
-            .enumerate()
-            .map(|(i, w)| w.into_headless(args, false, i == 0, scale, dark, wake.clone()))
-            .collect()
+        build_hosted_windows(windows, args, scale, dark, &wake, |_| false, |i| i == 0)
     })
 }
 
@@ -480,13 +499,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
         selected_index
     };
     run_headless_pool(args, scale, initial_size, move |args, scale, dark, wake| {
-        windows
-            .into_iter()
-            .enumerate()
-            .map(|(i, w)| {
-                w.into_headless(args, i == selected_index, i == scene_index, scale, dark, wake.clone())
-            })
-            .collect()
+        build_hosted_windows(windows, args, scale, dark, &wake, |i| i == selected_index, |i| i == scene_index)
     })
 }
 
@@ -498,15 +511,12 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     let desktop = try_desktop(args, source.as_ref()).map_err(StartError::Headless)?;
     let dark = args.theme.as_deref() != Some("light");
     let wake = HeadlessWake::default();
-    let hosted: Vec<HostedWindow> = windows
-        .into_iter()
-        .enumerate()
-        .map(|(i, w)| w.into_headless(args, false, i == 0, scale, dark, wake.clone()))
-        .collect::<Result<_, _>>()?;
-    let pool = WindowPool::new(hosted, args, &desktop, scale, dark, wake)?;
+    let hosted = build_hosted_windows(windows, args, scale, dark, &wake, |_| false, |i| i == 0)?;
+    let mut pool = WindowPool::new(hosted, args, &desktop, scale, dark, wake)?;
     for w in &pool.windows {
         println!("{}", w.key);
     }
+    pool.shutdown_for_exit(args, &desktop, 0.0);
     Ok(())
 }
 

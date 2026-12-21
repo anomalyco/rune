@@ -160,178 +160,188 @@ fn run_with_window_dyn(
     let wake = HeadlessWake::default();
     let mut win = build(&init_args, default_scale, default_dark, wake.clone())?;
 
-    let base = BaselineDefaults {
-        size: default_size,
-        stage: args.stage,
-        scale: default_scale,
-        dark: default_dark,
-        reduce_motion: win.app.rt().system_reduced_motion(),
-        reduce_transparency: win.app.rt().system_reduced_transparency(),
-        increase_contrast: win.app.rt().system_increased_contrast(),
-        text_scale: win.app.rt().system_text_scale(),
-        at: args.at.unwrap_or(0.0),
-        fps: args.fps,
-        whole_window: args.whole_window,
-        settle: args.settle,
-        time_scale: win.app.rt().time_scale,
-    };
-    let shots = resolve_shots(raw_shots, &args, base).map_err(StartError::Headless)?;
-
-    // Validate every (story, variant) pair before spinning up the GPU or writing any PNGs.
-    validate_stories(&mut win, &shots).map_err(StartError::Headless)?;
-
-    let initial_srgb = win.app.rt().srgb_blend();
-    let mut target_format = if initial_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = init_gpu_and_renderer(&mut win, target_format)?;
-    renderer.attach_gpu(&gpu);
-    renderer.set_srgb_blend(initial_srgb);
-    renderer.attach_text(&mut win.app.rt_mut().text.atlas);
-
-    let max_dim = gpu.device.limits().max_texture_dimension_2d;
-    let has_comp = win.app.has_compositor();
-    let transparent = win.transparent;
-    let mut surface: Option<GpuSurface> = None;
-    let mut cached: Option<CachedFrame> = None;
-    let mut in_flight = crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH);
-    let mut writer = crate::tooling::record::Writer::new((1, 1));
-    let mut settle_summary = SettleSummary::default();
-    let mut total_frames_stepped: usize = 0;
-
-    for shot in &shots {
-        let size = resolve_shot_size(&mut win, shot.sizing, base)?;
-        let (wp, hp) = clamped_dims_px(size, shot.scale, max_dim);
-        let stage_key = StageKey {
-            story: shot.story.clone(),
-            variant: shot.variant.clone(),
-            size_bits: (size.0.to_bits(), size.1.to_bits()),
-            scale_bits: shot.scale.to_bits(),
-            dark: shot.dark,
-            reduce_motion: shot.reduce_motion,
-            reduce_transparency: shot.reduce_transparency,
-            increase_contrast: shot.increase_contrast,
-            text_scale_bits: shot.text_scale.to_bits(),
-            fps_bits: shot.fps.to_bits(),
+    let result = (|| -> Result<(), StartError> {
+        let base = BaselineDefaults {
+            size: default_size,
+            stage: args.stage,
+            scale: default_scale,
+            dark: default_dark,
+            reduce_motion: win.app.rt().system_reduced_motion(),
+            reduce_transparency: win.app.rt().system_reduced_transparency(),
+            increase_contrast: win.app.rt().system_increased_contrast(),
+            text_scale: win.app.rt().system_text_scale(),
+            at: args.at.unwrap_or(0.0),
+            fps: args.fps,
+            whole_window: args.whole_window,
+            settle: args.settle,
+            time_scale: win.app.rt().time_scale,
         };
+        let shots = resolve_shots(raw_shots, &args, base).map_err(StartError::Headless)?;
 
-        let same_stage = cached.as_ref().is_some_and(|c| c.stage == stage_key);
-        let can_reuse_pixels = same_stage
-            && cached.as_ref().is_some_and(|c| c.frame == shot.target_frame && (c.settled || !shot.settle));
+        // Validate every (story, variant) pair before spinning up the GPU or writing any PNGs.
+        validate_stories(&mut win, &shots).map_err(StartError::Headless)?;
 
-        if !can_reuse_pixels {
-            let dt = 1.0 / shot.fps;
-            let start_k = if same_stage && let Some(prev) = cached.as_ref() && shot.target_frame > prev.frame {
-                prev.frame + 1
-            } else {
-                apply_shot_host_state(&mut win, shot, size, base.time_scale)
-                    .map_err(|e| shot_start_err(shot.index, &e))?;
-                0
+        let initial_srgb = win.app.rt().srgb_blend();
+        let mut target_format = if initial_srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
+        let (gpu, mut renderer) = init_gpu_and_renderer(&mut win, target_format)?;
+        renderer.attach_gpu(&gpu);
+        renderer.set_srgb_blend(initial_srgb);
+        renderer.attach_text(&mut win.app.rt_mut().text.atlas);
+
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let has_comp = win.app.has_compositor();
+        let transparent = win.transparent;
+        let mut surface: Option<GpuSurface> = None;
+        let mut cached: Option<CachedFrame> = None;
+        let mut in_flight = crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH);
+        let mut writer = crate::tooling::record::Writer::new((1, 1));
+        let mut settle_summary = SettleSummary::default();
+        let mut total_frames_stepped: usize = 0;
+
+        for shot in &shots {
+            let size = resolve_shot_size(&mut win, shot.sizing, base)?;
+            let (wp, hp) = clamped_dims_px(size, shot.scale, max_dim);
+            let stage_key = StageKey {
+                story: shot.story.clone(),
+                variant: shot.variant.clone(),
+                size_bits: (size.0.to_bits(), size.1.to_bits()),
+                scale_bits: shot.scale.to_bits(),
+                dark: shot.dark,
+                reduce_motion: shot.reduce_motion,
+                reduce_transparency: shot.reduce_transparency,
+                increase_contrast: shot.increase_contrast,
+                text_scale_bits: shot.text_scale.to_bits(),
+                fps_bits: shot.fps.to_bits(),
             };
 
-            let mut final_px = None;
-            for k in start_k..=shot.target_frame {
-                let step = if k == 0 { 0.0 } else { dt };
-                let frame_start = crate::time::now();
-                win.shortcuts.drain();
-                win.menus.drain();
-                win.app.drain_updates(&mut win.menus);
-                win.app.frame(step);
-                let is_capture = k == shot.target_frame;
-                let settle_frame = is_capture && shot.settle;
-                if settle_frame {
-                    settle_shot_frame(&mut win, &wake, k, shot.at, has_comp, &mut settle_summary);
-                }
-                win.app.open_popup_headless();
-                total_frames_stepped += 1;
+            let same_stage = cached.as_ref().is_some_and(|c| c.stage == stage_key);
+            let can_reuse_pixels = same_stage
+                && cached.as_ref().is_some_and(|c| c.frame == shot.target_frame && (c.settled || !shot.settle));
 
-                if is_capture || has_comp || win.app.rt().has_pending_frame_captures() {
-                    let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-                    let prerendered = if settle_frame && has_comp {
-                        Some(render_settled_plan_compositor(
-                            &mut win,
-                            &gpu,
-                            &mut renderer,
-                            &mut target_format,
-                            &mut surface,
-                            &mut in_flight,
-                            &wake,
-                            k,
-                            shot.at,
-                            step,
-                            update_ms,
-                            (wp, hp),
-                            transparent,
-                            &mut settle_summary,
-                        ))
-                    } else {
-                        sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
-                        if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
-                            surface = None;
+            if !can_reuse_pixels {
+                let dt = 1.0 / shot.fps;
+                let start_k = if same_stage && let Some(prev) = cached.as_ref() && shot.target_frame > prev.frame {
+                    prev.frame + 1
+                } else {
+                    apply_shot_host_state(&mut win, shot, size, base.time_scale)
+                        .map_err(|e| shot_start_err(shot.index, &e))?;
+                    0
+                };
+
+                let mut final_px = None;
+                for k in start_k..=shot.target_frame {
+                    let step = if k == 0 { 0.0 } else { dt };
+                    let frame_start = crate::time::now();
+                    win.shortcuts.drain();
+                    win.menus.drain();
+                    win.app.drain_updates(&mut win.menus);
+                    win.app.frame(step);
+                    let is_capture = k == shot.target_frame;
+                    let settle_frame = is_capture && shot.settle;
+                    if settle_frame {
+                        settle_shot_frame(&mut win, &wake, k, shot.at, has_comp, &mut settle_summary);
+                    }
+                    win.app.open_popup_headless();
+                    total_frames_stepped += 1;
+
+                    if is_capture || has_comp || win.app.rt().has_pending_frame_captures() {
+                        let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+                        let prerendered = if settle_frame && has_comp {
+                            Some(render_settled_plan_compositor(
+                                &mut win,
+                                &gpu,
+                                &mut renderer,
+                                &mut target_format,
+                                &mut surface,
+                                &mut in_flight,
+                                &wake,
+                                k,
+                                shot.at,
+                                step,
+                                update_ms,
+                                (wp, hp),
+                                transparent,
+                                &mut settle_summary,
+                            ))
+                        } else {
+                            sync_srgb_blend(&gpu.device, &mut renderer, win.app.rt_mut(), &mut target_format, &mut surface);
+                            if surface.as_ref().is_some_and(|s| s.wp != wp || s.hp != hp || s.format != target_format) {
+                                surface = None;
+                            }
+                            None
+                        };
+                        let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
+                        let px = render_and_maybe_readback(
+                            &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture, prerendered,
+                        )
+                        .map_err(|e| shot_start_err(shot.index, &e))?;
+                        if is_capture {
+                            final_px = px;
                         }
-                        None
-                    };
-                    let surf = surface.get_or_insert_with(|| GpuSurface::new(&gpu.device, wp, hp, target_format, transparent));
-                    let px = render_and_maybe_readback(
-                        &mut win, &gpu, &mut renderer, surf, &mut in_flight, has_comp, step, update_ms, shot.scale, is_capture, prerendered,
-                    )
-                    .map_err(|e| shot_start_err(shot.index, &e))?;
-                    if is_capture {
-                        final_px = px;
                     }
                 }
+
+                let mut px = final_px.ok_or_else(|| shot_start_err(shot.index, &"missing readback frame"))?;
+                if args.chrome_overlay
+                    && let Some(lights) = win.app.rt().headless_chrome_current().traffic_light_rects_in(size.0, crate::labels::rtl())
+                {
+                    paint_traffic_lights(&mut px, wp, hp, shot.scale, &lights);
+                    report_traffic_light_overlaps(win.app.rt(), &lights);
+                }
+                cached = Some(CachedFrame { stage: stage_key, frame: shot.target_frame, settled: shot.settle, wp, hp, px });
             }
 
-            let mut px = final_px.ok_or_else(|| shot_start_err(shot.index, &"missing readback frame"))?;
-            if args.chrome_overlay
-                && let Some(lights) = win.app.rt().headless_chrome_current().traffic_light_rects_in(size.0, crate::labels::rtl())
-            {
-                paint_traffic_lights(&mut px, wp, hp, shot.scale, &lights);
-                report_traffic_light_overlaps(win.app.rt(), &lights);
+            let Some(frame) = cached.as_ref() else {
+                return Err(shot_start_err(shot.index, &"missing cached frame"));
+            };
+
+            let rect = resolve_crop_rect(win.app.rt(), shot, (frame.wp, frame.hp))
+                .map_err(|e| shot_start_err(shot.index, &e))?;
+            let out_path = normalize_out_path(&shot.out);
+            match rect {
+                Some(r) => {
+                    let cropped = crop::crop(&frame.px, frame.wp, r);
+                    writer.set_size((r[2], r[3]));
+                    writer.png(out_path, cropped).map_err(StartError::Headless)?;
+                }
+                None => {
+                    writer.set_size((frame.wp, frame.hp));
+                    writer.png(out_path, frame.px.clone()).map_err(StartError::Headless)?;
+                }
             }
-            cached = Some(CachedFrame { stage: stage_key, frame: shot.target_frame, settled: shot.settle, wp, hp, px });
         }
 
-        let Some(frame) = cached.as_ref() else {
-            return Err(shot_start_err(shot.index, &"missing cached frame"));
-        };
+        win.app.rt_mut().interaction_flush();
+        writer.finish().map_err(StartError::Headless)?;
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
 
-        let rect = resolve_crop_rect(win.app.rt(), shot, (frame.wp, frame.hp))
-            .map_err(|e| shot_start_err(shot.index, &e))?;
-        let out_path = normalize_out_path(&shot.out);
-        match rect {
-            Some(r) => {
-                let cropped = crop::crop(&frame.px, frame.wp, r);
-                writer.set_size((r[2], r[3]));
-                writer.png(out_path, cropped).map_err(StartError::Headless)?;
-            }
-            None => {
-                writer.set_size((frame.wp, frame.hp));
-                writer.png(out_path, frame.px.clone()).map_err(StartError::Headless)?;
-            }
+        if let Some(last) = shots.last() {
+            let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
+            crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
+                None,
+                Vec::new(),
+                last.scale,
+                last.fps,
+                last_size,
+                0.0,
+                total_frames_stepped,
+                last.at,
+                None,
+                Default::default(),
+            ));
         }
-    }
 
-    win.app.rt_mut().interaction_flush();
-    writer.finish().map_err(StartError::Headless)?;
-    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
-
-    if let Some(last) = shots.last() {
-        let last_size = resolve_shot_size(&mut win, last.sizing, base).unwrap_or(default_size);
-        crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
-            None,
-            Vec::new(),
-            last.scale,
-            last.fps,
-            last_size,
-            0.0,
-            total_frames_stepped,
-            last.at,
-            None,
-            Default::default(),
-        ));
-    }
-
-    report_summary(&mut win, &gpu, &settle_summary, shots.len(), wall);
-    Ok(())
+        report_summary(&mut win, &gpu, &settle_summary, shots.len(), wall);
+        Ok(())
+    })();
+    super::windows::quit::shutdown_hosted_windows(
+        vec![win],
+        &init_args,
+        default_scale,
+        default_dark,
+        wake,
+    );
+    result
 }
 
 #[doc(hidden)] pub fn init_gpu_and_renderer(
