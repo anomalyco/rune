@@ -305,14 +305,15 @@ pub(crate) fn push_layer_damage(
         }
     }
 }
-/// Builds the front-to-back hit-order table strictly aligned with each layer's visible bounds.
+/// Builds the front-to-back hit-order table strictly aligned with each layer's visible bounds,
+/// pre-sizing the output with `hit_cap` entries accumulated during sampling.
 pub(crate) fn build_hit_order(
     layers: &[RetainedLayer],
     samples: &[super::frame::LayerSample],
     viewport: PresentRect,
+    hit_cap: usize,
 ) -> Vec<super::frame::HitEntry> {
-    let cap: usize = layers.iter().map(|l| l.hit_regions.len()).sum();
-    let mut hit_order = Vec::with_capacity(cap);
+    let mut hit_order = Vec::with_capacity(hit_cap);
     for (idx, layer) in layers.iter().enumerate().rev() {
         let sample = &samples[idx];
         let Some(clip) = sample.visible_bounds.and_then(|c| c.intersect(viewport)) else {
