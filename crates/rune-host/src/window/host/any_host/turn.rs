@@ -405,6 +405,13 @@ impl Host {
                     }
                 }
             } else {
+                // Match `Host::covered_frame`: clear `loop_wake` and caret blink only when covered
+                // or minimized, not when entering solely due to recoverable `backing_off`.
+                if (!launcher && self.life.covered())
+                    || self.win.as_ref().is_some_and(Win::minimized)
+                {
+                    self.app.set_live_visible(false);
+                }
                 self.app.covered_wake();
                 self.clipboard.flush_core(self.app.rt_mut());
                 self.shell(event_loop);
@@ -538,7 +545,7 @@ impl Host {
 /// When a covered window looks again whether it's still covered (`look`).
 #[doc(hidden)] pub fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
     #[cfg(target_os = "windows")]
-    return win.and_then(|w| w.native.look.deadline(life));
+    return win.and_then(|w| w.native.look.deadline(life).filter(|_| !w.minimized()));
     #[cfg(not(target_os = "windows"))]
     { let _ = (win, life); None }
 }
