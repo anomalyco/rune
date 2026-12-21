@@ -912,5 +912,29 @@ name = "gui_harness"
 harness = false
 required-features = ["full-runtime"]
 
+[[test]]
+name = "runtime_paint"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_input"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_tests"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_commit"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_scroll_sel_web"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_misc"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
 [lints]
 workspace = true
