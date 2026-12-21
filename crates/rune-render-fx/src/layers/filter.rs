@@ -406,23 +406,32 @@ pub(crate) fn lookup_pipeline(
     fx.affine.as_ref()?.get(format, blend_mode)
 }
 
-/// Generates mip levels `1..texture.mip_level_count()` from mip 0 using `Layers::mipmap_gen`.
-///
-/// Returns `true` when `texture` has at most one mip level or `MipmapGenerator::generate`
-/// succeeds, and `false` when the generator is absent or returns `Err`.
-pub(crate) fn generate_layer_mipmaps(
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn generate_layer_mipmaps(fx: &Layers, encoder: &mut rune_gpu::CommandEncoder, texture: &rune_gpu::Texture) -> bool {
+    generate_layer_mipmaps_with(fx, encoder, texture, None)
+}
+
+/// Generates mip levels `1..texture.mip_level_count()` from mip 0 using `Layers::mipmap_gen`,
+/// reusing cached render-pass views and bind groups in `mip_chain` when provided.
+fn generate_layer_mipmaps_with(
     fx: &Layers,
     encoder: &mut rune_gpu::CommandEncoder,
     texture: &rune_gpu::Texture,
+    mip_chain: Option<&Mutex<Option<rune_gpu::mipmap::MipmapChain>>>,
 ) -> bool {
-    if texture.mip_level_count() <= 1 {
-        return true;
-    }
-    let Some(mip_gen) = fx.mipmap_gen.as_ref() else {
-        return false;
-    };
+    if texture.mip_level_count() <= 1 { return true; }
+    let Some(mip_gen) = fx.mipmap_gen.as_ref() else { return false; };
     let mut guard = mip_gen.lock().unwrap_or_else(|e| e.into_inner());
-    let res = guard.generate(encoder, texture);
+    let res = if let Some(mutex) = mip_chain {
+        // Lock order: `fx.mipmap_gen` -> `target.mip_chain`.
+        let mut slot = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chain = slot.take().unwrap_or_default();
+        let res = guard.generate_cached(encoder, texture, &mut chain);
+        if !chain.is_empty() { *slot = Some(chain); }
+        res
+    } else {
+        guard.generate(encoder, texture)
+    };
     drop(guard);
     res.is_ok()
 }
@@ -468,7 +477,7 @@ pub(crate) fn record_layer_mipmaps(
     if !want_mips {
         return apply_mip_generation_outcome(&target.mips_valid, &target.encode_sync, false, false);
     }
-    let ok = generate_layer_mipmaps(fx, encoder, &target.texture);
+    let ok = generate_layer_mipmaps_with(fx, encoder, &target.texture, Some(&target.mip_chain));
     apply_mip_generation_outcome(&target.mips_valid, &target.encode_sync, true, ok)
 }
 
