@@ -960,12 +960,14 @@ fn wide_adam7_and_row_reader_reject_corrupt_streams() {
         bad_crc[crc_pos] ^= 0xff;
         assert!(matches!(run(&bad_crc), CodecError::CrcMismatch { chunk, .. } if &chunk == b"IDAT"));
     };
-    let (mut a7_rgba16, mut a7_rgb16) = (ihdr_payload(3, 3, 16, 6), ihdr_payload(3, 3, 16, 2));
-    (a7_rgba16[12], a7_rgb16[12]) = (1, 1);
+    let (mut a7_rgba16, mut a7_rgb16, mut a7_big) =
+        (ihdr_payload(3, 3, 16, 6), ihdr_payload(3, 3, 16, 2), ihdr_payload(64, 64, 16, 6));
+    (a7_rgba16[12], a7_rgb16[12], a7_big[12]) = (1, 1, 1);
     for (ihdr, raw_len, mode) in [
         (ihdr_payload(2, 2, 16, 6), 34, 0), (ihdr_payload(2, 2, 8, 6), 18, 1),
         (ihdr_payload(2, 2, 16, 2), 26, 2), (a7_rgba16, 78, 0), (a7_rgba16, 78, 3),
         (a7_rgb16, 60, 2), (ihdr_payload(2, 2, 16, 6), 34, 4),
+        (ihdr_payload(64, 80, 16, 6), 41_040, 0), (a7_big, 32_888, 0),
     ] { check_cases(ihdr, raw_len, mode); }
     let ok1 = compress_zlib(&[0, 1, 2, 3, 4], 1);
     let mut bad_empty = build_png_chunks(ihdr_payload(1, 1, 8, 6), &[], &[&ok1, &[]]);
@@ -973,4 +975,22 @@ fn wide_adam7_and_row_reader_reject_corrupt_streams() {
     bad_empty[bad_len - 13] ^= 0xff;
     let mut sr = PngStreamReader::new(&bad_empty, limits).unwrap();
     assert!(matches!(sr.next_row_rgba8(AlphaMode::Straight, &mut [0u8; 4]), Err(CodecError::CrcMismatch { chunk, .. }) if &chunk == b"IDAT"));
+}
+
+#[test]
+fn tight_budget_uses_single_shot_and_rejects_oversized_wide_and_adam7() {
+    let opts = EncodeOptions { compression: 1, filter: FilterStrategy::None, ..Default::default() };
+    let wide1 = encode_raw(1, 1, ColorType::Rgba, BitDepth::Sixteen, &[1, 2, 3, 4, 5, 6, 7, 8], None, None, &opts).unwrap();
+    assert_eq!(decode_rgba8(&wide1, DecodeLimits::new(1, 1, 1, 9)).unwrap().pixels, [1, 3, 5, 7]);
+    assert!(matches!(decode_rgba8(&wide1, DecodeLimits::new(1, 1, 1, 8)), Err(CodecError::MemoryLimitExceeded { needed: Some(9), max: 8 })));
+    let mut a7_ihdr = ihdr_payload(1, 1, 8, 6);
+    a7_ihdr[12] = 1;
+    let a7_1 = build_png_chunks(a7_ihdr, &[], &[&compress_zlib(&[0, 10, 20, 30, 40], 1)]);
+    assert_eq!(decode_rgba8(&a7_1, DecodeLimits::new(1, 1, 1, 5)).unwrap().pixels, [10, 20, 30, 40]);
+    assert!(matches!(decode_rgba8(&a7_1, DecodeLimits::new(1, 1, 1, 4)), Err(CodecError::MemoryLimitExceeded { needed: Some(5), max: 4 })));
+    let big_z = compress_zlib(&[0u8; 41_040], 1);
+    let big = build_png_chunks(ihdr_payload(64, 80, 16, 6), &[], &[&big_z]);
+    assert!(matches!(decode_rgba8(&big, DecodeLimits::new(64, 80, 5120, 20_000)), Err(CodecError::MemoryLimitExceeded { .. })));
+    assert!(matches!(decode_rgba8(&big, DecodeLimits::new(64, 80, 5120, 41_039)), Err(CodecError::MemoryLimitExceeded { needed: Some(41_040), max: 41_039 })));
+    assert_eq!(decode_rgba8(&big, DecodeLimits::new(64, 80, 5120, 41_040)).unwrap().pixels.len(), 20_480);
 }
