@@ -248,7 +248,9 @@ pub(super) fn read_entry_from_file(
     let max_file = (HEADER_BYTES as u64)
         .saturating_add(MAX_META_STRINGS_BYTES as u64)
         .saturating_add(max_entry_bytes);
-    if file_len < HEADER_BYTES as u64 || file_len > max_file {
+    // Cap at `isize::MAX` so `Arc<[u8]>` layout (with `ArcInner` counters inside `HEADER_BYTES`
+    // headroom) never panics on 32-bit targets when `max_entry_bytes` is raised.
+    if file_len < HEADER_BYTES as u64 || file_len > max_file || file_len > isize::MAX as u64 {
         return None;
     }
     let mut hdr = [0_u8; HEADER_BYTES];

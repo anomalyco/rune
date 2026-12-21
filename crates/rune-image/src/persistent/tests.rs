@@ -792,3 +792,41 @@ fn direct_io_disk_roundtrip_and_touch_meta() {
         assert!(!path.exists());
     }
 }
+
+struct HeaderOnlyReader {
+    header: [u8; HEADER_BYTES],
+    pos: usize,
+}
+
+impl Read for HeaderOnlyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.header.len() {
+            panic!("reader must not be polled past header");
+        }
+        let n = (self.header.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.header[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn direct_io_reader_rejects_file_len_above_isize_max() {
+    let key = cache_key("https://example.com/oversized.bin");
+    let meta = CachedMeta {
+        stored_at_secs: 1_700_000_000,
+        last_accessed_secs: 1_700_000_000,
+        ..CachedMeta::default()
+    };
+    let oversized_file_len = (isize::MAX as u64) + 1;
+    let payload_len = oversized_file_len - (HEADER_BYTES as u64);
+    let mut prefix = encode_prefix(key, b"", &meta);
+    assert_eq!(prefix.len(), HEADER_BYTES);
+    prefix[76..84].copy_from_slice(&payload_len.to_le_bytes());
+    let Ok(header) = <[u8; HEADER_BYTES]>::try_from(prefix.as_slice()) else {
+        panic!("empty-metadata prefix must equal HEADER_BYTES");
+    };
+    let mut reader = HeaderOnlyReader { header, pos: 0 };
+    assert!(read_entry_from_file(&mut reader, oversized_file_len, key, u64::MAX).is_none());
+    assert_eq!(reader.pos, 0);
+}
