@@ -174,3 +174,22 @@ fn leading_whitespace_hang_resolves_to_the_same_width_shaped_and_waiting() {
         }
     }
 }
+
+#[test]
+fn toggling_wrap_with_leading_whitespace_hang_rebreaks_without_reshaping() {
+    let (doc, _) = code_doc(14);
+    let mut ts = local_text_system();
+    let unwrapped = code_input(&doc, HangingIndent::None);
+    let wrapped = code_input(&doc, HANG);
+    let l0 = ts.layout_text(&unwrapped, false, 2.0, None, Alignment::Start, None);
+    let shaped = ts.shaped;
+    let l1 = ts.layout_text(&wrapped, false, 2.0, Some(520.0), Alignment::Start, Some(&l0));
+    let l2 = ts.layout_text(&unwrapped, false, 2.0, None, Alignment::Start, Some(&l1));
+    let l3 = ts.layout_text(&wrapped, false, 2.0, Some(520.0), Alignment::Start, Some(&l2));
+    assert_eq!(ts.shaped, shaped, "toggling wrap must rebreak shaped lines in place");
+    assert!(unwrap_pl(l3.clone()).total_visual_lines() > unwrap_pl(l2.clone()).total_visual_lines());
+    // A steady frame lays out the same text at the same width: the cached layout comes back.
+    let l4 = ts.layout_text(&wrapped, false, 2.0, Some(520.0), Alignment::Start, Some(&l3));
+    assert_eq!(ts.shaped, shaped);
+    assert!(Rc::ptr_eq(&unwrap_pl(l3), &unwrap_pl(l4)), "steady frames reuse the layout");
+}
