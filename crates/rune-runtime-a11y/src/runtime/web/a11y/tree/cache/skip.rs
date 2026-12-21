@@ -21,6 +21,21 @@ use crate::text::Language;
 const UNCLAIMED_SCAN_LIMIT: usize = 64;
 const SMALL_COLLAPSED_LIMIT: usize = 16;
 
+/// Whether node `k` has a strict ancestor whose Rune role is `tablist`. Items inside a
+/// tablist can be lifted to the tablist's parent (its close buttons and other non-tab
+/// children), so they must be emitted fresh against the current parent indices rather than
+/// reused through a segment whose outer parent is the tablist itself.
+#[inline]
+#[doc(hidden)] pub fn has_tablist_ancestor(core: &RuntimeCore, mut k: usize) -> bool {
+    let nodes = &core.tree.nodes;
+    for _ in 0..nodes.len() {
+        let Some(p) = nodes[k].parent().filter(|&p| p < nodes.len() && p != k) else { return false; };
+        if nodes[p].role() == "tablist" { return true; }
+        k = p;
+    }
+    false
+}
+
 #[inline]
 #[doc(hidden)] pub fn is_descendant_of(nodes: &[Node], mut k: usize, anc: usize) -> bool {
     for _ in 0..nodes.len() {
@@ -283,6 +298,7 @@ fn would_join_inline(
         || prev_r.items_start == NONE
         || prev_r.inh != entering
         || (prev_r.flags & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0
+        || has_tablist_ancestor(core, i)
     {
         return SkipVerdict::No;
     }
@@ -408,6 +424,8 @@ fn would_join_inline(
         || parent_rec.old_node == NONE
         || core.tree.node(p).elided.is_some()
         || (core.tree.has_sticky && core.scroll.requests.has_keeps())
+        || core.tree.node(p).role() == "tablist"
+        || has_tablist_ancestor(core, p)
     {
         return None;
     }

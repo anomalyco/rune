@@ -5616,8 +5616,9 @@ function applyA11yItem(h, el, item, tag, origin) {
             if (el.type !== wantType) el.type = wantType;
         }
         el.readOnly = !!item.ro;
-        if (item.ph) {
-            if (el.getAttribute('placeholder') !== item.ph) el.setAttribute('placeholder', item.ph);
+        const autoPh = item.ph ?? item.iph;
+        if (autoPh) {
+            if (el.getAttribute('placeholder') !== autoPh) el.setAttribute('placeholder', autoPh);
         } else if (el.getAttribute('placeholder') !== null) {
             el.removeAttribute('placeholder');
         }

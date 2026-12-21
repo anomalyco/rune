@@ -35,6 +35,8 @@ trait MirrorSink {
     fn last_flow(&self) -> Option<Flow>;
     fn lang_at(&self, idx: usize) -> Option<Language>;
     fn last_lang(&self) -> Option<Option<Language>>;
+    fn role_at(&self, idx: usize) -> Option<&str>;
+    fn parent_at(&self, idx: usize) -> Option<usize>;
     fn last_item(&self) -> Option<&A11yItem>;
     fn last_item_mut(&mut self) -> Option<&mut A11yItem>;
     fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>);
@@ -76,6 +78,10 @@ impl MirrorSink for VecSink {
     fn lang_at(&self, idx: usize) -> Option<Language> { self.langs[idx] }
     #[inline]
     fn last_lang(&self) -> Option<Option<Language>> { self.langs.last().copied() }
+    #[inline]
+    fn role_at(&self, idx: usize) -> Option<&str> { self.out.get(idx).and_then(|i| i.role) }
+    #[inline]
+    fn parent_at(&self, idx: usize) -> Option<usize> { self.out.get(idx).and_then(|i| i.parent) }
     #[inline]
     fn last_item(&self) -> Option<&A11yItem> { self.out.last() }
     #[inline]
@@ -263,8 +269,16 @@ impl WebA11yTreeHelpers for RuntimeCore {
     #[inline(never)]
     fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize {
         let zoom = state.zoom;
-        let parent = state.open.last().map(|&(_, item)| item);
         let n = self.tree.node(i);
+        let mut parent = state.open.last().map(|&(_, item)| item);
+        // A tablist owns only tabs: lift any other child (such as a tab close button) out so it
+        // mirrors as the tablist's sibling instead of an invalid direct tablist child.
+        while n.role() != "tab"
+            && let Some(p) = parent
+            && sink.role_at(p) == Some("tablist")
+        {
+            parent = sink.parent_at(p);
+        }
         let end = state.ends[i];
         if let Some(mask) = state.modal_mask
             && !mask.included[i]

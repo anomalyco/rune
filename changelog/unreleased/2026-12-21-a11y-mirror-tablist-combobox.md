@@ -1,0 +1,1 @@
+- **Web accessibility mirror ARIA fixes.** Stop emitting `aria-multiline` and `aria-placeholder` on non-textbox roles such as `combobox` (keeping the HTML `placeholder` on automation inputs), and mirror non-tab children of a `tablist` (such as tab close buttons) as siblings of the tablist so they are no longer owned tablist children.

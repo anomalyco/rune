@@ -267,7 +267,9 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
     if aria.modal() { w.field_bool("mo", true)?; }
     if let Some(so) = aria.sorted_aria() { w.field_str("so", so)?; }
     if let Some(rd) = aria.role_description.as_deref() { w.field_str("rd", rd)?; }
-    if let Some(ph) = aria.placeholder.as_deref() { w.field_str("ph", ph)?; }
+    if let Some(ph) = aria.placeholder.as_deref() {
+        w.field_str(if aria.placeholder_html_only() { "iph" } else { "ph" }, ph)?;
+    }
     if let Some(ks) = aria.shortcut.as_deref() { w.field_str("ks", ks)?; }
     if let Some(hp) = aria.has_popup { w.field_str("hp", hp.as_aria())?; }
     if let Some(or) = aria.orientation { w.field_str("or", or.as_aria())?; }

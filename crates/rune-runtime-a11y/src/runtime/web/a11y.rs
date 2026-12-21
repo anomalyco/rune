@@ -195,6 +195,7 @@ impl MirrorAriaFlags {
     #[doc(hidden)] pub const READ_ONLY: u8 = 1 << 3;
     #[doc(hidden)] pub const INVALID: u8 = 1 << 4;
     #[doc(hidden)] pub const MODAL: u8 = 1 << 5;
+    #[doc(hidden)] pub const PLACEHOLDER_HTML_ONLY: u8 = 1 << 6;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -296,6 +297,18 @@ impl MirrorAria {
     #[inline]
     #[doc(hidden)] pub fn set_modal(&mut self, on: bool) {
         self.flags.set(MirrorAriaFlags::MODAL, on);
+    }
+
+    /// Whether `placeholder` applies only to the HTML `placeholder` attribute of an automation
+    /// input (non-textbox role where `aria-placeholder` is not permitted).
+    #[inline]
+    #[doc(hidden)] pub const fn placeholder_html_only(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_placeholder_html_only(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::PLACEHOLDER_HTML_ONLY, on);
     }
 
     #[inline]
