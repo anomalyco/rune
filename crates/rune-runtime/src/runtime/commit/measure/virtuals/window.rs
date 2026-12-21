@@ -297,7 +297,7 @@ impl Measurement<'_> {
         let app = self.app;
         let state = app.states_ref();
         let mut v = self.virtuals.get_mut(path).expect("inserted above");
-        let source = el.cold.virtual_rows.as_ref();
+        let source = el.cold.virtual_rows.as_deref();
         if source.is_some() {
             assert!(el.children.is_empty(), "`.virtual_rows(..)` at {path:?} builds its own rows; it takes no children");
         }
