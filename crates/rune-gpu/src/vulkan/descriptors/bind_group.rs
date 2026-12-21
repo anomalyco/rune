@@ -172,7 +172,9 @@ pub(crate) struct VulkanBindGroupInner {
 
 impl VulkanBindGroupInner {
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
         for b in &self.bound_buffers { b.inner.mark_used(serial); }
         for (v, _) in &self.bound_view_layouts { v.inner.mark_used(serial); }
         for s in &self.bound_samplers { s.inner.mark_used(serial); }
