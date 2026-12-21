@@ -319,10 +319,8 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
         connect_hot_session,
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         playground_offered_by_env: crate::playground::offered_by_env,
-        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
         make_hdr_encoder: headless::make_hdr_encoder,
-        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
-        make_hdr_encoder: |_, _, _, _| Box::new(headless::NoopHdrEncoder),
         #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         decode_readback_to_srgb_rgba8: record::decode_readback_to_srgb_rgba8,
         #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
