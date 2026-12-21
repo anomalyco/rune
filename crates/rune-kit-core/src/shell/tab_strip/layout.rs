@@ -4,19 +4,17 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Anim, Color, El, Icon, Spring, Transition, el};
+use rune::{Anim, Color, El, Icon, Spring};
 
+mod cold;
 mod resolve;
 
 pub(super) use resolve::SlotRef;
-use resolve::{BandCtx, IncomingCtx, IncomingScratch, MeasureSpec, ResolvedWidths, ScrollChrome, TabSource, WidthCtx};
+use resolve::{IncomingCtx, IncomingScratch, MeasureSpec, ResolvedWidths, ScrollChrome, TabSource, WidthCtx};
 use super::drag::{DEFAULT_DROP_ONTO_DWELL, Lane, TabDragState, TearOutSpec};
-use super::group::{GroupBindCtx, PreparedGroups, TabGroupCore, TabStripScratch, with_tab_strip_scratch};
-use super::widths::{
-    CacheEpoch, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, mean_unpinned_width, scroll_bounds,
-    shrink_intrinsic_bounds,
-};
-use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
+use super::group::{GroupBindCtx, GroupLayout, PreparedGroups, TabGroupCore, TabStripScratch, with_tab_strip_scratch};
+use super::widths::{StripNaturalCache, scroll_bounds, shrink_intrinsic_bounds};
+use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, tab};
 use crate::containers::ViewportScrollBar;
 use crate::{IconButton, Kit, Spinner};
 
@@ -168,6 +166,8 @@ fn scaled_overflow(o: TabOverflow, k: &Kit) -> TabOverflow {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn busy_spinner(k: &Kit, essential: bool) -> El {
     Spinner::new().size(k.text_size(14.0)).color(if k.dark { k.c.icon_base } else { k.c.icon_muted }).essential(essential).build(k)
 }
@@ -275,6 +275,7 @@ impl<'a> TabStripCore<'a> {
     pub(super) fn assemble(self, k: &Kit, layer: Option<&mut Vec<El>>, bind: &dyn TabBind) -> El {
         with_tab_strip_scratch(|s| self.assemble_in(k, layer, bind, s))
     }
+
     fn assemble_in(mut self, k: &Kit, mut layer: Option<&mut Vec<El>>, bind: &dyn TabBind, s: &mut TabStripScratch) -> El {
         let vertical = self.orientation == TabOrientation::Vertical;
         let overflow = self.overflow.unwrap_or_else(|| scaled_overflow(if vertical { TabOverflow::VERTICAL_DEFAULT } else { TabOverflow::HORIZONTAL_DEFAULT }, k));
@@ -290,53 +291,19 @@ impl<'a> TabStripCore<'a> {
             TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, .. } => shrink_intrinsic_bounds(min_width, max_width, pinned_width),
             TabOverflow::Scroll { .. } => scroll_bounds(self.tab_min_width, self.tab_max_width, self.pinned_tab_width),
         };
-        let measure = MeasureSpec {
-            bound_min_w,
-            bound_max_w,
-            bound_pinned_w,
-            font: tab::title_font(k),
-            has_close: bind.has_close(),
-            hover_none: self.hover_none,
-        };
+        let measure = MeasureSpec { bound_min_w, bound_max_w, bound_pinned_w, font: tab::title_font(k), has_close: bind.has_close(), hover_none: self.hover_none };
         let mut nat_cache: Option<StripNaturalCache> = None;
         let strip_drop_onto = self.allow_drop_onto;
         s.init_entry();
-        // Eager tabs and small lazy strips index their items directly without boxing a closure or
-        // cloning `TabSlot` IDs; each tab is still built once, in order.
         let (mut source, has_natural, lazy_banded, lazy_banded_content) = match self.lazy.take() {
-            Some((slots, mut build_fn)) if slots.len() <= BAND_PAST => {
-                let mut items = Vec::with_capacity(slots.len());
-                for i in 0..slots.len() {
-                    items.push(build_fn(i));
-                }
-                if content_width {
-                    s.natural_widths.extend(items.iter().zip(&slots).map(|(t, slot)| measure.measure(t, slot.width, k)));
-                }
-                s.snap_allow.extend(items.iter().map(|t| t.allow_drop_onto.unwrap_or(strip_drop_onto)));
-                (TabSource::Prebuilt { slots, items }, content_width, false, false)
-            }
-            Some((slots, build_fn)) if content_width => {
-                let cache = StripNaturalCache::open(&list_key, CacheEpoch::new(k.text_scale(), measure.hover_none, measure.has_close), &slots);
-                resolve::fill_lazy_content_widths(
-                    &slots,
-                    &cache,
-                    scroll_content,
-                    (bound_min_w, bound_max_w, bound_pinned_w),
-                    &mut s.key_buf,
-                    &mut s.natural_widths,
-                );
-                s.snap_allow.resize(slots.len(), strip_drop_onto);
-                nat_cache = Some(cache);
-                (TabSource::Lazy { slots, build: build_fn }, true, true, true)
-            }
             Some((slots, build_fn)) => {
-                s.snap_allow.resize(slots.len(), strip_drop_onto);
-                (TabSource::Lazy { slots, build: build_fn }, false, true, false)
+                let init = cold::LazyInit { list_key: &list_key, scroll_content, content_width, strip_drop_onto, measure };
+                cold::init_lazy_source(slots, build_fn, init, &mut nat_cache, s, k)
             }
             None => {
                 let items = std::mem::take(&mut self.items);
                 if content_width {
-                    s.natural_widths.extend(items.iter().map(|t| measure.measure(t, None, k)));
+                    cold::measure_eager_widths(&items, &measure, k, &mut s.natural_widths);
                 }
                 s.snap_allow.extend(items.iter().map(|t| t.allow_drop_onto.unwrap_or(strip_drop_onto)));
                 (TabSource::Eager(items), content_width, false, false)
@@ -345,44 +312,31 @@ impl<'a> TabStripCore<'a> {
         let slots = source.slots();
         let count = slots.len();
         let pinned = (0..count).filter(|&i| slots.pinned(i)).count();
+        let had_drag = self.drag.is_some();
         let mut drag = self.drag.take().unwrap_or_default();
-        // The breaks in the strip's order, each before a tab that exists or after the last.
         let mut breaks = std::mem::take(&mut self.breaks);
-        for b in &mut breaks {
-            b.before = b.before.min(count);
-        }
-        group::stable_sort_by_key(&mut breaks, |b| b.before);
-        // Which tabs a break stands before (at `count`: after the last tab), and the room they take.
         s.init_layout(count);
+        if !breaks.is_empty() {
+            cold::prepare_breaks(&mut breaks, count, vertical, gap, s);
+        }
         let TabStripScratch {
             broken, room, barriers, at_child, group_starts, has_after, ranges, barrier, group_unit, group_prefix,
             snap_allow, snap_partitions, pads, natural_widths, widths, pitches, built, group_colors, key_buf,
         } = s;
         let any_drop_onto = lazy_banded || snap_allow.iter().any(|&f| f);
-        // A break's length along the strip with the gaps it brings: one more gap in a horizontal
-        // row; down a sidebar the tabs reach half the gap toward it and it pads the other half,
-        // on each side something stands on.
-        let last_break = breaks.len().saturating_sub(1);
-        pads.extend(breaks.iter().enumerate().map(|(n, b)| {
-            if vertical {
-                [if n > 0 || b.before > 0 { gap / 2.0 } else { 0.0 }, if n < last_break || b.before < count { gap / 2.0 } else { 0.0 }]
-            } else {
-                [0.0, gap]
-            }
-        }));
-        for (b, pad) in breaks.iter().zip(pads.iter()) {
-            broken[b.before] = true;
-            room[b.before] += pad[0] + b.length + pad[1];
-        }
-        let prepared = PreparedGroups::prepare(std::mem::take(&mut self.groups), slots, pinned, gap, vertical, broken, ranges);
+        let prepared = if self.groups.is_empty() {
+            PreparedGroups { groups: Vec::new(), pads: Vec::new(), tab_ids: Vec::new(), tab_group: vec![None; count], hidden: vec![false; count], header_room: vec![0.0; count + 1], boundaries: vec![false; count + 1] }
+        } else {
+            cold::prepare_groups(std::mem::take(&mut self.groups), slots, pinned, gap, vertical, broken, ranges)
+        };
         barriers.extend((0..=count).map(|j| broken[j] || prepared.boundaries[j]));
         snap_partitions.extend((0..count).map(|i| {
             let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots.pinned(i), barriers.as_slice());
             (r.start, r.end)
         }));
-        let stale_drag = drag.reconcile_slots(slots, &prepared, snap_partitions.as_slice(), broken, pinned);
-        for (r, hr) in room.iter_mut().zip(&prepared.header_room) {
-            *r += *hr;
+        let stale_drag = had_drag && cold::reconcile_drag_slots(&mut drag, slots, &prepared, snap_partitions, broken, pinned);
+        if !prepared.groups.is_empty() {
+            for (r, hr) in room.iter_mut().zip(&prepared.header_room) { *r += *hr; }
         }
         let visible_unpinned = (pinned..count).filter(|&i| !prepared.hidden[i]).count();
         let trailing = if self.trailing.is_some() { self.trailing_width.unwrap_or_else(|| k.icon_slot(crate::ControlSize::Large, 28.0)) + gap } else { 0.0 };
@@ -394,42 +348,16 @@ impl<'a> TabStripCore<'a> {
         let natural_slice = has_natural.then_some(natural_widths.as_slice());
         let (slots, lazy_build) = source.split_slots_and_build();
         let wctx = WidthCtx {
-            overflow,
-            vertical,
-            scroll_content,
-            viewport: self.viewport,
-            visible_unpinned,
-            pinned,
-            gap,
-            taken,
-            row_height,
-            two_line_height,
-            bound_min_w,
-            bound_max_w,
-            bound_pinned_w,
-            slots,
-            hidden: &prepared.hidden,
-            natural_widths: natural_slice,
+            overflow, vertical, scroll_content, viewport: self.viewport, visible_unpinned, pinned, gap, taken,
+            row_height, two_line_height, bound_min_w, bound_max_w, bound_pinned_w, slots,
+            hidden: &prepared.hidden, natural_widths: natural_slice,
         };
         let (resolved, landing, mut prebuilt, dwell_anim) = if let Some(point) = drag.incoming() {
             let inc = IncomingCtx {
-                list_key: &list_key,
-                scroll_key: &scroll_key,
-                room,
-                auto: &auto,
-                drop_onto_dwell: self.drop_onto_dwell,
-                lazy_banded,
-                any_drop_onto,
-                strip_drop_onto,
+                list_key: &list_key, scroll_key: &scroll_key, room, auto: &auto,
+                drop_onto_dwell: self.drop_onto_dwell, lazy_banded, any_drop_onto, strip_drop_onto,
             };
-            let out = resolve::resolve_incoming(
-                point,
-                &wctx,
-                &inc,
-                &mut drag,
-                IncomingScratch { widths, pitches, snap_allow },
-                lazy_build,
-            );
+            let out = resolve::resolve_incoming(point, &wctx, &inc, &mut drag, IncomingScratch { widths, pitches, snap_allow }, lazy_build);
             (out.resolved, out.landing, out.prebuilt, out.dwell_anim)
         } else {
             auto_scroll::cancel_dwell(&auto);
@@ -440,39 +368,26 @@ impl<'a> TabStripCore<'a> {
         let pitches: Rc<[f32]> = Rc::from(pitches.as_slice());
         let ResolvedWidths { tab_w, pinned_w, measured, shrink_ratio, manual_cap, .. } = resolved;
         let measured_widths = measured.slice(natural_slice, widths.as_slice());
-        let representative_w = if let Some(ws) = measured_widths {
-            mean_unpinned_width(ws, source.slots(), &prepared.hidden, bound_min_w, bound_max_w)
+        let group_layout = if prepared.groups.is_empty() {
+            GroupLayout { tab_unit: (0..count).map(|i| i.checked_sub(pinned)).collect(), lanes: Vec::new() }
         } else {
-            tab_w
+            cold::layout_groups(&prepared, &pitches, pinned, broken, (gap, self.tear, drag_slop), (group_unit, barrier))
         };
-        let group_layout = prepared.layout(&pitches, pinned, broken, gap, self.tear, drag_slop, group_unit, barrier);
         let st = Strip {
             base: self.fill.unwrap_or(k.c.bg_deep),
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
-            gap,
-            row_height,
+            gap, row_height,
             tab_radius: self.tab_radius.unwrap_or_else(|| k.tab_strip_metrics().radius),
-            two_line_height,
-            link_inset: 8.0,
-            count,
-            spring: self.spring,
+            two_line_height, link_inset: 8.0, count, spring: self.spring,
             select_on_drag_start: self.select_on_drag_start.unwrap_or(true),
             allow_drop_onto: strip_drop_onto,
             horizontal_lock: !vertical && !scroll_content,
-            shrink_ratio,
-            drag_threshold: self.drag_threshold,
+            shrink_ratio, drag_threshold: self.drag_threshold,
             matched: self.matched.map(str::to_owned),
-            close_icon: self.close_icon,
-            close_tab_stop: self.close_tab_stop,
-            hover_none: self.hover_none,
-            help_when_truncated: self.help_when_truncated,
+            close_icon: self.close_icon, close_tab_stop: self.close_tab_stop,
+            hover_none: self.hover_none, help_when_truncated: self.help_when_truncated,
             busy: self.busy.unwrap_or_else(|| default_busy(self.busy_essential)),
-            words: self.words,
-            auto,
-            scroll_key,
-            list_key,
-            layered: layer.is_some(),
-            drag,
+            words: self.words, auto, scroll_key, list_key, layered: layer.is_some(), drag,
         };
         let active = self.active;
         let tear = self.tear.filter(|t| count > 1 || t.lone);
@@ -480,20 +395,11 @@ impl<'a> TabStripCore<'a> {
         // gesture, a key or a menu is on wherever they are.
         let has_shown = count > BAND_PAST;
         if has_shown {
-            let bctx = BandCtx {
-                list_key: &st.list_key,
-                scroll_key: &st.scroll_key,
-                vertical,
-                row_height,
-                representative_w,
-                gap,
-                viewport: self.viewport,
-                auto: &st.auto,
-                active,
-                landing,
-                slots: source.slots(),
+            let args = cold::BandArgs {
+                vertical, viewport: self.viewport, active, landing, tab_w, bounds: (bound_min_w, bound_max_w),
+                measured_widths, hidden: &prepared.hidden, slots: source.slots(),
             };
-            resolve::fill_shown_band(&bctx, &pitches, room, &st.drag, built);
+            cold::fill_shown_band(args, &st, &pitches, room, built);
         }
         let mut tabs: Vec<El> = Vec::with_capacity(count.min(BAND_PAST * 2));
         // A run of tabs not built: where it starts, and its length along the strip.
@@ -503,61 +409,26 @@ impl<'a> TabStripCore<'a> {
                 resolve::push_unbuilt_space(tabs, span, end, count, (vertical, gap, st.row_height), &st.list_key);
             }
         };
-        group_colors.extend(prepared.groups.iter().map(|g| g.color));
-        let snap_groups = group_layout.snapshots(group_prefix);
-        for g in &prepared.groups {
-            group_starts[g.range.start] = true;
-        }
+        let snap_groups = if prepared.groups.is_empty() {
+            Vec::new()
+        } else {
+            cold::collect_group_meta(&prepared.groups, &group_layout, group_colors, group_starts, group_prefix)
+        };
         let mut seen_after = broken[count] || group_starts[count];
         for i in (0..count).rev() {
             has_after[i] = seen_after;
-            if !prepared.hidden[i] || broken[i] || group_starts[i] {
-                seen_after = true;
-            }
+            if !prepared.hidden[i] || broken[i] || group_starts[i] { seen_after = true; }
         }
-        // The breaks, each wrapped to carry its gaps and to follow the tabs after a torn-out one.
-        let mut pending = breaks.into_iter().zip(pads.iter().copied()).peekable();
-        let mut pending_groups = prepared
-            .groups
-            .into_iter()
-            .zip(prepared.pads)
-            .zip(group_layout.lanes)
-            .peekable();
+        let mut dec = cold::Decorations::new(breaks, pads, prepared.groups, prepared.pads, group_layout.lanes, vertical, key_buf);
+        let lazy_wctx = cold::LazyWidthCtx { measure, nat_cache: nat_cache.as_ref(), shrink_ratio, manual_cap };
         let mut prev_visible_tab: Option<usize> = None;
         let mut prev_was_tab = false;
-        let mut group_ghost_header: Option<El> = None;
-        let mut group_ghost_members: Vec<El> = Vec::new();
-        let mut place_breaks = |tabs: &mut Vec<El>, upto: usize, prev_was_tab: &mut bool, key_buf: &mut String| {
-            while let Some((b, pad)) = pending.next_if(|(b, _)| b.before <= upto) {
-                let shift = st.drag.break_shift(b.before, vertical);
-                key_buf.clear();
-                key_buf.push_str(&st.list_key);
-                key_buf.push_str("-break-");
-                key_buf.push_str(&b.key);
-                let wrap = el().key(key_buf.as_str()).motion(rune_motion::motion::REFLOW).offset(shift[0], shift[1]).child(b.el);
-                tabs.push(if vertical { wrap.w_full().pt(pad[0]).pb(pad[1]) } else { wrap });
-                *prev_was_tab = false;
-            }
-        };
-        let mut place_groups = |tabs: &mut Vec<El>, upto: usize, prev_was_tab: &mut bool, ghost_header: &mut Option<El>| {
-            while let Some(((g, pad), lane)) = pending_groups.next_if(|((g, _), _)| g.range.start <= upto) {
-                let (header, gh) = group::build_header(g, pad, lane, vertical, &st, bind, k);
-                if gh.is_some() {
-                    *ghost_header = gh;
-                }
-                tabs.push(header);
-                *prev_was_tab = false;
-            }
-        };
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
-                place_breaks(&mut tabs, i, &mut prev_was_tab, key_buf);
-                place_groups(&mut tabs, i, &mut prev_was_tab, &mut group_ghost_header);
+                dec.place_upto(i, &st, bind, k, &mut tabs, &mut prev_was_tab);
             }
-            if prepared.hidden[i] {
-                continue;
-            }
+            if prepared.hidden[i] { continue; }
             if has_shown && !built[i] {
                 let (from, len) = run.unwrap_or((i, 0.0));
                 run = Some((from, len + pitches[i]));
@@ -574,26 +445,7 @@ impl<'a> TabStripCore<'a> {
             let width = if vertical {
                 None
             } else if let Some(ws) = measured_widths {
-                Some(if lazy_banded_content {
-                    let nat = if pin {
-                        bound_pinned_w
-                    } else {
-                        let raw = measure.raw(&item, slots.width(i), k);
-                        if let Some(cache) = &nat_cache {
-                            cache.record(item_id, raw);
-                        }
-                        clamp_tab_width(raw, bound_min_w, bound_max_w)
-                    };
-                    match (pin, shrink_ratio) {
-                        (false, Some(r)) => {
-                            let w = apply_shrink_ratio(nat, bound_min_w, r);
-                            manual_cap.map_or(w, |cap| w.min(cap).max(bound_min_w))
-                        }
-                        _ => nat,
-                    }
-                } else {
-                    ws[i]
-                })
+                Some(if lazy_banded_content { cold::lazy_tab_width(item_id, &item, slots.width(i), pin, &lazy_wctx, k) } else { ws[i] })
             } else {
                 Some(if pin { pinned_w } else { tab_w })
             };
@@ -606,96 +458,37 @@ impl<'a> TabStripCore<'a> {
             let at = tab::Place {
                 index: i,
                 lane: Lane {
-                    index: i,
-                    lo,
-                    hi,
-                    pitch: tab_pitch,
-                    gap,
-                    lead_pad,
-                    pitches: pitches.clone(),
-                    drop_onto_dwell: self.drop_onto_dwell,
-                    pinned: pin,
-                    tear,
-                    slop: drag_slop,
+                    index: i, lo, hi, pitch: tab_pitch, gap, lead_pad, pitches: pitches.clone(),
+                    drop_onto_dwell: self.drop_onto_dwell, pinned: pin, tear, slop: drag_slop,
                 },
                 unit: group_layout.tab_unit[i],
                 in_group: owning_group.is_some(),
                 group_accent: owning_group.and_then(|gi| group_colors[gi]),
-                width,
-                content_width,
+                width, content_width,
                 density: if pin { TabDensity::IconOnly } else { width.map_or(TabDensity::Full, |w| TabOverflow::density_for(w / k.text_scale())) },
                 active: is_active,
                 separator: !vertical && prev_was_tab && !is_active && prev_visible_tab.is_some_and(|p| active != Some(slots.id(p))),
-                reach,
-                virtual_band: has_shown,
+                reach, virtual_band: has_shown,
             };
-            let (tab, ghost) = tab::build(item_id, item, at, prev_visible_tab.map(|p| slots.id(p)), &st, bind, k);
-            if let Some(ghost) = ghost {
-                if st.drag.torn_group_offset().is_some() {
-                    group_ghost_members.push(ghost);
-                } else if let Some(layer) = layer.as_deref_mut() {
-                    layer.push(ghost);
-                }
-            }
+            let (tab_el, ghost) = tab::build(item_id, item, at, prev_visible_tab.map(|p| slots.id(p)), &st, bind, k);
+            if let Some(ghost) = ghost { dec.push_ghost(ghost, &st.drag, layer.as_deref_mut()); }
             at_child[i] = Some(tabs.len());
-            tabs.push(tab);
+            tabs.push(tab_el);
             prev_visible_tab = Some(i);
             prev_was_tab = true;
         }
-        let slots = source.slots();
-        let kbd_ctx = self.keyboard_reorder.then(|| ListKeyCtx {
-            ids: (0..count).map(|i| slots.id(i).to_owned()).collect(),
-            partitions: snap_partitions.to_vec(),
-            vertical,
-            scroll_key: st.scroll_key.clone(),
-        });
-        auto_scroll::publish_strip_snapshot(&st.auto, auto_scroll::StripSnapshot {
-            slots,
-            allow: snap_allow.as_slice(),
-            partitions: snap_partitions.as_slice(),
-            hidden: prepared.hidden,
-            groups: snap_groups,
-            pinned_count: pinned,
-            tear_lone: self.tear.is_some_and(|t| t.lone),
+        let kbd_ctx = cold::publish_and_kbd(self.keyboard_reorder, vertical, &st, auto_scroll::StripSnapshot {
+            slots: source.slots(), allow: snap_allow.as_slice(), partitions: snap_partitions.as_slice(),
+            hidden: prepared.hidden, groups: snap_groups, pinned_count: pinned, tear_lone: self.tear.is_some_and(|t| t.lone),
         });
         space(&mut tabs, &mut run, count);
-        place_breaks(&mut tabs, count, &mut prev_was_tab, key_buf);
-        place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);
-        if let (Some(layer), Some(header), Some(offset)) = (layer, group_ghost_header, st.drag.torn_group_offset()) {
-            layer.push(group::build_ghost(header, group_ghost_members, offset, vertical, &st, k));
-        }
-        // The incoming tab's place: an empty slot its own length, which the tabs after it make
-        // room for on the reorder spring and the tab takes when it's let go.
-        if let Some((slot, pitch)) = st.drag.gap() {
-            key_buf.clear();
-            key_buf.push_str(&st.list_key);
-            key_buf.push_str("-incoming");
-            let place = el().key(key_buf.as_str()).transition(Transition::none()).a11y_hidden();
-            let place = if vertical { place.w_full().h(pitch) } else { place.w((pitch - gap).max(0.0)).h(st.row_height) };
-            let child = at_child.get(slot).copied().flatten().unwrap_or(tabs.len());
-            tabs.insert(child, place);
-        }
-        resolve::wrap_scroll_chrome(
-            ScrollChrome {
-                key: self.key,
-                label: self.label,
-                vertical,
-                gap,
-                fade: overflow.fade(),
-                scroll_x_wheel: self.scroll_x_wheel,
-                chevrons: self.chevrons,
-                scroll_bar: self.scroll_bar,
-                trailing: self.trailing,
-                dwell_anim,
-                stale_drag,
-                kbd_ctx,
-                pitches: &pitches,
-                room,
-            },
-            tabs,
-            &st,
-            bind,
-            k,
-        )
+        if broken[count] || group_starts[count] { dec.place_upto(count, &st, bind, k, &mut tabs, &mut prev_was_tab); }
+        if let (Some(layer), Some(offset)) = (layer, st.drag.torn_group_offset()) { dec.flush_ghost(layer, offset, &st, k); }
+        if let Some((slot, pitch)) = st.drag.gap() { dec.insert_incoming_gap(slot, pitch, &st, at_child, &mut tabs); }
+        resolve::wrap_scroll_chrome(ScrollChrome {
+            key: self.key, label: self.label, vertical, gap, fade: overflow.fade(),
+            scroll_x_wheel: self.scroll_x_wheel, chevrons: self.chevrons, scroll_bar: self.scroll_bar,
+            trailing: self.trailing, dwell_anim, stale_drag, kbd_ctx, pitches: &pitches, room,
+        }, tabs, &st, bind, k)
     }
 }
