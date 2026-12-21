@@ -655,3 +655,126 @@ fn shaped_waiting_indented_pill_and_uncopied_skip_whitespace_word_starts() {
         assert_eq!(a.word_starts, vec![2, 8]);
     }
 }
+
+#[test]
+fn chunked_labelled_pills_and_unicode_leading_lines_preserve_word_starts() {
+    use super::super::runs;
+    use crate::{InlineImage, Pixels, TextStyle};
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+
+    fn runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> Vec<&'a rune_a11y::Node> {
+        let (_, owner) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap();
+        owner
+            .children()
+            .iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect()
+    }
+
+    // 1. >255-char line with labelled inline images before and after char 255, plus one at the split.
+    struct State {
+        two_pills: String,
+        split_pill: String,
+        page: PositionedText,
+    }
+    let two_pills = format!("a  {}d  e", "x".repeat(260));
+    let split_pill = format!("{}a b", "x".repeat(253));
+    let page = build_lines_page(
+        &[
+            ("ab", 0.0, 0.0, 8.0, 14.0),
+            ("\u{2066} cd", 0.0, 20.0, 8.0, 14.0),
+            ("\u{202F}ls", 0.0, 40.0, 8.0, 14.0),
+            ("\u{2066}cd", 0.0, 60.0, 8.0, 14.0),
+        ],
+        false,
+    );
+    let mut rt = Runtime::with_text(
+        State { two_pills, split_pill, page },
+        |s: &State, _: &mut Cx<State>| {
+            col()
+                .size(8000.0, 300.0)
+                .child(
+                    text(s.two_pills.as_str())
+                        .key("two")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("icon"))
+                        .inline_image(264..265, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("tag")),
+                )
+                .child(
+                    text(s.split_pill.as_str())
+                        .key("split")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(254..255, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("tag")),
+                )
+                .child(
+                    text("ab\n\u{2066} cd\n\u{202F}ls\n\u{2066}cd")
+                        .key("uni")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0)),
+                )
+                .child(positioned_text(&s.page).key("pos").size(400.0, 120.0))
+        },
+        (8000.0, 300.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    let tree = rt.accessibility_tree();
+
+    // "aicon " + "x"*260 + "dtag e": chunk 0 (0..255) keeps 1 and 6; chunk 1 (255..272) keeps 12 and 16.
+    let two = runs_for(&tree, "two");
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0].word_starts(), &[1, 6]);
+    assert_eq!(two[1].word_starts(), &[12, 16]);
+
+    // "x"*253 + "a" + "tag" + "b": split backs up to 254, so chunk 1 starts at "tag" with word_start 0.
+    let split = runs_for(&tree, "split");
+    assert_eq!(split.len(), 2);
+    assert!(split[0].word_starts().is_empty());
+    assert_eq!(split[1].value(), Some("tagb"));
+    assert_eq!(split[1].word_starts(), &[0]);
+
+    // PositionedText producer omits 0 on U+2066 leading lines and includes 0 on U+202F-joined "ls".
+    let pos = runs_for(&tree, "pos");
+    assert_eq!(pos.len(), 4);
+    assert!(pos[0].word_starts().is_empty());
+    assert_eq!(pos[1].word_starts(), &[2]);
+    assert_eq!(pos[2].word_starts(), &[0]);
+    assert_eq!(pos[3].word_starts(), &[1]);
+
+    // Shaped producer omits 0 on U+2066 leading lines and keeps U+202F-joined "ls" reachable.
+    let uni = runs_for(&tree, "uni");
+    assert_eq!(uni.len(), 4);
+    assert!(!uni[1].word_starts().contains(&0), "U+2066 + space: {:?}", uni[1].word_starts());
+    assert_eq!(uni[1].word_starts(), &[2]);
+    assert!(uni[2].word_starts() == [0] || uni[2].word_starts().is_empty());
+    assert_eq!(uni[3].word_starts(), &[1]);
+
+    // runs::geometry_lines producer matches positioned_text on multi-line U+2066 / U+202F inputs.
+    let raw = "ab\n\u{2066} cd\n\u{202F}ls\n\u{2066}cd";
+    let mut geo = Vec::new();
+    let mut off = 0usize;
+    for (idx, part) in raw.split_inclusive('\n').enumerate() {
+        let chars = part.chars().count();
+        geo.push(crate::el::TextGeometryLine {
+            range: off..off + part.len(),
+            rect: [0.0, idx as f32 * 16.0, chars as f32 * 8.0, 16.0],
+            carets: (0..=chars).map(|k| k as f32 * 8.0).collect(),
+        });
+        off += part.len();
+    }
+    let gl = runs::geometry_lines(&geo, raw, [0.0, 0.0], 1.0);
+    assert_eq!(gl.len(), 4);
+    assert!(gl[0].word_starts.is_empty());
+    assert_eq!(gl[1].word_starts, vec![2]);
+    assert_eq!(gl[2].word_starts, vec![0]);
+    assert_eq!(gl[3].word_starts, vec![1]);
+}

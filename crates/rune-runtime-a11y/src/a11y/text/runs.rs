@@ -8,6 +8,7 @@
 
 use crate::text::TextFlow;
 #[doc(hidden)] pub use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
+pub(crate) use shaped::{chunk_lines_with_pills, first_segment_is_word};
 use shaped::{A11Y_MAX_CHARS, finish_piece_newline};
 pub(super) use waiting::push_waiting_ascii_line;
 #[doc(hidden)] pub use waiting::{WaitingShape, lines_with_waiting};
@@ -33,7 +34,7 @@ pub use crate::runtime::semantic::hooks::Line;
         let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
         let (vis_words, vis_lengths) = strip_trailing_break(words, &lengths);
         let mut word_starts = rune_text::segmenter::word_starts_for_lengths(vis_words, vis_lengths);
-        if !out.is_empty() && vis_words.chars().next().is_some_and(|c| !c.is_whitespace()) && word_starts.first() != Some(&0) {
+        if !out.is_empty() && first_segment_is_word(vis_words) && word_starts.first() != Some(&0) {
             word_starts.insert(0, 0);
         }
         push_chunked_line(Line {

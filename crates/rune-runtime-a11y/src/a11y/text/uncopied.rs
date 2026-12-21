@@ -495,9 +495,22 @@ fn strip_line(
     let word_len = vis_lengths.len();
     let new_word_starts = if orig_len >= 256 || b.touched_rep {
         let mut ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
+        if !labelled_images.is_empty() {
+            let extra = super::runs::shaped::labelled_image_word_starts(
+                vis_text,
+                vis_lengths,
+                &b.raw_offsets,
+                labelled_images,
+            );
+            if !extra.is_empty() {
+                ws.extend(extra.into_iter().filter_map(|i| u8::try_from(i).ok()));
+                ws.sort_unstable();
+                ws.dedup();
+            }
+        }
         let starts_word = line_idx > 0
             && word_len > 0
-            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+            && super::runs::first_segment_is_word(vis_text)
             && (orig_had_0 || !line.continues_line);
         if starts_word && ws.first() != Some(&0) {
             ws.insert(0, 0);
@@ -508,7 +521,7 @@ fn strip_line(
         let starts_word = line_idx > 0
             && !line.continues_line
             && word_len > 0
-            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace());
+            && super::runs::first_segment_is_word(vis_text);
         let mut ws = Vec::with_capacity(line.word_starts.len() + usize::from(starts_word));
         if starts_word {
             ws.push(0);

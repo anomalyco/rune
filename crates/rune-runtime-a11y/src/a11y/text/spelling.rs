@@ -327,7 +327,7 @@ struct Segment {
                     let mut ws = rune_text::segmenter::word_starts_for_lengths(slice_str, &seg_lengths);
                     if !is_first_overall
                         && seg_idx > 0
-                        && slice_str.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && super::runs::first_segment_is_word(slice_str)
                         && !ws.contains(&0)
                     {
                         ws.insert(0, 0);
