@@ -1,19 +1,25 @@
 //! Deferred anchored-overlay placement and `DEFERRED_OFFSCREEN` reused-span fast placement.
 
 use super::{
-    LayoutEngine, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
-    anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
-    clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
-    rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, types, zoomed_gap, zoomed_rect,
+    LayoutEngine, MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed,
+    anchor_index, anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
+    clear_resolved_anchor, inherited_zoom, propagate_placed_subtree_with, rect_all_finite,
+    sanitize_zoom, sticky, store_resolved_anchor, types, zoomed_gap, zoomed_rect,
 };
 use crate::el::Flow;
+use crate::runtime::HashSet;
+use crate::runtime::anchor::in_subtree;
 use crate::runtime::memo_reuse::ReusedSpan;
+
+pub(super) type DeferredEntry = (usize, Option<usize>, Option<usize>);
 
 /// Reusable scratch buffers for [`Measurement::place_in_place`].
 #[derive(Default)]
 #[doc(hidden)] pub struct PlaceScratch {
     #[doc(hidden)] pub clean_text_spans: Vec<(usize, usize)>,
     #[doc(hidden)] pub deferred: Vec<(usize, Option<usize>, Option<usize>)>,
+    pub(super) deferred_next: Vec<DeferredEntry>,
+    pub(super) deferred_roots: HashSet<usize>,
     #[doc(hidden)] pub span_y: Vec<usize>,
     #[doc(hidden)] pub moved_roots: Vec<usize>,
 }
@@ -24,6 +30,8 @@ impl PlaceScratch {
     #[doc(hidden)] pub fn clear(&mut self) {
         self.clean_text_spans.clear();
         self.deferred.clear();
+        self.deferred_next.clear();
+        self.deferred_roots.clear();
         self.span_y.clear();
         self.moved_roots.clear();
     }
@@ -32,6 +40,9 @@ impl PlaceScratch {
     #[doc(hidden)] pub fn rest(&mut self) {
         crate::runtime::rest::shrink_clear(&mut self.clean_text_spans, 16);
         crate::runtime::rest::shrink_clear(&mut self.deferred, 8);
+        crate::runtime::rest::shrink_clear(&mut self.deferred_next, 8);
+        self.deferred_roots.clear();
+        crate::runtime::rest::shrink_set(&mut self.deferred_roots, 8);
         crate::runtime::rest::shrink_clear(&mut self.span_y, 8);
         crate::runtime::rest::shrink_clear(&mut self.moved_roots, 8);
     }
@@ -45,11 +56,58 @@ impl PlaceScratch {
             .saturating_add(
                 self.deferred
                     .capacity()
-                    .saturating_mul(size_of::<(usize, Option<usize>, Option<usize>)>()),
+                    .saturating_add(self.deferred_next.capacity())
+                    .saturating_mul(size_of::<DeferredEntry>()),
+            )
+            .saturating_add(
+                self.deferred_roots
+                    .capacity()
+                    .saturating_mul(size_of::<usize>().saturating_add(1)),
             )
             .saturating_add(self.span_y.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.moved_roots.capacity().saturating_mul(size_of::<usize>()))
     }
+}
+
+/// Whether `cur` or any of its `parent()` ancestors lies in `roots`, ignoring `skip` when `Some`.
+///
+/// Caps the walk at `nodes.len()` so post-apply `TreeState::nodes` walks stay cycle-safe.
+#[inline]
+pub(crate) fn has_ancestor_in(
+    nodes: &[Node],
+    roots: &HashSet<usize>,
+    mut cur: usize,
+    skip: Option<usize>,
+) -> bool {
+    if roots.is_empty() || cur >= nodes.len() {
+        return false;
+    }
+    for _ in 0..nodes.len() {
+        if skip != Some(cur) && roots.contains(&cur) {
+            return true;
+        }
+        let Some(p) = nodes[cur].parent().filter(|&p| p < nodes.len() && p != cur) else {
+            return false;
+        };
+        cur = p;
+    }
+    false
+}
+
+/// Whether `j` or `b` lies inside any deferred overlay subtree in `roots` other than `i`.
+#[inline]
+pub(crate) fn has_deferred_dep(
+    nodes: &[Node],
+    roots: &HashSet<usize>,
+    i: usize,
+    j: Option<usize>,
+    b: Option<usize>,
+) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    j.is_some_and(|j| has_ancestor_in(nodes, roots, j, Some(i)))
+        || b.is_some_and(|b| has_ancestor_in(nodes, roots, b, Some(i)))
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -301,129 +359,57 @@ impl Measurement<'_> {
         k
     }
 
-    /// Places anchored overlays whose anchor or boundary appeared later in `nodes` (or inside
-    /// another deferred overlay), then updates their descendants' target rects to match. Cyclic
-    /// overlays that never resolve are suppressed at `[0.0; 4]`.
-    #[doc(hidden)] pub fn place_deferred(
+    /// Resolves and stores a single ready anchored overlay `(i, j, b)` without cloning `Anchor`,
+    /// returning its new window origin (or `[0.0, 0.0]` after clearing when non-finite).
+    pub(super) fn place_ready_anchor(
         &mut self,
         taffy: &LayoutEngine,
         nodes: &mut [Node],
-        deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
-    ) {
-        self.place_deferred_with(taffy, nodes, deferred, &mut |_| {});
-    }
-
-    fn place_deferred_with(
-        &mut self,
-        taffy: &LayoutEngine,
-        nodes: &mut [Node],
-        deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
-        on_cleared: &mut impl FnMut(usize),
-    ) {
-        let mut remaining = std::mem::take(deferred);
-        while !remaining.is_empty() {
-            let mut next = Vec::new();
-            let mut progressed = false;
-            for &(i, j, b) in &remaining {
-                if remaining.iter().any(|&(k, _, _)| {
-                    k != i
-                        && (j.is_some_and(|j| in_subtree(nodes, j, k))
-                            || b.is_some_and(|b| in_subtree(nodes, b, k)))
-                }) {
-                    next.push((i, j, b));
-                    continue;
-                }
-                let a = nodes[i].above.as_ref().unwrap().clone();
-                let inset_win = self.anchor_window_bounds(false);
-                let win = if a.backdrop {
-                    clean_viewport_bounds(self.viewport)
-                } else {
-                    inset_win
-                };
-                let Some(target) = (match j {
-                    Some(j) => Some(sticky::anchored_target(
-                        nodes,
-                        self.curr_geom(taffy),
-                        self.scrolls,
-                        self.virtuals,
-                        j,
-                        self.viewport,
-                        inset_win,
-                    )),
-                    None => a.explicit_target(),
-                }) else {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
-                    progressed = true;
-                    continue;
+        entry: DeferredEntry,
+        parent_origin: [f32; 2],
+        size: (f32, f32),
+    ) -> [f32; 2] {
+        let (i, j, b) = entry;
+        let resolved = {
+            let this: &Self = self;
+            let nodes_ref: &[Node] = nodes;
+            nodes_ref[i].above.as_ref().and_then(|a| {
+                let inset_win = this.anchor_window_bounds(false);
+                let win = if a.backdrop { clean_viewport_bounds(this.viewport) } else { inset_win };
+                let target = match j {
+                    // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
+                    Some(j) => sticky::anchored_target(
+                        nodes_ref, this.curr_geom(taffy), this.scrolls, this.virtuals, j, this.viewport, inset_win,
+                    ),
+                    None => a.explicit_target()?,
                 };
                 let bounds = if j.is_none() {
                     anchor_bounds_zoomed(
-                        nodes,
-                        self.curr_geom(taffy),
-                        self.scrolls,
-                        self.virtuals,
-                        b,
-                        self.viewport,
-                        win,
+                        nodes_ref, this.curr_geom(taffy), this.scrolls, this.virtuals, b, this.viewport, win,
                     )
                 } else {
                     anchor_bounds(
-                        nodes,
-                        self.curr_geom(taffy),
-                        self.scrolls,
-                        self.virtuals,
-                        b,
-                        self.viewport,
-                        win,
+                        nodes_ref, this.curr_geom(taffy), this.scrolls, this.virtuals, b, this.viewport, win,
                     )
                 };
-                let (w, h) = self.curr_geom(taffy).size(&nodes[i]);
+                let (w, h) = size;
                 if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
-                    progressed = true;
-                    continue;
+                    return None;
                 }
                 let clean_a;
-                let a_base = if a.gap.is_finite() {
-                    &a
-                } else {
-                    clean_a = zoomed_gap(&a, 1.0);
-                    &clean_a
-                };
-                let Some((x, y, mut side, mut align)) =
-                    anchor_position_finite(a_base, target, (w, h), bounds)
-                else {
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
-                    progressed = true;
-                    continue;
-                };
+                let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
+                let (x, y, mut side, mut align) = anchor_position_finite(a_base, target, (w, h), bounds)?;
                 if let Some(j) = j {
-                    let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
+                    let k = sanitize_zoom(inherited_zoom(nodes_ref, i, &|m: &Node| m.static_scale));
                     if (k - 1.0).abs() > 1e-5 {
                         let zt = zoomed_rect(
-                            nodes,
-                            self.curr_geom(taffy),
-                            self.scrolls,
-                            self.virtuals,
-                            j,
-                            target,
-                            self.viewport,
-                            inset_win,
+                            nodes_ref, this.curr_geom(taffy), this.scrolls, this.virtuals, j, target, this.viewport, inset_win,
                         );
                         let zb = anchor_bounds_zoomed(
-                            nodes,
-                            self.curr_geom(taffy),
-                            self.scrolls,
-                            self.virtuals,
-                            b,
-                            self.viewport,
-                            win,
+                            nodes_ref, this.curr_geom(taffy), this.scrolls, this.virtuals, b, this.viewport, win,
                         );
                         if rect_all_finite(zt) && rect_all_finite(zb) {
-                            let za = zoomed_gap(&a, k);
+                            let za = zoomed_gap(a, k);
                             let (zw, zh) = (w * k, h * k);
                             let scaled = (
                                 if zw.is_finite() { zw.max(0.0) } else { 0.0 },
@@ -433,20 +419,94 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
-                let _ = store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (x, y), (px, py), (w, h), (side, align));
-                propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
+                Some((x, y, side, align))
+            })
+        };
+        let mut origin = [0.0; 2];
+        if let Some((x, y, side, align)) = resolved {
+            store_resolved_anchor(
+                &mut nodes[i],
+                taffy,
+                &mut self.next_overrides,
+                &mut origin,
+                (x, y),
+                (parent_origin[0], parent_origin[1]),
+                size,
+                (side, align),
+            );
+        } else {
+            clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
+        }
+        origin
+    }
+
+    /// Places anchored overlays whose anchor or boundary appeared later in `nodes` (or inside
+    /// another deferred overlay), then updates their descendants' target rects to match. Cyclic
+    /// overlays that never resolve are suppressed at `[0.0; 4]`.
+    #[doc(hidden)] pub fn place_deferred(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        deferred: &mut Vec<(usize, Option<usize>, Option<usize>)>,
+    ) {
+        let mut next = Vec::new();
+        let mut roots = HashSet::default();
+        self.place_deferred_with(taffy, nodes, deferred, &mut next, &mut roots, &mut |_| {});
+    }
+
+    pub(super) fn place_deferred_with(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        deferred: &mut Vec<DeferredEntry>,
+        next: &mut Vec<DeferredEntry>,
+        roots: &mut HashSet<usize>,
+        on_cleared: &mut impl FnMut(usize),
+    ) {
+        next.clear();
+        roots.clear();
+        if deferred.is_empty() {
+            return;
+        }
+        roots.extend(deferred.iter().map(|&(k, _, _)| k));
+        let mut remaining = std::mem::take(deferred);
+        while !remaining.is_empty() {
+            next.clear();
+            let mut progressed = false;
+            for &(i, j, b) in &remaining {
+                if has_deferred_dep(nodes, roots, i, j, b) {
+                    next.push((i, j, b));
+                    continue;
+                }
+                let parent_origin = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
+                let size = self.curr_geom(taffy).size(&nodes[i]);
+                self.next_origins[i] = self.place_ready_anchor(taffy, nodes, (i, j, b), parent_origin, size);
+                propagate_placed_subtree_with(
+                    nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared,
+                );
                 progressed = true;
             }
             if !progressed {
-                for (i, _, _) in next {
+                for &(i, _, _) in next.iter() {
                     clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                    propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared);
+                    propagate_placed_subtree_with(
+                        nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, on_cleared,
+                    );
                 }
+                next.clear();
+                remaining.clear();
                 break;
             }
-            remaining = next;
+            if next.is_empty() {
+                remaining.clear();
+                break;
+            }
+            roots.clear();
+            roots.extend(next.iter().map(|&(k, _, _)| k));
+            std::mem::swap(&mut remaining, next);
         }
+        roots.clear();
+        *deferred = remaining;
     }
 
     /// Re-resolves every non-offscreen `above` overlay (nested or detached, and transitively any
@@ -487,6 +547,8 @@ impl Measurement<'_> {
         }
         let mut queued = vec![false; candidates.len()];
         let mut batch = Vec::new();
+        let mut next = Vec::new();
+        let mut roots = HashSet::default();
         while has_new_roots {
             has_new_roots = false;
             loop {
@@ -511,12 +573,59 @@ impl Measurement<'_> {
             if batch.is_empty() {
                 break;
             }
-            self.place_deferred_with(taffy, nodes, &mut batch, &mut |cleared| {
+            self.place_deferred_with(taffy, nodes, &mut batch, &mut next, &mut roots, &mut |cleared| {
                 if !moved[cleared] {
                     moved[cleared] = true;
                     has_new_roots = true;
                 }
             });
+        }
+    }
+
+    pub(super) fn apply_span_y(
+        &mut self,
+        taffy: &LayoutEngine,
+        nodes: &mut [Node],
+        i: usize,
+        moved_roots: &mut Vec<usize>,
+    ) {
+        let Some(parent) = nodes[i].parent() else { return };
+        let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+        let mut found = None;
+        let mut j = parent + 1;
+        while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
+            if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+                found = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(j) = found else { return };
+        let py = self.next_origins[parent][1];
+        let [_, y0, _, y1] = self.curr_geom(taffy).target(nodes, j);
+        if !py.is_finite() || !y0.is_finite() || !y1.is_finite() {
+            return;
+        }
+        let h = (y1 - y0).max(0.0);
+        let ly = y0 - py;
+        let ny1 = y0 + h;
+        if !h.is_finite() || !ly.is_finite() || !ny1.is_finite() {
+            return;
+        }
+        let [_, prev_y0, _, prev_y1] = self.curr_geom(taffy).target(nodes, i);
+        let (prev_y0_bits, prev_y1_bits) = (prev_y0.to_bits(), prev_y1.to_bits());
+        let cur = types::NodeGeom::with_overrides(taffy, &self.next_overrides).local(nodes, i);
+        types::set_local_override(&mut self.next_overrides, &mut nodes[i], MRect::new(cur.x, ly, cur.w, h));
+        self.next_origins[i][1] = y0;
+        let y0_changed = y0.to_bits() != prev_y0_bits;
+        let y1_changed = ny1.to_bits() != prev_y1_bits;
+        if y0_changed {
+            propagate_placed_subtree_with(
+                nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, &mut |cleared| moved_roots.push(cleared),
+            );
+        }
+        if y0_changed || y1_changed {
+            moved_roots.push(i);
         }
     }
 }

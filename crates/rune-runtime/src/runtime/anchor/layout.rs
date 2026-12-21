@@ -6,7 +6,7 @@
 use super::{
     Align, Anchor, CompactStyle, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId,
     ScrollState, Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
-    clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
+    clean_viewport_bounds, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
     types, zoomed_gap, zoomed_rect,
 };
 use crate::el::{Flow, Pin};
@@ -419,10 +419,14 @@ impl Measurement<'_> {
         let boxes_clean = !reused.is_empty() && boxes_clean_since_apply(taffy);
         let any_written = !boxes_clean || taffy.has_any_box_written();
         scratch.clear();
-        let PlaceScratch { clean_text_spans, deferred, span_y, moved_roots } = scratch;
+        let PlaceScratch { clean_text_spans, deferred, deferred_next, deferred_roots, span_y, moved_roots } = scratch;
         let (mut above_count, mut has_above_fit, mut span_idx, mut i) = (0usize, false, 0usize, 0usize);
+        let mut unplaced_root: Option<usize> = None;
         while i < nodes.len() {
             debug_assert_eq!(self.next_origins.len(), i);
+            if let Some(root) = unplaced_root && !nodes[i].parent().is_some_and(|p| p >= root) {
+                unplaced_root = None;
+            }
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
@@ -459,76 +463,34 @@ impl Measurement<'_> {
             if let Some(a) = &nodes[i].above {
                 above_count += 1;
                 has_above_fit |= a.fit;
-                if a.rect.is_some() {
-                    if let Some(target) = a.explicit_target() {
-                        let b = boundary_index(nodes, i);
-                        if b.is_none_or(|b| b < i) && deferred.is_empty() {
-                            let inset_win = self.anchor_window_bounds(false);
-                            let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
-                            let bounds = anchor_bounds_zoomed(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                            if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
-                            } else {
-                                let clean_a;
-                                let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                                if let Some((ax, ay, side, align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
-                                    store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin, (ax, ay), (px, py), (l.w, l.h), (side, align));
-                                } else {
-                                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
-                                }
-                            }
-                        } else {
-                            deferred.push((i, None, b));
-                            deferred_anchor = true;
-                        }
-                    } else {
-                        // Never leave an invalid explicit-rect overlay at (0, 0) of the window.
-                        clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
-                    }
-                } else if let Some(j) = anchor_index(nodes, i, a) {
+                let target = if a.rect.is_some() {
+                    a.explicit_target().map(|_| None)
+                } else {
+                    anchor_index(nodes, i, a).map(Some)
+                };
+                if let Some(j) = target {
                     let b = boundary_index(nodes, i);
-                    if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
-                        // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
-                        let inset_win = self.anchor_window_bounds(false);
-                        let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
-                        let target = sticky::anchored_target(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, j, self.viewport, inset_win);
-                        let bounds = anchor_bounds(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                        if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                            clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
-                        } else {
-                            let clean_a;
-                            let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                            if let Some((ax, ay, mut side, mut align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
-                                let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
-                                if (k - 1.0).abs() > 1e-5 {
-                                    let zt = zoomed_rect(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
-                                    let zb = anchor_bounds_zoomed(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                                    if rect_all_finite(zt) && rect_all_finite(zb) {
-                                        let za = zoomed_gap(a, k);
-                                        let (zw, zh) = (l.w * k, l.h * k);
-                                        let scaled = (
-                                            if zw.is_finite() { zw.max(0.0) } else { 0.0 },
-                                            if zh.is_finite() { zh.max(0.0) } else { 0.0 },
-                                        );
-                                        (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
-                                    }
-                                }
-                                store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin, (ax, ay), (px, py), (l.w, l.h), (side, align));
-                            } else {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
-                            }
-                        }
+                    let ready = unplaced_root.is_none()
+                        && j.is_none_or(|j| j < i)
+                        && b.is_none_or(|b| b < i)
+                        && !deferred::has_deferred_dep(nodes, deferred_roots, i, j, b);
+                    if ready {
+                        origin = self.place_ready_anchor(taffy, nodes, (i, j, b), [px, py], (l.w, l.h));
                     } else {
-                        deferred.push((i, Some(j), b));
+                        deferred.push((i, j, b));
+                        deferred_roots.insert(i);
                         deferred_anchor = true;
                     }
                 } else {
-                    // Never leave an unresolved anchored overlay at (0, 0) of the window.
+                    // Never leave an unresolved or invalid explicit-rect overlay at (0, 0) of the window.
                     clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
                 }
             }
-            if deferred_anchor && !rect_all_finite([x, y, x + l.w, y + l.h]) {
-                types::set_zero_target(&mut nodes[i], &mut origin);
+            if deferred_anchor {
+                unplaced_root.get_or_insert(i);
+                if !rect_all_finite([x, y, x + l.w, y + l.h]) {
+                    types::set_zero_target(&mut nodes[i], &mut origin);
+                }
             }
             self.next_origins.push(origin);
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
@@ -546,7 +508,7 @@ impl Measurement<'_> {
                 && span.len > 1
                 && span.old_start + span.len <= self.nodes.len()
                 && span.new_start + span.len <= nodes.len()
-                && deferred.is_empty()
+                && unplaced_root.is_none()
                 && span_y.is_empty()
                 && boxes_clean
                 && nodes[i].above.is_none()
@@ -677,7 +639,7 @@ impl Measurement<'_> {
                 && i + 1 < span.new_start + span.len
                 && span.old_start + span.len <= self.nodes.len()
                 && span.new_start + span.len <= nodes.len()
-                && deferred.is_empty()
+                && unplaced_root.is_none()
                 && span_y.is_empty()
                 && nodes[i].above.is_none()
                 && nodes[i].flow() != Flow::Rtl
@@ -713,7 +675,7 @@ impl Measurement<'_> {
         }
         debug_assert_eq!(self.next_origins.len(), nodes.len());
         if !deferred.is_empty() {
-            self.place_deferred(taffy, nodes, deferred);
+            self.place_deferred_with(taffy, nodes, deferred, deferred_next, deferred_roots, &mut |_| {});
         }
         let has_span_y = !span_y.is_empty();
         if has_span_y {
@@ -810,45 +772,6 @@ impl Measurement<'_> {
             self.re_resolve_moved_overlays(taffy, nodes, &moved_roots);
         }
         Some(placed)
-    }
-
-    fn apply_span_y(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], i: usize, moved_roots: &mut Vec<usize>) {
-        let Some(parent) = nodes[i].parent() else { return };
-        let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
-        let mut found = None;
-        let mut j = parent + 1;
-        while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
-            if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
-                found = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        let Some(j) = found else { return };
-        let py = self.next_origins[parent][1];
-        let [_, y0, _, y1] = self.curr_geom(taffy).target(nodes, j);
-        if !py.is_finite() || !y0.is_finite() || !y1.is_finite() {
-            return;
-        }
-        let h = (y1 - y0).max(0.0);
-        let ly = y0 - py;
-        let ny1 = y0 + h;
-        if !h.is_finite() || !ly.is_finite() || !ny1.is_finite() {
-            return;
-        }
-        let [_, prev_y0, _, prev_y1] = self.curr_geom(taffy).target(nodes, i);
-        let (prev_y0_bits, prev_y1_bits) = (prev_y0.to_bits(), prev_y1.to_bits());
-        let cur = types::NodeGeom::with_overrides(taffy, &self.next_overrides).local(nodes, i);
-        types::set_local_override(&mut self.next_overrides, &mut nodes[i], MRect::new(cur.x, ly, cur.w, h));
-        self.next_origins[i][1] = y0;
-        let y0_changed = y0.to_bits() != prev_y0_bits;
-        let y1_changed = ny1.to_bits() != prev_y1_bits;
-        if y0_changed {
-            propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, &mut |cleared| moved_roots.push(cleared));
-        }
-        if y0_changed || y1_changed {
-            moved_roots.push(i);
-        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
