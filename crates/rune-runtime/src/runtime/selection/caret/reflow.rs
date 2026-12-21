@@ -537,4 +537,110 @@ impl RuntimeCore {
                 })
         }
     }
+
+    /// After an edit (or focus gain with `El::reveal_caret_on_focus(true)`), scrolls the focused
+    /// field's enclosing scroll viewports on each axis just far enough to show the caret line, as
+    /// a browser does for a textarea, leaving each viewport's `El::scroll_margin` like CSS
+    /// `scroll-padding`.
+    #[doc(hidden)] pub fn follow_caret(&mut self, app: &mut dyn AppDriver) {
+        if self.focused_index().is_none()
+            && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))
+        {
+            self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
+            self.step_scroll(0.0);
+        }
+        if self.tree.has_released_text_layouts
+            && let Some((fi, _, _)) = self.caret_browse_focus_in(&self.tree.nodes).or_else(|| self.selectable_focus_mounted())
+        {
+            self.ensure_text_layout(fi);
+        }
+        let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
+            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
+                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
+            }
+            if let Some(i) = rt.focused_index()
+                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
+            {
+                return Some((i, r));
+            }
+            let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
+            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
+        };
+        let Some((i, mut r)) = follow_target(self) else { return };
+        let mut scrolled = false;
+        let mut scroll_mutated = false;
+        for horizontal in [false, true] {
+            let mut cur = Some(i);
+            while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
+                cur = Some(v);
+                if !(self.tree.node(v).scroll.is_some() && self.tree.node(v).scroll_axes.has(horizontal)) {
+                    continue;
+                }
+                if scroll_mutated {
+                    let Some((_, next_r)) = follow_target(self) else { return };
+                    r = next_r;
+                    scroll_mutated = false;
+                }
+                let a = usize::from(!horizontal);
+                let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
+                let vt = self.node_target(v);
+                let mut start = (f64::from(vt[a]) + sd[a]) as f32;
+                let mut end = start + (vt[a + 2] - vt[a]);
+                if !horizontal {
+                    let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
+                    start = clipped_start as f32;
+                    end = clipped_end as f32;
+                }
+                let view = f64::from(end - start);
+                let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
+                let margin = f64::from(self.tree.node(v).scroll_edges.margin);
+                let delta = scroll_edge::reveal(0.0, at, len, view, margin);
+                if delta == 0.0 { continue; }
+                let id = self.tree.node(v).id;
+                let stick = self.tree.node(v).scroll.is_some_and(|s| s.stick_bottom);
+                let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
+                    if horizontal {
+                        let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                        (st.x.offset, st.x.max, raw, st.x.flow == crate::el::Flow::Rtl)
+                    } else {
+                        let raw = (st.offset + delta).clamp(0.0, st.max);
+                        (st.offset, st.max, raw, false)
+                    }
+                }) else { continue };
+                let target = if (raw - cur).abs() > 1e-6 {
+                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
+                    let (vis_lo, vis_hi) = if horizontal && rtl {
+                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
+                    } else {
+                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
+                    };
+                    self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
+                } else {
+                    cur
+                };
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+                let moved = if horizontal {
+                    let before = st.x.offset;
+                    st.x.offset = target;
+                    st.x.motion = XMotion::Rest;
+                    (st.x.offset - before).abs() > 1e-6
+                } else {
+                    let before = st.offset;
+                    st.drop_slack_away_from_end(target);
+                    st.offset = target;
+                    st.land(stick);
+                    let m = (st.offset - before).abs() > 1e-6;
+                    scrolled |= m;
+                    m
+                };
+                st.moved();
+                if moved { st.note_source(crate::ScrollSource::Programmatic); }
+                scroll_mutated = true;
+            }
+        }
+        if scrolled && self.virtual_window_changed() {
+            self.commit_virtual_scroll(app, &Tx::default());
+            self.step_scroll(0.0);
+        }
+    }
 }

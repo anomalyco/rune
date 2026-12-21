@@ -1,13 +1,54 @@
 //! Where a drag across a selection group's texts lands: texts whose boxes overlap vertically
 //! form bands, and the point picks a text in the band it is in.
 
-use super::phase::GroupBandStamp;
 use super::virtual_selection::EndRef;
 use crate::runtime::RuntimeCore;
 
 /// Subpixel vertical overlap ignored when merging `selection_group` texts into a shared horizontal
 /// band (covers the 1/64 px layout rounding grid plus float slack from separate `top` + `height`).
 const BAND_OVERLAP_EPS: f32 = 1.0 / 64.0 + 1e-4;
+
+/// Generation stamp validating [`GroupBandCache`] for one static `selection_group` layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GroupBandStamp {
+    group_id: crate::NodeId,
+    group_slot: usize,
+    nodes_gen: u64,
+    commit_gen: u64,
+    drawn_gen: u64,
+    hit_geom_gen: u64,
+    presence_gen: u64,
+    mutation_gen: u64,
+    frame_land_gen: u64,
+    store_mut_gen: u64,
+    any_touch_seq: u64,
+    track_remove_gen: u64,
+    focus_gen: u64,
+    spatial_hash: u64,
+    scale_bits: u32,
+    focus_keyboard: bool,
+}
+
+/// Cached sorted visible text boxes and merged horizontal bands for `RuntimeCore::group_point`,
+/// reused across static `selection_group` pointer moves and released on rest.
+#[derive(Default)]
+pub(crate) struct GroupBandCache {
+    stamp: Option<GroupBandStamp>,
+    boxes: Vec<(usize, [f32; 4])>,
+    bands: Vec<(f32, f32, usize, usize)>,
+}
+
+impl GroupBandCache {
+    /// Clears cached `selection_group` hit-band tables and releases their heap capacity.
+    #[inline]
+    pub(crate) fn rest(&mut self) {
+        self.stamp = None;
+        self.boxes.clear();
+        self.boxes.shrink_to_fit();
+        self.bands.clear();
+        self.bands.shrink_to_fit();
+    }
+}
 
 /// How far `v` is outside `[lo, hi]`.
 fn dist_axis(lo: f32, hi: f32, v: f32) -> f32 { (lo - v).max(v - hi).max(0.0) }
@@ -66,9 +107,12 @@ fn group_bands_into(boxes: &[(usize, [f32; 4])], bands: &mut Vec<(f32, f32, usiz
 
 impl RuntimeCore {
     /// Visits group `g`'s selectable texts in tree order (matching [`Self::member`]), pruning
-    /// nested `selection_group` subtrees, exiting subtrees, and `inert` subtrees without
-    /// per-node ancestor walks. Modal blocking is checked per selectable node rather than pruned
-    /// because an active modal or modal-exempt descendant can sit inside a blocked ancestor.
+    /// nested `selection_group`, exiting, and `inert` subtrees via `PreorderCursor::skip_subtree`
+    /// instead of calling `group_of` / `subtree_exiting` per node. (`skip_subtree` may still
+    /// ascend via `next_skip_within` to reach the next unvisited branch, and `is_selectable`
+    /// still calls `is_text_hidden`, which walks ancestors for inherited opacity and clipping.)
+    /// Modal blocking is checked per selectable node rather than pruned because an active modal
+    /// or modal-exempt descendant can sit inside a blocked ancestor.
     pub(super) fn visit_group_texts(&self, g: usize, mut visit: impl FnMut(usize)) {
         let Some(root) = self.tree.get_node(g) else { return };
         if !root.selection_group() || root.inert() {
@@ -100,18 +144,20 @@ impl RuntimeCore {
     }
 
     /// Returns a stamp when `group_point` can cache sorted boxes and bands for group `g` (`None`
-    /// while retained layers, active tracks, pending scene updates, or exiting nodes exist, or
-    /// before `inh_scratch` matches `nodes`).
+    /// while retained layers, active tracks, pending scene updates, exiting nodes, or an active
+    /// modal scope exist, or before `inh_scratch` matches `nodes`).
     fn group_band_stamp(&self, g: usize, group_id: crate::NodeId) -> Option<GroupBandStamp> {
         if !self.tree.built
             || self.paint.inh_scratch.len() != self.tree.nodes.len()
             || self.paint.has_active_retained_layers()
+            || self.kbd.modal_scope.is_some()
             || self.scene.store().active_len() != 0
             || self.scene.has_pending_present()
             || !self.scene.exiting().is_empty()
         {
             return None;
         }
+        let store = self.scene.store();
         Some(GroupBandStamp {
             group_id,
             group_slot: g,
@@ -120,9 +166,11 @@ impl RuntimeCore {
             drawn_gen: self.paint.drawn_gen(),
             hit_geom_gen: self.tree.hit_geom_gen,
             presence_gen: self.scene.presence_gen(),
+            mutation_gen: self.scene.mutation_gen(),
             frame_land_gen: self.scene.frame_land_gen(),
             store_mut_gen: self.scene.store_mut_gen(),
-            touch_seq: self.scene.store().touch_seq(),
+            any_touch_seq: store.any_touch_seq(),
+            track_remove_gen: store.track_remove_gen(),
             focus_gen: self.kbd.focus_gen,
             spatial_hash: self.paint.spatial.content_hash(),
             scale_bits: self.env.scale.to_bits(),
@@ -159,7 +207,8 @@ impl RuntimeCore {
     /// the point prefers a box containing it, then nearest across, then nearest vertically, then
     /// `anchor` on exact overlap ties. Between bands a drag down stops at the end of the band
     /// above, and a drag up at the start of the band below, so it reaches no further than the
-    /// pointer has.
+    /// pointer has. On cache hits this skips the subtree walk, `shown_box`, sort, and band merge
+    /// while still scanning the cached bands for `y`.
     #[doc(hidden)] pub fn group_point(
         &mut self,
         g: usize,
@@ -172,7 +221,7 @@ impl RuntimeCore {
             return None;
         }
         let stamp = self.group_band_stamp(g, root.id);
-        let mut cache = std::mem::take(&mut self.edit.selectable.group_bands);
+        let mut cache = std::mem::take(&mut self.edit.group_bands);
         if stamp.is_none() || cache.stamp != stamp {
             cache.boxes.clear();
             self.visit_group_texts(g, |j| {
@@ -194,7 +243,7 @@ impl RuntimeCore {
         } else {
             None
         };
-        self.edit.selectable.group_bands = cache;
+        self.edit.group_bands = cache;
         if let Some(j) = hit {
             self.ensure_text_layout(j);
             return Some((j, self.text_index_at(j, x, y)?));

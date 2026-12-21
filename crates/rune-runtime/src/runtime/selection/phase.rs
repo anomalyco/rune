@@ -9,34 +9,6 @@ use crate::machine::Effects;
 use super::Unit;
 use super::virtual_selection::VirtualEnd;
 
-/// Generation stamp validating [`GroupBandCache`] for one static `selection_group` layout.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GroupBandStamp {
-    pub(crate) group_id: crate::NodeId,
-    pub(crate) group_slot: usize,
-    pub(crate) nodes_gen: u64,
-    pub(crate) commit_gen: u64,
-    pub(crate) drawn_gen: u64,
-    pub(crate) hit_geom_gen: u64,
-    pub(crate) presence_gen: u64,
-    pub(crate) frame_land_gen: u64,
-    pub(crate) store_mut_gen: u64,
-    pub(crate) touch_seq: u64,
-    pub(crate) focus_gen: u64,
-    pub(crate) spatial_hash: u64,
-    pub(crate) scale_bits: u32,
-    pub(crate) focus_keyboard: bool,
-}
-
-/// Cached sorted visible text boxes and merged horizontal bands for `RuntimeCore::group_point`,
-/// reused across static `selection_group` pointer moves and released on rest.
-#[derive(Default)]
-pub(crate) struct GroupBandCache {
-    pub(crate) stamp: Option<GroupBandStamp>,
-    pub(crate) boxes: Vec<(usize, [f32; 4])>,
-    pub(crate) bands: Vec<(f32, f32, usize, usize)>,
-}
-
 /// The selectable-text side of the runtime: the selection's phase, the run of presses that makes
 /// double and triple clicks, Shift as the host last reported it, and where Select All goes with
 /// no selection.
@@ -77,8 +49,6 @@ pub(crate) struct GroupBandCache {
     /// Mounted node IDs released from frozen snapshots with deferred commit changes, whose own
     /// layout frame snaps on the next `apply` without snapping unrelated sibling animations.
     #[doc(hidden)] pub unfroze_ids: Vec<crate::NodeId>,
-    /// Cached sorted visible boxes and horizontal bands for the last static `group_point` query.
-    pub(crate) group_bands: GroupBandCache,
 }
 
 impl TextSel {
@@ -90,16 +60,6 @@ impl TextSel {
     #[inline]
     #[doc(hidden)] pub fn take_unfroze_dirty(&mut self) -> bool {
         std::mem::take(&mut self.unfroze_dirty)
-    }
-
-    /// Clears cached `selection_group` hit-band tables and releases their heap capacity.
-    #[inline]
-    pub(crate) fn rest(&mut self) {
-        self.group_bands.stamp = None;
-        self.group_bands.boxes.clear();
-        self.group_bands.boxes.shrink_to_fit();
-        self.group_bands.bands.clear();
-        self.group_bands.bands.shrink_to_fit();
     }
 }
 
@@ -122,7 +82,6 @@ impl Default for TextSel {
             frozen_texts: FxHashMap::default(),
             unfroze_dirty: false,
             unfroze_ids: Vec::new(),
-            group_bands: GroupBandCache::default(),
         }
     }
 }

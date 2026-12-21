@@ -252,6 +252,8 @@ pub struct AnimationStore {
     set_touched: Vec<TrackId>,
     /// Monotonic count of deactivated/settled and ticked-`set` touches appended to `touch_log`.
     touch_seq: u64,
+    /// Monotonic count of all deactivated/settled and ticked-`set` touches before `touch_filter`.
+    any_touch_seq: u64,
     /// Monotonic count of live tracks freed (`remove`, `remove_node`, or base-track retirement).
     track_remove_gen: u64,
     /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
@@ -339,6 +341,7 @@ impl AnimationStore {
             touched: Vec::new(),
             set_touched: Vec::new(),
             touch_seq: 0,
+            any_touch_seq: 0,
             track_remove_gen: 0,
             touch_log: Vec::new(),
             touch_filter: None,
@@ -464,6 +467,7 @@ impl AnimationStore {
 
     #[inline]
     fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+        self.any_touch_seq = self.any_touch_seq.wrapping_add(1);
         let keep = match self.touch_filter {
             Some(f) => f(prop_id),
             None => is_default_spatial_touch(prop_id, class),
