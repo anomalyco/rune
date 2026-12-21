@@ -439,6 +439,8 @@ fn headless_gpu_sink_early_quit_renders_snap_without_duplicate_sink_frame() {
             };
             el().key("quit-btn").w_full().h_full().fill(color).on_press(|quitting: &mut bool, tx: &mut Tx| {
                 *quitting = true;
+                // Snap the fill immediately instead of sampling frame 2 mid-flight on the default Oklab spring.
+                tx.instant();
                 tx.quit();
             })
         },
