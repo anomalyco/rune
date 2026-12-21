@@ -341,14 +341,18 @@ impl Dx12Surface {
             // Drain any in-flight `Present1` before waiting on GPU queues, then release
             // `present_sync` so foreign drain callbacks and idle waits never run under it.
             let seq = self.present_sync.snapshot_seq();
-            let foreign = foreign_of(&self.inner.lock().unwrap_or_else(|e| e.into_inner()));
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (foreign, unconfigured) = (foreign_of(&g), matches!(&g.state, SwapchainState::Unconfigured));
+            drop(g);
+            // Skip the GPU queue-idle wake on a fresh, never-submitted unconfigured surface.
+            let skip_idle = foreign.is_none() && unconfigured && seq == 0 && device.sync.fence.last_submitted() == 0;
             if let Some(old_sync) = foreign
                 && !drained_foreign.as_ref().is_some_and(|d| Arc::ptr_eq(d, &old_sync))
             {
                 drain_foreign(&old_sync)?;
                 drained_foreign = Some(old_sync);
             }
-            if drained_seq != Some(seq) {
+            if drained_seq != Some(seq) && !skip_idle {
                 device.wait_for_queue_idle().map_err(|e| {
                     if e.is_device_lost() {
                         SurfaceError::Lost
@@ -371,7 +375,8 @@ impl Dx12Surface {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if foreign_of(&g).is_some_and(|old_sync| {
                 !drained_foreign.as_ref().is_some_and(|d| Arc::ptr_eq(d, &old_sync))
-            }) {
+            }) || (drained_seq != Some(seq) && !matches!(&g.state, SwapchainState::Unconfigured))
+            {
                 drop(g);
                 drop(pg);
                 continue;

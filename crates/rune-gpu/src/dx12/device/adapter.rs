@@ -17,10 +17,7 @@ use crate::dx12::{Dx12Error, set_debug_name};
 use crate::types;
 use crate::win_com::d3d12::*;
 use crate::win_com::dxgi::*;
-use crate::win_com::{
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
-    DxWrapper,
-};
+use crate::win_com::{D3D_FEATURE_LEVEL_11_0, DxWrapper};
 
 use super::Dx12Device;
 use super::loader::{
@@ -53,33 +50,16 @@ fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
         || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C)
 }
 
-/// Creates an `ID3D12Device` on `raw` (trying feature levels 12.1 down to 11.0 through
-/// [`D3d12Lib::create_device`]) and verifies D3D12 Resource Binding Tier 2 or higher via
+/// Creates an `ID3D12Device` on `raw` with `D3D_FEATURE_LEVEL_11_0` as the minimum feature level
+/// through [`D3d12Lib::create_device`] (D3D12 exposes the adapter's highest supported feature
+/// level above the floor) and verifies D3D12 Resource Binding Tier 2 or higher via
 /// `D3D12_FEATURE_D3D12_OPTIONS`.
 pub(crate) fn create_tier2_device(
     lib: &D3d12Lib,
     raw: &IDXGIAdapter1,
     name: &str,
 ) -> Result<PrecreatedDevice, Dx12Error> {
-    let levels = [
-        D3D_FEATURE_LEVEL_12_1,
-        D3D_FEATURE_LEVEL_12_0,
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-    ];
-    let mut last_err = None;
-    let mut raw_device = None;
-    for level in levels {
-        match lib.create_device(raw, level) {
-            Ok(dev) => {
-                raw_device = Some(dev);
-                break;
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let device = raw_device
-        .ok_or_else(|| last_err.unwrap_or(Dx12Error::MissingLibrary("D3D12CreateDevice failed")))?;
+    let device = lib.create_device(raw, D3D_FEATURE_LEVEL_11_0)?;
 
     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS` in type and size.
