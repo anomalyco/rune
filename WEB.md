@@ -143,7 +143,7 @@ validates and instantiates, and validate minimal probes for each required WebAss
   `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
   `relaxed-simd`, `tail-call`, `exception-handling`, `atomics` → `threads`, and
   `wide-arithmetic`), recording the merged list in `assets.json` (`wasm_features`) and stamping
-  it into `loader.js`. However, `rune`'s default `jspi` feature links a
+  it into `loader.js`. However, on ordinary (non-`atomics`) wasm builds `rune`'s default `jspi` feature links a
   `#[wasm_bindgen(catch, suspending)]` import (via `js_sys::futures::jspi_block_on_promise`),
   causing `wasm-bindgen` to emit `new WebAssembly.Suspending(...)` in the generated JS glue and
   post-link `exnref` (`try_table`) instructions in the `.wasm` module (which are absent from the
@@ -855,7 +855,7 @@ work today:
 ### All browsers: `spawn_local` and `AppHandle::update`
 
 Works in every browser that runs WebGPU (no JSPI required), provided the wasm build disables Rune's
-default `jspi` feature (`default-features = false` on `rune`). With `jspi` enabled (the default),
+default `jspi` feature (`default-features = false` on `rune`). With `jspi` enabled (the default) on ordinary (non-`atomics`) wasm builds (`target_feature = "atomics"` compiles JSPI out even when `jspi` is enabled),
 `rune-core` links `js_sys::futures::jspi_block_on_promise` even when `start_runners()` is never
 called, so `wasm-bindgen` emits `new WebAssembly.Suspending(...)` during `init()`
 (`TypeError: WebAssembly.Suspending is not a constructor`) and `exnref` (`try_table`) instructions
@@ -863,7 +863,7 @@ called, so `wasm-bindgen` emits `new WebAssembly.Suspending(...)` during `init()
 
 Take `App::handle()` before calling `app.run()`, pass clones into `App::init` (for user-triggered
 requests) and `App::on_ready` (to start an initial fetch after the first frame presents), run
-`fetch` in `js_sys::futures::spawn_local`, and write the parsed answer on the UI thread with
+`fetch` in `js_sys::futures::spawn_local` (adding `js-sys = "0.3"` directly under your `wasm32` dependencies as in `examples/fetch/Cargo.toml`, since `rune` does not re-export it), and write the parsed answer on the UI thread with
 `AppHandle::update` or `AppHandle::update_if`:
 
 ```rust,ignore
@@ -950,7 +950,7 @@ pub fn start() {
 while that fiber waits. Without calling `start_runners()` (when task work runs on main-thread 8 ms
 timer slices instead of fibers) or outside task work (such as in `view`, handlers or `poll`),
 `can_wait()` returns `false` and `wait` returns `None`. Because `#[wasm_bindgen(jspi)]`, `wait`,
-and Rune's default `jspi` feature require WebAssembly JSPI and `exnref` support in the browser,
+and Rune's default `jspi` feature (on ordinary non-`atomics` wasm builds) require WebAssembly JSPI and `exnref` support in the browser,
 apps targeting all browsers must disable Rune's default `jspi` feature (`default-features = false`)
 in addition to skipping `#[wasm_bindgen(jspi)]` and `start_runners()`, and use the
 [`spawn_local` + `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate) pattern above
