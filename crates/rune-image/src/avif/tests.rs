@@ -961,36 +961,3 @@ fn prem_avif_container_unpremultiplies_and_zeros_transparent_rgb_end_to_end() {
     assert!(saw_zero_alpha_nonzero_rgb, "fixture must exercise transparent pixels with nonzero RGB");
     assert!(saw_translucent_rounding_diff, "fixture must exercise translucent rounding vs truncation");
 }
-
-#[test]
-fn apple_hdr_f32_strip_math_clears_reused_rows_and_checks_budget() {
-    const STRIP_ROWS: usize = 64;
-    for height in [1usize, 2, 63, 64, 65, 100, 128, 129, 200, 2160, 8192] {
-        let strip_cap = height.min(STRIP_ROWS);
-        let mut strip = vec![0u32; strip_cap];
-        let mut out = Vec::with_capacity(height);
-        let mut y0 = 0usize;
-        while y0 < height {
-            let band_h = (height - y0).min(strip_cap);
-            if y0 > 0 {
-                strip[..band_h].fill(0);
-            }
-            let origin_y = band_h as isize + y0 as isize - height as isize;
-            assert!(origin_y <= 0, "height={height} y0={y0}");
-            for (r, slot) in strip[..band_h].iter_mut().enumerate() {
-                let y_img = r as isize + origin_y + height as isize - band_h as isize;
-                assert!((0..height as isize).contains(&y_img));
-                if y_img % 5 != 0 {
-                    *slot = y_img as u32 + 1;
-                }
-            }
-            out.extend_from_slice(&strip[..band_h]);
-            y0 += band_h;
-        }
-        let want: Vec<u32> = (0..height).map(|y| if y % 5 == 0 { 0 } else { y as u32 + 1 }).collect();
-        assert_eq!(out, want, "height={height}");
-    }
-    let fits = |w: u64, h: u64| w * h.min(STRIP_ROWS as u64) * 16 + w * h * 4 <= crate::MAX_ALLOC;
-    assert!(fits(3840, 2160) && fits(4000, 3000) && fits(4500, 3000) && fits(8192, 7936));
-    assert!(!fits(8192, 8192));
-}

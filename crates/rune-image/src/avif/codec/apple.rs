@@ -797,5 +797,9 @@ mod tests {
         }
         assert_eq!(f32_strip_origin_y(64, 100, 0), -36);
         assert_eq!((f32_strip_origin_y(36, 100, 64), f32_strip_origin_y(64, 100, 64)), (0, 28));
+        assert_eq!(F32_STRIP_ROWS, 64);
+        let fits = |w: u64, h: u64| w * h.min(F32_STRIP_ROWS as u64) * 16 + w * h * 4 <= MAX_ALLOC;
+        assert!(fits(3840, 2160) && fits(4000, 3000) && fits(4500, 3000) && fits(8192, 7936));
+        assert!(!fits(8192, 8192));
     }
 }
