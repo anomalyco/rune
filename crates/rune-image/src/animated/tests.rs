@@ -38,79 +38,8 @@ fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
 }
 
 fn encode_solid_apng(w: u32, h: u32, frames: &[([u8; 4], u16, u16)]) -> Vec<u8> {
-    let make_png = |rgba: [u8; 4]| crate::test_fixtures::encode_png_solid(w, h, rgba);
-    let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut pos = 8;
-        while pos + 12 <= data.len() {
-            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-            let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
-            let body = data[pos + 8..pos + 8 + len].to_vec();
-            out.push((kind, body));
-            pos += 12 + len;
-        }
-        out
-    };
-    let crc32 = |kind: &[u8; 4], body: &[u8]| -> u32 {
-        let mut c = !0u32;
-        for &b in kind.iter().chain(body.iter()) {
-            c ^= u32::from(b);
-            for _ in 0..8 {
-                c = (c >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1));
-            }
-        }
-        !c
-    };
-    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
-        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(body);
-        out.extend_from_slice(&crc32(kind, body).to_be_bytes());
-    };
-    let fctl = |seq: u32, num: u16, den: u16| {
-        let mut b = Vec::with_capacity(26);
-        b.extend_from_slice(&seq.to_be_bytes());
-        b.extend_from_slice(&w.to_be_bytes());
-        b.extend_from_slice(&h.to_be_bytes());
-        b.extend_from_slice(&0u32.to_be_bytes());
-        b.extend_from_slice(&0u32.to_be_bytes());
-        b.extend_from_slice(&num.to_be_bytes());
-        b.extend_from_slice(&den.to_be_bytes());
-        b.push(0);
-        b.push(0);
-        b
-    };
-    let p0 = png_chunks(&make_png(frames[0].0));
-    let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
-    let ihdr = &p0.iter().find(|(k, _)| k == b"IHDR").unwrap().1;
-    push_chunk(&mut apng, b"IHDR", ihdr);
-    let mut actl = Vec::with_capacity(8);
-    actl.extend_from_slice(&(frames.len() as u32).to_be_bytes());
-    actl.extend_from_slice(&0u32.to_be_bytes());
-    push_chunk(&mut apng, b"acTL", &actl);
-    push_chunk(&mut apng, b"fcTL", &fctl(0, frames[0].1, frames[0].2));
-    for (k, body) in &p0 {
-        if k == b"IDAT" {
-            push_chunk(&mut apng, b"IDAT", body);
-        }
-    }
-    let mut seq = 1u32;
-    for &(rgba, num, den) in &frames[1..] {
-        push_chunk(&mut apng, b"fcTL", &fctl(seq, num, den));
-        seq += 1;
-        let pi = png_chunks(&make_png(rgba));
-        for (k, body) in &pi {
-            if k == b"IDAT" {
-                let mut fdat = Vec::with_capacity(4 + body.len());
-                fdat.extend_from_slice(&seq.to_be_bytes());
-                fdat.extend_from_slice(body);
-                push_chunk(&mut apng, b"fdAT", &fdat);
-                seq += 1;
-            }
-        }
-    }
-    push_chunk(&mut apng, b"IEND", &[]);
-    apng
+    let rects: Vec<_> = frames.iter().map(|&(c, n, d)| (0, 0, w, h, c, n, d, 0, 0)).collect();
+    encode_rect_apng(w, h, &rects)
 }
 
 /// Synthetic frame source for deterministic `WorkerEngine` tests (no threads, no clocks).
@@ -922,4 +851,139 @@ fn worker_stop_takes_its_queue_before_dropping_it() {
     // Dropping the stream afterwards unqueues nothing: the worker is already stopped.
     drop(stream);
     assert_eq!(lock.lock().unwrap().test_state(), (0, false));
+}
+
+fn encode_rect_apng(cw: u32, ch: u32, frames: &[(u32, u32, u32, u32, [u8; 4], u16, u16, u8, u8)]) -> Vec<u8> {
+    let push = crate::test_fixtures::push_png_chunk;
+    let idat = |w: u32, h: u32, c: [u8; 4]| {
+        let p = crate::test_fixtures::encode_png_solid(w, h, c);
+        let (mut pos, mut out) = (8usize, Vec::new());
+        while pos + 12 <= p.len() {
+            let n = u32::from_be_bytes([p[pos], p[pos + 1], p[pos + 2], p[pos + 3]]) as usize;
+            if &p[pos + 4..pos + 8] == b"IDAT" { out.extend_from_slice(&p[pos + 8..pos + 8 + n]); }
+            pos += 12 + n;
+        }
+        out
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = cw.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&ch.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push(&mut out, b"IHDR", &ihdr);
+    let mut actl = (frames.len() as u32).to_be_bytes().to_vec();
+    actl.extend_from_slice(&[0; 4]);
+    push(&mut out, b"acTL", &actl);
+    let mut seq = 0u32;
+    for (i, &(x, y, fw, fh, rgba, num, den, disp, blend)) in frames.iter().enumerate() {
+        let mut fc = Vec::with_capacity(26);
+        for v in [seq, fw, fh, x, y] { fc.extend_from_slice(&v.to_be_bytes()); }
+        fc.extend_from_slice(&num.to_be_bytes());
+        fc.extend_from_slice(&den.to_be_bytes());
+        fc.extend_from_slice(&[disp, blend]);
+        push(&mut out, b"fcTL", &fc);
+        seq += 1;
+        let data = idat(fw, fh, rgba);
+        if i == 0 {
+            push(&mut out, b"IDAT", &data);
+        } else {
+            let mut fd = seq.to_be_bytes().to_vec();
+            fd.extend_from_slice(&data);
+            push(&mut out, b"fdAT", &fd);
+            seq += 1;
+        }
+    }
+    push(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn precheck_and_blend_over_reject_still_post_idat_and_match_edges() {
+    let lim = ImageLimits::new();
+    let still = crate::test_fixtures::encode_png_solid(2, 2, [9, 8, 7, 255]);
+    assert!(!super::decode::has_png_actl(&still) && matches!(super::decode_first_frame_rgba(&still, lim), super::AnimatedFirstFrame::NotAnimated));
+    let mut late = still[..still.len() - 12].to_vec();
+    crate::test_fixtures::push_png_chunk(&mut late, b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+    crate::test_fixtures::push_png_chunk(&mut late, b"IEND", &[]);
+    assert!(!super::decode::has_png_actl(&late) && matches!(super::decode_first_frame_rgba(&late, lim), super::AnimatedFirstFrame::NotAnimated));
+    assert!(!super::decode::has_png_actl(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffacTL"));
+    for (mut d, s, want) in [
+        ([10, 20, 30, 255], [200, 100, 50, 0], [10, 20, 30, 255]),
+        ([10, 20, 30, 128], [200, 100, 50, 255], [200, 100, 50, 255]),
+        ([200, 100, 50, 0], [80, 160, 240, 128], [80, 160, 240, 128]),
+        ([0, 0, 255, 255], [255, 0, 0, 128], [128, 0, 127, 255]),
+        ([20, 40, 60, 127], [200, 150, 100, 128], [140, 114, 87, 191]),
+    ] { super::frames::blend_over(&mut d, s); assert_eq!(d, want); }
+}
+
+#[test]
+fn apng_lazy_previous_and_first_frame_only_parity() {
+    let lim = ImageLimits::new();
+    let collect = |data: Vec<u8>, l: ImageLimits| -> Vec<Vec<u8>> {
+        let Ok(Some((it, ..))) = super::frames::ApngFrames::open(Arc::from(data), l, false) else { panic!("open"); };
+        let mut out = Vec::new();
+        for res in super::CodecFrames::Apng(it) { let Ok(f) = res else { panic!("frame"); }; out.push(f.rgba); }
+        out
+    };
+    let (r, g, b, z) = ([255u8, 0, 0, 255], [0u8, 255, 0, 255], [0u8, 0, 255, 255], [0u8; 4]);
+    fn at(buf: &[u8], w: usize, x: usize, y: usize) -> &[u8] { &buf[(y * w + x) * 4..(y * w + x) * 4 + 4] }
+    let f0_prev = collect(encode_rect_apng(4, 4, &[(0, 0, 4, 4, r, 1, 10, 2, 0), (1, 1, 2, 2, g, 1, 10, 0, 1)]), lim);
+    assert_eq!((at(&f0_prev[1], 4, 0, 0), at(&f0_prev[1], 4, 1, 1)), (&z[..], &g[..]));
+    let sub = collect(encode_rect_apng(4, 4, &[(0, 0, 4, 4, r, 1, 10, 0, 0), (1, 1, 2, 2, g, 1, 10, 2, 0), (2, 2, 2, 2, b, 1, 10, 0, 0)]), lim);
+    assert_eq!((at(&sub[1], 4, 1, 1), at(&sub[2], 4, 1, 1), at(&sub[2], 4, 2, 2)), (&g[..], &r[..], &b[..]));
+    let bg_prev = collect(encode_rect_apng(4, 4, &[(0, 0, 4, 4, r, 1, 10, 1, 0), (1, 1, 2, 2, g, 1, 10, 2, 0), (2, 2, 2, 2, b, 1, 10, 0, 0)]), lim);
+    assert_eq!((at(&bg_prev[2], 4, 1, 1), at(&bg_prev[2], 4, 2, 2)), (&z[..], &b[..]));
+    let plain = encode_solid_apng(2, 2, &[(r, 1, 10), (g, 1, 10), (b, 1, 10)]);
+    let all = collect(plain.clone(), lim);
+    assert_eq!((all.len(), &all[0][..4], &all[2][..4]), (3, &r[..], &b[..]));
+    let one = collect(plain, lim.with_first_frame_only(true));
+    assert_eq!((one.len(), &one[0][..4]), (1, &r[..]));
+    let dirty = encode_rect_apng(2, 2, &[(0, 0, 2, 2, [200, 100, 50, 0], 1, 10, 0, 1), (0, 0, 2, 2, g, 1, 10, 0, 0)]);
+    assert_eq!(&collect(dirty.clone(), lim.with_first_frame_only(true))[0][..4], &z[..]);
+    let super::AnimatedFirstFrame::Done(Ok((2, 2, first, _))) = super::decode_first_frame_rgba(&dirty, lim) else { panic!("first"); };
+    assert_eq!(&first[..4], &z[..]);
+    let src0 = encode_rect_apng(2, 2, &[(0, 0, 2, 2, [200, 100, 50, 0], 1, 10, 0, 0), (0, 0, 2, 2, g, 1, 10, 0, 0)]);
+    assert_eq!(&collect(src0, lim.with_first_frame_only(true))[0][..4], &[200, 100, 50, 0]);
+}
+
+#[cfg(feature = "webp")]
+#[test]
+fn webp_precheck_and_first_frame_only_parity() {
+    let lim = ImageLimits::new();
+    let (g, b, z) = ([10u8, 200, 30, 255], [40u8, 50, 220, 255], [0u8, 0, 0, 0]);
+    let still = crate::test_fixtures::encode_webp_rgba(2, 2, &g.repeat(4), None);
+    let ext = crate::test_fixtures::encode_webp_rgba(2, 2, &g.repeat(4), Some(&[1, 2, 3, 4]));
+    let mut short = b"RIFF\x15\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02".to_vec();
+    short.resize(29, 0);
+    for s in [&still[..], &ext[..], &short[..]] {
+        assert!(!super::decode::has_vp8x_anim(s) && matches!(super::decode_first_frame_rgba(s, lim), super::AnimatedFirstFrame::NotAnimated));
+    }
+    let push_riff = |dst: &mut Vec<u8>, tag: &[u8; 4], p: &[u8]| {
+        dst.extend_from_slice(tag); dst.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        dst.extend_from_slice(p); if p.len() % 2 == 1 { dst.push(0); }
+    };
+    let make = |f0: [u8; 4], fl0: u8| {
+        let mut body = b"WEBP".to_vec();
+        push_riff(&mut body, b"VP8X", &[0x12, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        push_riff(&mut body, b"ANIM", &[255, 0, 255, 255, 0, 0]);
+        for (c, fl) in [(f0, fl0), (b, 0x02)] {
+            let mut a = vec![0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, fl];
+            a.extend_from_slice(&crate::test_fixtures::encode_webp_rgba(2, 2, &c.repeat(4), None)[12..]);
+            push_riff(&mut body, b"ANMF", &a);
+        }
+        let mut r = b"RIFF".to_vec(); r.extend_from_slice(&(body.len() as u32).to_le_bytes()); r.extend_from_slice(&body); r
+    };
+    let anim = make(g, 0x00);
+    assert!(super::decode::has_vp8x_anim(&anim));
+    let Ok(Some((it, ..))) = super::frames::WebPFrames::open(Arc::from(anim.clone()), lim, false) else { panic!("open"); };
+    let mut it = super::CodecFrames::WebP(it);
+    let (Some(Ok(f0)), Some(Ok(f1)), None) = (it.next(), it.next(), it.next()) else { panic!("frames"); };
+    assert_eq!((&f0.rgba[..4], &f1.rgba[..4]), (&g[..], &b[..]));
+    let super::AnimatedFirstFrame::Done(Ok((2, 2, fast, _))) = super::decode_first_frame_rgba(&anim, lim) else { panic!("fast"); };
+    assert_eq!(fast, f0.rgba);
+    let dirty = make([200, 100, 50, 0], 0x00);
+    let Ok(Some((oit, ..))) = super::frames::WebPFrames::open(Arc::from(dirty.clone()), lim.with_first_frame_only(true), false) else { panic!("open1"); };
+    let mut oit = super::CodecFrames::WebP(oit);
+    let (Some(Ok(o0)), None) = (oit.next(), oit.next()) else { panic!("one"); };
+    let super::AnimatedFirstFrame::Done(Ok((2, 2, dfast, _))) = super::decode_first_frame_rgba(&dirty, lim) else { panic!("dfast"); };
+    assert_eq!((&o0.rgba[..4], &dfast[..4]), (&z[..], &z[..]));
 }
