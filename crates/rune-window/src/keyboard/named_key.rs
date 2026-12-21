@@ -6,19 +6,67 @@ macro_rules! define_named_keys {
         ///
         /// Matches the W3C UI Events KeyboardEvent `key` specification, including `Meta`, `Hyper`,
         /// `Super`, navigation, editing, IME, media, browser, and function keys (`F1`..`F35`).
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[non_exhaustive]
         pub enum NamedKey {
             $($variant,)*
         }
 
+        const RAW_NAMES: &[&str] = &[$(stringify!($variant),)*];
+        const COUNT: usize = RAW_NAMES.len();
+        const POOL_LEN: usize = total_len(RAW_NAMES);
+        const POOL_BYTES: [u8; POOL_LEN] = pack_pool(RAW_NAMES);
+        const POOL: &[u8] = &POOL_BYTES;
+        const OFFSETS_DATA: [u16; COUNT + 1] = pack_offsets(RAW_NAMES);
+        const OFFSETS: &[u16; COUNT + 1] = &OFFSETS_DATA;
+
+        #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+        const NAME_LEN_BOUNDS: (usize, usize) = name_len_bounds(RAW_NAMES);
+        #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+        static SORTED_KEYS: [NamedKey; COUNT] = sort_keys([$(NamedKey::$variant,)*], RAW_NAMES);
+
         impl NamedKey {
             /// Returns the canonical static W3C UI Events name for this key without formatting or
             /// heap allocation (guaranteed identical to `format!("{self:?}")`).
             pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => stringify!($variant),)*
+                let idx = self as usize;
+                let start = OFFSETS[idx] as usize;
+                let end = OFFSETS[idx + 1] as usize;
+                let slice = POOL.split_at(end).0.split_at(start).1;
+                match core::str::from_utf8(slice) {
+                    Ok(s) => s,
+                    Err(_) => panic!("named key pool is verified ASCII at compile time"),
                 }
+            }
+
+            /// Looks up a [`NamedKey`] by its exact canonical W3C UI Events name (including
+            /// `"Meta"` and `"Space"`) via binary search over `SORTED_KEYS`.
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+            pub(crate) fn from_name(name: &str) -> Option<Self> {
+                let bytes = name.as_bytes();
+                if bytes.len() < NAME_LEN_BOUNDS.0 || bytes.len() > NAME_LEN_BOUNDS.1 {
+                    return None;
+                }
+                let (mut lo, mut hi) = (0usize, COUNT);
+                while lo < hi {
+                    let mid = usize::midpoint(lo, hi);
+                    let key = SORTED_KEYS[mid];
+                    let idx = key as usize;
+                    let start = usize::from(OFFSETS[idx]);
+                    let end = usize::from(OFFSETS[idx + 1]);
+                    match POOL[start..end].cmp(bytes) {
+                        core::cmp::Ordering::Less => lo = mid + 1,
+                        core::cmp::Ordering::Greater => hi = mid,
+                        core::cmp::Ordering::Equal => return Some(key),
+                    }
+                }
+                None
+            }
+        }
+
+        impl core::fmt::Debug for NamedKey {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(self.name())
             }
         }
     };
@@ -345,4 +393,114 @@ impl NamedKey {
             _ => None,
         }
     }
+}
+
+const fn total_len(items: &[&str]) -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < items.len() {
+        sum += items[i].len();
+        i += 1;
+    }
+    sum
+}
+
+const fn pack_pool<const B: usize>(items: &[&str]) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < items.len() {
+        let (bytes, mut j) = (items[i].as_bytes(), 0);
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == B, "named key pool length mismatch");
+    out
+}
+
+const fn pack_offsets<const N: usize>(items: &[&str]) -> [u16; N] {
+    assert!(items.len() + 1 == N, "named key offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < items.len() {
+        let cur = items[i].as_bytes();
+        assert!(!cur.is_empty(), "named key name must be non-empty");
+        let mut j = 0;
+        while j < cur.len() {
+            assert!(cur[j].is_ascii(), "named key name must be ASCII");
+            j += 1;
+        }
+        assert!(pos <= u16::MAX as usize, "named key pool exceeds u16::MAX");
+        out[i] = pos as u16;
+        pos += cur.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "named key pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+const fn name_len_bounds(items: &[&str]) -> (usize, usize) {
+    assert!(!items.is_empty(), "named key table must be non-empty");
+    let (mut min, mut max, mut i) = (items[0].len(), items[0].len(), 1);
+    while i < items.len() {
+        let len = items[i].len();
+        if len < min {
+            min = len;
+        }
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    (min, max)
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+const fn sort_keys<const N: usize>(mut keys: [NamedKey; N], names: &[&str]) -> [NamedKey; N] {
+    assert!(names.len() == N, "named key sort count mismatch");
+    let gaps = [132usize, 57, 23, 10, 4, 1];
+    let mut g = 0;
+    while g < gaps.len() {
+        let gap = gaps[g];
+        let mut i = gap;
+        while i < N {
+            let cur = keys[i];
+            let cur_bytes = names[cur as usize].as_bytes();
+            let mut j = i;
+            while j >= gap {
+                let prev = keys[j - gap];
+                if !bytes_lt(cur_bytes, names[prev as usize].as_bytes()) {
+                    break;
+                }
+                keys[j] = prev;
+                j -= gap;
+            }
+            keys[j] = cur;
+            i += 1;
+        }
+        g += 1;
+    }
+    let mut k = 1;
+    while k < N {
+        assert!(
+            bytes_lt(names[keys[k - 1] as usize].as_bytes(), names[keys[k] as usize].as_bytes()),
+            "named keys must be strictly sorted and unique",
+        );
+        k += 1;
+    }
+    keys
 }

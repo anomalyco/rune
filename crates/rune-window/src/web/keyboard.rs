@@ -7,117 +7,40 @@ use crate::keyboard::{
     Key, KeyCode, KeyEvent, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr,
 };
 
-macro_rules! match_ident_enum {
-    ($val:expr, $ty:ident; $($special:pat => $target:ident,)* ; $($var:ident),* $(,)?) => {
-        match $val {
-            $($special => Some($ty::$target),)*
-            $(stringify!($var) => Some($ty::$var),)*
-            _ => None,
-        }
-    };
-}
-
 /// Maps a DOM `KeyboardEvent.code` string to a [`PhysicalKey`].
 pub(crate) fn physical_key(code: &str) -> PhysicalKey {
-    match match_ident_enum!(
-        code, KeyCode;
-        "MetaLeft" | "OSLeft" => SuperLeft,
-        "MetaRight" | "OSRight" => SuperRight,
-        "VolumeDown" => AudioVolumeDown,
-        "VolumeMute" => AudioVolumeMute,
-        "VolumeUp" => AudioVolumeUp,
-        ;
-        Backquote, Backslash, BracketLeft, BracketRight, Comma,
-        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
-        Equal, IntlBackslash, IntlRo, IntlYen,
-        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
-        KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
-        Minus, Period, Quote, Semicolon, Slash,
-        AltLeft, AltRight, Backspace, CapsLock, ContextMenu, ControlLeft, ControlRight,
-        Enter, SuperLeft, SuperRight, ShiftLeft, ShiftRight, Space, Tab,
-        Convert, KanaMode, Lang1, Lang2, Lang3, Lang4, Lang5, NonConvert,
-        Delete, End, Help, Home, Insert, PageDown, PageUp,
-        ArrowDown, ArrowLeft, ArrowRight, ArrowUp,
-        NumLock, Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
-        NumpadAdd, NumpadBackspace, NumpadClear, NumpadClearEntry, NumpadComma, NumpadDecimal,
-        NumpadDivide, NumpadEnter, NumpadEqual, NumpadHash, NumpadMemoryAdd, NumpadMemoryClear,
-        NumpadMemoryRecall, NumpadMemoryStore, NumpadMemorySubtract, NumpadMultiply,
-        NumpadParenLeft, NumpadParenRight, NumpadStar, NumpadSubtract,
-        Escape, Fn, FnLock, PrintScreen, ScrollLock, Pause,
-        BrowserBack, BrowserFavorites, BrowserForward, BrowserHome, BrowserRefresh, BrowserSearch, BrowserStop,
-        Eject, LaunchApp1, LaunchApp2, LaunchMail,
-        MediaPlayPause, MediaSelect, MediaStop, MediaTrackNext, MediaTrackPrevious,
-        Power, Sleep, AudioVolumeDown, AudioVolumeMute, AudioVolumeUp, WakeUp,
-        Meta, Hyper, Turbo, Abort, Resume, Suspend,
-        Again, Copy, Cut, Find, Open, Paste, Props, Select, Undo, Hiragana, Katakana,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18,
-        F19, F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35,
-    ) {
-        Some(kc) => PhysicalKey::Code(kc),
-        None => PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+    let bytes = code.as_bytes();
+    if bytes.len() < MIN_CODE_LEN || bytes.len() > MAX_CODE_LEN {
+        return PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
     }
+    let (mut lo, mut hi) = (0usize, CODE_COUNT);
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        let start = usize::from(CODE_OFFSETS[mid]);
+        let end = usize::from(CODE_OFFSETS[mid + 1]);
+        match CODE_POOL[start..end].cmp(bytes) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return PhysicalKey::Code(CODE_KEYS[mid]),
+        }
+    }
+    PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
 }
 
 /// Maps a DOM `KeyboardEvent.key` string to a logical [`Key`].
 pub(crate) fn logical_key(key: &str) -> Key {
-    if key == "Unidentified" {
-        return Key::Unidentified(NativeKey::Web(SmolStr::new_inline("Unidentified")));
+    match key {
+        "Unidentified" => Key::Unidentified(NativeKey::Web(SmolStr::new_inline("Unidentified"))),
+        "Dead" => Key::Dead(None),
+        "Meta" => Key::Named(NamedKey::Super),
+        " " => Key::Named(NamedKey::Space),
+        // DOM reports the spacebar as `" "`; literal `"Space"` stays a character key.
+        "Space" => Key::Character(SmolStr::new(key)),
+        _ => match NamedKey::from_name(key) {
+            Some(named) => Key::Named(named),
+            None => Key::Character(SmolStr::new(key)),
+        },
     }
-    if key == "Dead" {
-        return Key::Dead(None);
-    }
-    if let Some(named) = match_ident_enum!(
-        key, NamedKey;
-        "Meta" => Super,
-        " " => Space,
-        ;
-        Alt, AltGraph, CapsLock, Control, Fn, FnLock, NumLock, ScrollLock, Shift, Symbol, SymbolLock,
-        Hyper, Super, Enter, Tab, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Home, PageDown, PageUp,
-        Backspace, Clear, Copy, CrSel, Cut, Delete, EraseEof, ExSel, Insert, Paste, Redo, Undo,
-        Accept, Again, Attn, Cancel, ContextMenu, Escape, Execute, Find, Help, Pause, Play, Props,
-        Select, ZoomIn, ZoomOut, BrightnessDown, BrightnessUp, Eject, LogOff, Power, PowerOff,
-        PrintScreen, Hibernate, Standby, WakeUp,
-        AllCandidates, Alphanumeric, CodeInput, Compose, Convert, FinalMode, GroupFirst, GroupLast,
-        GroupNext, GroupPrevious, ModeChange, NextCandidate, NonConvert, PreviousCandidate, Process,
-        SingleCandidate, HangulMode, HanjaMode, JunjaMode, Eisu, Hankaku, Hiragana, HiraganaKatakana,
-        KanaMode, KanjiMode, Katakana, Romaji, Zenkaku, ZenkakuHankaku,
-        Soft1, Soft2, Soft3, Soft4, ChannelDown, ChannelUp, Close, MailForward, MailReply, MailSend,
-        MediaClose, MediaFastForward, MediaPause, MediaPlay, MediaPlayPause, MediaRecord, MediaRewind,
-        MediaStop, MediaTrackNext, MediaTrackPrevious, New, Open, Print, Save, SpellCheck, Key11, Key12,
-        AudioBalanceLeft, AudioBalanceRight, AudioBassBoostDown, AudioBassBoostToggle, AudioBassBoostUp,
-        AudioFaderFront, AudioFaderRear, AudioSurroundModeNext, AudioTrebleDown, AudioTrebleUp,
-        AudioVolumeDown, AudioVolumeUp, AudioVolumeMute,
-        MicrophoneToggle, MicrophoneVolumeDown, MicrophoneVolumeUp, MicrophoneVolumeMute,
-        SpeechCorrectionList, SpeechInputToggle,
-        LaunchApplication1, LaunchApplication2, LaunchCalendar, LaunchContacts, LaunchMail,
-        LaunchMediaPlayer, LaunchMusicPlayer, LaunchPhone, LaunchScreenSaver, LaunchSpreadsheet,
-        LaunchWebBrowser, LaunchWebCam, LaunchWordProcessor,
-        BrowserBack, BrowserFavorites, BrowserForward, BrowserHome, BrowserRefresh, BrowserSearch, BrowserStop,
-        AppSwitch, Call, Camera, CameraFocus, EndCall, GoBack, GoHome, HeadsetHook, LastNumberRedial,
-        Notification, MannerMode, VoiceDial,
-        TV, TV3DMode, TVAntennaCable, TVAudioDescription, TVAudioDescriptionMixDown, TVAudioDescriptionMixUp,
-        TVContentsMenu, TVDataService, TVInput, TVInputComponent1, TVInputComponent2, TVInputComposite1,
-        TVInputComposite2, TVInputHDMI1, TVInputHDMI2, TVInputHDMI3, TVInputHDMI4, TVInputVGA1,
-        TVMediaContext, TVNetwork, TVNumberEntry, TVPower, TVRadioService, TVSatellite, TVSatelliteBS,
-        TVSatelliteCS, TVSatelliteToggle, TVTerrestrialAnalog, TVTerrestrialDigital, TVTimer,
-        AVRInput, AVRPower, ColorF0Red, ColorF1Green, ColorF2Yellow, ColorF3Blue, ColorF4Grey, ColorF5Brown,
-        ClosedCaptionToggle, Dimmer, DisplaySwap, DVR, Exit,
-        FavoriteClear0, FavoriteClear1, FavoriteClear2, FavoriteClear3,
-        FavoriteRecall0, FavoriteRecall1, FavoriteRecall2, FavoriteRecall3,
-        FavoriteStore0, FavoriteStore1, FavoriteStore2, FavoriteStore3,
-        Guide, GuideNextDay, GuidePreviousDay, Info, InstantReplay, Link, ListProgram, LiveContent, Lock,
-        MediaApps, MediaAudioTrack, MediaLast, MediaSkipBackward, MediaSkipForward, MediaStepBackward,
-        MediaStepForward, MediaTopMenu, NavigateIn, NavigateNext, NavigateOut, NavigatePrevious,
-        NextFavoriteChannel, NextUserProfile, OnDemand, Pairing, PinPDown, PinPMove, PinPToggle, PinPUp,
-        PlaySpeedDown, PlaySpeedReset, PlaySpeedUp, RandomToggle, RcLowBattery, RecordSpeedNext, RfBypass,
-        ScanChannelsToggle, ScreenModeNext, Settings, SplitScreenToggle, STBInput, STBPower, Subtitle,
-        Teletext, VideoModeNext, Wink, ZoomToggle,
-        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18,
-        F19, F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35,
-    ) {
-        return Key::Named(named);
-    }
-    Key::Character(SmolStr::new(key))
 }
 
 /// Maps DOM `KeyboardEvent.location` to [`KeyLocation`].
@@ -157,3 +80,181 @@ pub(crate) fn build_key_event(event: &KeyboardEvent, state: ElementState) -> Key
         key_without_modifiers: logical,
     }
 }
+
+const CODE_COUNT: usize = 201;
+
+/// DOM `KeyboardEvent.code` entries (including legacy aliases) sorted by ascending ASCII bytes.
+/// Compile-time source only; packed into `CODE_*` statics with zero runtime relocations.
+#[rustfmt::skip]
+const RAW_CODES: [(&str, KeyCode); CODE_COUNT] = [
+    ("Abort", KeyCode::Abort), ("Again", KeyCode::Again), ("AltLeft", KeyCode::AltLeft),
+    ("AltRight", KeyCode::AltRight), ("ArrowDown", KeyCode::ArrowDown),
+    ("ArrowLeft", KeyCode::ArrowLeft), ("ArrowRight", KeyCode::ArrowRight),
+    ("ArrowUp", KeyCode::ArrowUp), ("AudioVolumeDown", KeyCode::AudioVolumeDown),
+    ("AudioVolumeMute", KeyCode::AudioVolumeMute), ("AudioVolumeUp", KeyCode::AudioVolumeUp),
+    ("Backquote", KeyCode::Backquote), ("Backslash", KeyCode::Backslash),
+    ("Backspace", KeyCode::Backspace), ("BracketLeft", KeyCode::BracketLeft),
+    ("BracketRight", KeyCode::BracketRight), ("BrowserBack", KeyCode::BrowserBack),
+    ("BrowserFavorites", KeyCode::BrowserFavorites), ("BrowserForward", KeyCode::BrowserForward),
+    ("BrowserHome", KeyCode::BrowserHome), ("BrowserRefresh", KeyCode::BrowserRefresh),
+    ("BrowserSearch", KeyCode::BrowserSearch), ("BrowserStop", KeyCode::BrowserStop),
+    ("CapsLock", KeyCode::CapsLock), ("Comma", KeyCode::Comma),
+    ("ContextMenu", KeyCode::ContextMenu), ("ControlLeft", KeyCode::ControlLeft),
+    ("ControlRight", KeyCode::ControlRight), ("Convert", KeyCode::Convert), ("Copy", KeyCode::Copy),
+    ("Cut", KeyCode::Cut), ("Delete", KeyCode::Delete), ("Digit0", KeyCode::Digit0),
+    ("Digit1", KeyCode::Digit1), ("Digit2", KeyCode::Digit2), ("Digit3", KeyCode::Digit3),
+    ("Digit4", KeyCode::Digit4), ("Digit5", KeyCode::Digit5), ("Digit6", KeyCode::Digit6),
+    ("Digit7", KeyCode::Digit7), ("Digit8", KeyCode::Digit8), ("Digit9", KeyCode::Digit9),
+    ("Eject", KeyCode::Eject), ("End", KeyCode::End), ("Enter", KeyCode::Enter),
+    ("Equal", KeyCode::Equal), ("Escape", KeyCode::Escape), ("F1", KeyCode::F1),
+    ("F10", KeyCode::F10), ("F11", KeyCode::F11), ("F12", KeyCode::F12), ("F13", KeyCode::F13),
+    ("F14", KeyCode::F14), ("F15", KeyCode::F15), ("F16", KeyCode::F16), ("F17", KeyCode::F17),
+    ("F18", KeyCode::F18), ("F19", KeyCode::F19), ("F2", KeyCode::F2), ("F20", KeyCode::F20),
+    ("F21", KeyCode::F21), ("F22", KeyCode::F22), ("F23", KeyCode::F23), ("F24", KeyCode::F24),
+    ("F25", KeyCode::F25), ("F26", KeyCode::F26), ("F27", KeyCode::F27), ("F28", KeyCode::F28),
+    ("F29", KeyCode::F29), ("F3", KeyCode::F3), ("F30", KeyCode::F30), ("F31", KeyCode::F31),
+    ("F32", KeyCode::F32), ("F33", KeyCode::F33), ("F34", KeyCode::F34), ("F35", KeyCode::F35),
+    ("F4", KeyCode::F4), ("F5", KeyCode::F5), ("F6", KeyCode::F6), ("F7", KeyCode::F7),
+    ("F8", KeyCode::F8), ("F9", KeyCode::F9), ("Find", KeyCode::Find), ("Fn", KeyCode::Fn),
+    ("FnLock", KeyCode::FnLock), ("Help", KeyCode::Help), ("Hiragana", KeyCode::Hiragana),
+    ("Home", KeyCode::Home), ("Hyper", KeyCode::Hyper), ("Insert", KeyCode::Insert),
+    ("IntlBackslash", KeyCode::IntlBackslash), ("IntlRo", KeyCode::IntlRo),
+    ("IntlYen", KeyCode::IntlYen), ("KanaMode", KeyCode::KanaMode), ("Katakana", KeyCode::Katakana),
+    ("KeyA", KeyCode::KeyA), ("KeyB", KeyCode::KeyB), ("KeyC", KeyCode::KeyC),
+    ("KeyD", KeyCode::KeyD), ("KeyE", KeyCode::KeyE), ("KeyF", KeyCode::KeyF),
+    ("KeyG", KeyCode::KeyG), ("KeyH", KeyCode::KeyH), ("KeyI", KeyCode::KeyI),
+    ("KeyJ", KeyCode::KeyJ), ("KeyK", KeyCode::KeyK), ("KeyL", KeyCode::KeyL),
+    ("KeyM", KeyCode::KeyM), ("KeyN", KeyCode::KeyN), ("KeyO", KeyCode::KeyO),
+    ("KeyP", KeyCode::KeyP), ("KeyQ", KeyCode::KeyQ), ("KeyR", KeyCode::KeyR),
+    ("KeyS", KeyCode::KeyS), ("KeyT", KeyCode::KeyT), ("KeyU", KeyCode::KeyU),
+    ("KeyV", KeyCode::KeyV), ("KeyW", KeyCode::KeyW), ("KeyX", KeyCode::KeyX),
+    ("KeyY", KeyCode::KeyY), ("KeyZ", KeyCode::KeyZ), ("Lang1", KeyCode::Lang1),
+    ("Lang2", KeyCode::Lang2), ("Lang3", KeyCode::Lang3), ("Lang4", KeyCode::Lang4),
+    ("Lang5", KeyCode::Lang5), ("LaunchApp1", KeyCode::LaunchApp1),
+    ("LaunchApp2", KeyCode::LaunchApp2), ("LaunchMail", KeyCode::LaunchMail),
+    ("MediaPlayPause", KeyCode::MediaPlayPause), ("MediaSelect", KeyCode::MediaSelect),
+    ("MediaStop", KeyCode::MediaStop), ("MediaTrackNext", KeyCode::MediaTrackNext),
+    ("MediaTrackPrevious", KeyCode::MediaTrackPrevious), ("Meta", KeyCode::Meta),
+    ("MetaLeft", KeyCode::SuperLeft), ("MetaRight", KeyCode::SuperRight), ("Minus", KeyCode::Minus),
+    ("NonConvert", KeyCode::NonConvert), ("NumLock", KeyCode::NumLock),
+    ("Numpad0", KeyCode::Numpad0), ("Numpad1", KeyCode::Numpad1), ("Numpad2", KeyCode::Numpad2),
+    ("Numpad3", KeyCode::Numpad3), ("Numpad4", KeyCode::Numpad4), ("Numpad5", KeyCode::Numpad5),
+    ("Numpad6", KeyCode::Numpad6), ("Numpad7", KeyCode::Numpad7), ("Numpad8", KeyCode::Numpad8),
+    ("Numpad9", KeyCode::Numpad9), ("NumpadAdd", KeyCode::NumpadAdd),
+    ("NumpadBackspace", KeyCode::NumpadBackspace), ("NumpadClear", KeyCode::NumpadClear),
+    ("NumpadClearEntry", KeyCode::NumpadClearEntry), ("NumpadComma", KeyCode::NumpadComma),
+    ("NumpadDecimal", KeyCode::NumpadDecimal), ("NumpadDivide", KeyCode::NumpadDivide),
+    ("NumpadEnter", KeyCode::NumpadEnter), ("NumpadEqual", KeyCode::NumpadEqual),
+    ("NumpadHash", KeyCode::NumpadHash), ("NumpadMemoryAdd", KeyCode::NumpadMemoryAdd),
+    ("NumpadMemoryClear", KeyCode::NumpadMemoryClear),
+    ("NumpadMemoryRecall", KeyCode::NumpadMemoryRecall),
+    ("NumpadMemoryStore", KeyCode::NumpadMemoryStore),
+    ("NumpadMemorySubtract", KeyCode::NumpadMemorySubtract),
+    ("NumpadMultiply", KeyCode::NumpadMultiply), ("NumpadParenLeft", KeyCode::NumpadParenLeft),
+    ("NumpadParenRight", KeyCode::NumpadParenRight), ("NumpadStar", KeyCode::NumpadStar),
+    ("NumpadSubtract", KeyCode::NumpadSubtract), ("OSLeft", KeyCode::SuperLeft),
+    ("OSRight", KeyCode::SuperRight), ("Open", KeyCode::Open), ("PageDown", KeyCode::PageDown),
+    ("PageUp", KeyCode::PageUp), ("Paste", KeyCode::Paste), ("Pause", KeyCode::Pause),
+    ("Period", KeyCode::Period), ("Power", KeyCode::Power), ("PrintScreen", KeyCode::PrintScreen),
+    ("Props", KeyCode::Props), ("Quote", KeyCode::Quote), ("Resume", KeyCode::Resume),
+    ("ScrollLock", KeyCode::ScrollLock), ("Select", KeyCode::Select),
+    ("Semicolon", KeyCode::Semicolon), ("ShiftLeft", KeyCode::ShiftLeft),
+    ("ShiftRight", KeyCode::ShiftRight), ("Slash", KeyCode::Slash), ("Sleep", KeyCode::Sleep),
+    ("Space", KeyCode::Space), ("SuperLeft", KeyCode::SuperLeft),
+    ("SuperRight", KeyCode::SuperRight), ("Suspend", KeyCode::Suspend), ("Tab", KeyCode::Tab),
+    ("Turbo", KeyCode::Turbo), ("Undo", KeyCode::Undo), ("VolumeDown", KeyCode::AudioVolumeDown),
+    ("VolumeMute", KeyCode::AudioVolumeMute), ("VolumeUp", KeyCode::AudioVolumeUp),
+    ("WakeUp", KeyCode::WakeUp),
+];
+
+const fn total_code_len(items: &[(&str, KeyCode)]) -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < items.len() {
+        sum += items[i].0.len();
+        i += 1;
+    }
+    sum
+}
+
+const fn code_len_bounds(items: &[(&str, KeyCode)]) -> (usize, usize) {
+    assert!(!items.is_empty(), "web key code table must be non-empty");
+    let (mut min, mut max, mut i) = (items[0].0.len(), items[0].0.len(), 1);
+    while i < items.len() {
+        let len = items[i].0.len();
+        if len < min {
+            min = len;
+        }
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    (min, max)
+}
+
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const fn pack_code_pool<const B: usize>(items: &[(&str, KeyCode)]) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < items.len() {
+        let (bytes, mut j) = (items[i].0.as_bytes(), 0);
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == B, "web key code pool length mismatch");
+    out
+}
+
+const fn pack_code_offsets<const N: usize>(items: &[(&str, KeyCode)]) -> [u16; N] {
+    assert!(items.len() + 1 == N, "web key code offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < items.len() {
+        let cur = items[i].0.as_bytes();
+        assert!(!cur.is_empty(), "web key code must be non-empty");
+        let mut j = 0;
+        while j < cur.len() {
+            assert!(cur[j].is_ascii(), "web key code must be ASCII");
+            j += 1;
+        }
+        if i > 0 {
+            assert!(bytes_lt(items[i - 1].0.as_bytes(), cur), "web key codes must be strictly sorted");
+        }
+        assert!(pos <= u16::MAX as usize, "web key code pool exceeds u16::MAX");
+        out[i] = pos as u16;
+        pos += cur.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "web key code pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+const fn pack_codes<const N: usize>(items: &[(&str, KeyCode)]) -> [KeyCode; N] {
+    assert!(N > 0 && items.len() == N, "web key code count mismatch");
+    let (mut out, mut i) = ([items[0].1; N], 0);
+    while i < items.len() {
+        out[i] = items[i].1;
+        i += 1;
+    }
+    out
+}
+
+const MIN_CODE_LEN: usize = code_len_bounds(&RAW_CODES).0;
+const MAX_CODE_LEN: usize = code_len_bounds(&RAW_CODES).1;
+const CODE_POOL_LEN: usize = total_code_len(&RAW_CODES);
+static CODE_POOL: [u8; CODE_POOL_LEN] = pack_code_pool(&RAW_CODES);
+static CODE_OFFSETS: [u16; CODE_COUNT + 1] = pack_code_offsets(&RAW_CODES);
+static CODE_KEYS: [KeyCode; CODE_COUNT] = pack_codes(&RAW_CODES);
