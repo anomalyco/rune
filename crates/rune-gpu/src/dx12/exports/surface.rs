@@ -297,6 +297,11 @@ impl<'window> Surface<'window> {
         self.raw.take_present_count_untracked()
     }
 
+    #[must_use]
+    pub fn uses_composition_swapchain(&self) -> bool {
+        self.raw.uses_composition_swapchain()
+    }
+
     pub fn configure(&self, device: &Device, config: &SurfaceConfiguration) {
         if device.0.error_hub.is_destroyed_or_lost() {
             return;
