@@ -1,0 +1,292 @@
+//! Unit and end-to-end tests for frequency-ranked bijective base-62 bridge export naming.
+
+use std::collections::{BTreeMap, HashSet};
+
+use wasmparser::{ExternalKind, KnownCustom, Name, Parser, Payload, Validator};
+
+use crate::split::abi::{MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION};
+use crate::split::bridge::{
+    GENERIC_WRAPPER_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX, ModuleStampCursor,
+    count_generic_wrapper_ranks, encode_ranked_export_name, next_bridge_name, rank_by_symbol,
+};
+use crate::split::dense::DenseBitSet;
+use crate::split::graph::OwnerSlot;
+use crate::split::names::DenseNames;
+use crate::split::patch::{
+    encode_uleb128_u32_padded5, write_custom_section, write_section, write_str, write_uleb128_u32,
+};
+use crate::split::split_wasm_bytes;
+
+#[test]
+fn bijective_base62_boundaries_monotonicity_and_suffix_disjointness() {
+    let cases = [
+        (0u32, "0"),
+        (9, "9"),
+        (10, "A"),
+        (35, "Z"),
+        (36, "a"),
+        (61, "z"),
+        (62, "00"),
+        (63, "01"),
+        (123, "0z"),
+        (124, "10"),
+        (3_905, "zz"),
+        (3_906, "000"),
+        (3_907, "001"),
+        (242_233, "zzz"),
+        (242_234, "0000"),
+        (u32::MAX, "3feEB3"),
+    ];
+    for (rank, expected) in cases {
+        assert_eq!(encode_ranked_export_name("", rank), expected, "rank {rank}");
+    }
+    assert_eq!(encode_ranked_export_name("_m", 0), "_m0");
+    assert_eq!(encode_ranked_export_name("_w", 61), "_wz");
+    assert_eq!(encode_ranked_export_name("_h", 62), "_h00");
+
+    let mut seen = HashSet::with_capacity(4_500);
+    let mut prev_len = 0usize;
+    for rank in 0..4_500u32 {
+        let name = encode_ranked_export_name(MAIN_FUNC_BRIDGE_PREFIX, rank);
+        assert!(name.starts_with(MAIN_FUNC_BRIDGE_PREFIX));
+        assert!(name.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric), "{name}");
+        assert!(name.len() >= prev_len, "length regressed at rank {rank}: {name}");
+        prev_len = name.len();
+        assert!(seen.insert(name), "duplicate primary name at rank {rank}");
+    }
+    // Disambiguation suffixes (`_1`, `_2`) insert `_` at index >= 3, disjoint from `[0-9A-Za-z]+`.
+    for rank in [0u32, 61, 62, 123, 3_905, 3_906, 4_499] {
+        let base = encode_ranked_export_name(MAIN_FUNC_BRIDGE_PREFIX, rank);
+        assert!(!seen.contains(&format!("{base}_1")));
+        assert!(!seen.contains(&format!("{base}_2")));
+    }
+}
+
+#[test]
+fn importer_counts_and_cursor_deduplicate_within_module_and_respect_limit() {
+    let mut cursor = ModuleStampCursor::new();
+    let s1 = cursor.stamp_for(OwnerSlot::Shared);
+    assert_eq!(cursor.stamp_for(OwnerSlot::Shared), s1);
+    let c0 = cursor.stamp_for(OwnerSlot::Chunk(0));
+    assert_eq!(cursor.stamp_for(OwnerSlot::Chunk(0)), c0);
+    let c2 = cursor.stamp_for(OwnerSlot::Chunk(2));
+    assert!(s1 > 0 && c0 > s1 && c2 > c0);
+
+    let mut counts = ImporterCounts::with_limit(4);
+    counts.record(1, s1);
+    counts.record(1, s1);
+    counts.record_all(&[1, 2, 2], c0);
+    counts.record(2, c2);
+    counts.record(99, c2); // out of limit: ignored without growing
+    assert_eq!((counts.count(0), counts.count(1), counts.count(2), counts.count(99)), (0, 2, 2, 0));
+    assert_eq!(ImporterCounts::new().count(0), 0);
+}
+
+#[test]
+fn rank_by_symbol_tie_breaks_unnamed_fallbacks_and_wrapper_rank_count() {
+    let mut ids = DenseBitSet::new();
+    for id in [0u32, 1, 2, 3, 4] {
+        ids.insert(id);
+    }
+    let mut names = DenseNames::with_limit(5);
+    names.insert(0, "beta".into());
+    names.insert(1, "alpha".into());
+    names.insert(2, "alpha".into());
+    names.insert(3, "zeta".into());
+    // id 4 intentionally unnamed
+
+    let mut counts = ImporterCounts::with_limit(5);
+    for stamp in 1..=3 {
+        counts.record(3, stamp);
+    }
+    for stamp in 1..=2 {
+        counts.record(0, stamp);
+        counts.record(1, stamp);
+        counts.record(2, stamp);
+        counts.record(4, stamp);
+    }
+    assert_eq!(rank_by_symbol(&ids, &names, &counts), vec![3, 4, 1, 2, 0]);
+
+    let mut used = HashSet::from(["_m0".to_string()]);
+    let mut rank = 0u32;
+    assert_eq!(next_bridge_name("_m", true, &mut rank, "__rune_main_fn_", 3, &mut used), "_m0_1");
+    assert_eq!(next_bridge_name("_m", false, &mut rank, "__rune_main_fn_", 4, &mut used), "__rune_main_fn_4");
+    assert_eq!(next_bridge_name("_m", true, &mut rank, "__rune_main_fn_", 1, &mut used), "_m1");
+    assert_eq!(rank, 2);
+
+    let wrappers = ["_h0", "_w0_1", "__rune_gen_9", "_w1", "__rune_host_0"];
+    assert_eq!(count_generic_wrapper_ranks(wrappers.into_iter()), 2);
+    assert_eq!(encode_ranked_export_name(GENERIC_WRAPPER_PREFIX, 2), "_w2");
+}
+
+#[derive(Default)]
+struct Inspected {
+    imports: Vec<(String, String)>,
+    exports: BTreeMap<String, (ExternalKind, u32)>,
+    func_names: BTreeMap<u32, String>,
+}
+
+fn inspect(bytes: &[u8]) -> Inspected {
+    Validator::new().validate_all(bytes).expect("valid wasm");
+    let mut out = Inspected::default();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.expect("parse wasm") {
+            Payload::ImportSection(r) => {
+                for imp in r {
+                    let imp = imp.expect("imp");
+                    out.imports.push((imp.module.to_string(), imp.name.to_string()));
+                }
+            }
+            Payload::ExportSection(r) => {
+                for exp in r {
+                    let exp = exp.expect("exp");
+                    out.exports.insert(exp.name.to_string(), (exp.kind, exp.index));
+                }
+            }
+            Payload::CustomSection(c) => {
+                if let KnownCustom::Name(reader) = c.as_known() {
+                    for sub in reader {
+                        if let Name::Function(map) = sub.expect("name sub") {
+                            for n in map {
+                                let n = n.expect("fn name");
+                                out.func_names.insert(n.index, n.name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn export_func_name<'a>(module: &'a Inspected, exp_name: &str) -> Option<&'a str> {
+    let (_, idx) = module.exports.get(exp_name).unwrap_or_else(|| panic!("missing export {exp_name}"));
+    module.func_names.get(idx).map(String::as_str)
+}
+
+fn push_body(code: &mut Vec<u8>, relocs: &mut Vec<(u32, u32)>, body: &[u8], calls: &[(usize, u32)]) {
+    write_uleb128_u32(body.len() as u32, code);
+    let base = code.len();
+    code.extend_from_slice(body);
+    for &(off, sym) in calls {
+        relocs.push(((base + off) as u32, sym));
+    }
+}
+
+#[test]
+fn multi_chunk_split_ranks_exports_by_distinct_importer_modules_not_call_count() {
+    // 2 host imports (0: h_cold, 1: h_hot) + 9 defined funcs (2..=10), all () -> ().
+    let (h_cold, h_hot) = (0u32, 1u32);
+    let (entry, cold_a, warm_b, hot_c, sh_cold, sh_hot, alpha, beta, gamma) = (2, 3, 4, 5, 6, 7, 8, 9, 10);
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm); // ord 0: ty 0 = () -> ()
+    let mut imp = vec![0x02];
+    for name in ["h_cold", "h_hot"] {
+        write_str("env", &mut imp);
+        write_str(name, &mut imp);
+        imp.extend_from_slice(&[0x00, 0x00]);
+    }
+    write_section(2, &imp, &mut wasm); // ord 1
+    write_section(3, &[0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut wasm); // ord 2
+    write_section(4, &[0x01, 0x70, 0x00, 0x04], &mut wasm); // ord 3
+    write_section(6, &[0x02, 0x7F, 0x00, 0x41, 0x01, 0x0B, 0x7F, 0x00, 0x41, 0x02, 0x0B], &mut wasm); // ord 4
+    let mut exp = vec![0x01];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, entry as u8]);
+    write_section(7, &exp, &mut wasm); // ord 5
+
+    let (mut code, mut relocs) = (vec![0x09], Vec::new());
+    let mut emit = |prefix: &[u8], targets: &[u32]| {
+        let mut body = vec![0x00];
+        body.extend_from_slice(prefix);
+        let mut calls = Vec::new();
+        for &t in targets {
+            body.push(0x10);
+            calls.push((body.len(), t));
+            body.extend_from_slice(&encode_uleb128_u32_padded5(t));
+        }
+        body.push(0x0B);
+        push_body(&mut code, &mut relocs, &body, &calls);
+    };
+    emit(&[], &[cold_a, warm_b, hot_c, alpha, beta, gamma]); // entry
+    emit(&[0x41, 11, 0x1A], &[]); // cold_a (distinct body avoids ICF)
+    emit(&[0x41, 22, 0x1A], &[]); // warm_b
+    emit(&[0x41, 33, 0x1A], &[]); // hot_c
+    emit(&[0x41, 44, 0x1A], &[warm_b]); // sh_cold (shared imports warm_b)
+    emit(&[0x41, 55, 0x1A], &[warm_b]); // sh_hot (same shared module -> warm_b still counted once)
+    // alpha calls cold_a 5x (1 module!), h_cold 3x (1 module!), reads g0 3x & g1 1x.
+    emit(&[0x23, 0, 0x1A, 0x23, 0, 0x1A, 0x23, 0, 0x1A, 0x23, 1, 0x1A], &[cold_a, cold_a, cold_a, cold_a, cold_a, warm_b, hot_c, sh_cold, sh_hot, h_cold, h_cold, h_cold, h_hot]);
+    // beta reads g1 1x (2 modules for g1 vs 1 for g0) and calls h_hot 1x (2 vs 1).
+    emit(&[0x23, 1, 0x1A], &[hot_c, hot_c, sh_cold, sh_hot, h_hot]);
+    // gamma calls hot_c (3 modules total) and sh_hot (3 modules total).
+    emit(&[], &[hot_c, sh_hot]);
+    write_section(10, &code, &mut wasm); // ord 6
+
+    let mut symtab = vec![11u8];
+    for (idx, name) in [(h_cold, "h_cold"), (h_hot, "h_hot")] {
+        symtab.push(0);
+        write_uleb128_u32(0x10 | 0x40, &mut symtab);
+        write_uleb128_u32(idx, &mut symtab);
+        write_str(name, &mut symtab);
+    }
+    for (idx, name) in [
+        (entry, "main_entry"), (cold_a, "cold_a"), (warm_b, "warm_b"), (hot_c, "hot_c"),
+        (sh_cold, "shared_cold"), (sh_hot, "shared_hot"),
+        (alpha, "split_alpha"), (beta, "split_beta"), (gamma, "split_gamma"),
+    ] {
+        symtab.push(0);
+        write_uleb128_u32(0, &mut symtab);
+        write_uleb128_u32(idx, &mut symtab);
+        write_str(name, &mut symtab);
+    }
+    let mut linking = vec![0x02, 0x08];
+    write_uleb128_u32(symtab.len() as u32, &mut linking);
+    linking.extend_from_slice(&symtab);
+    write_custom_section("linking", &linking, &mut wasm);
+
+    let mut reloc_sec = Vec::new();
+    write_uleb128_u32(6, &mut reloc_sec);
+    write_uleb128_u32(relocs.len() as u32, &mut reloc_sec);
+    for (off, sym) in relocs {
+        reloc_sec.push(0);
+        write_uleb128_u32(off, &mut reloc_sec);
+        write_uleb128_u32(sym, &mut reloc_sec);
+    }
+    write_custom_section("reloc.CODE", &reloc_sec, &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\nsplit_beta\tbeta\nsplit_gamma\tgamma\n", &mut wasm);
+    let mut g_sub = vec![0x02];
+    for (idx, name) in [(0u32, "g_cold"), (1, "g_hot")] {
+        write_uleb128_u32(idx, &mut g_sub);
+        write_str(name, &mut g_sub);
+    }
+    let mut name_sec = vec![0x07];
+    write_uleb128_u32(g_sub.len() as u32, &mut name_sec);
+    name_sec.extend_from_slice(&g_sub);
+    write_custom_section("name", &name_sec, &mut wasm);
+
+    let out = split_wasm_bytes(&wasm, true).expect("split multi-chunk fixture");
+    let main = inspect(&out.files["main.wasm"]);
+    let shared = inspect(&out.files[&out.manifest.shared.as_ref().expect("shared").file]);
+    let alpha_m = inspect(&out.files[&out.manifest.chunks[0].file]);
+    let beta_m = inspect(&out.files[&out.manifest.chunks[1].file]);
+
+    assert_eq!(export_func_name(&main, "_m0"), Some("hot_c"));
+    assert_eq!(export_func_name(&main, "_m1"), Some("warm_b"));
+    assert_eq!(export_func_name(&main, "_m2"), Some("cold_a"));
+    assert_eq!(export_func_name(&shared, "_s0"), Some("shared_hot"));
+    assert_eq!(export_func_name(&shared, "_s1"), Some("shared_cold"));
+
+    assert!(shared.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_m1".into())));
+    assert!(!shared.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_m0".into())));
+    assert!(beta_m.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_h0".into())));
+    assert!(!beta_m.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_h1".into())));
+    assert!(beta_m.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_g0".into())));
+    assert!(!beta_m.imports.contains(&(MAIN_IMPORT_MODULE.into(), "_g1".into())));
+    for expected in ["_h0", "_h1", "_g0", "_g1", "_m0", "_m1", "_m2"] {
+        assert!(alpha_m.imports.contains(&(MAIN_IMPORT_MODULE.into(), expected.into())), "alpha missing {expected}");
+    }
+    assert!(alpha_m.imports.contains(&(SHARED_IMPORT_MODULE.into(), "_s0".into())));
+    assert!(alpha_m.imports.contains(&(SHARED_IMPORT_MODULE.into(), "_s1".into())));
+}

@@ -25,7 +25,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
 const SPLIT_SUBMODULE_RE = /\bweb_split::(settings|dashboard|shared)::/;
 const CALLER_STUB_RE = /\bweb_split::(?:settings::load_settings|dashboard::load_dashboard)\b/g;
 const UNTAGGED_CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
-const GENERIC_WRAPPER_NAME_RE = /^(?:_w[0-9A-Za-z]{8}|__rune_gen_\d+)(?:_[1-9]\d*)?$/;
+const GENERIC_WRAPPER_NAME_RE = /^(?:_w[0-9A-Za-z]+|__rune_gen_\d+)(?:_[1-9]\d*)?$/;
 
 function chunkFileMatches(file, expectedName, expectedChunkTag) {
     if (typeof file !== 'string') return false;

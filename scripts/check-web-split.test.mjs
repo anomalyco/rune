@@ -468,7 +468,7 @@ test('verifySplitBuild requireGenericWrapper enforces a linked _w* / __rune_gen_
         assert.ok(missing.errors.some((e) => e.includes('matched 0 _w* / __rune_gen_* wrapper')));
     });
 
-    for (const bad of ['_m1234ABCD', '_h1234ABCD', '_wshort']) {
+    for (const bad of ['_m1234ABCD', '_h1234ABCD', '_g0', '_w', '_w_bad', '_w0_0']) {
         withTempDir((dir) => {
             writeSplitFixture(dir, {
                 mainOpts: { definedTypes: [0], exports: [[bad, 0]] },
@@ -479,7 +479,7 @@ test('verifySplitBuild requireGenericWrapper enforces a linked _w* / __rune_gen_
         });
     }
 
-    for (const name of ['_w1234ABCD', '_w1234ABCD_1', '__rune_gen_42']) {
+    for (const name of ['_w0', '_w00', '_w0_1', '_w1234ABCD', '_w1234ABCD_1', '__rune_gen_42']) {
         withTempDir((dir) => {
             writeSplitFixture(dir, {
                 mainOpts: { definedTypes: [0], exports: [[name, 0]] },

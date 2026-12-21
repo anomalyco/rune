@@ -14,7 +14,7 @@ use crate::split::abi::{
     is_valid_build_id, parse_split_point_sections, parse_split_points,
 };
 use crate::split::emit::{read_build_id, strip_build_id_section};
-use crate::split::plan::compact_export_name;
+use crate::split::bridge::encode_ranked_export_name;
 use crate::split::manifest::{SplitManifest, chunk_filename, chunk_hash_hex, finalize_manifest_dir};
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
@@ -797,7 +797,7 @@ fn splits_with_padded_relocs_addends_type_index_leb_data_relocs_and_table_reacha
     // Inspect shared.<hash12>.wasm: extracted ONCE, zero duplication.
     let shared = inspect_module(&output.files[&shared_meta.file]);
     assert_eq!(shared.defined_func_count, 2);
-    let shared_util = compact_export_name("_s", "shared_util");
+    let shared_util = encode_ranked_export_name("_s", 0);
     assert_eq!(shared.exports.get(&shared_util), Some(&ExternalKind::Func));
     assert_eq!(shared.data_payloads, vec![b"SHARED_BOTH_".to_vec()]);
     assert!(shared.imports.contains(&(MAIN_IMPORT_MODULE.into(), "memory".into())));
@@ -968,7 +968,7 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         Some(b"WBG_UNSTABLE_METADATA_V1".as_slice()),
         "__wasm_bindgen_unstable must survive verbatim on main.wasm"
     );
-    let host_log = compact_export_name("_h", "wbg\0__wbg_log");
+    let host_log = encode_ranked_export_name("_h", 0);
     assert_eq!(main.exports.get(&host_log), Some(&ExternalKind::Func));
     assert!(!main.exports.keys().any(|k| k.starts_with("__rune_host_")));
 
