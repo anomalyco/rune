@@ -18,7 +18,8 @@ use winit::platform::wayland::WaylandSerialEvent;
 use crate::platform::layer_shell_machine::{keyboard, pointer};
 use super::super::keymap::read_keymap_fd;
 use super::{
-    KeyPressState, RoutedSeatEvent, SeatGlobal, SeatRouterState, SurfaceTargetKind, SurfaceToken,
+    KeyPressState, PointerTarget, RoutedSeatEvent, SeatGlobal, SeatRouterState, SurfaceTargetKind,
+    SurfaceToken,
 };
 
 fn pointer_axis(axis: wl_pointer::Axis) -> Option<pointer::Axis> {
@@ -168,7 +169,11 @@ impl Dispatch<WlPointer, SeatGlobal> for SeatRouterState {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 if let Some((target, _)) = state.seats.get(&seat_name).and_then(|s| s.pointer_focus) {
                     let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                    state.push_event(target.token, RoutedSeatEvent::PointerMotion { seat: seat_name, x, y });
+                    let pt = match target.kind {
+                        SurfaceTargetKind::Overlay => PointerTarget::Overlay,
+                        SurfaceTargetKind::Catcher(output) => PointerTarget::Catcher(output),
+                    };
+                    state.push_event(target.token, RoutedSeatEvent::PointerMotion { seat: seat_name, target: pt, x, y });
                 }
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(button_state), .. } => {
@@ -179,39 +184,45 @@ impl Dispatch<WlPointer, SeatGlobal> for SeatRouterState {
                     pressed,
                 });
                 if let Some((target, _)) = state.seats.get(&seat_name).and_then(|s| s.pointer_focus) {
+                    let pt = match target.kind {
+                        SurfaceTargetKind::Overlay => PointerTarget::Overlay,
+                        SurfaceTargetKind::Catcher(output) => PointerTarget::Catcher(output),
+                    };
                     state.push_event(
                         target.token,
-                        RoutedSeatEvent::PointerButton { seat: seat_name, serial, button, pressed },
+                        RoutedSeatEvent::PointerButton { seat: seat_name, target: pt, serial, button, pressed },
                     );
                 }
             }
             wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
                 if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(axis) = pointer_axis(axis) {
-                    state.push_event(t, RoutedSeatEvent::PointerAxis { axis, value, framed: wl_pointer.version() >= 5 });
+                    state.push_event(t, RoutedSeatEvent::PointerAxis { seat: seat_name, axis, value, framed: wl_pointer.version() >= 5 });
                 }
             }
             wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => {
-                if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(s) = pointer_axis_source(source) {
-                    state.push_event(t, RoutedSeatEvent::PointerAxisSource(s));
+                if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(source) = pointer_axis_source(source) {
+                    state.push_event(t, RoutedSeatEvent::PointerAxisSource { seat: seat_name, source });
                 }
             }
             wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(axis), discrete } => {
                 if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(axis) = pointer_axis(axis) {
-                    state.push_event(t, RoutedSeatEvent::PointerAxisDiscrete { axis, discrete });
+                    state.push_event(t, RoutedSeatEvent::PointerAxisDiscrete { seat: seat_name, axis, discrete });
                 }
             }
             wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => {
                 if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(axis) = pointer_axis(axis) {
-                    state.push_event(t, RoutedSeatEvent::PointerAxisValue120 { axis, value120 });
+                    state.push_event(t, RoutedSeatEvent::PointerAxisValue120 { seat: seat_name, axis, value120 });
                 }
             }
             wl_pointer::Event::AxisStop { axis: WEnum::Value(axis), .. } => {
                 if let Some(t) = state.overlay_pointer_focus(seat_name) && let Some(axis) = pointer_axis(axis) {
-                    state.push_event(t, RoutedSeatEvent::PointerAxisStop { axis });
+                    state.push_event(t, RoutedSeatEvent::PointerAxisStop { seat: seat_name, axis });
                 }
             }
             wl_pointer::Event::Frame => {
-                if let Some(t) = state.overlay_pointer_focus(seat_name) { state.push_event(t, RoutedSeatEvent::PointerFrame); }
+                if let Some(t) = state.overlay_pointer_focus(seat_name) {
+                    state.push_event(t, RoutedSeatEvent::PointerFrame { seat: seat_name });
+                }
             }
             _ => {}
         }

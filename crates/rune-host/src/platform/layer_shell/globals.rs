@@ -344,7 +344,13 @@ impl SharedGlobals {
         state: &mut S,
     ) -> Result<usize, rune_wayland::DispatchError> {
         let inner_err = self.move_inner_queue().err().map(rune_wayland::DispatchError::Backend);
-        match (queue.dispatch_pending(state), inner_err) {
+        let res = queue.dispatch_pending(state);
+        // `dispatch_pending` invokes `backend.dispatch_inner_queue()` again internally, so any
+        // non-zero count or error may have moved newly arrived events into peer queues.
+        if !matches!(res, Ok(0)) {
+            self.note_inner_moved(1);
+        }
+        match (res, inner_err) {
             (Ok(n), None) => Ok(n),
             (Err(err), _) => Err(err),
             (Ok(_), Some(err)) => Err(err),
@@ -358,9 +364,19 @@ impl SharedGlobals {
         queue: &mut rune_wayland::EventQueue<S>,
         state: &mut S,
     ) -> bool {
-        let inner_ok = self.move_inner_queue().is_ok();
-        let drain_ok = crate::platform::wayland::drain_queue(queue, state);
-        inner_ok && drain_ok
+        let ok = self.move_inner_queue().is_ok();
+        loop {
+            match queue.dispatch_pending(state) {
+                Ok(0) => return ok,
+                Ok(_) | Err(rune_wayland::DispatchError::BadMessage { .. }) => {
+                    self.note_inner_moved(1);
+                }
+                Err(_) => {
+                    self.note_inner_moved(1);
+                    return false;
+                }
+            }
+        }
     }
 
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {

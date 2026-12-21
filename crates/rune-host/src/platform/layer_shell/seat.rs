@@ -31,7 +31,8 @@ use super::{shape, text_input};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use types::SeatDeviceIds;
 #[doc(hidden)] pub use types::{
-    KeyPressState, RoutedSeatEvent, SeatGlobal, SeatManagers, SeatRegistryEvent, SurfaceToken,
+    KeyPressState, PointerTarget, RoutedSeatEvent, SeatGlobal, SeatManagers, SeatRegistryEvent,
+    SurfaceToken,
 };
 use types::{SeatDemand, SeatSlot, SurfaceOwner, SurfaceSlot, SurfaceTarget, SurfaceTargetKind};
 

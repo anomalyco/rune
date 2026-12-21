@@ -150,14 +150,19 @@ impl CloseSyncState {
     #[doc(hidden)] pub frame_done: Vec<u64>,
     #[doc(hidden)] pub input: Vec<Input>,
     #[doc(hidden)] pub surface: Option<WlSurface>,
+    /// Derived surface-wide hover summary (prefers an entered overlay seat over a catcher).
     #[doc(hidden)] pub over: Over,
+    /// Per-seat pointer location (`Overlay` with its own enter serial/cursor/pos, or `Catcher`).
+    #[doc(hidden)] pub pointer_over: rune_core::fx::FxHashMap<u32, Over>,
     #[doc(hidden)] pub keyboard_focus: keyboard::FocusState,
+    /// Shared `wl_seat` global names whose keyboard is currently entered on this surface.
+    #[doc(hidden)] pub focused_seats: rune_core::fx::FxHashSet<u32>,
     #[doc(hidden)] pub want_overlay_pointer: bool,
     #[doc(hidden)] pub want_catcher_pointer: bool,
     #[doc(hidden)] pub want_keys: bool,
-    /// Registry global name of the shared `wl_seat` whose pointer currently occupies `over`.
+    /// Registry global name of the shared `wl_seat` represented by `over`.
     #[doc(hidden)] pub pointer_seat: Option<u32>,
-    /// Registry global name of the shared `wl_seat` whose keyboard currently focuses this surface.
+    /// Most recently entered focused `wl_seat` global name (for modifier snapshots).
     #[doc(hidden)] pub keyboard_seat: Option<u32>,
     /// Registry global name of the shared `wl_seat` whose `zwp_text_input_v3` entered this surface.
     #[doc(hidden)] pub text_input_seat: Option<u32>,
@@ -169,8 +174,6 @@ impl CloseSyncState {
     #[doc(hidden)] pub pinch: pinch::State,
     /// Per-seat UI-thread XKB, modifier, and repeat state (`!Send` via libxkbcommon).
     #[doc(hidden)] pub keyboards: rune_core::fx::FxHashMap<u32, SeatKeyboardState>,
-    /// Seat currently owning the armed held-key repeat timer, if any.
-    #[doc(hidden)] pub repeating_seat: Option<u32>,
     #[doc(hidden)] pub compose: compose::Slot,
     #[doc(hidden)] pub escape_cancel: crate::input::dead_key::State,
     #[doc(hidden)] pub repeat_seq: crate::machine::Seq,
@@ -221,7 +224,7 @@ impl State {
                 conn.backend().destroy_object(&cb.id()).ok();
             }
             self.frame_done.clear();
-            self.stop_all_repeats();
+            self.stop_surface_repeats();
             self.reset_compose();
         }
         if self.readiness.closed() {
@@ -260,8 +263,8 @@ impl State {
         }
     }
 
-    pub(super) fn stop_all_repeats(&mut self) {
-        self.repeating_seat = None;
+    /// Stops held-key repeat across every seat when the surface itself releases keys, hides, or ends.
+    pub(super) fn stop_surface_repeats(&mut self) {
         for kb in self.keyboards.values_mut() {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
         }
@@ -271,14 +274,46 @@ impl State {
         if let Some(kb) = self.keyboards.get_mut(&seat) {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
         }
-        if self.repeating_seat == Some(seat) {
-            self.repeating_seat = None;
-        }
     }
 
-    pub(super) fn repeating_attempt(&self) -> Option<(u32, crate::machine::Attempt)> {
-        let seat = self.repeating_seat?;
-        Some((seat, self.keyboards.get(&seat)?.repeat.attempt()?))
+    pub(super) fn next_repeat_deadline(&self) -> Option<crate::time::Instant> {
+        self.keyboards.values().filter_map(|kb| kb.repeat.deadline()).min()
+    }
+
+    pub(super) fn armed_repeats(&self) -> Vec<(u32, crate::machine::Attempt)> {
+        let mut out: Vec<(u32, crate::machine::Attempt)> = self
+            .keyboards
+            .iter()
+            .filter_map(|(&seat, kb)| kb.repeat.attempt().map(|a| (seat, a)))
+            .collect();
+        out.sort_unstable_by_key(|&(seat, _)| seat);
+        out
+    }
+
+    pub(super) fn is_seat_focused(&self, seat: u32) -> bool {
+        self.keyboard_focus.focused() && self.focused_seats.contains(&seat)
+    }
+
+    pub(super) fn sync_over_summary(&mut self) {
+        if let Some(seat) = self.pointer_seat
+            && let Some(&over) = self.pointer_over.get(&seat)
+        {
+            self.over = over;
+            return;
+        }
+        if let Some((&seat, &over)) = self
+            .pointer_over
+            .iter()
+            .filter(|(_, o)| o.inside_overlay())
+            .min_by_key(|(&s, _)| s)
+            .or_else(|| self.pointer_over.iter().min_by_key(|(&s, _)| s))
+        {
+            self.pointer_seat = Some(seat);
+            self.over = over;
+        } else {
+            self.pointer_seat = None;
+            self.over = Over::Outside;
+        }
     }
 
     pub(super) fn seat_xkb_mods(&self, seat: Option<u32>) -> Option<(crate::Mods, crate::KeyModifierState)> {
@@ -345,8 +380,8 @@ impl State {
         crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
     }
 
-    fn flush_pointer_frame(&mut self, framed: bool) {
-        let mods = self.seat_xkb_mods(self.pointer_seat).map_or_else(crate::Mods::default, |(m, _)| m);
+    fn flush_pointer_frame(&mut self, seat: u32, framed: bool) {
+        let mods = self.seat_xkb_mods(Some(seat)).map_or_else(crate::Mods::default, |(m, _)| m);
         self.step_pointer(pointer::Event::Frame { mods, framed });
     }
     fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
@@ -382,14 +417,16 @@ impl State {
     }
 
     fn fire_repeat(&mut self, seat: u32, attempt: crate::machine::Attempt, now: crate::time::Instant) {
+        if !self.is_seat_focused(seat) {
+            self.stop_repeat_for(seat);
+            return;
+        }
         let effects = {
             let Some(kb) = self.keyboards.get_mut(&seat) else { return };
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Due { attempt, now })
         };
         for effect in effects {
-            if let repeat::Effect::Repeat { key } = effect
-                && self.keyboard_focus.focused()
-            {
+            if let repeat::Effect::Repeat { key } = effect {
                 self.emit_key(seat, key, true, true);
             }
         }

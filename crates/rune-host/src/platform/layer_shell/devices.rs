@@ -1,7 +1,7 @@
 //! Applying routed pointer, touch, pinch, keyboard, and text-input events on a `LayerSurface`'s
 //! UI-thread [`State`].
 
-use super::seat::{KeyPressState, RoutedSeatEvent, SurfaceToken};
+use super::seat::{KeyPressState, PointerTarget, RoutedSeatEvent, SurfaceToken};
 use super::*;
 
 impl State {
@@ -13,111 +13,136 @@ impl State {
     ) {
         match event {
             RoutedSeatEvent::PointerEnterOverlay { seat, serial, x, y } => {
-                if let Some(prev) = self.over.catcher_output() {
+                if let Some(prev) = self.pointer_over.get(&seat).and_then(|o| o.catcher_output()) {
                     self.step_catcher_gesture_on(seat, prev, outside_machine::GestureEvent::PointerLeave);
                 }
                 // Until the surface sets a cursor, the pointer keeps the one it arrived with.
                 self.step_pointer(pointer::Event::Reset);
-                self.over = Over::Overlay { serial, cursor: None, pos: (x, y) };
+                self.pointer_over.insert(seat, Over::Overlay { serial, cursor: None, pos: (x, y) });
                 self.pointer_seat = Some(seat);
+                self.sync_over_summary();
                 self.record_overlay_pointer(x, y);
                 self.input.push(Input::Move(x, y));
             }
             RoutedSeatEvent::PointerEnterCatcher { seat, output, x, y } => {
-                self.over = Over::Catcher(output);
-                self.pointer_seat = Some(seat);
+                self.pointer_over.insert(seat, Over::Catcher(output));
+                if self.pointer_seat.is_none() || self.pointer_seat == Some(seat) {
+                    self.pointer_seat = Some(seat);
+                }
+                self.sync_over_summary();
                 self.record_catcher_pointer(output, x, y);
                 self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerEnter { x, y });
             }
-            RoutedSeatEvent::PointerMotion { seat, x, y } => {
-                if let Over::Overlay { pos, .. } = &mut self.over {
-                    *pos = (x, y);
-                    self.record_overlay_pointer(x, y);
-                    self.input.push(Input::Move(x, y));
-                } else if let Some(output) = self.over.catcher_output() {
-                    self.record_catcher_pointer(output, x, y);
-                    self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerMotion { x, y });
+            RoutedSeatEvent::PointerMotion { seat, target, x, y } => {
+                match (target, self.pointer_over.get_mut(&seat)) {
+                    (PointerTarget::Overlay, Some(Over::Overlay { pos, .. })) => {
+                        *pos = (x, y);
+                        self.pointer_seat = Some(seat);
+                        self.sync_over_summary();
+                        self.record_overlay_pointer(x, y);
+                        self.input.push(Input::Move(x, y));
+                    }
+                    (PointerTarget::Catcher(output), Some(&mut Over::Catcher(cur))) if cur == output => {
+                        self.record_catcher_pointer(output, x, y);
+                        self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerMotion { x, y });
+                    }
+                    _ => {}
                 }
             }
             RoutedSeatEvent::PointerLeaveOverlay { seat } => {
-                if self.over.inside_overlay() && self.pointer_seat == Some(seat) {
-                    self.over = Over::Outside;
-                    self.pointer_seat = None;
-                    self.last_pointer_local = None;
-                    self.step_pointer(pointer::Event::Reset);
-                    self.step_pinch(pinch::Event::Reset);
-                    self.input.push(Input::Leave);
+                if self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay()) {
+                    self.pointer_over.remove(&seat);
+                    if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                    self.sync_over_summary();
+                    if !self.over.inside_overlay() {
+                        self.last_pointer_local = None;
+                        self.step_pointer(pointer::Event::Reset);
+                        self.step_pinch(pinch::Event::Reset);
+                        self.input.push(Input::Leave);
+                    }
                 }
             }
             RoutedSeatEvent::PointerLeaveCatcher { seat, output } => {
-                if self.over == Over::Catcher(output) && self.pointer_seat == Some(seat) {
-                    self.over = Over::Outside;
-                    self.pointer_seat = None;
+                if self.pointer_over.get(&seat) == Some(&Over::Catcher(output)) {
+                    self.pointer_over.remove(&seat);
+                    if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                    self.sync_over_summary();
                 }
                 self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerLeave);
             }
-            RoutedSeatEvent::PointerButton { seat, serial, button, pressed } => {
-                if let Over::Overlay { pos: (x, y), .. } = self.over {
-                    if pressed {
-                        self.reset_compose();
-                        self.input.push(Input::Move(x, y));
-                        self.input_serial_seat = Some(seat);
-                    }
-                    self.input_serial.step(activation_machine::InputEvent::PointerButton {
-                        serial,
-                        inside: true,
-                        pressed,
-                    });
-                    self.dnd.record_pointer_button(serial, true, pressed);
-                    match pointer::button_from_linux(button) {
-                        crate::PointerButton::Primary => {
-                            self.input.push(Input::Button(pressed));
-                            if pressed && let Some((mods, mod_state)) = self.seat_xkb_mods(Some(seat)) {
-                                self.input.push(Input::KeyModifierState(mod_state));
-                                self.input.push(Input::Physical(
-                                    crate::PhysicalInput::Modifiers(mods),
-                                    None,
-                                    None,
-                                ));
-                            }
+            RoutedSeatEvent::PointerButton { seat, target, serial, button, pressed } => {
+                match (target, self.pointer_over.get(&seat).copied()) {
+                    (PointerTarget::Overlay, Some(Over::Overlay { pos: (x, y), .. })) => {
+                        if pressed {
+                            self.reset_compose();
+                            self.input.push(Input::Move(x, y));
+                            self.input_serial_seat = Some(seat);
                         }
-                        crate::PointerButton::Secondary => self.input.push(Input::Secondary(pressed)),
-                        other => self.input.push(Input::ExtraButton(other, pressed)),
-                    }
-                } else if let Some(output) = self.over.catcher_output() {
-                    self.step_catcher_gesture_on(
-                        seat,
-                        output,
-                        outside_machine::GestureEvent::PointerButton {
-                            button: pointer::button_from_linux(button),
+                        self.input_serial.step(activation_machine::InputEvent::PointerButton {
+                            serial,
+                            inside: true,
                             pressed,
-                        },
-                    );
+                        });
+                        self.dnd.record_pointer_button(serial, true, pressed);
+                        match pointer::button_from_linux(button) {
+                            crate::PointerButton::Primary => {
+                                self.input.push(Input::Button(pressed));
+                                if pressed && let Some((mods, mod_state)) = self.seat_xkb_mods(Some(seat)) {
+                                    self.input.push(Input::KeyModifierState(mod_state));
+                                    self.input.push(Input::Physical(
+                                        crate::PhysicalInput::Modifiers(mods),
+                                        None,
+                                        None,
+                                    ));
+                                }
+                            }
+                            crate::PointerButton::Secondary => self.input.push(Input::Secondary(pressed)),
+                            other => self.input.push(Input::ExtraButton(other, pressed)),
+                        }
+                    }
+                    (PointerTarget::Catcher(output), Some(Over::Catcher(cur))) if cur == output => {
+                        self.step_catcher_gesture_on(
+                            seat,
+                            output,
+                            outside_machine::GestureEvent::PointerButton {
+                                button: pointer::button_from_linux(button),
+                                pressed,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
-            RoutedSeatEvent::PointerAxis { axis, value, framed } if self.over.inside_overlay() => {
+            RoutedSeatEvent::PointerAxis { seat, axis, value, framed }
+                if self.seat_over_overlay(seat) =>
+            {
                 self.step_pointer(pointer::Event::Axis { axis, value });
-                if !framed { self.flush_pointer_frame(false); }
+                if !framed { self.flush_pointer_frame(seat, false); }
             }
-            RoutedSeatEvent::PointerAxisSource(source) if self.over.inside_overlay() => {
+            RoutedSeatEvent::PointerAxisSource { seat, source } if self.seat_over_overlay(seat) => {
                 self.step_pointer(pointer::Event::AxisSource(source));
             }
-            RoutedSeatEvent::PointerAxisDiscrete { axis, discrete } if self.over.inside_overlay() => {
+            RoutedSeatEvent::PointerAxisDiscrete { seat, axis, discrete }
+                if self.seat_over_overlay(seat) =>
+            {
                 self.step_pointer(pointer::Event::AxisDiscrete { axis, discrete });
             }
-            RoutedSeatEvent::PointerAxisValue120 { axis, value120 } if self.over.inside_overlay() => {
+            RoutedSeatEvent::PointerAxisValue120 { seat, axis, value120 }
+                if self.seat_over_overlay(seat) =>
+            {
                 self.step_pointer(pointer::Event::AxisValue120 { axis, value120 });
             }
-            RoutedSeatEvent::PointerAxisStop { axis } if self.over.inside_overlay() => {
+            RoutedSeatEvent::PointerAxisStop { seat, axis } if self.seat_over_overlay(seat) => {
                 self.step_pointer(pointer::Event::AxisStop { axis });
             }
-            RoutedSeatEvent::PointerFrame if self.over.inside_overlay() => {
-                self.flush_pointer_frame(true);
+            RoutedSeatEvent::PointerFrame { seat } if self.seat_over_overlay(seat) => {
+                self.flush_pointer_frame(seat, true);
             }
             RoutedSeatEvent::PointerGone { seat, reset_dnd } => {
-                if self.pointer_seat == Some(seat) {
-                    self.over = Over::Outside;
-                    self.pointer_seat = None;
+                let was_overlay = self.pointer_over.remove(&seat).is_some_and(|o| o.inside_overlay());
+                if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                self.sync_over_summary();
+                if was_overlay && !self.over.inside_overlay() {
                     self.last_pointer_local = None;
                     self.step_pointer(pointer::Event::Reset);
                     self.step_pinch(pinch::Event::Reset);
@@ -182,7 +207,7 @@ impl State {
                 };
                 if let Some((mod_state, logical_mods)) = emit
                     && (self.keyboard_seat == Some(seat)
-                        || (self.keyboard_seat.is_none() && self.keyboards.len() == 1))
+                        || (self.focused_seats.is_empty() && self.keyboards.len() == 1))
                 {
                     self.input.push(Input::KeyModifierState(mod_state));
                     self.input.push(Input::Physical(
@@ -193,45 +218,46 @@ impl State {
                 }
             }
             RoutedSeatEvent::KeyboardRepeatInfo { seat, rate, delay_ms } => {
-                let cleared = {
-                    let kb = self.keyboards.entry(seat).or_default();
-                    repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
-                    kb.repeat.deadline().is_none()
-                };
-                if cleared && self.repeating_seat == Some(seat) {
-                    self.repeating_seat = None;
-                }
+                let kb = self.keyboards.entry(seat).or_default();
+                repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
             }
             RoutedSeatEvent::KeyboardEnter { seat, serial, ours } => {
+                self.stop_repeat_for(seat);
                 if ours {
-                    self.stop_all_repeats();
-                    self.reset_compose();
+                    let was_empty = self.focused_seats.is_empty();
+                    self.focused_seats.insert(seat);
                     self.keyboard_seat = Some(seat);
+                    if was_empty { self.reset_compose(); }
                     self.input_serial
                         .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: true });
                     self.input_serial_seat = Some(seat);
                     self.step_keyboard_focus(keyboard::FocusEvent::EnterOurs);
                 } else {
-                    self.stop_repeat_for(seat);
-                    if self.keyboard_seat == Some(seat) || self.keyboard_seat.is_none() {
+                    self.input_serial
+                        .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: false });
+                    let removed = self.focused_seats.remove(&seat);
+                    if self.keyboard_seat == Some(seat) {
+                        self.keyboard_seat = self.focused_seats.iter().copied().min();
+                    }
+                    if removed && self.focused_seats.is_empty() {
                         self.reset_compose();
-                        if self.keyboard_seat == Some(seat) { self.keyboard_seat = None; }
-                        self.input_serial
-                            .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: false });
                         self.step_keyboard_focus(keyboard::FocusEvent::EnterOther);
                     }
                 }
             }
             RoutedSeatEvent::KeyboardLeave { seat } => {
                 self.stop_repeat_for(seat);
-                if self.keyboard_seat == Some(seat) || self.keyboard_seat.is_none() {
+                let removed = self.focused_seats.remove(&seat);
+                if self.keyboard_seat == Some(seat) {
+                    self.keyboard_seat = self.focused_seats.iter().copied().min();
+                }
+                if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
-                    if self.keyboard_seat == Some(seat) { self.keyboard_seat = None; }
                     self.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
                 }
             }
             RoutedSeatEvent::KeyboardKey { seat, serial, key, state }
-                if self.keyboard_focus.focused() =>
+                if self.is_seat_focused(seat) =>
             {
                 match state {
                     KeyPressState::Pressed => {
@@ -242,38 +268,21 @@ impl State {
                         });
                         self.input_serial_seat = Some(seat);
                         self.emit_key(seat, key, true, false);
-                        if self.repeating_seat != Some(seat) {
-                            self.stop_all_repeats();
-                        }
-                        let armed = {
-                            let kb = self.keyboards.entry(seat).or_default();
-                            let repeats = kb.xkb.as_ref().is_some_and(|xkb| {
-                                keyboard::xkb_keycode(key)
-                                    .is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
-                            });
-                            repeat::step(
-                                &mut self.repeat_seq,
-                                &mut kb.repeat,
-                                repeat::Event::Press { key, repeats, now: crate::time::now() },
-                            );
-                            kb.repeat.deadline().is_some()
-                        };
-                        if armed {
-                            self.repeating_seat = Some(seat);
-                        } else if self.repeating_seat == Some(seat) {
-                            self.repeating_seat = None;
-                        }
+                        let kb = self.keyboards.entry(seat).or_default();
+                        let repeats = kb.xkb.as_ref().is_some_and(|xkb| {
+                            keyboard::xkb_keycode(key)
+                                .is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
+                        });
+                        repeat::step(
+                            &mut self.repeat_seq,
+                            &mut kb.repeat,
+                            repeat::Event::Press { key, repeats, now: crate::time::now() },
+                        );
                     }
                     KeyPressState::Released => {
                         self.emit_key(seat, key, false, false);
-                        let cleared = if let Some(kb) = self.keyboards.get_mut(&seat) {
+                        if let Some(kb) = self.keyboards.get_mut(&seat) {
                             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Release { key });
-                            kb.repeat.deadline().is_none()
-                        } else {
-                            false
-                        };
-                        if cleared && self.repeating_seat == Some(seat) {
-                            self.repeating_seat = None;
                         }
                     }
                     KeyPressState::Repeated => self.emit_key(seat, key, true, true),
@@ -281,7 +290,10 @@ impl State {
             }
             RoutedSeatEvent::KeyboardGone { seat, remaining_keyboard } => {
                 self.keyboards.remove(&seat);
-                if self.repeating_seat == Some(seat) { self.repeating_seat = None; }
+                let removed = self.focused_seats.remove(&seat);
+                if self.keyboard_seat == Some(seat) {
+                    self.keyboard_seat = self.focused_seats.iter().copied().min();
+                }
                 if self.input_serial_seat == Some(seat) {
                     self.input_serial.step(activation_machine::InputEvent::Reset);
                     self.input_serial_seat = None;
@@ -289,11 +301,10 @@ impl State {
                 if !remaining_keyboard {
                     self.compose.clear();
                     self.escape_cancel.reset();
+                    self.focused_seats.clear();
                     self.keyboard_seat = None;
-                    self.repeating_seat = None;
                     self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
-                } else if self.keyboard_seat == Some(seat) {
-                    self.keyboard_seat = None;
+                } else if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
                     self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
                 }
@@ -331,6 +342,10 @@ impl State {
         }
     }
 
+    fn seat_over_overlay(&self, seat: u32) -> bool {
+        self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay())
+    }
+
     fn apply_touch(&mut self, seat: u32, event: touch::Event) {
         let effects = match event {
             touch::Event::Down { .. } => {
@@ -359,7 +374,7 @@ impl State {
 
     fn apply_keymap(&mut self, seat: u32, map: &str) {
         let compiled = keymap::compile_keymap_ref(map);
-        let (stop_repeating, has_any_xkb) = {
+        let has_any_xkb = {
             let kb = self.keyboards.entry(seat).or_default();
             kb.xkb = compiled.and_then(|compiled| {
                 let mut xkb_state = xkb::State::new(&compiled.keymap)?;
@@ -372,19 +387,15 @@ impl State {
             if kb.xkb.is_none() {
                 kb.xkb_mod_masks = crate::input::xkb_mods::ResolvedModMasks::fallback();
             }
-            let stop = kb.repeat.key().is_some_and(|held| {
+            if kb.repeat.key().is_some_and(|held| {
                 !keyboard::xkb_keycode(held).is_some_and(|code| {
                     kb.xkb.as_ref().is_some_and(|xkb| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
                 })
-            });
-            if stop {
+            }) {
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             }
-            (stop, self.keyboards.values().any(|k| k.xkb.is_some()))
+            self.keyboards.values().any(|k| k.xkb.is_some())
         };
-        if stop_repeating && self.repeating_seat == Some(seat) {
-            self.repeating_seat = None;
-        }
         self.compose.on_keymap(has_any_xkb);
     }
 }

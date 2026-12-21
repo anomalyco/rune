@@ -56,21 +56,28 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
     Repeated,
 }
 
+/// Whether a routed pointer event targets the overlay surface or an outside-press catcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum PointerTarget {
+    Overlay,
+    Catcher(u32),
+}
+
 /// Thread-safe input event routed from a shared `wl_seat` to one registered `LayerSurface`.
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum RoutedSeatEvent {
     PointerEnterOverlay { seat: u32, serial: u32, x: f32, y: f32 },
     PointerEnterCatcher { seat: u32, output: u32, x: f32, y: f32 },
-    PointerMotion { seat: u32, x: f32, y: f32 },
+    PointerMotion { seat: u32, target: PointerTarget, x: f32, y: f32 },
     PointerLeaveOverlay { seat: u32 },
     PointerLeaveCatcher { seat: u32, output: u32 },
-    PointerButton { seat: u32, serial: u32, button: u32, pressed: bool },
-    PointerAxis { axis: pointer::Axis, value: f64, framed: bool },
-    PointerAxisSource(pointer::AxisSource),
-    PointerAxisDiscrete { axis: pointer::Axis, discrete: i32 },
-    PointerAxisValue120 { axis: pointer::Axis, value120: i32 },
-    PointerAxisStop { axis: pointer::Axis },
-    PointerFrame,
+    PointerButton { seat: u32, target: PointerTarget, serial: u32, button: u32, pressed: bool },
+    PointerAxis { seat: u32, axis: pointer::Axis, value: f64, framed: bool },
+    PointerAxisSource { seat: u32, source: pointer::AxisSource },
+    PointerAxisDiscrete { seat: u32, axis: pointer::Axis, discrete: i32 },
+    PointerAxisValue120 { seat: u32, axis: pointer::Axis, value120: i32 },
+    PointerAxisStop { seat: u32, axis: pointer::Axis },
+    PointerFrame { seat: u32 },
     PointerGone { seat: u32, reset_dnd: bool },
     PinchBegin,
     PinchUpdate { scale: f64, rotation_cw_deg: f64 },

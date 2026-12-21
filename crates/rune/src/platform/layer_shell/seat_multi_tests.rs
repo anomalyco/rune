@@ -310,7 +310,7 @@ fn multiseat_touch_cancel_and_remove_preserve_surviving_seat_finger_zero() -> st
 fn multiseat_keyboard_isolates_keymap_modifiers_and_repeat_policy() -> std::io::Result<()> {
     let (client, server) = UnixStream::pair()?;
     let mut tx = server.try_clone()?;
-    let (_counts, srv) = spawn_seat_compositor(server, vec![(3, 2), (4, 2)]);
+    let (counts, srv) = spawn_seat_compositor(server, vec![(3, 2), (4, 2)]);
     let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
     let display = display_of(&host);
     let opts = OverlayOptions { input: OverlayInput::None, keys: KeyPolicy::OnDemand, ..Default::default() };
@@ -321,6 +321,7 @@ fn multiseat_keyboard_isolates_keymap_modifiers_and_repeat_policy() -> std::io::
             && ss[0].globals.seat_device_ids(3).and_then(|d| d.keyboard).is_some()
             && ss[0].globals.seat_device_ids(4).and_then(|d| d.keyboard).is_some()
     });
+    let reg_id = counts.wait_for(|c| c.registry_id != 0).registry_id;
     let k3 = layer.globals.seat_device_ids(3).unwrap().keyboard.unwrap();
     let k4 = layer.globals.seat_device_ids(4).unwrap().keyboard.unwrap();
     let surf_id = layer.surface.id().protocol_id();
@@ -337,21 +338,54 @@ fn multiseat_keyboard_isolates_keymap_modifiers_and_repeat_policy() -> std::io::
     host_read_once(&host);
     drop(layer.dispatch());
 
-    // Seat 4: AZERTY (a/A), no Shift, repeat disabled (rate=0).
+    // Seat 4: AZERTY (a/A), no Shift, repeat disabled (rate=0); enters, presses AD01, leaves.
     send_keymap(&tx, k4, AZERTY_KEYMAP)?;
     let mut s4 = Vec::new();
     append_wire_msg(&mut s4, k4, 4, &[4, 0, 0, 0, 0]);
     append_wire_msg(&mut s4, k4, 5, &[0, 999]);
+    append_wire_msg(&mut s4, k4, 1, &[5, surf_id, 0]);
+    append_wire_msg(&mut s4, k4, 3, &[6, 11, 16, 1]);
+    append_wire_msg(&mut s4, k4, 3, &[7, 12, 16, 0]);
     tx.write_all(&s4)?;
     host_read_once(&host);
-    drop(layer.dispatch());
-
+    let s4_in = layer.dispatch().input;
+    assert!(s4_in.iter().all(|e| !matches!(e, Input::Focus(false))));
     assert_eq!(layer.state.keyboards[&3].mod_state.map(|m| m.depressed), Some(1));
     assert_eq!(layer.state.keyboards[&4].mod_state.map(|m| m.depressed), Some(0));
     assert_eq!(layer.state.keyboards[&4].repeat, repeat::State::Idle { policy: repeat::Policy::Disabled });
+    assert!(layer.state.focused_seats.contains(&3) && layer.state.focused_seats.contains(&4));
 
     if has_xkb {
-        assert_eq!(layer.state.repeating_seat, Some(3), "Seat 4 update must not cancel Seat 3 repeat");
+        assert!(
+            s4_in.iter().any(|e| matches!(
+                e,
+                Input::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, text: Some(t), mods, .. }, ..)
+                if t == "a" && !mods.shift
+            )),
+            "Seat 4 press should use Seat 4's own AZERTY keymap"
+        );
+    }
+
+    // Seat 4 leaves while Seat 3 remains focused and repeating.
+    let mut s4_leave = Vec::new();
+    append_wire_msg(&mut s4_leave, k4, 2, &[8, surf_id]);
+    tx.write_all(&s4_leave)?;
+    host_read_once(&host);
+    let after_s4_leave = layer.dispatch().input;
+    assert!(after_s4_leave.iter().all(|e| !matches!(e, Input::Focus(false))), "Seat 4 leave must not blur Seat 3");
+    assert!(layer.has_keyboard_focus());
+    assert!(layer.state.focused_seats.contains(&3) && !layer.state.focused_seats.contains(&4));
+
+    // Seat 4 is removed while Seat 3 remains focused and repeating.
+    send_msg(&mut tx, reg_id, 1, &4u32.to_ne_bytes())?;
+    host_read_once(&host);
+    let after_s4_rm = layer.dispatch().input;
+    assert!(after_s4_rm.iter().all(|e| !matches!(e, Input::Focus(false))), "Seat 4 remove must not blur Seat 3");
+    assert!(layer.has_keyboard_focus());
+    assert!(!layer.state.keyboards.contains_key(&4));
+
+    if has_xkb {
+        assert!(layer.repeat_deadline().is_some(), "Seat 4 enter/press/leave/remove must not cancel Seat 3 repeat");
         assert!(matches!(
             layer.state.keyboards[&3].repeat,
             repeat::State::Holding { delay, interval, .. }
@@ -370,8 +404,98 @@ fn multiseat_keyboard_isolates_keymap_modifiers_and_repeat_policy() -> std::io::
                 break;
             }
         }
-        assert!(saw_repeat_q, "Seat 3 repeat must still produce shifted 'Q' after Seat 4 updated its keymap/modifiers");
+        assert!(saw_repeat_q, "Seat 3 repeat must still produce shifted 'Q' after Seat 4 activity and removal");
     }
+
+    // A fresh key press on Seat 3 still uses Seat 3's keymap and Shift modifier.
+    let mut s3_next = Vec::new();
+    append_wire_msg(&mut s3_next, k3, 3, &[10, 20, 16, 1]);
+    tx.write_all(&s3_next)?;
+    host_read_once(&host);
+    let s3_next_in = layer.dispatch().input;
+    if has_xkb {
+        assert!(s3_next_in.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, text: Some(t), mods, .. }, ..)
+            if t == "Q" && mods.shift
+        )));
+    }
+
+    // Seat 3 leaves -> surface blurs and Seat 3's repeat stops.
+    let mut s3_leave = Vec::new();
+    append_wire_msg(&mut s3_leave, k3, 2, &[9, surf_id]);
+    tx.write_all(&s3_leave)?;
+    host_read_once(&host);
+    let after_s3 = layer.dispatch().input;
+    assert!(after_s3.iter().any(|e| matches!(e, Input::Focus(false))));
+    assert!(!layer.has_keyboard_focus());
+    assert!(layer.state.focused_seats.is_empty());
+    assert!(layer.repeat_deadline().is_none());
+    assert!(matches!(layer.state.keyboards[&3].repeat, repeat::State::Idle { .. }));
+
+    drop(layer);
+    drop(host);
+    drop(tx);
+    srv.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn multiseat_pointer_catcher_click_stays_outside_press_while_other_seat_hovers_overlay() -> std::io::Result<()> {
+    let (client, server) = UnixStream::pair()?;
+    let mut tx = server.try_clone()?;
+    let (counts, srv) = spawn_seat_compositor(server, vec![(3, 1), (4, 1)]);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let display = display_of(&host);
+    let opts = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::None, ..Default::default() };
+
+    let mut layer = LayerSurface::new(display, "ptr-split", test_placement(), true, &opts, Some(14), false)
+        .expect("layer");
+    pump_until(&host, &mut [&mut layer], |ss| {
+        ss[0].is_configured()
+            && ss[0].globals.seat_device_ids(3).and_then(|d| d.pointer).is_some()
+            && ss[0].globals.seat_device_ids(4).and_then(|d| d.pointer).is_some()
+    });
+    let p3 = layer.globals.seat_device_ids(3).unwrap().pointer.unwrap();
+    let p4 = layer.globals.seat_device_ids(4).unwrap().pointer.unwrap();
+    let overlay_surf = layer.surface.id().protocol_id();
+
+    layer.configure_outside("ptr-catcher".into(), Some(OutsideArea { holes: vec![], bands: [0.0; 4] }));
+    let snap = counts.wait_for(|c| c.layer_surfaces >= 2);
+    let catcher_surf = snap.layer_surface_wl_ids.iter().copied().find(|&id| id != overlay_surf).expect("catcher wl_surface");
+    host_read_once(&host);
+    drop(layer.dispatch());
+    counts.wait_for(|c| c.surface_attaches >= 1);
+
+    // Seat 3 occupies the catcher; Seat 4 enters the overlay (so summary `over` is Overlay).
+    let mut enters = Vec::new();
+    append_wire_msg(&mut enters, p3, 0, &[1, catcher_surf, 50 << 8, 50 << 8]);
+    append_wire_msg(&mut enters, p4, 0, &[2, overlay_surf, 10 << 8, 10 << 8]);
+    tx.write_all(&enters)?;
+    host_read_once(&host);
+    drop(layer.dispatch());
+    assert!(matches!(layer.state.over, Over::Overlay { .. }));
+
+    // Seat 3 clicks -> must produce OutsidePress, never an overlay Button.
+    let mut click3 = Vec::new();
+    append_wire_msg(&mut click3, p3, 3, &[3, 100, 0x110, 1]);
+    append_wire_msg(&mut click3, p3, 3, &[4, 110, 0x110, 0]);
+    tx.write_all(&click3)?;
+    host_read_once(&host);
+    let got3 = layer.dispatch().input;
+    assert!(got3.iter().any(|e| matches!(e, Input::OutsidePress(crate::PointerButton::Primary))));
+    assert!(got3.iter().all(|e| !matches!(e, Input::Button(_))));
+
+    // Seat 4 clicks -> must produce overlay Button, never OutsidePress.
+    let mut click4 = Vec::new();
+    append_wire_msg(&mut click4, p4, 3, &[5, 120, 0x110, 1]);
+    append_wire_msg(&mut click4, p4, 3, &[6, 130, 0x110, 0]);
+    tx.write_all(&click4)?;
+    host_read_once(&host);
+    let got4 = layer.dispatch().input;
+    assert!(got4.iter().any(|e| matches!(e, Input::Button(true))));
+    assert!(got4.iter().any(|e| matches!(e, Input::Button(false))));
+    assert!(got4.iter().all(|e| !matches!(e, Input::OutsidePress(_))));
 
     drop(layer);
     drop(host);

@@ -188,13 +188,15 @@ impl SharedGlobals {
             return (VecDeque::new(), None);
         }
         self.sync_seat_registry();
-        let drain_wire = self.seat_dirty.swap(false, Ordering::AcqRel);
-        if !drain_wire && !pending.load(Ordering::Acquire) {
+        if !self.seat_dirty.load(Ordering::Acquire) && !pending.load(Ordering::Acquire) {
             return (VecDeque::new(), None);
         }
         let mut serials = Vec::new();
         let (inbox, err) = {
             let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Clear `seat_dirty` strictly under `seats` right before dispatching so a concurrent
+            // peer drain occurring during `dispatch_pending` stays `true` for the next poll.
+            let drain_wire = self.seat_dirty.swap(false, Ordering::AcqRel);
             router.pump_and_take(drain_wire, token, &mut serials)
         };
         seat::flush_serial_events(self.display, serials);
@@ -207,10 +209,10 @@ impl SharedGlobals {
         if self.is_dead() {
             return;
         }
-        self.seat_dirty.store(false, Ordering::Release);
         let mut serials = Vec::new();
         {
             let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(self.seat_dirty.swap(false, Ordering::AcqRel));
             drop(router.drain_wire_only(&mut serials));
         }
         seat::flush_serial_events(self.display, serials);

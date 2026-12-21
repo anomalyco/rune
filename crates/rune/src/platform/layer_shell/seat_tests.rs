@@ -135,6 +135,7 @@ pub(super) struct SeatCounts {
     pub(super) get_cursor_shape: usize,
     pub(super) get_pinch: usize,
     pub(super) layer_surfaces: usize,
+    pub(super) layer_surface_wl_ids: Vec<u32>,
     pub(super) surface_attaches: usize,
     pub(super) released_seats: Vec<u32>,
     pub(super) released_pointers: Vec<u32>,
@@ -253,9 +254,13 @@ pub(super) fn spawn_seat_compositor(
                 surface_ids.push(u32_at(&payload, 0));
             } else if surface_ids.contains(&sender) && op == 1 && payload.len() >= 4 && u32_at(&payload, 0) != 0 {
                 out.update(|c| c.surface_attaches += 1);
-            } else if sender == shell_id && shell_id != 0 && op == 0 && payload.len() >= 4 {
+            } else if sender == shell_id && shell_id != 0 && op == 0 && payload.len() >= 8 {
                 let layer_id = u32_at(&payload, 0);
-                out.update(|c| c.layer_surfaces += 1);
+                let wl_surf_id = u32_at(&payload, 4);
+                out.update(|c| {
+                    c.layer_surfaces += 1;
+                    c.layer_surface_wl_ids.push(wl_surf_id);
+                });
                 let mut cfg = Vec::new();
                 push_u32(&mut cfg, serial);
                 serial += 1;

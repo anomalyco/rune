@@ -269,12 +269,15 @@ impl LayerSurface {
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
         self.state.want_overlay_pointer = input != OverlayInput::None;
-        if !self.state.want_overlay_pointer && self.state.over.inside_overlay() {
-            self.state.over = Over::Outside;
-            self.state.pointer_seat = None;
-            self.state.last_pointer_local = None;
-            self.state.step_pointer(pointer::Event::Reset);
-            self.state.step_pinch(pinch::Event::Reset);
+        if !self.state.want_overlay_pointer {
+            self.state.pointer_over.retain(|_, o| !o.inside_overlay());
+            if self.state.over.inside_overlay() {
+                self.state.pointer_seat = None;
+                self.state.sync_over_summary();
+                self.state.last_pointer_local = None;
+                self.state.step_pointer(pointer::Event::Reset);
+                self.state.step_pinch(pinch::Event::Reset);
+            }
         }
         self.globals.update_seat_surface(
             self.seat_token,
@@ -341,7 +344,7 @@ impl LayerSurface {
         if !keyboard::can_request_keys(self.options.keys, layer.version()) { return false; }
         self.set_key_interactivity(layer, KeyboardInteractivity::None, false);
         self.queue.flush().ok();
-        self.state.stop_all_repeats();
+        self.state.stop_surface_repeats();
         self.state.reset_compose();
         keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Released)
             .into_iter()
@@ -446,7 +449,9 @@ impl LayerSurface {
         if cursor == Some(want) { return; }
         let Some(seat_name) = self.state.pointer_seat else { return };
         if !self.globals.set_pointer_cursor(self.seat_token, seat_name, serial, want) { return; }
-        self.state.over = Over::Overlay { serial, cursor: Some(want), pos };
+        let updated = Over::Overlay { serial, cursor: Some(want), pos };
+        self.state.over = updated;
+        self.state.pointer_over.insert(seat_name, updated);
         self.flush_checked();
     }
 
@@ -567,17 +572,19 @@ impl LayerSurface {
 
     /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
     pub fn repeat_deadline(&self) -> Option<crate::time::Instant> {
-        let seat = self.state.repeating_seat?;
-        self.state.keyboards.get(&seat)?.repeat.deadline()
+        self.state.next_repeat_deadline()
     }
 
     /// Handles what the compositor sent since the last call (winit reads the socket) and fires
     /// any due held-key repeat.
     pub fn dispatch(&mut self) -> Changes {
-        let armed = self.state.repeating_attempt();
+        let armed = self.state.armed_repeats();
         self.turn(true);
-        if !self.is_ending() && let Some((seat, attempt)) = armed {
-            self.state.fire_repeat(seat, attempt, crate::time::now());
+        if !self.is_ending() && !armed.is_empty() {
+            let now = crate::time::now();
+            for (seat, attempt) in armed {
+                self.state.fire_repeat(seat, attempt, now);
+            }
         }
         Changes {
             size: self.state.readiness.take_size(),
@@ -594,7 +601,7 @@ impl LayerSurface {
     /// `wl_keyboard.keymap` (each virtual keyboard a paste tool makes sends a few).
     pub fn drain(&mut self) -> Option<CloseKind> {
         self.turn(false);
-        self.state.stop_all_repeats();
+        self.state.stop_surface_repeats();
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
         self.state.step_pinch(pinch::Event::Reset);
@@ -648,7 +655,7 @@ impl LayerSurface {
         {
             // Reconcile keyboard focus after a stall release so compositors that emit no
             // `wl_keyboard.leave` still deliver blur to the overlay when the loop resumes.
-            self.state.stop_all_repeats();
+            self.state.stop_surface_repeats();
             self.state.reset_compose();
             self.state.step_keyboard_focus(keyboard::FocusEvent::Released);
         }
@@ -697,7 +704,7 @@ impl LayerSurface {
         frame_callback::step(&mut self.state.frame, frame_callback::Event::Reset);
         self.state.frame_done.clear();
         self.destroy_callbacks_and_aux(false);
-        self.state.stop_all_repeats();
+        self.state.stop_surface_repeats();
         self.state.reset_text_input_gone();
         self.state.input.clear();
         if !was_closed {
@@ -744,8 +751,9 @@ impl Drop for LayerSurface {
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
         self.state.input_serial_seat = None;
         self.state.keyboards.clear();
-        self.state.repeating_seat = None;
+        self.state.focused_seats.clear();
         self.state.fingers.clear();
+        self.state.pointer_over.clear();
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.globals.unregister_seat_surface(self.seat_token);

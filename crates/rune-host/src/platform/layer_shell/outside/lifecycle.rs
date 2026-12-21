@@ -337,9 +337,10 @@ impl LayerSurface {
     }
 
     fn destroy_catcher_slot(&mut self, output: u32) -> bool {
+        self.state.pointer_over.retain(|_, o| *o != Over::Catcher(output));
         if self.state.over == Over::Catcher(output) {
-            self.state.over = Over::Outside;
             self.state.pointer_seat = None;
+            self.state.sync_over_summary();
         }
         let Some(slot) = slot_mut(&mut self.state.catcher.slots, output) else {
             return false;
