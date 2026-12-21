@@ -3,6 +3,7 @@
 
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::SyncOutcome;
 
@@ -103,6 +104,10 @@ impl SaveCoordinator {
 
     fn is_unpinned(s: &SaveState) -> bool {
         !s.pinned_external && s.active_borrows == 0
+    }
+
+    fn is_settled(phase: &SavePhase) -> bool {
+        matches!(phase, SavePhase::Idle { .. } | SavePhase::Shutdown { .. })
     }
 
     /// Returns the current on-disk persistence generation for stale-reopen detection.
@@ -281,7 +286,42 @@ impl SaveCoordinator {
     /// Non-blocking shutdown latch (safe inside `set_device_lost_callback`).
     pub fn mark_shutdown(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_shutdown = matches!(s.phase, SavePhase::Shutdown { .. });
         Self::latch_shutdown(&mut s);
+        drop(s);
+        if !was_shutdown {
+            self.spawn_done.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for any spawning or running save worker to settle into `Idle` or
+    /// `Shutdown`. Returns `true` once settled, or `false` if `timeout` elapsed first.
+    pub fn wait_until_flushed(&self, timeout: Duration) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::is_settled(&s.phase) {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let started = rune_core::time::now();
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = self
+                .spawn_done
+                .wait_timeout(s, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if Self::is_settled(&s.phase) {
+                return true;
+            }
+            if result.timed_out() {
+                return false;
+            }
+        }
     }
 
     /// Latches shutdown, waits for any in-progress spawn (including `prev_worker` join) to publish
@@ -290,7 +330,11 @@ impl SaveCoordinator {
     pub fn shutdown_and_join(&self) {
         let worker = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let was_shutdown = matches!(s.phase, SavePhase::Shutdown { .. });
             Self::latch_shutdown(&mut s);
+            if !was_shutdown {
+                self.spawn_done.notify_all();
+            }
             while matches!(s.phase, SavePhase::Shutdown { spawning: true, .. }) {
                 s = self.spawn_done.wait(s).unwrap_or_else(|e| e.into_inner());
             }
@@ -349,10 +393,17 @@ impl SaveCoordinator {
                         },
                         other => other,
                     };
+                let notify = Self::is_settled(&s.phase);
+                drop(s);
+                if notify {
+                    self.spawn_done.notify_all();
+                }
                 return FinishStep::Done { release_ticket: None };
             }
         }
         if matches!(s.phase, SavePhase::Shutdown { .. }) {
+            drop(s);
+            self.spawn_done.notify_all();
             return FinishStep::Done { release_ticket: None };
         }
         if s.dirty_gen != s.flushed_gen {
@@ -379,6 +430,11 @@ impl SaveCoordinator {
                     None
                 }
             };
+        let notify = Self::is_settled(&s.phase);
+        drop(s);
+        if notify {
+            self.spawn_done.notify_all();
+        }
         FinishStep::Done { release_ticket }
     }
 
@@ -410,5 +466,10 @@ impl SaveCoordinator {
             },
             other => other,
         };
+        let notify = Self::is_settled(&s.phase);
+        drop(s);
+        if notify {
+            self.spawn_done.notify_all();
+        }
     }
 }

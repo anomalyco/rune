@@ -144,11 +144,98 @@ pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send +
     super::prewarm::made()
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn warm_and_flush_pipelines(
+    gpu: &super::Gpu,
+    renderer: &mut Renderer,
+    flush_timeout: std::time::Duration,
+) {
+    renderer.core.start_pinned(&gpu.device);
+    renderer.core.wait_pinned();
+    renderer.core.prewarm_compact_glyph_pipeline(&gpu.device);
+    if !matches!(gpu.device_type(), rune_gpu::DeviceType::Cpu) {
+        renderer.core.set_prewarm_effects(super::PrewarmEffects::ALL);
+        renderer.core.bench_trigger_effect_warm(&gpu.device);
+        renderer.core.bench_wait_effect_warm();
+    }
+    rune_render_core::pipelines::cache::disk::flush_pipeline_cache_sync(&gpu.device, flush_timeout);
+}
+
+#[cfg(target_os = "macos")]
+#[inline(never)]
+fn warm_unix_gpu_cache() -> Result<(), String> {
+    let mode = crate::CpuFirst::Auto;
+    let env = crate::env::var("RUNE_CPU_FIRST");
+    let policy = crate::gpu::pick::env_policy();
+    let resolved = mode.resolve(env.as_deref());
+    // Match `render::prewarm`: skip `RUNE_CPU_FIRST=only` without touching ObjC/Metal, then run
+    // the Metal/IOKit deferral probe inside `autoreleasepool` and pass `resolved` to
+    // `with_intel_deferral` so `gpu`/`off` do not defer Intel adapters.
+    if cfg!(feature = "cpu-boot")
+        && super::device::should_skip_macos_prewarm(mode, env.as_deref(), policy, || true)
+    {
+        return Ok(());
+    }
+    rune_objc::autoreleasepool(|| {
+        if cfg!(feature = "cpu-boot")
+            && super::device::should_skip_macos_prewarm(mode, env.as_deref(), policy, || {
+                crate::platform::macos::has_metal_device_for(resolved)
+            })
+        {
+            return Ok(());
+        }
+        if let Some(err) = super::surface_setup::apple_unavailable_backend_error() {
+            return Err(err.message);
+        }
+        let gpu = crate::window::macos::with_intel_deferral(resolved, || {
+            super::Gpu::try_for_display(super::Gpu::instance(), rune_gpu::Features::empty())
+        })?;
+        let mut renderer = Renderer::try_new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm)?;
+        renderer.attach_gpu(&gpu);
+        warm_and_flush_pipelines(&gpu, &mut renderer, std::time::Duration::from_secs(5));
+        drop(renderer);
+        drop(gpu);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn warm_unix_gpu_cache() -> Result<(), String> {
+    if super::Gpu::defer_linux_gl_warmup() {
+        return Ok(());
+    }
+    let features = rune_gpu::Features::empty();
+    let gpu = match super::Gpu::try_for_display_with_requirement(
+        super::Gpu::instance_for(features),
+        features,
+        true,
+    ) {
+        Ok(gpu) => gpu,
+        Err(super::device::DisplayDeviceError::NoHardwareAdapter(_)) => return Ok(()),
+        Err(super::device::DisplayDeviceError::Failed(err)) => return Err(err),
+    };
+    let mut renderer = Renderer::try_new(&gpu.device, super::prewarm::warm_format(gpu.backend()))?;
+    renderer.attach_gpu(&gpu);
+    warm_and_flush_pipelines(&gpu, &mut renderer, std::time::Duration::from_secs(5));
+    drop(renderer);
+    drop(gpu);
+    Ok(())
+}
+
 pub fn warm_gpu_cache() -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    return crate::window::warm_gpu_cache();
-    #[cfg(not(target_os = "windows"))]
-    Ok(())
+    {
+        crate::window::warm_gpu_cache()
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        warm_unix_gpu_cache()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Ok(())
+    }
 }
 
 pub fn shutdown_gpu() -> bool {

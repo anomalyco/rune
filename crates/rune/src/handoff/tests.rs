@@ -100,6 +100,79 @@ fn stage_warm_trigger_predicates_match_platform_contracts() {
     let _: fn(&str) = stage_warm_linux_on_version_if_asked;
     let _: fn() = exit_after_appimage_install_if_asked;
     let _: fn() -> Option<&'static Path> = ready_dir_cached;
+    let _: fn() -> Result<(), String> = rune::warm_gpu_cache;
+    let _: fn(&rune_gpu::Device, std::time::Duration) -> bool =
+        rune_render_core::pipelines::cache::disk::flush_pipeline_cache_sync;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_coordinator_wait_until_flushed_tracks_terminal_transitions() {
+    use rune_render_core::pipelines::vulkan_cache::{
+        FinishSpawnAction, FinishStep, SaveCoordinator, SyncOutcome,
+    };
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    fn assert_wakes(coord: &Arc<SaveCoordinator>, label: &str, trigger: impl FnOnce()) {
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter_coord = Arc::clone(coord);
+        let waiter_barrier = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            waiter_barrier.wait();
+            waiter_coord.wait_until_flushed(Duration::from_secs(5))
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!waiter.is_finished(), "{label}: waiter returned before trigger");
+        let triggered_at = rune_core::time::now();
+        trigger();
+        assert!(waiter.join().expect("waiter thread panicked"), "{label}");
+        let wake_elapsed = triggered_at.elapsed();
+        assert!(
+            wake_elapsed < Duration::from_secs(2),
+            "{label}: waiter did not wake promptly after trigger (took {wake_elapsed:?})"
+        );
+    }
+
+    let coord = Arc::new(SaveCoordinator::new(None));
+    assert!(coord.wait_until_flushed(Duration::ZERO));
+
+    coord.mark_dirty();
+    let gen_id = coord.try_begin_flush().expect("begin first flush");
+    assert!(!coord.wait_until_flushed(Duration::ZERO));
+    assert!(!coord.wait_until_flushed(Duration::from_millis(5)));
+
+    coord.mark_dirty();
+    let next_gen = coord.finish_step(gen_id, None).expect("continue for newer dirty gen");
+    assert!(!coord.wait_until_flushed(Duration::ZERO));
+    assert_wakes(&coord, "wakes on idle", || {
+        assert!(coord.finish_step(next_gen, None).is_none());
+    });
+
+    coord.mark_dirty();
+    let fail_gen = coord.try_begin_flush().expect("begin failing flush");
+    assert_wakes(&coord, "wakes on failed step", || {
+        assert_eq!(
+            coord.finish_step_with_release(fail_gen, SyncOutcome::Failed),
+            FinishStep::Done { release_ticket: None }
+        );
+    });
+
+    assert!(coord.try_begin_flush().is_some());
+    assert_wakes(&coord, "wakes on abort", || coord.abort_flush());
+
+    assert!(coord.try_begin_flush().is_some());
+    assert_wakes(&coord, "wakes on shutdown", || coord.mark_shutdown());
+    assert!(coord.wait_until_flushed(Duration::ZERO));
+
+    let spawning = Arc::new(SaveCoordinator::new(None));
+    spawning.mark_dirty();
+    assert!(spawning.try_begin_spawn().is_some());
+    assert!(!spawning.wait_until_flushed(Duration::ZERO));
+    assert_wakes(&spawning, "wakes on finish_spawn", || {
+        assert_eq!(spawning.finish_spawn(None), FinishSpawnAction::Done);
+    });
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

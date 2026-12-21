@@ -90,14 +90,8 @@ fn exit_immediate(code: libc::c_int) -> ! {
     if rune_objc::metal::create_system_default_device().is_none() {
         std::process::exit(0);
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-    crate::prewarm_gpu_with(move |_gpu| {
-        tx.send(()).ok();
-    });
-    match rx.recv_timeout(STAGE_WARM_WATCHDOG) {
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::process::exit(0),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => exit_immediate(0),
-    }
+    crate::warm_gpu_cache().ok();
+    std::process::exit(0);
 }
 
 /// Linux: intercepts `--version` when `RUNE_STAGE_WARM=1` or `OPENCODE_STAGE_WARM=1` and a
@@ -130,15 +124,17 @@ fn exit_immediate(code: libc::c_int) -> ! {
     }
 
     let deadline = crate::time::now() + LINUX_GPU_WARM_BUDGET;
-    crate::warm_gpu_cache().ok();
-
     let cpu_first = rune_core::env::var_os("RUNE_CPU_FIRST");
     let gpu_rx = if should_warm_linux_gpu(has_drm_render_node(), cpu_first.as_deref()) {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        crate::warm_gpu_with(rune_gpu::Features::empty(), move |_dev| {
-            tx.send(()).ok();
-        });
-        Some(rx)
+        std::thread::Builder::new()
+            .name("stage-warm-gpu".into())
+            .spawn(move || {
+                crate::warm_gpu_cache().ok();
+                tx.send(()).ok();
+            })
+            .ok()
+            .map(|_handle| rx)
     } else {
         None
     };
