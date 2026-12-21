@@ -34,12 +34,12 @@ pub use rune_el::input::key_table::*;
         W::BrowserBack => R::BrowserBack, W::BrowserForward => R::BrowserForward,
         _ => return None,
     };
-    NAMED_KEYS.iter().find(|k| k.winit == mapped).map(|k| k.key.clone())
+    named_key_at(named_idx_by_winit(mapped))
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn key_from_named(n: rune_el::input::key_table::NamedKey) -> Option<crate::edit::Key> {
-    NAMED_KEYS.iter().find(|k| k.winit == n).map(|k| k.key.clone())
+    named_key_at(named_idx_by_winit(n))
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), not(any(target_os = "ios", target_os = "android"))))]
