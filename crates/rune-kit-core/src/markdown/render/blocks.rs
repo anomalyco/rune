@@ -185,14 +185,15 @@ impl Renderer<'_> {
     fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
         let body = s.list_body();
+        let color = if start.is_some() { s.list_number_color } else { s.list_bullet_color }.unwrap_or(s.muted);
         if start.is_none() && s.list_outside {
-            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(s.muted))
+            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(color))
         } else {
             let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
             let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
-            let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
+            let marker = text(words).font(font).color(color).exact_lines().w(indent);
             if s.list_outside {
                 let sp = *space.get_or_insert_with(|| s.list_marker_space());
                 marker.align(Align::End).pr(sp)
