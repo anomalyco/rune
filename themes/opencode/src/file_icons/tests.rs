@@ -245,3 +245,51 @@ fn streaming_file_parser_handles_reordered_sections_and_rejects_trailing_tokens(
     assert!(register_into(&mut state, r#"{"icons": {}} junk"#).is_err());
     assert!(register_into(&mut state, r#"{"folderNames": {"bad": ["folder", "folder-open", "extra"]}}"#).is_err());
 }
+
+#[cfg(not(feature = "slim-web-icons"))]
+#[test]
+fn packed_catalog_tables_match_reference_slices() {
+    use super::catalog;
+
+    assert_eq!(catalog::FILE_NAMES.len(), 106);
+    assert_eq!(catalog::FILE_NAME_ICONS.len(), catalog::FILE_NAMES.len());
+    assert_eq!(catalog::FILE_NAME_OFFS.len(), catalog::FILE_NAMES.len() + 1);
+    assert_eq!(usize::from(*catalog::FILE_NAME_OFFS.last().unwrap()), catalog::FILE_NAME_KEYS.len());
+    for (index, &(key, expected)) in catalog::FILE_NAMES.iter().enumerate() {
+        assert_eq!(super::packed_key(&catalog::FILE_NAME_KEYS, &catalog::FILE_NAME_OFFS, index), Some(key));
+        assert!(std::ptr::eq(catalog::ALL[usize::from(catalog::FILE_NAME_ICONS[index])], expected));
+        assert!(catalog::by_file_name(key).is_some_and(|got| std::ptr::eq(got, expected)));
+    }
+    assert!(catalog::by_file_name("").is_none());
+    assert!(catalog::by_file_name("zzz-no-such-file").is_none());
+
+    assert_eq!(catalog::EXTENSIONS.len(), 125);
+    assert_eq!(catalog::EXTENSION_ICONS.len(), catalog::EXTENSIONS.len());
+    assert_eq!(catalog::EXTENSION_OFFS.len(), catalog::EXTENSIONS.len() + 1);
+    assert_eq!(usize::from(*catalog::EXTENSION_OFFS.last().unwrap()), catalog::EXTENSION_KEYS.len());
+    for (index, &(key, expected)) in catalog::EXTENSIONS.iter().enumerate() {
+        assert_eq!(super::packed_key(&catalog::EXTENSION_KEYS, &catalog::EXTENSION_OFFS, index), Some(key));
+        assert!(std::ptr::eq(catalog::ALL[usize::from(catalog::EXTENSION_ICONS[index])], expected));
+        assert!(catalog::by_extension(key).is_some_and(|got| std::ptr::eq(got, expected)));
+    }
+    assert!(catalog::by_extension("").is_none());
+    assert!(catalog::by_extension("0").is_none());
+    assert!(catalog::by_extension("zzz").is_none());
+
+    assert_eq!(catalog::FOLDER_NAMES.len(), 174);
+    assert_eq!(catalog::FOLDER_NAME_ICONS.len(), catalog::FOLDER_NAMES.len());
+    assert_eq!(catalog::FOLDER_NAME_OFFS.len(), catalog::FOLDER_NAMES.len() + 1);
+    assert_eq!(usize::from(*catalog::FOLDER_NAME_OFFS.last().unwrap()), catalog::FOLDER_NAME_KEYS.len());
+    for (index, &(key, expected_closed, expected_open)) in catalog::FOLDER_NAMES.iter().enumerate() {
+        assert_eq!(super::packed_key(&catalog::FOLDER_NAME_KEYS, &catalog::FOLDER_NAME_OFFS, index), Some(key));
+        let (closed_idx, open_idx) = catalog::FOLDER_NAME_ICONS[index];
+        assert!(std::ptr::eq(catalog::ALL[usize::from(closed_idx)], expected_closed));
+        assert!(std::ptr::eq(catalog::ALL[usize::from(open_idx)], expected_open));
+        assert!(
+            catalog::by_folder_name(key)
+                .is_some_and(|(c, o)| std::ptr::eq(c, expected_closed) && std::ptr::eq(o, expected_open))
+        );
+    }
+    assert!(catalog::by_folder_name("").is_none());
+    assert!(catalog::by_folder_name("zzz-no-such-folder").is_none());
+}

@@ -361,6 +361,13 @@ pub fn export_extra_json() -> String {
 }
 
 #[cfg(not(feature = "slim-web-icons"))]
+fn packed_key(keys: &'static [u8], offs: &[u16], index: usize) -> Option<&'static str> {
+    let start = usize::from(*offs.get(index)?);
+    let end = usize::from(*offs.get(index + 1)?);
+    core::str::from_utf8(keys.get(start..end)?).ok()
+}
+
+#[cfg(not(feature = "slim-web-icons"))]
 fn write_extra_json(out: &mut String) -> Result<(), rune_json::JsonError> {
     let mut extra_icons: Vec<&Icon> = catalog::ALL
         .iter()
@@ -373,24 +380,40 @@ fn write_extra_json(out: &mut String) -> Result<(), rune_json::JsonError> {
     w.begin_object()?;
     w.key("fileExtensions")?;
     w.begin_object()?;
-    for &(key, icon) in catalog::EXTENSIONS {
-        w.field_str(key, icon.name)?;
+    for (index, &icon_idx) in catalog::EXTENSION_ICONS.iter().enumerate() {
+        if let (Some(key), Some(icon)) = (
+            packed_key(&catalog::EXTENSION_KEYS, &catalog::EXTENSION_OFFS, index),
+            catalog::ALL.get(usize::from(icon_idx)).copied(),
+        ) {
+            w.field_str(key, icon.name)?;
+        }
     }
     w.end_object()?;
     w.key("fileNames")?;
     w.begin_object()?;
-    for &(key, icon) in catalog::FILE_NAMES {
-        w.field_str(key, icon.name)?;
+    for (index, &icon_idx) in catalog::FILE_NAME_ICONS.iter().enumerate() {
+        if let (Some(key), Some(icon)) = (
+            packed_key(&catalog::FILE_NAME_KEYS, &catalog::FILE_NAME_OFFS, index),
+            catalog::ALL.get(usize::from(icon_idx)).copied(),
+        ) {
+            w.field_str(key, icon.name)?;
+        }
     }
     w.end_object()?;
     w.key("folderNames")?;
     w.begin_object()?;
-    for &(key, closed, open) in catalog::FOLDER_NAMES {
-        w.key(key)?;
-        w.begin_array()?;
-        w.str(closed.name)?;
-        w.str(open.name)?;
-        w.end_array()?;
+    for (index, &(closed_idx, open_idx)) in catalog::FOLDER_NAME_ICONS.iter().enumerate() {
+        if let (Some(key), Some(closed), Some(open)) = (
+            packed_key(&catalog::FOLDER_NAME_KEYS, &catalog::FOLDER_NAME_OFFS, index),
+            catalog::ALL.get(usize::from(closed_idx)).copied(),
+            catalog::ALL.get(usize::from(open_idx)).copied(),
+        ) {
+            w.key(key)?;
+            w.begin_array()?;
+            w.str(closed.name)?;
+            w.str(open.name)?;
+            w.end_array()?;
+        }
     }
     w.end_object()?;
     w.key("icons")?;

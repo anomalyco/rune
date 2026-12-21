@@ -689,6 +689,7 @@ mod full {
         "zhipuai-coding-plan",
     ];
 
+    #[cfg(test)]
     pub(in crate::provider_icons) static EXTRA_ICONS: &[(&Icon, Option<&str>)] = &[
         (&P302AI, None),
         (&ABACUS, None),
@@ -779,7 +780,53 @@ mod full {
         (&ZHIPUAI, Some("zai")),
         (&ZHIPUAI_CODING_PLAN, Some("zai")),
     ];
+
+    /// Concatenated UTF-8 provider IDs for `EXTRA_ICONS`, indexed by `EXTRA_OFFS`.
+    pub(in crate::provider_icons) static EXTRA_KEYS: [u8; 823] = *b"\
+        302aiabacusaihubmixalibabaalibaba-cnazure-cognitive-servicesbail\
+        ingbasetenbergetcerebraschutescloudferro-sherlockcloudflare-ai-g\
+        atewaycloudflare-workers-aicoherecortecsdeepinfradigitaloceanevr\
+        ocfastrouterfireworks-aifirmwarefriendligithub-modelsgitlabgoogl\
+        e-vertexgoogle-vertex-anthropicheliconehuggingfaceiflowcnincepti\
+        oninferenceio-netjiekoukilokimi-for-codingkuae-cloud-coding-plan\
+        llamalmstudiolucidquerymeganovameituanmetaminimaxminimax-cnminim\
+        ax-cn-coding-planminimax-coding-planmoarkmodelscopemoonshotaimoo\
+        nshotai-cnmorphnano-gptnebiusnovanovita-ainvidiaovhcloudperplexi\
+        typoeprivatemode-aiqihang-aiqiniu-aireflectionrequestysap-ai-cor\
+        escalewaysiliconflowsiliconflow-cnstackitstepfunsubmodeltencentt\
+        hinkingmachinestogetheraiupstagev0venicevercelvivgridvultrwandbx\
+        iaomizaizai-coding-planzenmuxzhipuaizhipuai-coding-plan\
+    ";
+
+    /// Byte offsets into `EXTRA_KEYS` (`EXTRA_KEYS[offs[i]..offs[i + 1]]`).
+    pub(in crate::provider_icons) static EXTRA_OFFS: [u16; 89] = [
+        0, 5, 11, 19, 26, 36, 60, 67, 74, 80, 88, 94, 113, 134, 155, 161,
+        168, 177, 189, 194, 204, 216, 224, 232, 245, 251, 264, 287, 295, 306, 313, 322,
+        331, 337, 343, 347, 362, 384, 389, 397, 407, 415, 422, 426, 433, 443, 465, 484,
+        489, 499, 509, 522, 527, 535, 541, 545, 554, 560, 568, 578, 581, 595, 604, 612,
+        622, 630, 641, 649, 660, 674, 681, 688, 696, 703, 719, 729, 736, 738, 744, 750,
+        757, 762, 767, 773, 776, 791, 797, 804, 823,
+    ];
+
+    /// Concatenated UTF-8 alias targets for `EXTRA_ICONS`, indexed by `EXTRA_ALIAS_OFFS`.
+    pub(in crate::provider_icons) static EXTRA_ALIAS_KEYS: [u8; 190] = *b"\
+        alibabasyntheticsyntheticcloudflare-ai-gatewaysyntheticsynthetic\
+        moonshotaizaimetasyntheticminimaxsyntheticsyntheticmoonshotaisyn\
+        theticsyntheticsyntheticsiliconflowsyntheticsyntheticzaizaizai\
+    ";
+
+    /// Byte offsets into `EXTRA_ALIAS_KEYS`; `offs[i] == offs[i + 1]` encodes `None`.
+    pub(in crate::provider_icons) static EXTRA_ALIAS_OFFS: [u16; 89] = [
+        0, 0, 0, 0, 0, 7, 16, 16, 16, 16, 16, 25, 25, 25, 46, 46,
+        55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 55, 64, 64, 64, 64, 64,
+        64, 64, 64, 64, 74, 77, 81, 90, 90, 90, 90, 90, 90, 97, 106, 115,
+        115, 115, 115, 125, 134, 134, 134, 134, 134, 134, 134, 134, 134, 134, 134, 134,
+        134, 143, 152, 152, 152, 163, 163, 163, 163, 163, 163, 163, 172, 172, 172, 172,
+        172, 172, 181, 181, 181, 184, 184, 187, 190,
+    ];
 }
 
+#[cfg(all(test, not(feature = "slim-web-icons")))]
+pub(super) use full::EXTRA_ICONS;
 #[cfg(not(feature = "slim-web-icons"))]
-pub(super) use full::{EXTRA_ICONS, NAMES, inline_named};
+pub(super) use full::{EXTRA_ALIAS_KEYS, EXTRA_ALIAS_OFFS, EXTRA_KEYS, EXTRA_OFFS, NAMES, inline_named};
