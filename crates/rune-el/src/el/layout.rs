@@ -613,7 +613,7 @@ fn chain_any_tx<T: Copy + 'static>(
 }
 
 impl PathBind {
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_any(
         &mut self,
         f: impl Fn(PointerEvent, &mut Tx) + 'static,
@@ -626,7 +626,7 @@ impl PathBind {
         self
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change_any(&mut self, f: impl Fn(bool, &mut Tx) + 'static) -> &mut Self {
         chain_any_tx(&mut self.on_hover_change, f);
         #[cfg(debug_assertions)]

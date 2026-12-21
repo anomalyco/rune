@@ -371,7 +371,7 @@ impl El {
     /// [`El::on_layout_tx`]). Never per animation frame: the rect is where layout puts the
     /// element, not where its spring is on the way there. Each report is a state change, so the
     /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_layout_inner(
             super::handlers::zst_cache::cached_on_layout::<S, _>(f),
@@ -395,7 +395,7 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
             super::handlers::zst_cache::cached_on_layout_tx::<S, _>(f),
@@ -410,7 +410,7 @@ impl El {
     /// When no layout handler is installed yet, behaves identically to [`El::on_layout_tx`] with
     /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
     /// installed handler first and `f` second, reborrowing state across both layers.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn chain_on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_layout_inner(
             super::handlers::zst_cache::cached_chain_layout_tx::<S, _>(f),
@@ -439,7 +439,7 @@ impl El {
     ///         tx.live_only();
     ///     });
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_any(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
             super::handlers::zst_cache::cached_on_layout_any(f),
@@ -454,7 +454,7 @@ impl El {
     /// Use this when sub-half-point resizes can cross a discrete layout boundary, such as soft-wrap
     /// width driving a line-number gutter. Call [`Tx::live_only`] when the observed dimension did
     /// not change so unrelated moves or scrolls trigger no commit.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_layout_any_exact(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_layout_inner(
             super::handlers::zst_cache::cached_on_layout_any_exact(f),
@@ -490,7 +490,7 @@ impl El {
     /// something follows (a selection a toolbar floats over), not every node on a canvas: each
     /// report is a state change, so the view runs again, unless the handler says
     /// [`Tx::live_only`] (see [`El::on_drawn_layout_tx`]).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_drawn_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
             super::handlers::zst_cache::cached_on_drawn_layout::<S, _>(f),
@@ -514,7 +514,7 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.set_on_drawn_layout_inner(
             super::handlers::zst_cache::cached_drawn_layout_tx::<S, _>(f),
@@ -529,7 +529,7 @@ impl El {
     /// [`El::on_drawn_layout_tx`] with zero extra `Rc` indirection. When a handler is already
     /// installed, runs the previously installed handler first and `f` second, reborrowing state
     /// across both layers.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn chain_on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
         self.chain_on_drawn_layout_inner(
             super::handlers::zst_cache::cached_chain_drawn_layout_tx::<S, _>(f),
