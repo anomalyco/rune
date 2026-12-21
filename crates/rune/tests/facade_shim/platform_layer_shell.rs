@@ -81,6 +81,8 @@ mod scale_tests;
 #[allow(unsafe_code)]
 #[path = "../../src/platform/layer_shell/seat_tests.rs"]
 mod seat_tests;
+#[path = "../../src/platform/layer_shell/seat_multi_tests.rs"]
+mod seat_multi_tests;
 #[path = "../../src/platform/layer_shell/shortcuts_inhibit_tests.rs"]
 mod shortcuts_inhibit_tests;
 #[path = "../../src/platform/layer_shell/pinch_tests.rs"]

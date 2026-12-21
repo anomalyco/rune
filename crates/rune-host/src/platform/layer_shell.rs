@@ -119,6 +119,15 @@ impl CloseSyncState {
     }
 }
 
+/// Per-seat UI-thread keyboard state kept strictly on the owning `LayerSurface`'s thread.
+#[derive(Default)]
+#[doc(hidden)] pub struct SeatKeyboardState {
+    #[doc(hidden)] pub xkb: Option<xkb::State>,
+    #[doc(hidden)] pub xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
+    #[doc(hidden)] pub mod_state: Option<keyboard::ModState>,
+    #[doc(hidden)] pub repeat: repeat::State,
+}
+
 #[derive(Default)]
 #[doc(hidden)] pub struct State {
     /// How far the compositor has got with the surface: its first configure is what makes it
@@ -155,16 +164,16 @@ impl CloseSyncState {
     /// Registry global name of the shared `wl_seat` that produced `input_serial`.
     #[doc(hidden)] pub input_serial_seat: Option<u32>,
     #[doc(hidden)] pub pointer_axis: pointer::State,
-    /// A finger on the surface acts as the primary button, so a tap is a click.
-    #[doc(hidden)] pub finger: touch::State,
+    /// Per-seat active finger state; one finger per seat acts as the primary button.
+    #[doc(hidden)] pub fingers: rune_core::fx::FxHashMap<u32, touch::State>,
     #[doc(hidden)] pub pinch: pinch::State,
-    #[doc(hidden)] pub xkb: Option<xkb::State>,
-    #[doc(hidden)] pub xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
+    /// Per-seat UI-thread XKB, modifier, and repeat state (`!Send` via libxkbcommon).
+    #[doc(hidden)] pub keyboards: rune_core::fx::FxHashMap<u32, SeatKeyboardState>,
+    /// Seat currently owning the armed held-key repeat timer, if any.
+    #[doc(hidden)] pub repeating_seat: Option<u32>,
     #[doc(hidden)] pub compose: compose::Slot,
     #[doc(hidden)] pub escape_cancel: crate::input::dead_key::State,
-    #[doc(hidden)] pub mod_state: Option<keyboard::ModState>,
     #[doc(hidden)] pub repeat_seq: crate::machine::Seq,
-    #[doc(hidden)] pub repeat: repeat::State,
     #[doc(hidden)] pub text_input_state: text_input_machine::State,
     #[doc(hidden)] pub idle_inhibit: idle_inhibit_machine::State,
     #[doc(hidden)] pub idle_inhibitor: Option<ZwpIdleInhibitorV1>,
@@ -212,7 +221,7 @@ impl State {
                 conn.backend().destroy_object(&cb.id()).ok();
             }
             self.frame_done.clear();
-            self.step_repeat(repeat::Event::Stop);
+            self.stop_all_repeats();
             self.reset_compose();
         }
         if self.readiness.closed() {
@@ -251,8 +260,34 @@ impl State {
         }
     }
 
-    fn step_repeat(&mut self, event: repeat::Event) {
-        let _ = repeat::step(&mut self.repeat_seq, &mut self.repeat, event);
+    pub(super) fn stop_all_repeats(&mut self) {
+        self.repeating_seat = None;
+        for kb in self.keyboards.values_mut() {
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+        }
+    }
+
+    pub(super) fn stop_repeat_for(&mut self, seat: u32) {
+        if let Some(kb) = self.keyboards.get_mut(&seat) {
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+        }
+        if self.repeating_seat == Some(seat) {
+            self.repeating_seat = None;
+        }
+    }
+
+    pub(super) fn repeating_attempt(&self) -> Option<(u32, crate::machine::Attempt)> {
+        let seat = self.repeating_seat?;
+        Some((seat, self.keyboards.get(&seat)?.repeat.attempt()?))
+    }
+
+    pub(super) fn seat_xkb_mods(&self, seat: Option<u32>) -> Option<(crate::Mods, crate::KeyModifierState)> {
+        let kb = seat
+            .or(self.keyboard_seat)
+            .and_then(|s| self.keyboards.get(&s))
+            .or_else(|| (self.keyboards.len() == 1).then(|| self.keyboards.values().next()).flatten())?;
+        let xkb = kb.xkb.as_ref()?;
+        Some((key_mods(xkb, kb.xkb_mod_masks), key_modifier_state(xkb, kb.xkb_mod_masks)))
     }
 
     fn reset_compose(&mut self) {
@@ -311,17 +346,17 @@ impl State {
     }
 
     fn flush_pointer_frame(&mut self, framed: bool) {
-        let masks = self.xkb_mod_masks;
-        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, |xkb| key_mods(xkb, masks));
+        let mods = self.seat_xkb_mods(self.pointer_seat).map_or_else(crate::Mods::default, |(m, _)| m);
         self.step_pointer(pointer::Event::Frame { mods, framed });
     }
-    fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
+    fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
         // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
         // nothing below can wrap onto keycode 7 or panic on the addition.
         let Some(keycode) = keyboard::xkb_keycode(key) else { return };
-        let Some(xkb) = &self.xkb else { return };
-        let masks = self.xkb_mod_masks;
+        let Some(kb) = self.keyboards.get(&seat) else { return };
+        let Some(xkb) = &kb.xkb else { return };
+        let masks = kb.xkb_mod_masks;
         let physical = match rune_el::shortcuts::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
@@ -346,15 +381,16 @@ impl State {
         }
     }
 
-    fn fire_repeat(&mut self, attempt: crate::machine::Attempt, now: crate::time::Instant) {
-        for effect in repeat::step(&mut self.repeat_seq, &mut self.repeat, repeat::Event::Due { attempt, now }) {
-            match effect {
-                repeat::Effect::Repeat { key } => {
-                    if self.keyboard_focus.focused() {
-                        self.emit_key(key, true, true);
-                    }
-                }
-                repeat::Effect::WakeAt(_) => {}
+    fn fire_repeat(&mut self, seat: u32, attempt: crate::machine::Attempt, now: crate::time::Instant) {
+        let effects = {
+            let Some(kb) = self.keyboards.get_mut(&seat) else { return };
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Due { attempt, now })
+        };
+        for effect in effects {
+            if let repeat::Effect::Repeat { key } = effect
+                && self.keyboard_focus.focused()
+            {
+                self.emit_key(seat, key, true, true);
             }
         }
     }

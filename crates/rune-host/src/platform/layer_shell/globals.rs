@@ -329,6 +329,40 @@ impl SharedGlobals {
         Ok(moved)
     }
 
+    /// True when the shared libwayland C queue was moved into peer queues and `SeatRouter` has
+    /// not yet drained its own `EventQueue` since then.
+    #[doc(hidden)] pub fn seat_queue_dirty(&self) -> bool {
+        self.seat_dirty.load(Ordering::Acquire)
+    }
+
+    /// Moves events from the shared libwayland C queue into every peer Rust `EventQueue` (marking
+    /// `globals_dirty`, `seat_dirty`, and advancing `DrainTracker` whenever any event moved) and
+    /// then dispatches `queue` once without dropping queued events on a backend error.
+    #[doc(hidden)] pub fn dispatch_peer_pending<S>(
+        &self,
+        queue: &mut rune_wayland::EventQueue<S>,
+        state: &mut S,
+    ) -> Result<usize, rune_wayland::DispatchError> {
+        let inner_err = self.move_inner_queue().err().map(rune_wayland::DispatchError::Backend);
+        match (queue.dispatch_pending(state), inner_err) {
+            (Ok(n), None) => Ok(n),
+            (Err(err), _) => Err(err),
+            (Ok(_), Some(err)) => Err(err),
+        }
+    }
+
+    /// Moves events from the shared libwayland C queue into peer queues (updating dirty flags and
+    /// `DrainTracker`) and drains all pending events from `queue`.
+    #[doc(hidden)] pub fn drain_peer_queue<S>(
+        &self,
+        queue: &mut rune_wayland::EventQueue<S>,
+        state: &mut S,
+    ) -> bool {
+        let inner_ok = self.move_inner_queue().is_ok();
+        let drain_ok = crate::platform::wayland::drain_queue(queue, state);
+        inner_ok && drain_ok
+    }
+
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {
         self.globals_dirty.store(false, Ordering::Release);
         let res = drain_queue(&mut inner.queue, &mut inner.state);

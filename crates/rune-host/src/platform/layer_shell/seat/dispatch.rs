@@ -79,18 +79,15 @@ fn resolve_key_surface(state: &SeatRouterState, surface: &WlSurface) -> Option<S
 impl Dispatch<WlSeat, SeatGlobal> for SeatRouterState {
     fn event(
         state: &mut Self,
-        _: &WlSeat,
+        proxy: &WlSeat,
         event: wl_seat::Event,
         &SeatGlobal(seat_name): &SeatGlobal,
         conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event else {
-            return;
-        };
-        let Some(slot) = state.seats.get_mut(&seat_name) else {
-            return;
-        };
+        if !state.seats.get(&seat_name).is_some_and(|s| &s.seat == proxy) { return; }
+        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event else { return };
+        let Some(slot) = state.seats.get_mut(&seat_name) else { return };
         slot.capabilities = Some(caps);
         if !caps.contains(Capability::Pointer) {
             state.serial_events.push(WaylandSerialEvent::PointerRemoved { seat: seat_name });
@@ -107,6 +104,7 @@ impl Dispatch<WlSeat, SeatGlobal> for SeatRouterState {
 }
 
 impl Dispatch<WpCursorShapeDeviceV1, SeatGlobal> for SeatRouterState {
+    // wp_cursor_shape_device_v1 defines no compositor events.
     fn event(_: &mut Self, _: &WpCursorShapeDeviceV1, _: <WpCursorShapeDeviceV1 as Proxy>::Event, _: &SeatGlobal, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
@@ -119,6 +117,7 @@ impl Dispatch<WlPointer, SeatGlobal> for SeatRouterState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.seats.get(&seat_name).is_some_and(|s| s.pointer.as_ref() == Some(wl_pointer)) { return; }
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 state.serial_events.push(WaylandSerialEvent::PointerEnter {
@@ -169,7 +168,7 @@ impl Dispatch<WlPointer, SeatGlobal> for SeatRouterState {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 if let Some((target, _)) = state.seats.get(&seat_name).and_then(|s| s.pointer_focus) {
                     let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                    state.push_event(target.token, RoutedSeatEvent::PointerMotion { x, y });
+                    state.push_event(target.token, RoutedSeatEvent::PointerMotion { seat: seat_name, x, y });
                 }
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(button_state), .. } => {
@@ -222,12 +221,13 @@ impl Dispatch<WlPointer, SeatGlobal> for SeatRouterState {
 impl Dispatch<ZwpPointerGesturePinchV1, SeatGlobal> for SeatRouterState {
     fn event(
         state: &mut Self,
-        _: &ZwpPointerGesturePinchV1,
+        proxy: &ZwpPointerGesturePinchV1,
         event: zwp_pointer_gesture_pinch_v1::Event,
         &SeatGlobal(seat_name): &SeatGlobal,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.seats.get(&seat_name).is_some_and(|s| s.pinch_gesture.as_ref() == Some(proxy)) { return; }
         match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } => {
                 let next = state
@@ -266,12 +266,13 @@ impl Dispatch<ZwpPointerGesturePinchV1, SeatGlobal> for SeatRouterState {
 impl Dispatch<WlTouch, SeatGlobal> for SeatRouterState {
     fn event(
         state: &mut Self,
-        _: &WlTouch,
+        proxy: &WlTouch,
         event: wl_touch::Event,
         &SeatGlobal(seat_name): &SeatGlobal,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.seats.get(&seat_name).is_some_and(|s| s.touch.as_ref() == Some(proxy)) { return; }
         match event {
             wl_touch::Event::Down { serial, surface, id, x, y, .. } => {
                 state.serial_events.push(WaylandSerialEvent::TouchDown {
@@ -279,50 +280,35 @@ impl Dispatch<WlTouch, SeatGlobal> for SeatRouterState {
                     surface: surface.id().protocol_id(),
                     serial,
                 });
-                let Some(target) = state.resolve_surface(&surface).filter(|t| state.wants_pointer(*t))
-                else {
-                    return;
-                };
-                if let Some(slot) = state.seats.get_mut(&seat_name) {
-                    slot.touch_owners.insert(id, target);
-                }
+                let Some(target) = state.resolve_surface(&surface).filter(|t| state.wants_pointer(*t)) else { return };
+                if let Some(slot) = state.seats.get_mut(&seat_name) { slot.touch_owners.insert(id, target); }
                 let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
                 let ev = match target.kind {
-                    SurfaceTargetKind::Overlay => {
-                        RoutedSeatEvent::TouchDownOverlay { seat: seat_name, serial, id, x, y }
-                    }
-                    SurfaceTargetKind::Catcher(output) => {
-                        RoutedSeatEvent::TouchDownCatcher { output, id, x, y }
-                    }
+                    SurfaceTargetKind::Overlay => RoutedSeatEvent::TouchDownOverlay { seat: seat_name, serial, id, x, y },
+                    SurfaceTargetKind::Catcher(output) => RoutedSeatEvent::TouchDownCatcher { seat: seat_name, output, id, x, y },
                 };
                 state.push_event(target.token, ev);
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                if let Some(&target) =
-                    state.seats.get(&seat_name).and_then(|s| s.touch_owners.get(&id))
-                {
+                if let Some(&target) = state.seats.get(&seat_name).and_then(|s| s.touch_owners.get(&id)) {
                     let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
-                    state.push_event(target.token, RoutedSeatEvent::TouchMotion { id, x, y });
+                    state.push_event(target.token, RoutedSeatEvent::TouchMotion { seat: seat_name, id, x, y });
                 }
             }
             wl_touch::Event::Up { id, .. } => {
-                if let Some(target) =
-                    state.seats.get_mut(&seat_name).and_then(|s| s.touch_owners.remove(&id))
-                {
-                    state.push_event(target.token, RoutedSeatEvent::TouchUp { id });
+                if let Some(target) = state.seats.get_mut(&seat_name).and_then(|s| s.touch_owners.remove(&id)) {
+                    state.push_event(target.token, RoutedSeatEvent::TouchUp { seat: seat_name, id });
                 }
             }
             wl_touch::Event::Cancel => {
                 let mut targets = Vec::new();
                 if let Some(slot) = state.seats.get_mut(&seat_name) {
                     for (_, target) in slot.touch_owners.drain() {
-                        if !targets.contains(&target.token) {
-                            targets.push(target.token);
-                        }
+                        if !targets.contains(&target.token) { targets.push(target.token); }
                     }
                 }
                 for token in targets {
-                    state.push_event(token, RoutedSeatEvent::TouchCancel);
+                    state.push_event(token, RoutedSeatEvent::TouchCancel { seat: seat_name });
                 }
             }
             _ => {}
@@ -333,12 +319,13 @@ impl Dispatch<WlTouch, SeatGlobal> for SeatRouterState {
 impl Dispatch<WlKeyboard, SeatGlobal> for SeatRouterState {
     fn event(
         state: &mut Self,
-        _: &WlKeyboard,
+        proxy: &WlKeyboard,
         event: wl_keyboard::Event,
         &SeatGlobal(seat_name): &SeatGlobal,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.seats.get(&seat_name).is_some_and(|s| s.keyboard.as_ref() == Some(proxy)) { return; }
         match event {
             wl_keyboard::Event::Enter { serial, surface, .. } => {
                 state.serial_events.push(WaylandSerialEvent::KeyboardEnter {
@@ -401,40 +388,21 @@ impl Dispatch<WlKeyboard, SeatGlobal> for SeatRouterState {
                 }
                 for slot in state.surfaces.values_mut() {
                     if slot.want_keys {
-                        slot.push(RoutedSeatEvent::KeyboardKeymap(Arc::clone(&src)));
+                        slot.push(RoutedSeatEvent::KeyboardKeymap { seat: seat_name, map: Arc::clone(&src) });
                     }
                 }
             }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
-                let mods = keyboard::ModState {
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
-                    group,
-                };
-                if let Some(slot) = state.seats.get_mut(&seat_name) {
-                    slot.mod_state = Some(mods);
-                }
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
+                let mods = keyboard::ModState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group };
+                if let Some(slot) = state.seats.get_mut(&seat_name) { slot.mod_state = Some(mods); }
                 for slot in state.surfaces.values_mut() {
-                    if slot.want_keys {
-                        slot.push(RoutedSeatEvent::KeyboardModifiers(mods));
-                    }
+                    if slot.want_keys { slot.push(RoutedSeatEvent::KeyboardModifiers { seat: seat_name, mods }); }
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                if let Some(slot) = state.seats.get_mut(&seat_name) {
-                    slot.repeat_info = Some((rate, delay));
-                }
+                if let Some(slot) = state.seats.get_mut(&seat_name) { slot.repeat_info = Some((rate, delay)); }
                 for slot in state.surfaces.values_mut() {
-                    if slot.want_keys {
-                        slot.push(RoutedSeatEvent::KeyboardRepeatInfo { rate, delay_ms: delay });
-                    }
+                    if slot.want_keys { slot.push(RoutedSeatEvent::KeyboardRepeatInfo { seat: seat_name, rate, delay_ms: delay }); }
                 }
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(key_state), .. } => {
@@ -473,12 +441,13 @@ impl Dispatch<WlKeyboard, SeatGlobal> for SeatRouterState {
 impl Dispatch<ZwpTextInputV3, SeatGlobal> for SeatRouterState {
     fn event(
         state: &mut Self,
-        _: &ZwpTextInputV3,
+        proxy: &ZwpTextInputV3,
         event: zwp_text_input_v3::Event,
         &SeatGlobal(seat_name): &SeatGlobal,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.seats.get(&seat_name).is_some_and(|s| s.text_input.as_ref() == Some(proxy)) { return; }
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
                 let next = resolve_key_surface(state, &surface);

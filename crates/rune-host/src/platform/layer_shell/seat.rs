@@ -100,13 +100,13 @@ impl SeatRouterState {
         for name in seat_names {
             let Some(seat) = self.seats.get(&name) else { continue };
             if let Some(km) = &seat.keymap_src {
-                seeds.push(RoutedSeatEvent::KeyboardKeymap(Arc::clone(km)));
+                seeds.push(RoutedSeatEvent::KeyboardKeymap { seat: name, map: Arc::clone(km) });
             }
             if let Some(mods) = seat.mod_state {
-                seeds.push(RoutedSeatEvent::KeyboardModifiers(mods));
+                seeds.push(RoutedSeatEvent::KeyboardModifiers { seat: name, mods });
             }
             if let Some((rate, delay_ms)) = seat.repeat_info {
-                seeds.push(RoutedSeatEvent::KeyboardRepeatInfo { rate, delay_ms });
+                seeds.push(RoutedSeatEvent::KeyboardRepeatInfo { seat: name, rate, delay_ms });
             }
         }
         if let Some(slot) = self.surfaces.get_mut(&token) {

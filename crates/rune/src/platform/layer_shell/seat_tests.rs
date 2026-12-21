@@ -78,7 +78,7 @@ fn send_msg_with_fd(
     }
 }
 
-fn send_keymap(stream: &UnixStream, keyboard_id: u32, src: &str) -> std::io::Result<()> {
+pub(super) fn send_keymap(stream: &UnixStream, keyboard_id: u32, src: &str) -> std::io::Result<()> {
     // SAFETY: memfd_create creates a fresh anonymous close-on-exec memory descriptor.
     let raw = unsafe { libc::memfd_create(c"rune-seat-test-keymap".as_ptr(), libc::MFD_CLOEXEC) };
     assert!(raw >= 0, "memfd_create failed");
@@ -93,7 +93,7 @@ fn send_keymap(stream: &UnixStream, keyboard_id: u32, src: &str) -> std::io::Res
     send_msg_with_fd(stream, keyboard_id, 0, &payload, file.as_raw_fd())
 }
 
-const MINIMAL_KEYMAP: &str = r#"xkb_keymap {
+pub(super) const MINIMAL_KEYMAP: &str = r#"xkb_keymap {
     xkb_keycodes "test" { minimum = 8; maximum = 255; <LFSH> = 50; <AD01> = 24; };
     xkb_types "test" {
         type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
@@ -112,24 +112,39 @@ const MINIMAL_KEYMAP: &str = r#"xkb_keymap {
     };
 };"#;
 
-#[derive(Default, Clone)]
-struct SeatCounts {
-    registry_id: u32,
-    binds: HashMap<String, usize>,
-    get_pointer: usize,
-    get_touch: usize,
-    get_keyboard: usize,
-    get_text_input: usize,
-    get_cursor_shape: usize,
-    get_pinch: usize,
-    released_seats: Vec<u32>,
-    released_pointers: Vec<u32>,
-    released_touches: Vec<u32>,
-    released_keyboards: Vec<u32>,
-    destroyed_text_inputs: Vec<u32>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WireOp {
+    CreateInhibitor,
+    DestroyInhibitor,
+    TextInputEnable,
+    TextInputDisable,
+    TextInputCommit,
+    TextInputDestroy,
+    ReleaseKeyboard,
+    ReleaseSeat,
 }
 
-struct SyncCounts {
+#[derive(Default, Clone)]
+pub(super) struct SeatCounts {
+    pub(super) registry_id: u32,
+    pub(super) binds: HashMap<String, usize>,
+    pub(super) get_pointer: usize,
+    pub(super) get_touch: usize,
+    pub(super) get_keyboard: usize,
+    pub(super) get_text_input: usize,
+    pub(super) get_cursor_shape: usize,
+    pub(super) get_pinch: usize,
+    pub(super) layer_surfaces: usize,
+    pub(super) surface_attaches: usize,
+    pub(super) released_seats: Vec<u32>,
+    pub(super) released_pointers: Vec<u32>,
+    pub(super) released_touches: Vec<u32>,
+    pub(super) released_keyboards: Vec<u32>,
+    pub(super) destroyed_text_inputs: Vec<u32>,
+    pub(super) ops: Vec<WireOp>,
+}
+
+pub(super) struct SyncCounts {
     inner: Mutex<SeatCounts>,
     cv: Condvar,
 }
@@ -145,7 +160,7 @@ impl SyncCounts {
         self.cv.notify_all();
     }
 
-    fn wait_for(&self, pred: impl Fn(&SeatCounts) -> bool) -> SeatCounts {
+    pub(super) fn wait_for(&self, pred: impl Fn(&SeatCounts) -> bool) -> SeatCounts {
         let g = self.inner.lock().unwrap();
         let (g, res) = self
             .cv
@@ -156,7 +171,7 @@ impl SyncCounts {
     }
 }
 
-fn spawn_seat_compositor(
+pub(super) fn spawn_seat_compositor(
     mut server: UnixStream,
     seats: Vec<(u32, u32)>, // (global_name, caps_bits)
 ) -> (Arc<SyncCounts>, std::thread::JoinHandle<()>) {
@@ -164,10 +179,14 @@ fn spawn_seat_compositor(
     let out = Arc::clone(&counts);
     let handle = std::thread::spawn(move || {
         let mut reg_id = 0u32;
+        let mut comp_id = 0u32;
         let mut shell_id = 0u32;
         let mut shape_mgr = 0u32;
         let mut pinch_mgr = 0u32;
         let mut ti_mgr = 0u32;
+        let mut inh_mgr = 0u32;
+        let mut surface_ids = Vec::<u32>::new();
+        let mut inh_ids = Vec::<u32>::new();
         let mut seat_ids = Vec::<u32>::new();
         let mut ptr_ids = Vec::<u32>::new();
         let mut touch_ids = Vec::<u32>::new();
@@ -192,6 +211,10 @@ fn spawn_seat_compositor(
                     (10, "wp_cursor_shape_manager_v1", 1),
                     (11, "zwp_pointer_gestures_v1", 3),
                     (12, "zwp_text_input_manager_v3", 1),
+                    (13, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+                    (14, "wl_output", 4),
+                    (15, "wp_viewporter", 1),
+                    (16, "wp_single_pixel_buffer_manager_v1", 1),
                 ];
                 for &(name, _) in &seats {
                     globals.push((name, "wl_seat", 8));
@@ -213,10 +236,12 @@ fn spawn_seat_compositor(
                 let new_id = u32_at(&payload, after + 4);
                 out.update(|c| *c.binds.entry(iface.clone()).or_insert(0) += 1);
                 match iface.as_str() {
+                    "wl_compositor" => comp_id = new_id,
                     "zwlr_layer_shell_v1" => shell_id = new_id,
                     "wp_cursor_shape_manager_v1" => shape_mgr = new_id,
                     "zwp_pointer_gestures_v1" => pinch_mgr = new_id,
                     "zwp_text_input_manager_v3" => ti_mgr = new_id,
+                    "zwp_keyboard_shortcuts_inhibit_manager_v1" => inh_mgr = new_id,
                     "wl_seat" => {
                         seat_ids.push(new_id);
                         let caps = seats.iter().find(|&&(n, _)| n == name).map_or(7, |&(_, c)| c);
@@ -224,8 +249,13 @@ fn spawn_seat_compositor(
                     }
                     _ => {}
                 }
+            } else if sender == comp_id && comp_id != 0 && op == 0 && payload.len() >= 4 {
+                surface_ids.push(u32_at(&payload, 0));
+            } else if surface_ids.contains(&sender) && op == 1 && payload.len() >= 4 && u32_at(&payload, 0) != 0 {
+                out.update(|c| c.surface_attaches += 1);
             } else if sender == shell_id && shell_id != 0 && op == 0 && payload.len() >= 4 {
                 let layer_id = u32_at(&payload, 0);
+                out.update(|c| c.layer_surfaces += 1);
                 let mut cfg = Vec::new();
                 push_u32(&mut cfg, serial);
                 serial += 1;
@@ -239,6 +269,11 @@ fn spawn_seat_compositor(
             } else if sender == ti_mgr && ti_mgr != 0 && op == 1 && payload.len() >= 4 {
                 ti_ids.push(u32_at(&payload, 0));
                 out.update(|c| c.get_text_input += 1);
+            } else if sender == inh_mgr && inh_mgr != 0 && op == 1 && payload.len() >= 4 {
+                inh_ids.push(u32_at(&payload, 0));
+                out.update(|c| c.ops.push(WireOp::CreateInhibitor));
+            } else if inh_ids.contains(&sender) && op == 0 {
+                out.update(|c| c.ops.push(WireOp::DestroyInhibitor));
             } else if seat_ids.contains(&sender) {
                 match op {
                     0 if payload.len() >= 4 => {
@@ -253,7 +288,10 @@ fn spawn_seat_compositor(
                         touch_ids.push(u32_at(&payload, 0));
                         out.update(|c| c.get_touch += 1);
                     }
-                    3 => out.update(|c| c.released_seats.push(sender)),
+                    3 => out.update(|c| {
+                        c.released_seats.push(sender);
+                        c.ops.push(WireOp::ReleaseSeat);
+                    }),
                     _ => {}
                 }
             } else if ptr_ids.contains(&sender) && op == 1 {
@@ -261,26 +299,38 @@ fn spawn_seat_compositor(
             } else if touch_ids.contains(&sender) && op == 0 {
                 out.update(|c| c.released_touches.push(sender));
             } else if kbd_ids.contains(&sender) && op == 0 {
-                out.update(|c| c.released_keyboards.push(sender));
-            } else if ti_ids.contains(&sender) && op == 0 {
-                out.update(|c| c.destroyed_text_inputs.push(sender));
+                out.update(|c| {
+                    c.released_keyboards.push(sender);
+                    c.ops.push(WireOp::ReleaseKeyboard);
+                });
+            } else if ti_ids.contains(&sender) {
+                match op {
+                    0 => out.update(|c| {
+                        c.destroyed_text_inputs.push(sender);
+                        c.ops.push(WireOp::TextInputDestroy);
+                    }),
+                    1 => out.update(|c| c.ops.push(WireOp::TextInputEnable)),
+                    2 => out.update(|c| c.ops.push(WireOp::TextInputDisable)),
+                    7 => out.update(|c| c.ops.push(WireOp::TextInputCommit)),
+                    _ => {}
+                }
             }
         }
     });
     (counts, handle)
 }
 
-fn test_placement() -> Placement {
+pub(super) fn test_placement() -> Placement {
     Placement { size: (200.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 }
 }
 
-fn display_of(host: &Connection) -> RawDisplayHandle {
+pub(super) fn display_of(host: &Connection) -> RawDisplayHandle {
     RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
         NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
     ))
 }
 
-fn pump_until(host: &Connection, surfaces: &mut [&mut LayerSurface], pred: impl Fn(&[&mut LayerSurface]) -> bool) {
+pub(super) fn pump_until(host: &Connection, surfaces: &mut [&mut LayerSurface], pred: impl Fn(&[&mut LayerSurface]) -> bool) {
     let deadline = crate::time::now() + Duration::from_secs(3);
     while crate::time::now() < deadline && !pred(surfaces) {
         host_read_once(host);
@@ -532,8 +582,9 @@ fn late_keyboard_overlay_receives_cached_keymap_modifiers_and_repeat_info() -> s
     host_read_once(&host);
 
     let ov2_in = ov2.dispatch().input;
-    assert_eq!(ov2.state.repeat, repeat::State::Idle { policy: repeat::Policy::from_wayland(50, 123) });
-    assert!(ov2.state.mod_state.is_some_and(|m| m.depressed == 1));
+    let kb3 = ov2.state.keyboards.get(&3).expect("seat 3 keyboard state");
+    assert_eq!(kb3.repeat, repeat::State::Idle { policy: repeat::Policy::from_wayland(50, 123) });
+    assert!(kb3.mod_state.is_some_and(|m| m.depressed == 1));
     if has_xkb {
         assert_eq!(keymap::compilations_for_test(), 1, "late overlay must reuse compiled keymap cache");
         assert!(

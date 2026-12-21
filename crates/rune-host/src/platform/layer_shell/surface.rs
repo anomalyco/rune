@@ -341,7 +341,7 @@ impl LayerSurface {
         if !keyboard::can_request_keys(self.options.keys, layer.version()) { return false; }
         self.set_key_interactivity(layer, KeyboardInteractivity::None, false);
         self.queue.flush().ok();
-        self.state.step_repeat(repeat::Event::Stop);
+        self.state.stop_all_repeats();
         self.state.reset_compose();
         keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Released)
             .into_iter()
@@ -560,20 +560,24 @@ impl LayerSurface {
     pub fn has_pending_events(&self) -> bool {
         !self.state.readiness.closed()
             && (self.seat_pending.load(Ordering::Acquire)
+                || self.globals.seat_queue_dirty()
                 || self.state.dnd.has_pending_replies()
                 || self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none()))
     }
 
     /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
-    pub fn repeat_deadline(&self) -> Option<crate::time::Instant> { self.state.repeat.deadline() }
+    pub fn repeat_deadline(&self) -> Option<crate::time::Instant> {
+        let seat = self.state.repeating_seat?;
+        self.state.keyboards.get(&seat)?.repeat.deadline()
+    }
 
     /// Handles what the compositor sent since the last call (winit reads the socket) and fires
     /// any due held-key repeat.
     pub fn dispatch(&mut self) -> Changes {
-        let armed = self.state.repeat.attempt();
+        let armed = self.state.repeating_attempt();
         self.turn(true);
-        if !self.is_ending() && let Some(attempt) = armed {
-            self.state.fire_repeat(attempt, crate::time::now());
+        if !self.is_ending() && let Some((seat, attempt)) = armed {
+            self.state.fire_repeat(seat, attempt, crate::time::now());
         }
         Changes {
             size: self.state.readiness.take_size(),
@@ -590,7 +594,7 @@ impl LayerSurface {
     /// `wl_keyboard.keymap` (each virtual keyboard a paste tool makes sends a few).
     pub fn drain(&mut self) -> Option<CloseKind> {
         self.turn(false);
-        self.state.step_repeat(repeat::Event::Stop);
+        self.state.stop_all_repeats();
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
         self.state.step_pinch(pinch::Event::Reset);
@@ -644,7 +648,7 @@ impl LayerSurface {
         {
             // Reconcile keyboard focus after a stall release so compositors that emit no
             // `wl_keyboard.leave` still deliver blur to the overlay when the loop resumes.
-            self.state.step_repeat(repeat::Event::Stop);
+            self.state.stop_all_repeats();
             self.state.reset_compose();
             self.state.step_keyboard_focus(keyboard::FocusEvent::Released);
         }
@@ -677,9 +681,11 @@ impl LayerSurface {
             backend.destroy_object(&cb.id()).ok();
         }
         self.teardown_dnd(notify_dnd);
-        self.end_catcher();
-        self.state.end_idle_inhibit();
         self.state.end_shortcuts_inhibit();
+        self.state.end_idle_inhibit();
+        // Skip seat reconciliation here so `unregister_seat_surface` runs `disable` + `commit`
+        // before releasing shared keyboard/text-input devices.
+        self.end_catcher_inner(false);
     }
 
     #[doc(hidden)] pub fn fail_connection(&mut self, reason: Option<String>) {
@@ -691,7 +697,7 @@ impl LayerSurface {
         frame_callback::step(&mut self.state.frame, frame_callback::Event::Reset);
         self.state.frame_done.clear();
         self.destroy_callbacks_and_aux(false);
-        self.state.step_repeat(repeat::Event::Stop);
+        self.state.stop_all_repeats();
         self.state.reset_text_input_gone();
         self.state.input.clear();
         if !was_closed {
@@ -737,6 +743,9 @@ impl Drop for LayerSurface {
         readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
         self.state.input_serial_seat = None;
+        self.state.keyboards.clear();
+        self.state.repeating_seat = None;
+        self.state.fingers.clear();
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.globals.unregister_seat_surface(self.seat_token);
