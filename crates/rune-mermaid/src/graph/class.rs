@@ -101,9 +101,15 @@ impl Lenient for Parser {
         (self.d.classes.len(), self.d.edges.len())
     }
     fn undo(&mut self, (classes, edges): (usize, usize)) {
-        self.d.classes.truncate(classes);
         self.d.edges.truncate(edges);
-        self.ids.retain(|_, &mut i| i < classes);
+        if self.d.classes.len() <= classes {
+            return;
+        }
+        for (off, node) in self.d.classes.drain(classes..).enumerate() {
+            if self.ids.get(&node.id) == Some(&(classes + off)) {
+                self.ids.remove(&node.id);
+            }
+        }
     }
     fn read_statement(&mut self, s: &str) -> Option<()> {
         self.statement(s)
