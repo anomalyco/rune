@@ -33,7 +33,8 @@ use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
 use super::schedule::{AnimationFrameRequest, TimeoutRequest};
 use super::turn_queue::{
-    MicrotaskDrainBudget, TurnQueue, external_turn_depth, should_defer_sync_wake,
+    MicrotaskDrainBudget, TurnQueue, WebLifecycleInput, external_turn_depth,
+    should_defer_sync_wake, step_web_lifecycle,
 };
 use super::window::{WebWindow, web_monitor_handle};
 use super::{is_dark_mode, is_visible};
@@ -524,30 +525,54 @@ impl RunnerCore {
         }));
     }
 
+    fn apply_lifecycle(self: &Rc<Self>, input: WebLifecycleInput) {
+        if self.is_closed() { return; }
+        let step = step_web_lifecycle(&self.suspended, input);
+        let _batch = self.begin_batch();
+        if step.app_suspended == Some(false) {
+            self.push_event(QueuedEvent::Resumed);
+        }
+        if let Some(visible) = step.sync_visibility {
+            let canvases: Vec<_> = self.all_canvases.borrow().clone();
+            for (window_id, weak) in canvases {
+                let Some(canvas) = weak.upgrade() else { continue };
+                let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
+                drop(canvas);
+                if let Some(occluded) = occluded {
+                    self.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
+                }
+            }
+        }
+        if step.app_suspended == Some(true) {
+            self.push_event(QueuedEvent::Suspended);
+        }
+        if step.exit {
+            self.exit.set(true);
+            self.wake_or_defer();
+        }
+    }
+
     fn install_global_listeners(self: &Rc<Self>) {
         let mut list = self.global_listeners.borrow_mut();
         let weak_core = Rc::downgrade(self);
 
-        list.push(Box::new(EventListenerHandle::new(
-            self.document.clone(), "visibilitychange",
-            Closure::<dyn FnMut(web_sys::Event)>::new({
-                let core = weak_core.clone();
-                move |_| {
-                    let Some(core) = core.upgrade() else { return };
-                    if core.suspended.get() { return; }
-                    let canvases: Vec<_> = core.all_canvases.borrow().clone();
-                    let visible = is_visible(&core.document);
-                    for (window_id, weak) in canvases {
-                        let Some(canvas) = weak.upgrade() else { continue };
-                        let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
-                        drop(canvas);
-                        if let Some(occluded) = occluded {
-                            core.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
-                        }
+        for name in ["visibilitychange", "resume", "freeze"] {
+            list.push(Box::new(EventListenerHandle::new(
+                self.document.clone(), name,
+                Closure::<dyn FnMut(web_sys::Event)>::new({
+                    let core = weak_core.clone();
+                    move |_| {
+                        let Some(core) = core.upgrade() else { return };
+                        let input = match name {
+                            "freeze" => WebLifecycleInput::Freeze,
+                            "resume" => WebLifecycleInput::Resume { doc_visible: is_visible(&core.document) },
+                            _ => WebLifecycleInput::VisibilityChange { doc_visible: is_visible(&core.document) },
+                        };
+                        core.apply_lifecycle(input);
                     }
-                }
-            }),
-        )));
+                }),
+            )));
+        }
 
         for (name, is_show) in [("pageshow", true), ("pagehide", false)] {
             list.push(Box::new(EventListenerHandle::new(
@@ -556,13 +581,13 @@ impl RunnerCore {
                     let core = weak_core.clone();
                     move |e: PageTransitionEvent| {
                         let Some(core) = core.upgrade() else { return };
-                        if e.persisted() {
-                            core.suspended.set(!is_show);
-                            core.push_event(if is_show { QueuedEvent::Resumed } else { QueuedEvent::Suspended });
-                        } else if !is_show {
-                            core.exit.set(true);
-                            core.wake_or_defer();
-                        }
+                        let persisted = e.persisted();
+                        let input = if is_show {
+                            WebLifecycleInput::PageShow { persisted, doc_visible: is_visible(&core.document) }
+                        } else {
+                            WebLifecycleInput::PageHide { persisted }
+                        };
+                        core.apply_lifecycle(input);
                     }
                 }),
             )));

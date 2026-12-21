@@ -196,7 +196,7 @@ impl WebOcclusionState {
         }
     }
 
-    /// Records a `visibilitychange` update and returns any `Occluded(bool)` edge to emit.
+    /// Records a document visibility update and returns any `Occluded(bool)` edge to emit.
     ///
     /// Balances hiding on `(visible = false, is_intersecting = None)` by emitting
     /// `Occluded(false)` on `(visible = true, is_intersecting = None)` only when the last emitted
@@ -209,6 +209,73 @@ impl WebOcclusionState {
             (false, Some(true) | None) | (true, Some(true))
         ) || (visible && self.is_intersecting.is_none() && self.emitted_occluded == Some(true));
         if fire { self.emit(!visible) } else { None }
+    }
+}
+
+/// Document or window lifecycle event that can update `suspended` or `WindowEvent::Occluded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebLifecycleInput {
+    /// `document` `visibilitychange` carrying whether `document.visibilityState === "visible"`.
+    VisibilityChange { doc_visible: bool },
+    /// `document` `freeze` (Page Lifecycle API).
+    Freeze,
+    /// `document` `resume` carrying whether `document.visibilityState === "visible"`.
+    Resume { doc_visible: bool },
+    /// `window` `pageshow` carrying `PageTransitionEvent.persisted` and document visibility.
+    PageShow { persisted: bool, doc_visible: bool },
+    /// `window` `pagehide` carrying `PageTransitionEvent.persisted`.
+    PageHide { persisted: bool },
+}
+
+/// Pure-Rust transition produced by [`step_web_lifecycle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WebLifecycleStep {
+    /// Visibility value to pass to each canvas's [`WebOcclusionState::on_visibility`], if any.
+    pub(crate) sync_visibility: Option<bool>,
+    /// Application lifecycle edge to enqueue (`Some(false)` = `Resumed`, `Some(true)` = `Suspended`).
+    pub(crate) app_suspended: Option<bool>,
+    /// Whether the event loop should exit (non-persisted `pagehide`).
+    pub(crate) exit: bool,
+}
+
+/// Updates `suspended` for a Web lifecycle event and returns the resulting occlusion sync,
+/// suspend/resume edge, and exit flag.
+#[inline]
+pub(crate) fn step_web_lifecycle(
+    suspended: &Cell<bool>,
+    input: WebLifecycleInput,
+) -> WebLifecycleStep {
+    match input {
+        WebLifecycleInput::VisibilityChange { doc_visible }
+        | WebLifecycleInput::Resume { doc_visible } => WebLifecycleStep {
+            sync_visibility: (!suspended.get()).then_some(doc_visible),
+            ..WebLifecycleStep::default()
+        },
+        WebLifecycleInput::Freeze => WebLifecycleStep {
+            sync_visibility: (!suspended.get()).then_some(false),
+            ..WebLifecycleStep::default()
+        },
+        WebLifecycleInput::PageShow { persisted, doc_visible } => {
+            if persisted {
+                suspended.set(false);
+            }
+            WebLifecycleStep {
+                sync_visibility: (!suspended.get()).then_some(doc_visible),
+                app_suspended: persisted.then_some(false),
+                exit: false,
+            }
+        }
+        WebLifecycleInput::PageHide { persisted: true } => {
+            let was_active = !suspended.replace(true);
+            WebLifecycleStep {
+                sync_visibility: was_active.then_some(false),
+                app_suspended: Some(true),
+                exit: false,
+            }
+        }
+        WebLifecycleInput::PageHide { persisted: false } => {
+            WebLifecycleStep { exit: true, ..WebLifecycleStep::default() }
+        }
     }
 }
 

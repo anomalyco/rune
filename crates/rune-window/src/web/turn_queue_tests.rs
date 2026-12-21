@@ -9,8 +9,9 @@ use std::rc::Rc;
 use super::enter_web_external_turn;
 use super::web_turn_queue::{
     DrainSchedule, MAX_CONSECUTIVE_MICROTASK_DRAINS, MicrotaskDrainBudget, TurnQueue,
-    WebOcclusionState, dedup_focus_change, external_turn_depth, register_external_turn_wake_hook,
-    should_defer_sync_wake,
+    WebLifecycleInput, WebLifecycleStep, WebOcclusionState, dedup_focus_change,
+    external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
+    step_web_lifecycle,
 };
 
 type MicrotaskQueue = RefCell<VecDeque<Box<dyn FnOnce()>>>;
@@ -627,4 +628,129 @@ fn self_rewaking_drains_yield_to_macrotask_and_reset_on_macrotask_or_idle() {
     assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
     assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
     assert_eq!(budget.next_schedule(), DrainSchedule::Macrotask);
+}
+
+fn apply_lifecycle_sim(
+    suspended: &Cell<bool>,
+    occlusion: &mut WebOcclusionState,
+    input: WebLifecycleInput,
+) -> (WebLifecycleStep, Option<bool>) {
+    let step = step_web_lifecycle(suspended, input);
+    let edge = step.sync_visibility.and_then(|v| occlusion.on_visibility(v));
+    (step, edge)
+}
+
+#[test]
+fn web_lifecycle_resume_without_visibilitychange_unoccludes_once() {
+    // Android Chrome sequence: visibilitychange(hidden) -> freeze -> resume(visible) with no
+    // trailing visibilitychange emits Occluded(true) then Occluded(false).
+    let suspended = Cell::new(false);
+    let mut occ = WebOcclusionState::default();
+    let (_, e1) = apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: false });
+    let (_, e2) = apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::Freeze);
+    let (s3, e3) = apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::Resume { doc_visible: true });
+    assert_eq!((e1, e2, e3), (Some(true), None, Some(false)));
+    assert_eq!((s3.app_suspended, s3.exit), (None, false));
+
+    // A trailing visibilitychange(visible) does not emit a duplicate Occluded(false).
+    let (_, e4) = apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: true });
+    assert_eq!(e4, None);
+
+    // Reverse order: visibilitychange(visible) before resume(visible) also emits Occluded(false) once.
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: false }).1, Some(true));
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: true }).1, Some(false));
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::Resume { doc_visible: true }).1, None);
+}
+
+#[test]
+fn web_lifecycle_background_thaw_and_direct_freeze() {
+    // Background thaw (resume while hidden) keeps the canvas occluded until visibilitychange(visible).
+    let suspended = Cell::new(false);
+    let mut occ = WebOcclusionState::default();
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: false }).1, Some(true));
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::Freeze).1, None);
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::Resume { doc_visible: false }).1, None);
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::VisibilityChange { doc_visible: true }).1, Some(false));
+
+    // Direct freeze without a prior visibilitychange(hidden) emits Occluded(true), balanced by resume(visible).
+    let mut direct = WebOcclusionState::default();
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut direct, WebLifecycleInput::Freeze).1, Some(true));
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut direct, WebLifecycleInput::Resume { doc_visible: true }).1, Some(false));
+}
+
+#[test]
+fn web_lifecycle_bfcache_round_trip_offscreen_and_initial_pageshow() {
+    let suspended = Cell::new(false);
+    let mut fresh = WebOcclusionState::default();
+    // Initial non-persisted pageshow stays silent while intersection is unknown.
+    let (init_step, init_edge) = apply_lifecycle_sim(
+        &suspended,
+        &mut fresh,
+        WebLifecycleInput::PageShow { persisted: false, doc_visible: true },
+    );
+    assert_eq!(init_step, WebLifecycleStep { sync_visibility: Some(true), app_suspended: None, exit: false });
+    assert_eq!(init_edge, None);
+
+    // Persisted pagehide marks suspended and occludes once; a duplicate persisted pagehide preserves
+    // Suspended while skipping redundant visibility sync.
+    let (hide_step, hide_edge) = apply_lifecycle_sim(&suspended, &mut fresh, WebLifecycleInput::PageHide { persisted: true });
+    assert!(suspended.get());
+    assert_eq!(hide_step, WebLifecycleStep { sync_visibility: Some(false), app_suspended: Some(true), exit: false });
+    assert_eq!(hide_edge, Some(true));
+
+    let dup_hide = step_web_lifecycle(&suspended, WebLifecycleInput::PageHide { persisted: true });
+    assert_eq!(dup_hide, WebLifecycleStep { sync_visibility: None, app_suspended: Some(true), exit: false });
+
+    // Visibility and resume/freeze updates while BFCache-suspended are ignored.
+    assert_eq!(
+        step_web_lifecycle(&suspended, WebLifecycleInput::VisibilityChange { doc_visible: true }),
+        WebLifecycleStep::default(),
+    );
+    assert_eq!(
+        step_web_lifecycle(&suspended, WebLifecycleInput::Resume { doc_visible: true }),
+        WebLifecycleStep::default(),
+    );
+    assert_eq!(step_web_lifecycle(&suspended, WebLifecycleInput::Freeze), WebLifecycleStep::default());
+    assert_eq!(
+        step_web_lifecycle(&suspended, WebLifecycleInput::PageShow { persisted: false, doc_visible: true }),
+        WebLifecycleStep::default(),
+    );
+
+    // Persisted pageshow clears suspended, emits Resumed, and unoccludes.
+    let (show_step, show_edge) = apply_lifecycle_sim(
+        &suspended,
+        &mut fresh,
+        WebLifecycleInput::PageShow { persisted: true, doc_visible: true },
+    );
+    assert!(!suspended.get());
+    assert_eq!(show_step, WebLifecycleStep { sync_visibility: Some(true), app_suspended: Some(false), exit: false });
+    assert_eq!(show_edge, Some(false));
+
+    // Persisted pageshow while hidden clears suspended without unoccluding until visible.
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut fresh, WebLifecycleInput::PageHide { persisted: true }).1, Some(true));
+    assert_eq!(
+        apply_lifecycle_sim(&suspended, &mut fresh, WebLifecycleInput::PageShow { persisted: true, doc_visible: false }),
+        (WebLifecycleStep { sync_visibility: Some(false), app_suspended: Some(false), exit: false }, None),
+    );
+    assert!(!suspended.get());
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut fresh, WebLifecycleInput::VisibilityChange { doc_visible: true }).1, Some(false));
+
+    // Confirmed offscreen canvas stays occluded across resume and persisted pageshow.
+    let mut offscreen = WebOcclusionState::default();
+    assert_eq!(offscreen.on_intersection(false, true), Some(true));
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut offscreen, WebLifecycleInput::Freeze).1, None);
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut offscreen, WebLifecycleInput::Resume { doc_visible: true }).1, None);
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut offscreen, WebLifecycleInput::PageHide { persisted: true }).1, None);
+    assert_eq!(apply_lifecycle_sim(&suspended, &mut offscreen, WebLifecycleInput::PageShow { persisted: true, doc_visible: true }).1, None);
+    assert!(!suspended.get());
+}
+
+#[test]
+fn web_lifecycle_non_persisted_pagehide_exits_without_occlusion_or_suspend() {
+    let suspended = Cell::new(false);
+    let mut occ = WebOcclusionState::default();
+    let (step, edge) = apply_lifecycle_sim(&suspended, &mut occ, WebLifecycleInput::PageHide { persisted: false });
+    assert!(!suspended.get());
+    assert_eq!(step, WebLifecycleStep { sync_visibility: None, app_suspended: None, exit: true });
+    assert_eq!(edge, None);
 }
