@@ -3,6 +3,7 @@
 //! Kept free of third-party crate dependencies so `build.rs` can include it directly without
 //! duplicating URL normalization or git-remote verification logic.
 
+use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -10,6 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const MAX_SYMREF_DEPTH: usize = 8;
+const GIT_FALLBACK_ENVS: &[&str] = &[
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM",
+];
 
 /// Result of resolving an upstream `anomalyco/rune` commit locally without network access.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -154,11 +159,11 @@ pub fn cargo_git_checkout_rev(dir: &Path) -> Option<String> {
 ///   `None` so `rune new` never writes an unreachable fork SHA.
 pub fn upstream_dev_rev(dir: &Path) -> UpstreamRevLookup {
     match open_git_layout(dir) {
-        GitLayoutProbe::Found(layout) => {
-            upstream_dev_rev_direct(dir, &layout).unwrap_or_else(|| upstream_dev_rev_cli(dir))
-        }
+        GitLayoutProbe::Found(layout) => upstream_dev_rev_direct(dir, &layout).unwrap_or_else(|| {
+            upstream_dev_rev_cli(dir, Some(layout.git_dir.join("config.worktree")))
+        }),
         GitLayoutProbe::NotRepo => UpstreamRevLookup::default(),
-        GitLayoutProbe::Fallback => upstream_dev_rev_cli(dir),
+        GitLayoutProbe::Fallback => upstream_dev_rev_cli(dir, None),
     }
 }
 
@@ -301,10 +306,12 @@ struct ParsedGitConfig {
     worktree_config: bool,
     has_non_files_ref_storage: bool,
     saw_extensions: bool,
+    is_bare: bool,
 }
 
 enum ConfigSection {
     Other,
+    Core,
     Remote(String),
     Extensions,
 }
@@ -317,79 +324,57 @@ fn is_git_rev_sha(sha: &str) -> bool {
     is_valid_git_sha(sha) || is_git_oid(sha)
 }
 
-fn remote_priority(name: &str) -> u8 {
-    match name {
-        "upstream" => 0,
-        "origin" => 1,
-        _ => 2,
-    }
+fn is_git_bool_true(v: &str) -> bool {
+    !v.is_empty()
+        && !v.eq_ignore_ascii_case("false")
+        && !v.eq_ignore_ascii_case("no")
+        && !v.eq_ignore_ascii_case("off")
+        && v != "0"
 }
 
 fn resolve_gitdir_file(ancestor: &Path, dot_git: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(dot_git).ok()?;
-    let rel = content.trim().strip_prefix("gitdir:")?.trim();
-    if rel.is_empty() {
-        return None;
-    }
+    let raw = fs::read_to_string(dot_git).ok()?;
+    let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+    if rel.is_empty() { return None; }
     let resolved = ancestor.join(rel);
     if resolved.is_dir() { Some(resolved) } else { None }
 }
 
 fn open_git_layout(dir: &Path) -> GitLayoutProbe {
-    if !dir.is_dir() {
-        return GitLayoutProbe::NotRepo;
-    }
-    if std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("GIT_COMMON_DIR").is_some_and(|v| !v.is_empty())
-    {
+    if !dir.is_dir() { return GitLayoutProbe::NotRepo; }
+    if GIT_FALLBACK_ENVS.iter().any(|k| env::var_os(k).is_some()) {
         return GitLayoutProbe::Fallback;
     }
     let base = if dir.is_absolute() {
         dir.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(dir)
     } else {
-        return GitLayoutProbe::Fallback;
+        let Ok(cwd) = env::current_dir() else { return GitLayoutProbe::Fallback; };
+        cwd.join(dir)
     };
     let start = if base.components().any(|c| matches!(c, Component::ParentDir)) {
-        match fs::canonicalize(&base) {
-            Ok(canon) => canon,
-            Err(_) => return GitLayoutProbe::Fallback,
-        }
+        let Ok(canon) = fs::canonicalize(&base) else { return GitLayoutProbe::Fallback; };
+        canon
     } else {
         base
     };
     let mut found = None;
     for ancestor in start.ancestors() {
         let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() {
-            found = Some(dot_git);
-            break;
-        }
+        if dot_git.is_dir() { found = Some(dot_git); break; }
         if dot_git.is_file() {
             found = resolve_gitdir_file(ancestor, &dot_git);
-            if found.is_none() {
-                return GitLayoutProbe::Fallback;
-            }
+            if found.is_none() { return GitLayoutProbe::Fallback; }
             break;
         }
         if ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir() {
             return GitLayoutProbe::Fallback;
         }
     }
-    let Some(git_dir) = found else {
-        return GitLayoutProbe::NotRepo;
-    };
+    let Some(git_dir) = found else { return GitLayoutProbe::NotRepo; };
     let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) => {
-            let rel = raw.trim();
-            if rel.is_empty() {
-                return GitLayoutProbe::Fallback;
-            }
-            git_dir.join(rel)
-        }
+        Ok(raw) if !raw.trim().is_empty() => git_dir.join(raw.trim()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => git_dir.clone(),
-        Err(_) => return GitLayoutProbe::Fallback,
+        _ => return GitLayoutProbe::Fallback,
     };
     if !git_dir.join("HEAD").is_file()
         || !common_dir.is_dir()
@@ -402,33 +387,26 @@ fn open_git_layout(dir: &Path) -> GitLayoutProbe {
 }
 
 fn is_safe_git_ref_name(name: &str) -> bool {
+    let path = Path::new(name);
     !name.is_empty()
         && !name.starts_with('/')
-        && !name.contains('\\')
+        && !name.contains(['\\', ':', '\0'])
+        && !path.has_root()
+        && !path.components().any(|c| matches!(c, Component::Prefix(_)))
         && name.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
-fn is_per_worktree_ref(ref_name: &str) -> bool {
-    !ref_name.starts_with("refs/")
-        || ref_name.starts_with("refs/bisect/")
-        || ref_name.starts_with("refs/worktree/")
-        || ref_name.starts_with("refs/rewritten/")
+fn is_per_worktree_ref(r: &str) -> bool {
+    !r.starts_with("refs/")
+        || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].iter().any(|p| r.starts_with(p))
 }
 
 fn lookup_packed_ref(packed: &str, ref_name: &str) -> Option<String> {
-    for raw in packed.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-            continue;
-        }
-        if let Some((sha, name)) = line.split_once(' ')
-            && name.trim() == ref_name
-            && is_git_oid(sha)
-        {
-            return Some(sha.to_ascii_lowercase());
-        }
-    }
-    None
+    packed.lines().map(str::trim).find_map(|line| {
+        if line.is_empty() || line.starts_with(['#', '^']) { return None; }
+        let (sha, name) = line.split_once(' ')?;
+        (name.trim() == ref_name && is_git_oid(sha)).then(|| sha.to_ascii_lowercase())
+    })
 }
 
 fn resolve_ref(
@@ -437,25 +415,17 @@ fn resolve_ref(
     packed: &mut Option<Option<String>>,
     mut watch: Option<&mut Vec<PathBuf>>,
 ) -> Option<String> {
+    if !is_safe_git_ref_name(start_ref) { return None; }
     let mut current = start_ref.to_owned();
     for _ in 0..MAX_SYMREF_DEPTH {
-        if !is_safe_git_ref_name(&current) {
-            return None;
-        }
         let per_worktree = is_per_worktree_ref(&current);
         let base = if per_worktree { &layout.git_dir } else { &layout.common_dir };
-        if let Some(out) = watch.as_mut() {
-            push_ref_watch_path(base, &current, out);
-        }
+        if let Some(out) = watch.as_mut() { push_ref_watch_path(base, &current, out); }
         if let Ok(raw) = fs::read_to_string(base.join(&current)) {
             let trimmed = raw.trim();
-            if is_git_oid(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
-            }
+            if is_git_oid(trimmed) { return Some(trimmed.to_ascii_lowercase()); }
             let next = trimmed.strip_prefix("ref:")?.trim();
-            if next.is_empty() {
-                return None;
-            }
+            if !next.starts_with("refs/") || !is_safe_git_ref_name(next) { return None; }
             current.clear();
             current.push_str(next);
             continue;
@@ -478,48 +448,33 @@ fn resolve_ref(
 fn parse_config_section(line: &str) -> Option<ConfigSection> {
     let rest = line.strip_prefix('[')?;
     let name_end = rest.bytes().position(|b| !(b.is_ascii_alphanumeric() || b == b'-'))?;
-    if name_end == 0 {
-        return None;
-    }
+    if name_end == 0 { return None; }
     let (name, after) = rest.split_at(name_end);
     let (subsection, tail) = match after.bytes().next()? {
         b']' => (None, &after[1..]),
         b'.' => {
             let (sub, tail) = after[1..].split_once(']')?;
-            if sub.is_empty() || sub.contains('"') || sub.contains('\\') {
-                return None;
-            }
+            if sub.is_empty() || sub.contains(['"', '\\']) { return None; }
             (Some(sub.to_ascii_lowercase()), tail)
         }
         b' ' | b'\t' => {
             let quoted = after.trim_start_matches([' ', '\t']).strip_prefix('"')?;
             let (mut sub, mut escaped, mut close_idx) = (String::new(), false, None);
             for (idx, ch) in quoted.char_indices() {
-                if escaped {
-                    sub.push(ch);
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    close_idx = Some(idx);
-                    break;
-                } else {
-                    sub.push(ch);
-                }
+                if escaped { sub.push(ch); escaped = false; }
+                else if ch == '\\' { escaped = true; }
+                else if ch == '"' { close_idx = Some(idx); break; }
+                else { sub.push(ch); }
             }
             (Some(sub), quoted[close_idx? + 1..].strip_prefix(']')?)
         }
         _ => return None,
     };
     let tail = tail.trim_start_matches([' ', '\t']);
-    if !tail.is_empty() && !tail.starts_with('#') && !tail.starts_with(';') {
-        return None;
-    }
-    if name.eq_ignore_ascii_case("include")
-        || name.eq_ignore_ascii_case("includeif")
-        || name.eq_ignore_ascii_case("url")
-    {
-        return None;
+    if !tail.is_empty() && !tail.starts_with(['#', ';']) { return None; }
+    if ["include", "includeif", "url"].iter().any(|s| name.eq_ignore_ascii_case(s)) { return None; }
+    if name.eq_ignore_ascii_case("core") && subsection.is_none() {
+        return Some(ConfigSection::Core);
     }
     if name.eq_ignore_ascii_case("extensions") && subsection.is_none() {
         return Some(ConfigSection::Extensions);
@@ -537,32 +492,24 @@ fn parse_config_value(raw: &str) -> Option<String> {
     let (mut out, mut in_quotes, mut escaped, mut last_non_ws) = (String::new(), false, false, 0);
     for ch in raw.trim_start_matches([' ', '\t']).chars() {
         if escaped {
-            let decoded = match ch {
-                '\\' | '"' => ch,
-                'n' => '\n',
-                't' => '\t',
-                'b' => '\x08',
-                _ => return None,
+            let dec = match ch {
+                '\\' | '"' => ch, 'n' => '\n', 't' => '\t', 'b' => '\x08', _ => return None,
             };
-            out.push(decoded);
+            out.push(dec);
             last_non_ws = out.len();
             escaped = false;
         } else if ch == '\\' {
             escaped = true;
         } else if ch == '"' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && (ch == '#' || ch == ';') {
+        } else if !in_quotes && matches!(ch, '#' | ';') {
             break;
         } else {
             out.push(ch);
-            if in_quotes || !ch.is_ascii_whitespace() {
-                last_non_ws = out.len();
-            }
+            if in_quotes || !ch.is_ascii_whitespace() { last_non_ws = out.len(); }
         }
     }
-    if escaped || in_quotes {
-        return None;
-    }
+    if escaped || in_quotes { return None; }
     out.truncate(last_non_ws);
     Some(out)
 }
@@ -572,14 +519,10 @@ fn parse_git_config(text: &str) -> Option<ParsedGitConfig> {
     let mut section = ConfigSection::Other;
     for raw_line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
         let line = raw_line.trim_start_matches([' ', '\t']);
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
+        if line.is_empty() || line.starts_with(['#', ';']) { continue; }
         if line.starts_with('[') {
             section = parse_config_section(line)?;
-            if matches!(section, ConfigSection::Extensions) {
-                out.saw_extensions = true;
-            }
+            if matches!(section, ConfigSection::Extensions) { out.saw_extensions = true; }
             continue;
         }
         let (key, value) = match line.split_once('=') {
@@ -590,6 +533,9 @@ fn parse_git_config(text: &str) -> Option<ParsedGitConfig> {
             return None;
         }
         match &section {
+            ConfigSection::Core if key.eq_ignore_ascii_case("bare") => {
+                out.is_bare = is_git_bool_true(&value);
+            }
             ConfigSection::Remote(name)
                 if key.eq_ignore_ascii_case("url")
                     && !out.remotes.iter().any(|(existing, _)| existing == name) =>
@@ -600,16 +546,37 @@ fn parse_git_config(text: &str) -> Option<ParsedGitConfig> {
                 out.has_non_files_ref_storage = !value.eq_ignore_ascii_case("files");
             }
             ConfigSection::Extensions if key.eq_ignore_ascii_case("worktreeconfig") => {
-                out.worktree_config = !value.is_empty()
-                    && !value.eq_ignore_ascii_case("false")
-                    && !value.eq_ignore_ascii_case("no")
-                    && !value.eq_ignore_ascii_case("off")
-                    && value != "0";
+                out.worktree_config = is_git_bool_true(&value);
             }
             _ => {}
         }
     }
     Some(out)
+}
+
+fn config_has_url_section(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(&text).lines().any(|raw| {
+            let l = raw.trim_start_matches([' ', '\t']).as_bytes();
+            l.len() >= 5 && l[..4].eq_ignore_ascii_case(b"[url")
+                && matches!(l[4], b' ' | b'\t' | b'.')
+        }),
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn has_global_url_rewrite() -> bool {
+    if config_has_url_section(Path::new("/etc/gitconfig")) { return true; }
+    let xdg = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty());
+    if xdg.as_deref().is_some_and(|d| config_has_url_section(&Path::new(d).join("git/config"))) {
+        return true;
+    }
+    ["HOME", "USERPROFILE"].iter().any(|k| {
+        let Some(home) = env::var_os(k).filter(|v| !v.is_empty()) else { return false; };
+        let dir = Path::new(&home);
+        config_has_url_section(&dir.join(".gitconfig"))
+            || (xdg.is_none() && config_has_url_section(&dir.join(".config/git/config")))
+    })
 }
 
 fn first_upstream_rev<F>(
@@ -622,16 +589,12 @@ fn first_upstream_rev<F>(
 where
     F: FnMut(&str, &mut Vec<PathBuf>) -> Option<String>,
 {
-    matching.sort_by_key(|&name| (remote_priority(name), name));
+    matching.sort_by_key(|&n| (match n { "upstream" => 0u8, "origin" => 1, _ => 2 }, n));
     for remote in matching {
         for suffix in ["dev", "HEAD"] {
             let ref_name = ["refs/remotes/", remote, "/", suffix].concat();
-            let Some(ref_sha) = resolve_remote_ref(&ref_name, watch_paths) else {
-                continue;
-            };
-            if head_sha == Some(ref_sha.as_str()) {
-                return Some(ref_sha);
-            }
+            let Some(ref_sha) = resolve_remote_ref(&ref_name, watch_paths) else { continue; };
+            if head_sha == Some(ref_sha.as_str()) { return Some(ref_sha); }
             return Some(
                 git_stdout(dir, &["merge-base", "HEAD", &ref_name])
                     .filter(|sha| is_git_rev_sha(sha))
@@ -646,9 +609,8 @@ where
 fn upstream_dev_rev_direct(dir: &Path, layout: &GitLayout) -> Option<UpstreamRevLookup> {
     let config_path = layout.common_dir.join("config");
     let cfg = parse_git_config(&fs::read_to_string(&config_path).ok()?)?;
-    if cfg.has_non_files_ref_storage {
-        return None;
-    }
+    if cfg.has_non_files_ref_storage || cfg.is_bare { return None; }
+    if !cfg.remotes.is_empty() && has_global_url_rewrite() { return None; }
 
     let mut watch_paths = Vec::new();
     let mut packed = None;
@@ -659,10 +621,7 @@ fn upstream_dev_rev_direct(dir: &Path, layout: &GitLayout) -> Option<UpstreamRev
         match fs::read_to_string(&wt_path) {
             Ok(wt_text) => {
                 let wt_cfg = parse_git_config(&wt_text)?;
-                if wt_cfg.has_non_files_ref_storage
-                    || wt_cfg.saw_extensions
-                    || !wt_cfg.remotes.is_empty()
-                {
+                if wt_cfg.is_bare || wt_cfg.saw_extensions || !wt_cfg.remotes.is_empty() {
                     return None;
                 }
                 push_unique_path(&mut watch_paths, wt_path);
@@ -680,22 +639,24 @@ fn upstream_dev_rev_direct(dir: &Path, layout: &GitLayout) -> Option<UpstreamRev
         .map(|(name, _)| name.as_str())
         .collect();
     let rev = first_upstream_rev(
-        dir,
-        head_sha.as_deref(),
-        matching,
-        &mut watch_paths,
+        dir, head_sha.as_deref(), matching, &mut watch_paths,
         |ref_name, out| resolve_ref(layout, ref_name, &mut packed, Some(out)),
     );
     Some(UpstreamRevLookup { rev, watch_paths })
 }
 
-fn upstream_dev_rev_cli(dir: &Path) -> UpstreamRevLookup {
+fn upstream_dev_rev_cli(dir: &Path, worktree_config: Option<PathBuf>) -> UpstreamRevLookup {
     let mut watch_paths = Vec::new();
     push_git_watch_path(dir, "HEAD", &mut watch_paths);
     if let Some(symref) = git_stdout(dir, &["symbolic-ref", "-q", "HEAD"]) {
         push_git_watch_path(dir, &symref, &mut watch_paths);
     }
     push_git_watch_path(dir, "config", &mut watch_paths);
+    if let Some(wt_path) = worktree_config {
+        push_existing_file(&mut watch_paths, wt_path);
+    } else {
+        push_git_watch_path(dir, "config.worktree", &mut watch_paths);
+    }
     push_git_watch_path(dir, "packed-refs", &mut watch_paths);
 
     let Some(remotes_raw) = git_stdout(dir, &["remote"]) else {
@@ -720,55 +681,36 @@ fn upstream_dev_rev_cli(dir: &Path) -> UpstreamRevLookup {
 }
 
 fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
-    if !out.contains(&path) {
-        out.push(path);
-    }
+    if !out.contains(&path) { out.push(path); }
 }
 
 fn push_existing_file(out: &mut Vec<PathBuf>, path: PathBuf) {
-    if path.is_file() {
-        push_unique_path(out, path);
-    }
+    if path.is_file() { push_unique_path(out, path); }
 }
 
 fn push_deepest_existing_dir(target: &Path, refs_root: &Path, out: &mut Vec<PathBuf>) {
     for dir in target.ancestors().skip(1) {
-        if !dir.starts_with(refs_root) {
-            break;
-        }
-        if dir.is_dir() {
-            push_unique_path(out, dir.to_path_buf());
-            return;
-        }
+        if !dir.starts_with(refs_root) { break; }
+        if dir.is_dir() { push_unique_path(out, dir.to_path_buf()); return; }
     }
 }
 
 fn push_ref_watch_path(base: &Path, ref_name: &str, out: &mut Vec<PathBuf>) {
     let target = base.join(ref_name);
-    if target.is_file() {
-        push_unique_path(out, target);
-        return;
-    }
-    // Cargo treats a missing `rerun-if-changed` path as stale on every build
-    // (`StaleItem::MissingFile`), so watch the deepest existing ancestor under `<base>/refs`
-    // (never `<base>` itself, which also holds `index` and `objects/`) until the loose ref appears.
+    if target.is_file() { push_unique_path(out, target); return; }
+    // Cargo treats a missing `rerun-if-changed` path as stale (`StaleItem::MissingFile`),
+    // so watch the deepest existing ancestor under `<base>/refs` (never `<base>` itself, which
+    // also holds `index` and `objects/`) until the loose ref file appears.
     if ref_name.starts_with("refs/") {
         let refs_root = base.join("refs");
-        if refs_root.is_dir() {
-            push_deepest_existing_dir(&target, &refs_root, out);
-        }
+        if refs_root.is_dir() { push_deepest_existing_dir(&target, &refs_root, out); }
     }
 }
 
 fn push_git_watch_path(dir: &Path, git_rel: &str, out: &mut Vec<PathBuf>) {
-    let Some(raw) = git_stdout(dir, &["rev-parse", "--git-path", git_rel]) else {
-        return;
-    };
+    let Some(raw) = git_stdout(dir, &["rev-parse", "--git-path", git_rel]) else { return; };
     let resolved = dir.join(raw);
-    if resolved.is_file() {
-        push_unique_path(out, resolved);
-        return;
-    }
+    if resolved.is_file() { push_unique_path(out, resolved); return; }
     if let Some(after_refs) = git_rel.strip_prefix("refs/") {
         let depth = after_refs.split('/').count();
         if let Some(refs_root) = resolved.ancestors().nth(depth)
@@ -782,9 +724,7 @@ fn push_git_watch_path(dir: &Path, git_rel: &str, out: &mut Vec<PathBuf>) {
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    if !out.status.success() { return None; }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }

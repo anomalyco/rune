@@ -816,6 +816,12 @@ fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
 
 #[test]
 fn git_rev_reads_dot_git_packed_refs_worktrees_and_watches_existing_dirs() -> std::io::Result<()> {
+    if let Some(probe) = std::env::var_os("RUNE_TEST_GIT_CFG_PROBE") {
+        let p = Path::new(&probe);
+        assert_eq!(git_head_rev(p), None);
+        assert_eq!(upstream_dev_rev(p).rev, None);
+        return Ok(());
+    }
     let tmp = TempDir::new("direct-git");
     let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -913,9 +919,43 @@ fn git_rev_reads_dot_git_packed_refs_worktrees_and_watches_existing_dirs() -> st
     assert!(wt_canon.contains(&fs::canonicalize(wt_git.join("config.worktree"))?));
     assert!(wt_canon.contains(&fs::canonicalize(dot_git.join("packed-refs"))?));
 
-    // Detached 64-hex SHA-256 HEAD, plus symref cycle termination.
+    // `config.worktree` fallback (`[remote]` and `core.bare`) retains `config.worktree` watch.
+    let wt_cfg_canon = fs::canonicalize(wt_git.join("config.worktree"))?;
+    let watches_wt_cfg = |ps: &[PathBuf]| {
+        ps.iter().any(|p| fs::canonicalize(p).ok().as_ref() == Some(&wt_cfg_canon))
+    };
+    for body in [
+        "[remote \"origin\"]\n\turl = https://github.com/anomalyco/rune.git\n",
+        "[core]\n\tbare = true\n",
+    ] {
+        fs::write(wt_git.join("config.worktree"), body)?;
+        let fb = upstream_dev_rev(&wt);
+        assert_eq!(fb.rev, None);
+        assert!(watches_wt_cfg(&fb.watch_paths));
+    }
+
+    // `GIT_CONFIG_COUNT` forces CLI fallback without `unsafe` `set_var`.
+    let probe_out = Command::new(std::env::current_exe()?)
+        .args(["--exact", "git_rev_reads_dot_git_packed_refs_worktrees_and_watches_existing_dirs"])
+        .env("RUNE_TEST_GIT_CFG_PROBE", &repo)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "T")
+        .output()?;
+    assert!(probe_out.status.success());
+
+    // Detached 64-hex SHA-256 HEAD, unsafe/non-`refs/` symref rejection, and cycle termination.
     fs::write(dot_git.join("HEAD"), format!("{sha_256}\n"))?;
     assert_eq!(git_head_rev(&repo).as_deref(), Some(sha_256));
+    for bad in [
+        "ref: C:/Windows/win.ini\n",
+        "ref: config\n",
+        "ref: refs/heads/C:bad\n",
+        "ref: refs/../config\n",
+    ] {
+        fs::write(dot_git.join("HEAD"), bad)?;
+        assert_eq!(git_head_rev(&repo), None);
+    }
     fs::write(dot_git.join("HEAD"), "ref: refs/heads/cyc-a\n")?;
     fs::write(dot_git.join("refs/heads/cyc-a"), "ref: refs/heads/cyc-b\n")?;
     fs::write(dot_git.join("refs/heads/cyc-b"), "ref: refs/heads/cyc-a\n")?;
