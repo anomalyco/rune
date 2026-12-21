@@ -22,6 +22,17 @@ pub(super) fn pick(
     hardware_only: bool,
     app_choice: Option<Option<usize>>,
 ) -> Result<Option<(Pick, usize)>, PickError> {
+    pick_inner(instance, surface, presented, hardware_only, app_choice, None)
+}
+
+fn pick_inner(
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
+    presented: bool,
+    hardware_only: bool,
+    app_choice: Option<Option<usize>>,
+    skip_luid: Option<(u32, i32)>,
+) -> Result<Option<(Pick, usize)>, PickError> {
     let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
     let selector_wants_pick = match app_choice {
         Some(Some(_)) => true,
@@ -127,15 +138,13 @@ pub(super) fn pick(
         .iter()
         .filter_map(|(a, d)| (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0).then_some((a, d)))
         .collect();
-    let (adapter, reason) = select_dxgi_candidate(
+    let (adapter, reason) = select_dxgi_candidate_excluding(
         primary,
         hardware.iter().map(|(a, d)| (luid_key(d), a.clone())),
         software_entries.iter().map(|(a, d)| (luid_key(d), (*a).clone())),
         hardware_only,
-        |raw_adapter| {
-            let adapter = instance.expose_dxgi_adapter(raw_adapter)?;
-            surface.is_none_or(|s| adapter.is_surface_supported(s)).then_some(adapter)
-        },
+        skip_luid,
+        |raw_adapter| probe_dxgi_adapter(instance, surface, raw_adapter),
     )
     .map_err(|err| match err {
         PickError::NoHardwareAdapter(_) if count == 0 => software_entries
@@ -147,10 +156,70 @@ pub(super) fn pick(
     Ok(Some((Pick { adapter, reason, compositor: None }, count)))
 }
 
-/// Evaluates an app adapter selector against zero-device enumerated DXGI adapters and, when the
-/// selector returns `None`, an out-of-bounds/unusable index, or a software/deferred adapter under
-/// `hardware_only`, delegates straight back to [`pick`] with `app_choice = Some(None)` so fallback
-/// selection never enters `request_adapter`'s `request_warp_adapter()` `D3D12CreateDevice` path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeErr {
+    /// Expected exclusion (Resource Binding Tier < 2 or unsupported surface); does not turn
+    /// `NoHardwareAdapter` into `Unavailable` under `hardware_only`.
+    Skipped,
+    /// Genuine non-Tier-1 probe failure (e.g. `E_OUTOFMEMORY`, `DXGI_ERROR_DEVICE_REMOVED`,
+    /// or driver `HResult`).
+    Error(String),
+}
+
+fn probe_err_from_dx12(err: crate::dx12::Dx12Error) -> ProbeErr {
+    match err {
+        crate::dx12::Dx12Error::UnsupportedResourceBindingTier { .. } => ProbeErr::Skipped,
+        other => ProbeErr::Error(other.to_string()),
+    }
+}
+
+fn probe_dxgi_adapter(
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
+    raw_adapter: IDXGIAdapter1,
+) -> Result<crate::Adapter, ProbeErr> {
+    let adapter = instance.try_expose_dxgi_adapter(raw_adapter).map_err(probe_err_from_dx12)?;
+    if surface.is_some_and(|s| !adapter.is_surface_supported(s)) {
+        return Err(ProbeErr::Skipped);
+    }
+    Ok(adapter)
+}
+
+fn resolve_selected_dxgi<A>(
+    selected: Option<A>,
+    hardware_only: bool,
+    qualify: impl FnOnce(&A) -> Result<(), ProbeErr>,
+    fallback: impl FnOnce() -> Result<Option<(A, Reason, usize)>, PickError>,
+) -> Result<Option<(A, Reason, Option<usize>)>, PickError> {
+    let mut selected_err = None;
+    if let Some(adapter) = selected {
+        match qualify(&adapter) {
+            Ok(()) => return Ok(Some((adapter, Reason::AppAdapter, None))),
+            Err(ProbeErr::Skipped) => {}
+            Err(ProbeErr::Error(msg)) => selected_err = Some(msg),
+        }
+    }
+    match fallback() {
+        Ok(Some((adapter, reason, n))) => Ok(Some((adapter, reason, Some(n)))),
+        Ok(None) => match selected_err {
+            Some(msg) => Err(PickError::Unavailable(msg)),
+            None => Ok(None),
+        },
+        Err(PickError::NoHardwareAdapter(msg)) if hardware_only => match selected_err {
+            Some(err) => Err(PickError::Unavailable(err)),
+            None => Err(PickError::NoHardwareAdapter(msg)),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+/// Evaluates an app adapter selector against zero-device enumerated DXGI adapters. A chosen
+/// adapter (including hardware and, when `!hardware_only`, software) is qualified via
+/// `qualify_tier2()` (stashing its precreated device on success to avoid a duplicate device). If
+/// the selector returns `None`, an out-of-bounds/unusable index, a software/deferred adapter under
+/// `hardware_only`, or an adapter that fails qualification, falls back straight to `pick_inner`
+/// with `app_choice = Some(None)` (skipping any already-probed selected LUID) so WARP is never
+/// touched via `request_adapter` under `hardware_only`, while preserving any non-Tier-1 probe error.
 pub(super) fn pick_with_selector(
     instance: &crate::Instance,
     surface: Option<&crate::Surface<'_>>,
@@ -177,25 +246,31 @@ pub(super) fn pick_with_selector(
         super::AppSelector::Preselected(index) => super::by_selected_index(*index, compositor, &infos),
         super::AppSelector::None => None,
     };
-    if let Some(index) = chosen
-        && (!hardware_only || !super::is_auto_deferred_info(&infos[index].0))
-    {
-        return Ok(Some((
-            Pick { adapter: adapters.swap_remove(index), reason: Reason::AppAdapter, compositor: compositor.map(str::to_owned) },
-            count,
-        )));
-    }
-    let Some((picked, n)) = pick(instance, surface, presented, hardware_only, Some(None))? else {
+    let selected = chosen
+        .filter(|&index| !hardware_only || !super::is_auto_deferred_info(&infos[index].0))
+        .map(|index| adapters.swap_remove(index));
+    let selected_luid = selected.as_ref().map(|a| {
+        let l = a.luid();
+        (l.LowPart, l.HighPart)
+    });
+    let resolved = resolve_selected_dxgi(
+        selected,
+        hardware_only,
+        |adapter| adapter.qualify_tier2().map_err(probe_err_from_dx12),
+        || Ok(pick_inner(instance, surface, presented, hardware_only, Some(None), selected_luid)?.map(|(p, n)| (p.adapter, p.reason, n))),
+    )?;
+    let Some((adapter, reason, fallback_count)) = resolved else {
         return Ok(None);
     };
-    if hardware_only && picked.reason != Reason::EnvName {
-        let info = picked.adapter.get_info();
+    if hardware_only && reason != Reason::EnvName {
+        let info = adapter.get_info();
         if super::is_software_info(&info) {
             let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
             return Err(PickError::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
         }
     }
-    Ok(Some((picked, Some(n))))
+    let pick_compositor = if reason == Reason::AppAdapter { compositor.map(str::to_owned) } else { None };
+    Ok(Some((Pick { adapter, reason, compositor: pick_compositor }, fallback_count.or(count))))
 }
 
 fn luid_key(desc: &DXGI_ADAPTER_DESC1) -> (u32, i32) {
@@ -230,17 +305,33 @@ fn select_dxgi_by_name<C, A>(
 /// `software` (WARP) candidates with `Reason::LowPower`; when `hardware_only` is `true`,
 /// `software` is never iterated or probed. Stops immediately on the first accepted candidate so
 /// later sleeping GPUs are never probed.
+#[cfg(test)]
 fn select_dxgi_candidate<K, C, A>(
     primary: impl IntoIterator<Item = (K, C, Reason)>,
     hardware: impl IntoIterator<Item = (K, C)>,
     software: impl IntoIterator<Item = (K, C)>,
     hardware_only: bool,
-    mut try_expose: impl FnMut(C) -> Option<A>,
+    mut try_expose: impl FnMut(C) -> Result<A, ProbeErr>,
 ) -> Result<(A, Reason), PickError>
 where
     K: Copy + Eq,
 {
-    let mut tried: Vec<K> = Vec::new();
+    select_dxgi_candidate_excluding(primary, hardware, software, hardware_only, None, &mut try_expose)
+}
+
+fn select_dxgi_candidate_excluding<K, C, A>(
+    primary: impl IntoIterator<Item = (K, C, Reason)>,
+    hardware: impl IntoIterator<Item = (K, C)>,
+    software: impl IntoIterator<Item = (K, C)>,
+    hardware_only: bool,
+    skip: Option<K>,
+    mut try_expose: impl FnMut(C) -> Result<A, ProbeErr>,
+) -> Result<(A, Reason), PickError>
+where
+    K: Copy + Eq,
+{
+    let mut tried: Vec<K> = skip.into_iter().collect();
+    let mut first_probe_err: Option<String> = None;
     for (key, candidate, reason) in primary
         .into_iter()
         .chain(hardware.into_iter().map(|(k, c)| (k, c, Reason::LowPower)))
@@ -249,12 +340,21 @@ where
             continue;
         }
         tried.push(key);
-        if let Some(adapter) = try_expose(candidate) {
-            return Ok((adapter, reason));
+        match try_expose(candidate) {
+            Ok(adapter) => return Ok((adapter, reason)),
+            Err(ProbeErr::Skipped) => {}
+            Err(ProbeErr::Error(msg)) => {
+                if first_probe_err.is_none() {
+                    first_probe_err = Some(msg);
+                }
+            }
         }
     }
     let tried_hardware = !tried.is_empty();
     if hardware_only {
+        if let Some(err) = first_probe_err {
+            return Err(PickError::Unavailable(err));
+        }
         let msg = if tried_hardware {
             "no qualifying hardware DX12 adapter available (Resource Binding Tier 2+ required)"
         } else {
@@ -267,9 +367,12 @@ where
             continue;
         }
         tried.push(key);
-        if let Some(adapter) = try_expose(candidate) {
+        if let Ok(adapter) = try_expose(candidate) {
             return Ok((adapter, Reason::LowPower));
         }
+    }
+    if let Some(err) = first_probe_err {
+        return Err(PickError::Unavailable(err));
     }
     let msg = if tried_hardware {
         "no usable DX12 adapter available (hardware failed Resource Binding Tier 2+ check or surface support, and no software adapter qualified)"
@@ -335,7 +438,7 @@ pub(super) fn pick_software(
 
 #[cfg(test)]
 mod tests {
-    use super::{PickError, Reason, select_dxgi_by_name, select_dxgi_candidate};
+    use super::{PickError, ProbeErr, Reason, select_dxgi_by_name, select_dxgi_candidate};
 
     #[test]
     fn primary_tier2_stops_without_probing_secondary_hardware_or_software() {
@@ -347,7 +450,7 @@ mod tests {
             false,
             |name| {
                 probed.push(name);
-                Some(name)
+                Ok(name)
             },
         );
         assert_eq!(picked, Ok(("igpu", Reason::Display)));
@@ -364,7 +467,7 @@ mod tests {
             false,
             |name| {
                 probed.push(name);
-                (name != "tier1-igpu").then_some(name)
+                if name != "tier1-igpu" { Ok(name) } else { Err(ProbeErr::Skipped) }
             },
         );
         assert_eq!(picked, Ok(("tier2-dgpu", Reason::LowPower)));
@@ -384,7 +487,7 @@ mod tests {
             true,
             |name| {
                 probed.push(name);
-                (name == "tier2-gpu").then_some(name)
+                if name == "tier2-gpu" { Ok(name) } else { Err(ProbeErr::Skipped) }
             },
         );
         assert_eq!(picked, Ok(("tier2-gpu", Reason::EnvPower)));
@@ -404,7 +507,7 @@ mod tests {
             true,
             |name| {
                 probed.push(name);
-                None
+                Err(ProbeErr::Skipped)
             },
         );
         assert!(matches!(err, Err(PickError::NoHardwareAdapter(_))), "got {err:?}");
@@ -421,7 +524,7 @@ mod tests {
             true,
             |name| {
                 empty_probed.push(name);
-                None
+                Err(ProbeErr::Skipped)
             },
         );
         assert!(matches!(empty_err, Err(PickError::NoHardwareAdapter(_))), "got {empty_err:?}");
@@ -438,7 +541,7 @@ mod tests {
             false,
             |name| {
                 probed.push(name);
-                (name == "warp").then_some(name)
+                if name == "warp" { Ok(name) } else { Err(ProbeErr::Skipped) }
             },
         );
         assert_eq!(picked, Ok(("warp", Reason::LowPower)));
@@ -452,7 +555,7 @@ mod tests {
             false,
             |name| {
                 unavail_probed.push(name);
-                Option::<&str>::None
+                Err::<&str, _>(ProbeErr::Skipped)
             },
         );
         assert!(matches!(unavail, Err(PickError::Unavailable(_))), "got {unavail:?}");
@@ -463,7 +566,7 @@ mod tests {
             [(1, "tier1-a")],
             std::iter::empty::<(u32, &str)>(),
             false,
-            |_| Option::<&str>::None,
+            |_| Err::<&str, _>(ProbeErr::Skipped),
         );
         assert!(matches!(no_sw, Err(PickError::Unavailable(_))), "got {no_sw:?}");
     }
@@ -509,5 +612,110 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(missing, PickError::Unavailable(ref m) if m.contains("WGPU_ADAPTER_NAME=")));
+    }
+
+    #[test]
+    fn hardware_only_preserves_non_tier1_probe_errors_and_still_prefers_working_sibling() {
+        use super::probe_err_from_dx12;
+        use crate::dx12::Dx12Error;
+
+        assert_eq!(
+            probe_err_from_dx12(Dx12Error::UnsupportedResourceBindingTier { adapter: "GTX 750 Ti".into(), tier: 1 }),
+            ProbeErr::Skipped,
+        );
+        assert!(matches!(probe_err_from_dx12(Dx12Error::OutOfMemory("oom".into())), ProbeErr::Error(m) if m.contains("oom")));
+        assert!(matches!(probe_err_from_dx12(Dx12Error::DeviceLost("removed".into())), ProbeErr::Error(m) if m.contains("removed")));
+
+        // Single GPU failing with a genuine non-Tier-1 error returns Unavailable (never NoHardwareAdapter)
+        // and never probes WARP under hardware_only.
+        let panic_software = std::iter::from_fn(|| -> Option<(u32, &str)> {
+            panic!("WARP must never be probed when hardware_only is true")
+        });
+        let err: Result<(&str, Reason), PickError> = select_dxgi_candidate(
+            [(1u32, "oom-gpu", Reason::Display)],
+            [(1, "oom-gpu")],
+            panic_software,
+            true,
+            |_| Err(ProbeErr::Error("E_OUTOFMEMORY".into())),
+        );
+        assert_eq!(err, Err(PickError::Unavailable("E_OUTOFMEMORY".into())));
+
+        // Genuine error on GPU 1 still scans GPU 2 and succeeds when GPU 2 qualifies.
+        let picked = select_dxgi_candidate(
+            [(1u32, "oom-gpu", Reason::Display)],
+            [(1, "oom-gpu"), (2, "healthy-gpu")],
+            [(3, "warp")],
+            true,
+            |name| if name == "oom-gpu" { Err(ProbeErr::Error("E_OUTOFMEMORY".into())) } else { Ok(name) },
+        );
+        assert_eq!(picked, Ok(("healthy-gpu", Reason::LowPower)));
+
+        // Non-Tier-1 error under hardware_only == false still allows WARP fallback.
+        let warp_pick = select_dxgi_candidate(
+            [(1u32, "oom-gpu", Reason::Display)],
+            [(1, "oom-gpu")],
+            [(2, "warp")],
+            false,
+            |name| if name == "warp" { Ok(name) } else { Err(ProbeErr::Error("E_OUTOFMEMORY".into())) },
+        );
+        assert_eq!(warp_pick, Ok(("warp", Reason::LowPower)));
+    }
+
+    #[test]
+    fn selected_tier1_hardware_defers_without_warp_and_preserves_probe_errors() {
+        use super::{resolve_selected_dxgi, select_dxgi_candidate_excluding};
+
+        // 1. Selected Tier-1 adapter under hardware_only falls through to fallback (skipping its LUID),
+        //    never touches WARP, and returns NoHardwareAdapter (not Unavailable).
+        let mut probed = Vec::new();
+        let err = resolve_selected_dxgi(
+            Some((1u32, "gtx-750-ti")),
+            true,
+            |_| Err(ProbeErr::Skipped),
+            || {
+                let panic_sw = std::iter::from_fn(|| -> Option<(u32, (u32, &str))> {
+                    panic!("WARP must never be probed when hardware_only is true")
+                });
+                select_dxgi_candidate_excluding(
+                    [(1u32, (1, "gtx-750-ti"), Reason::Display)],
+                    [(1, (1, "gtx-750-ti"))],
+                    panic_sw,
+                    true,
+                    Some(1u32),
+                    |cand| { probed.push(cand.1); Err(ProbeErr::Skipped) },
+                )
+                .map(|(a, r)| Some((a, r, 1)))
+            },
+        );
+        assert!(matches!(err, Err(PickError::NoHardwareAdapter(_))), "got {err:?}");
+        assert!(probed.is_empty(), "already-rejected selected Tier-1 GPU must not be reprobed");
+
+        // 2. Selected Tier-1 adapter with a Tier-2 sibling selects the sibling.
+        let sibling = resolve_selected_dxgi(
+            Some("gtx-750-ti"),
+            true,
+            |_| Err(ProbeErr::Skipped),
+            || Ok(Some(("rtx-4090", Reason::LowPower, 2))),
+        );
+        assert_eq!(sibling, Ok(Some(("rtx-4090", Reason::LowPower, Some(2)))));
+
+        // 3. Selected adapter failing with a genuine non-Tier-1 probe error preserves Unavailable
+        //    even when fallback returns NoHardwareAdapter under hardware_only.
+        let probe_err = resolve_selected_dxgi(
+            Some("broken-gpu"),
+            true,
+            |_| Err(ProbeErr::Error("DXGI_ERROR_DEVICE_REMOVED".into())),
+            || Err(PickError::NoHardwareAdapter("none".into())),
+        );
+        assert_eq!(probe_err, Err(PickError::Unavailable("DXGI_ERROR_DEVICE_REMOVED".into())));
+
+        // 4. Qualified Tier-2 selection returns Reason::AppAdapter without invoking fallback.
+        let ok = resolve_selected_dxgi(
+            Some("rtx-4090"),
+            true,
+            |_| Ok(()),
+            || panic!("fallback must not run when selected adapter qualifies"),
+        );
+        assert_eq!(ok, Ok(Some(("rtx-4090", Reason::AppAdapter, None))));
     }
 }
