@@ -20,6 +20,17 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
+#[inline]
+fn find_old_node(old_nodes: &[Node], hint: usize, id: NodeId, old_finder: &mut paint_tracks::Finder) -> Option<usize> {
+    if old_nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
+    old_finder.find(old_nodes, id)
+}
+
+#[inline]
+fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
+    if built_ids.get(hint) == Some(&id) { Some(hint) } else { built_ids.iter().position(|&built| built == id) }
+}
+
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
 /// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
 /// between row `j` and the header.
@@ -60,7 +71,7 @@ impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
-    #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32) -> Option<(f32, String)> {
+    #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32, old_finder: &mut paint_tracks::Finder) -> Option<(f32, String)> {
         let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
         let stuck_matches_built = !self.tree.built
             && !self.scroll.stuck.is_empty()
@@ -101,10 +112,13 @@ impl RuntimeCore {
         }
         let header_id = nodes[header].id;
         let was = if stuck_matches_nodes {
-            self.tree.nodes.iter().position(|n| n.id == header_id)
-                .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?
+            find_old_node(&self.tree.nodes, header, header_id, old_finder).or_else(|| {
+                (self.tree.built_ids.len() == self.scroll.stuck.len())
+                    .then(|| find_built_id(&self.tree.built_ids, header, header_id))
+                    .flatten()
+            })?
         } else {
-            self.tree.built_ids.iter().position(|&id| id == header_id)?
+            find_built_id(&self.tree.built_ids, header, header_id)?
         };
         let s = self.scroll.stuck[was][1]; (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))
     }
@@ -357,11 +371,11 @@ impl RuntimeCore {
     /// from its bottom with the end (or, short of it, the row below) held and its contents still,
     /// rather than pushing the end down and then snapping its header up as it lands. When opening
     /// from rest (`!giving && !lifted`), an explicit `Tx::keep_on_screen` holding the fold's header
-    /// or any row at or above it unpins the viewport instead of letting go. `spare` is the empty
-    /// room remaining below the viewport's presented content; returns how much of `spare` this
-    /// fold consumes.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
+    /// or any row at or above it unpins the viewport instead of letting go. `ride` is
+    /// `(giving, lifted, spare)`, where `spare` is the empty room remaining below the viewport's
+    /// presented content; returns how much of `spare` this fold consumes.
+    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, j: usize, ride: (bool, bool, f32), old_finder: &mut paint_tracks::Finder) -> f32 {
+        let (giving, lifted, spare) = ride;
         let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
@@ -390,27 +404,32 @@ impl RuntimeCore {
         }
         let tree = &self.tree;
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| find_node_at_path_indexed(tree, nodes, path) });
-        if !pinned && self.paint.drawn.len() == self.tree.nodes.len()
+        let drawn_matches = self.paint.drawn.len() == self.tree.nodes.len();
+        let mut cached_view: Option<Option<usize>> = None;
+        if !pinned && drawn_matches
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
-            && let Some(i) = self.tree.nodes.iter().position(|n| n.id == below.id)
-            && let Some(v) = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)
+            && let Some(i) = find_old_node(&self.tree.nodes, end, below.id, old_finder)
         {
-            let was = sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v);
-            self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
-                path: below.path.clone(),
-                viewport: viewport.clone(),
-                was,
-                virtual_row: None,
-                hold: None,
-                fallbacks: Vec::new(),
-                explicit: false,
-            })));
+            let view = find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder);
+            cached_view = Some(view);
+            if let Some(v) = view {
+                let was = sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v);
+                self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
+                    path: below.path.clone(),
+                    viewport: viewport.clone(),
+                    was,
+                    virtual_row: None,
+                    hold: None,
+                    fallbacks: Vec::new(),
+                    explicit: false,
+                })));
+            }
         }
         // How far below the viewport's top the fold's top (or its leading sticky top header)
         // showed: its header rises that far.
-        let raw_row_y = (self.paint.drawn.len() == self.tree.nodes.len()).then(|| {
-            let row = self.tree.nodes.iter().position(|n| n.id == nodes[j].id)?;
-            let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
+        let raw_row_y = drawn_matches.then(|| {
+            let row = find_old_node(&self.tree.nodes, j, nodes[j].id, old_finder)?;
+            let view = cached_view.unwrap_or_else(|| find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder))?;
             let scale = self.paint.drawn_scale_at(view);
             if scale <= 1e-4 { return None; }
             let dr = self.spatial_offset_xywh(row, self.paint.drawn[row]);
@@ -472,5 +491,54 @@ impl RuntimeCore {
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
             if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_node(id: u64) -> Node {
+        Node {
+            id: NodeId(id),
+            path: types::NodePath::from("n"),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: crate::el::Visual::default(),
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(None),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            geom_flags: types::NodeGeomFlags::ZERO,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    #[test]
+    fn find_old_node_checks_hint_and_reuses_finder_out_of_order() {
+        let nodes: Vec<Node> = (10..22).map(bare_node).collect();
+        let mut finder = paint_tracks::Finder::default();
+        assert_eq!(find_old_node(&nodes, 7, NodeId(17), &mut finder), Some(7));
+        assert_eq!(finder.map_builds(), 0);
+        assert_eq!(find_old_node(&nodes, 0, NodeId(20), &mut finder), Some(10));
+        assert_eq!(finder.map_builds(), 1);
+        assert_eq!(find_old_node(&nodes, 11, NodeId(11), &mut finder), Some(1));
+        assert_eq!(find_old_node(&nodes, 99, NodeId(999), &mut finder), None);
+        assert_eq!(finder.map_builds(), 1);
+    }
+
+    #[test]
+    fn find_built_id_checks_hint_then_first_wins() {
+        let ids = [NodeId(1), NodeId(2), NodeId(3), NodeId(2)];
+        assert_eq!(find_built_id(&ids, 2, NodeId(3)), Some(2));
+        assert_eq!(find_built_id(&ids, 0, NodeId(2)), Some(1));
+        assert_eq!(find_built_id(&ids, 99, NodeId(3)), Some(2));
+        assert_eq!(find_built_id(&ids, 0, NodeId(99)), None);
     }
 }
