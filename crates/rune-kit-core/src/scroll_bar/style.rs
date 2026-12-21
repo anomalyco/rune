@@ -392,13 +392,14 @@ impl ScrollBarStyle {
         Self::pill(thumb, thumb_hover, MENU_SCROLL_TRACK)
     }
 
-    /// Floating overlay pill for wide Markdown tables: a 4 point `thumb` pill on an 8 point strip
+    /// Floating overlay pill for wide Markdown tables (and, through
+    /// [`MarkdownStyle::code_scroll_bar`](crate::MarkdownStyle::code_scroll_bar), code blocks): a 4 point `thumb` pill on an 8 point strip
     /// (2 points in from the edge, 4 points in from the ends, 24 long at least), hidden at rest
     /// and eased in over 200 ms while the pointer is over the table or the viewport scrolls (held
     /// 800 ms after), turning `thumb_hover` under the pointer or held, without capturing presses
     /// outside the thumb.
     #[cfg(feature = "markdown")]
-    pub(crate) fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
+    pub fn table_overlay(thumb: Color, thumb_hover: Color) -> Self {
         Self::pill(
             thumb,
             thumb_hover,
