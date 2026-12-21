@@ -261,15 +261,12 @@ fn composite_or_spawn_pattern<'a>(
             let data = pm.data_mut();
             for y in y0..y1 {
                 let row = (y as usize) * w_usize;
-                for x in x0..x1 {
-                    let cov = mask[row + x as usize];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let sp = scale_premul(sampler.sample(x, y), cov);
-                    let idx = (row + x as usize) * 4;
-                    src_over_pixel(&mut data[idx..idx + 4], sp);
-                }
+                sampler.composite_row(
+                    y,
+                    x0,
+                    &mask[row + x0_u..row + x1_u],
+                    &mut data[(row + x0_u) * 4..(row + x1_u) * 4],
+                );
             }
             Ok(None)
         }
