@@ -677,6 +677,8 @@ impl Host {
     #[doc(hidden)] pub fn land_frame(&mut self) {
         let moving = FrameMove::take_moving(&mut self.frame_move);
         #[cfg(target_os = "macos")]
+        let did_land = moving.is_some();
+        #[cfg(target_os = "macos")]
         let landed = if let Some(w) = &mut self.win {
             w.present_with_transaction(false);
             w.set_live_resize(false);
@@ -698,6 +700,9 @@ impl Host {
                 self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame, superseded: false });
             }
             self.sync_origin();
+            if did_land {
+                self.sync_surface_size();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
