@@ -115,6 +115,23 @@ fn collect_new_inputs(
     out
 }
 
+/// Returns `true` when `old_nodes` and `nodes` share `parent()` at every slot, skipping
+/// interior slots of in-place `same_path` spans (matching `apply::finalize::is_same_id_topo`).
+#[inline]
+fn is_same_parent_topo(old_nodes: &[Node], nodes: &[Node], reused: &[crate::runtime::commit::memo_reuse::ReusedSpan]) -> bool {
+    let n = nodes.len();
+    if old_nodes.len() != n { return false; }
+    let mut cur = 0usize;
+    for s in reused {
+        if !s.same_path || s.len == 0 || s.new_start != s.old_start || s.new_start < cur || s.new_start.checked_add(s.len).is_none_or(|e| e > n) { continue; }
+        if (cur..=s.new_start).any(|i| old_nodes[i].parent() != nodes[i].parent()) { return false; }
+        cur = s.new_start + s.len;
+    }
+    let same = (cur..n).all(|i| old_nodes[i].parent() == nodes[i].parent());
+    #[cfg(debug_assertions)] if same { debug_assert!(old_nodes.iter().zip(nodes).all(|(o, n)| o.parent() == n.parent()), "is_same_parent_topo mismatch"); }
+    same
+}
+
 impl RuntimeCore {
     #[doc(hidden)] pub fn refresh_modal_index(&mut self) {
         let nodes_gen = self.tree.nodes_gen();
@@ -336,49 +353,75 @@ impl RuntimeCore {
         }
         let old_link = self.edit.link_focus();
         let moved = old_path.as_deref() != next.as_deref();
-        let was_built = std::mem::replace(&mut self.tree.built, false);
-        // `modal_scope` indexes the prior commit's `self.tree.nodes`; detach it while `nodes`
-        // is temporarily swapped in so focus/keymap callbacks never read stale modal indices.
-        let before_swap_gen = self.tree.nodes_gen();
-        let saved_modal_scope = self.kbd.modal_scope.take();
-        let saved_topo = self.tree.take_topo_for_swap();
-        std::mem::swap(&mut self.tree.nodes, nodes);
-        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
-        std::mem::swap(&mut self.tree.root_origins, new_origins);
-        self.nodes_replaced();
-        let swapped_len = self.tree.nodes.len();
-        self.tree.sync_topo_with_present(swapped_len);
-        let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
-        if let Some(link) = target_link {
-            match link {
-                Some(k) => self.edit.set_link_focus(k),
-                None => self.edit.blur_links(),
-            }
-        } else if let Some(i) = self.focused_index()
-            && self.tree.node(i).input.is_none()
-            && !self.edit.link_focused(self.tree.node(i))
+        let mut changed = false;
+        if old_path.is_none() && next.is_none() && target_link.is_none() && keep_entry
+            && new_inputs.is_empty() && self.kbd.synced_inputs.is_empty() && self.commit.virtual_inputs.is_empty()
+            && !self.edit.text_drag.is_engaged() && self.edit.link_focus().is_none() && self.edit.link_focus_reported().is_none()
+            && !self.kbd.armed_space.is_held() && self.kbd.focus.path().is_none()
+            && self.kbd.focus.keyboard() == keyboard && !self.kbd.focus.shown()
+            && self.kbd.native_view_focus.owner() == crate::native_view::focus::KeyboardOwner::Rune
         {
-            self.edit.enter_links(self.tree.node(i), false);
-        }
-        let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
-        let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
-        let link_cb = self.notify_link_focus_change(app, Some((nodes, new_overrides, new_origins)));
-        std::mem::swap(&mut self.tree.nodes, nodes);
-        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
-        std::mem::swap(&mut self.tree.root_origins, new_origins);
-        self.tree.restore_topo_after_swap(saved_topo);
-        self.kbd.modal_scope = saved_modal_scope;
-        self.tree.built = was_built;
-        self.nodes_replaced();
-        let after_swap_gen = self.tree.nodes_gen();
-        self.tree.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
-        self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
-        crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_swap_gen, after_swap_gen);
-        if summary_ready {
-            self.commit.advance_summary_gen(after_swap_gen, true);
-        }
-        if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
-            changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
+            self.edit.on_input_focus_change(None); self.edit.pending_period_space = None;
+            self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1);
+            self.kbd.native_view_focus.reconcile(None, false, true); self.sync_side_focus(app);
+        } else {
+            let was_built = std::mem::replace(&mut self.tree.built, false);
+            // Detach `modal_scope` (prior commit's indices) and reuse `topo` / `kbd.swap_topo` across the swap.
+            let before_swap_gen = self.tree.nodes_gen();
+            let saved_modal_scope = self.kbd.modal_scope.take();
+            let identity_topo = self.tree.topo_is_synced() && self.tree.nodes.len() == nodes.len()
+                && self.tree.present_len == nodes.len() && old_present_len == nodes.len()
+                && is_same_parent_topo(&self.tree.nodes, nodes, reused);
+            let saved_topo = (!identity_topo).then(|| {
+                let saved = self.tree.take_topo_for_swap(); std::mem::swap(&mut self.tree.topo, &mut self.kbd.swap_topo); saved
+            });
+            std::mem::swap(&mut self.tree.nodes, nodes);
+            std::mem::swap(&mut self.tree.local_overrides, new_overrides);
+            std::mem::swap(&mut self.tree.root_origins, new_origins);
+            self.nodes_replaced();
+            let swap_in_gen = self.tree.nodes_gen();
+            if identity_topo {
+                self.tree.on_identity_nodes_gen(before_swap_gen, swap_in_gen);
+            } else {
+                #[cfg(any(test, feature = "test-helpers"))] FOCUS_SWAP_TOPO_REBUILDS.with(|c| c.set(c.get() + 1));
+                let swapped_len = self.tree.nodes.len(); self.tree.sync_topo_with_present(swapped_len);
+            }
+            changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
+            if let Some(link) = target_link {
+                match link {
+                    Some(k) => self.edit.set_link_focus(k),
+                    None => self.edit.blur_links(),
+                }
+            } else if let Some(i) = self.focused_index()
+                && self.tree.node(i).input.is_none()
+                && !self.edit.link_focused(self.tree.node(i))
+            {
+                self.edit.enter_links(self.tree.node(i), false);
+            }
+            let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
+            let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
+            let link_cb = self.notify_link_focus_change(app, Some((nodes, new_overrides, new_origins)));
+            std::mem::swap(&mut self.tree.nodes, nodes);
+            std::mem::swap(&mut self.tree.local_overrides, new_overrides);
+            std::mem::swap(&mut self.tree.root_origins, new_origins);
+            if let Some(saved_topo) = saved_topo {
+                std::mem::swap(&mut self.tree.topo, &mut self.kbd.swap_topo);
+                self.kbd.swap_topo.clear();
+                self.tree.restore_topo_after_swap(saved_topo);
+            }
+            self.kbd.modal_scope = saved_modal_scope;
+            self.tree.built = was_built;
+            self.nodes_replaced();
+            let after_swap_gen = self.tree.nodes_gen();
+            self.tree.on_identity_nodes_gen(if identity_topo { swap_in_gen } else { before_swap_gen }, after_swap_gen);
+            self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
+            crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_swap_gen, after_swap_gen);
+            if summary_ready {
+                self.commit.advance_summary_gen(after_swap_gen, true);
+            }
+            if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
+                changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
+            }
         }
         if changed { self.kbd.focus_cb_dirty = true; }
         if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
@@ -745,4 +788,10 @@ impl focus_machine::KeyboardState {
                 && !virtual_inputs.values().any(|i| i.edit.matches_history(w))
         });
     }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+rune_core::tls::thread_local! { static FOCUS_SWAP_TOPO_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn count_focus_swap_topo_rebuilds<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    FOCUS_SWAP_TOPO_REBUILDS.with(|c| c.set(0)); (f(), FOCUS_SWAP_TOPO_REBUILDS.with(std::cell::Cell::get))
 }

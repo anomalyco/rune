@@ -266,6 +266,7 @@ impl RuntimeCore {
         self.tree.local_overrides = HashMap::default();
         shrink_vec(&mut self.tree.root_origins, 64);
         shrink_vec(&mut self.tree.topo, 64);
+        self.kbd.swap_topo = Vec::new();
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         let before_gen = self.tree.nodes_gen();
@@ -320,6 +321,11 @@ impl RuntimeCore {
         self.hit.rest();
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
+        }
+        if idle_rest {
+            self.kbd.swap_topo = Vec::new();
+        } else {
+            shrink_clear(&mut self.kbd.swap_topo, 64);
         }
         self.scroll.rest(idle_rest);
         if idle_rest {

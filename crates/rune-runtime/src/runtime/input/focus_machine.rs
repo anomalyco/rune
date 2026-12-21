@@ -613,6 +613,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
+    /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
+    #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
 }
 
 impl KeyboardState {
@@ -662,6 +664,7 @@ impl KeyboardState {
             synced_inputs: rune_core::fx::FxHashMap::default(),
             synced_inputs_gen: 0,
             modal_scope: None,
+            swap_topo: Vec::new(),
         }
     }
 
