@@ -28,6 +28,13 @@ pub(crate) use crate::header::exr_probe::dimensions_with_limits;
 ))]
 use crate::header::exr_probe::{invalid, over_budget};
 
+/// Stack batch size (in pixels) flushed into the RGBA8 output buffer per `extend_from_slice`.
+#[cfg(any(
+    all(test, feature = "png"),
+    all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))
+))]
+const PIXEL_BATCH: usize = 64;
+
 /// Converts a linear alpha sample to an 8-bit straight alpha byte, mapping non-finite values
 /// (`NaN`, `±Inf`) safely to `0`.
 #[cfg(any(
@@ -61,13 +68,14 @@ pub(crate) fn linear_rgb32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result<
         .ok_or_else(over_budget)?;
     let mut out = Vec::new();
     out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
-    for px in raw.as_chunks::<3>().0 {
-        out.extend_from_slice(&[
-            crate::mips::srgb_encode_linear(px[0]),
-            crate::mips::srgb_encode_linear(px[1]),
-            crate::mips::srgb_encode_linear(px[2]),
-            255,
-        ]);
+    let srgb = crate::mips::srgb_table();
+    let encode = |v: f32| if v.is_finite() { srgb.encode_linear_clamped(v) } else { 0 };
+    let mut tile = [0u8; PIXEL_BATCH * 4];
+    for batch in raw.as_chunks::<3>().0.chunks(PIXEL_BATCH) {
+        for (px, dst) in batch.iter().zip(tile.as_chunks_mut::<4>().0) {
+            *dst = [encode(px[0]), encode(px[1]), encode(px[2]), 255];
+        }
+        out.extend_from_slice(&tile[..batch.len() * 4]);
     }
     Ok(out)
 }
@@ -87,13 +95,14 @@ pub(crate) fn linear_rgba32f_to_srgb_rgba(w: u32, h: u32, raw: &[f32]) -> Result
     }
     let mut out = Vec::new();
     out.try_reserve_exact(raw.len()).map_err(|_| over_budget())?;
-    for px in raw.as_chunks::<4>().0 {
-        out.extend_from_slice(&[
-            crate::mips::srgb_encode_linear(px[0]),
-            crate::mips::srgb_encode_linear(px[1]),
-            crate::mips::srgb_encode_linear(px[2]),
-            alpha_f32_to_u8(px[3]),
-        ]);
+    let srgb = crate::mips::srgb_table();
+    let encode = |v: f32| if v.is_finite() { srgb.encode_linear_clamped(v) } else { 0 };
+    let mut tile = [0u8; PIXEL_BATCH * 4];
+    for batch in raw.as_chunks::<4>().0.chunks(PIXEL_BATCH) {
+        for (px, dst) in batch.iter().zip(tile.as_chunks_mut::<4>().0) {
+            *dst = [encode(px[0]), encode(px[1]), encode(px[2]), alpha_f32_to_u8(px[3])];
+        }
+        out.extend_from_slice(&tile[..batch.len() * 4]);
     }
     Ok(out)
 }
@@ -118,11 +127,11 @@ pub(crate) fn downsample_linear_rgb32f_to_srgb_rgba(
     }
     let mut ds = crate::scaled::RowDownsampler::new(w, h, tw, th, true)?;
     let mut row_buf = vec![0u8; row_floats];
+    let srgb = crate::mips::srgb_table();
+    let encode = |v: f32| if v.is_finite() { srgb.encode_linear_clamped(v) } else { 0 };
     for row in raw.chunks_exact(row_floats) {
-        for (src, dst) in row.as_chunks::<3>().0.iter().zip(row_buf.as_chunks_mut::<3>().0.iter_mut()) {
-            dst[0] = crate::mips::srgb_encode_linear(src[0]);
-            dst[1] = crate::mips::srgb_encode_linear(src[1]);
-            dst[2] = crate::mips::srgb_encode_linear(src[2]);
+        for (src, dst) in row.as_chunks::<3>().0.iter().zip(row_buf.as_chunks_mut::<3>().0) {
+            *dst = [encode(src[0]), encode(src[1]), encode(src[2])];
         }
         ds.push_rgb_row(&row_buf)?;
     }
@@ -149,12 +158,11 @@ pub(crate) fn downsample_linear_rgba32f_to_srgb_rgba(
     }
     let mut ds = crate::scaled::RowDownsampler::new(w, h, tw, th, false)?;
     let mut row_buf = vec![0u8; row_floats];
+    let srgb = crate::mips::srgb_table();
+    let encode = |v: f32| if v.is_finite() { srgb.encode_linear_clamped(v) } else { 0 };
     for row in raw.chunks_exact(row_floats) {
-        for (src, dst) in row.as_chunks::<4>().0.iter().zip(row_buf.as_chunks_mut::<4>().0.iter_mut()) {
-            dst[0] = crate::mips::srgb_encode_linear(src[0]);
-            dst[1] = crate::mips::srgb_encode_linear(src[1]);
-            dst[2] = crate::mips::srgb_encode_linear(src[2]);
-            dst[3] = alpha_f32_to_u8(src[3]);
+        for (src, dst) in row.as_chunks::<4>().0.iter().zip(row_buf.as_chunks_mut::<4>().0) {
+            *dst = [encode(src[0]), encode(src[1]), encode(src[2]), alpha_f32_to_u8(src[3])];
         }
         ds.push_rgba_row(&row_buf)?;
     }
