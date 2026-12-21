@@ -646,6 +646,7 @@ fn date_field_segment_step_restores_focus_ring_after_click() {
     struct App {
         date: DateFieldState,
         ro: DateFieldState,
+        blur_on_change: bool,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let mut layer = Vec::new();
@@ -658,14 +659,17 @@ fn date_field_segment_step_restores_focus_ring_after_click() {
                 })
                 .show_picker(false)
         };
-        let df = make("hdf", &s.date).on_edit(|s: &mut App| &mut s.date).build(&mut layer);
+        let df = make("hdf", &s.date)
+            .on_edit(|s: &mut App| &mut s.date)
+            .on_change_tx(|s: &mut App, _, tx| if s.blur_on_change { tx.blur(); })
+            .build(&mut layer);
         let rdf = make("rdf", &s.ro).read_only(true).on_edit(|s: &mut App| &mut s.ro).build(&mut layer);
         root(col().padding(8.0).gap(8.0).child(df).child(rdf), layer)
     }
     let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
     let d0 = DateValue::new(2026, 4, 15).unwrap();
     let mut rt = Runtime::new(
-        App { date: DateFieldState::new(Some(d0)), ro: DateFieldState::new(Some(d0)) },
+        App { date: DateFieldState::new(Some(d0)), ro: DateFieldState::new(Some(d0)), blur_on_change: false },
         view,
         (400.0, 200.0),
         Env::new(true, 1.0),
@@ -689,4 +693,9 @@ fn date_field_segment_step_restores_focus_ring_after_click() {
     send_key(&mut rt, Key::Up);
     assert_eq!(rt.state.ro.value(), Some(d0));
     assert!(!has_ring(&rt), "read-only segment must not gain focus ring on ArrowUp");
+
+    click_key(&mut rt, "hdf-day");
+    rt.state.blur_on_change = true;
+    send_key(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt), None, "tx.blur() in on_change_tx must not be overridden");
 }

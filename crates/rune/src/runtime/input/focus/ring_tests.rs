@@ -194,10 +194,46 @@ fn inert_combobox_arrow_down_keeps_focus_ring_hidden() {
     let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
     let mut rt = Runtime::new(App::default(), view, (200.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    for k in ["no-press", "aria-only"] {
-        click(&mut rt, k);
-        rt.key(KeyEvent { key: Key::Down, mods: crate::Mods::default() }); rt.frame(0.0);
-        assert!(!ring(&rt), "inert combobox {k} must not show focus ring on ArrowDown");
+    for mods in [crate::Mods::default(), crate::Mods { alt: true, ..Default::default() }] {
+        for k in ["no-press", "aria-only"] {
+            click(&mut rt, k);
+            rt.key(KeyEvent { key: Key::Down, mods }); rt.frame(0.0);
+            assert!(!ring(&rt), "inert combobox {k} must not show focus ring");
+        }
     }
     assert_eq!(rt.state.presses, 0);
+}
+
+#[test]
+fn queued_secondary_press_after_arrow_down_opens_menu_in_pointer_mode() {
+    #[derive(Default)]
+    struct App { open: bool }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col().key("root").size(240.0, 200.0)
+            .child(el().key("trig").size(80.0, 28.0).focusable(true).role("button")
+                .on_key(|_: &mut App, ev, tx| { if ev.key == Key::Down { tx.live_only(); true } else { false } })
+                .on_secondary_press(|s: &mut App, _, _| s.open = true));
+        if s.open {
+            root = root.child(col().key("ctx").absolute(0.0, 40.0).size(100.0, 40.0)
+                .focus_return("trig").modal(true, |s: &mut App| s.open = false)
+                .child(col().role("menu").focus_group()
+                    .child(el().key("c0").size(80.0, 28.0).focusable(true).role("menuitem")
+                        .focus_highlight(Color::WHITE))));
+        }
+        root
+    }
+    let focused = |rt: &Runtime<App>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).unwrap_or_default()
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App::default(), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (x, y) = rt.find("trig").unwrap();
+    rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Down, mods: crate::Mods::default() });
+    rt.secondary_down(x, y); rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (true, "c0", false));
+    rt.key(KeyEvent { key: Key::Escape, mods: crate::Mods::default() }); rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (false, "trig", false));
 }

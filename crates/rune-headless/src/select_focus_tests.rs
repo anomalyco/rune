@@ -434,6 +434,7 @@ fn select_key_repeat_press_on_return_autofocus_and_emit_position_in_set() {
 fn select_step_closed_restores_focus_ring_only_when_value_changes() {
     struct App {
         current: Option<String>,
+        blur_on_choose: bool,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let opts = [SelectOption::new("a", "Alpha"), SelectOption::new("b", "Beta")];
@@ -445,7 +446,10 @@ fn select_step_closed_restores_focus_ring_only_when_value_changes() {
             .step_closed(true)
             .trigger(row().size(140.0, 28.0))
             .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
-            .on_choose(|a: &mut App, id, _| a.current = Some(id.to_owned()))
+            .on_choose(|a: &mut App, id, tx| {
+                a.current = Some(id.to_owned());
+                if a.blur_on_choose { tx.blur(); }
+            })
             .build(&mut layer);
         root(col().w_full().h_full().child(trigger), layer)
     }
@@ -456,7 +460,7 @@ fn select_step_closed_restores_focus_ring_only_when_value_changes() {
         rt.frame(1.0 / 60.0);
     };
     let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
-    let mut rt = Runtime::new(App { current: Some("a".into()) }, view, (300.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(App { current: Some("a".into()), blur_on_choose: false }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
     click_trigger(&mut rt);
@@ -476,4 +480,9 @@ fn select_step_closed_restores_focus_ring_only_when_value_changes() {
     press(&mut rt, Key::Down);
     assert_eq!(rt.state.current.as_deref(), Some("b"));
     assert!(!has_ring(&rt));
+    // Explicit tx.blur() in on_choose must not be overridden by self-focus.
+    rt.state.blur_on_choose = true;
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.current.as_deref(), Some("a"));
+    assert_eq!(focused_key(&rt), None);
 }

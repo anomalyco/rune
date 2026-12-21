@@ -24,6 +24,22 @@ impl RuntimeCore {
                 true
             }};
         }
+        if matches!(
+            action,
+            Action::WindowFocus(false) | Action::FocusControl(_) | Action::HoverFocus(_)
+                | Action::Dismiss(_) | Action::ScrimWheelDismiss(_) | Action::PressingChange(..)
+                | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
+                | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..)
+                | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
+                | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
+                | Action::EdgeDrag(..) | Action::LongPress(..) | Action::LongPressDrag(..)
+                | Action::DragStart(_) | Action::DragEnd(..) | Action::Wheel(_)
+                | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(_)
+                | Action::GestureArena(_) | Action::Focus(..) | Action::FieldMenu(..)
+                | Action::HandleDrag(..) | Action::TextDrag(_) | Action::Blur | Action::HostBlur(_)
+        ) {
+            self.kbd.pending_nav_key = false;
+        }
         match action {
             Action::WindowFocus(focused) => {
                 let mut cues_changed = false;
@@ -242,7 +258,6 @@ impl RuntimeCore {
                 true
             }
             Action::Press(path, button, touch, point, clicks) => {
-                self.kbd.pending_nav_key = false;
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else {
                     return false;
                 };

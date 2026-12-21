@@ -128,20 +128,20 @@ pub(crate) fn handle_segment_key<O: SegmentOps>(
                 Key::PageDown => -10,
                 _ => 0,
             };
-            if tx.by_keys() {
+            ops.step_segment(seg, delta, tx);
+            if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
                 tx.focus(seg_key(ops.prefix(), seg.key_suffix()), true);
             }
-            ops.step_segment(seg, delta, tx);
             true
         }
         Key::Home | Key::End => {
             if ops.read_only() {
                 return true;
             }
-            if tx.by_keys() {
+            ops.limit_segment(seg, ev.key == Key::End, tx);
+            if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
                 tx.focus(seg_key(ops.prefix(), seg.key_suffix()), true);
             }
-            ops.limit_segment(seg, ev.key == Key::End, tx);
             true
         }
         Key::Backspace | Key::Delete => {

@@ -530,10 +530,10 @@ impl Select {
                         return true;
                     };
                     if current.as_deref() != Some(next) {
-                        if tx.by_keys() {
+                        step(s, next, tx);
+                        if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
                             tx.focus(focus_key.clone(), true);
                         }
-                        step(s, next, tx);
                     }
                     true
                 }));
