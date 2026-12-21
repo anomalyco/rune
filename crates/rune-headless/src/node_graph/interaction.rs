@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use rune::Tx;
 
 use super::geometry::{
-    distance_to_edge, distance_to_path, for_each_port_anchor, has_ancestor_in,
-    has_ancestor_in_indexed, rects_intersect, snap_point_xy,
+    distance_to_edge, distance_to_path, edge_bounds, for_each_port_anchor, has_ancestor_in,
+    has_ancestor_in_indexed, point_in_rect, rects_intersect, snap_point_xy,
 };
 use super::groups::{
     apply_reparent_in_place, compute_effective_rects_with_index, refit_groups_in_place,
@@ -46,6 +46,19 @@ fn apply_node_moves(nodes: &mut [GraphNode], moves: &[NodeMove], use_to: bool) {
             node.position = target(m);
         }
     }
+}
+
+/// Returns finite AABB padding for culling an unrouted edge against `best_tol`, or `None` when any
+/// input is non-finite (or `best_tol < 0.0`) so the caller falls back to exact distance.
+fn edge_cull_pad(from: [f32; 2], to: [f32; 2], best_tol: f32) -> Option<f32> {
+    let vals = [from[0], from[1], to[0], to[1], best_tol];
+    if !vals.iter().all(|v| v.is_finite()) || best_tol < 0.0 {
+        return None;
+    }
+    // ~84 f32 ULPs + 1e-3 floor absorbs `eval_cubic`, `edge_bounds`, and rect rounding.
+    let scale = vals.into_iter().fold(0.0_f32, |acc, v| acc.max(v.abs()));
+    let pad = best_tol + scale * 1e-5 + 1e-3;
+    if pad.is_finite() { Some(pad) } else { None }
 }
 
 impl NodeGraphState {
@@ -250,6 +263,7 @@ impl NodeGraphState {
             return None;
         }
         let tolerance = self.effective_edge_hit_tolerance();
+        let point_finite = world_point[0].is_finite() && world_point[1].is_finite();
         let (rects, index) =
             compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase);
         let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
@@ -286,6 +300,17 @@ impl NodeGraphState {
             ) {
                 distance_to_path(world_point, &routed)
             } else {
+                let best_tol = best.as_ref().map_or(tolerance, |(_, bd)| *bd);
+                if point_finite && let Some(pad) = edge_cull_pad(from_w, to_w, best_tol) {
+                    let bounds = edge_bounds(edge.style, from_w, from_side, to_w, to_side, pad);
+                    if bounds.iter().all(|v| v.is_finite())
+                        && (bounds[0] + bounds[2]).is_finite()
+                        && (bounds[1] + bounds[3]).is_finite()
+                        && !point_in_rect(world_point, bounds)
+                    {
+                        continue;
+                    }
+                }
                 distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
             };
             if d <= tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, LineCap, Path, Shape};
+use rune::Path;
 
 use super::types::{
     EdgeStyle, GraphNode, GraphNodeId, GraphPortId, PortEndpoint, PortSide, PortSpec,
@@ -401,16 +401,10 @@ pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Extracts flattened `(points, closed)` subpaths from a [`Path`].
 pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
-    let shape = Shape::new().stroke_path(path, 1.0, LineCap::Butt, Color::TRANSPARENT);
-    shape
-        .ops
-        .into_iter()
-        .filter_map(|op| match op {
-            rune::shape::Op::Stroke { points, closed, .. } if points.len() >= 2 => {
-                Some((points, closed))
-            }
-            _ => None,
-        })
+    path.subpaths
+        .iter()
+        .filter(|sub| sub.points.len() >= 2)
+        .map(|sub| (sub.points.clone(), sub.closed))
         .collect()
 }
 
@@ -418,7 +412,11 @@ pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
 /// Returns `f32::INFINITY` when `path` has no finite segments.
 pub fn distance_to_path(point: [f32; 2], path: &Path) -> f32 {
     let mut min_d = f32::INFINITY;
-    for (pts, closed) in extract_path_subpaths(path) {
+    for sub in &path.subpaths {
+        let pts = &sub.points;
+        if pts.len() < 2 {
+            continue;
+        }
         for w in pts.windows(2) {
             if w[0][0].is_finite()
                 && w[0][1].is_finite()
@@ -428,7 +426,7 @@ pub fn distance_to_path(point: [f32; 2], path: &Path) -> f32 {
                 min_d = min_d.min(distance_to_segment(point, w[0], w[1]));
             }
         }
-        if closed && pts.len() >= 2 {
+        if sub.closed {
             let a = pts[pts.len() - 1];
             let b = pts[0];
             if a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() {
