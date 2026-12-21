@@ -80,6 +80,10 @@ fn rune_dylib_abi_fingerprint() {
         println!("cargo::rustc-env=RUNE_DYLIB_ABI_FINGERPRINT=hot-disabled");
         return;
     }
+    println!("cargo::rerun-if-env-changed=RUSTC");
+    println!("cargo::rerun-if-env-changed=PROFILE");
+    println!("cargo::rerun-if-env-changed=OPT_LEVEL");
+    println!("cargo::rerun-if-env-changed=DEBUG");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
     let rustc_vv = std::process::Command::new(&rustc)
         .arg("-Vv")
