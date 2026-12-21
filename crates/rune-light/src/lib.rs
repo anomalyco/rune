@@ -242,19 +242,35 @@ impl Cascade {
 }
 
 pub const CASCADES: u32 = 5;
+const UNIFORM_SLOTS: u64 = 1 + 2 * CASCADES as u64;
 const QUERIES: u32 = 12 + 2 * CASCADES;
 const GI_SCALE: f32 = 0.125;
+
+#[inline]
+pub(crate) fn uniform_binding(buffer: &rune_gpu::Buffer, offset: u64, size: u64) -> rune_gpu::BindingResource<'_> {
+    rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding { buffer, offset, size: rune_gpu::BufferSize::new(size) })
+}
+
+#[inline]
+pub(crate) fn frame_binding(uniforms: &rune_gpu::Buffer) -> rune_gpu::BindingResource<'_> {
+    uniform_binding(uniforms, 0, std::mem::size_of::<FrameU>() as u64)
+}
+
+#[inline]
+pub(crate) const fn cascade_slot_offset(u_stride: u64, n: usize, merge: bool) -> u64 {
+    let base = if merge { 1 } else { 1 + CASCADES as u64 };
+    (base + n as u64) * u_stride
+}
 
 pub struct LightRenderer {
     pub width: u32,
     pub height: u32,
     field_size: (u32, u32),
     gi_size: (u32, u32),
-    frame: rune_gpu::Buffer,
+    uniforms: rune_gpu::Buffer,
+    u_stride: u64,
     prims: rune_staging::GrowBuffer,
     lights: rune_gpu::Buffer,
-    cascade_u: Vec<rune_gpu::Buffer>,
-    own_u: Vec<rune_gpu::Buffer>,
     sampler: rune_gpu::Sampler,
     gbuf_pipe: rune_gpu::RenderPipeline,
     gbuf_bgl: rune_gpu::BindGroupLayout,
@@ -346,9 +362,10 @@ impl LightRenderer {
         let c = S::COMPUTE;
         let f = S::FRAGMENT;
         let vf = S::VERTEX_FRAGMENT;
-        let frame = device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("light frame"),
-            size: std::mem::size_of::<FrameU>() as u64,
+        let u_stride = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256)).next_power_of_two();
+        let uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("light uniforms"),
+            size: UNIFORM_SLOTS * u_stride,
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -366,19 +383,17 @@ impl LightRenderer {
             usage: rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let cascade_buf = |n: u32, merge: u32| {
-            let b = device.create_buffer(&rune_gpu::BufferDescriptor {
-                label: Some("cascade"),
-                size: std::mem::size_of::<Cascade>() as u64,
-                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let c = Cascade { n, count: CASCADES, merge, pad1: 0 };
-            queue.write_buffer(&b, 0, bytemuck::bytes_of(&c.to_words()));
-            b
-        };
-        let cascade_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 1)).collect();
-        let own_u: Vec<rune_gpu::Buffer> = (0..CASCADES).map(|n| cascade_buf(n, 0)).collect();
+        let stride = u_stride as usize;
+        let cascade_size = std::mem::size_of::<Cascade>();
+        let mut cascades = vec![0u8; 2 * CASCADES as usize * stride];
+        for n in 0..CASCADES as usize {
+            for merge in [true, false] {
+                let off = (cascade_slot_offset(u_stride, n, merge) - u_stride) as usize;
+                let cascade = Cascade { n: n as u32, count: CASCADES, merge: u32::from(merge), pad1: 0 };
+                cascades[off..off + cascade_size].copy_from_slice(bytemuck::bytes_of(&cascade.to_words()));
+            }
+        }
+        queue.write_buffer(&uniforms, u_stride, &cascades);
         let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("light linear"),
             mag_filter: rune_gpu::FilterMode::Linear,
@@ -502,8 +517,8 @@ impl LightRenderer {
         });
 
         let noop_pipe = compute(device, "light ts marker", &module(device, "noop", gpu::NOOP), "noop", &[]);
-        let gbuf_bg = bind(device, &gbuf_bgl, [frame.as_entire_binding(), prims.as_entire_binding()]);
-        let gi_bg0 = bind(device, &gi_bgl0, [frame.as_entire_binding()]);
+        let gbuf_bg = bind(device, &gbuf_bgl, [frame_binding(&uniforms), prims.as_entire_binding()]);
+        let gi_bg0 = bind(device, &gi_bgl0, [frame_binding(&uniforms)]);
         let black = texture(device, "light black", 1, 1, 1, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         queue.write_texture(
             rune_gpu::TexelCopyTextureInfo { texture: &black, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
@@ -514,17 +529,16 @@ impl LightRenderer {
         let black = black.create_view(&Default::default());
 
         let ((width, height), field_size, gi_size) = renderer_sizes(width, height);
-        let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
+        let t = Self::targets(device, width, height, field_size, &uniforms, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
         LightRenderer {
             width,
             height,
             field_size,
             gi_size,
-            frame,
+            uniforms,
+            u_stride,
             prims,
             lights,
-            cascade_u,
-            own_u,
             sampler,
             gbuf_pipe,
             gbuf_bgl,

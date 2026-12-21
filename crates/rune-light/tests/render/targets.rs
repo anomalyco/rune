@@ -143,3 +143,79 @@ fn a_steady_frame_makes_no_bind_groups() {
         r.submit(encoder);
     }
 }
+
+#[test]
+fn uniform_slab_stride_and_slot_layout_parity() {
+    let slots = 1 + 2 * u64::from(rune_light::CASCADES);
+    for (align, want_stride) in [
+        (0u32, 256u64),
+        (16, 256),
+        (64, 256),
+        (256, 256),
+        (300, 512),
+        (512, 512),
+        (1024, 1024),
+        (4096, 4096),
+        (u32::MAX, 1u64 << 32),
+    ] {
+        let stride = u64::from(align.max(256)).next_power_of_two();
+        assert_eq!(stride, want_stride, "align={align}");
+        assert!(stride.is_power_of_two() && stride >= 256 && stride >= u64::from(align));
+        let total = slots * stride;
+        assert!(144 <= stride);
+        let mut prev_end = 144u64;
+        for slot in 1..slots {
+            let offset = slot * stride;
+            assert!(offset.is_multiple_of(stride));
+            assert!(offset >= prev_end);
+            assert!(offset + 16 <= total);
+            prev_end = offset + 16;
+        }
+        if align == 256 {
+            assert_eq!(total, 2_816);
+        }
+    }
+}
+
+#[test]
+fn gi_and_inspect_bind_every_packed_cascade_slot_and_rebind_frame() {
+    let Some(mut r) = rig() else { return };
+    let align = u64::from(r.device.limits().min_uniform_buffer_offset_alignment.max(1));
+    let stride = u64::from(r.device.limits().min_uniform_buffer_offset_alignment.max(256)).next_power_of_two();
+    assert!(stride.is_multiple_of(align));
+
+    let mut scene = prims(8);
+    scene.push(Prim::rect(24.0, 24.0, 20.0, 20.0).emissive([1.0, 0.4, 0.1]));
+    r.light.inspect = true;
+    r.frame(&scene, Some(Gi::default()));
+
+    // Grow past initial prim capacity (256) so `rebind_prims` rebinds the slot-0 frame range.
+    let mut big = prims(300);
+    big.push(Prim::rect(24.0, 24.0, 20.0, 20.0).emissive([0.2, 0.8, 1.0]));
+    r.frame(&big, Some(Gi::default()));
+    {
+        let ins = r.light.inspect();
+        assert_eq!(ins.merged.len(), rune_light::CASCADES as usize);
+        assert_eq!(ins.own.len(), rune_light::CASCADES as usize);
+        for (n, (merged, own)) in ins.merged.iter().zip(ins.own).enumerate() {
+            assert!(merged != own, "cascade {n} merged/own views aliased");
+        }
+        assert!(ins.own[0] != *ins.fluence);
+    }
+
+    r.light.inspect = false;
+    r.frame(&scene, Some(Gi::default()));
+    assert!(r.light.inspect().own[0] == r.light.inspect().own[1]);
+
+    r.frame(&scene, None);
+    assert!(r.light.inspect().emission == r.light.inspect().fluence);
+
+    #[cfg(feature = "test-gpu-counters")]
+    {
+        let before = r.device.get_internal_counters().hal.buffers.read();
+        let extra = LightRenderer::new(&r.device, &r.queue, W, H, rune_gpu::TextureFormat::Rgba8Unorm);
+        let delta = r.device.get_internal_counters().hal.buffers.read() - before;
+        drop(extra);
+        assert!(delta <= 3, "expected at most 3 buffers (uniforms slab, prims, lights), got {delta}");
+    }
+}

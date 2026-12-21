@@ -109,7 +109,7 @@ impl LightRenderer {
         w: u32,
         h: u32,
         fsz: (u32, u32),
-        frame: &rune_gpu::Buffer,
+        uniforms: &rune_gpu::Buffer,
         prims: &rune_gpu::Buffer,
         lights: &rune_gpu::Buffer,
         sampler: &rune_gpu::Sampler,
@@ -130,8 +130,8 @@ impl LightRenderer {
         let (vis_tex, vis) = arr("vis");
         let (_, air) = arr("air");
         let smp = rune_gpu::BindingResource::Sampler(sampler);
-        let field_bg = bind(device, field_bgl, [frame.as_entire_binding(), prims.as_entire_binding(), tv(&field)]);
-        let shadow_bg = bind(device, shadow_bgl, [frame.as_entire_binding(), lights.as_entire_binding(), tv(&field), smp, tv(&gb0), tv(&vis), tv(&air)]);
+        let field_bg = bind(device, field_bgl, [frame_binding(uniforms), prims.as_entire_binding(), tv(&field)]);
+        let shadow_bg = bind(device, shadow_bgl, [frame_binding(uniforms), lights.as_entire_binding(), tv(&field), smp, tv(&gb0), tv(&vis), tv(&air)]);
         Targets { vis_tex, gb0, gb1, field, vis, air, field_bg, shadow_bg, gi: None, uploads: UploadCache::new() }
     }
 
@@ -148,7 +148,7 @@ impl LightRenderer {
         let level = |label| texture(device, label, gsz.0 * 2, gsz.1 * 2, 1, Tf::Rgba16Float, st).create_view(&Default::default());
         let levels: Vec<rune_gpu::TextureView> = (0..CASCADES).map(|_| level("cascade")).collect();
         let fluence = texture(device, "fluence", gsz.0, gsz.1, 1, Tf::Rgba16Float, st).create_view(&Default::default());
-        let (t, black) = (&self.t, &self.black);
+        let (t, black, uniforms, u_stride) = (&self.t, &self.black, &self.uniforms, self.u_stride);
         let smp = rune_gpu::BindingResource::Sampler(&self.sampler);
         // Dispatched top cascade first; each level reads the merged level above it.
         let cascade_bgs = (0..CASCADES as usize)
@@ -158,7 +158,16 @@ impl LightRenderer {
                 bind(
                     device,
                     &self.cascade_bgl,
-                    [self.cascade_u[n].as_entire_binding(), tv(&scene_emit), tv(&scene_occ), tv(&t.field), smp.clone(), tv(upper), tv(&levels[n]), tv(&t.gb0)],
+                    [
+                        uniform_binding(uniforms, cascade_slot_offset(u_stride, n, true), std::mem::size_of::<Cascade>() as u64),
+                        tv(&scene_emit),
+                        tv(&scene_occ),
+                        tv(&t.field),
+                        smp.clone(),
+                        tv(upper),
+                        tv(&levels[n]),
+                        tv(&t.gb0),
+                    ],
                 )
             })
             .collect();
@@ -174,7 +183,7 @@ impl LightRenderer {
         let (gw, gh) = (self.gi_size.0 * 2, self.gi_size.1 * 2);
         let own: Vec<rune_gpu::TextureView> =
             (0..CASCADES).map(|_| texture(device, "cascade own", gw, gh, 1, rune_gpu::TextureFormat::Rgba16Float, st).create_view(&Default::default())).collect();
-        let t = &self.t;
+        let (t, uniforms, u_stride) = (&self.t, &self.uniforms, self.u_stride);
         let smp = rune_gpu::BindingResource::Sampler(&self.sampler);
         let own_bgs = (0..CASCADES as usize)
             .rev()
@@ -182,7 +191,16 @@ impl LightRenderer {
                 bind(
                     device,
                     &self.cascade_bgl,
-                    [self.own_u[n].as_entire_binding(), tv(&g.scene_emit), tv(&g.scene_occ), tv(&t.field), smp.clone(), tv(&self.black), tv(&own[n]), tv(&t.gb0)],
+                    [
+                        uniform_binding(uniforms, cascade_slot_offset(u_stride, n, false), std::mem::size_of::<Cascade>() as u64),
+                        tv(&g.scene_emit),
+                        tv(&g.scene_occ),
+                        tv(&t.field),
+                        smp.clone(),
+                        tv(&self.black),
+                        tv(&own[n]),
+                        tv(&t.gb0),
+                    ],
                 )
             })
             .collect();
@@ -213,8 +231,8 @@ impl LightRenderer {
     /// After `prims` was reallocated: rebuild only the bind groups that bind it.
     pub(crate) fn rebind_prims(&mut self, device: &rune_gpu::Device) {
         self.t.uploads.a = None;
-        self.gbuf_bg = bind(device, &self.gbuf_bgl, [self.frame.as_entire_binding(), self.prims.as_entire_binding()]);
-        self.t.field_bg = bind(device, &self.field_bgl, [self.frame.as_entire_binding(), self.prims.as_entire_binding(), tv(&self.t.field)]);
+        self.gbuf_bg = bind(device, &self.gbuf_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding()]);
+        self.t.field_bg = bind(device, &self.field_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), tv(&self.t.field)]);
     }
 }
 

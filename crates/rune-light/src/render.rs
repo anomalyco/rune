@@ -81,7 +81,7 @@ impl LightRenderer {
             ext: [s.albedo_floor, g.emission, packed.headroom, 0.0],
         };
         let words = fu.to_words();
-        self.t.uploads.write_uniform(&self.staging, &self.frame, bytemuck::bytes_of(&words));
+        self.t.uploads.write_uniform(&self.staging, &self.uniforms, bytemuck::bytes_of(&words));
         self.staging.flush(encoder);
 
         let query = self.query.as_ref().filter(|_| self.timed);
@@ -220,7 +220,7 @@ impl LightRenderer {
                 device,
                 &self.comp_bgl,
                 [
-                    self.frame.as_entire_binding(),
+                    frame_binding(&self.uniforms),
                     self.prims.as_entire_binding(),
                     self.lights.as_entire_binding(),
                     tv(base),
