@@ -27,14 +27,13 @@ fn empty_table_core(role: Option<TableRole>) -> TableCore {
         scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
         frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
         tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
-        role, key: None, fallback_state: TableState::new(),
+        role, key: None,
     }
 }
 
 #[inline(never)]
 fn set_table_key(core: &mut TableCore, key: String) {
     if !key.is_empty() {
-        core.fallback_state = std::mem::take(&mut core.fallback_state).key(key.clone());
         core.key = Some(key);
     }
 }
@@ -49,8 +48,14 @@ fn finish_table(
     has_nesting: bool,
     header_cell: &dyn Fn(&str) -> Option<El>,
 ) -> El {
-    let fallback = std::mem::take(&mut core.fallback_state);
-    let state = resolved.unwrap_or(&fallback);
+    let fallback;
+    let state = match resolved {
+        Some(st) => st,
+        None => {
+            fallback = TableState::new();
+            &fallback
+        }
+    };
     let mut header_els = std::mem::take(&mut core.header_els);
     let mut from_map = resolve_header_fn(&mut header_els, None::<&HeaderCellFn<()>>, &(), k);
     let mut custom = |col_id: &str| from_map(col_id).or_else(|| header_cell(col_id));
@@ -481,8 +486,16 @@ impl<S: 'static> Table<S> {
     /// under [`Self::header`] size each cell with [`TableColumn::size_el`] and
     /// [`TableState::column_width`], so they line up with the header's columns.
     pub fn visible_columns(&self, s: &S) -> Vec<TableColumn> {
-        let state = self.handlers.get.as_ref().and_then(|g| g(s)).unwrap_or(&self.core.fallback_state);
-        state.visible_columns(&self.core.columns)
+        match self.handlers.get.as_ref().and_then(|g| g(s)) {
+            Some(state) => state.visible_columns(&self.core.columns),
+            None => {
+                let mut cols = self.core.columns.clone();
+                for c in &mut cols {
+                    c.layout_flex = None;
+                }
+                cols
+            }
+        }
     }
 
     /// Only the header row, with its sorting, resizing, reordering and header hooks, to put over

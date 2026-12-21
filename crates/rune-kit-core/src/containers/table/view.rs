@@ -2,7 +2,6 @@ mod builder;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,7 +12,7 @@ use rune::{
 use rune_core::SmallVec;
 
 use super::fit::{FitDoubleClick, FitMeasureFn, FitTarget, FitWithFn, ResizeEndFn};
-use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_row_height};
+use super::render::{HeaderCellFn, RowFocus, RowHeightFn, build_row_el, header_row, resolve_row_height};
 use super::state::KeyOutcome;
 use super::tree::{self, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
@@ -61,7 +60,7 @@ pub(super) trait TableBind {
     fn bind_header_reorder(
         &self,
         cell: El,
-        col_id: String,
+        col_id: &str,
         columns: Rc<[TableColumn]>,
         declared_id: u64,
         held: bool,
@@ -157,7 +156,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     fn bind_header_reorder(
         &self,
         cell: El,
-        col_id: String,
+        col_id: &str,
         columns: Rc<[TableColumn]>,
         declared_id: u64,
         held: bool,
@@ -166,7 +165,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             return cell;
         };
         let ops: Rc<dyn ReorderOps> = Rc::new(TypedReorder { get_mut, on_reorder });
-        bind_header_reorder_inner(cell, col_id, columns, declared_id, held, ops)
+        bind_header_reorder_inner(cell, col_id.to_owned(), columns, declared_id, held, ops)
     }
 
     fn needs_fit_measure(&self) -> bool {
@@ -388,28 +387,17 @@ fn handle_row_press(ops: &dyn TableRowOps, mut s: StateAccess<'_>, i: usize, tx:
 }
 
 #[inline(never)]
-fn build_table_row(ops: &Rc<dyn TableRowOps>, s: StateRef<'_>, i: usize, spec: &RowSpec, fallback: &TableState) -> El {
+fn build_table_row(ops: &Rc<dyn TableRowOps>, s: StateRef<'_>, i: usize, spec: &RowSpec, focus: &RowFocus) -> El {
     let st = match ops.state_ref(s) {
-        TableStateSlot::Present(st) => { st.note_built_row(spec.built_gen, i); st }
+        TableStateSlot::Present(st) => { st.note_built_row(spec.built_gen, i); Some(st) }
         TableStateSlot::Missing => return rune::row().h(spec.style.row_height),
-        TableStateSlot::Static => fallback,
+        TableStateSlot::Static => None,
     };
     let id = ops.row_id(s, i);
     let resolved_h = resolve_row_height(ops.row_height_override(s, i), spec.auto_row_height, spec.style.row_height);
     let bind_toggle = |chev: El| ops.bind_chevron_toggle(chev, i);
     let row_tree = ops.row_nesting(s, i).map(|nesting| RowTreeBind { nesting, bind_toggle: &bind_toggle });
-    let mut r = build_row_el(
-        st, &id, i, resolved_h, spec,
-        &|col| ops.cell(s, i, col),
-        &|el, col_id, in_base| {
-            if !ops.has_get_mut() { return el; }
-            let (focus_ops, cid) = (Rc::clone(ops), col_id.to_owned());
-            el.on_focus_within_change_handler(BoolHandler::from_erased(move |s, within, tx| {
-                if let Some(st) = focus_ops.state_mut(s) { st.set_focused_column(&cid, within, in_base, tx); }
-            }))
-        },
-        row_tree,
-    );
+    let mut r = build_row_el(st, &id, i, resolved_h, spec, &|col| ops.cell(s, i, col), focus, row_tree);
     if spec.interactive_grid && ops.has_state() {
         let press_ops = Rc::clone(ops);
         r = r.on_press(TxHandler::from_erased(move |s, tx| handle_row_press(press_ops.as_ref(), s, i, tx)));
@@ -428,17 +416,35 @@ fn build_table_row(ops: &Rc<dyn TableRowOps>, s: StateRef<'_>, i: usize, spec: &
     ops.decorate_row(s, i, r)
 }
 
+fn col_focus_handler(ops: &Rc<dyn TableRowOps>, cols: &Rc<[TableColumn]>, idx: usize, in_base: bool) -> BoolHandler {
+    let (ops, cols) = (Rc::clone(ops), Rc::clone(cols));
+    BoolHandler::from_erased(move |s, within, tx| {
+        if let Some(st) = ops.state_mut(s) { st.set_focused_column(&cols[idx].id, within, in_base, tx); }
+    })
+}
+
 #[inline(never)]
 fn bind_virtual_rows_inner(
     rows: El, count: usize, spec: RowSpec, has_heights: bool, row_heights_version: Option<u64>, ops: Rc<dyn TableRowOps>,
 ) -> El {
-    let (row_height, fallback) = (spec.style.row_height, TableState::new());
+    let row_height = spec.style.row_height;
+    let focus = if count > 0 && spec.plan.windowing_active && ops.has_get_mut() {
+        let items = spec.plan.items.iter().map(|item| match *item {
+            window::ColumnItem::Col { index, in_base_window, .. } => Some(col_focus_handler(&ops, &spec.cols, index, in_base_window)),
+            window::ColumnItem::Spacer { .. } => None,
+        }).collect();
+        let spanned = spec.tree.filter(|tv| tv.column_index < spec.cols.len())
+            .map(|tv| col_focus_handler(&ops, &spec.cols, tv.column_index, true));
+        RowFocus { items, spanned }
+    } else {
+        RowFocus::default()
+    };
     let (key_ops, build_ops) = (Rc::clone(&ops), Rc::clone(&ops));
     let mut rows = rows.virtual_rows_erased(
         count,
         row_height,
         pin_row_key(move |s, i| key_ops.row_key(s, i)),
-        move |s, i| build_table_row(&build_ops, s, i, &spec, &fallback),
+        move |s, i| build_table_row(&build_ops, s, i, &spec, &focus),
     );
     if has_heights {
         rows = rows.virtual_row_heights_erased(move |s, i| {
@@ -515,7 +521,7 @@ fn bind_root_key_inner(root: El, table_key: String, wide_scroll: Option<(String,
 
 pub(super) struct TableCore {
     columns: Vec<TableColumn>,
-    pub(super) header_els: HashMap<String, El, BuildHasherDefault<rune_motion::Fx>>,
+    pub(super) header_els: HashMap<String, El>,
     zebra: bool,
     stick_bottom: bool,
     cursor_outline: bool,
@@ -536,7 +542,6 @@ pub(super) struct TableCore {
     name: Option<String>,
     pub(super) role: Option<TableRole>,
     pub(super) key: Option<String>,
-    pub(super) fallback_state: TableState,
 }
 
 fn next_declared_id() -> u64 {
@@ -559,15 +564,19 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
-        let columns = state.visible_columns(&declared);
-        let sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
-        Layout {
-            declared: Rc::from(declared),
-            declared_id: next_declared_id(),
-            columns: Rc::from(columns),
-            sizes: Rc::from(sizes),
+    fn new(mut declared: Vec<TableColumn>, state: &TableState) -> Layout {
+        let sizes_of = |cols: &[TableColumn]| -> Rc<[Width]> {
+            cols.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect()
+        };
+        if state.order.is_empty() && state.hidden.is_empty() {
+            super::state::normalize_visible_flex_weights(&mut declared, &state.widths, state.header_width);
+            let sizes = sizes_of(&declared);
+            let columns: Rc<[TableColumn]> = Rc::from(declared);
+            return Layout { declared: Rc::clone(&columns), declared_id: next_declared_id(), columns, sizes };
         }
+        let columns = state.visible_columns(&declared);
+        let sizes = sizes_of(&columns);
+        Layout { declared: Rc::from(declared), declared_id: next_declared_id(), columns: Rc::from(columns), sizes }
     }
 }
 
@@ -586,7 +595,7 @@ fn join2_heap(a: &str, b: &str) -> String { format!("{a}{b}") }
 #[inline(never)]
 fn resolve_viewport_path<'a>(buf: &'a mut [u8; 128], key: Option<&str>, state: &'a TableState, has_bar: bool) -> Cow<'a, str> {
     let Some(k) = key else {
-        return Cow::Borrowed(if has_bar { state.viewport_bar_key.as_str() } else { state.viewport_key.as_str() });
+        return Cow::Borrowed(if has_bar { state.viewport_bar_key.as_ref() } else { state.viewport_key.as_ref() });
     };
     let suffix = if has_bar { "/viewport-scroll-area/viewport" } else { "/viewport" };
     match stack_join2(buf, k, suffix) {
@@ -641,7 +650,6 @@ impl TableCore {
             keyboard_resize, scroll_bar,
             scroll_fade, selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns,
             virtual_overscan, auto_row_height, tree_column, tree_indent, style, name, role, key,
-            fallback_state: _,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
         let bar_style = scroll_bar.resolve(k);

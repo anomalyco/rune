@@ -3,9 +3,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 
 use rune::{KeyEvent, Tx};
+use rune_core::SmallVec;
 use rune_headless::table::{self as htable, SortDir};
 
 #[cfg(test)]
@@ -14,9 +14,6 @@ use super::resize::{KeyResizeSession, ResizeDrag};
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
-
-pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
-pub(super) type FxHashSet<V> = HashSet<V, BuildHasherDefault<rune_motion::Fx>>;
 
 /// Names row `i`.
 type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
@@ -52,7 +49,7 @@ pub(super) enum KeyPlan {
 /// rows using `visible_columns` + `TableColumn::size_el` resolve identically.
 pub(super) fn normalize_visible_flex_weights(
     columns: &mut [TableColumn],
-    widths: &FxHashMap<String, f32>,
+    widths: &HashMap<String, f32>,
     container_w: f32,
 ) {
     for col in columns.iter_mut() {
@@ -191,6 +188,7 @@ fn freeze_violating_items(items: &mut [FlexItem], target_of: impl Fn(&FlexItem) 
     froze_any
 }
 
+#[derive(Clone, Copy, Default)]
 struct FlexItem {
     weight: f32,
     min: f32,
@@ -204,11 +202,11 @@ struct FlexItem {
 /// that would violate its `[min, max]` bounds in the un-overridden layout.
 fn solve_flex_scale(
     columns: &[TableColumn],
-    widths: &FxHashMap<String, f32>,
+    widths: &HashMap<String, f32>,
     free_now: f32,
     full_fill_scale: impl Fn() -> Option<f32>,
 ) -> Option<f32> {
-    let mut items: Vec<FlexItem> = columns
+    let mut items: SmallVec<FlexItem, 16> = columns
         .iter()
         .filter_map(|col| match col.width {
             Width::Flex(g) if g.is_finite() && g > 0.0 => {
@@ -280,15 +278,15 @@ fn solve_flex_scale(
 /// and reordered columns, the selection and the keyboard cursor. Rows are named by the ids
 /// [`super::Table::new`]'s `row_id` gives, so the selection follows a row through a re-sort.
 pub struct TableState {
-    pub(super) key: String,
+    pub(super) key: Cow<'static, str>,
     /// `key`'s viewport child, built once so a scrolling build needn't format it every frame.
-    pub(super) viewport_key: String,
+    pub(super) viewport_key: Cow<'static, str>,
     /// `key`'s viewport child when wrapped by [`super::Table::scroll_bar`] (`wrap_scroll_area`).
-    pub(super) viewport_bar_key: String,
+    pub(super) viewport_bar_key: Cow<'static, str>,
     pub(super) multi: bool,
     pub(super) sort: Option<(String, SortDir)>,
-    pub(super) widths: FxHashMap<String, f32>,
-    pub(super) hidden: FxHashSet<String>,
+    pub(super) widths: HashMap<String, f32>,
+    pub(super) hidden: HashSet<String>,
     /// Column ids in the order the user dragged them into (empty: declared order).
     pub(super) order: Vec<String>,
     /// A header pressed or dragged sideways to move its column.
@@ -298,7 +296,7 @@ pub struct TableState {
     /// Non-zero identity of the `Layout::declared` snapshot matching `drag_declared`, or `0`.
     pub(super) drag_declared_id: u64,
     /// Each column's laid-out width, for starting a drag.
-    pub(super) laid_out: FxHashMap<String, f32>,
+    pub(super) laid_out: HashMap<String, f32>,
     /// The header row's last laid-out width, used to preserve fractional-flex free-space ratios
     /// when a sibling flex column becomes fixed (including max-capped flex columns).
     pub(super) header_width: f32,
@@ -331,18 +329,18 @@ impl Default for TableState {
 impl TableState {
     pub fn new() -> TableState {
         TableState {
-            key: "table".into(),
-            viewport_key: "table/viewport".into(),
-            viewport_bar_key: "table/viewport-scroll-area/viewport".into(),
+            key: Cow::Borrowed("table"),
+            viewport_key: Cow::Borrowed("table/viewport"),
+            viewport_bar_key: Cow::Borrowed("table/viewport-scroll-area/viewport"),
             multi: false,
             sort: None,
-            widths: FxHashMap::default(),
-            hidden: FxHashSet::default(),
+            widths: HashMap::new(),
+            hidden: HashSet::new(),
             order: Vec::new(),
             reorder: Grip::Idle,
             drag_declared: Vec::new(),
             drag_declared_id: 0,
-            laid_out: FxHashMap::default(),
+            laid_out: HashMap::new(),
             header_width: 0.0,
             resize: Grip::Idle,
             key_resize: None,
@@ -362,14 +360,19 @@ impl TableState {
     /// The table's element key (`"table"` by default). Its rows are keyed by id inside it, and
     /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = key.into();
-        // Rewrites the derived keys in their existing buffers instead of allocating new ones.
+        let key = key.into();
+        // Rewrites owned derived keys in place and allocates once when leaving the static default.
         for (dst, suffix) in [(&mut self.viewport_key, "/viewport"), (&mut self.viewport_bar_key, "/viewport-scroll-area/viewport")] {
-            dst.clear();
-            dst.reserve(self.key.len() + suffix.len());
-            dst.push_str(&self.key);
-            dst.push_str(suffix);
+            let mut buf = match std::mem::replace(dst, Cow::Borrowed("")) {
+                Cow::Owned(mut s) => { s.clear(); s }
+                Cow::Borrowed(_) => String::new(),
+            };
+            buf.reserve(key.len() + suffix.len());
+            buf.push_str(&key);
+            buf.push_str(suffix);
+            *dst = Cow::Owned(buf);
         }
+        self.key = Cow::Owned(key);
         self
     }
     /// Several rows can be selected (Shift, Cmd-click, Cmd-A).
@@ -514,7 +517,7 @@ impl TableState {
     /// Selects `id` and scrolls its row into view.
     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
         let id = id.into();
-        tx.scroll_into_view_in(self.key.clone(), id.clone());
+        tx.scroll_into_view_in(&*self.key, id.clone());
         self.select(id);
     }
 
@@ -694,20 +697,26 @@ impl TableState {
 
     pub(super) fn report_column_width(&mut self, id: &str, width: f32, live_only: bool, tx: &mut Tx) {
         let width = if width.is_finite() && width > 0.0 { width } else { 0.0 };
-        if self.laid_out.get(id).copied() == Some(width) {
-            tx.live_only();
-        } else {
-            self.laid_out.insert(id.to_owned(), width);
-            if live_only {
-                tx.live_only();
+        match self.laid_out.get_mut(id) {
+            Some(slot) if *slot == width => tx.live_only(),
+            Some(slot) => {
+                *slot = width;
+                if live_only { tx.live_only(); }
+            }
+            None => {
+                self.laid_out.insert(id.to_owned(), width);
+                if live_only { tx.live_only(); }
             }
         }
     }
 
     pub(super) fn sort_click(&mut self, id: &str) -> SortDir {
-        let dir = self.next_sort(id);
-        self.set_sort(id, dir);
-        dir
+        if let Some((col, dir)) = &mut self.sort && col.as_str() == id {
+            *dir = dir.flip();
+            return *dir;
+        }
+        self.sort = Some((id.to_owned(), SortDir::Ascending));
+        SortDir::Ascending
     }
 
     pub(super) fn handle_horizontal_key(&self, ev: &KeyEvent, viewport_path: &str, total_width: f32, tx: &mut Tx) -> bool {
