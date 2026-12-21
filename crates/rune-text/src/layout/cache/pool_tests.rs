@@ -557,3 +557,71 @@ fn evicting_stage1_owner_in_slru_updates_prob_bytes_after_transfer() {
     );
     drop(w_b);
 }
+
+#[test]
+fn retain_broken_transfers_stage1_across_shape_index_hit_miss_and_empty() {
+    use std::sync::Arc;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // ShapeIndex hit: points directly at surviving sibling width B.
+    let sample = "Stage one retain_broken via shape_index ".repeat(12);
+    let sk = shape_key(&sample, &[], style, 1.0, false, &[]);
+    let w_a = text.layout_rich(&sample, &[], style, 1.0, Some(320.0));
+    let w_b = text.layout_rich(&sample, &[], style, 1.0, Some(200.0));
+    assert!(Arc::ptr_eq(&w_a.shaped, &w_b.shaped));
+    let key_a = text.layouts.iter().find(|(_, e)| Rc::ptr_eq(&e.value, &w_a)).map(|(&k, _)| k).expect("w_a cached");
+    let key_b = text.layouts.iter().find(|(_, e)| Rc::ptr_eq(&e.value, &w_b)).map(|(&k, _)| k).expect("w_b cached");
+    assert_ne!(key_a, key_b);
+    assert!((text.layouts.get(&key_b).expect("w_b entry").cost as usize) < layout_heap_bytes(&w_b));
+    text.shape_index.insert(sk, key_b);
+    drop(w_a);
+    text.layouts.retain_broken(&text.shape_index, |&k, _| k != key_a);
+    assert_eq!(text.layouts.len(), 1);
+    assert_eq!(text.layouts.get(&key_b).expect("w_b entry").cost as usize, layout_heap_bytes(&w_b));
+    assert_eq!(text.layouts.total_bytes() as usize, text.layouts.tracked_active_bytes());
+
+    // Multiple ShapeIndex misses: index points at each evicted owner, exercising single-scan and fallback map.
+    let mut evict = Vec::new();
+    let mut keep = Vec::new();
+    for i in 0..3u32 {
+        let s = format!("Fallback miss entry {i} repeated content ").repeat(10);
+        let s_sk = shape_key(&s, &[], style, 1.0, false, &[]);
+        let a = text.layout_rich(&s, &[], style, 1.0, Some(320.0));
+        let b = text.layout_rich(&s, &[], style, 1.0, Some(180.0));
+        assert!(Arc::ptr_eq(&a.shaped, &b.shaped));
+        let ka = text.layouts.iter().find(|(_, e)| Rc::ptr_eq(&e.value, &a)).map(|(&k, _)| k).expect("a cached");
+        let kb = text.layouts.iter().find(|(_, e)| Rc::ptr_eq(&e.value, &b)).map(|(&k, _)| k).expect("b cached");
+        assert_ne!(ka, kb);
+        text.shape_index.insert(s_sk, ka);
+        evict.push(ka);
+        keep.push((kb, b));
+        drop(a);
+    }
+    text.layouts.retain_broken(&text.shape_index, |k, _| !evict.contains(k));
+    assert_eq!(text.layouts.len(), 1 + keep.len());
+    for (kb, b) in &keep {
+        assert_eq!(text.layouts.get(kb).expect("b entry").cost as usize, layout_heap_bytes(b));
+    }
+    let settled = text.layouts.total_bytes();
+    assert_eq!(settled, text.layouts.values().map(|e| u64::from(e.cost)).sum::<u64>());
+    assert_eq!(settled as usize, text.layouts.tracked_active_bytes());
+
+    // Zero surviving siblings with external Arc clones keeping strong_count > 1.
+    let mut arcs = Vec::new();
+    let mut drop_keys = Vec::new();
+    for i in 0..2u32 {
+        let s = format!("No sibling entry {i} repeated content ").repeat(10);
+        let l = text.layout_rich(&s, &[], style, 1.0, Some(260.0));
+        let kl = text.layouts.iter().find(|(_, e)| Rc::ptr_eq(&e.value, &l)).map(|(&k, _)| k).expect("l cached");
+        arcs.push(Arc::clone(&l.shaped));
+        drop_keys.push(kl);
+        drop(l);
+    }
+    text.layouts.retain_broken(&text.shape_index, |k, _| !drop_keys.contains(k));
+    assert_eq!(text.layouts.len(), 1 + keep.len());
+    assert_eq!(text.layouts.total_bytes(), settled);
+    assert_eq!(text.layouts.total_bytes() as usize, text.layouts.tracked_active_bytes());
+    drop((w_b, keep, arcs));
+}

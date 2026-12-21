@@ -163,3 +163,97 @@ fn unwrapped_highlight_and_span_keep_symmetric_pad_on_both_sides() {
     assert!((hl_out[0].rect[0] - (ax0 - pad)).abs() <= 0.5);
     assert!(((hl_out[0].rect[0] + hl_out[0].rect[2]) - (ax1 + pad)).abs() <= 0.5);
 }
+
+#[test]
+fn column_highlights_match_linear_scan_across_empty_boundary_and_multi_rect_columns() {
+    use std::rc::Rc;
+    use crate::{ColumnLayout, PaintedDecoKind, TextColumns};
+
+    type Snap = ([u32; 4], [u32; 4], u32, u32, u32, u32, u32, PaintedDecoKind);
+    let snap = |list: &[PaintedDeco]| -> Vec<Snap> {
+        list.iter().map(|d| (
+            d.rect.map(f32::to_bits),
+            [d.color.r, d.color.g, d.color.b, d.color.a].map(f32::to_bits),
+            d.radius.to_bits(),
+            d.byte,
+            d.start_byte,
+            d.end_byte,
+            d.line_index,
+            d.kind,
+        )).collect()
+    };
+    let linear = |cl: &ColumnLayout, highlights: &[TextHighlight], len: usize, scale: f32, origin: [f32; 2], rows: std::ops::Range<f32>| {
+        let mut scratch = HighlightScratch {
+            lines: (highlights.len() > 1).then(HighlightLineCache::default),
+            boxes: (highlights.len() > 1).then(super::super::super::cursor::RangeBoxCache::default),
+            rects: Vec::new(),
+            intervals: Vec::new(),
+            para_lines: None,
+        };
+        let (mut col_boxes, mut out) = (Vec::new(), Vec::new());
+        for h in highlights {
+            let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
+            if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) { continue; }
+            let (pad, radius, vpad) = (h.pad * scale, h.radius * scale, h.vpad * scale);
+            let ring = h.ring.map(|(c, rw)| (c, rw * scale));
+            let byte = (b as u32).saturating_sub(1);
+            let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
+            fill_range_boxes(&cl.layout, 0, (a, b), &mut scratch);
+            for (ci, col) in cl.columns.iter().enumerate() {
+                if col.height < rows.start || 0.0 > rows.end { continue; }
+                col_boxes.clear();
+                col_boxes.extend(scratch.rects.iter().copied().filter(|&(_, li)| col.lines.contains(&li)));
+                if col_boxes.is_empty() { continue; }
+                push_highlight_boxes(
+                    &cl.layout, ci, 0, scratch.lines.as_mut(), &col_boxes, a..b,
+                    [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, &mut out,
+                );
+            }
+        }
+        out
+    };
+    let check = |ts: &TextSystem, cl: &ColumnLayout, hls: &[TextHighlight], len: usize, rows: std::ops::Range<f32>| {
+        let mut got = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Columns(cl), hls, len, 1.0, [10.0, 20.0], rows.clone(), &mut got);
+        let want = linear(cl, hls, len, 1.0, [10.0, 20.0], rows);
+        assert_eq!(snap(&got), snap(&want));
+        got.len()
+    };
+
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let prose = "alpha مرحبا beta gamma سلام delta epsilon zeta eta theta ".repeat(6);
+    let cfg = TextColumns::new(3, 16.0);
+    let cl_rc = ts.layout_columns(&prose, &[], style, 1.0, Some(300.0), None, cfg, RichLayoutOptions::new());
+    let mut cl = Rc::try_unwrap(cl_rc).ok().expect("unique ColumnLayout");
+    assert_eq!(cl.columns.len(), 3);
+    let c1_start = cl.columns[1].byte_range.start;
+    let c1_end = cl.columns[1].byte_range.end;
+    let line0_last_end = cl.layout.get(cl.columns[0].lines.end - 1).expect("col 0 last line").text_range().start;
+    let line1_first_end = cl.layout.get(cl.columns[1].lines.start).expect("col 1 first line").text_range().end;
+    let bidi_mid = prose.find("مرحبا").expect("arabic word") + "مر".len();
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let hls = [
+        TextHighlight::new(0..prose.len(), BG).pad(2.0).radius(3.0),
+        TextHighlight::new(c1_start..c1_end, BG),
+        TextHighlight::new(line0_last_end..line1_first_end, BG),
+        TextHighlight::new(0..bidi_mid, BG),
+        TextHighlight::new(5..5, BG),
+    ];
+    assert!(check(&ts, &cl, &hls, prose.len(), all.clone()) >= cl.layout.len());
+    assert_eq!(check(&ts, &cl, &hls, prose.len(), -50.0..-1.0), 0);
+
+    // Empty column, height-skipped column, overlapping columns, and non-monotonic column order.
+    let mut empty_col = cl.columns[0].clone();
+    let mid = cl.columns[1].lines.start;
+    empty_col.lines = mid..mid;
+    let mut short_col = cl.columns[2].clone();
+    short_col.height = 5.0;
+    let mut overlap_col = cl.columns[0].clone();
+    overlap_col.lines = cl.columns[0].lines.start..cl.columns[1].lines.end;
+    let orig = cl.columns.clone();
+    cl.columns = vec![orig[0].clone(), empty_col, overlap_col, orig[1].clone(), short_col];
+    assert!(check(&ts, &cl, &hls, prose.len(), 10.0..f32::INFINITY) > 0);
+    cl.columns = vec![orig[2].clone(), orig[0].clone(), orig[1].clone()];
+    assert!(check(&ts, &cl, &hls, prose.len(), all) > 0);
+}

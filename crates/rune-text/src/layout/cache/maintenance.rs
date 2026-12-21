@@ -308,8 +308,10 @@ impl TextSystem {
             let g = self.generation.wrapping_sub(1);
             match mode {
                 TrimMode::IdleRest => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -321,7 +323,8 @@ impl TextSystem {
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::IdleRestHeldOnly => {
-                    self.layouts.retain_broken(|_, e| Rc::strong_count(&e.value) > 1);
+                    self.layouts
+                        .retain_broken(&self.shape_index, |_, e| Rc::strong_count(&e.value) > 1);
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -331,8 +334,10 @@ impl TextSystem {
                     self.runs.retain(|_, e| Rc::strong_count(&e.value) > 1);
                 }
                 TrimMode::LocalMeasurer => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
@@ -388,8 +393,10 @@ impl TextSystem {
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
-                    self.layouts
-                        .retain_broken(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.layouts.retain_broken(
+                        &self.shape_index,
+                        |_, e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                     if self.layouts.len() < layouts_before {
                         self.shape_index.mark_untracked();
                     }
