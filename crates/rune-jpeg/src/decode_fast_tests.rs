@@ -9,8 +9,8 @@ use crate::color::{
 };
 use crate::decode::{
     DecodeOptions, decode_raw, decode_raw_into_with_options, decode_raw_with_options, decode_rgb8,
-    decode_rgb8_into_with_options, decode_rgb8_with_options, decode_rgba8,
-    decode_rgba8_into_with_options, decode_rgba8_with_options,
+    decode_rgb8_into_with_options, decode_rgb8_rows, decode_rgb8_with_options, decode_rgba8,
+    decode_rgba8_into_with_options, decode_rgba8_pixels, decode_rgba8_with_options, decode_rows,
 };
 use crate::error::{DecodeLimits, JpegError};
 use crate::idct::ZIGZAG;
@@ -575,4 +575,152 @@ fn mid_scan_error_returns_err_and_respects_max_bytes() {
     let ok = decode_rgba8(&jpg_65, DecodeLimits::new(65, 33, 65 * 33, out_len))
         .expect("exact max_bytes succeeds");
     assert_eq!(ok.pixels.len(), out_len);
+}
+
+fn assert_streaming_parity(jpg: &[u8], expected_cs: ColorSpace) {
+    let lim = DecodeLimits::default();
+    let expected_rgb = decode_rgb8(jpg, lim).expect("decode_rgb8");
+    let stride = expected_rgb.info.width as usize * 3;
+    let mut streamed = Vec::with_capacity(expected_rgb.pixels.len());
+    let mut row_count = 0usize;
+    let row_info = decode_rgb8_rows(jpg, lim, |row| {
+        assert_eq!(row.len(), stride);
+        streamed.extend_from_slice(row);
+        row_count += 1;
+        Ok(())
+    })
+    .expect("decode_rgb8_rows");
+    assert_eq!(row_count, expected_rgb.info.height as usize);
+    assert_eq!(streamed, expected_rgb.pixels);
+    assert_eq!(
+        (row_info.width, row_info.height, row_info.color_space),
+        (expected_rgb.info.width, expected_rgb.info.height, expected_cs)
+    );
+    assert_eq!(row_info.icc_profile, None);
+    assert_eq!(row_info.exif, None);
+
+    let near_opts = DecodeOptions::new(lim).with_upsample(UpsampleFilter::Nearest);
+    let expected_near = decode_rgb8_with_options(jpg, near_opts).expect("decode_rgb8 nearest");
+    let mut near_streamed = Vec::with_capacity(expected_near.pixels.len());
+    decode_rows(jpg, near_opts, OutputFormat::Rgb8, |row| {
+        assert_eq!(row.len(), stride);
+        near_streamed.extend_from_slice(row);
+        Ok(())
+    })
+    .expect("decode_rows nearest");
+    assert_eq!(near_streamed, expected_near.pixels);
+
+    let expected_rgba = decode_rgba8(jpg, lim).expect("decode_rgba8");
+    let pixels = decode_rgba8_pixels(jpg, lim).expect("decode_rgba8_pixels");
+    assert_eq!(pixels, expected_rgba.pixels);
+}
+
+#[test]
+fn decode_rgb8_rows_and_rgba8_pixels_match_full_decode_across_modes_and_sizes() {
+    let mut seed = 0xCAFE_BABEu32;
+    let ycbcr_444: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let ycbcr_422: &[(u8, u8, u8, u8)] = &[(1, 2, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let ycbcr_420: &[(u8, u8, u8, u8)] = &[(1, 2, 2, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let gray_1x1: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0)];
+    let general_32: &[(u8, u8, u8, u8)] = &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0)];
+
+    // Cover exact multiples, partial MCU rows/cols, and the 256-byte row-tile/heap threshold (85 vs 86).
+    for &(w, h) in &[(1u16, 1u16), (8, 8), (13, 11), (17, 9), (16, 16), (85, 9), (86, 11)] {
+        for &(comps, cs) in &[
+            (ycbcr_444, ColorSpace::YCbCr),
+            (ycbcr_422, ColorSpace::YCbCr),
+            (ycbcr_420, ColorSpace::YCbCr),
+            (gray_1x1, ColorSpace::Gray),
+        ] {
+            let blocks = make_blocks(&mut seed, w, h, comps);
+            let jpg = build_seq_jpeg(0xC0, w, h, comps, &blocks, true, 0, &[]);
+            assert_streaming_parity(&jpg, cs);
+        }
+    }
+
+    for &comps in &[ycbcr_444, ycbcr_422, ycbcr_420] {
+        let blocks = make_blocks(&mut seed, 86, 19, comps);
+        let prog = build_prog_jpeg(86, 19, comps, &blocks, &[]);
+        assert_streaming_parity(&prog, ColorSpace::YCbCr);
+    }
+
+    let blocks_32 = make_blocks(&mut seed, 19, 13, general_32);
+    let jpg_32 = build_seq_jpeg(0xC0, 19, 13, general_32, &blocks_32, false, 0, &[]);
+    assert_streaming_parity(&jpg_32, ColorSpace::YCbCr);
+
+    let mut app14_0 = Vec::new();
+    push_app14_adobe(&mut app14_0, 0);
+    let mut app14_2 = Vec::new();
+    push_app14_adobe(&mut app14_2, 2);
+    let cmyk_1x1: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0), (4, 1, 1, 0)];
+    let cmyk_blocks = make_blocks(&mut seed, 13, 11, cmyk_1x1);
+    let cmyk_jpg = build_seq_jpeg(0xC0, 13, 11, cmyk_1x1, &cmyk_blocks, true, 0, &app14_0);
+    assert_streaming_parity(&cmyk_jpg, ColorSpace::Cmyk);
+    let ycck_jpg = build_seq_jpeg(0xC0, 13, 11, cmyk_1x1, &cmyk_blocks, true, 0, &app14_2);
+    assert_streaming_parity(&ycck_jpg, ColorSpace::Ycck);
+
+    // Tight 1x1 byte budgets succeed because 1x1 band allocates min(h, 8) rows.
+    let one_blocks = make_blocks(&mut seed, 1, 1, ycbcr_444);
+    let one_jpg = build_seq_jpeg(0xC0, 1, 1, ycbcr_444, &one_blocks, true, 0, &[]);
+    let one_px = decode_rgba8_pixels(&one_jpg, DecodeLimits::new(1, 1, 1, 4)).expect("1x1 rgba8");
+    assert_eq!(one_px.len(), 4);
+    let mut one_seen = 0usize;
+    decode_rgb8_rows(&one_jpg, DecodeLimits::new(1, 1, 1, 3), |_| {
+        one_seen += 1;
+        Ok(())
+    })
+    .expect("1x1 rgb8 rows");
+    assert_eq!(one_seen, 1);
+
+    // Embedded EXIF/ICC is skipped by `decode_rgb8_rows` while retained by `decode_rgb8`.
+    let mut meta = Vec::new();
+    push_seg(&mut meta, 0xE1, b"Exif\0\0II*\0");
+    let mut icc_seg = b"ICC_PROFILE\0".to_vec();
+    icc_seg.extend_from_slice(&[1, 1, 0xAA, 0xBB]);
+    push_seg(&mut meta, 0xE2, &icc_seg);
+    let meta_blocks = make_blocks(&mut seed, 13, 11, ycbcr_444);
+    let meta_jpg = build_seq_jpeg(0xC0, 13, 11, ycbcr_444, &meta_blocks, true, 0, &meta);
+    let full = decode_rgb8(&meta_jpg, DecodeLimits::default()).expect("full meta decode");
+    assert!(full.info.exif.is_some() && full.info.icc_profile.is_some());
+    assert_streaming_parity(&meta_jpg, ColorSpace::YCbCr);
+}
+
+#[test]
+fn decode_rgb8_rows_aborts_immediately_on_callback_error_and_propagates_eof() {
+    let mut seed = 0x0BAD_F00Du32;
+    let lim = DecodeLimits::default();
+    let ycbcr_444: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let ycbcr_420: &[(u8, u8, u8, u8)] = &[(1, 2, 2, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let general_32: &[(u8, u8, u8, u8)] = &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0)];
+
+    let jpg_1x1 = build_seq_jpeg(0xC0, 13, 25, ycbcr_444, &make_blocks(&mut seed, 13, 25, ycbcr_444), true, 0, &[]);
+    let jpg_420 = build_seq_jpeg(0xC0, 86, 49, ycbcr_420, &make_blocks(&mut seed, 86, 49, ycbcr_420), true, 0, &[]);
+    let jpg_prog = build_prog_jpeg(17, 25, ycbcr_420, &make_blocks(&mut seed, 17, 25, ycbcr_420), &[]);
+    let jpg_32 = build_seq_jpeg(0xC0, 19, 13, general_32, &make_blocks(&mut seed, 19, 13, general_32), false, 0, &[]);
+
+    let cases: [(&[u8], &[usize]); 4] = [
+        (jpg_1x1.as_slice(), &[0, 3, 10]),
+        (jpg_420.as_slice(), &[0, 5, 17]),
+        (jpg_prog.as_slice(), &[0, 4]),
+        (jpg_32.as_slice(), &[0, 2]),
+    ];
+    for (jpg, stop_rows) in cases {
+        for &stop_at in stop_rows {
+            let mut seen = 0usize;
+            let err = decode_rgb8_rows(jpg, lim, |_| {
+                let idx = seen;
+                seen += 1;
+                if idx == stop_at { Err(JpegError::OutOfMemory) } else { Ok(()) }
+            })
+            .expect_err("callback abort must return Err");
+            assert_eq!(err, JpegError::OutOfMemory);
+            assert_eq!(seen, stop_at + 1, "decoder must stop immediately after row {stop_at}");
+        }
+    }
+
+    for jpg in [&jpg_1x1, &jpg_420] {
+        let no_eoi = &jpg[..jpg.len() - 2];
+        assert_eq!(decode_rgba8_pixels(no_eoi, lim), Err(JpegError::UnexpectedEof));
+        assert_eq!(decode_rgb8_rows(no_eoi, lim, |_| Ok(())), Err(JpegError::UnexpectedEof));
+    }
 }

@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Direct JPEG decoding via first-party `rune-jpeg` (zero external JPEG dependencies), preserving
 //! EXIF orientation, APP2 ICC profile extraction, bounded allocation, mid-decode cancellation
-//! polling, and direct RGB8 downsampling (or direct RGBA8 decode when unscaled).
+//! polling, row-streamed RGB8 downsampling (when shrinking), and unzeroed RGBA8 decode (at 1:1).
 
 use rune_jpeg::{DecodeLimits, Encoding, JpegError};
 
 use crate::mips::ResizeTarget;
-use crate::{ImageError, ImageLimits, icc, mips};
+use crate::scaled::RowDownsampler;
+use crate::{ColorGamut, ImageError, ImageLimits, icc};
 
 use super::orient::Orientation;
 #[cfg(test)]
@@ -30,9 +31,14 @@ fn map_jpeg_err(err: JpegError) -> ImageError {
     }
 }
 
+enum RowAbort {
+    Cancelled,
+    Error(ImageError),
+}
+
 /// Decodes a JPEG stream directly via `rune-jpeg` with bounded dimensions/allocation, APP2 ICC
-/// colour management, EXIF orientation, mid-decode `alive` polling, direct RGB8->RGBA8 downscaling
-/// when `resize` shrinks the image, and direct RGBA8 output when unscaled.
+/// colour management, EXIF orientation, mid-decode `alive` polling, row-streamed RGB8->RGBA8
+/// downscaling when `resize` shrinks the image, and unzeroed RGBA8 output when unscaled.
 pub(crate) fn decode_jpeg_alive(
     bytes: &[u8],
     budget: ImageLimits,
@@ -118,37 +124,64 @@ pub(crate) fn decode_jpeg_alive(
         if (out_size as u64) > source_alloc {
             return Some(Err(over_budget()));
         }
-        let mut rgb = Vec::new();
-        if rgb.try_reserve_exact(out_size).is_err() {
+        let Some(row_bytes) = (dw as usize).checked_mul(3) else {
             return Some(Err(over_budget()));
+        };
+        // Classify ICC before streaming: untagged, sRGB, and Display P3 profiles keep pixels
+        // untouched; `Convert` profiles (such as Linear RGB or Adobe RGB) convert to sRGB per row
+        // before linear-light downsampling so the resampler never applies sRGB decoding to a
+        // non-sRGB transfer curve.
+        let (gamut, rgb_icc) = match icc::classify_rgb(icc_profile.as_deref(), None) {
+            icc::RgbColorAction::Keep(gamut) => (gamut, None),
+            icc::RgbColorAction::Convert(t) => (ColorGamut::Srgb, Some(t)),
+        };
+        let mut row_buf = Vec::new();
+        if rgb_icc.is_some() {
+            if row_buf.try_reserve_exact(row_bytes).is_err() {
+                return Some(Err(over_budget()));
+            }
+            row_buf.resize(row_bytes, 0);
         }
-        rgb.resize(out_size, 0);
-        if let Err(e) = rune_jpeg::decode_rgb8_into(bytes, decode_limits, &mut rgb) {
+        let mut downsampler = match RowDownsampler::new(dw, dh, tw, th, true) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut abort = None;
+        let mut row_idx = 0u32;
+        let decode_res = rune_jpeg::decode_rgb8_rows(bytes, decode_limits, |row| {
+            if row_idx % 64 == 0 && !alive() {
+                abort = Some(RowAbort::Cancelled);
+                return Err(JpegError::UnexpectedEof);
+            }
+            row_idx += 1;
+            let push_res = if let Some(t) = &rgb_icc {
+                row_buf.copy_from_slice(row);
+                t.apply_rgb(&mut row_buf);
+                downsampler.push_rgb_row(&row_buf)
+            } else {
+                downsampler.push_rgb_row(row)
+            };
+            if let Err(e) = push_res {
+                abort = Some(RowAbort::Error(e));
+                return Err(JpegError::UnexpectedEof);
+            }
+            Ok(())
+        });
+        match abort {
+            Some(RowAbort::Cancelled) => return None,
+            Some(RowAbort::Error(e)) => return Some(Err(e)),
+            None => {}
+        }
+        if let Err(e) = decode_res {
             return Some(Err(map_jpeg_err(e)));
         }
         if !alive() {
             return None;
         }
-        // Untagged, sRGB, and Display P3 profiles keep pixels untouched; `Convert` profiles
-        // (such as Linear RGB or Adobe RGB) convert to sRGB before linear-light downsampling so
-        // the resampler never applies sRGB decoding to a non-sRGB transfer curve.
-        let gamut = icc::apply_rgb(icc_profile.as_deref(), None, &mut rgb);
-        if !alive() {
-            return None;
-        }
-        let (sw, sh, rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
-            dw,
-            dh,
-            &rgb,
-            tw,
-            th,
-            source_side,
-            alive,
-        )? {
+        let (sw, sh, rgba) = match downsampler.finish() {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        drop(rgb);
         if !alive() {
             return None;
         }
@@ -167,14 +200,10 @@ pub(crate) fn decode_jpeg_alive(
         if (rgba_len as u64) > source_alloc {
             return Some(Err(over_budget()));
         }
-        let mut rgba = Vec::new();
-        if rgba.try_reserve_exact(rgba_len).is_err() {
-            return Some(Err(over_budget()));
-        }
-        rgba.resize(rgba_len, 0);
-        if let Err(e) = rune_jpeg::decode_rgba8_into(bytes, decode_limits, &mut rgba) {
-            return Some(Err(map_jpeg_err(e)));
-        }
+        let mut rgba = match rune_jpeg::decode_rgba8_pixels(bytes, decode_limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(map_jpeg_err(e))),
+        };
         if !alive() {
             return None;
         }

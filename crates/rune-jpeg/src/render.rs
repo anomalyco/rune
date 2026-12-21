@@ -18,6 +18,25 @@ pub(crate) enum RowSink<'a> {
     Append(&'a mut Vec<u8>),
     /// Caller-supplied tightly packed pixel buffer of exact length `height * row_stride`.
     Slice(&'a mut [u8]),
+    /// Caller-supplied streaming callback receiving `row_stride` bytes per scanline.
+    Callback(&'a mut dyn FnMut(&[u8]) -> Result<(), JpegError>),
+}
+
+struct RowScratch {
+    tile: [u8; ROW_TILE_PIXELS * 4],
+    row: Vec<u8>,
+}
+
+impl RowScratch {
+    fn new(dst: &RowSink<'_>, row_stride: usize, max_bytes: usize) -> Result<Self, JpegError> {
+        let row = match dst {
+            RowSink::Callback(_) if row_stride > ROW_TILE_PIXELS * 4 => {
+                try_alloc_zeroed(row_stride, max_bytes)?
+            }
+            RowSink::Append(_) | RowSink::Slice(_) | RowSink::Callback(_) => Vec::new(),
+        };
+        Ok(Self { tile: [0u8; ROW_TILE_PIXELS * 4], row })
+    }
 }
 
 impl RowSink<'_> {
@@ -30,16 +49,27 @@ impl RowSink<'_> {
         format: OutputFormat,
         planes: &[&[u8]; 4],
         w: usize,
-        tile: &mut [u8; ROW_TILE_PIXELS * 4],
-    ) {
+        scratch: &mut RowScratch,
+    ) -> Result<(), JpegError> {
         match self {
             Self::Append(out) => {
                 debug_assert_eq!(out.len(), y * row_stride);
-                append_row(color_space, format, planes, w, tile, out);
+                append_row(color_space, format, planes, w, &mut scratch.tile, out);
+                Ok(())
             }
             Self::Slice(dst) => {
                 let dst_off = y * row_stride;
                 convert_row(color_space, format, planes, w, &mut dst[dst_off..dst_off + row_stride]);
+                Ok(())
+            }
+            Self::Callback(cb) => {
+                let buf = if row_stride <= scratch.tile.len() {
+                    &mut scratch.tile[..row_stride]
+                } else {
+                    &mut scratch.row[..row_stride]
+                };
+                convert_row(color_space, format, planes, w, buf);
+                cb(buf)
             }
         }
     }
@@ -165,7 +195,8 @@ where
         }
     }
 
-    let mut row_tile = [0u8; ROW_TILE_PIXELS * 4];
+    let row_stride = w * format.channels(color_space);
+    let mut row_scratch = RowScratch::new(&dst, row_stride, limits.max_bytes)?;
     fill_row(0, &mut cur)?;
     for my in 0..frame.mcus_y {
         let has_next = my + 1 < frame.mcus_y;
@@ -184,9 +215,9 @@ where
             &cur,
             if has_next { next.as_ref() } else { None },
             &mut scratch,
-            &mut row_tile,
+            &mut row_scratch,
             &mut dst,
-        );
+        )?;
         if has_next {
             if let Some(ref mut nxt) = next {
                 for i in 0..frame.num_components {
@@ -213,9 +244,9 @@ fn emit_mcu_row(
     cur: &StripBuffers,
     next: Option<&StripBuffers>,
     scratch: &mut [Vec<u8>; MAX_COMPONENTS],
-    row_tile: &mut [u8; ROW_TILE_PIXELS * 4],
+    row_scratch: &mut RowScratch,
     dst: &mut RowSink<'_>,
-) {
+) -> Result<(), JpegError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let mcu_h = frame.max_v * 8;
@@ -264,8 +295,9 @@ fn emit_mcu_row(
             }
         };
         let planes = [pick(0), pick(1), pick(2), pick(3)];
-        dst.write_row(y, row_stride, color_space, format, &planes, w, row_tile);
+        dst.write_row(y, row_stride, color_space, format, &planes, w, row_scratch)?;
     }
+    Ok(())
 }
 
 /// Inverse-transforms one MCU row from buffered progressive/multi-scan coefficient planes into
@@ -353,7 +385,7 @@ pub(crate) fn render_coeffs_general(
 
     let bpp = format.channels(color_space);
     let row_stride = w * bpp;
-    let mut row_tile = [0u8; ROW_TILE_PIXELS * 4];
+    let mut row_scratch = RowScratch::new(&dst, row_stride, limits.max_bytes)?;
     for y in 0..h {
         for i in 0..frame.num_components {
             let c = frame.components[i];
@@ -374,7 +406,7 @@ pub(crate) fn render_coeffs_general(
             );
         }
         let slices: [&[u8]; 4] = [&rows[0], &rows[1], &rows[2], &rows[3]];
-        dst.write_row(y, row_stride, color_space, format, &slices, w, &mut row_tile);
+        dst.write_row(y, row_stride, color_space, format, &slices, w, &mut row_scratch)?;
     }
     Ok(())
 }
