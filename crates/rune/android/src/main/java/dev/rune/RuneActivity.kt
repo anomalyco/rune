@@ -32,6 +32,16 @@ import android.window.OnBackInvokedDispatcher
  * resizing the layout viewport, forwards dark mode, system font scale, and lifecycle events, and delegates Back
  * presses to Rune (as `Key::Escape`). When Back is unconsumed, task-root activities move to the
  * back (preserving app state across launcher re-entry) while non-root activities finish.
+ *
+ * Declare `android:hardwareAccelerated="false"` on the `<activity>` element in
+ * `AndroidManifest.xml` (not on `<application>`). Because [RuneView] renders into its own
+ * GPU-backed `SurfaceView` `ANativeWindow`, `ViewRootImpl` does not need `ThreadedRenderer`
+ * (`hwui`), and disabling it on the activity avoids triple-buffering `ViewRootImpl`'s full-screen
+ * `BLASTBufferQueue` during IME insets animations (Android allows enabling hardware acceleration
+ * per [Window] at runtime, not disabling it). Omit this attribute when embedding hardware-only
+ * Android views (`WebView`, `TextureView`, or map views) in the same activity window, or set
+ * [WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED] on a `Dialog`'s `window` before calling
+ * `show()`.
  */
 open class RuneActivity : Activity() {
 

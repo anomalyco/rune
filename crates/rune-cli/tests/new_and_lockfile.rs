@@ -625,6 +625,23 @@ fn android_package_id_sanitizes_leading_underscores_and_java_keywords() {
     assert!(kw_manifest.contains("android:authorities=\"dev.rune.switch_app.rune.clipboard\""));
     assert!(kw_manifest.contains("android:authorities=\"dev.rune.switch_app.rune.share\""));
     assert!(kw_manifest.contains("android:value=\"switch\""));
+    assert_activity_disables_hardware_acceleration(&kw_manifest);
+}
+
+fn assert_activity_disables_hardware_acceleration(manifest: &str) {
+    let app_tag = manifest
+        .split_once("<application")
+        .and_then(|(_, r)| r.split_once('>'))
+        .unwrap()
+        .0;
+    assert!(!app_tag.contains("android:hardwareAccelerated"));
+    let act_tag = manifest
+        .split_once("<activity")
+        .and_then(|(_, r)| r.split_once('>'))
+        .unwrap()
+        .0;
+    assert!(act_tag.contains("android:name=\"dev.rune.RuneActivity\""));
+    assert!(act_tag.contains("android:hardwareAccelerated=\"false\""));
 }
 
 #[test]
@@ -733,6 +750,7 @@ fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
     assert!(manifest_xml.contains("@android:style/Theme.DeviceDefault.NoActionBar"));
     assert!(manifest_xml.contains("androidx.window.extensions"));
     assert!(manifest_xml.contains("android:windowSoftInputMode=\"adjustNothing\""));
+    assert_activity_disables_hardware_acceleration(&manifest_xml);
     assert!(manifest_xml.contains("android:name=\"dev.rune.lib_name\""));
     assert!(manifest_xml.contains("android:value=\"my_mobile_app\""));
     assert!(manifest_xml.contains("android:name=\"dev.rune.RuneClipboardProvider\""));
