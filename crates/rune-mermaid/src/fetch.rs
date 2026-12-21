@@ -1,10 +1,10 @@
 //! Bounded browser fetch enforcing the 16 MiB decoded-byte limit, `\0asm` header validation,
 //! `WebAssembly.compile`, and export/import ABI classification for `mermaid.wasm`.
 
-use js_sys::futures::JsFuture;
-use js_sys::{ArrayBuffer, Reflect, Uint8Array, WebAssembly};
+use js_sys::{Reflect, Uint8Array, WebAssembly};
+use rune_core::web_promise::{JsFuture, read_stream_bounded};
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Headers, ReadableStreamDefaultReader, RequestInit, RequestMode, Response};
+use web_sys::{Headers, RequestInit, RequestMode, Response};
 
 use crate::web_state::{
     MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleAbi, classify_module_abi, is_supported_import,
@@ -93,65 +93,6 @@ fn has_content_encoding(headers: &Headers) -> bool {
         })
 }
 
-async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<u8>> {
-    let Some(body) = response.body() else {
-        let ab_promise = response.array_buffer().ok()?;
-        let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
-        let total = buf.byte_length() as usize;
-        if total < MIN_WASM_BYTES || total > limit {
-            return None;
-        }
-        let mut out = vec![0u8; total];
-        Uint8Array::new(&buf).copy_to(&mut out);
-        return Some(out);
-    };
-    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into().ok()?;
-    let mut out = Vec::new();
-    loop {
-        let chunk_val = match JsFuture::from(reader.read()).await {
-            Ok(v) => v,
-            Err(_) => {
-                drop(reader.cancel());
-                reader.release_lock();
-                return None;
-            }
-        };
-        let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if done {
-            reader.release_lock();
-            break;
-        }
-        let Ok(val) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        };
-        if val.is_undefined() || val.is_null() {
-            continue;
-        }
-        let Ok(chunk) = val.dyn_into::<Uint8Array>() else {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        };
-        let chunk_len = chunk.length() as usize;
-        if out.len().saturating_add(chunk_len) > limit {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        }
-        if chunk_len > 0 {
-            let prev = out.len();
-            out.resize(prev + chunk_len, 0);
-            chunk.copy_to(&mut out[prev..]);
-        }
-    }
-    Some(out)
-}
-
 pub(crate) async fn fetch_and_compile(url: String) -> Option<CompiledModule> {
     let window = web_sys::window()?;
     let init = RequestInit::new();
@@ -171,7 +112,7 @@ pub(crate) async fn fetch_and_compile(url: String) -> Option<CompiledModule> {
     }
 
     // Fast-reject declared uncompressed bodies outside [MIN_WASM_BYTES, MAX_WASM_BYTES], then
-    // always stream decoded bytes through `read_response_bounded` so compressed responses can
+    // always stream decoded bytes through `read_stream_bounded` so compressed responses can
     // never bypass the 16 MiB decoded limit (unlike `WebAssembly.compileStreaming`).
     if !has_content_encoding(&headers)
         && let Some(len) = declared_content_length(&headers)
@@ -180,7 +121,7 @@ pub(crate) async fn fetch_and_compile(url: String) -> Option<CompiledModule> {
         return None;
     }
 
-    let bytes = read_response_bounded(&response, MAX_WASM_BYTES).await?;
+    let bytes = read_stream_bounded(response.as_ref(), MIN_WASM_BYTES, MAX_WASM_BYTES, None).await?;
     if !is_valid_wasm_header(&bytes, bytes.len()) {
         return None;
     }
