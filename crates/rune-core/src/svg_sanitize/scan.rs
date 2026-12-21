@@ -6,15 +6,18 @@
 //! `<pa<!-- x -->th/>`, `<path <!-- x --> d="M0 0"/>`, and comments inside quoted attributes are
 //! rejected immediately without copying the input document.
 
+use std::borrow::Cow;
+
 use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind};
 
 /// Bytes that end an opening-tag or attribute name besides ASCII whitespace.
 const NAME_STOPS: &[u8] = b"/<=>\"'";
 
 pub(super) enum Token<'a> {
+    /// Opening (or self-closing) tag; decoded attributes are written into the scratch buffer
+    /// passed to [`Scanner::next_token`].
     Open {
         name: &'a str,
-        attrs: Vec<(&'a str, String)>,
         self_closing: bool,
     },
     Close(&'a str),
@@ -103,7 +106,14 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    pub(super) fn next_token(&mut self) -> SanitizeResult<Option<Token<'a>>> {
+    /// Returns the next XML token, or `Ok(None)` at EOF.
+    ///
+    /// For [`Token::Open`], clears and populates `attrs` in place so callers reuse one scratch
+    /// buffer across tags.
+    pub(super) fn next_token(
+        &mut self,
+        attrs: &mut Vec<(&'a str, Cow<'a, str>)>,
+    ) -> SanitizeResult<Option<Token<'a>>> {
         loop {
             if self.pos >= self.src.len() {
                 return Ok(None);
@@ -167,13 +177,18 @@ impl<'a> Scanner<'a> {
                 return Ok(Some(Token::Close(name)));
             }
             self.seen_markup = true;
-            return self.scan_open_tag(rem).map(Some);
+            return self.scan_open_tag(rem, attrs).map(Some);
         }
     }
 
     /// Strict iterative opening-tag scan: stops names on quotes/angle brackets so malformed inputs
     /// like `<path a">b">` fail immediately, and requires ASCII whitespace before each attribute.
-    fn scan_open_tag(&mut self, rem: &'a str) -> SanitizeResult<Token<'a>> {
+    fn scan_open_tag(
+        &mut self,
+        rem: &'a str,
+        attrs: &mut Vec<(&'a str, Cow<'a, str>)>,
+    ) -> SanitizeResult<Token<'a>> {
+        attrs.clear();
         let bytes = rem.as_bytes();
         let mut i = skip_name(bytes, 1, NAME_STOPS);
         let name = &rem[1..i];
@@ -187,7 +202,6 @@ impl<'a> Scanner<'a> {
                 message,
             ))
         };
-        let mut attrs: Vec<(&'a str, String)> = Vec::new();
         loop {
             let ws_start = i;
             i = skip_ws(bytes, i);
@@ -199,7 +213,6 @@ impl<'a> Scanner<'a> {
                 self.pos += i + 1;
                 return Ok(Token::Open {
                     name,
-                    attrs,
                     self_closing: false,
                 });
             }
@@ -210,7 +223,6 @@ impl<'a> Scanner<'a> {
                 self.pos += i + 2;
                 return Ok(Token::Open {
                     name,
-                    attrs,
                     self_closing: true,
                 });
             }
@@ -368,9 +380,9 @@ pub(super) fn validate_entities(raw: &str) -> SanitizeResult<()> {
     Ok(())
 }
 
-fn decode_entities(raw: &str) -> SanitizeResult<String> {
-    if !raw.contains('&') {
-        return Ok(raw.to_owned());
+fn decode_entities(raw: &str) -> SanitizeResult<Cow<'_, str>> {
+    if !raw.as_bytes().contains(&b'&') {
+        return Ok(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len());
     let tail = walk_entities(raw, |text, ch| {
@@ -378,7 +390,7 @@ fn decode_entities(raw: &str) -> SanitizeResult<String> {
         out.push(ch);
     })?;
     out.push_str(tail);
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 pub(super) fn emit_attrs(out: &mut String, attrs: &[(&str, String)]) {
     for (k, v) in attrs {
@@ -391,14 +403,24 @@ pub(super) fn emit_attrs(out: &mut String, attrs: &[(&str, String)]) {
 }
 
 fn escape_xml_attr(out: &mut String, val: &str) {
-    for ch in val.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+    let bytes = val.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&val[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&val[start..]);
     }
 }

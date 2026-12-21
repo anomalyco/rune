@@ -361,6 +361,7 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
     check_control_bytes(raw)?;
 
     let mut parser = Scanner::new(raw, limits.max_attrs_per_tag);
+    let mut attrs = Vec::new();
     let mut stack: Vec<(&str, TagKind, [f64; 6])> = Vec::new();
     let mut elements = 0usize;
     let mut shapes = 0usize;
@@ -371,7 +372,7 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
     let mut wrap_open = false;
     let mut body = String::with_capacity(raw.len().min(4096).min(limits.max_output_bytes));
 
-    while let Some(tok) = parser.next_token()? {
+    while let Some(tok) = parser.next_token(&mut attrs)? {
         match tok {
             Token::Text(txt) => {
                 if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
@@ -413,11 +414,7 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
                     }
                 }
             }
-            Token::Open {
-                name,
-                attrs,
-                self_closing,
-            } => {
+            Token::Open { name, self_closing } => {
                 if matches!(stack.last(), Some((_, TagKind::Skip, _))) {
                     return Err(SvgDiagnostic::err_element(
                         SvgDiagnosticKind::DisallowedElement,

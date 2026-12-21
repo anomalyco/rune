@@ -2,6 +2,8 @@
 //! `<animate>`, `<animateTransform>` and `<set>` attribute validators for
 //! [`super::super::sanitize_svg`].
 
+use std::borrow::Cow;
+
 use super::super::values::{
     bad_attr, fmt_num, fmt_num_list, limit_attr, parse_clock, parse_finite, parse_numbers,
     push_fmt_num, push_fmt_num_list, validate_dasharray, validate_dasharray_into,
@@ -88,7 +90,7 @@ fn validate_keyframe_list(
 
 pub(in super::super) fn validate_anim(
     kind: AnimKind,
-    attrs: &[(&str, String)],
+    attrs: &[(&str, Cow<'_, str>)],
     limits: &SvgLimits,
 ) -> SanitizeResult<Vec<(&'static str, String)>> {
     let tag = kind.tag();
@@ -103,13 +105,14 @@ pub(in super::super) fn validate_anim(
     let mut has_values_or_to = false;
 
     for (name, val) in attrs {
+        let val: &str = val;
         check_forbidden_attr(tag, name, val)?;
         match *name {
             "attributeName" => {
                 let ok = match kind {
                     AnimKind::AnimateTransform => val == "transform",
                     _ => matches!(
-                        val.as_str(),
+                        val,
                         "r" | "cx"
                             | "cy"
                             | "rx"
@@ -139,11 +142,11 @@ pub(in super::super) fn validate_anim(
                     ));
                 }
                 has_attr = true;
-                out.push(("attributeName", val.clone()));
+                out.push(("attributeName", val.to_owned()));
             }
             "type" if kind == AnimKind::AnimateTransform => {
                 if !matches!(
-                    val.as_str(),
+                    val,
                     "translate" | "scale" | "rotate" | "skewX" | "skewY"
                 ) {
                     return Err(bad_attr(
@@ -152,7 +155,7 @@ pub(in super::super) fn validate_anim(
                         format!("disallowed type {val:?} on <{tag}>"),
                     ));
                 }
-                out.push(("type", val.clone()));
+                out.push(("type", val.to_owned()));
             }
             "dur" => {
                 let dur = if kind == AnimKind::Set && val.trim() == "indefinite" {
