@@ -487,8 +487,8 @@ impl Dsp {
         let shared = load_shared_dsp()?;
         Ok(Self {
             shared,
-            imdct_long: Imdct::from_tables(ImdctTablesRef::Shared(&shared.plan_long))?,
-            imdct_short: Imdct::from_tables(ImdctTablesRef::Shared(&shared.plan_short))?,
+            imdct_long: Imdct::build(2 * FRAME_SAMPLES)?,
+            imdct_short: Imdct::build(2 * SHORT_SAMPLES)?,
             pcm_long: alloc_zeroed(2 * FRAME_SAMPLES, 0.0)?,
             pcm_short: alloc_zeroed(9 * SHORT_SAMPLES, 0.0)?,
         })
