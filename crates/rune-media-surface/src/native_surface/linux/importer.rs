@@ -36,6 +36,10 @@ struct DirectOpened {
 }
 
 struct CopySlot {
+    /// Lazily created default view of `textures[0]` for render-target post-processing, placed
+    /// before `textures` so the `VkImageView` (and dependent `VkFramebuffer` cache entries) drop
+    /// ahead of the backing `Texture`.
+    dst_view: Option<rune_gpu::TextureView>,
     textures: [rune_gpu::Texture; 2],
     in_use: Weak<()>,
 }
@@ -45,6 +49,8 @@ struct CopyPool {
     size: [u32; 2],
     formats: [rune_gpu::TextureFormat; 2],
     needs_render_target: bool,
+    uses_scratch: bool,
+    last_import_frame_gen: u64,
     slots: Vec<CopySlot>,
 }
 
@@ -65,6 +71,7 @@ pub(crate) struct Importer {
     direct_opened: DmabufSlotRing<DmabufBuffer, DirectOpened>,
     opened: VecDeque<(Weak<DmabufBuffer>, rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects)>,
     copies: Vec<CopyPool>,
+    last_copy_surface: Option<usize>,
     post: PostProcess,
     pending_copy: Option<rune_gpu::CommandEncoder>,
     pending_sources: Vec<(rune_gpu::Texture, rune_gpu::vk::Image, BarrierAspects)>,
@@ -109,6 +116,7 @@ impl Importer {
             direct_opened: DmabufSlotRing::new(OPENED, OPENED_BYTES),
             opened: VecDeque::new(),
             copies: Vec::new(),
+            last_copy_surface: None,
             post: PostProcess::default(),
             pending_copy: None,
             pending_sources: Vec::new(),
@@ -198,6 +206,7 @@ impl Importer {
         frame: &Dmabuf,
         batch: bool,
     ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], bool)>, String> {
+        self.last_copy_surface = None;
         if let Some(ds) = crate::native_surface::lock::lock(&frame.state.direct).as_ref() {
             if ds.device == self.device {
                 return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.is_some())));
@@ -216,13 +225,16 @@ impl Importer {
                     .copies
                     .iter()
                     .any(|p| p.surface == surface && p.slots.iter().any(|s| s.textures == *copy));
+            self.last_copy_surface = Some(surface);
             return Ok(fence::ImportStep::Ready((copy.clone(), reusable)));
         }
         if let Some(pending) =
             self.pending_batch.iter().find(|p| Arc::ptr_eq(&p.state, &frame.state))
         {
             let reusable = pending.lease.is_some() && pending.surface == surface;
-            return Ok(fence::ImportStep::Ready((pending.textures.clone(), reusable)));
+            let textures = pending.textures.clone();
+            self.last_copy_surface = Some(surface);
+            return Ok(fence::ImportStep::Ready((textures, reusable)));
         }
         if frame.told() {
             return Err(
@@ -323,11 +335,21 @@ impl Importer {
                     textures: textures.clone(),
                     lease,
                 });
+                self.last_copy_surface = Some(surface);
                 if !batch {
                     self.flush_batch(queue);
                 }
                 Ok(fence::ImportStep::Ready((textures, reusable)))
             }
+        }
+    }
+
+    /// Stamps `frame_gen` onto the `CopyPool` used by the immediately preceding ready copy import.
+    pub(crate) fn note_import_gen(&mut self, frame_gen: u64) {
+        if let Some(surface) = self.last_copy_surface.take()
+            && let Some(pool) = self.copies.iter_mut().find(|p| p.surface == surface)
+        {
+            pool.last_import_frame_gen = frame_gen;
         }
     }
 
@@ -339,14 +361,55 @@ impl Importer {
         purged_direct || self.opened.len() + self.copies.len() < before
     }
 
+    /// Shrinks idle (`current_frame_gen > last_import_frame_gen`) or unshown (`!is_shown`)
+    /// surfaces' `CopyPool`s from `COPY_SLOTS` down to 1 resident slot while preserving any
+    /// actively leased (`in_use.strong_count() > 0`) slots, and drops `PostProcess::scratch`
+    /// when no shown 10-bit swizzle pool is active and no unsubmitted copy batch is pending.
+    /// Already-submitted copies keep referenced Vulkan objects alive via `EncoderUses` until GPU
+    /// completion. Returns `true` when at least one GPU allocation was released.
+    pub(crate) fn trim_idle_copies_with(
+        &mut self,
+        current_frame_gen: u64,
+        is_shown: impl Fn(usize) -> bool,
+        evicted_out: &mut Vec<rune_gpu::Texture>,
+    ) -> bool {
+        let mut dropped = false;
+        let mut scratch_active = false;
+        for pool in &mut self.copies {
+            if is_pool_active(is_shown(pool.surface), pool.last_import_frame_gen, current_frame_gen) {
+                scratch_active |= pool.uses_scratch;
+                continue;
+            }
+            dropped |= retain_trimmed_slots(
+                &mut pool.slots,
+                |slot| slot.in_use.strong_count() > 0,
+                |slot| {
+                    slot.dst_view = None;
+                    evicted_out.push(slot.textures[0].clone());
+                },
+            );
+        }
+        if should_drop_scratch(
+            scratch_active,
+            self.pending_copy.is_some(),
+            !self.pending_batch.is_empty(),
+        ) && self.post.drop_scratch()
+        {
+            dropped = true;
+        }
+        dropped
+    }
+
     fn acquire_copy(
         &mut self,
         surface: usize,
         size: [u32; 2],
         spec: &DmabufFormatSpec,
-    ) -> ([rune_gpu::Texture; 2], Option<Arc<()>>) {
+    ) -> ([rune_gpu::Texture; 2], Option<rune_gpu::TextureView>, Option<Arc<()>>) {
         let formats = spec.copy_formats;
         let needs_render_target = spec.needs_render_target();
+        let needs_view = spec.logical_planes != 2 && needs_render_target;
+        let uses_scratch = spec.logical_planes != 2 && spec.swap_rb;
         let i = match self.copies.iter().position(|p| p.surface == surface) {
             Some(i) => i,
             None => {
@@ -355,12 +418,15 @@ impl Importer {
                     size,
                     formats,
                     needs_render_target,
+                    uses_scratch,
+                    last_import_frame_gen: 0,
                     slots: Vec::new(),
                 });
                 self.copies.len() - 1
             }
         };
         let pool = &mut self.copies[i];
+        pool.uses_scratch = uses_scratch;
         if pool.size != size
             || pool.formats != formats
             || (needs_render_target && !pool.needs_render_target)
@@ -374,9 +440,14 @@ impl Importer {
             let mut slot = pool.slots.remove(idx);
             let lease = Arc::new(());
             slot.in_use = Arc::downgrade(&lease);
+            let dst_view = needs_view.then(|| {
+                slot.dst_view
+                    .get_or_insert_with(|| slot.textures[0].create_view(&Default::default()))
+                    .clone()
+            });
             let textures = slot.textures.clone();
             pool.slots.push(slot);
-            return (textures, Some(lease));
+            return (textures, dst_view, Some(lease));
         }
         let extra = if needs_render_target {
             rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::RENDER_ATTACHMENT
@@ -394,13 +465,17 @@ impl Importer {
         } else {
             [t0.clone(), t0]
         };
+        let dst_view = needs_view.then(|| textures[0].create_view(&Default::default()));
         if pool.slots.len() < COPY_SLOTS {
             let lease = Arc::new(());
-            pool.slots
-                .push(CopySlot { textures: textures.clone(), in_use: Arc::downgrade(&lease) });
-            (textures, Some(lease))
+            pool.slots.push(CopySlot {
+                dst_view: dst_view.clone(),
+                textures: textures.clone(),
+                in_use: Arc::downgrade(&lease),
+            });
+            (textures, dst_view, Some(lease))
         } else {
-            (textures, None)
+            (textures, dst_view, None)
         }
     }
 
@@ -412,7 +487,7 @@ impl Importer {
     ) -> Result<([rune_gpu::Texture; 2], Option<Arc<()>>), String> {
         let spec = buffer.spec;
         let (source, raw_image, aspects) = self.copy_source(buffer, plan)?;
-        let (targets, lease) = self.acquire_copy(surface, buffer.size, spec);
+        let (targets, dst_view, lease) = self.acquire_copy(surface, buffer.size, spec);
         let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
             self.device
                 .create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("dmabuf copy") })
@@ -443,11 +518,12 @@ impl Importer {
                 chroma,
             );
         } else if spec.swap_rb {
+            let view = dst_view.as_ref().expect("swap_rb copy allocates cached dst_view");
             self.post.copy_swap_rb_10bit(
                 &self.device,
                 &mut encoder,
                 &source,
-                &targets[0],
+                view,
                 buffer.size,
                 spec.opaque_alpha,
             );
@@ -458,10 +534,11 @@ impl Importer {
                 full,
             );
             if spec.opaque_alpha {
+                let view = dst_view.as_ref().expect("opaque_alpha copy allocates cached dst_view");
                 self.post.fill_alpha_one(
                     &self.device,
                     &mut encoder,
-                    &targets[0],
+                    view,
                     spec.copy_formats[0],
                 );
             }
@@ -528,13 +605,141 @@ impl Importer {
     }
 
     pub(crate) fn idle_pool_residency(&self) -> (u64, u32) {
-        self.copies
+        let (bytes, slots) = self
+            .copies
             .iter()
             .flat_map(|p| &p.slots)
             .filter(|s| s.in_use.strong_count() == 0)
             .fold((0u64, 0u32), |(b, n), s| {
                 let (sb, sn) = pipeline::copy_slot_bytes(&s.textures);
                 (b.saturating_add(sb), n.saturating_add(sn))
-            })
+            });
+        let (scratch_bytes, scratch_slots) = self.post.scratch_residency();
+        (bytes.saturating_add(scratch_bytes), slots.saturating_add(scratch_slots))
+    }
+}
+
+const fn is_pool_active(shown: bool, last_import_frame_gen: u64, current_frame_gen: u64) -> bool {
+    shown && last_import_frame_gen >= current_frame_gen
+}
+
+const fn should_drop_scratch(scratch_active: bool, pending_copy: bool, pending_batch: bool) -> bool {
+    !scratch_active && !pending_copy && !pending_batch
+}
+
+fn retain_trimmed_slots<T>(
+    slots: &mut Vec<T>,
+    is_leased: impl Fn(&T) -> bool,
+    mut on_evict: impl FnMut(&mut T),
+) -> bool {
+    if slots.len() <= 1 {
+        return false;
+    }
+    let leased_count = slots.iter().filter(|s| is_leased(s)).count();
+    let mut idle_to_keep = usize::from(leased_count == 0);
+    let before = slots.len();
+    slots.retain_mut(|slot| {
+        if is_leased(slot) {
+            true
+        } else if idle_to_keep > 0 {
+            idle_to_keep -= 1;
+            true
+        } else {
+            on_evict(slot);
+            false
+        }
+    });
+    if slots.len() < before {
+        slots.shrink_to_fit();
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_pool_active, retain_trimmed_slots, should_drop_scratch};
+    use std::sync::{Arc, Weak};
+
+    struct MockSlot {
+        id: u32,
+        dst_view: Option<u32>,
+        in_use: Weak<()>,
+    }
+
+    #[test]
+    fn retain_trimmed_slots_keeps_one_idle_or_all_leased_and_clears_view_first() {
+        let mut empty: Vec<MockSlot> = Vec::new();
+        assert!(!retain_trimmed_slots(&mut empty, |s| s.in_use.strong_count() > 0, |_| {}));
+
+        let mut slots = (0..3)
+            .map(|id| MockSlot { id, dst_view: Some(id + 10), in_use: Weak::new() })
+            .collect::<Vec<_>>();
+        let mut evicted = Vec::new();
+        assert!(retain_trimmed_slots(
+            &mut slots,
+            |s| s.in_use.strong_count() > 0,
+            |s| {
+                s.dst_view = None;
+                evicted.push((s.id, s.dst_view.is_none()));
+            },
+        ));
+        assert_eq!(slots.iter().map(|s| s.id).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(slots[0].dst_view, Some(10));
+        assert_eq!(evicted, vec![(1, true), (2, true)]);
+        assert!(!retain_trimmed_slots(&mut slots, |s| s.in_use.strong_count() > 0, |_| {}));
+
+        let lease_mid = Arc::new(());
+        let mut one_leased = vec![
+            MockSlot { id: 0, dst_view: Some(0), in_use: Weak::new() },
+            MockSlot { id: 1, dst_view: Some(1), in_use: Arc::downgrade(&lease_mid) },
+            MockSlot { id: 2, dst_view: Some(2), in_use: Weak::new() },
+        ];
+        evicted.clear();
+        assert!(retain_trimmed_slots(
+            &mut one_leased,
+            |s| s.in_use.strong_count() > 0,
+            |s| {
+                s.dst_view = None;
+                evicted.push((s.id, s.dst_view.is_none()));
+            },
+        ));
+        assert_eq!(one_leased.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(one_leased[0].dst_view, Some(1));
+        assert_eq!(evicted, vec![(0, true), (2, true)]);
+
+        let lease_a = Arc::new(());
+        let lease_b = Arc::new(());
+        let mut two_leased = vec![
+            MockSlot { id: 0, dst_view: Some(0), in_use: Arc::downgrade(&lease_a) },
+            MockSlot { id: 1, dst_view: Some(1), in_use: Weak::new() },
+            MockSlot { id: 2, dst_view: Some(2), in_use: Arc::downgrade(&lease_b) },
+        ];
+        evicted.clear();
+        assert!(retain_trimmed_slots(
+            &mut two_leased,
+            |s| s.in_use.strong_count() > 0,
+            |s| {
+                s.dst_view = None;
+                evicted.push((s.id, s.dst_view.is_none()));
+            },
+        ));
+        assert_eq!(two_leased.iter().map(|s| s.id).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(evicted, vec![(1, true)]);
+        assert!(!retain_trimmed_slots(&mut two_leased, |s| s.in_use.strong_count() > 0, |_| {}));
+    }
+
+    #[test]
+    fn pool_activity_and_scratch_drop_gates() {
+        assert!(is_pool_active(true, 5, 5));
+        assert!(is_pool_active(true, 6, 5));
+        assert!(!is_pool_active(true, 4, 5));
+        assert!(!is_pool_active(false, 5, 5));
+
+        assert!(should_drop_scratch(false, false, false));
+        assert!(!should_drop_scratch(true, false, false));
+        assert!(!should_drop_scratch(false, true, false));
+        assert!(!should_drop_scratch(false, false, true));
     }
 }
