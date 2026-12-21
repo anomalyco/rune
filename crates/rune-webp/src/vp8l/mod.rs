@@ -95,12 +95,7 @@ pub(crate) fn decode_rgba8(
     dst: &mut [u8],
 ) -> Result<(), WebpError> {
     let hdr = parse_header(data, limits)?;
-    let expected = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
-    if dst.len() != expected {
-        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
-    }
-    let parsed = parse_payload_stream(&data[5..], hdr.width, hdr.height, limits)?;
-    finish_payload_stream(parsed, hdr.height, limits, dst)
+    decode_payload_rgba_into(&data[5..], hdr.width, hdr.height, limits, dst)
 }
 
 /// Decodes a complete `VP8L` chunk (including its 5-byte header) directly into a single newly
@@ -153,7 +148,7 @@ fn unpack_rgba8_to_rgb8(rgba: &[u8], dst: &mut [u8]) {
 }
 
 #[inline]
-fn push_rgba8_to_rgb8(rgba: &[u8], dst: &mut Vec<u8>) {
+pub(crate) fn push_rgba8_to_rgb8(rgba: &[u8], dst: &mut Vec<u8>) {
     let mut buf = [0u8; 64 * 3];
     for chunk in rgba.chunks(64 * 4) {
         let count = chunk.len() / 4;
@@ -178,6 +173,22 @@ pub(crate) fn decode_payload_rgba(
     let mut dst = try_alloc_filled(parsed.out_bytes, 0u8, limits.max_bytes)?;
     finish_payload_stream(parsed, height, limits, &mut dst)?;
     Ok(dst)
+}
+
+/// Decodes a headerless `VP8L` payload directly into caller-supplied packed `RGBA8` `dst`.
+pub(crate) fn decode_payload_rgba_into(
+    payload: &[u8],
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let expected = limits.check_image_bytes(width, height, size_of::<[u8; 4]>())?;
+    if dst.len() != expected {
+        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
+    }
+    let parsed = parse_payload_stream(payload, width, height, limits)?;
+    finish_payload_stream(parsed, height, limits, dst)
 }
 
 fn parse_payload_stream(

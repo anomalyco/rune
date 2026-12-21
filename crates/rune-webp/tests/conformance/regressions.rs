@@ -1,15 +1,16 @@
 //! Regression tests covering review findings (P1 & P2) for `rune-webp`.
 
 use rune_webp::{
-    AlphaMode, AnimDecoder, DecodeLimits, WebpError, decode_info, decode_premul_rgba8,
-    decode_premul_rgba8_into, decode_rgb8, decode_rgb8_into, decode_rgba8, decode_rgba8_into,
-    premultiply_channel,
+    AlphaMode, AnimDecoder, DecodeLimits, WebpError, decode_first_frame_rgba8, decode_info,
+    decode_premul_rgba8, decode_premul_rgba8_into, decode_rgb8, decode_rgb8_into,
+    decode_rgb8_pixels, decode_rgba8, decode_rgba8_into, decode_rgba8_pixels, premultiply_channel,
 };
 
 use super::{
     BitWriter, encode_vp8l_flat_rgba, encode_vp8l_solid_payload, make_anmf, make_vp8l_chunk,
-    make_vp8l_flat_payload_from_rgba, make_vp8x, unhex, vectors::VEC_VP8_SOLID, wrap_riff,
-    write_subimage_flat, write_subimage_single,
+    make_vp8l_flat_payload_from_rgba, make_vp8x, unhex,
+    vectors::{VEC_VP8_GRAD_ODD, VEC_VP8_SOLID},
+    wrap_riff, write_subimage_flat, write_subimage_single,
 };
 
 /// P1-3: `SubtractGreen` on `0xFFFF_FFFF` must wrap per channel without debug-mode `u32` overflow.
@@ -750,4 +751,195 @@ fn vp8l_direct_rgba_color_indexing_dirty_dst_and_lz77_overlap() {
     bw_oob.write_bit(true); // backref at pos = 0
     let oob_webp = wrap_riff(&[(b"VP8L", &make_vp8l_chunk(2, 2, false, &bw_oob.finish()))]);
     assert_eq!(decode_rgba8(&oob_webp, lim), Err(WebpError::InvalidBitstream));
+}
+
+fn filter_alpha_plane(alpha: &[u8], w: usize, h: usize, filter: u8) -> Vec<u8> {
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let pred = match filter {
+                0 => 0,
+                1 if x > 0 => alpha[y * w + x - 1],
+                1 if y > 0 => alpha[(y - 1) * w],
+                1 | 2 | 3 if x == 0 && y == 0 => 0,
+                2 if y > 0 => alpha[(y - 1) * w + x],
+                2 | 3 if y == 0 => alpha[x - 1],
+                3 if x == 0 => alpha[(y - 1) * w],
+                3 => {
+                    let (l, t, tl) = (
+                        i32::from(alpha[y * w + x - 1]),
+                        i32::from(alpha[(y - 1) * w + x]),
+                        i32::from(alpha[(y - 1) * w + x - 1]),
+                    );
+                    (l + t - tl).clamp(0, 255) as u8
+                }
+                _ => unreachable!(),
+            };
+            out[y * w + x] = alpha[y * w + x].wrapping_sub(pred);
+        }
+    }
+    out
+}
+
+fn make_vp8_gray_1mb(w: u16, h: u16) -> Vec<u8> {
+    let (part0, eob): (&[u8], &[u8]) = (&[0, 1, 0, 0, 0, 13, 192], &[0, 0, 0, 0]);
+    let mut chunk = Vec::with_capacity(13 + part0.len() + eob.len());
+    chunk.extend_from_slice(&((((part0.len() as u32) << 5) | (1 << 4)).to_le_bytes())[..3]);
+    chunk.extend_from_slice(&[0x9d, 0x01, 0x2a]);
+    chunk.extend_from_slice(&w.to_le_bytes());
+    chunk.extend_from_slice(&h.to_le_bytes());
+    chunk.extend_from_slice(part0);
+    chunk.extend_from_slice(&(eob.len() as u32).to_le_bytes()[..3]);
+    chunk.extend_from_slice(eob);
+    chunk
+}
+
+fn build_alph_chunk(alpha: &[u8], w: usize, h: usize, method: u8, filter: u8) -> Vec<u8> {
+    let filtered = filter_alpha_plane(alpha, w, h, filter);
+    let mut alph = vec![method | (filter << 2)];
+    if method == 0 {
+        alph.extend_from_slice(&filtered);
+    } else {
+        // Non-zero R/B/A noise verifies only green is extracted as alpha and scratch does not leak.
+        let noise: Vec<u8> = filtered.iter().flat_map(|&g| [0xa5, g, 0x3c, 0x77]).collect();
+        alph.extend_from_slice(&make_vp8l_flat_payload_from_rgba(&noise));
+    }
+    alph
+}
+
+/// In-place `ALPH` decode (raw and VP8L, all 4 RFC 9649 filters) matches standalone `VP8 ` RGB
+/// plus the alpha plane on odd dimensions (`1x1`, `13x11`, real `17x13`) and preserves dirty-dst
+/// overwrite, premultiplication, dimension-mismatch, and `VP8`-before-`ALPH` error precedence.
+#[test]
+fn inplace_alph_parity_odd_dims_filters_and_errors() {
+    let lim = DecodeLimits::default();
+    let grad = unhex(VEC_VP8_GRAD_ODD);
+    let grad_len = u32::from_le_bytes(grad[16..20].try_into().unwrap()) as usize;
+    let vp8_1 = make_vp8_gray_1mb(1, 1);
+    let vp8_13 = make_vp8_gray_1mb(13, 11);
+    for &(w, h, vp8) in &[(1u32, 1u32, vp8_1.as_slice()), (13, 11, vp8_13.as_slice()), (17, 13, &grad[20..20 + grad_len])] {
+        let rgb = decode_rgb8(&wrap_riff(&[(b"VP8 ", vp8)]), lim).unwrap().pixels;
+        let (wu, hu) = (w as usize, h as usize);
+        let alpha: Vec<u8> = (0..wu * hu)
+            .map(|i| (((i % wu) * 37 + (i / wu) * 53 + (i % wu) * (i / wu) * 7 + 19) & 0xff) as u8)
+            .collect();
+        let expected: Vec<u8> =
+            rgb.chunks_exact(3).zip(&alpha).flat_map(|(p, &a)| [p[0], p[1], p[2], a]).collect();
+        let expected_pm: Vec<u8> = expected
+            .chunks_exact(4)
+            .flat_map(|p| [premultiply_channel(p[0], p[3]), premultiply_channel(p[1], p[3]), premultiply_channel(p[2], p[3]), p[3]])
+            .collect();
+        for filter in 0..=3u8 {
+            for method in 0..=1u8 {
+                let alph = build_alph_chunk(&alpha, wu, hu, method, filter);
+                let webp = wrap_riff(&[(b"VP8X", &make_vp8x(1 << 4, w, h)), (b"ALPH", &alph), (b"VP8 ", vp8)]);
+                assert_eq!(decode_rgba8(&webp, lim).unwrap().pixels, expected, "{w}x{h} f={filter} m={method}");
+                assert_eq!(decode_rgba8_pixels(&webp, lim).unwrap(), expected, "{w}x{h} f={filter} m={method}");
+                let mut dirty = vec![0x5au8; expected.len()];
+                decode_rgba8_into(&webp, &mut dirty, lim).unwrap();
+                assert_eq!(dirty, expected, "into {w}x{h} f={filter} m={method}");
+                assert_eq!(decode_premul_rgba8(&webp, lim).unwrap().pixels, expected_pm);
+                let mut dirty_pm = vec![0xc3u8; expected_pm.len()];
+                decode_premul_rgba8_into(&webp, &mut dirty_pm, lim).unwrap();
+                assert_eq!(dirty_pm, expected_pm);
+            }
+        }
+    }
+
+    // Dimension mismatch, bad ALPH payloads, and VP8-before-ALPH error precedence.
+    let mismatch = wrap_riff(&[(b"VP8X", &make_vp8x(1 << 4, 16, 16)), (b"ALPH", &[0u8; 257]), (b"VP8 ", &vp8_13)]);
+    assert_eq!(decode_rgba8_pixels(&mismatch, lim), Err(WebpError::InvalidDimensions));
+    for (bad, err) in [
+        (&[][..], WebpError::UnexpectedEof),
+        (&[0][..], WebpError::UnexpectedEof),
+        (&[0x40, 1][..], WebpError::InvalidAlpha),
+        (&[2, 1][..], WebpError::UnsupportedFormat),
+        (&[1][..], WebpError::UnexpectedEof),
+    ] {
+        let webp = wrap_riff(&[(b"VP8X", &make_vp8x(1 << 4, 1, 1)), (b"ALPH", bad), (b"VP8 ", &vp8_1)]);
+        let mut sentinel = [0xeeu8; 4];
+        assert_eq!(decode_rgba8_pixels(&webp, lim), Err(err));
+        assert_eq!(decode_rgba8_into(&webp, &mut sentinel, lim), Err(err));
+        assert_eq!(sentinel, [0xeeu8; 4]);
+    }
+    let trunc_vp8 = [(2 << 5) | (1 << 4), 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0, 0, 0];
+    let both_bad = wrap_riff(&[(b"VP8X", &make_vp8x(1 << 4, 1, 1)), (b"ALPH", &[0x40, 1]), (b"VP8 ", &trunc_vp8)]);
+    let mut untouched = [0xabu8; 4];
+    assert_eq!(decode_rgba8_pixels(&both_bad, lim), Err(WebpError::UnexpectedEof));
+    assert_eq!(decode_rgba8_into(&both_bad, &mut untouched, lim), Err(WebpError::UnexpectedEof));
+    assert_eq!(untouched, [0xabu8; 4]);
+}
+
+/// `decode_rgba8_pixels`, `decode_rgb8_pixels`, and `decode_first_frame_rgba8` match existing
+/// decoders across opaque `VP8L` (simple and `VP8X`), full-canvas, overlapping sub-canvas, and
+/// `VP8 + VP8L ALPH` frame-0 animations under both `BlendOp::None` and `BlendOp::Alpha`.
+#[test]
+fn opaque_vp8l_and_first_frame_still_helpers_match_decoders() {
+    let lim = DecodeLimits::default();
+    let rgba: Vec<u8> =
+        (0..35usize).flat_map(|i| [(i * 29) as u8, (i * 47 + 3) as u8, (i * 71 + 9) as u8, 255]).collect();
+    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let chunk = make_vp8l_chunk(7, 5, false, &make_vp8l_flat_payload_from_rgba(&rgba));
+    let simple = wrap_riff(&[(b"VP8L", &chunk)]);
+    let extended = wrap_riff(&[
+        (b"VP8X", &make_vp8x((1 << 5) | (1 << 3), 7, 5)),
+        (b"ICCP", b"ICC_ODD"),
+        (b"VP8L", &chunk),
+        (b"EXIF", b"EXIF"),
+    ]);
+    for bytes in [&simple, &extended] {
+        assert_eq!(decode_rgba8_pixels(bytes, lim).unwrap(), rgba);
+        assert_eq!(decode_rgb8_pixels(bytes, lim).unwrap(), rgb);
+        assert_eq!(decode_first_frame_rgba8(bytes, [0, 0, 0, 0], lim).unwrap(), rgba);
+    }
+
+    // Wire BGRA [40, 20, 10, 255] -> RGBA [10, 20, 40, 255].
+    let (anim_hdr, anim_bg) = ([40u8, 20, 10, 255, 0, 0], [10u8, 20, 40, 255]);
+    let check_anim = |webp: &[u8], cw: u32, ch: u32| {
+        for bg in [[0, 0, 0, 0], anim_bg] {
+            let mut rdec = AnimDecoder::new(webp, lim).unwrap();
+            rdec.set_background_color(bg);
+            let mut exp = vec![0u8; (cw * ch * 4) as usize];
+            assert_eq!(rdec.read_frame_into(&mut exp, AlphaMode::Straight).unwrap(), Some(50));
+            assert_eq!(decode_first_frame_rgba8(webp, bg, lim).unwrap(), exp);
+            if bg == anim_bg {
+                assert_eq!(decode_rgba8_pixels(webp, lim).unwrap(), exp);
+                let mut dirty = vec![0x77u8; exp.len()];
+                decode_rgba8_into(webp, &mut dirty, lim).unwrap();
+                assert_eq!(dirty, exp);
+                let exp_rgb: Vec<u8> = exp.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                assert_eq!(decode_rgb8_pixels(webp, lim).unwrap(), exp_rgb);
+                assert_eq!(decode_rgb8(webp, lim).unwrap().pixels, exp_rgb);
+            }
+        }
+    };
+    for &(cw, ch, fx, fy, fw, fh) in &[(4u32, 4u32, 0u32, 0u32, 4u32, 4u32), (4, 4, 2, 2, 2, 2), (4, 4, 0, 0, 2, 2), (8, 3, 2, 0, 6, 2)] {
+        let fpx: Vec<u8> = (0..fw * fh)
+            .flat_map(|i| {
+                let a = match i % 4 { 0 => 0, 1 => 255, _ => ((i * 53 + 17) & 0xff) as u8 };
+                [99u8.wrapping_add(i as u8), 88, 77, a]
+            })
+            .collect();
+        let vp8l = make_vp8l_chunk(fw, fh, true, &make_vp8l_flat_payload_from_rgba(&fpx));
+        for blend_none in [false, true] {
+            let anmf = make_anmf(fx, fy, fw, fh, 50, blend_none, false, &[(b"VP8L", &vp8l)]);
+            let webp = wrap_riff(&[(b"VP8X", &make_vp8x((1 << 4) | (1 << 1), cw, ch)), (b"ANIM", &anim_hdr), (b"ANMF", &anmf)]);
+            check_anim(&webp, cw, ch);
+        }
+    }
+    let vp8_13 = make_vp8_gray_1mb(13, 11);
+    let alpha_13: Vec<u8> = (0..13 * 11).map(|i| ((i * 41 + 5) & 0xff) as u8).collect();
+    let alph_13 = build_alph_chunk(&alpha_13, 13, 11, 1, 3);
+    let anmf_vp8 = make_anmf(2, 2, 13, 11, 50, false, false, &[(b"ALPH", &alph_13), (b"VP8 ", &vp8_13)]);
+    let webp_vp8 = wrap_riff(&[(b"VP8X", &make_vp8x((1 << 4) | (1 << 1), 16, 16)), (b"ANIM", &anim_hdr), (b"ANMF", &anmf_vp8)]);
+    check_anim(&webp_vp8, 16, 16);
+
+    // Truncated 1x1 sub-frame inside a 16K canvas fails before allocating the full canvas.
+    let bad = make_vp8l_chunk(1, 1, true, &[]);
+    let bomb = wrap_riff(&[
+        (b"VP8X", &make_vp8x((1 << 4) | (1 << 1), 16_384, 16_384)),
+        (b"ANIM", &anim_hdr),
+        (b"ANMF", &make_anmf(0, 0, 1, 1, 10, false, false, &[(b"VP8L", &bad)])),
+    ]);
+    assert_eq!(decode_first_frame_rgba8(&bomb, [0, 0, 0, 0], DecodeLimits::unlimited()), Err(WebpError::UnexpectedEof));
 }

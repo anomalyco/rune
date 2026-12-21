@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Direct still WebP decoding via first-party `rune-webp` (zero external WebP dependencies).
 
-use rune_webp::{AlphaMode, AnimDecoder, DecodeLimits, WebpError};
+use rune_webp::{DecodeLimits, WebpError, WebpKind};
 
 use crate::mips::ResizeTarget;
 use crate::{ImageError, ImageLimits, icc, mips};
@@ -16,6 +16,31 @@ use super::raster::{StillRaster, oriented_intrinsic, swaps_axes};
 /// cache, and transform planes even when a caller sets a tight pixel-buffer `max_alloc`. Output
 /// RGB8/RGBA8 buffers remain strictly bounded by `source_alloc` below.
 const WEBP_DECODE_SCRATCH_BYTES: u64 = 64 * 1024;
+
+/// Returns `true` when an already-validated `VP8X` still container carries a `VP8 ` payload
+/// (which decodes straight into `RGB8` without allocating an intermediate `RGBA8` buffer).
+fn extended_is_lossy(bytes: &[u8]) -> bool {
+    let mut pos = 12usize;
+    while let Some(hdr) = pos.checked_add(8).and_then(|end| bytes.get(pos..end)) {
+        let fourcc = &hdr[..4];
+        if fourcc == b"VP8 " {
+            return true;
+        }
+        if fourcc == b"VP8L" {
+            return false;
+        }
+        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let Some(next) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(size))
+            .and_then(|p| p.checked_add(size & 1))
+        else {
+            return false;
+        };
+        pos = next;
+    }
+    false
+}
 
 #[inline]
 fn map_webp_err(err: WebpError) -> ImageError {
@@ -60,6 +85,7 @@ pub(crate) fn decode_webp_alive(
     };
 
     let (dw, dh) = info.dimensions();
+    let kind = info.kind;
     let has_alpha = info.has_alpha;
     let is_animated = info.is_animated;
     let rgb8_len = info.rgb8_byte_len();
@@ -78,7 +104,12 @@ pub(crate) fn decode_webp_alive(
     let (tw, th) = sensor_resize.map_or((dw, dh), |r| r.dimensions(dw, dh));
     let intrinsic = oriented_intrinsic(dw, dh, orientation, resize);
     let downscaling = (tw, th) != (dw, dh);
-    let is_rgb8_downscale = !has_alpha && !is_animated && downscaling;
+    // Keep opaque `VP8L` (simple or `VP8X`-wrapped) on the single-buffer `RGBA8` path because
+    // lossless decode natively produces `RGBA8` and `RGB8` would allocate both `3WH` and `4WH`.
+    let is_rgb8_downscale = !has_alpha
+        && !is_animated
+        && downscaling
+        && (kind == WebpKind::Lossy || (kind == WebpKind::Extended && extended_is_lossy(bytes)));
     let check_bpp = if is_rgb8_downscale { 3 } else { 4 };
 
     if resize.is_some() {
@@ -102,28 +133,20 @@ pub(crate) fn decode_webp_alive(
         return None;
     }
 
-    let mut raw = Vec::new();
-    if raw.try_reserve_exact(raw_size).is_err() {
-        return Some(Err(over_budget()));
-    }
-    raw.resize(raw_size, 0);
-    let decode_res: Result<(), WebpError> = if is_rgb8_downscale {
-        rune_webp::decode_rgb8_into(bytes, &mut raw, limits).map(|_| ())
+    let decode_res = if is_rgb8_downscale {
+        rune_webp::decode_rgb8_pixels(bytes, limits)
     } else if is_animated {
         // Composite frame 0 onto transparent black rather than the embedded `ANIM` background
-        // color, matching `WebPFrames` and browser behaviour for still/scaled loads.
-        AnimDecoder::new(bytes, limits).and_then(|mut anim| {
-            anim.set_background_color([0, 0, 0, 0]);
-            anim.read_frame_into(&mut raw, AlphaMode::Straight).and_then(|dur| {
-                if dur.is_some() { Ok(()) } else { Err(WebpError::MissingData) }
-            })
-        })
+        // color, matching `WebPFrames` and browser behaviour for still/scaled loads, without
+        // allocating separate `AnimDecoder` canvas and scratch buffers.
+        rune_webp::decode_first_frame_rgba8(bytes, [0, 0, 0, 0], limits)
     } else {
-        rune_webp::decode_rgba8_into(bytes, &mut raw, limits).map(|_| ())
+        rune_webp::decode_rgba8_pixels(bytes, limits)
     };
-    if let Err(e) = decode_res {
-        return Some(Err(map_webp_err(e)));
-    }
+    let mut raw = match decode_res {
+        Ok(raw) => raw,
+        Err(e) => return Some(Err(map_webp_err(e))),
+    };
     if !alive() {
         return None;
     }

@@ -13,7 +13,8 @@ use crate::vp8::bool_dec::BoolDecoder;
 use crate::vp8::loop_filter::{LoopFilterHeader, apply_loop_filter, pack_mb_lf};
 use crate::vp8::pred::{predict_4x4, predict_square};
 use crate::vp8::transform::{
-    QuantFactors, idct4x4_add, idct4x4_add_dc, inverse_wht4x4, yuv420_to_rgb, yuv420_to_rgb_vec,
+    QuantFactors, YuvPlanes, idct4x4_add, idct4x4_add_dc, inverse_wht4x4, yuv420_to_rgb,
+    yuv420_to_rgb_vec, yuv420_to_rgb_with_alpha,
 };
 use crate::vp8::tree::{
     B_DC_PRED, B_PRED, BMODE_TREE, COEFF_UPDATE_PROBS, DEFAULT_COEFF_PROBS, KF_BMODE_PROBS,
@@ -87,14 +88,46 @@ impl Default for SegmentHeader {
     }
 }
 
-struct DecodedPlanes {
-    width: usize,
-    height: usize,
+pub(crate) struct DecodedPlanes {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
     y_plane: Vec<u8>,
     u_plane: Vec<u8>,
     v_plane: Vec<u8>,
     y_stride: usize,
     uv_stride: usize,
+}
+
+impl DecodedPlanes {
+    /// Writes RGB channels into packed `RGBA8` `dst`, preserving existing `dst[i * 4 + 3]` alpha.
+    pub(crate) fn write_rgba8_keep_alpha(&self, dst: &mut [u8]) {
+        yuv420_to_rgb_with_alpha::<4, true>(
+            self.width,
+            self.height,
+            YuvPlanes {
+                y: &self.y_plane,
+                u: &self.u_plane,
+                v: &self.v_plane,
+                y_stride: self.y_stride,
+                uv_stride: self.uv_stride,
+            },
+            dst,
+        );
+    }
+
+    /// Appends opaque `RGBA8` pixels into a pre-reserved `dst` without pre-zeroing.
+    pub(crate) fn write_rgba8_vec(&self, dst: &mut Vec<u8>) {
+        yuv420_to_rgb_vec::<4>(
+            self.width,
+            self.height,
+            &self.y_plane,
+            &self.u_plane,
+            &self.v_plane,
+            self.y_stride,
+            self.uv_stride,
+            dst,
+        );
+    }
 }
 
 /// Decodes a `VP8 ` keyframe into packed opaque `RGBA8` (`alpha = 255`).
@@ -118,7 +151,7 @@ pub(crate) fn decode_rgba8_alloc(
     let len = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
     let planes = decode_planes(data, limits)?;
     let mut dst = try_alloc_vec(len, limits.max_bytes)?;
-    yuv420_to_rgb_vec::<4>(planes.width, planes.height, &planes.y_plane, &planes.u_plane, &planes.v_plane, planes.y_stride, planes.uv_stride, &mut dst);
+    planes.write_rgba8_vec(&mut dst);
     Ok(dst)
 }
 
@@ -151,7 +184,7 @@ fn read_opt_delta_q(bd: &mut BoolDecoder<'_>) -> Result<i32, WebpError> {
     if bd.read_flag()? { bd.read_signed(4) } else { Ok(0) }
 }
 
-fn decode_planes(data: &[u8], limits: DecodeLimits) -> Result<DecodedPlanes, WebpError> {
+pub(crate) fn decode_planes(data: &[u8], limits: DecodeLimits) -> Result<DecodedPlanes, WebpError> {
     let hdr = parse_header(data, limits)?;
     let part0_end = 10 + hdr.first_part_size;
     let mut bd0 = BoolDecoder::new(&data[10..part0_end])?;
