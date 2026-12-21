@@ -923,3 +923,40 @@ fn macos_ime_nested_key_down_restores_outer_state_and_isolates_direct_replacemen
     assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(7..9));
     assert_eq!(shared, None);
 }
+
+#[test]
+fn macos_ime_terminal_purpose_bypasses_ime_for_idle_repeats_only() {
+    use crate::window::ImePurpose;
+
+    let mut ime = MacosIme::default();
+
+    // Default Normal and Password keep routing repeats through IME (PressAndHold suppression stays).
+    for purpose in [ImePurpose::Normal, ImePurpose::Password] {
+        assert!(ime.should_handle_key_down_with_ime(true, purpose, true, false));
+        let frame = ime.begin_key_down();
+        assert!(!ime.finish_key_down(frame, true));
+    }
+
+    // Terminal routes initial press through IME, bypasses IME on idle repeat so KeyboardInput dispatches.
+    assert!(ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, false, false));
+    let initial = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "j"), InsertTextAction::None);
+    assert!(ime.finish_key_down(initial, true));
+
+    assert!(!ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, false));
+    let repeat = ime.begin_key_down();
+    assert!(ime.finish_key_down(repeat, false));
+
+    // Active composition (Preedit state or marked text) keeps routing repeats through IME.
+    assert!(ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, true));
+    assert!(ime.set_marked_text(true));
+    assert!(ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, false));
+    assert!(ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, true));
+
+    // Once composition commits back to Ground, idle terminal repeats bypass IME again.
+    let commit = ime.begin_key_down();
+    assert_eq!(ime.insert_text(true, "日本"), InsertTextAction::CommitMarked);
+    assert!(!ime.finish_key_down(commit, true));
+    assert_eq!(ime.state(), ImeState::Ground);
+    assert!(!ime.should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, false));
+}

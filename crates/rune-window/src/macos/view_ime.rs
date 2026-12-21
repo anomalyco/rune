@@ -25,7 +25,8 @@ use super::objc::{down_ref, is_kind_of};
 use super::view::RuneView;
 use crate::event::{Ime, WindowEvent};
 use crate::keyboard::SmolStr;
-use crate::platform::macos::MacosImeDocument;
+use crate::platform::macos::{MacosImeDocument, should_handle_key_down_with_ime};
+use crate::window::ImePurpose;
 
 /// Per-view IME lifecycle state.
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
@@ -348,6 +349,21 @@ impl MacosIme {
 
     pub(crate) fn should_emit_key_up(&self) -> bool {
         matches!(self.state, ImeState::Ground | ImeState::Disabled)
+    }
+
+    pub(crate) fn should_handle_key_down_with_ime(
+        &self,
+        ime_allowed: bool,
+        purpose: ImePurpose,
+        is_repeat: bool,
+        has_marked_text: bool,
+    ) -> bool {
+        should_handle_key_down_with_ime(
+            ime_allowed,
+            purpose,
+            is_repeat,
+            has_marked_text || self.state == ImeState::Preedit,
+        )
     }
 }
 
@@ -739,8 +755,15 @@ impl RuneView {
             prev_commands: Some(prev_commands),
         };
 
-        let ns_to_smol = |s: NSString| SmolStr::new(s.to_string_utf8());
-        if event.event_type() == NSEventType::KeyDown {
+        let is_repeat = event.event_type() == NSEventType::KeyDown && event.is_a_repeat();
+        let route_to_ime = self.ivars().ime.get().should_handle_key_down_with_ime(
+            self.ivars().ime_allowed.get(),
+            self.ivars().ime_purpose.get(),
+            is_repeat,
+            self.ime_has_marked_text(),
+        );
+        if route_to_ime && event.event_type() == NSEventType::KeyDown {
+            let ns_to_smol = |s: NSString| SmolStr::new(s.to_string_utf8());
             let flags = event.modifier_flags();
             let alt = flags.contains(NSEventModifierFlags::Option);
             self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
@@ -758,7 +781,7 @@ impl RuneView {
 
         let event = replace_event(event, self.option_as_alt());
         let mut handled_by_ime = false;
-        if self.ivars().ime_allowed.get() {
+        if route_to_ime {
             if let Some(ctx) = self.input_context() {
                 handled_by_ime = ctx.handle_event(&event);
             } else {
@@ -795,7 +818,7 @@ impl RuneView {
         }
         let frame = guard.frame.take().unwrap_or(key_down_frame);
         if self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime)) {
-            let key_event = create_key_event(&event, true, event.is_a_repeat());
+            let key_event = create_key_event(&event, true, is_repeat);
             self.dispatch_keyboard_event(
                 WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -817,6 +840,10 @@ impl RuneView {
                 is_synthetic: false,
             });
         }
+    }
+
+    pub(crate) fn ime_set_purpose(&self, purpose: ImePurpose) {
+        self.ivars().ime_purpose.set(purpose);
     }
 
     pub(crate) fn ime_set_allowed(&self, ime_allowed: bool) {

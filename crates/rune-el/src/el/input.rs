@@ -54,7 +54,10 @@ impl From<bool> for OptionAsAlt {
 /// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
 /// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
 /// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
-/// available). Ignored on platforms where winit does not expose IME purpose.
+/// available), on macOS (where `Terminal` bypasses `NSTextInputContext` / press-and-hold
+/// on idle auto-repeat `keyDown:` events so letter key repeat works while IME composition
+/// stays available), and on iOS (for terminal soft-keyboard traits and held-Delete repeat).
+/// Ignored on platforms that do not expose IME purpose.
 ///
 /// ```
 /// use rune::{ImePurpose, el};

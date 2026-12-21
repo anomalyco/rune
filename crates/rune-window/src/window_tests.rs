@@ -433,3 +433,33 @@ fn monitor_handle_lazy_video_modes_defers_load_and_keeps_identity_stable() {
     assert_eq!(LOAD_CALLS.load(Ordering::SeqCst), 1);
     assert!(!mon_unloaded.has_loaded_lazy_video_modes());
 }
+
+#[test]
+fn macos_ime_key_down_routing_bypasses_idle_repeats_only_for_terminal_purpose() {
+    use crate::window::ImePurpose;
+
+    // When IME is disallowed, no keyDown routes through NSTextInputContext regardless of purpose.
+    for purpose in [ImePurpose::Normal, ImePurpose::Password, ImePurpose::Terminal] {
+        for is_repeat in [false, true] {
+            for composing in [false, true] {
+                assert!(!macos::should_handle_key_down_with_ime(false, purpose, is_repeat, composing));
+            }
+        }
+    }
+
+    // Normal (default) and Password keep routing repeats through IME so press-and-hold works.
+    for purpose in [ImePurpose::Normal, ImePurpose::Password] {
+        for is_repeat in [false, true] {
+            for composing in [false, true] {
+                assert!(macos::should_handle_key_down_with_ime(true, purpose, is_repeat, composing));
+            }
+        }
+    }
+
+    // Terminal routes initial presses and repeats during active composition through IME,
+    // while bypassing NSTextInputContext for idle auto-repeat keyDowns so letters repeat.
+    assert!(macos::should_handle_key_down_with_ime(true, ImePurpose::Terminal, false, false));
+    assert!(!macos::should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, false));
+    assert!(macos::should_handle_key_down_with_ime(true, ImePurpose::Terminal, false, true));
+    assert!(macos::should_handle_key_down_with_ime(true, ImePurpose::Terminal, true, true));
+}

@@ -154,10 +154,12 @@ impl El {
     /// On Wayland (`zwp_text_input_v3`), this publishes the matching `content_type` so compositors
     /// and virtual keyboards adapt their behaviour—for example,
     /// [`ImePurpose::Terminal`] lets KDE Plasma Keyboard suppress its
-    /// hold-key accent overlay so key repeat works while IME composition stays available. Ignored
-    /// where the platform does not support IME purpose, defaults to
-    /// [`ImePurpose::Normal`], and resets to `Normal` whenever a text
-    /// field or another caret takes the input method.
+    /// hold-key accent overlay so key repeat works while IME composition stays available. On
+    /// macOS, [`ImePurpose::Terminal`] bypasses `NSTextInputContext` / press-and-hold on idle
+    /// auto-repeat `keyDown:` events so letter keys repeat while IME composition stays available,
+    /// keeping press-and-hold accent picking intact for [`ImePurpose::Normal`]. Ignored where the
+    /// platform does not support IME purpose, defaults to [`ImePurpose::Normal`], and resets to
+    /// `Normal` whenever a text field or another caret takes the input method.
     ///
     /// ```
     /// use rune::{ImePurpose, el};

@@ -51,6 +51,7 @@ use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, Mouse
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
+use crate::window::ImePurpose;
 
 #[derive(Debug)]
 pub(crate) struct CursorState {
@@ -80,6 +81,7 @@ pub(crate) struct ViewState {
     pub(crate) ime: Cell<MacosIme>,
     pub(crate) input_source: RefCell<String>,
     pub(crate) ime_allowed: Cell<bool>,
+    pub(crate) ime_purpose: Cell<ImePurpose>,
     pub(crate) input_context: Cell<LazyInputContext>,
     pub(crate) marked_text: RefCell<Retained<NSMutableAttributedString>>,
     pub(crate) marked_origin: Cell<Option<usize>>,
@@ -107,6 +109,7 @@ impl fmt::Debug for ViewState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ViewState")
             .field("ime_allowed", &self.ime_allowed.get())
+            .field("ime_purpose", &self.ime_purpose.get())
             .field("accepts_first_mouse", &self.accepts_first_mouse)
             .field("mouse_down_can_move_window", &self.mouse_down_can_move_window.get())
             .finish_non_exhaustive()
@@ -679,6 +682,7 @@ impl RuneView {
             ime: Cell::default(),
             input_source: RefCell::default(),
             ime_allowed: Cell::new(false),
+            ime_purpose: Cell::new(ImePurpose::Normal),
             input_context: Cell::default(),
             marked_text: RefCell::new(NSMutableAttributedString::new()),
             marked_origin: Cell::new(None),

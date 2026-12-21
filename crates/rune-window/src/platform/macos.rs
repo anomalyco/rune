@@ -695,6 +695,24 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+/// Returns whether a macOS `keyDown:` should be routed through `NSTextInputContext`.
+///
+/// Terminal surfaces (`ImePurpose::Terminal`) bypass `NSTextInputContext` for auto-repeat
+/// `keyDown:` events outside active composition so macOS press-and-hold does not swallow
+/// repeated letter keys or open an accent picker over the terminal. Active composition still
+/// routes repeats through IME so CJK preedit editing and candidate navigation keep working.
+#[cfg_attr(not(any(all(target_os = "macos", feature = "macos"), test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_handle_key_down_with_ime(
+    ime_allowed: bool,
+    purpose: crate::window::ImePurpose,
+    is_repeat: bool,
+    composing: bool,
+) -> bool {
+    ime_allowed
+        && !(matches!(purpose, crate::window::ImePurpose::Terminal) && is_repeat && !composing)
+}
+
 /// Public-AppKit `Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+Escape` hook for host-owned `NSWindow` /
 /// `NSPanel` subclasses (such as `RuneOverlayPanel`) that host a `RuneView`.
 ///

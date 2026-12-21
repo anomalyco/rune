@@ -648,7 +648,9 @@ impl WindowBackend for MacOsWindow {
         self.on_main(move |d| d.set_ime_allowed(allowed));
     }
 
-    fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_purpose(&self, purpose: ImePurpose) {
+        self.on_main(move |d| d.set_ime_purpose(purpose));
+    }
 
     fn focus_window(&self) {
         self.on_main(RuneWindowDelegate::focus_window);

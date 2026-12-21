@@ -41,7 +41,8 @@ use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, P
 use crate::event::{InnerSizeWriter, WindowEvent};
 use crate::event_loop::{NotSupportedError, OsError};
 use crate::window::{
-    Fullscreen, Theme, UserAttentionType, WindowAttributes, WindowButtons, WindowId, WindowLevel,
+    Fullscreen, ImePurpose, Theme, UserAttentionType, WindowAttributes, WindowButtons, WindowId,
+    WindowLevel,
 };
 
 #[derive(Debug)]
@@ -834,6 +835,8 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_ime_allowed(&self, allowed: bool) { self.view().ime_set_allowed(allowed); }
+
+    pub(crate) fn set_ime_purpose(&self, purpose: ImePurpose) { self.view().ime_set_purpose(purpose); }
 
     pub(crate) fn focus_window(&self) {
         let _mtm = self.mtm();
