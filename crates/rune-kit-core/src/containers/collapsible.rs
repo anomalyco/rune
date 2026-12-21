@@ -40,6 +40,7 @@ struct HeaderMetrics {
     font: TextStyle,
 }
 
+#[inline(never)]
 fn header_metrics(k: &Kit, size: Option<ControlSize>) -> HeaderMetrics {
     let Some(size) = size else {
         return HeaderMetrics {
@@ -68,6 +69,194 @@ enum FocusRingOverride {
     Default,
     Inset,
     Custom(f32, f32),
+}
+
+struct InnerSpec {
+    place: ArrowPlace,
+    gap: f32,
+    grow_header: bool,
+    end_arrow_outside: bool,
+    enabled: bool,
+}
+
+struct TriggerSpec {
+    height: f32,
+    grow_header: bool,
+    has_inline_trailing: bool,
+    has_trailing: bool,
+    header_radius: f32,
+    header_fill: Option<Color>,
+    hover_fill: Option<Color>,
+    state: State,
+    focus_ring: FocusRingOverride,
+}
+
+struct HeaderRowSpec {
+    height: f32,
+    gap: f32,
+    grow_header: bool,
+    header_radius: f32,
+    apply_radius: bool,
+    header_fill: Option<Color>,
+}
+
+#[cold]
+#[inline(never)]
+fn slot_row(key: &'static str, gap: f32, children: Vec<El>) -> El {
+    row().key(key).gap(gap).center_y().children(children)
+}
+
+#[cold]
+#[inline(never)]
+fn build_outer_arrow(arrow: El, enabled: bool, on_toggles: Vec<TxHandler>) -> El {
+    let mut end_arrow = arrow.a11y_hidden().focusable(false);
+    if enabled {
+        for h in on_toggles {
+            end_arrow = end_arrow.on_press(h);
+        }
+    }
+    end_arrow
+}
+
+#[inline(never)]
+fn build_title(title: &str, title_el: Option<TitleRender>, font: TextStyle, color: Color, wrap: bool) -> El {
+    match title_el {
+        Some(f) => f(font, color),
+        None => {
+            let t = text(title.to_owned()).key("title").font(font).color(color);
+            if wrap { t.wrap().shrink().min_w(0.0) } else { t }
+        }
+    }
+}
+
+#[inline(never)]
+fn build_inner(
+    title: El,
+    arrow: El,
+    leading: Option<El>,
+    on_toggles: Vec<TxHandler>,
+    spec: InnerSpec,
+) -> (El, Option<El>) {
+    let mut outer_arrow = None;
+    let mut inner = row().gap(spec.gap).center_y();
+    match spec.place {
+        ArrowPlace::Start => {
+            inner = inner.child(arrow);
+            if let Some(leading) = leading {
+                inner = inner.child(leading);
+            }
+            inner = inner.child(title);
+        }
+        ArrowPlace::AfterTitle => {
+            if let Some(leading) = leading {
+                inner = inner.child(leading);
+            }
+            inner = inner.child(title).child(arrow);
+        }
+        ArrowPlace::End => {
+            if let Some(leading) = leading {
+                inner = inner.child(leading);
+            }
+            if spec.end_arrow_outside {
+                inner = inner.child(title);
+                outer_arrow = Some(build_outer_arrow(arrow, spec.enabled, on_toggles));
+            } else {
+                inner = inner.w_full().child(title).child(spacer()).child(arrow);
+                if spec.grow_header {
+                    inner = inner.min_w(0.0);
+                }
+            }
+        }
+    }
+    if spec.grow_header && (spec.place != ArrowPlace::End || spec.end_arrow_outside) {
+        inner = inner.shrink().min_w(0.0);
+    }
+    (inner, outer_arrow)
+}
+
+#[cold]
+#[inline(never)]
+fn apply_hover_fill(k: &Kit, trigger: El, state: State, hover_fill: Color) -> El {
+    match state {
+        State::Hover => trigger.fill(hover_fill),
+        State::Rest => k.apply_hover_motion(trigger.hover_fill(hover_fill)),
+        _ => trigger,
+    }
+}
+
+#[inline(never)]
+fn build_trigger_el(k: &Kit, inner: El, spec: TriggerSpec) -> El {
+    let has_header_row = spec.has_trailing || spec.has_inline_trailing;
+    let trigger_base = if spec.grow_header { row().min_h(spec.height) } else { row().h(spec.height) }.center_y();
+    let mut trigger_base = if spec.has_inline_trailing {
+        if spec.grow_header { trigger_base.shrink().min_w(0.0) } else { trigger_base }
+    } else if spec.has_trailing {
+        let t = trigger_base.grow(1.0).min_w(0.0);
+        if spec.grow_header { t.shrink().min_w(0.0) } else { t }
+    } else {
+        trigger_base.w_full()
+    };
+    if !has_header_row && let Some(hf) = spec.header_fill {
+        trigger_base = trigger_base.fill(hf);
+    }
+    if spec.state != State::Disabled && let Some(hv) = spec.hover_fill {
+        trigger_base = apply_hover_fill(k, trigger_base, spec.state, hv);
+    }
+    let (ring_w, ring_off) = match spec.focus_ring {
+        FocusRingOverride::Default => {
+            let fr = k.focus_ring_metrics();
+            (fr.width, fr.offset)
+        }
+        FocusRingOverride::Inset => {
+            let fr = k.focus_ring_metrics();
+            (fr.width, -fr.width)
+        }
+        FocusRingOverride::Custom(w, off) => (w, off),
+    };
+    let trigger_el = trigger_base.radius(spec.header_radius).child(inner.a11y_hidden());
+    if ring_w > 0.0 {
+        k.focus_ring(trigger_el, ring_w, ring_off)
+    } else {
+        trigger_el.no_focus_ring()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scope_disclosure_keys(disclosure: Disclosure, key: &str) -> Disclosure {
+    disclosure
+        .trigger_key([key, "-trigger"].concat())
+        .content_key([key, "-content"].concat())
+}
+
+#[cold]
+#[inline(never)]
+fn build_header_row(
+    trigger: El,
+    inline_trailing: Vec<El>,
+    outer_arrow: Option<El>,
+    trailing: Vec<El>,
+    spec: HeaderRowSpec,
+) -> El {
+    let mut header_row = row().key("header").w_full();
+    header_row = if spec.grow_header { header_row.min_h(spec.height) } else { header_row.h(spec.height) };
+    if spec.apply_radius {
+        header_row = header_row.radius(spec.header_radius);
+    }
+    if let Some(hf) = spec.header_fill {
+        header_row = header_row.fill(hf);
+    }
+    header_row = header_row.gap(spec.gap).center_y().child(trigger);
+    if !inline_trailing.is_empty() {
+        header_row = header_row.child(slot_row("inline-trailing", spec.gap, inline_trailing)).child(spacer());
+        if let Some(end_arrow) = outer_arrow {
+            header_row = header_row.child(end_arrow);
+        }
+    }
+    if !trailing.is_empty() {
+        header_row = header_row.child(slot_row("trailing", spec.gap, trailing));
+    }
+    header_row
 }
 
 pub struct Collapsible {
@@ -335,19 +524,15 @@ impl Collapsible {
         self
     }
 
-    /// Builds the header (trigger, plus any inline or trailing controls) and the optional opened
-    /// content region separately so callers can mount them in different layout containers.
-    pub fn build_parts(mut self, k: &Kit) -> (El, Option<El>) {
-        let c = &k.c;
-        let m = header_metrics(k, self.size);
+    #[inline(never)]
+    fn build_arrow(&self, k: &Kit, m: &HeaderMetrics) -> El {
         let show = self.arrow_always || self.open || self.state == State::Hover;
         let arrow_size = self.arrow_size.unwrap_or(m.arrow_size);
         let arrow_box = arrow_size.max(m.arrow_box);
         let arrow_glyph = self.arrow_glyph.unwrap_or(k.glyph.triangle_right);
-        let arrow_color = self.arrow_color.unwrap_or(c.icon_weaker);
+        let arrow_color = self.arrow_color.unwrap_or(k.c.icon_weaker);
         let (closed_rad, open_rad) = self.arrow_rotation.unwrap_or((0.0, FRAC_PI_2));
-        let arrow = el()
-            .key("arrow")
+        el().key("arrow")
             .size(arrow_box, arrow_box)
             .center()
             .opacity(if show { 1.0 } else { 0.0 })
@@ -358,142 +543,76 @@ impl Collapsible {
                     // A collapsed disclosure points along the line: right in LTR, left in RTL.
                     .mirror_in_rtl()
                     .token_motion(k.motion.disclosure),
-            );
+            )
+    }
+
+    /// Builds the header (trigger, plus any inline or trailing controls) and the optional opened
+    /// content region separately so callers can mount them in different layout containers.
+    pub fn build_parts(self, k: &Kit) -> (El, Option<El>) {
+        let m = header_metrics(k, self.size);
+        let arrow = self.build_arrow(k, &m);
         let enabled = self.state != State::Disabled;
-        let title = match self.title_el {
-            Some(f) => f(m.font, c.std_text),
-            None => {
-                let t = text(self.title.clone()).key("title").font(m.font).color(c.std_text);
-                if self.wrap_title { t.wrap().shrink().min_w(0.0) } else { t }
-            }
-        };
+        let title = build_title(&self.title, self.title_el, m.font, k.c.std_text, self.wrap_title);
         let has_trailing = !self.trailing.is_empty();
         let has_inline_trailing = !self.inline_trailing.is_empty();
         let has_header_row = has_trailing || has_inline_trailing;
-        let end_arrow_outside = has_inline_trailing && self.arrow_place == ArrowPlace::End;
-        let mut outer_arrow = None;
-        let leading =
-            (!self.leading.is_empty()).then(|| row().key("leading").gap(m.gap).center_y().children(self.leading));
-        let mut inner = row().gap(m.gap).center_y();
-        match self.arrow_place {
-            ArrowPlace::Start => {
-                inner = inner.child(arrow);
-                if let Some(leading) = leading {
-                    inner = inner.child(leading);
-                }
-                inner = inner.child(title);
-            }
-            ArrowPlace::AfterTitle => {
-                if let Some(leading) = leading {
-                    inner = inner.child(leading);
-                }
-                inner = inner.child(title).child(arrow);
-            }
-            ArrowPlace::End => {
-                if let Some(leading) = leading {
-                    inner = inner.child(leading);
-                }
-                if end_arrow_outside {
-                    inner = inner.child(title);
-                    let mut end_arrow = arrow.a11y_hidden().focusable(false);
-                    if enabled {
-                        for h in self.on_toggles {
-                            end_arrow = end_arrow.on_press(h);
-                        }
-                    }
-                    outer_arrow = Some(end_arrow);
-                } else {
-                    inner = inner.w_full().child(title).child(spacer()).child(arrow);
-                    if self.grow_header {
-                        inner = inner.min_w(0.0);
-                    }
-                }
-            }
-        }
-        if self.grow_header && (self.arrow_place != ArrowPlace::End || end_arrow_outside) {
-            inner = inner.shrink().min_w(0.0);
-        }
+        let leading = (!self.leading.is_empty()).then(|| slot_row("leading", m.gap, self.leading));
+        let (inner, outer_arrow) = build_inner(
+            title,
+            arrow,
+            leading,
+            self.on_toggles,
+            InnerSpec {
+                place: self.arrow_place,
+                gap: m.gap,
+                grow_header: self.grow_header,
+                end_arrow_outside: has_inline_trailing && self.arrow_place == ArrowPlace::End,
+                enabled,
+            },
+        );
+        let apply_radius = self.radius.is_some() || self.header_fill.is_some();
         let header_radius = self.radius.unwrap_or_else(|| k.radius_sm());
-        let trigger_base = if self.grow_header { row().min_h(m.height) } else { row().h(m.height) }.center_y();
-        let mut trigger_base = if has_inline_trailing {
-            if self.grow_header { trigger_base.shrink().min_w(0.0) } else { trigger_base }
-        } else if has_trailing {
-            let t = trigger_base.grow(1.0).min_w(0.0);
-            if self.grow_header { t.shrink().min_w(0.0) } else { t }
-        } else {
-            trigger_base.w_full()
+        let trigger_el = build_trigger_el(
+            k,
+            inner,
+            TriggerSpec {
+                height: m.height,
+                grow_header: self.grow_header,
+                has_inline_trailing,
+                has_trailing,
+                header_radius,
+                header_fill: self.header_fill,
+                hover_fill: self.hover_fill,
+                state: self.state,
+                focus_ring: self.focus_ring,
+            },
+        );
+        let disclosure = match self.key.as_deref() {
+            Some(key) => scope_disclosure_keys(self.disclosure, key),
+            None => self.disclosure,
         };
-        if !has_header_row && let Some(hf) = self.header_fill {
-            trigger_base = trigger_base.fill(hf);
-        }
-        if enabled && let Some(hv) = self.hover_fill {
-            if self.state == State::Hover {
-                trigger_base = trigger_base.fill(hv);
-            } else if self.state == State::Rest {
-                trigger_base = k.apply_hover_motion(trigger_base.hover_fill(hv));
-            }
-        }
-        let (ring_w, ring_off) = match self.focus_ring {
-            FocusRingOverride::Default => {
-                let fr = k.focus_ring_metrics();
-                (fr.width, fr.offset)
-            }
-            FocusRingOverride::Inset => {
-                let fr = k.focus_ring_metrics();
-                (fr.width, -fr.width)
-            }
-            FocusRingOverride::Custom(w, off) => (w, off),
-        };
-        let trigger_el = trigger_base.radius(header_radius).child(inner.a11y_hidden());
-        let trigger_el = if ring_w > 0.0 {
-            k.focus_ring(trigger_el, ring_w, ring_off)
-        } else {
-            trigger_el.no_focus_ring()
-        };
-        if let Some(ref key) = self.key {
-            self.disclosure = self
-                .disclosure
-                .trigger_key(format!("{key}-trigger"))
-                .content_key(format!("{key}-content"));
-        }
         let a11y_label = self.a11y_label.unwrap_or(self.title);
-        let (trigger, content) = self
-            .disclosure
+        let (trigger, content) = disclosure
             .label(a11y_label)
             .disabled(!enabled)
             .trigger(trigger_el)
             .content_with(|| col().w_full().children(self.content))
             .build_parts();
-        let header = if has_inline_trailing {
-            let inline = row().key("inline-trailing").gap(m.gap).center_y().children(self.inline_trailing);
-            let mut header_row = row().key("header").w_full();
-            header_row = if self.grow_header { header_row.min_h(m.height) } else { header_row.h(m.height) };
-            if self.radius.is_some() || self.header_fill.is_some() {
-                header_row = header_row.radius(header_radius);
-            }
-            if let Some(hf) = self.header_fill {
-                header_row = header_row.fill(hf);
-            }
-            header_row = header_row.gap(m.gap).center_y().child(trigger).child(inline).child(spacer());
-            if let Some(end_arrow) = outer_arrow {
-                header_row = header_row.child(end_arrow);
-            }
-            if has_trailing {
-                let trailing = row().key("trailing").gap(m.gap).center_y().children(self.trailing);
-                header_row = header_row.child(trailing);
-            }
-            header_row
-        } else if has_trailing {
-            let trailing = row().key("trailing").gap(m.gap).center_y().children(self.trailing);
-            let mut header_row = row().key("header").w_full();
-            header_row = if self.grow_header { header_row.min_h(m.height) } else { header_row.h(m.height) };
-            if self.radius.is_some() || self.header_fill.is_some() {
-                header_row = header_row.radius(header_radius);
-            }
-            if let Some(hf) = self.header_fill {
-                header_row = header_row.fill(hf);
-            }
-            header_row.gap(m.gap).center_y().child(trigger).child(trailing)
+        let header = if has_header_row {
+            build_header_row(
+                trigger,
+                self.inline_trailing,
+                outer_arrow,
+                self.trailing,
+                HeaderRowSpec {
+                    height: m.height,
+                    gap: m.gap,
+                    grow_header: self.grow_header,
+                    header_radius,
+                    apply_radius,
+                    header_fill: self.header_fill,
+                },
+            )
         } else {
             trigger
         };

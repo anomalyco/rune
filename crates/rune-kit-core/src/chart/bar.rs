@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use rune::{Color, El, Shape, canvas, col, row, text};
 
-use super::{Format, Frame, Hover, Scale, VIEW, band_x, hover, label_font, plain, series_color, show};
+use super::{Format, Frame, Hover, Scale, VIEW, band_x, cold, hover, label_font, plain, series_color, show};
 use crate::Kit;
 
 /// Categories compared by one value each: upright bars over a value axis (the default), or
@@ -182,8 +182,7 @@ impl BarChart {
                 shape = shape.fill(vec![[zero, 15.0], [x, 15.0], [x, 85.0], [zero, 85.0]], tint(i));
             }
             let value = show(&self.format, *v);
-            let mut line = row()
-                .key(format!("{}-band-{i}", self.key))
+            let mut line = cold::with_key_index(row(), self.key.as_str(), "-band-", i)
                 .role("listitem")
                 .label(format!("{name}: {value}"))
                 .position_in_set(i + 1, self.bars.len())
@@ -197,7 +196,7 @@ impl BarChart {
             }
             bars = bars.child(line);
         }
-        let mut body = row().key(format!("{}-plot", self.key)).w_full().gap(8.0).items_start().child(names).child(bars);
+        let mut body = cold::with_key_joined(row(), self.key.as_str(), "-plot", "").w_full().gap(8.0).items_start().child(names).child(bars);
         if let Some(h) = &self.hover {
             body = h(body, None);
         }
