@@ -699,6 +699,14 @@ fn parse_action_script_aligns_with_script_rs_tap_and_key_rules() {
 
     let obj = r#"{"events": [{"t": 1.25, "text": "hello"}]}"#;
     assert_eq!(parse_action_script_json(obj).unwrap()[0].kind, "text");
+    let waits = parse_action_script_json(r#"[
+        {"t": 0.5, "key": "later", "wait_s": 5.0},
+        {"t": 0.6, "type": "wait", "key": "later", "wait_s": 5.0}
+    ]"#).unwrap();
+    assert_eq!(waits[0].kind, "tap");
+    assert_eq!(waits[0].target.as_deref(), Some("later"));
+    assert_eq!(waits[1].kind, "wait");
+    assert_eq!(waits[1].target.as_deref(), Some("later"));
     assert!(parse_action_script_json(r#"[{"t": -1.0, "mark": "bad"}]"#).is_err());
     assert!(parse_action_script_json(r#"{"nope": []}"#).is_err());
 }

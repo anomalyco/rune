@@ -395,6 +395,59 @@ fn keyed_events_with_wait_s_emit_await_key_before_the_event() {
 }
 
 #[test]
+fn wait_only_steps_emit_await_key_without_tapping() {
+    // Explicit {"type": "wait", "key": K, "wait_s": N} emits only AwaitKey.
+    let explicit = parse_script(json!([
+        {"t": 0.5, "type": "wait", "key": "later", "wait_s": 5.0}
+    ]));
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0].t, 0.5);
+    assert!(matches!(&explicit[0].kind, Kind::AwaitKey { key, wait_s } if key == "later" && *wait_s == 5.0));
+
+    // Composes with "window" just like other steps, without adding a tap.
+    let with_window = parse_script(json!([
+        {"t": 0.4, "window": "main", "type": "wait", "key": "ready", "wait_s": 1.5},
+    ]));
+    assert_eq!(with_window.len(), 2);
+    assert!(matches!(&with_window[0].kind, Kind::SelectWindow(w) if w == "main"));
+    assert!(matches!(&with_window[1].kind, Kind::AwaitKey { key, wait_s } if key == "ready" && *wait_s == 1.5));
+
+    // Defaults that must not move: omitted "type" still defaults to "tap" (with or without wait_s).
+    let shorthand_tap = parse_script(json!([{"t": 0.5, "key": "later", "wait_s": 5.0}]));
+    assert_eq!(shorthand_tap.len(), 4);
+    assert!(matches!(&shorthand_tap[0].kind, Kind::AwaitKey { key, wait_s } if key == "later" && *wait_s == 5.0));
+    assert!(matches!(shorthand_tap[1].kind, Kind::Move) && matches!(&shorthand_tap[1].pos, Pos::Key(k) if k == "later"));
+    assert!(matches!(shorthand_tap[2].kind, Kind::Down) && matches!(&shorthand_tap[2].pos, Pos::Key(k) if k == "later"));
+    assert!(matches!(shorthand_tap[3].kind, Kind::Up));
+
+    let plain_tap = parse_script(json!([{"t": 0.1, "key": "btn"}]));
+    assert_eq!(plain_tap.len(), 3);
+    assert!(matches!(plain_tap[0].kind, Kind::Move));
+    assert!(matches!(plain_tap[1].kind, Kind::Down));
+    assert!(matches!(plain_tap[2].kind, Kind::Up));
+
+    let move_wait = parse_script(json!([{"t": 0.5, "key": "later", "wait_s": 5.0, "type": "move"}]));
+    assert_eq!(move_wait.len(), 2);
+    assert!(matches!(&move_wait[0].kind, Kind::AwaitKey { key, wait_s } if key == "later" && *wait_s == 5.0));
+    assert!(matches!(move_wait[1].kind, Kind::Move));
+
+    let focus_wait = parse_script(json!([{"t": 0.5, "focus_key": "later", "wait_s": 5.0}]));
+    assert_eq!(focus_wait.len(), 2);
+    assert!(matches!(&focus_wait[0].kind, Kind::AwaitKey { key, wait_s } if key == "later" && *wait_s == 5.0));
+    assert!(matches!(&focus_wait[1].kind, Kind::FocusKey { key, ring: true } if key == "later"));
+
+    // Invalid "type": "wait" steps fail cleanly.
+    for bad in [
+        json!([{"t": 0.1, "type": "wait", "wait_s": 1.0}]),
+        json!([{"t": 0.1, "type": "wait", "key": "", "wait_s": 1.0}]),
+        json!([{"t": 0.1, "type": "wait", "key": "later"}]),
+        json!([{"t": 0.1, "type": "wait", "key": "later", "wait_s": 0}]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected wait step {bad} to fail");
+    }
+}
+
+#[test]
 fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
     let now = crate::time::now();
     assert_eq!(script::wait_until(now, 3.5), Ok(now + std::time::Duration::from_secs_f64(3.5)));

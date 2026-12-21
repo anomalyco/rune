@@ -313,3 +313,74 @@ fn headless_script_wait_s_taps_delayed_element_and_reports_timeout() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn headless_script_wait_only_step_waits_without_tapping() {
+    let _turn = crate::tooling::headless_run::test_turn();
+
+    #[derive(Default)]
+    struct State {
+        mounted: bool,
+        clicked: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full().fill(Color::BLACK);
+        if s.mounted {
+            root = root.child(
+                el().key("delayed-btn")
+                    .size(60.0, 40.0)
+                    .fill(Color::WHITE)
+                    .on_press(|s: &mut State| s.clicked = true),
+            );
+        }
+        if s.clicked {
+            root = root.child(el().key("was-clicked").size(20.0, 20.0));
+        }
+        root
+    }
+
+    let dir = std::env::temp_dir().join(format!("rune-wait-only-e2e-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (tag, body, expect_clicked) in [
+        ("explicit-wait", r#"[{"t": 0.0, "type": "wait", "key": "delayed-btn", "wait_s": 2.0}]"#, false),
+        ("shorthand-tap", r#"[{"t": 0.0, "key": "delayed-btn", "wait_s": 2.0}]"#, true),
+    ] {
+        let script_path = dir.join(format!("{tag}.json"));
+        let tree_path = dir.join(format!("{tag}-tree.json"));
+        std::fs::write(&script_path, body).unwrap();
+        let app = App::new(AppSpec::new("wait-only", (80.0, 80.0), State::default, view));
+        let handle = app.handle();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            handle.update(|s, _| s.mounted = true);
+        });
+        let args = crate::tooling::Args::parse_from(vec![
+            "--script".into(),
+            script_path.to_string_lossy().into_owned(),
+            "--tree".into(),
+            tree_path.to_string_lossy().into_owned(),
+            "--at".into(),
+            "0.2".into(),
+            "--fps".into(),
+            "10".into(),
+            "--scale".into(),
+            "1".into(),
+        ]);
+        try_headless(app, args)
+            .map_err(|e| e.message())
+            .unwrap_or_else(|e| panic!("{tag}: step failed: {e}"));
+        worker.join().unwrap();
+
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
+        let els = tree["elements"].as_array().unwrap();
+        let has_btn = els.iter().any(|el| el.get("key").and_then(Value::as_str) == Some("delayed-btn"));
+        let has_clicked = els.iter().any(|el| el.get("key").and_then(Value::as_str) == Some("was-clicked"));
+        assert!(has_btn, "{tag}: step must wait until delayed-btn mounts: {tree}");
+        assert_eq!(has_clicked, expect_clicked, "{tag}: unexpected click state for delayed-btn: {tree}");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
