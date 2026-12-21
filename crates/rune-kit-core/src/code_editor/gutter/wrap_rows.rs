@@ -299,11 +299,26 @@ fn select_superblock_candidate<'a>(
     best_cand
 }
 
+/// Returns `(metrics_key, settled)` for `wrap_rows` buckets: the settled [`crate::metrics_key`]
+/// when no fallback is unresolved or pending, otherwise the active `TextSystem`'s local
+/// `(instance_id, text_epoch, pretty_wrap)` scope via `rune::text::metrics_scope_stamp()` so
+/// incremental edits and width drags keep caching when a document contains permanent `.notdef`
+/// glyphs while still invalidating on every fallback arrival (including staggered pending families)
+/// and `font_epoch()` change. Returns `None` only on re-entrancy or thread-local teardown.
+#[inline]
+pub(super) fn wrap_metrics_key() -> Option<(crate::MetricsKey, bool)> {
+    if let Some(metrics) = crate::metrics_key() {
+        return Some((metrics, true));
+    }
+    let stamp = rune::text::metrics_scope_stamp()?;
+    Some(((rune::text::font_epoch(), stamp), false))
+}
+
 #[cfg(test)]
 fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_anywhere: bool) -> Option<bool> {
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
-    let metrics = crate::metrics_key()?;
+    let (metrics, _) = wrap_metrics_key()?;
     let config_key = hash_of((style, wrap_anywhere, metrics));
     let caches = gutter_caches_slot();
     let mut guard = caches.borrow_mut();
@@ -347,7 +362,8 @@ fn line_metrics_per_logical_line_in_budget(
     }
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
-    let pre_metrics = crate::metrics_key();
+    let pre = wrap_metrics_key();
+    let pre_metrics = pre.map(|(m, _)| m);
     let line_starts_hash = hash_line_starts(line_starts);
     let config = pre_metrics.map(|metrics| WrapRowsConfig { style, wrap_anywhere, metrics });
     let doc_hash = doc_identity_hash(display_text, line_count, line_starts_hash);
@@ -446,6 +462,12 @@ fn line_metrics_per_logical_line_in_budget(
         (plan.matched_lines().saturating_mul(2) >= max_lines && len_delta <= 4).then(|| cand.identity())
     });
 
+    let is_full = best.is_none();
+    let pre_invalidation = if is_full && pre.is_some_and(|(_, settled)| settled) {
+        rune::text::metrics_invalidation_epoch()
+    } else {
+        None
+    };
     let mut cached = match best {
         Some(DiffPlan::SameLenBlocks { cand_idx, .. }) => build_same_len_blocks(
             &candidates[cand_idx],
@@ -473,16 +495,22 @@ fn line_metrics_per_logical_line_in_budget(
         ),
         None => full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false),
     };
-    let Some(post_metrics) = crate::metrics_key() else {
+    let Some((post_metrics, _)) = wrap_metrics_key() else {
         return_scratch(&scratch_slot, scratch);
         return cached;
     };
-    // Re-measure once from scratch if the font epoch or synced stamp shifted mid-pass (cold
-    // `0 -> 1` init already settled inside `pre_metrics`), skipping cache if it moves again.
+    // A cold full pass starting settled can trigger lazy synchronous additive font loads (such as
+    // `ui-monospace`, bundled Inter weights, or script/CJK fallbacks) or record a `.notdef` glyph
+    // without invalidating earlier lines; keep it under `post_metrics` only when the non-additive
+    // invalidation epoch (`font_epoch`, `fallback_chain.0`, config/language, `pretty_wrap`, and
+    // shared non-additive mutation epoch) stayed unchanged.
     let same_metrics = pre_metrics == Some(post_metrics);
-    if !same_metrics {
+    let additive_cold_full = !same_metrics
+        && pre_invalidation.is_some()
+        && pre_invalidation == rune::text::metrics_invalidation_epoch();
+    if !same_metrics && !additive_cold_full {
         cached = full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
-        if crate::settled_metrics_key(post_metrics.0) != Some(post_metrics) {
+        if wrap_metrics_key().map(|(m, _)| m) != Some(post_metrics) {
             return_scratch(&scratch_slot, scratch);
             return cached;
         }

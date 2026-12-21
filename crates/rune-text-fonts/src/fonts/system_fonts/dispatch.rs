@@ -181,7 +181,7 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { So
 impl FontState {
     pub fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
-        if pending { self.has_unresolved_fallback = true; }
+        if pending { self.mark_unresolved_fallback(); }
         pending
     }
 
@@ -201,7 +201,7 @@ impl FontState {
         if !self.ensure_async_enabled() {
             return None;
         }
-        self.has_unresolved_fallback = true;
+        self.mark_unresolved_fallback();
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }
 
@@ -387,7 +387,7 @@ impl FontState {
 
     pub fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
         if self.fallbacks.async_load.is_script_pending(index) {
-            self.has_unresolved_fallback = true;
+            self.mark_unresolved_fallback();
             if index < 64 && !self.script_fallback_covers(index, ch, crate::fonts::locale::Attributes::default()) {
                 self.fallbacks.async_load.promote_unresolved(PendingJobKey::Script(index as u8));
             }
@@ -445,7 +445,7 @@ impl FontState {
         if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) {
             self.filter_covered_system_cjk(&mut cjk, attributes);
             if !cjk.is_empty() {
-                self.has_unresolved_fallback = true;
+                self.mark_unresolved_fallback();
                 self.fallbacks.async_load.promote_unresolved(PendingJobKey::Msyh);
             }
             return;
@@ -586,7 +586,7 @@ impl FontState {
             ) {
                 SegoeEffect::HoldBack => {
                     if !missing.is_empty() {
-                        self.has_unresolved_fallback = true;
+                        self.mark_unresolved_fallback();
                         self.fallbacks.async_load.promote_unresolved(PendingJobKey::Segoe);
                     }
                     return;

@@ -231,6 +231,98 @@ pub fn metrics_stamp() -> Option<(u64, u64)> {
     .flatten()
 }
 
+#[inline]
+fn mix_stamp_words(seed: u64, words: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::layout::hash::KeyHasher::from_state(seed);
+    for &word in words {
+        h.write_u64(word);
+    }
+    h.finish()
+}
+
+/// Returns a 128-bit stamp identifying this thread's active, synced measurement scope, matching
+/// [`metrics_stamp`] when settled and falling back to the active [`TextSystem`]'s local
+/// `(instance_id, text_epoch, pretty_wrap)` scope — plus the shared collection's pointer, epochs,
+/// alias/file counts, lazy-PUA materialization epoch, and shaping config hash when backed by a
+/// shared non-isolated store — while a font fallback is unresolved or pending.
+/// Returns `None` only when called re-entrantly while the active text system is borrowed or during
+/// thread-local teardown, and never arms `measured_unresolved_fallback`.
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
+    const UNRESOLVED_SHARED_LO: u64 = 0x510e_527f_ade6_82d1;
+    const UNRESOLVED_SHARED_HI: u64 = 0x9b05_688c_2b3e_6c1f;
+    try_with_text(|t| {
+        if !t.is_isolated()
+            && !t.has_measurer()
+            && t.font_state.has_unresolved_or_pending_fallback()
+            && let Some(shared) = t.font_state.shared_fonts.as_ref()
+        {
+            let shared_stamp = cache::MeasureScope::Shared {
+                shared_ptr: std::sync::Arc::as_ptr(shared).addr(),
+                mutation_epoch: shared.mutation_epoch(),
+                collection_epoch: t.font_state.fonts.mutation_epoch(),
+                aliases_len: t.font_state.family_aliases.len(),
+                files_len: t.font_state.font_files.len(),
+                lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
+                config_hash: t.measure_config_hash(),
+                pretty_wrap: crate::pretty_wrap(),
+            }
+            .stamp();
+            let lo = mix_stamp_words(
+                UNRESOLVED_SHARED_LO,
+                &[t.instance_id, t.text_epoch(), shared_stamp.0, shared_stamp.1],
+            ) | (1u64 << 63);
+            let hi = mix_stamp_words(
+                UNRESOLVED_SHARED_HI,
+                &[shared_stamp.1, shared_stamp.0, t.text_epoch(), t.instance_id],
+            );
+            return (lo, hi);
+        }
+        cache::scope_of(t).stamp()
+    })
+}
+
+/// Returns a 64-bit digest of the active, synced [`TextSystem`]'s non-additive invalidation state
+/// (`font_epoch`, `instance_id`, full `drop_shaped` base `fallback_chain.0`,
+/// `unresolved_resolved_epoch`, shaping config hash including global
+/// language/script/feature/on-demand epochs, `pretty_wrap`, and — for non-isolated shared systems
+/// — shared-store pointer and `non_additive_mutation_epoch`, or local `invalidation_epoch` when
+/// isolated/unshared). Excludes purely additive lazy font-slot loads (`ui-monospace`, bundled Inter
+/// weights, and synchronous fallback-chain extensions that cover none of the recorded `.notdef`
+/// code points), while advancing whenever a synchronous fallback covers an earlier `.notdef` glyph
+/// (or when unresolved tracking saturated). Returns `None` on re-entrancy or TLS teardown, and
+/// never arms `measured_unresolved_fallback`.
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> {
+    const INV_SEED: u64 = 0x6a09_e667_f3bc_c908;
+    const INV_FINAL_SEED: u64 = 0xbb67_ae85_84ca_a73b;
+    let local = try_with_text(|t| {
+        t.flush_font_effects();
+        let (shared_ptr, shared_mut) = if !t.is_isolated()
+            && !t.has_measurer()
+            && let Some(shared) = t.font_state.shared_fonts.as_ref()
+        {
+            (std::sync::Arc::as_ptr(shared).addr() as u64, shared.non_additive_mutation_epoch())
+        } else {
+            (0, t.font_state.invalidation_epoch)
+        };
+        mix_stamp_words(
+            INV_SEED,
+            &[
+                t.instance_id,
+                t.fallback_chain.0,
+                t.font_state.fallbacks.unresolved_resolved_epoch,
+                t.measure_config_hash(),
+                u64::from(crate::pretty_wrap()),
+                shared_ptr,
+                shared_mut,
+            ],
+        )
+    })?;
+    Some(mix_stamp_words(INV_FINAL_SEED, &[font_epoch(), local]))
+}
+
 #[inline(never)]
 fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
     let current = font_epoch();

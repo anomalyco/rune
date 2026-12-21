@@ -694,6 +694,7 @@ impl FontState {
         if changed {
             if let Some(shared) = self.shared_fonts.as_ref() { shared.bump_mutation_epoch(); }
             self.invalidate_for_system_fallback();
+            self.fallbacks.clear_unresolved_chars();
             self.sync_fonts_gauge();
         } else if had_pending_installed && !self.has_unresolved_or_pending_fallback() {
             self.measured_unresolved_fallback = false;

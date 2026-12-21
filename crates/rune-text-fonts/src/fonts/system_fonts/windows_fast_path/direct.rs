@@ -244,7 +244,7 @@ impl FontState {
             );
             if queued {
                 if unresolved {
-                    self.has_unresolved_fallback = true;
+                    self.mark_unresolved_fallback();
                 }
             } else {
                 self.fallbacks.windows_fast.msyh.clear_pending(remaining);
@@ -370,7 +370,7 @@ impl FontState {
             );
             if queued {
                 if unresolved {
-                    self.has_unresolved_fallback = true;
+                    self.mark_unresolved_fallback();
                 }
             } else {
                 self.fallbacks

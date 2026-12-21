@@ -326,6 +326,10 @@ pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> { None }
 pub fn lend<R>(_text: &mut TextSystem, f: impl FnOnce() -> R) -> R { f() }
 #[doc(hidden)]
 pub fn font_epoch() -> u64 { 0 }
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> { Some(0) }
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 pub fn metrics_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 
 pub struct FamiliesGuard;

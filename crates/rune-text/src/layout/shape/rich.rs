@@ -439,15 +439,42 @@ impl TextSystem {
         scratch: &ShapeScratch,
         language: Option<Language>,
     ) {
-        self.load_fallbacks(text, spec.style, spec.spans, mono_spans, flat_styles, &scratch.routes, language);
-        if !scratch.lang_overrides.is_empty() {
-            self.load_cjk_overrides(text, spec.style, &scratch.lang_overrides);
+        self.with_deferred_cjk_register(|ts| {
+            ts.load_fallbacks(text, spec.style, spec.spans, mono_spans, flat_styles, &scratch.routes, language);
+            if !scratch.lang_overrides.is_empty() {
+                ts.load_cjk_overrides(text, spec.style, &scratch.lang_overrides);
+            }
+            for s in flat_styles {
+                if let Some(slang) = s.span_lang() {
+                    ts.load_cjk_overrides(text, spec.style, &[(s.range(), Some(slang))]);
+                }
+            }
+        });
+    }
+
+    /// Runs `f` with CJK fallback list registration deferred until `f` returns, restoring
+    /// `cjk_register_deferred` on unwind without flushing a partial batch during a panic.
+    pub(crate) fn with_deferred_cjk_register<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct DeferCjkGuard<'a> {
+            ts: &'a mut TextSystem,
+            prev: bool,
         }
-        for s in flat_styles {
-            if let Some(slang) = s.span_lang() {
-                self.load_cjk_overrides(text, spec.style, &[(s.range(), Some(slang))]);
+        impl Drop for DeferCjkGuard<'_> {
+            fn drop(&mut self) {
+                if self.prev {
+                    return;
+                }
+                if std::thread::panicking() {
+                    self.ts.font_state.fallbacks.cjk_register_deferred = false;
+                    self.ts.font_state.fallbacks.cjk_register_dirty = false;
+                } else {
+                    self.ts.font_state.flush_deferred_cjk_fallbacks();
+                }
             }
         }
+        let prev = std::mem::replace(&mut self.font_state.fallbacks.cjk_register_deferred, true);
+        let mut guard = DeferCjkGuard { ts: self, prev };
+        f(guard.ts)
     }
 
     #[inline(never)]
@@ -570,10 +597,10 @@ impl TextSystem {
             &ctx.scratch.routes,
         );
         self.check_embedded_inter_demand(layout, ctx.text, ctx.spec.style, ctx.spec.spans, ctx.flat_styles);
-        if !self.font_state.has_unresolved_fallback
-            && crate::layout::shape_styles::layout_has_notdef(layout)
+        if layout.shaped.has_notdef
+            && (!self.font_state.has_unresolved_fallback || !self.font_state.fallbacks.unresolved_overflow)
         {
-            self.font_state.has_unresolved_fallback = true;
+            crate::layout::shape_styles::record_layout_notdef(layout, ctx.text, &mut self.font_state);
         }
     }
 }

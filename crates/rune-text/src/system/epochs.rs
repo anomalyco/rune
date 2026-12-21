@@ -80,6 +80,7 @@ impl TextSystem {
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
         self.font_state.has_unresolved_fallback = false;
+        self.font_state.fallbacks.clear_unresolved_chars();
         self.font_state.clear_primary_caches();
         self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
         self.font_state.clear_pending_invalidation();
