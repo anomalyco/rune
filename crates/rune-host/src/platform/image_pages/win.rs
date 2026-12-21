@@ -18,6 +18,9 @@ use rune_win32::Win32::System::Threading::{
 use super::{AWAY_SAMPLES, Image, Runs, SAMPLES, env_with_fallback, join, push_page, readable};
 
 const PAGE: usize = 4096;
+/// Maximum bytes issued in a single `PrefetchVirtualMemory` call (`4 MiB`), releasing the Windows
+/// address-space lock frequently so the main thread is never stalled behind a full-image prefetch.
+const PREFETCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// PE/COFF section characteristic flags (`IMAGE_SECTION_HEADER::Characteristics`).
 const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
@@ -139,7 +142,7 @@ impl Config {
 }
 
 /// Update-helper standby prefetcher: asks Windows to fault the full `.text`/`.rdata` of this
-/// image into the OS standby list on a background thread (zero RSS cost).
+/// image into the OS standby list in `4 MiB` chunks on a background thread (zero RSS cost).
 #[doc(hidden)] pub fn warm() {
     if env_with_fallback("RUNE_IMAGE_PAGES", "OPENCODE_RUNE_IMAGE_PAGES")
         .is_some_and(|v| v == "off" || v == "helper-off")
@@ -231,6 +234,26 @@ fn processors() -> usize {
     prefetch_with(image, runs, config.ask_threads);
 }
 
+/// Splits `(offset, len)` byte ranges into contiguous chunks of at most `chunk_bytes`, skipping
+/// empty ranges and clamping against `usize` overflow.
+fn split_prefetch_chunks(ranges: &[(usize, usize)], chunk_bytes: usize) -> Vec<(usize, usize)> {
+    if chunk_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::with_capacity(ranges.len());
+    for &(start, len) in ranges {
+        let mut off = start;
+        let mut rem = len.min(usize::MAX - start);
+        while rem > 0 {
+            let take = rem.min(chunk_bytes);
+            chunks.push((off, take));
+            rem -= take;
+            off += take;
+        }
+    }
+    chunks
+}
+
 #[allow(unsafe_code)]
 fn prefetch_with(image: &Image, runs: &[(u32, u32)], threads: usize) {
     let gap = if threads > 1 {
@@ -249,19 +272,21 @@ fn prefetch_with(image: &Image, runs: &[(u32, u32)], threads: usize) {
         })
         .map(|(first, pages)| (first as usize * PAGE, pages as usize * PAGE))
         .collect();
-    for_each_chunk(&ranges, threads, move |part| {
-        let mut entries: Vec<WIN32_MEMORY_RANGE_ENTRY> = part
-            .iter()
-            .map(|&(off, bytes)| WIN32_MEMORY_RANGE_ENTRY {
+    let chunks = split_prefetch_chunks(&ranges, PREFETCH_CHUNK_BYTES);
+    for_each_chunk(&chunks, threads, move |part| {
+        for (idx, &(off, bytes)) in part.iter().enumerate() {
+            if idx > 0 {
+                std::thread::yield_now();
+            }
+            let entry = WIN32_MEMORY_RANGE_ENTRY {
                 VirtualAddress: base.at(off).cast_mut().cast(),
                 NumberOfBytes: bytes,
-            })
-            .collect();
-        // SAFETY: every range lies inside this process's own image (`<= image.size`), and
-        // `entries` outlives the call.
-        unsafe {
-            let _ =
-                PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_mut_ptr(), 0);
+            };
+            // SAFETY: every `(off, bytes)` chunk lies inside a verified range of this process's
+            // own image (`<= image.size`), and `entry` outlives the call.
+            unsafe {
+                let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &raw const entry, 0);
+            }
         }
     });
 }
@@ -329,4 +354,32 @@ fn for_each_chunk<T: Sync>(items: &[T], threads: usize, f: impl Fn(&[T]) + Sync)
         }
     }
     Some(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREFETCH_CHUNK_BYTES, split_prefetch_chunks};
+
+    #[test]
+    fn split_prefetch_chunks_respects_four_mib_bounds_and_edge_cases() {
+        let c = PREFETCH_CHUNK_BYTES;
+        assert_eq!(c, 4 * 1024 * 1024);
+        assert!(split_prefetch_chunks(&[], c).is_empty());
+        assert!(split_prefetch_chunks(&[(0, 0), (4096, 0)], c).is_empty());
+        assert!(split_prefetch_chunks(&[(0, c)], 0).is_empty());
+        assert_eq!(split_prefetch_chunks(&[(4096, 512)], c), vec![(4096, 512)]);
+        assert_eq!(split_prefetch_chunks(&[(0, c)], c), vec![(0, c)]);
+        assert_eq!(
+            split_prefetch_chunks(&[(0, 2 * c)], c),
+            vec![(0, c), (c, c)]
+        );
+        assert_eq!(
+            split_prefetch_chunks(&[(4096, 2 * c + 128), (10 * c, 0), (12 * c, 64)], c),
+            vec![(4096, c), (4096 + c, c), (4096 + 2 * c, 128), (12 * c, 64)]
+        );
+        assert_eq!(
+            split_prefetch_chunks(&[(usize::MAX - 3, 10)], 2),
+            vec![(usize::MAX - 3, 2), (usize::MAX - 1, 1)]
+        );
+    }
 }

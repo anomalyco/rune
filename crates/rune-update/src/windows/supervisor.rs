@@ -206,19 +206,6 @@ pub(crate) fn run_apply_args_inner(
         helper_age_us
     ));
 
-    let mut warm_guard = if args.relaunch {
-        let warm_began = rune_core::time::now();
-        let guard = bundle::warm_standby_image_pages(
-            &args.staged,
-            &args.exe,
-            effective_cfg.companion_dll.as_deref(),
-        );
-        timing.warm_us = Some(crate::apply::elapsed_us_since(warm_began));
-        guard
-    } else {
-        None
-    };
-
     let old_dir = beside(&args.root, &format!("old-{}", std::process::id()));
     use crate::store::ApplyFailureKind;
     let digest = (!args.sha256.is_empty()).then_some(args.sha256.as_str());
@@ -245,6 +232,20 @@ pub(crate) fn run_apply_args_inner(
                     timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
                 }
                 timing.pre_wait_us = Some(timing.elapsed_us());
+                // Start chunked standby warming only after `InstallLock` and `pre_wait_us`, and
+                // only when waiting on a parent PID so it overlaps strictly with `WaitOldExit`.
+                let warm_guard = if args.relaunch && args.wait != 0 {
+                    let warm_began = rune_core::time::now();
+                    let guard = bundle::warm_standby_image_pages(
+                        &args.staged,
+                        &args.exe,
+                        effective_cfg.companion_dll.as_deref(),
+                    );
+                    timing.warm_us = Some(crate::apply::elapsed_us_since(warm_began));
+                    guard
+                } else {
+                    None
+                };
                 let exit_began = rune_core::time::now();
                 let exited = args.wait == 0 || wait_for_exit(args.wait, wait_ms);
                 timing.exit_wait_us = if args.wait == 0 {
@@ -252,6 +253,11 @@ pub(crate) fn run_apply_args_inner(
                 } else {
                     Some(crate::apply::elapsed_us_since(exit_began))
                 };
+                // Cancel remaining prefetch chunks (and join/close any unmapped `<staged>` handles)
+                // immediately when the wait ends, before `PublishSwap` or `FailBeforeSwap`.
+                if let Some(guard) = warm_guard {
+                    guard.finish();
+                }
                 if exited {
                     timing.mark("helper.old_exited");
                     log.line(&format!("process {} exited", args.wait));
@@ -266,9 +272,6 @@ pub(crate) fn run_apply_args_inner(
                 }
             }
             HandoffEffect::PublishSwap => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
                 // Hold `.install.lock` until exit (child readiness never acquires it).
                 if install_lock.is_none() {
                     let lock_began = rune_core::time::now();
@@ -541,9 +544,6 @@ pub(crate) fn run_apply_args_inner(
                 retire_stage,
                 reopen_old,
             } => {
-                if let Some(guard) = warm_guard.take() {
-                    guard.finish();
-                }
                 log.flush_and_disable_buffering();
                 if retire_stage {
                     recovery::retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
