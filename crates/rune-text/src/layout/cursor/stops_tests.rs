@@ -1,3 +1,4 @@
+use super::selection::INLINE_STOPS;
 use super::*;
 
 #[test]
@@ -161,5 +162,82 @@ fn cursor_queries_sanitize_non_finite_coords_caret_width_and_move_goal() {
             move_line_strict(&l, 5, Affinity::Downstream, true, Some(bad)),
             Some(expected_strict),
         );
+    }
+}
+
+#[test]
+fn line_stops_inline_and_spill_parity_across_empty_ltr_rtl_and_bidi() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+
+    let empty = ts.layout_rich("", &[], style, 1.0, None);
+    if let Some(line) = empty.get(0) {
+        for base_rtl in [false, true] {
+            let stops = line_stops(&line, base_rtl);
+            assert!(!stops.is_empty() && !stops.spilled());
+        }
+    }
+    let newline_only = ts.layout_rich("\n", &[], style, 1.0, None);
+    if let Some(line) = newline_only.get(0) {
+        for base_rtl in [false, true] {
+            let stops = line_stops(&line, base_rtl);
+            assert_eq!(stops.len(), 1);
+            assert!(!stops.spilled());
+        }
+    }
+
+    let long_ltr = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+    let long_rtl = "مرحبا بالعالم ".repeat(8);
+    let long_bidi = "Hello مرحبا ".repeat(8);
+    for (sample, expect_spill) in [
+        ("Hi", false),
+        ("مرحبا", false),
+        ("Hello مرحبا 123", false),
+        (long_ltr, true),
+        (long_rtl.as_str(), true),
+        (long_bidi.as_str(), true),
+    ] {
+        let layout = ts.layout_rich(sample, &[], style, 1.0, None);
+        let line = layout.get(0).expect("line 0");
+        for base_rtl in [false, true] {
+            let stops = line_stops(&line, base_rtl);
+            assert_eq!(stops.spilled(), expect_spill, "sample={sample:?} len={}", stops.len());
+            if expect_spill {
+                assert!(stops.len() > INLINE_STOPS);
+            } else {
+                assert!(stops.len() <= INLINE_STOPS);
+            }
+            for &(byte, x) in &stops {
+                let expected = primary_x_on_line(&line, base_rtl, byte);
+                assert!((x - expected).abs() <= 1e-4, "sample={sample:?} byte={byte}: {x} vs {expected}");
+            }
+            assert!(stops.windows(2).all(|w| w[0].1 <= w[1].1));
+        }
+    }
+
+    // Exercise `visual_step` (char & word, inline & spilled `word_flags`) and `space_ahead`.
+    for sample in ["alpha beta", long_ltr] {
+        let layout = ts.layout_rich(sample, &[], style, 1.0, None);
+        assert!(space_ahead(&layout, 5, Affinity::Downstream, true));
+        assert!(!space_ahead(&layout, 0, Affinity::Downstream, false));
+        for word in [false, true] {
+            let mut at = (0usize, Affinity::Downstream);
+            let mut fwd = 0usize;
+            while let Some(next) = visual_step(&layout, at.0, at.1, true, word) {
+                assert!(next.0 > at.0);
+                at = next;
+                fwd += 1;
+                assert!(fwd <= sample.len());
+            }
+            assert_eq!(at.0, sample.len());
+            let mut bwd = 0usize;
+            while let Some(prev) = visual_step(&layout, at.0, at.1, false, word) {
+                assert!(prev.0 < at.0);
+                at = prev;
+                bwd += 1;
+                assert!(bwd <= sample.len());
+            }
+            assert_eq!(at.0, 0);
+        }
     }
 }
