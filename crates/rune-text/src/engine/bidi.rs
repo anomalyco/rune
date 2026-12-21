@@ -39,6 +39,19 @@ pub fn reorder_visual<T>(items: &mut [T], level_of: impl Fn(&T) -> BidiLevel) {
     }
 }
 
+/// Maximum element capacity retained per reusable scratch buffer after resolving or clearing,
+/// matching `Analyzer`'s `MAX_RETAINED_SCRATCH_ELEMS` to bound post-spike heap retention while
+/// keeping steady-state calls allocation-free.
+const MAX_RETAINED_BIDI_SCRATCH: usize = 4_096;
+
+#[inline]
+fn clear_and_shrink<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_RETAINED_BIDI_SCRATCH {
+        v.shrink_to(MAX_RETAINED_BIDI_SCRATCH);
+    }
+}
+
 /// Reusable UAX #9 bidirectional resolver (per-paragraph P1–P3 + X1–I2 + L1).
 #[derive(Clone, Default)]
 pub struct BidiResolver {
@@ -68,23 +81,27 @@ impl BidiResolver {
     #[inline]
     fn fsi_steps(&self) -> usize { self.fsi_steps }
 
+    fn clear_scratch(&mut self) {
+        clear_and_shrink(&mut self.all_chars);
+        clear_and_shrink(&mut self.initial_types);
+        clear_and_shrink(&mut self.types);
+        clear_and_shrink(&mut self.fsi_rtl);
+        clear_and_shrink(&mut self.fsi_stack);
+        clear_and_shrink(&mut self.brackets);
+        clear_and_shrink(&mut self.bracket_pairs);
+        clear_and_shrink(&mut self.runs);
+        clear_and_shrink(&mut self.indices);
+        clear_and_shrink(&mut self.para_levels_scratch);
+    }
+
     pub fn clear(&mut self) {
-        self.all_chars.clear();
-        self.para_base_levels.clear();
-        self.initial_types.clear();
-        self.levels.clear();
-        self.types.clear();
-        self.fsi_rtl.clear();
-        self.fsi_stack.clear();
+        self.clear_scratch();
+        clear_and_shrink(&mut self.para_base_levels);
+        clear_and_shrink(&mut self.levels);
         #[cfg(test)]
         {
             self.fsi_steps = 0;
         }
-        self.brackets.clear();
-        self.bracket_pairs.clear();
-        self.runs.clear();
-        self.indices.clear();
-        self.para_levels_scratch.clear();
         self.base_level = BidiLevel::new(0);
     }
 
@@ -115,30 +132,46 @@ impl BidiResolver {
         }
         self.levels.reserve(total);
 
+        let allow_ltr_fast = base_direction != BaseDirection::Rtl;
         let mut p_start = 0_usize;
         while p_start < total {
             let mut p_end = p_start;
+            let mut para_needs_bidi = false;
             while p_end < total {
                 let (ch, ty, _) = self.all_chars[p_end];
                 p_end += 1;
+                para_needs_bidi |= needs_bidi_resolution(ty);
                 if ty == BidiClass::ParagraphSeparator {
                     if ch == '\r' && p_end < total && self.all_chars[p_end].0 == '\n' {
+                        para_needs_bidi |= needs_bidi_resolution(self.all_chars[p_end].1);
                         p_end += 1;
                     }
                     break;
                 }
             }
-            let p_lvl = self.resolve_paragraph(p_start, p_end, base_direction);
+            let p_lvl = if allow_ltr_fast && !para_needs_bidi {
+                #[cfg(test)]
+                {
+                    self.fsi_steps = 0;
+                }
+                let lvl = BidiLevel::new(0);
+                self.levels.resize(self.levels.len() + (p_end - p_start), lvl);
+                lvl
+            } else {
+                let lvl = self.resolve_paragraph(p_start, p_end, base_direction);
+                self.levels.extend_from_slice(&self.para_levels_scratch);
+                lvl
+            };
             if p_start == 0 {
                 self.base_level = p_lvl;
             }
             self.para_base_levels.push((p_start as u32, p_lvl));
-            self.levels.extend_from_slice(&self.para_levels_scratch);
             p_start = p_end;
         }
         if self.para_base_levels.iter().all(|&(_, l)| l == self.base_level) {
-            self.para_base_levels.clear();
+            clear_and_shrink(&mut self.para_base_levels);
         }
+        self.clear_scratch();
     }
 
     fn resolve_paragraph(&mut self, p_start: usize, p_end: usize, base_direction: BaseDirection) -> BidiLevel {
