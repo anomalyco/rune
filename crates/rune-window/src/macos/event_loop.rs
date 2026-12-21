@@ -42,6 +42,7 @@ use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig};
 use crate::window::{Theme, WindowAttributes};
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+static APP_IN_RUN: AtomicBool = AtomicBool::new(false);
 
 /// Claims single-instance ownership of a process-wide event-loop slot, returning
 /// [`EventLoopError::RecreationAttempt`] if already claimed.
@@ -89,9 +90,7 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
-    // SAFETY: `app` is a live `NSApplication` on the main thread; `isRunning` returns `BOOL`.
-    let running: BOOL = unsafe { msg_send![app.as_objc_ptr(), isRunning] };
-    if !from_objc_bool(running) {
+    if !APP_IN_RUN.load(Ordering::Relaxed) {
         return;
     }
     autoreleasepool(|| {
@@ -775,6 +774,12 @@ impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
                 }
 
                 if !self.panic_info.is_panicking() {
+                    struct ClearInRunOnDrop;
+                    impl Drop for ClearInRunOnDrop {
+                        fn drop(&mut self) { APP_IN_RUN.store(false, Ordering::Relaxed); }
+                    }
+                    APP_IN_RUN.store(true, Ordering::Relaxed);
+                    let _in_run = ClearInRunOnDrop;
                     self.app.run();
                 }
 

@@ -619,7 +619,7 @@ impl RuneApplicationDelegate {
         if panic_info.is_panicking() {
             if self.is_running() {
                 // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
-                // Retry stopping here in case a launch-time panic fired before `isRunning` flipped.
+                // Retry stopping here so a panic inside a nested run-loop mode wakes the outer loop.
                 let app = unsafe { NSApplication::shared_application() };
                 stop_app_immediately(&app);
             }
