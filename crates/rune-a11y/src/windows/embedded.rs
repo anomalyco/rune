@@ -1,11 +1,11 @@
 //! Single-cell (`U+FFFC`) embedded-object `ITextRangeProvider` model and read/ordering helpers
 //! for textless UIA controls inside `Role::Document` / `Role::RootWebArea`.
 //!
-//! Endpoints form a strict total order on `(doc_pos, slot, child_path, offset)`:
-//! - `DocStart`: `(doc_start, -2, [], 0)`
-//! - `Embedded { child, offset }`: `(anchor(child), -1, child_path, offset)` (`offset` in `0..=1`)
-//! - `Text(pos)`: `(pos, 0, [], 0)`
-//! - `DocEnd`: `(doc_end, +2, [], 0)`
+//! Endpoints form a strict total order on `(tier, path, char_idx, offset)`:
+//! - `DocStart`: `(-1, [], 0, 0)`
+//! - `Embedded { child, offset }`: `(0, child_path, 0, offset)` (`offset` in `0..=1`)
+//! - `Text(pos)`: `(0, norm_path, norm_char_idx, 0)` (biased forward across empty runs, never past an embedded object)
+//! - `DocEnd`: `(+1, [], 0, 0)`
 
 #![allow(non_upper_case_globals)]
 #![forbid(unsafe_code)]
@@ -27,8 +27,8 @@ use crate::{A11yTree, FilterResult, NodeId, NodeRef, Rect, Role, common_filter a
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::document::{
-    child_text_run_span, get_children_for_range, included_ancestors_to_root, insertion_range,
-    is_strict_descendant_in_text_scope, is_text_boundary,
+    child_text_run_span, get_children_for_keys, insertion_range,
+    is_strict_descendant_in_text_scope, is_text_boundary, mixed_enclosing_id,
 };
 use super::document_search::style_id_for_node;
 use super::text::{PlatformRange, attribute_value_for_range, write_range_text};
@@ -57,6 +57,8 @@ pub(crate) enum DocEndpoint {
     DocEnd,
 }
 
+pub(super) type EpKey = (i8, Vec<usize>, usize, u8);
+
 pub(super) enum ResolvedEp<'a> {
     DocStart(TextPosition<'a>),
     Embedded {
@@ -71,31 +73,36 @@ pub(super) enum ResolvedEp<'a> {
 /// Whether a textless `child` inside `root` receives a non-collapsed 1-cell `U+FFFC` range.
 pub(super) fn is_embedded_object(root: &NodeRef<'_>, child: &NodeRef<'_>) -> bool {
     matches!(root.role(), Role::Document | Role::RootWebArea)
-        && !is_text_boundary(child)
+        && !matches!(child.role(), Role::Document | Role::RootWebArea | Role::Terminal)
         && filter(child) == FilterResult::Include
-        && matches!(
-            child.role(),
-            Role::Button
-                | Role::DefaultButton
-                | Role::Link
-                | Role::CheckBox
-                | Role::Switch
-                | Role::RadioButton
-                | Role::Tab
-                | Role::MenuItem
-                | Role::MenuItemCheckBox
-                | Role::MenuItemRadio
-                | Role::MenuListOption
-                | Role::ListBoxOption
-                | Role::ComboBox
-                | Role::Slider
-                | Role::SpinButton
-                | Role::Image
-        )
+        && (child.is_text_input()
+            || matches!(
+                child.role(),
+                Role::Button
+                    | Role::DefaultButton
+                    | Role::Link
+                    | Role::CheckBox
+                    | Role::Switch
+                    | Role::RadioButton
+                    | Role::Tab
+                    | Role::MenuItem
+                    | Role::MenuItemCheckBox
+                    | Role::MenuItemRadio
+                    | Role::MenuListOption
+                    | Role::ListBoxOption
+                    | Role::ComboBox
+                    | Role::Slider
+                    | Role::SpinButton
+                    | Role::Image
+            ))
 }
 
-fn is_textless_embedded(root: &NodeRef<'_>, node: &NodeRef<'_>) -> bool {
+pub(super) fn is_textless_embedded(root: &NodeRef<'_>, node: &NodeRef<'_>) -> bool {
     is_embedded_object(root, node) && child_text_run_span(root.id(), node).is_none()
+}
+
+fn is_opaque_leaf(root: &NodeRef<'_>, node: &NodeRef<'_>) -> bool {
+    is_text_boundary(node) || is_textless_embedded(root, node)
 }
 
 pub(super) fn resolve_root<'a>(
@@ -169,47 +176,80 @@ pub(super) fn validate_mixed(
     Ok(())
 }
 
-pub(super) fn cmp_resolved(
-    root_id: NodeId,
-    a: &ResolvedEp<'_>,
-    b: &ResolvedEp<'_>,
-) -> ComResult<Ordering> {
-    fn ep_parts<'r, 't>(ep: &'r ResolvedEp<'t>) -> (&'r TextPosition<'t>, i8) {
-        match ep {
-            ResolvedEp::DocStart(p) => (p, -2i8),
-            ResolvedEp::Embedded { anchor, .. } => (anchor, -1i8),
-            ResolvedEp::Text(p) => (p, 0i8),
-            ResolvedEp::DocEnd(p) => (p, 2i8),
+fn normalize_text_before_embedded<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'a>,
+    pos: TextPosition<'a>,
+) -> (NodeRef<'a>, usize) {
+    let root_id = root.id();
+    let mut node = pos.inner.node;
+    let mut idx = pos.inner.character_index;
+    if node.id() == root_id
+        || node.role() != Role::TextRun
+        || idx < node.data().character_lengths().len()
+    {
+        return (node, idx);
+    }
+    let mut cur = next_preorder(tree, root_id, node, false);
+    while let Some(next) = cur {
+        if next.role() == Role::TextRun {
+            node = next;
+            idx = 0;
+            if !next.data().character_lengths().is_empty() {
+                break;
+            }
+        } else if is_textless_embedded(root, &next) {
+            break;
+        }
+        cur = next_preorder(tree, root_id, next, true);
+    }
+    (node, idx)
+}
+
+/// Compares two text positions under `root`, preserving run-boundary equality except across an
+/// intervening textless embedded object so endpoint ordering stays transitive with `Embedded`.
+pub(super) fn cmp_run_positions<'a>(
+    tree: &'a A11yTree,
+    root: NodeRef<'a>,
+    a: TextPosition<'a>,
+    b: TextPosition<'a>,
+) -> Option<Ordering> {
+    let ord = a.partial_cmp(&b)?;
+    if ord != Ordering::Equal
+        || a.inner.node.id() == b.inner.node.id()
+        || !matches!(root.role(), Role::Document | Role::RootWebArea)
+    {
+        return Some(ord);
+    }
+    let (na, ia) = normalize_text_before_embedded(tree, &root, a);
+    let (nb, ib) = normalize_text_before_embedded(tree, &root, b);
+    let root_id = root.id();
+    Some((na.relative_index_path(root_id), ia).cmp(&(nb.relative_index_path(root_id), ib)))
+}
+
+pub(super) fn ep_key<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedEp<'a>) -> EpKey {
+    let root_id = root.id();
+    match ep {
+        ResolvedEp::DocStart(_) => (-1, Vec::new(), 0, 0),
+        ResolvedEp::DocEnd(_) => (1, Vec::new(), 0, 0),
+        ResolvedEp::Embedded { child, offset, .. } => (0, child.relative_index_path(root_id), 0, *offset),
+        ResolvedEp::Text(p) => {
+            let (node, idx) = normalize_text_before_embedded(tree, root, *p);
+            (0, node.relative_index_path(root_id), idx, 0)
         }
     }
-    let (pa, sa) = ep_parts(a);
-    let (pb, sb) = ep_parts(b);
-    Ok(pa
-        .partial_cmp(pb)
-        .ok_or_else(invalid_arg)?
-        .then_with(|| sa.cmp(&sb))
-        .then_with(|| match (a, b) {
-            (
-                ResolvedEp::Embedded {
-                    child: ca,
-                    offset: oa,
-                    ..
-                },
-                ResolvedEp::Embedded {
-                    child: cb,
-                    offset: ob,
-                    ..
-                },
-            ) => {
-                if ca.id() == cb.id() {
-                    oa.cmp(ob)
-                } else {
-                    ca.relative_index_path(root_id)
-                        .cmp(&cb.relative_index_path(root_id))
-                }
-            }
-            _ => Ordering::Equal,
-        }))
+}
+
+pub(super) fn cmp_resolved<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'a>,
+    a: &ResolvedEp<'a>,
+    b: &ResolvedEp<'a>,
+) -> ComResult<Ordering> {
+    if let (ResolvedEp::Text(pa), ResolvedEp::Text(pb)) = (a, b) {
+        return cmp_run_positions(tree, *root, *pa, *pb).ok_or_else(invalid_arg);
+    }
+    Ok(ep_key(tree, root, a).cmp(&ep_key(tree, root, b)))
 }
 
 pub(super) fn cmp_endpoints(
@@ -220,10 +260,10 @@ pub(super) fn cmp_endpoints(
 ) -> ComResult<Ordering> {
     let ra = resolve_ep(tree, root, a)?;
     let rb = resolve_ep(tree, root, b)?;
-    cmp_resolved(root.id(), &ra, &rb)
+    cmp_resolved(tree, &root, &ra, &rb)
 }
 
-fn next_preorder<'a>(
+pub(super) fn next_preorder<'a>(
     tree: &'a A11yTree,
     root_id: NodeId,
     mut cur: NodeRef<'a>,
@@ -250,27 +290,25 @@ fn next_preorder<'a>(
     None
 }
 
-fn prev_preorder<'a>(tree: &'a A11yTree, root_id: NodeId, cur: NodeRef<'a>) -> Option<NodeRef<'a>> {
-    if cur.id() == root_id {
-        return None;
-    }
+pub(super) fn prev_preorder<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'_>,
+    stop_id: NodeId,
+    cur: NodeRef<'a>,
+) -> Option<NodeRef<'a>> {
+    if cur.id() == stop_id { return None; }
     let (parent, idx) = cur.parent_and_index()?;
     for (i, &sid) in parent.data().children()[..idx].iter().enumerate().rev() {
-        let ok = |c: &NodeRef<'_>| {
-            c.parent_and_index()
-                .is_some_and(|(p, ci)| p.id() == parent.id() && ci == i)
-        };
+        let ok = |c: &NodeRef<'_>| c.parent_and_index().is_some_and(|(p, ci)| p.id() == parent.id() && ci == i);
         if let Some(mut sib) = tree.node_by_id(sid).filter(ok) {
-            while !is_text_boundary(&sib) {
-                let Some(last) = sib.children().next_back() else {
-                    break;
-                };
+            while !is_opaque_leaf(root, &sib) {
+                let Some(last) = sib.children().next_back() else { break; };
                 sib = last;
             }
             return Some(sib);
         }
     }
-    (parent.id() != root_id).then_some(parent)
+    (parent.id() != stop_id).then_some(parent)
 }
 
 /// Returns the first textless embedded control encountered before any non-empty `TextRun`.
@@ -300,31 +338,68 @@ pub(super) fn adjacent_same_anchor_embedded(
     let mut cur = if forward {
         next_preorder(tree, root_id, start_child, false)
     } else {
-        prev_preorder(tree, root_id, start_child)
+        prev_preorder(tree, root, root_id, start_child)
     };
     while let Some(node) = cur {
-        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() {
-            return None;
-        }
-        if is_textless_embedded(root, &node) {
-            return Some(node.id());
-        }
+        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return None; }
+        if is_textless_embedded(root, &node) { return Some(node.id()); }
         cur = if forward {
             next_preorder(tree, root_id, node, true)
         } else {
-            prev_preorder(tree, root_id, node)
+            prev_preorder(tree, root, root_id, node)
         };
     }
     None
 }
 
-/// Builds the full-document range state: uses `DocStart..DocEnd` when `root` starts with a leading
-/// embedded control or is a control-only document so every embedded control stays contained.
+pub(super) fn last_preorder<'a>(root: &NodeRef<'_>, container: NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = container.children().next_back()?;
+    while !is_opaque_leaf(root, &cur) {
+        let Some(last) = cur.children().next_back() else { break; };
+        cur = last;
+    }
+    Some(cur)
+}
+
+fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
+    let (root_id, mut cur) = (root.id(), last_preorder(root, *root));
+    while let Some(node) = cur {
+        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return false; }
+        if is_textless_embedded(root, &node) { return true; }
+        cur = prev_preorder(tree, root, root_id, node);
+    }
+    false
+}
+
+pub(super) fn child_embedded_span<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'a>,
+    child: &NodeRef<'a>,
+) -> Option<(NodeRef<'a>, NodeRef<'a>)> {
+    if is_text_boundary(child) { return None; }
+    let cid = child.id();
+    let mut cur = next_preorder(tree, cid, *child, true);
+    let mut first = None;
+    while let Some(node) = cur {
+        if is_textless_embedded(root, &node) { first = Some(node); break; }
+        cur = next_preorder(tree, cid, node, true);
+    }
+    let first = first?;
+    let mut cur = last_preorder(root, *child);
+    while let Some(node) = cur {
+        if is_textless_embedded(root, &node) { return Some((first, node)); }
+        cur = prev_preorder(tree, root, cid, node);
+    }
+    Some((first, first))
+}
+
+/// Builds the full-document range state: uses `DocStart..DocEnd` when `root` has a leading or
+/// trailing textless embedded control (including control-only documents) so all stay contained.
 pub(super) fn document_range_state(tree: &A11yTree, root: NodeRef<'_>) -> State {
     let doc_range = root.document_range();
     if matches!(root.role(), Role::Document | Role::RootWebArea) {
         let empty_runs = root.text_runs().next().is_none();
-        if first_leading_embedded(tree, &root).is_some() {
+        if first_leading_embedded(tree, &root).is_some() || has_trailing_embedded(tree, &root) {
             return State::Mixed {
                 root: root.id(),
                 start: DocEndpoint::DocStart,
@@ -336,6 +411,66 @@ pub(super) fn document_range_state(tree: &A11yTree, root: NodeRef<'_>) -> State 
     State::Runs(doc_range.downgrade())
 }
 
+fn crosses_embedded_seam<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, s: TextPosition<'a>) -> bool {
+    matches!(root.role(), Role::Document | Role::RootWebArea)
+        && normalize_text_before_embedded(tree, root, s).0.id() != s.biased_to_start().inner_node().id()
+}
+
+fn crosses_embedded_seam_back<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, e: TextPosition<'a>) -> bool {
+    if !matches!(root.role(), Role::Document | Role::RootWebArea) { return false; }
+    let node = e.inner.node;
+    if node.id() == root.id() || node.role() != Role::TextRun || e.inner.character_index != 0 {
+        return false;
+    }
+    let mut cur = prev_preorder(tree, root, root.id(), node);
+    while let Some(prev) = cur {
+        if prev.role() == Role::TextRun && !prev.data().character_lengths().is_empty() { return false; }
+        if is_textless_embedded(root, &prev) { return true; }
+        cur = prev_preorder(tree, root, root.id(), prev);
+    }
+    false
+}
+
+/// Preserves exact `Text` endpoints in `State::Mixed` when `TextRange::set_end`'s start-biasing,
+/// `WeakRange::upgrade`'s seam collapse, or backward end-biasing would cross an embedded control.
+fn normalize_run_pair<'a>(tree: &'a A11yTree, root: NodeRef<'a>, s: TextPosition<'a>, e: TextPosition<'a>) -> State {
+    let keep_mixed = cmp_run_positions(tree, root, s, e) != Some(Ordering::Equal)
+        && (crosses_embedded_seam(tree, &root, s) || crosses_embedded_seam_back(tree, &root, e));
+    if keep_mixed {
+        return State::Mixed {
+            root: root.id(),
+            start: DocEndpoint::Text(s.to_degenerate_range().downgrade()),
+            end: DocEndpoint::Text(e.to_degenerate_range().downgrade()),
+            empty_runs: false,
+        };
+    }
+    let mut r = s.to_degenerate_range();
+    r.set_end(e);
+    State::Runs(r.downgrade())
+}
+
+pub(super) fn set_run_endpoint_state<'a>(
+    tree: &'a A11yTree,
+    range: TextRange<'a>,
+    endpoint: TextPatternRangeEndpoint,
+    pos: TextPosition<'a>,
+) -> ComResult<State> {
+    let root = *range.node();
+    let (mut s, mut e) = (range.start(), range.end());
+    match endpoint {
+        TextPatternRangeEndpoint_Start => {
+            s = pos;
+            if cmp_run_positions(tree, root, s, e).ok_or_else(invalid_arg)? == Ordering::Greater { e = pos; }
+        }
+        TextPatternRangeEndpoint_End => {
+            e = pos;
+            if cmp_run_positions(tree, root, s, e).ok_or_else(invalid_arg)? == Ordering::Greater { s = pos; }
+        }
+        _ => return Err(invalid_arg()),
+    }
+    Ok(normalize_run_pair(tree, root, s, e))
+}
+
 pub(super) fn normalize_state(
     tree: &A11yTree,
     root: NodeId,
@@ -343,22 +478,14 @@ pub(super) fn normalize_state(
     end: DocEndpoint,
     empty_runs: bool,
 ) -> ComResult<State> {
-    if let (DocEndpoint::Text(sw), DocEndpoint::Text(ew)) = (&start, &end)
-        && !empty_runs
-    {
-        let mut r = upgrade_range(sw, tree)?;
-        r.set_end(upgrade_range(ew, tree)?.start());
-        return Ok(State::Runs(r.downgrade()));
+    if let (DocEndpoint::Text(sw), DocEndpoint::Text(ew)) = (&start, &end) && !empty_runs {
+        let s = upgrade_range(sw, tree)?;
+        return Ok(normalize_run_pair(tree, *s.node(), s.start(), upgrade_range(ew, tree)?.start()));
     }
     let keep_empty = empty_runs
         && (matches!(start, DocEndpoint::DocStart | DocEndpoint::DocEnd)
             || matches!(end, DocEndpoint::DocStart | DocEndpoint::DocEnd));
-    Ok(State::Mixed {
-        root,
-        start,
-        end,
-        empty_runs: keep_empty,
-    })
+    Ok(State::Mixed { root, start, end, empty_runs: keep_empty })
 }
 
 pub(super) fn single_embedded(start: &DocEndpoint, end: &DocEndpoint) -> Option<(NodeId, u8, u8)> {
@@ -402,12 +529,12 @@ fn state_to_ep<'a>(
     tree: &'a A11yTree,
     state: &State,
     ep: TextPatternRangeEndpoint,
-) -> ComResult<(NodeId, ResolvedEp<'a>)> {
+) -> ComResult<(NodeRef<'a>, ResolvedEp<'a>)> {
     match state {
         State::Runs(weak) => {
             let range = upgrade_range(weak, tree)?;
             Ok((
-                range.node().id(),
+                *range.node(),
                 ResolvedEp::Text(position_from_endpoint(&range, ep)?),
             ))
         }
@@ -423,7 +550,7 @@ fn state_to_ep<'a>(
                 TextPatternRangeEndpoint_End => end,
                 _ => return Err(invalid_arg()),
             };
-            Ok((*root, resolve_ep(tree, root_node, chosen)?))
+            Ok((root_node, resolve_ep(tree, root_node, chosen)?))
         }
         State::Long { .. } => Err(invalid_arg()),
     }
@@ -437,13 +564,13 @@ pub(super) fn compare_states(tree: &A11yTree, mine: &State, theirs: &State) -> C
         _ => {
             let (rs1, s1) = state_to_ep(tree, mine, TextPatternRangeEndpoint_Start)?;
             let (rs2, s2) = state_to_ep(tree, theirs, TextPatternRangeEndpoint_Start)?;
-            if rs1 != rs2 {
+            if rs1.id() != rs2.id() {
                 return Ok(false);
             }
             let (_, e1) = state_to_ep(tree, mine, TextPatternRangeEndpoint_End)?;
             let (_, e2) = state_to_ep(tree, theirs, TextPatternRangeEndpoint_End)?;
-            Ok(cmp_resolved(rs1, &s1, &s2)? == Ordering::Equal
-                && cmp_resolved(rs1, &e1, &e2)? == Ordering::Equal)
+            Ok(cmp_resolved(tree, &rs1, &s1, &s2)? == Ordering::Equal
+                && cmp_resolved(tree, &rs1, &e1, &e2)? == Ordering::Equal)
         }
     }
 }
@@ -462,10 +589,10 @@ pub(super) fn compare_endpoints(
     }
     let (ra, a) = state_to_ep(tree, mine, ep1)?;
     let (rb, b) = state_to_ep(tree, theirs, ep2)?;
-    if ra != rb {
+    if ra.id() != rb.id() {
         return Err(invalid_arg());
     }
-    Ok(cmp_resolved(ra, &a, &b)? as i32)
+    Ok(cmp_resolved(tree, &ra, &a, &b)? as i32)
 }
 
 pub(super) fn pack_bounding_rects(
@@ -494,37 +621,6 @@ pub(super) fn pack_bounding_rects(
         Ok(ptr::null_mut())
     } else {
         safe_array_from_f64_slice(&out)
-    }
-}
-
-fn ancestors_for_ep(
-    tree: &A11yTree,
-    root: NodeRef<'_>,
-    ep: &DocEndpoint,
-    is_end: bool,
-    degenerate: bool,
-) -> ComResult<Vec<NodeId>> {
-    let root_id = root.id();
-    match resolve_ep(tree, root, ep)? {
-        ResolvedEp::DocStart(_) | ResolvedEp::DocEnd(_) => Ok(vec![root_id]),
-        ResolvedEp::Embedded { child, .. } => {
-            let mut v = Vec::new();
-            if filter(&child) == FilterResult::Include {
-                v.push(child.id());
-            }
-            v.extend(included_ancestors_to_root(&child, root_id));
-            Ok(v)
-        }
-        ResolvedEp::Text(p) => {
-            let run = if degenerate {
-                *p.inner_node()
-            } else if is_end {
-                *p.biased_to_end().inner_node()
-            } else {
-                *p.biased_to_start().inner_node()
-            };
-            Ok(included_ancestors_to_root(&run, root_id))
-        }
     }
 }
 
@@ -570,28 +666,25 @@ impl PlatformRange {
                 resolve_child(tree, root.id(), child)?;
                 child
             } else {
-                let deg = cmp_endpoints(tree, root, start, end)? == Ordering::Equal;
-                let sa = ancestors_for_ep(tree, root, start, false, deg)?;
-                let ea = ancestors_for_ep(tree, root, end, true, deg)?;
-                sa.into_iter()
-                    .find(|id| ea.contains(id))
-                    .unwrap_or_else(|| root.id())
+                let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
+                let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
+                mixed_enclosing_id(tree, root, &rs, &re, &sk, &ek)
             };
             Ok(context.get_or_create_platform_node(id)?.into_simple())
         })
     }
 
     pub(super) fn mixed_children(&self) -> Option<ComResult<*mut SAFEARRAY>> {
-        self.read_mixed(|tree, root, start, end, empty_runs, context| {
+        self.read_mixed(|tree, root, start, end, _, context| {
             if let Some((child, _, _)) = single_embedded(start, end) {
                 resolve_child(tree, root.id(), child)?;
                 return safe_array_from_com_slice(&[]);
             }
-            if empty_runs {
-                return safe_array_from_com_slice(&[]);
-            }
-            let r = inner_run_range(tree, root, start, end)?;
-            get_children_for_range(tree, &r, context)
+            let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
+            let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
+            if sk >= ek { return safe_array_from_com_slice(&[]); }
+            let enclosing_id = mixed_enclosing_id(tree, root, &rs, &re, &sk, &ek);
+            get_children_for_keys(tree, root, enclosing_id, &sk, &ek, context)
         })
     }
 

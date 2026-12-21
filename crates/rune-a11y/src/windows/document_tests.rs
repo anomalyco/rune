@@ -378,9 +378,23 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
         -1
     );
 
-    // Embedded `TextInput` boundary -> degenerate range (does not include `"edit"`).
+    // Embedded `TextInput` boundary -> non-collapsed 1-cell `U+FFFC` range (does not include `"edit"`).
     let r_in = range_from_child_raw(&tp, simple_of(&ctx, NodeId(13)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_in), "");
+    assert_eq!(range_text(&r_in), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_in), "nested-in");
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(
+        unsafe {
+            test_client::range_compare_endpoints(
+                &r_in,
+                TextPatternRangeEndpoint_Start,
+                &r_in,
+                TextPatternRangeEndpoint_End,
+            )
+        }
+        .unwrap(),
+        -1
+    );
 
     // Invalid pointers and out-of-scope nodes -> E_INVALIDARG.
     let foreign = make_foreign_simple();
@@ -790,7 +804,7 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     let r = unsafe { test_client::document_range(&tp) }.unwrap();
     assert_eq!(range_text(&r), "");
     assert_eq!(enclosing_id(&r), "empty");
-    assert!(child_ids(&r).is_empty());
+    assert_eq!(child_ids(&r), vec!["btn"]);
     assert!(visible_texts(&tp).is_empty());
     let cloned = clone_range(&r);
     // SAFETY: in-process COM provider call in unit test.
@@ -836,4 +850,18 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
     assert_eq!(range_text(&r), "hi");
     assert_eq!(supported_sel(&tp), SupportedTextSelection_Single);
+}
+
+#[test]
+fn truly_empty_document_has_no_children_and_encloses_self() {
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
+        (NodeId(1), container(Role::Document, "empty", vec![], None)),
+    ]);
+    let tp = text_provider_of(&ctx, NodeId(1));
+    // SAFETY: in-process COM call in unit test.
+    let r = unsafe { test_client::document_range(&tp) }.unwrap();
+    assert_eq!(range_text(&r), "");
+    assert_eq!(enclosing_id(&r), "empty");
+    assert!(child_ids(&r).is_empty());
 }

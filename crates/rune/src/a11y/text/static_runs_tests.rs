@@ -3,7 +3,10 @@
 
 use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Role, TreeUpdate};
 
-use crate::{Cx, El, Env, Key, KeyEvent, Link, Mods, Runtime, TextEdit, col, el, rich, text, text_input};
+use crate::{
+    Cx, El, Env, Key, KeyEvent, Link, LiveRegion, Mods, Runtime, TextEdit, col, el, memo, rich,
+    row, text, text_input,
+};
 
 fn find_by_key<'a>(tree: &'a TreeUpdate, key: &str) -> (AkId, &'a AkNode) {
     tree.nodes
@@ -259,4 +262,183 @@ fn text_runs_suppressed_flag_tracks_collapsed_selectable_static_text() {
     assert!(rt.a11y_update().is_some());
     let restored = rt.accessibility_tree();
     assert!(!find_by_key(&restored, "sel").1.is_text_runs_suppressed());
+}
+
+#[test]
+fn author_labelled_buttons_prune_partial_labels_and_document_emits_static_text_runs() {
+    struct DocApp {
+        as_doc: bool,
+    }
+    fn view(s: &DocApp, _: &mut Cx<DocApp>) -> El {
+        let mut redacted = text("Hidden").key("doc-redacted").size(100.0, 20.0);
+        redacted.text.as_mut().unwrap().redacted = true;
+        col()
+            .key("root")
+            .size(600.0, 600.0)
+            .child(text("Outside plain").key("outside-plain").size(160.0, 20.0))
+            .child(text("Header").key("ref-hdr").size(100.0, 20.0))
+            .child(
+                col()
+                    .key("doc")
+                    .role("document")
+                    .size(500.0, 400.0)
+                    .child(text("Read").key("doc-plain").size(120.0, 20.0))
+                    .child(redacted)
+                    .child(text("Secret").key("doc-secure").secure().size(120.0, 20.0))
+                    .child(
+                        row()
+                            .key("summary-btn")
+                            .role("button")
+                            .label("Ran 3 commands · 5 reads")
+                            .focusable(true)
+                            .size(200.0, 24.0)
+                            .child(text("Read").key("summary-part-1").size(40.0, 18.0))
+                            .child(text(" files").key("summary-part-2").size(50.0, 18.0))
+                            .child(text("Off").key("summary-live-off").live_region(LiveRegion::Off).size(30.0, 18.0))
+                            .child(text("Running").key("summary-live").live_region(LiveRegion::Polite).size(50.0, 18.0))
+                            .child(
+                                text("Inspect")
+                                    .key("summary-action")
+                                    .a11y_action("inspect", "Inspect", |_: &mut DocApp, _| {})
+                                    .size(50.0, 18.0),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("def-btn")
+                            .role("button")
+                            .default_button()
+                            .label("Confirm action")
+                            .focusable(true)
+                            .size(120.0, 24.0)
+                            .child(text("Go").key("def-btn-part").size(30.0, 18.0)),
+                    )
+                    .child(
+                        row()
+                            .key("lby-btn")
+                            .role("button")
+                            .labelled_by("ref-hdr")
+                            .focusable(true)
+                            .size(120.0, 24.0)
+                            .child(text("Chip").key("lby-btn-part").size(40.0, 18.0)),
+                    )
+                    .child(
+                        row()
+                            .key("btn-with-link")
+                            .role("button")
+                            .label("Open docs")
+                            .focusable(true)
+                            .size(160.0, 24.0)
+                            .child(
+                                rich("See ref", vec![])
+                                    .key("btn-link-text")
+                                    .link(Link::new(4..7, "https://example.com"))
+                                    .on_link(|_: &mut DocApp, _, _| {})
+                                    .size(100.0, 18.0),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("unlabelled-btn")
+                            .role("button")
+                            .focusable(true)
+                            .size(120.0, 24.0)
+                            .child(text("Save").key("unlabelled-btn-text").size(50.0, 18.0)),
+                    )
+                    .child(
+                        col()
+                            .key("term")
+                            .role("terminal")
+                            .size(200.0, 24.0)
+                            .child(text("ls -la").key("term-text").size(100.0, 18.0)),
+                    )
+                    .child(
+                        row()
+                            .key("tab")
+                            .role("tab")
+                            .label("Tab 1")
+                            .focusable(true)
+                            .size(100.0, 24.0)
+                            .child(text("Extra").key("tab-text").size(50.0, 18.0)),
+                    ),
+            )
+            .child(
+                col()
+                    .key("toggle")
+                    .role(if s.as_doc { "document" } else { "group" })
+                    .size(200.0, 40.0)
+                    .child(memo("memo-wrap", 1u64, || {
+                        row().size(100.0, 20.0).child(text("Grep").key("memo-text").size(100.0, 20.0))
+                    })),
+            )
+    }
+
+    let mut rt = Runtime::new(DocApp { as_doc: false }, view, (600.0, 600.0), Env::new(true, 1.0));
+    rt.a11y_activate("DocStatic");
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+
+    let tree = rt.accessibility_tree();
+    let has_key = |t: &TreeUpdate, k: &str| t.nodes.iter().any(|(_, n)| n.author_id() == Some(k));
+    assert!(!has_key(&tree, "summary-part-1"));
+    assert!(!has_key(&tree, "summary-part-2"));
+    assert!(!has_key(&tree, "summary-live-off"));
+    assert!(has_key(&tree, "summary-live"));
+    assert!(has_key(&tree, "summary-action"));
+    assert!(!has_key(&tree, "def-btn-part"));
+    assert!(!has_key(&tree, "lby-btn-part"));
+    assert!(has_key(&tree, "btn-link-text"));
+    assert!(has_key(&tree, "unlabelled-btn-text"));
+    assert!(has_key(&tree, "tab-text"));
+
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "outside-plain").0, Role::TextRun), 0);
+    assert!(count_descendant_role(&tree, find_by_key(&tree, "doc-plain").0, Role::TextRun) > 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "doc-redacted").0, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "doc-secure").0, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "unlabelled-btn").0, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "term").0, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "tab").0, Role::TextRun), 0);
+    assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "memo-text").0, Role::TextRun), 0);
+
+    let memo_text_id = find_by_key(&tree, "memo-text").0;
+    let doc_plain_id = find_by_key(&tree, "doc-plain").0;
+    assert!(rt.a11y_update().is_none(), "steady turn before toggle must be empty");
+
+    // Toggling an ancestor from group to document emits TextRuns directly in the incremental update.
+    rt.update(|s, _| s.as_doc = true);
+    rt.frame(0.0);
+    let enter_upd = rt.a11y_update().expect("entering document must emit incremental update");
+    assert!(enter_upd.tree.is_none(), "entering document must be incremental, not a full rebuild");
+    assert!(
+        count_descendant_role(&enter_upd, memo_text_id, Role::TextRun) > 0,
+        "entering document must emit memo-text TextRuns in incremental update"
+    );
+    assert!(rt.a11y_update().is_none(), "steady turn after entering document must be empty");
+
+    // Toggling back from document to group prunes TextRuns directly in the incremental update.
+    rt.update(|s, _| s.as_doc = false);
+    rt.frame(0.0);
+    let leave_upd = rt.a11y_update().expect("leaving document must emit incremental update");
+    assert!(leave_upd.tree.is_none(), "leaving document must be incremental, not a full rebuild");
+    assert!(
+        find_by_key(&leave_upd, "memo-text").1.children().is_empty(),
+        "leaving document must clear memo-text TextRun children in incremental update"
+    );
+    assert!(rt.a11y_update().is_none(), "steady turn after leaving document must be empty");
+
+    // Re-enter document and disable static run expansion to verify runs clear in incremental update.
+    rt.update(|s, _| s.as_doc = true);
+    rt.frame(0.0);
+    let reenter_upd = rt.a11y_update().expect("re-entering document emits update");
+    assert!(count_descendant_role(&reenter_upd, memo_text_id, Role::TextRun) > 0);
+    rt.set_a11y_expand_static_text_runs(false);
+    let collapse_upd = rt.a11y_update().expect("disabling static expansion emits update");
+    assert!(
+        collapse_upd.nodes.iter().any(|(id, n)| *id == doc_plain_id && n.children().is_empty()),
+        "disabling static expansion must clear doc-plain children"
+    );
+    assert!(
+        collapse_upd.nodes.iter().any(|(id, n)| *id == memo_text_id && n.children().is_empty()),
+        "disabling static expansion must clear memo-text children"
+    );
 }

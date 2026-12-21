@@ -105,6 +105,7 @@ impl InhFlags {
     const PARENT_HAS_INLINE_WIDGETS: u16 = 1 << 7;
     const PARENT_IS_LEAF_CONTROL: u16 = 1 << 8;
     const ANC_PRESS_DISABLED: u16 = 1 << 9;
+    const ANC_IN_DOCUMENT: u16 = 1 << 10;
     const HASH_MASK: u16 = (1 << 8) - 1;
 
     #[inline]
@@ -142,7 +143,8 @@ impl InhState {
             | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 9)
             | (u32::from(direct_parent) << 17)
             | (u32::from(ordered_list) << 18)
-            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 19);
+            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 19)
+            | (u32::from(self.flags.has(InhFlags::ANC_IN_DOCUMENT)) << 20);
         (bits, parent_role as u8).hash(&mut h);
         // Inside a transform-origin container (`in_transform == true`), every descendant validates
         // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
@@ -247,6 +249,18 @@ impl InhState {
     }
     if crate::a11y::roles::leaf_control(parent_role) {
         raw |= InhFlags::PARENT_IS_LEAF_CONTROL;
+    }
+    let anc_in_doc = if pn.input.is_some() || pn.is_secure() {
+        false
+    } else {
+        match p_role {
+            Some(Role::Document | Role::RootWebArea) => true,
+            Some(r) if crate::a11y::text::is_non_document_text_scope(r) => false,
+            _ => up.flags.has(InhFlags::ANC_IN_DOCUMENT),
+        }
+    };
+    if anc_in_doc {
+        raw |= InhFlags::ANC_IN_DOCUMENT;
     }
     let mut child = InhState {
         walk: cw,

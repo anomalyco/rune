@@ -111,6 +111,7 @@ impl BuiltNode {
 fn repeats_control(
     view: SemanticView<'_>,
     i: usize,
+    resolved_role: Role,
     slot: &Slot,
     spoken: &mut SpokenCache,
     rels: &Relations<'_>,
@@ -122,7 +123,16 @@ fn repeats_control(
     if n.is_secure()
         || n.input.is_some()
         || view.can_focus(i)
-        || n.handlers.get().is_some_and(|h| h.has_primary())
+        || n.handlers.get().is_some_and(|h| {
+            h.has_primary()
+                || h.custom_a11y_actions
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty())
+        })
+        || matches!(
+            n.a11y.live,
+            Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
+        )
         || n.a11y.more.as_deref().is_some_and(|m| {
             m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true))
         })
@@ -142,7 +152,16 @@ fn repeats_control(
                     .as_deref()
                     .is_some_and(|b| b.replace.is_none() && b.label.is_some())
             });
-            !words.is_empty() && t.cold.links.is_empty() && !named_icon && name.contains(words)
+            !words.is_empty()
+                && t.cold.links.is_empty()
+                && !named_icon
+                && (name.contains(words)
+                    || (resolved_role == Role::Label
+                        && matches!(slot.role, Role::Button | Role::DefaultButton)
+                        && node::acc_author_name(view.node(c), |k| {
+                            rels.keyed(view, c, k).map(|j| node::words(view, j))
+                        })
+                        .is_some()))
         }
         None => {
             n.label
@@ -232,7 +251,7 @@ fn control_words(
         node::role(view, i)
     };
     let Some(resolved_role) = resolved_role
-        .filter(|_| !repeats_control(view, i, &out.slots[w.slot], out.spoken, ctx.rels))
+        .filter(|&r| !repeats_control(view, i, r, &out.slots[w.slot], out.spoken, ctx.rels))
     else {
         return VisitResult {
             emitted: false,

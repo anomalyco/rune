@@ -93,8 +93,43 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
 
 /// Whether element `i` emits `Role::TextRun` children (and associated line-split wrappers).
 ///
+pub(crate) fn is_non_document_text_scope(role: Role) -> bool {
+    super::roles::leaf_control(role)
+        || matches!(
+            role,
+            Role::MenuListOption
+                | Role::Terminal
+                | Role::ComboBox
+                | Role::EditableComboBox
+                | Role::Slider
+                | Role::SpinButton
+                | Role::ScrollBar
+        )
+}
+
+fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
+    if super::node::role_without_text(view, i).is_some_and(is_non_document_text_scope) {
+        return false;
+    }
+    let mut cur = view.node(i).parent();
+    while let Some(p) = cur {
+        let pn = view.node(p);
+        if pn.input.is_some() || pn.is_secure() {
+            return false;
+        }
+        match super::node::role_without_text(view, p) {
+            Some(Role::Document | Role::RootWebArea) => return true,
+            Some(r) if is_non_document_text_scope(r) => return false,
+            _ => cur = pn.parent(),
+        }
+    }
+    false
+}
+
 /// Non-secure editable inputs always emit runs (unless routed through [`uses_long_field`]).
-/// Static selectable text emits runs only when `a11y_expand_static_text_runs` is enabled.
+/// When `a11y_expand_static_text_runs` is enabled, static selectable text and non-redacted static
+/// text inside a `Role::Document` / `Role::RootWebArea` (outside leaf controls, inputs, and
+/// terminals) emit runs so browse-mode document ranges include non-selectable labels off-thread.
 #[inline]
 #[doc(hidden)] pub fn emits_text_runs(view: SemanticView<'_>, i: usize) -> bool {
     let n = view.node(i);
@@ -102,7 +137,9 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
         return false;
     }
     n.text_spec().is_some_and(|spec| {
-        n.input.is_some() || (spec.selectable && view.a11y_expand_static_text_runs())
+        n.input.is_some()
+            || (view.a11y_expand_static_text_runs()
+                && (spec.selectable || (!spec.redacted && in_document_text_scope(view, i))))
     })
 }
 

@@ -46,6 +46,8 @@ mod document_tests;
 #[cfg(test)]
 mod document_slice2_tests;
 #[cfg(test)]
+mod embedded_move_tests;
+#[cfg(test)]
 mod embedded_tests;
 #[cfg(test)]
 mod text_tests;
