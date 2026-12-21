@@ -104,7 +104,7 @@ impl VirtualSpliceCheckpointInner {
         }
         if let Some(recent) = self.saved_recent {
             *recent_virtuals = recent;
-        }
+        } else { recent_virtuals.rollback_dropped_under(&is_dirty); }
         virtual_items.restore_under(is_dirty, self.saved_items);
         *scrolls = self.saved_scrolls;
         *touch_scroll = self.saved_touch_scroll;

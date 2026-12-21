@@ -1,0 +1,1 @@
+- Fix focus-triggered commit retries evicting named and digest cold memos for virtual-list rows restored before commit by staging dropped virtual-row keys until `CommitState::keep_memo_since` and retaining surviving tags on overflow (#11062).

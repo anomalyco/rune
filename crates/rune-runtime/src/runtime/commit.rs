@@ -503,6 +503,7 @@ impl CommitState {
     #[inline]
     fn keep_memo_since(&mut self, since: u64, now_s: f64) {
         self.flush_dead_built_ids();
+        self.recent_virtuals.flush_dropped_rows(&self.virtuals, &mut self.memo);
         if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
         self.memo_reuse.sync_tables_gauge();
     }
@@ -566,6 +567,16 @@ use fired::Fired;
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
+        struct StagedDropsGuard<'a>(&'a mut RuntimeCore);
+        impl Drop for StagedDropsGuard<'_> {
+            #[inline]
+            fn drop(&mut self) { self.0.commit.recent_virtuals.clear_staged_drops(); }
+        }
+        let mut guard = StagedDropsGuard(self);
+        guard.0.commit_inner(app, tx);
+    }
+
+    fn commit_inner(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         let _commit_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Commit);
         let _first_view = crate::runtime::tooling_hooks::FirstView::start(self.commit.commits == 0);
         let budget = crate::runtime::tooling_hooks::BudgetCommit::start();
@@ -577,6 +588,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();
+        self.commit.recent_virtuals.clear_staged_drops();
         if let Some(cold) = tx.cold().filter(|c| !c.scroll_releases.is_empty()) {
             self.release_stick_bottoms(&cold.scroll_releases);
         }

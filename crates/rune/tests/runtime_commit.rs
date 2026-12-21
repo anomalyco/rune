@@ -40,6 +40,8 @@ pub mod runtime {
         mod eager_scroll_cull_edge_tests;
         #[path = "commit/eager_scroll_cull_tests.rs"]
         mod eager_scroll_cull_tests;
+        #[path = "commit/focus_retry_memo_tests.rs"]
+        mod focus_retry_memo_tests;
         #[path = "commit/live_unbind_tests.rs"]
         mod live_unbind_tests;
         #[path = "commit/prune_tests.rs"]

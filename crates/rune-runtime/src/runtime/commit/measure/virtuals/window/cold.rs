@@ -204,12 +204,12 @@ impl Measurement<'_> {
             self.nodes, input.list, input.tx, self.reduced_motion, input.anchor_offset, keys.len() == v.keys.len(),
         );
         if let Some(undo) = self.splice_undo.as_mut() { undo.promote_full(path, v); }
-        let (memo, notify_dropped) = (&mut *self.memo, self.committing && input.source.is_some());
+        let (recent_virtuals, notify_dropped) = (&mut *self.recent_virtuals, self.committing && input.source.is_some());
         let (anchor, renamed) = v.set_keys_deduping_notifying(keys, self.commits, input.anchor_offset, skip_anchor, |dropped_key| {
             if notify_dropped {
                 match dropped_key {
-                    Some(key) => crate::memo::note_dropped_virtual_row_active(memo, crate::memo::virtual_row_tag(path, key)),
-                    None => crate::memo::note_dropped_virtual_rows_overflow_active(memo),
+                    Some(key) => recent_virtuals.note_dropped_row(path, key),
+                    None => recent_virtuals.note_dropped_rows_overflow(path),
                 }
             }
         });
