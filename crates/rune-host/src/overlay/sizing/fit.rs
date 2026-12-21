@@ -283,9 +283,9 @@ impl crate::overlay::OverlayCore {
         self.surface.live().is_some()
     }
 
-    /// Wayland layer-shell: sends `layer.place(...)` + `layer.commit()` at the requested size
-    /// without mutating `self.at.size`, and enters `PendingConfigure` so the previous frame stays
-    /// on screen until the compositor confirms via `configure`.
+    /// Wayland layer-shell: sends only the size-configure request (keeping margins and scale
+    /// staged for the post-configure buffer) without mutating `self.at.size`, and enters
+    /// `PendingConfigure` so the previous frame stays on screen until `configure` arrives.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn wayland_request_content_resize(&mut self, next: (f32, f32)) -> WaylandContentResize {
         let Some(crate::overlay::Backing::Layer(layer)) = self.surface.live().map(|l| &l.backing) else {
@@ -298,9 +298,9 @@ impl crate::overlay::OverlayCore {
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
         if let Some(target) = commit_target {
             if let Some(crate::overlay::Live { backing: crate::overlay::Backing::Layer(layer), .. }) = self.surface.live_mut() {
-                layer.place(crate::overlay::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
+                layer.request_size_configure(crate::overlay::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
             }
-            self.commit_live_layer();
+            self.commit_live_layer_without_staged();
         }
         action
     }

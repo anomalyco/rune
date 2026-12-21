@@ -131,6 +131,7 @@ impl LayerSurface {
             role: role::SurfaceRole::Layer(layer),
             surface,
             current_scale,
+            staged: placement::StagedSurfaceState::default(),
             display: display.display,
             seen_drain_gen,
             close_reason: None,
@@ -144,6 +145,7 @@ impl LayerSurface {
         this.set_drop_interest(drop_interest);
         this.sync_data_device();
         this.place(at);
+        this.flush_staged();
         this.surface.commit();
         this.flush_checked();
         if this.state.readiness.closed() { return Err(NewError::Unavailable); }
@@ -453,8 +455,17 @@ impl LayerSurface {
     /// True when `commit()` will issue a bufferless `wl_surface.commit()` for this role.
     pub fn can_commit_bufferless(&self) -> bool { self.role.can_commit_bufferless(self.is_configured()) }
 
-    /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
+    /// Flushes staged role/scale state and commits without a new buffer; wgpu's present commits buffers.
     pub fn commit(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) { return; }
+        self.flush_staged();
+        self.surface.commit();
+        self.flush_checked();
+    }
+
+    /// Commits pending non-staged surface state (such as input regions or a size-configure
+    /// request) without flushing staged layer, placement, or scale/viewport updates.
+    pub fn commit_without_staged(&mut self) {
         if !self.role.can_commit_bufferless(self.is_configured()) { return; }
         self.surface.commit();
         self.flush_checked();
@@ -466,6 +477,13 @@ impl LayerSurface {
     /// Last backing scale applied to this surface (exact fractional 120ths or whole integer).
     pub fn current_scale(&self) -> scale_machine::SurfaceScale { self.current_scale }
 
+    /// Updates [`Self::current_scale`] immediately and stages buffer-scale and viewport updates
+    /// until the next [`Self::flush_staged`] or [`Self::commit`].
+    pub fn stage_scale_and_size(&mut self, logical: (f32, f32), scale: scale_machine::SurfaceScale) {
+        self.current_scale = scale.coerce_mode(self.state.scale.is_fractional());
+        self.staged.scale_and_size = Some((logical, self.current_scale));
+    }
+
     /// Synchronizes Wayland buffer scaling and viewport destination for `logical` at `scale`
     /// without committing (the caller's subsequent buffer presentation commits them atomically).
     ///
@@ -473,6 +491,7 @@ impl LayerSurface {
     /// `wl_surface.set_buffer_scale(1)` and updates `wp_viewport.set_destination(logical_w, logical_h)`.
     /// Otherwise falls back to integer `wl_surface.set_buffer_scale`.
     pub fn apply_scale_and_size(&mut self, logical: (f32, f32), scale: scale_machine::SurfaceScale) {
+        self.staged.scale_and_size = None;
         let resolved = scale.coerce_mode(self.state.scale.is_fractional());
         self.current_scale = resolved;
         for effect in scale_machine::step(&mut self.state.scale, scale_machine::Event::Apply { logical, scale: resolved }) {

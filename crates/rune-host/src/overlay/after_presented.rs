@@ -105,11 +105,22 @@ impl OverlayCore {
         }
     }
 
-    /// Commits pending bufferless state (hit regions, placement, interactivity) on a live Wayland
-    /// layer surface, re-arming `wp_presentation_feedback` first whenever `after_presented`
-    /// callbacks are waiting on an earlier commit.
+    /// True when a live Wayland layer surface holds staged layer, placement, or scale/viewport
+    /// updates awaiting the next commit or buffer presentation.
+    #[doc(hidden)] pub fn has_staged_live_layer(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live() {
+            return layer.has_staged();
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.test_layer_staged {
+            return true;
+        }
+        false
+    }
+
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    #[doc(hidden)] pub fn commit_live_layer(&mut self) {
+    fn commit_live_layer_inner(&mut self, flush_staged: bool) {
         let can_commit = matches!(
             self.surface.live(),
             Some(Live { backing: Backing::Layer(layer), .. }) if layer.can_commit_bufferless()
@@ -119,8 +130,38 @@ impl OverlayCore {
         }
         self.rearm_wayland_presentation_before_layer_commit();
         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-            layer.commit();
+            if flush_staged { layer.commit(); } else { layer.commit_without_staged(); }
         }
+    }
+
+    /// Commits pending bufferless state (hit regions, placement, interactivity) on a live Wayland
+    /// layer surface, re-arming `wp_presentation_feedback` first whenever `after_presented`
+    /// callbacks are waiting on an earlier commit.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn commit_live_layer(&mut self) {
+        self.commit_live_layer_inner(true);
+    }
+
+    /// Commits pending non-staged bufferless state (such as input regions or a size-configure
+    /// request) on a live Wayland layer surface without flushing staged geometry or scale state.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn commit_live_layer_without_staged(&mut self) {
+        self.commit_live_layer_inner(false);
+    }
+
+    /// Flushes and commits staged live Wayland layer state while resting when no compositor
+    /// `configure` is pending.
+    #[doc(hidden)] pub fn commit_staged_live_layer_on_rest(&mut self) {
+        if self.wayland_resize.is_pending() || !self.has_staged_live_layer() {
+            return;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.surface.live().is_none() {
+            self.test_layer_staged = false;
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.commit_live_layer();
     }
 
     /// Whether this overlay is currently shown and live enough to schedule a bounded follow-up

@@ -585,3 +585,89 @@ fn configured_and_handle_span_insets_preserve_negative_ignore_non_finite_and_upd
     );
     assert_eq!(fresh.wayland_layer.span_insets, None);
 }
+
+#[test]
+fn staged_live_layer_flushes_on_rest_or_unchanged_and_blocks_committed_state() {
+    use crate::overlay::frame::{Gate, Turn, turn};
+    use crate::overlay::sizing::WaylandResize;
+
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+    let (mut overlay, handle) = Overlay::new(
+        OverlaySpec::new("staged", (200.0, 80.0), |_: &(), _| el()),
+        (),
+        &app,
+    );
+    overlay.mark_shown_for_test();
+    overlay.rt.frame(0.0);
+    overlay.test_presented_once = true;
+    overlay.test_layer_can_present = Some(true);
+    overlay.dirty = false;
+    overlay.idle = true;
+    overlay.runtime_idle = true;
+
+    let base_gate = Gate {
+        prewarm: false,
+        occluded: false,
+        awaiting_frame: false,
+        dirty: false,
+        idle: true,
+        retry: None,
+        missed_this_turn: false,
+        held: false,
+    };
+
+    assert!(!overlay.has_staged_live_layer());
+    assert!(overlay.is_current_state_committed());
+
+    // Staged state counts as an intervening mutation and waits while configure is pending.
+    overlay.test_layer_staged = true;
+    assert!(overlay.has_staged_live_layer());
+    assert!(!overlay.is_current_state_committed());
+    overlay.wayland_resize = WaylandResize::PendingConfigure { target: (320, 120) };
+    overlay.commit_staged_live_layer_on_rest();
+    assert!(overlay.has_staged_live_layer());
+
+    // Resting (!dirty, idle, !held) with no pending configure flushes staged state.
+    overlay.wayland_resize = WaylandResize::Ready;
+    assert_eq!(turn(base_gate, crate::time::now), Turn::Rest);
+    if !base_gate.held {
+        overlay.commit_staged_live_layer_on_rest();
+    }
+    assert!(!overlay.has_staged_live_layer());
+    assert!(overlay.is_current_state_committed());
+
+    // Held and dirty moves leave staged state pending until draw or an unchanged frame.
+    overlay.test_layer_staged = true;
+    let held_gate = Gate { held: true, ..base_gate };
+    assert_eq!(turn(held_gate, crate::time::now), Turn::Rest);
+    if !held_gate.held {
+        overlay.commit_staged_live_layer_on_rest();
+    }
+    assert!(overlay.has_staged_live_layer());
+
+    let dirty_gate = Gate { dirty: true, idle: false, ..base_gate };
+    assert_eq!(turn(dirty_gate, crate::time::now), Turn::Draw);
+    assert!(overlay.has_staged_live_layer());
+
+    // An unchanged frame commits staged state when no follow-up frame is queued, and skips
+    // once nothing remains staged.
+    let mut commits = 0usize;
+    let follow_up = overlay.unchanged_frame_with_commit_flag(false, |core| {
+        commits += 1;
+        core.test_layer_staged = false;
+    });
+    assert!(!follow_up);
+    assert_eq!(commits, 1);
+    assert!(!overlay.has_staged_live_layer());
+    assert!(overlay.is_current_state_committed());
+
+    overlay.unchanged_frame_with_commit_flag(false, |_| commits += 1);
+    assert_eq!(commits, 1);
+
+    // after_committed must wait for a commit rather than resolving on next turn while staged.
+    overlay.test_layer_staged = true;
+    handle.after_committed(|_, _, _| {});
+    overlay.sync_after_committed();
+    assert!(overlay.after_committed.has_waiting_commit());
+    assert!(!overlay.after_committed.has_pending_next_turn());
+}

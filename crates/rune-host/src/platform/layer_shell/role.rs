@@ -233,6 +233,7 @@ impl LayerSurface {
             role,
             surface,
             current_scale,
+            staged: placement::StagedSurfaceState::default(),
             display: display.display,
             seen_drain_gen,
             close_reason: None,

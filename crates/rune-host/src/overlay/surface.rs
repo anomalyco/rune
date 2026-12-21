@@ -202,7 +202,7 @@ impl OverlayCore {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Backing::Layer(layer) = &mut live.backing {
             let layer_scale = layer.current_scale();
-            layer.apply_scale_and_size(self.at.size, layer_scale);
+            layer.stage_scale_and_size(self.at.size, layer_scale);
             (live.config.width, live.config.height) = layer_scale.buffer_size(self.at.size, max_dim);
         } else {
             (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);

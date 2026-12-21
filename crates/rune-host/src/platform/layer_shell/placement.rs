@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Double-buffered layer, placement, and scale/viewport updates held until the next commit or
+/// buffer presentation so geometry changes land with the buffer drawn for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[doc(hidden)] pub struct StagedSurfaceState {
+    pub layer: Option<Layer>,
+    pub placement: Option<placement_machine::LayerGeometry>,
+    pub scale_and_size: Option<((f32, f32), scale_machine::SurfaceScale)>,
+}
+
 impl LayerSurface {
     pub fn set_placement(&mut self, placement: Option<OverlayPlacement>) {
         self.options.placement = placement;
@@ -18,17 +27,16 @@ impl LayerSurface {
         self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
     }
 
-    /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
-    /// when the layer changed and keeps any active outside-press catcher's layer, exclusive zone,
-    /// and overlay-local holes in sync (caller commits the overlay surface with `place` + `commit`).
+    /// Updates layer choice, exclusive zone, and edge-spanning policy; stages `set_layer` on v2+
+    /// when the layer changed (emitted on [`Self::flush_staged`] / [`Self::commit`]) and keeps any
+    /// active outside-press catcher's layer, exclusive zone, and overlay-local holes in sync now.
     pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
         let mut catcher_dirty = false;
         if config.layer != self.layer_config.layer
             && let Some(layer) = self.role.layer()
             && placement_machine::supports_live_layer_change(layer.version())
         {
-            let wl_layer = wayland_layer(config.layer);
-            layer.set_layer(wl_layer);
+            self.staged.layer = Some(wayland_layer(config.layer));
             catcher_dirty |= self.stage_catcher_layer(config.layer);
         }
         self.layer_config = config;
@@ -43,21 +51,68 @@ impl LayerSurface {
         self.pointer_anchor = pointer_anchor;
     }
 
+    /// Computes and stages `zwlr_layer_surface_v1` placement geometry without sending wire
+    /// requests until [`Self::flush_staged`] or [`Self::commit`].
     pub fn place(&mut self, at: Placement) {
-        let Some(layer) = self.role.layer() else { return };
-        let geom = placement_machine::compute_with_policy(
+        if self.role.layer().is_none() { return; }
+        self.staged.placement = Some(placement_machine::compute_with_policy(
             at,
             self.options.placement,
             self.layer_config,
             self.output_area,
             self.pointer_anchor,
             self.pointer_edge,
-        );
-        self.state.surface_origin = geom.origin;
-        layer.set_exclusive_zone(geom.exclusive_zone);
-        layer.set_size(geom.size.0, geom.size.1);
-        layer.set_anchor(wayland_anchor(geom.anchor));
-        layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
-        self.on_overlay_placed(geom);
+        ));
+    }
+
+    /// Stages full placement geometry for `at` and sends only `set_size` (plus `set_anchor` when
+    /// a stretched axis is `0` and the anchor changed) so the compositor can emit `configure`
+    /// while margins, layer, and scale remain staged for the post-configure buffer present.
+    pub fn request_size_configure(&mut self, at: Placement) {
+        self.place(at);
+        let Some(geom) = self.staged.placement else { return };
+        let send_anchor = (geom.size.0 == 0 || geom.size.1 == 0)
+            && geom.anchor != self.state.catcher.overlay_layout.anchor;
+        if let Some(layer) = self.role.layer() {
+            layer.set_size(geom.size.0, geom.size.1);
+            if send_anchor {
+                layer.set_anchor(wayland_anchor(geom.anchor));
+            }
+        }
+    }
+
+    /// True when any layer, placement, or scale/viewport update is staged for the next commit.
+    pub fn has_staged(&self) -> bool {
+        self.staged.layer.is_some()
+            || self.staged.placement.is_some()
+            || self.staged.scale_and_size.is_some()
+    }
+
+    /// Emits staged layer, placement, and scale/viewport requests without committing `wl_surface`,
+    /// returning `true` when at least one staged item was drained.
+    pub fn flush_staged(&mut self) -> bool {
+        let mut flushed = false;
+        if let Some(wl_layer) = self.staged.layer.take() {
+            if let Some(layer) = self.role.layer() {
+                layer.set_layer(wl_layer);
+            }
+            flushed = true;
+        }
+        if let Some(geom) = self.staged.placement.take() {
+            if let Some(layer) = self.role.layer() {
+                layer.set_exclusive_zone(geom.exclusive_zone);
+                layer.set_size(geom.size.0, geom.size.1);
+                layer.set_anchor(wayland_anchor(geom.anchor));
+                layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
+            }
+            self.state.surface_origin = geom.origin;
+            self.on_overlay_placed(geom);
+            flushed = true;
+        }
+        if let Some((logical, scale)) = self.staged.scale_and_size.take() {
+            self.apply_scale_and_size(logical, scale);
+            flushed = true;
+        }
+        flushed
     }
 }

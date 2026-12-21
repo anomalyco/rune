@@ -279,10 +279,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
                 max_dim,
             ) {
                 overlay.core.at.size = configured.size;
-                if configured.needs_rescale
-                    && let Some(live) = overlay.core.surface.live_mut()
-                {
-                    live.scale = 0.0;
+                let restage = configured.needs_rescale || overlay.core.has_staged_live_layer();
+                if let Some(live) = overlay.core.surface.live_mut() {
+                    if configured.needs_rescale { live.scale = 0.0; }
+                    if restage && let Backing::Layer(layer) = &mut live.backing {
+                        layer.place(overlay.core.at);
+                    }
                 }
                 overlay.core.dirty = true;
                 overlay.core.release_frame_hold();
@@ -290,7 +292,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         if let Some(scale) = changes.scale {
             if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
-                layer.apply_scale_and_size(overlay.core.at.size, scale);
+                layer.stage_scale_and_size(overlay.core.at.size, scale);
             }
             if let Some(gpu) = overlay.core.gpu.clone() {
                 overlay.core.rescale(overlay.app, &gpu, scale.as_f32());
@@ -389,8 +391,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
             return Gate::Skip;
         }
+        frame::Turn::Rest => {
+            if !gate.held { overlay.core.commit_staged_live_layer_on_rest(); }
+            return Gate::Skip;
+        }
         // `wake_due` runs due timers while it backs off.
-        frame::Turn::Rest | frame::Turn::BackedOff => return Gate::Skip,
+        frame::Turn::BackedOff => return Gate::Skip,
         frame::Turn::AwaitingFrame => {
             if overlay.app.rt().has_pending_input() {
                 overlay.core.commit_at(overlay.app, crate::time::now());

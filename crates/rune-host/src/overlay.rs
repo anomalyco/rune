@@ -664,6 +664,8 @@ impl Backing {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_layer_can_present: Option<bool>,
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub test_layer_staged: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_window_backing: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_window_drag_fail: bool,

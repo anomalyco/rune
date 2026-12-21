@@ -341,9 +341,17 @@ impl<T: 'static> Overlay<T> {
         &mut self,
         commit_layer: impl FnOnce(&mut OverlayCore),
     ) -> bool {
+        self.unchanged_frame_with_commit_flag(true, commit_layer)
+    }
+
+    pub(in crate::overlay) fn unchanged_frame_with_commit_flag(
+        &mut self,
+        force_regions_changed: bool,
+        commit_layer: impl FnOnce(&mut OverlayCore),
+    ) -> bool {
         with_app!(self, |core, app| core.unchanged_frame_with_commit(
             &mut app,
-            true,
+            force_regions_changed,
             commit_layer
         ))
     }

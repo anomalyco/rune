@@ -427,11 +427,6 @@ impl OverlayCore {
             self.place_or_sync_window(app.rt_mut(), event_loop, &w);
             return;
         }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        let mut commit_layer = false;
         let Some(live) = self.surface.live_mut() else {
             return;
         };
@@ -449,20 +444,13 @@ impl OverlayCore {
             Backing::Layer(layer) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 layer.place(self.at);
-                commit_layer = true;
+                self.dirty = true;
             }
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => {
                 self.place_xwayland(app, Some(event_loop));
                 return;
             }
-        }
-        #[cfg(all(
-            unix,
-            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-        ))]
-        if commit_layer {
-            self.commit_live_layer();
         }
         if let Some(gpu) = self.gpu.clone()
             && let Some(live) = self.surface.live_mut()

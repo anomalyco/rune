@@ -457,7 +457,7 @@ impl OverlayCore {
         // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
         // surface turning on); no presentation follows to commit them.
         let regions_changed = self.publish_regions(app.rt()) || force_regions_changed;
-        if regions_changed {
+        if regions_changed || (!follow_up && self.has_staged_live_layer()) {
             commit_layer(self);
         }
         self.meter.redraw(true);
