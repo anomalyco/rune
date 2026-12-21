@@ -212,12 +212,15 @@ impl<'a, S: 'static> TabItem<'a, S> {
     /// placement, and strip styling, skipping pill construction, handler binding, and
     /// [`Self::decorate`] when nothing changes.
     ///
-    /// When `None` (the default), undecorated, avatar-free tabs using the built-in busy indicator
-    /// are memoized automatically, while tabs with [`Self::avatar`] or [`Self::decorate`] rebuild
-    /// each frame because those inputs are opaque. Bump `ver` whenever an attached
-    /// [`Self::avatar`], state captured by [`Self::decorate`], or external state read by a custom
-    /// [`TabStrip::busy_indicator`] changes. Memoization is bypassed while the tab is lifted
-    /// during a drag or inline-editing via [`Self::editor`].
+    /// When `None` (the default), only undecorated, avatar-free tabs on strips with no attached
+    /// tab handlers (and using the built-in busy indicator when busy) are memoized automatically;
+    /// tabs with opaque handlers, [`Self::avatar`], or [`Self::decorate`] rebuild each frame.
+    /// Passing `Some(ver)` asserts that any attached [`Self::avatar`], [`Self::decorate`], custom
+    /// [`TabStrip::busy_indicator`], and all attached strip-level handler closures and captures
+    /// remain unchanged while `ver` is unchanged. Note that `rune::labels::set_locale()` and
+    /// `rune::labels::set_direction()` do not bump `rune::labels::epoch()`, and versioned custom
+    /// decorators that measure text should mix `metrics_stamp()` into `ver`. Memoization is always
+    /// bypassed while the tab is lifted during a drag or inline-editing via [`Self::editor`].
     pub fn memo_version(mut self, ver: Option<u64>) -> Self {
         self.core.memo_version = ver;
         self
@@ -259,6 +262,7 @@ struct TabHandlers<S> {
 impl<S: 'static> TabBind for TabHandlers<S> {
     fn has_close(&self) -> bool { self.close.is_some() }
     fn has_access(&self) -> bool { self.access.is_some() }
+    fn state_type_id(&self) -> std::any::TypeId { std::any::TypeId::of::<S>() }
     fn tab_handler_mask(&self) -> u16 {
         u16::from(self.access.is_some())
             | (u16::from(self.select.is_some()) << 1)

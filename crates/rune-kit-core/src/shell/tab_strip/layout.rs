@@ -47,6 +47,7 @@ pub(super) struct ListKeyCtx {
 pub(super) trait TabBind {
     fn has_close(&self) -> bool;
     fn has_access(&self) -> bool;
+    fn state_type_id(&self) -> std::any::TypeId;
     fn tab_handler_mask(&self) -> u16;
     fn bind_root_hover(&self, root: El) -> El;
     fn bind_incoming_dwell(&self, sentinel: El) -> El;

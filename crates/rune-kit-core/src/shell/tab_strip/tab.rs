@@ -136,7 +136,10 @@ pub(super) fn build(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&st
     let lifted = st.drag.dragging() == Some(at.index)
         || (at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit);
     let opaque_unversioned = item.memo_version.is_none()
-        && (item.wrap.is_some() || item.avatar.is_some() || (item.status == Some(TabItemStatus::Busy) && st.custom_busy));
+        && (st.memo.has_handlers
+            || item.wrap.is_some()
+            || item.avatar.is_some()
+            || (item.status == Some(TabItemStatus::Busy) && st.custom_busy));
     if lifted || item.editor.is_some() || opaque_unversioned {
         return build_inner(id, item, at, prev, st, bind, k);
     }
@@ -605,12 +608,15 @@ fn take_tab_builds() -> usize {
 /// Precomputed 128-bit SipHash-1-3 digests shared across all tabs of one [`Strip`] build.
 ///
 /// Uses [`PairHasher`] (two independently keyed `DefaultHasher` lanes) so untrusted tab titles
-/// and IDs never pass through `FxHash`.
+/// and IDs never pass through `FxHash`. Note that `rune::labels::set_locale()` and
+/// `rune::labels::set_direction()` do not bump `rune::labels::epoch()`, and versioned custom
+/// decorators that measure text should mix `metrics_stamp()` into `TabItem::memo_version`.
 #[derive(Clone, Copy, Default)]
 pub(super) struct StripMemo {
     strip: (u64, u64),
     pitches: (u64, u64),
     has_access: bool,
+    has_handlers: bool,
 }
 
 impl StripMemo {
@@ -624,8 +630,10 @@ impl StripMemo {
         let mut h = PairHasher::new();
         TAB_MEMO_DOMAIN.hash(&mut h);
         let reordering = drag.gap_open() || drag.reordering_or_pressed();
+        let handler_mask = bind.tab_handler_mask();
         let has_access = bind.has_access();
-        (reordering, bind.tab_handler_mask(), rune::labels::epoch(), rune::text::font_epoch()).hash(&mut h);
+        let has_handlers = handler_mask != 0 || has_access;
+        (reordering, handler_mask, bind.state_type_id(), rune::labels::epoch(), rune::text::font_epoch()).hash(&mut h);
         (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius)).hash(&mut h);
         (f32_bits(*two_line_height), f32_bits(*link_inset), *count, f32_bits(spring.duration), f32_bits(spring.bounce)).hash(&mut h);
         (*select_on_drag_start, *allow_drop_onto, *horizontal_lock, shrink_ratio.map(f32_bits), drag_threshold.map(f32_bits)).hash(&mut h);
@@ -637,10 +645,14 @@ impl StripMemo {
         }
         let TabWords { close, busy: w_busy, attention, unread, failed, saved } = *words;
         (close, w_busy, attention, unread, failed, saved).hash(&mut h);
-        (scroll_key.as_str(), list_key.as_str(), Rc::as_ptr(auto)).hash(&mut h);
+        (scroll_key.as_str(), list_key.as_str()).hash(&mut h);
         hash_kit(k, &mut h);
         let pitches_digest = if has_access {
             let mut ph = PairHasher::new();
+            // Mixed only when `binds_lane` is true: each cached `on_drag` closure retains an
+            // `Rc<auto_scroll::View>`, pinning its address while live/cold so pointer hashing
+            // cannot suffer ABA against a fresh `View` created after `auto_scroll`'s map clears.
+            Rc::as_ptr(auto).hash(&mut ph);
             pitches.len().hash(&mut ph);
             for &p in pitches {
                 f32_bits(p).hash(&mut ph);
@@ -649,7 +661,7 @@ impl StripMemo {
         } else {
             (0, 0)
         };
-        Self { strip: h.finish128(), pitches: pitches_digest, has_access }
+        Self { strip: h.finish128(), pitches: pitches_digest, has_access, has_handlers }
     }
 }
 
@@ -722,18 +734,20 @@ mod memo_tests {
     use super::super::group::GroupBindCtx;
     use super::super::layout::{ListKeyCtx, TabBind, TabBindCtx, TabItemCore, TabStripCore};
     use super::super::{TabDragState, TabItem, TabOrientation, TabStrip};
-    use super::take_tab_builds;
+    use super::{StripMemo, take_tab_builds};
     use crate::{IconButton, Kit};
 
     const DT: f64 = 1.0 / 60.0;
 
     struct CaptureBind {
         pitches: RefCell<Vec<Rc<[f32]>>>,
+        state_type: std::any::TypeId,
     }
 
     impl TabBind for CaptureBind {
         fn has_close(&self) -> bool { false }
         fn has_access(&self) -> bool { true }
+        fn state_type_id(&self) -> std::any::TypeId { self.state_type }
         fn tab_handler_mask(&self) -> u16 { 1 }
         fn bind_root_hover(&self, root: El) -> El { root }
         fn bind_incoming_dwell(&self, sentinel: El) -> El { sentinel }
@@ -756,7 +770,7 @@ mod memo_tests {
             .into_iter()
             .map(|id| TabItemCore::new(Cow::Borrowed(id), Cow::Borrowed(id)))
             .collect();
-        let bind = CaptureBind { pitches: RefCell::new(Vec::new()) };
+        let bind = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<()>() };
         drop(core.assemble(&Kit::neutral(true), None, &bind));
         let captured = bind.pitches.borrow();
         assert_eq!(captured.len(), 3);
@@ -991,5 +1005,117 @@ mod memo_tests {
         rt.update(|s, _| s.active = "b");
         rt.frame(t);
         assert_eq!(take_tab_builds(), 3);
+    }
+
+    #[test]
+    fn auto_memo_bypasses_opaque_handlers_and_runs_fresh_capture() {
+        struct App {
+            pane_id: u32,
+            selected: Vec<(u32, String)>,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let pane_id = s.pane_id;
+            let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+                .tabs([TabItem::new("a", "Alpha")])
+                .viewport_width(Some(300.0))
+                .overflow_chevrons(false)
+                .on_select(move |s: &mut App, id, _| s.selected.push((pane_id, id.to_owned())))
+                .build(&Kit::neutral(true));
+            col().size(300.0, 80.0).child(strip)
+        }
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { pane_id: 1, selected: Vec::new() }, view, (300.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 1);
+
+        t += DT;
+        rt.update(|s, _| s.pane_id = 2);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t-a")).expect("t-a").rect;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        t += DT;
+        rt.frame(t);
+        assert_eq!(rt.state.selected, [(2, "a".to_owned())]);
+    }
+
+    #[test]
+    fn auto_memo_bypasses_unversioned_decorate_and_avatar_without_handlers() {
+        struct App {
+            tick: u64,
+        }
+
+        fn view(_: &App, _: &mut Cx<App>) -> El {
+            let strip = TabStrip::<App>::new("strip", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("plain", "Plain"),
+                    TabItem::new("dec", "Decorated").decorate(|slot, _| slot),
+                    TabItem::new("av", "Avatar").avatar(el().size(16.0, 16.0)),
+                ])
+                .viewport_width(Some(400.0))
+                .overflow_chevrons(false)
+                .build(&Kit::neutral(true));
+            col().size(400.0, 80.0).child(strip)
+        }
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { tick: 0 }, view, (400.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 3);
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 2);
+    }
+
+    #[test]
+    fn strip_memo_distinguishes_state_types() {
+        use super::super::layout::Strip;
+        use super::super::TabWords;
+        let k = Kit::neutral(true);
+        let st = Strip {
+            drag: TabDragState::default(),
+            base: k.c.bg_deep,
+            separator: k.c.layer_02,
+            gap: 6.0,
+            row_height: 28.0,
+            tab_radius: 4.0,
+            two_line_height: 45.0,
+            link_inset: 8.0,
+            count: 1,
+            spring: rune_motion::motion::SNAP,
+            select_on_drag_start: true,
+            allow_drop_onto: false,
+            horizontal_lock: true,
+            shrink_ratio: None,
+            drag_threshold: None,
+            matched: None,
+            close_icon: None,
+            close_tab_stop: false,
+            hover_none: false,
+            help_when_truncated: true,
+            busy: |_| el(),
+            custom_busy: false,
+            words: TabWords::default(),
+            scroll_key: "s-scroll".into(),
+            list_key: "s-list".into(),
+            layered: false,
+            auto: auto_scroll::view("s-scroll"),
+            memo: StripMemo::default(),
+        };
+        let a = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u8>() };
+        let b = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u16>() };
+        assert_ne!(StripMemo::new(&st, &[100.0], false, &a, &k).strip, StripMemo::new(&st, &[100.0], false, &b, &k).strip);
     }
 }
