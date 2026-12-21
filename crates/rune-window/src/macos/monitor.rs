@@ -107,17 +107,26 @@ fn monitor_from_display_id_with_scale(
     let size = PhysicalSize::from_logical::<_, f64>((width, height), scale_factor);
     let position = LogicalPosition::new(bounds.origin.x, bounds.origin.y).to_physical(scale_factor);
     let refresh_rate_millihertz = refresh_rate_millihertz(resolved_id);
-    let video_modes = enumerate_video_modes(resolved_id, refresh_rate_millihertz.unwrap_or(0));
-
-    Some(MonitorHandle::new(MonitorInfo {
+    let base = MonitorInfo {
         name: Some(format!("Monitor #{model}")),
         size,
         position,
         scale_factor,
         refresh_rate_millihertz,
         native_id: MonitorNativeId::MacOS { display_id: resolved_id },
-        video_modes,
-    }))
+        video_modes: Vec::new(),
+    };
+    Some(MonitorHandle::with_lazy_video_modes(base, load_macos_video_modes))
+}
+
+fn load_macos_video_modes(info: &MonitorInfo) -> Vec<VideoModeInfo> {
+    let MonitorNativeId::MacOS { display_id } = &info.native_id else {
+        return Vec::new();
+    };
+    if *display_id == 0 {
+        return Vec::new();
+    }
+    enumerate_video_modes(*display_id, info.refresh_rate_millihertz.unwrap_or(0))
 }
 
 fn display_mode_to_info(mode: &CGDisplayMode, fallback_refresh_mhz: u32) -> Option<VideoModeInfo> {
