@@ -660,7 +660,7 @@ mod mac {
     }
 
     fn open_window_app(
-        name: &str,
+        name: &'static str,
         on_quit: fn(&mut (), &mut Tx),
         on_close: fn(&mut (), &mut Tx),
         on_quit_request: Option<fn(&mut (), &mut Tx) -> QuitResponse>,
@@ -731,7 +731,7 @@ mod mac {
         let res = rune::try_run_windows_with_args(
             RunOptions { accessory: true },
             std::iter::empty::<String>(),
-            |_| {
+            move |_| {
                 let req_a: Option<fn(&mut (), &mut Tx) -> QuitResponse> =
                     use_hook.then_some(allow_quit_a);
                 let req_b: Option<fn(&mut (), &mut Tx) -> QuitResponse> =

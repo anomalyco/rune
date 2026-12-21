@@ -79,10 +79,11 @@ extern "C" fn run_event_loop_child() {
         return;
     };
     let name = name.to_string_lossy();
+    let target: &str = &name;
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some((_, body)) = CHILD_TESTS.iter().find(|(k, _)| *k == name.as_ref()) else {
+    let Some((_, body)) = CHILD_TESTS.iter().find(|(k, _)| *k == target) else {
         return;
     };
     let passed = catch_unwind(AssertUnwindSafe(|| autoreleasepool(|| body(mtm)))).is_ok();
