@@ -35,7 +35,7 @@ mod pending;
 mod tail;
 
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
-pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
+pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingFullIndex, PendingWrite};
 pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
 
 /// Maximum distinct dirty atlas rectangles tracked per page before conservatively falling back
@@ -684,23 +684,21 @@ impl ImagePage {
 
     /// Remaps queued GPU writes and deferred `gpu_only` release records after full shelf repacking.
     pub(crate) fn remap_pending(&mut self, placements: &[([u32; 4], [u32; 4])]) {
-        if placements.is_empty() {
+        let queries = self.pending.len().saturating_add(self.deferred_gpu_only_releases.len());
+        if placements.is_empty() || queries == 0 {
             return;
         }
+        let index = pending::PlacementIndex::new(placements, queries);
         for p in &mut self.pending {
-            if let Some(&([ox, oy, _, _], [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
-                p.slot_x == ox && p.slot_y == oy && p.slot_w == ow && p.slot_h == oh
-            }) {
-                p.x = p.x.saturating_sub(ox).saturating_add(nx);
-                p.y = p.y.saturating_sub(oy).saturating_add(ny);
+            if let Some([nx, ny]) = index.new_origin([p.slot_x, p.slot_y, p.slot_w, p.slot_h]) {
+                p.x = p.x.saturating_sub(p.slot_x).saturating_add(nx);
+                p.y = p.y.saturating_sub(p.slot_y).saturating_add(ny);
                 p.slot_x = nx;
                 p.slot_y = ny;
             }
         }
         for e in &mut self.deferred_gpu_only_releases {
-            if let Some(&(_, [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
-                e.x == ox && e.y == oy && e.w == ow && e.h == oh
-            }) {
+            if let Some([nx, ny]) = index.new_origin([e.x, e.y, e.w, e.h]) {
                 e.x = nx;
                 e.y = ny;
             }

@@ -1,5 +1,13 @@
 //! Queued GPU uploads and deferred `gpu_only` release tracking for [`super::ImagePage`].
 
+use std::cell::OnceCell;
+
+use rune_core::{FxBuildHasher, FxHashMap, FxHashSet};
+
+/// Maximum slice length scanned linearly with zero heap allocations before building an `FxHash`
+/// index over internal allocator-assigned `u32` slot coordinates.
+const INDEX_THRESHOLD: usize = 8;
+
 pub(crate) enum PendingData {
     /// Static image, eager animation, or raw RGBA buffer (full slot).
     Frame(crate::pixels::FrameData),
@@ -115,3 +123,105 @@ impl DeferredGpuOnlyRelease {
         }
     }
 }
+
+/// Thresholded lookup index over non-patch entries in a [`PendingWrite`] slice.
+///
+/// Slices of length `<= 8` and slices with no full-slot writes stay on the zero-allocation linear
+/// path. Larger slices index internal allocator-assigned `u32` coordinates with [`FxHashSet`],
+/// deferring the `(slot_x, slot_y, slot_w)` set until a patch lookup runs, while preserving exact
+/// parity with [`PendingWrite::is_full_slot`] and `!q.data.is_patch() && q.same_slot(..)`.
+pub(crate) enum PendingFullIndex<'a> {
+    Linear(&'a [PendingWrite]),
+    Hashed {
+        pending: &'a [PendingWrite],
+        full_count: usize,
+        full_rects: FxHashSet<[u32; 4]>,
+        full_slots: OnceCell<FxHashSet<[u32; 3]>>,
+    },
+}
+
+impl<'a> PendingFullIndex<'a> {
+    pub(crate) fn new(pending: &'a [PendingWrite]) -> Self {
+        if pending.len() <= INDEX_THRESHOLD {
+            return Self::Linear(pending);
+        }
+        let full_count = pending.iter().filter(|p| !p.data.is_patch()).count();
+        if full_count == 0 {
+            return Self::Linear(&[]);
+        }
+        let mut full_rects = FxHashSet::with_capacity_and_hasher(full_count, FxBuildHasher);
+        for p in pending {
+            if !p.data.is_patch() {
+                full_rects.insert([p.x, p.y, p.w, p.h]);
+            }
+        }
+        Self::Hashed { pending, full_count, full_rects, full_slots: OnceCell::new() }
+    }
+
+    pub(crate) fn has_full_slot(&self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        match self {
+            Self::Linear(pending) => pending.iter().any(|p| p.is_full_slot(x, y, w, h)),
+            Self::Hashed { full_rects, .. } => full_rects.contains(&[x, y, w, h]),
+        }
+    }
+
+    pub(crate) fn has_full_same_slot(&self, x: u32, y: u32, w: u32) -> bool {
+        match self {
+            Self::Linear(pending) => {
+                pending.iter().any(|q| !q.data.is_patch() && q.same_slot(x, y, w))
+            }
+            Self::Hashed { pending, full_count, full_slots, .. } => full_slots
+                .get_or_init(|| {
+                    let mut slots = FxHashSet::with_capacity_and_hasher(*full_count, FxBuildHasher);
+                    for q in *pending {
+                        if !q.data.is_patch() {
+                            slots.insert([q.slot_x, q.slot_y, q.slot_w]);
+                        }
+                    }
+                    slots
+                })
+                .contains(&[x, y, w]),
+        }
+    }
+}
+
+/// Thresholded first-match lookup index over repack `([old], [new])` slot placements.
+///
+/// Uses zero-allocation linear search when `placements.len() <= 8` or `query_count <= 1`, and an
+/// [`FxHashMap`] keyed by internal allocator-assigned `u32` `[x, y, w, h]` rects above that.
+/// Duplicate source keys keep their first entry to match `Iterator::find`.
+pub(super) enum PlacementIndex<'a> {
+    Linear(&'a [([u32; 4], [u32; 4])]),
+    Hashed(FxHashMap<[u32; 4], [u32; 2]>),
+}
+
+impl<'a> PlacementIndex<'a> {
+    pub(super) fn new(placements: &'a [([u32; 4], [u32; 4])], query_count: usize) -> Self {
+        if placements.len() <= INDEX_THRESHOLD || query_count <= 1 {
+            return Self::Linear(placements);
+        }
+        let mut by_old = FxHashMap::with_capacity_and_hasher(placements.len(), FxBuildHasher);
+        for &(old, [nx, ny, _, _]) in placements {
+            by_old.entry(old).or_insert([nx, ny]);
+        }
+        Self::Hashed(by_old)
+    }
+
+    pub(super) fn new_origin(&self, old: [u32; 4]) -> Option<[u32; 2]> {
+        match self {
+            Self::Linear(placements) => {
+                for &(src, [nx, ny, _, _]) in *placements {
+                    if src == old {
+                        return Some([nx, ny]);
+                    }
+                }
+                None
+            }
+            Self::Hashed(by_old) => by_old.get(&old).copied(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "pending_tests.rs"]
+mod tests;
