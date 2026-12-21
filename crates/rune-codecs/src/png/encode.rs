@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
-use rune_deflate::{Crc32, DEFAULT_LEVEL, DeflateScratch, compress_zlib_with_scratch};
+use rune_deflate::{
+    Crc32, DEFAULT_LEVEL, DeflateScratch, ZlibDeflater, compress_zlib_with_scratch,
+};
 
 use crate::error::{try_alloc_vec, try_alloc_zeroed};
 use crate::CodecError;
@@ -269,10 +271,12 @@ pub fn encode_raw(
         write_chunk(&mut out, *b"eXIf", exif)?;
     }
 
-    // Reserve the exact contiguous filtered buffer without pre-zeroing; each row is appended once.
-    let stride = row_bytes.checked_add(1).ok_or(CodecError::OutOfMemory)?;
-    let filtered_len = stride.checked_mul(height as usize).ok_or(CodecError::OutOfMemory)?;
-    let mut filtered = try_alloc_vec(filtered_len, isize::MAX as usize)?;
+    // Filter and compress scanlines incrementally straight into `out` to avoid materializing the
+    // full filtered frame or a separate compressed staging buffer.
+    if level == 0 {
+        let add = stored_png_tail_len(row_bytes, height as usize)?;
+        out.try_reserve_exact(add).map_err(|_| CodecError::OutOfMemory)?;
+    }
     let bpp = (color_type.channels() * usize::from(bit_depth.bits())).div_ceil(8);
     let mut best = if matches!(opts.filter, FilterStrategy::Adaptive) {
         try_alloc_zeroed(row_bytes, isize::MAX as usize)?
@@ -285,6 +289,8 @@ pub fn encode_raw(
         try_alloc_zeroed(row_bytes, isize::MAX as usize)?
     };
 
+    let mut idat_header = begin_idat(&mut out)?;
+    let mut deflater = ZlibDeflater::new(level);
     for y in 0..(height as usize) {
         let src = &data[y * row_bytes..(y + 1) * row_bytes];
         let prev = if y == 0 { &[][..] } else { &data[(y - 1) * row_bytes..y * row_bytes] };
@@ -310,20 +316,15 @@ pub fn encode_raw(
                 (RowFilter::Paeth, candidate.as_slice())
             }
         };
-        filtered.push(chosen as u8);
-        filtered.extend_from_slice(row);
+        deflater.write(&[chosen as u8], &mut out, &mut scratch);
+        deflater.write(row, &mut out, &mut scratch);
+        split_overflow_idats(&mut out, &mut idat_header)?;
     }
-    debug_assert_eq!(filtered.len(), filtered_len);
     drop(candidate);
     drop(best);
 
-    let mut compressed = Vec::new();
-    compress_zlib_with_scratch(&filtered, level, &mut compressed, &mut scratch);
-    drop(filtered);
-
-    for part in compressed.chunks(MAX_IDAT_CHUNK) {
-        write_chunk(&mut out, *b"IDAT", part)?;
-    }
+    deflater.finish(&mut out, &mut scratch);
+    finish_idat(&mut out, &mut idat_header)?;
     write_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
@@ -351,6 +352,67 @@ fn write_latin1_keyword(name: &str, out: &mut Vec<u8>) -> Result<(), CodecError>
     if out.is_empty() || prev_space {
         return Err(CodecError::InvalidEncodeOptions);
     }
+    Ok(())
+}
+
+fn stored_png_tail_len(row_bytes: usize, height: usize) -> Result<usize, CodecError> {
+    let stride = row_bytes.checked_add(1).ok_or(CodecError::OutOfMemory)?;
+    let filtered_len = stride.checked_mul(height).ok_or(CodecError::OutOfMemory)?;
+    let blocks = filtered_len.div_ceil(65_535);
+    let zlib_len = blocks
+        .checked_mul(5)
+        .and_then(|n| n.checked_add(filtered_len))
+        .and_then(|n| n.checked_add(6))
+        .ok_or(CodecError::OutOfMemory)?;
+    let idat_chunks = zlib_len.div_ceil(MAX_IDAT_CHUNK);
+    idat_chunks
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(12))
+        .and_then(|n| n.checked_add(zlib_len))
+        .ok_or(CodecError::OutOfMemory)
+}
+
+fn begin_idat(out: &mut Vec<u8>) -> Result<usize, CodecError> {
+    out.try_reserve(8).map_err(|_| CodecError::OutOfMemory)?;
+    let header = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(b"IDAT");
+    Ok(header)
+}
+
+fn split_overflow_idats(out: &mut Vec<u8>, idat_header: &mut usize) -> Result<(), CodecError> {
+    loop {
+        let header = *idat_header;
+        let data_start = header + 8;
+        if out.len() - data_start <= MAX_IDAT_CHUNK {
+            return Ok(());
+        }
+        let split = data_start + MAX_IDAT_CHUNK;
+        let tail_len = out.len() - split;
+        out[header..header + 4].copy_from_slice(&(MAX_IDAT_CHUNK as u32).to_be_bytes());
+        let mut hasher = Crc32::new();
+        hasher.update(&out[header + 4..split]);
+        let crc = hasher.finalize().to_be_bytes();
+        out.try_reserve(12).map_err(|_| CodecError::OutOfMemory)?;
+        out.resize(out.len() + 12, 0);
+        out.copy_within(split..split + tail_len, split + 12);
+        out[split..split + 4].copy_from_slice(&crc);
+        out[split + 4..split + 8].copy_from_slice(&[0; 4]);
+        out[split + 8..split + 12].copy_from_slice(b"IDAT");
+        *idat_header = split + 4;
+    }
+}
+
+fn finish_idat(out: &mut Vec<u8>, idat_header: &mut usize) -> Result<(), CodecError> {
+    split_overflow_idats(out, idat_header)?;
+    let header = *idat_header;
+    let data_len = out.len() - (header + 8);
+    debug_assert!(data_len <= MAX_IDAT_CHUNK);
+    out[header..header + 4].copy_from_slice(&(data_len as u32).to_be_bytes());
+    let mut hasher = Crc32::new();
+    hasher.update(&out[header + 4..]);
+    out.try_reserve(4).map_err(|_| CodecError::OutOfMemory)?;
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
     Ok(())
 }
 

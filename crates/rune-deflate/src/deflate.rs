@@ -31,6 +31,13 @@ pub(crate) const BLOCK_TOKEN_LIMIT: usize = 16_384;
 pub(crate) const NONE: u32 = u32::MAX;
 const SLIDE_AT: usize = 0x4000_0000;
 const SLIDE_BY: usize = SLIDE_AT - WINDOW_SIZE;
+/// Minimum unread bytes kept ahead of `pos` before final flush so both lazy matching
+/// (`pos + 1 + MAX_MATCH`) and `insert_match_hashes` (`pos + MAX_MATCH + MIN_MATCH - 1`) match
+/// one-shot compression byte for byte.
+const STREAM_LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH + 1;
+/// Rolling input buffer cap for streaming levels `1..=9` (`WINDOW_SIZE` history + `MAX_STORED_BLOCK`
+/// unflushed block bytes + shift headroom; always frees `>= 5 * WINDOW_SIZE` bytes when full).
+const STREAM_WINDOW_CAP: usize = 256 * 1024;
 
 /// Match token tag in `DeflateScratch::tokens`:
 /// - Literal: `byte as u32` (`< FLAG_MATCH`).
@@ -94,6 +101,136 @@ pub(crate) fn compress_raw_sync_flush_with_scratch(
     compress_raw_blocks(src, level, false, out, scratch);
 }
 
+#[derive(Debug)]
+struct Lz77Cursor {
+    base: usize,
+    block_start: usize,
+    pos: usize,
+    pending: Option<(usize, usize)>,
+}
+
+/// Incremental raw RFC 1951 DEFLATE compressor sharing `run_lz77` with [`compress_raw_blocks`]
+/// so streamed output is byte-identical while bounding buffered input to at most
+/// [`STREAM_WINDOW_CAP`] bytes (or [`MAX_STORED_BLOCK`] at level `0`).
+#[derive(Debug)]
+pub(crate) struct RawDeflater {
+    level: u8,
+    initialized: bool,
+    has_input: bool,
+    window: Vec<u8>,
+    cursor: Lz77Cursor,
+    bit_buf: u64,
+    bit_len: u32,
+}
+
+impl RawDeflater {
+    #[inline]
+    pub(crate) fn new(level: u8) -> Self {
+        Self {
+            level: level.min(9),
+            initialized: false,
+            has_input: false,
+            window: Vec::new(),
+            cursor: Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None },
+            bit_buf: 0,
+            bit_len: 0,
+        }
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        mut input: &[u8],
+        out: &mut Vec<u8>,
+        scratch: &mut DeflateScratch,
+    ) {
+        if input.is_empty() {
+            return;
+        }
+        self.has_input = true;
+        if self.level == 0 {
+            while !input.is_empty() {
+                if self.window.is_empty() && input.len() > MAX_STORED_BLOCK {
+                    write_stored_block(&input[..MAX_STORED_BLOCK], false, out);
+                    input = &input[MAX_STORED_BLOCK..];
+                    continue;
+                }
+                if self.window.len() == MAX_STORED_BLOCK {
+                    write_stored_block(&self.window, false, out);
+                    self.window.clear();
+                    continue;
+                }
+                let take = input.len().min(MAX_STORED_BLOCK - self.window.len());
+                reserve_capped(&mut self.window, take, MAX_STORED_BLOCK);
+                self.window.extend_from_slice(&input[..take]);
+                input = &input[take..];
+            }
+            return;
+        }
+
+        while !input.is_empty() {
+            let take = input.len().min(STREAM_WINDOW_CAP - self.window.len());
+            reserve_capped(&mut self.window, take, STREAM_WINDOW_CAP);
+            self.window.extend_from_slice(&input[..take]);
+            input = &input[take..];
+
+            if self.window.len() == STREAM_WINDOW_CAP {
+                self.run_lz77_to(STREAM_WINDOW_CAP - STREAM_LOOKAHEAD, out, scratch);
+                self.compact_window(scratch);
+            }
+        }
+    }
+
+    pub(crate) fn finish(mut self, out: &mut Vec<u8>, scratch: &mut DeflateScratch) {
+        if self.level == 0 {
+            write_stored_block(&self.window, true, out);
+            return;
+        }
+        if !self.has_input {
+            out.extend_from_slice(&[0x03, 0x00]);
+            return;
+        }
+        let end = self.window.len();
+        self.run_lz77_to(end, out, scratch);
+        let mut bw = BitWriter { out, buf: self.bit_buf, len: self.bit_len };
+        flush_block(&mut bw, &self.window[self.cursor.block_start..], true, scratch);
+        bw.align_byte();
+    }
+
+    fn run_lz77_to(&mut self, limit: usize, out: &mut Vec<u8>, scratch: &mut DeflateScratch) {
+        if !self.initialized {
+            scratch.prepare_lz77();
+            self.initialized = true;
+        }
+        let cfg = LEVELS[usize::from(self.level - 1)];
+        let mut bw = BitWriter { out, buf: self.bit_buf, len: self.bit_len };
+        run_lz77(&self.window, limit, cfg, &mut self.cursor, &mut bw, scratch);
+        self.bit_buf = bw.buf;
+        self.bit_len = bw.len;
+    }
+
+    fn compact_window(&mut self, scratch: &mut DeflateScratch) {
+        let keep_from = self.cursor.block_start.min(self.cursor.pos.saturating_sub(WINDOW_SIZE));
+        // Round down to a multiple of `WINDOW_SIZE` so `pos & WINDOW_MASK` slots stay invariant.
+        let shift = keep_from & !WINDOW_MASK;
+        debug_assert!(shift >= WINDOW_SIZE);
+        debug_assert_eq!(self.cursor.base, 0);
+        self.window.copy_within(shift.., 0);
+        self.window.truncate(self.window.len() - shift);
+        self.cursor.block_start -= shift;
+        self.cursor.pos -= shift;
+        shift_hash_tables(scratch, shift as u32);
+    }
+}
+
+#[inline]
+fn reserve_capped(buf: &mut Vec<u8>, additional: usize, cap: usize) {
+    let needed = buf.len() + additional;
+    if needed > buf.capacity() {
+        let target = needed.next_power_of_two().min(cap);
+        buf.reserve_exact(target - buf.len());
+    }
+}
+
 fn compress_raw_blocks(
     src: &[u8],
     level: u8,
@@ -122,14 +259,34 @@ fn compress_raw_blocks(
     scratch.prepare_lz77();
 
     let mut bw = BitWriter::new(out);
-    let mut base = 0usize;
-    let mut block_start = 0usize;
-    let mut pos = 0usize;
+    let mut cursor = Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None };
+    run_lz77(src, src.len(), cfg, &mut cursor, &mut bw, scratch);
+
+    flush_block(&mut bw, &src[cursor.block_start..], bfinal, scratch);
+    if !bfinal {
+        bw.write_bits(0, 3);
+        bw.align_byte();
+        bw.out.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+    } else {
+        bw.align_byte();
+    }
+}
+
+fn run_lz77(
+    src: &[u8],
+    limit: usize,
+    cfg: LevelConfig,
+    cursor: &mut Lz77Cursor,
+    bw: &mut BitWriter<'_>,
+    scratch: &mut DeflateScratch,
+) {
     let len = src.len();
+    let mut base = cursor.base;
+    let mut block_start = cursor.block_start;
+    let mut pos = cursor.pos;
+    let mut pending = cursor.pending;
 
-    let mut pending: Option<(usize, usize)> = None;
-
-    while pos < len {
+    while pos < limit {
         if pos - base >= SLIDE_AT {
             slide_window(scratch, &mut base);
         }
@@ -150,13 +307,13 @@ fn compress_raw_blocks(
                 let (next_len, next_dist) =
                     find_match(src, scratch, next_pos, base, next_head, m_len, cfg);
                 if next_len > m_len {
-                    maybe_flush(&mut bw, src, &mut block_start, pos, 1, scratch);
+                    maybe_flush(bw, src, &mut block_start, pos, 1, scratch);
                     push_literal(scratch, src[pos]);
                     pos += 1;
                     pending = Some((next_len, next_dist));
                     continue;
                 }
-                maybe_flush(&mut bw, src, &mut block_start, pos, m_len, scratch);
+                maybe_flush(bw, src, &mut block_start, pos, m_len, scratch);
                 push_match(scratch, m_len, m_dist);
                 // `pos` and `pos + 1` are already inserted.
                 insert_match_hashes(scratch, src, pos, m_len, m_dist, pos + 2, base);
@@ -164,25 +321,21 @@ fn compress_raw_blocks(
                 continue;
             }
 
-            maybe_flush(&mut bw, src, &mut block_start, pos, m_len, scratch);
+            maybe_flush(bw, src, &mut block_start, pos, m_len, scratch);
             push_match(scratch, m_len, m_dist);
             insert_match_hashes(scratch, src, pos, m_len, m_dist, pos + 1, base);
             pos += m_len;
         } else {
-            maybe_flush(&mut bw, src, &mut block_start, pos, 1, scratch);
+            maybe_flush(bw, src, &mut block_start, pos, 1, scratch);
             push_literal(scratch, src[pos]);
             pos += 1;
         }
     }
 
-    flush_block(&mut bw, &src[block_start..len], bfinal, scratch);
-    if !bfinal {
-        bw.write_bits(0, 3);
-        bw.align_byte();
-        bw.out.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
-    } else {
-        bw.align_byte();
-    }
+    cursor.base = base;
+    cursor.block_start = block_start;
+    cursor.pos = pos;
+    cursor.pending = pending;
 }
 
 #[inline]
@@ -288,16 +441,20 @@ fn insert_match_hashes(
     }
 }
 
-#[cold]
 #[inline(never)]
-fn slide_window(scratch: &mut DeflateScratch, base: &mut usize) {
-    let shift = SLIDE_BY as u32;
+fn shift_hash_tables(scratch: &mut DeflateScratch, shift: u32) {
     for slot in &mut scratch.head {
         *slot = if *slot == NONE || *slot < shift { NONE } else { *slot - shift };
     }
     for slot in &mut scratch.prev {
         *slot = if *slot == NONE || *slot < shift { NONE } else { *slot - shift };
     }
+}
+
+#[cold]
+#[inline(never)]
+fn slide_window(scratch: &mut DeflateScratch, base: &mut usize) {
+    shift_hash_tables(scratch, SLIDE_BY as u32);
     *base += SLIDE_BY;
 }
 
@@ -377,6 +534,16 @@ fn find_match(
     }
 }
 
+#[inline]
+fn write_stored_block(chunk: &[u8], is_final: bool, out: &mut Vec<u8>) {
+    debug_assert!(chunk.len() <= MAX_STORED_BLOCK);
+    let n = chunk.len() as u16;
+    out.push(u8::from(is_final));
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(!n).to_le_bytes());
+    out.extend_from_slice(chunk);
+}
+
 fn write_stored_stream(src: &[u8], is_final: bool, out: &mut Vec<u8>) {
     if src.is_empty() {
         if is_final {
@@ -389,13 +556,7 @@ fn write_stored_stream(src: &[u8], is_final: bool, out: &mut Vec<u8>) {
     let mut offset = 0usize;
     while offset < src.len() {
         let end = (offset + MAX_STORED_BLOCK).min(src.len());
-        let chunk = &src[offset..end];
-        let bfinal = u8::from(is_final && end == src.len());
-        let n = chunk.len() as u16;
-        out.push(bfinal);
-        out.extend_from_slice(&n.to_le_bytes());
-        out.extend_from_slice(&(!n).to_le_bytes());
-        out.extend_from_slice(chunk);
+        write_stored_block(&src[offset..end], is_final && end == src.len(), out);
         offset = end;
     }
 }

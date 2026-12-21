@@ -845,3 +845,96 @@ fn decoder_latches_io_errors_and_caps_combined_gzip_header() {
     Decoder::new(Cursor::new(two), Format::Gzip).read_to_end(&mut out).unwrap();
     assert_eq!(&out, b"hi!");
 }
+
+#[test]
+fn zlib_deflater_matches_one_shot_across_windows_and_levels() {
+    use rune_deflate::{DeflateScratch, ZlibDeflater, compress_zlib, compress_zlib_with_scratch};
+
+    let stream = |data: &[u8], level: u8, chunks: &[usize], scratch: &mut DeflateScratch| {
+        let mut out = vec![0xAAu8, 0x55];
+        let mut def = ZlibDeflater::new(level);
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        while pos < data.len() {
+            let step = chunks[ci % chunks.len()].max(1);
+            let end = (pos + step).min(data.len());
+            def.write(&data[pos..end], &mut out, scratch);
+            pos = end;
+            ci += 1;
+        }
+        def.finish(&mut out, scratch);
+        assert_eq!(&out[..2], &[0xAA, 0x55]);
+        out.split_off(2)
+    };
+
+    let mut scratch = DeflateScratch::new();
+
+    for level in [0u8, 1, 6, 9, 255] {
+        let expected = compress_zlib(&[], level);
+        assert_eq!(stream(&[], level, &[1], &mut scratch), expected, "empty level={level}");
+        let mut out = Vec::new();
+        let mut def = ZlibDeflater::new(level);
+        def.write(&[], &mut out, &mut scratch);
+        def.finish(&mut out, &mut scratch);
+        assert_eq!(out, expected, "empty-write level={level}");
+    }
+
+    let mut stored_src = vec![0u8; 140_000];
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for b in &mut stored_src {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (seed >> 56) as u8;
+    }
+    for len in [1usize, 65_534, 65_535, 65_536, 131_069, 131_070, 131_071, 140_000] {
+        let slice = &stored_src[..len];
+        let expected = compress_zlib(slice, 0);
+        for chunks in [&[13usize][..], &[1, 10_240], &[65_535], &[65_536], &[100_000], &[len]] {
+            assert_eq!(
+                stream(slice, 0, chunks, &mut scratch),
+                expected,
+                "stored len={len} chunks={chunks:?}"
+            );
+        }
+    }
+
+    let mut mixed = vec![0u8; 600_000];
+    for b in &mut mixed {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (seed >> 56) as u8;
+    }
+    mixed[0..40_000].fill(0x7E);
+    for i in 40_000..120_000 {
+        mixed[i] = ((i * 7 + (i >> 5)) & 0x0f) as u8;
+    }
+    mixed.copy_within(120_000..136_000, 245_000);
+    mixed.copy_within(245_000..261_000, 245_000 + 32_768);
+    mixed[300_000..360_000].fill(0x00);
+    mixed.copy_within(40_000..80_000, 500_000);
+
+    // Dirty the caller scratch via one-shot compression before streaming to verify reset.
+    let mut warmup = Vec::new();
+    compress_zlib_with_scratch(&mixed[..32_768], 6, &mut warmup, &mut scratch);
+
+    for level in [1u8, 2, 3, 6] {
+        let expected = compress_zlib(&mixed, level);
+        for chunks in [&[1usize, 10_240][..], &[261, 262, 263], &[65_535], &[300_000]] {
+            assert_eq!(
+                stream(&mixed, level, chunks, &mut scratch),
+                expected,
+                "mixed level={level} chunks={chunks:?}"
+            );
+        }
+    }
+
+    for len in [261_881usize, 261_882, 262_143, 262_144, 262_145, 310_000] {
+        let slice = &mixed[..len];
+        let expected = compress_zlib(slice, 3);
+        let got = stream(slice, 3, &[1, 10_240], &mut scratch);
+        assert_eq!(got, expected, "boundary level=3 len={len}");
+        assert_eq!(decompress_zlib(&got).unwrap(), slice);
+    }
+    let tail = &mixed[..300_000];
+    let expected9 = compress_zlib(tail, 9);
+    assert_eq!(stream(tail, 9, &[1, 10_240], &mut scratch), expected9);
+    assert_eq!(stream(tail, 255, &[262_144], &mut scratch), expected9);
+}

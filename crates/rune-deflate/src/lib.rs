@@ -48,6 +48,8 @@ pub use inflate_stream::{InflateProgress, ZlibInflater};
 pub use stream::{DeflateScratch, InflateScratch};
 #[cfg(feature = "std")]
 pub use stream::{Decoder, Encoder, Format};
+#[doc(hidden)]
+pub use zlib::ZlibDeflater;
 pub use zlib::{
     compress_zlib, compress_zlib_with_scratch, decompress_zlib, decompress_zlib_limit,
     decompress_zlib_with_scratch,
