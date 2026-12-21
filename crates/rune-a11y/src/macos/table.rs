@@ -443,10 +443,27 @@ fn collect_row_cells<'a>(node: &NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ResolvedTableCell<'a> {
     pub(crate) node: NodeRef<'a>,
     pub(crate) row: (usize, usize),
     pub(crate) col: (usize, usize),
+}
+
+fn row_has_explicit_index(node: &NodeRef<'_>) -> bool {
+    if node.data().row_index().is_some() {
+        return true;
+    }
+    node.filtered_children(&filter).any(|child| {
+        if is_cell_role(child.role()) {
+            child.data().row_index().is_some()
+        } else {
+            !is_table_role(child.role())
+                && !is_row_role(child.role())
+                && child.role() != Role::Tree
+                && row_has_explicit_index(&child)
+        }
+    })
 }
 
 fn build_cell_index(table: &NodeRef<'_>, row_ids: &[NodeId]) -> CellIndex {
@@ -457,22 +474,27 @@ fn build_cell_index(table: &NodeRef<'_>, row_ids: &[NodeId]) -> CellIndex {
     let mut col_headers = Vec::new();
     let mut row_headers = Vec::new();
     let mut occupied: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    let mut allow_prune: Option<bool> = None;
     let mut row_cells = Vec::new();
     for (row_pos, &row_id) in row_ids.iter().enumerate() {
         let Some(row_node) = table.tree.node_by_id(row_id) else {
             continue;
         };
         let row_base = row_node.data().row_index().unwrap_or(row_pos);
+        if !occupied.is_empty()
+            && *allow_prune.get_or_insert_with(|| {
+                !row_ids[row_pos..].iter().any(|&id| {
+                    table
+                        .tree
+                        .node_by_id(id)
+                        .is_some_and(|r| row_has_explicit_index(&r))
+                })
+            })
+        {
+            occupied.retain(|&(occ_r, _)| occ_r.0.saturating_add(occ_r.1 - 1) >= row_base);
+        }
         row_cells.clear();
         collect_row_cells(&row_node, &mut row_cells);
-        if !occupied.is_empty() {
-            let prune_row = row_cells
-                .iter()
-                .map(|c| c.data().row_index().unwrap_or(row_base))
-                .min()
-                .unwrap_or(row_base);
-            occupied.retain(|&(occ_r, _)| occ_r.0.saturating_add(occ_r.1 - 1) >= prune_row);
-        }
         let mut next_col = 0usize;
         for cell in &row_cells {
             let r_start = cell.data().row_index().unwrap_or(row_base);
@@ -584,6 +606,7 @@ fn with_cells<R>(table: &NodeRef<'_>, f: impl FnOnce(&CellIndex) -> R) -> R {
     res
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_table_cells<'a>(table: &NodeRef<'a>) -> Vec<ResolvedTableCell<'a>> {
     with_cells(table, |idx| {
         idx.cells
@@ -938,5 +961,47 @@ mod tests {
         assert!(is_row_visible(&rows[0], Some(Rect::new(0.0, 0.0, 50.0, 50.0))));
         assert!(!is_row_visible(&rows[0], Some(Rect::new(0.0, 50.0, 50.0, 100.0))));
         assert!(!is_row_visible(&tree.node_by_id(NodeId(20)).unwrap(), None));
+    }
+
+    #[test]
+    fn non_monotonic_explicit_row_indices_keep_active_row_spans() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut table = Node::new(Role::Table);
+        table.set_children(vec![NodeId(10), NodeId(20), NodeId(30)]);
+        let mut r0 = Node::new(Role::Row);
+        r0.set_row_index(0);
+        r0.set_children(vec![NodeId(11)]);
+        let mut span = Node::new(Role::Cell);
+        span.set_row_span(2);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_row_index(2);
+        r2.set_children(vec![NodeId(21)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_row_index(1);
+        r1.set_children(vec![NodeId(31)]);
+        let tree = make_tree(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(10), r0),
+            (NodeId(11), span),
+            (NodeId(20), r2),
+            (NodeId(21), Node::new(Role::Cell)),
+            (NodeId(30), r1),
+            (NodeId(31), Node::new(Role::Cell)),
+        ]);
+        let got: Vec<(u64, (usize, usize), (usize, usize))> =
+            resolve_table_cells(&tree.node_by_id(NodeId(1)).unwrap())
+                .into_iter()
+                .map(|c| (c.node.id().0, c.row, c.col))
+                .collect();
+        assert_eq!(
+            got,
+            vec![
+                (11, (0, 2), (0, 1)),
+                (21, (2, 1), (0, 1)),
+                (31, (1, 1), (1, 1)),
+            ]
+        );
     }
 }

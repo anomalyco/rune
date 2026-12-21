@@ -104,7 +104,7 @@ impl TxScratch {
     pub(super) fn shrink_if_oversized(&mut self) {
         const MAP_CAP: usize = 64;
         const VEC_CAP: usize = 128;
-        fn cap_map<K, V>(m: &mut FxHashMap<K, V>) { if m.capacity() > MAP_CAP { m.shrink_to(MAP_CAP); } }
+        fn cap_map<V>(m: &mut FxHashMap<NodeId, V>) { if m.capacity() > MAP_CAP { m.shrink_to(MAP_CAP); } }
         fn cap_vec<T>(v: &mut Vec<T>) { if v.capacity() > VEC_CAP { v.shrink_to(VEC_CAP); } }
         cap_map(&mut self.old_overrides);
         cap_map(&mut self.old_parent_overrides);

@@ -18,41 +18,18 @@ const MAX_CACHED_CELLS: usize = 1 << 18;
 const MAX_CACHED_COORDS: usize = 1 << 18;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct CacheKey {
-    rev: u64,
-    focus: NodeId,
-    host_focused: bool,
-    table: NodeId,
-}
+struct CacheKey { rev: u64, focus: NodeId, host_focused: bool, table: NodeId }
 
-struct CacheEntry {
-    key: CacheKey,
-    index: TableIndex,
-}
+struct CacheEntry { key: CacheKey, index: TableIndex }
 
-struct TableCache {
-    slots: [Option<CacheEntry>; 2],
-    next_victim: usize,
-}
+struct TableCache { slots: [Option<CacheEntry>; 2], next_victim: usize }
 
 impl TableCache {
-    const fn new() -> Self {
-        Self {
-            slots: [None, None],
-            next_victim: 0,
-        }
-    }
-
+    const fn new() -> Self { Self { slots: [None, None], next_victim: 0 } }
     fn slot_of(&self, key: CacheKey) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|e| e.key == key))
+        self.slots.iter().position(|slot| slot.as_ref().is_some_and(|e| e.key == key))
     }
-
-    fn clear(&mut self) {
-        self.slots = [None, None];
-        self.next_victim = 0;
-    }
+    fn clear(&mut self) { self.slots = [None, None]; self.next_victim = 0; }
 }
 
 rune_core::tls::thread_local! {
@@ -71,27 +48,12 @@ fn cache_key(table: NodeRef<'_>) -> Option<CacheKey> {
 }
 
 fn clear_table_cache() {
-    TABLE_CACHE
-        .try_with(|cell| {
-            if let Ok(mut cache) = cell.try_borrow_mut() {
-                cache.clear();
-            }
-        })
-        .ok();
+    TABLE_CACHE.try_with(|c| { if let Ok(mut cache) = c.try_borrow_mut() { cache.clear(); } }).ok();
 }
 
 fn register_rest_hook_once() {
-    let should_register = REST_REGISTERED
-        .try_with(|flag| {
-            if flag.get() {
-                false
-            } else {
-                flag.set(true);
-                true
-            }
-        })
-        .unwrap_or(false);
-    if should_register {
+    let register = REST_REGISTERED.try_with(|f| !f.replace(true)).unwrap_or(false);
+    if register {
         rune_core::rest_hooks::register_thread_rest_hook(clear_table_cache);
     }
 }
@@ -149,6 +111,7 @@ struct TableCellInfo {
 struct TableScan {
     next_row_index: usize,
     row_spans: Vec<(Range<usize>, Range<usize>)>,
+    allow_prune: Option<bool>,
     rows: Vec<(usize, NodeId)>,
     cells: Vec<TableCellInfo>,
     direct_cell_at: FxHashMap<u32, NodeId>,
@@ -161,6 +124,7 @@ struct TableIndex {
     max_cell_row: usize,
     max_row_node: usize,
     max_cell_col: usize,
+    coords_capped: bool,
     cell_by_id: FxHashMap<NodeId, u32>,
     row_by_index: FxHashMap<usize, NodeId>,
     by_coord: FxHashMap<(u32, u32), u32>,
@@ -237,7 +201,22 @@ fn scan_table_row(
     }
 }
 
-fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan, is_root: bool) {
+fn has_explicit_row_index(node: NodeRef<'_>) -> bool {
+    node.filtered_children(&filter).any(|child| {
+        let role = child.role();
+        if is_table_role(role) {
+            false
+        } else if role == Role::Row || is_table_cell_role(role) {
+            child.data().row_index().is_some()
+                || (role == Role::Row && has_explicit_row_index(child))
+        } else {
+            has_explicit_row_index(child)
+        }
+    })
+}
+
+fn scan_table_descendants(table: NodeRef<'_>, node: NodeRef<'_>, scan: &mut TableScan) {
+    let is_root = node.id() == table.id();
     for (child_pos, child) in node.filtered_children(&filter).enumerate() {
         let role = child.role();
         if is_table_role(role) {
@@ -247,7 +226,9 @@ fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan, is_root: bool
             let row_idx = child.data().row_index().unwrap_or(scan.next_row_index);
             scan.next_row_index = row_idx.saturating_add(1);
             scan.rows.push((row_idx, child.id()));
-            if !scan.row_spans.is_empty() {
+            if !scan.row_spans.is_empty()
+                && *scan.allow_prune.get_or_insert_with(|| !has_explicit_row_index(table))
+            {
                 scan.row_spans.retain(|(rows, _)| rows.end > row_idx);
             }
             let mut col_cursor = 0;
@@ -275,7 +256,7 @@ fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan, is_root: bool
                 col_range,
             });
         } else {
-            scan_table_descendants(child, scan, false);
+            scan_table_descendants(table, child, scan);
         }
     }
 }
@@ -387,24 +368,26 @@ fn index_cell_coords(
     cr: &Range<usize>,
     by_coord: &mut FxHashMap<(u32, u32), u32>,
     wide_cells: &mut Vec<u32>,
+    coords_capped: &mut bool,
 ) {
     let limit = i32::MAX as usize;
-    let r_end = rr.end.min(limit);
-    let c_end = cr.end.min(limit);
-    let r_len = r_end.saturating_sub(rr.start);
-    let c_len = c_end.saturating_sub(cr.start);
+    let (r_end, c_end) = (rr.end.min(limit), cr.end.min(limit));
+    let (r_len, c_len) = (r_end.saturating_sub(rr.start), c_end.saturating_sub(cr.start));
     if r_len == 0 || c_len == 0 {
         return;
     }
-    if r_len.checked_mul(c_len).is_some_and(|area| area <= MAX_EXPANDED_SPAN_AREA) {
-        for r in rr.start..r_end {
-            for c in cr.start..c_end {
-                by_coord.entry((r as u32, c as u32)).or_insert(idx);
+    if let Some(area) = r_len.checked_mul(c_len).filter(|&a| a <= MAX_EXPANDED_SPAN_AREA) {
+        if by_coord.len().saturating_add(area) <= MAX_CACHED_COORDS {
+            for r in rr.start..r_end {
+                for c in cr.start..c_end {
+                    by_coord.entry((r as u32, c as u32)).or_insert(idx);
+                }
             }
+            return;
         }
-    } else {
-        wide_cells.push(idx);
+        *coords_capped = true;
     }
+    wide_cells.push(idx);
 }
 
 fn scan_table(table: NodeRef<'_>) -> TableIndex {
@@ -413,25 +396,22 @@ fn scan_table(table: NodeRef<'_>) -> TableIndex {
     let mut scan = TableScan {
         next_row_index: 0,
         row_spans: Vec::new(),
+        allow_prune: None,
         rows: Vec::new(),
         cells: Vec::new(),
         direct_cell_at: FxHashMap::default(),
         direct_cell_pos: FxHashMap::default(),
     };
-    scan_table_descendants(table, &mut scan, true);
+    scan_table_descendants(table, table, &mut scan);
     let mut max_row_node = 0usize;
     let mut row_by_index = FxHashMap::default();
     for &(r, id) in &scan.rows {
         max_row_node = max_row_node.max(r.saturating_add(1));
         row_by_index.entry(r).or_insert(id);
     }
-    let mut max_cell_row = 0usize;
-    let mut max_cell_col = 0usize;
-    let mut cell_by_id = FxHashMap::default();
-    let mut by_coord = FxHashMap::default();
-    let mut wide_cells = Vec::new();
-    let mut col_headers = Vec::new();
-    let mut row_headers = Vec::new();
+    let (mut max_cell_row, mut max_cell_col, mut coords_capped) = (0usize, 0usize, false);
+    let (mut cell_by_id, mut by_coord) = (FxHashMap::default(), FxHashMap::default());
+    let (mut wide_cells, mut col_headers, mut row_headers) = (Vec::new(), Vec::new(), Vec::new());
     for (i, cell) in scan.cells.iter().enumerate() {
         let idx = u32::try_from(i).expect("table cell count exceeds u32::MAX");
         cell_by_id.entry(cell.id).or_insert(idx);
@@ -440,30 +420,16 @@ fn scan_table(table: NodeRef<'_>) -> TableIndex {
             Role::RowHeader => row_headers.push(idx),
             _ => {}
         }
-        if let Some(rr) = &cell.row_range {
-            max_cell_row = max_cell_row.max(rr.end);
-        }
-        if let Some(cr) = &cell.col_range {
-            max_cell_col = max_cell_col.max(cr.end);
-        }
+        if let Some(rr) = &cell.row_range { max_cell_row = max_cell_row.max(rr.end); }
+        if let Some(cr) = &cell.col_range { max_cell_col = max_cell_col.max(cr.end); }
         if let (Some(rr), Some(cr)) = (&cell.row_range, &cell.col_range) {
-            index_cell_coords(idx, rr, cr, &mut by_coord, &mut wide_cells);
+            index_cell_coords(idx, rr, cr, &mut by_coord, &mut wide_cells, &mut coords_capped);
         }
     }
     TableIndex {
-        rows: scan.rows,
-        cells: scan.cells,
-        max_cell_row,
-        max_row_node,
-        max_cell_col,
-        cell_by_id,
-        row_by_index,
-        by_coord,
-        wide_cells,
-        col_headers,
-        row_headers,
-        direct_cell_at: scan.direct_cell_at,
-        direct_cell_pos: scan.direct_cell_pos,
+        rows: scan.rows, cells: scan.cells, max_cell_row, max_row_node, max_cell_col,
+        coords_capped, cell_by_id, row_by_index, by_coord, wide_cells, col_headers, row_headers,
+        direct_cell_at: scan.direct_cell_at, direct_cell_pos: scan.direct_cell_pos,
     }
 }
 
@@ -487,9 +453,9 @@ fn with_table_index<R>(table: NodeRef<'_>, f: impl FnOnce(&TableIndex) -> R) -> 
     }
     let built = scan_table(table);
     let res = cb.expect("callback unused on cache miss")(&built);
-    if built.cells.len() <= MAX_CACHED_CELLS
+    if !built.coords_capped
+        && built.cells.len() <= MAX_CACHED_CELLS
         && built.rows.len() <= MAX_CACHED_CELLS
-        && built.by_coord.len() <= MAX_CACHED_COORDS
     {
         register_rest_hook_once();
         TABLE_CACHE
@@ -1041,5 +1007,39 @@ mod tests {
             &mut spy,
         );
         assert_eq!(spy.seen, Some((Some(NodeId(11)), None)));
+    }
+
+    #[test]
+    fn non_monotonic_explicit_row_indices_keep_active_row_spans() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut table = Node::new(Role::Table);
+        table.set_children(vec![NodeId(10), NodeId(20), NodeId(30)]);
+        let mut r0 = Node::new(Role::Row);
+        r0.set_row_index(0);
+        r0.set_children(vec![NodeId(11)]);
+        let mut span = Node::new(Role::Cell);
+        span.set_row_span(2);
+        let mut r2 = Node::new(Role::Row);
+        r2.set_row_index(2);
+        r2.set_children(vec![NodeId(21)]);
+        let mut r1 = Node::new(Role::Row);
+        r1.set_row_index(1);
+        r1.set_children(vec![NodeId(31)]);
+        let tree = make_tree(vec![
+            (NodeId(0), root),
+            (NodeId(1), table),
+            (NodeId(10), r0),
+            (NodeId(11), span),
+            (NodeId(20), r2),
+            (NodeId(21), Node::new(Role::Cell)),
+            (NodeId(30), r1),
+            (NodeId(31), Node::new(Role::Cell)),
+        ]);
+        let t = tree.node_by_id(NodeId(1)).unwrap();
+        assert_eq!(table_accessible_at(t, 0, 0), Some(NodeId(11)));
+        assert_eq!(table_accessible_at(t, 1, 0), Some(NodeId(11)));
+        assert_eq!(table_accessible_at(t, 2, 0), Some(NodeId(21)));
+        assert_eq!(table_accessible_at(t, 1, 1), Some(NodeId(31)));
     }
 }
