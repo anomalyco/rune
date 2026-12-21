@@ -113,7 +113,9 @@ impl StyleCursor {
             return (style.weight, style.italic, false);
         }
         // `for_each_uncovered_range` visits visual line/cluster order, which can step backwards
-        // across bidi/RTL runs; rewind via prefix `max_end` while keeping ascending sweeps linear.
+        // across bidi/RTL runs; rewind via prefix `max_end` (`O(log S_s + scanned)`, up to
+        // `O(S_s)`). Forward queries revisit overlapping spans (`O(Q + S_s + sum |active|)` —
+        // `O(Q + S_s)` for bounded overlap, worst-case `O(Q * S_s)` if all spans overlap).
         if self.last_at.is_some_and(|prev| at < prev) {
             self.active.clear();
             self.cursor = spans.partition_point(|s| s.max_end <= at);
@@ -425,6 +427,7 @@ fn collect_matching_urls_inner(
             let script_stack = script_key.map(|idx| query.script_families.stack_at(idx));
             let seg = &text[a..b];
 
+            let mut claimed = false;
             for i in 0..state.rules.len() {
                 let url_idx = state.rules[i].url_idx;
                 if state.urls[url_idx].status != FetchStatus::Idle {
@@ -456,14 +459,14 @@ fn collect_matching_urls_inner(
                 };
                 if matched && let Some(url) = state.mark_loading(url_idx) {
                     urls.push(url);
-                    idle = state.idle_summary(ascii);
-                    if !idle.family {
-                        break;
-                    }
+                    claimed = true;
                 }
             }
-            if !idle.family {
-                break;
+            if claimed {
+                idle = state.idle_summary(ascii);
+                if !idle.family {
+                    break;
+                }
             }
         }
     }

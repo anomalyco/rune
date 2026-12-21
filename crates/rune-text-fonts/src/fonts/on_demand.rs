@@ -596,7 +596,7 @@ impl FontState {
         }
         if self.isolated
             || !has_idle()
-            || (text.is_ascii() && !HAS_IDLE_ASCII.load(Ordering::Acquire))
+            || (!HAS_IDLE_ASCII.load(Ordering::Acquire) && text.is_ascii())
         {
             return;
         }
