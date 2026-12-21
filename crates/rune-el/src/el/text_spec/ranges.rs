@@ -246,6 +246,7 @@ impl TextSpec {
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_concealed = false;
         }
+        if let Some(mut src) = self.take_source() && self.redacted { wipe_string(&mut src.text); }
         self.clear_shape();
     }
 
@@ -733,8 +734,10 @@ impl TextSpec {
         if !self.has_display_projection() {
             return;
         }
+        let collapse_hb = self.collapses_hard_breaks();
         let (concealed, replacements, prev_uncopied, prev_a11y) = if let Some(cold) = self.cold.get_mut_if_some() {
-            let may_conceal = !cold.concealed.is_empty()
+            let may_conceal = collapse_hb
+                || !cold.concealed.is_empty()
                 || cold.replacements.iter().any(|(_, _, rep)| rep.is_empty());
             let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() {
                 cold.uncopied.clone()
@@ -755,12 +758,13 @@ impl TextSpec {
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
-        let (shown, source) = crate::text::CaseSource::project(
+        let (shown, source) = crate::text::CaseSource::project_with(
             std::mem::take(&mut self.content).into_string(),
             self.case(),
             &self.cold.case_ranges,
             &concealed,
             &replacements,
+            collapse_hb,
         );
         self.remap_byte_ranges(
             |start, end| (source.shown(start, false), source.shown(end, true)),

@@ -526,3 +526,275 @@ fn gpu_truncate_fade_and_live_text_match_unclipped_reference_vertically() {
         }
     }
 }
+
+#[test]
+fn single_line_truncation_collapses_all_hard_breaks_to_one_line() {
+    use crate::text::TextLayout;
+    use crate::{Color, MiddleTruncate, col};
+
+    #[derive(Clone, Copy)]
+    enum Mode { End, Middle, MiddleWith, Head, Fade, FadeWidth }
+
+    let st = TextStyle::new(14.0, 400.0).lh(20.0);
+    let modes = [
+        Mode::End,
+        Mode::Middle,
+        Mode::MiddleWith,
+        Mode::Head,
+        Mode::Fade,
+        Mode::FadeWidth,
+    ];
+    let samples = [
+        "First line\n\nSecond line that is longer than the tab\n\nThird line",
+        "alpha\nbeta",
+        "alpha\r\nbeta",
+        "alpha\rbeta",
+        "alpha\x0Bbeta",
+        "alpha\x0Cbeta",
+        "alpha\u{0085}beta",
+        "alpha\u{2028}beta",
+        "alpha\u{2029}beta",
+        "\nHello\r\n",
+        "\r\n\n",
+    ];
+    for sample in samples {
+        for mode in modes {
+            let mut rt = Runtime::new(
+                (sample, mode, st),
+                |(s, m, st), _| {
+                    let t = text(*s).key("t").font(*st).color(Color::WHITE).w(180.0);
+                    let t = match m {
+                        Mode::End => t.truncate(),
+                        Mode::Middle => t.truncate_middle(),
+                        Mode::MiddleWith => t.truncate_middle_with(MiddleTruncate::tail(4)),
+                        Mode::Head => t.truncate_head(),
+                        Mode::Fade => t.truncate_fade(),
+                        Mode::FadeWidth => t.truncate_fade_width(2.0),
+                    };
+                    col().size(300.0, 120.0).child(t)
+                },
+                (300.0, 120.0),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+            let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
+            let n = &rt.tree.nodes[idx];
+            if sample == "\r\n\n" {
+                assert_eq!(n.text().unwrap().content_str(), "");
+                if let Some(laid) = n.text_layout().and_then(TextLayout::single) {
+                    assert!(laid.len() <= 1, "all-break laid out {} lines", laid.len());
+                }
+            } else {
+                let laid = n.text_layout().and_then(TextLayout::single).unwrap();
+                assert_eq!(laid.len(), 1, "sample={sample:?} laid out {} lines", laid.len());
+                if sample == "\nHello\r\n" {
+                    assert_eq!(n.text().unwrap().content_str(), "Hello");
+                }
+            }
+            let r = rt.core().node_target(idx);
+            assert!(r[3] - r[1] <= 20.5, "sample={sample:?} height {} exceeded single line", r[3] - r[1]);
+        }
+    }
+}
+
+#[test]
+fn truncate_without_hard_breaks_keeps_zero_text_cold() {
+    use crate::col;
+
+    let st = TextStyle::new(13.0, 400.0).lh(18.0);
+    for sample in ["plain label", "non\u{00A0}breaking", "already…elided", "\u{2066}iso\u{2069}"] {
+        let mut rt = Runtime::new(
+            (sample, st),
+            |(s, st), _| {
+                col()
+                    .size(260.0, 80.0)
+                    .child(text(*s).key("t").font(*st).w(120.0).truncate())
+                    .child(text(*s).key("f").font(*st).w(120.0).truncate_fade())
+            },
+            (260.0, 80.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        for key in ["t", "f"] {
+            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            assert!(
+                n.text().unwrap().cold.get().is_none(),
+                "{key} unexpectedly allocated TextCold for {sample:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn truncate_hard_break_ordering_with_wrap_nowrap_max_lines_and_case() {
+    use crate::text::TextLayout;
+    use crate::{TextCase, col};
+
+    let st = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mut rt = Runtime::new(
+        st,
+        |st, _| {
+            col()
+                .size(320.0, 320.0)
+                .child(text("a\nb\nc").key("ml_then_t").font(*st).w(200.0).max_lines(2).truncate())
+                .child(text("a\nb\nc").key("t_then_ml").font(*st).w(200.0).truncate().max_lines(2))
+                .child(text("a\nb\nc").key("t_then_wrap").font(*st).w(200.0).truncate().wrap())
+                .child(text("a\nb\nc").key("nowrap").font(*st).w(200.0).nowrap())
+                .child(text("alpha\n\nbeta").key("c_then_t").font(*st).w(240.0).text_case(TextCase::Uppercase).truncate())
+                .child(text("alpha\n\nbeta").key("t_then_c").font(*st).w(240.0).truncate().text_case(TextCase::Uppercase))
+        },
+        (320.0, 320.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let node = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    let lines = |k: &str| node(k).text_layout().and_then(TextLayout::single).unwrap().len();
+
+    assert_eq!(lines("ml_then_t"), 1);
+    assert_eq!(node("ml_then_t").text().unwrap().content_str(), "a b c");
+    assert_eq!(lines("t_then_ml"), 2);
+    assert_eq!(lines("t_then_wrap"), 3);
+    assert_eq!(lines("nowrap"), 3);
+    for key in ["c_then_t", "t_then_c"] {
+        assert_eq!(lines(key), 1);
+        let spec = node(key).text().unwrap();
+        assert_eq!(spec.content_str(), "ALPHA BETA");
+        assert_eq!(spec.source_text(), "alpha\n\nbeta");
+    }
+}
+
+#[test]
+fn truncate_hard_breaks_preserve_copy_a11y_rich_and_memo_isolate() {
+    use crate::el::PillStyle;
+    use crate::memo::Built;
+    use crate::text::TextLayout;
+    use crate::{Direction, Key, KeyEvent, Link, Mods, Span, col, rich};
+
+    const BODY: &str = "First line\n\nSecond line\nThird";
+    let st = TextStyle::new(14.0, 400.0).lh(20.0);
+    let (memo_built, _) = Built::new(text("\na\r\nb\n").font(st).isolate(1..2, Direction::Ltr), 2.0, false, None);
+    assert!(memo_built.root.text.as_ref().unwrap().flags.has_sealed_isolates());
+
+    let mut rt = Runtime::new(
+        (st, memo_built.clone()),
+        |(st, mb), _| {
+            col()
+                .size(320.0, 200.0)
+                .child(text(BODY).key("trunc").font(*st).w(180.0).selectable(true).truncate())
+                .child(text(BODY).key("fade").font(*st).w(180.0).selectable(true).truncate_fade())
+                .child(
+                    rich("ab\r\ncd ef", vec![Span::new(4, 6).bold()])
+                        .key("rich")
+                        .font(*st)
+                        .w(260.0)
+                        .link(Link::new(4..6, "x"))
+                        .pill(7..9, PillStyle::new())
+                        .truncate(),
+                )
+                .child(mb.placeholder(None).key("memo").w(240.0).truncate())
+        },
+        (320.0, 200.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let elems = rt.elements();
+    for key in ["trunc", "fade"] {
+        let got = elems.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().text.as_deref();
+        assert_eq!(got, Some(BODY), "a11y text mismatch for {key}");
+    }
+    let memo_el = elems.iter().find(|e| e.key.as_deref() == Some("memo")).unwrap();
+    assert_eq!(memo_el.text.as_deref(), Some("\n\u{2066}a\u{2069}\r\nb\n"));
+
+    for fade_mode in [false, true] {
+        let mut srt = Runtime::new(
+            (st, fade_mode),
+            |(st, f), _| {
+                let t = text(BODY).key("s").font(*st).w(180.0).selectable(true);
+                col().size(240.0, 60.0).child(if *f { t.truncate_fade() } else { t.truncate() })
+            },
+            (240.0, 60.0),
+            Env::new(true, 2.0),
+        );
+        srt.frame(0.0);
+        let idx = srt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("s")).unwrap();
+        let r = srt.core().node_target(idx);
+        let (x, y) = (r[0] + 10.0, (r[1] + r[3]) / 2.0);
+        srt.pointer_move(x, y);
+        srt.pointer_down(x, y);
+        srt.pointer_up(x, y);
+        srt.frame(0.1);
+        srt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+        srt.frame(0.2);
+        assert_eq!(srt.selected_text().as_deref(), Some(BODY), "select-all mismatch for fade={fade_mode}");
+    }
+
+    let rich_n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap();
+    assert_eq!(rich_n.text_layout().and_then(TextLayout::single).unwrap().len(), 1);
+    let rspec = rich_n.text().unwrap();
+    let link = &rspec.cold.links[0];
+    assert_eq!(&rspec.content_str()[link.start as usize..link.end as usize], "cd");
+    let bold = rspec.spans.iter().find(|s| s.weight == Some(600.0)).unwrap();
+    assert_eq!(&rspec.content_str()[bold.start as usize..bold.end as usize], "cd");
+    let pill = &rspec.cold.pills[0];
+    assert_eq!(&rspec.content_str()[pill.start as usize..pill.end as usize], "ef");
+
+    let memo_n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo")).unwrap();
+    assert_eq!(memo_n.text_layout().and_then(TextLayout::single).unwrap().len(), 1);
+    let mspec = memo_n.text().unwrap();
+    assert_eq!(mspec.content_str(), "\u{2066}a\u{2069} b");
+    assert!(mspec.cold.source.as_ref().unwrap().has_concealed());
+    assert_eq!(mspec.cold.source_uncopied, vec![(1, 4), (5, 8)]);
+    let memo_copied = mspec
+        .extract_slice(
+            0,
+            mspec.content.len() as u32,
+            crate::el::Extract { authored: true, drop_uncopied: true, labels: false, a11y_ranges: false },
+        )
+        .unwrap();
+    assert_eq!(memo_copied, "\na\r\nb\n", "copying memo-isolated truncate must drop isolate marks and keep breaks");
+    assert!(memo_built.root.text.as_ref().unwrap().flags.has_sealed_isolates());
+}
+
+#[test]
+fn live_text_truncate_transitions_between_multiline_and_single_line() {
+    use crate::text::TextLayout;
+    use crate::{LiveText, col};
+
+    let st = TextStyle::new(14.0, 400.0).lh(20.0);
+    let live = LiveText::new("one\n\ntwo");
+    let mut rt = Runtime::new(
+        (st, live.clone()),
+        |(st, lt), _| {
+            col()
+                .size(300.0, 120.0)
+                .child(text("").key("trunc").font(*st).w(220.0).truncate().live_text(lt))
+                .child(text("").key("fade").font(*st).w(220.0).truncate_fade().live_text(lt))
+                .child(text("").key("reflow").font(*st).w(220.0).truncate_fade().live_text_reflow(lt))
+        },
+        (300.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    let check = |rt: &Runtime<_>, shown: &str, authored: &str, expect_source: bool| {
+        for key in ["trunc", "fade", "reflow"] {
+            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let spec = n.text().unwrap();
+            assert_eq!(spec.content_str(), shown, "{key} shown");
+            assert_eq!(spec.source_text(), authored, "{key} authored");
+            assert_eq!(spec.cold.source.is_some(), expect_source, "{key} source presence");
+            let laid = n.text_layout().and_then(TextLayout::single).unwrap();
+            assert_eq!(laid.len(), 1, "{key} laid out {} lines", laid.len());
+        }
+    };
+
+    rt.frame(0.0);
+    check(&rt, "one two", "one\n\ntwo", true);
+
+    assert!(live.set("single"));
+    rt.frame(1.0 / 60.0);
+    check(&rt, "single", "single", false);
+
+    assert!(live.set("\nback\r\nagain\n"));
+    rt.frame(2.0 / 60.0);
+    check(&rt, "back again", "\nback\r\nagain\n", true);
+}

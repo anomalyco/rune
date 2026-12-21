@@ -118,9 +118,6 @@ impl El {
             let redacted = t.redacted;
             if redacted {
                 t.replace_content(content);
-                if let Some(mut src) = t.take_source() {
-                    text_spec::wipe_string(&mut src.text);
-                }
             } else {
                 t.content = content;
                 t.flags.set_sealed_isolates(false);

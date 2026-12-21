@@ -4,7 +4,7 @@
 
 mod project;
 
-use project::{ProjectionOut, char_cased_len, merge_active_transforms, push_cased_gap};
+use project::{ProjectionOut, char_cased_len, fold_hard_line_breaks, merge_active_transforms, push_cased_gap};
 
 /// How `El::text_case` and `El::text_case_range` draw a text's letters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,7 +70,52 @@ impl Source {
         concealed: &[(u32, u32)],
         replacements: &[(u32, u32, String)],
     ) -> (String, Source) {
-        if case_ranges.is_empty()
+        Self::project_with(text, default_case, case_ranges, concealed, replacements, false)
+    }
+
+    /// Whether `c` is a Unicode mandatory line break scalar.
+    #[inline]
+    pub const fn is_hard_line_break(c: char) -> bool {
+        matches!(c, '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+    }
+
+    /// Whether `s` contains any Unicode mandatory line break scalar, using a two-stage byte scan.
+    #[inline]
+    pub fn contains_hard_line_break(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let Some(mut i) = bytes.iter().position(|&b| matches!(b, b'\n'..=b'\r' | 0xC2 | 0xE2)) else {
+            return false;
+        };
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n'..=b'\r' => return true,
+                0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => return true,
+                0xE2 if i + 2 < bytes.len()
+                    && bytes[i + 1] == 0x80
+                    && matches!(bytes[i + 2], 0xA8 | 0xA9) =>
+                {
+                    return true;
+                }
+                _ => i += 1,
+            }
+        }
+        false
+    }
+
+    /// Like [`Self::project`], also collapsing maximal hard line break runs in untransformed gaps
+    /// when `collapse_hard_breaks` is `true` (`" "` between visible content; `""` at leading or
+    /// trailing edges and in all-break strings).
+    pub fn project_with(
+        text: String,
+        default_case: Option<TextCase>,
+        case_ranges: &[(u32, u32, TextCase)],
+        concealed: &[(u32, u32)],
+        replacements: &[(u32, u32, String)],
+        collapse_hard_breaks: bool,
+    ) -> (String, Source) {
+        let fold_breaks = collapse_hard_breaks && Self::contains_hard_line_break(&text);
+        if !fold_breaks
+            && case_ranges.is_empty()
             && concealed.is_empty()
             && replacements.is_empty()
             && let Some(case) = default_case
@@ -78,7 +123,10 @@ impl Source {
             return Self::new(case, text);
         }
         let len = text.len();
-        let active = merge_active_transforms(&text, concealed, replacements);
+        let mut active = merge_active_transforms(&text, concealed, replacements);
+        if fold_breaks {
+            active = fold_hard_line_breaks(&text, active);
+        }
         let has_concealed = active.iter().any(|(_, _, rep)| rep.is_empty());
         let valid_cases: Vec<(usize, usize, TextCase)> = case_ranges
             .iter()

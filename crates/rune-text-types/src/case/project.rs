@@ -239,3 +239,93 @@ pub(super) fn merge_active_transforms<'a>(
     }
     out
 }
+
+/// Folds maximal hard line break runs in untransformed gaps of `text` into `active` (after user
+/// `concealed` and `replacements`, which retain precedence).
+///
+/// Leading, trailing, and all-invisible runs collapse to `""` and merge with touching zero-width
+/// spans via `push_merged_active` so no three `bounds` entries share a shown byte. Each maximal
+/// invisible run strictly between two visible pieces emits at most one `" "` (on its first
+/// hard-break run), collapsing any remaining breaks in that run to `""` so `conceal` or empty
+/// replacements never split one break into multiple spaces.
+pub(super) fn fold_hard_line_breaks<'a>(
+    text: &str,
+    active: Vec<(usize, usize, &'a str)>,
+) -> Vec<(usize, usize, &'a str)> {
+    let mut pending: Vec<(usize, usize, bool)> = Vec::new();
+    let mut out: Vec<(usize, usize, &'a str)> = Vec::with_capacity(active.len() + 2);
+    let mut seen_visible = false;
+
+    let flush = |pending: &mut Vec<(usize, usize, bool)>,
+                 out: &mut Vec<(usize, usize, &'a str)>,
+                 has_before: bool,
+                 has_after: bool| {
+        let mut spaced = false;
+        for (a, b, is_break) in pending.drain(..) {
+            let rep = if is_break && has_before && has_after && !spaced {
+                spaced = true;
+                " "
+            } else {
+                ""
+            };
+            push_merged_active(out, a, b, rep);
+        }
+    };
+
+    let scan_gap = |gs: usize,
+                    ge: usize,
+                    pending: &mut Vec<(usize, usize, bool)>,
+                    out: &mut Vec<(usize, usize, &'a str)>,
+                    seen_visible: &mut bool| {
+        let slice = &text[gs..ge];
+        if !super::Source::contains_hard_line_break(slice) {
+            if !pending.is_empty() {
+                flush(pending, out, *seen_visible, true);
+            }
+            *seen_visible = true;
+            return;
+        }
+        let mut break_start: Option<usize> = None;
+        for (rel, c) in slice.char_indices() {
+            let at = gs + rel;
+            if super::Source::is_hard_line_break(c) {
+                break_start.get_or_insert(at);
+            } else {
+                if let Some(bs) = break_start.take() {
+                    pending.push((bs, at, true));
+                }
+                if !pending.is_empty() {
+                    flush(pending, out, *seen_visible, true);
+                }
+                *seen_visible = true;
+            }
+        }
+        if let Some(bs) = break_start {
+            pending.push((bs, ge, true));
+        }
+    };
+
+    let mut cursor = 0usize;
+    for (a, b, rep) in active {
+        if cursor < a {
+            scan_gap(cursor, a, &mut pending, &mut out, &mut seen_visible);
+        }
+        if rep.is_empty() {
+            pending.push((a, b, false));
+        } else {
+            if !pending.is_empty() {
+                flush(&mut pending, &mut out, seen_visible, true);
+            }
+            seen_visible = true;
+            out.push((a, b, rep));
+        }
+        cursor = b;
+    }
+    if cursor < text.len() {
+        scan_gap(cursor, text.len(), &mut pending, &mut out, &mut seen_visible);
+    }
+    if !pending.is_empty() {
+        flush(&mut pending, &mut out, seen_visible, false);
+    }
+    out
+}
