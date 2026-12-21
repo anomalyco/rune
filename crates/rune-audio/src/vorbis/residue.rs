@@ -26,6 +26,7 @@ pub struct Residue {
     partition_size: usize,
     classifications: usize,
     classbook: u8,
+    pass_mask: u8,
     books: Vec<[Option<u8>; 8]>,
 }
 
@@ -68,6 +69,7 @@ impl Residue {
         }
 
         let mut cascades = [0u8; 64];
+        let mut pass_mask = 0u8;
         for slot in &mut cascades[..classifications] {
             let low = reader.read_bits(3)?;
             let high = if reader.read_bit()? {
@@ -75,7 +77,9 @@ impl Residue {
             } else {
                 0
             };
-            *slot = (high * 8 + low) as u8;
+            let cascade = (high * 8 + low) as u8;
+            *slot = cascade;
+            pass_mask |= cascade;
         }
 
         let mut books = Vec::new();
@@ -104,6 +108,7 @@ impl Residue {
             partition_size,
             classifications,
             classbook,
+            pass_mask,
             books,
         })
     }
@@ -130,6 +135,30 @@ impl Residue {
         }
 
         if self.kind == ResidueKind::Format2 {
+            if ch == 1 {
+                if half_block == 0 {
+                    return Ok(());
+                }
+                // Decode single-channel Format 2 directly into the destination row after clearing
+                // it, preserving overwrite semantics without allocating `scratch.interleaved`.
+                let row = submap_channels[0]
+                    .checked_mul(stride)
+                    .and_then(|start| start.checked_add(half_block).map(|end| start..end))
+                    .and_then(|range| spectrum.get_mut(range))
+                    .ok_or(VorbisError::InvalidPacket)?;
+                row.fill(0.0);
+                return self.decode_planar(
+                    reader,
+                    codebooks,
+                    ResidueKind::Format1,
+                    &[0],
+                    &[false],
+                    half_block,
+                    half_block,
+                    row,
+                    &mut scratch.classifications,
+                );
+            }
             let total = half_block
                 .checked_mul(ch)
                 .ok_or(VorbisError::InvalidPacket)?;
@@ -200,6 +229,11 @@ impl Residue {
         ensure_zeroed(class_buf, needed, 0u8)?;
 
         for pass in 0..8usize {
+            // Pass 0 always runs so `classbook` codewords are consumed even when `pass_mask == 0`
+            // (Vorbis I §8.6.2).
+            if pass != 0 && (self.pass_mask & (1u8 << pass)) == 0 {
+                continue;
+            }
             let mut partition_count = 0usize;
             while partition_count < partitions_to_read {
                 if pass == 0 {

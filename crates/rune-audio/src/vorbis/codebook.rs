@@ -434,6 +434,18 @@ impl Codebook {
                 }
                 let mut idx = entry as usize;
                 let mut last = 0.0f32;
+                if stride == 1 && dst.len() >= n {
+                    for slot in &mut dst[..n] {
+                        let mult = f32::from(multiplicands[idx % lv]);
+                        idx /= lv;
+                        let val = mult * *delta + *minimum + last;
+                        if *sequence_p {
+                            last = val;
+                        }
+                        *slot += val;
+                    }
+                    return Ok(true);
+                }
                 for k in 0..n {
                     let mult = f32::from(multiplicands[idx % lv]);
                     idx /= lv;
@@ -456,6 +468,21 @@ impl Codebook {
                     .checked_mul(self.dimensions)
                     .ok_or(VorbisError::InvalidPacket)?;
                 let mut last = 0.0f32;
+                if stride == 1 && dst.len() >= n {
+                    if let Some(row) = base
+                        .checked_add(n)
+                        .and_then(|end| multiplicands.get(base..end))
+                    {
+                        for (slot, &raw) in dst[..n].iter_mut().zip(row) {
+                            let val = f32::from(raw) * *delta + *minimum + last;
+                            if *sequence_p {
+                                last = val;
+                            }
+                            *slot += val;
+                        }
+                        return Ok(true);
+                    }
+                }
                 for k in 0..n {
                     let mult = f32::from(
                         *multiplicands
