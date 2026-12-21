@@ -8,6 +8,9 @@
 
 #![allow(unsafe_code)]
 
+mod format;
+
+use self::format::PendingAudio;
 use super::audio::{self, Output, Queue};
 use super::gpu::{self, Ring};
 use super::inbox::{Decoded, Inbox, News, Pic, Pipe};
@@ -213,6 +216,9 @@ struct Decoder {
     ring: Option<Ring>,
     audio_queue: Option<Queue>,
     output: Option<Output>,
+    pending_audio: Option<PendingAudio>,
+    /// Unwrapped end time of the newest sample pushed into `audio_queue` (survives loop wrap).
+    audio_queued_end: Option<f64>,
     /// Whether the UI currently asks for sound output; tracks transitions so a failed device
     /// open isn't retried on every decode step.
     output_on: bool,
@@ -282,7 +288,7 @@ impl Decoder {
         let audio_queue = opened.sound.map(Queue::new);
         let video = StreamTrack::from_index(opened.video);
         let audio = StreamTrack::from_index(opened.audio);
-        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, pending_audio: None, audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
         d.set_output(job.sound, &job.output_device, &job.clock);
         Ok(d)
     }
@@ -313,40 +319,6 @@ impl Decoder {
                 Err(e) => eprintln!("rune: no sound for the clip: {e}"),
             }
         }
-    }
-
-    /// Re-queries decoded audio format on MF media-type change; returns `false` if audio was dropped.
-    fn refresh_audio_format(
-        &mut self,
-        pipe: &Pipe,
-        job: &Job,
-        stream: u32,
-        flags: i32,
-        audio_end: &mut Option<f64>,
-    ) -> Result<bool, String> {
-        let next = match mf::refresh_sound(&self.reader, stream, flags) {
-            Ok(Some(next)) if self.facts.sound != Some(next) => next,
-            Ok(_) => return Ok(true),
-            Err(e) if job.kind == Kind::Audio => return Err(e),
-            Err(e) => {
-                if logging() { log!("audio format change failed ({e}); continuing silently"); }
-                mf::deselect_stream(&mut self.reader, stream);
-                self.output = None;
-                self.audio_queue = None;
-                self.facts.sound = None;
-                self.audio = StreamTrack::Absent;
-                *audio_end = None;
-                return Ok(false);
-            }
-        };
-        if logging() { log!("audio format changed {:?} -> {:?}", self.facts.sound, next); }
-        self.output = None;
-        self.facts.sound = Some(next);
-        self.audio_queue = Some(Queue::new(next));
-        *audio_end = None;
-        let (want, want_device) = { let s = pipe.lock(); (s.sound, s.output_device.clone()) };
-        self.set_output(want, &want_device, &job.clock);
-        Ok(true)
     }
 
     fn decode(&mut self, pipe: &Pipe, job: &Job) -> Result<(), String> {
@@ -391,6 +363,7 @@ impl Decoder {
                             audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
                             mf::seek(&mut self.reader, ask.to)?;
                             self.reopen_streams();
+                            self.flush_pending_audio_for_seek(pipe, &job.clock, &mut audio_end);
                             if let Some(q) = &self.audio_queue {
                                 q.flush();
                             }
@@ -422,6 +395,13 @@ impl Decoder {
                     if let (Some(q), Some(gain)) = (&self.audio_queue, s.sound) {
                         q.set_gain(gain);
                     }
+                    if self.pending_audio.as_ref().is_some_and(|p| p.is_ready(self.output.is_some(), job.clock.get(), rune_core::time::now())) {
+                        let (want, want_device) = (s.sound, s.output_device.clone());
+                        drop(s);
+                        self.commit_pending_audio(want, &want_device, &job.clock, &mut audio_end, audio_skip.push_threshold());
+                        s = pipe.lock();
+                        continue;
+                    }
                     self.follow_layer(&mut s);
                     self.reclaim(&mut s);
                     // Rune's GPU came after the clip opened on the CPU: it opens again on the GPU,
@@ -433,7 +413,7 @@ impl Decoder {
                     if !ended && self.video.is_ended() {
                         step_eos(&mut s.eos, EosEvent::VideoEnded { generation });
                     }
-                    if !ended && clip_done(self.video, self.audio, self.output.is_some()) {
+                    if !ended && self.pending_audio.is_none() && clip_done(self.video, self.audio, self.output.is_some()) {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
@@ -465,7 +445,7 @@ impl Decoder {
                     let texture = self.ring.as_ref().is_none_or(Ring::free);
                     let (sound, sound_full, muted_due) = if self.output.is_some() {
                         let full = self.audio_queue.as_ref().is_some_and(Queue::full);
-                        (!ended && self.audio.is_open() && !full, full, None)
+                        (!ended && self.audio.is_open() && self.pending_audio.is_none() && !full, full, None)
                     } else {
                         let clock_pos = job.clock.get().map(|c| c.position(rune_core::time::now()));
                         let front = s.frames.front().map(|f| f.pts);
@@ -473,6 +453,9 @@ impl Decoder {
                         let target = muted_audio_target(clock_pos, front, self.facts.meta.frame_step(), layered, self.video.is_present());
                         if let (Some(q), Some(t)) = (&self.audio_queue, target) {
                             q.discard_before(t);
+                            if self.audio_queued_end.is_some_and(|e| e <= t) {
+                                self.audio_queued_end = None;
+                            }
                         }
                         let want = !ended && self.audio.is_open() && muted_audio_want(audio_pts, epoch, target);
                         let due = (!ended && self.audio.is_open() && !self.video.is_present())
@@ -501,7 +484,9 @@ impl Decoder {
                         (job.notify)();
                         return Ok(());
                     }
-                    let patience = if (self.video.is_open() && room && !texture) || sound_full { RING_POLL } else { PARK };
+                    let patience = if (self.video.is_open() && room && !texture) || (sound_full && self.pending_audio.is_none()) { RING_POLL } else { PARK };
+                    let swap_due = self.pending_audio.as_ref().and_then(|p| p.patience(job.clock.get(), rune_core::time::now()));
+                    let patience = swap_due.map_or(patience, |d| patience.min(d));
                     let patience = heard_end.map_or(patience, |at| patience.min(at.saturating_duration_since(rune_core::time::now()) + Duration::from_millis(1)));
                     let patience = muted_due.map_or(patience, |at| patience.min(at.saturating_duration_since(rune_core::time::now()) + Duration::from_millis(1)));
                     s = pipe.wait(s, patience);
@@ -522,12 +507,8 @@ impl Decoder {
             }
             let fmt_changed = MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
                 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
-            if !video
-                && self.audio.matches_stream(read.stream)
-                && read.flags & fmt_changed != 0
-                && !self.refresh_audio_format(pipe, job, read.stream, read.flags, &mut audio_end)?
-            {
-                read.sample = None;
+            if !video && self.audio.matches_stream(read.stream) && read.flags & fmt_changed != 0 {
+                self.refresh_audio_format(pipe, job, generation, read.stream, read.flags, epoch + read.time, &mut read.sample, &mut audio_pts, &mut audio_end)?;
             }
             if let Some(sample) = read.sample.take() {
                 if video {
@@ -589,7 +570,7 @@ impl Decoder {
                         && let Some(q) = &self.audio_queue
                         && let Some(end) = q.push(&sample, pts, audio_skip.push_threshold())
                     {
-                        audio_end = Some(audio_end.map_or(end, |prev| prev.max(end)));
+                        self.record_audio_end(end, &mut audio_end);
                     }
                 }
             }
@@ -602,6 +583,7 @@ impl Decoder {
                 self.reopen_streams();
                 (audio_pts, audio_end, last_video_pts) = (None, None, None);
                 audio_skip = AudioSkip::Before(last);
+                self.flush_pending_audio_for_seek(pipe, &job.clock, &mut audio_end);
                 if let Some(q) = &self.audio_queue {
                     q.flush();
                 }

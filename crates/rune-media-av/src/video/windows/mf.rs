@@ -460,7 +460,7 @@ unsafe fn current_sound(reader: &IMFSourceReader, index: u32) -> Result<Sound, S
         if current.GetGUID(&MF_MT_SUBTYPE).map_err(mf_message)? != MFAudioFormat_Float {
             return Err("audio stream subtype is not 32-bit float PCM".into());
         }
-        let bits = current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(32);
+        let bits = current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).map_err(mf_message)?;
         if bits != 32 {
             return Err(format!("audio stream uses {bits}-bit samples instead of 32-bit float PCM"));
         }

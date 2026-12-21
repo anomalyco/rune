@@ -689,4 +689,56 @@ fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
     }
 }
 
+#[test]
+fn midstream_format_change_drains_queued_pcm_before_swap_and_packet_zero_swaps_immediately() {
+    use super::format::{FormatSwap, PendingAudio, plan_format_swap};
+    use crate::video::playout::{Feed, Playout};
+
+    let t0 = rune_core::time::now();
+    let clock = Anchor { at: t0, pos: 5.0, rate: 1.0 };
+    let fmt_b = Sound { channels: 1, rate: 16_000 };
+
+    // Packet 0 (no queued PCM), muted playback, and already-drained queues swap immediately.
+    assert_eq!(plan_format_swap(true, None, None, t0), FormatSwap::Immediate);
+    assert_eq!(plan_format_swap(true, None, Some(clock), t0), FormatSwap::Immediate);
+    assert_eq!(plan_format_swap(false, Some(5.8), Some(clock), t0), FormatSwap::Immediate);
+    assert_eq!(plan_format_swap(true, Some(5.8), Some(clock), t0 + Duration::from_millis(800)), FormatSwap::Immediate);
+
+    // Midstream format change with 0.8 s of unheard format-A PCM stages instead of dropping it.
+    let mut feed_a = Feed::new();
+    let mut playout_a = Playout::new(2, 1_000.0);
+    let end_a = feed_a.push_pcm(5.0, vec![0.5; 1_600], 2, 1_000.0, 0.0).expect("queued A");
+    assert!((end_a - 5.8).abs() < 1e-12);
+    assert_eq!(plan_format_swap(true, Some(end_a), Some(clock), t0), FormatSwap::Stage { drain_until: end_a });
+    // Paused / pre-roll with unheard PCM also stages so buffered audio is not discarded before play.
+    assert_eq!(plan_format_swap(true, Some(end_a), None, t0), FormatSwap::Stage { drain_until: end_a });
+
+    let staged_b = vec![0.25f32; 1_024];
+    let pending = PendingAudio { next: fmt_b, drain_until: end_a, sample: Some((5.8, staged_b.clone())) };
+
+    // Still playing format A before 5.8 s: not ready, and wake_at targets 5.8 s.
+    assert!(!pending.is_ready(true, Some(clock), t0 + Duration::from_millis(400)));
+    assert_eq!(pending.wake_at(Some(clock)), Some(t0 + Duration::from_millis(800)));
+    // Paused or stalled clock (rate 0) stays staged with no wake_at (avoids busy-spin).
+    let stalled = Anchor { at: t0, pos: 5.0, rate: 0.0 };
+    assert!(!pending.is_ready(true, None, t0));
+    assert_eq!(pending.wake_at(None), None);
+    assert!(!pending.is_ready(true, Some(stalled), t0));
+    assert_eq!(pending.wake_at(Some(stalled)), None);
+
+    // Unheard format-A PCM plays all the way through 5.8 s untouched while the swap is staged.
+    let mut out_a = vec![0.0; 1_600];
+    feed_a.fill(&mut playout_a, &mut out_a, 2, 1_000.0, 5.0, 5.0);
+    assert!(out_a[64..].iter().all(|&s| (s - 0.5).abs() < 1e-5), "format-A tail was truncated");
+
+    // Once the clock reaches 5.8 s, swap commits and transfers the staged format-B sample.
+    assert!(pending.is_ready(true, Some(clock), t0 + Duration::from_millis(800)));
+    assert!(pending.is_ready(false, Some(clock), t0)); // muting releases the stage immediately
+    let mut feed_b = Feed::new();
+    let (pts_b, samples_b) = pending.sample.expect("staged sample retained");
+    let end_b = feed_b.push_pcm(pts_b, samples_b, usize::from(pending.next.channels), f64::from(pending.next.rate), 0.0).expect("queued B");
+    assert!((end_b - (5.8 + 0.064)).abs() < 1e-12);
+    assert_eq!(feed_b.chunks[0].samples, staged_b);
+}
+
 
