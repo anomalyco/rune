@@ -557,6 +557,10 @@ impl MipmapGenerator {
         chain: Option<&mut MipmapChain>,
     ) -> Result<(), MipmapError> {
         let native_metal = is_native_metal_device(&self.device, encoder, texture)?;
+        if !texture_is_valid(texture) {
+            if let Some(chain) = chain { chain.clear(); }
+            return Err(MipmapError::InvalidTexture);
+        }
         let strategy = select_strategy(
             native_metal,
             texture.format(),
@@ -585,10 +589,7 @@ impl MipmapGenerator {
                 }
             }
             Strategy::RenderPass => {
-                if !texture_is_valid(texture) {
-                    return Err(MipmapError::InvalidTexture);
-                }
-                let (format, layers, mips) = (texture.format(), texture.depth_or_array_layers(), texture.mip_level_count());
+                let (layers, mips) = (texture.depth_or_array_layers(), texture.mip_level_count());
                 if layers == 0 {
                     if let Some(chain) = chain { chain.clear(); }
                     return Ok(());
@@ -599,36 +600,46 @@ impl MipmapGenerator {
                     (Some(_), _) => Some(reserve_chain_storage(layers, mips)?),
                     (None, _) => None,
                 };
-                let cache = self.cache.get_or_insert_with(|| DownsampleCache::new(&self.device));
-                cache.ensure_pipeline(&self.device, format);
-                let cache: &DownsampleCache = cache;
-                let Some((_, pipeline)) = cache.pipelines.iter().find(|(f, _)| *f == format) else {
-                    return Err(MipmapError::UnsupportedFormat(format));
-                };
-                if let Some(chain) = chain {
-                    if let Some(storage) = cached_storage {
-                        // Drop stale handles first so peak live views/bind groups do not double.
-                        chain.clear();
-                        let key = MipmapChainKey::for_texture(self.device.key(), cache.id, texture);
-                        chain.entry = Some(Box::new(build_chain(&self.device, cache, texture, key, storage)?));
-                    }
-                    if let Some(entry) = chain.entry.as_deref() {
-                        encode_cached_chain(encoder, pipeline, entry);
-                    }
-                    return Ok(());
+                let res = self.encode_render_pass(encoder, texture, chain, cached_storage);
+                if res.is_err() {
+                    // Drop `DownsampleCache` so a failed sampler or layout rebuilds on retry.
+                    self.cache = None;
                 }
-                for layer in 0..layers {
-                    let mut prev_view = create_mip_view(texture, layer, 0)?;
-                    for mip in 1..mips {
-                        let dst_view = create_mip_view(texture, layer, mip)?;
-                        let bind_group = create_downsample_bind_group(&self.device, cache, &prev_view)?;
-                        encode_downsample_pass(encoder, pipeline, &bind_group, &dst_view);
-                        prev_view = dst_view;
-                    }
-                }
-                Ok(())
+                res
             }
         }
+    }
+
+    fn encode_render_pass(&mut self, encoder: &mut CommandEncoder, texture: &Texture, chain: Option<&mut MipmapChain>, cached_storage: Option<ChainStorage>) -> Result<(), MipmapError> {
+        let format = texture.format();
+        let cache = self.cache.get_or_insert_with(|| DownsampleCache::new(&self.device));
+        cache.ensure_pipeline(&self.device, format);
+        let cache: &DownsampleCache = cache;
+        let Some((_, pipeline)) = cache.pipelines.iter().find(|(f, _)| *f == format) else {
+            return Err(MipmapError::UnsupportedFormat(format));
+        };
+        if let Some(chain) = chain {
+            if let Some(storage) = cached_storage {
+                // Drop stale handles first so peak live views/bind groups do not double.
+                chain.clear();
+                let key = MipmapChainKey::for_texture(self.device.key(), cache.id, texture);
+                chain.entry = Some(Box::new(build_chain(&self.device, cache, texture, key, storage)?));
+            }
+            if let Some(entry) = chain.entry.as_deref() {
+                encode_cached_chain(encoder, pipeline, entry);
+            }
+            return Ok(());
+        }
+        for layer in 0..texture.depth_or_array_layers() {
+            let mut prev_view = create_mip_view(texture, layer, 0)?;
+            for mip in 1..texture.mip_level_count() {
+                let dst_view = create_mip_view(texture, layer, mip)?;
+                let bind_group = create_downsample_bind_group(&self.device, cache, &prev_view)?;
+                encode_downsample_pass(encoder, pipeline, &bind_group, &dst_view);
+                prev_view = dst_view;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -922,25 +933,40 @@ mod chain_tests {
         assert!(fresh.cache.is_none() && chain.is_empty());
         assert_eq!(fresh.generate(&mut enc, &inv_tex), Err(MipmapError::InvalidTexture));
 
-        // Populate chain, fail on invalid texture (clears chain), then recover on retry.
+        // Invalid single-mip textures also fail with `InvalidTexture` instead of returning `Ok(())`.
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let inv_single = device.create_texture(&TextureDescriptor {
+            label: Some("mipmap invalid single"),
+            size: Extent3d { width: 0, height: 0, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm, usage: RENDER_DOWNSAMPLE_USAGES, view_formats: &[],
+        });
+        assert!(rune_core::task::block_on(scope.pop()).is_some());
+        assert_eq!(fresh.generate(&mut enc, &inv_single), Err(MipmapError::InvalidTexture));
+
+        // Populate chain, fail on invalid multi-mip & single-mip textures (clears chain), then recover.
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
         assert!(!chain.is_empty());
         assert_eq!(fresh.generate_cached(&mut enc, &inv_tex, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(chain.is_empty());
+        assert!(chain.is_empty() && fresh.cache.is_some());
+        assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
+        assert_eq!(fresh.generate_cached(&mut enc, &inv_single, &mut chain), Err(MipmapError::InvalidTexture));
+        assert!(chain.is_empty() && fresh.cache.is_some());
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
         assert!(!chain.is_empty());
 
-        // Simulate mid-build bind-group allocation failure: chain clears and retries cleanly.
-        let orig_sampler = {
+        // Simulate mid-build bind-group failure via an invalid sampler: both `chain` and
+        // `DownsampleCache` clear so the next retry recovers without manual repair.
+        let bad_cache_id = super::NEXT_DOWNSAMPLE_CACHE_ID.fetch_add(1, super::Ordering::Relaxed);
+        {
             let cache = fresh.cache.as_mut().expect("cache");
-            cache.id = super::NEXT_DOWNSAMPLE_CACHE_ID.fetch_add(1, super::Ordering::Relaxed);
-            std::mem::replace(&mut cache.sampler, inv_sampler)
-        };
+            cache.id = bad_cache_id;
+            cache.sampler = inv_sampler;
+        }
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(chain.is_empty());
-        fresh.cache.as_mut().expect("cache").sampler = orig_sampler;
+        assert!(chain.is_empty() && fresh.cache.is_none());
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
-        assert!(!chain.is_empty());
+        assert!(!chain.is_empty() && fresh.cache.as_ref().is_some_and(|c| c.id != bad_cache_id));
 
         // Poisoned view or bind group inside an existing entry is rejected and rebuilt.
         let cache_id = fresh.cache.as_ref().expect("cache").id;
