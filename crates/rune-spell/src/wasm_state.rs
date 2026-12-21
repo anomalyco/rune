@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_core::fx::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Default URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`.
 pub(crate) const DEFAULT_WEB_SPELL_URL: &str = "spell.wasm";
@@ -642,10 +642,10 @@ pub(crate) fn encode_add_word_payload(dict_ids: &[i32], word: &str) -> Option<Ve
 pub(crate) struct WorkerCache {
     pub(crate) dict_epoch: u64,
     /// `true` = accepted (correct), `false` = misspelled.
-    pub(crate) words: FxHashMap<Box<str>, bool>,
-    pub(crate) in_flight_words: FxHashSet<Box<str>>,
-    pub(crate) suggests: FxHashMap<Box<str>, Vec<String>>,
-    pub(crate) in_flight_suggests: FxHashSet<Box<str>>,
+    pub(crate) words: HashMap<Box<str>, bool>,
+    pub(crate) in_flight_words: HashSet<Box<str>>,
+    pub(crate) suggests: HashMap<Box<str>, Vec<String>>,
+    pub(crate) in_flight_suggests: HashSet<Box<str>>,
     /// True when a large document hit `MAX_IN_FLIGHT_WORDS` and still has deferred uncached words.
     pub(crate) has_deferred_words: bool,
     retries: u8,

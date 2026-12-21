@@ -4,8 +4,7 @@
 //! for cross-platform headless tests.
 
 use std::cell::RefCell;
-
-use rune_core::fx::FxHashSet;
+use std::collections::HashSet;
 
 /// System-wide automatic text-substitution preferences reported by the OS (macOS
 /// `NSSpellChecker`; all `false` on platforms without system-wide toggles).
@@ -98,8 +97,8 @@ pub(crate) fn merge_replacement_pairs(
     defaults: Vec<(String, String, bool)>,
     checker: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
-    let mut disabled = FxHashSet::default();
-    let mut seen = FxHashSet::default();
+    let mut disabled = HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (replace, with, on) in defaults {
         if replace.is_empty() {

@@ -224,3 +224,46 @@ fn stamped_spell_url_applies_only_while_unloaded_and_explicit_set_url_always_win
         })
     );
 }
+
+#[test]
+fn worker_cache_uses_random_state_and_preserves_prefetch_dedup() {
+    use std::collections::hash_map::RandomState;
+
+    fn assert_map<K, V>(_: &std::collections::HashMap<K, V, RandomState>) {}
+    fn assert_set<K>(_: &std::collections::HashSet<K, RandomState>) {}
+
+    let mut cache = WorkerCache::default();
+    assert_map(&cache.words);
+    assert_set(&cache.in_flight_words);
+    assert_map(&cache.suggests);
+    assert_set(&cache.in_flight_suggests);
+
+    assert!(cache.in_flight_words.insert(Box::<str>::from("teh")));
+    assert!(cache.in_flight_words.insert(Box::<str>::from("recieve")));
+    assert!(cache.in_flight_words.insert(Box::<str>::from("skipme")));
+    let batch = [
+        "teh".to_owned(),
+        "recieve".to_owned(),
+        "teh".to_owned(),
+        "skipme".to_owned(),
+    ];
+    let reply = CheckWordsReply {
+        statuses: vec![WORD_MISSPELLED, WORD_MISSPELLED, WORD_MISSPELLED, WORD_SKIPPED],
+        suggestions: Vec::new(),
+    };
+    let (needs_wake, prefetch) = cache.apply_check_reply(cache.dict_epoch, &batch, reply);
+    assert!(needs_wake);
+    assert_eq!(prefetch, vec!["teh".to_owned(), "recieve".to_owned()]);
+    assert!(cache.in_flight_words.is_empty());
+    assert!(cache.in_flight_suggests.contains("teh"));
+    assert!(cache.in_flight_suggests.contains("recieve"));
+    assert_eq!(cache.words.get("teh"), Some(&false));
+    assert_eq!(cache.words.get("recieve"), Some(&false));
+    assert!(!cache.words.contains_key("skipme"));
+
+    cache.insert_suggest_result("teh", vec!["the".to_owned()]);
+    assert!(!cache.in_flight_suggests.contains("teh"));
+    assert_eq!(cache.suggests.get("teh"), Some(&vec!["the".to_owned()]));
+    cache.invalidate();
+    assert!(cache.in_flight_suggests.is_empty());
+}
