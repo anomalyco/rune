@@ -482,7 +482,7 @@ impl WebGpuDevice {
         set_u32(&obj, Atom::Usage, desc.usage.bits());
         set_bool(&obj, Atom::MappedAtCreation, desc.mapped_at_creation);
         let initial_map = if desc.mapped_at_creation {
-            Some(MappedSession::new(0, desc.size, true))
+            Some(MappedSession::new(0, desc.size, true, true))
         } else {
             None
         };

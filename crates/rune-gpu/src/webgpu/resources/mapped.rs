@@ -1,10 +1,14 @@
 //! Mapped WebGPU buffer views, dirty-range tracking, and a bounded per-thread scratch pool.
 //!
-//! Fresh `mappedAtCreation` and `MapMode::Write` sessions start with `js_written = false`, so
-//! mutable views skip the initial JS-to-WASM `copy_to` and rent a pre-zeroed `Vec<u8>` from the
-//! bounded scratch pool. Dropping a mutable view copies only the tracked `[start, end)` dirty
-//! span back to JS, re-zeroes only the bytes that may be non-zero (the full view when populated
-//! via JS readback, otherwise the dirty span), and returns eligible buffers to the pool.
+//! Fresh `mappedAtCreation` sessions are guaranteed zero-initialized by WebGPU and start with
+//! `js_written = false`, so their first mutable view skips the initial JS-to-WASM `copy_to` and
+//! rents a pre-zeroed `Vec<u8>` from the bounded scratch pool. `mapAsync` sessions
+//! (`MapMode::Write` remaps and `MapMode::Read`) start with `js_written = true` and read back the
+//! buffer's current JS `ArrayBuffer` contents via `copy_to` so untouched bytes remain intact for
+//! `DerefMut` or disjoint `slice` writes, while still reusing pooled `Vec<u8>` storage. Dropping a
+//! mutable view copies only the tracked `[start, end)` dirty span back to JS, re-zeroes only the
+//! bytes that may be non-zero (the full view when populated via JS readback, otherwise the dirty
+//! span), and returns eligible buffers to the pool.
 
 #![forbid(unsafe_code)]
 
@@ -58,10 +62,20 @@ impl DirtyRange {
     }
 }
 
+/// Initial `js_written` state for a new `MappedSession`.
+///
+/// Only `mappedAtCreation` mappings are guaranteed zero-initialized by WebGPU; `mapAsync`
+/// (`MapMode::Write` remaps and `MapMode::Read`) retain existing buffer contents and start with
+/// `js_written = true`.
+#[inline]
+const fn initial_js_written(mapped_at_creation: bool) -> bool {
+    !mapped_at_creation
+}
+
 /// Whether acquiring a mapped view must populate its host `Vec<u8>` via JS `copy_to`.
 ///
-/// Immutable read views always read from JS; mutable views only read back once a prior flush in
-/// the same `MappedSession` wrote to the JS backing `ArrayBuffer`.
+/// Immutable read views always read from JS; mutable views skip readback only while
+/// `js_written` is `false` (a fresh `mappedAtCreation` session prior to its first flush).
 #[inline]
 const fn needs_map_readback(want_mut: bool, js_written: bool) -> bool {
     !want_mut || js_written
@@ -176,8 +190,8 @@ mod wasm {
     use super::super::super::{WriteOnly, validate_mapped_subrange};
     use super::super::{BufferInner, WebGpuBuffer};
     use super::{
-        DirtyRange, MAX_MAP_SCRATCH_BUFFER_BYTES, MapScratchPool, needs_map_readback,
-        zero_span_for_recycle,
+        DirtyRange, MAX_MAP_SCRATCH_BUFFER_BYTES, MapScratchPool, initial_js_written,
+        needs_map_readback, zero_span_for_recycle,
     };
 
     const MAP_READ_BIT: u32 = 1;
@@ -248,8 +262,19 @@ mod wasm {
 
     impl MappedSession {
         #[inline]
-        pub(crate) const fn new(offset: BufferAddress, size: BufferAddress, writable: bool) -> Self {
-            Self { offset, size, writable, js_written: !writable, backing: None }
+        pub(crate) const fn new(
+            offset: BufferAddress,
+            size: BufferAddress,
+            writable: bool,
+            mapped_at_creation: bool,
+        ) -> Self {
+            Self {
+                offset,
+                size,
+                writable,
+                js_written: initial_js_written(mapped_at_creation),
+                backing: None,
+            }
         }
     }
 
@@ -418,7 +443,7 @@ mod wasm {
                     Ok(_) => {
                         if !inner.destroyed.get() {
                             inner.map.borrow_mut().session =
-                                Some(MappedSession::new(offset, size, writable));
+                                Some(MappedSession::new(offset, size, writable, false));
                         }
                         Ok(())
                     }
@@ -544,9 +569,9 @@ mod wasm {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(super) use wasm::{
-    MapTracking, MappedSession, clamp_buffer_range, clear_map_scratch_pool,
-};
+pub(super) use wasm::{MapTracking, MappedSession, clear_map_scratch_pool};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use wasm::clamp_buffer_range;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use wasm::{WebGpuBufferSlice, WebGpuBufferView, WebGpuBufferViewMut};
 
@@ -586,16 +611,58 @@ mod tests {
 
     #[test]
     fn readback_and_recycle_zero_span_preserve_prior_writes_and_zero_invariant() {
-        assert!(needs_map_readback(false, false));
-        assert!(needs_map_readback(false, true));
-        assert!(!needs_map_readback(true, false));
+        // mappedAtCreation: skips readback before first flush, reads back after first flush.
+        assert!(!initial_js_written(true));
+        assert!(!needs_map_readback(true, initial_js_written(true)));
         assert!(needs_map_readback(true, true));
+
+        // MapMode::Write remap and MapMode::Read: always read back existing contents.
+        assert!(initial_js_written(false));
+        assert!(needs_map_readback(true, initial_js_written(false)));
+        assert!(needs_map_readback(false, initial_js_written(false)));
+        assert!(needs_map_readback(false, false));
 
         assert_eq!(zero_span_for_recycle(128, false, None), None);
         assert_eq!(zero_span_for_recycle(128, false, Some((8, 24))), Some((8, 24)));
         assert_eq!(zero_span_for_recycle(128, true, None), Some((0, 128)));
         assert_eq!(zero_span_for_recycle(128, true, Some((8, 24))), Some((0, 128)));
         assert_eq!(zero_span_for_recycle(0, true, None), None);
+
+        // Simulate MapMode::Write remap over [1, 2, 3, 4] followed by DerefMut write of byte 0:
+        // readback preserves [2, 3, 4], and recycle re-zeroes all 4 bytes for the next init map.
+        let mut pool = MapScratchPool::new();
+        let mut js_buf = [1u8, 2, 3, 4];
+        let mut host = pool.take(js_buf.len());
+        let read_from_js = needs_map_readback(true, initial_js_written(false));
+        assert!(read_from_js);
+        host.copy_from_slice(&js_buf);
+        let mut dirty = DirtyRange::EMPTY;
+        dirty.mark_all(host.len());
+        host[0] = 9;
+        let span = dirty.clamped_range(host.len());
+        assert_eq!(span, Some((0, 4)));
+        js_buf.copy_from_slice(&host);
+        assert_eq!(js_buf, [9, 2, 3, 4]);
+        pool.recycle(host, zero_span_for_recycle(4, read_from_js, span));
+
+        // Simulate disjoint slice writes on a remapped buffer (gap bytes must stay intact).
+        let mut host2 = pool.take(js_buf.len());
+        host2.copy_from_slice(&js_buf);
+        let base = host2.as_ptr().addr();
+        let mut dirty2 = DirtyRange::EMPTY;
+        dirty2.mark_subslice(base, &host2[0..1]);
+        host2[0] = 5;
+        dirty2.mark_subslice(base, &host2[3..4]);
+        host2[3] = 7;
+        let span2 = dirty2.clamped_range(host2.len());
+        assert_eq!(span2, Some((0, 4)));
+        js_buf.copy_from_slice(&host2);
+        assert_eq!(js_buf, [5, 2, 3, 7]);
+        pool.recycle(host2, zero_span_for_recycle(4, true, span2));
+
+        // Next mappedAtCreation map reuses the pooled buffer and observes all zeros.
+        let fresh = pool.take(4);
+        assert_eq!(fresh, [0, 0, 0, 0]);
     }
 
     #[test]
