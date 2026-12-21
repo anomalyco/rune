@@ -231,10 +231,13 @@ fn line_byte_span(layout: &BrokenParagraph, lo: usize, hi: usize) -> Option<(usi
 /// fallback fonts taller than their owning span, and quantization rounding; `None` falls back to `All`.
 fn layout_overhang(layout: &BrokenParagraph) -> Option<(f32, f32)> {
     let shaped = &layout.shaped;
+    let q_pad = if shaped.quantize { 1.0 } else { 0.5 };
     if shaped.span_metrics.is_empty() {
-        return if shaped.runs.is_empty() && shaped.inline_boxes.is_empty() { Some((0.0, 0.0)) } else { None };
+        return if shaped.runs.is_empty() && shaped.inline_boxes.is_empty() { Some((q_pad, q_pad)) } else { None };
     }
-    let (mut raw_up, mut raw_down) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    // Seed raw overhang at 0.0 so positive-leading spans cannot mask rounding/quantization overhang
+    // from inline boxes or block-box fallback highlights (`span_y == None`).
+    let (mut raw_up, mut raw_down) = (0.0_f32, 0.0_f32);
     let (mut min_over, mut min_under) = (f32::INFINITY, f32::INFINITY);
     for m in &shaped.span_metrics {
         if !m.ascent.is_finite() || !m.descent.is_finite() || !m.over.is_finite()
@@ -259,6 +262,7 @@ fn layout_overhang(layout: &BrokenParagraph) -> Option<(f32, f32)> {
         {
             return None;
         }
+        raw_down = raw_down.max(sb.inline_box.height - (sb.ascent + sb.descent));
     }
     let (loose_up, loose_down) = (max_fm_asc - min_over, max_fm_desc - min_under);
     if loose_up > raw_up || loose_down > raw_down {
@@ -276,8 +280,7 @@ fn layout_overhang(layout: &BrokenParagraph) -> Option<(f32, f32)> {
             }
         }
     }
-    let q_pad = if shaped.quantize { 1.0 } else { 0.5 };
-    let (up, down) = ((raw_up + q_pad).max(0.0), (raw_down + q_pad).max(0.0));
+    let (up, down) = (raw_up + q_pad, raw_down + q_pad);
     if up.is_finite() && down.is_finite() { Some((up, down)) } else { None }
 }
 
@@ -786,7 +789,7 @@ mod cull_tests {
 
     use super::*;
     use crate::layout::cursor::take_range_box_line_visits;
-    use crate::{Alignment, LineHeightMode, RichLayoutOptions, Span, TextDir, TextInput, TextLayout, TextStyle};
+    use crate::{Alignment, BareIcon, LineHeightMode, PillChip, Replace, RichLayoutOptions, Span, TextDir, TextInput, TextLayout, TextStyle};
 
     const BG: Color = Color { r: 0.2, g: 0.4, b: 0.8, a: 0.5 };
     const BG2: Color = Color { r: 0.9, g: 0.7, b: 0.1, a: 0.6 };
@@ -1144,5 +1147,49 @@ mod cull_tests {
         let mut head_only = Vec::new();
         ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(0..5, BG).vpad(0.0)], src.len(), 1.0, origin, rows, &mut head_only);
         assert!(head_only.is_empty());
+    }
+
+    #[test]
+    fn single_fractional_inline_box_overhang_survives_positive_leading() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(8.0, 400.0).lh(20.0);
+        let body = "a \u{FFFC} b\nx\nx";
+        let start = body.find('\u{FFFC}').unwrap();
+        let end = start + '\u{FFFC}'.len_utf8();
+        let pills = [PillChip {
+            start: start as u32, end: end as u32, icon: None, icon_anim_rate: None, icon_playback: None,
+            image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None,
+            bare: Some(Box::new(BareIcon {
+                size: 0.0, gap: 0.0, radius: 0.0, image: None,
+                replace: Some(Replace { width: 14.0, ascent: 10.0, descent: 10.25, rise: 0.0, bleed: 0.0 }),
+                label: None, help: None,
+            })),
+        }];
+        let mut spec = TextInput::plain(body, &[], style);
+        spec.pills = &pills;
+        spec.line_height_mode = LineHeightMode::Absolute;
+        let layout = ts.layout_for_spec(&spec, 1.0, None, Alignment::Start);
+        assert_eq!(layout.len(), 3);
+        assert!(layout.shaped.quantize && !layout.shaped.inline_boxes.is_empty());
+        let root = layout.shaped.span_metrics[0];
+        assert!(root.ascent - root.over <= -4.0 && root.descent.abs() - root.under <= -4.0, "expected positive leading: {root:?}");
+        let m0 = layout.get(0).unwrap().metrics();
+        assert!((m0.content_block_max_coord - m0.block_max_coord - 0.25).abs() < 1e-4, "expected 0.25 quantized overhang: {m0:?}");
+        let (_, down) = layout_overhang(&layout).expect("finite overhang");
+        assert!(down >= 0.25, "overhang must cover 0.25 inline-box quantization slack, got {down}");
+
+        let rows = (m0.block_max_coord + 0.1)..(m0.block_max_coord + 0.2);
+        let origin = [0.0_f32, 0.3_f32];
+        let h_img = TextHighlight::new(start..end, BG).vpad(0.0);
+        let (mut full, mut culled) = (Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_img.clone()], body.len(), 1.0, origin, f32::NEG_INFINITY..f32::INFINITY, &mut full);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_img.clone()], body.len(), 1.0, origin, rows.clone(), &mut culled);
+        assert_eq!(full.len(), 1);
+        assert_eq!(snap_iter(&culled), snap_iter(&full));
+
+        let mixed = [h_img, TextHighlight::new((body.len() - 1)..body.len(), BG2).vpad(5.0)];
+        let mut mixed_out = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &mixed, body.len(), 1.0, origin, rows, &mut mixed_out);
+        assert_eq!(snap_iter(&mixed_out), snap_iter(&full));
     }
 }
