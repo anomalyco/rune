@@ -671,3 +671,141 @@ fn staged_live_layer_flushes_on_rest_or_unchanged_and_blocks_committed_state() {
     assert!(overlay.after_committed.has_waiting_commit());
     assert!(!overlay.after_committed.has_pending_next_turn());
 }
+
+#[test]
+fn stale_configure_preserves_unflushed_client_requested_size_and_resolves_stretched_and_fit() {
+    use crate::overlay::sizing::{
+        WaylandResize, apply_wayland_configure_with_scale, filter_stale_configure_size,
+    };
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+
+    let scale = SurfaceScale::Integer(1);
+
+    // Unflushed client-requested 1920x100 masks a stale 800x100 configure with no rescale.
+    let mut state = WaylandResize::Ready;
+    let effective = filter_stale_configure_size((800, 100), Some((1920, 100)), false);
+    assert_eq!(effective, (0, 0));
+    let resolved = apply_wayland_configure_with_scale(
+        &mut state,
+        effective,
+        (1920.0, 100.0),
+        (1920.0, 100.0),
+        Some((1920, 100)),
+        scale,
+        8192,
+    )
+    .expect("configured");
+    assert_eq!(resolved.size, (1920.0, 100.0));
+    assert!(!resolved.needs_rescale);
+
+    // Stretched top bar (width = 0, height = 60): adopts compositor width 2560, keeps height 60.
+    let effective = filter_stale_configure_size((2560, 44), Some((0, 60)), false);
+    assert_eq!(effective, (2560, 0));
+    let resolved = apply_wayland_configure_with_scale(
+        &mut state,
+        effective,
+        (1920.0, 60.0),
+        (1920.0, 60.0),
+        Some((1920, 60)),
+        scale,
+        8192,
+    )
+    .expect("stretched configured");
+    assert_eq!(resolved.size, (2560.0, 60.0));
+    assert!(resolved.needs_rescale);
+
+    // Pending Fit* roundtrip adopts compositor's clamped response and returns to Ready.
+    let mut fit_state = WaylandResize::PendingConfigure { target: (420, 120) };
+    let effective = filter_stale_configure_size((400, 120), Some((420, 120)), true);
+    assert_eq!(effective, (400, 120));
+    let resolved = apply_wayland_configure_with_scale(
+        &mut fit_state,
+        effective,
+        (300.0, 80.0),
+        (300.0, 80.0),
+        Some((300, 80)),
+        scale,
+        8192,
+    )
+    .expect("fit configured");
+    assert_eq!(resolved.size, (400.0, 120.0));
+    assert!(resolved.needs_rescale);
+    assert_eq!(fit_state, WaylandResize::Ready);
+
+    // With no staged placement, compositor configure applies directly.
+    assert_eq!(filter_stale_configure_size((800, 100), None, false), (800, 100));
+}
+
+#[test]
+fn dirty_staged_layer_waits_for_frame_callback_then_bypasses_after_deadline() {
+    use std::time::Duration;
+    use crate::overlay::after_presented::{STAGED_FRAME_CALLBACK_TIMEOUT, StagedFrameWait};
+    use crate::overlay::frame::{Gate, Turn, turn};
+    use crate::overlay::sizing::WaylandResize;
+
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+    let (mut overlay, _handle) = Overlay::new(
+        OverlaySpec::new("covered-staged", (200.0, 80.0), |_: &(), _| el()),
+        (),
+        &app,
+    );
+    overlay.mark_shown_for_test();
+    overlay.rt.frame(0.0);
+    overlay.dirty = true;
+    overlay.idle = false;
+    overlay.test_layer_staged = true;
+    overlay.layer_frame_pending = true;
+    overlay.test_layer_can_present = Some(true);
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Mailbox);
+
+    let t0 = crate::time::now();
+    let deadline = t0 + STAGED_FRAME_CALLBACK_TIMEOUT;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, t0), StagedFrameWait::Wait(deadline));
+    assert_eq!(overlay.wake_deadline(), Some(deadline));
+
+    // Normal 50 ms wl_surface.frame wait stays in AwaitingFrame without flushing staged state.
+    let mid = t0 + Duration::from_millis(50);
+    assert!(mid < deadline);
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, mid), StagedFrameWait::Wait(deadline));
+    let gate = Gate {
+        prewarm: false,
+        occluded: false,
+        awaiting_frame: true,
+        dirty: true,
+        idle: false,
+        retry: None,
+        missed_this_turn: false,
+        held: false,
+    };
+    assert_eq!(turn(gate, || mid), Turn::AwaitingFrame);
+    assert!(overlay.has_staged_live_layer());
+
+    // Returning frame callback before deadline clears the timer.
+    overlay.layer_frame_pending = false;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, mid), StagedFrameWait::Inactive);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Pending Fit* configure never arms the frame-callback bypass.
+    overlay.layer_frame_pending = true;
+    overlay.wayland_resize = WaylandResize::PendingConfigure { target: (320, 120) };
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, mid), StagedFrameWait::Inactive);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Mailbox bypasses into an atomic draw once the bounded deadline elapses.
+    overlay.wayland_resize = WaylandResize::Ready;
+    let t1 = mid + Duration::from_millis(10);
+    let d1 = t1 + STAGED_FRAME_CALLBACK_TIMEOUT;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, t1), StagedFrameWait::Wait(d1));
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, d1), StagedFrameWait::DrawPastFrame);
+    assert_eq!(overlay.staged_layer_deadline, None);
+
+    // Fifo cannot acquire past wl_surface.frame safely; falls back to bufferless commit at deadline.
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Fifo);
+    let t2 = d1 + Duration::from_millis(5);
+    let d2 = t2 + STAGED_FRAME_CALLBACK_TIMEOUT;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, t2), StagedFrameWait::Wait(d2));
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, d2), StagedFrameWait::CommitBufferless);
+    overlay.commit_staged_live_layer_on_rest();
+    assert!(!overlay.has_staged_live_layer());
+    assert_eq!(overlay.wake_deadline(), None);
+}

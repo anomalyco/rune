@@ -412,6 +412,12 @@ impl OverlayCore {
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
             self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
+            if missed == crate::window::Missed::Timeout
+                && self.awaiting_layer_frame()
+                && self.staged_layer_deadline.is_none()
+            {
+                self.commit_staged_live_layer_on_rest();
+            }
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))

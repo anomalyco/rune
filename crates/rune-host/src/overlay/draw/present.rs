@@ -258,37 +258,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         overlay.core.sync_layer_secure_focus(overlay.app.rt());
         overlay.core.sync_layer_drop_interest(overlay.app.rt());
         if let Some((w, h)) = changes.size {
-            let layer_scale = changes.scale.unwrap_or_else(|| {
-                match overlay.core.surface.live().map(|l| &l.backing) {
-                    Some(Backing::Layer(layer)) => layer.current_scale(),
-                    _ => crate::platform::layer_shell_machine::scale::SurfaceScale::from_monitor(
-                        f64::from(layer_resize_scale(overlay.app.rt())),
-                        false,
-                    ),
-                }
-            });
-            let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
-            let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
-            if let Some(configured) = super::sizing::apply_wayland_configure_with_scale(
-                &mut overlay.core.wayland_resize,
+            overlay.core.apply_live_layer_configure(
                 (w, h),
-                overlay.core.at.size,
+                changes.scale,
+                layer_resize_scale(overlay.app.rt()),
                 overlay.app.rt().window_viewport(),
-                live_px,
-                layer_scale,
-                max_dim,
-            ) {
-                overlay.core.at.size = configured.size;
-                let restage = configured.needs_rescale || overlay.core.has_staged_live_layer();
-                if let Some(live) = overlay.core.surface.live_mut() {
-                    if configured.needs_rescale { live.scale = 0.0; }
-                    if restage && let Backing::Layer(layer) = &mut live.backing {
-                        layer.place(overlay.core.at);
-                    }
-                }
-                overlay.core.dirty = true;
-                overlay.core.release_frame_hold();
-            }
+            );
         }
         if let Some(scale) = changes.scale {
             if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
@@ -328,8 +303,23 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     // notification that should uncover it may never come.
     #[cfg(target_os = "macos")]
     if !overlay.prewarm { overlay.core.sync_occlusion(overlay.app); }
-    overlay.core.tick_frame_hold(crate::time::now());
+    let now = crate::time::now();
+    overlay.core.tick_frame_hold(now);
+    let wants_draw = overlay.core.dirty
+        || overlay.app.rt().has_input_waiting()
+        || (!overlay.prewarm && overlay.app.rt().has_pending_after_presented())
+        || (!overlay.prewarm && overlay.core.after_committed.has_waiting_commit())
+        || !overlay.core.idle;
     let mut bypass_layer_frame = false;
+    match overlay.core.poll_staged_frame_wait(overlay.prewarm, wants_draw, now) {
+        after_presented::StagedFrameWait::DrawPastFrame => {
+            bypass_layer_frame = true;
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            { overlay.covered_commit_bypass = true; }
+        }
+        after_presented::StagedFrameWait::CommitBufferless => overlay.core.commit_staged_live_layer_on_rest(),
+        after_presented::StagedFrameWait::Inactive | after_presented::StagedFrameWait::Wait(_) => {}
+    }
     if !overlay.prewarm && overlay.core.after_committed.has_waiting_commit() {
         if cfg!(target_os = "macos") && overlay.core.presence.occluded() {
             overlay.core.fail_waiting_after_committed(overlay.app);
@@ -396,7 +386,12 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             return Gate::Skip;
         }
         // `wake_due` runs due timers while it backs off.
-        frame::Turn::BackedOff => return Gate::Skip,
+        frame::Turn::BackedOff => {
+            if bypass_layer_frame && overlay.core.staged_layer_deadline.is_none() && overlay.core.has_staged_live_layer() {
+                overlay.core.staged_layer_deadline = gate.retry;
+            }
+            return Gate::Skip;
+        }
         frame::Turn::AwaitingFrame => {
             if overlay.app.rt().has_pending_input() {
                 overlay.core.commit_at(overlay.app, crate::time::now());

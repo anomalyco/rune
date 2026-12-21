@@ -554,6 +554,7 @@ impl OverlayCore {
         }
         drop(backing);
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
+        self.staged_layer_deadline = None;
         self.position_owner.step(input::PositionEvent::WindowReleased);
         self.clear_screen_transform();
         crate::sync::lock_unpoisoned(&self.shared.native).0 = None;

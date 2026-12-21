@@ -433,4 +433,56 @@ impl OverlayCore {
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let _ = app;
     }
+
+    /// Applies a live `zwlr_layer_surface_v1.configure` size while preserving newer unflushed
+    /// client-requested staged axes (unless answering a pending `Fit*` `request_size_configure`),
+    /// keeping `staged.scale_and_size` consistent and skipping rescales for stale configures.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn apply_live_layer_configure(
+        &mut self,
+        configured: (u32, u32),
+        incoming_scale: Option<SurfaceScale>,
+        fallback_scale: f32,
+        runtime_viewport: (f32, f32),
+    ) {
+        let was_pending_fit = self.wayland_resize.is_pending();
+        let (staged_size, current_scale) = match self.surface.live().map(|l| &l.backing) {
+            Some(Backing::Layer(layer)) => (layer.staged.placement.map(|g| g.size), Some(layer.current_scale())),
+            _ => (None, None),
+        };
+        let effective = super::sizing::filter_stale_configure_size(configured, staged_size, was_pending_fit);
+        let layer_scale = incoming_scale.or(current_scale).unwrap_or_else(|| {
+            SurfaceScale::from_monitor(f64::from(fallback_scale), false)
+        });
+        let live_px = self.surface.live().map(|l| (l.config.width, l.config.height));
+        let max_dim = crate::window::max_surface_dim(self.gpu.as_deref());
+        let Some(resolved) = super::sizing::apply_wayland_configure_with_scale(
+            &mut self.wayland_resize,
+            effective,
+            self.at.size,
+            runtime_viewport,
+            live_px,
+            layer_scale,
+            max_dim,
+        ) else {
+            return;
+        };
+        if !was_pending_fit && staged_size.is_some() && effective == (0, 0) && !resolved.needs_rescale {
+            return;
+        }
+        let size_changed = resolved.size != self.at.size;
+        self.at.size = resolved.size;
+        let restage = resolved.needs_rescale || self.has_staged_live_layer();
+        if let Some(live) = self.surface.live_mut() {
+            if resolved.needs_rescale { live.scale = 0.0; }
+            if restage && let Backing::Layer(layer) = &mut live.backing {
+                layer.place(self.at);
+                if size_changed && let Some((_, scale)) = layer.staged.scale_and_size {
+                    layer.stage_scale_and_size(self.at.size, scale);
+                }
+            }
+        }
+        self.dirty = true;
+        self.release_frame_hold();
+    }
 }

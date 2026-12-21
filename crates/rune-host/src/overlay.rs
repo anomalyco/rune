@@ -585,6 +585,8 @@ impl Backing {
         allow(dead_code)
     )]
     #[doc(hidden)] pub wayland_resize: sizing::WaylandResize,
+    /// Deadline after which staged layer updates bypass an unreturned `wl_surface.frame` callback.
+    #[doc(hidden)] pub staged_layer_deadline: Option<Instant>,
     /// Declarative content-sizing mode and optional `(min_size, max_size)` bounds.
     #[doc(hidden)] pub sizing: sizing::SizingConfig,
     /// Wayland layer-shell layer choice, exclusive zone, and full-edge spanning.

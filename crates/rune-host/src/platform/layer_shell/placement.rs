@@ -9,6 +9,9 @@ use super::*;
     pub layer: Option<Layer>,
     pub placement: Option<placement_machine::LayerGeometry>,
     pub scale_and_size: Option<((f32, f32), scale_machine::SurfaceScale)>,
+    /// Last `zwlr_layer_surface_v1.set_anchor` emitted on the wire (by `flush_staged` or
+    /// `request_size_configure`); not itself a pending staged update.
+    pub last_sent_anchor: Option<Anchor>,
 }
 
 impl LayerSurface {
@@ -65,19 +68,22 @@ impl LayerSurface {
         ));
     }
 
-    /// Stages full placement geometry for `at` and sends only `set_size` (plus `set_anchor` when
-    /// a stretched axis is `0` and the anchor changed) so the compositor can emit `configure`
-    /// while margins, layer, and scale remain staged for the post-configure buffer present.
+    /// Stages full placement geometry for `at` and sends `set_anchor` (before `set_size`, only
+    /// when a stretched axis is `0` and the anchor differs from the last anchor sent on the wire)
+    /// followed by `set_size` so the compositor can emit `configure` while margins, layer, and
+    /// scale remain staged for the post-configure buffer present.
     pub fn request_size_configure(&mut self, at: Placement) {
         self.place(at);
         let Some(geom) = self.staged.placement else { return };
+        let anchor = wayland_anchor(geom.anchor);
         let send_anchor = (geom.size.0 == 0 || geom.size.1 == 0)
-            && geom.anchor != self.state.catcher.overlay_layout.anchor;
+            && self.staged.last_sent_anchor != Some(anchor);
         if let Some(layer) = self.role.layer() {
-            layer.set_size(geom.size.0, geom.size.1);
             if send_anchor {
-                layer.set_anchor(wayland_anchor(geom.anchor));
+                layer.set_anchor(anchor);
+                self.staged.last_sent_anchor = Some(anchor);
             }
+            layer.set_size(geom.size.0, geom.size.1);
         }
     }
 
@@ -100,9 +106,11 @@ impl LayerSurface {
         }
         if let Some(geom) = self.staged.placement.take() {
             if let Some(layer) = self.role.layer() {
+                let anchor = wayland_anchor(geom.anchor);
                 layer.set_exclusive_zone(geom.exclusive_zone);
                 layer.set_size(geom.size.0, geom.size.1);
-                layer.set_anchor(wayland_anchor(geom.anchor));
+                layer.set_anchor(anchor);
+                self.staged.last_sent_anchor = Some(anchor);
                 layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
             }
             self.state.surface_origin = geom.origin;

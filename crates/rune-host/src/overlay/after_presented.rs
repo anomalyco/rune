@@ -15,6 +15,21 @@ use crate::PresentedOutcome;
 use crate::frame::after_presented::WaitKind;
 use crate::window::DriverBridge;
 
+/// Maximum time a dirty live Wayland layer surface holds staged updates behind an unreturned
+/// `wl_surface.frame` callback before bypassing it so a covered overlay cannot hang indefinitely.
+/// Absorbs normal 1–3 frame (`16–51 ms`) waits so visible updates still commit atomically.
+#[doc(hidden)] pub const STAGED_FRAME_CALLBACK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Decision for a dirty live Wayland layer surface holding staged updates while awaiting a
+/// `wl_surface.frame` callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum StagedFrameWait {
+    Inactive,
+    Wait(Instant),
+    DrawPastFrame,
+    CommitBufferless,
+}
+
 impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn has_live_wayland_present(&self) -> bool {
@@ -128,6 +143,9 @@ impl OverlayCore {
         if !can_commit {
             return;
         }
+        if flush_staged {
+            self.staged_layer_deadline = None;
+        }
         self.rearm_wayland_presentation_before_layer_commit();
         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
             if flush_staged { layer.commit(); } else { layer.commit_without_staged(); }
@@ -149,12 +167,14 @@ impl OverlayCore {
         self.commit_live_layer_inner(false);
     }
 
-    /// Flushes and commits staged live Wayland layer state while resting when no compositor
-    /// `configure` is pending.
+    /// Flushes and commits staged live Wayland layer state while resting (or after a bounded
+    /// `wl_surface.frame` callback wait expires without non-blocking acquire) when no `configure`
+    /// is pending.
     #[doc(hidden)] pub fn commit_staged_live_layer_on_rest(&mut self) {
         if self.wayland_resize.is_pending() || !self.has_staged_live_layer() {
             return;
         }
+        self.staged_layer_deadline = None;
         #[cfg(any(test, feature = "test-hooks"))]
         if self.surface.live().is_none() {
             self.test_layer_staged = false;
@@ -162,6 +182,41 @@ impl OverlayCore {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.commit_live_layer();
+    }
+
+    /// Arms or evaluates the bounded timeout for staged updates blocked behind an unreturned
+    /// `wl_surface.frame` callback on a dirty or animating live Wayland layer surface.
+    #[doc(hidden)] pub fn poll_staged_frame_wait(
+        &mut self,
+        prewarm: bool,
+        wants_draw: bool,
+        now: Instant,
+    ) -> StagedFrameWait {
+        if prewarm
+            || self.closed
+            || !self.presence.drawing()
+            || !wants_draw
+            || self.frame_hold.is_holding()
+            || !self.has_staged_live_layer()
+            || self.has_pending_layer()
+            || self.wayland_resize.is_pending()
+            || !self.awaiting_layer_frame()
+        {
+            self.staged_layer_deadline = None;
+            return StagedFrameWait::Inactive;
+        }
+        let deadline = *self
+            .staged_layer_deadline
+            .get_or_insert(now + STAGED_FRAME_CALLBACK_TIMEOUT);
+        if now < deadline {
+            return StagedFrameWait::Wait(deadline);
+        }
+        self.staged_layer_deadline = None;
+        if self.can_commit_past_layer_frame() {
+            StagedFrameWait::DrawPastFrame
+        } else {
+            StagedFrameWait::CommitBufferless
+        }
     }
 
     /// Whether this overlay is currently shown and live enough to schedule a bounded follow-up

@@ -106,6 +106,7 @@ impl OverlayCore {
             .chain((self.presence.shown() && self.files.pointer.is_some()).then(|| crate::time::now() + crate::window::DROP_SAMPLE))
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
+            .chain(self.staged_layer_deadline.filter(|_| self.presence.drawing() && self.has_staged_live_layer()))
             .chain(self.rest.deadline())
             .chain(self.retire.deadline()).chain(self.hidden_drawable_drain_deadline()).min()
     }

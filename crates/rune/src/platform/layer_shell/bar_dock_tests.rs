@@ -596,7 +596,7 @@ fn request_size_configure_sends_only_size_until_flush_staged() -> std::io::Resul
         ],
     );
 
-    // Stretched resize with a changed anchor emits SetSize + SetAnchor, keeping margins staged.
+    // Stretched resize with a changed anchor emits SetAnchor before SetSize, keeping margins staged.
     layer.set_layer_config(WaylandLayerConfig { span_edge: true, ..Default::default() });
     layer.request_size_configure(Placement {
         size: (56.0, 400.0),
@@ -609,8 +609,99 @@ fn request_size_configure_sends_only_size_until_flush_staged() -> std::io::Resul
     assert_eq!(
         recv_staged(&rx, 3),
         vec![
-            StagedReq::SetSize { width: 56, height: 0 },
             StagedReq::SetAnchor(1 | 2 | 4),
+            StagedReq::SetSize { width: 56, height: 0 },
+            StagedReq::SurfaceCommit,
+        ],
+    );
+    assert!(layer.has_staged());
+
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn repeated_stretched_request_size_configure_tracks_last_sent_anchor_without_flush() -> std::io::Result<()> {
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (rx, server_thread) = spawn_staging_compositor(server);
+
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let top_at = Placement { size: (800.0, 44.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 8.0 };
+    let cfg = WaylandLayerConfig {
+        layer: WaylandLayer::Top,
+        exclusive_zone: ExclusiveZone::Reserve(44),
+        span_edge: true,
+        span_insets: None,
+    };
+    let mut layer = super::LayerSurface::new_with_layer_config(
+        display,
+        "stretched-fit",
+        top_at,
+        true,
+        &OverlayOptions::default(),
+        cfg,
+        None,
+        false,
+    )
+    .expect("stretched layer surface");
+
+    let initial = recv_staged(&rx, 7);
+    let layer_id = match initial[0] {
+        StagedReq::GetLayerSurface { layer_id, .. } => layer_id,
+        ref other => panic!("expected GetLayerSurface, got {other:?}"),
+    };
+    // Initial flush sent Top | Left | Right (13).
+    assert_eq!(initial[4], StagedReq::SetAnchor(1 | 4 | 8));
+    send_configure(&mut server_tx, layer_id, 1, 1904, 44)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    assert_eq!(recv_staged(&rx, 1), vec![StagedReq::AckConfigure(1)]);
+
+    // Same top anchor: omit SetAnchor and send only SetSize + SurfaceCommit.
+    layer.request_size_configure(Placement { size: (800.0, 52.0), ..top_at });
+    layer.commit_without_staged();
+    assert_eq!(
+        recv_staged(&rx, 2),
+        vec![StagedReq::SetSize { width: 0, height: 52 }, StagedReq::SurfaceCommit],
+    );
+
+    // top -> left: must emit SetAnchor(Top|Bottom|Left) before SetSize(56, 0).
+    let left_at = Placement { size: (56.0, 400.0), edge: ScreenEdge::Left, margin: 4.0, align: Align::Center, inset: 6.0 };
+    layer.request_size_configure(left_at);
+    layer.commit_without_staged();
+    assert_eq!(
+        recv_staged(&rx, 3),
+        vec![
+            StagedReq::SetAnchor(1 | 2 | 4),
+            StagedReq::SetSize { width: 56, height: 0 },
+            StagedReq::SurfaceCommit,
+        ],
+    );
+
+    // Repeated left with matching anchor: omit SetAnchor.
+    layer.request_size_configure(Placement { size: (64.0, 400.0), ..left_at });
+    layer.commit_without_staged();
+    assert_eq!(
+        recv_staged(&rx, 2),
+        vec![StagedReq::SetSize { width: 64, height: 0 }, StagedReq::SurfaceCommit],
+    );
+
+    // left -> top without an intervening flush_staged: must emit SetAnchor(Top|Left|Right)
+    // before SetSize(0, 48) even though catcher.overlay_layout.anchor still holds Top.
+    layer.request_size_configure(Placement { size: (800.0, 48.0), ..top_at });
+    layer.commit_without_staged();
+    assert_eq!(
+        recv_staged(&rx, 3),
+        vec![
+            StagedReq::SetAnchor(1 | 4 | 8),
+            StagedReq::SetSize { width: 0, height: 48 },
             StagedReq::SurfaceCommit,
         ],
     );

@@ -165,6 +165,7 @@ impl OverlayCore {
             last_work_area: None,
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
+            staged_layer_deadline: None,
             sizing: sizing::SizingConfig::default(),
             wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
