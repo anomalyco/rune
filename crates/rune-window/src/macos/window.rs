@@ -51,16 +51,13 @@ unsafe extern "C-unwind" fn imp_return_yes(_this: *mut AnyObject, _cmd: Sel) -> 
 }
 
 unsafe extern "C-unwind" fn imp_send_event(this: *mut AnyObject, _cmd: Sel, event: *mut NSEvent) {
-    if this.is_null() {
-        return;
-    }
+    if this.is_null() { return; }
+    #[cfg(not(feature = "apple-private-apis"))]
+    // SAFETY: `this` is a live `RuneWindow` (`NSWindow`); `event` is checked non-null before deref.
+    if unsafe { !event.is_null() && super::send_event::handle_window_ctrl_key_down(&*this.cast(), &*event) } { return; }
     // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
-    unsafe {
-        let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event];
-    }
-    if event.is_null() {
-        return;
-    }
+    unsafe { let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event]; }
+    if event.is_null() { return; }
     // SAFETY: `this` is a live `RuneWindow` and `event` is a non-null live `NSEvent`.
     let (win, ev) = unsafe { (&*this.cast::<RuneWindow>(), &*event) };
     if ev.event_type() == NSEventType::MouseMoved

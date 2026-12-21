@@ -161,3 +161,55 @@ fn flags_changed_keeps_other_modifiers_isolated() {
     assert_eq!(phys.get(&Key::Named(NamedKey::Alt)), PhysicalModifiers::LEFT);
     assert_eq!(phys.get(&Key::Named(NamedKey::Super)), PhysicalModifiers::RIGHT);
 }
+
+#[test]
+fn appkit_swallowed_ctrl_key_down_matches_tab_and_escape_only() {
+    use rune_objc::app_kit::{NSEventModifierFlags, NSEventType};
+
+    use super::super::send_event::is_appkit_swallowed_ctrl_key_down;
+
+    let ctrl = NSEventModifierFlags::Control;
+    let shift = NSEventModifierFlags::Shift;
+    let opt = NSEventModifierFlags::Option;
+    let cmd = NSEventModifierFlags::Command;
+    let none = NSEventModifierFlags::empty();
+
+    // Hardware kVK_Tab (0x30) and kVK_Escape (0x35) with Control and without Command.
+    assert!(is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x30, Some("\t")));
+    assert!(is_appkit_swallowed_ctrl_key_down(
+        NSEventType::KeyDown,
+        ctrl | shift,
+        0x30,
+        Some("\u{19}"),
+    ));
+    assert!(is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl | opt, 0x30, None));
+    assert!(is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x35, Some("\u{1b}")));
+
+    // Layout-remapped Tab, BackTab, and Escape characters under a non-standard key code.
+    assert!(is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x00, Some("\t")));
+    assert!(is_appkit_swallowed_ctrl_key_down(
+        NSEventType::KeyDown,
+        ctrl | shift,
+        0x00,
+        Some("\u{19}"),
+    ));
+    assert!(is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x00, Some("\u{1b}")));
+
+    // Control-letter chords whose `characters` are \t, \x1b, \x19 must not match via
+    // `charactersIgnoringModifiers`.
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x22, Some("i")));
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x21, Some("[")));
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, ctrl, 0x10, Some("y")));
+
+    // Command-modified, unmodified/Shift-only, and non-KeyDown events stay untouched.
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, cmd, 0x30, Some("\t")));
+    assert!(!is_appkit_swallowed_ctrl_key_down(
+        NSEventType::KeyDown,
+        ctrl | cmd,
+        0x30,
+        Some("\t"),
+    ));
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, none, 0x30, Some("\t")));
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyDown, shift, 0x30, Some("\u{19}")));
+    assert!(!is_appkit_swallowed_ctrl_key_down(NSEventType::KeyUp, ctrl, 0x30, Some("\t")));
+}

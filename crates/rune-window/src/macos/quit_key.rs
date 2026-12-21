@@ -63,6 +63,9 @@ pub(crate) fn set_armed(enabled: bool) {
         let mut tracker = TRACKER.get();
         tracker.reset();
         TRACKER.set(tracker);
+        // Keep menu-tracking observers installed while the public-AppKit Ctrl+Tab bypass in
+        // `send_event` relies on `is_blocked`; `teardown()` removes them on exit.
+        #[cfg(feature = "apple-private-apis")]
         remove_menu_observers();
     }
 }
@@ -92,7 +95,7 @@ pub(crate) fn set_consumed(consumed: bool) {
     CONSUMED.set(consumed);
 }
 
-fn ensure_menu_observers() {
+pub(super) fn ensure_menu_observers() {
     let already = OBSERVERS.with(|o| o.try_borrow().is_ok_and(|g| g.is_some()));
     if already || !has_shared_application() {
         return;
@@ -160,7 +163,7 @@ fn key_rune_window_id(app: &NSApplication) -> Option<WindowId> {
     Some(rune_view.window().id())
 }
 
-fn is_blocked(app: &NSApplication) -> bool {
+pub(super) fn is_blocked(app: &NSApplication) -> bool {
     if MENU_TRACKING_DEPTH.get() > 0 {
         return true;
     }

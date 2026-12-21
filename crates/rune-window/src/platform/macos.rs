@@ -695,6 +695,28 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+/// Public-AppKit `Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+Escape` hook for host-owned `NSWindow` /
+/// `NSPanel` subclasses (such as `RuneOverlayPanel`) that host a `RuneView`.
+///
+/// Must be called on the macOS main thread at the start of `-[NSWindow sendEvent:]`, before
+/// forwarding to `super`. Returns `true` when handled and `super sendEvent:` must be skipped.
+/// Always returns `false` when `apple-private-apis` is enabled or `macos` is off.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn handle_macos_ctrl_key_down(
+    window: &rune_objc::app_kit::NSWindow,
+    event: &rune_objc::app_kit::NSEvent,
+) -> bool {
+    #[cfg(all(feature = "macos", not(feature = "apple-private-apis")))]
+    {
+        crate::macos::send_event::handle_window_ctrl_key_down(window, event)
+    }
+    #[cfg(not(all(feature = "macos", not(feature = "apple-private-apis"))))]
+    {
+        let _ = (window, event);
+        false
+    }
+}
 #[doc(hidden)]
 pub use super::macos_quit_key::{
     QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
