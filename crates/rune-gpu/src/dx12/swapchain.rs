@@ -259,6 +259,17 @@ impl Dx12Surface {
         self.present_sync.take_count_untracked()
     }
 
+    /// Returns `true` when targeting an external `IDCompositionVisual` or backed by an active
+    /// `CreateSwapChainForComposition` swapchain (such as a premultiplied `HWND` surface).
+    #[must_use]
+    pub fn uses_composition_swapchain(&self) -> bool {
+        if matches!(self.target, SurfaceTargetKind::ExternalVisual(_)) {
+            return true;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(&guard.state, SwapchainState::Configured(sc) if sc.is_composition) || guard.dcomp.is_bound()
+    }
+
     /// Selects `DXGI_SWAP_EFFECT_FLIP_DISCARD` on subsequent [`Self::configure`] calls when
     /// `prefer` is `true` (for example when retained partial damage is disabled). Toggling this
     /// forces swapchain recreation because DXGI forbids changing `SwapEffect` via `ResizeBuffers`.

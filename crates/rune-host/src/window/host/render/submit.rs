@@ -359,6 +359,7 @@ use super::*;
             && !l.native.dxgi_present.can_record_pending_present(),
     }
     .eligible();
+    #[cfg(target_os = "windows")] let is_plain_hwnd_flip = l.native.note_gpu_present_dispatch(l.surface.as_ref());
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let (materials_ok, offloaded_present) = {
         let rt = host.app.rt();
@@ -387,8 +388,7 @@ use super::*;
     );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     gpu.queue.present(frame);
-    let present_uncommitted = l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted);
-    if present_uncommitted { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
     present_stage.end(); drop(present_wd);
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
@@ -409,7 +409,7 @@ use super::*;
     #[cfg(target_os = "linux")]
     crate::window::linux::handover::handed(l, gpu, readback);
     #[cfg(target_os = "windows")]
-    l.native.note_gpu_presented(l.surface.as_ref(), !gpu.is_lost() && !present_uncommitted);
+    l.native.note_gpu_presented(l.surface.as_ref(), is_plain_hwnd_flip);
     #[cfg(target_os = "windows")]
     if want_dxgi_feedback
         && !gpu.is_lost()

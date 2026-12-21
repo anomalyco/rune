@@ -70,11 +70,13 @@ impl DCompBound {
         Ok(())
     }
 
-    /// Detaches any swapchain content from the visual and commits.
+    /// Detaches any swapchain content and root visual from the target and commits so DWM
+    /// releases the composition target before drop (allowing subsequent GDI rendering on opaque `HWND`s).
     pub fn clear_content(&self) {
-        // SAFETY: passing `None` detaches the current visual content cleanly.
+        // SAFETY: passing `None` detaches the current visual content and target root cleanly.
         unsafe {
             self.visual.SetContent(None::<&ComUnknown>).ok();
+            self.target.SetRoot(None).ok();
             self.device.Commit().ok();
         }
     }

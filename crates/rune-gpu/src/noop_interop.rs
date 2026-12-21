@@ -191,6 +191,7 @@ mod dx12_stubs {
         pub fn set_present_rects(&self, _rects: &[RECT]) {}
         pub fn set_prefer_flip_discard(&self, _prefer: bool) {}
         #[must_use] pub const fn take_present_count_untracked(&self) -> bool { false }
+        #[must_use] pub const fn uses_composition_swapchain(&self) -> bool { false }
     }
 
     impl NoopTexture {
