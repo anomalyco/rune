@@ -16,6 +16,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
+use rune_core::SmallVec;
 use rune_paint::NO_CLIP;
 
 use super::{OVERLAP_EPS_PX, all_finite, rects_overlap, union_rect};
@@ -136,6 +137,9 @@ fn node_paint_bounds_px(rt: &RuntimeCore, j: usize, s: f32) -> Result<Option<[f3
 /// Upper bound on active-pair comparisons in the vertical overlap sweep so wide horizontally
 /// disjoint sets stay strictly `O(N log N)` on capture close, failing closed once exceeded.
 const MAX_OVERLAP_PAIR_CHECKS: usize = 4096;
+const INLINE_OVERLAP_UNITS: usize = 32;
+const INLINE_OVERLAP_CLIPS: usize = 8;
+const INLINE_ISO_FRAMES: usize = 8;
 
 fn node_box_px(rt: &RuntimeCore, j: usize, s: f32) -> Result<[f32; 4], ()> {
     let d = rt.paint.drawn.get(j).copied().ok_or(())?;
@@ -180,6 +184,7 @@ fn node_own_fade_paints(rt: &RuntimeCore, j: usize) -> (usize, bool) {
     (rt.live_own_paints(j, group) + usize::from(retreating), retreating)
 }
 
+#[derive(Clone, Copy, Default)]
 struct IsoFrame {
     end: usize,
     parent_box: [f32; 4],
@@ -196,7 +201,7 @@ struct IsoFrame {
 fn close_iso_frame(
     frame: IsoFrame,
     mut parent: Option<&mut IsoFrame>,
-    units: &mut Vec<[f32; 4]>,
+    units: &mut SmallVec<[f32; 4], INLINE_OVERLAP_UNITS>,
 ) -> bool {
     if let (Some(p), Some(r)) = (parent.as_mut(), frame.sub) {
         union_rect(&mut p.sub, r);
@@ -238,7 +243,7 @@ fn vertical_sticky_ancestors(rt: &RuntimeCore, root: usize, end: usize) -> Vec<b
     {
         return Vec::new();
     }
-    let mut defers = vec![false; sub_len];
+    let mut defers: Vec<bool> = Vec::new();
     for j in (root + 1)..=end {
         let dn = &rt.tree.nodes[j];
         if dn.hidden() || dn.sticky.as_deref().and_then(|st| st.vertical()).is_none() {
@@ -248,6 +253,9 @@ fn vertical_sticky_ancestors(rt: &RuntimeCore, root: usize, end: usize) -> Vec<b
         while let Some(a) = cur {
             if a <= root {
                 break;
+            }
+            if defers.is_empty() {
+                defers.resize(sub_len, false);
             }
             let slot = &mut defers[a - root - 1];
             if *slot {
@@ -277,9 +285,9 @@ pub(super) fn has_unisolated_sibling_overlap(
     let stat_n = (cap.stationary.count as usize).min(POSE_MAX_STATIONARY_SPANS);
     let stationary = &cap.stationary.nodes[..stat_n];
     let defers_sticky = vertical_sticky_ancestors(rt, root, end);
-    let mut units: Vec<[f32; 4]> = Vec::new();
-    let mut clips: Vec<(usize, [f32; 4])> = Vec::new();
-    let mut iso_frames: Vec<IsoFrame> = Vec::new();
+    let mut units: SmallVec<[f32; 4], INLINE_OVERLAP_UNITS> = SmallVec::new();
+    let mut clips: SmallVec<(usize, [f32; 4]), INLINE_OVERLAP_CLIPS> = SmallVec::new();
+    let mut iso_frames: SmallVec<IsoFrame, INLINE_ISO_FRAMES> = SmallVec::new();
     let mut j = root + 1;
     while j <= end {
         while clips.last().is_some_and(|&(ce, _)| ce < j) {
@@ -364,7 +372,23 @@ pub(super) fn has_unisolated_sibling_overlap(
             return true;
         }
     }
-    units.sort_unstable_by(|a, b| a[1].total_cmp(&b[1]));
+    if units.len() <= 1 {
+        return false;
+    }
+    // Skip sorting when already non-decreasing in `y0`. Equal-`y0` ties are permutation-invariant
+    // whenever both tied rects satisfy `y0 < y1 - OVERLAP_EPS_PX` (so the vertical break never
+    // triggers inside the tie, keeping checked-pair count and symmetric `x` checks identical);
+    // sub-epsilon ties fall through to `sort_unstable_by` for exact parity with any tie order.
+    let already_ordered = units.windows(2).all(|w| {
+        let cmp = w[0][1].total_cmp(&w[1][1]);
+        cmp.is_lt()
+            || (cmp.is_eq()
+                && w[0][1] < w[0][3] - OVERLAP_EPS_PX
+                && w[1][1] < w[1][3] - OVERLAP_EPS_PX)
+    });
+    if !already_ordered {
+        units.sort_unstable_by(|a, b| a[1].total_cmp(&b[1]));
+    }
     let mut pair_checks = 0usize;
     for (i, &a) in units.iter().enumerate() {
         for &b in &units[(i + 1)..] {
