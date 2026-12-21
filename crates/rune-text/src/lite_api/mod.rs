@@ -222,7 +222,7 @@ pub use measure::{
     stream_line_metrics_with, with_families, with_fonts,
 };
 #[doc(hidden)]
-pub use measure::{ContentWidthsBatch, with_content_widths};
+pub use measure::{ContentWidthsBatch, metrics_scope_stamp, with_content_widths};
 pub use measurer::{
     CaretSide, CaretStop, CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, PlainAlign,
     PlainWrap, TextMeasureRequest, TextMeasurer, TextWidth, VisualCluster,

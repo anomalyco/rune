@@ -231,6 +231,16 @@ pub fn metrics_stamp() -> Option<(u64, u64)> {
     .flatten()
 }
 
+/// Returns a 128-bit stamp identifying this thread's active, synced measurement scope, matching
+/// [`metrics_stamp`] when settled and falling back to the active [`TextSystem`]'s local
+/// `(instance_id, text_epoch, pretty_wrap)` scope while a font fallback is unresolved or pending.
+/// Returns `None` only when called re-entrantly while the active text system is borrowed or during
+/// thread-local teardown, and never arms `measured_unresolved_fallback`.
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
+    try_with_text(|t| cache::scope_of(t).stamp())
+}
+
 #[inline(never)]
 fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
     let current = font_epoch();

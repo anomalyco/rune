@@ -367,6 +367,8 @@ pub use crate::measure::measure_lines_styled;
 pub use crate::measure::measure_lines_with;
 pub use crate::measure::measure_styled;
 pub use crate::measure::measure_with;
+#[doc(hidden)]
+pub use crate::measure::metrics_scope_stamp;
 pub use crate::measure::metrics_stamp;
 pub use crate::measure::primary_extents;
 #[doc(hidden)]
