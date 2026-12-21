@@ -6,7 +6,7 @@ use super::*;
 /// Probes `path_ids` + `node_index` in O(1) for confirmed hits (and unique-index negatives),
 /// falling back to a linear scan on an index miss, path mismatch, or duplicate paths (matching
 /// `TreeState::find_path`).
-#[inline]
+#[inline(always)]
 pub(super) fn any_node_at_path(
     path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
@@ -14,9 +14,22 @@ pub(super) fn any_node_at_path(
     path: &str,
     mut pred: impl FnMut(usize, &Node) -> bool,
 ) -> bool {
-    let scan = |pred: &mut dyn FnMut(usize, &Node) -> bool| {
-        nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
-    };
+    any_node_at_path_dyn(path_ids, node_index, nodes, path, &mut pred)
+}
+
+#[cold] #[inline(never)]
+fn scan_nodes_at_path<'p>(nodes: &[Node], path: &str, pred: &mut (dyn FnMut(usize, &Node) -> bool + 'p)) -> bool {
+    nodes.iter().enumerate().any(|(k, n)| n.path == path && pred(k, n))
+}
+
+#[inline(never)]
+fn any_node_at_path_dyn(
+    path_ids: &HashMap<types::NodePath, NodeId>,
+    node_index: &NodeIndex,
+    nodes: &[Node],
+    path: &str,
+    pred: &mut dyn FnMut(usize, &Node) -> bool,
+) -> bool {
     let unique_index = node_index.len() == nodes.len();
     let index_matches = nodes.first().is_none_or(|n0| node_index.get(&n0.id) == Some(&0));
     let found = if let Some(id) = path_ids.get(path)
@@ -24,28 +37,29 @@ pub(super) fn any_node_at_path(
         && let Some(n) = nodes.get(j)
         && n.path == path
     {
-        if pred(j, n) {
-            true
-        } else if unique_index && index_matches {
-            false
-        } else {
-            scan(&mut pred)
-        }
+        if pred(j, n) { true } else if unique_index && index_matches { false } else { scan_nodes_at_path(nodes, path, pred) }
     } else {
-        scan(&mut pred)
+        scan_nodes_at_path(nodes, path, pred)
     };
     #[cfg(any(test, feature = "test-helpers"))]
-    debug_assert_eq!(
-        found,
-        scan(&mut pred),
-        "any_node_at_path({path:?}) differed from a linear scan",
-    );
+    debug_assert_eq!(found, scan_nodes_at_path(nodes, path, pred), "any_node_at_path({path:?}) differed from a linear scan");
     found
+}
+
+#[inline]
+fn path_within(path: &str, root: &str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
+}
+
+#[inline]
+fn first_link_in(node: &Node) -> Option<usize> {
+    (node.input.is_none() && links::link_count(node) > 0).then_some(0)
 }
 
 /// Collects ascending indices of `r.input.is_some()` nodes in `nodes`, carrying sparse indices
 /// across `reused` spans from `prev_inputs` when available so memo-reused subtrees are skipped in
 /// O(log inputs + inputs_in_span) instead of scanning all `nodes`.
+#[inline(never)]
 fn collect_new_inputs(
     nodes: &[Node],
     reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
@@ -195,241 +209,36 @@ impl RuntimeCore {
             .as_ref()
             .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
             .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
-        self.kbd.record_unmounted_focused(
-            &self.tree.nodes,
-            summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
-            nodes,
-            &new_inputs,
-            &self.tree.path_ids,
-            &self.tree.node_index,
-            &self.commit.virtual_inputs,
-        );
-        let within = |path: &str, root: &str| {
-            path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
-        };
+        let has_old_inputs = !summary_ready
+            || old_present_len < self.tree.nodes.len()
+            || !self.commit.prev_summary_inputs().is_empty();
+        if has_old_inputs {
+            self.kbd.record_unmounted_focused(
+                &self.tree.nodes,
+                summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
+                nodes, &new_inputs, &self.tree.path_ids, &self.tree.node_index, &self.commit.virtual_inputs,
+            );
+        }
         let old_geom = self.tree.prev_geom(&self.commit.layout);
         let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[], new_origins);
-        let shown = |idx: usize| node_shown(nodes, new_geom, idx);
-        let first_link = |j: usize| {
-            (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
-        };
-        let in_focus_scope = |j: usize, scope: Option<&str>, ask: crate::el::FocusAsk| match scope {
-            None => true,
-            Some("") => false,
-            Some(s) => nodes[j]
-                .parent()
-                .is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s, ask)),
-        };
-        let link_target = |scope: Option<&str>, key: &str, ask: crate::el::FocusAsk| {
-            (0..nodes.len()).find_map(|j| {
-                if nodes[j].input.is_some() { return None; }
-                if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s, ask)) {
-                    return None;
-                }
-                let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
-                if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
-                Some((j, k))
-            })
-        };
-        let pointer_return_blocked = |j: usize| {
-            !self.kbd.focus.keyboard() && !self.allows_press_focus(&nodes[j]) && nodes[j].input.is_none()
-        };
         let mut restore_suppressed = false;
-        let restore = (!blurred).then(|| {
-            let check_restore = |i: usize| {
-                let old = self.tree.node(i);
-                let key = old.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
-                if self.subtree_exiting(i) || any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, old.path.as_str(), |_, _| true) {
-                    return None;
-                }
-                let focused = self.kbd.focus.now_or_blurred()?;
-                let has_children = if self.tree.topo_is_synced() {
-                    self.tree.first_child(i).is_some()
-                } else {
-                    self.tree.nodes.iter().any(|m| m.parent() == Some(i))
-                };
-                let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
-                    && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
-                    let p = self.tree.get_node(old.parent()?)?;
-                    if p.is_moved_stub() || p.path.is_empty() {
-                        nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str()
-                    } else {
-                        p.path.as_str()
-                    }
-                } else {
-                    old.path.as_str()
-                };
-                if !within(focused, scope) { return None; }
-                let by_key = nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
-                    let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
-                        && within(&nodes[j].path, &anchor.path)
-                        && node_in_subtree(nodes, j, anchor_idx)
-                        && shown(j)
-                        && !ancestor_disabled(nodes, j));
-                    candidates.clone().find(|&j| nodes[j].focus.selected)
-                        .or_else(|| candidates.into_iter().next())
-                        .map(|j| (j, first_link(j)))
-                });
-                let (j, link) = by_key.or_else(|| link_target(None, key, crate::el::FocusAsk::Return).map(|(j, k)| (j, Some(k))))?;
-                if pointer_return_blocked(j) {
-                    restore_suppressed = true;
-                    return None;
-                }
-                Some((nodes[j].path.to_string(), link))
-            };
-            if summary_ready {
-                (old_present_len..self.tree.nodes.len())
-                    .rev()
-                    .chain(self.commit.prev_summary_return_to().iter().copied().rev())
-                    .find_map(check_restore)
-            } else {
-                (0..self.tree.nodes.len()).rev().find_map(check_restore)
-            }
-        }).flatten();
-        // With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the
-        // keyboard has focus on the trigger it returns focus to takes focus: its `El::autofocus`
-        // control, else its first focusable one, as a web popover the keys open. In the window's layer it's last in the Tab order,
-        // which Tab from the trigger reached only after the rest of the window. A click on the
-        // trigger leaves focus where it was. Not laid out yet in the commit that mounts it, it's
-        // visible but not yet shown.
-        let entered = (self.commit.defaults.focus_into_popovers && !blurred && self.kbd.focus.keyboard()).then(|| {
-            let focused = self.kbd.focus.path()?;
-            // `self.tree.node_index` already indexes incoming `nodes`, so probe it as an O(1) hint
-            // for unshifted `self.tree.nodes` hits; fall back to `any_node_at_path` (which scans
-            // `self.tree.nodes`, including the exiting tail, on a miss) and spill to SipHash maps
-            // only if multiple dialogs miss or need anchor-key lookup in the same commit.
-            let old_nodes: &[Node] = &self.tree.nodes;
-            let new_nodes: &[Node] = nodes;
-            let mut old_paths: Option<std::collections::HashSet<&str>> = None;
-            let mut old_path_scanned = false;
-            let mut anchor_keys: Option<std::collections::HashMap<&str, usize>> = None;
-            let mut anchor_key_scanned = false;
-            (0..new_nodes.len()).find_map(|i| {
-                let n = &new_nodes[i];
-                let key = n.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
-                if n.role() != "dialog" || n.handlers.get().is_some_and(|h| h.modal.is_some()) || !node_visible(new_nodes, i) { return None; }
-                let path = n.path.as_str();
-                let existed = if let Some(seen) = old_paths.as_ref() {
-                    seen.contains(path)
-                } else if self.tree.path_ids.get(path)
-                    .and_then(|id| self.tree.node_index.get(id))
-                    .and_then(|&j| old_nodes.get(j))
-                    .is_some_and(|old| old.path == path)
-                {
-                    true
-                } else if old_path_scanned {
-                    let seen: std::collections::HashSet<&str> = old_nodes.iter().map(|old| old.path.as_str()).collect();
-                    let hit = seen.contains(path);
-                    old_paths = Some(seen);
-                    hit
-                } else {
-                    old_path_scanned = true;
-                    any_node_at_path(&self.tree.path_ids, &self.tree.node_index, old_nodes, path, |_, _| true)
-                };
-                if existed { return None; }
-                let anchor_idx = if let Some(keys) = anchor_keys.as_ref() {
-                    keys.get(key).copied()?
-                } else if anchor_key_scanned {
-                    let mut keys = std::collections::HashMap::new();
-                    for (idx, a) in new_nodes.iter().enumerate() {
-                        if let Some(k) = a.key.as_deref() {
-                            keys.entry(k).or_insert(idx);
-                        }
-                    }
-                    let hit = keys.get(key).copied();
-                    anchor_keys = Some(keys);
-                    hit?
-                } else {
-                    anchor_key_scanned = true;
-                    new_nodes.iter().position(|a| a.key.as_deref() == Some(key))?
-                };
-                let anchor = &new_nodes[anchor_idx];
-                if !within(focused, &anchor.path) { return None; }
-                let inside = (i + 1..new_nodes.len()).take_while(|&j| node_in_subtree(new_nodes, j, i))
-                    .filter(|&j| within(&new_nodes[j].path, &n.path) && node_visible(new_nodes, j) && self.can_take_focus_in(new_nodes, j));
-                inside.clone().find(|&j| new_nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| new_nodes[j].path.to_string())
-            })
-        }).flatten();
-        // `Tx::focus`: the first shown element with the key, or its first focusable child,
-        // else a shown text's `Link` with that id.
+        let has_return_to = !summary_ready
+            || old_present_len < self.tree.nodes.len()
+            || !self.commit.prev_summary_return_to().is_empty();
+        let restore = if !blurred && has_return_to {
+            self.resolve_focus_restore(nodes, old_geom, new_geom, summary_ready, old_present_len, &mut restore_suppressed)
+        } else { None };
+        let entered = if self.commit.defaults.focus_into_popovers && !blurred && self.kbd.focus.keyboard() {
+            self.resolve_popover_entry(nodes)
+        } else { None };
         let mut return_suppressed = false;
-        let asked = asked.and_then(|(scope, key, ring, ask)| {
-            let scope_ref = scope.as_deref();
-            let by_key = (0..nodes.len())
-                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref, ask))
-                .and_then(|anchor| {
-                    (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
-                        .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
-                        .map(|j| (j, first_link(j)))
-                });
-            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str(), ask).map(|(j, k)| (j, Some(k))))?;
-            if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
-                return_suppressed = true;
-                return None;
-            }
-            Some((nodes[j].path.to_string(), link, ring, ask))
-        });
-        let virtual_picked: Option<(String, Option<usize>, bool)> =
-            self.kbd.pending_virtual_focus.as_ref().and_then(|pending| {
-                let row_path = crate::runtime::commit::path::node_path(&pending.list_path, Some(&pending.row_key), 0);
-                let group_idx = nodes.iter().position(|n| n.path == pending.group_path && n.focus.group)?;
-                let anchor = nodes.iter().position(|n| n.path == row_path)?;
-                let mut picked = None;
-                for j in anchor..nodes.len() {
-                    if j != anchor && !node_in_subtree(nodes, j, anchor) {
-                        break;
-                    }
-                    if self.locally_focusable(&nodes[j])
-                        && shown(j)
-                        && !ancestor_disabled(nodes, j)
-                        && self.group_in(nodes, j) == Some(group_idx)
-                    {
-                        if pending.target_path.as_deref() == Some(nodes[j].path.as_str()) {
-                            picked = Some(j);
-                            break;
-                        }
-                        if pending.target_path.is_none() || picked.is_none() || pending.prefer_last {
-                            picked = Some(j);
-                            if pending.target_path.is_none() && !pending.prefer_last {
-                                break;
-                            }
-                        }
-                    }
-                }
-                picked.map(|j| (nodes[j].path.to_string(), first_link(j), pending.ring))
-            });
-        if virtual_picked.is_some() {
-            self.kbd.pending_virtual_focus = None;
-        }
-        let input_focused = self.kbd.focus.path().is_some_and(|p| {
-            any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                self.locally_focusable(n)
-                    && n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.access.is_none() || i.edit.focused)
-                    && !n.inert()
-                    && !ancestor_disabled(nodes, j)
-            }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
-        });
-        let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
-            let matches_old = |old: &Node| {
-                old.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref())
-                    .is_some_and(|i| i.edit.focused && (old.path == path || i.edit.same_model(edit)))
-            };
-            let in_old = if summary_ready {
-                self.commit.prev_summary_inputs().iter().any(|&i| matches_old(self.tree.node(i)))
-                    || self.tree.nodes[old_present_len..].iter().any(matches_old)
-            } else {
-                self.tree.nodes.iter().any(matches_old)
-            };
-            in_old || (input_focused && self.kbd.was_unmounted_focused(edit))
-        };
-        let virtual_req = || self.commit.virtual_inputs.iter()
-            .filter(|(_, i)| i.edit.focused)
-            .map(|(p, i)| (p.as_str(), &*i.edit));
-        // Hash iteration must not decide between simultaneous offscreen requests. Select
-        // only the winning path rather than allocating and sorting every focused field.
-        let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {
-            !self.kbd.focus.is(p) && !was_focused(edit, p)
-        };
+        let asked = if let Some(req) = asked {
+            self.resolve_asked_focus(nodes, new_geom, req, &mut return_suppressed)
+        } else { None };
+        let virtual_picked = self.kbd.pending_virtual_focus.as_ref()
+            .and_then(|pending| self.resolve_pending_virtual_focus(nodes, new_geom, pending));
+        if virtual_picked.is_some() { self.kbd.pending_virtual_focus = None; }
+        let input_focused = self.kbd.focus.path().is_some_and(|p| self.is_input_focused(nodes, p));
         // A newly requested text field wins; a focused control otherwise retains focus. Nothing
         // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
         // Collect both the first newly requested field (stopping immediately) and the first
@@ -443,14 +252,14 @@ impl RuntimeCore {
             let Some(input) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
                 continue;
             };
-            if !input.edit.focused || !self.locally_focusable(n) || !shown(j) || ancestor_disabled(nodes, j) {
+            if !input.edit.focused || !self.locally_focusable(n) || !node_shown(nodes, new_geom, j) || ancestor_disabled(nodes, j) {
                 continue;
             }
             let p = n.path.as_str();
             if first_requested.is_none() {
                 first_requested = Some(p);
             }
-            if newly_requested(p, &input.edit) {
+            if !self.kbd.focus.is(p) && !self.was_input_focused(&input.edit, p, summary_ready, old_present_len, input_focused) {
                 first_newly_requested = Some(p);
                 break;
             }
@@ -459,11 +268,14 @@ impl RuntimeCore {
             || (asked.is_none() && return_suppressed);
         let keep_focus = !blurred && !drop_return;
         let kbd_active = self.kbd.focus.keyboard();
-        let newly_requested_win = first_newly_requested
-            .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p).map(|(p, _)| p));
+        let has_virtual_inputs = !self.commit.virtual_inputs.is_empty();
+        let newly_requested_win = first_newly_requested.or_else(|| {
+            has_virtual_inputs.then(|| self.min_virtual_focus_request(Some((summary_ready, old_present_len, input_focused)))).flatten()
+        });
+        let has_newly_requested = newly_requested_win.is_some();
         let keep_pending_step = revalidating
             && !had_explicit_request
-            && newly_requested_win.is_none()
+            && !has_newly_requested
             && asked.is_none()
             && self.kbd.pending_focus_step.is_some();
         let next_with_select = newly_requested_win
@@ -482,22 +294,9 @@ impl RuntimeCore {
             .or_else(|| virtual_picked.as_ref().map(|(p, _, _)| (p.clone(), true)))
             .or_else(|| restore.as_ref().map(|(p, _)| (p.clone(), kbd_active)))
             .or_else(|| entered.clone().map(|p| (p, true)))
-            .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
-                any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                    (self.locally_focusable(n)
-                        || (!n.focus.disabled
-                            && !n.hidden()
-                            && n.handlers.get().is_some_and(|h| h.modal.is_some())
-                            && self.kbd.modal_holds(p)))
-                        && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
-                        && (node_sized(nodes, new_geom, j) || n.input.is_some())
-                        && node_visible(nodes, j)
-                        && !ancestor_disabled(nodes, j)
-                }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
-                    || self.virtual_focus_can_keep_in(nodes, new_geom, p)
-            })).flatten().map(|p| (p, false)))
-            .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes, new_geom, old_geom).map(|p| (p, kbd_active))).flatten());
+            .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| self.can_keep_focus_path(nodes, new_geom, p))).flatten().map(|p| (p, false)))
+            .or_else(|| keep_focus.then(|| first_requested.or_else(|| has_virtual_inputs.then(|| self.min_virtual_focus_request(None)).flatten()).map(|p| (p.to_owned(), false))).flatten())
+            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.resolve_focus_rescue(nodes, new_geom, old_geom, kbd_active)).flatten());
         let (next, select_all) = match next_with_select {
             Some((p, sel)) => (Some(p), sel),
             None => (None, false),
@@ -529,20 +328,8 @@ impl RuntimeCore {
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
         let old_path = self.kbd.focus.owned();
         if !keep_pending_step {
-            self.kbd.pending_focus_step = if newly_requested_win.is_none() {
-                step_in.map(|(scope, backward, ring)| {
-                    let lost_from = next.is_none().then(|| old_path.clone()).flatten();
-                    let lost_layer = lost_from.as_ref().and_then(|_| {
-                        self.active_key_layer()
-                            .filter(|&l| self.focus_inside_layer(l))
-                            .map(|l| self.tree.node(l).path.to_string())
-                    });
-                    let lost_modal = lost_from.as_ref().and_then(|_| {
-                        self.focused_modal_layer()
-                            .map(|m| self.tree.node(m).path.to_string())
-                    });
-                    (scope, backward, ring, lost_from, lost_layer, lost_modal)
-                })
+            self.kbd.pending_focus_step = if !has_newly_requested && let Some(step) = step_in {
+                Some(self.build_pending_focus_step(step, next.is_none().then(|| old_path.clone()).flatten()))
             } else {
                 None
             };
@@ -590,12 +377,8 @@ impl RuntimeCore {
         if summary_ready {
             self.commit.advance_summary_gen(after_swap_gen, true);
         }
-        for item in [cb, space_cb, link_cb].into_iter().flatten() {
-            let (dirty, cb_shared, mut cb_tx) = item;
-            changed |= dirty;
-            self.kbd.focus_cb_dirty = true;
-            if cb_shared { app.notify_state_changed(); }
-            self.finish_focus_tx(app, &mut cb_tx);
+        if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
+            changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
         }
         if changed { self.kbd.focus_cb_dirty = true; }
         if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
@@ -608,22 +391,266 @@ impl RuntimeCore {
                 self.kbd.focus.step(focus_machine::FocusEvent::Settled);
             }
         }
+        if !self.pointer.press.is_held() {
+            self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+        }
+        if !self.kbd.unmounted_focused.is_empty() {
+            self.kbd.prune_unmounted_focused(nodes, &new_inputs, &self.commit.virtual_inputs);
+        }
+        if self.edit.input_click.dragging_path().is_some() || self.commit.virtual_focus.is_some() {
+            self.prune_drag_and_virtual_focus(nodes);
+        }
+        changed
+    }
+
+    #[inline]
+    fn pointer_return_blocked(&self, node: &Node) -> bool {
+        !self.kbd.focus.keyboard() && !self.allows_press_focus(node) && node.input.is_none()
+    }
+
+    #[cold] #[inline(never)]
+    fn find_link_focus_target(&self, nodes: &[Node], new_geom: types::NodeGeom<'_>, scope: Option<&str>, key: &str, ask: crate::el::FocusAsk) -> Option<(usize, usize)> {
+        (0..nodes.len()).find_map(|j| {
+            if nodes[j].input.is_some() { return None; }
+            if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s, ask)) { return None; }
+            let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
+            if !self.locally_focusable(&nodes[j]) || !node_shown(nodes, new_geom, j) || ancestor_disabled(nodes, j) { return None; }
+            Some((j, k))
+        })
+    }
+
+    #[cold] #[inline(never)]
+    fn resolve_focus_restore(
+        &self, nodes: &[Node], old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        summary_ready: bool, old_present_len: usize, restore_suppressed: &mut bool,
+    ) -> Option<(String, Option<usize>)> {
+        let check_restore = |i: usize| {
+            let old = self.tree.node(i);
+            let key = old.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
+            if self.subtree_exiting(i) || any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, old.path.as_str(), |_, _| true) { return None; }
+            let focused = self.kbd.focus.now_or_blurred()?;
+            let has_children = if self.tree.topo_is_synced() { self.tree.first_child(i).is_some() } else { self.tree.nodes.iter().any(|m| m.parent() == Some(i)) };
+            let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
+                && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
+                let p = self.tree.get_node(old.parent()?)?;
+                if p.is_moved_stub() || p.path.is_empty() { nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str() } else { p.path.as_str() }
+            } else { old.path.as_str() };
+            if !path_within(focused, scope) { return None; }
+            let by_key = nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
+                let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
+                    && path_within(&nodes[j].path, &anchor.path)
+                    && node_in_subtree(nodes, j, anchor_idx)
+                    && node_shown(nodes, new_geom, j)
+                    && !ancestor_disabled(nodes, j));
+                candidates.clone().find(|&j| nodes[j].focus.selected).or_else(|| candidates.into_iter().next()).map(|j| (j, first_link_in(&nodes[j])))
+            });
+            let (j, link) = by_key.or_else(|| self.find_link_focus_target(nodes, new_geom, None, key, crate::el::FocusAsk::Return).map(|(j, k)| (j, Some(k))))?;
+            if self.pointer_return_blocked(&nodes[j]) { *restore_suppressed = true; return None; }
+            Some((nodes[j].path.to_string(), link))
+        };
+        if summary_ready {
+            (old_present_len..self.tree.nodes.len()).rev().chain(self.commit.prev_summary_return_to().iter().copied().rev()).find_map(check_restore)
+        } else {
+            (0..self.tree.nodes.len()).rev().find_map(check_restore)
+        }
+    }
+
+    /// With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the keyboard
+    /// has focus on the trigger it returns focus to takes focus (`El::autofocus`, else first
+    /// focusable descendant).
+    #[cold] #[inline(never)]
+    fn resolve_popover_entry(&self, new_nodes: &[Node]) -> Option<String> {
+        let focused = self.kbd.focus.path()?;
+        // `self.tree.node_index` already indexes incoming `nodes`, so probe it as an O(1) hint for
+        // unshifted `self.tree.nodes` hits; spill to SipHash maps only if multiple dialogs miss.
+        let old_nodes: &[Node] = &self.tree.nodes;
+        let (mut old_paths, mut old_path_scanned): (Option<std::collections::HashSet<&str>>, bool) = (None, false);
+        let (mut anchor_keys, mut anchor_key_scanned): (Option<std::collections::HashMap<&str, usize>>, bool) = (None, false);
+        (0..new_nodes.len()).find_map(|i| {
+            let n = &new_nodes[i];
+            let key = n.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
+            if n.role() != "dialog" || n.handlers.get().is_some_and(|h| h.modal.is_some()) || !node_visible(new_nodes, i) { return None; }
+            let path = n.path.as_str();
+            let existed = if let Some(seen) = old_paths.as_ref() {
+                seen.contains(path)
+            } else if self.tree.path_ids.get(path).and_then(|id| self.tree.node_index.get(id)).and_then(|&j| old_nodes.get(j)).is_some_and(|old| old.path == path) {
+                true
+            } else if old_path_scanned {
+                let seen: std::collections::HashSet<&str> = old_nodes.iter().map(|old| old.path.as_str()).collect();
+                let hit = seen.contains(path);
+                old_paths = Some(seen);
+                hit
+            } else {
+                old_path_scanned = true;
+                any_node_at_path(&self.tree.path_ids, &self.tree.node_index, old_nodes, path, |_, _| true)
+            };
+            if existed { return None; }
+            let anchor_idx = if let Some(keys) = anchor_keys.as_ref() {
+                keys.get(key).copied()?
+            } else if anchor_key_scanned {
+                let mut keys = std::collections::HashMap::new();
+                for (idx, a) in new_nodes.iter().enumerate() {
+                    if let Some(k) = a.key.as_deref() { keys.entry(k).or_insert(idx); }
+                }
+                let hit = keys.get(key).copied();
+                anchor_keys = Some(keys);
+                hit?
+            } else {
+                anchor_key_scanned = true;
+                new_nodes.iter().position(|a| a.key.as_deref() == Some(key))?
+            };
+            if !path_within(focused, &new_nodes[anchor_idx].path) { return None; }
+            let inside = (i + 1..new_nodes.len()).take_while(|&j| node_in_subtree(new_nodes, j, i))
+                .filter(|&j| path_within(&new_nodes[j].path, &n.path) && node_visible(new_nodes, j) && self.can_take_focus_in(new_nodes, j));
+            inside.clone().find(|&j| new_nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| new_nodes[j].path.to_string())
+        })
+    }
+
+    /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
+    /// child, else a shown text's `Link` with that id.
+    #[cold] #[inline(never)]
+    fn resolve_asked_focus(
+        &self, nodes: &[Node], new_geom: types::NodeGeom<'_>,
+        req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
+    ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {
+        let (scope, key, ring, ask) = req;
+        let scope_ref = scope.as_deref();
+        let in_scope = |j: usize| match scope_ref {
+            None => true,
+            Some("") => false,
+            Some(s) => nodes[j].parent().is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s, ask)),
+        };
+        let by_key = (0..nodes.len())
+            .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && node_shown(nodes, new_geom, j) && in_scope(j))
+            .and_then(|anchor| {
+                (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
+                    .find(|&j| path_within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && node_shown(nodes, new_geom, j) && !ancestor_disabled(nodes, j))
+                    .map(|j| (j, first_link_in(&nodes[j])))
+            });
+        let (j, link) = by_key.or_else(|| self.find_link_focus_target(nodes, new_geom, scope_ref, key.as_str(), ask).map(|(j, k)| (j, Some(k))))?;
+        if ask == crate::el::FocusAsk::Return && !ring && self.pointer_return_blocked(&nodes[j]) {
+            *return_suppressed = true;
+            return None;
+        }
+        Some((nodes[j].path.to_string(), link, ring, ask))
+    }
+
+    #[cold] #[inline(never)]
+    fn resolve_pending_virtual_focus(&self, nodes: &[Node], new_geom: types::NodeGeom<'_>, pending: &focus_machine::PendingVirtualFocus) -> Option<(String, Option<usize>, bool)> {
+        let row_path = crate::runtime::commit::path::node_path(&pending.list_path, Some(&pending.row_key), 0);
+        let group_idx = nodes.iter().position(|n| n.path == pending.group_path && n.focus.group)?;
+        let anchor = nodes.iter().position(|n| n.path == row_path)?;
+        let mut picked = None;
+        for j in anchor..nodes.len() {
+            if j != anchor && !node_in_subtree(nodes, j, anchor) { break; }
+            if self.locally_focusable(&nodes[j]) && node_shown(nodes, new_geom, j) && !ancestor_disabled(nodes, j) && self.group_in(nodes, j) == Some(group_idx) {
+                if pending.target_path.as_deref() == Some(nodes[j].path.as_str()) { picked = Some(j); break; }
+                if pending.target_path.is_none() || picked.is_none() || pending.prefer_last {
+                    picked = Some(j);
+                    if pending.target_path.is_none() && !pending.prefer_last { break; }
+                }
+            }
+        }
+        picked.map(|j| (nodes[j].path.to_string(), first_link_in(&nodes[j]), pending.ring))
+    }
+
+    #[inline(never)]
+    fn is_input_focused(&self, nodes: &[Node], p: &str) -> bool {
+        any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
+            self.locally_focusable(n)
+                && n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.access.is_none() || i.edit.focused)
+                && !n.inert() && !ancestor_disabled(nodes, j)
+        }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
+    }
+
+    #[cold] #[inline(never)]
+    fn was_input_focused(&self, edit: &crate::edit::TextEdit, path: &str, summary_ready: bool, old_present_len: usize, input_focused: bool) -> bool {
+        let matches_old = |old: &Node| {
+            old.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref())
+                .is_some_and(|i| i.edit.focused && (old.path == path || i.edit.same_model(edit)))
+        };
+        let in_old = if summary_ready {
+            self.commit.prev_summary_inputs().iter().any(|&i| matches_old(self.tree.node(i)))
+                || self.tree.nodes[old_present_len..].iter().any(matches_old)
+        } else {
+            self.tree.nodes.iter().any(matches_old)
+        };
+        in_old || (input_focused && self.kbd.was_unmounted_focused(edit))
+    }
+
+    /// Selects the lexicographically smallest offscreen focused input path so hash iteration
+    /// never decides between simultaneous requests.
+    #[cold] #[inline(never)]
+    fn min_virtual_focus_request(&self, only_new: Option<(bool, usize, bool)>) -> Option<&str> {
+        self.commit.virtual_inputs.iter()
+            .filter(|(_, i)| i.edit.focused)
+            .filter(|(p, i)| match only_new {
+                None => true,
+                Some((summary_ready, old_present_len, input_focused)) => {
+                    !self.kbd.focus.is(p.as_str())
+                        && !self.was_input_focused(&i.edit, p.as_str(), summary_ready, old_present_len, input_focused)
+                }
+            })
+            .map(|(p, _)| p.as_str())
+            .min()
+    }
+
+    #[inline(never)]
+    fn can_keep_focus_path(&self, nodes: &[Node], new_geom: types::NodeGeom<'_>, p: &str) -> bool {
+        any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
+            (self.locally_focusable(n)
+                || (!n.focus.disabled && !n.hidden()
+                    && n.handlers.get().is_some_and(|h| h.modal.is_some())
+                    && self.kbd.modal_holds(p)))
+                && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
+                && (node_sized(nodes, new_geom, j) || n.input.is_some())
+                && node_visible(nodes, j) && !ancestor_disabled(nodes, j)
+        }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
+            || self.virtual_focus_can_keep_in(nodes, new_geom, p)
+    }
+
+    #[cold] #[inline(never)]
+    fn resolve_focus_rescue(&self, nodes: &[Node], new_geom: types::NodeGeom<'_>, old_geom: types::NodeGeom<'_>, kbd_active: bool) -> Option<(String, bool)> {
+        self.focus_fallback(nodes, new_geom, old_geom).map(|p| (p, kbd_active))
+    }
+
+    #[cold] #[inline(never)]
+    fn build_pending_focus_step(&self, step: (String, bool, bool), lost_from: Option<String>) -> (String, bool, bool, Option<String>, Option<String>, Option<String>) {
+        let (scope, backward, ring) = step;
+        let lost_layer = lost_from.as_ref().and_then(|_| {
+            self.active_key_layer().filter(|&l| self.focus_inside_layer(l)).map(|l| self.tree.node(l).path.to_string())
+        });
+        let lost_modal = lost_from.as_ref().and_then(|_| {
+            self.focused_modal_layer().map(|m| self.tree.node(m).path.to_string())
+        });
+        (scope, backward, ring, lost_from, lost_layer, lost_modal)
+    }
+
+    #[cold] #[inline(never)]
+    fn finish_focus_callbacks(&mut self, app: &mut dyn AppDriver, items: [Option<(bool, bool, Tx)>; 3]) -> bool {
+        let mut changed = false;
+        for (dirty, cb_shared, mut cb_tx) in items.into_iter().flatten() {
+            changed |= dirty;
+            self.kbd.focus_cb_dirty = true;
+            if cb_shared { app.notify_state_changed(); }
+            self.finish_focus_tx(app, &mut cb_tx);
+        }
+        changed
+    }
+
+    #[cold] #[inline(never)]
+    fn prune_drag_and_virtual_focus(&mut self, nodes: &[Node]) {
         if self.edit.input_click.dragging_path().is_some_and(|p| {
             !any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |_, n| !n.inert() && n.input.is_some())
         }) {
             self.edit.drop_input_drag();
         }
-        if !self.pointer.press.is_held() {
-            self.kbd.focus.step(focus_machine::FocusEvent::Settled);
-        }
-        self.kbd.prune_unmounted_focused(nodes, &new_inputs, &self.commit.virtual_inputs);
         if self.commit.virtual_focus.as_deref().is_some_and(|vf| {
             self.kbd.focus.path() != Some(vf.path.as_str())
                 || any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, &vf.path, |_, _| true)
         }) {
             self.commit.virtual_focus = None;
         }
-        changed
     }
 
     /// In a group whose selection follows focus, focus follows selection too: when the app
@@ -662,6 +689,7 @@ impl focus_machine::KeyboardState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     #[doc(hidden)] pub fn record_unmounted_focused(
         &mut self,
         old_nodes: &[Node],
@@ -704,6 +732,7 @@ impl focus_machine::KeyboardState {
         self.unmounted_focused.iter().any(|w| edit.matches_history(w))
     }
 
+    #[inline(never)]
     #[doc(hidden)] pub fn prune_unmounted_focused(
         &mut self,
         new_nodes: &[Node],
