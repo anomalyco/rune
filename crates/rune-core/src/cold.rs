@@ -12,10 +12,18 @@ pub trait Empty: Clone + 'static {
     /// thread-local pool. When `false` (default), [`Cold`] adds zero drop or alloc overhead.
     const RECYCLES: bool = false;
 
+    /// Returns the shared empty instance. Overridden with `#[inline(never)]` on large concrete
+    /// cold types so their promoted default payload emits once in the defining crate instead of
+    /// every caller CGU.
+    #[inline]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     /// Allocates (or pops from a thread-local pool) an `Rc<Self>` initialized to `Self::EMPTY`.
     #[inline]
     fn alloc_cold_rc() -> Rc<Self> {
-        Rc::new(Self::EMPTY.clone())
+        Rc::new(Self::empty_ref().clone())
     }
 
     /// Recycles a uniquely-owned `Rc<Self>` (`strong_count == 1 && weak_count == 0`) dropped by
@@ -72,7 +80,7 @@ impl<T: Empty> Cold<T> {
 
     /// The value, moved out when this was its only owner.
     pub fn into_owned(mut self) -> T {
-        self.0.take().map_or_else(|| T::EMPTY.clone(), Rc::unwrap_or_clone)
+        self.0.take().map_or_else(|| T::empty_ref().clone(), Rc::unwrap_or_clone)
     }
 
     #[inline(always)]
@@ -142,7 +150,10 @@ impl<T: Empty> Deref for Cold<T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
-        self.0.as_deref().unwrap_or(T::EMPTY)
+        match self.0.as_deref() {
+            Some(value) => value,
+            None => T::empty_ref(),
+        }
     }
 }
 

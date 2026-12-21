@@ -103,11 +103,10 @@ impl RoleSpec {
     }
 }
 
-/// Every known Rune role and its metadata.
-///
-/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
-/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
-#[doc(hidden)] pub const ROLES: &[RoleSpec] = &[
+pub(super) const ROLES_LEN: usize = 88;
+
+/// Compile-time source of [`ROLES`] for `const fn` table generation inside `roles.rs`.
+pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
     RoleSpec::new("button", AkRole::Button)
@@ -202,3 +201,11 @@ impl RoleSpec {
     RoleSpec::new("presentation", AkRole::Omit),
     RoleSpec::role("application", Role::Application).aria_container(),
 ];
+
+static ROLES_TABLE: [RoleSpec; ROLES_LEN] = ROLES_DATA;
+
+/// Every known Rune role and its metadata.
+///
+/// `el::rare::RoleTag` indexes directly into this table (with frequent roles at the front), and
+/// `index`, `spec`, and `intern_role` look up into a compile-time hash table derived from it.
+#[doc(hidden)] pub const ROLES: &[RoleSpec] = &ROLES_TABLE;

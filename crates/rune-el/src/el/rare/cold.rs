@@ -134,7 +134,7 @@ fn register_shared_transition_hook_cold() {
 #[inline(never)]
 fn build_shared_preset_slot(key: u8) -> Rc<ElColdSlotInner> {
     debug_assert!((1..=SHARED_PRESET_COUNT as u8).contains(&key));
-    let mut cold = ElCold::EMPTY.clone();
+    let mut cold = ElCold::empty_ref().clone();
     cold.rare.transition = match key & PRESET_TRANSITION_MASK {
         1 => Some(Box::new(Transition::none())),
         2 => Some(Box::new(Transition::identity())),
@@ -283,10 +283,15 @@ impl ElCold {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_el_cold_slot_miss() -> Rc<ElColdSlotInner> {
+    Rc::new(ElColdSlotInner::Cold(ElCold::empty_ref().clone()))
+}
+
 #[inline]
 pub(super) fn alloc_el_cold_slot_rc() -> Rc<ElColdSlotInner> {
-    pop_cold_rc(&EL_COLD_SLOT_POOL)
-        .unwrap_or_else(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())))
+    pop_cold_rc(&EL_COLD_SLOT_POOL).unwrap_or_else(alloc_el_cold_slot_miss)
 }
 
 #[inline]
@@ -318,9 +323,21 @@ pub(super) fn recycle_el_cold_slot_rc(mut rc: Rc<ElColdSlotInner>) {
         slot.discard_secure_tiers();
         return;
     }
-    *slot = ElCold::EMPTY.clone();
+    *slot = ElCold::empty_ref().clone();
     park_el_cold_slot_rc(rc);
 }
+#[cold]
+#[inline(never)]
+fn alloc_el_cold_miss() -> Rc<ElCold> {
+    Rc::new(ElCold::empty_ref().clone())
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_el_rare_miss() -> Rc<ElRare> {
+    Rc::new(ElRare::empty_ref().clone())
+}
+
 impl Empty for ElCold {
     const EMPTY: &'static Self = &ElCold {
         rare: Cold::NONE,
@@ -345,9 +362,14 @@ impl Empty for ElCold {
 
     const RECYCLES: bool = true;
 
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     #[inline]
     fn alloc_cold_rc() -> Rc<Self> {
-        pop_cold_rc(&EL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+        pop_cold_rc(&EL_COLD_POOL).unwrap_or_else(alloc_el_cold_miss)
     }
 
     fn recycle_cold_rc(mut rc: Rc<Self>) {
@@ -358,7 +380,7 @@ impl Empty for ElCold {
             slot.discard_secure_tiers();
             return;
         }
-        *slot = Self::EMPTY.clone();
+        *slot = Self::empty_ref().clone();
         park_cold_rc(
             &EL_COLD_POOL,
             rc,
@@ -424,9 +446,14 @@ impl Empty for ElRare {
 
     const RECYCLES: bool = true;
 
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     #[inline]
     fn alloc_cold_rc() -> Rc<Self> {
-        pop_cold_rc(&EL_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+        pop_cold_rc(&EL_RARE_POOL).unwrap_or_else(alloc_el_rare_miss)
     }
 
     fn recycle_cold_rc(mut rc: Rc<Self>) {
@@ -438,7 +465,7 @@ impl Empty for ElRare {
         }
         // Reset strictly outside any TLS borrow so nested `Drop`s (portals, memos, `data`)
         // cannot re-enter `EL_RARE_POOL`.
-        *slot = Self::EMPTY.clone();
+        *slot = Self::empty_ref().clone();
         park_cold_rc(
             &EL_RARE_POOL,
             rc,

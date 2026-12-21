@@ -371,7 +371,7 @@ impl ElColdSlot {
                 .cold
                 .get_cold_only()
                 .cloned()
-                .unwrap_or_else(|| ElCold::EMPTY.clone());
+                .unwrap_or_else(|| ElCold::empty_ref().clone());
             cold.memo = Some(built);
             self.0 = Some(alloc_el_cold_slot_with(cold));
         }
@@ -400,10 +400,10 @@ impl ElColdSlot {
     #[doc(hidden)] pub fn into_owned_unpooled(self) -> ElCold { self.into_owned_with(false) }
     fn into_owned_with(mut self, allow_recycle: bool) -> ElCold {
         match self.0.take() {
-            None => ElCold::EMPTY.clone(),
+            None => ElCold::empty_ref().clone(),
             Some(mut rc) => match Rc::get_mut(&mut rc) {
                 Some(ElColdSlotInner::Cold(c)) => {
-                    let out = std::mem::replace(c, ElCold::EMPTY.clone());
+                    let out = std::mem::replace(c, ElCold::empty_ref().clone());
                     if allow_recycle && !out.is_secure() {
                         park_el_cold_slot_rc(rc);
                     }
@@ -416,7 +416,7 @@ impl ElColdSlot {
                         .cold
                         .get_cold_only()
                         .cloned()
-                        .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                        .unwrap_or_else(|| ElCold::empty_ref().clone()),
                     Err(shared) => match shared.as_ref() {
                         ElColdSlotInner::Cold(c) => c.clone(),
                         ElColdSlotInner::Memo(b) => b
@@ -424,7 +424,7 @@ impl ElColdSlot {
                             .cold
                             .get_cold_only()
                             .cloned()
-                            .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                            .unwrap_or_else(|| ElCold::empty_ref().clone()),
                     },
                 },
             },
@@ -445,7 +445,7 @@ impl std::ops::Deref for ElColdSlot {
     type Target = ElCold;
     #[inline(always)]
     fn deref(&self) -> &ElCold {
-        self.get().unwrap_or(ElCold::EMPTY)
+        match self.get() { Some(value) => value, None => ElCold::empty_ref() }
     }
 }
 

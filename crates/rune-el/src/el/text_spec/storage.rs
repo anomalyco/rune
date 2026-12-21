@@ -301,6 +301,11 @@ impl Empty for TextCold {
         isolates: None,
     };
 
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     #[cold]
     #[inline(never)]
     fn drop_cold_rc(rc: std::rc::Rc<Self>) {
@@ -325,6 +330,11 @@ impl Empty for TextRare {
         span_styles: Vec::new(),
         highlights: Vec::new(),
     };
+
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
 
     #[cold]
     #[inline(never)]
@@ -365,6 +375,11 @@ impl Empty for TextExtra {
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
         text_path: None, copy_edit: None, grid_cell_extras: Vec::new(),
     };
+
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
 
     #[cold]
     #[inline(never)]

@@ -31,6 +31,11 @@ impl VisualBox {
         corners: [0.0; 4],
         border_width: 0.0,
     };
+
+    #[inline(never)]
+    pub(crate) fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
 }
 
 /// Combined cold payload behind [`VisualColdSlot`]: keeps `VisualBox` inline while leaving
@@ -231,9 +236,21 @@ fn trim_visual_rare_pool() {
     trim_cold_rc_pool(&VISUAL_RARE_POOL);
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_visual_rare_miss() -> Rc<VisualRare> {
+    Rc::new(VisualRare::empty_ref().clone())
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_visual_extra_miss() -> Rc<VisualExtra> {
+    Rc::new(VisualExtra::empty_ref().clone())
+}
+
 #[inline]
 pub(crate) fn alloc_visual_rare_rc() -> Rc<VisualRare> {
-    pop_cold_rc(&VISUAL_RARE_POOL).unwrap_or_else(|| Rc::new(VisualRare::EMPTY.clone()))
+    pop_cold_rc(&VISUAL_RARE_POOL).unwrap_or_else(alloc_visual_rare_miss)
 }
 
 pub(crate) fn recycle_visual_rare_rc(mut rc: Rc<VisualRare>) {
@@ -241,7 +258,7 @@ pub(crate) fn recycle_visual_rare_rc(mut rc: Rc<VisualRare>) {
         return;
     };
     // Reset strictly outside any TLS borrow so nested `Drop`s (e.g. `extra`) never re-enter.
-    *slot = VisualRare::EMPTY.clone();
+    *slot = VisualRare::empty_ref().clone();
     park_cold_rc(
         &VISUAL_RARE_POOL,
         rc,
@@ -269,9 +286,14 @@ impl Empty for VisualExtra {
 
     const RECYCLES: bool = true;
 
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     #[inline]
     fn alloc_cold_rc() -> Rc<Self> {
-        pop_cold_rc(&VISUAL_EXTRA_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+        pop_cold_rc(&VISUAL_EXTRA_POOL).unwrap_or_else(alloc_visual_extra_miss)
     }
 
     #[inline]
@@ -279,7 +301,7 @@ impl Empty for VisualExtra {
         let Some(slot) = Rc::get_mut(&mut rc) else {
             return;
         };
-        *slot = Self::EMPTY.clone();
+        *slot = Self::empty_ref().clone();
         park_cold_rc(
             &VISUAL_EXTRA_POOL,
             rc,
@@ -371,7 +393,7 @@ impl VisualColdSlot {
 
     #[inline(always)]
     #[doc(hidden)] pub fn box_paint(&self) -> &VisualBox {
-        self.0.get().map_or(VisualBox::EMPTY, |e| &e.box_paint)
+        match self.0.get() { Some(e) => &e.box_paint, None => VisualBox::empty_ref() }
     }
 
     #[inline]
@@ -409,7 +431,7 @@ impl Deref for VisualColdSlot {
     type Target = VisualCold;
     #[inline(always)]
     fn deref(&self) -> &VisualCold {
-        self.get().unwrap_or(VisualCold::EMPTY)
+        match self.get() { Some(value) => value, None => VisualCold::empty_ref() }
     }
 }
 
