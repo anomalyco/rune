@@ -7,9 +7,10 @@ use super::{AfterCommittedSlot, AfterHiddenSlot, AfterPresentedSlot, OverlayApp,
 use crate::OverlaySpec;
 use crate::el::Tx;
 use crate::overlay::{
-    OverlayCore, OverlayHandle, PendingOverlay, Placement, Shared, requests, sizing,
+    OverlayCore, OverlayHandle, PendingOverlay, Placement, Shared, SharedCore, requests, sizing,
 };
-use crate::runtime::{Env, Runtime};
+use crate::runtime::api::CoreConfig;
+use crate::runtime::{Env, Runtime, RuntimeCore};
 use crate::text::TextSystem;
 use crate::app::AppSpec;
 
@@ -147,15 +148,166 @@ impl Drop for OverlayHost {
     }
 }
 
+struct OverlayRuntimeOverrides {
+    font_smoothing: Option<crate::FontSmoothing>,
+    wheel_glide: Option<bool>,
+    wheel_curve: Option<crate::WheelCurve>,
+    wheel_line: Option<Option<f32>>,
+    trackpad_momentum: Option<bool>,
+    in_window_popup_menus: Option<bool>,
+    has_prewarm_shaders: bool,
+}
+
+struct OverlayCoreConfig {
+    name: &'static str,
+    at: Placement,
+    interactive: bool,
+    options: crate::OverlayOptions,
+    on_created: Option<Box<dyn FnMut(crate::OverlayCreated)>>,
+    macos_level: Option<isize>,
+    macos_color_space: crate::MacColorSpace,
+    window_backdrop: crate::WindowBackdrop,
+    frame_latency: Option<u32>,
+    wide_color: bool,
+    wide_color_blend: crate::WideColorBlend,
+    wide_color_depth: crate::WideColorDepth,
+    vsync: bool,
+    present_mode: Option<rune_gpu::PresentMode>,
+    retain_large_damage: bool,
+    keyboard_dispatch: crate::KeyboardDispatch,
+    pointer_dispatch: crate::PointerDispatch,
+    on_materials: Option<crate::window::shell_hooks::OnMaterials>,
+    animate_reveal: bool,
+    suspend_during_file_dialog: bool,
+    release_after: Option<std::time::Duration>,
+    rest_after: std::time::Duration,
+    renderer: crate::RendererKind,
+    pointer_edge: crate::PointerEdgePolicy,
+    sizing: crate::ContentSizing,
+    min_size: Option<(f32, f32)>,
+    max_size: Option<(f32, f32)>,
+    outside_namespace: Option<String>,
+    outside_all_outputs: bool,
+    outside_layer: Option<crate::WaylandLayer>,
+    outside_hole_frame: crate::OutsideHoleFrame,
+    on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
+    wayland_surface: crate::WaylandSurface,
+    prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
+}
+
+#[inline(never)]
+fn prepare_overlay_runtime(
+    runtime: &mut CoreConfig,
+    overrides: OverlayRuntimeOverrides,
+    defaults: &OverlayDefaults,
+) -> (InheritedOverlaySettings, TextSystem) {
+    if runtime.emoji_family.is_none() {
+        runtime.emoji_family = defaults.emoji_family.clone();
+    }
+    let inherited = InheritedOverlaySettings {
+        font_smoothing: overrides.font_smoothing.is_none(),
+        wheel_glide: overrides.wheel_glide.is_none(),
+        wheel_curve: overrides.wheel_curve.is_none(),
+        wheel_line: overrides.wheel_line.is_none(),
+        trackpad_momentum: overrides.trackpad_momentum.is_none(),
+        in_window_popup_menus: overrides.in_window_popup_menus.is_none(),
+        prewarm_shaders: !overrides.has_prewarm_shaders,
+    };
+    runtime.font_smoothing = overrides.font_smoothing.unwrap_or(defaults.app.font_smoothing);
+    runtime.wheel_glide = overrides.wheel_glide.unwrap_or(defaults.app.wheel_glide);
+    runtime.wheel_curve = overrides.wheel_curve.unwrap_or(defaults.app.wheel_curve);
+    runtime.wheel_line = overrides.wheel_line.unwrap_or(defaults.app.wheel_line);
+    runtime.trackpad_momentum = Some(
+        overrides
+            .trackpad_momentum
+            .or(defaults.app.trackpad_momentum)
+            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
+    );
+    runtime.in_window_popup_menus = overrides
+        .in_window_popup_menus
+        .unwrap_or(defaults.app.in_window_popup_menus);
+    let text = TextSystem::for_window(defaults.fonts, defaults.families);
+    crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
+    (inherited, text)
+}
+
+#[inline(never)]
+fn configure_overlay_runtime_core(core: &mut RuntimeCore, name: &'static str, has_compositor: bool) {
+    core.set_window_key(Some(name));
+    core.set_host_trackpad_momentum(cfg!(target_os = "macos"));
+    core.track_marks = has_compositor;
+}
+
+#[inline(never)]
+fn build_overlay_core(
+    rt: &mut RuntimeCore,
+    shared_core: &Arc<SharedCore>,
+    defaults: &OverlayDefaults,
+    cfg: OverlayCoreConfig,
+) -> OverlayCore {
+    rt.host.content_sizing = cfg.sizing;
+    rt.host.content_limits = (cfg.min_size, cfg.max_size);
+    let mut core = OverlayCore::new(
+        rt,
+        shared_core.clone(),
+        cfg.name,
+        cfg.at,
+        cfg.interactive,
+        cfg.options,
+        cfg.pointer_edge,
+        cfg.on_created,
+        cfg.macos_level,
+        cfg.macos_color_space,
+        cfg.window_backdrop,
+        cfg.animate_reveal,
+        cfg.suspend_during_file_dialog,
+        cfg.release_after,
+    );
+    if cfg.on_frame_encoded.is_some() {
+        core.frame_reports =
+            crate::frame::encoded::FrameReports::new(cfg.on_frame_encoded, Some(cfg.name));
+    }
+    core.rest_after = cfg.rest_after;
+    core.frame_latency = cfg.frame_latency;
+    core.wide_color = cfg.wide_color;
+    core.wide_color_blend = cfg.wide_color_blend;
+    core.wide_color_depth = cfg.wide_color_depth;
+    rt.set_wide_color_depth(cfg.wide_color_depth);
+    core.vsync = cfg.vsync;
+    core.present_mode = cfg.present_mode;
+    core.retain_large_damage = cfg.retain_large_damage;
+    core.keyboard_dispatch = cfg.keyboard_dispatch;
+    core.pointer_dispatch = cfg.pointer_dispatch;
+    core.on_materials = cfg.on_materials;
+    core.requested_renderer = cfg.renderer;
+    core.sizing = sizing::SizingConfig {
+        mode: cfg.sizing,
+        min_size: cfg.min_size,
+        max_size: cfg.max_size,
+    };
+    core.wayland_layer = cfg.wayland_layer;
+    core.sync_runtime_sizing(rt);
+    core.prewarm_effects = defaults.prewarm_effects;
+    core.prewarm_shaders = cfg
+        .prewarm_shaders
+        .unwrap_or_else(|| defaults.prewarm_shaders.clone());
+    core.terminal_loss
+        .set_latch(defaults.gpu_loss_latch.clone());
+    core.outside_namespace = cfg.outside_namespace;
+    core.outside_all_outputs = cfg.outside_all_outputs;
+    core.outside_layer = cfg.outside_layer;
+    core.outside_hole_frame = cfg.outside_hole_frame;
+    core.wayland_surface = cfg.wayland_surface;
+    core
+}
+
 #[doc(hidden)] pub fn build_parts<T: 'static>(
-    mut spec: OverlaySpec<T>,
+    spec: OverlaySpec<T>,
     state: T,
     defaults: &OverlayDefaults,
     shared: Arc<Shared<T>>,
 ) -> (OverlayCore, TypedOverlayApp<T>, InheritedOverlaySettings) {
-    if spec.runtime.emoji_family.is_none() {
-        spec.runtime.emoji_family = defaults.emoji_family.clone();
-    }
     let OverlaySpec {
         name,
         size,
@@ -215,34 +367,22 @@ impl Drop for OverlayHost {
         prewarm_shaders,
         scenes,
     } = spec;
-    let inherited = InheritedOverlaySettings {
-        font_smoothing: font_smoothing.is_none(),
-        wheel_glide: wheel_glide.is_none(),
-        wheel_curve: wheel_curve.is_none(),
-        wheel_line: wheel_line.is_none(),
-        trackpad_momentum: trackpad_momentum.is_none(),
-        in_window_popup_menus: in_window_popup_menus.is_none(),
-        prewarm_shaders: prewarm_shaders.is_none(),
-    };
-    runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
-    runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
-    runtime.wheel_curve = wheel_curve.unwrap_or(defaults.app.wheel_curve);
-    runtime.wheel_line = wheel_line.unwrap_or(defaults.app.wheel_line);
-    runtime.trackpad_momentum = Some(
-        trackpad_momentum
-            .or(defaults.app.trackpad_momentum)
-            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
+    let (inherited, text) = prepare_overlay_runtime(
+        &mut runtime.core,
+        OverlayRuntimeOverrides {
+            font_smoothing,
+            wheel_glide,
+            wheel_curve,
+            wheel_line,
+            trackpad_momentum,
+            in_window_popup_menus,
+            has_prewarm_shaders: prewarm_shaders.is_some(),
+        },
+        defaults,
     );
-    runtime.in_window_popup_menus =
-        in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
-
-    let text = TextSystem::for_window(defaults.fonts, defaults.families);
-    crate::app::runtime_init::seed_default_svg_fonts(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
-    rt.core_mut().set_window_key(Some(name));
-    rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
-    rt.track_marks = compositor.is_some();
+    configure_overlay_runtime_core(rt.core_mut(), name, compositor.is_some());
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
     // once, without a per-frame adapter or changing App::overlay's generic API.
@@ -254,65 +394,48 @@ impl Drop for OverlayHost {
             .copied()
     });
     rt.set_live_visible(false);
-    rt.core_mut().host.content_sizing = sizing;
-    rt.core_mut().host.content_limits = (min_size, max_size);
-
-    let at = Placement {
-        size,
-        edge,
-        margin,
-        align,
-        inset,
-    };
-    let mut core = OverlayCore::new(
+    let core = build_overlay_core(
         rt.core_mut(),
-        shared.core.clone(),
-        name,
-        at,
-        interactive,
-        options,
-        pointer_edge,
-        on_created,
-        macos_level,
-        macos_color_space,
-        window_backdrop,
-        animate_reveal,
-        suspend_during_file_dialog,
-        release_after,
+        &shared.core,
+        defaults,
+        OverlayCoreConfig {
+            name,
+            at: Placement { size, edge, margin, align, inset },
+            interactive,
+            options,
+            on_created,
+            macos_level,
+            macos_color_space,
+            window_backdrop,
+            frame_latency,
+            wide_color,
+            wide_color_blend,
+            wide_color_depth,
+            vsync,
+            present_mode,
+            retain_large_damage,
+            keyboard_dispatch,
+            pointer_dispatch,
+            on_materials,
+            animate_reveal,
+            suspend_during_file_dialog,
+            release_after,
+            rest_after,
+            renderer,
+            pointer_edge,
+            sizing,
+            min_size,
+            max_size,
+            outside_namespace,
+            outside_all_outputs,
+            outside_layer,
+            outside_hole_frame,
+            on_frame_encoded,
+            wayland_layer,
+            wayland_surface,
+            prewarm_shaders,
+        },
     );
-    if on_frame_encoded.is_some() {
-        core.frame_reports = crate::frame::encoded::FrameReports::new(on_frame_encoded, Some(name));
-    }
-    core.rest_after = rest_after;
-    core.frame_latency = frame_latency;
-    core.wide_color = wide_color;
-    core.wide_color_blend = wide_color_blend;
-    core.wide_color_depth = wide_color_depth;
-    rt.core_mut().set_wide_color_depth(wide_color_depth);
-    core.vsync = vsync;
-    core.present_mode = present_mode;
-    core.retain_large_damage = retain_large_damage;
-    core.keyboard_dispatch = keyboard_dispatch;
-    core.pointer_dispatch = pointer_dispatch;
-    core.on_materials = on_materials;
-    core.requested_renderer = renderer;
-    core.sizing = sizing::SizingConfig {
-        mode: sizing,
-        min_size,
-        max_size,
-    };
-    core.wayland_layer = wayland_layer;
-    core.sync_runtime_sizing(rt.core_mut());
-    core.prewarm_effects = defaults.prewarm_effects;
-    core.prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
-    core.terminal_loss
-        .set_latch(defaults.gpu_loss_latch.clone());
-    core.outside_namespace = outside_namespace;
-    core.outside_all_outputs = outside_all_outputs;
-    core.outside_layer = outside_layer;
-    core.outside_hole_frame = outside_hole_frame;
-    core.wayland_surface = wayland_surface;
-
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let after_presented_slot = AfterPresentedSlot::new(shared.clone());
     let after_committed_slot = AfterCommittedSlot::new(shared.clone());

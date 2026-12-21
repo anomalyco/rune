@@ -1,17 +1,19 @@
 //! Native window host construction for secondary windows sharing an app's `S`.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use super::app::{TypedWindowApp, WindowApp};
-use super::{Host, HostInit, HostWaker, SpecGeometry};
+use super::init::{
+    PreparedHostBase, app_overlay_defaults, configure_runtime_core_common, connect_shared_core,
+    prepare_host_base, runtime_size_and_env, should_extract_startup_token,
+};
+use super::{Host, HostInit, SpecGeometry};
 use crate::SharedWindowSpec;
 use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
 use crate::app::{Args, Shared};
-use crate::render::Gpu;
-use crate::runtime::{Env, RuntimeCore, SharedState};
+use crate::runtime::{Env, SharedState};
 use crate::window::WindowHandle;
 use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 
@@ -59,14 +61,7 @@ struct SharedFrameConfigCore {
 }
 
 struct PreparedSharedHost {
-    prepared: HostWaker,
-    native_handle: WindowHandle,
-    slot: usize,
-    gpu_pool: Rc<RefCell<Weak<Gpu>>>,
-    wayland: bool,
-    dynamic: bool,
-    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-    inspect_socket: bool,
+    base: PreparedHostBase,
     rt_size: (f32, f32),
     env: Env,
 }
@@ -180,10 +175,7 @@ fn prepare_shared_host(
     args: &Args,
 ) -> PreparedSharedHost {
     let mut empty_overlays = Vec::new();
-    let dynamic = cx.dynamic;
-    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-    let inspect_socket = cx.inspect_socket;
-    let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
+    let base = prepare_host_base(
         key,
         Some(handle),
         &mut empty_overlays,
@@ -191,35 +183,8 @@ fn prepare_shared_host(
         false,
         extract_startup_token,
     );
-    let rt_size = args.size.unwrap_or(spec_size);
-    let env = Env::new(args.theme.as_deref() != Some("light"), 1.0);
-    PreparedSharedHost {
-        prepared,
-        native_handle,
-        slot,
-        gpu_pool,
-        wayland,
-        dynamic,
-        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-        inspect_socket,
-        rt_size,
-        env,
-    }
-}
-
-#[inline(never)]
-fn configure_shared_runtime_core(
-    core: &mut RuntimeCore,
-    resize_edges: crate::ResizeEdges,
-    borderless: bool,
-    defaults: &SharedWindowDefaults,
-) {
-    core.set_resize_edges_config(resize_edges, borderless);
-    core.set_trackpad_momentum(
-        defaults
-            .trackpad_momentum
-            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
-    );
+    let (rt_size, env) = runtime_size_and_env(args, spec_size);
+    PreparedSharedHost { base, rt_size, env }
 }
 
 #[inline(never)]
@@ -243,18 +208,12 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         p.on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
     let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);
     let defaults = p.defaults;
+    let app = app_overlay_defaults(&defaults);
     let overlay_defaults = crate::overlay::OverlayDefaults {
         fonts: defaults.fonts,
         families: defaults.families,
         poll: None,
-        app: crate::overlay::AppOverlayDefaults {
-            font_smoothing: defaults.font_smoothing,
-            wheel_glide: defaults.wheel_glide,
-            wheel_curve: defaults.wheel_curve,
-            wheel_line: defaults.wheel_line,
-            trackpad_momentum: defaults.trackpad_momentum,
-            in_window_popup_menus: defaults.in_window_popup_menus,
-        },
+        app,
         emoji_family: defaults.emoji_family,
         prewarm_effects: defaults.prewarm_effects,
         prewarm_shaders: defaults.prewarm_shaders.clone(),
@@ -266,11 +225,11 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         size: p.size,
         min_size: p.min_size,
     };
-    let prep = p.prep;
+    let base = p.prep.base;
     Host::from_app(
         typed,
         HostInit {
-            prepared: prep.prepared,
+            prepared: base.prepared,
             shared: p.shared_core,
             overlay_defaults,
             chrome: p.chrome,
@@ -298,7 +257,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             vsync,
             present_mode,
             retain_large_damage,
-            native_handle: prep.native_handle,
+            native_handle: base.native_handle,
             hooks,
             on_frame_encoded,
             observability,
@@ -310,9 +269,9 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             geometry,
             args: p.args,
             keep_running: p.keep_running,
-            dynamic: prep.dynamic,
+            dynamic: base.dynamic,
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-            inspect_socket: prep.inspect_socket,
+            inspect_socket: base.inspect_socket,
             release_gpu: false,
             release_gpu_minimized: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -335,21 +294,22 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             open_as: p.open_as,
             shortcuts: p.shortcuts,
             menus: p.menus,
-            slot: prep.slot,
+            slot: base.slot,
             initial_gpu: None,
-            gpu_pool: prep.gpu_pool,
-            wayland: prep.wayland,
+            gpu_pool: base.gpu_pool,
+            wayland: base.wayland,
             keeps_loop: false,
             incoming: IncomingListeners::default(),
         },
     )
 }
 
-#[doc(hidden)] pub fn take_shared_frame_config<S: 'static>(
+#[inline]
+fn take_shared_frame_config_parts<S: 'static>(
     spec: &mut SharedWindowSpec<S>,
     defaults: &SharedWindowDefaults,
     window_key: &str,
-) -> SharedFrameConfig<S> {
+) -> (SharedFrameConfigCore, Option<crate::frame::encoded::OnFrameDrawn<S>>) {
     let core = build_shared_frame_config_core(
         SharedFrameConfigInput {
             vsync: spec.vsync,
@@ -371,6 +331,15 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         .on_frame_drawn
         .take()
         .map(|mut f| Box::new(move |rt: &crate::Runtime<S>| f(rt)) as crate::frame::encoded::OnFrameDrawn<S>);
+    (core, on_frame_drawn)
+}
+
+#[doc(hidden)] pub fn take_shared_frame_config<S: 'static>(
+    spec: &mut SharedWindowSpec<S>,
+    defaults: &SharedWindowDefaults,
+    window_key: &str,
+) -> SharedFrameConfig<S> {
+    let (core, on_frame_drawn) = take_shared_frame_config_parts(spec, defaults, window_key);
     SharedFrameConfig {
         vsync: core.vsync,
         present_mode: core.present_mode,
@@ -395,25 +364,15 @@ impl Host {
     ) -> Self {
         let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
         let extract_startup_token =
-            !(cfg!(target_os = "macos") && spec.macos_window.launcher) && spec.options.visible;
+            should_extract_startup_token(spec.macos_window.launcher, true, spec.options.visible);
         let prep = prepare_shared_host(&spec.key, handle, cx, extract_startup_token, spec.size, &args);
         let shared: Arc<Shared<S>> = Arc::default();
-        shared.core.connect(prep.prepared.waker.clone());
-        let shared_core = shared.core.clone();
-        let shortcuts = ShortcutsGuard::attach(&shared, prep.prepared.waker.clone(), false, prep.wayland);
+        let shared_core = connect_shared_core(&shared.core, &prep.base.prepared.waker);
+        let shortcuts =
+            ShortcutsGuard::attach(&shared, prep.base.prepared.waker.clone(), false, prep.base.wayland);
         let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
-        let frame_cfg = take_shared_frame_config(&mut spec, &defaults, prep.native_handle.key());
-        let frame = SharedFrameConfigCore {
-            vsync: frame_cfg.vsync,
-            present_mode: frame_cfg.present_mode,
-            retain_large_damage: frame_cfg.retain_large_damage,
-            ambient_period: frame_cfg.ambient_period,
-            unfocused_period: frame_cfg.unfocused_period,
-            rest_after: frame_cfg.rest_after,
-            on_frame_encoded: frame_cfg.on_frame_encoded,
-            on_frame_presented: frame_cfg.on_frame_presented,
-            observability: frame_cfg.observability,
-        };
+        let (frame, on_frame_drawn) =
+            take_shared_frame_config_parts(&mut spec, &defaults, prep.base.native_handle.key());
         let mut shared_rt = {
             let _startup_stages = frame.observability.scope_stages(None);
             shared_runtime_for_spec(
@@ -421,21 +380,26 @@ impl Host {
                 shared_state,
                 prep.rt_size,
                 prep.env,
-                prep.prepared.waker.clone(),
+                prep.base.prepared.waker.clone(),
                 args.font_smoothing,
                 args.font_smoothing.is_none(),
             )
         };
-        configure_shared_runtime_core(&mut shared_rt.core, spec.resize_edges, spec.options.borderless, &defaults);
+        configure_runtime_core_common(
+            &mut shared_rt.core,
+            spec.resize_edges,
+            spec.options.borderless,
+            defaults.trackpad_momentum,
+        );
         let comp = spec.take_compositor();
         let turn_scope = shared_rt.take_turn_scope();
         let typed: Box<dyn WindowApp> = Box::new(TypedWindowApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
-            shared_waker: prep.prepared.waker.clone(),
+            shared_waker: prep.base.prepared.waker.clone(),
             shared_defaults: Some(defaults.clone()),
             comp,
-            on_frame_drawn: frame_cfg.on_frame_drawn,
+            on_frame_drawn,
             on_close_request: spec.on_close_request,
             on_quit_request: None,
             on_quit_key: None,
