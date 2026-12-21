@@ -187,3 +187,166 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
         assert!(rt.core().commit.spare_layout.is_none(), "critical memory pressure drops spare_layout");
     }
 }
+
+fn assert_node_index_matches_tree(core: &RuntimeCore) {
+    let nodes = &core.tree.nodes;
+    assert_eq!(core.tree.node_index.len(), nodes.len(), "node_index len drifted from tree.nodes");
+    assert!(core.tree.node_index.is_synced_len(nodes.len()), "node_index must remain synced after probe discard");
+    for (i, n) in nodes.iter().enumerate() {
+        assert_eq!(
+            core.tree.node_index.get(&n.id).copied(),
+            Some(i),
+            "node_index entry mismatch at index {i} for {:?}",
+            n.path
+        );
+    }
+}
+
+#[test]
+fn non_committing_probe_preserves_virtual_list_keys_scroll_index_and_row_memo_eviction() {
+    struct State {
+        skip: usize,
+        row0_h: f32,
+    }
+
+    fn list_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        crate::col()
+            .key("scroll")
+            .size(160.0, 120.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(
+                crate::col()
+                    .key("rows")
+                    .w_full()
+                    .growth(crate::GrowthSpec::default())
+                    .virtual_rows(
+                        80 - s.skip,
+                        40.0,
+                        |s: &State, i| format!("row-{}", i + s.skip).into(),
+                        |s: &State, i| {
+                            let id = i + s.skip;
+                            let h = if id == 0 { s.row0_h } else { 40.0 };
+                            if id < 2 {
+                                crate::memo(format!("drop-memo-{id}"), id, move || crate::el().w_full().h(h))
+                            } else {
+                                crate::el().w_full().h(h)
+                            }
+                        },
+                    ),
+            )
+    }
+
+    let check = |use_measure_content: bool| {
+        let mut rt = crate::Runtime::new(State { skip: 0, row0_h: 40.0 }, list_view, (160.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+        rt.frame(1.0 / 60.0);
+        let list_path = "scroll/rows";
+        let scroll_id = rt.core().tree.path_ids["scroll"];
+        let commits0 = rt.core().commit.commits;
+        let keys0: Vec<String> = rt.core().commit.virtuals[list_path].keys.iter().map(|k| k.as_str().to_owned()).collect();
+        let offset0 = rt.core().scroll.scrolls[&scroll_id].offset;
+        assert_eq!(keys0.len(), 80);
+        assert_eq!(rt.core().commit.memo_len(), 2);
+
+        rt.update(|s, tx| {
+            s.skip = 2;
+            tx.instant();
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if use_measure_content {
+            let _ = rt.measure_content();
+        } else {
+            let _ = rt.content_height();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (use_measure_content, rt.content_height());
+        }
+
+        assert_eq!(rt.core().commit.commits, commits0);
+        let keys_after_probe: Vec<String> =
+            rt.core().commit.virtuals[list_path].keys.iter().map(|k| k.as_str().to_owned()).collect();
+        assert_eq!(keys_after_probe, keys0, "probe must preserve virtual list keys before commit");
+        assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, offset0, "probe must preserve scroll offset");
+        assert_eq!(rt.core().commit.memo_len(), 2, "probe must not evict dropped row memos before commit");
+        assert_node_index_matches_tree(rt.core());
+
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.core().commit.commits, commits0 + 1);
+        assert_eq!(rt.core().commit.virtuals[list_path].keys.len(), 78);
+        assert_eq!(rt.core().commit.virtuals[list_path].keys[0].as_str(), "row-2");
+        assert_eq!(rt.core().commit.memo_len(), 0, "subsequent real commit must evict dropped row memos");
+    };
+
+    check(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    check(true);
+}
+
+#[test]
+fn non_committing_probe_restores_node_index_after_same_length_node_id_replacement() {
+    fn swap_view(swapped: &bool, _: &mut crate::Cx<bool>) -> crate::El {
+        let key = if *swapped { "b" } else { "a" };
+        crate::col().key("root").size(100.0, 60.0).child(crate::el().key(key).size(50.0, 30.0))
+    }
+
+    let mut rt = crate::Runtime::new(false, swap_view, (100.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a_id = rt.core().tree.path_ids["root/a"];
+    let len0 = rt.core().tree.nodes.len();
+
+    rt.update(|s, _| *s = true);
+    let _ = rt.content_height();
+
+    assert_eq!(rt.core().tree.nodes.len(), len0);
+    assert_node_index_matches_tree(rt.core());
+    assert!(rt.core().tree.node_index.contains_key(&a_id));
+    if let Some(&b_id) = rt.core().tree.path_ids.get("root/b") {
+        assert!(!rt.core().tree.node_index.contains_key(&b_id), "uncommitted probe NodeId leaked into node_index");
+    }
+}
+
+#[test]
+fn non_committing_probe_preserves_virtual_row_geometry_and_offsets() {
+    fn grow_view(row0_h: &f32, _: &mut crate::Cx<f32>) -> crate::El {
+        let _ = row0_h;
+        crate::col()
+            .key("scroll")
+            .size(160.0, 120.0)
+            .scroll(crate::ScrollSpec { stick_bottom: false })
+            .child(
+                crate::col()
+                    .key("rows")
+                    .w_full()
+                    .growth(crate::GrowthSpec::default())
+                    .virtual_rows(
+                        24,
+                        40.0,
+                        |_: &f32, i| format!("row-{i}").into(),
+                        |h: &f32, i| crate::el().w_full().h(if i == 0 { *h } else { 40.0 }),
+                    ),
+            )
+    }
+
+    let mut rt = crate::Runtime::new(40.0, grow_view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let list_path = "scroll/rows";
+    let h0 = rt.core().commit.virtuals[list_path].measured_height(0);
+    let off1 = rt.core().commit.virtuals[list_path].item_offset(1);
+    assert_eq!(h0, Some(40.0));
+    assert_eq!(off1, 40.0);
+
+    rt.update(|h, tx| {
+        *h = 64.0;
+        tx.instant();
+    });
+    let _ = rt.content_height();
+
+    assert_eq!(rt.core().commit.virtuals[list_path].measured_height(0), h0);
+    assert_eq!(rt.core().commit.virtuals[list_path].item_offset(1), off1);
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.virtuals[list_path].measured_height(0), Some(64.0));
+    assert_eq!(rt.core().commit.virtuals[list_path].item_offset(1), 64.0);
+}

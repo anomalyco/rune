@@ -184,7 +184,7 @@ use super::*;
     /// Read-only Pass-1 scroll coverage seed from at most one parked anchored probe this pass.
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub parked_scroll_seed: Option<Box<ParkedScrollSeed>>,
-    /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
+    /// Active rollback journal for `RetainedRegion` splices and non-committing probes.
     #[doc(hidden)] pub splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
     #[doc(hidden)] pub windowed_pass: bool,
@@ -409,6 +409,43 @@ impl CommitState {
         } else {
             measured.layout.clear();
             self.spare_layout = Some(measured.layout);
+        }
+    }
+}
+
+impl RuntimeCore {
+    /// Restores any nodes moved out of `self.tree.nodes` and recycles `measured`'s buffers before
+    /// a commit pass re-measures or a non-committing probe returns.
+    #[inline]
+    #[doc(hidden)] pub fn discard_measured(&mut self, measured: Measured) {
+        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
+        let was_retained = measured.kind == relayout::CommitKind::Retained;
+        let owns_layout = measured.owns_layout;
+        self.advance_measure_nodes_gen();
+        self.commit.discard_measured(
+            &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
+            &mut self.tree.spare_nodes,
+            &mut self.scroll.scrolls,
+            self.pointer.touch_scroll_mut(),
+            measured,
+            reason,
+        );
+        if was_retained || !owns_layout {
+            if self.tree.nodes.is_empty() {
+                self.tree.node_index = NodeIndex::default();
+            } else {
+                self.tree.node_index.rebuild(self.tree.nodes.len());
+                for (i, n) in self.tree.nodes.iter().enumerate() {
+                    self.tree.node_index.insert(n.id, i);
+                }
+                self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
+            }
+        } else {
+            self.tree.node_index.clear_solve_meta();
         }
     }
 }

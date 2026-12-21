@@ -126,16 +126,13 @@ impl RuntimeCore {
         ) = match mode {
             MeasureMode::Full { app, committing, hold_windows } => (
                 app, committing, hold_windows, true, self.host.content_sizing,
-                (
-                    self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                    self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                ),
+                (self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)), self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k))),
                 self.cx_viewport_metrics(),
                 self.edit.caret.clone(),
                 crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
                 self.commit.layout_seen.rects.clone(),
                 self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32"),
-                std::mem::take(&mut self.commit.state_unchanged),
+                if committing { std::mem::take(&mut self.commit.state_unchanged) } else { self.commit.state_unchanged },
             ),
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
@@ -177,6 +174,7 @@ impl RuntimeCore {
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
         }
+        if !committing { m.arm_probe_rollback(); }
         (m, &mut self.text)
     }
 }
@@ -533,7 +531,7 @@ impl Measurement<'_> {
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
-            virtual_splice_rollback: None, in_place_retained: None,
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new), in_place_retained: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }

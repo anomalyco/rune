@@ -1,7 +1,7 @@
 //! `El::scroll_anchor`: rows inserted or grown above the view leave the row at its top where
 //! it was; without it, or at the very top, the content moves, and a viewport stuck to its
 //! bottom keeps following it.
-use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollAnchor, ScrollPos, ScrollSpec, col, el, row, text};
 
 #[derive(Clone, Copy)]
 struct Feed {
@@ -789,5 +789,107 @@ fn scroll_anchor_off_top_covers_virtualize_virtual_cols_and_virtual_grid() {
         for _ in 0..8 { rt.frame(0.016); }
         assert!(rt.scroll_offset_f64("vp").unwrap().1.abs() < 0.05);
         assert_eq!(y(&rt, "a11"), Some(0.0));
+    }
+}
+
+#[test]
+fn content_height_probe_does_not_alter_read_anchor_or_scroll_offset_before_commit() {
+    #[derive(Clone, Copy)]
+    struct Change {
+        skip: usize,
+        prepend: usize,
+        first_h: f32,
+    }
+
+    #[derive(Default)]
+    struct State {
+        skip: usize,
+        prepend: usize,
+        first_h: f32,
+        anchor: Option<(String, f32)>,
+        anchors: Vec<ScrollAnchor>,
+        scroll: Option<ScrollPos>,
+    }
+
+    fn list_view(s: &State, _: &mut Cx<State>) -> El {
+        let count = s.prepend + (24 - s.skip);
+        col()
+            .key("scroll")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        count,
+                        40.0,
+                        |s: &State, i| {
+                            if i < s.prepend {
+                                format!("pre-{}", s.prepend - 1 - i).into()
+                            } else {
+                                format!("row-{}", i - s.prepend + s.skip).into()
+                            }
+                        },
+                        |s: &State, i| {
+                            let h = if i == 0 && s.prepend == 0 && s.skip == 0 {
+                                s.first_h
+                            } else {
+                                40.0
+                            };
+                            el().w_full().h(h)
+                        },
+                    ),
+            )
+    }
+
+    type Snapshot = (Option<(String, f32)>, Vec<ScrollAnchor>, Option<ScrollPos>);
+    let sample = |rt: &mut Runtime<State>| -> Snapshot {
+        rt.update(|_, tx| {
+            tx.read_anchor("rows", |s: &mut State, a, _| s.anchor = a);
+            tx.read_anchors("rows", 4, |s: &mut State, a, _| s.anchors = a);
+            tx.read_scroll_offset("scroll", |s: &mut State, p, _| s.scroll = p);
+        });
+        (rt.state.anchor.clone(), rt.state.anchors.clone(), rt.state.scroll)
+    };
+
+    let run = |change: Change, probe: bool| -> (Snapshot, Snapshot) {
+        let mut rt = Runtime::new(
+            State { first_h: 40.0, ..State::default() },
+            list_view,
+            (120.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.skip = change.skip;
+            s.prepend = change.prepend;
+            s.first_h = change.first_h;
+            tx.instant();
+        });
+        if probe {
+            let _ = rt.content_height();
+        }
+        let before = sample(&mut rt);
+        rt.frame(0.0);
+        let after = sample(&mut rt);
+        (before, after)
+    };
+
+    let cases = [
+        ("delete-0", Change { skip: 0, prepend: 0, first_h: 40.0 }),
+        ("delete-1", Change { skip: 1, prepend: 0, first_h: 40.0 }),
+        ("delete-2", Change { skip: 2, prepend: 0, first_h: 40.0 }),
+        ("prepend-2", Change { skip: 0, prepend: 2, first_h: 40.0 }),
+        ("grow-row-0", Change { skip: 0, prepend: 0, first_h: 64.0 }),
+    ];
+    for (label, change) in cases {
+        let (before_no, after_no) = run(change, false);
+        let (before_yes, after_yes) = run(change, true);
+        assert_eq!(before_yes, before_no, "{label}: probe altered outgoing anchor/scroll before commit");
+        assert_eq!(after_yes, after_no, "{label}: probe altered anchor/scroll after commit");
     }
 }

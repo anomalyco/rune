@@ -739,8 +739,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
-    /// commit pass re-measures.
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
     /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
     /// `tree.nodes` slice.
@@ -755,31 +753,6 @@ impl RuntimeCore {
             before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
         ) {
             self.commit.advance_summary_gen(after_gen, false);
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn discard_measured(&mut self, measured: Measured) {
-        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
-        let was_retained = measured.kind == relayout::CommitKind::Retained;
-        self.advance_measure_nodes_gen();
-        self.commit.discard_measured(
-            &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
-            &mut self.tree.spare_nodes,
-            &mut self.scroll.scrolls,
-            self.pointer.touch_scroll_mut(),
-            measured,
-            reason,
-        );
-        if was_retained {
-            self.tree.node_index.rebuild(self.tree.nodes.len());
-            for (i, n) in self.tree.nodes.iter().enumerate() {
-                self.tree.node_index.insert(n.id, i);
-            }
         }
     }
 }
