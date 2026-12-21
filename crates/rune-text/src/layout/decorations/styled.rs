@@ -1,18 +1,19 @@
 //! Emission of styled paint-only [`TextDecoration`] lines (solid, double, dotted, dashed, wavy)
 //! with optional thickness and vertical offset across underline, strikethrough, and overline.
 
+use super::super::cursor::{RangeBoxCache, range_boxes_into};
 use super::{
     Deco, DecoPattern, Decoration, IntervalIndex, PaintedDeco, StrikeSpanIndex, Visit,
     count_visit, custom_fragment_byte_range, double_stroke_and_gap, line_fragment_byte_range,
     snap_custom_range, snap_range_to_clusters,
 };
-use crate::{BrokenParagraph, LineView, PositionedItem};
+use crate::{BoundingBox, BrokenParagraph, LineView, PositionedItem};
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
 use crate::{
     CustomTextLayout, DecorationLine, DecorationStyle, Span, TextDecoration, TextSystem,
-    is_hidden_size, range_boxes,
+    is_hidden_size,
 };
 
 #[inline]
@@ -229,6 +230,45 @@ fn emit_styled_box(
     }
 }
 
+#[inline]
+fn visible_byte_span(layout: &BrokenParagraph, lo: usize, hi: usize) -> Option<(usize, usize)> {
+    let byte_lo = (lo..hi).find_map(|i| {
+        let lr = layout.get(i)?.text_range();
+        if lr.start <= lr.end { Some(lr.start) } else { None }
+    })?;
+    let byte_hi = (lo..hi).rev().find_map(|i| {
+        let lr = layout.get(i)?.text_range();
+        if lr.start <= lr.end { Some(lr.end) } else { None }
+    }).unwrap_or(byte_lo);
+    Some((byte_lo, byte_hi))
+}
+
+/// Expands `vis_lo..vis_hi` so any non-empty raw range rejected by
+/// `raw_b <= raw_lo || raw_a >= raw_hi` still misses `vis_lo..vis_hi` after
+/// [`snap_range_to_clusters`] (including cluster gaps and `cluster_at_byte`'s EOF clamp).
+fn snapped_cull_window(layout: &BrokenParagraph, vis_lo: usize, vis_hi: usize) -> (usize, usize) {
+    let shaped = &layout.shaped;
+    let n = shaped.clusters.len();
+    if n == 0 { return (vis_lo, vis_hi); }
+    let raw_lo = if vis_lo == 0 { 0 } else {
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if shaped.cluster_byte_range(mid).end <= vis_lo { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo == 0 { 0 } else if lo == n { vis_lo } else { shaped.cluster_byte_range(lo - 1).end }
+    };
+    let raw_hi = if shaped.cluster_byte_range(n - 1).start < vis_hi {
+        usize::MAX
+    } else {
+        layout.cluster_at_byte(vis_hi).map_or(vis_hi, |c| {
+            let r = c.text_range();
+            if r.start < vis_hi { r.end.max(vis_hi) } else { vis_hi }
+        })
+    };
+    (raw_lo, raw_hi)
+}
+
 impl TextSystem {
     /// Emits painted geometry for styled [`TextDecoration`] ranges in device px.
     #[allow(clippy::too_many_arguments)]
@@ -260,16 +300,32 @@ impl TextSystem {
         origin: [f32; 2],
         out: &mut Vec<PaintedDeco>,
     ) {
-        if decorations.is_empty() || lines.is_empty() {
+        let line_count = layout.len();
+        let vis = lines.start.min(line_count)..lines.end.min(line_count);
+        if decorations.is_empty() || vis.is_empty() {
             return;
         }
+        let vis_bytes = if vis.start > 0 || vis.end < line_count {
+            let Some((lo, hi)) = visible_byte_span(layout, vis.start, vis.end) else {
+                return;
+            };
+            Some(snapped_cull_window(layout, lo, hi))
+        } else {
+            None
+        };
         let mut span_index: Option<StrikeSpanIndex> = None;
         let mut line_cache: FxHashMap<usize, StyledLine> = FxHashMap::default();
         let multi = decorations.len() > 1;
-        let mut box_cache = multi.then(super::super::cursor::RangeBoxCache::default);
+        let mut box_cache: Option<RangeBoxCache> = None;
+        let mut rects: Vec<(BoundingBox, usize)> = Vec::new();
         for deco in decorations {
             let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
             if raw_a >= raw_b {
+                continue;
+            }
+            if let Some((vis_lo, vis_hi)) = vis_bytes
+                && (raw_b <= vis_lo || raw_a >= vis_hi)
+            {
                 continue;
             }
             let (a, b) = snap_range_to_clusters(layout, raw_a, raw_b);
@@ -289,13 +345,15 @@ impl TextSystem {
             if color.a <= 0.0 {
                 continue;
             }
-            let boxes = match box_cache.as_mut() {
-                Some(bc) => bc.range_boxes(layout, 0, a, b),
-                None => range_boxes(layout, a, b, false),
-            };
-            let use_cache = multi || boxes.len() > 1;
-            for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
-                if !lines.contains(&line_idx) {
+            if multi {
+                box_cache.get_or_insert_default().range_boxes_into(layout, 0, a, b, &mut rects);
+            } else {
+                let mut intervals = Vec::new();
+                range_boxes_into(layout, a, b, false, &mut rects, &mut intervals);
+            }
+            let use_cache = multi || rects.len() > 1;
+            for (bi, &(bb, line_idx)) in rects.iter().enumerate() {
+                if !vis.contains(&line_idx) {
                     continue;
                 }
                 let w = bb.x1 - bb.x0;
@@ -323,7 +381,7 @@ impl TextSystem {
                 });
                 let lr = line.text_range();
                 let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
-                let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
+                let multi_frag = (bi > 0 && rects[bi - 1].1 == line_idx) || (bi + 1 < rects.len() && rects[bi + 1].1 == line_idx);
                 let text_range = multi_frag
                     .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
                     .flatten()
@@ -421,3 +479,131 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "styled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cull_tests {
+    use super::*;
+    use crate::PaintedDecoKind;
+    use crate::layout::cursor::{take_range_box_cluster_visits, take_range_box_line_visits};
+    use crate::layout::decorations::take_styled_run_visits;
+    use rune_core::tok::TextStyle;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecoBits {
+        rect: [u32; 4],
+        color: [u32; 4],
+        radius: u32,
+        pattern: Option<[u32; 5]>,
+        byte: u32,
+        start_byte: u32,
+        end_byte: u32,
+        line_index: u32,
+        kind: PaintedDecoKind,
+    }
+
+    fn deco_bits(d: &PaintedDeco) -> DecoBits {
+        DecoBits {
+            rect: d.rect.map(f32::to_bits),
+            color: [d.color.r.to_bits(), d.color.g.to_bits(), d.color.b.to_bits(), d.color.a.to_bits()],
+            radius: d.radius.to_bits(),
+            pattern: d.pattern.map(|p| {
+                [p.mode.to_bits(), p.thickness.to_bits(), p.period.to_bits(), p.aux.to_bits(), p.phase.to_bits()]
+            }),
+            byte: d.byte,
+            start_byte: d.start_byte,
+            end_byte: d.end_byte,
+            line_index: d.line_index,
+            kind: d.kind,
+        }
+    }
+
+    #[test]
+    fn styled_in_lines_matches_full_and_culls_offscreen() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(22.0);
+        let scale = 2.0;
+        let origin = [6.0, 12.0];
+        let red = Color { r: 0.95, g: 0.18, b: 0.18, a: 1.0 };
+        let blue = Color { r: 0.2, g: 0.45, b: 0.95, a: 1.0 };
+        let green = Color { r: 0.18, g: 0.8, b: 0.35, a: 1.0 };
+        let src = "first tok0 alpha\nsecond tok1 beta\n\u{00e9} مرحبا بالعالم e\u{0301} gamma\nfourth tok3 delta\nfifth tok4 omega";
+        let find = |needle: &str| {
+            let a = src.find(needle).unwrap();
+            (a, a + needle.len())
+        };
+        let (t0, t1, t3, t4) = (find("tok0"), find("tok1"), find("tok3"), find("tok4"));
+        let e2 = src.find('\u{00e9}').unwrap();
+        let ec = src.find("e\u{0301}").unwrap();
+        let l1 = src.find("second").unwrap();
+        let bidi_end = src.find("مرحبا").unwrap() + "مرحبا".len();
+        let l3_end = src.find("delta").unwrap() + "delta".len();
+        let spans = [Span::new(0, t1.1).color(blue), Span::new(t3.0, t3.1).color(green)];
+        let layout = ts.layout_rich(src, &spans, style, scale, None);
+        let n = layout.len();
+        assert_eq!(n, 5);
+        // Unsorted, overlapping, straddling, BiDi-splitting, mid-cluster, and past-EOF ranges.
+        let decos = [
+            TextDecoration::underline(t4.0..t4.1).wavy().color(red),
+            TextDecoration::underline(t0.0..t0.1).double().color(blue),
+            TextDecoration::underline(t1.0..t1.1),
+            TextDecoration::strikethrough(t0.0..t4.1).dashed().color(green),
+            TextDecoration::overline(l1..l3_end).dotted().color(red),
+            TextDecoration::underline(e2..bidi_end).color(blue),
+            TextDecoration::underline(e2..e2 + 1).color(red),
+            TextDecoration::underline(e2 - 1..e2 + 1).color(green),
+            TextDecoration::underline(e2 + 1..e2 + 2).color(blue),
+            TextDecoration::underline(ec..ec + 1).color(red),
+            TextDecoration::underline(t3.0..t3.1).color(Color::TRANSPARENT),
+            TextDecoration::underline(t1.0..t1.0).color(red),
+            TextDecoration::underline(t1.1..t1.0).color(red),
+            TextDecoration::underline(src.len()..src.len() + 4).color(green),
+            TextDecoration::underline(t3.0..t3.1),
+        ];
+        let mut full = Vec::new();
+        ts.styled_decorations(&layout, &spans, &decos, Color::WHITE, scale, origin, &mut full);
+        assert!(!full.is_empty());
+        for lo in 0..=n {
+            for hi in lo..=(n + 2) {
+                let mut got = Vec::new();
+                ts.styled_decorations_in_lines(&layout, lo..hi, &spans, &decos, Color::WHITE, scale, origin, &mut got);
+                let got_bits: Vec<DecoBits> = got.iter().map(deco_bits).collect();
+                let want_bits: Vec<DecoBits> = full
+                    .iter()
+                    .filter(|d| (d.line_index as usize) >= lo && (d.line_index as usize) < hi)
+                    .map(deco_bits)
+                    .collect();
+                assert_eq!(got_bits, want_bits, "lines {lo}..{hi}");
+            }
+        }
+        // Empty, reversed, out-of-bounds, and all-offscreen queries touch zero range-box or styled runs.
+        let offscreen = [TextDecoration::underline(t0.0..t0.1), TextDecoration::underline(t4.0..t4.1)];
+        let rev_hi = n - 1;
+        for (slice, range) in [
+            (&decos[..], 2..2),
+            (&decos[..], rev_hi..1),
+            (&decos[..], n..(n + 3)),
+            (&offscreen[..], 2..3),
+            (&offscreen[..1], 4..5),
+            (&offscreen[1..], 0..1),
+        ] {
+            take_range_box_line_visits();
+            take_range_box_cluster_visits();
+            take_styled_run_visits();
+            let mut out = Vec::new();
+            ts.styled_decorations_in_lines(&layout, range.clone(), &spans, slice, Color::WHITE, scale, origin, &mut out);
+            assert!(out.is_empty(), "expected empty for {range:?}");
+            assert_eq!(take_range_box_line_visits(), 0, "{range:?}");
+            assert_eq!(take_range_box_cluster_visits(), 0, "{range:?}");
+            assert_eq!(take_styled_run_visits(), 0, "{range:?}");
+        }
+        // Single visible decoration exercises the uncached `range_boxes_into` path.
+        let mut single_full = Vec::new();
+        ts.styled_decorations(&layout, &spans, std::slice::from_ref(&decos[2]), Color::WHITE, scale, origin, &mut single_full);
+        let mut single_sub = Vec::new();
+        ts.styled_decorations_in_lines(&layout, 1..2, &spans, std::slice::from_ref(&decos[2]), Color::WHITE, scale, origin, &mut single_sub);
+        assert!(!single_sub.is_empty());
+        let sf: Vec<DecoBits> = single_full.iter().map(deco_bits).collect();
+        let ss: Vec<DecoBits> = single_sub.iter().map(deco_bits).collect();
+        assert_eq!(ss, sf);
+    }
+}
