@@ -20,6 +20,103 @@ use super::chord::{ChordKey, ChordMod, KeyPlatform};
 use crate::PhysicalKeyCode;
 use crate::edit::{Key, MediaKey, Mods};
 
+// ── Packed String Pool Helpers ───────────────────────────────────────────────
+
+const fn pool_total_len(items: &[&str]) -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < items.len() { sum += items[i].len(); i += 1; }
+    sum
+}
+const fn pool_len_bounds(items: &[&str], base: usize, count: usize) -> (usize, usize) {
+    assert!(count > 0 && base + count <= items.len(), "key table must be non-empty");
+    let (mut min, mut max, mut i) = (items[base].len(), items[base].len(), 1);
+    while i < count {
+        let n = items[base + i].len();
+        if n < min { min = n; } else if n > max { max = n; }
+        i += 1;
+    }
+    (min, max)
+}
+const fn pack_str_pool<const B: usize>(items: &[&str]) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < items.len() {
+        let (bytes, mut j) = (items[i].as_bytes(), 0);
+        while j < bytes.len() { out[pos] = bytes[j]; pos += 1; j += 1; }
+        i += 1;
+    }
+    assert!(pos == B, "key pool length mismatch");
+    out
+}
+const fn pack_str_offsets<const N: usize>(items: &[&str], ascii_only: bool) -> [u16; N] {
+    assert!(items.len() + 1 == N, "key offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < items.len() {
+        let (cur, mut j) = (items[i].as_bytes(), 0);
+        assert!(!cur.is_empty() && pos <= u16::MAX as usize, "invalid key table entry or pool offset");
+        while ascii_only && j < cur.len() { assert!(cur[j].is_ascii(), "key table entry must be ASCII"); j += 1; }
+        out[i] = pos as u16;
+        pos += cur.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "key pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() { if a[i] != b[i] { return a[i] < b[i]; } i += 1; }
+    a.len() < b.len()
+}
+const fn sort_indices<const N: usize>(items: &[&str], base: usize) -> [u8; N] {
+    assert!(base + N <= items.len() && base + N <= u8::MAX as usize, "key sort count mismatch");
+    let (mut order, mut i, mut g, gaps) = ([0u8; N], 0, 0, [132usize, 57, 23, 10, 4, 1]);
+    while i < N { order[i] = (base + i) as u8; i += 1; }
+    while g < gaps.len() {
+        let (gap, mut idx) = (gaps[g], gaps[g]);
+        while idx < N {
+            let (cur, mut j) = (order[idx], idx);
+            let cur_bytes = items[cur as usize].as_bytes();
+            while j >= gap && bytes_lt(cur_bytes, items[order[j - gap] as usize].as_bytes()) {
+                order[j] = order[j - gap];
+                j -= gap;
+            }
+            order[j] = cur;
+            idx += 1;
+        }
+        g += 1;
+    }
+    let mut k = 1;
+    while k < N {
+        assert!(bytes_lt(items[order[k - 1] as usize].as_bytes(), items[order[k] as usize].as_bytes()), "key table names must be strictly sorted and unique");
+        k += 1;
+    }
+    order
+}
+const fn pool_str(pool: &'static [u8], offs: &[u16], idx: usize) -> &'static str {
+    let slice = pool.split_at(offs[idx + 1] as usize).0.split_at(offs[idx] as usize).1;
+    match core::str::from_utf8(slice) { Ok(s) => s, Err(_) => panic!("key pool is verified UTF-8 at compile time") }
+}
+fn bsearch_pool(pool: &[u8], offs: &[u16], sorted: &[u8], needle: &[u8], bounds: (usize, usize)) -> Option<usize> {
+    if needle.len() < bounds.0 || needle.len() > bounds.1 { return None; }
+    let (mut lo, mut hi) = (0usize, sorted.len());
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        let idx = usize::from(sorted[mid]);
+        match pool[usize::from(offs[idx])..usize::from(offs[idx + 1])].cmp(needle) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Some(idx),
+        }
+    }
+    None
+}
+macro_rules! def_static_pool {
+    ($raw:expr, $ascii:expr, $pool:ident, $offs:ident) => {
+        static $pool: [u8; pool_total_len(&$raw)] = pack_str_pool(&$raw);
+        static $offs: [u16; $raw.len() + 1] = pack_str_offsets(&$raw, $ascii);
+    };
+}
+
 /// One modifier's parse aliases (canonical first) and keycap labels per platform.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct ModSpec {
@@ -147,6 +244,67 @@ impl NamedKeySpec {
     ('`', "backquote", "`"),
 ];
 
+// Relocation-free static tables derived at compile time from `MODS`, `NAMED_KEYS`, and `PUNCTUATION`.
+const MOD_COUNT: usize = MODS.len();
+const MOD_ALIAS_BASE: usize = MOD_COUNT * 3; // 0: glyph, 1: word, 2: win_word
+const MOD_ALIAS_COUNT: usize = { let (mut s, mut i) = (0, 0); while i < MOD_COUNT { s += MODS[i].aliases.len(); i += 1; } s };
+const RAW_MOD: ([&str; MOD_ALIAS_BASE + MOD_ALIAS_COUNT], [ChordMod; MOD_ALIAS_COUNT]) = {
+    let (mut strs, mut chords, mut i, mut pos) = ([""; MOD_ALIAS_BASE + MOD_ALIAS_COUNT], [ChordMod::Primary; MOD_ALIAS_COUNT], 0, 0);
+    while i < MOD_COUNT {
+        let (m, mut j) = (MODS[i], 0);
+        strs[i] = m.glyph; strs[MOD_COUNT + i] = m.word; strs[MOD_COUNT * 2 + i] = m.win_word;
+        while j < m.aliases.len() { strs[MOD_ALIAS_BASE + pos] = m.aliases[j]; chords[pos] = m.chord; pos += 1; j += 1; }
+        i += 1;
+    }
+    (strs, chords)
+};
+def_static_pool!(RAW_MOD.0, false, MOD_POOL, MOD_OFFS);
+const MOD_ALIAS_BOUNDS: (usize, usize) = pool_len_bounds(&RAW_MOD.0, MOD_ALIAS_BASE, MOD_ALIAS_COUNT);
+static MOD_ALIAS_SORTED: [u8; MOD_ALIAS_COUNT] = sort_indices(&RAW_MOD.0, MOD_ALIAS_BASE);
+static MOD_ALIAS_CHORD: [ChordMod; MOD_ALIAS_COUNT] = RAW_MOD.1;
+
+const NAMED_COUNT: usize = NAMED_KEYS.len();
+const NAMED_ALIAS_BASE: usize = NAMED_COUNT * 5; // 0: dom, 1: mac, 2: pc, 3: shortcut_pc, 4: overlay
+const NAMED_ALIAS_COUNT: usize = { let (mut s, mut i) = (0, 0); while i < NAMED_COUNT { s += NAMED_KEYS[i].aliases.len(); i += 1; } s };
+const RAW_NAMED: ([&str; NAMED_ALIAS_BASE + NAMED_ALIAS_COUNT], [u8; NAMED_ALIAS_COUNT], [u8; NAMED_COUNT], [ChordKey; NAMED_COUNT]) = {
+    let (mut strs, mut owners, mut canon, mut chords) = ([""; NAMED_ALIAS_BASE + NAMED_ALIAS_COUNT], [0u8; NAMED_ALIAS_COUNT], [0u8; NAMED_COUNT], [ChordKey::Enter; NAMED_COUNT]);
+    let (mut i, mut pos) = (0, 0);
+    while i < NAMED_COUNT {
+        let (k, mut j) = (&NAMED_KEYS[i], 0);
+        assert!(!k.aliases.is_empty(), "named key must have at least one alias");
+        strs[i] = k.dom_name; strs[NAMED_COUNT + i] = k.mac_label; strs[NAMED_COUNT * 2 + i] = k.pc_label;
+        strs[NAMED_COUNT * 3 + i] = k.shortcut_pc_label; strs[NAMED_COUNT * 4 + i] = k.overlay_label;
+        canon[i] = pos as u8; chords[i] = k.chord;
+        while j < k.aliases.len() { strs[NAMED_ALIAS_BASE + pos] = k.aliases[j]; owners[pos] = i as u8; pos += 1; j += 1; }
+        i += 1;
+    }
+    (strs, owners, canon, chords)
+};
+def_static_pool!(RAW_NAMED.0, false, NAMED_POOL, NAMED_OFFS);
+const NAMED_DOM_BOUNDS: (usize, usize) = pool_len_bounds(&RAW_NAMED.0, 0, NAMED_COUNT);
+const NAMED_ALIAS_BOUNDS: (usize, usize) = pool_len_bounds(&RAW_NAMED.0, NAMED_ALIAS_BASE, NAMED_ALIAS_COUNT);
+static NAMED_DOM_SORTED: [u8; NAMED_COUNT] = sort_indices(&RAW_NAMED.0, 0);
+static NAMED_ALIAS_SORTED: [u8; NAMED_ALIAS_COUNT] = sort_indices(&RAW_NAMED.0, NAMED_ALIAS_BASE);
+static NAMED_ALIAS_KEY: [u8; NAMED_ALIAS_COUNT] = RAW_NAMED.1;
+static NAMED_CANONICAL: [u8; NAMED_COUNT] = RAW_NAMED.2;
+static NAMED_CHORDS: [ChordKey; NAMED_COUNT] = RAW_NAMED.3;
+
+const PUNCT_COUNT: usize = PUNCTUATION.len();
+const RAW_PUNCT: ([&str; PUNCT_COUNT], [u8; PUNCT_COUNT]) = {
+    let (mut names, mut syms, mut i) = ([""; PUNCT_COUNT], [0u8; PUNCT_COUNT], 0);
+    while i < PUNCT_COUNT {
+        let (ch, name, sym) = PUNCTUATION[i];
+        assert!(ch.is_ascii() && sym.len() == 1 && sym.as_bytes()[0] == ch as u8, "punctuation must be 1-byte ASCII");
+        names[i] = name; syms[i] = ch as u8;
+        i += 1;
+    }
+    (names, syms)
+};
+def_static_pool!(RAW_PUNCT.0, true, PUNCT_POOL, PUNCT_OFFS);
+const PUNCT_LEN_BOUNDS: (usize, usize) = pool_len_bounds(&RAW_PUNCT.0, 0, PUNCT_COUNT);
+static PUNCT_SORTED: [u8; PUNCT_COUNT] = sort_indices(&RAW_PUNCT.0, 0);
+static PUNCT_SYMS: [u8; PUNCT_COUNT] = RAW_PUNCT.1;
+
 // ── Modifiers ────────────────────────────────────────────────────────────────
 
 /// Builds `Mods` from raw platform modifier keys: `cmd` follows Super on macOS, Ctrl on
@@ -184,48 +342,35 @@ impl NamedKeySpec {
     Mods { shift, cmd, alt, ctrl: ctrl || (cmd && !mac), logo: logo || (cmd && mac) }
 }
 
-#[doc(hidden)] pub const fn mod_spec(m: ChordMod) -> &'static ModSpec {
-    match m {
-        ChordMod::Primary => &MODS[0],
-        ChordMod::Ctrl => &MODS[1],
-        ChordMod::Alt => &MODS[2],
-        ChordMod::Shift => &MODS[3],
-        ChordMod::Super => &MODS[4],
-        ChordMod::Hyper => &MODS[5],
-    }
+const fn mod_idx(m: ChordMod) -> usize {
+    match m { ChordMod::Primary => 0, ChordMod::Ctrl => 1, ChordMod::Alt => 2, ChordMod::Shift => 3, ChordMod::Super => 4, ChordMod::Hyper => 5 }
 }
+fn mod_field(idx: usize, field: usize) -> &'static str { pool_str(&MOD_POOL, &MOD_OFFS, field * MOD_COUNT + idx) }
+
+#[doc(hidden)] pub const fn mod_spec(m: ChordMod) -> &'static ModSpec { &MODS[mod_idx(m)] }
 
 /// Parses a lowercased modifier name (`"mod"`, `"ctrl"`, `"option"`, `"cmd"`, ...).
 #[doc(hidden)] pub fn modifier_named(name: &str) -> Option<ChordMod> {
-    MODS.iter().find(|m| m.aliases.contains(&name)).map(|m| m.chord)
+    bsearch_pool(&MOD_POOL, &MOD_OFFS, &MOD_ALIAS_SORTED, name.as_bytes(), MOD_ALIAS_BOUNDS)
+        .map(|idx| MOD_ALIAS_CHORD[idx - MOD_ALIAS_BASE])
 }
 
 /// A modifier's keycap label for `Chord::keycaps_on(platform)`.
 #[doc(hidden)] pub fn modifier_label(m: ChordMod, platform: KeyPlatform) -> &'static str {
-    let s = mod_spec(m);
-    match platform {
-        KeyPlatform::Mac => s.glyph,
-        KeyPlatform::Windows => s.win_word,
-        KeyPlatform::Linux => s.word,
-    }
+    let field = match platform { KeyPlatform::Mac => 0, KeyPlatform::Linux => 1, KeyPlatform::Windows => 2 };
+    mod_field(mod_idx(m), field)
 }
 
-fn held_mod_specs(m: Mods) -> impl Iterator<Item = &'static ModSpec> {
+fn held_mod_indices(m: Mods) -> impl Iterator<Item = usize> {
     let mac = cfg!(any(target_os = "macos", target_os = "ios"));
-    [
-        (m.ctrl || (!mac && m.cmd), ChordMod::Ctrl),
-        (m.alt, ChordMod::Alt),
-        (m.shift, ChordMod::Shift),
-        (m.logo || (mac && m.cmd), ChordMod::Super),
-    ]
-    .into_iter()
-    .filter(|&(on, _)| on).map(|(_, cm)| mod_spec(cm))
+    [(m.ctrl || (!mac && m.cmd), 1), (m.alt, 2), (m.shift, 3), (m.logo || (mac && m.cmd), 4)]
+        .into_iter().filter(|&(on, _)| on).map(|(_, idx)| idx)
 }
 
 /// Apple's order: Control, Option, Shift, Command (`⌃⌥⇧⌘`), for the `--keys` overlay.
 /// `cmd` folds into Control off macOS and Command on macOS.
 #[doc(hidden)] pub fn modifier_glyphs(m: Mods) -> String {
-    held_mod_specs(m).map(|s| s.glyph).collect()
+    held_mod_indices(m).map(|i| mod_field(i, 0)).collect()
 }
 
 /// Localizes a keycap word longer than one character (`"Ctrl"`, `"Shift"`, `"Page Up"`,
@@ -247,7 +392,7 @@ fn key_word(word: &str) -> String {
 /// Keycaps for held modifiers (`rune::modifier_keycaps`): glyphs on macOS, localized words elsewhere.
 #[doc(hidden)] pub fn modifier_keycaps(m: Mods) -> Vec<String> {
     let mac = cfg!(any(target_os = "macos", target_os = "ios"));
-    held_mod_specs(m).map(|s| if mac { s.glyph.to_owned() } else { key_word(s.word) }).collect()
+    held_mod_indices(m).map(|i| if mac { mod_field(i, 0).to_owned() } else { key_word(mod_field(i, 1)) }).collect()
 }
 
 // ── Named & Function Keys ────────────────────────────────────────────────────
@@ -265,13 +410,57 @@ fn key_word(word: &str) -> String {
 }
 
 
+macro_rules! named_key_lut {
+    (plain: [$($i:literal => ($k:ident, $w:ident)),* $(,)?], media: [$($mi:literal => ($m:ident, $mw:ident)),* $(,)?]) => {
+        const fn named_idx_by_key(key: &Key) -> Option<usize> { Some(match key { $(Key::$k => $i,)* $(Key::Media(MediaKey::$m) => $mi,)* _ => return None }) }
+        const fn named_idx_by_chord(key: ChordKey) -> Option<usize> { Some(match key { $(ChordKey::$k => $i,)* $(ChordKey::Media(MediaKey::$m) => $mi,)* _ => return None }) }
+        #[doc(hidden)] pub const fn named_idx_by_winit(n: NamedKey) -> usize { match n { $(NamedKey::$w => $i,)* $(NamedKey::$mw => $mi,)* } }
+        #[doc(hidden)] pub fn named_key_at(idx: usize) -> Option<Key> { Some(match idx { $($i => Key::$k,)* $($mi => Key::Media(MediaKey::$m),)* _ => return None }) }
+    };
+}
+named_key_lut! {
+    plain: [
+        0 => (Enter, Enter), 1 => (Tab, Tab), 2 => (Escape, Escape), 3 => (Backspace, Backspace), 4 => (Delete, Delete), 5 => (Insert, Insert),
+        6 => (Home, Home), 7 => (End, End), 8 => (PageUp, PageUp), 9 => (PageDown, PageDown), 10 => (Left, ArrowLeft), 11 => (Right, ArrowRight),
+        12 => (Up, ArrowUp), 13 => (Down, ArrowDown), 14 => (ContextMenu, ContextMenu), 15 => (PrintScreen, PrintScreen),
+        16 => (CapsLock, CapsLock), 17 => (NumLock, NumLock), 18 => (ScrollLock, ScrollLock), 19 => (ModeChange, ModeChange),
+        20 => (GroupNext, GroupNext), 21 => (Pause, Pause), 30 => (BrowserBack, BrowserBack), 31 => (BrowserForward, BrowserForward),
+    ],
+    media: [
+        22 => (PlayPause, MediaPlayPause), 23 => (Play, MediaPlay), 24 => (Pause, MediaPause), 25 => (Next, MediaTrackNext),
+        26 => (Previous, MediaTrackPrevious), 27 => (Stop, MediaStop), 28 => (FastForward, MediaFastForward), 29 => (Rewind, MediaRewind),
+    ]
+}
+const fn named_script_alias_idx(name: &[u8]) -> Option<usize> {
+    match name { b"Left" => Some(10), b"Right" => Some(11), b"Up" => Some(12), b"Down" => Some(13), _ => None }
+}
+const _: () = {
+    let (mut i, mut j) = (0, 0);
+    while i < NAMED_COUNT {
+        let k = &NAMED_KEYS[i];
+        assert!(named_idx_by_winit(k.winit) == i, "named_idx_by_winit mismatch");
+        assert!(matches!(named_idx_by_chord(k.chord), Some(x) if x == i), "named_idx_by_chord mismatch");
+        assert!(matches!(named_idx_by_key(&k.key), Some(x) if x == i), "named_idx_by_key mismatch");
+        let (dom, script) = (k.dom_name.as_bytes(), k.script_name.as_bytes());
+        assert!(named_script_alias_idx(dom).is_none(), "script alias collides with DOM name");
+        if bytes_lt(dom, script) || bytes_lt(script, dom) {
+            assert!(matches!(named_script_alias_idx(script), Some(x) if x == i), "script alias override mismatch");
+        }
+        i += 1;
+    }
+    while j < MOD_COUNT { assert!(mod_idx(MODS[j].chord) == j, "mod_idx mismatch"); j += 1; }
+};
+fn named_field(idx: usize, field: usize) -> &'static str { pool_str(&NAMED_POOL, &NAMED_OFFS, field * NAMED_COUNT + idx) }
+fn named_canonical(idx: usize) -> &'static str { pool_str(&NAMED_POOL, &NAMED_OFFS, NAMED_ALIAS_BASE + usize::from(NAMED_CANONICAL[idx])) }
+fn named_idx_by_dom(name: &str) -> Option<usize> { bsearch_pool(&NAMED_POOL, &NAMED_OFFS, &NAMED_DOM_SORTED, name.as_bytes(), NAMED_DOM_BOUNDS) }
+
 /// Maps a DOM `KeyboardEvent.key` or headless script key name (including `"F1"`–`"F24"`) to a
 /// Rune `Key`. Case-sensitive (`"Enter"`, `"ArrowLeft"` / `"Left"`, `"F1"`..`"F24"`).
 #[doc(hidden)] pub fn named_key_from_str(name: &str) -> Option<Key> {
     if let Some(n) = parse_function_key(name, 'F') {
         return Some(Key::Function(n));
     }
-    NAMED_KEYS.iter().find(|k| k.dom_name == name || k.script_name == name).map(|k| k.key.clone())
+    named_idx_by_dom(name).or_else(|| named_script_alias_idx(name.as_bytes())).and_then(named_key_at)
 }
 
 /// The DOM `KeyboardEvent.key` name of `key`: a character key's text, `"F1"`..`"F24"`, or
@@ -282,7 +471,7 @@ pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
         Key::Text(t) => Some(Cow::Owned(t.clone())),
         Key::Command(c) => Some(Cow::Owned(c.to_string())),
         Key::Function(n) => Some(Cow::Owned(format!("F{n}"))),
-        _ => NAMED_KEYS.iter().find(|k| k.key == *key).map(|k| Cow::Borrowed(k.dom_name)),
+        _ => named_idx_by_key(key).map(|i| Cow::Borrowed(named_field(i, 0))),
     }
 }
 
@@ -290,7 +479,7 @@ pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
 /// or a named key's DOM name. Case-sensitive; `None` for names Rune doesn't handle.
 pub fn key_from_dom(name: &str) -> Option<Key> {
     if let Some(n) = parse_function_key(name, 'F') { return Some(Key::Function(n)); }
-    if let Some(k) = NAMED_KEYS.iter().find(|k| k.dom_name == name) { return Some(k.key.clone()); }
+    if let Some(idx) = named_idx_by_dom(name) { return named_key_at(idx); }
     let single_char = match name.len() {
         1 => true,
         2..=4 if !name.as_bytes()[0].is_ascii() => name.chars().nth(1).is_none(),
@@ -301,49 +490,15 @@ pub fn key_from_dom(name: &str) -> Option<Key> {
 
 // ── Physical Key Codes (W3C UI Events `KeyboardEvent.code`) ──────────────────
 
+const DOM_CODE_COUNT: usize = 193;
+const KEY_CODE_COUNT: usize = PhysicalKeyCode::F35 as usize + 1;
+
 macro_rules! dom_code_table {
     ($($variant:ident => $name:literal),* $(,)?) => {
-        /// The W3C UI Events `KeyboardEvent.code` name of `key` (`"KeyA"`, `"ShiftLeft"`,
-        /// `"Numpad0"`, `"IntlBackslash"`, `"MetaLeft"` for [`PhysicalKeyCode::SuperLeft`]),
-        /// or `None` for keys without a W3C `code` value (such as [`PhysicalKeyCode::Meta`]).
-        ///
-        /// ```
-        /// use rune::{PhysicalKeyCode, dom_code};
-        ///
-        /// assert_eq!(dom_code(PhysicalKeyCode::KeyA), Some("KeyA"));
-        /// assert_eq!(dom_code(PhysicalKeyCode::SuperLeft), Some("MetaLeft"));
-        /// assert_eq!(dom_code(PhysicalKeyCode::IntlBackslash), Some("IntlBackslash"));
-        /// assert_eq!(dom_code(PhysicalKeyCode::Meta), None);
-        /// ```
-        pub const fn dom_code(key: PhysicalKeyCode) -> Option<&'static str> {
-            match key {
-                $(PhysicalKeyCode::$variant => Some($name),)*
-                _ => None,
-            }
-        }
-
-        /// The [`PhysicalKeyCode`] for a W3C UI Events `KeyboardEvent.code` name (`"KeyA"`,
-        /// `"MetaLeft"`, `"Numpad0"`, `"IntlBackslash"`). Case-sensitive; `None` for unknown
-        /// or unmapped names.
-        ///
-        /// ```
-        /// use rune::{PhysicalKeyCode, physical_key_from_dom};
-        ///
-        /// assert_eq!(physical_key_from_dom("KeyA"), Some(PhysicalKeyCode::KeyA));
-        /// assert_eq!(physical_key_from_dom("MetaLeft"), Some(PhysicalKeyCode::SuperLeft));
-        /// assert_eq!(physical_key_from_dom("SuperLeft"), None);
-        /// ```
-        pub fn physical_key_from_dom(code: &str) -> Option<PhysicalKeyCode> {
-            match code {
-                $($name => Some(PhysicalKeyCode::$variant),)*
-                _ => None,
-            }
-        }
-
+        const RAW_DOM_CODES: [(PhysicalKeyCode, &str); DOM_CODE_COUNT] = [$((PhysicalKeyCode::$variant, $name),)*];
+        const RAW_DOM_NAMES: [&str; DOM_CODE_COUNT] = [$($name,)*];
         #[cfg(any(test, feature = "test-helpers"))]
-        #[doc(hidden)] pub const DOM_CODES: &[(PhysicalKeyCode, &str)] = &[
-            $((PhysicalKeyCode::$variant, $name),)*
-        ];
+        #[doc(hidden)] pub const DOM_CODES: &[(PhysicalKeyCode, &str)] = &RAW_DOM_CODES;
     };
 }
 
@@ -396,35 +551,94 @@ dom_code_table! {
     Hiragana => "Hiragana", Katakana => "Katakana",
 }
 
-fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
-    NAMED_KEYS.iter().find(|k| k.aliases.contains(&alias))
+// `const` backing slices (promoted to `.rodata`) keep `dom_code` usable as `pub const fn`.
+const DOM_CODE_POOL_DATA: [u8; pool_total_len(&RAW_DOM_NAMES)] = pack_str_pool(&RAW_DOM_NAMES);
+const DOM_CODE_POOL: &[u8] = &DOM_CODE_POOL_DATA;
+const DOM_CODE_OFFS_DATA: [u16; DOM_CODE_COUNT + 1] = pack_str_offsets(&RAW_DOM_NAMES, true);
+const DOM_CODE_OFFS: &[u16] = &DOM_CODE_OFFS_DATA;
+const RAW_DOM_IDX: ([u8; KEY_CODE_COUNT], [PhysicalKeyCode; DOM_CODE_COUNT]) = {
+    assert!(RAW_DOM_CODES.len() < u8::MAX as usize, "DOM code count exceeds u8 sentinel");
+    let (mut by_key, mut keys, mut i) = ([u8::MAX; KEY_CODE_COUNT], [PhysicalKeyCode::Backquote; DOM_CODE_COUNT], 0);
+    while i < DOM_CODE_COUNT {
+        let (key, code) = (RAW_DOM_CODES[i].0, RAW_DOM_CODES[i].0 as usize);
+        assert!(code < KEY_CODE_COUNT && by_key[code] == u8::MAX, "invalid or duplicate PhysicalKeyCode in DOM code table");
+        by_key[code] = i as u8;
+        keys[i] = key;
+        i += 1;
+    }
+    (by_key, keys)
+};
+const DOM_CODE_BY_KEY: &[u8] = &RAW_DOM_IDX.0;
+const DOM_CODE_LEN_BOUNDS: (usize, usize) = pool_len_bounds(&RAW_DOM_NAMES, 0, DOM_CODE_COUNT);
+static DOM_CODE_KEYS: [PhysicalKeyCode; DOM_CODE_COUNT] = RAW_DOM_IDX.1;
+static DOM_CODE_SORTED: [u8; DOM_CODE_COUNT] = sort_indices(&RAW_DOM_NAMES, 0);
+
+/// The W3C UI Events `KeyboardEvent.code` name of `key` (`"KeyA"`, `"ShiftLeft"`,
+/// `"Numpad0"`, `"IntlBackslash"`, `"MetaLeft"` for [`PhysicalKeyCode::SuperLeft`]),
+/// or `None` for keys without a W3C `code` value (such as [`PhysicalKeyCode::Meta`]).
+///
+/// ```
+/// use rune::{PhysicalKeyCode, dom_code};
+///
+/// assert_eq!(dom_code(PhysicalKeyCode::KeyA), Some("KeyA"));
+/// assert_eq!(dom_code(PhysicalKeyCode::SuperLeft), Some("MetaLeft"));
+/// assert_eq!(dom_code(PhysicalKeyCode::IntlBackslash), Some("IntlBackslash"));
+/// assert_eq!(dom_code(PhysicalKeyCode::Meta), None);
+/// ```
+pub const fn dom_code(key: PhysicalKeyCode) -> Option<&'static str> {
+    let code = key as usize;
+    if code >= DOM_CODE_BY_KEY.len() { return None; }
+    let idx = DOM_CODE_BY_KEY[code];
+    if idx == u8::MAX { return None; }
+    Some(pool_str(DOM_CODE_POOL, DOM_CODE_OFFS, idx as usize))
+}
+
+/// The [`PhysicalKeyCode`] for a W3C UI Events `KeyboardEvent.code` name (`"KeyA"`,
+/// `"MetaLeft"`, `"Numpad0"`, `"IntlBackslash"`). Case-sensitive; `None` for unknown
+/// or unmapped names.
+///
+/// ```
+/// use rune::{PhysicalKeyCode, physical_key_from_dom};
+///
+/// assert_eq!(physical_key_from_dom("KeyA"), Some(PhysicalKeyCode::KeyA));
+/// assert_eq!(physical_key_from_dom("MetaLeft"), Some(PhysicalKeyCode::SuperLeft));
+/// assert_eq!(physical_key_from_dom("SuperLeft"), None);
+/// ```
+pub fn physical_key_from_dom(code: &str) -> Option<PhysicalKeyCode> {
+    bsearch_pool(DOM_CODE_POOL, DOM_CODE_OFFS, &DOM_CODE_SORTED, code.as_bytes(), DOM_CODE_LEN_BOUNDS)
+        .map(|idx| DOM_CODE_KEYS[idx])
+}
+
+fn named_by_alias(alias: &str) -> Option<usize> {
+    bsearch_pool(&NAMED_POOL, &NAMED_OFFS, &NAMED_ALIAS_SORTED, alias.as_bytes(), NAMED_ALIAS_BOUNDS)
+        .map(|idx| usize::from(NAMED_ALIAS_KEY[idx - NAMED_ALIAS_BASE]))
 }
 
 /// Lowercase chord / shortcut alias to `ChordKey` (non-function named keys).
 #[doc(hidden)] pub fn chord_key_named(name: &str) -> Option<ChordKey> {
-    named_by_alias(name).map(|k| k.chord)
+    named_by_alias(name).map(|i| NAMED_CHORDS[i])
 }
 
 /// Converts a named or function `Key` to its `ChordKey`.
 #[doc(hidden)] pub fn chord_key_from_key(key: &Key) -> Option<ChordKey> {
     if let Key::Function(n) = key { return Some(ChordKey::Function(*n)); }
-    NAMED_KEYS.iter().find(|k| k.key == *key).map(|k| k.chord)
+    named_idx_by_key(key).map(|i| NAMED_CHORDS[i])
 }
 
 /// Canonical lowercase name for a named `ChordKey` (`Chord`'s `Display`).
 #[doc(hidden)] pub fn chord_key_canonical(key: ChordKey) -> &'static str {
-    NAMED_KEYS.iter().find(|k| k.chord == key).map_or("", |k| k.aliases[0])
+    named_idx_by_chord(key).map_or("", named_canonical)
 }
 
 /// Keycap label for a named `ChordKey` on `platform` (`Chord::keycaps_on`).
 #[doc(hidden)] pub fn chord_key_label(key: ChordKey, platform: KeyPlatform) -> &'static str {
-    let mac = platform == KeyPlatform::Mac;
-    NAMED_KEYS.iter().find(|k| k.chord == key).map_or("", |k| if mac { k.mac_label } else { k.pc_label })
+    let field = if platform == KeyPlatform::Mac { 1 } else { 2 };
+    named_idx_by_chord(key).map_or("", |i| named_field(i, field))
 }
 
 /// Normalizes a lowercase named-key alias (`"esc"` → `"escape"`, `"arrowleft"` → `"left"`).
 #[doc(hidden)] pub fn canonical_named_alias(alias: &str) -> Option<&'static str> {
-    named_by_alias(alias).map(|k| k.aliases[0])
+    named_by_alias(alias).map(named_canonical)
 }
 
 /// Keycap label for a `Shortcut`'s stable lowercase named/function key (`"space"`, `"f5"`,
@@ -433,31 +647,35 @@ fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
 #[doc(hidden)] pub fn shortcut_named_label(name: &str) -> Option<String> {
     if name == "space" { return Some(key_word("Space")); }
     if let Some(n) = parse_function_key(name, 'f') { return Some(key_word(&format!("F{n}"))); }
-    let spec = named_by_alias(name)?;
-    Some(key_word(if cfg!(any(target_os = "macos", target_os = "ios")) { spec.mac_label } else { spec.shortcut_pc_label }))
+    let idx = named_by_alias(name)?;
+    Some(key_word(named_field(idx, if cfg!(any(target_os = "macos", target_os = "ios")) { 1 } else { 3 })))
 }
 
 /// Compact cap glyph for a named `Key` in the `--keys` overlay.
 #[doc(hidden)] pub fn overlay_key_label(key: &Key) -> Option<&'static str> {
-    NAMED_KEYS.iter().find(|k| k.key == *key).map(|k| k.overlay_label)
+    named_idx_by_key(key).map(|i| named_field(i, 4))
 }
 
 /// Compact cap label for a `Shortcut`'s stable lowercase key name in the `--keys` overlay.
 #[doc(hidden)] pub fn overlay_named_label(name: &str) -> String {
     if name == "space" { return "␣".to_owned(); }
-    if let Some(spec) = named_by_alias(name) { return spec.overlay_label.to_owned(); }
+    if let Some(idx) = named_by_alias(name) { return named_field(idx, 4).to_owned(); }
     if let Some(sym) = punctuation_symbol(name) { return sym.to_owned(); }
     title_case(name)
 }
 
 // ── Punctuation & Character Names ────────────────────────────────────────────
 
+fn punct_name(idx: usize) -> &'static str { pool_str(&PUNCT_POOL, &PUNCT_OFFS, idx) }
+fn punct_idx_by_name(name: &str) -> Option<usize> { bsearch_pool(&PUNCT_POOL, &PUNCT_OFFS, &PUNCT_SORTED, name.as_bytes(), PUNCT_LEN_BOUNDS) }
+fn punct_idx_by_byte(b: u8) -> Option<usize> { PUNCT_SYMS.iter().position(|&s| s == b) }
+
 /// Parses a lowercased character name in a `Chord` string (`"space"`, `"plus"`, `"minus"`, ...).
 #[doc(hidden)] pub fn char_named(name: &str) -> Option<char> {
     match name {
         "space" => Some(' '),
         "plus" => Some('+'),
-        _ => PUNCTUATION.iter().find(|p| p.1 == name).map(|p| p.0),
+        _ => punct_idx_by_name(name).map(|i| char::from(PUNCT_SYMS[i])),
     }
 }
 
@@ -467,18 +685,22 @@ fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
     match c {
         ' ' => Some("space"),
         '+' => Some("plus"),
-        _ => PUNCTUATION.iter().find(|p| p.0 == c).map(|p| p.1),
+        _ if c.is_ascii() => punct_idx_by_byte(c as u8).map(punct_name),
+        _ => None,
     }
 }
 
 /// Maps a stable punctuation name (`"minus"`, `"bracketleft"`) to its US symbol (`"-"`, `"["`).
 #[doc(hidden)] pub fn punctuation_symbol(name: &str) -> Option<&'static str> {
-    PUNCTUATION.iter().find(|p| p.1 == name).map(|p| p.2)
+    let idx = punct_idx_by_name(name)?;
+    let Ok(s) = core::str::from_utf8(core::slice::from_ref(&PUNCT_SYMS[idx])) else { unreachable!("ASCII") };
+    Some(s)
 }
 
 /// Maps a US punctuation symbol (`"-"`, `"["`) to its stable name (`"minus"`, `"bracketleft"`).
 #[doc(hidden)] pub fn punctuation_name(sym: &str) -> Option<&'static str> {
-    PUNCTUATION.iter().find(|p| p.2 == sym).map(|p| p.1)
+    let &[b] = sym.as_bytes() else { return None };
+    punct_idx_by_byte(b).map(punct_name)
 }
 
 // ── Keycap Capitalization ────────────────────────────────────────────────────

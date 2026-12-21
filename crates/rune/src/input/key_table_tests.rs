@@ -142,3 +142,109 @@ fn dom_code_roundtrips_every_mapped_physical_key_and_matches_w3c_names() {
         assert_eq!(physical_key_from_dom(bad), None, "should reject {bad:?}");
     }
 }
+
+#[test]
+fn packed_dom_codes_const_eval_and_case_or_length_misses() {
+    const FIRST: Option<&str> = dom_code(PhysicalKeyCode::Backquote);
+    const KEY_A: Option<&str> = dom_code(PhysicalKeyCode::KeyA);
+    const SUPER_L: Option<&str> = dom_code(PhysicalKeyCode::SuperLeft);
+    const SUPER_R: Option<&str> = dom_code(PhysicalKeyCode::SuperRight);
+    const LAST: Option<&str> = dom_code(PhysicalKeyCode::F35);
+    const META: Option<&str> = dom_code(PhysicalKeyCode::Meta);
+    assert_eq!(FIRST, Some("Backquote"));
+    assert_eq!(KEY_A, Some("KeyA"));
+    assert_eq!(SUPER_L, Some("MetaLeft"));
+    assert_eq!(SUPER_R, Some("MetaRight"));
+    assert_eq!(LAST, Some("F35"));
+    assert_eq!(META, None);
+
+    let names: HashSet<&str> = DOM_CODES.iter().map(|&(_, name)| name).collect();
+    assert_eq!(names.len(), 193);
+    for &(key, name) in DOM_CODES {
+        assert_eq!(dom_code(key), Some(name));
+        assert_eq!(physical_key_from_dom(name), Some(key));
+        let lower = name.to_ascii_lowercase();
+        let upper = name.to_ascii_uppercase();
+        if lower != name { assert_eq!(physical_key_from_dom(&lower), None, "lowercase {lower:?}"); }
+        if upper != name { assert_eq!(physical_key_from_dom(&upper), None, "uppercase {upper:?}"); }
+        let flipped_first = format!("{}{}", char::from(name.as_bytes()[0].to_ascii_lowercase()), &name[1..]);
+        if !names.contains(flipped_first.as_str()) {
+            assert_eq!(physical_key_from_dom(&flipped_first), None, "flipped {flipped_first:?}");
+        }
+        assert_eq!(physical_key_from_dom(&format!("{name} ")), None);
+        assert_eq!(physical_key_from_dom(&format!(" {name}")), None);
+        let prefix = &name[..name.len() - 1];
+        if !names.contains(prefix) { assert_eq!(physical_key_from_dom(prefix), None, "prefix {prefix:?}"); }
+    }
+    let too_long = "A".repeat(21);
+    for bad in ["A", "F", "0", " ", too_long.as_str(), "KeyA\0", "AudioVolumeMuteX", "F36", "F0"] {
+        assert_eq!(physical_key_from_dom(bad), None, "should reject {bad:?}");
+    }
+}
+
+#[test]
+fn named_keys_mods_and_punctuation_packed_lookup_parity() {
+    const ENTER_IDX: usize = named_idx_by_winit(NamedKey::Enter);
+    const LAST_IDX: usize = named_idx_by_winit(NamedKey::BrowserForward);
+    assert_eq!((ENTER_IDX, LAST_IDX), (0, 31));
+    assert_eq!(NAMED_KEYS.len(), 32);
+    assert_eq!(named_key_at(NAMED_KEYS.len()), None);
+    assert_eq!(named_key_at(usize::MAX), None);
+
+    for (i, k) in NAMED_KEYS.iter().enumerate() {
+        assert_eq!(named_idx_by_winit(k.winit), i);
+        assert_eq!(named_key_at(i), Some(k.key.clone()));
+        assert_eq!(chord_key_label(k.chord, KeyPlatform::Mac), k.mac_label);
+        assert_eq!(chord_key_label(k.chord, KeyPlatform::Windows), k.pc_label);
+        assert_eq!(chord_key_label(k.chord, KeyPlatform::Linux), k.pc_label);
+        assert_eq!(dom_key(&k.key).as_deref(), Some(k.dom_name));
+        assert_eq!(overlay_key_label(&k.key), Some(k.overlay_label));
+        assert_eq!(named_key_from_str(&k.dom_name.to_ascii_lowercase()), None);
+        assert_eq!(named_key_from_str(&k.dom_name.to_ascii_uppercase()), None);
+        for &alias in k.aliases {
+            assert_eq!(chord_key_named(alias), Some(k.chord));
+            assert_eq!(canonical_named_alias(alias), Some(k.aliases[0]));
+            assert_eq!(overlay_named_label(alias), k.overlay_label);
+            assert_eq!(chord_key_named(&alias.to_ascii_uppercase()), None);
+        }
+    }
+
+    let modifier_key = Key::Modifier { modifier: Modifier::ShiftLeft, pressed: true };
+    assert_eq!(dom_key(&modifier_key), None);
+    for non_named in [Key::Text("a".into()), Key::Command('a'), modifier_key] {
+        assert_eq!(chord_key_from_key(&non_named), None);
+        assert_eq!(overlay_key_label(&non_named), None);
+    }
+    for non_named_chord in [ChordKey::Char('a'), ChordKey::Function(1)] {
+        assert_eq!(chord_key_canonical(non_named_chord), "");
+        assert_eq!(chord_key_label(non_named_chord, KeyPlatform::Mac), "");
+        assert_eq!(chord_key_label(non_named_chord, KeyPlatform::Linux), "");
+    }
+    for bad in ["Right", "Up", "Down", "enter", "", "ab", "Unknown"] {
+        assert_eq!(key_from_dom(bad), None, "key_from_dom should reject {bad:?}");
+    }
+    for bad in ["", "left", "RIGHT", "Unknown", "Enter "] {
+        assert_eq!(named_key_from_str(bad), None, "named_key_from_str should reject {bad:?}");
+    }
+    for bad in ["", "Enter", "ESC", "unknown"] {
+        assert_eq!(canonical_named_alias(bad), None);
+        assert_eq!(shortcut_named_label(bad), None);
+    }
+
+    for m in MODS {
+        assert_eq!(modifier_label(m.chord, KeyPlatform::Mac), m.glyph);
+        assert_eq!(modifier_label(m.chord, KeyPlatform::Linux), m.word);
+        assert_eq!(modifier_label(m.chord, KeyPlatform::Windows), m.win_word);
+        for &alias in m.aliases {
+            assert_eq!(modifier_named(alias), Some(m.chord));
+            assert_eq!(modifier_named(&alias.to_ascii_uppercase()), None);
+        }
+    }
+    for bad in ["", "Ctrl", "MOD", "altgr"] { assert_eq!(modifier_named(bad), None); }
+    for bad in ["", "MINUS", "space ", "unknown"] {
+        assert_eq!(char_named(bad), None);
+        assert_eq!(punctuation_symbol(bad), None);
+    }
+    for bad in ['a', '0', 'é', '\0'] { assert_eq!(char_name(bad), None); }
+    for bad in ["", "a", "--", "é"] { assert_eq!(punctuation_name(bad), None); }
+}
