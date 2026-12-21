@@ -533,6 +533,31 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
     crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
 }
 
+fn build_cpu_scene(rt: &RuntimeCore, size: (u32, u32), has_gpu_only_comp: bool) -> Scene<'_> {
+    let atlas = &rt.text.atlas;
+    let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+    let mut scene = Scene::new(&rt.instances, atlas, &rt.images, size, clear)
+        .lcd(!rt.transparent && atlas.lcd)
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .effect_backdrops(rt.effect_backdrops())
+        .native_surfaces(!rt.surfaces.is_empty())
+        .compositor(has_gpu_only_comp)
+        .font_smoothing(rt.font_smoothing());
+    let spatial_nodes = rt.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+    scene
+}
+
+fn resolve_cpu_needs_gpu(why: NeedsGpu, scene: &Scene<'_>) -> (NeedsGpu, Option<usize>) {
+    if why.is_cosmetic_modifier() && let Some(hard) = scene.hard_needs_gpu_cause() {
+        hard
+    } else {
+        (why, scene.needs_gpu_cause().filter(|(w, _)| *w == why).and_then(|(_, i)| i))
+    }
+}
+
 /// Paints `rt`'s current scene into `(bytes, stride)`, retrying in degraded mode when
 /// `allow_degraded` permits it, syncing resident caches, running `post_paint`, and fulfilling
 /// pending CPU frame captures.
@@ -570,7 +595,8 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
         match first {
             Ok(p) => Ok((p, None)),
             Err(why) => {
-                let mut report = (why, None);
+                // CPU compositors handle `Kind::Effect` on CPU, matching `draw_ui`/`paint_with`.
+                let mut report = resolve_cpu_needs_gpu(why, &build_cpu_scene(app.rt(), opts.size, false));
                 if allow_degraded(report.0) {
                     let deg = app
                         .render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
@@ -588,7 +614,8 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
                         Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
-                                report = (blk, None);
+                                let deg_scene = build_cpu_scene(app.rt(), opts.size, false).degraded(true);
+                                report = (blk, deg_scene.blocking_needs_gpu_cause().filter(|(w, _)| *w == blk).and_then(|(_, i)| i));
                             }
                             Err(report)
                         }
@@ -599,25 +626,7 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
             }
         }
     } else {
-        let rt = app.rt();
-        let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let mut scene = Scene::new(
-            inst,
-            atlas,
-            imgs,
-            opts.size,
-            rt.clear_color_for([w as f32, h as f32]),
-        )
-        .lcd(!rt.transparent && atlas.lcd)
-        .srgb_blend(rt.srgb_blend())
-        .fade_stops(rt.fade_stops())
-        .backdrop_filters(rt.backdrop_filters())
-        .effect_backdrops(rt.effect_backdrops())
-        .native_surfaces(!rt.surfaces.is_empty())
-        .compositor(has_comp)
-        .font_smoothing(rt.font_smoothing());
-        let spatial_nodes = rt.spatial_nodes();
-        if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+        let scene = build_cpu_scene(app.rt(), opts.size, has_comp);
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))
@@ -625,20 +634,14 @@ impl FrameHost for CpuFrame<'_, '_, '_> {
         match first {
             Ok(p) => Ok((p, None)),
             Err(why) => {
-                let mut report = if why.is_cosmetic_modifier()
-                    && let Some(hard) = scene.hard_needs_gpu_cause()
-                {
-                    hard
-                } else {
-                    (why, scene.needs_gpu_cause().and_then(|(_, i)| i))
-                };
+                let mut report = resolve_cpu_needs_gpu(why, &scene);
                 if allow_degraded(report.0) {
                     let deg = scene.degraded(true);
                     match painter.paint(&deg, &mut Target::with_stride(bytes, w, h, stride)) {
                         Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
-                                report = (blk, deg.blocking_needs_gpu_cause().and_then(|(_, i)| i));
+                                report = (blk, deg.blocking_needs_gpu_cause().filter(|(w, _)| *w == blk).and_then(|(_, i)| i));
                             }
                             Err(report)
                         }
@@ -776,3 +779,196 @@ static FIRST_CPU: AtomicBool = AtomicBool::new(false);
 static FIRST_LAYOUT: AtomicBool = AtomicBool::new(false);
 static FIRST_MASKS: AtomicBool = AtomicBool::new(false);
 static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[cfg(feature = "cpu-boot")]
+mod tests {
+    use std::sync::Arc;
+
+    use rune_paint::{
+        Instance, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, KIND_RECT, LAYER_MASK_PARAM,
+        LAYER_SHADER_PARAM, NO_CLIP,
+    };
+
+    use super::{CpuPaintOpts, CpuPaintOutcome, paint_cpu_buffer, resolve_cpu_needs_gpu};
+    use crate::compose::{Compositor, CpuFrame, Frame};
+    use crate::frame::capture::CaptureClient;
+    use crate::pixels::ImageAtlas;
+    use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene};
+    use crate::text::Atlas;
+    use crate::window::host::WindowApp;
+    use crate::window::host::app::TypedWindowApp;
+    use crate::{App, AppSpec};
+
+    struct CpuComp;
+
+    impl Compositor<()> for CpuComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+
+        fn supports_cpu(&self) -> bool {
+            true
+        }
+
+        fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
+            let _result = f.draw_ui_with(&mut |_| {});
+        }
+    }
+
+    fn inst(params: [f32; 4]) -> Instance {
+        Instance {
+            rect: [8.0, 8.0, 16.0, 16.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params,
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }
+    }
+
+    fn blur_then(tail: &[Instance]) -> Vec<Instance> {
+        let rect = inst([0.0, KIND_RECT, 0.0, 0.0]);
+        let blur = inst([0.0, KIND_LAYER, 6.0, 0.0]);
+        let end = inst([0.0, KIND_LAYER_END, 0.0, 0.0]);
+        let mut out = vec![blur, rect, end];
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn layer(param: f32) -> [Instance; 3] {
+        [
+            inst([0.0, KIND_LAYER, 0.0, param]),
+            inst([0.0, KIND_RECT, 0.0, 0.0]),
+            inst([0.0, KIND_LAYER_END, 0.0, 0.0]),
+        ]
+    }
+
+    fn paint_with_cpu_comp(
+        instances: Vec<Instance>,
+        allow: impl FnOnce(NeedsGpu) -> bool,
+    ) -> (Option<NeedsGpu>, CpuPaintOutcome) {
+        let mut app = TypedWindowApp::from_app(
+            App::new(AppSpec::new("Test", (64.0, 64.0), || (), |_, _| crate::el::el()))
+                .compositor(CpuComp),
+            Arc::new(|| {}),
+        );
+        app.rt_mut().instances = instances;
+        let mut painter = CpuPainter::new(1);
+        let capture = CaptureClient::default();
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        let opts = CpuPaintOpts {
+            size: (64, 64),
+            dt: 0.0,
+            update_ms: 0.0,
+            sync_resident_caches: false,
+            report_degraded_blocker: true,
+        };
+        let mut seen = None;
+        let outcome = paint_cpu_buffer(
+            &mut painter,
+            &mut app,
+            &capture,
+            (&mut buf, 64 * 4),
+            opts,
+            |why| {
+                seen = Some(why);
+                allow(why)
+            },
+            |_, _, _| {},
+        );
+        (seen, outcome)
+    }
+
+    #[test]
+    fn resolve_cpu_needs_gpu_rescans_hard_blockers_and_respects_cpu_effects() {
+        let atlas = Atlas::new();
+        let images = ImageAtlas::default();
+        let size = (64, 64);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        let shader = blur_then(&layer(LAYER_SHADER_PARAM));
+        let shader_scene = Scene::new(&shader, &atlas, &images, size, clear);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &shader_scene),
+            (NeedsGpu::ElementShader, Some(3)),
+        );
+
+        let mask = blur_then(&layer(LAYER_MASK_PARAM));
+        let mask_scene = Scene::new(&mask, &atlas, &images, size, clear);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &mask_scene),
+            (NeedsGpu::LayerMask, Some(3)),
+        );
+
+        let effect = blur_then(&[inst([0.0, KIND_EFFECT, 0.0, 1.0])]);
+        let cpu_fx_scene = Scene::new(&effect, &atlas, &images, size, clear).compositor(false);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &cpu_fx_scene),
+            (NeedsGpu::LayerBlur, Some(0)),
+        );
+        let gpu_fx_scene = Scene::new(&effect, &atlas, &images, size, clear).compositor(true);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &gpu_fx_scene),
+            (NeedsGpu::Effect, Some(3)),
+        );
+
+        // Non-cosmetic causes do not inherit an unrelated instance's index.
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::Target, &shader_scene),
+            (NeedsGpu::Target, None),
+        );
+    }
+
+    #[test]
+    fn paint_cpu_buffer_cpu_comp_does_not_mask_hard_blockers_behind_layer_blur() {
+        let shader = blur_then(&layer(LAYER_SHADER_PARAM));
+        let (seen, outcome) = paint_with_cpu_comp(shader, NeedsGpu::is_cosmetic_modifier);
+        assert_eq!(seen, Some(NeedsGpu::ElementShader));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::NeedsGpu {
+                why: NeedsGpu::ElementShader,
+                cause_idx: Some(3),
+            }
+        ));
+
+        let mask = blur_then(&layer(LAYER_MASK_PARAM));
+        let (seen, outcome) = paint_with_cpu_comp(mask, NeedsGpu::is_degradable);
+        assert_eq!(seen, Some(NeedsGpu::LayerMask));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::Degraded {
+                why: NeedsGpu::LayerMask,
+                cause_idx: Some(3),
+                ..
+            }
+        ));
+
+        let effect = blur_then(&[inst([0.0, KIND_EFFECT, 0.0, 1.0])]);
+        let (seen, outcome) = paint_with_cpu_comp(effect, NeedsGpu::is_cosmetic_modifier);
+        assert_eq!(seen, Some(NeedsGpu::LayerBlur));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::Degraded {
+                why: NeedsGpu::LayerBlur,
+                cause_idx: Some(0),
+                ..
+            }
+        ));
+
+        let mut shader_and_unknown = blur_then(&layer(LAYER_SHADER_PARAM));
+        shader_and_unknown.push(inst([0.0, 255.0, 0.0, 0.0]));
+        let (seen, outcome) = paint_with_cpu_comp(shader_and_unknown, NeedsGpu::is_degradable);
+        assert_eq!(seen, Some(NeedsGpu::ElementShader));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::NeedsGpu {
+                why: NeedsGpu::UnknownKind,
+                cause_idx: Some(6),
+            }
+        ));
+    }
+}
