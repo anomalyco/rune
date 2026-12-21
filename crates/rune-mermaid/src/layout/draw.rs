@@ -268,7 +268,12 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
             .zip(labels)
             .map(|(e, l)| {
                 let (from, to) = if flip { (e.to, e.from) } else { (e.from, e.to) };
-                GEdge { from, to, label: l.as_ref().map(|m| ax(label_box(m))), minlen: e.minlen }
+                let on_cluster = if flip {
+                    [e.on_cluster[1].is_some(), e.on_cluster[0].is_some()]
+                } else {
+                    [e.on_cluster[0].is_some(), e.on_cluster[1].is_some()]
+                };
+                GEdge { from, to, label: l.as_ref().map(|m| ax(label_box(m))), minlen: e.minlen, invisible: e.line == Line::Invisible, on_cluster }
             })
             .collect(),
         node_cluster: nodes.iter().map(DrawNode::cluster).collect(),
@@ -288,6 +293,7 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
             .collect(),
         ids: ids.to_vec(),
         across,
+        flip,
         turned,
     };
     let placed = layout(&graph, spacing)?;

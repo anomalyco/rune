@@ -8,10 +8,13 @@
 //! layer's edges.
 
 mod along;
+mod loops;
 mod ranking;
 
 use super::order::{order_layers, positions};
 use super::steady::{self, Memo};
+pub use loops::{LoopSide, LoopSlot};
+pub(crate) use loops::{label_center, loop_span};
 use ranking::{FlatChains, Ranked};
 
 /// The most ranks one edge asks to span (`minlen`); longer links draw this long.
@@ -32,6 +35,8 @@ pub struct Graph {
     /// Whether the layout's cross-rank axis is vertical on screen (`LR`/`RL`), where single ports
     /// stay centred instead of sliding across the node face.
     pub across: bool,
+    /// Whether flow runs opposite the layout's rank axis (`BT`/`RL`), so `edges` were reversed.
+    pub flip: bool,
     /// A horizontal diagram rotated a quarter turn to fit its card.
     pub turned: bool,
 }
@@ -43,6 +48,10 @@ pub struct GEdge {
     pub label: Option<[f32; 2]>,
     /// Ranks the edge spans at least (`-->` 1, `--->` 2, …).
     pub minlen: usize,
+    /// Whether the edge is hidden (`~~~` or a layout-only constraint).
+    pub invisible: bool,
+    /// `[from, to]`: whether that end terminates on a cluster border rather than the node itself.
+    pub on_cluster: [bool; 2],
 }
 
 pub struct GCluster {
@@ -66,6 +75,8 @@ pub struct Placed {
     /// direction), through dummy nodes.
     pub paths: Vec<Vec<[f32; 2]>>,
     pub labels: Vec<Option<[f32; 2]>>,
+    /// Per edge: screen-space self-loop placement (`None` for inter-node and invisible edges).
+    pub loops: Vec<Option<LoopSlot>>,
     /// Per cluster: `[x0, y0, x1, y1]`.
     pub clusters: Vec<[f32; 4]>,
 }
@@ -125,6 +136,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chains.get(v.cluster)).collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
     let layers = order_layers(graph, n, ranks, &node_chains, &parents, g.turned, held);
+    let (loops, pad) = loops::assign(g, &nodes, &reversed, &layers, &node_chains);
+    let pad_of = |v: usize| pad.get(v).copied().unwrap_or([0.0; 4]);
 
     // Streaming nodes keep their previous position as a floor during both placement and collision resolution.
     let floor = |v: usize| {
@@ -132,7 +145,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             .and_then(|m| m.along.get(v).copied().flatten())
     };
     let mut solver = along::Solver::default();
-    let (mut x, seps) = along::positions(g, sp, graph, &layers, &node_chains, floor, &mut solver);
+    let (mut x, seps) = along::positions(g, sp, graph, &layers, &node_chains, &pad, floor, &mut solver);
 
     // 6. Layer depths, with room at each cluster's top and bottom.
     let mut first = vec![usize::MAX; g.clusters.len()];
@@ -143,10 +156,16 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             last[c] = last[c].max(node.rank);
         }
     }
-    let heights: Vec<f32> = layers
-        .iter()
-        .map(|l| l.iter().map(|&v| nodes[v].size[1]).fold(0.0, f32::max))
-        .collect();
+    let mut half_up = vec![0.0f32; ranks];
+    let mut half_dn = vec![0.0f32; ranks];
+    for (r, layer) in layers.iter().enumerate() {
+        for &v in layer {
+            let p = pad_of(v);
+            let h = nodes[v].size[1] / 2.0;
+            half_up[r] = half_up[r].max(h + p[1]);
+            half_dn[r] = half_dn[r].max(h + p[3]);
+        }
+    }
     let mut y = vec![0.0f32; ranks];
     let mut at = 0.0;
     for r in 0..ranks {
@@ -159,13 +178,13 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                 .filter(|&c| last[c] == r - 1 && first[c] != usize::MAX)
                 .count() as f32
                 * sp.cluster;
-            at += heights[r - 1] / 2.0 + sp.rank / 2.0 + closing;
+            at += half_dn[r - 1] + sp.rank / 2.0 + closing;
         }
         at += opening;
         if r > 0 || opening > 0.0 {
-            at += heights[r] / 2.0;
+            at += half_up[r];
         } else {
-            at = heights[0] / 2.0;
+            at = half_up[0];
         }
         y[r] = at;
     }
@@ -216,11 +235,12 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let rect = |x: &[f32], v: usize| {
         let (node, cx) = (&nodes[v], x[v]);
         let cy = y[node.rank];
+        let p = pad_of(v);
         [
-            cx - node.size[0] / 2.0,
-            cy - node.size[1] / 2.0,
-            cx + node.size[0] / 2.0,
-            cy + node.size[1] / 2.0,
+            cx - node.size[0] / 2.0 - p[0],
+            cy - node.size[1] / 2.0 - p[1],
+            cx + node.size[0] / 2.0 + p[2],
+            cy + node.size[1] / 2.0 + p[3],
         ]
     };
     let boxes_of = |x: &[f32]| {
@@ -445,9 +465,10 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     // 9. Normalise to the origin.
     let mut lo = [f32::MAX, f32::MAX];
     for (v, node) in nodes.iter().enumerate() {
+        let p = pad_of(v);
         lo = [
-            lo[0].min(x[v] - node.size[0] / 2.0),
-            lo[1].min(y[node.rank] - node.size[1] / 2.0),
+            lo[0].min(x[v] - node.size[0] / 2.0 - p[0]),
+            lo[1].min(y[node.rank] - node.size[1] / 2.0 - p[1]),
         ];
     }
     for b in boxes.iter().filter(|b| b[0] <= b[2]) {
@@ -468,7 +489,10 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     for (i, e) in g.edges.iter().enumerate() {
         if e.from == e.to {
             paths.push(vec![at(e.from)]);
-            labels.push(None);
+            let swap = |p: [f32; 2]| if g.across { [p[1], p[0]] } else { p };
+            labels.push(loops[i].zip(e.label).map(|(slot, b)| {
+                swap(label_center(swap(at(e.from)), swap(g.sizes[e.from]), slot, swap(b)))
+            }));
             continue;
         }
         let mut pts: Vec<[f32; 2]> = edge_chain[i].iter().map(|&v| at(v)).collect();
@@ -504,6 +528,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             centers,
             paths,
             labels,
+            loops,
             clusters,
         },
         memo,

@@ -6,10 +6,11 @@ use std::ops::Range;
 use rune::{Align, Color, TextStyle};
 
 use super::draw::{Edge, Head, Line};
+use super::layered::{LoopSide, LoopSlot, label_center, loop_span};
 use super::route::{Ctx, Route};
 use crate::canvas::model::cut::RunScratch;
 use crate::canvas::parts::{Kind, Part};
-use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, over_color, rounded_rect, smooth, unit};
+use crate::canvas::{Canvas, Measured, arrowhead, bezier, diamond_head, dist, ellipse, over_color, rounded_rect, smooth, unit};
 use crate::{DiagramStyle, adapt_stroke};
 
 /// An arrowhead's length past its line's width, about Mermaid's 8 px marker.
@@ -66,48 +67,69 @@ fn pen(e: &Edge, paint: &DiagramStyle) -> (Color, f32) {
 /// the way it does around its own label.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<Measured>], backs: &[Color], titles: &[[f32; 4]], flip: bool, font: TextStyle, paint: &DiagramStyle) {
-    let routes: Vec<Option<(Route, Option<[f32; 4]>)>> = (0..edges.len())
+    enum EdgePlan {
+        Route(Route, Option<[f32; 4]>),
+        SelfLoop(Option<([f32; 2], [f32; 4])>),
+    }
+    let plans: Vec<EdgePlan> = (0..edges.len())
         .map(|i| {
             let e = &edges[i];
-            (ctx.placed.paths[i].len() > 1).then(|| {
+            if ctx.placed.paths[i].len() > 1 {
                 let r = ctx.route(i, flip, [inset(e.start), inset(e.end)]);
                 let gap = labels[i].as_ref().zip(r.label).map(|(m, at)| {
                     let s = label_box(m);
                     [at[0] - s[0] / 2.0, at[1] - s[1] / 2.0, at[0] + s[0] / 2.0, at[1] + s[1] / 2.0]
                 });
-                (r, gap)
-            })
+                EdgePlan::Route(r, gap)
+            } else {
+                let label = (e.line != Line::Invisible)
+                    .then(|| ctx.placed.loops.get(i).copied().flatten().zip(labels[i].as_ref()))
+                    .flatten()
+                    .map(|(slot, m)| {
+                        let b = label_box(m);
+                        let at = label_center(ctx.screen(ctx.placed.centers[e.from]), ctx.sizes[e.from], slot, b);
+                        (at, [at[0] - b[0] / 2.0, at[1] - b[1] / 2.0, at[0] + b[0] / 2.0, at[1] + b[1] / 2.0])
+                    });
+                EdgePlan::SelfLoop(label)
+            }
         })
         .collect();
-    let all_gaps: Vec<(usize, [f32; 4])> = routes
+    let all_gaps: Vec<(usize, [f32; 4])> = plans
         .iter()
         .enumerate()
-        .filter_map(|(j, o)| o.as_ref().and_then(|o| o.1).map(|g| (j, g)))
+        .filter_map(|(j, p)| match p {
+            EdgePlan::Route(_, gap) => gap.map(|g| (j, g)),
+            EdgePlan::SelfLoop(label) => label.map(|(_, g)| (j, g)),
+        })
         .collect();
     let mut scratch = RunScratch::default();
-    for (i, (e, route)) in edges.iter().zip(routes).enumerate() {
+    for (i, (e, plan)) in edges.iter().zip(plans).enumerate() {
         c.part(Some(Part::Index(Kind::Edge, i)));
         let start = c.ops.len();
         let (color, _) = pen(e, paint);
         let back = backs.get(i).copied().unwrap_or(paint.surface);
         let mut lit_label = None;
-        match route {
-            None => {
-                let s = labels[i].as_ref().map_or(0.0, |m| label_box(m)[0]);
-                let ctr = ctx.screen(ctx.placed.centers[e.from]);
-                let size = ctx.sizes[e.from];
-                let anchor_x = [
-                    ctx.right_outline_x(e.from, ctr[1] - size[1] / 4.0),
-                    ctx.right_outline_x(e.from, ctr[1] + size[1] / 4.0),
-                ];
-                let at = self_loop(c, e, ctr, size, anchor_x, paint);
-                if let Some(m) = &labels[i] {
-                    let b = label_box(m);
-                    lit_label = Some((c.labels.len(), [at[0], at[1] - b[1] / 2.0, at[0] + b[0], at[1] + b[1] / 2.0], back));
-                    c.label(m, [at[0] + s / 2.0, at[1]], font, label_ink(paint), Align::Center);
+        match plan {
+            EdgePlan::SelfLoop(label) => {
+                if e.line != Line::Invisible
+                    && let Some(slot) = ctx.placed.loops.get(i).copied().flatten()
+                {
+                    let ctr = ctx.screen(ctx.placed.centers[e.from]);
+                    let size = ctx.sizes[e.from];
+                    let span = loop_span(slot.side, size);
+                    let cross_ax = usize::from(matches!(slot.side, LoopSide::Right | LoopSide::Left));
+                    let anchor = [
+                        ctx.outline_at(e.from, slot.side, ctr[cross_ax] - span),
+                        ctx.outline_at(e.from, slot.side, ctr[cross_ax] + span),
+                    ];
+                    self_loop(c, e, ctr, size, slot, span, anchor, paint);
+                    if let (Some(m), Some((at, g))) = (&labels[i], label) {
+                        lit_label = Some((c.labels.len(), g, back));
+                        c.label(m, at, font, label_ink(paint), Align::Center);
+                    }
                 }
             }
-            Some((r, gap)) => {
+            EdgePlan::Route(r, gap) => {
                 let curve_box = r.curve.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
                     [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
                 });
@@ -314,23 +336,57 @@ fn crow(c: &mut Canvas, h: Head, tip: [f32; 2], d: [f32; 2], width: f32, color: 
     }
 }
 
-/// A loop off the node's right side; returns the left middle of where its label goes.
+fn push_cubic(out: &mut Vec<[f32; 2]>, a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2]) {
+    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
+    let steps = (len / 4.0).ceil().clamp(2.0, 48.0) as usize;
+    for s in 1..=steps {
+        out.push(bezier(a, c1, c2, b, s as f32 / steps as f32));
+    }
+}
+
+/// A loop off `slot.side` of its node; unstacked loops (`offset == 0.0`) keep the 5-point smoothed
+/// profile, while stacked loops (`offset > 0.0`) arch cleanly around inner loops along `slot.rail`.
 fn self_loop(
     c: &mut Canvas,
     e: &Edge,
     ctr: [f32; 2],
     size: [f32; 2],
-    anchor_x: [f32; 2],
+    slot: LoopSlot,
+    span: f32,
+    anchor: [f32; 2],
     paint: &DiagramStyle,
-) -> [f32; 2] {
-    let x = ctr[0] + size[0] / 2.0;
-    let (a, b) = ([anchor_x[0], ctr[1] - size[1] / 4.0], [anchor_x[1], ctr[1] + size[1] / 4.0]);
-    let mut path = [a, [x + 18.0, a[1] - 4.0], [x + 26.0, ctr[1]], [x + 18.0, b[1] + 4.0], b];
-    let n = path.len();
-    let (dir_end, dir_start) = (unit(path[n - 2], path[n - 1]), unit(path[1], path[0]));
-    let (tip_end, tip_start) = (path[n - 1], path[0]);
-    path[n - 1] = [tip_end[0] - dir_end[0] * inset(e.end), tip_end[1] - dir_end[1] * inset(e.end)];
-    path[0] = [tip_start[0] - dir_start[0] * inset(e.start), tip_start[1] - dir_start[1] * inset(e.start)];
-    connector(c, &[smooth(&path)], [(tip_start, dir_start), (tip_end, dir_end)], e, paint);
-    [x + 30.0, ctr[1]]
+) {
+    let (a, b, edge, horiz, sign) = match slot.side {
+        LoopSide::Right => ([anchor[0], ctr[1] - span], [anchor[1], ctr[1] + span], ctr[0] + size[0] / 2.0, true, 1.0),
+        LoopSide::Left => ([anchor[0], ctr[1] - span], [anchor[1], ctr[1] + span], ctr[0] - size[0] / 2.0, true, -1.0),
+        LoopSide::Bottom => ([ctr[0] - span, anchor[0]], [ctr[0] + span, anchor[1]], ctr[1] + size[1] / 2.0, false, 1.0),
+        LoopSide::Top => ([ctr[0] - span, anchor[0]], [ctr[0] + span, anchor[1]], ctr[1] - size[1] / 2.0, false, -1.0),
+    };
+    let pt = |out: f32, cross: f32| {
+        if horiz { [edge + sign * out, ctr[1] + cross] } else { [ctr[0] + cross, edge + sign * out] }
+    };
+    let (curve, tips) = if slot.offset == 0.0 {
+        let mut path = [a, pt(18.0, -span - 4.0), pt(26.0, 0.0), pt(18.0, span + 4.0), b];
+        let (dir_start, dir_end) = (unit(path[1], path[0]), unit(path[3], path[4]));
+        let (tip_start, tip_end) = (path[0], path[4]);
+        path[0] = [tip_start[0] - dir_start[0] * inset(e.start), tip_start[1] - dir_start[1] * inset(e.start)];
+        path[4] = [tip_end[0] - dir_end[0] * inset(e.end), tip_end[1] - dir_end[1] * inset(e.end)];
+        (smooth(&path), [(tip_start, dir_start), (tip_end, dir_end)])
+    } else {
+        let tip = slot.offset + 26.0;
+        let knee = (slot.offset * 0.4 + 8.0).min(14.0);
+        let r = slot.rail.min(12.0).min((tip - knee).max(0.0));
+        let (k0, k1) = (pt(knee, -slot.rail), pt(knee, slot.rail));
+        let (dir_start, dir_end) = (unit(k0, a), unit(k1, b));
+        let start = [a[0] - dir_start[0] * inset(e.start), a[1] - dir_start[1] * inset(e.start)];
+        let end = [b[0] - dir_end[0] * inset(e.end), b[1] - dir_end[1] * inset(e.end)];
+        let (t0, apex, t1) = (pt(tip - r, -slot.rail), pt(tip, 0.0), pt(tip - r, slot.rail));
+        let mut curve = vec![start];
+        push_cubic(&mut curve, start, k0, k0, t0);
+        push_cubic(&mut curve, t0, pt(tip, -slot.rail), pt(tip, -r), apex);
+        push_cubic(&mut curve, apex, pt(tip, r), pt(tip, slot.rail), t1);
+        push_cubic(&mut curve, t1, k1, k1, end);
+        (curve, [(a, dir_start), (b, dir_end)])
+    };
+    connector(c, &[curve], tips, e, paint);
 }

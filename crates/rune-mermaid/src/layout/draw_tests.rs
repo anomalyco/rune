@@ -280,3 +280,186 @@ fn chained_subgraphs_sit_one_after_another() {
         }
     }
 }
+
+fn region_box(pts: &[[f32; 2]]) -> [f32; 4] {
+    pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+        [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+    })
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] - 1e-2 && a[2] > b[0] + 1e-2 && a[1] < b[3] - 1e-2 && a[3] > b[1] + 1e-2
+}
+
+fn seg_crosses(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let cross = |u: [f32; 2], v: [f32; 2], w: [f32; 2]| (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]);
+    let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+    ((d1 > 1e-3 && d2 < -1e-3) || (d1 < -1e-3 && d2 > 1e-3))
+        && ((d3 > 1e-3 && d4 < -1e-3) || (d3 < -1e-3 && d4 > 1e-3))
+}
+
+fn trace_strokes<'a>(t: &'a crate::canvas::hover::Trace) -> impl Iterator<Item = &'a [[f32; 2]]> {
+    t.ops.iter().filter_map(|op| match op {
+        Op::Stroke { points, closed: false, .. } => Some(points.as_slice()),
+        _ => None,
+    })
+}
+
+fn strokes_cross(a: &crate::canvas::hover::Trace, b: &crate::canvas::hover::Trace) -> bool {
+    trace_strokes(a).any(|sa| {
+        sa.windows(2).any(|wa| {
+            trace_strokes(b).any(|sb| sb.windows(2).any(|wb| seg_crosses(wa[0], wa[1], wb[0], wb[1])))
+        })
+    })
+}
+
+fn assert_no_label_overlaps(c: &Canvas, what: &str) {
+    for (i, a) in c.labels.iter().enumerate() {
+        let ra = rect(a);
+        for b in &c.labels[i + 1..] {
+            let rb = rect(b);
+            assert!(!rects_overlap(ra, rb), "{what}: labels {:?} {ra:?} and {:?} {rb:?} overlap", a.text, b.text);
+        }
+    }
+}
+
+#[test]
+fn lr_two_node_self_loops_use_exterior_sides_without_collision() {
+    let src = "flowchart LR\n  \
+        high((\"high (高电量)\"))\n  \
+        low((\"low (低电量)\"))\n  \
+        high -->|\"search: α, `r_search`<br/>/ wait: 1, `r_wait`\"| high\n  \
+        low -->|\"search: β, `r_search`<br/>/ wait: 1, `r_wait`\"| low\n  \
+        high -->|\"search: 1 - α, `r_search`\"| low\n  \
+        low -->|\"recharge: 1, 0\"| high\n  \
+        low -->|\"search (耗尽救援): 1 - β, -3\"| high";
+    let paint = paint_at(false, 4000.0);
+    let c = canvas(src, &paint);
+    assert!(!c.turned, "wide canvas keeps LR orientation");
+    let (hb, lb) = (region_box(&c.regions[0]), region_box(&c.regions[1]));
+    let (hx, lx) = ((hb[0] + hb[2]) / 2.0, (lb[0] + lb[2]) / 2.0);
+    assert!(hb[2] < lb[0], "high left of low: {hb:?} vs {lb:?}");
+
+    let high_loop = &c.traces[0];
+    let low_loop = &c.traces[1];
+    let high_pts = region_box(&high_loop.line);
+    let low_pts = region_box(&low_loop.line);
+    assert!(high_pts[0] < hb[0] && high_pts[2] < hx, "high self-loop stays on left of high: {high_pts:?} vs {hb:?}");
+    assert!(low_pts[2] > lb[2] && low_pts[0] > lx, "low self-loop stays on right of low: {low_pts:?} vs {lb:?}");
+
+    let high_lbl = high_loop.label.expect("high self-loop has label").1;
+    let low_lbl = low_loop.label.expect("low self-loop has label").1;
+    assert!(high_lbl[2] < hb[0], "high self-loop label strictly left of high: {high_lbl:?} vs {hb:?}");
+    assert!(low_lbl[0] > lb[2], "low self-loop label strictly right of low: {low_lbl:?} vs {lb:?}");
+
+    // Self-loops must not append a trailing rounded-rect label chip Op::Fill (only arrowhead fills).
+    let Some(crate::Parsed { diagram: crate::Diagram::Flowchart(f), .. }) = crate::parse(src) else { panic!() };
+    let scene = crate::graph::flowchart::draw_canvas(&f, &paint, None).unwrap().finish_fit(&paint).unwrap();
+    let mut checked = 0usize;
+    for p in scene.pieces.iter().filter(|p| matches!(p.key.as_str(), "e:high>high" | "e:low>low")) {
+        checked += 1;
+        assert!(p.far.is_none(), "self-loop piece {} must have far == None", p.key);
+        let fills: Vec<usize> = p.shape.ops.iter().filter_map(|op| match op {
+            rune::shape::Op::Fill { points, .. } => Some(points.len()),
+            _ => None,
+        }).collect();
+        assert_eq!(fills, [3], "self-loop {} has only its arrowhead fill, no chip: {fills:?}", p.key);
+    }
+    assert_eq!(checked, 2);
+
+    assert_no_label_overlaps(&c, "lr_two_node");
+    for sl in [high_loop, low_loop] {
+        for other in &c.traces[2..] {
+            assert!(!strokes_cross(sl, other), "self-loop {:?} crosses inter-node edge {:?}", sl.ends, other.ends);
+        }
+    }
+}
+
+#[test]
+fn three_node_chain_lr_and_rl_pick_clear_self_loop_sides() {
+    let paint = paint_at(true, 4000.0);
+    for (dir, expected) in [
+        ("LR", [(0, 'L'), (1, 'T'), (2, 'R')]),
+        ("RL", [(2, 'L'), (1, 'T'), (0, 'R')]),
+    ] {
+        let src = format!(
+            "flowchart {dir}\n  A <--> B\n  B <--> C\n  A -->|la| A\n  B -->|lb| B\n  C -->|lc| C"
+        );
+        let c = canvas(&src, &paint);
+        assert!(!c.turned, "{dir} stays horizontal");
+        let boxes = [region_box(&c.regions[0]), region_box(&c.regions[1]), region_box(&c.regions[2])];
+        for (node, side) in expected {
+            let lbl = c.traces[2 + node].label.expect("self-loop label").1;
+            let b = boxes[node];
+            match side {
+                'L' => assert!(lbl[2] < b[0], "{dir} node {node} label {lbl:?} expected left of {b:?}"),
+                'T' => assert!(lbl[3] < b[1], "{dir} node {node} label {lbl:?} expected above {b:?}"),
+                'R' => assert!(lbl[0] > b[2], "{dir} node {node} label {lbl:?} expected right of {b:?}"),
+                _ => unreachable!(),
+            }
+        }
+        assert_no_label_overlaps(&c, dir);
+    }
+}
+
+#[test]
+fn multiple_self_loops_spread_and_stack_without_overlap() {
+    let paint = paint_at(false, 4000.0);
+    for count in [2usize, 3, 5] {
+        let mut src = String::from("flowchart LR\n  A[Node]\n");
+        for k in 0..count {
+            src.push_str(&format!("  A -->|loop{k}| A\n"));
+        }
+        let c = canvas(&src, &paint);
+        assert_eq!(c.traces.len(), count);
+        assert_no_label_overlaps(&c, &format!("{count} self-loops"));
+        for i in 0..count {
+            for j in i + 1..count {
+                assert_ne!(c.traces[i].line, c.traces[j].line, "loops {i} and {j} must not stack identically");
+                assert!(!strokes_cross(&c.traces[i], &c.traces[j]), "{count}-loop: {i} crosses {j}");
+            }
+        }
+        if count == 5 {
+            let first = c.traces[0].label.unwrap().1;
+            let fifth = c.traces[4].label.unwrap().1;
+            assert!(fifth[0] > first[2], "5th loop stacks concentrically outside 1st: {fifth:?} vs {first:?}");
+        }
+    }
+}
+
+#[test]
+fn lr_subgraph_contains_self_loops_below_title_band() {
+    let src = "flowchart LR\n  subgraph S[\"Worker loop\"]\n    \
+        A[Start] --> B[Run] --> C[End]\n    \
+        A -->|prep| A\n    \
+        B -->|poll| B\n    \
+        B -->|retry| B\n    \
+        C -->|hold| C\n  end";
+    let c = canvas(src, &paint_at(true, 4000.0));
+    assert!(!c.turned);
+    let frame = cluster(&c);
+    let title = rect(label(&c, "Worker loop"));
+    let b_box = region_box(&c.regions[1]);
+    let poll = c.traces[3].label.unwrap().1;
+    let retry = c.traces[4].label.unwrap().1;
+    assert!(poll[1] > b_box[3], "first middle self-loop avoids titled top and goes bottom: {poll:?} vs {b_box:?}");
+    assert!(retry[3] < b_box[1], "second middle self-loop goes top: {retry:?} vs {b_box:?}");
+    for t in &c.traces[2..] {
+        for pts in trace_strokes(t) {
+            for &p in pts {
+                assert!(
+                    p[0] > frame[0] && p[0] < frame[2] && p[1] > frame[1] && p[1] < frame[3],
+                    "self-loop stroke {p:?} escapes subgraph {frame:?}"
+                );
+                assert!(p[1] > title[3], "self-loop stroke {p:?} enters title band {title:?}");
+            }
+        }
+        let g = t.label.unwrap().1;
+        assert!(
+            g[0] > frame[0] && g[2] < frame[2] && g[1] > frame[1] && g[3] < frame[3],
+            "self-loop label {g:?} escapes subgraph {frame:?}"
+        );
+        assert!(g[1] > title[3], "self-loop label {g:?} enters title band {title:?}");
+    }
+    assert_no_label_overlaps(&c, "lr_subgraph_self_loops");
+}
