@@ -110,15 +110,9 @@ pub(crate) fn gaussian_blur(
     std_y: f32,
     budget: &mut CompileBudget,
 ) -> Result<Pixmap, SvgError> {
-    if !std_x.is_finite() || !std_y.is_finite() {
-        return Err(SvgError::new("SVG blur stdDeviation is non-finite"));
-    }
-    let expected_len = checked_rgba_len(src.width(), src.height())?;
-    if src.data().len() != expected_len {
-        return Err(SvgError::new("SVG filter buffer size mismatch"));
-    }
-    let w = src.width() as usize;
-    let h = src.height() as usize;
+    let expected_len = validate_blur(src, std_x, std_y)?;
+    let (width, height) = (src.width(), src.height());
+    let (w, h) = (width as usize, height as usize);
     let byte_len = expected_len as u64;
     // Charge output `buf` + scratch `tmp` upfront before allocation.
     budget.charge_bytes(byte_len)?;
@@ -126,18 +120,7 @@ pub(crate) fn gaussian_blur(
         budget.release_bytes(byte_len);
         return Err(e);
     }
-
-    let dx = if std_x > 0.0 && w > 1 {
-        box_diameter(std_x).min(w.saturating_mul(2))
-    } else {
-        1
-    };
-    let dy = if std_y > 0.0 && h > 1 {
-        box_diameter(std_y).min(h.saturating_mul(2))
-    } else {
-        1
-    };
-
+    let (dx, dy) = (blur_diameter(std_x, w), blur_diameter(std_y, h));
     if dx <= 1 && dy <= 1 {
         let buf = match try_clone_slice(src.data()) {
             Ok(v) => v,
@@ -146,11 +129,7 @@ pub(crate) fn gaussian_blur(
                 return Err(e);
             }
         };
-        budget.release_bytes(byte_len);
-        return Pixmap::from_premul_vec(src.width(), src.height(), buf).ok_or_else(|| {
-            budget.release_bytes(byte_len);
-            SvgError::new("SVG filter buffer size mismatch")
-        });
+        return finish_blur(width, height, buf, Vec::new(), byte_len, budget);
     }
 
     let mut buf = match try_alloc_capacity(expected_len) {
@@ -168,29 +147,100 @@ pub(crate) fn gaussian_blur(
             return Err(e);
         }
     };
-    if dx > 1 {
-        box_blur_3pass_h_from(src.data(), &mut buf, &mut tmp, w, h, dx);
-    }
-    if dy > 1 {
-        let mut row_acc = try_acquire_row_acc(w, budget);
-        let acc_slice = row_acc.as_mut().map(|(acc, _)| acc.as_mut_slice());
-        if dx > 1 {
-            box_blur_3pass_v(&mut buf, &mut tmp, acc_slice, w, h, dy);
-        } else {
-            box_blur_3pass_v_from(src.data(), &mut buf, &mut tmp, acc_slice, w, h, dy);
-        }
-        if let Some((acc, acc_bytes)) = row_acc {
-            drop(acc);
-            budget.release_bytes(acc_bytes);
-        }
-    }
+    run_box_blur(Some(src.data()), &mut buf, &mut tmp, (w, h), (dx, dy), budget);
+    finish_blur(width, height, buf, tmp, byte_len, budget)
+}
 
+/// Applies the 3-pass separable box blur in place on an owned `Pixmap` whose plane is already
+/// charged in `budget`, charging and allocating at most one extra scratch plane (`tmp`).
+///
+/// Releases `tmp` (if allocated) on `Ok`, leaving the surviving plane's charge with the caller; on
+/// `Err`, drops `src` (and `tmp` if allocated) and releases `src`'s charge so nothing leaks.
+fn gaussian_blur_owned(
+    src: Pixmap, std_x: f32, std_y: f32, budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    let owned_len = src.data().len() as u64;
+    let expected_len = match validate_blur(&src, std_x, std_y) {
+        Ok(len) => len,
+        Err(e) => return Err(fail_owned(src, owned_len, budget, e)),
+    };
+    let (width, height) = (src.width(), src.height());
+    let (w, h) = (width as usize, height as usize);
+    let (dx, dy) = (blur_diameter(std_x, w), blur_diameter(std_y, h));
+    if dx <= 1 && dy <= 1 {
+        return Ok(src);
+    }
+    let byte_len = expected_len as u64;
+    if let Err(e) = budget.charge_bytes(byte_len) {
+        return Err(fail_owned(src, byte_len, budget, e));
+    }
+    let mut tmp = match try_alloc_capacity(expected_len) {
+        Ok(v) => v,
+        Err(e) => return Err(fail_owned(src, byte_len.saturating_mul(2), budget, e)),
+    };
+    let mut buf = src.into_data();
+    run_box_blur(None, &mut buf, &mut tmp, (w, h), (dx, dy), budget);
+    finish_blur(width, height, buf, tmp, byte_len, budget)
+}
+
+fn fail_owned(src: Pixmap, bytes: u64, budget: &mut CompileBudget, err: SvgError) -> SvgError {
+    drop(src);
+    budget.release_bytes(bytes);
+    err
+}
+
+fn finish_blur(
+    w: u32, h: u32, buf: Vec<u8>, tmp: Vec<u8>, byte_len: u64, budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
     drop(tmp);
     budget.release_bytes(byte_len);
-    Pixmap::from_premul_vec(src.width(), src.height(), buf).ok_or_else(|| {
+    Pixmap::from_premul_vec(w, h, buf).ok_or_else(|| {
         budget.release_bytes(byte_len);
         SvgError::new("SVG filter buffer size mismatch")
     })
+}
+
+fn validate_blur(src: &Pixmap, std_x: f32, std_y: f32) -> Result<usize, SvgError> {
+    if !std_x.is_finite() || !std_y.is_finite() {
+        return Err(SvgError::new("SVG blur stdDeviation is non-finite"));
+    }
+    let expected_len = checked_rgba_len(src.width(), src.height())?;
+    if src.data().len() != expected_len {
+        return Err(SvgError::new("SVG filter buffer size mismatch"));
+    }
+    Ok(expected_len)
+}
+
+#[inline]
+fn blur_diameter(std_dev: f32, extent: usize) -> usize {
+    if std_dev <= 0.0 || extent <= 1 {
+        return 1;
+    }
+    box_diameter(std_dev).min(extent.saturating_mul(2))
+}
+
+fn run_box_blur(
+    src: Option<&[u8]>, buf: &mut Vec<u8>, tmp: &mut Vec<u8>,
+    dims: (usize, usize), diameters: (usize, usize), budget: &mut CompileBudget,
+) {
+    let ((w, h), (dx, dy)) = (dims, diameters);
+    let band = if dx > 1 {
+        box_blur_3pass_h(src, buf, tmp, w, h, dx)
+    } else if let Some(s) = src {
+        active_y_band(s, w * 4, h)
+    } else {
+        active_y_band(buf, w * 4, h)
+    };
+    if dy > 1 {
+        let mut row_acc = try_acquire_row_acc(w, budget);
+        let acc = row_acc.as_mut().map(|(a, _)| a.as_mut_slice());
+        let v_src = if dx > 1 { None } else { src };
+        box_blur_3pass_v(v_src, buf, tmp, acc, dims, dy, band);
+        if let Some((a, acc_bytes)) = row_acc {
+            drop(a);
+            budget.release_bytes(acc_bytes);
+        }
+    }
 }
 
 /// Renders `feDropShadow`: offsets & blurs `src`'s alpha channel, tints with `color`, and composites
@@ -268,10 +318,7 @@ pub(crate) fn drop_shadow(
     }
 
     let mut out = if std_x > 0.0 || std_y > 0.0 {
-        let res = gaussian_blur(&shadow, std_x, std_y, budget);
-        drop(shadow);
-        budget.release_bytes(byte_len);
-        res?
+        gaussian_blur_owned(shadow, std_x, std_y, budget)?
     } else {
         shadow
     };
@@ -320,240 +367,258 @@ fn div_round_box(sum: u32, half_k: u32, recip: u64) -> u8 {
     ((u64::from(sum + half_k) * recip) >> 32).min(255) as u8
 }
 
-fn box_blur_3pass_h_from(
-    src: &[u8],
-    buf: &mut Vec<u8>,
-    tmp: &mut Vec<u8>,
-    w: usize,
-    h: usize,
-    d: usize,
-) {
+#[inline]
+fn is_row_zero(row: &[u8]) -> bool {
+    let mut chunks = row.chunks_exact(8);
+    chunks.by_ref().all(|c| c == [0u8; 8]) && chunks.remainder().iter().all(|&b| b == 0)
+}
+
+fn active_y_band(src: &[u8], stride: usize, h: usize) -> (usize, usize) {
+    let row_nz = |y: usize| !is_row_zero(&src[y * stride..][..stride]);
+    let Some(y0) = (0..h).find(|&y| row_nz(y)) else {
+        return (0, 0);
+    };
+    (y0, (y0 + 1..h).rev().find(|&y| row_nz(y)).map_or(y0 + 1, |y| y + 1))
+}
+
+/// Resizes `dst` to `w * h * 4` bytes, zeroes stale rows outside `[y0 - dilate.1 .. y1 + dilate.0]`
+/// clamped to `0..h` (row `y` reads `[y - top ..= y + bottom]` with zero padding), and returns
+/// `(y0, y1, vy0, vy1, half_k, recip, was_empty)` or `None` when the output is empty/all-zero.
+fn setup_pass(
+    dst: &mut Vec<u8>, w: usize, h: usize, dilate: (usize, usize), radii: (usize, usize),
+    band: (usize, usize),
+) -> Option<(usize, usize, usize, usize, u32, u64, bool)> {
+    if w == 0 || h == 0 {
+        dst.clear();
+        return None;
+    }
+    let stride = w * 4;
+    let clean = dst.is_empty();
+    dst.resize(stride * h, 0);
+    let (y0, y1) = (band.0.min(h), band.1.min(h));
+    if y0 >= y1 {
+        if !clean { dst.fill(0); }
+        return None;
+    }
+    let (vy0, vy1) = (y0.saturating_sub(dilate.1), y1.saturating_add(dilate.0).min(h));
+    if !clean {
+        dst[..vy0 * stride].fill(0);
+        dst[vy1 * stride..].fill(0);
+    }
+    let k = (radii.0 + radii.1 + 1) as u32;
+    Some((y0, y1, vy0, vy1, k / 2, box_recip(k), clean))
+}
+
+fn box_blur_3pass_h(
+    src: Option<&[u8]>, buf: &mut Vec<u8>, tmp: &mut Vec<u8>, w: usize, h: usize, d: usize,
+) -> (usize, usize) {
     let (l1, r1, l2, r2, l3, r3) = box_radii(d);
-    box_pass_h(src, tmp, w, h, l1, r1);
-    box_pass_h(tmp, buf, w, h, l2, r2);
-    box_pass_h(buf, tmp, w, h, l3, r3);
+    let band = match src {
+        Some(s) => box_pass_h(s, tmp, w, h, (l1, r1), (0, h)),
+        None => box_pass_h(buf, tmp, w, h, (l1, r1), (0, h)),
+    };
+    if band.0 >= band.1 {
+        core::mem::swap(buf, tmp);
+        return (0, 0);
+    }
+    let band = box_pass_h(tmp, buf, w, h, (l2, r2), band);
+    if band.0 >= band.1 {
+        return (0, 0);
+    }
+    let band = box_pass_h(buf, tmp, w, h, (l3, r3), band);
     core::mem::swap(buf, tmp);
+    band
 }
 
 fn box_blur_3pass_v(
-    buf: &mut Vec<u8>,
-    tmp: &mut Vec<u8>,
-    acc: Option<&mut [u32]>,
-    w: usize,
-    h: usize,
-    d: usize,
+    src: Option<&[u8]>, buf: &mut Vec<u8>, tmp: &mut Vec<u8>,
+    acc: Option<&mut [u32]>, dims: (usize, usize), d: usize, band: (usize, usize),
 ) {
-    let (t1, b1, t2, b2, t3, b3) = box_radii(d);
-    if let Some(acc) = acc {
-        box_pass_v(buf, tmp, acc, w, h, t1, b1);
-        box_pass_v(tmp, buf, acc, w, h, t2, b2);
-        box_pass_v(buf, tmp, acc, w, h, t3, b3);
-    } else {
-        box_pass_v_col(buf, tmp, w, h, t1, b1);
-        box_pass_v_col(tmp, buf, w, h, t2, b2);
-        box_pass_v_col(buf, tmp, w, h, t3, b3);
-    }
-    core::mem::swap(buf, tmp);
-}
-
-fn box_blur_3pass_v_from(
-    src: &[u8],
-    buf: &mut Vec<u8>,
-    tmp: &mut Vec<u8>,
-    acc: Option<&mut [u32]>,
-    w: usize,
-    h: usize,
-    d: usize,
-) {
-    let (t1, b1, t2, b2, t3, b3) = box_radii(d);
-    if let Some(acc) = acc {
-        box_pass_v(src, tmp, acc, w, h, t1, b1);
-        box_pass_v(tmp, buf, acc, w, h, t2, b2);
-        box_pass_v(buf, tmp, acc, w, h, t3, b3);
-    } else {
-        box_pass_v_col(src, tmp, w, h, t1, b1);
-        box_pass_v_col(tmp, buf, w, h, t2, b2);
-        box_pass_v_col(buf, tmp, w, h, t3, b3);
-    }
-    core::mem::swap(buf, tmp);
-}
-
-fn box_pass_h(src: &[u8], dst: &mut Vec<u8>, w: usize, h: usize, left: usize, right: usize) {
-    dst.clear();
-    if w == 0 || h == 0 {
+    let ((w, h), (y0, y1)) = (dims, (band.0.min(dims.1), band.1.min(dims.1)));
+    if y0 >= y1 {
+        if src.is_some() {
+            let clean = buf.is_empty();
+            buf.resize(w * 4 * h, 0);
+            if !clean { buf.fill(0); }
+        }
         return;
     }
-    let k = (left + right + 1) as u32;
-    let half_k = k / 2;
-    let recip = box_recip(k);
-    let stride = w * 4;
-    let init_end = right.saturating_add(1).min(w);
+    let (t1, b1, t2, b2, t3, b3) = box_radii(d);
+    if let Some(acc) = acc {
+        let band = match src {
+            Some(s) => box_pass_v(s, tmp, acc, w, h, (t1, b1), (y0, y1)),
+            None => box_pass_v(buf, tmp, acc, w, h, (t1, b1), (y0, y1)),
+        };
+        let band = box_pass_v(tmp, buf, acc, w, h, (t2, b2), band);
+        box_pass_v(buf, tmp, acc, w, h, (t3, b3), band);
+    } else {
+        let band = match src {
+            Some(s) => box_pass_v_col(s, tmp, w, h, (t1, b1), (y0, y1)),
+            None => box_pass_v_col(buf, tmp, w, h, (t1, b1), (y0, y1)),
+        };
+        let band = box_pass_v_col(tmp, buf, w, h, (t2, b2), band);
+        box_pass_v_col(buf, tmp, w, h, (t3, b3), band);
+    }
+    core::mem::swap(buf, tmp);
+}
 
-    for y in 0..h {
+fn box_pass_h(
+    src: &[u8], dst: &mut Vec<u8>, w: usize, h: usize, radii: (usize, usize), band: (usize, usize),
+) -> (usize, usize) {
+    let Some((y0, y1, _, _, half_k, recip, clean)) = setup_pass(dst, w, h, (0, 0), radii, band)
+    else {
+        return (0, 0);
+    };
+    let ((left, right), stride) = (radii, w * 4);
+    let init_end = right.saturating_add(1).min(w);
+    let (mut nz_y0, mut nz_y1) = (y1, y0);
+    for (offset, dst_row) in dst[y0 * stride..y1 * stride].chunks_exact_mut(stride).enumerate() {
+        let y = y0 + offset;
         let row = &src[y * stride..][..stride];
+        if is_row_zero(row) {
+            if !clean { dst_row.fill(0); }
+            continue;
+        }
+        nz_y0 = nz_y0.min(y);
+        nz_y1 = y + 1;
         let mut sum = [0u32; 4];
         for px in row[..init_end * 4].chunks_exact(4) {
-            sum[0] += u32::from(px[0]);
-            sum[1] += u32::from(px[1]);
-            sum[2] += u32::from(px[2]);
-            sum[3] += u32::from(px[3]);
+            for c in 0..4 {
+                sum[c] += u32::from(px[c]);
+            }
         }
-        for x in 0..w {
-            dst.extend_from_slice(&[
-                div_round_box(sum[0], half_k, recip),
-                div_round_box(sum[1], half_k, recip),
-                div_round_box(sum[2], half_k, recip),
-                div_round_box(sum[3], half_k, recip),
-            ]);
+        for (x, out) in dst_row.chunks_exact_mut(4).enumerate() {
+            for c in 0..4 {
+                out[c] = div_round_box(sum[c], half_k, recip);
+            }
             if let Some(rx) = x.checked_sub(left) {
                 let px = &row[rx * 4..][..4];
-                sum[0] -= u32::from(px[0]);
-                sum[1] -= u32::from(px[1]);
-                sum[2] -= u32::from(px[2]);
-                sum[3] -= u32::from(px[3]);
+                for c in 0..4 {
+                    sum[c] -= u32::from(px[c]);
+                }
             }
             if let Some(ax) = x.checked_add(right).and_then(|v| v.checked_add(1)) {
                 if ax < w {
                     let px = &row[ax * 4..][..4];
-                    sum[0] += u32::from(px[0]);
-                    sum[1] += u32::from(px[1]);
-                    sum[2] += u32::from(px[2]);
-                    sum[3] += u32::from(px[3]);
+                    for c in 0..4 {
+                        sum[c] += u32::from(px[c]);
+                    }
                 }
             }
         }
     }
+    if nz_y0 >= nz_y1 { (0, 0) } else { (nz_y0, nz_y1) }
 }
 
 /// Row-major sliding-window vertical box pass with zero-padded (transparent) edges, reusing `acc`
-/// (`4 * w` `u32` channel sums) to stream sequentially through `src` and `dst`.
+/// (`4 * w` `u32` channel sums) and skipping rows outside the dilated active `band`.
 fn box_pass_v(
-    src: &[u8],
-    dst: &mut Vec<u8>,
-    acc: &mut [u32],
-    w: usize,
-    h: usize,
-    top: usize,
-    bottom: usize,
-) {
-    dst.clear();
-    if w == 0 || h == 0 {
-        return;
-    }
-    let k = (top + bottom + 1) as u32;
-    let half_k = k / 2;
-    let recip = box_recip(k);
-    let stride = w * 4;
+    src: &[u8], dst: &mut Vec<u8>, acc: &mut [u32],
+    w: usize, h: usize, radii: (usize, usize), band: (usize, usize),
+) -> (usize, usize) {
+    let Some((y0, y1, vy0, vy1, half_k, recip, _)) = setup_pass(dst, w, h, radii, radii, band)
+    else {
+        return (0, 0);
+    };
+    let ((top, bottom), stride) = (radii, w * 4);
     let acc = &mut acc[..stride];
     acc.fill(0);
-
-    let init_end = bottom.saturating_add(1).min(h);
-    for dy in 0..init_end {
-        let row = &src[dy * stride..][..stride];
-        for (sum, &px) in acc.iter_mut().zip(row) {
+    let init_start = vy0.saturating_sub(top).max(y0);
+    let init_end = vy0.saturating_add(bottom).saturating_add(1).min(y1);
+    for dy in init_start..init_end {
+        for (sum, &px) in acc.iter_mut().zip(&src[dy * stride..][..stride]) {
             *sum += u32::from(px);
         }
     }
 
-    for y in 0..h {
-        let remove = y.checked_sub(top);
-        let add = y
-            .checked_add(bottom)
-            .and_then(|v| v.checked_add(1))
-            .filter(|&ay| ay < h);
+    for (offset, dst_row) in dst[vy0 * stride..vy1 * stride].chunks_exact_mut(stride).enumerate() {
+        let y = vy0 + offset;
+        let remove = y.checked_sub(top).filter(|&ry| ry >= y0 && ry < y1);
+        let add = y.checked_add(bottom).and_then(|v| v.checked_add(1))
+            .filter(|&ay| ay >= y0 && ay < y1);
         match (remove, add) {
             (Some(ry), Some(ay)) => {
-                let rem_row = &src[ry * stride..][..stride];
-                let add_row = &src[ay * stride..][..stride];
-                dst.extend(
-                    acc.iter_mut()
-                        .zip(add_row)
-                        .zip(rem_row)
-                        .map(|((sum, &a), &r)| {
-                            let s = *sum;
-                            *sum = s + u32::from(a) - u32::from(r);
-                            div_round_box(s, half_k, recip)
-                        }),
-                );
+                let (rr, ar) = (&src[ry * stride..][..stride], &src[ay * stride..][..stride]);
+                for (((out, sum), &a), &r) in
+                    dst_row.iter_mut().zip(acc.iter_mut()).zip(ar).zip(rr)
+                {
+                    let s = *sum;
+                    *sum = s + u32::from(a) - u32::from(r);
+                    *out = div_round_box(s, half_k, recip);
+                }
             }
             (Some(ry), None) => {
-                let rem_row = &src[ry * stride..][..stride];
-                dst.extend(acc.iter_mut().zip(rem_row).map(|(sum, &r)| {
+                for ((out, sum), &r) in
+                    dst_row.iter_mut().zip(acc.iter_mut()).zip(&src[ry * stride..][..stride])
+                {
                     let s = *sum;
                     *sum = s - u32::from(r);
-                    div_round_box(s, half_k, recip)
-                }));
+                    *out = div_round_box(s, half_k, recip);
+                }
             }
             (None, Some(ay)) => {
-                let add_row = &src[ay * stride..][..stride];
-                dst.extend(acc.iter_mut().zip(add_row).map(|(sum, &a)| {
+                for ((out, sum), &a) in
+                    dst_row.iter_mut().zip(acc.iter_mut()).zip(&src[ay * stride..][..stride])
+                {
                     let s = *sum;
                     *sum = s + u32::from(a);
-                    div_round_box(s, half_k, recip)
-                }));
+                    *out = div_round_box(s, half_k, recip);
+                }
             }
             (None, None) => {
-                dst.extend(acc.iter().map(|&s| div_round_box(s, half_k, recip)));
+                for (out, &s) in dst_row.iter_mut().zip(acc.iter()) {
+                    *out = div_round_box(s, half_k, recip);
+                }
             }
         }
     }
+    (vy0, vy1)
 }
 
 /// Zero-extra-scratch column-major vertical box pass fallback (zero-padded edges, exact Q32
 /// reciprocal division), used when `CompileBudget` denies the `4 * w` `u32` row-sum accumulator.
 fn box_pass_v_col(
-    src: &[u8],
-    dst: &mut Vec<u8>,
-    w: usize,
-    h: usize,
-    top: usize,
-    bottom: usize,
-) {
-    if w == 0 || h == 0 {
-        dst.clear();
-        return;
-    }
-    let stride = w * 4;
-    dst.resize(stride * h, 0);
-    let k = (top + bottom + 1) as u32;
-    let half_k = k / 2;
-    let recip = box_recip(k);
-    let init_end = bottom.saturating_add(1).min(h);
+    src: &[u8], dst: &mut Vec<u8>, w: usize, h: usize, radii: (usize, usize), band: (usize, usize),
+) -> (usize, usize) {
+    let Some((y0, y1, vy0, vy1, half_k, recip, _)) = setup_pass(dst, w, h, radii, radii, band)
+    else {
+        return (0, 0);
+    };
+    let ((top, bottom), stride) = (radii, w * 4);
+    let init_start = vy0.saturating_sub(top).max(y0);
+    let init_end = vy0.saturating_add(bottom).saturating_add(1).min(y1);
 
     for x in 0..w {
         let col = x * 4;
         let mut sum = [0u32; 4];
-        for dy in 0..init_end {
+        for dy in init_start..init_end {
             let px = &src[dy * stride + col..][..4];
-            sum[0] += u32::from(px[0]);
-            sum[1] += u32::from(px[1]);
-            sum[2] += u32::from(px[2]);
-            sum[3] += u32::from(px[3]);
-        }
-        for y in 0..h {
-            let out = &mut dst[y * stride + col..][..4];
-            out[0] = div_round_box(sum[0], half_k, recip);
-            out[1] = div_round_box(sum[1], half_k, recip);
-            out[2] = div_round_box(sum[2], half_k, recip);
-            out[3] = div_round_box(sum[3], half_k, recip);
-            if let Some(ry) = y.checked_sub(top) {
-                let px = &src[ry * stride + col..][..4];
-                sum[0] -= u32::from(px[0]);
-                sum[1] -= u32::from(px[1]);
-                sum[2] -= u32::from(px[2]);
-                sum[3] -= u32::from(px[3]);
+            for c in 0..4 {
+                sum[c] += u32::from(px[c]);
             }
-            if let Some(ay) = y.checked_add(bottom).and_then(|v| v.checked_add(1)) {
-                if ay < h {
-                    let px = &src[ay * stride + col..][..4];
-                    sum[0] += u32::from(px[0]);
-                    sum[1] += u32::from(px[1]);
-                    sum[2] += u32::from(px[2]);
-                    sum[3] += u32::from(px[3]);
+        }
+        for y in vy0..vy1 {
+            let out = &mut dst[y * stride + col..][..4];
+            for c in 0..4 {
+                out[c] = div_round_box(sum[c], half_k, recip);
+            }
+            if let Some(ry) = y.checked_sub(top).filter(|&ry| ry >= y0 && ry < y1) {
+                let px = &src[ry * stride + col..][..4];
+                for c in 0..4 {
+                    sum[c] -= u32::from(px[c]);
+                }
+            }
+            if let Some(ay) = y.checked_add(bottom).and_then(|v| v.checked_add(1))
+                .filter(|&ay| ay >= y0 && ay < y1)
+            {
+                let px = &src[ay * stride + col..][..4];
+                for c in 0..4 {
+                    sum[c] += u32::from(px[c]);
                 }
             }
         }
     }
+    (vy0, vy1)
 }
 
 #[cfg(test)]
@@ -733,14 +798,14 @@ mod tests {
 
         for (w, h) in [(0, 0), (0, 4), (4, 0)] {
             let mut dst = vec![0xAA; 12];
-            box_pass_h(&[], &mut dst, w, h, 0, 0);
+            assert_eq!(box_pass_h(&[], &mut dst, w, h, (0, 0), (0, h)), (0, 0));
             assert!(dst.is_empty());
             let mut dst_v = vec![0xAA; 12];
             let mut acc = vec![99u32; w * 4];
-            box_pass_v(&[], &mut dst_v, &mut acc, w, h, 0, 0);
+            assert_eq!(box_pass_v(&[], &mut dst_v, &mut acc, w, h, (0, 0), (0, h)), (0, 0));
             assert!(dst_v.is_empty());
             let mut dst_col = vec![0xAA; 12];
-            box_pass_v_col(&[], &mut dst_col, w, h, 0, 0);
+            assert_eq!(box_pass_v_col(&[], &mut dst_col, w, h, (0, 0), (0, h)), (0, 0));
             assert!(dst_col.is_empty());
         }
 
@@ -759,7 +824,7 @@ mod tests {
                         dst_h.clear();
                         dst_h.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
                         ref_dst.fill(0x55);
-                        box_pass_h(&src, &mut dst_h, w, h, lo, hi);
+                        box_pass_h(&src, &mut dst_h, w, h, (lo, hi), (0, h));
                         ref_box_pass_h(&src, &mut ref_dst, w, h, lo, hi);
                         assert_eq!(dst_h, ref_dst, "box_pass_h mismatch w={w} h={h} d={d} ({lo},{hi})");
 
@@ -767,13 +832,13 @@ mod tests {
                         dst_v.extend_from_slice(&[0xDD, 0xEE]);
                         acc.fill(0xDEAD_BEEF);
                         ref_dst.fill(0x55);
-                        box_pass_v(&src, &mut dst_v, &mut acc, w, h, lo, hi);
+                        box_pass_v(&src, &mut dst_v, &mut acc, w, h, (lo, hi), (0, h));
                         ref_box_pass_v(&src, &mut ref_dst, w, h, lo, hi);
                         assert_eq!(dst_v, ref_dst, "box_pass_v mismatch w={w} h={h} d={d} ({lo},{hi})");
 
                         dst_v.fill(0xCC);
                         dst_v.push(0xEE);
-                        box_pass_v_col(&src, &mut dst_v, w, h, lo, hi);
+                        box_pass_v_col(&src, &mut dst_v, w, h, (lo, hi), (0, h));
                         assert_eq!(dst_v, ref_dst, "box_pass_v_col mismatch w={w} h={h} d={d} ({lo},{hi})");
                     }
                 }
@@ -870,6 +935,108 @@ mod tests {
                 assert_eq!(tight_churn.alloc_bytes_used, churn_cap);
                 tight_churn.release_bytes(plane);
                 assert_eq!(tight_churn.live_alloc_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn drop_shadow_reuses_shadow_plane_and_balances_budget() {
+        let (w, h, plane, acc) = (8usize, 6usize, 8 * 6 * 4u64, 8 * 16u64);
+        let (col, tint) = ([40, 80, 160, 200], premul_rgba(40, 80, 160, 200));
+        let (mut raw, mut sh) = (vec![0u8; w * h * 4], vec![0u8; w * h * 4]);
+        for (i, p) in [(0, [200, 100, 50, 255]), (19, [60, 30, 90, 128]), (47, [10, 20, 30, 255])] {
+            raw[i * 4..][..4].copy_from_slice(&p);
+        }
+        for (i, a) in [(9, 255u16), (28, 128)] {
+            sh[i * 4..][..4].copy_from_slice(&tint.map(|t| mul255(t, a)));
+        }
+        let src = Pixmap::from_premul_vec(8, 6, raw).unwrap();
+        let check = |max, used, sx, sy, want: Option<&Pixmap>, exp| {
+            let mut b = CompileBudget::root();
+            (b.max_alloc_bytes, b.alloc_bytes_used) = (max, used);
+            assert_eq!(drop_shadow(&src, 1.0, 1.0, sx, sy, col, &mut b).ok().as_ref(), want);
+            assert_eq!((b.live_alloc_bytes, b.peak_alloc_bytes, b.alloc_bytes_used), exp);
+        };
+        let want_for = |sx, sy| {
+            let blurred = ref_gaussian_blur(&sh, w, h, sx, sy);
+            let mut p = Pixmap::from_premul_vec(8, 6, blurred).unwrap();
+            p.composite_pixmap(&src, 0, 0, 1.0, BlendMode::Normal);
+            p
+        };
+        for (sx, sy) in [(1.5, 2.5), (2.0, 0.0), (0.0, 2.0)] {
+            let (want, extra) = (want_for(sx, sy), if sy > 0.0 { acc } else { 0 });
+            check(plane * 8, 0, sx, sy, Some(&want), (plane, plane * 2 + extra, plane * 2 + extra));
+            check(plane * 2, 0, sx, sy, Some(&want), (plane, plane * 2, plane * 2));
+            check(plane * 4, plane * 14, sx, sy, Some(&want), (plane, plane * 2, plane * 16));
+            check(plane, 0, sx, sy, None, (0, plane, plane));
+            check(plane * 4, plane * 15, sx, sy, None, (0, plane, plane * 16));
+        }
+        let want_zero = want_for(0.0, 0.0);
+        for (sx, sy) in [(0.0, 0.0), (-1.0, 0.0), (0.1, 0.1)] {
+            check(plane, 0, sx, sy, Some(&want_zero), (plane, plane, plane));
+        }
+        check(0, 0, 1.0, 1.0, None, (0, 0, 0));
+        let p1 = Pixmap::from_premul_vec(1, 1, vec![10, 20, 30, 40]).unwrap();
+        let cases = [(&p1, 2.0, 2.0, true), (&src, 0.0, 0.0, true), (&src, f32::NAN, 1.0, false)];
+        for (pm, sx, sy, ok) in cases {
+            let (n, mut b) = (pm.data().len() as u64, CompileBudget::root());
+            b.max_alloc_bytes = n;
+            b.charge_bytes(n).unwrap();
+            let got = gaussian_blur_owned(pm.clone(), sx, sy, &mut b).ok();
+            assert_eq!(got.as_ref(), if ok { Some(pm) } else { None });
+            assert_eq!((b.live_alloc_bytes, b.peak_alloc_bytes), (if ok { n } else { 0 }, n));
+        }
+    }
+
+    #[test]
+    fn sparse_padded_blur_matches_reference_and_clears_dirty_dst() {
+        for (w, h) in [(1usize, 9usize), (5, 7), (9, 12)] {
+            let plane = (w * h * 4) as u64;
+            for seed in [
+                None, Some((0, [255, 80, 40, 255])), Some((h / 2, [120, 200, 60, 255])),
+                Some((h / 2, [1, 0, 0, 1])), Some((h - 1, [90, 45, 255, 255])),
+            ] {
+                let mut raw = vec![0u8; w * h * 4];
+                if let Some((y, p)) = seed { raw[(y * w + w / 2) * 4..][..4].copy_from_slice(&p); }
+                let pm = Pixmap::from_premul_vec(w as u32, h as u32, raw.clone()).unwrap();
+                for (sx, sy) in [(0.0, 2.0), (2.0, 0.0), (1.0, 1.0), (1.2, 2.2), (3.0, 4.0)] {
+                    let want = ref_gaussian_blur(&raw, w, h, sx, sy);
+                    for cap in [plane * 4, plane * 2] {
+                        let (mut b, mut ob) = (CompileBudget::root(), CompileBudget::root());
+                        (b.max_alloc_bytes, ob.max_alloc_bytes) = (cap, cap);
+                        ob.charge_bytes(plane).unwrap();
+                        assert_eq!(gaussian_blur(&pm, sx, sy, &mut b).unwrap().data(), &want[..]);
+                        let o = gaussian_blur_owned(pm.clone(), sx, sy, &mut ob).unwrap();
+                        let got = (o.data(), b.live_alloc_bytes, ob.live_alloc_bytes);
+                        assert_eq!(got, (&want[..], plane, plane));
+                    }
+                }
+            }
+        }
+        let (w, mut acc) = (5usize, vec![0u32; 20]);
+        for h in 1..=10usize {
+            let mut ref_dst = vec![0u8; w * h * 4];
+            for py in [None, Some(0), Some(h / 2), Some(h - 1)] {
+                let mut raw = vec![0u8; w * h * 4];
+                let band = py.map_or((0, 0), |y| {
+                    raw[(y * w + 2) * 4..][..4].copy_from_slice(&[250, 180, 90, 255]);
+                    (y, y + 1)
+                });
+                let r = box_radii(h.max(2));
+                for (lo, hi) in [(r.0, r.1), (r.2, r.3), (r.4, r.5), (6, 5), (5, 6)] {
+                    let mut dst = vec![0xFFu8; w * h * 4 + 1];
+                    assert_eq!(box_pass_h(&raw, &mut dst, w, h, (lo, hi), (0, h)), band);
+                    ref_box_pass_h(&raw, &mut ref_dst, w, h, lo, hi);
+                    assert_eq!(dst, ref_dst);
+                    dst.fill(0xFF);
+                    acc.fill(0xDEAD_BEEF);
+                    box_pass_v(&raw, &mut dst, &mut acc, w, h, (lo, hi), band);
+                    ref_box_pass_v(&raw, &mut ref_dst, w, h, lo, hi);
+                    assert_eq!(dst, ref_dst);
+                    dst.fill(0xFF);
+                    box_pass_v_col(&raw, &mut dst, w, h, (lo, hi), band);
+                    assert_eq!(dst, ref_dst);
+                }
             }
         }
     }
