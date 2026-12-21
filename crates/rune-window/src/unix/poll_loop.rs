@@ -140,6 +140,18 @@ pub(crate) struct PollReady {
     pub(crate) extra_readable: bool,
 }
 
+/// Converts a remaining wait [`Duration`] into a non-negative `libc::poll` millisecond timeout,
+/// rounding fractional milliseconds up so `poll(2)` does not wake before the deadline on timeout.
+#[inline]
+pub(crate) fn duration_to_poll_ms(rem: Duration) -> libc::c_int {
+    const MAX_MS: u64 = libc::c_int::MAX as u64;
+    let subsec_ms = u64::from(rem.subsec_nanos().div_ceil(1_000_000));
+    rem.as_secs()
+        .saturating_mul(1_000)
+        .saturating_add(subsec_ms)
+        .min(MAX_MS) as libc::c_int
+}
+
 /// Waits on `[display_fd, wake_fd]` (and optional `extra_fd`, e.g. XIM display) until readable or
 /// `timeout` elapses.
 pub(crate) fn poll_fds(
@@ -163,15 +175,9 @@ pub(crate) fn poll_fds(
     loop {
         let timeout_ms: libc::c_int = match (timeout, deadline) {
             (None, _) => -1,
-            (Some(d), None) => d.as_millis().min(i32::MAX as u128) as libc::c_int,
+            (Some(d), None) => duration_to_poll_ms(d),
             (Some(_), Some(dl)) => {
-                let rem = dl.saturating_duration_since(rune_core::time::now());
-                let ms = rem.as_millis();
-                if ms == 0 && !rem.is_zero() {
-                    1
-                } else {
-                    ms.min(i32::MAX as u128) as libc::c_int
-                }
+                duration_to_poll_ms(dl.saturating_duration_since(rune_core::time::now()))
             }
         };
 

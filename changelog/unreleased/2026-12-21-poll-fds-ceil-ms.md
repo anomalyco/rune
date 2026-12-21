@@ -1,0 +1,1 @@
+- **Linux/BSD: round `poll_fds` millisecond timeouts up to avoid double wakeups.** `rune-window` now rounds fractional milliseconds up when converting finite wait durations to `libc::poll` timeouts (preserving `0` for `Duration::ZERO` and saturating at `libc::c_int::MAX`), so `poll(2)` does not return early and trigger a trailing 1 ms poll before a timer deadline. (#11003)
