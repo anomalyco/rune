@@ -436,7 +436,9 @@ impl VulkanTextureInner {
     }
 
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
         if let Some((generation, _)) = &self.swapchain_frame {
             generation.mark_used(serial);
         }

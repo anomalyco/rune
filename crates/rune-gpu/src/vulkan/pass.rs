@@ -2,16 +2,235 @@
 
 use std::sync::Arc;
 
+use rune_alloc::SmallVec;
+
 use crate::types::{Color, IndexFormat};
 
 use super::VulkanCommandEncoder;
 use crate::vulkan::buffer::VulkanBuffer;
-use crate::vulkan::descriptors::VulkanBindGroup;
+use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
+use crate::vulkan::device::VulkanTexture;
 use crate::vulkan::pass_state;
 use crate::vulkan::pipeline::{VulkanComputePipeline, VulkanRenderPipeline};
 use crate::vulkan::query::{VulkanQuerySet, validate};
 use crate::vulkan::vk_ffi as vk;
-use crate::vulkan::{VulkanError, check_same_device, index_format_to_vk};
+use crate::vulkan::{VulkanError, check_same_device, index_format_to_vk, state_for_layout};
+
+pub(crate) type SeenViewLayout = (usize, u32, u32, u32, u32, vk::ImageLayout);
+
+/// Inline capacity for per-draw/dispatch bound texture-view layout-conflict checks.
+pub(crate) const INLINE_SEEN_VIEW_LAYOUTS: usize = 8;
+
+/// Fixed-size inline FIFO ring of recently seen identity keys for zero-allocation dedup.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PtrRing<const N: usize> {
+    entries: [usize; N],
+    pub(super) len: u8,
+    pub(super) cursor: u8,
+}
+
+impl<const N: usize> Default for PtrRing<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> PtrRing<N> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        const { assert!(N > 0 && N <= u8::MAX as usize) };
+        Self { entries: [0; N], len: 0, cursor: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        self.entries[..usize::from(self.len)].contains(&key)
+    }
+
+    /// Inserts `key` if absent and returns `true`; returns `false` without moving `cursor` on hit.
+    #[inline]
+    pub(crate) fn insert(&mut self, key: usize) -> bool {
+        if self.contains(key) {
+            return false;
+        }
+        let idx = usize::from(self.cursor);
+        self.entries[idx] = key;
+        self.cursor = if idx + 1 == N { 0 } else { (idx + 1) as u8 };
+        if usize::from(self.len) < N {
+            self.len += 1;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    #[inline]
+    pub(crate) fn push_dedup<T: Clone>(&mut self, vec: &mut Vec<T>, key: usize, value: &T) {
+        if self.insert(key) {
+            vec.push(value.clone());
+        }
+    }
+}
+
+/// Per-pass inline FIFO rings deduplicating `Arc` clones pushed into `EncoderUses`.
+///
+/// Stored on `PassBindState` (persisting across transient `exports::RenderPass` borrows) and
+/// cleared at every pass boundary. ABA-safe because every inserted `Arc::as_ptr` stays strongly
+/// retained in `EncoderUses` until `try_finish_with` or `discard_with` calls
+/// `PassBindState::reset()` before taking `EncoderUses`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PassDedup {
+    pub(super) pipelines: PtrRing<4>,
+    pub(super) buffers: PtrRing<8>,
+    pub(super) bind_groups: PtrRing<8>,
+}
+
+impl PassDedup {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { pipelines: PtrRing::new(), buffers: PtrRing::new(), bind_groups: PtrRing::new() }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.pipelines.clear();
+        self.buffers.clear();
+        self.bind_groups.clear();
+    }
+
+    #[inline]
+    pub(crate) fn retain_render_pipeline(
+        &mut self,
+        vec: &mut Vec<VulkanRenderPipeline>,
+        pipeline: &VulkanRenderPipeline,
+    ) {
+        self.pipelines.push_dedup(vec, Arc::as_ptr(&pipeline.inner).addr(), pipeline);
+    }
+
+    #[inline]
+    pub(crate) fn retain_compute_pipeline(
+        &mut self,
+        vec: &mut Vec<VulkanComputePipeline>,
+        pipeline: &VulkanComputePipeline,
+    ) {
+        self.pipelines.push_dedup(vec, Arc::as_ptr(&pipeline.inner).addr(), pipeline);
+    }
+
+    #[inline]
+    pub(crate) fn retain_buffer(&mut self, vec: &mut Vec<VulkanBuffer>, buffer: &VulkanBuffer) {
+        self.buffers.push_dedup(vec, Arc::as_ptr(&buffer.inner).addr(), buffer);
+    }
+
+    #[inline]
+    pub(crate) fn retain_bind_group(
+        &mut self,
+        vec: &mut Vec<VulkanBindGroup>,
+        group: &VulkanBindGroup,
+    ) {
+        self.bind_groups.push_dedup(vec, Arc::as_ptr(&group.inner).addr(), group);
+    }
+}
+
+#[inline]
+pub(crate) fn view_subresource_range(view: &VulkanTextureView) -> (u32, u32, u32, u32) {
+    (
+        view.inner.base_mip_level,
+        view.inner.mip_level_count,
+        view.inner.base_array_layer,
+        view.inner.array_layer_count,
+    )
+}
+
+pub(crate) fn check_view_layout_conflicts(
+    group: &VulkanBindGroup,
+    seen: &mut SmallVec<SeenViewLayout, INLINE_SEEN_VIEW_LAYOUTS>,
+) -> Result<(), VulkanError> {
+    for (view, req_layout) in &group.inner.bound_view_layouts {
+        let Some(tex) = view.texture() else { continue };
+        let key = Arc::as_ptr(&tex.inner).addr();
+        let (bm, mc, bl, lc) = view_subresource_range(view);
+        let (me, le) = (bm.saturating_add(mc), bl.saturating_add(lc));
+        if bm == me || bl == le {
+            continue;
+        }
+        if seen.iter().any(|&(k, sbm, sme, sbl, sle, layout)| {
+            k == key && bm < sme && sbm < me && bl < sle && sbl < le && layout != *req_layout
+        }) {
+            return Err(VulkanError::InvalidArgument(
+                "conflicting image layouts required for overlapping bound texture subresources",
+            ));
+        }
+        seen.push((key, bm, me, bl, le, *req_layout));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_graphics_group_views(
+    encoder: &VulkanCommandEncoder,
+    group: &VulkanBindGroup,
+    seen: &mut SmallVec<SeenViewLayout, INLINE_SEEN_VIEW_LAYOUTS>,
+) -> Result<(), VulkanError> {
+    check_view_layout_conflicts(group, seen)?;
+    for (view, req_layout) in &group.inner.bound_view_layouts {
+        let Some(tex) = view.texture() else { continue };
+        let key = Arc::as_ptr(&tex.inner).addr();
+        let (bm, mc, bl, lc) = view_subresource_range(view);
+        for mip in bm..bm.saturating_add(mc) {
+            for layer in bl..bl.saturating_add(lc) {
+                if let Some((_, _, current, _, _)) = encoder.local_images.get(&(key, mip, layer)) {
+                    if current.layout != *req_layout {
+                        return Err(VulkanError::InvalidArgument(
+                            "bound texture subresource is in an incompatible layout for render pass",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn queue_general_post_pass_transition(
+    encoder: &mut VulkanCommandEncoder,
+    tex: VulkanTexture,
+    range: (u32, u32, u32, u32),
+    req_layout: vk::ImageLayout,
+) {
+    if req_layout != vk::ImageLayout::GENERAL {
+        return;
+    }
+    let (bm, mc, bl, lc) = range;
+    let key = (Arc::as_ptr(&tex.inner).addr(), bm, mc, bl, lc);
+    if encoder.pending_post_pass_transitions.iter().all(|(t, tbm, tmc, tbl, tlc)| {
+        (Arc::as_ptr(&t.inner).addr(), *tbm, *tmc, *tbl, *tlc) != key
+    }) {
+        encoder.pending_post_pass_transitions.push((tex, bm, mc, bl, lc));
+    }
+}
+
+pub(crate) fn record_graphics_view(
+    encoder: &mut VulkanCommandEncoder,
+    view: &VulkanTextureView,
+    req_layout: vk::ImageLayout,
+) {
+    let Some(tex) = view.texture() else { return };
+    let (key, req) = (Arc::as_ptr(&tex.inner).addr(), state_for_layout(req_layout));
+    let range = view_subresource_range(view);
+    for mip in range.0..range.0.saturating_add(range.1) {
+        for layer in range.2..range.2.saturating_add(range.3) {
+            let entry = encoder.local_images.entry((key, mip, layer))
+                .or_insert_with(|| (tex.clone(), req, req, false, false));
+            entry.2.stage |= req.stage;
+            entry.2.access |= req.access;
+        }
+    }
+    queue_general_post_pass_transition(encoder, tex, range, req_layout);
+}
 
 pub struct VulkanRenderPass<'a> {
     pub(crate) encoder: &'a mut VulkanCommandEncoder,
@@ -26,7 +245,7 @@ impl VulkanRenderPass<'_> {
         self.encoder.pass_binds.set_graphics_pipeline(Arc::clone(pipeline.layout()), pipeline.required_vertex_slots());
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };
-        self.encoder.uses.render_pipelines.push(pipeline.clone());
+        self.encoder.pass_binds.dedup.retain_render_pipeline(&mut self.encoder.uses.render_pipelines, pipeline);
         self.encoder.record_cmd(1);
         Ok(())
     }
@@ -47,7 +266,7 @@ impl VulkanRenderPass<'_> {
         // SAFETY: `buffer` is on the same device and retained, `slot` is in range, and `offset < buffer.size()`.
         unsafe { self.encoder.shared.raw.cmd_bind_vertex_buffers(self.encoder.active, slot, &[buffer.raw()], &[offset]) };
         self.encoder.pass_binds.set_vertex_buffer(slot);
-        self.encoder.uses.buffers.push(buffer.clone());
+        self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer);
         self.encoder.record_cmd(1);
         Ok(())
     }
@@ -63,7 +282,7 @@ impl VulkanRenderPass<'_> {
             );
         }
         self.encoder.pass_binds.set_index_buffer();
-        self.encoder.uses.buffers.push(buffer.clone());
+        self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer);
         self.encoder.record_cmd(1);
         Ok(())
     }
@@ -157,7 +376,7 @@ impl VulkanComputePass<'_> {
         self.encoder.pass_binds.set_pipeline_layout(Arc::clone(pipeline.layout()));
         // SAFETY: `self.encoder.active` is recording outside any render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::COMPUTE, pipeline.raw()) };
-        self.encoder.uses.compute_pipelines.push(pipeline.clone());
+        self.encoder.pass_binds.dedup.retain_compute_pipeline(&mut self.encoder.uses.compute_pipelines, pipeline);
         self.encoder.record_cmd(1);
         Ok(())
     }

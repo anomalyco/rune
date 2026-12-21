@@ -23,7 +23,7 @@ use crate::types::{BufferUsages, Color, Extent3d, LoadOp, Operations, Origin3d, 
 mod barrier_batch;
 use self::barrier_batch::ImageBarrierBatch;
 #[path = "pass.rs"]
-mod pass;
+pub(crate) mod pass;
 pub use self::pass::{VulkanComputePass, VulkanRenderPass};
 #[path = "scratch.rs"]
 pub(crate) mod scratch;
