@@ -1,7 +1,7 @@
 //! Thread-local allocation pools for transient `El` tree builds:
 //!
-//! - Size-classed `Vec<El>` child buffers (`cap <= 4`, `<= 8`, `<= 16`, `<= 64`, `<= 256`, bounded
-//!   by `MAX_CHILDREN_POOL_BYTES = 8 MiB`),
+//! - Size-classed `Vec<El>` child buffers (`cap <= 2`, `<= 4`, `<= 8`, `<= 16`, `<= 64`, `<= 256`,
+//!   bounded by `MAX_CHILDREN_POOL_BYTES = 8 MiB`),
 //! - Two oversized `large_children` `Vec<El>` slots (`cap > 256`, bounded by
 //!   `MAX_LARGE_CHILDREN_POOL_BYTES = 4 MiB`, avoiding OS `VirtualAlloc`/`mmap` churn on large
 //!   flat lists such as mounted virtual grids),
@@ -47,9 +47,10 @@ const _: () = assert!(std::mem::size_of::<Cold<Handlers>>() == 8);
 
 static EL_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.pool");
 
-/// Upper capacity limits for the 5 size-classed `Vec<El>` child-buffer buckets (including `<= 256`
-/// to cover `virtual_rows` mounted windows).
-const BUCKET_CAPS: [usize; 5] = [4, 8, 16, 64, 256];
+/// Upper capacity limits for the 6 size-classed `Vec<El>` child-buffer buckets (including `<= 2`
+/// so 1–2 child containers avoid `RawVec`'s 4-slot minimum allocation, and `<= 256` to cover
+/// `virtual_rows` mounted windows).
+const BUCKET_CAPS: [usize; 6] = [2, 4, 8, 16, 64, 256];
 const MAX_CHILDREN_CAP: usize = BUCKET_CAPS[BUCKET_CAPS.len() - 1];
 
 /// Maximum combined heap bytes retained across all size-classed `Vec<El>` child buffers (`8 MiB`;
@@ -119,17 +120,18 @@ const HANDLERS_RC_BYTES: usize = std::mem::size_of::<Handlers>() + 2 * std::mem:
 const fn bucket_for_cap(cap: usize) -> Option<usize> {
     match cap {
         0 => None,
-        1..=4 => Some(0),
-        5..=8 => Some(1),
-        9..=16 => Some(2),
-        17..=64 => Some(3),
-        65..=MAX_CHILDREN_CAP => Some(4),
+        1..=2 => Some(0),
+        3..=4 => Some(1),
+        5..=8 => Some(2),
+        9..=16 => Some(3),
+        17..=64 => Some(4),
+        65..=MAX_CHILDREN_CAP => Some(5),
         _ => None,
     }
 }
 
 struct ElPool {
-    children: [Vec<Vec<El>>; 5],
+    children: [Vec<Vec<El>>; BUCKET_CAPS.len()],
     children_buf_bytes: usize,
     large_children: [Option<Vec<El>>; MAX_LARGE_CHILDREN_SLOTS],
     large_children_buf_bytes: usize,
@@ -138,7 +140,7 @@ struct ElPool {
     exact_str_bufs: [Vec<String>; MAX_EXACT_STR_BUF_LEN],
     exact_str_buf_bytes: usize,
     exact_str_count: usize,
-    /// Incremental byte sum of outer `Vec` capacities across `children` (5) and
+    /// Incremental byte sum of outer `Vec` capacities across `children` (6) and
     /// `exact_str_bufs` (96) so [`Self::retained_bytes`] stays `O(1)`.
     bucket_meta_bytes: usize,
     state_bits: u8,
@@ -150,7 +152,7 @@ struct ElPool {
 impl ElPool {
     const fn new() -> Self {
         Self {
-            children: [const { Vec::new() }; 5],
+            children: [const { Vec::new() }; BUCKET_CAPS.len()],
             children_buf_bytes: 0,
             large_children: [const { None }; MAX_LARGE_CHILDREN_SLOTS],
             large_children_buf_bytes: 0,
@@ -198,13 +200,19 @@ impl ElPool {
     }
 
     #[inline]
-    fn finish_pop_children(&mut self, v: Vec<El>) -> Vec<El> {
+    fn finish_pop_children_no_sync(&mut self, v: Vec<El>) -> Vec<El> {
         let buf_bytes = v.capacity().saturating_mul(std::mem::size_of::<El>());
         self.children_buf_bytes = self.children_buf_bytes.saturating_sub(buf_bytes);
         self.state_bits &= !FULL_CHILDREN;
         if self.children_buf_bytes == 0 {
             self.state_bits &= !HAS_CHILDREN;
         }
+        v
+    }
+
+    #[inline]
+    fn finish_pop_children(&mut self, v: Vec<El>) -> Vec<El> {
+        let v = self.finish_pop_children_no_sync(v);
         self.sync_state_bits();
         self.sync_gauge();
         v
@@ -212,30 +220,40 @@ impl ElPool {
 
     #[inline]
     fn pop_children_one(&mut self) -> Option<Vec<El>> {
-        let v = self.children[0].pop()?;
+        // Prefer `cap <= 2` (bucket 0); fall through to `cap <= 4` (bucket 1) when empty so
+        // 3–4 child builders and callers with parked `cap == 4` buffers avoid an extra alloc.
+        let v = self.children[0].pop().or_else(|| self.children[1].pop())?;
         Some(self.finish_pop_children(v))
     }
 
     #[inline]
-    fn pop_children(&mut self, min_cap: usize) -> Option<Vec<El>> {
+    fn pop_children_no_sync(&mut self, min_cap: usize) -> Option<Vec<El>> {
         let start = bucket_for_cap(min_cap)?;
         if self.children[start]
             .last()
             .is_some_and(|v| v.capacity() >= min_cap)
         {
             let v = self.children[start].pop()?;
-            return Some(self.finish_pop_children(v));
+            return Some(self.finish_pop_children_no_sync(v));
         }
         // Only step up one bucket when the target bucket had a smaller exact-cap buffer (e.g.
-        // `cap == 2` for a `min_cap == 3` request); never waste a larger bucket on an empty miss.
+        // `cap == 1` for a `min_cap == 2` request); never waste a larger bucket on an empty miss.
         let next = start + 1;
         if !self.children[start].is_empty()
             && next < self.children.len()
             && let Some(v) = self.children[next].pop()
         {
-            return Some(self.finish_pop_children(v));
+            return Some(self.finish_pop_children_no_sync(v));
         }
         None
+    }
+
+    #[inline]
+    fn pop_children(&mut self, min_cap: usize) -> Option<Vec<El>> {
+        let v = self.pop_children_no_sync(min_cap)?;
+        self.sync_state_bits();
+        self.sync_gauge();
+        Some(v)
     }
 
     #[inline]
@@ -440,12 +458,17 @@ fn take_children_one() -> Vec<El> {
 }
 
 /// Pushes `child` into `children`, popping a recycled child buffer from `EL_POOL` when
-/// transitioning from an empty unallocated `Vec::new()` or when growing past capacity.
+/// transitioning from an empty unallocated `Vec::new()` (allocating `BUCKET_CAPS[0] = 2` on a
+/// miss instead of `RawVec`'s 4-slot minimum) or when growing past capacity.
 #[inline]
 #[doc(hidden)] pub fn push_child(children: &mut Vec<El>, child: El) {
     let cap = children.capacity();
     if cap == 0 {
-        *children = take_children_one();
+        let mut buf = take_children_one();
+        if buf.capacity() == 0 {
+            buf = Vec::with_capacity(BUCKET_CAPS[0]);
+        }
+        *children = buf;
     } else if children.len() == cap
         && let Some(needed) = cap.checked_add(1)
     {

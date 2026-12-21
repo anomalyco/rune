@@ -807,14 +807,14 @@ mod tests {
     use crate::tok::TextStyle;
 
     use super::super::{
-        FULL_CHILDREN, FULL_EXACT_STRS, FULL_TEXT_SPECS, HAS_CHILDREN, HAS_EXACT_STRS,
+        EL_POOL, FULL_CHILDREN, FULL_EXACT_STRS, FULL_TEXT_SPECS, HAS_CHILDREN, HAS_EXACT_STRS,
         HAS_HANDLERS, HAS_LARGE_CHILDREN, HAS_TEXT_SPECS, MAX_CHILDREN_POOL_BYTES,
         MAX_EXACT_STR_BUF_LEN, MAX_EXACT_STR_POOL_BYTES, MAX_TEXT_SPEC_POOL_LEN,
-        TRIM_KEEP_TEXT_SPECS, alloc_exact_boxed_str, alloc_handlers_rc, alloc_text_spec,
-        children_pool_len, clear_pool, exact_str_pool_len, full_bits, large_children_pool_len,
-        pool_bytes, pool_gauge_bytes, pool_stats, recomputed_pool_bytes, recycle_handlers_rc,
-        reset_pool_stats, state_bits, take_children, take_children_one, text_spec_pool_len,
-        trim_pool,
+        TRIM_KEEP_CHILDREN_PER_BUCKET, TRIM_KEEP_TEXT_SPECS, alloc_exact_boxed_str,
+        alloc_handlers_rc, alloc_text_spec, bucket_for_cap, children_pool_len, clear_pool,
+        exact_str_pool_len, full_bits, large_children_pool_len, pool_bytes, pool_gauge_bytes,
+        pool_stats, push_child, recomputed_pool_bytes, recycle_handlers_rc, reset_pool_stats,
+        state_bits, take_children, take_children_one, text_spec_pool_len, trim_pool,
     };
     use super::{
         RECYCLE_SCRATCH, harvest_text_spec_mode, pool_park_borrows, recycle_children,
@@ -1190,5 +1190,85 @@ mod tests {
         assert_eq!(RECYCLE_SCRATCH.try_with(|c| c.borrow().work.len()), Ok(0));
         assert_eq!(pool_bytes(), recomputed_pool_bytes());
         clear_pool();
+    }
+
+    #[test]
+    fn cap2_bucket_bins_promotes_falls_through_and_fits_grid_13k() {
+        assert_eq!(bucket_for_cap(0), None);
+        assert_eq!(bucket_for_cap(1), Some(0));
+        assert_eq!(bucket_for_cap(2), Some(0));
+        assert_eq!(bucket_for_cap(3), Some(1));
+        assert_eq!(bucket_for_cap(4), Some(1));
+        assert_eq!(bucket_for_cap(5), Some(2));
+
+        let bucket_lens = || {
+            EL_POOL
+                .try_with(|c| c.borrow().children.each_ref().map(Vec::len))
+                .unwrap()
+        };
+
+        clear_pool();
+        let cap2: Vec<El> = Vec::with_capacity(2);
+        let cap4: Vec<El> = Vec::with_capacity(4);
+        let ptr2 = cap2.as_ptr().addr();
+        let ptr4 = cap4.as_ptr().addr();
+        recycle_children(cap2);
+        recycle_children(cap4);
+        assert_eq!(bucket_lens(), [1, 1, 0, 0, 0, 0]);
+        assert_eq!(pool_bytes(), recomputed_pool_bytes());
+
+        // `push_child` takes bucket 0 (`cap = 2`), then promotes `2 -> 4` inside the single
+        // `grow_children_pooled` borrow (0 recycle park borrows) and parks `cap = 2` back.
+        reset_pool_park_borrows();
+        let mut buf: Vec<El> = Vec::new();
+        push_child(&mut buf, row());
+        assert_eq!((buf.as_ptr().addr(), buf.capacity()), (ptr2, 2));
+        push_child(&mut buf, row());
+        assert_eq!((buf.as_ptr().addr(), buf.capacity()), (ptr2, 2));
+        push_child(&mut buf, row());
+        assert_eq!((buf.len(), buf.as_ptr().addr(), buf.capacity()), (3, ptr4, 4));
+        assert_eq!(pool_park_borrows(), 0);
+        assert_eq!(bucket_lens(), [1, 0, 0, 0, 0, 0]);
+        let back2 = take_children_one();
+        assert_eq!((back2.as_ptr().addr(), back2.capacity()), (ptr2, 2));
+        assert_eq!(bucket_lens(), [0, 0, 0, 0, 0, 0]);
+
+        // Empty bucket 0 falls through to bucket 1 (`cap = 4`), but never steals bucket 2 (`8`).
+        recycle_children(Vec::with_capacity(8));
+        assert_eq!(take_children_one().capacity(), 0);
+        let fb4: Vec<El> = Vec::with_capacity(4);
+        let fb4_ptr = fb4.as_ptr().addr();
+        recycle_children(fb4);
+        let got4 = take_children_one();
+        assert_eq!((got4.as_ptr().addr(), got4.capacity()), (fb4_ptr, 4));
+        assert_eq!(bucket_lens(), [0, 0, 1, 0, 0, 0]);
+        drop((buf, back2, got4));
+
+        // 13,002 1-child (`cap = 2`) + 260 50-child containers fit inside 8 MiB on 64-bit.
+        #[cfg(target_pointer_width = "64")]
+        {
+            clear_pool();
+            let tree = col().children(
+                (0..260).map(|_| col().children((0..50).map(|_| row().child(row())))),
+            );
+            drop(col().child(col().child(tree)));
+            assert_eq!(bucket_lens(), [13_002, 0, 0, 0, 260, 0]);
+            assert_eq!(large_children_pool_len(), 1);
+            assert_eq!(pool_bytes(), recomputed_pool_bytes());
+        }
+
+        // `trim_pool` clamps bucket 0 to `TRIM_KEEP_CHILDREN_PER_BUCKET`; `clear_pool` drains to 0.
+        clear_pool();
+        for _ in 0..(TRIM_KEEP_CHILDREN_PER_BUCKET + 16) {
+            recycle_children(Vec::with_capacity(2));
+        }
+        assert_eq!(bucket_lens()[0], TRIM_KEEP_CHILDREN_PER_BUCKET + 16);
+        trim_pool();
+        assert_eq!(bucket_lens()[0], TRIM_KEEP_CHILDREN_PER_BUCKET);
+        assert_eq!(pool_bytes(), recomputed_pool_bytes());
+        clear_pool();
+        assert_eq!(bucket_lens(), [0, 0, 0, 0, 0, 0]);
+        assert_eq!(pool_bytes(), 0);
+        assert_eq!(pool_gauge_bytes(), 0);
     }
 }

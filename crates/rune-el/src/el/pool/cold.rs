@@ -20,12 +20,12 @@ use super::{
 #[cfg(debug_assertions)]
 use super::{MAX_EXACT_STR_POOL_BYTES, MAX_TEXT_SPEC_POOL_LEN};
 use super::{
-    EL_POOL, EXACT_STR_SLOT_BYTES, ElPool, FULL_CHILDREN, FULL_EXACT_STRS, FULL_TEXT_SPECS,
-    HANDLERS_RC_BYTES, HAS_CHILDREN, HAS_EXACT_STRS, HAS_HANDLERS, HAS_LARGE_CHILDREN,
-    HAS_TEXT_SPECS, MAX_CHILDREN_CAP, MAX_CHILDREN_POOL_BYTES, MAX_EXACT_STR_BUF_LEN,
-    MAX_LARGE_CHILDREN_POOL_BYTES, MAX_LARGE_CHILDREN_SLOTS, TEXT_SPEC_RC_BYTES,
-    TRIM_KEEP_CHILDREN_PER_BUCKET, TRIM_KEEP_HANDLERS, TRIM_KEEP_STR_BUFS_PER_LEN,
-    TRIM_KEEP_TEXT_SPECS, recycle, state_bits, take_children,
+    BUCKET_CAPS, EL_POOL, EXACT_STR_SLOT_BYTES, ElPool, FULL_CHILDREN, FULL_EXACT_STRS,
+    FULL_TEXT_SPECS, HANDLERS_RC_BYTES, HAS_CHILDREN, HAS_EXACT_STRS, HAS_HANDLERS,
+    HAS_LARGE_CHILDREN, HAS_TEXT_SPECS, MAX_CHILDREN_CAP, MAX_CHILDREN_POOL_BYTES,
+    MAX_EXACT_STR_BUF_LEN, MAX_LARGE_CHILDREN_POOL_BYTES, MAX_LARGE_CHILDREN_SLOTS,
+    TEXT_SPEC_RC_BYTES, TRIM_KEEP_CHILDREN_PER_BUCKET, TRIM_KEEP_HANDLERS,
+    TRIM_KEEP_STR_BUFS_PER_LEN, TRIM_KEEP_TEXT_SPECS, recycle, state_bits,
 };
 
 #[cold]
@@ -153,9 +153,8 @@ impl ElPool {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn pop_large_children(&mut self, min_cap: usize) -> Option<Vec<El>> {
+    #[inline]
+    fn pop_large_children_no_sync(&mut self, min_cap: usize) -> Option<Vec<El>> {
         let max_cap = min_cap.saturating_mul(4);
         let mut best: Option<(usize, usize)> = None;
         for (i, slot) in self.large_children.iter().enumerate() {
@@ -173,6 +172,13 @@ impl ElPool {
         if self.large_children_buf_bytes == 0 {
             self.state_bits &= !HAS_LARGE_CHILDREN;
         }
+        Some(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_large_children(&mut self, min_cap: usize) -> Option<Vec<El>> {
+        let v = self.pop_large_children_no_sync(min_cap)?;
         self.sync_state_bits();
         self.sync_gauge();
         Some(v)
@@ -257,27 +263,57 @@ pub(super) fn take_large_children(min_cap: usize) -> Vec<El> {
 }
 
 /// Grows a non-empty `children` buffer to at least `needed` elements using a larger recycled
-/// buffer from `EL_POOL` when available, parking the emptied old buffer back into `EL_POOL`.
-/// Leaves `children` untouched (with no allocation) on a pool miss.
+/// buffer from `EL_POOL` when available, parking the emptied old buffer back into `EL_POOL` in
+/// the same TLS borrow (dropping any rejected buffer strictly outside the borrow). Leaves
+/// `children` untouched (with no allocation) on a pool miss.
 #[cold]
 #[inline(never)]
 pub(super) fn grow_children_pooled(children: &mut Vec<El>, needed: usize) {
-    let mask = if needed <= MAX_CHILDREN_CAP {
-        HAS_CHILDREN
-    } else {
+    let is_large = needed > MAX_CHILDREN_CAP;
+    if is_large
+        && needed.saturating_mul(std::mem::size_of::<El>()) > MAX_LARGE_CHILDREN_POOL_BYTES
+    {
+        return;
+    }
+    let mask = if is_large {
         HAS_LARGE_CHILDREN
+    } else {
+        HAS_CHILDREN
     };
     if state_bits() & mask == 0 {
         return;
     }
-    let mut new_buf = take_children(needed);
-    if new_buf.capacity() >= needed {
-        new_buf.append(children);
-        let old = std::mem::replace(children, new_buf);
-        recycle::recycle_children(old);
-    } else {
-        debug_assert_eq!(new_buf.capacity(), 0);
+    let outcome = EL_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let mut new_buf = if is_large {
+                pool.pop_large_children_no_sync(needed)?
+            } else {
+                pool.pop_children_no_sync(needed)?
+            };
+            debug_assert!(
+                new_buf.is_empty() && new_buf.capacity() >= needed && needed >= children.len()
+            );
+            new_buf.append(children);
+            let old = std::mem::replace(children, new_buf);
+            let rejected = pool.park_any_children_no_sync(old);
+            pool.sync_state_bits();
+            pool.sync_gauge();
+            Some(rejected)
+        })
+        .ok()
+        .flatten();
+    #[cfg(any(test, feature = "test-helpers"))]
+    match (is_large, outcome.is_some()) {
+        (false, true) => bump_stat(&CHILDREN_POOL_HITS),
+        (false, false) => bump_stat(&CHILDREN_POOL_MISSES),
+        (true, true) => {
+            bump_stat(&CHILDREN_POOL_HITS);
+            bump_stat(&LARGE_CHILDREN_POOL_HITS);
+        }
+        (true, false) => bump_stat(&LARGE_CHILDREN_POOL_MISSES),
     }
+    drop(outcome);
 }
 
 #[cold]
@@ -386,7 +422,7 @@ pub(super) fn clear_pool() {
         .try_with(|cell| {
             let mut pool = cell.try_borrow_mut().ok()?;
             let p = &mut *pool;
-            let children = std::mem::replace(&mut p.children, [const { Vec::new() }; 5]);
+            let children = std::mem::replace(&mut p.children, [const { Vec::new() }; BUCKET_CAPS.len()]);
             p.children_buf_bytes = 0;
             let large_children = std::mem::replace(
                 &mut p.large_children,
