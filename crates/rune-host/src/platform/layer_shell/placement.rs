@@ -94,9 +94,22 @@ impl LayerSurface {
             || self.staged.scale_and_size.is_some()
     }
 
-    /// Emits staged layer, placement, and scale/viewport requests without committing `wl_surface`,
-    /// returning `true` when at least one staged item was drained.
-    pub fn flush_staged(&mut self) -> bool {
+    /// True when a `zwlr_layer_surface_v1` layer or placement update is staged (excludes
+    /// `scale_and_size`, which must wait for a compatible buffer, and returns `false` for
+    /// `ext_session_lock_surface_v1` roles without a layer proxy).
+    pub fn has_staged_geometry(&self) -> bool {
+        self.role.layer().is_some()
+            && (self.staged.layer.is_some() || self.staged.placement.is_some())
+    }
+
+    /// Emits only staged `layer` and `placement` requests without committing `wl_surface`,
+    /// leaving `scale_and_size` staged until a compatible buffer is presented.
+    pub fn flush_staged_geometry_only(&mut self) -> bool {
+        if self.role.layer().is_none() {
+            self.staged.layer = None;
+            self.staged.placement = None;
+            return false;
+        }
         let mut flushed = false;
         if let Some(wl_layer) = self.staged.layer.take() {
             if let Some(layer) = self.role.layer() {
@@ -117,6 +130,13 @@ impl LayerSurface {
             self.on_overlay_placed(geom);
             flushed = true;
         }
+        flushed
+    }
+
+    /// Emits staged layer, placement, and scale/viewport requests without committing `wl_surface`,
+    /// returning `true` when at least one staged item was drained.
+    pub fn flush_staged(&mut self) -> bool {
+        let mut flushed = self.flush_staged_geometry_only();
         if let Some((logical, scale)) = self.staged.scale_and_size.take() {
             self.apply_scale_and_size(logical, scale);
             flushed = true;

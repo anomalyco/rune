@@ -809,3 +809,76 @@ fn dirty_staged_layer_waits_for_frame_callback_then_bypasses_after_deadline() {
     assert!(!overlay.has_staged_live_layer());
     assert_eq!(overlay.wake_deadline(), None);
 }
+
+#[test]
+fn scale_only_staged_never_arms_bufferless_timeout_and_early_present_clears_deadline() {
+    use std::time::Duration;
+    use crate::overlay::after_presented::{STAGED_FRAME_CALLBACK_TIMEOUT, StagedFrameWait};
+
+    let app = AppSpec::new("host", (800.0, 600.0), || (), |_, _| el());
+    let (mut overlay, _handle) = Overlay::new(
+        OverlaySpec::new("scale-only-staged", (200.0, 80.0), |_: &(), _| el()),
+        (),
+        &app,
+    );
+    overlay.mark_shown_for_test();
+    overlay.rt.frame(0.0);
+    overlay.test_presented_once = true;
+    overlay.test_layer_can_present = Some(true);
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Fifo);
+
+    // Scale-only staged state still blocks is_current_state_committed, but never triggers
+    // bufferless commits or the withheld-frame-callback timer.
+    overlay.dirty = false;
+    overlay.idle = true;
+    overlay.runtime_idle = true;
+    overlay.test_layer_staged_scale_only = true;
+    assert!(overlay.has_staged_live_layer());
+    assert!(!overlay.has_staged_live_layer_geometry());
+    assert!(!overlay.is_current_state_committed());
+
+    overlay.dirty = true;
+    overlay.idle = false;
+    overlay.layer_frame_pending = true;
+    let t0 = crate::time::now();
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, t0), StagedFrameWait::Inactive);
+    assert_eq!(overlay.staged_layer_deadline, None);
+    assert_eq!(overlay.wake_deadline(), None);
+    overlay.commit_staged_live_layer_geometry_only();
+    assert!(overlay.test_layer_staged_scale_only);
+
+    let mut commits = 0usize;
+    overlay.unchanged_frame_with_commit_flag(false, |_| commits += 1);
+    assert_eq!(commits, 0);
+
+    // When both geometry and scale are staged on Fifo, timeout flushes geometry only, keeps
+    // scale_and_size pending, and clears the deadline without spinning.
+    overlay.test_layer_staged = true;
+    let d1 = t0 + STAGED_FRAME_CALLBACK_TIMEOUT;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, t0), StagedFrameWait::Wait(d1));
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, d1), StagedFrameWait::CommitBufferless);
+    overlay.commit_staged_live_layer_geometry_only();
+    assert!(!overlay.has_staged_live_layer_geometry());
+    assert!(overlay.has_staged_live_layer());
+    assert!(overlay.test_layer_staged_scale_only);
+    assert_eq!(overlay.staged_layer_deadline, None);
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, d1), StagedFrameWait::Inactive);
+    assert_eq!(overlay.wake_deadline(), None);
+
+    // Early bypass presentation clears the armed deadline so a later staged update gets a fresh one.
+    overlay.test_present_mode = Some(rune_gpu::PresentMode::Mailbox);
+    overlay.test_layer_staged = true;
+    let d2 = d1 + STAGED_FRAME_CALLBACK_TIMEOUT;
+    assert_eq!(overlay.poll_staged_frame_wait(false, true, d1), StagedFrameWait::Wait(d2));
+    let early = d1 + Duration::from_millis(150);
+    overlay.test_layer_staged = false;
+    if !overlay.has_staged_live_layer_geometry() {
+        overlay.clear_staged_frame_wait();
+    }
+    assert_eq!(overlay.staged_layer_deadline, None);
+    overlay.test_layer_staged = true;
+    assert_eq!(
+        overlay.poll_staged_frame_wait(false, true, early),
+        StagedFrameWait::Wait(early + STAGED_FRAME_CALLBACK_TIMEOUT),
+    );
+}

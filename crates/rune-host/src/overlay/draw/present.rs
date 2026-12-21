@@ -317,7 +317,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
             { overlay.covered_commit_bypass = true; }
         }
-        after_presented::StagedFrameWait::CommitBufferless => overlay.core.commit_staged_live_layer_on_rest(),
+        after_presented::StagedFrameWait::CommitBufferless => overlay.core.commit_staged_live_layer_geometry_only(),
         after_presented::StagedFrameWait::Inactive | after_presented::StagedFrameWait::Wait(_) => {}
     }
     if !overlay.prewarm && overlay.core.after_committed.has_waiting_commit() {
@@ -387,7 +387,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         // `wake_due` runs due timers while it backs off.
         frame::Turn::BackedOff => {
-            if bypass_layer_frame && overlay.core.staged_layer_deadline.is_none() && overlay.core.has_staged_live_layer() {
+            if bypass_layer_frame && overlay.core.staged_layer_deadline.is_none() && overlay.core.has_staged_live_layer_geometry() {
                 overlay.core.staged_layer_deadline = gate.retry;
             }
             return Gate::Skip;

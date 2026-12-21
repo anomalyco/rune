@@ -494,6 +494,10 @@ use crate::frame::host_step::{
     // `frame` was consumed by `queue.present`: release texture tracking before post-present poll.
     overlay.core.note_frame_texture_released(overlay.app);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if !overlay.core.has_staged_live_layer_geometry() {
+        overlay.core.clear_staged_frame_wait();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if !overlay.prewarm {
         if let Some(crate::frame::after_presented::WaitKind::WaylandPresentation(seq)) = after_presented_wait {
             overlay.core.after_presented.rearm_wayland_presentation(seq);

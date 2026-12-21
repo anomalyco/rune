@@ -463,6 +463,15 @@ impl LayerSurface {
         self.flush_checked();
     }
 
+    /// Flushes only staged layer and placement state (leaving `scale_and_size` staged for the
+    /// next buffer presentation) and commits without a new buffer.
+    pub fn commit_staged_geometry_only(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) { return; }
+        self.flush_staged_geometry_only();
+        self.surface.commit();
+        self.flush_checked();
+    }
+
     /// Commits pending non-staged surface state (such as input regions or a size-configure
     /// request) without flushing staged layer, placement, or scale/viewport updates.
     pub fn commit_without_staged(&mut self) {

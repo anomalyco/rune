@@ -302,6 +302,7 @@ enum StagedReq {
     SetKeyboardInteractivity(u32),
     AckConfigure(u32),
     SetLayer(u32),
+    SetBufferScale(i32),
     SetDestination { width: i32, height: i32 },
     SurfaceCommit,
 }
@@ -368,6 +369,8 @@ fn spawn_staging_compositor(
                     width: u32_at(&payload, 0) as i32,
                     height: u32_at(&payload, 4) as i32,
                 }).ok();
+            } else if sender_id == surface_id && surface_id != 0 && opcode == 8 && payload.len() >= 4 {
+                tx.send(StagedReq::SetBufferScale(u32_at(&payload, 0) as i32)).ok();
             } else if sender_id == surface_id && surface_id != 0 && opcode == 6 {
                 tx.send(StagedReq::SurfaceCommit).ok();
             } else if sender_id == layer_id && layer_id != 0 {
@@ -507,13 +510,14 @@ fn staged_geometry_and_viewport_wait_for_flush_and_survive_intervening_commits()
     layer.surface.commit();
     layer.flush_checked();
     assert_eq!(
-        recv_staged(&rx, 7),
+        recv_staged(&rx, 8),
         vec![
             StagedReq::SetLayer(3),
             StagedReq::SetExclusiveZone(-1),
             StagedReq::SetSize { width: 1920, height: 1080 },
             StagedReq::SetAnchor(1 | 4),
             StagedReq::SetMargin { top: 0, right: 0, bottom: 0, left: 0 },
+            StagedReq::SetBufferScale(1),
             StagedReq::SetDestination { width: 1920, height: 1080 },
             StagedReq::SurfaceCommit,
         ],
@@ -706,6 +710,103 @@ fn repeated_stretched_request_size_configure_tracks_last_sent_anchor_without_flu
         ],
     );
     assert!(layer.has_staged());
+
+    drop(layer);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn flush_staged_geometry_only_keeps_scale_and_destination_until_flush_staged() -> std::io::Result<()> {
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+    use crate::OverlayPlacement;
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (rx, server_thread) = spawn_staging_compositor(server);
+
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let at = Placement { size: (601.0, 100.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Start, inset: 0.0 };
+    let options = OverlayOptions {
+        placement: Some(OverlayPlacement::Rect { x: 10.0, y: 20.0, width: 601.0, height: 100.0 }),
+        ..Default::default()
+    };
+    let cfg = WaylandLayerConfig {
+        layer: WaylandLayer::Top,
+        exclusive_zone: ExclusiveZone::Auto,
+        span_edge: false,
+        span_insets: None,
+    };
+    let mut layer = super::LayerSurface::new_with_layer_config(
+        display,
+        "geom-only",
+        at,
+        true,
+        &options,
+        cfg,
+        None,
+        false,
+    )
+    .expect("layer surface");
+
+    let initial = recv_staged(&rx, 7);
+    let layer_id = match initial[0] {
+        StagedReq::GetLayerSurface { layer_id, .. } => layer_id,
+        ref other => panic!("expected GetLayerSurface, got {other:?}"),
+    };
+    send_configure(&mut server_tx, layer_id, 1, 601, 100)?;
+    host_read_once(&host);
+    let _ = layer.dispatch();
+    assert_eq!(recv_staged(&rx, 1), vec![StagedReq::AckConfigure(1)]);
+
+    // Stage layer, placement, and scale/viewport together.
+    layer.set_layer_config(WaylandLayerConfig {
+        layer: WaylandLayer::Overlay,
+        exclusive_zone: ExclusiveZone::Ignore,
+        span_edge: false,
+        span_insets: None,
+    });
+    layer.set_placement(None);
+    layer.place(Placement { size: (640.0, 120.0), edge: ScreenEdge::Top, margin: 8.0, align: Align::Start, inset: 12.0 });
+    layer.stage_scale_and_size((640.0, 120.0), SurfaceScale::Fractional(180));
+    assert!(layer.has_staged_geometry());
+    assert!(layer.has_staged());
+
+    // Bufferless geometry-only commit emits layer + placement only; scale/viewport stays staged.
+    layer.commit_staged_geometry_only();
+    assert!(!layer.has_staged_geometry());
+    assert!(layer.has_staged());
+    assert!(!layer.flush_staged_geometry_only());
+    assert_eq!(
+        recv_staged(&rx, 6),
+        vec![
+            StagedReq::SetLayer(3),
+            StagedReq::SetExclusiveZone(-1),
+            StagedReq::SetSize { width: 640, height: 120 },
+            StagedReq::SetAnchor(1 | 4),
+            StagedReq::SetMargin { top: 8, right: 0, bottom: 0, left: 12 },
+            StagedReq::SurfaceCommit,
+        ],
+    );
+
+    // Full flush_staged (as run before buffer present) emits the remaining buffer scale + destination.
+    assert!(layer.flush_staged());
+    assert!(!layer.has_staged());
+    layer.surface.commit();
+    layer.flush_checked();
+    assert_eq!(
+        recv_staged(&rx, 3),
+        vec![
+            StagedReq::SetBufferScale(1),
+            StagedReq::SetDestination { width: 640, height: 120 },
+            StagedReq::SurfaceCommit,
+        ],
+    );
 
     drop(layer);
     drop(host);

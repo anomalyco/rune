@@ -191,6 +191,8 @@ impl OverlayCore {
             #[cfg(any(test, feature = "test-hooks"))]
             test_layer_staged: false,
             #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged_scale_only: false,
+            #[cfg(any(test, feature = "test-hooks"))]
             test_window_backing: false,
             #[cfg(any(test, feature = "test-hooks"))]
             test_window_drag_fail: false,
