@@ -53,6 +53,12 @@ impl RuntimeCore {
         self.paint.spatial.nodes()
     }
 
+    /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.paint.spatial.has_non_identity_nodes()
+    }
+
     /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or
     /// invalidated by an in-place mutation after the last full `build()`).
     #[inline]
@@ -142,6 +148,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.core().spatial_nodes()
+    }
+
+    /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.core().has_non_identity_spatial_nodes()
     }
 
     /// Ordered contiguous content-local draw chunks (`&[]` when disabled, inactive, ineligible, or

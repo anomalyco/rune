@@ -70,6 +70,7 @@ pub(crate) struct SpatialUploadState {
     active_len: usize,
     all_meta_or: u32,
     any_opaque_unsafe: bool,
+    any_non_identity: bool,
     pub(crate) bytes_uploaded: u64,
 }
 
@@ -83,6 +84,7 @@ impl SpatialUploadState {
             active_len: 1,
             all_meta_or: 0,
             any_opaque_unsafe: false,
+            any_non_identity: false,
             bytes_uploaded: 0,
         }
     }
@@ -92,6 +94,7 @@ impl SpatialUploadState {
         let span = new_len.max(self.active_len);
         let mut all_meta_or = 0u32;
         let mut any_opaque_unsafe = false;
+        let mut any_non_identity = false;
         let mut changed = false;
         for i in 1..span {
             let next = if i < new_len {
@@ -107,6 +110,7 @@ impl SpatialUploadState {
             let word = i >> 6;
             let bit = 1u64 << (i & 63);
             if i < new_len {
+                any_non_identity |= !next.is_identity();
                 let m = next.effective_meta();
                 self.meta[i] = m;
                 all_meta_or |= m;
@@ -124,6 +128,7 @@ impl SpatialUploadState {
         self.active_len = new_len;
         self.all_meta_or = all_meta_or;
         self.any_opaque_unsafe = any_opaque_unsafe;
+        self.any_non_identity = any_non_identity;
         changed
     }
 
@@ -194,6 +199,13 @@ impl Uploads {
     #[inline]
     pub(crate) fn has_active_spatial_nodes(&self) -> bool {
         self.spatial.as_deref().is_some_and(|sp| sp.active_len > 1)
+    }
+
+    /// Returns `true` when at least one active spatial node slot (`1..`) differs from
+    /// [`SpatialNode::IDENTITY`].
+    #[inline]
+    pub(crate) fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.spatial.as_deref().is_some_and(|sp| sp.active_len > 1 && sp.any_non_identity)
     }
 
     /// Returns the active prefix of the CPU [`SpatialNode`] shadow table (`nodes[0]` is always
@@ -356,6 +368,14 @@ impl Renderer {
     #[doc(hidden)]
     pub fn has_active_spatial_nodes(&self) -> bool {
         self.uploads.has_active_spatial_nodes()
+    }
+
+    /// Returns `true` when at least one active spatial node slot (`1..`) differs from
+    /// [`SpatialNode::IDENTITY`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.uploads.has_non_identity_spatial_nodes()
     }
 
     /// Updates the per-frame `@group(0) @binding(7)` [`SpatialNode`] table (`256 × 48 B`).
@@ -609,5 +629,33 @@ mod tests {
 
         uploads.spatial.as_deref_mut().expect("spatial").update(&[]);
         assert_eq!(uploads.active_spatial_nodes(), &[SpatialNode::IDENTITY]);
+    }
+
+    #[test]
+    fn has_non_identity_tracks_identity_updates_and_oversized_clear() {
+        let mut uploads = Uploads::default();
+        assert!(!uploads.has_non_identity_spatial_nodes());
+
+        let mut sp = SpatialUploadState::new();
+        let mut all_id = vec![SpatialNode::IDENTITY; 26];
+        all_id[0] = SpatialNode { offset: [99.0, 0.0], ..SpatialNode::IDENTITY };
+        assert!(!sp.update(&all_id));
+        uploads.spatial = Some(Box::new(sp));
+        assert!(uploads.has_active_spatial_nodes());
+        assert!(!uploads.has_non_identity_spatial_nodes());
+
+        let moved = SpatialNode { offset: [4.0, 0.0], ..SpatialNode::IDENTITY };
+        let mut oversized = vec![SpatialNode::IDENTITY; MAX_SPATIAL_NODES + 44];
+        oversized[MAX_SPATIAL_NODES - 1] = moved;
+        assert!(uploads.spatial.as_deref_mut().expect("spatial").update(&oversized));
+        assert!(uploads.has_non_identity_spatial_nodes());
+
+        // Clearing with `&[]` resets every previously non-identity slot back to IDENTITY.
+        let sp_mut = uploads.spatial.as_deref_mut().expect("spatial");
+        assert!(sp_mut.update(&[]));
+        assert_eq!(sp_mut.nodes[MAX_SPATIAL_NODES - 1], SpatialNode::IDENTITY);
+        assert_eq!(collect(sp_mut), vec![(MAX_SPATIAL_NODES - 1)..MAX_SPATIAL_NODES]);
+        assert!(!uploads.has_active_spatial_nodes());
+        assert!(!uploads.has_non_identity_spatial_nodes());
     }
 }
