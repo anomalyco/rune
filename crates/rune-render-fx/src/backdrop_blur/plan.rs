@@ -212,6 +212,18 @@ pub(super) struct PrecomputedTile {
 }
 
 impl PrecomputedTile {
+    /// Precomputes a batch leader (`idx == 0`), always placed at `(0, 0)` without left/top padding.
+    #[inline]
+    pub(super) fn from_leader(plan: &Plan) -> Self {
+        let (unpad_origin, [unpad_w, unpad_h]) = padded_tile(plan, false, false);
+        Self {
+            unpad_origin,
+            pad_origin: unpad_origin,
+            w: [unpad_w, unpad_w],
+            h: [unpad_h, unpad_h],
+        }
+    }
+
     #[inline]
     pub(super) fn from_plan(plan: &Plan) -> Self {
         let (unpad_origin, [unpad_w, unpad_h]) = padded_tile(plan, false, false);
@@ -366,7 +378,7 @@ pub fn pack_batch(
     if max_dim < STEP { return None; }
     let mut tiles: SmallVec<PrecomputedTile, MAX_BATCH_MEMBERS> =
         SmallVec::with_capacity(plans.len());
-    let first_tile = PrecomputedTile::from_plan(&first);
+    let first_tile = PrecomputedTile::from_leader(&first);
     tiles.push(first_tile);
     let mut stats = BatchStats::from_first(first_tile);
     for plan in rest {

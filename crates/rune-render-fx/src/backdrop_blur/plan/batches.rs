@@ -382,7 +382,7 @@ pub fn plan_batches(
             };
             let (computed_tile, next_pack) = if independent && max_dim >= STEP {
                 let cur_stats = stats.unwrap_or_else(|| {
-                    let first_tile = PrecomputedTile::from_plan(&first_plan);
+                    let first_tile = PrecomputedTile::from_leader(&first_plan);
                     cand_tiles[0] = first_tile;
                     BatchStats::from_first(first_tile)
                 });

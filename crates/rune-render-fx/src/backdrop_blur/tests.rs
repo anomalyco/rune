@@ -899,3 +899,49 @@ fn precomputed_tile_packing_and_running_gap_union_match_reference() {
         &[&[0], &[1], &[2], &[3], &[4], &[5, 6], &[7, 8, 9, 10], &[11, 12]];
     assert_eq!(groups.as_slice(), expected);
 }
+
+#[test]
+fn leader_tile_skips_padded_overflow_and_returns_none() {
+    // At `levels = 6` (`align = 128`), unpadded span rounds to `4_294_967_040` (fits `u32`), while
+    // left/top padding pushes `(span / 2.0).ceil() as u32` to `u32::MAX` (`next_multiple_of(64)`
+    // overflow). Batch leaders (`idx == 0`) are never padded and must reject cleanly instead.
+    let leader_x = Plan {
+        levels: 6,
+        share: 0.0,
+        region: [384.0, 0.0, 8_589_934_592.0, 128.0],
+        origin: [384.0, 0.0],
+        size: [STEP, STEP],
+    };
+    let leader_y = Plan {
+        levels: 6,
+        share: 0.0,
+        region: [0.0, 384.0, 128.0, 8_589_934_592.0],
+        origin: [0.0, 384.0],
+        size: [STEP, STEP],
+    };
+    let ordinary = Plan {
+        levels: 1,
+        share: 0.0,
+        region: [0.0, 0.0, 32.0, 32.0],
+        origin: [0.0, 0.0],
+        size: [STEP, STEP],
+    };
+    assert!(pack_batch(&[leader_x, ordinary], [STEP; 2], 4096, 4096 * 4096).is_none());
+    assert!(pack_batch(&[leader_y, ordinary], [STEP; 2], 4096, 4096 * 4096).is_none());
+
+    // Initial leader and post-barrier fresh leader both use `from_leader` in `plan_batches`.
+    let insts =
+        [empty_inst(), empty_inst(), effect_inst([0.0, 0.0, 4.0, 4.0]), empty_inst(), empty_inst()];
+    let inputs = [
+        PreparedInput { at: 0, target: None, batchable: true, plan: leader_x },
+        PreparedInput { at: 1, target: None, batchable: true, plan: ordinary },
+        PreparedInput { at: 3, target: None, batchable: true, plan: leader_y },
+        PreparedInput { at: 4, target: None, batchable: true, plan: ordinary },
+    ];
+    let got = plan_batches(&inputs, &insts, &[], true, 4096, 4096 * 4096, |_| None);
+    let want = ref_plan_batches(&inputs, &insts, &[], 4096, 4096 * 4096, |_| None);
+    assert_groups_bit_eq(&got, &want);
+    let members: Vec<&[usize]> = got.iter().map(|g| g.members.as_slice()).collect();
+    let expected: &[&[usize]] = &[&[0], &[1], &[2], &[3]];
+    assert_eq!(members.as_slice(), expected);
+}
