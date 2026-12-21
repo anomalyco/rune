@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Align, Color, Cursor, El, el, icon, row, text};
+use rune::{Align, BoolHandler, Color, Cursor, El, el, icon, row, text};
 
 use super::fit::FitTarget;
 use super::resize::KEYBOARD_RESIZE_STEP;
@@ -17,6 +17,13 @@ use crate::{FocusRingMetrics, Kit};
 
 pub(super) type HeaderCellFn<S> = Rc<dyn Fn(&S, &str, &Kit) -> Option<El>>;
 pub(super) type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
+
+/// Pre-built focus-within handlers shared across mounted rows while column windowing is active.
+#[derive(Default)]
+pub(super) struct RowFocus {
+    pub(super) items: Vec<Option<BoolHandler>>,
+    pub(super) spanned: Option<BoolHandler>,
+}
 
 /// Resolved vertical sizing applied to a single mounted body row.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,7 +57,7 @@ pub(super) fn resolve_row_height(
 /// Builds a lazy per-column custom header resolver giving `header_el` precedence over
 /// `header_cell`, invoked only for mounted columns.
 pub(super) fn resolve_header_fn<'a, S>(
-    header_els: &'a mut HashMap<String, El, BuildHasherDefault<rune_motion::Fx>>,
+    header_els: &'a mut HashMap<String, El>,
     header_cell: Option<&'a HeaderCellFn<S>>,
     s: &'a S,
     k: &'a Kit,
@@ -60,17 +67,17 @@ pub(super) fn resolve_header_fn<'a, S>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_row_el(
-    st: &TableState,
+    st: Option<&TableState>,
     id: &str,
     i: usize,
     row_height: RowHeight,
     spec: &RowSpec,
     cell: &dyn Fn(&str) -> Cell,
-    bind_focus: &dyn Fn(El, &str, bool) -> El,
+    focus: &RowFocus,
     row_tree: Option<RowTreeBind<'_>>,
 ) -> El {
     let style = &spec.style;
-    let selected = spec.interactive_grid && st.is_selected(id);
+    let selected = spec.interactive_grid && st.is_some_and(|s| s.is_selected(id));
     let mut r = rune_headless::table::aria_row(
         row().key(id),
         spec.interactive_grid.then_some(selected),
@@ -104,7 +111,7 @@ pub(super) fn build_row_el(
         }
         Color { a: 1.0, ..spec.bg }
     };
-    if spec.interactive_grid && spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
+    if spec.interactive_grid && spec.cursor_outline && st.is_some_and(|s| s.multi && s.cursor.as_deref() == Some(id)) {
         r = r.outline(1.0, -1.0, spec.focus);
     }
     if let (Some(rt), Some(tv)) = (&row_tree, &spec.tree)
@@ -115,19 +122,20 @@ pub(super) fn build_row_el(
                 .key(c.id.as_str())
                 .column_span(spec.cols.len())
                 .column_index(1);
-            if spec.plan.windowing_active {
-                el = bind_focus(el, &c.id, true);
+            if let Some(h) = focus.spanned.as_ref() {
+                el = el.on_focus_within_change_handler(h.clone());
             }
             r = r.child(el);
         }
         return r;
     }
-    for item in &spec.plan.items {
+    r.reserve_children_pooled(spec.plan.items.len());
+    for (item_idx, item) in spec.plan.items.iter().enumerate() {
         match *item {
             ColumnItem::Spacer { spacer_index, width } => {
-                r = r.child(window::spacer_el(spacer_index, width));
+                r.push_child(window::spacer_el(spacer_index, width));
             }
-            ColumnItem::Col { index: j, frozen, in_base_window } => {
+            ColumnItem::Col { index: j, frozen, .. } => {
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
@@ -136,10 +144,10 @@ pub(super) fn build_row_el(
                 if let Some(pin) = frozen {
                     el = window::apply_frozen(el, pin, frozen_fill, style.rule);
                 }
-                if spec.plan.windowing_active {
-                    el = bind_focus(el, &c.id, in_base_window);
+                if let Some(h) = focus.items.get(item_idx).and_then(Option::as_ref) {
+                    el = el.on_focus_within_change_handler(h.clone());
                 }
-                r = r.child(el);
+                r.push_child(el);
             }
         }
     }
@@ -317,8 +325,10 @@ pub(super) fn header_row(
     if plan.frozen_active {
         rule = rule.paint_order(1);
     }
+    let mut header_base = row().key("header");
+    header_base.reserve_children_pooled(1 + plan.items.len());
     let mut h = bind.bind_header_row_layout(
-        rune_headless::table::aria_row(row().key("header"), None, Some(1), None)
+        rune_headless::table::aria_row(header_base, None, Some(1), None)
             .w_full()
             .h(style.header_height)
             .child(rule),
@@ -381,7 +391,7 @@ pub(super) fn header_row(
             );
         }
         cell = bind.bind_header_secondary_press(cell, Rc::clone(columns), j);
-        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), layout.declared_id, held);
+        cell = bind.bind_header_reorder(cell, &c.id, Rc::clone(&layout.declared), layout.declared_id, held);
         if let Some((_, dx)) = dragged.filter(|&(from, _)| from == j) {
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);

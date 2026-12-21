@@ -655,7 +655,14 @@ fn measure_column_with_range(
 fn measure_column_fit_inner(core: &TableCore, k: &Kit, column: &str, ops: &dyn TableFitOps) -> Option<ColumnFit> {
     let resolved = ops.get();
     let missing = ops.has_get() && resolved.is_none();
-    let state = resolved.unwrap_or(&core.fallback_state);
+    let fallback;
+    let state = match resolved {
+        Some(st) => st,
+        None => {
+            fallback = TableState::new();
+            &fallback
+        }
+    };
     let declared = core.columns();
     let visible = state.visible_columns(declared);
     let vis_pos = visible.iter().position(|c| c.id == column);

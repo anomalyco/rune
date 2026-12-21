@@ -1,10 +1,10 @@
 //! Column order in [`TableState`], and dragging a header to move its column.
 
-use std::hash::BuildHasherDefault;
+use std::collections::{HashMap, HashSet};
 
 use rune::{Drag, Phase};
+use rune_core::SmallVec;
 
-use super::state::{FxHashMap, FxHashSet};
 use super::{TableColumn, TableState};
 use crate::grip::Grip;
 
@@ -69,14 +69,21 @@ impl TableState {
     /// assert_eq!(ids, ["size", "name"]);
     /// ```
     pub fn visible_columns(&self, columns: &[TableColumn]) -> Vec<TableColumn> {
-        let mut visible: Vec<TableColumn> = self
-            .ordered_indices(columns)
-            .into_iter()
-            .filter_map(|i| {
-                let c = &columns[i];
-                (!self.is_column_hidden(&c.id)).then(|| c.clone())
-            })
-            .collect();
+        let mut visible: Vec<TableColumn> = if self.order.is_empty() {
+            if self.hidden.is_empty() {
+                columns.to_vec()
+            } else {
+                columns.iter().filter(|c| !self.is_column_hidden(&c.id)).cloned().collect()
+            }
+        } else {
+            self.ordered_indices(columns)
+                .into_iter()
+                .filter_map(|i| {
+                    let c = &columns[i];
+                    (!self.is_column_hidden(&c.id)).then(|| c.clone())
+                })
+                .collect()
+        };
         super::state::normalize_visible_flex_weights(&mut visible, &self.widths, self.header_width);
         visible
     }
@@ -93,6 +100,9 @@ impl TableState {
     /// assert_eq!(state.column_order(), ["b", "c", "a"]);
     /// ```
     pub fn move_column(&mut self, columns: &[TableColumn], from: usize, to: usize) {
+        if from == to || columns.is_empty() {
+            return;
+        }
         let indices = self.ordered_indices(columns);
         let mut all = Vec::with_capacity(indices.len());
         let mut visible = Vec::with_capacity(indices.len());
@@ -121,7 +131,10 @@ impl TableState {
 
     /// Indices of every declared column, hidden ones included, in the current order.
     fn ordered_indices(&self, columns: &[TableColumn]) -> Vec<usize> {
-        let declared: Vec<&str> = columns.iter().map(|c| c.id.as_str()).collect();
+        if self.order.is_empty() || columns.is_empty() {
+            return (0..columns.len()).collect();
+        }
+        let declared: SmallVec<&str, 32> = columns.iter().map(|c| c.id.as_str()).collect();
         rune_headless::table::ordered_column_indices(&declared, &self.order)
     }
 
@@ -385,7 +398,7 @@ fn visible_index_in<T>(
     declared: &[T],
     id_of: impl Fn(&T) -> &str,
     order: &[String],
-    hidden: &FxHashSet<String>,
+    hidden: &HashSet<String>,
     target_id: &str,
 ) -> Option<usize> {
     if hidden.contains(target_id) {
@@ -404,31 +417,40 @@ fn visible_index_in<T>(
         }
         return None;
     }
+    let len = declared.len();
     let target_pos = declared.iter().position(|col| id_of(col) == target_id)?;
-    let mut first_pos: FxHashMap<&str, usize> =
-        FxHashMap::with_capacity_and_hasher(declared.len(), BuildHasherDefault::default());
-    for (idx, col) in declared.iter().enumerate() {
-        first_pos.entry(id_of(col)).or_insert(idx);
-    }
-    let mut used = vec![false; declared.len()];
+    let mut used = SeenCols::new(len);
     let mut visible = 0;
-    for id in order {
-        let Some(&idx) = first_pos.get(id.as_str()) else {
-            continue;
-        };
-        if used[idx] {
-            continue;
+    if len > 8 && order.len() > 4 {
+        let mut first_pos: HashMap<&str, usize> = HashMap::with_capacity(len);
+        for (idx, col) in declared.iter().enumerate() {
+            first_pos.entry(id_of(col)).or_insert(idx);
         }
-        used[idx] = true;
-        if idx == target_pos {
-            return Some(visible);
+        for id in order {
+            if let Some(&idx) = first_pos.get(id.as_str()) && used.insert(idx) {
+                if idx == target_pos {
+                    return Some(visible);
+                }
+                if !hidden.contains(id.as_str()) {
+                    visible += 1;
+                }
+            }
         }
-        if !hidden.contains(id.as_str()) {
-            visible += 1;
+    } else {
+        for id in order {
+            let id = id.as_str();
+            if let Some(idx) = declared.iter().position(|col| id_of(col) == id) && used.insert(idx) {
+                if idx == target_pos {
+                    return Some(visible);
+                }
+                if !hidden.contains(id) {
+                    visible += 1;
+                }
+            }
         }
     }
     for (idx, col) in declared.iter().enumerate() {
-        if used[idx] {
+        if used.contains(idx) {
             continue;
         }
         if idx == target_pos {
@@ -439,6 +461,42 @@ fn visible_index_in<T>(
         }
     }
     None
+}
+
+enum SeenCols {
+    Inline([u64; 2]),
+    Heap(Vec<bool>),
+}
+
+impl SeenCols {
+    fn new(len: usize) -> Self {
+        if len <= 128 { Self::Inline([0; 2]) } else { Self::Heap(vec![false; len]) }
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (bits[idx >> 6] & (1_u64 << (idx & 63))) != 0,
+            Self::Heap(seen) => seen[idx],
+        }
+    }
+
+    fn insert(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => {
+                let mask = 1_u64 << (idx & 63);
+                let word = &mut bits[idx >> 6];
+                let fresh = (*word & mask) == 0;
+                *word |= mask;
+                fresh
+            }
+            Self::Heap(seen) => {
+                let slot = &mut seen[idx];
+                let fresh = !*slot;
+                *slot = true;
+                fresh
+            }
+        }
+    }
 }
 
 /// Where the column at `from` lands when its header is dropped `dx` points from where it was
