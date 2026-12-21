@@ -161,10 +161,6 @@ fn build_rgb_a_lut(lut: &LutAToB) -> Box<[[f32; 256]; 3]> {
     a_lut
 }
 
-fn build_u8_trc_lut(curve: &ToneCurve) -> [f32; 256] {
-    std::array::from_fn(|i| curve.eval(i as f64 / 255.0) as f32)
-}
-
 /// Returns `true` when `curve` is a `Lut` or `Parametric` curve that is provably finite and
 /// monotonically non-decreasing on `[0.0, 1.0]`.
 fn is_monotonic_ascending(curve: &ToneCurve) -> bool {
@@ -322,25 +318,46 @@ fn map_lut_rgb(lut: &LutAToB, a_lut: &[[f32; 256]; 3], pcs: Pcs, m: Mat3f, rgb: 
     ]
 }
 
+/// Precomputed 8-bit TRC tables (`3 KiB`) and matrix-scaled column LUTs (`3 × 256 × 3 × 4 = 9 KiB`),
+/// boxed so [`CompiledTransform`] stays compact on the stack.
+pub(crate) struct MatrixShaperLuts {
+    /// Unscaled source TRC values retained for [`CompiledTransform::apply_rgb_retargeted`].
+    trc: [[f32; 256]; 3],
+    /// `cols[ch][v][row] = matrix[row][ch] * trc[ch][v]`.
+    cols: [[[f32; 3]; 256]; 3],
+}
+
+fn build_matrix_shaper_luts(trcs: &[ToneCurve; 3], m: Mat3f) -> Box<MatrixShaperLuts> {
+    let mut luts = Box::new(MatrixShaperLuts {
+        trc: [[0.0; 256]; 3],
+        cols: [[[0.0; 3]; 256]; 3],
+    });
+    for (ch, curve) in trcs.iter().enumerate() {
+        for i in 0..256 {
+            let v = curve.eval(i as f64 / 255.0) as f32;
+            luts.trc[ch][i] = v;
+            luts.cols[ch][i] = [m[0][ch] * v, m[1][ch] * v, m[2][ch] * v];
+        }
+    }
+    luts
+}
+
 #[inline]
-fn apply_matrix_shaper_rgb(lut_r: &[f32; 256], lut_g: &[f32; 256], lut_b: &[f32; 256], m: Mat3f, rgb: &mut [u8]) {
+fn apply_matrix_shaper_rgb(trc: &[[f32; 256]; 3], m: Mat3f, rgb: &mut [u8]) {
+    let [lut_r, lut_g, lut_b] = trc;
+    let srgb = crate::mips::srgb_table();
     for px in rgb.as_chunks_mut::<3>().0 {
         let (lr, lg, lb) = (lut_r[px[0] as usize], lut_g[px[1] as usize], lut_b[px[2] as usize]);
-        px[0] = crate::mips::srgb_encode_linear(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb);
-        px[1] = crate::mips::srgb_encode_linear(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb);
-        px[2] = crate::mips::srgb_encode_linear(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb);
+        px[0] = srgb.encode_linear_clamped(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb);
+        px[1] = srgb.encode_linear_clamped(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb);
+        px[2] = srgb.encode_linear_clamped(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb);
     }
 }
 
 /// Compiled RGB or Gray 8-bit transform into an sRGB-transfer destination (`TargetSpace::Srgb` or
 /// `TargetSpace::DisplayP3`).
 pub(crate) enum CompiledTransform {
-    MatrixShaper {
-        lut_r: [f32; 256],
-        lut_g: [f32; 256],
-        lut_b: [f32; 256],
-        matrix: Mat3f,
-    },
+    MatrixShaper(Box<MatrixShaperLuts>),
     LutPipeline {
         lut: LutAToB,
         a_lut: Box<[[f32; 256]; 3]>,
@@ -376,14 +393,9 @@ impl CompiledTransform {
                 xyz_to_dst: mat3_to_f32(xyz_to_dst),
             });
         }
-        if let Some((src_to_xyz, [r_trc, g_trc, b_trc])) = profile_rgb_matrix_trc(profile) {
-            let fused = mat3_mul(xyz_to_dst, src_to_xyz);
-            return Some(Self::MatrixShaper {
-                lut_r: build_u8_trc_lut(&r_trc),
-                lut_g: build_u8_trc_lut(&g_trc),
-                lut_b: build_u8_trc_lut(&b_trc),
-                matrix: mat3_to_f32(fused),
-            });
+        if let Some((src_to_xyz, trcs)) = profile_rgb_matrix_trc(profile) {
+            let fused = mat3_to_f32(mat3_mul(xyz_to_dst, src_to_xyz));
+            return Some(Self::MatrixShaper(build_matrix_shaper_luts(&trcs, fused)));
         }
         if let Some(a2b0) = profile.a2b0.as_ref() {
             return Some(Self::LutPipeline {
@@ -400,15 +412,16 @@ impl CompiledTransform {
     pub(crate) fn apply_rgba_in_place(&self, rgba: &mut [u8]) {
         let valid_len = rgba.len() - (rgba.len() % 4);
         match self {
-            Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
-                let m = *matrix;
+            Self::MatrixShaper(luts) => {
+                let [cr, cg, cb] = &luts.cols;
+                let srgb = crate::mips::srgb_table();
                 for px in rgba[..valid_len].as_chunks_mut::<4>().0 {
-                    let lr = lut_r[px[0] as usize];
-                    let lg = lut_g[px[1] as usize];
-                    let lb = lut_b[px[2] as usize];
-                    px[0] = crate::mips::srgb_encode_linear(m[0][0] * lr + m[0][1] * lg + m[0][2] * lb);
-                    px[1] = crate::mips::srgb_encode_linear(m[1][0] * lr + m[1][1] * lg + m[1][2] * lb);
-                    px[2] = crate::mips::srgb_encode_linear(m[2][0] * lr + m[2][1] * lg + m[2][2] * lb);
+                    let r = cr[px[0] as usize];
+                    let g = cg[px[1] as usize];
+                    let b = cb[px[2] as usize];
+                    px[0] = srgb.encode_linear_clamped(r[0] + g[0] + b[0]);
+                    px[1] = srgb.encode_linear_clamped(r[1] + g[1] + b[1]);
+                    px[2] = srgb.encode_linear_clamped(r[2] + g[2] + b[2]);
                 }
             }
             Self::Gray(GrayTransform::Shaper { lut }) => {
@@ -443,8 +456,19 @@ impl CompiledTransform {
     /// Transforms packed RGB8 pixels in place.
     pub(crate) fn apply_rgb_in_place(&self, rgb: &mut [u8]) {
         match self {
-            Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
-                apply_matrix_shaper_rgb(lut_r, lut_g, lut_b, *matrix, rgb);
+            Self::MatrixShaper(luts) => {
+                let [cr, cg, cb] = &luts.cols;
+                let srgb = crate::mips::srgb_table();
+                for px in rgb.as_chunks_mut::<3>().0 {
+                    let r = cr[px[0] as usize];
+                    let g = cg[px[1] as usize];
+                    let b = cb[px[2] as usize];
+                    *px = [
+                        srgb.encode_linear_clamped(r[0] + g[0] + b[0]),
+                        srgb.encode_linear_clamped(r[1] + g[1] + b[1]),
+                        srgb.encode_linear_clamped(r[2] + g[2] + b[2]),
+                    ];
+                }
             }
             Self::Gray(GrayTransform::Shaper { lut }) => {
                 for px in rgb.as_chunks_mut::<3>().0 {
@@ -474,12 +498,12 @@ impl CompiledTransform {
         }
         let xyz_to_dst = target.xyz_d50_to_linear();
         match self {
-            Self::MatrixShaper { lut_r, lut_g, lut_b, .. } => {
+            Self::MatrixShaper(luts) => {
                 let Some(src_to_xyz) = profile_rgb_to_xyz_d50(profile) else {
                     return false;
                 };
                 let m = mat3_to_f32(mat3_mul(xyz_to_dst, src_to_xyz));
-                apply_matrix_shaper_rgb(lut_r, lut_g, lut_b, m, rgb);
+                apply_matrix_shaper_rgb(&luts.trc, m, rgb);
                 true
             }
             Self::LutPipeline { lut, a_lut, pcs, .. } => {
