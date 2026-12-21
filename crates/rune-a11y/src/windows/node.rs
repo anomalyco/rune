@@ -499,11 +499,14 @@ unsafe extern "system" fn simple_provider_options(
     ret_val: *mut ProviderOptions,
 ) -> HResult {
     // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure;
-    // both `PlatformNodeCom` and `PlatformRangeCom` implement `AgileComServer` (FTM) over sync state.
+    // both `PlatformNodeCom` and `PlatformRangeCom` are `Send + Sync` (FTM-agile). Omit
+    // `ProviderOptions_UseComThreading` so UIA dispatches server calls on its own RPC/MTA thread
+    // instead of marshaling `WM_GETOBJECT` providers onto the UI STA thread and failing
+    // `RangeFromChild` with `E_FAIL` when mixed with MTA `UiaRaiseAutomationEvent` elements.
     unsafe {
         com_out_ptr(this, ret_val, 0, || {
             (*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();
-            Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+            Ok(ProviderOptions_ServerSideProvider)
         })
     }
 }

@@ -585,7 +585,7 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
     unsafe {
         assert_eq!(
             test_client::provider_options(&root_simple).unwrap(),
-            ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading,
+            ProviderOptions_ServerSideProvider,
         );
         let _ = test_client::get_property_value(&root_simple, UIA_NamePropertyId).unwrap();
         drop(test_client::get_pattern_provider(&root_simple, UIA_WindowPatternId));
