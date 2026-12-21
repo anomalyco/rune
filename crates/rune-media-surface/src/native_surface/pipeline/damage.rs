@@ -6,7 +6,7 @@ use super::super::{
     SurfacePlace,
 };
 use super::byte_ring::clamp_dirty_rect;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceGeomStamp {
@@ -219,9 +219,11 @@ fn map_subrect_to_screen(
 pub(super) struct SurfaceDamageTracker {
     committed: Vec<TrackedSurfaceDraw>,
     latest: Vec<TrackedSurfaceDraw>,
+    scratch: Vec<TrackedSurfaceDraw>,
     committed_mode: Option<(bool, u32, (u32, u32))>,
     latest_mode: Option<(bool, u32, (u32, u32))>,
     committed_flag: AtomicBool,
+    submit_epoch: AtomicU64,
     active_rects: Vec<[u32; 4]>,
     removed_rects: Vec<[u32; 4]>,
     active_bounds: Vec<[i32; 4]>,
@@ -233,6 +235,41 @@ impl SurfaceDamageTracker {
     #[inline]
     pub(super) fn mark_committed(&self) {
         self.committed_flag.store(true, Ordering::Relaxed);
+        self.submit_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn submit_epoch(&self) -> u64 {
+        self.submit_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn take_scratch(&mut self, cap: usize) -> Vec<TrackedSurfaceDraw> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        buf.reserve(cap);
+        buf
+    }
+
+    pub(super) fn trim_unused(&mut self) {
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        for buf in [&mut self.committed, &mut self.latest] {
+            if buf.is_empty() {
+                buf.shrink_to_fit();
+            }
+        }
+        for buf in [&mut self.active_rects, &mut self.removed_rects] {
+            if buf.is_empty() {
+                buf.shrink_to_fit();
+            }
+        }
+        if self.active_bounds.is_empty() {
+            self.active_bounds.shrink_to_fit();
+        }
+        if self.changed_befores.is_empty() {
+            self.changed_befores.shrink_to_fit();
+        }
     }
 
     #[inline]
@@ -276,13 +313,16 @@ impl SurfaceDamageTracker {
         edr_headroom: f32,
         viewport: (u32, u32),
     ) -> bool {
+        let mut retired = std::mem::replace(&mut self.latest, next_draws);
         if std::mem::replace(self.committed_flag.get_mut(), false) {
-            self.committed.clear();
-            self.committed.extend(self.latest.iter().cloned());
             self.committed_mode = self.latest_mode;
+            retired = std::mem::replace(&mut self.committed, retired);
+        }
+        retired.clear();
+        if retired.capacity() > self.scratch.capacity() {
+            self.scratch = retired;
         }
         let mode = (srgb_blend, edr_headroom.to_bits(), viewport);
-        self.latest = next_draws;
         self.latest_mode = Some(mode);
         self.recompute()
     }
@@ -428,5 +468,411 @@ impl SurfaceDamageTracker {
         self.changed_befores.dedup();
 
         !mode_changed && !scope_forces_whole && self.changed_befores.is_empty()
+    }
+}
+
+const NO_SLOT: usize = usize::MAX;
+
+/// Lazy, reusable `O(N)` index mapping unmatched `Prepared` slots by `surface.key()` and
+/// imported-payload address across in-place swaps and tail-parked inserts during `prepare`.
+#[derive(Default)]
+pub(super) struct DrawSlotIndex {
+    base: usize,
+    old_pos: Vec<usize>,
+    cur_id: Vec<usize>,
+    key_head: rune_core::FxHashMap<usize, usize>,
+    ptr_head: rune_core::FxHashMap<usize, usize>,
+    key_next: Vec<usize>,
+    ptr_next: Vec<usize>,
+}
+
+impl DrawSlotIndex {
+    /// Returns the relative offset in `slots[start..]` to reuse, checking `slots[start]` first,
+    /// then exact `target.0` (surface key) before falling back to `target.1` (imported payload
+    /// address). Stays allocation-free linear when the remaining tail is `<= 16` or unshifted.
+    #[inline]
+    pub(super) fn match_slot<T>(
+        &mut self,
+        built: &mut bool,
+        slots: &[T],
+        start: usize,
+        target: (usize, usize),
+        mut meta: impl FnMut(&T) -> (usize, usize),
+    ) -> Option<usize> {
+        let tail = slots.get(start..)?;
+        if meta(tail.first()?).0 == target.0 {
+            return Some(0);
+        }
+        if *built {
+            return self.take_match(start, target.0, target.1);
+        }
+        if tail.len() > super::LIVE_KEY_SET_THRESHOLD {
+            self.build(slots, start, meta);
+            *built = true;
+            return self.take_match(start, target.0, target.1);
+        }
+        if let Some(rel) = tail.iter().position(|p| meta(p).0 == target.0) {
+            return Some(rel);
+        }
+        tail.iter().position(|p| meta(p).1 == target.1)
+    }
+
+    fn build<T>(&mut self, slots: &[T], base: usize, mut meta: impl FnMut(&T) -> (usize, usize)) {
+        let n = slots.len().saturating_sub(base);
+        self.base = base;
+        self.old_pos.clear();
+        self.old_pos.extend(base..base + n);
+        self.cur_id.clear();
+        self.cur_id.extend(0..n);
+        self.key_next.clear();
+        self.key_next.resize(n, NO_SLOT);
+        self.ptr_next.clear();
+        self.ptr_next.resize(n, NO_SLOT);
+        self.key_head.clear();
+        self.key_head.reserve(n);
+        self.ptr_head.clear();
+        self.ptr_head.reserve(n);
+        for id in (0..n).rev() {
+            let (key, ptr) = meta(&slots[base + id]);
+            if let Some(prev) = self.key_head.insert(key, id) {
+                self.key_next[id] = prev;
+            }
+            if let Some(prev) = self.ptr_head.insert(ptr, id) {
+                self.ptr_next[id] = prev;
+            }
+        }
+    }
+
+    #[inline]
+    fn take_match(&mut self, start: usize, key: usize, ptr: usize) -> Option<usize> {
+        pop_slot_head(&mut self.key_head, &self.key_next, &self.old_pos, key, start)
+            .or_else(|| pop_slot_head(&mut self.ptr_head, &self.ptr_next, &self.old_pos, ptr, start))
+    }
+
+    #[inline]
+    pub(super) fn on_swap(&mut self, a: usize, b: usize) {
+        let (ia, ib) = (a - self.base, b - self.base);
+        self.cur_id.swap(ia, ib);
+        let (id_a, id_b) = (self.cur_id[ia], self.cur_id[ib]);
+        if id_a != NO_SLOT {
+            self.old_pos[id_a] = a;
+        }
+        if id_b != NO_SLOT {
+            self.old_pos[id_b] = b;
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_insert(&mut self, index: usize, last: usize, keep_displaced: bool) {
+        if index < last && !keep_displaced {
+            self.cur_id[index - self.base] = NO_SLOT;
+            return;
+        }
+        self.cur_id.push(NO_SLOT);
+        if index < last {
+            self.on_swap(index, last);
+        }
+    }
+
+    pub(super) fn trim_unused(&mut self) {
+        self.key_head.clear();
+        self.key_head.shrink_to_fit();
+        self.ptr_head.clear();
+        self.ptr_head.shrink_to_fit();
+        for buf in [&mut self.old_pos, &mut self.cur_id, &mut self.key_next, &mut self.ptr_next] {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        self.base = 0;
+    }
+}
+
+#[inline]
+fn pop_slot_head(
+    heads: &mut rune_core::FxHashMap<usize, usize>,
+    next: &[usize],
+    old_pos: &[usize],
+    lookup: usize,
+    start: usize,
+) -> Option<usize> {
+    let std::collections::hash_map::Entry::Occupied(mut entry) = heads.entry(lookup) else {
+        return None;
+    };
+    let mut id = *entry.get();
+    while id != NO_SLOT {
+        let next_id = next[id];
+        let pos = old_pos[id];
+        if pos >= start {
+            if next_id == NO_SLOT {
+                entry.remove();
+            } else {
+                entry.insert(next_id);
+            }
+            return Some(pos - start);
+        }
+        id = next_id;
+    }
+    entry.remove();
+    None
+}
+
+#[inline]
+pub(super) fn insert_draw_slot<T>(slots: &mut Vec<T>, index: usize, value: T, keep_displaced: bool) {
+    let last = slots.len();
+    if index < last && !keep_displaced {
+        slots[index] = value;
+        return;
+    }
+    slots.push(value);
+    if index < last {
+        slots.swap(index, last);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ColorInfo, ImageFilter, Orient, SurfaceDamageTracker, SurfaceFit, SurfaceGeomStamp,
+        SurfacePlace, TrackedSurfaceDraw,
+    };
+
+    fn sample_draw(
+        key: usize,
+        draw_index: usize,
+        before_instance: u32,
+        revision: u64,
+        x: u32,
+    ) -> TrackedSurfaceDraw {
+        let rect = [x as f32, 0.0, 10.0, 10.0];
+        let clip = [0.0, 0.0, 1000.0, 100.0];
+        TrackedSurfaceDraw {
+            key,
+            draw_index,
+            before_instance,
+            enclosing_scope: 0,
+            in_plain_scope: true,
+            revision,
+            frame_id: revision,
+            geom: SurfaceGeomStamp {
+                place: SurfacePlace::CENTRED,
+                filter: ImageFilter::Linear,
+                fit: SurfaceFit::Fit,
+                rect: rect.map(f32::to_bits),
+                radii: [0.0f32; 4].map(f32::to_bits),
+                clip: clip.map(f32::to_bits),
+                fade: [0; 4],
+                opacity: 1.0f32.to_bits(),
+                upright_size: [10, 10],
+                crop_bits: [0.0f32, 0.0, 10.0, 10.0].map(f32::to_bits),
+                orient: Orient::UP,
+                mirrored: false,
+                format_tag: 0,
+                color: ColorInfo::default(),
+                hdr_peak_bits: u32::MAX,
+                punch: false,
+            },
+            rect,
+            clip,
+            image_rect: [0.0, 0.0, 10.0, 10.0],
+            coded_size: [10, 10],
+            biplanar: false,
+            is_full_crop: true,
+            exact: true,
+            screen_bounds: Some([x, 0, x + 10, 10]),
+            byte_delta: None,
+        }
+    }
+
+    fn fill_pair(buf: &mut Vec<TrackedSurfaceDraw>, rev_a: u64, rev_b: u64) {
+        buf.push(sample_draw(1, 0, 1, rev_a, 0));
+        buf.push(sample_draw(2, 1, 2, rev_b, 12));
+    }
+
+    #[test]
+    fn scratch_swap_preserves_uncommitted_baseline_and_recycles_buffers() {
+        let mut tracker = SurfaceDamageTracker::default();
+        let empty = tracker.take_scratch(0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let mut buf = tracker.take_scratch(2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[1, 2]);
+        tracker.mark_committed();
+
+        // Consecutive uncommitted prepares compare against the committed (1, 1) baseline.
+        let mut buf = tracker.take_scratch(2);
+        let first_uncommitted_addr = buf.as_ptr().addr();
+        fill_pair(&mut buf, 2, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[1]);
+        assert_eq!(tracker.active_rects(), &[[0, 0, 10, 10]]);
+
+        let mut buf = tracker.take_scratch(2);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= 2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(tracker.update(buf, false, 1.0, (1000, 100)));
+        assert!(tracker.changed_befores().is_empty());
+        assert!(tracker.active_rects().is_empty());
+        assert!(tracker.removed_rects().is_empty());
+
+        let mut buf = tracker.take_scratch(2);
+        assert_eq!(buf.as_ptr().addr(), first_uncommitted_addr);
+        fill_pair(&mut buf, 1, 2);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[2]);
+        assert_eq!(tracker.active_rects(), &[[12, 0, 22, 10]]);
+
+        // Committing rotates latest (1, 2) into committed and cycles the 3 backing allocations.
+        tracker.mark_committed();
+        let mut addrs = Vec::new();
+        for _ in 0..4 {
+            let mut buf = tracker.take_scratch(2);
+            addrs.push(buf.as_ptr().addr());
+            fill_pair(&mut buf, 1, 2);
+            assert!(tracker.update(buf, false, 1.0, (1000, 100)));
+            tracker.mark_committed();
+        }
+        assert_ne!(addrs[0], addrs[1]);
+        assert_ne!(addrs[1], addrs[2]);
+        assert_ne!(addrs[0], addrs[2]);
+        assert_eq!(addrs[3], addrs[0]);
+
+        // trim_unused releases scratch while preserving the committed (1, 2) baseline.
+        tracker.trim_unused();
+        assert_eq!(tracker.scratch.capacity(), 0);
+        let mut buf = tracker.take_scratch(2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[2]);
+
+        // Once both latest and committed are empty, trim_unused releases their backing buffers.
+        assert!(!tracker.update(Vec::new(), false, 1.0, (1000, 100)));
+        tracker.mark_committed();
+        assert!(tracker.update(Vec::new(), false, 1.0, (1000, 100)));
+        tracker.trim_unused();
+        assert_eq!(tracker.committed.capacity(), 0);
+        assert_eq!(tracker.latest.capacity(), 0);
+        assert_eq!(tracker.scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn draw_slot_index_handles_linear_priority_duplicates_and_linear_time_prepends() {
+        use super::{DrawSlotIndex, insert_draw_slot};
+
+        #[derive(Clone, Copy)]
+        struct Slot {
+            key: usize,
+            imp: usize,
+            id: usize,
+        }
+        let meta = |s: &Slot| (s.key, s.imp);
+        let mut index = DrawSlotIndex::default();
+
+        // Linear path (<= 16): shifted reuse, key-over-ptr priority, and duplicate separation.
+        let mut built = false;
+        let mut slots = [
+            Slot { key: 1, imp: 10, id: 1 },
+            Slot { key: 2, imp: 20, id: 2 },
+            Slot { key: 3, imp: 30, id: 3 },
+        ];
+        assert_eq!(index.match_slot(&mut built, &slots, 0, (2, 20), meta), Some(1));
+        slots.swap(0, 1);
+        assert_eq!(index.match_slot(&mut built, &slots, 1, (3, 30), meta), Some(1));
+        slots.swap(1, 2);
+        assert!(!built);
+        assert_eq!([slots[0].id, slots[1].id, slots[2].id], [2, 3, 1]);
+
+        let priority = [Slot { key: 99, imp: 7, id: 1 }, Slot { key: 10, imp: 8, id: 2 }];
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (10, 7), meta), Some(1));
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (42, 7), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (42, 99), meta), None);
+
+        let dups = [
+            Slot { key: 10, imp: 1, id: 100 },
+            Slot { key: 10, imp: 1, id: 101 },
+            Slot { key: 20, imp: 2, id: 200 },
+        ];
+        assert_eq!(index.match_slot(&mut built, &dups, 0, (10, 1), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &dups, 1, (10, 1), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &dups, 2, (10, 1), meta), None);
+        assert_eq!(index.match_slot(&mut built, &dups, 9, (10, 1), meta), None);
+
+        // Large steady frame (> 16): stays lazy without building the index.
+        let n = 64usize;
+        let steady: Vec<_> = (1..=n).map(|i| Slot { key: i, imp: i * 10, id: i }).collect();
+        let mut built = false;
+        let mut calls = 0usize;
+        for i in 0..n {
+            let rel = index.match_slot(&mut built, &steady, i, (i + 1, (i + 1) * 10), |s| {
+                calls += 1;
+                (s.key, s.imp)
+            });
+            assert_eq!(rel, Some(0));
+        }
+        assert!(!built);
+        assert_eq!(calls, n);
+
+        // Large prepend (> 16): builds once lazily and matches all 64 shifted slots in O(N).
+        let mut prepended = steady.clone();
+        let mut built = false;
+        let mut calls = 0usize;
+        let miss = index.match_slot(&mut built, &prepended, 0, (999, 9990), |s| {
+            calls += 1;
+            (s.key, s.imp)
+        });
+        assert_eq!(miss, None);
+        assert!(built);
+        let last = prepended.len();
+        insert_draw_slot(&mut prepended, 0, Slot { key: 999, imp: 9990, id: 999 }, true);
+        index.on_insert(0, last, true);
+        for i in 0..n {
+            let count = i + 1;
+            let rel = index
+                .match_slot(&mut built, &prepended, count, (i + 1, (i + 1) * 10), |s| {
+                    calls += 1;
+                    (s.key, s.imp)
+                })
+                .expect("surviving slot must match");
+            if rel > 0 {
+                prepended.swap(count, count + rel);
+                index.on_swap(count, count + rel);
+            }
+        }
+        assert!(calls <= n * 3, "expected O(N) lookups, got {calls}");
+        assert_eq!(prepended[0].id, 999);
+        assert!((1..=n).all(|i| prepended[i].id == i));
+
+        // Indexed path: key-over-ptr priority, duplicates, and overwrite of dead slot.
+        let mut mixed: Vec<_> = (0..20).map(|i| Slot { key: 100 + i, imp: 1000 + i, id: i }).collect();
+        mixed[1] = Slot { key: 500, imp: 77, id: 501 };
+        mixed[10] = Slot { key: 42, imp: 88, id: 420 };
+        mixed[15] = Slot { key: 42, imp: 88, id: 421 };
+        let mut built = false;
+        assert_eq!(index.match_slot(&mut built, &mixed, 0, (8888, 8888), meta), None);
+        assert!(built);
+        let last = mixed.len();
+        insert_draw_slot(&mut mixed, 0, Slot { key: 8888, imp: 8888, id: 8888 }, false);
+        index.on_insert(0, last, false);
+        assert_eq!(mixed.len(), 20);
+        let rel = index.match_slot(&mut built, &mixed, 1, (42, 77), meta).unwrap();
+        assert_eq!(mixed[1 + rel].id, 420);
+        mixed.swap(1, 1 + rel);
+        index.on_swap(1, 1 + rel);
+        let rel2 = index.match_slot(&mut built, &mixed, 2, (42, 77), meta).unwrap();
+        assert_eq!(mixed[2 + rel2].id, 421);
+        mixed.swap(2, 2 + rel2);
+        index.on_swap(2, 2 + rel2);
+        let rel_ptr = index.match_slot(&mut built, &mixed, 3, (9999, 77), meta).unwrap();
+        assert_eq!(mixed[3 + rel_ptr].id, 501);
+        mixed.swap(3, 3 + rel_ptr);
+        index.on_swap(3, 3 + rel_ptr);
+        assert_eq!(index.match_slot(&mut built, &mixed, 4, (500, 9999), meta), None);
+
+        index.trim_unused();
+        assert_eq!(index.key_head.capacity(), 0);
+        assert_eq!(index.old_pos.capacity(), 0);
     }
 }
