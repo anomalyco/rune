@@ -529,6 +529,10 @@ impl std::ops::Deref for RectList {
 #[derive(Default)]
 pub(super) struct RectScratch {
     runs: Vec<[u32; 4]>,
+    open_by_col: Vec<u32>,
+    areas: Vec<u64>,
+    best_b: Vec<u32>,
+    best_waste: Vec<u64>,
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
@@ -539,6 +543,10 @@ pub(super) struct RectScratch {
 impl RectScratch {
     pub(super) fn clear(&mut self) {
         self.runs.clear();
+        self.open_by_col.clear();
+        self.areas.clear();
+        self.best_b.clear();
+        self.best_waste.clear();
     }
 
     #[cfg_attr(
@@ -549,6 +557,10 @@ impl RectScratch {
         let peak = if self.peak_runs > MAX_RECTS { self.peak_runs } else { 0 };
         self.peak_runs = 0;
         super::shrink_hysteresis(&mut self.runs, peak);
+        super::shrink_hysteresis(&mut self.open_by_col, peak);
+        super::shrink_hysteresis(&mut self.areas, peak);
+        super::shrink_hysteresis(&mut self.best_b, peak);
+        super::shrink_hysteresis(&mut self.best_waste, peak);
     }
 
     #[cfg_attr(
@@ -558,11 +570,19 @@ impl RectScratch {
     pub(super) fn release_all(&mut self) {
         self.peak_runs = 0;
         super::clear_and_release(&mut self.runs);
+        super::clear_and_release(&mut self.open_by_col);
+        super::clear_and_release(&mut self.areas);
+        super::clear_and_release(&mut self.best_b);
+        super::clear_and_release(&mut self.best_waste);
     }
 
     #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         self.runs.capacity()
+            + self.open_by_col.capacity()
+            + self.areas.capacity()
+            + self.best_b.capacity()
+            + self.best_waste.capacity()
     }
 }
 
@@ -578,10 +598,7 @@ pub(super) fn rects_into(
     out: &mut RectList,
 ) {
     out.clear();
-    if dirty.is_empty() {
-        return;
-    }
-    let runs = &mut scratch.runs;
+    if dirty.is_empty() || cols == 0 { return; }
     let mut spilled = false;
     let mut k = 0;
     while k < dirty.len() {
@@ -592,8 +609,9 @@ pub(super) fn rects_into(
             t1 += 1;
         }
         k += 1;
+        let c0 = t0 % cols;
         let r = [
-            (t0 % cols) * TILE_W,
+            c0 * TILE_W,
             row * TILE_H,
             ((t1 % cols + 1) * TILE_W).min(size.0),
             ((row + 1) * TILE_H).min(size.1),
@@ -608,54 +626,228 @@ pub(super) fn rects_into(
                 out.items[len] = r;
                 out.len += 1;
             } else {
-                runs.clear();
-                runs.extend_from_slice(&out.items);
-                runs.push(r);
+                scratch.runs.clear();
+                scratch.runs.extend_from_slice(&out.items);
+                scratch.runs.push(r);
+                // Seed the latest run per start column; rows arrive in order so earlier runs at
+                // the same column already ended strictly above any subsequent row.
+                scratch.open_by_col.clear();
+                scratch.open_by_col.resize(cols as usize, u32::MAX);
+                for (idx, item) in scratch.runs.iter().enumerate() {
+                    scratch.open_by_col[(item[0] / TILE_W) as usize] = idx as u32;
+                }
                 spilled = true;
             }
-        } else if let Some(p) =
-            runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1])
-        {
-            p[3] = r[3];
-        } else {
-            runs.push(r);
+            continue;
         }
+        let col = c0 as usize;
+        let slot = scratch.open_by_col[col] as usize;
+        if slot < scratch.runs.len() {
+            let p = &mut scratch.runs[slot];
+            if p[0] == r[0] && p[2] == r[2] && p[3] == r[1] {
+                p[3] = r[3];
+                continue;
+            }
+        }
+        scratch.open_by_col[col] = scratch.runs.len() as u32;
+        scratch.runs.push(r);
     }
     if spilled {
-        let mut len = runs.len();
-        scratch.peak_runs = scratch.peak_runs.max(len);
-        merge_slice(runs, &mut len, MAX_RECTS);
-        runs.truncate(len);
-        out.items[..len].copy_from_slice(&runs[..len]);
+        scratch.peak_runs = scratch.peak_runs.max(scratch.runs.len());
+        merge_slice_indexed(scratch, MAX_RECTS);
+        let len = scratch.runs.len();
+        out.items[..len].copy_from_slice(&scratch.runs);
         out.len = len as u8;
     }
+}
+
+#[inline]
+fn rect_area(r: &[u32; 4]) -> u64 { u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]) }
+
+#[inline]
+fn rect_union(a: &[u32; 4], b: &[u32; 4]) -> [u32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+#[inline]
+fn rect_waste(a: &[u32; 4], area_a: u64, b: &[u32; 4], area_b: u64) -> u64 {
+    rect_area(&rect_union(a, b)).saturating_sub(area_a + area_b)
+}
+
+#[inline]
+fn best_pair_in_row(runs: &[[u32; 4]], areas: &[u64], a: usize, n: usize) -> (u32, u64) {
+    let (ra, aa) = (&runs[a], areas[a]);
+    let (mut bb, mut bw) = (a as u32 + 1, u64::MAX);
+    for b in a + 1..n {
+        let waste = rect_waste(ra, aa, &runs[b], areas[b]);
+        if waste < bw { (bb, bw) = (b as u32, waste); }
+    }
+    (bb, bw)
 }
 
 /// Merges rectangles into their bounding boxes pairwise, the pair that wastes least first, until
 /// at most `max` are left.
 fn merge_slice(runs: &mut [[u32; 4]], len: &mut usize, max: usize) {
     while *len > max {
-        let area = |r: &[u32; 4]| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]);
-        let union = |a: &[u32; 4], b: &[u32; 4]| {
-            [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-        };
         let mut best = (0, 1, u64::MAX);
         for a in 0..*len {
+            let (ra, aa) = (&runs[a], rect_area(&runs[a]));
             for b in a + 1..*len {
-                let waste = area(&union(&runs[a], &runs[b]))
-                    .saturating_sub(area(&runs[a]) + area(&runs[b]));
-                if waste < best.2 {
-                    best = (a, b, waste);
-                }
+                let waste = rect_waste(ra, aa, &runs[b], rect_area(&runs[b]));
+                if waste < best.2 { best = (a, b, waste); }
             }
         }
         *len -= 1;
         let b = runs[best.1];
         runs[best.1] = runs[*len];
-        runs[best.0] = union(&runs[best.0], &b);
+        runs[best.0] = rect_union(&runs[best.0], &b);
     }
+}
+
+/// Spilled counterpart of [`merge_slice`]: caches each row's least-wasteful partner `b > a` so
+/// merges update incrementally while keeping exact `(waste, a, b)` tie-breaking and
+/// `swap_remove(b)` order.
+fn merge_slice_indexed(scratch: &mut RectScratch, max: usize) {
+    let runs = &mut scratch.runs;
+    let mut n = runs.len();
+    if n <= max { return; }
+    if max == 0 { runs.clear(); return; }
+    let (areas, best_b, best_waste) = (&mut scratch.areas, &mut scratch.best_b, &mut scratch.best_waste);
+    areas.clear();
+    areas.extend(runs.iter().map(rect_area));
+    best_b.resize(n, 0);
+    best_waste.resize(n, u64::MAX);
+    for a in 0..n - 1 { (best_b[a], best_waste[a]) = best_pair_in_row(runs, areas, a, n); }
+    while n > max {
+        let (mut a_star, mut bw_star) = (0usize, u64::MAX);
+        for a in 0..n - 1 {
+            if best_waste[a] < bw_star { (a_star, bw_star) = (a, best_waste[a]); }
+        }
+        let b_star = best_b[a_star] as usize;
+        let last = n - 1;
+        n = last;
+        let merged = rect_union(&runs[a_star], &runs[b_star]);
+        (runs[a_star], areas[a_star]) = (merged, rect_area(&merged));
+        if b_star != last {
+            runs[b_star] = runs[last];
+            areas[b_star] = areas[last];
+        }
+        if n <= max { break; }
+        let (ra_star, aa_star) = (runs[a_star], areas[a_star]);
+        for a in 0..n - 1 {
+            let cur_b = best_b[a] as usize;
+            if a == a_star || a == b_star || cur_b == a_star || cur_b == b_star || cur_b == last {
+                (best_b[a], best_waste[a]) = best_pair_in_row(runs, areas, a, n);
+                continue;
+            }
+            let (ra, aa) = (&runs[a], areas[a]);
+            let (mut bb, mut bw) = (cur_b as u32, best_waste[a]);
+            if a < a_star {
+                let w = rect_waste(ra, aa, &ra_star, aa_star);
+                if (w, a_star as u32) < (bw, bb) { (bb, bw) = (a_star as u32, w); }
+            }
+            if a < b_star && b_star < n {
+                let w = rect_waste(ra, aa, &runs[b_star], areas[b_star]);
+                if (w, b_star as u32) < (bw, bb) { (bb, bw) = (b_star as u32, w); }
+            }
+            (best_b[a], best_waste[a]) = (bb, bw);
+        }
+    }
+    runs.truncate(n);
 }
 
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{
+        MAX_RECTS, RectList, RectScratch, TILE_H, TILE_W, merge_slice, merge_slice_indexed,
+        rects_into,
+    };
+
+    fn next_u32(state: &mut u64, bound: u32) -> u32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        (x % u64::from(bound)) as u32
+    }
+
+    fn ref_rects(dirty: &[u32], cols: u32, size: (u32, u32)) -> Vec<[u32; 4]> {
+        let (mut runs, mut k): (Vec<[u32; 4]>, usize) = (Vec::new(), 0);
+        while k < dirty.len() {
+            let (t0, row) = (dirty[k], dirty[k] / cols);
+            let mut t1 = t0;
+            while k + 1 < dirty.len() && dirty[k + 1] == t1 + 1 && dirty[k + 1] / cols == row {
+                k += 1;
+                t1 += 1;
+            }
+            k += 1;
+            let r = [(t0 % cols) * TILE_W, row * TILE_H, ((t1 % cols + 1) * TILE_W).min(size.0), ((row + 1) * TILE_H).min(size.1)];
+            match runs.iter_mut().find(|p| p[0] == r[0] && p[2] == r[2] && p[3] == r[1]) {
+                Some(p) => p[3] = r[3],
+                None => runs.push(r),
+            }
+        }
+        let mut len = runs.len();
+        merge_slice(&mut runs, &mut len, MAX_RECTS);
+        runs.truncate(len);
+        runs
+    }
+
+    #[test]
+    fn indexed_merge_matches_reference_with_ties_and_edges() {
+        let mut scratch = RectScratch::default();
+        scratch.runs = vec![[0, 0, 10, 10], [20, 0, 30, 10]];
+        merge_slice_indexed(&mut scratch, 0);
+        assert!(scratch.runs.is_empty());
+        assert_eq!(scratch.areas.capacity() + scratch.best_b.capacity() + scratch.best_waste.capacity(), 0);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for case in 0..80usize {
+            let n = if case < 8 { 20 } else { 2 + next_u32(&mut seed, 31) as usize };
+            let max = 1 + (case % MAX_RECTS);
+            let input: Vec<[u32; 4]> = match case {
+                0..=3 => vec![[16, 16, 80, 48]; n],
+                4..=7 => (0..n as u32).map(|i| if i >= 12 { [0, 0, 4096, 4096] } else { [i * 128, 0, i * 128 + 32, 32] }).collect(),
+                _ => (0..n).map(|_| {
+                    let span = if case % 2 == 0 { 4 } else { 64 };
+                    let (x, y) = (next_u32(&mut seed, span) * 16, next_u32(&mut seed, span) * 16);
+                    [x, y, x + 16 + next_u32(&mut seed, 4) * 16, y + 16 + next_u32(&mut seed, 4) * 16]
+                }).collect(),
+            };
+            let (mut want, mut want_len) = (input.clone(), input.len());
+            merge_slice(&mut want, &mut want_len, max);
+            want.truncate(want_len);
+            scratch.runs = input;
+            merge_slice_indexed(&mut scratch, max);
+            assert_eq!(scratch.runs, want, "case {case} (n={n}, max={max})");
+        }
+    }
+
+    #[test]
+    fn rects_into_open_by_col_and_scratch_capacity() {
+        let (mut scratch, mut out) = (RectScratch::default(), RectList::default());
+        rects_into(&[0, 1], 0, (0, 0), &mut scratch, &mut out);
+        assert!(out.is_empty() && scratch.capacity() == 0);
+        let (cols, size, mut dirty) = (6u32, (350, 500), Vec::new());
+        for row in 0..16u32 {
+            dirty.push(row * cols);
+            if row % 2 == 0 || row >= 10 { dirty.push(row * cols + 1); }
+            if row % 2 == 0 { dirty.push(row * cols + 5); }
+        }
+        rects_into(&dirty, cols, size, &mut scratch, &mut out);
+        assert_eq!(out.as_slice(), ref_rects(&dirty, cols, size).as_slice());
+        assert!(scratch.capacity() > 0);
+        scratch.release_all();
+        assert_eq!(scratch.capacity(), 0);
+        rects_into(&[0, 1, cols, cols + 1], cols, size, &mut scratch, &mut out);
+        assert_eq!(scratch.capacity(), 0);
+        rects_into(&dirty, cols, size, &mut scratch, &mut out);
+        scratch.trim_unused();
+        scratch.trim_unused();
+        assert_eq!(scratch.capacity(), 0);
+    }
+}
