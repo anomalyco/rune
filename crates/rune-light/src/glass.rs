@@ -318,11 +318,11 @@ pub struct GlassRenderer {
 }
 
 pub(crate) fn section(name: &str) -> &'static str {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
     {
         if name == "pyramid" { crate::wgsl::GLASS_PYRAMID } else { crate::wgsl::GLASS }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))))]
     {
         let src = crate::wgsl::GLASS;
         let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));

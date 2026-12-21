@@ -6,7 +6,7 @@ license.workspace = true
 description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, Linux dmabufs, AHardwareBuffer, web external textures), refcounted video frame handles, and rational time primitives for Rune."
 
 [features]
-default = ["metal-backend", "web-video", "wgsl-compiler", "rune-gpu/default"]
+default = ["metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "rune-gpu/default"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # Web (`wasm32-unknown-unknown`): compile `SurfaceRenderer`, `SurfaceImporter`, `ExternalSurface`,
@@ -20,6 +20,8 @@ web-surface = []
 web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # Enable runtime WGSL compilation/validation via `rune-wgsl-gpu` (backed by `rune-wgsl`) and `rune-gpu/wgsl-compiler` (implied by `default`).
 wgsl-compiler = ["dep:rune-wgsl-gpu", "rune-gpu/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl-gpu` on Rune's native Metal backend (implied by `default`).
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 # Internal test hooks consumed by `rune-media-av`'s `[dev-dependencies]` unit tests.

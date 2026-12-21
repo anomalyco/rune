@@ -2,22 +2,29 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
 pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 
 pub(crate) fn module(device: &rune_gpu::Device, label: &str, src: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
     crate::dxbc::register_builtin_library();
     crate::spv::register_builtin_library();
+    #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
+    let source = std::borrow::Cow::Borrowed(
+        if src == "@compute @workgroup_size(1) fn noop() {}" { crate::wgsl::NOOP } else { src },
+    );
+    #[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
+    // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
+    // regrows through the whole shader text.
+    let source = std::borrow::Cow::Owned([COMMON, "\n", src].concat());
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
-        // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
-        // regrows through the whole shader text.
-        source: rune_gpu::ShaderSource::Wgsl([COMMON, "\n", src].concat().into()),
+        source: rune_gpu::ShaderSource::Wgsl(source),
     })
 }
 
 /// `gi.wgsl`'s shared header and its `// ---- <name>` section.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))))]
 fn gi_parts(name: &str) -> (&'static str, &'static str) {
     let mut parts = crate::wgsl::GI.split("// ---- ");
     let header = parts.next().unwrap_or_default();
@@ -38,10 +45,10 @@ pub(crate) fn gi_module(device: &rune_gpu::Device, label: &str, name: &str) -> r
     crate::metal::register_builtin_library();
     crate::dxbc::register_builtin_library();
     crate::spv::register_builtin_library();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))))]
     let source = {
         let (header, body) = gi_parts(name);
-        [COMMON, "\n", header, "\n// ---- ", body].concat().into()
+        std::borrow::Cow::Owned([COMMON, "\n", header, "\n// ---- ", body].concat())
     };
     #[cfg(target_arch = "wasm32")]
     let source = {
@@ -51,8 +58,15 @@ pub(crate) fn gi_module(device: &rune_gpu::Device, label: &str, name: &str) -> r
             "fluence" => crate::wgsl::GI_FLUENCE,
             _ => "",
         };
-        [COMMON, "\n", crate::wgsl::GI_HEADER, "\n", body].concat().into()
+        std::borrow::Cow::Owned([COMMON, "\n", crate::wgsl::GI_HEADER, "\n", body].concat())
     };
+    #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
+    let source = std::borrow::Cow::Borrowed(match name {
+        "scene" => crate::wgsl::GI_SCENE,
+        "cascades" => crate::wgsl::GI_CASCADES,
+        "fluence" => crate::wgsl::GI_FLUENCE,
+        _ => "",
+    });
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
         source: rune_gpu::ShaderSource::Wgsl(source),
