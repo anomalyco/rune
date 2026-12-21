@@ -951,3 +951,37 @@ fn mip_chain_from_owned_and_premul_readback_match_borrowed_paths() {
         assert!(a.abs_diff(*b) <= 2, "channel {i}: direct={a}, ref={b}");
     }
 }
+
+#[test]
+fn halve_2x2_preserves_prefix_and_emits_zero_for_transparent_cells() {
+    let mut src = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u32 { for x in 0..8u32 {
+        let px = match y {
+            0 | 1 => [255, 0, 0, 255],
+            2 | 3 if x >= 4 && x % 2 == 0 && y == 2 => [255, 128, 64, 1],
+            2 | 3 => [255, 255, 255, 0],
+            4 if x < 2 => [255, 255, 255, 1],
+            6 | 7 if x >= 4 => [0, 0, 255, 255],
+            _ => [0, 0, 0, 0],
+        };
+        src.extend_from_slice(&px);
+    }}
+    let Ok(whole) = mip_chain(8, 8, &src) else { panic!("mip_chain failed"); };
+    let Ok(mut steps) = mips::MipSteps::new(8, 8, &src) else { panic!("MipSteps failed"); };
+    while !steps.step(1) {}
+    let sliced = steps.finish().mips;
+    for lv in 0..whole.mips.len() { assert_eq!(sliced[lv].pixels.as_ref(), whole.mips[lv].pixels.as_ref(), "lv {lv}"); }
+    assert!(sliced[1].pixels[..16].as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
+    assert!(sliced[1].pixels[16..32].iter().all(|&b| b == 0));
+    assert_eq!(&sliced[2].pixels[8..12], &[0, 0, 0, 0]);
+    assert!(sliced[2].pixels[15] > 0);
+    // 4x68 -> 2x34 crosses build_sub_mips's 32-row slice boundary with a non-empty `out` prefix.
+    let mut base_px = vec![0u8; 4 * 68 * 4];
+    base_px[..4 * 64 * 4].as_chunks_mut::<4>().0.fill([0, 255, 0, 255]);
+    base_px[4 * 64 * 4..].as_chunks_mut::<4>().0.fill([255, 255, 255, 0]);
+    base_px[4 * 64 * 4..4 * 64 * 4 + 4].copy_from_slice(&[200, 100, 50, 1]);
+    let sub = mips::build_sub_mips(&Mip { width: 4, height: 68, pixels: base_px.into_boxed_slice() });
+    assert_eq!((sub[0].width, sub[0].height, sub[0].pixels.len()), (2, 34, 2 * 34 * 4));
+    assert!(sub[0].pixels[..32 * 2 * 4].as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 0, 255]));
+    assert!(sub[0].pixels[32 * 2 * 4..].iter().all(|&b| b == 0));
+}

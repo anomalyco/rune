@@ -31,24 +31,28 @@ fn downsample_rows_2x2_straight_u16(
     let src = src.as_chunks::<4>().0;
     let (w, dec) = (w as usize, &srgb.decode_u16);
     let nw = w / 2;
+    let row_count = rows.end.saturating_sub(rows.start) as usize;
     let start = out.len();
-    out.resize(start + (rows.end - rows.start) as usize * nw * 4, 0);
-    let dst_rows = out[start..].as_chunks_mut::<4>().0.chunks_exact_mut(nw);
-    for (y, dst_row) in (rows.start as usize..rows.end as usize).zip(dst_rows) {
+    out.reserve(row_count * nw * 4);
+    for y in rows.start as usize..rows.end as usize {
         let (row0, row1) = (&src[2 * y * w..(2 * y + 1) * w], &src[(2 * y + 1) * w..(2 * y + 2) * w]);
-        for ((&[p0, p1], &[p2, p3]), dst) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0).zip(dst_row) {
+        for (&[p0, p1], &[p2, p3]) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0) {
             if (p0[3] & p1[3] & p2[3] & p3[3]) == 255 {
                 let avg = |c: usize| ((u32::from(dec[p0[c] as usize]) + u32::from(dec[p1[c] as usize]) + u32::from(dec[p2[c] as usize]) + u32::from(dec[p3[c] as usize]) + 2) >> 2) as u16;
-                *dst = [srgb.encode_u16_opaque(avg(0)), srgb.encode_u16_opaque(avg(1)), srgb.encode_u16_opaque(avg(2)), 255];
+                out.extend_from_slice(&[srgb.encode_u16_opaque(avg(0)), srgb.encode_u16_opaque(avg(1)), srgb.encode_u16_opaque(avg(2)), 255]);
                 continue;
             }
             let (a0, a1, a2, a3) = (u32::from(p0[3]), u32::from(p1[3]), u32::from(p2[3]), u32::from(p3[3]));
             let a = ((a0 + a1 + a2 + a3 + 2) >> 2) as u8;
-            if a == 0 { continue; }
+            if a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
             let avg_a = |c: usize| ((u32::from(dec[p0[c] as usize]) * a0 + u32::from(dec[p1[c] as usize]) * a1 + u32::from(dec[p2[c] as usize]) * a2 + u32::from(dec[p3[c] as usize]) * a3 + 510) / 1020) as u16;
-            *dst = [srgb.encode_u16(avg_a(0), a), srgb.encode_u16(avg_a(1), a), srgb.encode_u16(avg_a(2), a), a];
+            out.extend_from_slice(&[srgb.encode_u16(avg_a(0), a), srgb.encode_u16(avg_a(1), a), srgb.encode_u16(avg_a(2), a), a]);
         }
     }
+    debug_assert_eq!(out.len(), start + row_count * nw * 4);
 }
 
 /// Pure-integer `u16` linear-light 2×2 box halving for already-premultiplied sRGB RGBA8
@@ -64,17 +68,17 @@ fn downsample_rows_2x2_premul_u16(
     let w = w as usize;
     let nw = w / 2;
     let dec = &srgb.decode_u16;
-    let row_count = (rows.end - rows.start) as usize;
+    let row_count = rows.end.saturating_sub(rows.start) as usize;
     let start = out.len();
-    out.resize(start + row_count * nw * 4, 0);
-    let dst_rows = out[start..].as_chunks_mut::<4>().0.chunks_exact_mut(nw);
-    for (y, dst_row) in (rows.start as usize..rows.end as usize).zip(dst_rows) {
+    out.reserve(row_count * nw * 4);
+    for y in rows.start as usize..rows.end as usize {
         let row0 = &src[2 * y * w..(2 * y + 1) * w];
         let row1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
-        for ((&[p0, p1], &[p2, p3]), dst) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0).zip(dst_row) {
+        for (&[p0, p1], &[p2, p3]) in row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0) {
             let sum_a = u32::from(p0[3]) + u32::from(p1[3]) + u32::from(p2[3]) + u32::from(p3[3]);
             let a = ((sum_a + 2) >> 2) as u8;
             if a == 0 {
+                out.extend_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
             let r = ((u32::from(dec[p0[0] as usize])
@@ -92,9 +96,10 @@ fn downsample_rows_2x2_premul_u16(
                 + u32::from(dec[p2[2] as usize])
                 + u32::from(dec[p3[2] as usize])
                 + 2) >> 2) as u16;
-            *dst = [srgb.encode_u16(r, a), srgb.encode_u16(g, a), srgb.encode_u16(b, a), a];
+            out.extend_from_slice(&[srgb.encode_u16(r, a), srgb.encode_u16(g, a), srgb.encode_u16(b, a), a]);
         }
     }
+    debug_assert_eq!(out.len(), start + row_count * nw * 4);
 }
 
 /// Rows `rows` of odd-sized `w`×`h` RGBA8 `src` halved by area, appended to `out`, summing `linear`

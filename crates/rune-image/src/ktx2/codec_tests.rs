@@ -686,3 +686,80 @@ fn ktx2_direct_arc_file_and_slice_round_trip_and_length_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn decode_image_handles_odd_dimensions_zero_and_truncated_blocks() {
+    for fmt in [BlockFormat::Bc7, BlockFormat::Astc { w: 5, h: 4 }] {
+        assert!(decode_blocks_to_rgba(fmt, 0, 4, &[], true, MAX_ALLOC).is_err());
+        assert!(decode_blocks_to_rgba(fmt, 4, 0, &[], true, MAX_ALLOC).is_err());
+    }
+    assert!(decode_blocks_to_rgba(BlockFormat::Astc { w: 0, h: 4 }, 4, 4, &[], true, MAX_ALLOC).is_err());
+
+    // BC7 5x5 (2x2 blocks, partial right col and bottom row): verify strip clipping and no stale
+    // strip bytes leaking into truncated trailing blocks on the same or following block row.
+    let z = [0u32; 16];
+    let solid_bc7 = |rgb: [u32; 4]| encode_bc7_block(2, 0, 0, 0, &[rgb; 6], &[], z, z);
+    let bc7_blocks: Vec<u8> = [
+        solid_bc7([31, 0, 0, 0]),
+        solid_bc7([0, 31, 0, 0]),
+        solid_bc7([0, 0, 31, 0]),
+        solid_bc7([31, 31, 0, 0]),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let bc7_colors = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let Ok(bc7_full) = decode_blocks_to_rgba(BlockFormat::Bc7, 5, 5, &bc7_blocks, true, MAX_ALLOC) else {
+        panic!("BC7 5x5 decode failed");
+    };
+    let Ok(bc7_trunc) = decode_blocks_to_rgba(BlockFormat::Bc7, 5, 5, &bc7_blocks[..23], true, MAX_ALLOC) else {
+        panic!("BC7 5x5 truncated decode failed");
+    };
+    assert_eq!((bc7_full.len(), bc7_trunc.len()), (5 * 5 * 4, 5 * 5 * 4));
+    for y in 0..5usize {
+        for x in 0..5usize {
+            let idx = usize::from(y >= 4) * 2 + usize::from(x >= 4);
+            let off = (y * 5 + x) * 4;
+            assert_eq!(&bc7_full[off..off + 4], &bc7_colors[idx], "BC7 full ({x},{y})");
+            let want_t = if idx == 0 { bc7_colors[0] } else { [0, 0, 0, 0] };
+            assert_eq!(&bc7_trunc[off..off + 4], &want_t, "BC7 trunc ({x},{y})");
+        }
+    }
+
+    // ASTC 5x4 at 7x6 (2x2 blocks, partial 2x2 edges) plus 1x1 under 12x12 footprint.
+    let astc_colors = [[200u8, 10, 20, 255], [10, 200, 20, 255], [10, 20, 200, 255], [200, 200, 10, 128]];
+    let astc_blocks: Vec<u8> = astc_colors.into_iter().flat_map(|c| astc_void_extent(c, true)).collect();
+    let fmt = BlockFormat::Astc { w: 5, h: 4 };
+    let Ok(astc_full) = decode_blocks_to_rgba(fmt, 7, 6, &astc_blocks, true, MAX_ALLOC) else {
+        panic!("ASTC 7x6 decode failed");
+    };
+    let Ok(astc_trunc) = decode_blocks_to_rgba(fmt, 7, 6, &astc_blocks[..25], true, MAX_ALLOC) else {
+        panic!("ASTC 7x6 truncated decode failed");
+    };
+    for y in 0..6usize {
+        for x in 0..7usize {
+            let idx = usize::from(y >= 4) * 2 + usize::from(x >= 5);
+            let off = (y * 7 + x) * 4;
+            assert_eq!(&astc_full[off..off + 4], &astc_colors[idx], "ASTC full ({x},{y})");
+            let want_t = if idx == 0 { astc_colors[0] } else { [0, 0, 0, 0] };
+            assert_eq!(&astc_trunc[off..off + 4], &want_t, "ASTC trunc ({x},{y})");
+        }
+    }
+    let Ok(one) = decode_blocks_to_rgba(BlockFormat::Astc { w: 12, h: 12 }, 1, 1, &astc_blocks[..16], true, MAX_ALLOC) else {
+        panic!("ASTC 12x12 1x1 decode failed");
+    };
+    assert_eq!(one, astc_colors[0]);
+
+    // Non-uniform ASTC 6x6 clipped to 5x3 matches the top-left 5x3 of the full 6x6 decode.
+    let blk6 = encode_astc_6x6_two_part_infill(17, [0, 2, 5, 7, 1, 3, 6, 4, 7, 5, 2, 0, 3, 6, 1, 4]);
+    let f6 = BlockFormat::Astc { w: 6, h: 6 };
+    let Ok(full6) = decode_blocks_to_rgba(f6, 6, 6, &blk6, false, MAX_ALLOC) else {
+        panic!("ASTC 6x6 decode failed");
+    };
+    let Ok(clip53) = decode_blocks_to_rgba(f6, 5, 3, &blk6, false, MAX_ALLOC) else {
+        panic!("ASTC 5x3 clip decode failed");
+    };
+    for y in 0..3usize {
+        assert_eq!(&clip53[y * 5 * 4..(y + 1) * 5 * 4], &full6[y * 6 * 4..(y * 6 + 5) * 4]);
+    }
+}
