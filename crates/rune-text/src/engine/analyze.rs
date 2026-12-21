@@ -62,6 +62,12 @@ const F_VAR_SEL: u16 = 1 << 7;
 const F_REG_IND: u16 = 1 << 8;
 const F_L1_RESETTABLE: u16 = 1 << 9;
 const F_L1_X9_TRANSPARENT: u16 = 1 << 10;
+pub(crate) const FF_GRAPHEME_START: u8 = 1 << 0;
+pub(crate) const FF_WORD_BOUNDARY: u8 = 1 << 1;
+pub(crate) const FF_SOFT_WRAP: u8 = 1 << 2;
+const FF_L1_RESETTABLE: u8 = 1 << 3;
+const FF_L1_X9_TRANSPARENT: u8 = 1 << 4;
+const _: () = assert!(FF_GRAPHEME_START as u16 == F_GRAPHEME_START && FF_WORD_BOUNDARY as u16 == F_WORD_BOUNDARY && FF_SOFT_WRAP as u16 == F_SOFT_WRAP);
 
 impl CharInfo {
     #[inline] pub const fn is_grapheme_start(self) -> bool { (self.flags & F_GRAPHEME_START) != 0 }
@@ -84,6 +90,9 @@ impl CharInfo {
 #[derive(Clone, Default)]
 pub struct Analysis {
     pub info: Vec<CharInfo>,
+    /// Compact 1-byte/char flags (`FF_*`) used instead of `info` when `fast_ltr` can shape directly;
+    /// cleared and expanded lazily into `info` via `ensure_info` on any fallback path.
+    pub(crate) fast_flags: Vec<u8>,
     pub levels: Vec<BidiLevel>,
     pub paragraph_level: BidiLevel,
     /// Per-paragraph `(char_start, base_level)` when paragraphs differ in base direction.
@@ -100,23 +109,24 @@ pub struct Analysis {
 impl Analysis {
     pub fn clear(&mut self) {
         self.info.clear();
+        self.fast_flags.clear();
         self.levels.clear();
         self.paragraph_level = BidiLevel::new(0);
         self.para_levels.clear();
         self.para_byte_levels.clear();
-        self.is_plain_ascii = false;
-        self.is_plain_ascii_or_ui_punct = false;
-        self.l1_count = 0;
-        self.isolate_count = 0;
-        self.analyzed_text_len = None;
+        (self.is_plain_ascii, self.is_plain_ascii_or_ui_punct) = (false, false);
+        (self.l1_count, self.isolate_count, self.analyzed_text_len) = (0, 0, None);
     }
     #[inline] pub fn char_info(&self) -> &[CharInfo] { &self.info }
+    #[inline] pub(crate) fn char_len(&self) -> usize { if self.fast_flags.is_empty() { self.info.len() } else { self.fast_flags.len() } }
+    #[inline] pub(crate) fn is_grapheme_start(&self, i: usize) -> bool {
+        if self.fast_flags.is_empty() { self.info[i].is_grapheme_start() } else { (self.fast_flags[i] & FF_GRAPHEME_START) != 0 }
+    }
+    #[inline] pub(crate) fn ensure_info(&mut self, text: &str) { if !self.fast_flags.is_empty() { punct::materialize_info(self, text); } }
     #[inline] pub fn bidi_levels(&self) -> &[BidiLevel] { &self.levels }
     #[inline] pub fn paragraph_level(&self) -> BidiLevel { self.paragraph_level }
     #[inline] pub(crate) const fn analyzed_text_len(&self) -> Option<usize> { self.analyzed_text_len }
-    #[inline] pub fn level_at(&self, i: usize) -> BidiLevel {
-        self.levels.get(i).copied().unwrap_or(self.paragraph_level)
-    }
+    #[inline] pub fn level_at(&self, i: usize) -> BidiLevel { self.levels.get(i).copied().unwrap_or(self.paragraph_level) }
 }
 
 /// Maximum element capacity retained in reusable per-call scratch buffers (`dict_scratch`,
@@ -131,6 +141,10 @@ pub(crate) struct AnalysisScanHint {
     pub(crate) is_plain_ascii_or_ext_punct: bool,
     pub(crate) has_newline: bool,
     pub(crate) ext_punct_mask: u16,
+    pub(crate) compact: bool,
+}
+impl AnalysisScanHint {
+    #[inline] pub(crate) const fn with_compact(mut self, compact: bool) -> Self { self.compact = compact; self }
 }
 
 /// Reusable single-pass text analyzer.
@@ -179,12 +193,10 @@ impl Analyzer {
     }
 
     #[inline]
-    fn reserve_ascii_info(&self, out: &mut Analysis, len: usize) {
-        if self.edit_headroom_enabled {
-            super::ascii_table::reserve_ascii_edit_headroom(&mut out.info, len);
-        } else {
-            out.info.reserve(len);
-        }
+    fn reserve_ascii_info(&self, out: &mut Analysis, len: usize) { self.reserve_ascii_vec(&mut out.info, len); }
+    #[inline]
+    fn reserve_ascii_vec<T>(&self, buf: &mut Vec<T>, len: usize) {
+        if self.edit_headroom_enabled { super::ascii_table::reserve_ascii_edit_headroom(buf, len); } else { buf.reserve(len); }
     }
 
     /// Total number of [`Analyzer::analyze`] invocations on this analyzer instance.
@@ -227,20 +239,20 @@ impl Analyzer {
         let can_fast_wrap = !mode.no_wrap
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal;
+        let compact = can_fast_wrap && hint.is_some_and(|h| h.compact) && (mode.byte_order_ltr || base_direction != BaseDirection::Rtl);
         if hint.map_or_else(|| is_plain_ascii_bytes(bytes), |h| h.is_plain_ascii) {
-            out.is_plain_ascii = true;
-            out.is_plain_ascii_or_ui_punct = true;
+            (out.is_plain_ascii, out.is_plain_ascii_or_ui_punct) = (true, true);
             if mode.no_wrap {
                 self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, None, out);
             } else if can_fast_wrap {
                 let has_nl = hint.is_none_or(|h| h.has_newline);
-                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, has_nl, out);
+                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, has_nl, compact, out);
             } else {
                 self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
             }
         } else if can_fast_wrap {
             if hint.is_some_and(|h| !h.is_plain_ascii_or_ext_punct)
-                || !self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, hint.map(|h| h.ext_punct_mask), out)
+                || !self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, hint.map(|h| h.ext_punct_mask), compact, out)
             {
                 self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
             }
@@ -296,7 +308,7 @@ impl Analyzer {
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
         {
-            self.try_analyze_ascii_fast(win_text, win_offset, base_direction, mode.byte_order_ltr, no_wrap_ranges, true, out);
+            self.try_analyze_ascii_fast(win_text, win_offset, base_direction, mode.byte_order_ltr, no_wrap_ranges, true, false, out);
         } else {
             self.analyze_full(win_text, win_offset, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
@@ -331,61 +343,44 @@ impl Analyzer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_analyze_ascii_fast(&mut self, text: &str, win_offset: usize, base_dir: BaseDirection, byte_order_ltr: bool, no_wrap_ranges: &[(usize, usize)], has_newline: bool, out: &mut Analysis) {
+    fn try_analyze_ascii_fast(&mut self, text: &str, win_offset: usize, base_dir: BaseDirection, byte_order_ltr: bool, no_wrap_ranges: &[(usize, usize)], has_newline: bool, compact: bool, out: &mut Analysis) {
+        if compact {
+            self.try_analyze_ascii_fast_into::<u8>(text, win_offset, no_wrap_ranges, has_newline, &mut out.fast_flags);
+        } else {
+            self.try_analyze_ascii_fast_into::<CharInfo>(text, win_offset, no_wrap_ranges, has_newline, &mut out.info);
+            if !byte_order_ltr && base_dir == BaseDirection::Rtl {
+                self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);
+            }
+        }
+    }
+    fn try_analyze_ascii_fast_into<S: punct::AnalysisSink>(&mut self, text: &str, win_offset: usize, no_wrap_ranges: &[(usize, usize)], has_newline: bool, sink: &mut Vec<S>) {
         let bytes = text.as_bytes();
-        self.reserve_ascii_info(out, bytes.len());
-        let (mut pp_wb, mut p_wb) = (WB_OTHER, WB_OTHER);
-        let (mut prev_cr, mut i) = (false, 0_usize);
+        S::reserve(self, sink, bytes.len());
+        let (mut pp_wb, mut p_wb, mut prev_cr, mut i) = (WB_OTHER, WB_OTHER, false, 0_usize);
         while i < bytes.len() {
             let b = bytes[i];
             if b == b'\r' || b == b'\n' {
-                let cur_wb = if b == b'\r' { WB_CR } else { WB_LF };
-                let mut info = ascii_base_info(b);
-                if !(prev_cr && b == b'\n') { info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY; }
-                out.info.push(info);
-                (pp_wb, p_wb, prev_cr) = (p_wb, cur_wb, b == b'\r');
+                let extra = if !(prev_cr && b == b'\n') { FF_GRAPHEME_START | FF_WORD_BOUNDARY } else { 0 };
+                sink.push(S::from_ascii(b, extra));
+                (pp_wb, p_wb, prev_cr) = (p_wb, if b == b'\r' { WB_CR } else { WB_LF }, b == b'\r');
                 i += 1;
             } else {
                 debug_assert!(b.wrapping_sub(0x20) < 0x5F);
                 let run_end = if has_newline { i + 1 + punct::scan_printable_ascii_prefix(&bytes[i + 1..]) } else { bytes.len() };
-                let cur_wb = ASCII_WB[usize::from(b)];
-                let mut info = ascii_base_info(b);
-                info.flags |= F_GRAPHEME_START | F_WORD_BOUNDARY;
-                out.info.push(info);
-                (pp_wb, p_wb) = (p_wb, cur_wb);
+                sink.push(S::from_ascii(b, FF_GRAPHEME_START | FF_WORD_BOUNDARY));
+                (pp_wb, p_wb) = (p_wb, ASCII_WB[usize::from(b)]);
                 if i + 1 < run_end {
-                    punct::extend_printable_ascii_tail(&mut out.info, &bytes[i + 1..run_end], b, false, &mut pp_wb, &mut p_wb, &bytes[run_end..]);
+                    punct::extend_printable_ascii_tail_into(sink, &bytes[i + 1..run_end], b, false, &mut pp_wb, &mut p_wb, &bytes[run_end..]);
                 }
-                prev_cr = false;
-                i = run_end;
+                (prev_cr, i) = (false, run_end);
             }
         }
-        self.apply_no_wrap_ranges(text, win_offset, true, no_wrap_ranges, &mut out.info);
-        if !byte_order_ltr && base_dir == BaseDirection::Rtl {
-            self.resolve_bidi(text, base_dir, byte_order_ltr, false, out);
-        }
+        self.apply_no_wrap_ranges(text, win_offset, true, no_wrap_ranges, sink);
     }
 
-    fn analyze_full(
-        &mut self,
-        text: &str,
-        win_offset: usize,
-        base_dir: BaseDirection,
-        byte_order_ltr: bool,
-        line_break: LineBreakConfig,
-        no_wrap_ranges: &[(usize, usize)],
-        out: &mut Analysis,
-    ) {
-        self.analyze_full_with(
-            text,
-            win_offset,
-            base_dir,
-            byte_order_ltr,
-            line_break,
-            no_wrap_ranges,
-            out,
-            &mut crate::segmenter::dictionary_words,
-        );
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_full(&mut self, text: &str, win_offset: usize, base_dir: BaseDirection, byte_order_ltr: bool, line_break: LineBreakConfig, no_wrap_ranges: &[(usize, usize)], out: &mut Analysis) {
+        self.analyze_full_with(text, win_offset, base_dir, byte_order_ltr, line_break, no_wrap_ranges, out, &mut crate::segmenter::dictionary_words);
     }
 
     fn analyze_full_with(
@@ -463,13 +458,8 @@ impl Analyzer {
         self.resolve_bidi(text, base_dir, byte_order_ltr, needs_bidi, out);
     }
 
-    fn apply_no_wrap_ranges(
-        &mut self,
-        text: &str,
-        win_offset: usize,
-        is_ascii: bool,
-        no_wrap_ranges: &[(usize, usize)],
-        info: &mut [CharInfo],
+    fn apply_no_wrap_ranges<S: punct::AnalysisSink>(
+        &mut self, text: &str, win_offset: usize, is_ascii: bool, no_wrap_ranges: &[(usize, usize)], info: &mut [S],
     ) {
         if text.is_empty() || no_wrap_ranges.is_empty() {
             return;
@@ -510,7 +500,7 @@ impl Analyzer {
             debug_assert_eq!(info.len(), text.len());
             for &(s, e) in ranges {
                 for ci in &mut info[(s + 1)..e] {
-                    ci.set_soft_wrap(false);
+                    ci.clear_soft_wrap();
                 }
             }
         } else {
@@ -523,7 +513,7 @@ impl Analyzer {
                     break;
                 };
                 if s < byte_pos {
-                    info[ci].set_soft_wrap(false);
+                    info[ci].clear_soft_wrap();
                 }
             }
         }

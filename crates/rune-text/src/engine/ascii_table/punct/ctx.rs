@@ -149,7 +149,7 @@ const STACK_WIN_CAP: usize = STACK_TOKEN_CAP + 2 * MAX_CTX;
 pub(super) type ActiveAsciiCtx<'a> = Option<(&'a ContextRuleSet, u64, u128)>;
 type ActivePunctCtx<'a> = Option<(&'a PunctContextRuleSet, u64, u128)>;
 
-#[inline]
+#[cold]
 fn tokenize_into(bytes: &[u8], dst: &mut [u8]) -> Option<usize> {
     let (mut i, mut out) = (0_usize, 0_usize);
     while i < bytes.len() {
@@ -255,8 +255,22 @@ pub(super) fn pair_falls_back_ascii(table: &AsciiShapeTable, t0: u8, t1: u8) -> 
         && has_byte(table.fallback_next_mask[usize::from(idx)], t1)
 }
 
+impl UiPunctTable {
+    /// Exact check for whether `ctx_mask` contains any `(first, second)` punctuation fallback pair,
+    /// avoiding cross-product false positives when `U+202F`/`U+200B` sit in both pair masks.
+    #[inline]
+    pub(super) fn has_any_pair_in(&self, ctx_mask: u128) -> bool {
+        let mut pbits = super::scan_punct_bits(ctx_mask);
+        while pbits != 0 {
+            if (self.pair_adj_punct[pbits.trailing_zeros() as usize] & ctx_mask) != 0 { return true; }
+            pbits &= pbits - 1;
+        }
+        false
+    }
+}
+
 #[inline]
-fn pair_falls_back_punct(punct: &UiPunctTable, t0: u8, t1: u8) -> bool {
+pub(super) fn pair_falls_back_punct(punct: &UiPunctTable, t0: u8, t1: u8) -> bool {
     if t0 >= ASCII_START {
         tok_to_punct(t1)
             .is_some_and(|p1| (punct.fallback_next_ascii[usize::from(t0 - ASCII_START)] & (1_u16 << p1)) != 0)
@@ -266,7 +280,7 @@ fn pair_falls_back_punct(punct: &UiPunctTable, t0: u8, t1: u8) -> bool {
 }
 
 #[inline]
-fn pair_falls_back(
+pub(super) fn pair_falls_back(
     table: &AsciiShapeTable,
     punct: &UiPunctTable,
     t0: u8,
@@ -450,8 +464,9 @@ fn check_punct_run_impl<const ZERO_COPY: bool>(
     let has_ascii_pair = local_ascii != 0
         && ((local_ascii | pre_edge) & table.pair_first_mask) != 0
         && ((local_ascii | post_edge) & table.pair_second_mask) != 0;
-    let has_punct_pair =
-        (ctx_mask & punct.pair_first_mask) != 0 && (ctx_mask & punct.pair_second_mask) != 0;
+    let has_punct_pair = (ctx_mask & punct.pair_first_mask) != 0
+        && (ctx_mask & punct.pair_second_mask) != 0
+        && (!ZERO_COPY || punct.has_any_pair_in(ctx_mask));
     let ascii_ctx = table.context_rules.as_deref().and_then(|ctx| {
         let (active, in0) = ctx.active_for_anchored(local_ascii, ctx_mask & ALL_AUDITED_MASK);
         (active != 0).then_some((ctx, active, in0))
@@ -464,17 +479,14 @@ fn check_punct_run_impl<const ZERO_COPY: bool>(
         return true;
     }
     let pure_ascii_run = (used_mask & PUNCT_VIRTUAL_MASK) == 0;
-    if pure_ascii_run {
+    if ZERO_COPY && pure_ascii_run {
         debug_assert!(run_bytes.is_ascii());
-        if ascii_ctx.is_none() && punct_ctx.is_none() {
+        if punct_ctx.is_none() {
             if has_punct_pair {
-                if (pre_mask & PUNCT_VIRTUAL_MASK) != 0
-                    && pre.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1]))
-                {
-                    return false;
-                }
-                if (post_mask & PUNCT_VIRTUAL_MASK) != 0
-                    && post.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1]))
+                if ((pre_mask & PUNCT_VIRTUAL_MASK) != 0
+                    && pre.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1])))
+                    || ((post_mask & PUNCT_VIRTUAL_MASK) != 0
+                        && post.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1])))
                 {
                     return false;
                 }
@@ -498,42 +510,48 @@ fn check_punct_run_impl<const ZERO_COPY: bool>(
             {
                 return false;
             }
+            if let Some(ac) = ascii_ctx
+                && !run_bytes.is_empty()
+                && super::ascii_sub_ctx_hit(ac, pre, run_bytes, post, true, true)
+            {
+                return false;
+            }
             return true;
         }
         if pre.is_empty() && post.is_empty() {
-            return !window_matches(
-                table,
-                punct,
-                run_bytes,
-                0..run_bytes.len(),
-                0..run_bytes.len(),
-                has_ascii_pair,
-                false,
-                ascii_ctx,
-                punct_ctx,
-                false,
-            );
+            return !window_matches(table, punct, run_bytes, 0..run_bytes.len(), 0..run_bytes.len(), has_ascii_pair, false, ascii_ctx, punct_ctx, false);
         }
     }
     let hidden_mask = punct.hidden_ignorable_u128();
-    if ZERO_COPY
-        && !pure_ascii_run
-        && !has_punct_pair
-        && punct_ctx.is_none()
-        && (!punct.has_contextual_gpos || (used_mask & hidden_mask) == 0)
-        && let Some(ok) = super::check_punct_run_zero_copy(
-            table,
-            pre,
-            run_bytes,
-            post,
-            used_mask,
-            hidden_mask,
-            has_ascii_pair,
-            ascii_ctx,
-        )
-    {
-        return ok;
+    if ZERO_COPY && punct_ctx.is_none() && (!punct.has_contextual_gpos || (used_mask & hidden_mask) == 0) {
+        return super::check_punct_run_zero_copy(
+            table, punct, pre, run_bytes, post, used_mask, pre_mask, post_mask, hidden_mask,
+            has_ascii_pair, has_punct_pair, ascii_ctx,
+        );
     }
+    check_punct_run_slow(
+        table, punct, pre, run_bytes, post, used_mask, hidden_mask, pure_ascii_run,
+        has_ascii_pair, has_punct_pair, ascii_ctx, punct_ctx,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn check_punct_run_slow(
+    table: &AsciiShapeTable,
+    punct: &UiPunctTable,
+    pre: &[u8],
+    run_bytes: &[u8],
+    post: &[u8],
+    used_mask: u128,
+    hidden_mask: u128,
+    pure_ascii_run: bool,
+    has_ascii_pair: bool,
+    has_punct_pair: bool,
+    ascii_ctx: ActiveAsciiCtx<'_>,
+    punct_ctx: ActivePunctCtx<'_>,
+) -> bool {
     let total_cap = pre.len() + run_bytes.len() + post.len();
     let (mut small, mut stack, mut heap);
     let dst: &mut [u8] = if total_cap <= SMALL_WIN_CAP {

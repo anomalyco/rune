@@ -27,21 +27,21 @@ use super::{
     scan_plain_ascii_or_punct, scan_plain_ascii_or_ui_punct,
 };
 
-const INTER_REG: &[u8] = include_bytes!("../../../../../rune-text-fonts/assets/Inter-Regular.ttf");
-const INTER_SEMI: &[u8] =
+pub(super) const INTER_REG: &[u8] = include_bytes!("../../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+pub(super) const INTER_SEMI: &[u8] =
     include_bytes!("../../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
-const IBM_MONO: &[u8] =
+pub(super) const IBM_MONO: &[u8] =
     include_bytes!("../../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
 const INTER_VAR: &[u8] =
     include_bytes!("../../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
 
 const WARM_ASCII: &str =
     "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
-const GID_NNBSP: u16 = 96;
+pub(super) const GID_NNBSP: u16 = 96;
 const GID_ZWSP: u16 = 97;
-const GID_LIG: u16 = 98;
+pub(super) const GID_LIG: u16 = 98;
 
-fn pu16(out: &mut Vec<u8>, v: u16) {
+pub(super) fn pu16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
@@ -53,11 +53,11 @@ fn pu32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-const fn ascii_gid(byte: u8) -> u16 {
+pub(super) const fn ascii_gid(byte: u8) -> u16 {
     (byte - b' ') as u16 + 1
 }
 
-fn cov1(gids: &[u16]) -> Vec<u8> {
+pub(super) fn cov1(gids: &[u16]) -> Vec<u8> {
     let mut out = Vec::new();
     pu16(&mut out, 1);
     pu16(&mut out, gids.len() as u16);
@@ -67,7 +67,7 @@ fn cov1(gids: &[u16]) -> Vec<u8> {
     out
 }
 
-fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
+pub(super) fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for v in [ltype, 0_u16, subs.len() as u16] {
         pu16(&mut out, v);
@@ -83,7 +83,7 @@ fn build_lookup(ltype: u16, subs: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn build_ot_latn(feat: Tag, feat_lookups: &[u16], lookups: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn build_ot_latn(feat: Tag, feat_lookups: &[u16], lookups: &[Vec<u8>]) -> Vec<u8> {
     let mut sl = Vec::new();
     pu16(&mut sl, 1);
     sl.extend_from_slice(b"latn");
@@ -125,7 +125,7 @@ fn build_ot_latn(feat: Tag, feat_lookups: &[u16], lookups: &[Vec<u8>]) -> Vec<u8
     out
 }
 
-fn build_sfnt(mut tables: Vec<(Tag, Vec<u8>)>) -> Vec<u8> {
+pub(super) fn build_sfnt(mut tables: Vec<(Tag, Vec<u8>)>) -> Vec<u8> {
     tables.sort_unstable_by_key(|(t, _)| t.to_u32());
     let mut out = Vec::new();
     pu32(&mut out, SFNT_TRUETYPE);
@@ -150,7 +150,7 @@ fn build_sfnt(mut tables: Vec<(Tag, Vec<u8>)>) -> Vec<u8> {
     out
 }
 
-fn synth_base_tables(include_space: bool, space_adv: u16) -> Vec<(Tag, Vec<u8>)> {
+pub(super) fn synth_base_tables(include_space: bool, space_adv: u16) -> Vec<(Tag, Vec<u8>)> {
     let num_glyphs: u16 = 99;
     let mut head = vec![0_u8; 54];
     head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
@@ -217,7 +217,7 @@ fn build_pair_fmt1(first: u16, second: u16, vf1: u16, vf2: u16, v1: &[i16], v2: 
     out
 }
 
-fn build_table(bytes: &[u8]) -> Box<AsciiShapeTable> {
+pub(super) fn build_table(bytes: &[u8]) -> Box<AsciiShapeTable> {
     let font = FontRef::from_index(bytes, 0).expect("valid font");
     let data = ShaperData::new(&font);
     let shaper = data.shaper(&font).build();

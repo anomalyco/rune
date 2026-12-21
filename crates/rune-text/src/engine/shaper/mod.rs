@@ -52,6 +52,7 @@ use cluster_map::{
     FaceBucketCache, GraphemeCluster, SelectedFace, emit_ascii_run_with_hint,
     select_face_for_cluster_cached,
 };
+use emit_punct::{CharFlags, RunStyles};
 use face_select::CachedFace;
 
 const DATA_CACHE_CAP: usize = 64;
@@ -258,34 +259,13 @@ impl Shaper {
         collection: &FontCollection,
         builder: &mut ShapedParagraphBuilder,
     ) {
-        self.last_certified_ascii_table = None;
-        if text.is_empty() || flattened.styles.is_empty() { return; }
-        let char_count = analysis.char_info().len();
-        self.face_buckets.begin_shape();
-        let identity = collection.cache_identity();
-        self.seg_scratch.on_shape_text_start(char_count);
-        if self.try_shape_fast_ltr(text, analysis, flattened, inline_boxes, collection, identity, builder) {
-            let _ = self.seg_scratch.on_shape_text_end(char_count);
-            self.sync_retained_bytes();
+        if !analysis.fast_flags.is_empty() {
+            let mut owned = analysis.clone();
+            owned.ensure_info(text);
+            self.shape_into_ref(text, fast_ltr::AnalysisRef::Mut(&mut owned), fast_ltr::FlattenedRef::Shared(flattened), inline_boxes, collection, builder);
             return;
         }
-        let mut segments = std::mem::take(&mut self.segments_scratch);
-        let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
-        window::itemize_segments_into(
-            text, 0..text.len(), analysis, flattened, inline_boxes, &mut box_splits, &mut segments,
-        );
-        let mut grew = false;
-        for seg in &segments {
-            let style = &flattened.styles[seg.style_index as usize];
-            let _ = self.shape_segment(
-                text, analysis, flattened, style, seg, collection, identity, builder, &mut grew,
-                true, None,
-            );
-        }
-        self.segments_scratch = segments;
-        self.box_splits_scratch = box_splits;
-        let _ = (grew, self.seg_scratch.on_shape_text_end(char_count));
-        self.sync_retained_bytes();
+        self.shape_into_ref(text, fast_ltr::AnalysisRef::Shared(analysis), fast_ltr::FlattenedRef::Shared(flattened), inline_boxes, collection, builder);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -428,7 +408,7 @@ impl Shaper {
             HotProbe::Rejected(slot) => Some(slot),
             HotProbe::Skip => None,
             HotProbe::Lookup => if let (Some(hk), Some(used_mask)) = (&hot_key, run_ascii_mask) {
-                match self.try_shape_ascii_hot(hk, text, analysis, flattened, style, run_style_idx, &byte_range, &char_range, bidi_level, &selected, used_mask, whole_text, require_ascii_table, single_style, builder) {
+                match self.try_shape_ascii_hot(hk, text, analysis, RunStyles::from_slice(flattened.char_style_indices), style, run_style_idx, &byte_range, &char_range, bidi_level, &selected, used_mask, whole_text, require_ascii_table, single_style, builder) {
                     HotOutcome::Hit(_) => return true,
                     HotOutcome::RejectedByContext(slot) => Some(slot),
                     HotOutcome::Miss => None,
@@ -481,8 +461,8 @@ impl Shaper {
                         }
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run_with_hint(
-                            builder, text, byte_range, char_range, analysis.char_info(),
-                            flattened.char_style_indices, style, run_style_idx, face_id,
+                            builder, text, byte_range, char_range, CharFlags::Info(analysis.char_info()),
+                            RunStyles::from_slice(flattened.char_style_indices), style, run_style_idx, face_id,
                             metrics_index, upem, bidi_level, table, used_mask, single_style,
                         );
                         self.ascii_hits += 1;

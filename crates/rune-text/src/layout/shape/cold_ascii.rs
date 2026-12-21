@@ -571,6 +571,7 @@ impl TextSystem {
                     is_plain_ascii_or_ext_punct: true,
                     has_newline,
                     ext_punct_mask: ui_punct_mask,
+                    compact: !no_wrap_analysis && (byte_order || base != BaseDirection::Rtl),
                 };
                 let es = &mut *self.engine_scratch;
                 es.analyzer.analyze_with_hint(

@@ -835,3 +835,71 @@ fn analyze_with_hint_and_multibyte_tail_match_unhinted() {
         assert_eq!(out_h.is_plain_ascii, out_p.is_plain_ascii, "orig={orig:?}");
     }
 }
+
+#[test]
+fn compact_fast_flags_swar_and_materialize_match_info_bit_for_bit() {
+    use super::{
+        F_L1_RESETTABLE, F_L1_X9_TRANSPARENT, FF_GRAPHEME_START, FF_L1_RESETTABLE,
+        FF_L1_X9_TRANSPARENT, FF_SOFT_WRAP, FF_WORD_BOUNDARY,
+    };
+    use crate::layout::shape::prepare::TextScanFlags;
+
+    let mut compact_a = Analyzer::new();
+    let mut full_a = Analyzer::new();
+    let mut out_c = Analysis::default();
+    let mut out_f = Analysis::default();
+    let mut cases: Vec<String> = vec![
+        String::new(),
+        "a".into(),
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".into(),
+        "abcdefgh@ijklmno[pqrstuv`wxyzabcd{efghijkl~mnopqrst".into(),
+        "  alpha   beta-123  a-4  don't  foo_bar  1,234.56  ".into(),
+        "line1\r\nline2\nline3\r".into(),
+        "\u{202f}\u{202f}\u{2066}code_ident\u{2069}\u{202f}\u{202f}".into(),
+        "Before \u{202f}\u{202f}\u{2066}veryLongIdentifierName123\u{2069}\u{202f}\u{202f}\u{200b}, and bounded caches.".into(),
+        "\u{2066}a \u{200b}\u{2069} \u{200b}\r\n\u{2066}b \u{200b}".into(),
+        "em\u{2014}dash en\u{2013}dash \u{00b7} \u{2022} 2\u{00d7}3 \u{2026} \u{2018}q\u{2019} \u{201c}d\u{201d}".into(),
+        "non-ascii fallback \u{05e9}\u{05dc}\u{05d5}\u{05dd}".into(),
+    ];
+    for n in 0..=24 {
+        cases.push(format!("{} {}_{}-1", "a".repeat(n), "Z".repeat(n), "m".repeat(n)));
+    }
+    let no_wrap: &[(usize, usize)] = &[(2, 12)];
+    for text in &cases {
+        let hint = TextScanFlags::scan(text).analysis_hint().with_compact(true);
+        let nw = if text.len() >= 12 && text.is_char_boundary(2) && text.is_char_boundary(12) {
+            no_wrap
+        } else {
+            &[]
+        };
+        for dir in [BaseDirection::Ltr, BaseDirection::Auto, BaseDirection::Rtl] {
+            for mode in [AnalysisMode::default(), AnalysisMode { byte_order_ltr: true, no_wrap: false }] {
+                compact_a.analyze_with_hint(text, dir, mode, LineBreakConfig::default(), nw, Some(hint), &mut out_c);
+                full_a.analyze(text, dir, mode, LineBreakConfig::default(), nw, &mut out_f);
+                assert_eq!(out_c.char_len(), out_f.info.len(), "len text={text:?}");
+                assert_eq!(out_c.levels, out_f.levels, "levels text={text:?} dir={dir:?}");
+                assert_eq!(out_c.is_plain_ascii, out_f.is_plain_ascii);
+                assert_eq!(out_c.is_plain_ascii_or_ui_punct, out_f.is_plain_ascii_or_ui_punct);
+                let expect_compact = !text.is_empty()
+                    && (hint.is_plain_ascii || hint.is_plain_ascii_or_ext_punct)
+                    && (mode.byte_order_ltr || dir != BaseDirection::Rtl);
+                assert_eq!(!out_c.fast_flags.is_empty(), expect_compact, "compact text={text:?} dir={dir:?}");
+                if expect_compact {
+                    assert!(out_c.info.is_empty());
+                    for (&ff, ci) in out_c.fast_flags.iter().zip(&out_f.info) {
+                        assert_eq!((ff & FF_GRAPHEME_START) != 0, (ci.flags & F_GRAPHEME_START) != 0);
+                        assert_eq!((ff & FF_WORD_BOUNDARY) != 0, (ci.flags & F_WORD_BOUNDARY) != 0);
+                        assert_eq!((ff & FF_SOFT_WRAP) != 0, (ci.flags & F_SOFT_WRAP) != 0);
+                        assert_eq!((ff & FF_L1_RESETTABLE) != 0, (ci.flags & F_L1_RESETTABLE) != 0);
+                        assert_eq!((ff & FF_L1_X9_TRANSPARENT) != 0, (ci.flags & F_L1_X9_TRANSPARENT) != 0);
+                    }
+                    out_c.ensure_info(text);
+                    assert!(out_c.fast_flags.is_empty());
+                }
+                assert_eq!(info_tuples(&out_c.info), info_tuples(&out_f.info), "mat text={text:?}");
+            }
+        }
+    }
+    out_c.clear();
+    assert!(out_c.fast_flags.is_empty() && out_c.info.is_empty());
+}

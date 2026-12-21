@@ -350,7 +350,7 @@ impl TextSystem {
             analysis_mode,
             LINE_BREAK_CONFIG,
             &scratch.no_wrap,
-            Some(prepare::TextScanFlags { first_tab: None, ..scan }.analysis_hint()),
+            Some(prepare::TextScanFlags { first_tab: None, ..scan }.analysis_hint().with_compact(inline_boxes.is_empty() && !no_wrap_analysis && (byte_order || base != BaseDirection::Rtl))),
             &mut es.analysis,
         );
         prepare::ensure_pre_trak_zero_spacing(scan, text, is_secret, first_tab, spans, flat_styles, no_inline_extras, inline_boxes, system, mono_style, base_trak, &mut scratch.zero_spacing, &mut zero_spacing_ready);

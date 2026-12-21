@@ -237,16 +237,27 @@ impl FlattenedSpans<'_, '_> {
     }
 }
 
+/// Counts UTF-8 scalars in a valid UTF-8 byte slice via 8-byte SWAR non-continuation counting.
+#[inline]
+fn count_utf8_chars(bytes: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (mut cont, mut chunks) = (0_usize, bytes.chunks_exact(8));
+    for c in &mut chunks {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        cont += ((w & !(w << 1)) & HI).count_ones() as usize;
+    }
+    for &b in chunks.remainder() { cont += usize::from((b & 0xC0) == 0x80); }
+    bytes.len() - cont
+}
+
 /// Flattens `default_span` and `override_spans` (last-writer-wins on overlaps) in one sweep line,
 /// borrowing reusable output slices from `scratch` and caller-owned styles (zero allocations once
 /// `scratch` is warm).
 pub fn flatten_spans<'a, 's>(
-    text: &str,
-    default_span: &'s SpanInput<'a>,
-    override_spans: &'s [SpanInput<'a>],
+    text: &str, default_span: &'s SpanInput<'a>, override_spans: &'s [SpanInput<'a>],
     scratch: &'s mut SpanScratch,
 ) -> FlattenedSpans<'a, 's> {
-    let char_count = if text.is_ascii() { text.len() } else { text.chars().count() };
+    let char_count = if text.is_ascii() { text.len() } else { count_utf8_chars(text.as_bytes()) };
     flatten_spans_analyzed(text, char_count, default_span, override_spans, scratch)
 }
 
@@ -254,88 +265,93 @@ pub fn flatten_spans<'a, 's>(
 /// a single-pass fast path when `override_spans` are strictly sorted, disjoint, non-empty, and
 /// char-boundary-aligned.
 pub(super) fn flatten_spans_analyzed<'a, 's>(
-    text: &str,
-    char_count: usize,
-    default_span: &'s SpanInput<'a>,
-    override_spans: &'s [SpanInput<'a>],
-    scratch: &'s mut SpanScratch,
+    text: &str, char_count: usize, default_span: &'s SpanInput<'a>,
+    override_spans: &'s [SpanInput<'a>], scratch: &'s mut SpanScratch,
 ) -> FlattenedSpans<'a, 's> {
+    if !flatten_spans_into(text, char_count, default_span, override_spans, scratch, true) {
+        return FlattenedSpans { styles: FlattenedStyles::Single([default_span.clone()]), runs: &scratch.style_runs, char_style_indices: &[], has_multiple_styles: false };
+    }
+    FlattenedSpans {
+        styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
+        runs: &scratch.style_runs,
+        char_style_indices: &scratch.char_style_indices,
+        has_multiple_styles: scratch.style_runs.len() > 1,
+    }
+}
+
+/// Like [`flatten_spans_analyzed`], skipping the per-char `char_style_indices` fill and returning
+/// the backing scratch `Vec` when live overrides exist so callers materialize it only on fallback.
+pub(super) fn flatten_spans_analyzed_lazy<'a, 's>(
+    text: &str, char_count: usize, default_span: &'s SpanInput<'a>,
+    override_spans: &'s [SpanInput<'a>], scratch: &'s mut SpanScratch,
+) -> (FlattenedSpans<'a, 's>, Option<&'s mut Vec<u32>>) {
+    if !flatten_spans_into(text, char_count, default_span, override_spans, scratch, false) {
+        return (FlattenedSpans { styles: FlattenedStyles::Single([default_span.clone()]), runs: &scratch.style_runs, char_style_indices: &[], has_multiple_styles: false }, None);
+    }
+    (
+        FlattenedSpans {
+            styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
+            runs: &scratch.style_runs,
+            char_style_indices: &[],
+            has_multiple_styles: scratch.style_runs.len() > 1,
+        },
+        Some(&mut scratch.char_style_indices),
+    )
+}
+
+fn push_single_run(text_len: usize, char_count: usize, span_id: u32, runs: &mut Vec<StyleRun>) -> bool {
+    if text_len != 0 {
+        runs.push(StyleRun { byte_range: 0..text_len, char_range: 0..char_count, style_index: 0, span_id });
+    }
+    false
+}
+
+fn flatten_spans_into(
+    text: &str, char_count: usize, default_span: &SpanInput<'_>,
+    override_spans: &[SpanInput<'_>], scratch: &mut SpanScratch, fill_csi: bool,
+) -> bool {
     debug_assert_eq!(char_count, text.chars().count(), "char_count must match text scalar count");
     let text_len = text.len();
     scratch.style_runs.clear();
     scratch.char_style_indices.clear();
-
     if override_spans.is_empty() || text_len == 0 {
-        return single_style_spans(text_len, char_count, default_span, scratch);
+        return push_single_run(text_len, char_count, default_span.span_id, &mut scratch.style_runs);
     }
-
     let is_ascii = text_len == char_count;
-    let mut prev_end = 0_usize;
-    let mut sorted_disjoint = true;
+    let (mut prev_end, mut sorted_disjoint) = (0_usize, true);
     for ov in override_spans {
         let (s, e) = (ov.range.start, ov.range.end);
-        if prev_end > s
-            || s >= e
-            || e > text_len
-            || (!is_ascii && (!text.is_char_boundary(s) || !text.is_char_boundary(e)))
-        {
+        if prev_end > s || s >= e || e > text_len || (!is_ascii && (!text.is_char_boundary(s) || !text.is_char_boundary(e))) {
             sorted_disjoint = false;
             break;
         }
         prev_end = e;
     }
     if sorted_disjoint {
-        scratch.char_style_indices.reserve(char_count);
+        if fill_csi { scratch.char_style_indices.reserve(char_count); }
         scratch.style_runs.reserve(1 + 2 * override_spans.len());
-        let mut byte_cursor = 0_usize;
-        let mut char_cursor = 0_usize;
+        let (mut byte_cursor, mut char_cursor, bytes) = (0_usize, 0_usize, text.as_bytes());
         for (idx, ov) in override_spans.iter().enumerate() {
             let (s, e) = (ov.range.start, ov.range.end);
             if byte_cursor < s {
-                let seg_chars =
-                    if is_ascii { s - byte_cursor } else { text[byte_cursor..s].chars().count() };
-                let next_char = char_cursor + seg_chars;
-                scratch.char_style_indices.resize(next_char, 0);
-                scratch.style_runs.push(StyleRun {
-                    byte_range: byte_cursor..s,
-                    char_range: char_cursor..next_char,
-                    style_index: 0,
-                    span_id: default_span.span_id,
-                });
+                let next_char = char_cursor + if is_ascii { s - byte_cursor } else { count_utf8_chars(&bytes[byte_cursor..s]) };
+                if fill_csi { scratch.char_style_indices.resize(next_char, 0); }
+                scratch.style_runs.push(StyleRun { byte_range: byte_cursor..s, char_range: char_cursor..next_char, style_index: 0, span_id: default_span.span_id });
                 char_cursor = next_char;
             }
-            let seg_chars = if is_ascii { e - s } else { text[s..e].chars().count() };
-            let next_char = char_cursor + seg_chars;
+            let next_char = char_cursor + if is_ascii { e - s } else { count_utf8_chars(&bytes[s..e]) };
             let style_index = (idx + 1) as u32;
-            scratch.char_style_indices.resize(next_char, style_index);
-            scratch.style_runs.push(StyleRun {
-                byte_range: s..e,
-                char_range: char_cursor..next_char,
-                style_index,
-                span_id: ov.span_id,
-            });
-            byte_cursor = e;
-            char_cursor = next_char;
+            if fill_csi { scratch.char_style_indices.resize(next_char, style_index); }
+            scratch.style_runs.push(StyleRun { byte_range: s..e, char_range: char_cursor..next_char, style_index, span_id: ov.span_id });
+            (byte_cursor, char_cursor) = (e, next_char);
         }
         if byte_cursor < text_len {
-            scratch.char_style_indices.resize(char_count, 0);
-            scratch.style_runs.push(StyleRun {
-                byte_range: byte_cursor..text_len,
-                char_range: char_cursor..char_count,
-                style_index: 0,
-                span_id: default_span.span_id,
-            });
+            if fill_csi { scratch.char_style_indices.resize(char_count, 0); }
+            scratch.style_runs.push(StyleRun { byte_range: byte_cursor..text_len, char_range: char_cursor..char_count, style_index: 0, span_id: default_span.span_id });
         }
-        debug_assert_eq!(scratch.char_style_indices.len(), char_count);
-        let has_multiple = scratch.style_runs.len() > 1;
-        return FlattenedSpans {
-            styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
-            runs: &scratch.style_runs,
-            char_style_indices: &scratch.char_style_indices,
-            has_multiple_styles: has_multiple,
-        };
+        debug_assert!(!fill_csi || scratch.char_style_indices.len() == char_count);
+        return true;
     }
-
     scratch.boundaries.clear();
     scratch.events.clear();
     for (idx, ov) in override_spans.iter().enumerate() {
@@ -344,92 +360,42 @@ pub(super) fn flatten_spans_analyzed<'a, 's>(
         if s < e {
             if scratch.events.is_empty() {
                 scratch.boundaries.reserve(2 + 2 * (override_spans.len() - idx));
-                scratch.boundaries.push(0);
-                scratch.boundaries.push(text_len);
+                scratch.boundaries.extend_from_slice(&[0, text_len]);
                 scratch.events.reserve(override_spans.len() - idx);
             }
-            scratch.boundaries.push(s);
-            scratch.boundaries.push(e);
+            scratch.boundaries.extend_from_slice(&[s, e]);
             scratch.events.push((s, e, (idx + 1) as u32));
         }
     }
     if scratch.events.is_empty() {
-        return single_style_spans(text_len, char_count, default_span, scratch);
+        return push_single_run(text_len, char_count, default_span.span_id, &mut scratch.style_runs);
     }
-
     rune_core::sort::sort_usize(&mut scratch.boundaries);
     scratch.boundaries.dedup();
-    rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| {
-        (sa, ia) < (sb, ib)
-    });
-
-    scratch.char_style_indices.reserve(char_count);
+    rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+    if fill_csi { scratch.char_style_indices.reserve(char_count); }
     scratch.active.clear();
-    let mut ev_cursor = 0_usize;
-    let mut char_cursor = 0_usize;
+    let (mut ev_cursor, mut char_cursor, bytes) = (0_usize, 0_usize, text.as_bytes());
     for win in scratch.boundaries.windows(2) {
         let (seg_s, seg_e) = (win[0], win[1]);
-        if seg_s >= seg_e {
-            continue;
-        }
+        if seg_s >= seg_e { continue; }
         scratch.active.retain(|&(_, e)| e > seg_s);
         while ev_cursor < scratch.events.len() && scratch.events[ev_cursor].0 <= seg_s {
             let (_, e, id) = scratch.events[ev_cursor];
             ev_cursor += 1;
-            if e > seg_s {
-                scratch.active.push((id, e));
-            }
+            if e > seg_s { scratch.active.push((id, e)); }
         }
         let chosen = scratch.active.iter().map(|&(id, _)| id).max().unwrap_or(0);
-        let seg_chars = if is_ascii { seg_e - seg_s } else { text[seg_s..seg_e].chars().count() };
-        let next_char = char_cursor + seg_chars;
-        scratch.char_style_indices.resize(next_char, chosen);
-        let span_id =
-            if chosen == 0 { default_span.span_id } else { override_spans[chosen as usize - 1].span_id };
+        let next_char = char_cursor + if is_ascii { seg_e - seg_s } else { count_utf8_chars(&bytes[seg_s..seg_e]) };
+        if fill_csi { scratch.char_style_indices.resize(next_char, chosen); }
+        let span_id = if chosen == 0 { default_span.span_id } else { override_spans[chosen as usize - 1].span_id };
         match scratch.style_runs.last_mut() {
-            Some(prev) if prev.style_index == chosen => {
-                prev.byte_range.end = seg_e;
-                prev.char_range.end = next_char;
-            }
-            _ => scratch.style_runs.push(StyleRun {
-                byte_range: seg_s..seg_e,
-                char_range: char_cursor..next_char,
-                style_index: chosen,
-                span_id,
-            }),
+            Some(prev) if prev.style_index == chosen => { prev.byte_range.end = seg_e; prev.char_range.end = next_char; }
+            _ => scratch.style_runs.push(StyleRun { byte_range: seg_s..seg_e, char_range: char_cursor..next_char, style_index: chosen, span_id }),
         }
         char_cursor = next_char;
     }
-
-    let has_multiple = scratch.style_runs.len() > 1;
-    FlattenedSpans {
-        styles: FlattenedStyles::Borrowed { default: default_span, overrides: override_spans },
-        runs: &scratch.style_runs,
-        char_style_indices: &scratch.char_style_indices,
-        has_multiple_styles: has_multiple,
-    }
-}
-
-fn single_style_spans<'a, 's>(
-    text_len: usize,
-    char_count: usize,
-    default_span: &SpanInput<'a>,
-    scratch: &'s mut SpanScratch,
-) -> FlattenedSpans<'a, 's> {
-    if text_len != 0 {
-        scratch.style_runs.push(StyleRun {
-            byte_range: 0..text_len,
-            char_range: 0..char_count,
-            style_index: 0,
-            span_id: default_span.span_id,
-        });
-    }
-    FlattenedSpans {
-        styles: FlattenedStyles::Single([default_span.clone()]),
-        runs: &scratch.style_runs,
-        char_style_indices: &[],
-        has_multiple_styles: false,
-    }
+    true
 }
 
 #[inline]

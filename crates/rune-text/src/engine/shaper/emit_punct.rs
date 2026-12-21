@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::analyze::CharInfo;
+use super::super::analyze::{Analysis, CharInfo, FF_SOFT_WRAP, FF_WORD_BOUNDARY};
 use super::super::ascii_table::{
     ASCII_COUNT, ASCII_START, AsciiShapeTable, PUNCT_BIT_BASE, PUNCT_CHARS, PUNCT_VIRTUAL_MASK,
     UI_PUNCT_COUNT, UiPunctTable, decode_punct_at, is_format_ignorable_punct, punct_tok,
@@ -10,8 +10,49 @@ use super::super::ascii_table::{
 use super::super::shaped::{
     L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedParagraphBuilder,
 };
-use super::super::spans::SpanInput;
+use super::super::spans::{SpanInput, StyleRun};
 use super::super::unicode::Whitespace;
+
+/// Per-character boundary flags read by the ASCII/punct emitters (`CharInfo` or compact `u8`).
+pub(super) trait FlagEntry: Copy {
+    fn is_sw(self) -> bool;
+    fn is_wb(self) -> bool;
+}
+impl FlagEntry for CharInfo {
+    #[inline(always)] fn is_sw(self) -> bool { self.is_soft_wrap_before() }
+    #[inline(always)] fn is_wb(self) -> bool { self.is_word_boundary() }
+}
+impl FlagEntry for u8 {
+    #[inline(always)] fn is_sw(self) -> bool { (self & FF_SOFT_WRAP) != 0 }
+    #[inline(always)] fn is_wb(self) -> bool { (self & FF_WORD_BOUNDARY) != 0 }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CharFlags<'a> { Info(&'a [CharInfo]), Compact(&'a [u8]) }
+
+#[inline(always)]
+pub(super) fn char_flags(analysis: &Analysis) -> CharFlags<'_> {
+    if analysis.fast_flags.is_empty() { CharFlags::Info(&analysis.info) } else { CharFlags::Compact(&analysis.fast_flags) }
+}
+
+/// Source of per-character style indices for an emitted ASCII/punct run.
+#[derive(Clone, Copy)]
+pub(super) enum RunStyles<'a> {
+    /// Legacy empty `char_style_indices` sentinel: every character belongs to style `0`.
+    DefaultZero,
+    /// Lazy multi-style single-style run: every character belongs to `run_style_idx`.
+    Uniform,
+    /// Full paragraph-indexed per-character style slice.
+    Slice(&'a [u32]),
+    /// Contiguous `StyleRun` slice covering the merged multi-style run (no `char_style_indices` fill).
+    Runs(&'a [StyleRun]),
+}
+impl<'a> RunStyles<'a> {
+    #[inline(always)]
+    pub(super) const fn from_slice(s: &'a [u32]) -> Self {
+        if s.is_empty() { Self::DefaultZero } else { Self::Slice(s) }
+    }
+}
 
 const SLOT_NNBSP: usize = 10;
 const SLOT_ZWSP: usize = 11;
@@ -19,34 +60,24 @@ const SLOT_LRI: usize = 12;
 const SLOT_PDI: usize = 13;
 
 #[inline(always)]
-const fn punct_utf8_len(slot: usize) -> usize {
-    if slot == 0 || slot == 2 { 2 } else { 3 }
+const fn punct_utf8_len(slot: usize) -> usize { if slot == 0 || slot == 2 { 2 } else { 3 } }
+
+#[inline(always)]
+const fn punct_whitespace(slot: usize) -> Whitespace {
+    if slot == SLOT_NNBSP { Whitespace::OtherSpaceSeparator } else { Whitespace::None }
 }
 
 #[inline(always)]
-fn record_punct_l1(builder: &mut ShapedParagraphBuilder, slot: usize, info: CharInfo) {
+fn record_punct_l1(builder: &mut ShapedParagraphBuilder, slot: usize) {
     if slot > SLOT_NNBSP {
         let idx = builder.clusters.len() as u32;
         let masked = idx & L1_ENTRY_INDEX_MASK;
         match slot {
-            SLOT_ZWSP => builder
-                .l1_resettable_clusters
-                .push(masked | L1_ENTRY_X9_BIT),
-            SLOT_LRI => {
-                builder.l1_resettable_clusters.push(masked);
-                builder.isolate_events.push((idx, 1));
-            }
-            SLOT_PDI => {
-                builder.l1_resettable_clusters.push(masked);
-                builder.isolate_events.push((idx, -1));
-            }
+            SLOT_ZWSP => builder.l1_resettable_clusters.push(masked | L1_ENTRY_X9_BIT),
+            SLOT_LRI => { builder.l1_resettable_clusters.push(masked); builder.isolate_events.push((idx, 1)); }
+            SLOT_PDI => { builder.l1_resettable_clusters.push(masked); builder.isolate_events.push((idx, -1)); }
             _ => {}
         }
-    } else {
-        debug_assert!(
-            slot != SLOT_NNBSP || (!info.is_l1_resettable() && !info.is_l1_x9_transparent()),
-            "NNBSP must not carry L1 resettable or X9 flags",
-        );
     }
 }
 
@@ -54,101 +85,24 @@ fn record_punct_l1(builder: &mut ShapedParagraphBuilder, slot: usize, info: Char
 const ASCII_CLUSTER_BASE_FLAGS: u16 = (1 << 3) | (1 << 7) | (1 << 8);
 
 const _: () = {
-    assert!(PUNCT_CHARS.len() == 14);
-    assert!(UI_PUNCT_COUNT == SLOT_NNBSP);
-    assert!(PUNCT_CHARS[SLOT_NNBSP] == '\u{202F}');
-    assert!(PUNCT_CHARS[SLOT_ZWSP] == '\u{200B}');
-    assert!(PUNCT_CHARS[SLOT_LRI] == '\u{2066}');
-    assert!(PUNCT_CHARS[SLOT_PDI] == '\u{2069}');
+    assert!(PUNCT_CHARS.len() == 14 && UI_PUNCT_COUNT == SLOT_NNBSP);
+    assert!(PUNCT_CHARS[SLOT_NNBSP] == '\u{202F}' && PUNCT_CHARS[SLOT_ZWSP] == '\u{200B}');
+    assert!(PUNCT_CHARS[SLOT_LRI] == '\u{2066}' && PUNCT_CHARS[SLOT_PDI] == '\u{2069}');
     let mut i = 0;
-    while i < PUNCT_CHARS.len() {
-        assert!(PUNCT_CHARS[i].len_utf8() == punct_utf8_len(i));
-        i += 1;
-    }
-    assert!(
-        ShapedCluster::new(
-            0,
-            1,
-            0.0,
-            0,
-            1,
-            true,
-            Whitespace::None,
-            false,
-            false,
-            false,
-            true
-        )
-        .flags
-            == ASCII_CLUSTER_BASE_FLAGS
-    );
-    assert!(
-        ShapedCluster::new(
-            0,
-            1,
-            0.0,
-            0,
-            1,
-            true,
-            Whitespace::Space,
-            false,
-            false,
-            false,
-            true
-        )
-        .flags
-            == ASCII_CLUSTER_BASE_FLAGS | 1
-    );
-    assert!(
-        ShapedCluster::new(
-            0,
-            1,
-            0.0,
-            0,
-            1,
-            true,
-            Whitespace::None,
-            true,
-            false,
-            false,
-            true
-        )
-        .flags
-            == ASCII_CLUSTER_BASE_FLAGS | (1 << 4)
-    );
-    assert!(
-        ShapedCluster::new(
-            0,
-            1,
-            0.0,
-            0,
-            1,
-            true,
-            Whitespace::None,
-            false,
-            true,
-            false,
-            true
-        )
-        .flags
-            == ASCII_CLUSTER_BASE_FLAGS | (1 << 5)
-    );
+    while i < PUNCT_CHARS.len() { assert!(PUNCT_CHARS[i].len_utf8() == punct_utf8_len(i)); i += 1; }
+    assert!(ShapedCluster::new(0, 1, 0.0, 0, 1, true, Whitespace::None, false, false, false, true).flags == ASCII_CLUSTER_BASE_FLAGS);
+    assert!(ShapedCluster::new(0, 1, 0.0, 0, 1, true, Whitespace::Space, false, false, false, true).flags == ASCII_CLUSTER_BASE_FLAGS | 1);
+    assert!(ShapedCluster::new(0, 1, 0.0, 0, 1, true, Whitespace::None, true, false, false, true).flags == ASCII_CLUSTER_BASE_FLAGS | (1 << 4));
+    assert!(ShapedCluster::new(0, 1, 0.0, 0, 1, true, Whitespace::None, false, true, false, true).flags == ASCII_CLUSTER_BASE_FLAGS | (1 << 5));
 };
 
 #[inline(always)]
-fn ascii_cluster(byte_start: u32, advance: f32, gid: u16, b: u8, info: CharInfo) -> ShapedCluster {
-    debug_assert_eq!(info.whitespace.to_bits(), u8::from(b == b' '));
+fn ascii_cluster<F: FlagEntry>(byte_start: u32, advance: f32, gid: u16, b: u8, info: F) -> ShapedCluster {
     let flags = ASCII_CLUSTER_BASE_FLAGS
         | u16::from(b == b' ')
-        | (u16::from(info.is_soft_wrap_before()) << 4)
-        | (u16::from(info.is_word_boundary()) << 5);
-    ShapedCluster {
-        byte_start,
-        advance,
-        glyph_data: u32::from(gid),
-        flags,
-        byte_len: 1,
-    }
+        | (u16::from(info.is_sw()) << 4)
+        | (u16::from(info.is_wb()) << 5);
+    ShapedCluster { byte_start, advance, glyph_data: u32::from(gid), flags, byte_len: 1 }
 }
 
 #[inline(always)]
@@ -187,31 +141,68 @@ fn pair_delta_punct(
 }
 
 #[inline]
+fn style_at(run_styles: RunStyles<'_>, char_idx: usize, run_style_idx: u32, cur: &mut usize) -> u32 {
+    match run_styles {
+        RunStyles::DefaultZero => 0,
+        RunStyles::Uniform => run_style_idx,
+        RunStyles::Slice(all) => all[char_idx],
+        RunStyles::Runs(runs) => {
+            while *cur + 1 < runs.len() && runs[*cur].char_range.end <= char_idx { *cur += 1; }
+            runs[*cur].style_index
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn sync_bulk_cluster_styles(
     builder: &mut ShapedParagraphBuilder,
-    sub_styles: &[u32],
+    run_styles: RunStyles<'_>,
+    c_start: usize,
+    c_end: usize,
     run_style_idx: u32,
     bulk_styles: bool,
     single_style: bool,
     multi: &mut bool,
 ) {
-    if !bulk_styles {
-        return;
-    }
-    if single_style {
-        debug_assert!(sub_styles.iter().all(|&s| s == run_style_idx));
-    } else if !*multi {
-        *multi = sub_styles.iter().any(|&s| s != run_style_idx);
-    }
-    if *multi || builder.has_multi_span_cluster {
-        if !builder.has_multi_span_cluster {
-            builder.enable_cluster_styles(builder.clusters.len(), run_style_idx);
+    if !bulk_styles { return; }
+    match run_styles {
+        RunStyles::DefaultZero => {}
+        RunStyles::Uniform => {
+            if *multi || builder.has_multi_span_cluster {
+                if !builder.has_multi_span_cluster { builder.enable_cluster_styles(builder.clusters.len(), run_style_idx); }
+                let new_len = builder.cluster_style_indices.len() + (c_end - c_start);
+                builder.cluster_style_indices.resize(new_len, run_style_idx);
+            }
         }
-        if single_style {
-            let new_len = builder.cluster_style_indices.len() + sub_styles.len();
-            builder.cluster_style_indices.resize(new_len, run_style_idx);
-        } else {
-            builder.cluster_style_indices.extend_from_slice(sub_styles);
+        RunStyles::Slice(all) => {
+            let sub = &all[c_start..c_end];
+            if single_style { debug_assert!(sub.iter().all(|&s| s == run_style_idx)); }
+            else if !*multi { *multi = sub.iter().any(|&s| s != run_style_idx); }
+            if *multi || builder.has_multi_span_cluster {
+                if !builder.has_multi_span_cluster { builder.enable_cluster_styles(builder.clusters.len(), run_style_idx); }
+                if single_style {
+                    let new_len = builder.cluster_style_indices.len() + sub.len();
+                    builder.cluster_style_indices.resize(new_len, run_style_idx);
+                } else {
+                    builder.cluster_style_indices.extend_from_slice(sub);
+                }
+            }
+        }
+        RunStyles::Runs(runs) => {
+            if !*multi {
+                *multi = runs.iter().any(|sr| sr.char_range.start < c_end && sr.char_range.end > c_start && sr.style_index != run_style_idx);
+            }
+            if *multi || builder.has_multi_span_cluster {
+                if !builder.has_multi_span_cluster { builder.enable_cluster_styles(builder.clusters.len(), run_style_idx); }
+                for sr in runs {
+                    let (lo, hi) = (sr.char_range.start.max(c_start), sr.char_range.end.min(c_end));
+                    if lo < hi {
+                        let new_len = builder.cluster_style_indices.len() + (hi - lo);
+                        builder.cluster_style_indices.resize(new_len, sr.style_index);
+                    }
+                }
+            }
         }
     }
 }
@@ -220,10 +211,10 @@ fn sync_bulk_cluster_styles(
 /// over a `TrustedLen` iterator, accumulating `run_advance` left-to-right for 0-ULP parity.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn emit_printable_ascii_fast(
+pub(super) fn emit_printable_ascii_fast<F: FlagEntry>(
     clusters: &mut Vec<ShapedCluster>,
     sub_bytes: &[u8],
-    sub_infos: &[CharInfo],
+    sub_infos: &[F],
     byte_base: usize,
     scale: f32,
     table: &AsciiShapeTable,
@@ -257,7 +248,6 @@ pub(super) fn emit_printable_ascii_fast(
         let last = n - 1;
         let mut s = usize::from(sub_bytes[0].wrapping_sub(ASCII_START));
         assert!(s < ASCII_COUNT);
-        clusters.reserve(n);
         if last > 0 {
             clusters.extend(
                 sub_bytes[..last]
@@ -322,15 +312,15 @@ pub(super) fn emit_printable_ascii_fast(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_clean_ascii_slice(
+pub(super) fn emit_clean_ascii_slice<F: FlagEntry>(
     builder: &mut ShapedParagraphBuilder,
     bytes: &[u8],
     clean_start: usize,
     clean_end: usize,
     byte_base: usize,
     char_base: usize,
-    infos: &[CharInfo],
-    char_style_indices: &[u32],
+    infos: &[F],
+    run_styles: RunStyles<'_>,
     style: &SpanInput<'_>,
     run_style_idx: u32,
     single_style: bool,
@@ -341,29 +331,18 @@ pub(super) fn emit_clean_ascii_slice(
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
-    let track_styles = !char_style_indices.is_empty();
+    let track_styles = !matches!(run_styles, RunStyles::DefaultZero);
     let has_cr = (used_mask & (1_u128 << b'\r')) != 0;
     let has_nl = has_cr || (used_mask & (1_u128 << b'\n')) != 0;
     let bulk_styles = track_styles && !has_cr;
     let (letter_spacing, word_spacing) = (style.letter_spacing, style.word_spacing);
     let (has_ls, has_ws) = (letter_spacing != 0.0, word_spacing != 0.0);
-    let sub_infos = &infos[char_base + clean_start..char_base + clean_end];
-    let sub_styles = if track_styles {
-        &char_style_indices[char_base + clean_start..char_base + clean_end]
-    } else {
-        &[]
-    };
+    let (c_start, c_end) = (char_base + clean_start, char_base + clean_end);
+    let sub_infos = &infos[c_start..c_end];
     let mut adv_acc = *run_advance;
     let mut multi =
         *run_multi_span || (!track_styles && clean_start < clean_end && run_style_idx != 0);
-    sync_bulk_cluster_styles(
-        builder,
-        sub_styles,
-        run_style_idx,
-        bulk_styles,
-        single_style,
-        &mut multi,
-    );
+    sync_bulk_cluster_styles(builder, run_styles, c_start, c_end, run_style_idx, bulk_styles, single_style, &mut multi);
     if !has_nl && !has_ls && !has_ws && scale > 0.0 {
         emit_printable_ascii_fast(
             &mut builder.clusters,
@@ -385,67 +364,34 @@ pub(super) fn emit_clean_ascii_slice(
     }
     let (gids, advs, kern_dense) = table.ascii_arrays();
     let glyph_len = builder.glyphs.len() as u32;
-    let mut i = clean_start;
+    let (mut i, mut sr_cur) = (clean_start, 0_usize);
     while i < clean_end {
         let b = bytes[i];
         let info = sub_infos[i - clean_start];
         if track_styles && !bulk_styles {
-            builder.push_cluster_style(
-                true,
-                builder.clusters.len(),
-                run_style_idx,
-                sub_styles[i - clean_start],
-                &mut multi,
-            );
+            let cs = style_at(run_styles, char_base + i, run_style_idx, &mut sr_cur);
+            builder.push_cluster_style(true, builder.clusters.len(), run_style_idx, cs, &mut multi);
         }
         if has_nl && (b == b'\r' || b == b'\n') {
-            let step = if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' {
-                2
-            } else {
-                1
-            };
+            let step = if b == b'\r' && i + 1 < clean_end && bytes[i + 1] == b'\n' { 2 } else { 1 };
             builder.clusters.push(ShapedCluster::new(
-                (byte_base + i) as u32,
-                step as u16,
-                0.0,
-                glyph_len,
-                0,
-                false,
-                Whitespace::Newline,
-                info.is_soft_wrap_before(),
-                info.is_word_boundary(),
-                false,
-                true,
+                (byte_base + i) as u32, step as u16, 0.0, glyph_len, 0, false,
+                Whitespace::Newline, info.is_sw(), info.is_wb(), false, true,
             ));
             i += step;
             continue;
         }
         let s = usize::from(b - ASCII_START);
         let mut x_adv = advs[s];
-        if has_kern && i + 1 < bytes.len() {
-            x_adv += pair_delta_ascii(table, kern_dense, b, bytes[i + 1]);
-        }
+        if has_kern && i + 1 < bytes.len() { x_adv += pair_delta_ascii(table, kern_dense, b, bytes[i + 1]); }
         let mut extra = 0.0_f32;
-        if has_ls {
-            extra += letter_spacing;
-        }
-        if has_ws && b == b' ' {
-            extra += word_spacing;
-        }
+        if has_ls { extra += letter_spacing; }
+        if has_ws && b == b' ' { extra += word_spacing; }
         let adv = (x_adv as f32) * scale + extra;
         adv_acc += adv;
+        let ws = if b == b' ' { Whitespace::Space } else { Whitespace::None };
         builder.clusters.push(ShapedCluster::new(
-            (byte_base + i) as u32,
-            1,
-            adv,
-            u32::from(gids[s]),
-            1,
-            true,
-            info.whitespace,
-            info.is_soft_wrap_before(),
-            info.is_word_boundary(),
-            false,
-            true,
+            (byte_base + i) as u32, 1, adv, u32::from(gids[s]), 1, true, ws, info.is_sw(), info.is_wb(), false, true,
         ));
         i += 1;
     }
@@ -457,14 +403,14 @@ pub(super) fn emit_clean_ascii_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_clean_ascii_punct_slice(
+pub(super) fn emit_clean_ascii_punct_slice<F: FlagEntry>(
     builder: &mut ShapedParagraphBuilder,
     bytes: &[u8],
     char_len: usize,
     byte_base: usize,
     char_base: usize,
-    infos: &[CharInfo],
-    char_style_indices: &[u32],
+    infos: &[F],
+    run_styles: RunStyles<'_>,
     style: &SpanInput<'_>,
     run_style_idx: u32,
     single_style: bool,
@@ -476,76 +422,46 @@ pub(super) fn emit_clean_ascii_punct_slice(
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
-    let track_styles = !char_style_indices.is_empty();
+    let track_styles = !matches!(run_styles, RunStyles::DefaultZero);
     let has_cr = (used_mask & (1_u128 << b'\r')) != 0;
     let has_nl = has_cr || (used_mask & (1_u128 << b'\n')) != 0;
     let bulk_styles = track_styles && !has_cr;
-    let letter_spacing = style.letter_spacing;
-    let word_spacing = style.word_spacing;
-    let has_ls = letter_spacing != 0.0;
-    let has_ws = word_spacing != 0.0;
+    let (letter_spacing, word_spacing) = (style.letter_spacing, style.word_spacing);
+    let (has_ls, has_ws) = (letter_spacing != 0.0, word_spacing != 0.0);
     let can_fast_ascii = !has_nl && !has_ls && !has_ws && scale > 0.0;
     let hidden_ign_mask = punct.hidden_ignorable_mask();
     let (gids, advs, kern_dense) = table.ascii_arrays();
     let infos = &infos[char_base..char_base + char_len];
-    let styles = if track_styles {
-        &char_style_indices[char_base..char_base + char_len]
-    } else {
-        &[]
-    };
     let mut adv_acc = *run_advance;
     let mut multi = *run_multi_span || (!track_styles && !bytes.is_empty() && run_style_idx != 0);
-    sync_bulk_cluster_styles(
-        builder,
-        styles,
-        run_style_idx,
-        bulk_styles,
-        single_style,
-        &mut multi,
-    );
+    sync_bulk_cluster_styles(builder, run_styles, char_base, char_base + char_len, run_style_idx, bulk_styles, single_style, &mut multi);
     let pbits = used_mask & PUNCT_VIRTUAL_MASK;
     let single_slot = pbits
         .is_power_of_two()
         .then(|| (pbits.trailing_zeros() as usize) - usize::from(PUNCT_BIT_BASE));
-    if bytes.len() <= 3
-        && char_len == 1
-        && !has_cr
-        && let Some(slot) = single_slot
-    {
+    if char_len <= 2 && bytes.len() <= 6 && !has_cr && let Some(slot) = single_slot {
         let len = punct_utf8_len(slot);
-        if len == bytes.len() {
-            debug_assert_eq!(decode_punct_at(bytes, 0), Some((slot, len)));
-            let info = infos[0];
-            record_punct_l1(builder, slot, info);
-            let mut extra = 0.0_f32;
-            if has_ls && !is_format_ignorable_punct(slot) {
-                extra += letter_spacing;
+        if bytes.len() == char_len * len {
+            let is_hidden = (hidden_ign_mask & (1_u16 << slot)) != 0;
+            let (base_adv, gid, ws) = (punct.base_x_advance(slot), u32::from(punct.glyph_id(slot)), punct_whitespace(slot));
+            let extra = if has_ls && !is_format_ignorable_punct(slot) { letter_spacing } else { 0.0_f32 };
+            let pair_d = if char_len == 2 && has_kern && !is_hidden { let t = punct_tok(slot); punct.pair_delta(t, t) } else { 0 };
+            for (k, &info) in infos.iter().enumerate() {
+                debug_assert_eq!(decode_punct_at(bytes, k * len), Some((slot, len)));
+                record_punct_l1(builder, slot);
+                let adv = ((base_adv + if k + 1 < char_len { pair_d } else { 0 }) as f32) * scale + extra;
+                adv_acc += adv;
+                builder.clusters.push(ShapedCluster::new(
+                    (byte_base + k * len) as u32, len as u16, adv, gid, 1, true, ws, info.is_sw(), info.is_wb(), false, true,
+                ));
             }
-            let adv = (punct.base_x_advance(slot) as f32) * scale + extra;
-            *run_advance = adv_acc + adv;
-            builder.clusters.push(ShapedCluster::new(
-                byte_base as u32,
-                len as u16,
-                adv,
-                u32::from(punct.glyph_id(slot)),
-                1,
-                true,
-                info.whitespace,
-                info.is_soft_wrap_before(),
-                info.is_word_boundary(),
-                false,
-                true,
-            ));
-            if multi {
-                *run_multi_span = true;
-                builder.has_multi_span_cluster = true;
-            }
+            *run_advance = adv_acc;
+            if multi { *run_multi_span = true; builder.has_multi_span_cluster = true; }
             return;
         }
     }
     let glyph_len = builder.glyphs.len() as u32;
-    let mut i = 0_usize;
-    let mut ci = 0_usize;
+    let (mut i, mut ci, mut sr_cur) = (0_usize, 0_usize, 0_usize);
     while i < bytes.len() {
         let b = bytes[i];
         if can_fast_ascii && b < 0x80 {
@@ -588,40 +504,23 @@ pub(super) fn emit_clean_ascii_punct_slice(
         }
         let info = infos[ci];
         if track_styles && !bulk_styles {
-            builder.push_cluster_style(
-                true,
-                builder.clusters.len(),
-                run_style_idx,
-                styles[ci],
-                &mut multi,
-            );
+            let cs = style_at(run_styles, char_base + ci, run_style_idx, &mut sr_cur);
+            builder.push_cluster_style(true, builder.clusters.len(), run_style_idx, cs, &mut multi);
         }
         if has_nl && (b == b'\r' || b == b'\n') {
-            let step = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                2
-            } else {
-                1
-            };
+            let step = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' { 2 } else { 1 };
             builder.clusters.push(ShapedCluster::new(
-                (byte_base + i) as u32,
-                step as u16,
-                0.0,
-                glyph_len,
-                0,
-                false,
-                Whitespace::Newline,
-                info.is_soft_wrap_before(),
-                info.is_word_boundary(),
-                false,
-                true,
+                (byte_base + i) as u32, step as u16, 0.0, glyph_len, 0, false,
+                Whitespace::Newline, info.is_sw(), info.is_wb(), false, true,
             ));
             i += step;
             ci += step;
             continue;
         }
-        let (tok, len, gid, mut x_adv, is_zw_fmt, is_hidden) = if b < 0x80 {
+        let (tok, len, gid, mut x_adv, ws, is_zw_fmt, is_hidden) = if b < 0x80 {
             let s = usize::from(b - ASCII_START);
-            (b, 1_usize, u32::from(gids[s]), advs[s], false, false)
+            let ws = if b == b' ' { Whitespace::Space } else { Whitespace::None };
+            (b, 1_usize, u32::from(gids[s]), advs[s], ws, false, false)
         } else {
             let (slot, len) = match single_slot {
                 Some(s) => {
@@ -631,14 +530,10 @@ pub(super) fn emit_clean_ascii_punct_slice(
                 }
                 None => decode_punct_at(bytes, i).expect("verified UI punctuation"),
             };
-            record_punct_l1(builder, slot, info);
+            record_punct_l1(builder, slot);
             (
-                punct_tok(slot),
-                len,
-                u32::from(punct.glyph_id(slot)),
-                punct.base_x_advance(slot),
-                is_format_ignorable_punct(slot),
-                (hidden_ign_mask & (1_u16 << slot)) != 0,
+                punct_tok(slot), len, u32::from(punct.glyph_id(slot)), punct.base_x_advance(slot),
+                punct_whitespace(slot), is_format_ignorable_punct(slot), (hidden_ign_mask & (1_u16 << slot)) != 0,
             )
         };
         let next_i = i + len;
@@ -703,9 +598,9 @@ pub(super) fn emit_clean_ascii_punct_slice(
             gid,
             1,
             true,
-            info.whitespace,
-            info.is_soft_wrap_before(),
-            info.is_word_boundary(),
+            ws,
+            info.is_sw(),
+            info.is_wb(),
             false,
             true,
         ));
