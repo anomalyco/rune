@@ -28,7 +28,7 @@ impl<S: 'static> Runtime<S> {
         let owned = self.core_mut().begin_outer_frame_scope();
         let guard = OuterFrameGuard { rt: self, owned };
         guard.rt.drain_headless_handle_updates();
-        guard.rt.with_scoped_driver(|core, app| step(core, app));
+        guard.rt.run_scoped_driver_dyn(step);
         if guard.rt.hooks.shared_windows.is_some() || guard.rt.hooks.headless_lifecycle.is_some() {
             guard.rt.finish_headless_frame_cold();
         }
@@ -99,30 +99,37 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn hidden_timer_frame(&mut self) {
-        self.with_scoped_driver(|core, app| core.hidden_timer_frame(app));
+    #[doc(hidden)]
+    pub fn hidden_timer_frame(&mut self) {
+        self.run_scoped_driver_dyn(&mut |core, app| core.hidden_timer_frame(app));
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn build_for_show(&mut self) -> bool {
-        self.with_scoped_driver(|core, app| core.build_for_show(app))
+    #[doc(hidden)]
+    pub fn build_for_show(&mut self) -> bool {
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| out = core.build_for_show(app));
+        out
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn hidden_wake(&mut self) -> bool {
-        self.with_scoped_driver(|core, app| core.hidden_wake(app))
+    #[doc(hidden)]
+    pub fn hidden_wake(&mut self) -> bool {
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| out = core.hidden_wake(app));
+        out
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn covered_wake(&mut self) -> bool {
-        self.with_scoped_driver(|core, app| core.covered_wake(app))
+    #[doc(hidden)]
+    pub fn covered_wake(&mut self) -> bool {
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| out = core.covered_wake(app));
+        out
     }
 
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
-    #[inline(always)]
     pub fn window_focus(&mut self, focused: bool) {
-        if self.with_scoped_driver(|core, app| core.window_focus(app, focused)) {
+        let mut changed = false;
+        self.run_scoped_driver_dyn(&mut |core, app| changed = core.window_focus(app, focused));
+        if changed {
             self.sync_headless_primary_focus(focused);
         }
         self.drain_headless_shared_windows();
@@ -134,9 +141,9 @@ impl<S: 'static> Runtime<S> {
         self.core().host.window_focused == Some(true)
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub fn keys_lost(&mut self) {
-        self.with_scoped_driver(|core, app| core.keys_lost(app));
+    #[doc(hidden)]
+    pub fn keys_lost(&mut self) {
+        self.run_scoped_driver_dyn(&mut |core, app| core.keys_lost(app));
     }
 
     #[inline(always)]

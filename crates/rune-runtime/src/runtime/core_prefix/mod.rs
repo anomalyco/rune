@@ -58,6 +58,7 @@ macro_rules! runtime_core_fields {
                 Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
             }
 
+            #[inline(never)]
             #[doc(hidden)] pub fn from_parts(
                 core: RuntimeCore,
                 state: S,
@@ -193,6 +194,7 @@ macro_rules! runtime_core_fields {
                 }
             }
 
+            #[inline(never)]
             #[allow(clippy::type_complexity)]
             #[doc(hidden)] pub fn into_parts(
                 self,

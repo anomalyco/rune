@@ -113,6 +113,7 @@ impl<S: 'static> RuntimeConfig<S> {
 }
 
 impl<S: 'static> Clone for RuntimeConfig<S> {
+    #[inline(never)]
     fn clone(&self) -> Self {
         Self {
             map_pointer: self.map_pointer.clone(),
@@ -143,6 +144,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
 }
 
 impl<S: 'static> Default for RuntimeConfig<S> {
+    #[inline(never)]
     fn default() -> Self {
         Self {
             map_pointer: None,
@@ -203,6 +205,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub on_window_pointer: Option<rune_present::timing::stage::SharedWindowPointer>,
 }
 
+#[inline(never)]
 pub(crate) fn configure_parts<S: 'static>(
     core: &mut RuntimeCore,
     hooks: &mut RuntimeHooks<S>,

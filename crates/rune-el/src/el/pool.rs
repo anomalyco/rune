@@ -582,40 +582,20 @@ fn register_rest_hooks_cold() {
     rune_core::rest_hooks::register_thread_trim_hook(trim_pool);
 }
 
-#[inline]
-fn take_children(min_cap: usize) -> Vec<El> {
-    if min_cap == 0 {
-        return Vec::new();
+#[inline(always)]
+fn try_pop_children(bit: u8, pop: impl FnOnce(&mut ElPool) -> Option<Vec<El>>) -> Option<Vec<El>> {
+    if state_bits() & bit == 0 {
+        return None;
     }
-    if min_cap > MAX_CHILDREN_CAP {
-        if min_cap.saturating_mul(std::mem::size_of::<El>()) > MAX_LARGE_CHILDREN_POOL_BYTES {
-            return Vec::new();
-        }
-        let popped = if state_bits() & HAS_LARGE_CHILDREN != 0 {
-            EL_POOL
-                .try_with(|cell| cell.try_borrow_mut().ok()?.pop_large_children(min_cap))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        #[cfg(any(test, feature = "test-helpers"))]
-        if popped.is_some() {
-            bump_stat(&CHILDREN_POOL_HITS);
-            bump_stat(&LARGE_CHILDREN_POOL_HITS);
-        } else {
-            bump_stat(&LARGE_CHILDREN_POOL_MISSES);
-        }
-        return popped.unwrap_or_default();
-    }
-    let popped = if state_bits() & HAS_CHILDREN != 0 {
-        EL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children(min_cap))
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    EL_POOL
+        .try_with(|c| c.try_borrow_mut().ok().and_then(|mut p| pop(&mut p)))
+        .ok()
+        .flatten()
+}
+
+#[inline(always)]
+fn take_children_with(pop: impl FnOnce(&mut ElPool) -> Option<Vec<El>>) -> Vec<El> {
+    let popped = try_pop_children(HAS_CHILDREN, pop);
     #[cfg(any(test, feature = "test-helpers"))]
     bump_stat(if popped.is_some() {
         &CHILDREN_POOL_HITS
@@ -626,22 +606,47 @@ fn take_children(min_cap: usize) -> Vec<El> {
 }
 
 #[inline]
+fn take_children(min_cap: usize) -> Vec<El> {
+    if min_cap == 0 {
+        return Vec::new();
+    }
+    if min_cap > MAX_CHILDREN_CAP {
+        if min_cap.saturating_mul(std::mem::size_of::<El>()) > MAX_LARGE_CHILDREN_POOL_BYTES {
+            return Vec::new();
+        }
+        let popped = try_pop_children(HAS_LARGE_CHILDREN, |p| p.pop_large_children(min_cap));
+        #[cfg(any(test, feature = "test-helpers"))]
+        if popped.is_some() {
+            bump_stat(&CHILDREN_POOL_HITS);
+            bump_stat(&LARGE_CHILDREN_POOL_HITS);
+        } else {
+            bump_stat(&LARGE_CHILDREN_POOL_MISSES);
+        }
+        return popped.unwrap_or_default();
+    }
+    take_children_with(|p| p.pop_children(min_cap))
+}
+
+#[inline]
 fn take_children_one() -> Vec<El> {
-    let popped = if state_bits() & HAS_CHILDREN != 0 {
-        EL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children_one())
-            .ok()
-            .flatten()
+    take_children_with(ElPool::pop_children_one)
+}
+
+#[inline(never)]
+fn prepare_children_for_extend(
+    children: &mut Vec<El>,
+    (lower, upper): (usize, Option<usize>),
+    next: &mut dyn FnMut() -> Option<El>,
+) -> bool {
+    if lower > 0 {
+        *children = take_children(lower);
+    } else if let Some(first) = next() {
+        *children = take_children(upper.map_or(1, |u| u.max(1)));
+        children.push(first);
     } else {
-        None
-    };
-    #[cfg(any(test, feature = "test-helpers"))]
-    bump_stat(if popped.is_some() {
-        &CHILDREN_POOL_HITS
-    } else {
-        &CHILDREN_POOL_MISSES
-    });
-    popped.unwrap_or_default()
+        return false;
+    }
+    true
 }
 
 /// Pushes `child` into `children`, popping a recycled child buffer from `EL_POOL` when
@@ -660,17 +665,10 @@ fn take_children_one() -> Vec<El> {
 #[doc(hidden)] pub fn extend_children(children: &mut Vec<El>, iter: impl IntoIterator<Item = El>) {
     let mut iter = iter.into_iter();
     if children.capacity() == 0 {
-        let (lower, upper) = iter.size_hint();
-        if lower > 0 {
-            *children = take_children(lower);
-        } else if upper != Some(0) {
-            if let Some(first) = iter.next() {
-                let min_cap = upper.map_or(1, |u| u.max(1));
-                *children = take_children(min_cap);
-                children.push(first);
-            } else {
-                return;
-            }
+        let hint = iter.size_hint();
+        if hint != (0, Some(0)) && !prepare_children_for_extend(children, hint, &mut || iter.next())
+        {
+            return;
         }
     }
     children.extend(iter);

@@ -368,84 +368,98 @@ impl<S: 'static> Runtime<S> {
     /// Feeds a pointer move in logical window points through the installed pointer map (or
     /// default [`Self::zoom`]), leaving hover when mapped to `None`. Returns `true` when visible
     /// state changed and a frame should be rendered.
-    #[inline]
     pub fn window_pointer_move(&mut self, x: f32, y: f32) -> bool {
-        self.with_scoped_driver(|core, app| core.observe_window_pointer(app, x, y))
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.observe_window_pointer(app, x, y);
+        });
+        out
     }
 
     /// Feeds a primary pointer press in logical window points through the installed pointer map.
     /// Returns `false` and clears hover when the point maps to `None`.
-    #[inline]
     pub fn window_pointer_down(&mut self, x: f32, y: f32) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, crate::PointerButton::Primary, true)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, crate::PointerButton::Primary, true);
+        });
+        out
     }
 
     /// Feeds a primary pointer release in logical window points through the installed pointer map.
     /// When mapped to `None`, any active capture releases cleanly without sticking or firing a
     /// spurious click.
-    #[inline]
     pub fn window_pointer_up(&mut self, x: f32, y: f32) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, crate::PointerButton::Primary, false)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, crate::PointerButton::Primary, false);
+        });
+        out
     }
 
     /// Feeds a secondary pointer press in logical window points through the installed pointer map.
-    #[inline]
     pub fn window_secondary_down(&mut self, x: f32, y: f32) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, crate::PointerButton::Secondary, true)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, crate::PointerButton::Secondary, true);
+        });
+        out
     }
 
     /// Feeds a secondary pointer release in logical window points through the installed pointer
     /// map. When mapped to `None`, suppresses spurious secondary clicks while ending any held
     /// secondary drag cleanly.
-    #[inline]
     pub fn window_secondary_up(&mut self, x: f32, y: f32) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, crate::PointerButton::Secondary, false)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, crate::PointerButton::Secondary, false);
+        });
+        out
     }
 
     /// Feeds an arbitrary pointer button press in logical window points through the installed
     /// pointer map.
-    #[inline]
     pub fn window_button_down(&mut self, x: f32, y: f32, button: crate::PointerButton) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, button, true)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, button, true);
+        });
+        out
     }
 
     /// Feeds an arbitrary pointer button release in logical window points through the installed
     /// pointer map.
-    #[inline]
     pub fn window_button_up(&mut self, x: f32, y: f32, button: crate::PointerButton) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_button(app, x, y, button, false)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_button(app, x, y, button, false);
+        });
+        out
     }
 
     /// Feeds a vertical wheel scroll at logical window point `(x, y)` (delta in window points,
     /// divided by [`Self::zoom`]). Returns `false` when `(x, y)` maps to `None` or `dy` is
     /// non-finite.
-    #[inline]
     pub fn window_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        self.with_scoped_driver(|core, app| core.dispatch_window_wheel(app, x, y, 0.0, dy))
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_wheel(app, x, y, 0.0, dy);
+        });
+        out
     }
 
     /// Feeds a 2D wheel scroll at logical window point `(x, y)` (deltas in window points, divided
     /// by [`Self::zoom`]). Returns `false` when `(x, y)` maps to `None` or a delta is non-finite.
-    #[inline]
     pub fn window_wheel_xy(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
-        self.with_scoped_driver(|core, app| core.dispatch_window_wheel(app, x, y, dx, dy))
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_wheel(app, x, y, dx, dy);
+        });
+        out
     }
 
     /// Feeds a touch event in logical window points through the installed pointer map.
     /// Off-plane starts and moves are ignored; off-plane ends cancel any active touch cleanly.
-    #[inline]
     pub fn window_touch(
         &mut self,
         id: u64,
@@ -454,9 +468,18 @@ impl<S: 'static> Runtime<S> {
         y: f32,
         time: f64,
     ) -> bool {
-        self.with_scoped_driver(|core, app| {
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
             let mapped = core.map_window_point(app, x, y);
-            core.dispatch_mapped_touch(app, id, phase, mapped, time, cx::PrimaryPointer::Touch)
-        })
+            out = core.dispatch_mapped_touch(
+                app,
+                id,
+                phase,
+                mapped,
+                time,
+                cx::PrimaryPointer::Touch,
+            );
+        });
+        out
     }
 }

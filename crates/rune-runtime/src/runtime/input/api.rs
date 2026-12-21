@@ -23,16 +23,26 @@ macro_rules! forward_runtime {
     };
     (@driver $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty) => {
         $(#[$meta])*
-        #[inline(always)]
         $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret {
-            self.with_scoped_driver(|core, app| core.$name(app $(, $arg)*))
+            let mut args = Some(($($arg,)*));
+            let mut out = Default::default();
+            self.run_scoped_driver_dyn(&mut |core, app| {
+                if let Some(($($arg,)*)) = args.take() {
+                    out = core.$name(app $(, $arg)*);
+                }
+            });
+            out
         }
     };
     (@driver $(#[$meta:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*)) => {
         $(#[$meta])*
-        #[inline(always)]
         $vis fn $name(&mut self $(, $arg: $ty)*) {
-            self.with_scoped_driver(|core, app| core.$name(app $(, $arg)*));
+            let mut args = Some(($($arg,)*));
+            self.run_scoped_driver_dyn(&mut |core, app| {
+                if let Some(($($arg,)*)) = args.take() {
+                    core.$name(app $(, $arg)*);
+                }
+            });
         }
     };
     (@split $(#[$meta:meta])* $vis:vis fn $name:ident(&self) -> $ret:ty) => {
@@ -424,7 +434,6 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// assert!(rt.state);
     /// ```
-    #[inline(always)]
     pub fn key_with(
         &mut self,
         event: KeyEvent,

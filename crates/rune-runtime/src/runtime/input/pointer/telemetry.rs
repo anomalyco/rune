@@ -366,7 +366,6 @@ impl<S: 'static> Runtime<S> {
     /// `PointerKind::Pen` routes through Rune's unified hover/pointer pipeline (`touch() == false`),
     /// driving `on_hover`, `on_pointer_move_local`, and held `on_drag` moves without touch scroll
     /// panning. Non-finite metrics are sanitized before delivery.
-    #[inline]
     pub fn pointer_move_with(
         &mut self,
         x: f32,
@@ -375,15 +374,18 @@ impl<S: 'static> Runtime<S> {
         pointer_id: u64,
         metrics: Option<PointerMetrics>,
     ) {
-        let telemetry = PointerTelemetry { kind, id: pointer_id, metrics };
-        self.with_scoped_driver(|core, app| {
+        let telemetry = PointerTelemetry {
+            kind,
+            id: pointer_id,
+            metrics,
+        };
+        self.run_scoped_driver_dyn(&mut |core, app| {
             core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, x, y));
         });
     }
 
     /// Presses the primary pointer button at `(x, y)` in logical view points with explicit device
     /// kind, pointer ID, and optional telemetry (`touch() == false` for `Mouse` and `Pen`).
-    #[inline]
     pub fn pointer_down_with(
         &mut self,
         x: f32,
@@ -392,15 +394,18 @@ impl<S: 'static> Runtime<S> {
         pointer_id: u64,
         metrics: Option<PointerMetrics>,
     ) {
-        let telemetry = PointerTelemetry { kind, id: pointer_id, metrics };
-        self.with_scoped_driver(|core, app| {
+        let telemetry = PointerTelemetry {
+            kind,
+            id: pointer_id,
+            metrics,
+        };
+        self.run_scoped_driver_dyn(&mut |core, app| {
             core.with_pointer_telemetry(telemetry, |rt| rt.pointer_down(app, x, y));
         });
     }
 
     /// Releases the primary pointer button at `(x, y)` in logical view points with explicit device
     /// kind, pointer ID, and optional telemetry.
-    #[inline]
     pub fn pointer_up_with(
         &mut self,
         x: f32,
@@ -409,8 +414,12 @@ impl<S: 'static> Runtime<S> {
         pointer_id: u64,
         metrics: Option<PointerMetrics>,
     ) {
-        let telemetry = PointerTelemetry { kind, id: pointer_id, metrics };
-        self.with_scoped_driver(|core, app| {
+        let telemetry = PointerTelemetry {
+            kind,
+            id: pointer_id,
+            metrics,
+        };
+        self.run_scoped_driver_dyn(&mut |core, app| {
             core.with_pointer_telemetry(telemetry, |rt| rt.pointer_up(app, x, y));
         });
     }
@@ -418,7 +427,6 @@ impl<S: 'static> Runtime<S> {
     /// Feeds one direct finger touch event at `(x, y)` in logical view points with optional
     /// [`PointerMetrics`] (pressure, contact size, etc.), keeping `touch() == true` and touch
     /// scroll-panning semantics.
-    #[inline]
     pub fn touch_with_metrics(
         &mut self,
         id: u64,
@@ -429,15 +437,15 @@ impl<S: 'static> Runtime<S> {
         metrics: Option<PointerMetrics>,
     ) {
         let telemetry = PointerTelemetry::touch(id, metrics);
-        self.with_scoped_driver(|core, app| {
+        self.run_scoped_driver_dyn(&mut |core, app| {
             core.with_pointer_telemetry(telemetry, |rt| rt.touch(app, id, phase, x, y, time));
         });
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    #[inline]
-    #[doc(hidden)] pub fn dispatch_platform_pointer(
+    #[doc(hidden)]
+    pub fn dispatch_platform_pointer(
         &mut self,
         id: u64,
         phase: TouchPhase,
@@ -446,7 +454,7 @@ impl<S: 'static> Runtime<S> {
         time: f64,
         telemetry: PointerTelemetry,
     ) {
-        self.with_scoped_driver(|core, app| {
+        self.run_scoped_driver_dyn(&mut |core, app| {
             core.dispatch_platform_pointer(app, id, phase, x, y, time, telemetry);
         });
     }
@@ -455,14 +463,18 @@ impl<S: 'static> Runtime<S> {
     /// default [`Self::zoom`]) and routes it with explicit W3C pointer telemetry, leaving hover
     /// when mapped off-plane (`None`).
     #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
-    #[inline]
-    #[doc(hidden)] pub fn dispatch_window_hover(
+    #[doc(hidden)]
+    pub fn dispatch_window_hover(
         &mut self,
         x: f32,
         y: f32,
         telemetry: PointerTelemetry,
     ) -> bool {
-        self.with_scoped_driver(|core, app| core.dispatch_window_hover(app, x, y, telemetry))
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_hover(app, x, y, telemetry);
+        });
+        out
     }
 
     /// Maps a logical window-point touch or stylus event `(x, y)` through the installed pointer
@@ -470,8 +482,8 @@ impl<S: 'static> Runtime<S> {
     /// while routing stylus and indirect pointers through the unified hover/pointer pipeline.
     #[allow(clippy::too_many_arguments)]
     #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
-    #[inline]
-    #[doc(hidden)] pub fn dispatch_window_platform_pointer(
+    #[doc(hidden)]
+    pub fn dispatch_window_platform_pointer(
         &mut self,
         id: u64,
         phase: TouchPhase,
@@ -480,9 +492,11 @@ impl<S: 'static> Runtime<S> {
         time: f64,
         telemetry: PointerTelemetry,
     ) -> bool {
-        self.with_scoped_driver(|core, app| {
-            core.dispatch_window_platform_pointer(app, id, phase, x, y, time, telemetry)
-        })
+        let mut out = false;
+        self.run_scoped_driver_dyn(&mut |core, app| {
+            out = core.dispatch_window_platform_pointer(app, id, phase, x, y, time, telemetry);
+        });
+        out
     }
 
     /// Resolves the hovered element's cursor and geometry in logical window points at window

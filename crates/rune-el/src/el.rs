@@ -724,13 +724,18 @@ impl El {
     /// [`El::children`] in place.
     #[inline]
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {
-        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
         pool::extend_children(&mut self.children, children);
+        self.finish_extend_children(start);
+        self
+    }
+
+    #[inline(never)]
+    fn finish_extend_children(&mut self, start: usize) {
+        self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         for child in &self.children[start..] {
             self.flags.propagate_from(child.flags);
         }
-        self
     }
 }
 

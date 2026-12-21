@@ -66,6 +66,23 @@ impl RuntimeCore {
             hook.invoke();
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn run_turn_scope_hook<S: 'static>(
+        &mut self,
+        app: &mut AppRefMut<'_, S>,
+        scope: TurnScope<S>,
+        key: Option<&str>,
+        enter: bool,
+    ) {
+        self.run_caught_turn_scope_hook(&mut RuntimeTurnScopeHook {
+            app,
+            scope,
+            key,
+            enter,
+        });
+    }
 }
 
 #[allow(dead_code)]
@@ -105,12 +122,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(never)]
     fn run_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
         let (core, mut app) = self.split_mut();
-        core.run_caught_turn_scope_hook(&mut RuntimeTurnScopeHook {
-            app: &mut app,
-            scope,
-            key,
-            enter,
-        });
+        core.run_turn_scope_hook(&mut app, scope, key, enter);
     }
 
     /// Runs `f` with `self.split_mut()` inside [`Self::in_turn_scope`].
@@ -126,6 +138,16 @@ impl<S: 'static> Runtime<S> {
         })
     }
 
+    /// Runs `f` with an erased [`AppDriver`] inside [`Self::in_turn_scope`], keeping the
+    /// `TurnScopeGuard` unwind pad and driver coercion out of monomorphized callers.
+    #[inline(never)]
+    pub(crate) fn run_scoped_driver_dyn(
+        &mut self,
+        f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver),
+    ) {
+        self.with_scoped_driver(|core, app| f(core, app));
+    }
+
     /// Changes the state from outside any handler, for data another thread delivered
     /// (`AppHandle::update`). Runs now, so it works while no window shows; the next frame commits
     /// it with the motion `f` asked for.
@@ -134,8 +156,12 @@ impl<S: 'static> Runtime<S> {
         let mut f = Some(f);
         self.update_inner_dyn(
             &mut |s, tx| {
-                f.take().unwrap()(s, tx);
-                true
+                if let Some(f) = f.take() {
+                    f(s, tx);
+                    true
+                } else {
+                    false
+                }
             },
             false,
         );
@@ -150,7 +176,11 @@ impl<S: 'static> Runtime<S> {
     #[inline]
     pub fn update_retained(&mut self, f: impl FnOnce(&mut S, &mut Tx)) -> bool {
         let mut f = Some(f);
-        self.update_retained_dyn(&mut |s, tx| f.take().unwrap()(s, tx))
+        self.update_retained_dyn(&mut |s, tx| {
+            if let Some(f) = f.take() {
+                f(s, tx);
+            }
+        })
     }
 
     #[inline(never)]
@@ -169,7 +199,7 @@ impl<S: 'static> Runtime<S> {
             )
             .0;
         if ran_ok && !self.core().commit.retained.has_pending_live() {
-            self.with_scoped_driver(|core, app| {
+            self.run_scoped_driver_dyn(&mut |core, app| {
                 core.commit.dirty = true;
                 core.commit.note_state_mutated();
                 if !local_only {
@@ -193,7 +223,7 @@ impl<S: 'static> Runtime<S> {
     #[inline]
     pub fn update_if(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> bool {
         let mut f = Some(f);
-        self.update_inner_dyn(&mut |s, tx| f.take().unwrap()(s, tx), false)
+        self.update_inner_dyn(&mut |s, tx| f.take().is_some_and(|f| f(s, tx)), false)
             .0
     }
 
@@ -205,7 +235,7 @@ impl<S: 'static> Runtime<S> {
         f: impl FnOnce(&mut S, &mut Tx) -> bool,
     ) -> (bool, Option<std::num::NonZeroU64>) {
         let mut f = Some(f);
-        self.update_inner_dyn(&mut |s, tx| f.take().unwrap()(s, tx), true)
+        self.update_inner_dyn(&mut |s, tx| f.take().is_some_and(|f| f(s, tx)), true)
     }
 
     #[inline(never)]

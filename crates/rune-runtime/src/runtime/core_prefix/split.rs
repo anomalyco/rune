@@ -8,9 +8,7 @@ use std::rc::Rc;
 use super::StateSlot;
 use crate::runtime::api::config::configure_parts;
 use crate::runtime::api::{RuntimeConfig, TurnScope};
-use crate::runtime::shared_state::{
-    CoreSlot, catch_unwind_erased, report_caught_update_panic, update_app_unscoped_dyn,
-};
+use crate::runtime::shared_state::{CoreSlot, update_app_unscoped_dyn};
 use crate::runtime::{
     AppRefMut, Cx, El, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker,
 };
@@ -236,29 +234,11 @@ impl<S: 'static> SplitRuntime<S> {
         f(guard.rt);
     }
 
+    #[cold]
     #[inline(never)]
     fn run_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| {
-            if enter {
-                scope.enter(state, key);
-            } else {
-                scope.leave(state, key);
-            }
-        };
-        if self.core.panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                self.core.panic_location_capture_enabled(),
-            );
-            let mut payload = catch_unwind_erased(&mut || {
-                invoke(self.state.as_mut().expect("split runtime state is lent"));
-            });
-            if payload.is_some() {
-                let (core, mut app) = self.split_mut();
-                report_caught_update_panic(core, &mut app, &mut payload);
-            }
-        } else {
-            invoke(self.state.as_mut().expect("split runtime state is lent"));
-        }
+        let (core, mut app) = self.split_mut();
+        core.run_turn_scope_hook(&mut app, scope, key, enter);
     }
 
     #[inline(never)]

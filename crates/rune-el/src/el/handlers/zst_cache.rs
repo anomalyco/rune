@@ -357,11 +357,6 @@ fn get_cached(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId) -> Option
         .flatten()
 }
 
-#[inline(never)]
-fn get_typed<V: CacheSlotValue>(key: TypeId) -> Option<V> {
-    get_cached(V::slot(), key).and_then(V::from_cached)
-}
-
 #[cold]
 #[inline(never)]
 fn insert_cold(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId, val: CachedValue) {
@@ -386,12 +381,6 @@ fn insert_cold(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId, val: Cac
 
 #[cold]
 #[inline(never)]
-fn insert_typed<V: CacheSlotValue>(key: TypeId, val: V) {
-    insert_cold(V::slot(), key, val.into_cached());
-}
-
-#[cold]
-#[inline(never)]
 fn register_rest_hook_once() {
     let should_register = REST_HOOK_REGISTERED
         .try_with(|flag| !flag.replace(true))
@@ -411,19 +400,26 @@ fn clear_slot(slot: &'static LocalKey<RefCell<ZstCache>>) {
     drop(drained);
 }
 
+#[inline(never)]
+fn get_or_init_zst_dyn<V: CacheSlotValue>(key: TypeId, init: &mut dyn FnMut() -> Option<V>) -> V {
+    if let Some(hit) = get_cached(V::slot(), key).and_then(V::from_cached) {
+        return hit;
+    }
+    let val = init().expect("zst_cache init runs once");
+    insert_cold(V::slot(), key, val.clone().into_cached());
+    val
+}
+
 #[inline]
 fn cached_in<Tag: 'static, S: 'static, F: 'static, V: CacheSlotValue>(
     f: F,
     init: impl FnOnce(F) -> V,
 ) -> V {
     if const { std::mem::size_of::<F>() == 0 && !std::mem::needs_drop::<F>() } {
-        let key = TypeId::of::<(Tag, S, F)>();
-        if let Some(hit) = get_typed::<V>(key) {
-            return hit;
-        }
-        let val = init(f);
-        insert_typed(key, val.clone());
-        val
+        let mut state = Some((f, init));
+        get_or_init_zst_dyn::<V>(TypeId::of::<(Tag, S, F)>(), &mut || {
+            state.take().map(|(f, init)| init(f))
+        })
     } else {
         init(f)
     }

@@ -1,7 +1,39 @@
 //! Headless [`Runtime`](crate::Runtime) construction from an [`App`](crate::App) without a window,
 //! for tests and offline tooling.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::runtime::{RuntimeCore, Waker};
 use crate::{App, Env, Runtime};
+
+#[inline(never)]
+fn connect_headless_wakers(shared_core: &Arc<super::SharedCore>) -> (Arc<AtomicBool>, Waker) {
+    let woken = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&woken);
+    shared_core.connect(Arc::new(move || {
+        flag.store(true, Ordering::Release);
+    }));
+    let core = Arc::clone(shared_core);
+    let setup_waker: Waker = Arc::new(move || core.wake_app());
+    (woken, setup_waker)
+}
+
+#[inline(never)]
+fn wire_headless_core(
+    core: &mut RuntimeCore,
+    primary_key: &str,
+    chrome: super::Chrome,
+    titlebar: Option<crate::Titlebar>,
+    borderless: bool,
+) {
+    core.host.foreground_lease.arm();
+    // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
+    // not trip `AppHandle::wake`'s `woken` flag.
+    core.set_live_waker(Arc::new(|| {}));
+    core.set_window_key(Some(primary_key));
+    core.headless_chrome(chrome, titlebar, borderless);
+}
 
 impl<S: 'static> App<S> {
     /// A runtime for this app with no window, as a headless render builds it: the state from
@@ -63,6 +95,7 @@ impl<S: 'static> App<S> {
         self.build_headless_runtime(size, env, true)
     }
 
+    #[inline(never)]
     fn build_headless_runtime(mut self, size: (f32, f32), env: Env, run_on_ready: bool) -> Runtime<S> {
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         let playground = self.playground.take();
@@ -91,30 +124,16 @@ impl<S: 'static> App<S> {
         super::headless_run::note_headless_runtime();
         let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
-        let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let flag = std::sync::Arc::clone(&woken);
-            shared.core.connect(std::sync::Arc::new(move || {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-            }));
-        }
-        let setup_waker: std::sync::Arc<dyn Fn() + Send + Sync> = {
-            let core = std::sync::Arc::clone(&shared.core);
-            std::sync::Arc::new(move || core.wake_app())
-        };
-        lifecycle.cleanup_wake = Some(std::sync::Arc::clone(&setup_waker));
-        let mut rt = super::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
-        rt.core_mut().host.foreground_lease.arm();
-        // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
-        // not trip `AppHandle::wake`'s `woken` flag.
-        rt.set_live_waker(std::sync::Arc::new(|| {}));
-        rt.set_window_key(Some(&primary_key));
+        let (woken, setup_waker) = connect_headless_wakers(&shared.core);
+        lifecycle.cleanup_wake = Some(Arc::clone(&setup_waker));
+        let mut rt =
+            super::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
+        wire_headless_core(rt.core_mut(), &primary_key, chrome, titlebar, borderless);
         shared.menus.sync_app_menu_title(rt.core_mut());
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         if let Some(playground) = playground.filter(super::tooling_hooks::ErasedPlayground::is_enabled) {
             playground.attach_headless(&mut rt, &spec);
         }
-        rt.headless_chrome(chrome, titlebar, borderless);
         rt.attach_headless_lifecycle(Box::new(lifecycle));
         let shared_windows = crate::app::shared_runtime::HeadlessSharedState::new_host(
             &rt,
@@ -128,8 +147,6 @@ impl<S: 'static> App<S> {
         *rt
     }
 }
-
-use std::sync::Arc;
 
 use crate::render::Gpu;
 use super::headless_stepper::{HeadlessStepper, HeadlessStepperConfig};
