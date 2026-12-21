@@ -19,7 +19,10 @@ use super::ConvTable;
 use super::DEFAULT_COMPOUND_MIN;
 use super::DEFAULT_MAX_DIFF;
 use super::DEFAULT_MAX_NGRAM_SUGS;
+use super::KeyTable;
+use super::MapTable;
 use super::RepRule;
+use super::RepTable;
 use super::SpecialFlags;
 use super::parse_ignore_chars;
 use super::push_default_breaks;
@@ -176,6 +179,7 @@ impl AffBuilder {
             self.conditions.strip_ignores(&mut self.suffixes, &self.ignore_chars);
         }
         self.conditions.shrink_to_fit();
+        let key_neighbors = KeyTable::from_layout(&self.key_layout)?;
         let prefixes = AffixTable::build(self.prefixes, &self.strings, true);
         let suffixes = AffixTable::build(self.suffixes, &self.strings, false);
         Ok(AffixData {
@@ -183,7 +187,7 @@ impl AffBuilder {
             flag_aliases: self.flag_aliases.into_boxed_slice(),
             ignore_chars: self.ignore_chars,
             try_chars: self.try_chars.into_boxed_str(),
-            key_layout: self.key_layout,
+            key_neighbors,
             wordchars: self.wordchars,
             special: self.special,
             compound_min: self.compound_min,
@@ -201,8 +205,8 @@ impl AffBuilder {
             breaks: self.breaks.into_boxed_slice(),
             iconv: ConvTable::from_rules(self.iconv),
             oconv: ConvTable::from_rules(self.oconv),
-            rep: self.rep.into_boxed_slice(),
-            map_groups: self.map_groups.into_boxed_slice(),
+            rep: RepTable::from_rules(self.rep),
+            map_groups: MapTable::from_groups(self.map_groups),
             strings: self.strings.into_boxed_str(),
             conditions: self.conditions,
             prefixes,

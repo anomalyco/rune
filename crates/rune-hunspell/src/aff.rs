@@ -121,6 +121,26 @@ pub(super) struct ConvRule {
     pub(super) anchor_end: bool,
 }
 
+/// Computes a 64-bit byte-presence mask mapping each byte `b` to bit `b & 63`.
+#[inline]
+pub(crate) fn byte_mask_64(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for &b in bytes {
+        mask |= 1u64 << (b & 63);
+    }
+    mask
+}
+
+#[inline]
+fn set_byte_bit(bits: &mut [u64; 4], b: u8) {
+    bits[usize::from(b >> 6)] |= 1u64 << (b & 63);
+}
+
+#[inline]
+pub(crate) fn has_byte_bit(bits: &[u64; 4], b: u8) -> bool {
+    (bits[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
+}
+
 /// Longest-match `ICONV` / `OCONV` substitution table with a 256-bit first-byte filter.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConvTable {
@@ -133,7 +153,7 @@ impl ConvTable {
         let mut first_byte = [0u64; 4];
         for rule in &rules {
             if let Some(&b) = rule.from.as_bytes().first() {
-                first_byte[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                set_byte_bit(&mut first_byte, b);
             }
         }
         Self {
@@ -144,7 +164,7 @@ impl ConvTable {
 
     #[inline]
     fn has_first_byte(&self, b: u8) -> bool {
-        (self.first_byte[usize::from(b >> 6)] & (1u64 << (b & 63))) != 0
+        has_byte_bit(&self.first_byte, b)
     }
 
     /// Applies greedy longest-match conversion to `input`.
@@ -215,6 +235,180 @@ pub(crate) struct RepRule {
     pub(crate) to: Box<str>,
     pub(crate) anchor_start: bool,
     pub(crate) anchor_end: bool,
+}
+
+/// `REP` suggestion replacement table paired with a dense 64-bit byte-presence mask per rule.
+///
+/// Each mask maps byte `b` in `rule.from` to bit `b & 63`, so `(word_mask & mask) != mask`
+/// rejects non-matching rules without dereferencing the rule entry or scanning `word`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RepTable {
+    masks: Box<[u64]>,
+    rules: Box<[RepRule]>,
+}
+
+impl RepTable {
+    pub(super) fn from_rules(rules: Vec<RepRule>) -> Self {
+        let masks: Box<[u64]> = rules
+            .iter()
+            .map(|rule| byte_mask_64(rule.from.as_bytes()))
+            .collect();
+        Self {
+            masks,
+            rules: rules.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn masks(&self) -> &[u64] {
+        &self.masks
+    }
+
+    #[inline]
+    pub(crate) fn rules(&self) -> &[RepRule] {
+        &self.rules
+    }
+}
+
+/// `MAP` equivalence groups paired with global and per-group 256-bit first-byte filters.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MapTable {
+    first_byte: [u64; 4],
+    group_first_byte: Box<[[u64; 4]]>,
+    groups: Box<[Box<[Box<str>]>]>,
+}
+
+impl MapTable {
+    pub(super) fn from_groups(groups: Vec<Box<[Box<str>]>>) -> Self {
+        let mut first_byte = [0u64; 4];
+        let mut group_first_byte = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let mut mask = [0u64; 4];
+            for member in group.iter() {
+                if let Some(&b) = member.as_bytes().first() {
+                    set_byte_bit(&mut mask, b);
+                    set_byte_bit(&mut first_byte, b);
+                }
+            }
+            group_first_byte.push(mask);
+        }
+        Self {
+            first_byte,
+            group_first_byte: group_first_byte.into_boxed_slice(),
+            groups: groups.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_first_byte(&self, b: u8) -> bool {
+        has_byte_bit(&self.first_byte, b)
+    }
+
+    #[inline]
+    pub(crate) fn may_match(&self, word: &str) -> bool {
+        !self.groups.is_empty() && word.bytes().any(|b| self.has_first_byte(b))
+    }
+
+    #[inline]
+    pub(crate) fn group_first_byte(&self) -> &[[u64; 4]] {
+        &self.group_first_byte
+    }
+
+    #[inline]
+    pub(crate) fn groups(&self) -> &[Box<[Box<str>]>] {
+        &self.groups
+    }
+}
+
+/// Indexed `KEY` keyboard-neighbor table preserving exact per-key neighbor order and multiplicity.
+///
+/// Duplicate neighbors are retained verbatim because suggestion probing decrements the shared
+/// probe budget on every emitted candidate, including repeated keys.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeyTable {
+    neighbors: Box<[char]>,
+    ascii: Box<[(u32, u32)]>,
+    non_ascii: Box<[(char, u32, u32)]>,
+}
+
+impl KeyTable {
+    pub(super) fn from_layout(layout: &str) -> Result<Self, HunspellError> {
+        let mut pairs: Vec<(char, char)> = Vec::new();
+        for row in layout.split('|') {
+            let mut prev: Option<char> = None;
+            let mut iter = row.chars().peekable();
+            while let Some(cur) = iter.next() {
+                let next = iter.peek().copied();
+                for neighbor in [prev, next].into_iter().flatten() {
+                    if neighbor != cur {
+                        pairs.push((cur, neighbor));
+                    }
+                }
+                prev = Some(cur);
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(Self::default());
+        }
+        if u32::try_from(pairs.len()).is_err() {
+            return Err(HunspellError::LimitExceeded);
+        }
+        // Stable sort keeps each key's neighbors in their exact row-by-row, left-to-right order.
+        pairs.sort_by_key(|&(cur, _)| cur);
+        let neighbors: Box<[char]> = pairs.iter().map(|&(_, n)| n).collect();
+        let mut ascii: Vec<(u32, u32)> = Vec::new();
+        let mut non_ascii: Vec<(char, u32, u32)> = Vec::new();
+        let mut start = 0usize;
+        while start < pairs.len() {
+            let key = pairs[start].0;
+            let mut end = start + 1;
+            while end < pairs.len() && pairs[end].0 == key {
+                end += 1;
+            }
+            let span = (start as u32, end as u32);
+            if key.is_ascii() {
+                if ascii.is_empty() {
+                    ascii.resize(128, (0, 0));
+                }
+                ascii[usize::from(key as u8)] = span;
+            } else {
+                non_ascii.push((key, span.0, span.1));
+            }
+            start = end;
+        }
+        Ok(Self {
+            neighbors,
+            ascii: ascii.into_boxed_slice(),
+            non_ascii: non_ascii.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.neighbors.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn neighbors(&self, ch: char) -> &[char] {
+        let (start, end) = if ch.is_ascii() {
+            if self.ascii.is_empty() {
+                return &[];
+            }
+            self.ascii[usize::from(ch as u8)]
+        } else {
+            let Ok(idx) = self.non_ascii.binary_search_by_key(&ch, |&(k, _, _)| k) else {
+                return &[];
+            };
+            let (_, s, e) = self.non_ascii[idx];
+            (s, e)
+        };
+        &self.neighbors[start as usize..end as usize]
+    }
 }
 
 /// Compact `PFX` or `SFX` rule referencing `AffixData`'s string arena and `FlagSetPool`.
@@ -407,7 +601,7 @@ pub(crate) struct AffixData {
     pub(crate) flag_aliases: Box<[u16]>,
     pub(crate) ignore_chars: Box<[char]>,
     pub(crate) try_chars: Box<str>,
-    pub(crate) key_layout: Box<str>,
+    pub(crate) key_neighbors: KeyTable,
     pub(crate) wordchars: Box<str>,
     pub(crate) special: SpecialFlags,
     pub(crate) compound_min: usize,
@@ -422,8 +616,8 @@ pub(crate) struct AffixData {
     pub(crate) breaks: Box<[BreakRule]>,
     pub(crate) iconv: ConvTable,
     pub(crate) oconv: ConvTable,
-    pub(crate) rep: Box<[RepRule]>,
-    pub(crate) map_groups: Box<[Box<[Box<str>]>]>,
+    pub(crate) rep: RepTable,
+    pub(crate) map_groups: MapTable,
     strings: Box<str>,
     pub(crate) conditions: ConditionPool,
     pub(crate) prefixes: AffixTable,
