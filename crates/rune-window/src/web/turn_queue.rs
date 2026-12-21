@@ -166,6 +166,41 @@ pub(crate) fn dedup_focus_change(has_focus: &Cell<bool>, next: bool) -> bool {
     has_focus.replace(next) != next
 }
 
+/// Browser page-lifecycle events that reconcile per-canvas occlusion state on Web.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebVisibilitySource {
+    /// `document` `visibilitychange` carrying `document.visibilityState === "visible"`.
+    VisibilityChange { visible: bool },
+    /// `document` `freeze` (page entering frozen state).
+    Freeze,
+    /// `document` `resume` carrying `document.visibilityState === "visible"`.
+    Resume { visible: bool },
+    /// `window` `pagehide` with `event.persisted == true` (entering BFCache).
+    PageHidePersisted,
+    /// `window` `pageshow` with `event.persisted == true` and `document.visibilityState === "visible"`.
+    PageShowPersisted { visible: bool },
+}
+
+/// Resolves whether a browser page-lifecycle event should update canvas occlusion given the
+/// runner's BFCache `suspended` flag, returning `Some(visible)` for [`WebOcclusionState::on_visibility`].
+#[inline]
+pub(crate) const fn resolve_web_visibility_event(
+    suspended: bool,
+    source: WebVisibilitySource,
+) -> Option<bool> {
+    match source {
+        WebVisibilitySource::VisibilityChange { visible }
+        | WebVisibilitySource::Resume { visible } => {
+            if suspended { None } else { Some(visible) }
+        }
+        WebVisibilitySource::Freeze => {
+            if suspended { None } else { Some(false) }
+        }
+        WebVisibilitySource::PageHidePersisted => Some(false),
+        WebVisibilitySource::PageShowPersisted { visible } => Some(visible),
+    }
+}
+
 /// Tracks `IntersectionObserver` overlap and the last emitted `WindowEvent::Occluded` edge for
 /// one web canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,7 +231,8 @@ impl WebOcclusionState {
         }
     }
 
-    /// Records a `visibilitychange` update and returns any `Occluded(bool)` edge to emit.
+    /// Records a page-visibility update (`visibilitychange`, `freeze`, `resume`, or persisted
+    /// `pagehide`/`pageshow`) and returns any `Occluded(bool)` edge to emit.
     ///
     /// Balances hiding on `(visible = false, is_intersecting = None)` by emitting
     /// `Occluded(false)` on `(visible = true, is_intersecting = None)` only when the last emitted

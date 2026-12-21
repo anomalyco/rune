@@ -9,8 +9,8 @@ use std::rc::Rc;
 use super::enter_web_external_turn;
 use super::web_turn_queue::{
     DrainSchedule, MAX_CONSECUTIVE_MICROTASK_DRAINS, MicrotaskDrainBudget, TurnQueue,
-    WebOcclusionState, dedup_focus_change, external_turn_depth, register_external_turn_wake_hook,
-    should_defer_sync_wake,
+    WebOcclusionState, WebVisibilitySource, dedup_focus_change, external_turn_depth,
+    register_external_turn_wake_hook, resolve_web_visibility_event, should_defer_sync_wake,
 };
 
 type MicrotaskQueue = RefCell<VecDeque<Box<dyn FnOnce()>>>;
@@ -534,6 +534,57 @@ fn web_occlusion_state_balances_unknown_visibility_and_preserves_offscreen() {
     assert_eq!(hidden_on.on_visibility(true), Some(false));
     assert_eq!(hidden_on.on_visibility(false), Some(true));
     assert_eq!(hidden_on.on_visibility(true), Some(false));
+}
+
+#[test]
+fn web_occlusion_reconciles_freeze_resume_and_bfcache_without_trailing_visibilitychange() {
+    let step = |state: &mut WebOcclusionState, suspended: bool, source: WebVisibilitySource| {
+        resolve_web_visibility_event(suspended, source).and_then(|v| state.on_visibility(v))
+    };
+
+    // Android Chrome path: visibilitychange(hidden) -> freeze -> resume(visible) with no
+    // trailing visibilitychange must emit Occluded(false) so the surface reconfigures and draws.
+    let mut chrome = WebOcclusionState::default();
+    assert_eq!(chrome.on_intersection(true, true), Some(false));
+    assert_eq!(step(&mut chrome, false, WebVisibilitySource::VisibilityChange { visible: false }), Some(true));
+    assert_eq!(step(&mut chrome, false, WebVisibilitySource::Freeze), None);
+    assert_eq!(step(&mut chrome, false, WebVisibilitySource::Resume { visible: true }), Some(false));
+    // A trailing visibilitychange(visible) dedupes cleanly.
+    assert_eq!(step(&mut chrome, false, WebVisibilitySource::VisibilityChange { visible: true }), None);
+
+    // Unfreezing while the tab is still hidden keeps the canvas occluded until visible.
+    let mut bg_resume = WebOcclusionState::default();
+    assert_eq!(step(&mut bg_resume, false, WebVisibilitySource::VisibilityChange { visible: false }), Some(true));
+    assert_eq!(step(&mut bg_resume, false, WebVisibilitySource::Freeze), None);
+    assert_eq!(step(&mut bg_resume, false, WebVisibilitySource::Resume { visible: false }), None);
+    assert_eq!(step(&mut bg_resume, false, WebVisibilitySource::VisibilityChange { visible: true }), Some(false));
+
+    // Freeze without a prior visibilitychange still occludes and balances on resume(visible).
+    let mut direct_freeze = WebOcclusionState::default();
+    assert_eq!(step(&mut direct_freeze, false, WebVisibilitySource::Freeze), Some(true));
+    assert_eq!(step(&mut direct_freeze, false, WebVisibilitySource::Resume { visible: true }), Some(false));
+
+    // Confirmed offscreen canvas stays occluded across freeze/resume until it intersects.
+    let mut offscreen = WebOcclusionState::default();
+    assert_eq!(offscreen.on_intersection(false, true), Some(true));
+    assert_eq!(step(&mut offscreen, false, WebVisibilitySource::VisibilityChange { visible: false }), None);
+    assert_eq!(step(&mut offscreen, false, WebVisibilitySource::Freeze), None);
+    assert_eq!(step(&mut offscreen, false, WebVisibilitySource::Resume { visible: true }), None);
+    assert_eq!(offscreen.on_intersection(true, true), Some(false));
+
+    // Persisted BFCache hide/show reconciles occlusion even when visibilitychange fires while
+    // suspended or is omitted on restore.
+    let mut bfcache = WebOcclusionState::default();
+    assert_eq!(bfcache.on_intersection(true, true), Some(false));
+    assert_eq!(step(&mut bfcache, false, WebVisibilitySource::PageHidePersisted), Some(true));
+    // Document events arriving while BFCache-suspended are ignored.
+    assert_eq!(step(&mut bfcache, true, WebVisibilitySource::VisibilityChange { visible: true }), None);
+    assert_eq!(step(&mut bfcache, true, WebVisibilitySource::Resume { visible: true }), None);
+    assert_eq!(step(&mut bfcache, true, WebVisibilitySource::Freeze), None);
+    // Restoring while hidden stays occluded; restoring visible emits Occluded(false).
+    assert_eq!(step(&mut bfcache, false, WebVisibilitySource::PageShowPersisted { visible: false }), None);
+    assert_eq!(step(&mut bfcache, false, WebVisibilitySource::PageShowPersisted { visible: true }), Some(false));
+    assert_eq!(step(&mut bfcache, false, WebVisibilitySource::VisibilityChange { visible: true }), None);
 }
 
 #[test]

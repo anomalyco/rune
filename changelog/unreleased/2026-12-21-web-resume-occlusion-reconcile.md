@@ -1,0 +1,1 @@
+- Reconcile web canvas occlusion and bridge visibility locks on `document` `freeze`/`resume` and persisted BFCache `pagehide`/`pageshow` so WebGPU surfaces reconfigure and redraw when Android Chrome resumes a frozen tab without firing `visibilitychange`.

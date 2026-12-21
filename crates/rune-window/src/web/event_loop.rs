@@ -33,7 +33,8 @@ use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
 use super::schedule::{AnimationFrameRequest, TimeoutRequest};
 use super::turn_queue::{
-    MicrotaskDrainBudget, TurnQueue, external_turn_depth, should_defer_sync_wake,
+    MicrotaskDrainBudget, TurnQueue, WebVisibilitySource, external_turn_depth,
+    resolve_web_visibility_event, should_defer_sync_wake,
 };
 use super::window::{WebWindow, web_monitor_handle};
 use super::{is_dark_mode, is_visible};
@@ -524,30 +525,43 @@ impl RunnerCore {
         }));
     }
 
+    fn sync_visibility(self: &Rc<Self>, source: WebVisibilitySource) {
+        let Some(visible) = resolve_web_visibility_event(self.suspended.get(), source) else {
+            return;
+        };
+        let _batch = self.begin_batch();
+        let canvases: Vec<_> = self.all_canvases.borrow().clone();
+        for (window_id, weak) in canvases {
+            let Some(canvas) = weak.upgrade() else { continue };
+            let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
+            drop(canvas);
+            if let Some(occluded) = occluded {
+                self.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
+            }
+        }
+    }
+
     fn install_global_listeners(self: &Rc<Self>) {
         let mut list = self.global_listeners.borrow_mut();
         let weak_core = Rc::downgrade(self);
 
-        list.push(Box::new(EventListenerHandle::new(
-            self.document.clone(), "visibilitychange",
-            Closure::<dyn FnMut(web_sys::Event)>::new({
-                let core = weak_core.clone();
-                move |_| {
-                    let Some(core) = core.upgrade() else { return };
-                    if core.suspended.get() { return; }
-                    let canvases: Vec<_> = core.all_canvases.borrow().clone();
-                    let visible = is_visible(&core.document);
-                    for (window_id, weak) in canvases {
-                        let Some(canvas) = weak.upgrade() else { continue };
-                        let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
-                        drop(canvas);
-                        if let Some(occluded) = occluded {
-                            core.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
-                        }
+        for name in ["visibilitychange", "freeze", "resume"] {
+            list.push(Box::new(EventListenerHandle::new(
+                self.document.clone(), name,
+                Closure::<dyn FnMut(web_sys::Event)>::new({
+                    let core = weak_core.clone();
+                    move |_| {
+                        let Some(core) = core.upgrade() else { return };
+                        let source = match name {
+                            "freeze" => WebVisibilitySource::Freeze,
+                            "resume" => WebVisibilitySource::Resume { visible: is_visible(&core.document) },
+                            _ => WebVisibilitySource::VisibilityChange { visible: is_visible(&core.document) },
+                        };
+                        core.sync_visibility(source);
                     }
-                }
-            }),
-        )));
+                }),
+            )));
+        }
 
         for (name, is_show) in [("pageshow", true), ("pagehide", false)] {
             list.push(Box::new(EventListenerHandle::new(
@@ -557,8 +571,18 @@ impl RunnerCore {
                     move |e: PageTransitionEvent| {
                         let Some(core) = core.upgrade() else { return };
                         if e.persisted() {
-                            core.suspended.set(!is_show);
-                            core.push_event(if is_show { QueuedEvent::Resumed } else { QueuedEvent::Suspended });
+                            let _batch = core.begin_batch();
+                            if is_show {
+                                core.suspended.set(false);
+                                core.push_event(QueuedEvent::Resumed);
+                                core.sync_visibility(WebVisibilitySource::PageShowPersisted {
+                                    visible: is_visible(&core.document),
+                                });
+                            } else {
+                                core.sync_visibility(WebVisibilitySource::PageHidePersisted);
+                                core.suspended.set(true);
+                                core.push_event(QueuedEvent::Suspended);
+                            }
                         } else if !is_show {
                             core.exit.set(true);
                             core.wake_or_defer();

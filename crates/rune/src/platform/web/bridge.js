@@ -1468,13 +1468,20 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); releaseKeyboardLock(h, 'inactive'); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); reconcileKeyboardLock(h); });
-    listen(document, 'visibilitychange', () => {
+    const clearOnHidden = () => {
+        h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
+    };
+    const onDocumentVisibility = () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
+            clearOnHidden();
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
-    });
+    };
+    listen(document, 'visibilitychange', onDocumentVisibility);
+    listen(document, 'freeze', clearOnHidden);
+    listen(document, 'resume', onDocumentVisibility);
+    listen(window, 'pageshow', event => { if (event?.persisted) onDocumentVisibility(); });
     listen(document, 'pointerlockchange', () => {
         if (h.disposed) return;
         const locked = document.pointerLockElement === canvas;
@@ -2891,7 +2898,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     for (const name of ['pointerdown', 'keydown', 'wheel']) {
         listen(window, name, event => { if (name !== 'pointerdown' || !isSecondaryPress(event)) disarmMenu(h); }, { capture: true, passive: true });
     }
-    listen(document, 'visibilitychange', () => {
+    const syncVisibilityLocks = () => {
         if (h.disposed) return;
         if (document.visibilityState === 'visible') {
             if (h.keepAwakeWanted) requestWakeLock(h);
@@ -2899,7 +2906,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         } else {
             releaseKeyboardLock(h, 'inactive');
         }
-    });
+    };
+    listen(document, 'visibilitychange', syncVisibilityLocks);
+    listen(document, 'freeze', () => { if (!h.disposed) releaseKeyboardLock(h, 'inactive'); });
+    listen(document, 'resume', syncVisibilityLocks);
+    listen(window, 'pageshow', event => { if (event?.persisted) syncVisibilityLocks(); });
     if (ctEnabled) {
         listen(window, 'pointermove', event => {
             if (h.forwarding || h.disposed) return;

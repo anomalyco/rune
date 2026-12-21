@@ -4080,6 +4080,22 @@ test('next-frame focus reconciliation clears stale caret across transient window
         assert.deepEqual(events, [{ kind: 'field_blur', key: 'pw' }]);
         bridge.sync(h, '', '', 0, 0, 0, false);
 
+        // 4b. freeze -> resume returning visible without a trailing visibilitychange.
+        bridge.sync(h, 'pw', '', 0, 0, 0, true);
+        bridge.activate(h);
+        events.length = 0;
+        doc.hidden = true;
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        doc.dispatchEvent({ type: 'freeze' });
+        doc.activeElement = body;
+        flushRaf();
+        assert.deepEqual(events, []);
+        doc.hidden = false;
+        doc.dispatchEvent({ type: 'resume' });
+        flushRaf();
+        assert.deepEqual(events, [{ kind: 'field_blur', key: 'pw' }]);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+
         // 5. No blur (DOM input stays active across keyboard open/retract) keeps focus and schedules 0 rAFs.
         bridge.sync(h, 'pw', '', 0, 0, 0, true);
         bridge.activate(h);
@@ -6633,6 +6649,21 @@ test('syncKeepAwake re-acquires Screen Wake Lock on visibilitychange when visibl
         await Promise.resolve();
         assert.equal(sentinels.length, 2);
         assert.equal(sentinels[1].released, false);
+
+        // Android Chrome freeze -> resume without trailing visibilitychange re-acquires too.
+        doc.visibilityState = 'hidden';
+        sentinels[1].simulateSystemRelease();
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        doc.dispatchEvent({ type: 'freeze' });
+        await Promise.resolve();
+        assert.equal(sentinels.length, 2);
+
+        doc.visibilityState = 'visible';
+        doc.dispatchEvent({ type: 'resume' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 3);
+        assert.equal(sentinels[2].released, false);
     } finally {
         bridge.destroy(h);
     }
