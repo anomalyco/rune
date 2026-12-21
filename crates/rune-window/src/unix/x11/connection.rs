@@ -18,6 +18,24 @@ use super::xsettings;
 /// Maximum `_XSETTINGS_SETTINGS` property length in 32-bit units (`256 KiB`), matching `ops.rs`.
 const XSETTINGS_MAX_LONGS: u32 = 1 << 16;
 
+/// X11 extensions prefetched during Wave 1 of [`XConnection::connect`] so Wave 2 version
+/// handshakes read their cached major opcodes without extra round-trips.
+const STARTUP_EXTENSIONS: [&str; 5] = [
+    randr::X11_EXTENSION_NAME,
+    shape::X11_EXTENSION_NAME,
+    sync::X11_EXTENSION_NAME,
+    xinput::X11_EXTENSION_NAME,
+    xkb::X11_EXTENSION_NAME,
+];
+
+fn query_supported_hints(
+    xcb: &XcbConn,
+    root: xproto::Window,
+    atom: xproto::Atom,
+) -> Option<x11::ReplyCookie<'_, xproto::GetPropertyReply>> {
+    xcb.get_property(false, root, atom, xproto::AtomEnum::ATOM, 0, 4096).ok()
+}
+
 /// Computes the X11 `GetProperty` `long_length` (in 32-bit units) needed to read up to
 /// `max_bytes` plus one extra 32-bit word so payloads larger than `max_bytes` are detected.
 pub(crate) fn bounded_property_long_length(max_bytes: usize) -> Option<u32> {
@@ -70,77 +88,107 @@ impl XConnection {
         let (xcb, default_screen) = XcbConn::connect(None)
             .map_err(|e| OsError::new(format!("X11 XcbConn::connect failed: {e}")))?;
 
-        let atoms = Atoms::new(&xcb)
-            .map_err(|e| OsError::new(format!("X11 intern atoms failed: {e}")))?
+        // Wave 1: enqueue every independent startup query before flushing once and awaiting.
+        // `prefetch_extensions` appends the five `QueryExtension` requests, flushes the full wave,
+        // and awaits their replies while `libxcb` buffers the earlier replies by sequence number.
+        let atoms_cookie = Atoms::new(&xcb)
+            .map_err(|e| OsError::new(format!("X11 intern atoms failed: {e}")))?;
+        let rm_cookie = xcb.query_resource_manager();
+        let xsettings_atom_cookie =
+            xcb.intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes()).ok();
+        xcb.prefetch_extensions(&STARTUP_EXTENSIONS).ok();
+
+        let atoms = atoms_cookie
             .reply()
             .map_err(|e| OsError::new(format!("X11 intern atoms reply failed: {e}")))?;
+        let rm_reply = match rm_cookie {
+            Ok(Some(cookie)) => cookie.reply().map(Some).ok(),
+            Ok(None) => Some(None),
+            Err(_) => None,
+        };
+        let xsettings_atom = xsettings_atom_cookie.and_then(|c| c.reply().ok()).map(|r| r.atom);
 
-        let database = resource_manager::new_from_default(&xcb)
-            .unwrap_or_else(|_| resource_manager::Database::new_from_data(b""));
-
-        let randr_ext = xcb
+        // Wave 2: enqueue all dependent extension handshakes (cached opcodes, zero extra RTTs),
+        // the XSETTINGS selection-owner lookup, and `_NET_SUPPORTED` before flushing once.
+        let randr_cookie = xcb
             .extension_information(randr::X11_EXTENSION_NAME)
             .ok()
-            .flatten();
-
-        let randr_version = if randr_ext.is_some() {
-            xcb.randr_query_version(1, 5)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map_or((0, 0), |r| (r.major_version, r.minor_version))
-        } else {
-            (0, 0)
-        };
-
-        // Probe SHAPE >= 1.1 for input-region masks.
-        let shape_supported = xcb
+            .flatten()
+            .and_then(|_| xcb.randr_query_version(1, 5).ok());
+        let shape_cookie = xcb
             .extension_information(shape::X11_EXTENSION_NAME)
             .ok()
             .flatten()
-            .is_some()
-            && xcb
-                .shape_query_version()
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|v| (v.major_version, v.minor_version) >= (1, 1));
-
-        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`.
-        let sync_supported = xcb
+            .and_then(|_| xcb.shape_query_version().ok());
+        let sync_cookie = xcb
             .extension_information(sync::X11_EXTENSION_NAME)
             .ok()
             .flatten()
-            .is_some()
-            && xcb
-                .sync_initialize(3, 1)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| r.major_version >= 3);
-
-        // Probe XInput 2.2+ for smooth scroll, touch, and raw device events.
-        let xi2_opcode = xcb
+            .and_then(|_| xcb.sync_initialize(3, 1).ok());
+        let xi2_cookie = xcb
             .extension_information(xinput::X11_EXTENSION_NAME)
             .ok()
             .flatten()
             .and_then(|info| {
-                let rep = xcb.xinput_xi_query_version(2, 2).ok()?.reply().ok()?;
-                (rep.major_version >= 2).then_some(info.major_opcode)
+                xcb.xinput_xi_query_version(2, 2).ok().map(|cookie| (info.major_opcode, cookie))
             });
-
-        // Probe XKB extension.
-        let xkb_supported = xcb
+        let xkb_cookie = xcb
             .extension_information(xkb::X11_EXTENSION_NAME)
             .ok()
             .flatten()
-            .is_some()
-            && xcb
-                .xkb_use_extension(1, 0)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|rep| rep.supported);
+            .and_then(|_| xcb.xkb_use_extension(1, 0).ok());
+        let xsettings_owner_cookie = xsettings_atom
+            .and_then(|atom| xcb.get_selection_owner(atom).ok().map(|cookie| (atom, cookie)));
+        let root = xcb.setup().roots[default_screen].root;
+        let supported_hints_cookie = query_supported_hints(&xcb, root, atoms._NET_SUPPORTED);
+        xcb.flush().ok();
 
-        let xsettings_screen = Self::init_xsettings_screen(&xcb, default_screen);
+        // Overlap local `.Xresources` / `gethostname` fallback reads with the in-flight Wave 2 RTT.
+        let database = match rm_reply {
+            Some(reply) => XcbConn::resource_database_from_reply(reply.as_ref()),
+            None => resource_manager::Database::new_from_data(b""),
+        };
 
-        let conn = Self {
+        let randr_version = randr_cookie
+            .and_then(|c| c.reply().ok())
+            .map_or((0, 0), |r| (r.major_version, r.minor_version));
+        // Probe SHAPE >= 1.1 for input-region masks.
+        let shape_supported = shape_cookie
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|v| (v.major_version, v.minor_version) >= (1, 1));
+        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`.
+        let sync_supported = sync_cookie
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.major_version >= 3);
+        // Probe XInput 2.2+ for smooth scroll, touch, and raw device events.
+        let xi2_opcode = xi2_cookie.and_then(|(opcode, cookie)| {
+            let rep = cookie.reply().ok()?;
+            if rep.major_version >= 2 { Some(opcode) } else { None }
+        });
+        // Probe XKB extension.
+        let xkb_supported = xkb_cookie
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|rep| rep.supported);
+        let xsettings_screen = xsettings_owner_cookie.and_then(|(atom, cookie)| {
+            let owner = cookie.reply().ok()?.owner;
+            if owner != x11::NONE {
+                xcb.change_window_attributes(
+                    owner,
+                    &xproto::ChangeWindowAttributesAux::new()
+                        .event_mask(xproto::EventMask::PROPERTY_CHANGE),
+                )
+                .ok();
+            }
+            Some(atom)
+        });
+        let mut supported_hints = HashSet::new();
+        if let Some(reply) = supported_hints_cookie.and_then(|c| c.reply().ok())
+            && let Some(iter) = reply.value32()
+        {
+            supported_hints.extend(iter);
+        }
+
+        Ok(Self {
             xcb,
             atoms: Box::new(atoms),
             default_screen,
@@ -152,29 +200,9 @@ impl XConnection {
             xi2_opcode,
             xkb_supported,
             xsettings_screen,
-            supported_hints: RwLock::new(HashSet::new()),
+            supported_hints: RwLock::new(supported_hints),
             monitor_cache: Mutex::new(None),
-        };
-        conn.refresh_supported_hints();
-        Ok(conn)
-    }
-
-    fn init_xsettings_screen(xcb: &XcbConn, default_screen: usize) -> Option<xproto::Atom> {
-        let atom = xcb
-            .intern_atom(false, format!("_XSETTINGS_S{default_screen}").as_bytes())
-            .ok()?
-            .reply()
-            .ok()?
-            .atom;
-        let owner = xcb.get_selection_owner(atom).ok()?.reply().ok()?.owner;
-        if owner != x11::NONE {
-            xcb.change_window_attributes(
-                owner,
-                &xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(xproto::EventMask::PROPERTY_CHANGE),
-            ).ok();
-        }
-        Some(atom)
+        })
     }
 
     #[inline]
@@ -275,15 +303,9 @@ impl XConnection {
     }
 
     pub(crate) fn refresh_supported_hints(&self) {
-        let root = self.default_root().root;
-        let Ok(cookie) = self.xcb.get_property(
-            false,
-            root,
-            self.atoms._NET_SUPPORTED,
-            xproto::AtomEnum::ATOM,
-            0,
-            4096,
-        ) else {
+        let Some(cookie) =
+            query_supported_hints(&self.xcb, self.default_root().root, self.atoms._NET_SUPPORTED)
+        else {
             return;
         };
         let Ok(reply) = cookie.reply() else {
