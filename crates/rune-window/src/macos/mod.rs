@@ -10,10 +10,12 @@ pub(crate) mod fullscreen;
 pub(crate) mod gestures;
 pub(crate) mod hooks;
 pub(crate) mod keyboard;
+pub(crate) mod menu;
 pub(crate) mod monitor;
 pub(crate) mod objc;
 pub(crate) mod occlusion;
 pub(crate) mod quit_key;
+pub(crate) mod send_event;
 pub(crate) mod view;
 pub(crate) mod view_ime;
 pub(crate) mod window;
@@ -21,6 +23,8 @@ pub(crate) mod window_delegate;
 
 #[cfg(test)]
 mod cursor_tests;
+#[cfg(test)]
+mod event_loop_tests;
 #[cfg(test)]
 mod fullscreen_tests;
 #[cfg(test)]
