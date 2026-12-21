@@ -50,6 +50,36 @@ use super::*;
     #[doc(hidden)] pub unshiftable: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ShapeCtx {
+    origin: [f32; 2], k: [f32; 2], k_px: f32, stroke_k_px: f32, rect_snap: RectSnap,
+    direct_turn: Option<(f32, [f32; 2])>, turn_sc: Option<(f32, f32, [f32; 2])>,
+    quantize: bool, opacity: f32, srgb: bool, clip: [f32; 4], fade: [f32; 4],
+}
+
+impl ShapeCtx {
+    #[inline]
+    fn at_upright(&self, p: [f32; 2]) -> [f32; 2] {
+        if self.quantize {
+            [self.origin[0] + pixel_snap::quantize_px(p[0] * self.k[0]), self.origin[1] + pixel_snap::quantize_px(p[1] * self.k[1])]
+        } else {
+            [self.origin[0] + p[0] * self.k[0], self.origin[1] + p[1] * self.k[1]]
+        }
+    }
+
+    #[inline]
+    fn at(&self, p: [f32; 2]) -> [f32; 2] {
+        let q = self.at_upright(p);
+        match self.turn_sc {
+            Some((sin, cos, pivot)) => {
+                let (dx, dy) = (q[0] - pivot[0], q[1] - pivot[1]);
+                [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
+            }
+            None => q,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_shape(
     out: &mut Vec<Instance>,
@@ -72,39 +102,8 @@ use super::*;
         let (sin, cos) = angle.sin_cos();
         (sin, cos, pivot)
     });
-    let at_upright = |p: [f32; 2]| {
-        if quantize {
-            [
-                origin[0] + pixel_snap::quantize_px(p[0] * k[0]),
-                origin[1] + pixel_snap::quantize_px(p[1] * k[1]),
-            ]
-        } else {
-            [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]]
-        }
-    };
-    let at = |p: [f32; 2]| {
-        let q = at_upright(p);
-        match turn_sc {
-            Some((sin, cos, pivot)) => {
-                let (dx, dy) = (q[0] - pivot[0], q[1] - pivot[1]);
-                [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
-            }
-            None => q,
-        }
-    };
+    let ctx = ShapeCtx { origin, k, k_px, stroke_k_px, rect_snap, direct_turn, turn_sc, quantize, opacity, srgb, clip, fade };
     let fixed = shape.fixed_arity;
-    let push_hidden = |out: &mut Vec<Instance>| {
-        out.push(Instance {
-            rect: [origin[0], origin[1], 0.0, 0.0],
-            radii: [0.0; 4],
-            fill: [0.0; 4],
-            border: [0.0; 4],
-            params: [0.0, KIND_RECT, 0.0, 1.0],
-            uv: [0.0; 4],
-            clip: [0.0; 4],
-            fade: [0; 4],
-        });
-    };
     let mut unquantized = false;
     for op in &shape.ops {
         let before = out.len();
@@ -122,12 +121,12 @@ use super::*;
                     if *cap != LineCap::Square && (fill[3] >= 0.9995 || count == 1) {
                         let hw = *width * stroke_k_px * 0.5;
                         unshiftable |= !stroke_seg_local_on_grid(points, k, hw, quantize);
-                        push_stroke_segments(out, points, *closed, hw, *cap == LineCap::Round, quantize, &at, fill, clip, fade);
+                        push_shape_segments(out, points, *closed, hw, *cap == LineCap::Round, fill, &ctx);
                     } else {
                         unshiftable = true;
                         let join = if *cap == LineCap::Round { crate::shape::LineJoin::Round } else { crate::shape::LineJoin::Bevel };
                         let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(join);
-                        push_expanded_stroke(out, points, *closed, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                        push_expanded_shape_stroke(out, points, *closed, *width, &style, fill, &ctx);
                         op_unquantized = true;
                     }
                 }
@@ -140,50 +139,15 @@ use super::*;
                     if *cap != LineCap::Square {
                         let hw = *width * stroke_k_px * 0.5;
                         unshiftable |= !stroke_seg_local_on_grid(&pts, k, hw, quantize);
-                        push_stroke_segments(out, &pts, false, hw, *cap == LineCap::Round, quantize, &at, fill, clip, fade);
+                        push_shape_segments(out, &pts, false, hw, *cap == LineCap::Round, fill, &ctx);
                     } else {
                         unshiftable = true;
                         let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(crate::shape::LineJoin::Bevel);
-                        push_expanded_stroke(out, &pts, false, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                        push_expanded_shape_stroke(out, &pts, false, *width, &style, fill, &ctx);
                         op_unquantized = true;
                     }
                 }
-                Op::Hidden => push_hidden(out),
-                Op::StrokeStyled(styled) => {
-                    let crate::shape::StyledStrokeOp { points, closed, width, style, color } = styled.as_ref();
-                    let fill = premul(*color, opacity, srgb);
-                    if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
-                        break 'op;
-                    }
-                    let single_open = !*closed && points.len() == 2;
-                    let round_solid = style.cap() == LineCap::Round && style.join() == crate::shape::LineJoin::Round;
-                    if !style.is_dashed()
-                        && style.cap() != LineCap::Square
-                        && (single_open || (fill[3] >= 0.9995 && round_solid))
-                    {
-                        let hw = *width * stroke_k_px * 0.5;
-                        unshiftable |= !stroke_seg_local_on_grid(points, k, hw, quantize);
-                        push_stroke_segments(out, points, *closed, hw, style.cap() == LineCap::Round, quantize, &at, fill, clip, fade);
-                    } else if style.is_dashed()
-                        && style.cap() != LineCap::Square
-                        && color.a >= 1.0
-                        && opacity >= 1.0
-                        && fill[3] >= 1.0
-                        && fade == [0.0; 4]
-                        && let Some(flags) = dashed::try_push_opaque_dashed_stroke(
-                            out, points, *closed, *width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade,
-                        )
-                    {
-                        if flags.emitted_triangles || !flags.all_on_grid {
-                            unshiftable = true;
-                            op_unquantized = true;
-                        }
-                    } else {
-                        unshiftable = true;
-                        push_expanded_stroke(out, points, *closed, *width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
-                        op_unquantized = true;
-                    }
-                }
+                Op::Hidden => push_hidden_instance(out, origin),
                 Op::Fill { points, color, anti_alias } => {
                     let fill = premul(*color, opacity, srgb);
                     if fill[3] <= 0.0005 {
@@ -191,85 +155,7 @@ use super::*;
                     }
                     unshiftable |= !pts_local_on_grid(points, k, quantize);
                     let tris = crate::shape::triangulate(points);
-                    push_triangles(out, points, &tris, *anti_alias, at, |_| fill, clip, fade);
-                }
-                Op::FillCompound { contours, rule, color, anti_alias } => {
-                    let fill = premul(*color, opacity, srgb);
-                    if fill[3] <= 0.0005 {
-                        break 'op;
-                    }
-                    let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                    unshiftable |= !pts_local_on_grid(&verts, k, quantize);
-                    push_triangles(out, &verts, &tris, *anti_alias, at, |_| fill, clip, fade);
-                }
-                Op::FillArea { area, color, anti_alias } => {
-                    let fill = premul(*color, opacity, srgb);
-                    if fill[3] <= 0.0005 {
-                        break 'op;
-                    }
-                    let (verts, tris) = area.triangles();
-                    unshiftable |= !pts_local_on_grid(verts, k, quantize);
-                    push_triangles(out, verts, tris, *anti_alias, at, |_| fill, clip, fade);
-                }
-                Op::FillDiagram { spec, offset, color, budget } => {
-                    let fill = premul(*color, opacity, srgb);
-                    if fill[3] <= 0.0005
-                        || !offset[0].is_finite()
-                        || !offset[1].is_finite()
-                        || !origin[0].is_finite()
-                        || !origin[1].is_finite()
-                        || !k[0].is_finite()
-                        || !k[1].is_finite()
-                    {
-                        break 'op;
-                    }
-                    let eff_budget = budget.as_deref().unwrap_or(&crate::shape::PathBudget::DEFAULT);
-                    let transform = crate::shape::DiagramPathTransform::from_scale_and_turn(k, direct_turn.is_some());
-                    if let Some(store) = outlines.as_deref_mut()
-                        && let crate::text::outline::DiagramPathResolution::Analytic(resolved) =
-                            store.resolve_diagram_path(spec, transform, eff_budget)
-                    {
-                        unshiftable = true;
-                        let pen = [origin[0] + offset[0] * resolved.scale, origin[1] + offset[1] * resolved.scale];
-                        let (o, rect) = resolved.outline_and_rect(pen);
-                        if pen[0].is_finite() && pen[1].is_finite() && rect.iter().all(|v| v.is_finite()) {
-                            out.push(Instance {
-                                rect,
-                                radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
-                                fill,
-                                border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
-                                params: [0.0, KIND_GLYPH, 0.0, 1.0],
-                                uv: [0.0; 4],
-                                clip,
-                                fade: crate::render::pack_fade(fade, clip, clip),
-                            });
-                        }
-                        break 'op;
-                    }
-                    let contours = spec.flatten_contours();
-                    if contours.is_empty() {
-                        break 'op;
-                    }
-                    let (verts, tris) = crate::shape::triangulate_compound(&contours, spec.fill_rule());
-                    let off = *offset;
-                    if verts.iter().any(|p| !(p[0] + off[0]).is_finite() || !(p[1] + off[1]).is_finite()) {
-                        break 'op;
-                    }
-                    unshiftable |= !verts.iter().all(|p| pt_local_on_grid([p[0] + off[0], p[1] + off[1]], k, quantize));
-                    push_triangles(out, &verts, &tris, spec.anti_alias(), |p| at([p[0] + off[0], p[1] + off[1]]), |_| fill, clip, fade);
-                }
-                Op::Tris(tris) => {
-                    let crate::shape::TrisOp { points, colors } = tris.as_ref();
-                    if colors.is_empty() || points.len() < 3 {
-                        break 'op;
-                    }
-                    let palette: Vec<[f32; 4]> = colors.iter().map(|&c| premul(c, opacity, srgb)).collect();
-                    if palette.iter().all(|f| f[3] <= 0.0005) {
-                        break 'op;
-                    }
-                    unshiftable |= !pts_local_on_grid(points, k, quantize);
-                    let (tris, fills) = ready_triangles(points, &palette);
-                    push_triangles(out, points, &tris, true, at, |i| fills[i], clip, fade);
+                    push_flat_triangles(out, points, &tris, *anti_alias, fill, &ctx);
                 }
                 Op::Rect { .. } | Op::RectCorners(..) => {
                     let (rect, radii, color) = match op {
@@ -283,9 +169,7 @@ use super::*;
                         break 'op;
                     }
                     if direct_turn.is_some() {
-                        let pts = crate::shape::rounded_rect_points(rect, radii);
-                        let tris = crate::shape::triangulate(&pts);
-                        push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
+                        push_turned_rect_cold(out, rect, radii, fill, &ctx);
                         break 'op;
                     }
                     unshiftable |= matches!(rect_snap, RectSnap::Window { origin_pt: Some(_), .. }) || !rect_local_on_grid(&rect, k);
@@ -305,57 +189,16 @@ use super::*;
                         fade: crate::render::pack_fade(fade, clip, clip),
                     });
                 }
-                Op::FillGradient { points, gradient } => {
-                    unshiftable = true;
-                    let tris = crate::shape::triangulate(points);
-                    gradient::push_gradient_triangles(
-                        out, points, &tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
-                    );
-                    op_unquantized = true;
-                }
-                Op::FillCompoundGradient { contours, rule, gradient } => {
-                    unshiftable = true;
-                    let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                    gradient::push_gradient_triangles(
-                        out, &verts, &tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
-                    );
-                    op_unquantized = true;
-                }
-                Op::FillAreaGradient { area, gradient } => {
-                    unshiftable = true;
-                    let (verts, tris) = area.triangles();
-                    gradient::push_gradient_triangles(
-                        out, verts, tris, &at, &at_upright, direct_turn, shape.gradient(*gradient), opacity, srgb, clip, fade,
-                    );
-                    op_unquantized = true;
-                }
-                Op::RectGradient { rect, radii, gradient } => {
-                    let gradient = shape.gradient(*gradient);
-                    let [_, _, rw, rh] = *rect;
-                    if rw <= 0.0 || rh <= 0.0 || gradient.is_empty() {
-                        break 'op;
-                    }
-                    if direct_turn.is_none() {
-                        let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
-                        let (bw, bh) = (x1 - x0, y1 - y0);
-                        if bw <= 0.0 || bh <= 0.0 {
-                            break 'op;
-                        }
-                        let radii_px = radii.map(|r| r * k_px);
-                        if gradient::try_push_rect_gradient(
-                            out, [x0, y0, bw, bh], radii_px, origin, k, gradient, opacity, srgb, clip, fade,
-                        ) {
-                            unshiftable |= matches!(rect_snap, RectSnap::Window { origin_pt: Some(_), .. }) || !rect_local_on_grid(rect, k);
-                            break 'op;
-                        }
-                    }
-                    unshiftable = true;
-                    let pts = crate::shape::rounded_rect_points(*rect, *radii);
-                    let tris = crate::shape::triangulate(&pts);
-                    gradient::push_gradient_triangles(
-                        out, &pts, &tris, &at, &at_upright, direct_turn, gradient, opacity, srgb, clip, fade,
-                    );
-                    op_unquantized = true;
+                Op::StrokeStyled(_)
+                | Op::FillCompound { .. }
+                | Op::FillArea { .. }
+                | Op::FillDiagram { .. }
+                | Op::Tris(_)
+                | Op::FillGradient { .. }
+                | Op::FillCompoundGradient { .. }
+                | Op::FillAreaGradient { .. }
+                | Op::RectGradient { .. } => {
+                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), &mut unshiftable);
                 }
             }
         }
@@ -363,10 +206,202 @@ use super::*;
             unquantized = true;
         }
         if fixed && out.len() == before {
-            push_hidden(out);
+            push_hidden_instance(out, origin);
         }
     }
     ShapeEmitFlags { unquantized_tri: unquantized, unshiftable }
+}
+
+#[cold]
+#[inline(never)]
+fn push_hidden_instance(out: &mut Vec<Instance>, origin: [f32; 2]) {
+    out.push(Instance {
+        rect: [origin[0], origin[1], 0.0, 0.0],
+        radii: [0.0; 4], fill: [0.0; 4], border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0], uv: [0.0; 4], clip: [0.0; 4], fade: [0; 4],
+    });
+}
+
+#[inline(never)]
+fn push_shape_segments(out: &mut Vec<Instance>, points: &[[f32; 2]], closed: bool, hw: f32, round: bool, fill: [f32; 4], ctx: &ShapeCtx) {
+    push_stroke_segments(out, points, closed, hw, round, ctx.quantize, &|p| ctx.at(p), fill, ctx.clip, ctx.fade);
+}
+
+#[inline(never)]
+fn push_flat_triangles(out: &mut Vec<Instance>, verts: &[[f32; 2]], tris: &[([usize; 3], u32)], anti_alias: bool, fill: [f32; 4], ctx: &ShapeCtx) {
+    push_triangles(out, verts, tris, anti_alias, |p| ctx.at(p), |_| fill, ctx.clip, ctx.fade);
+}
+
+#[cold]
+#[inline(never)]
+fn push_expanded_shape_stroke(
+    out: &mut Vec<Instance>, points: &[[f32; 2]], closed: bool, width: f32,
+    style: &crate::shape::StrokeStyle, fill: [f32; 4], ctx: &ShapeCtx,
+) {
+    push_expanded_stroke(out, points, closed, width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.fade);
+}
+
+#[cold]
+#[inline(never)]
+fn push_turned_rect_cold(out: &mut Vec<Instance>, rect: [f32; 4], radii: [f32; 4], fill: [f32; 4], ctx: &ShapeCtx) {
+    let pts = crate::shape::rounded_rect_points(rect, radii);
+    let tris = crate::shape::triangulate(&pts);
+    push_flat_triangles(out, &pts, &tris, true, fill, ctx);
+}
+
+#[cold]
+#[inline(never)]
+fn push_gradient_mesh(out: &mut Vec<Instance>, verts: &[[f32; 2]], tris: &[([usize; 3], u32)], gradient: &crate::shape::Gradient, ctx: &ShapeCtx) {
+    gradient::push_gradient_triangles(
+        out, verts, tris, &|p| ctx.at(p), &|p| ctx.at_upright(p), ctx.direct_turn, gradient, ctx.opacity, ctx.srgb, ctx.clip, ctx.fade,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn push_fill_diagram_cold(
+    out: &mut Vec<Instance>, spec: &crate::shape::DiagramPathSpec, offset: [f32; 2], color: Color,
+    budget: Option<&crate::shape::PathBudget>, ctx: &ShapeCtx, outlines: Option<&mut crate::text::outline::OutlineStore>,
+) -> bool {
+    let fill = premul(color, ctx.opacity, ctx.srgb);
+    if fill[3] <= 0.0005 || !offset[0].is_finite() || !offset[1].is_finite()
+        || !ctx.origin[0].is_finite() || !ctx.origin[1].is_finite() || !ctx.k[0].is_finite() || !ctx.k[1].is_finite()
+    {
+        return false;
+    }
+    let eff_budget = budget.unwrap_or(&crate::shape::PathBudget::DEFAULT);
+    let transform = crate::shape::DiagramPathTransform::from_scale_and_turn(ctx.k, ctx.direct_turn.is_some());
+    if let Some(store) = outlines
+        && let crate::text::outline::DiagramPathResolution::Analytic(resolved) = store.resolve_diagram_path(spec, transform, eff_budget)
+    {
+        let pen = [ctx.origin[0] + offset[0] * resolved.scale, ctx.origin[1] + offset[1] * resolved.scale];
+        let (o, rect) = resolved.outline_and_rect(pen);
+        if pen[0].is_finite() && pen[1].is_finite() && rect.iter().all(|v| v.is_finite()) {
+            out.push(Instance {
+                rect,
+                radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
+                fill,
+                border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
+                params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                uv: [0.0; 4],
+                clip: ctx.clip,
+                fade: crate::render::pack_fade(ctx.fade, ctx.clip, ctx.clip),
+            });
+        }
+        return true;
+    }
+    let contours = spec.flatten_contours();
+    if contours.is_empty() { return false; }
+    let (verts, tris) = crate::shape::triangulate_compound(&contours, spec.fill_rule());
+    if verts.iter().any(|p| !(p[0] + offset[0]).is_finite() || !(p[1] + offset[1]).is_finite()) {
+        return false;
+    }
+    let off_grid = !verts.iter().all(|p| pt_local_on_grid([p[0] + offset[0], p[1] + offset[1]], ctx.k, ctx.quantize));
+    push_triangles(out, &verts, &tris, spec.anti_alias(), |p| ctx.at([p[0] + offset[0], p[1] + offset[1]]), |_| fill, ctx.clip, ctx.fade);
+    off_grid
+}
+
+#[cold]
+#[inline(never)]
+fn push_cold_op(
+    out: &mut Vec<Instance>, shape: &Shape, op: &Op, ctx: &ShapeCtx,
+    outlines: Option<&mut crate::text::outline::OutlineStore>, unshiftable: &mut bool,
+) -> bool {
+    match op {
+        Op::StrokeStyled(styled) => {
+            let crate::shape::StyledStrokeOp { points, closed, width, style, color } = styled.as_ref();
+            let fill = premul(*color, ctx.opacity, ctx.srgb);
+            if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 { return false; }
+            let single_open = !*closed && points.len() == 2;
+            let round_solid = style.cap() == LineCap::Round && style.join() == crate::shape::LineJoin::Round;
+            if !style.is_dashed() && style.cap() != LineCap::Square && (single_open || (fill[3] >= 0.9995 && round_solid)) {
+                let hw = *width * ctx.stroke_k_px * 0.5;
+                *unshiftable |= !stroke_seg_local_on_grid(points, ctx.k, hw, ctx.quantize);
+                push_shape_segments(out, points, *closed, hw, style.cap() == LineCap::Round, fill, ctx);
+                false
+            } else if style.is_dashed() && style.cap() != LineCap::Square
+                && color.a >= 1.0 && ctx.opacity >= 1.0 && fill[3] >= 1.0 && ctx.fade == [0.0; 4]
+                && let Some(flags) = dashed::try_push_opaque_dashed_stroke(
+                    out, points, *closed, *width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.fade,
+                )
+            {
+                if flags.emitted_triangles || !flags.all_on_grid { *unshiftable = true; true } else { false }
+            } else {
+                *unshiftable = true;
+                push_expanded_shape_stroke(out, points, *closed, *width, style, fill, ctx);
+                true
+            }
+        }
+        Op::FillCompound { contours, rule, color, anti_alias } => {
+            let fill = premul(*color, ctx.opacity, ctx.srgb);
+            if fill[3] <= 0.0005 { return false; }
+            let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
+            *unshiftable |= !pts_local_on_grid(&verts, ctx.k, ctx.quantize);
+            push_flat_triangles(out, &verts, &tris, *anti_alias, fill, ctx);
+            false
+        }
+        Op::FillArea { area, color, anti_alias } => {
+            let fill = premul(*color, ctx.opacity, ctx.srgb);
+            if fill[3] <= 0.0005 { return false; }
+            let (verts, tris) = area.triangles();
+            *unshiftable |= !pts_local_on_grid(verts, ctx.k, ctx.quantize);
+            push_flat_triangles(out, verts, tris, *anti_alias, fill, ctx);
+            false
+        }
+        Op::FillDiagram { spec, offset, color, budget } => {
+            *unshiftable |= push_fill_diagram_cold(out, spec, *offset, *color, budget.as_deref(), ctx, outlines);
+            false
+        }
+        Op::Tris(tris) => {
+            let crate::shape::TrisOp { points, colors } = tris.as_ref();
+            if colors.is_empty() || points.len() < 3 { return false; }
+            let palette: Vec<[f32; 4]> = colors.iter().map(|&c| premul(c, ctx.opacity, ctx.srgb)).collect();
+            if palette.iter().all(|f| f[3] <= 0.0005) { return false; }
+            *unshiftable |= !pts_local_on_grid(points, ctx.k, ctx.quantize);
+            let (tris, fills) = ready_triangles(points, &palette);
+            push_triangles(out, points, &tris, true, |p| ctx.at(p), |i| fills[i], ctx.clip, ctx.fade);
+            false
+        }
+        Op::FillGradient { points, gradient } => {
+            *unshiftable = true;
+            let tris = crate::shape::triangulate(points);
+            push_gradient_mesh(out, points, &tris, shape.gradient(*gradient), ctx);
+            true
+        }
+        Op::FillCompoundGradient { contours, rule, gradient } => {
+            *unshiftable = true;
+            let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
+            push_gradient_mesh(out, &verts, &tris, shape.gradient(*gradient), ctx);
+            true
+        }
+        Op::FillAreaGradient { area, gradient } => {
+            *unshiftable = true;
+            let (verts, tris) = area.triangles();
+            push_gradient_mesh(out, verts, tris, shape.gradient(*gradient), ctx);
+            true
+        }
+        Op::RectGradient { rect, radii, gradient } => {
+            let gradient = shape.gradient(*gradient);
+            let [_, _, rw, rh] = *rect;
+            if rw <= 0.0 || rh <= 0.0 || gradient.is_empty() { return false; }
+            if ctx.direct_turn.is_none() {
+                let [x0, y0, x1, y1] = resolve_rect_edges(rect, ctx.origin, ctx.k, ctx.rect_snap);
+                let (bw, bh) = (x1 - x0, y1 - y0);
+                if bw <= 0.0 || bh <= 0.0 { return false; }
+                let radii_px = radii.map(|r| r * ctx.k_px);
+                if gradient::try_push_rect_gradient(out, [x0, y0, bw, bh], radii_px, ctx.origin, ctx.k, gradient, ctx.opacity, ctx.srgb, ctx.clip, ctx.fade) {
+                    *unshiftable |= matches!(ctx.rect_snap, RectSnap::Window { origin_pt: Some(_), .. }) || !rect_local_on_grid(rect, ctx.k);
+                    return false;
+                }
+            }
+            *unshiftable = true;
+            let pts = crate::shape::rounded_rect_points(*rect, *radii);
+            let tris = crate::shape::triangulate(&pts);
+            push_gradient_mesh(out, &pts, &tris, gradient, ctx);
+            true
+        }
+        _ => false,
+    }
 }
 
 #[inline(always)]
@@ -493,7 +528,18 @@ rune_core::tls::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn with_solid_verts_scratch<R>(f: impl FnOnce(&mut Vec<[f32; 2]>) -> R) -> R {
+#[inline]
+fn with_solid_verts_scratch(f: impl FnOnce(&mut Vec<[f32; 2]>)) {
+    let mut f = Some(f);
+    with_solid_verts_scratch_dyn(&mut |pts: &mut Vec<[f32; 2]>| {
+        if let Some(run) = f.take() {
+            run(pts);
+        }
+    });
+}
+
+#[inline(never)]
+fn with_solid_verts_scratch_dyn(f: &mut dyn FnMut(&mut Vec<[f32; 2]>)) {
     struct ScratchGuard<'a>(std::cell::RefMut<'a, Vec<[f32; 2]>>);
     impl Drop for ScratchGuard<'_> {
         fn drop(&mut self) {
@@ -506,10 +552,10 @@ fn with_solid_verts_scratch<R>(f: impl FnOnce(&mut Vec<[f32; 2]>) -> R) -> R {
     SOLID_VERTS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(guard) => {
             let mut scoped = ScratchGuard(guard);
-            f(&mut scoped.0)
+            f(&mut scoped.0);
         }
         Err(_) => f(&mut Vec::new()),
-    })
+    });
 }
 
 /// Signed orientation matching the shader's canonicalized `owns` edge test.
