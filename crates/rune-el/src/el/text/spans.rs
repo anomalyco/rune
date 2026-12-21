@@ -293,12 +293,14 @@ impl El {
                 && t.content.is_char_boundary(r.start)
                 && t.content.is_char_boundary(r.end)
                 && style.has_effect();
-            let (start, end) = (r.start as u32, r.end as u32);
-            if !ok || t.cold.span_boxes.iter().any(|b| b.start < end && start < b.end) {
+            if !ok {
                 continue;
             }
-            let at = t.cold.span_boxes.partition_point(|b| b.start < start);
-            t.cold.span_boxes.insert(at, crate::text::SpanBoxRun { start, end, style });
+            let (start, end) = (r.start as u32, r.end as u32);
+            let Some(at) = crate::el::pills::disjoint_insert_at(&t.cold.span_boxes, start, end, |b| (b.start, b.end)) else {
+                continue;
+            };
+            crate::el::pills::insert_at(&mut t.cold.span_boxes, at, crate::text::SpanBoxRun { start, end, style });
             t.clear_shape();
         }
         self
@@ -748,5 +750,48 @@ impl El {
     /// line numbers and code text. Pass [`Color::TRANSPARENT`] to hide the divider.
     pub fn code_gutter_divider(self, color: Color) -> Self {
         self.update_code_block_style(|s| s.gutter_divider(color))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::SpanBox;
+
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+
+    #[test]
+    fn span_boxes_sorted_reverse_touching_and_first_writer_wins() {
+        let a = SpanBox::new().bg(RED);
+        let b = SpanBox::new().bg(GREEN);
+        let c = SpanBox::new().bg(BLUE);
+
+        let mut el = crate::el::text("0123456789")
+            .span_box(0..3, a)
+            .span_box(3..6, b)
+            .span_box(6..9, c)
+            .span_box(2..2, c)
+            .span_box(0..99, c)
+            .span_box(9..10, SpanBox::new());
+        el.text.as_mut().unwrap().key_shape(1.0);
+        let keyed = el.text.as_deref().unwrap().shape();
+        assert!(keyed.is_some());
+
+        let el = el.span_boxes([(0..3, c), (2..4, c), (4..5, c), (5..7, a), (1..8, a)]);
+        let spec = el.text.as_deref().unwrap();
+        let got: Vec<(u32, u32, SpanBox)> =
+            spec.cold.span_boxes.iter().map(|r| (r.start, r.end, r.style)).collect();
+        assert_eq!(got, [(0, 3, a), (3, 6, b), (6, 9, c)]);
+        assert_eq!(spec.shape(), keyed);
+
+        let rev = crate::el::text("0123456789").span_boxes([(6..9, c), (0..3, a), (3..6, b)]);
+        let rev_got: Vec<(u32, u32, SpanBox)> =
+            rev.text.as_deref().unwrap().cold.span_boxes.iter().map(|r| (r.start, r.end, r.style)).collect();
+        assert_eq!(rev_got, [(0, 3, a), (3, 6, b), (6, 9, c)]);
+
+        let bad = crate::el::text("abc").span_boxes([(1..1, a), (0..9, a), (0..2, SpanBox::new())]);
+        assert!(bad.text.as_deref().unwrap().cold.get().is_none());
     }
 }
