@@ -362,37 +362,65 @@ fn epoch_probe_and_label_parsing_and_registry_lifecycle() {
     let dev_a = DeviceKey::next();
     let dev_b = DeviceKey::next();
     let zero_counter = Arc::new(AtomicU64::new(0));
-    register_epoch(0, dev_a, Arc::clone(&zero_counter));
-    assert!(lookup_epoch_counter(0, dev_a).is_none());
+    register_epoch(dev_a, 0, Arc::downgrade(&zero_counter));
+    assert!(lookup_epoch_counter(dev_a, 0).is_none());
 
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1 << 60);
     let cache_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-    let counter = Arc::new(AtomicU64::new(0));
-    register_epoch(cache_id, dev_a, Arc::clone(&counter));
-    assert!(lookup_epoch_counter(cache_id, dev_b).is_none());
+    let counter_a = Arc::new(AtomicU64::new(1));
+    let counter_b = Arc::new(AtomicU64::new(10));
+    register_epoch(dev_a, cache_id, Arc::downgrade(&counter_a));
+    assert!(lookup_epoch_counter(dev_b, cache_id).is_none());
 
-    let probe = Dx12PipelineCache::without_library(
+    // Registering the same cache_id on a second device stays isolated and does not overwrite dev_a.
+    register_epoch(dev_b, cache_id, Arc::downgrade(&counter_b));
+    let probe_a = Dx12PipelineCache::without_library(
         dev_a,
         sample_identity(),
-        lookup_epoch_counter(cache_id, dev_a),
+        lookup_epoch_counter(dev_a, cache_id),
     );
-    assert!(probe.is_valid());
-    assert_eq!(probe.get_data(), Some(0u64.to_le_bytes().to_vec()));
-    counter.fetch_add(1, Ordering::AcqRel);
-    assert_eq!(probe.get_data(), Some(1u64.to_le_bytes().to_vec()));
-    counter.fetch_add(2, Ordering::AcqRel);
-    assert_eq!(probe.get_data(), Some(3u64.to_le_bytes().to_vec()));
+    let probe_b = Dx12PipelineCache::without_library(
+        dev_b,
+        sample_identity(),
+        lookup_epoch_counter(dev_b, cache_id),
+    );
+    assert!(probe_a.is_valid() && probe_b.is_valid());
+    assert_eq!(probe_a.get_data(), Some(1u64.to_le_bytes().to_vec()));
+    assert_eq!(probe_b.get_data(), Some(10u64.to_le_bytes().to_vec()));
+    counter_a.fetch_add(2, Ordering::AcqRel);
+    counter_b.fetch_add(20, Ordering::AcqRel);
+    assert_eq!(probe_a.get_data(), Some(3u64.to_le_bytes().to_vec()));
+    assert_eq!(probe_b.get_data(), Some(30u64.to_le_bytes().to_vec()));
 
-    // Dropping a tracked handle unregisters its epoch; existing probes keep reading safely.
-    let tracked = Dx12PipelineCache {
+    // Dropping dev_a's tracked handle unregisters only dev_a; dev_b remains intact.
+    let tracked_a = Dx12PipelineCache {
         device_key: dev_a,
         identity: sample_identity(),
         inner: None,
         registry_id: cache_id,
         probe_epoch: None,
     };
-    drop(tracked);
-    assert!(lookup_epoch_counter(cache_id, dev_a).is_none());
-    assert_eq!(probe.get_data(), Some(3u64.to_le_bytes().to_vec()));
-    unregister_epoch(0);
+    let tracked_b = Dx12PipelineCache {
+        device_key: dev_b,
+        identity: sample_identity(),
+        inner: None,
+        registry_id: cache_id,
+        probe_epoch: None,
+    };
+    drop(tracked_a);
+    assert!(lookup_epoch_counter(dev_a, cache_id).is_none());
+    assert!(lookup_epoch_counter(dev_b, cache_id).is_some());
+    assert_eq!(probe_b.get_data(), Some(30u64.to_le_bytes().to_vec()));
+
+    // Dropping the owning counter invalidates its weak probe so it never returns a frozen epoch.
+    drop(counter_a);
+    assert!(!probe_a.is_valid());
+    assert_eq!(probe_a.get_data(), None);
+
+    drop(tracked_b);
+    drop(counter_b);
+    assert!(lookup_epoch_counter(dev_b, cache_id).is_none());
+    assert!(!probe_b.is_valid());
+    assert_eq!(probe_b.get_data(), None);
+    unregister_epoch(dev_a, 0);
 }

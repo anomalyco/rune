@@ -44,7 +44,7 @@ use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rune_core::com::{ComServer, iunknown_vtbl_for_slot};
 
@@ -87,7 +87,7 @@ const EPOCH_PROBE_MAGIC: &[u8; 8] = b"RUNEDXE1";
 /// multi-megabyte `RUNEDXC1` initial-data buffers.
 const EPOCH_LABEL_TAG: &str = "#rune-epoch=";
 
-static CACHE_EPOCHS: LazyLock<Mutex<Vec<(u64, types::DeviceKey, Arc<AtomicU64>)>>> =
+static CACHE_EPOCHS: LazyLock<Mutex<Vec<((types::DeviceKey, u64), Weak<AtomicU64>)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn parse_epoch_probe(data: &[u8]) -> Option<u64> {
@@ -104,29 +104,32 @@ fn parse_epoch_label(label: types::Label<'_>) -> (types::Label<'_>, u64) {
     }
 }
 
-fn register_epoch(cache_id: u64, device_key: types::DeviceKey, counter: Arc<AtomicU64>) {
+fn register_epoch(device_key: types::DeviceKey, cache_id: u64, counter: Weak<AtomicU64>) {
     if cache_id == 0 { return; }
+    let key = (device_key, cache_id);
     let mut table = CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(slot) = table.iter_mut().find(|(id, _, _)| *id == cache_id) {
-        slot.1 = device_key;
-        slot.2 = counter;
+    if let Some(slot) = table.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = counter;
     } else {
-        table.push((cache_id, device_key, counter));
+        table.push((key, counter));
     }
 }
 
-fn lookup_epoch_counter(cache_id: u64, device_key: types::DeviceKey) -> Option<Arc<AtomicU64>> {
+fn lookup_epoch_counter(device_key: types::DeviceKey, cache_id: u64) -> Option<Weak<AtomicU64>> {
     if cache_id == 0 { return None; }
+    let key = (device_key, cache_id);
     let table = CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner());
     table
         .iter()
-        .find(|(id, key, _)| *id == cache_id && *key == device_key)
-        .map(|(_, _, counter)| Arc::clone(counter))
+        .find(|(k, _)| *k == key)
+        .filter(|(_, counter)| counter.strong_count() > 0)
+        .map(|(_, counter)| Weak::clone(counter))
 }
 
-fn unregister_epoch(cache_id: u64) {
+fn unregister_epoch(device_key: types::DeviceKey, cache_id: u64) {
     if cache_id == 0 { return; }
-    CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _, _)| *id != cache_id);
+    let key = (device_key, cache_id);
+    CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != key);
 }
 
 /// Stable adapter and driver identity encoded inside the `RUNEDXC1` cache header.
@@ -394,7 +397,7 @@ pub struct Dx12PipelineCache {
     /// Non-zero while registered in `CACHE_EPOCHS` for `RUNEDXE1` miss tracking.
     registry_id: u64,
     /// Present only on lightweight `RUNEDXE1` epoch probe handles; holds no D3D12 resources.
-    probe_epoch: Option<Arc<AtomicU64>>,
+    probe_epoch: Option<Weak<AtomicU64>>,
 }
 
 const _: () = {
@@ -412,9 +415,8 @@ impl fmt::Debug for Dx12PipelineCache {
 
 impl Drop for Dx12PipelineCache {
     fn drop(&mut self) {
-        if self.registry_id != 0 {
-            unregister_epoch(self.registry_id);
-        }
+        // Runs before `self.inner` drops; `unregister_epoch` releases `CACHE_EPOCHS` before any COM release.
+        if self.registry_id != 0 { unregister_epoch(self.device_key, self.registry_id); }
     }
 }
 
@@ -422,7 +424,7 @@ impl Dx12PipelineCache {
     fn without_library(
         device_key: types::DeviceKey,
         identity: PipelineCacheIdentity,
-        probe_epoch: Option<Arc<AtomicU64>>,
+        probe_epoch: Option<Weak<AtomicU64>>,
     ) -> Self {
         Self { device_key, identity, inner: None, registry_id: 0, probe_epoch }
     }
@@ -437,7 +439,7 @@ impl Dx12PipelineCache {
     ) -> Self {
         set_debug_name(&raw, label);
         let stored_count = Arc::new(AtomicU64::new(0));
-        register_epoch(cache_id, device_key, Arc::clone(&stored_count));
+        register_epoch(device_key, cache_id, Arc::downgrade(&stored_count));
         Self {
             device_key,
             identity,
@@ -466,7 +468,7 @@ impl Dx12PipelineCache {
                 Self::without_library(
                     device_key,
                     identity,
-                    lookup_epoch_counter(cache_id, device_key),
+                    lookup_epoch_counter(device_key, cache_id),
                 ),
                 false,
             );
@@ -543,7 +545,7 @@ impl Dx12PipelineCache {
     #[inline]
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.inner.is_some() || self.probe_epoch.is_some()
+        self.inner.is_some() || self.probe_epoch.as_ref().is_some_and(|w| w.strong_count() > 0)
     }
 
     /// Attempts to load a cached graphics PSO named `name` matching `desc`.
@@ -606,7 +608,7 @@ impl Dx12PipelineCache {
     #[must_use]
     pub fn get_data(&self) -> Option<Vec<u8>> {
         if let Some(counter) = &self.probe_epoch {
-            return Some(counter.load(Ordering::Acquire).to_le_bytes().to_vec());
+            return counter.upgrade().map(|c| c.load(Ordering::Acquire).to_le_bytes().to_vec());
         }
         let inner = self.inner.as_ref()?;
         let state = inner.lock().unwrap_or_else(|e| e.into_inner());

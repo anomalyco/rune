@@ -649,8 +649,11 @@ impl Device {
     /// invoking D3D12 (and falls back cleanly to an empty library on any driver mismatch).
     ///
     /// # Safety
-    /// `desc.data` must either be `None` or bytes previously returned by
-    /// `PipelineCache::get_data`. Unrecognized or corrupt blobs are rejected before reaching D3D12.
+    /// `desc.data` must be `None`, bytes previously returned by `PipelineCache::get_data`, or the
+    /// internal 16-byte `RUNEDXE1` epoch-probe descriptor (`[b"RUNEDXE1" | cache_id(8 LE)]`,
+    /// intercepted before any COM call, mirroring Metal's `RUNEMPE1` probe; pairs with a cache
+    /// whose `desc.label` carries `#rune-epoch=<cache_id>`). Unrecognized or corrupt blobs are
+    /// rejected before reaching D3D12.
     #[must_use]
     pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
         let (cache, rejected) = self.0.create_pipeline_cache(desc.label, desc.data);
