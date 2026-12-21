@@ -319,7 +319,7 @@ fn native_rt_traps_on_overflowing_offsets_and_invalid_lang_ids() {
         let _ = wasm.highlight_records(Lang::AUTO, "let x = 1;");
     });
     assert_traps(|| {
-        let _ = wasm.highlight_records(Lang(langs::NAMES.len() as u8), "let x = 1;");
+        let _ = wasm.highlight_records(Lang(langs::NAME_COUNT as u8), "let x = 1;");
     });
 
     let rust = Lang::from_name("rust").unwrap();

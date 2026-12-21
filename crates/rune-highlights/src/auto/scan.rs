@@ -334,7 +334,7 @@ pub(super) fn try_hash_directive(bytes: &[u8], i: usize) -> Option<(usize, bool)
         return None;
     }
     let word = std::str::from_utf8(&bytes[start..end]).ok()?;
-    if PREPROC_DIRECTIVES.binary_search(&word).is_ok() {
+    if PREPROC_DIRECTIVES.contains(word) {
         let is_odin_attr = matches!(
             word,
             "align"
@@ -472,18 +472,18 @@ pub(super) fn classify_ident(
         }
         return (Token::NONE, false);
     }
-    if CONTROL_KEYWORDS.binary_search(&word).is_ok() {
+    if CONTROL_KEYWORDS.contains(word) {
         return (TOK_KEYWORD_CONTROL, false);
     }
-    if BUILTIN_CONSTANTS.binary_search(&word).is_ok() {
+    if BUILTIN_CONSTANTS.contains(word) {
         return (TOK_CONSTANT_BUILTIN, false);
     }
-    if KEYWORDS.binary_search(&word).is_ok() {
+    if KEYWORDS.contains(word) {
         let is_fn_def =
             matches!(word, "def" | "fn" | "fun" | "func" | "function" | "macro" | "proc" | "sub");
         return (TOK_KEYWORD, is_fn_def);
     }
-    if BUILTIN_TYPES.binary_search(&word).is_ok() {
+    if BUILTIN_TYPES.contains(word) {
         return (TOK_TYPE, false);
     }
     let wb = word.as_bytes();

@@ -388,7 +388,7 @@ impl Wasm {
         if self.poisoned
             || lang.0 == 0
             || lang.is_disabled()
-            || (lang.0 as usize) >= crate::langs::NAMES.len()
+            || (lang.0 as usize) >= crate::langs::NAME_COUNT
         {
             trap();
         }
