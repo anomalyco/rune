@@ -479,31 +479,61 @@ fn target_from_sweep(
     }
 }
 
-/// Builds the ordered sequence of valid keyboard destination slots across allowed groups
-/// (including empty groups and collapsed group headers) for `(from_group, from_index)`.
-pub(crate) fn valid_keyboard_targets(
-    layout: &SortableLayout,
-    from_group: Option<&str>,
-    from_index: usize,
-    allowed_groups: Option<&[bool]>,
-) -> Vec<SortableTarget> {
-    let cap: usize = layout.groups.iter().map(|g| if g.collapsed { 1 } else { g.items.len() + 1 }).sum();
-    let mut slots = Vec::with_capacity(cap);
-    for (group_idx, g) in layout.groups.iter().enumerate() {
-        if !group_allowed(allowed_groups, group_idx) { continue; }
-        let is_source = g.id.as_deref() == from_group;
-        if g.collapsed && !is_source {
-            slots.push(SortableTarget { group: g.id.clone(), index: g.items.len(), gap: g.items.len(), on_header: true });
-            continue;
-        }
-        let max_index = if is_source { g.items.len().saturating_sub(1) } else { g.items.len() };
-        if is_source && g.items.is_empty() { continue; }
-        for index in 0..=max_index {
-            let gap = destination_index_to_gap(from_group, from_index, g.id.as_deref(), index, g.items.len());
-            slots.push(SortableTarget { group: g.id.clone(), index, gap, on_header: false });
+/// Resolved keyboard slot: `(group_idx, index, on_header)`.
+type Slot = (usize, usize, bool);
+
+#[derive(Clone, Copy)]
+struct StepScope<'a> { layout: &'a SortableLayout, from_group: Option<&'a str>, allowed: Option<&'a [bool]> }
+
+impl StepScope<'_> {
+    /// Returns `(first, last, on_header)` for `i`'s contiguous slots, or `None` when disallowed/empty.
+    #[inline]
+    fn range(self, i: usize) -> Option<(usize, usize, bool)> {
+        if !group_allowed(self.allowed, i) { return None; }
+        let g = &self.layout.groups[i];
+        let len = g.items.len();
+        if g.id.as_deref() == self.from_group { return len.checked_sub(1).map(|last| (0, last, false)); }
+        Some(if g.collapsed { (len, len, true) } else { (0, len, false) })
+    }
+    fn first_in(self, mut groups: std::ops::Range<usize>) -> Option<Slot> {
+        groups.find_map(|i| self.range(i).map(|(first, _, hdr)| (i, first, hdr)))
+    }
+    fn last_in(self, groups: std::ops::Range<usize>) -> Option<Slot> {
+        groups.rev().find_map(|i| self.range(i).map(|(_, last, hdr)| (i, last, hdr)))
+    }
+    fn step_match(self, i: usize, r: (usize, usize, bool), idx: usize, step: KeyboardStep) -> Slot {
+        match step {
+            KeyboardStep::Up if idx > r.0 => (i, idx - 1, r.2),
+            KeyboardStep::Up => self.last_in(0..i).unwrap_or((i, idx, r.2)),
+            KeyboardStep::Down if idx < r.1 => (i, idx + 1, r.2),
+            KeyboardStep::Down => self.first_in((i + 1)..self.layout.groups.len()).unwrap_or((i, idx, r.2)),
+            KeyboardStep::Start | KeyboardStep::End => unreachable!(),
         }
     }
-    slots
+    fn resolve(self, cur_group: Option<&str>, cur_idx: usize, cur_hdr: bool, step: KeyboardStep) -> Option<Slot> {
+        let len = self.layout.groups.len();
+        if step == KeyboardStep::Start { return self.first_in(0..len); }
+        if step == KeyboardStep::End { return self.last_in(0..len); }
+        let (mut first_idx, mut fallback) = (None, None);
+        for (i, g) in self.layout.groups.iter().enumerate() {
+            if g.id.as_deref() != cur_group { continue; }
+            first_idx.get_or_insert(i);
+            let Some(r) = self.range(i) else { continue; };
+            if cur_idx >= r.0 && cur_idx <= r.1 {
+                if r.2 == cur_hdr { return Some(self.step_match(i, r, cur_idx, step)); }
+                fallback.get_or_insert((i, r));
+            }
+        }
+        if let Some((i, r)) = fallback { return Some(self.step_match(i, r, cur_idx, step)); }
+        let gi = first_idx?;
+        match (step, self.range(gi)) {
+            (KeyboardStep::Down, Some((first, _, hdr))) if cur_idx < first => Some((gi, first, hdr)),
+            (KeyboardStep::Down, _) => self.first_in((gi + 1)..len),
+            (KeyboardStep::Up, Some((_, last, hdr))) if cur_idx > last => Some((gi, last, hdr)),
+            (KeyboardStep::Up, _) => self.last_in(0..gi),
+            (KeyboardStep::Start | KeyboardStep::End, _) => unreachable!(),
+        }
+    }
 }
 
 /// Steps a keyboard target by `step` across the ordered list of valid slots (crossing group
@@ -518,12 +548,6 @@ pub fn step_keyboard_target(
     step_keyboard_target_allowed(layout, from_group, from_index, current, step, None)
 }
 
-#[inline]
-fn target_order_key(layout: &SortableLayout, target: &SortableTarget) -> Option<(usize, usize, bool)> {
-    let group_idx = layout.groups.iter().position(|g| g.id == target.group)?;
-    Some((group_idx, target.index, target.on_header))
-}
-
 pub(crate) fn step_keyboard_target_allowed(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -532,31 +556,11 @@ pub(crate) fn step_keyboard_target_allowed(
     step: KeyboardStep,
     allowed_groups: Option<&[bool]>,
 ) -> Option<SortableTarget> {
-    let slots = valid_keyboard_targets(layout, from_group, from_index, allowed_groups);
-    if slots.is_empty() { return None; }
-    match step {
-        KeyboardStep::Start => return slots.into_iter().next(),
-        KeyboardStep::End => return slots.into_iter().next_back(),
-        KeyboardStep::Up | KeyboardStep::Down => {}
-    }
-    if let Some(pos) = slots
-        .iter()
-        .position(|s| s.group == current.group && s.index == current.index && s.on_header == current.on_header)
-        .or_else(|| slots.iter().position(|s| s.group == current.group && s.index == current.index))
-    {
-        let next = match step {
-            KeyboardStep::Up => pos.saturating_sub(1),
-            KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
-            KeyboardStep::Start | KeyboardStep::End => unreachable!(),
-        };
-        return slots.into_iter().nth(next);
-    }
-    let cur_key = target_order_key(layout, current)?;
-    match step {
-        KeyboardStep::Down => slots.into_iter().find(|s| target_order_key(layout, s).is_some_and(|k| k > cur_key)),
-        KeyboardStep::Up => slots.into_iter().rfind(|s| target_order_key(layout, s).is_some_and(|k| k < cur_key)),
-        KeyboardStep::Start | KeyboardStep::End => unreachable!(),
-    }
+    let scope = StepScope { layout, from_group, allowed: allowed_groups };
+    let (i, index, on_header) = scope.resolve(current.group.as_deref(), current.index, current.on_header, step)?;
+    let g = &layout.groups[i];
+    let gap = destination_index_to_gap(from_group, from_index, g.id.as_deref(), index, g.items.len());
+    Some(SortableTarget { group: g.id.clone(), index, gap, on_header })
 }
 
 /// Returns whether an item at `(from_group, from_index)` has a valid move in `step`'s direction.
@@ -567,9 +571,9 @@ pub(crate) fn can_step_from(
     step: KeyboardStep,
     allowed_groups: Option<&[bool]>,
 ) -> bool {
-    let current = SortableTarget { group: from_group.map(str::to_owned), index: from_index, gap: from_index, on_header: false };
-    step_keyboard_target_allowed(layout, from_group, from_index, &current, step, allowed_groups)
-        .is_some_and(|next| next.group.as_deref() != from_group || next.index != from_index)
+    StepScope { layout, from_group, allowed: allowed_groups }
+        .resolve(from_group, from_index, false, step)
+        .is_some_and(|(i, index, _)| layout.groups[i].id.as_deref() != from_group || index != from_index)
 }
 
 /// Finds the measured `[x, y, w, h]` rect of `item_id` (preferring `(group, index)` when valid).
@@ -769,4 +773,149 @@ pub(crate) fn reveal_for_target(target: &SortableTarget, layout: &SortableLayout
         return Some(SortableReveal::Item(g.items[idx].id.clone()));
     }
     g.id.as_ref().map(|id| SortableReveal::Group(id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_group(id: Option<&str>, collapsed: bool, count: usize) -> SortableGroupLayout {
+        let items = (0..count)
+            .map(|i| SortableItemLayout { id: format!("i{i}"), label: String::new(), rect: [0.0; 4] })
+            .collect();
+        SortableGroupLayout {
+            id: id.map(str::to_owned),
+            label: String::new(),
+            header_rect: None,
+            body_rect: None,
+            collapsed,
+            items,
+        }
+    }
+
+    fn ref_step(
+        layout: &SortableLayout,
+        from_group: Option<&str>,
+        from_index: usize,
+        current: &SortableTarget,
+        step: KeyboardStep,
+        allowed: Option<&[bool]>,
+    ) -> Option<SortableTarget> {
+        let mut slots = Vec::new();
+        for (gi, g) in layout.groups.iter().enumerate() {
+            if !group_allowed(allowed, gi) { continue; }
+            let is_source = g.id.as_deref() == from_group;
+            if g.collapsed && !is_source {
+                let len = g.items.len();
+                slots.push(SortableTarget { group: g.id.clone(), index: len, gap: len, on_header: true });
+                continue;
+            }
+            if is_source && g.items.is_empty() { continue; }
+            let max_index = if is_source { g.items.len() - 1 } else { g.items.len() };
+            for index in 0..=max_index {
+                let gap = destination_index_to_gap(from_group, from_index, g.id.as_deref(), index, g.items.len());
+                slots.push(SortableTarget { group: g.id.clone(), index, gap, on_header: false });
+            }
+        }
+        if slots.is_empty() { return None; }
+        match step {
+            KeyboardStep::Start => return slots.into_iter().next(),
+            KeyboardStep::End => return slots.into_iter().next_back(),
+            KeyboardStep::Up | KeyboardStep::Down => {}
+        }
+        if let Some(pos) = slots
+            .iter()
+            .position(|s| s.group == current.group && s.index == current.index && s.on_header == current.on_header)
+            .or_else(|| slots.iter().position(|s| s.group == current.group && s.index == current.index))
+        {
+            let next = match step {
+                KeyboardStep::Up => pos.saturating_sub(1),
+                KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
+                KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+            };
+            return slots.into_iter().nth(next);
+        }
+        let key = |t: &SortableTarget| {
+            layout.groups.iter().position(|g| g.id == t.group).map(|gi| (gi, t.index, t.on_header))
+        };
+        let cur_key = key(current)?;
+        match step {
+            KeyboardStep::Down => slots.into_iter().find(|s| key(s).is_some_and(|k| k > cur_key)),
+            KeyboardStep::Up => slots.into_iter().rfind(|s| key(s).is_some_and(|k| k < cur_key)),
+            KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+        }
+    }
+
+    fn next_u64(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        *seed ^ (*seed >> 32)
+    }
+
+    fn assert_parity(layout: &SortableLayout, fg: Option<&str>, fi: usize, allowed: Option<&[bool]>, cur: &SortableTarget) {
+        for step in [KeyboardStep::Up, KeyboardStep::Down, KeyboardStep::Start, KeyboardStep::End] {
+            let want = ref_step(layout, fg, fi, cur, step, allowed);
+            assert_eq!(step_keyboard_target_allowed(layout, fg, fi, cur, step, allowed), want);
+            if allowed.is_none() {
+                assert_eq!(step_keyboard_target(layout, fg, fi, cur, step), want);
+            }
+            let src_cur = SortableTarget { group: fg.map(str::to_owned), index: fi, gap: fi, on_header: false };
+            let want_can = ref_step(layout, fg, fi, &src_cur, step, allowed)
+                .is_some_and(|n| n.group.as_deref() != fg || n.index != fi);
+            assert_eq!(can_step_from(layout, fg, fi, step, allowed), want_can);
+        }
+    }
+
+    #[test]
+    fn direct_keyboard_stepping_matches_materialized_slots() {
+        let empty = SortableLayout::default();
+        let probe = SortableTarget { group: None, index: 0, gap: 0, on_header: false };
+        assert_parity(&empty, None, 0, None, &probe);
+
+        let all_ids = [None, Some("a"), Some("b"), Some("c"), Some("missing")];
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        for _ in 0..256 {
+            let ng = (next_u64(&mut seed) % 5) as usize;
+            let groups = (0..ng)
+                .map(|i| {
+                    let collapsed = (next_u64(&mut seed) & 1) == 1;
+                    let count = (next_u64(&mut seed) % 4) as usize;
+                    mk_group(all_ids[i], collapsed, count)
+                })
+                .collect();
+            let layout = SortableLayout { groups, ..SortableLayout::default() };
+            let mask: Option<Vec<bool>> = if (next_u64(&mut seed) & 3) == 0 {
+                None
+            } else {
+                let mlen = (next_u64(&mut seed) % ((ng + 2) as u64)) as usize;
+                Some((0..mlen).map(|_| (next_u64(&mut seed) & 1) == 1).collect())
+            };
+            let allowed = mask.as_deref();
+            for _ in 0..16 {
+                let fg = all_ids[(next_u64(&mut seed) % 5) as usize];
+                let fi = match next_u64(&mut seed) % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 5,
+                    _ => usize::MAX,
+                };
+                let cg = all_ids[(next_u64(&mut seed) % 5) as usize];
+                let ci = match next_u64(&mut seed) % 6 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    4 => 6,
+                    _ => usize::MAX,
+                };
+                let cur = SortableTarget {
+                    group: cg.map(str::to_owned),
+                    index: ci,
+                    gap: 0,
+                    on_header: (next_u64(&mut seed) & 1) == 1,
+                };
+                assert_parity(&layout, fg, fi, allowed, &cur);
+            }
+        }
+    }
 }
