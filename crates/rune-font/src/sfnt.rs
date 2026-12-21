@@ -18,7 +18,7 @@ use crate::metrics::{
 };
 use crate::name::Name;
 use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
-use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
+use crate::outline::{DynSink, GlyphMetrics, OutlineSink, outline_glyph_dyn, outline_glyph_scaled_dyn};
 use crate::var::{
     Avar, Fvar, has_non_zero_coords, normalize_coords, try_normalize_coords_into_slice,
 };
@@ -556,6 +556,7 @@ impl<'a> FontRef<'a> {
     }
 
     /// Emits a glyph outline in font units (y-up) at the given normalized variation coordinates.
+    #[inline]
     pub fn outline_glyph<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
@@ -563,10 +564,11 @@ impl<'a> FontRef<'a> {
         scratch: &mut GlyphScratch,
         sink: &mut S,
     ) -> Result<GlyphMetrics, FontError> {
-        outline_glyph(self, gid, coords, scratch, sink)
+        outline_glyph_dyn(self, gid, coords, scratch, &mut DynSink(sink))
     }
 
     /// Emits a glyph outline multiplied by `scale` at the given normalized variation coordinates.
+    #[inline]
     pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
@@ -575,7 +577,7 @@ impl<'a> FontRef<'a> {
         scratch: &mut GlyphScratch,
         sink: &mut S,
     ) -> Result<GlyphMetrics, FontError> {
-        outline_glyph_scaled(self, gid, coords, scale, scratch, sink)
+        outline_glyph_scaled_dyn(self, gid, coords, scale, scratch, &mut DynSink(sink))
     }
 
     /// Parses the legacy `kern` table, if present.

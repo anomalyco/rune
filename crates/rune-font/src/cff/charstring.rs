@@ -129,39 +129,9 @@ impl<'a, S: OutlineSink + ?Sized> Pen<'a, S> {
     }
 }
 
-#[repr(transparent)]
-struct RefSink<'a, S: OutlineSink + ?Sized>(&'a mut S);
-
-impl<S: OutlineSink + ?Sized> OutlineSink for RefSink<'_, S> {
-    #[inline]
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(x, y);
-    }
-
-    #[inline]
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(x, y);
-    }
-
-    #[inline]
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.0.quad_to(cx, cy, x, y);
-    }
-
-    #[inline]
-    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
-        self.0.curve_to(c1x, c1y, c2x, c2y, x, y);
-    }
-
-    #[inline]
-    fn close(&mut self) {
-        self.0.close();
-    }
-}
-
-/// Evaluates a Type 2 or CFF2 CharString byte stream, emitting contours directly into `sink`.
+#[cfg(test)]
 #[inline]
-pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
+fn evaluate<S: OutlineSink + ?Sized>(
     program: &[u8],
     ctx: &CharStringCtx<'_>,
     initial_depth: usize,
@@ -172,12 +142,13 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
 ) -> Result<Option<Seac>, FontError> {
     // Wrap in a `Sized` forwarder so `?Sized` callers (such as `&mut dyn OutlineSink`) coerce
     // cleanly into the single non-generic `evaluate_dyn` monomorphization.
-    let mut erased = RefSink(sink);
+    let mut erased = crate::outline::DynSink(sink);
     evaluate_dyn(program, ctx, initial_depth, ops, in_seac, scratch, &mut erased)
 }
 
+/// Evaluates a Type 2 or CFF2 CharString byte stream, emitting contours directly into `sink`.
 #[inline(never)]
-fn evaluate_dyn(
+pub(crate) fn evaluate_dyn(
     program: &[u8],
     ctx: &CharStringCtx<'_>,
     initial_depth: usize,
