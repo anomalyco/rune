@@ -61,8 +61,8 @@ fn json_f32_1(v: f32) -> f64 {
 #[inline] fn write_f64(w: &mut JsonWriter<'_, String>, v: f64) -> Result<(), JsonError> {
     if v.is_finite() { w.f64(v) } else { w.null() }
 }
-#[inline] fn write_rect(w: &mut JsonWriter<'_, String>, rect: [f32; 4]) -> Result<(), JsonError> {
-    w.key("r")?; w.begin_array()?;
+#[inline] fn write_rect(w: &mut JsonWriter<'_, String>, key: &str, rect: [f32; 4]) -> Result<(), JsonError> {
+    w.key(key)?; w.begin_array()?;
     for v in rect { w.f64(json_f32_1(v))?; }
     w.end_array()
 }
@@ -177,7 +177,7 @@ impl SentItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
             live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir, lang,
-            custom_action, test_id, secure, label_only, shaped_width,
+            custom_action, test_id, secure, label_only, shaped_width, clip_box,
         } = &self.0;
         *kind == raw.kind
             && *path == raw.path
@@ -212,7 +212,7 @@ impl SentItem {
             && *custom_action == raw.custom_action
             && *test_id == raw.test_id
             && *secure == raw.secure
-            && *label_only == raw.label_only && *shaped_width == raw.shaped_width
+            && *label_only == raw.label_only && *shaped_width == raw.shaped_width && *clip_box == raw.clip_box
     }
 
     #[doc(hidden)] pub fn to_patch_json(&self) -> Value {
@@ -225,7 +225,7 @@ impl SentItem {
 /// since the item stands in its parent's child order).
 pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, parent: Option<usize>) -> Result<(), JsonError> {
     let aria = &it.aria;
-    w.begin_object()?; w.field_str("k", it.kind)?; w.field_str("p", &it.path)?; write_rect(w, it.rect)?;
+    w.begin_object()?; w.field_str("k", it.kind)?; w.field_str("p", &it.path)?; write_rect(w, "r", it.rect)?;
     if it.font_size != 0.0 { w.field_f64("s", json_f32_1(it.font_size))?; }
     if let Some(l) = it.level { w.field_u64("l", u64::from(l))?; }
     if let Some(x) = it.expanded { w.field_bool("x", x)?; }
@@ -290,6 +290,7 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
     if it.secure { w.field_bool("sec", true)?; }
     if it.label_only { w.field_bool("lo", true)?; }
     if let Some(tw) = it.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
+    if let Some(cb) = it.clip_box { write_rect(w, "cb", cb)?; }
     if !it.runs.is_empty() {
         w.key("u")?; w.begin_array()?;
         for r in &it.runs {
@@ -299,7 +300,7 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
             if let Some(p) = r.path.as_deref() { w.field_str("p", p)?; }
             if let Some(i) = r.link { w.field_u64("i", i as u64)?; }
             if let Some(d) = r.description.as_deref() { w.field_str("d", d)?; }
-            if let Some(rect) = r.rect { write_rect(w, rect)?; }
+            if let Some(rect) = r.rect { write_rect(w, "r", rect)?; }
             if let Some(lg) = r.lang { w.field_str("lg", lg.as_str())?; }
             if let Some(tw) = r.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
             if let Some(sw) = r.soft_wrap_slack { w.field_f64("sw", json_f32_1(sw))?; }

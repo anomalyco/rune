@@ -425,7 +425,7 @@ fn positioned_run(text: String, rect: [f32; 4]) -> A11yRun {
 }
 
 fn line_rect_css(ox: f32, oy: f32, m: crate::text::LineMetrics, min_h: f32, to_pt: f32, scale: f32) -> Option<[f32; 4]> {
-    let adv_pt = m.advance.max(0.0) * to_pt;
+    let adv_pt = (m.advance - m.hanging_advance).max(0.0) * to_pt;
     if adv_pt <= 0.0 || !adv_pt.is_finite() { return None; }
     let lh_pt = ((m.block_max_coord - m.block_min_coord) * to_pt).max(min_h);
     Some([
@@ -575,11 +575,17 @@ fn push_leaf_control_runs(
     let Some(laid) = n.text_layout() else { return; };
     let Some(bp) = laid.single().filter(|bp| bp.lines.len() == 1) else { return; };
     let s = core.env.scale.max(1e-4);
-    let [ox, oy] = text_origin(core.node_inset(n), spec, laid.view(), [0.0, 0.0, w, h], s, 1.0);
+    let nins = core.node_inset(n);
+    let [ox, oy] = text_origin(nins, spec, laid.view(), [0.0, 0.0, w, h], s, 1.0);
     let scroll_x = core.edit.single_line_scroll(&n.path);
     if let Some(m) = bp.line(0).map(crate::text::LineView::metrics)
         && let Some(rect) = line_rect_css(ox - scroll_x, oy, m, spec.style.size, 1.0 / s, scale)
     {
+        if nins[0] > 0.0 || nins[2] > 0.0 {
+            // Match paint/content/text/mod.rs: horizontal-only inset clipping (0..h vertical).
+            let cw = (w - nins[0] - nins[2]).max(0.0);
+            item.clip_box = Some([clean_zero(round1(nins[0] * scale)), 0.0, clean_zero(round1(cw * scale)), clean_zero(round1(h * scale))]);
+        }
         item.runs.push(positioned_run(item.value.clone(), rect));
     }
 }
@@ -606,7 +612,7 @@ pub fn apply_shaped_text_metrics(
     let (to_pt, to_css) = (z / s, z / s * zoom);
     if line_count == 1 {
         let m = bp.line(0)?.metrics();
-        let adv_css = clean_zero(round1(m.advance.max(0.0) * to_css));
+        let adv_css = clean_zero(round1((m.advance - m.hanging_advance).max(0.0) * to_css));
         if adv_css <= 0.0 || !adv_css.is_finite() { return None; }
         if (spec.align != Align::Start || node_flow == Flow::Rtl || m.min_coord.abs() > 0.01) && zoom > 0.0 {
             let [ox, _] = text_origin([0.0; 4], spec, laid.view(), [0.0, 0.0, text_rect[2] / zoom, text_rect[3] / zoom], s, z);
@@ -633,10 +639,15 @@ pub fn apply_shaped_text_metrics(
         prev_end = b;
         let slice = &content[a..b];
         if slice.is_empty() { continue; }
-        let line_w_css = clean_zero(round1(rec.advance.max(0.0) * to_css));
-        let shaped_width = (line_w_css > 0.0 && line_w_css.is_finite()).then_some(line_w_css);
+        // `rec.advance` includes trailing hanging whitespace (`breaker/step.rs`); calibrate visible
+        // glyphs strictly against `rec.advance - hanging_advance` and subtract full advance for
+        // `soft_wrap_slack` so the trailing whitespace span accounts for it exactly once.
+        let hang = lv.hanging_advance();
+        let full_w_css = clean_zero(round1(rec.advance.max(0.0) * to_css));
+        let vis_w_css = clean_zero(round1((rec.advance - hang).max(0.0) * to_css));
+        let shaped_width = (vis_w_css > 0.0 && vis_w_css.is_finite()).then_some(vis_w_css);
         let soft_wrap_slack = (allow_slack && k + 1 < line_count && lv.break_reason() == BreakReason::Regular && slice.ends_with([' ', '\t']))
-            .then(|| clean_zero(round1((wrap_w_css - line_w_css).max(0.0))))
+            .then(|| clean_zero(round1((wrap_w_css - full_w_css).max(0.0))))
             .filter(|&sl| sl > 0.5 && sl.is_finite());
         line_runs.push(A11yRun { shaped_width, soft_wrap_slack, ..A11yRun::plain(slice.to_owned()) });
     }
@@ -663,14 +674,17 @@ mod tests {
         let base = A11yItem::new("button", "#0/b", [0.0, 0.0, 40.0, 20.0]).to_json();
         assert_eq!(base.get("lo"), None);
         assert_eq!(base.get("tw"), None);
+        assert_eq!(base.get("cb"), None);
 
         let mut item = A11yItem::new("text", "#0/t", [0.0, 0.0, 100.0, 20.0]);
         item.label_only = true;
         item.shaped_width = Some(48.4);
+        item.clip_box = Some([8.0, 0.0, 84.0, 20.0]);
         item.runs = vec![with_tw, with_sw];
         let v = item.to_json();
         assert_eq!(v["lo"], true);
         assert_eq!(v["tw"], 48.4);
+        assert_eq!(v["cb"], rune_json::json!([8.0, 0.0, 84.0, 20.0]));
         assert_eq!(v["u"][0]["tw"], 12.3);
         assert_eq!(v["u"][0].get("sw"), None);
         assert_eq!(v["u"][1].get("tw"), None);

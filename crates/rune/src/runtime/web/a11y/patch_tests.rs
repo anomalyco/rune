@@ -323,7 +323,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
         lang: None,
         custom_action: None,
         test_id: None,
-        secure: false, label_only: false, shaped_width: None,
+        secure: false, label_only: false, shaped_width: None, clip_box: None,
     }
 }
 

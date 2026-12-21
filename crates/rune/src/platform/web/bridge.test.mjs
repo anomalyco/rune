@@ -17819,3 +17819,105 @@ test('syncA11y renders multi-line inline runs with tw and sw without absolute po
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('syncA11y separates sibling positioned control runs with a space text node, wraps clipped textbox runs, drops replaced calibrated nodes, and sanitizes syncFamilies', () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return { font: '', measureText: text => ({ width: Array.from(text).length * 10 }) };
+        }
+    } });
+    const { h } = setup();
+    try {
+        // 1. Two sibling positioned labels inside a button insert a literal ' ' separator without shifting spans.
+        // 2. Single-run button still emits zero extra text nodes.
+        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden inset container.
+        // 4. Multi-line wrapped run with trailing space calibrates visible glyphs against tw (excluding hanging space).
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'button', p: '#0/save', r: [0, 0, 120, 28], t: 'Save Ctrl+S',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [
+                    { t: 'Save', r: [8, 4, 30, 16] },
+                    { t: 'Ctrl+S', r: [56, 4, 48, 16] },
+                ],
+            },
+            {
+                k: 'button', p: '#0/solo', r: [0, 32, 80, 28], t: 'Close',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [{ t: 'Close', r: [10, 4, 36, 16] }],
+            },
+            {
+                k: 'textbox', p: '#0/field', o: 'textbox', r: [0, 64, 120, 28], t: 'Query', v: 'long-query-text',
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                cb: [8, 0, 104, 28],
+                u: [{ t: 'long-query-text', r: [-12, 5, 150, 18] }],
+            },
+            {
+                k: 'text', p: '#0/wrap', r: [0, 96, 140, 36],
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                // "Hello " has visible body "Hello" (5 chars * 10 = 50px). tw = 50 (visible advance, NOT 60 with trailing space).
+                // With trailing space width 10, sw = 140 - 60 = 80. Visible body must stay at letter-spacing:0px.
+                u: [
+                    { t: 'Hello ', tw: 50, sw: 80 },
+                    { t: 'world', tw: 50 },
+                ],
+            },
+        ]));
+
+        const save = h.a11yNodes.get('button:#0/save');
+        assert.equal(save.children.length, 3);
+        assert.equal(save.children[0].tagName, 'SPAN');
+        assert.equal(save.children[1].tagName, '#TEXT');
+        assert.equal(save.children[1].textContent, ' ');
+        assert.equal(save.children[2].tagName, 'SPAN');
+        assert.equal(save.children.map(c => c.textContent).join(''), 'Save Ctrl+S');
+        assert.match(save.children[0].style.cssText, /left:8px;top:4px;/);
+        assert.match(save.children[2].style.cssText, /left:56px;top:4px;/);
+
+        const solo = h.a11yNodes.get('button:#0/solo');
+        assert.equal(solo.children.length, 1);
+
+        const field = h.a11yNodes.get('div:#0/field');
+        assert.equal(field.children.length, 1);
+        const clip = field.children[0];
+        assert.equal(clip.tagName, 'SPAN');
+        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;/);
+        assert.equal(clip.children.length, 1);
+        assert.match(clip.children[0].style.cssText, /left:-20px;top:5px;width:150px;height:18px;/);
+        assert.equal(clip.children[0].textContent, 'long-query-text');
+
+        const wrap = h.a11yNodes.get('p:#0/wrap');
+        assert.match(wrap.children[0].style.cssText, /display:inline;letter-spacing:0px;/, 'trailing space must not stretch visible word');
+        assert.match(wrap.children[1].style.cssText, /display:inline;padding-right:80px;/);
+
+        // 5. Same-path tag replacement (text <p> -> heading <h2>) immediately evicts old calibrated node.
+        const oldWrap = wrap;
+        assert.equal(h.a11yCalibrated.has(oldWrap), true);
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'heading', l: 2, p: '#0/wrap', r: [0, 96, 140, 24], s: 18, f: ['sans', 600, 22, 0, false, 'start'], t: 'Title', tw: 45 },
+        ]));
+        assert.equal(h.a11yCalibrated.has(oldWrap), false, 'replaced node evicted from a11yCalibrated');
+        assert.equal(oldWrap._calItem, undefined);
+        const newWrap = h.a11yNodes.get('h2:#0/wrap');
+        assert.equal(h.a11yCalibrated.has(newWrap), true);
+        assert.equal(h.a11yCalibrated.size, 1);
+
+        // 6. syncFamilies strips control chars, newlines, semicolons, braces, angle brackets, quotes, and backslashes.
+        const props = new Map();
+        h.a11y.style.setProperty = (k, v) => props.set(k, v);
+        bridge.syncFamilies(h, 'Inter;\n}body{color:red}<script>\x00"\\, system-ui', 'Jet\r\nBrains;Mono');
+        const sansVal = props.get('--rune-sans');
+        const monoVal = props.get('--rune-mono');
+        for (const v of [sansVal, monoVal]) {
+            assert.doesNotMatch(v, /[\u0000-\u001f\u007f-\u009f;{}<>\\]/);
+        }
+        assert.match(sansVal, /,system-ui,sans-serif$/);
+        assert.match(monoVal, /,monospace$/);
+    } finally {
+        bridge.destroy(h);
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

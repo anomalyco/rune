@@ -1563,21 +1563,48 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
 }
 
 const ownedFontFaces = typeof WeakSet === 'function' ? new WeakSet() : null;
+const ownedFontFaceKeys = typeof WeakMap === 'function' ? new WeakMap() : null;
 const FONT_LOAD_HOOKS = Symbol.for('rune.fontLoadHooks');
+
+function fontFaceKey(family, bytes, weight, style) {
+    const len = bytes?.byteLength ?? bytes?.length ?? 0;
+    let h1 = 2166136261 ^ len;
+    let h2 = 374761393 ^ len;
+    if (bytes && len > 0) {
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, len);
+        for (let i = 0; i < len; i++) {
+            const b = view[i];
+            h1 = Math.imul(h1 ^ b, 16777619);
+            h2 = Math.imul(h2 ^ b, 668265263);
+        }
+    }
+    return `${family}\0${weight ?? ''}\0${style ?? ''}\0${len}\0${h1 >>> 0}:${h2 >>> 0}`;
+}
 
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
 export function addFontFace(family, bytes, weight, style) {
-    if (typeof FontFace !== 'function' || !globalThis.document?.fonts) return;
+    const fonts = globalThis.document?.fonts;
+    if (typeof FontFace !== 'function' || !fonts) return;
+    const key = ownedFontFaceKeys ? fontFaceKey(family, bytes, weight, style) : null;
+    let byKey = key ? ownedFontFaceKeys.get(fonts) : null;
+    const existing = byKey?.get(key);
+    if (existing && (typeof fonts.has !== 'function' || fonts.has(existing))) return;
     const face = new FontFace(family, bytes.slice(), { weight, style });
     ownedFontFaces?.add(face);
-    globalThis.document.fonts.add(face);
+    if (key) {
+        if (!byKey) { byKey = new Map(); ownedFontFaceKeys.set(fonts, byKey); }
+        byKey.set(key, face);
+    }
+    fonts.add(face);
     face.load().then(() => {
         const hooks = globalThis[FONT_LOAD_HOOKS];
         if (!hooks) return;
         for (const fn of hooks) {
             try { fn(); } catch {}
         }
-    }, () => {});
+    }, () => {
+        if (byKey?.get(key) === face) byKey.delete(key);
+    });
 }
 
 // Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces

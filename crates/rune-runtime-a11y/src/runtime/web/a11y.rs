@@ -185,6 +185,9 @@ struct FrameStamp {
     pub label_only: bool,
     /// Single-line shaped glyph advance in zoomed CSS pixels for plain `text`/`heading` items.
     pub shaped_width: Option<f32>,
+    /// Optional horizontal-inset clip box `[x, y, w, h]` in zoomed CSS pixels relative to `rect`
+    /// (set for unfocused single-line textboxes so scrolled text clips at inset edges, not outer box).
+    pub clip_box: Option<[f32; 4]>,
 }
 
 /// Bit-packed WAI-ARIA boolean flags stored on [`MirrorAria`].
@@ -369,7 +372,7 @@ impl A11yItem {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
             live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false,
-            label_only: false, shaped_width: None }
+            label_only: false, shaped_width: None, clip_box: None }
     }
 
     #[doc(hidden)] pub fn to_json(&self) -> Value {

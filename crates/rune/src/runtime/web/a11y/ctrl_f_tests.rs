@@ -157,3 +157,64 @@ fn shaped_text_metrics_emits_single_line_width_and_preserves_font_array_shape() 
     assert!(wrapped.runs.iter().any(|r| r.shaped_width.is_some()));
     assert!(wrapped.runs.iter().any(|r| r.soft_wrap_slack.is_some()));
 }
+
+#[test]
+fn wrapped_hanging_ws_sibling_control_labels_and_textbox_clip_box() {
+    struct State {
+        query: TextEdit,
+        plain: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let ph = Color::srgba_u8(128, 128, 128, 255);
+        col().w_full().padding(8.0).gap(6.0)
+            .child(
+                row().key("save-btn").role("button").padding(6.0).gap(12.0).on_press(|_: &mut State| {})
+                    .child(text("Save").font(TextStyle::new(13.0, 500.0)))
+                    .child(text("Ctrl+S").font(TextStyle::new(12.0, 400.0))),
+            )
+            .child(
+                text_input(&s.query, TextStyle::new(14.0, 400.0)).key("padded-field").single_line()
+                    .label("Query").placeholder("Find", ph).padding(8.0).size(160.0, 32.0)
+                    .on_edit(|s: &mut State| &mut s.query),
+            )
+            .child(
+                text_input(&s.plain, TextStyle::new(14.0, 400.0)).key("plain-field").single_line()
+                    .label("Plain").placeholder("Find", ph).size(160.0, 32.0)
+                    .on_edit(|s: &mut State| &mut s.plain),
+            )
+            .child(text("alpha").key("alpha-only").font(TextStyle::new(14.0, 400.0)))
+            .child(text("alpha beta").key("alpha-wrap").font(TextStyle::new(14.0, 400.0)).wrap().w(48.0))
+    }
+
+    let state = State { query: TextEdit::new("hello world"), plain: TextEdit::new("hi") };
+    let mut rt = Runtime::new(state, view, (400.0, 320.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    let items = rt.web_a11y_items();
+    let json_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
+
+    let save = find_item(&items, "save-btn");
+    assert_eq!(save.text, "Save Ctrl+S");
+    assert!(!save.label_only);
+    assert_eq!(save.runs.len(), 2);
+    assert_eq!(save.runs[0].text, "Save");
+    assert_eq!(save.runs[1].text, "Ctrl+S");
+
+    let padded = find_item(&items, "padded-field");
+    assert_eq!(padded.clip_box, Some([8.0, 0.0, 144.0, 32.0]));
+    assert_eq!(find_json(&json_items, "padded-field")["cb"], json!([8.0, 0.0, 144.0, 32.0]));
+
+    let plain = find_item(&items, "plain-field");
+    assert_eq!(plain.clip_box, None);
+    assert_eq!(find_json(&json_items, "plain-field").get("cb"), None);
+
+    let alpha_only = find_item(&items, "alpha-only").shaped_width.expect("single alpha width");
+    let alpha_wrap = find_item(&items, "alpha-wrap");
+    assert!(alpha_wrap.runs.len() >= 2, "expected 'alpha beta' to wrap at 48pt: {:?}", alpha_wrap.runs);
+    assert_eq!(alpha_wrap.runs[0].text, "alpha ");
+    let line0_tw = alpha_wrap.runs[0].shaped_width.expect("line 0 shaped_width");
+    assert!(
+        (line0_tw - alpha_only).abs() <= 0.2,
+        "wrapped line tw must exclude hanging space: line0={line0_tw} vs alpha_only={alpha_only}",
+    );
+}

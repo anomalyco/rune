@@ -3960,8 +3960,12 @@ const CSS_GENERIC_FAMILIES = new Set([
     'emoji', 'math', 'fangsong', '-apple-system', 'blinkmacsystemfont',
 ]);
 
+function cleanFontName(raw) {
+    return String(raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
+}
+
 function formatFontFamilyToken(raw) {
-    const clean = String(raw).trim().replace(/["'\\]/g, '').trim();
+    const clean = cleanFontName(raw);
     if (!clean) return '';
     return CSS_GENERIC_FAMILIES.has(clean.toLowerCase()) ? clean : `"${clean}"`;
 }
@@ -3986,10 +3990,8 @@ function resolvedFamilyCss(h, name) {
     const mono = h.monoCss || 'monospace';
     if (name === 'sans') return sans;
     if (name === 'mono') return mono;
-    const clean = String(name).replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
-    if (!clean) return sans;
-    const tok = CSS_GENERIC_FAMILIES.has(clean.toLowerCase()) ? clean : `"${clean}"`;
-    return `${tok},${sans}`;
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},${sans}` : sans;
 }
 
 function getMeasureCtx(h) {
@@ -5109,10 +5111,8 @@ const RANGE_ROLES = new Set(['slider', 'spinbutton', 'progressbar', 'meter', 'sc
 function family(name) {
     if (name === 'sans') return 'var(--rune-sans,sans-serif)';
     if (name === 'mono') return 'var(--rune-mono,monospace)';
-    const clean = String(name).replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
-    if (!clean) return 'var(--rune-sans,sans-serif)';
-    const tok = CSS_GENERIC_FAMILIES.has(clean.toLowerCase()) ? clean : `"${clean}"`;
-    return `${tok},var(--rune-sans,sans-serif)`;
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},var(--rune-sans,sans-serif)` : 'var(--rune-sans,sans-serif)';
 }
 
 function fontCss(h, item, forceStart = false) {
@@ -5136,9 +5136,29 @@ function runs(h, el, item) {
     const calRuns = [];
     const isCtrl = item.k === 'button' || item.k === 'link' || item.k === 'textbox';
     const baseFs = item.s > 0 ? item.s : 14;
+    const cb = Array.isArray(item.cb) && item.cb.length === 4 ? item.cb : null;
+    let target = el;
+    let offX = 0;
+    let offY = 0;
+    if (cb) {
+        offX = round1(cb[0]);
+        offY = round1(cb[1]);
+        const clip = document.createElement('span');
+        clip.style.cssText = `position:absolute;left:${offX}px;top:${offY}px;width:${round1(cb[2])}px;height:${round1(cb[3])}px;overflow:hidden;pointer-events:none;`;
+        el.append(clip);
+        target = clip;
+    }
+    let prevPosText = null;
     for (const run of item.u) {
         const href = run.h ? safeHref(run.h) : null;
         const pos = Array.isArray(run.r) && run.r.length === 4 ? run.r : null;
+        if (pos && isCtrl) {
+            const curText = String(run.t ?? '');
+            if (prevPosText !== null && !/\s$/.test(prevPosText) && !/^\s/.test(curText)) {
+                target.append(document.createTextNode(' '));
+            }
+            prevPosText = curText;
+        }
         let posBefore = '';
         let posAfter = '';
         let posLs = null;
@@ -5146,7 +5166,7 @@ function runs(h, el, item) {
         if (pos) {
             posFs = isCtrl && item.s > 0 ? item.s : Math.max(1, round1(pos[3] * 0.85));
             const posLh = isCtrl && item.f ? item.f[2] : round1(pos[3]);
-            posBefore = `position:absolute;left:${round1(pos[0])}px;top:${round1(pos[1])}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${posFs}px;line-height:${posLh}px;text-align:start;white-space:pre;overflow:visible;`;
+            posBefore = `position:absolute;left:${round1(pos[0] - offX)}px;top:${round1(pos[1] - offY)}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${posFs}px;line-height:${posLh}px;text-align:start;white-space:pre;overflow:visible;`;
             if (pos[2] > 0) {
                 posLs = calibrateLetterSpacing(h, run.t, posFs, item.f, pos[2]);
                 posBefore += 'letter-spacing:';
@@ -5163,7 +5183,7 @@ function runs(h, el, item) {
                 if (posLs !== null) {
                     calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}color:transparent;`, ls: posLs });
                 }
-                el.append(span);
+                target.append(span);
             } else if (run.tw > 0 || run.sw > 0) {
                 const raw = String(run.t ?? '');
                 const sw = run.sw > 0 ? round1(run.sw) : 0;
@@ -5189,21 +5209,21 @@ function runs(h, el, item) {
                     } else {
                         span.style.cssText = `display:inline;padding-right:${sw}px;`;
                     }
-                    el.append(span);
+                    target.append(span);
                 }
                 if (trail) {
                     const pad = document.createElement('span');
                     pad.textContent = trail;
                     pad.style.cssText = `display:inline;padding-right:${sw}px;`;
-                    el.append(pad);
+                    target.append(pad);
                 }
             } else if (run.lg !== undefined) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
                 span.setAttribute('lang', run.lg);
-                el.append(span);
+                target.append(span);
             } else {
-                el.append(document.createTextNode(run.t));
+                target.append(document.createTextNode(run.t));
             }
         };
         if (run.h && !href) { appendPlain(); continue; }
@@ -5243,7 +5263,7 @@ function runs(h, el, item) {
                 h.send({ kind: 'a11y_link', path: run.p, link: run.i });
             });
         }
-        el.append(a);
+        target.append(a);
     }
     el._calRuns = calRuns.length ? calRuns : null;
 }
@@ -5433,6 +5453,13 @@ function focusMirrorNode(h, el) {
     finally { h.syncing = prevSync; }
 }
 
+function dropA11yCalibrated(h, el) {
+    if (!el) return;
+    h.a11yCalibrated.delete(el);
+    delete el._calItem;
+    delete el._calRuns;
+}
+
 function ensureA11yNode(h, item, tag, key, opts = null) {
     const cursors = opts?.cursors ?? null;
     const pendingReplace = opts?.pendingReplace ?? null;
@@ -5497,6 +5524,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         }
         h.a11yNodes.set(key, el);
         if (replaced) {
+            dropA11yCalibrated(h, replaced);
             const prevSync = h.syncing;
             h.syncing = true;
             try {
@@ -5879,7 +5907,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         }
     }
     const content = labelOnly ? '' : (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
-    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${JSON.stringify(item.u)}` : content;
+    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${item.cb ? item.cb.join(',') : ''}:${JSON.stringify(item.u)}` : content;
     if (!noContent && el._sig !== sig) {
         el._sig = sig;
         if (item.u?.length) {
@@ -6011,9 +6039,7 @@ function syncA11yPatch(h, patch) {
             if (path && h.a11yByPath.get(path) === el) h.a11yByPath.delete(path);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
-            h.a11yCalibrated.delete(el);
-            delete el._calItem;
-            delete el._calRuns;
+            dropA11yCalibrated(h, el);
             if (isReplaced) {
                 if (!pendingReplace) pendingReplace = new Map();
                 pendingReplace.set(path, el);
@@ -6127,9 +6153,7 @@ export function syncA11y(h, json) {
             removeA11yNode(el);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
-            h.a11yCalibrated.delete(el);
-            delete el._calItem;
-            delete el._calRuns;
+            dropA11yCalibrated(h, el);
         }
     }
     if (h.a11yMasked.size) syncA11yMasked(h, []);
