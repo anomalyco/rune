@@ -10,6 +10,32 @@ use crate::runtime::types::NodePath;
     #[doc(hidden)] pub link: Option<usize>,
 }
 
+/// Borrowed counterpart of [`Target`] for zero-allocation tooltip change detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct TargetRef<'a> {
+    #[doc(hidden)] pub path: &'a NodePath,
+    #[doc(hidden)] pub link: Option<usize>,
+}
+
+impl TargetRef<'_> {
+    #[inline]
+    #[doc(hidden)] pub fn from_target(target: &Target) -> TargetRef<'_> {
+        TargetRef { path: &target.path, link: target.link }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn into_owned(self) -> Target {
+        Target { path: self.path.clone(), link: self.link }
+    }
+}
+
+impl Target {
+    #[inline]
+    #[doc(hidden)] pub fn matches(&self, other: TargetRef<'_>) -> bool {
+        self.link == other.link && self.path == *other.path
+    }
+}
+
 /// How far (window points) the pointer may wander while resting on a help element before the
 /// tooltip wait timer starts over: absorbs sensor micro-jitter without missing slow drift.
 #[doc(hidden)] pub const REST_SLOP: f32 = 2.0;
@@ -63,11 +89,36 @@ impl Tip {
     Forced(Target),
 }
 
+/// Borrowed counterpart of [`Over`] for zero-allocation tooltip change detection in `help_changes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub enum OverRef<'a> {
+    Away,
+    Nothing,
+    Help(TargetRef<'a>, (f32, f32)),
+    Covered(TargetRef<'a>),
+    Focused(TargetRef<'a>),
+    Forced(TargetRef<'a>),
+}
+
+impl OverRef<'_> {
+    #[inline]
+    #[doc(hidden)] pub fn into_owned(self) -> Over {
+        match self {
+            OverRef::Away => Over::Away,
+            OverRef::Nothing => Over::Nothing,
+            OverRef::Help(target, pos) => Over::Help(target.into_owned(), pos),
+            OverRef::Covered(target) => Over::Covered(target.into_owned()),
+            OverRef::Focused(target) => Over::Focused(target.into_owned()),
+            OverRef::Forced(target) => Over::Forced(target.into_owned()),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 #[doc(hidden)] pub enum Event {
     Frame { over: Over, now: f64 },
-    /// A press, a scroll or a key.
-    Dismiss,
+    /// A press, a scroll or a key, with the help target currently under the pointer or focus.
+    Dismiss(Option<Target>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -87,7 +138,7 @@ impl Tip {
 
 #[doc(hidden)] pub fn step(tip: &mut Tip, event: Event, delays: Delays) -> Effects<Effect> {
     let (over, now) = match event {
-        Event::Dismiss => return suppress(tip),
+        Event::Dismiss(at) => return suppress_at(tip, at),
         Event::Frame { over, now } => (over, now),
     };
     let effects = match over {
@@ -168,4 +219,17 @@ impl Tip {
             Effects::none()
         }
     }
+}
+
+/// Hide the tooltip until the pointer leaves `at`; when `at` is `None`, clear an active target to
+/// `Idle` while keeping `Idle` and `Warm` intact.
+#[doc(hidden)] pub fn suppress_at(tip: &mut Tip, at: Option<Target>) -> Effects<Effect> {
+    let prev = std::mem::take(tip);
+    let effects = if matches!(prev, Tip::Open { .. }) { Effects::one(Effect::FadeOut) } else { Effects::none() };
+    *tip = match (at, prev) {
+        (Some(target), _) => Tip::Suppressed { target },
+        (None, idle @ (Tip::Idle | Tip::Warm { .. })) => idle,
+        (None, Tip::Waiting { .. } | Tip::Open { .. } | Tip::Suppressed { .. }) => Tip::Idle,
+    };
+    effects
 }

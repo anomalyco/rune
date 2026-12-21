@@ -73,57 +73,6 @@ fn decode_help(link: Option<usize>) -> HelpKind {
     }
 }
 
-/// Borrowed counterpart of [`Target`] for zero-allocation tooltip change detection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub struct TargetRef<'a> {
-    #[doc(hidden)] pub path: &'a types::NodePath,
-    #[doc(hidden)] pub link: Option<usize>,
-}
-
-impl TargetRef<'_> {
-    #[inline]
-    #[doc(hidden)] pub fn from_target(target: &Target) -> TargetRef<'_> {
-        TargetRef { path: &target.path, link: target.link }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn into_owned(self) -> Target {
-        Target { path: self.path.clone(), link: self.link }
-    }
-}
-
-impl Target {
-    #[inline]
-    #[doc(hidden)] pub fn matches(&self, other: TargetRef<'_>) -> bool {
-        self.link == other.link && self.path == *other.path
-    }
-}
-
-/// Borrowed counterpart of [`Over`] for zero-allocation tooltip change detection in `help_changes`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)] pub enum OverRef<'a> {
-    Away,
-    Nothing,
-    Help(TargetRef<'a>, (f32, f32)),
-    Covered(TargetRef<'a>),
-    Focused(TargetRef<'a>),
-    Forced(TargetRef<'a>),
-}
-
-impl OverRef<'_> {
-    #[inline]
-    #[doc(hidden)] pub fn into_owned(self) -> Over {
-        match self {
-            OverRef::Away => Over::Away,
-            OverRef::Nothing => Over::Nothing,
-            OverRef::Help(target, pos) => Over::Help(target.into_owned(), pos),
-            OverRef::Covered(target) => Over::Covered(target.into_owned()),
-            OverRef::Focused(target) => Over::Focused(target.into_owned()),
-            OverRef::Forced(target) => Over::Forced(target.into_owned()),
-        }
-    }
-}
-
 #[inline]
 fn union_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
@@ -505,12 +454,41 @@ impl RuntimeCore {
     /// still fading from before goes too.
     #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) { self.pointer.help.leaving = None; self.dismiss_help_fading(false); }
 
+    fn dismiss_help_target_ref(&self) -> Option<TargetRef<'_>> {
+        let existing = self.pointer.help.state.target().map(TargetRef::from_target);
+        if !self.host.popups.is_empty() { return existing; }
+        let mut over_nothing = false;
+        if !self.pointer.left()
+            && !self.pointer.is_touch_input()
+            && (!self.pointer.is_touch_coasting() || self.pointer.any_button_down())
+            && let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))
+        {
+            if self.held_hover().is_some() { return existing; }
+            match self.help_under(x, y) {
+                Some((i, link, true)) => return Some(self.help_target_ref(i, link)),
+                Some((i, link, false)) if existing == Some(self.help_target_ref(i, link)) => return existing,
+                Some(_) | None => over_nothing = true,
+            }
+        }
+        if let Some((i, link)) = self.focused_help() { return Some(self.help_target_ref(i, link)); }
+        if over_nothing { None } else { existing }
+    }
+
     fn dismiss_help_fading(&mut self, fade: bool) {
-        if self.pointer.help.state.target().is_some() {
-            let look = self.help_look();
-            let delays = Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip };
-            let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
-            self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
+        let has_state = self.pointer.help.state.target().is_some();
+        let skip = !has_state
+            && (self.pointer.native_help(self.commit.defaults.help.is_some())
+                || (!self.hit.has_help_hits() && !self.has_retained_help_hits() && !self.kbd.focus.keyboard()));
+        if !skip {
+            let target = self.dismiss_help_target_ref();
+            let same = matches!(&self.pointer.help.state, Tip::Suppressed { target: t } if target.is_some_and(|at| t.matches(at)));
+            if !same && (has_state || target.is_some()) {
+                let target = target.map(TargetRef::into_owned);
+                let look = self.help_look();
+                let delays = Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip };
+                let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
+                self.pointer.step_help(Event::Dismiss(target), delays, self.clock, fade_out);
+            }
         }
         if !fade || !self.has_visible_help() { self.pointer.help.detached.clear(); }
     }
@@ -533,6 +511,13 @@ impl RuntimeCore {
     #[inline]
     fn help_target_ref(&self, i: usize, link: Option<usize>) -> TargetRef<'_> {
         TargetRef { path: &self.tree.node(i).path, link }
+    }
+
+    fn focused_help(&self) -> Option<(usize, Option<usize>)> {
+        if !self.kbd.focus.keyboard() || !self.help_look().on_focus { return None; }
+        let i = self.focused_index().filter(|&i| self.allowed(i) && !self.subtree_exiting(i))?;
+        let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
+        (link.is_some() || self.node_help_text(i).is_some()).then_some((i, link))
     }
 
     /// Whether the current pointer position changes what the tooltip machine sees, so a host
@@ -577,16 +562,9 @@ impl RuntimeCore {
         let (over, under) = self.pointer_help_over_ref();
         // With the pointer on no help element, the one the keyboard focused shows its own.
         if matches!(over, OverRef::Nothing | OverRef::Away)
-            && self.help_look().on_focus
-            && self.kbd.focus.keyboard()
-            && let Some(i) = self.focused_index()
-            && self.allowed(i)
-            && !self.subtree_exiting(i)
+            && let Some((i, link)) = self.focused_help()
         {
-            let link = self.link_focus().filter(|&k| self.help_text(i, Some(k)).is_some());
-            if link.is_some() || self.node_help_text(i).is_some() {
-                return (OverRef::Focused(self.help_target_ref(i, link)), Some(i));
-            }
+            return (OverRef::Focused(self.help_target_ref(i, link)), Some(i));
         }
         (over, under)
     }
