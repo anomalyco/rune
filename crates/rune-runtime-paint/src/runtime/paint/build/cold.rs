@@ -576,3 +576,162 @@ impl PaintBuildColdCoreExt for RuntimeCore {
     fn reopen_raised_layers(&mut self, node_parent: Option<usize>, stop_at: Option<usize>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold: &mut InhCold, layers: &mut Vec<(usize, usize, usize)>, s: f32);
     fn close_layers_slow(&mut self, to_parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize);
 }
+
+pub(super) struct TurnNodeArgs<'a> { pub(super) i: usize, pub(super) next: Option<usize>, pub(super) p: &'a rune_motion::Presented, pub(super) pinh: &'a Inh, pub(super) rect_s: ([f32; 4], f32, f32, f32), pub(super) own_turn: Option<crate::render::LayerTransform>, pub(super) gpu_presence_k: Option<f32>, pub(super) row_mask: f32, pub(super) hairline_alpha: f32, pub(super) default_ring: Option<usize>, pub(super) effective_opacity: f32, pub(super) paint_own: f32, pub(super) is_flight: bool }
+pub(super) struct LoopWakeArgs { pub(super) i: usize, pub(super) node_id: NodeId, pub(super) flags: [bool; 4], pub(super) counter_slide_parent: Option<usize>, pub(super) r: [f32; 4], pub(super) clip: [f32; 4], pub(super) pinh_clip: [f32; 4], pub(super) node_vp: [f32; 4], pub(super) filter_margin: f32, pub(super) s: f32, pub(super) base_opacity: f32, pub(super) lnow: f64, pub(super) now: f64, pub(super) node_turn: Option<Turn> }
+
+#[inline(never)]
+pub(super) fn try_spatial_pure_scroll_frame(rt: &mut RuntimeCore, s: f32) -> Option<bool> {
+    let prev_hit = rt.tree.hit_geom_gen;
+    rt.try_spatial_pure_scroll(s).then(|| rt.finish_spatial_pure_scroll_interaction(rt.tree.hit_geom_gen != prev_hit))
+}
+
+#[cold] #[inline(never)]
+pub(super) fn close_all_for_lifted_cold(rt: &mut RuntimeCore, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) {
+    rt.keep_close(None, layers, active_cache, glyph_count);
+    rt.close_layers(None, layers, active_cache, glyph_count);
+}
+
+#[cold] #[inline(never)]
+pub(super) fn close_spatial_scopes_lifted_cold(rt: &mut RuntimeCore, node_parent: Option<usize>) {
+    rt.close_spatial_scopes_for_node(node_parent, true);
+}
+
+#[cold] #[inline(never)]
+pub(super) fn apply_masked_or_exact_pose_cold(rt: &RuntimeCore, i: usize, node_id: NodeId, (has_snapshot, snap_disabled): (bool, bool), p: &mut rune_motion::Presented) -> Option<MRect> {
+    if let Some(mp) = has_snapshot.then(|| rt.paint.fast.get().and_then(|fast| fast.snapshot.as_deref()).and_then(|rec| rec.masked_pose(i))).flatten() {
+        p.rect = if snap_disabled { mp.exact } else { mp.snapped };
+        p.anchor = mp.anchor;
+        p.flags &= !(rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED);
+        return Some(mp.exact);
+    }
+    if snap_disabled && let Some(exact) = rt.scene.exact_rect(node_id) { p.rect = exact; }
+    None
+}
+
+#[cold] #[inline(never)]
+pub(super) fn try_open_spatial_promoted_cold(rt: &mut RuntimeCore, (i, is_flight, raised, s): (usize, bool, bool, f32), p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) {
+    rt.try_open_spatial_promoted_scope(i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s);
+}
+
+#[cold] #[inline(never)]
+pub(super) fn prepare_retained_node_cold(rt: &mut RuntimeCore, i: usize, s: f32, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>) -> Option<crate::runtime::paint::retained::BakedRetainedFallback> {
+    let baked = rt.maybe_prepare_retained_fallback_paint(i, s, pinh, pcold_buf);
+    if rt.tree.has_sticky { rt.maybe_open_retained_stationary_span(i); }
+    baked
+}
+
+#[cold] #[inline(never)]
+pub(super) fn entering_hit_opacity_cold(scene: &Scene, n: &Node, own: f32) -> f32 {
+    if scene.store().is_moving(n.id, prop::PRESENCE) || scene.store().is_moving(n.id, prop::PRESENCE_OPACITY) {
+        scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0)
+    } else { own }
+}
+
+#[cold] #[inline(never)]
+pub(super) fn faded_leaf_isolates_cold(rt: &RuntimeCore, n: &Node, shape_size: [f32; 2], s: f32) -> bool {
+    n.vis.resolve_shape(shape_size, s, rt.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
+        || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && rt.motion.has_retreating_shadows(n.id)) >= 2)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn resolve_press_offset_cold(scene: &Scene, id: NodeId) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let store = scene.store();
+    let off = [scene.get(id, P_PRESS_OX).unwrap_or(0.0), scene.get(id, P_PRESS_OY).unwrap_or(0.0)];
+    let target = [store.target(id, P_PRESS_OX).unwrap_or(0.0), store.target(id, P_PRESS_OY).unwrap_or(0.0)];
+    let by = if store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY) { [off[0] - target[0], off[1] - target[1]] } else { [0.0; 2] };
+    (off, target, by)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn update_scale_settling_cold(paint: &mut paint_state::PaintState, scene: &Scene, id: NodeId, (p_scale_anim, has_live_scale, tracked_scale, xy_uniform, t, settled): (bool, bool, f32, f32, f64, bool), has_static_scales: &mut bool) -> (Option<f32>, bool) {
+    let p_scale_target = (!has_live_scale && p_scale_anim).then(|| scene.store().target(id, P_SCALE).map_or(tracked_scale, |v| v * xy_uniform));
+    let res = motion_cold::update_static_scale_cold(paint, id, p_scale_target, tracked_scale, t, settled, has_live_scale);
+    *has_static_scales = paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
+    (p_scale_target, res)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn rebase_screen_box_cold(paint: &mut paint_state::PaintState, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, centre: [f32; 2], centre_to: [f32; 2], sc: f32) -> ([f32; 2], [f32; 2]) {
+    let pc = pcold_buf.get_or_insert_with(|| *paint.inh_cold_of(pinh));
+    pose::rebase_screen_box(&mut paint.inh_mods, pinh, pc, centre, centre_to, sc, 1.0)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn record_presence_blur_cold(paint: &mut paint_state::PaintState, tree: &crate::runtime::types::TreeState, scene: &Scene, (i, present_len): (usize, usize), (pinh, pcold_buf): (&Inh, Option<&InhCold>), (raw_edges, clip, vp, s, blur): ([f32; 4], [f32; 4], [f32; 4], f32, f32)) {
+    let scale = paint.inh_mod_of(pinh).scale;
+    let pc = pcold_buf.unwrap_or_else(|| paint.inh_cold_of(pinh));
+    let (anchor, anchor_to) = (pc.anchor, pc.anchor_to);
+    layers::presence_blur::record_presence_blur_cohort_tree(&mut paint.presence_blur_cohort, tree, scene, present_len, true, i, raw_edges, scale, anchor, anchor_to, clip, vp, s, blur);
+}
+
+#[cold] #[inline(never)]
+pub(super) fn resolve_slide_snap_cold(nodes: &[Node], motion: &crate::runtime::motion::tracks::MotionState, reduced_motion: bool, i: usize, base_can_snap: bool) -> (Option<usize>, bool) {
+    let counter = paint_state::PaintState::slide_counter_parent(nodes, motion, i);
+    let can_snap = base_can_snap && !(counter.is_some() && paint_state::PaintState::slide_glides(nodes, motion, reduced_motion, i) && !paint_state::PaintState::slide_pair(nodes, motion, i));
+    (counter, can_snap)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn resolve_animating_rest_cold(rt: &RuntimeCore, id: NodeId, s: f32, pinh: &Inh, pcold_buf: Option<&InhCold>) -> Option<MRect> {
+    rt.scene.rest(id).or_else(|| pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh)).in_scroll.then(|| motion_cold::in_scroll_rest_fallback(&rt.scene, id, s)).flatten())
+}
+
+#[cold] #[inline(never)]
+pub(super) fn try_self_origin_contain_cold(rt: &RuntimeCore, i: usize, (s, animating, steps, pc_snap_layer, pc_anchor_eq): (f32, bool, bool, u32, bool), (rest, raw_edges, press_off_by): (Option<MRect>, [f32; 4], [f32; 2]), pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, self_origin_state: &mut ([f32; 2], [f32; 2])) -> bool {
+    let n = rt.tree.node(i);
+    if n.above.is_some() || pc_snap_layer != 0 || (rt.paint.inh_mod_of(pinh).scale - 1.0).abs() > 1e-5 || !pc_anchor_eq { return false; }
+    let pc = pcold_buf.get_or_insert_with(|| *rt.paint.inh_cold_of(pinh));
+    apply_self_origin_contain_cold(&rt.scene, n.id, s, animating, steps, rest, raw_edges, press_off_by, pinh, pc, self_origin_state)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn open_snap_layer_cold(pixel_snap: &mut paint_state::PixelSnapSlot, id: NodeId, pose_args: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], eff_shift: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+    pixel_snap.or_insert().layer_with_shift(id, pose_args, rigid, eff_shift, shift_int_y, cached)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn resolve_own_turn_cold(n: &Node, p: &rune_motion::Presented, (flight_dest, gpu_presence_k, rx, ry, press_xy): (Option<crate::runtime::motion::tracks::FlightDest>, Option<f32>, f32, f32, Option<[f32; 2]>), (rect_pt, centre_to, pivot_y_px, sc, s): ([f32; 4], [f32; 2], Option<f32>, f32, f32)) -> Option<crate::render::LayerTransform> {
+    let mut turn_pivot = pose::turn_pivot(flight_dest, n.vis.origin, rect_pt, centre_to, s);
+    if flight_dest.is_none() && let Some(py) = pivot_y_px { turn_pivot[1] = py; }
+    match gpu_presence_k {
+        Some(k) => resolve_presence_scale_turn(k, turn_pivot),
+        None => resolve_own_turn(p.transform.rotate, rx, ry, &n.vis, press_xy, turn_pivot, sc * s),
+    }
+}
+
+#[cold] #[inline(never)]
+pub(super) fn apply_node_turn_wrapper_cold(rt: &mut RuntimeCore, a: TurnNodeArgs<'_>, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, state: (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>, &mut bool), layers: &mut Vec<(usize, usize, usize)>) -> slow_paths::TurnBuildResult {
+    let pc = pcold_buf.get_or_insert_with(|| *rt.paint.inh_cold_of(a.pinh));
+    rt.apply_node_turn_cold(a.i, a.next, a.p, a.pinh, pinh_clips, pc, a.rect_s, a.own_turn, a.gpu_presence_k, a.row_mask, a.hairline_alpha, a.default_ring, a.effective_opacity, a.paint_own, a.is_flight, state, layers)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn eval_loop_visibility_and_wake_cold(rt: &mut RuntimeCore, a: &LoopWakeArgs, slide_outer: &mut Option<(usize, [f32; 4], [f32; 4])>, ambient: &mut Option<f64>) -> bool {
+    if a.flags[0] && paint_state::PaintState::slide_pair(&rt.tree.nodes, &rt.motion, a.i) { *slide_outer = Some((a.i, a.clip, a.pinh_clip)); }
+    let (lc, lp) = match (a.counter_slide_parent, *slide_outer) {
+        (Some(pr), Some((sp, oc, op))) if sp == pr => (oc, op),
+        _ => (a.clip, a.pinh_clip),
+    };
+    let loop_vis = pose::loop_visible(&rt.tree.nodes, &rt.scene, a.i, a.counter_slide_parent, a.r, lc, lp, a.node_vp, a.filter_margin, a.s, a.node_turn, a.flags[3]);
+    if a.flags[1] && rt.frame.live.visible() && a.base_opacity >= 1.0 / 255.0 && !a.flags[2] && loop_vis {
+        rt.motion.schedule_loop_wake(&mut rt.paint, &rt.scene, rt.clock, rt.time_scale, a.node_id, a.lnow, a.now, ambient);
+    }
+    loop_vis
+}
+
+#[cfg(feature = "media")]
+#[cold] #[inline(never)]
+pub(super) fn fold_unpulled_video_cold(signature: u64, surface: &rune_core::hosted_surface::HostedSurface) -> u64 {
+    crate::runtime::paint::hooks::fold_unpulled_video(signature, surface)
+}
+
+#[cold] #[inline(never)]
+pub(super) fn should_retry_paint_frame_cold(rt: &mut RuntimeCore, retained_retried: &mut bool, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) -> bool {
+    if rt.paint.spatial.needs_retry && rt.abort_spatial_pass_for_retry(layers, active_cache) { return true; }
+    if !*retained_retried && !rt.paint.is_masked_snapshot_pass() && rt.tree.has_retained_layer && rt.maybe_retry_retained_fallback_cold(layers, active_cache, glyph_count) {
+        *retained_retried = true;
+        return true;
+    }
+    false
+}
