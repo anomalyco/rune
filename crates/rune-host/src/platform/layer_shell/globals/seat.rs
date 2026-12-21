@@ -192,16 +192,16 @@ impl SharedGlobals {
             return (VecDeque::new(), None);
         }
         let mut serials = Vec::new();
-        let (inbox, drained_any, err) = {
+        let (inbox, moved, err) = {
             let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Clear `seat_dirty` strictly under `seats` right before dispatching so a concurrent
             // peer drain occurring during `dispatch_pending` stays `true` for the next poll.
             let drain_wire = self.seat_dirty.swap(false, Ordering::AcqRel);
             router.pump_and_take(drain_wire, token, &mut serials)
         };
-        if drained_any || err.is_some() {
+        if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
-            self.drain_tracker.note_inner_drain(1);
+            self.drain_tracker.note_inner_drain(moved);
         }
         seat::flush_serial_events(self.display, serials);
         (inbox, err)
@@ -214,14 +214,14 @@ impl SharedGlobals {
             return;
         }
         let mut serials = Vec::new();
-        let (drained_any, err) = {
+        let (moved, _err) = {
             let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = self.seat_dirty.swap(false, Ordering::AcqRel);
             router.drain_wire_only(&mut serials)
         };
-        if drained_any || err.is_some() {
+        if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
-            self.drain_tracker.note_inner_drain(1);
+            self.drain_tracker.note_inner_drain(moved);
         }
         seat::flush_serial_events(self.display, serials);
     }

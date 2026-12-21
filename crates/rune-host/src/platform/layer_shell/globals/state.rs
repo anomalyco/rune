@@ -415,16 +415,20 @@ impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {
 
 #[doc(hidden)] pub struct DrainResult {
     #[doc(hidden)] pub any: bool,
+    #[doc(hidden)] pub moved: usize,
     #[doc(hidden)] pub fatal: bool,
 }
 
 #[doc(hidden)] pub fn drain_queue(queue: &mut EventQueue<GlobalsState>, state: &mut GlobalsState) -> DrainResult {
     let mut any = false;
+    let mut total_moved = 0usize;
     loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return DrainResult { any, fatal: false },
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => any = true,
-            Err(_) => return DrainResult { any, fatal: true },
+        let (moved, res) = queue.dispatch_pending_with_moved(state);
+        total_moved += moved;
+        match res {
+            Ok(n) => return DrainResult { any: any || n > 0, moved: total_moved, fatal: false },
+            Err(DispatchError::BadMessage { .. }) => any = true,
+            Err(_) => return DrainResult { any, moved: total_moved, fatal: true },
         }
     }
 }

@@ -343,38 +343,25 @@ impl SharedGlobals {
         queue: &mut rune_wayland::EventQueue<S>,
         state: &mut S,
     ) -> Result<usize, rune_wayland::DispatchError> {
-        let inner_err = self.move_inner_queue().err().map(rune_wayland::DispatchError::Backend);
-        let res = queue.dispatch_pending(state);
-        // `dispatch_pending` invokes `backend.dispatch_inner_queue()` again internally, so any
-        // non-zero count or error may have moved newly arrived events into peer queues.
-        if !matches!(res, Ok(0)) {
-            self.note_inner_moved(1);
-        }
-        match (res, inner_err) {
-            (Ok(n), None) => Ok(n),
-            (Err(err), _) => Err(err),
-            (Ok(_), Some(err)) => Err(err),
-        }
+        let (moved, res) = queue.dispatch_pending_with_moved(state);
+        self.note_inner_moved(moved);
+        res
     }
 
     /// Moves events from the shared libwayland C queue into peer queues (updating dirty flags and
-    /// `DrainTracker`) and drains all pending events from `queue`.
+    /// `DrainTracker` only for newly moved C-queue events) and drains all pending events from `queue`.
     #[doc(hidden)] pub fn drain_peer_queue<S>(
         &self,
         queue: &mut rune_wayland::EventQueue<S>,
         state: &mut S,
     ) -> bool {
-        let ok = self.move_inner_queue().is_ok();
         loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => return ok,
-                Ok(_) | Err(rune_wayland::DispatchError::BadMessage { .. }) => {
-                    self.note_inner_moved(1);
-                }
-                Err(_) => {
-                    self.note_inner_moved(1);
-                    return false;
-                }
+            let (moved, res) = queue.dispatch_pending_with_moved(state);
+            self.note_inner_moved(moved);
+            match res {
+                Ok(_) => return true,
+                Err(rune_wayland::DispatchError::BadMessage { .. }) => {}
+                Err(_) => return false,
             }
         }
     }
@@ -382,9 +369,9 @@ impl SharedGlobals {
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {
         self.globals_dirty.store(false, Ordering::Release);
         let res = drain_queue(&mut inner.queue, &mut inner.state);
-        if res.any || res.fatal {
+        if res.moved > 0 {
             self.seat_dirty.store(true, Ordering::Release);
-            self.drain_tracker.note_inner_drain(1);
+            self.drain_tracker.note_inner_drain(res.moved);
         }
         if !inner.state.pending_seat_events.is_empty() {
             self.seat_registry_dirty.store(true, Ordering::Release);
