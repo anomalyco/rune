@@ -606,12 +606,29 @@ impl TimelineState {
     }
 
     pub(super) fn mark_shapes_dirty(&self, mask: u8, init_all: bool) {
-        let need = if init_all { mask | (SHAPE_ALL & !self.synced_shapes.get()) } else { mask };
+        let mut need = mask;
+        if self.mutated_since_lanes_sync.get() { need |= SHAPE_LANES; }
+        if init_all {
+            need |= SHAPE_ALL & !self.synced_shapes.get();
+            let vp = self.cached_viewport.get();
+            let last = self.last_shape_viewports.get();
+            if last[0][0] != vp[0] { need |= SHAPE_RULER; }
+            if last[1] != vp { need |= SHAPE_LANES; }
+            if last[2] != vp { need |= SHAPE_OVERLAY; }
+        }
         let shared = self.shared_shapes.get();
         let deferred = need & !shared;
         if deferred != 0 { self.dirty_shapes.set(self.dirty_shapes.get() | deferred); }
         let immediate = need & shared;
         if immediate != 0 { self.flush_shapes(immediate); }
+    }
+
+    fn record_shape_synced(&self, bit: u8, slot: usize, viewport: [f32; 2]) {
+        self.dirty_shapes.set(self.dirty_shapes.get() & !bit);
+        self.synced_shapes.set(self.synced_shapes.get() | bit);
+        let mut last = self.last_shape_viewports.get();
+        last[slot] = viewport;
+        self.last_shape_viewports.set(last);
     }
 
     pub(super) fn lanes_mask_for_clip_change(
@@ -623,7 +640,7 @@ impl TimelineState {
             || (self.synced_shapes.get() & SHAPE_LANES) == 0
             || self.mutated_since_lanes_sync.get()
             || self.phase.is_dragging_clip()
-            || self.last_lanes_viewport.get() != self.cached_viewport.get()
+            || self.last_shape_viewports.get()[1] != self.cached_viewport.get()
             || old.is_some_and(|c| self.clip_visible_in_lanes(c))
             || new.is_some_and(|c| self.clip_visible_in_lanes(c))
         {
@@ -677,9 +694,9 @@ impl TimelineState {
     }
 
     pub(super) fn sync_ruler_shape(&self) {
-        self.dirty_shapes.set(self.dirty_shapes.get() & !SHAPE_RULER);
-        self.synced_shapes.set(self.synced_shapes.get() | SHAPE_RULER);
-        let [vw, _] = self.cached_viewport.get();
+        let viewport = self.cached_viewport.get();
+        self.record_shape_synced(SHAPE_RULER, 0, viewport);
+        let [vw, _] = viewport;
         let rh = self.cached_ruler_height.get();
         let ticks = self.visible_ruler_ticks();
         let input = RulerPaintInput {
@@ -697,9 +714,7 @@ impl TimelineState {
 
     pub(super) fn sync_lanes_shape(&self) {
         let viewport = self.cached_viewport.get();
-        self.dirty_shapes.set(self.dirty_shapes.get() & !SHAPE_LANES);
-        self.synced_shapes.set(self.synced_shapes.get() | SHAPE_LANES);
-        self.last_lanes_viewport.set(viewport);
+        self.record_shape_synced(SHAPE_LANES, 1, viewport);
         self.mutated_since_lanes_sync.set(false);
         let ticks = self.visible_ruler_ticks();
         let indices = self.borrow_indices();
@@ -723,9 +738,8 @@ impl TimelineState {
     }
 
     pub(super) fn sync_overlay_shape(&self) {
-        self.dirty_shapes.set(self.dirty_shapes.get() & !SHAPE_OVERLAY);
-        self.synced_shapes.set(self.synced_shapes.get() | SHAPE_OVERLAY);
         let viewport = self.cached_viewport.get();
+        self.record_shape_synced(SHAPE_OVERLAY, 2, viewport);
         let input = OverlayPaintInput {
             markers: &self.markers,
             playhead: self.playhead,

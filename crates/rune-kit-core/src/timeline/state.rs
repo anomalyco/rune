@@ -145,7 +145,7 @@ pub struct TimelineState {
     pub(super) dirty_shapes: Cell<u8>,
     pub(super) synced_shapes: Cell<u8>,
     pub(super) shared_shapes: Cell<u8>,
-    pub(super) last_lanes_viewport: Cell<[f32; 2]>,
+    pub(super) last_shape_viewports: Cell<[[f32; 2]; 3]>,
     pub(super) mutated_since_lanes_sync: Cell<bool>,
 }
 
@@ -207,7 +207,7 @@ impl TimelineState {
             dirty_shapes: Cell::new(0),
             synced_shapes: Cell::new(0),
             shared_shapes: Cell::new(0),
-            last_lanes_viewport: Cell::new([0.0, 0.0]),
+            last_shape_viewports: Cell::new([[0.0, 0.0]; 3]),
             mutated_since_lanes_sync: Cell::new(false),
         }
     }
@@ -451,8 +451,10 @@ impl TimelineState {
         } else {
             idx.rebuild(&self.tracks, &self.clips);
         }
-        self.selected_clips.remove(id);
-        if self.hovered_clip.as_ref() == Some(id) { self.hovered_clip = None; }
+        let selection_changed = self.selected_clips.remove(id);
+        let hover_changed = self.hovered_clip.as_ref() == Some(id);
+        if hover_changed { self.hovered_clip = None; }
+        if selection_changed || hover_changed { mask |= SHAPE_LANES; }
         if self.clear_stale_drag_phase() { mask |= SHAPE_LANES | SHAPE_OVERLAY; }
         self.mark_shapes_dirty(mask, true);
         Some(removed)
@@ -822,5 +824,49 @@ mod index_tests {
         assert_eq!(state.lanes_shape().rev(), rev_before);
         state.add_clip(TimelineClip::new("c_vis", "v3", 35, 10));
         assert!(state.lanes_shape().rev() > rev_before);
+    }
+
+    #[test]
+    fn cloned_live_shapes_refresh_after_resize_mut_edits_and_duplicate_removal() {
+        // 1. Observe all 3 shapes, resize viewport, then insert an offscreen clip: all 3 refresh.
+        let mut state = TimelineState::new().with_px_per_frame(8.0);
+        state.add_track(TimelineTrack::new("v0", "V0").height(40.0));
+        state.add_clip(TimelineClip::new("c0", "v0", 10, 20));
+        let ruler = state.ruler_shape().clone();
+        let lanes = state.lanes_shape().clone();
+        let overlay = state.overlay_shape().clone();
+        let (r0, l0, o0) = (ruler.rev(), lanes.rev(), overlay.rev());
+        state.set_viewport_size([400.0, 20.0]);
+        state.add_clip(TimelineClip::new("c_off", "v0", 50_000, 10));
+        assert!(ruler.rev() > r0);
+        assert!(lanes.rev() > l0);
+        assert!(overlay.rev() > o0);
+        let (r1, l1, o1) = (ruler.rev(), lanes.rev(), overlay.rev());
+        state.add_clip(TimelineClip::new("c_off2", "v0", 60_000, 10));
+        assert_eq!((ruler.rev(), lanes.rev(), overlay.rev()), (r1, l1, o1));
+
+        // 2. clip_mut and track_mut edits flush cloned lanes on subsequent marker mutation.
+        state.clip_mut(&"c0".into()).unwrap().start = 15;
+        state.add_marker(TimelineMarker::new("m1", 50));
+        assert!(lanes.rev() > l1);
+        let l2 = lanes.rev();
+        state.track_mut(&"v0".into()).unwrap().height = 60.0;
+        state.add_marker(TimelineMarker::new("m2", 80));
+        assert!(lanes.rev() > l2);
+
+        // 3. Removing an offscreen first-match duplicate ID that was selected repaints lanes.
+        let mut dup = TimelineState::new().with_px_per_frame(8.0);
+        dup.set_viewport_size([400.0, 60.0]);
+        dup.add_track(TimelineTrack::new("v0", "V0").height(40.0));
+        dup.add_clip(TimelineClip::new("c_off", "v0", 50_000, 10));
+        dup.add_clip(TimelineClip::new("c_vis", "v0", 10, 20));
+        dup.clip_mut(&"c_off".into()).unwrap().id = "c_vis".into();
+        assert!(dup.select_clip(&"c_vis".into(), false));
+        let dup_lanes = dup.lanes_shape().clone();
+        let dl0 = dup_lanes.rev();
+        let removed = dup.remove_clip(&"c_vis".into()).unwrap();
+        assert_eq!(removed.start, 50_000);
+        assert!(!dup.is_clip_selected(&"c_vis".into()));
+        assert!(dup_lanes.rev() > dl0);
     }
 }
