@@ -213,7 +213,7 @@ impl KeyTable {
     ) -> &'static [&'static str] {
         match *self {
             Self::Slice(keys) => keys,
-            Self::Packed(packed) => *cache.get_or_init(|| packed.materialize()),
+            Self::Packed(packed) => cache.get_or_init(|| packed.materialize()),
         }
     }
 
@@ -313,6 +313,7 @@ pub(crate) fn encode(keys: &[&str]) -> Option<(Vec<u32>, Vec<u8>)> {
         data.extend_from_slice(suffix);
         prev = bytes;
     }
+    u32::try_from(data.len()).ok()?;
     Some((checkpoints, data))
 }
 
@@ -371,7 +372,7 @@ mod tests {
 
     #[test]
     fn block_boundaries_round_trip() {
-        for count in [0, 1, 2, 15, 16, 17, 31, 32, 33, 48, 49, 64, 65] {
+        for count in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 48, 49, 64, 65] {
             let owned: Vec<String> = (0..count).map(|i| format!("section.group.key_{i:04}")).collect();
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
             verify_all(&refs);
