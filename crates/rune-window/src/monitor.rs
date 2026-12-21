@@ -183,7 +183,11 @@ impl MonitorHandle {
     /// Creates a [`MonitorHandle`] whose fullscreen video modes are populated on first call to
     /// [`Self::video_modes`] or [`Self::info`] rather than eagerly when the handle is built.
     #[cfg_attr(
-        not(any(test, all(target_os = "windows", feature = "windows"))),
+        not(any(
+            test,
+            all(target_os = "macos", feature = "macos"),
+            all(target_os = "windows", feature = "windows"),
+        )),
         allow(dead_code)
     )]
     #[inline]
@@ -332,5 +336,65 @@ impl fmt::Display for VideoModeHandle {
             self.refresh_rate_millihertz(),
             self.bit_depth()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{self, AtomicUsize};
+
+    use super::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};
+    use crate::dpi::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn lazy_video_modes_info_first_loads_once_for_macos_id() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn load_modes(info: &MonitorInfo) -> Vec<VideoModeInfo> {
+            CALLS.fetch_add(1, atomic::Ordering::SeqCst);
+            let MonitorNativeId::MacOS { display_id } = &info.native_id else {
+                return Vec::new();
+            };
+            vec![VideoModeInfo {
+                size: PhysicalSize::new(2560 + *display_id, 1600),
+                bit_depth: 32,
+                refresh_rate_millihertz: info.refresh_rate_millihertz.unwrap_or(0),
+            }]
+        }
+
+        CALLS.store(0, atomic::Ordering::SeqCst);
+        let base = MonitorInfo {
+            name: Some(String::from("Monitor #1")),
+            size: PhysicalSize::new(2560, 1600),
+            position: PhysicalPosition::new(0, 0),
+            scale_factor: 2.0,
+            refresh_rate_millihertz: Some(120_000),
+            native_id: MonitorNativeId::MacOS { display_id: 42 },
+            video_modes: vec![VideoModeInfo {
+                size: PhysicalSize::new(800, 600),
+                bit_depth: 32,
+                refresh_rate_millihertz: 60_000,
+            }],
+        };
+        let eager_empty = MonitorHandle::new(MonitorInfo {
+            video_modes: Vec::new(),
+            ..base.clone()
+        });
+        let mon = MonitorHandle::with_lazy_video_modes(base, load_modes);
+
+        assert!(mon.has_lazy_video_modes());
+        assert!(!mon.has_loaded_lazy_video_modes());
+        assert_eq!(mon, eager_empty);
+        assert_eq!(CALLS.load(atomic::Ordering::SeqCst), 0);
+
+        let info = mon.info();
+        assert_eq!(CALLS.load(atomic::Ordering::SeqCst), 1);
+        assert!(mon.has_loaded_lazy_video_modes());
+        assert_eq!(info.video_modes.len(), 1);
+        assert_eq!(info.video_modes[0].size, PhysicalSize::new(2602, 1600));
+        assert_eq!(info.video_modes[0].refresh_rate_millihertz, 120_000);
+        assert_eq!(mon.video_modes().count(), 1);
+        assert_eq!(CALLS.load(atomic::Ordering::SeqCst), 1);
+        assert_eq!(mon, eager_empty);
     }
 }
