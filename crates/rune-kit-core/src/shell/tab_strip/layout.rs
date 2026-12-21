@@ -25,6 +25,7 @@ pub(super) struct TabBindCtx<'a> {
     pub id: &'a str,
     pub lane: Lane,
     pub vertical: bool,
+    pub row_h: f32,
     pub lock: f32,
     pub ratio_lock: Option<f32>,
     pub click_slop: Option<f32>,
@@ -33,6 +34,8 @@ pub(super) struct TabBindCtx<'a> {
     pub active: bool,
     pub window_drag: bool,
     pub drag_out: bool,
+    pub press_on_down: bool,
+    pub decorated: bool,
     pub scroll_key: &'a str,
     pub auto: &'a Rc<auto_scroll::View>,
 }
@@ -41,6 +44,7 @@ pub(super) struct ListKeyCtx {
     pub ids: Vec<String>,
     pub partitions: Vec<(usize, usize)>,
     pub vertical: bool,
+    pub list_key: String,
     pub scroll_key: String,
 }
 
@@ -54,7 +58,7 @@ pub(super) trait TabBind {
     fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El;
     fn bind_torn_anchor(&self, place: El) -> El;
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton;
-    fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El;
+    fn bind_tab(&self, pill: El, slot: El, ctx: TabBindCtx<'_>) -> (El, El);
     fn bind_group_header(&self, header: El, ctx: GroupBindCtx<'_>) -> El;
     fn bind_list_key(&self, list: El, ctx: ListKeyCtx) -> El;
 }
@@ -76,6 +80,10 @@ pub(super) struct TabItemCore<'a> {
     pub editor: Option<El>,
     pub window_drag: bool,
     pub drag_out: bool,
+    pub press_on_down: bool,
+    pub on_secondary_press: Option<rune::PointerHandler>,
+    pub controls: Option<String>,
+    pub description: Option<String>,
     pub allow_drop_onto: Option<bool>,
     pub width: Option<f32>,
     pub wrap: Option<Wrap<'a>>,
@@ -85,25 +93,10 @@ pub(super) struct TabItemCore<'a> {
 impl<'a> TabItemCore<'a> {
     pub(super) fn new(id: Cow<'a, str>, title: Cow<'a, str>) -> Self {
         TabItemCore {
-            id,
-            title,
-            subtitle: None,
-            help: None,
-            help_detail: None,
-            avatar: None,
-            icon: None,
-            status: None,
-            pinned: false,
-            closable: true,
-            close_label: None,
-            marked: false,
-            pulse_seq: 0,
-            editor: None,
-            window_drag: false,
-            drag_out: false,
-            allow_drop_onto: None,
-            width: None,
-            wrap: None,
+            id, title, subtitle: None, help: None, help_detail: None, avatar: None, icon: None,
+            status: None, pinned: false, closable: true, close_label: None, marked: false,
+            pulse_seq: 0, editor: None, window_drag: false, drag_out: false, press_on_down: false,
+            on_secondary_press: None, controls: None, description: None, allow_drop_onto: None, width: None, wrap: None,
             memo_version: None,
         }
     }

@@ -168,6 +168,10 @@ struct Grab {
     past_slop: bool,
     /// Horizontal strip laid out right-to-left (`!vertical && direction == Rtl`).
     rtl_x: bool,
+    /// `Drag(Down)` already fired `on_select` for this press.
+    selected_on_down: bool,
+    /// `on_press` already ran on mouse-down (`El::press_on_down`), so release queues no `on_press`.
+    pressed_on_down: bool,
 }
 
 /// A torn-out tab or group: its layout rect in window points once reported, and whether it shows
@@ -270,13 +274,25 @@ impl TabDragState {
     pub fn new() -> Self {
         Self::default()
     }
-    /// The click that follows a drag released over its own tab or header: true once, and the click does nothing.
-    pub(super) fn take_swallowed_click(&mut self) -> bool {
+    /// Records that `Drag(Down)` already selected the pressed tab so a paired `press_on_down`
+    /// `on_press` in the same gesture does not invoke `on_select` a second time.
+    pub(super) fn note_selected_on_down(&mut self) {
+        if let Gesture::Pressed { grab, .. } = &mut self.gesture { grab.selected_on_down = true; }
+    }
+    /// The click that follows a drag released over its own tab or header, or a paired mouse-down
+    /// `press_on_down` event when `from_pointer` is true: true once, and the click does nothing.
+    pub(super) fn take_swallowed_press(&mut self, from_pointer: bool) -> bool {
         match &mut self.gesture {
             Gesture::Idle { swallow_click } => std::mem::take(swallow_click),
+            Gesture::Pressed { grab, .. } if from_pointer => {
+                grab.pressed_on_down = true;
+                std::mem::take(&mut grab.selected_on_down)
+            }
             _ => false,
         }
     }
+    /// The click that follows a drag released over its own tab or header: true once, and the click does nothing.
+    pub(super) fn take_swallowed_click(&mut self) -> bool { self.take_swallowed_press(false) }
     /// The strip's `on_reorder` or `on_group_reorder` moved the dropped item: the gesture is over.
     pub(super) fn dropped(&mut self) {
         if let Gesture::Dropping { swallow_click, .. } = self.gesture { self.gesture = Gesture::Idle { swallow_click }; }
@@ -339,7 +355,7 @@ impl TabDragState {
     /// The press landed at `grab` in a tab (`grab_along` from its leading edge along the strip),
     /// with the strip scrolled `scrolled` along itself.
     pub(super) fn press(&mut self, id: &str, lane: &Lane, grab: [f32; 2], grab_along: f32, scrolled: f32, rtl_x: bool) {
-        let grab = Grab { at: grab, grab_along, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false, rtl_x };
+        let grab = Grab { at: grab, grab_along, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false, rtl_x, selected_on_down: false, pressed_on_down: false };
         self.gesture = Gesture::Pressed {
             target: PressTarget::Tab { id: id.to_owned(), index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
             grab,
@@ -348,7 +364,7 @@ impl TabDragState {
 
     /// The press landed at `grab` in a group header, with the strip scrolled `scrolled` along itself.
     pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32, rtl_x: bool) {
-        let grab = Grab { at: grab, grab_along: 0.0, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false, rtl_x };
+        let grab = Grab { at: grab, grab_along: 0.0, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false, rtl_x, selected_on_down: false, pressed_on_down: false };
         self.gesture = Gesture::Pressed { target: PressTarget::Group { id: lane.id.clone() }, grab };
     }
 

@@ -215,7 +215,7 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
     assert!(cb_cus_field.is_some(), "Combobox explicit search_label must win");
 
     // TabStrip default TabWords vs explicit overrides.
-    let tab = |strip: &str, key: &str| els.iter().find(|e| e.path.contains(strip) && e.key.as_deref() == Some(key)).unwrap();
+    let tab = |strip: &str, key: &str| els.iter().find(|e| e.path.contains(strip) && e.path.ends_with(&format!("/{key}/pill"))).unwrap();
     assert_eq!(tab("tabs-def", "t-a").description.as_deref(), Some("Arbeitet"));
     assert_eq!(tab("tabs-def", "t-b").description.as_deref(), Some("Aufmerksamkeit"));
     assert_eq!(tab("tabs-def", "t-c").description.as_deref(), Some("Ungelesen"));

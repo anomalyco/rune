@@ -63,9 +63,9 @@ fn saved_status_draws_keyed_check_in_close_slot_swaps_on_hover_and_speaks_descri
     rt.settle_all();
     rt.frame(1.0 / 60.0);
 
-    let tab = elem_of(&rt, "t-doc");
+    let tab = child_of(&rt, "t-doc", "pill");
     assert_eq!(tab.description.as_deref(), Some("Saved"));
-    assert_eq!(elem_of(&rt, "t-plain").description, None);
+    assert_eq!(child_of(&rt, "t-plain", "pill").description, None);
 
     let saved_icon = child_of(&rt, "t-doc", "tab-saved-doc");
     assert!(
@@ -80,7 +80,15 @@ fn saved_status_draws_keyed_check_in_close_slot_swaps_on_hover_and_speaks_descri
     // Verify tab-saved-doc stays inside the a11y_hidden status-mark and is not exposed as its own a11y node.
     let tree = rt.accessibility_json();
     assert!(find_a11y(&tree, "tab-saved-doc").is_none(), "tab-saved-doc must stay a11y_hidden");
-    assert!(find_a11y(&tree, "t-doc").is_some(), "tab node must exist in the accessibility tree");
+    assert!(find_a11y(&tree, "t-doc").is_none(), "presentational wrapper t-doc must be omitted");
+    let has_tab = |v: &rune::rune_json::Value, name: &str| -> bool {
+        fn walk(v: &rune::rune_json::Value, name: &str) -> bool {
+            (v["role"] == "tab" && v["name"] == name)
+                || v["children"].as_array().is_some_and(|cs| cs.iter().any(|c| walk(c, name)))
+        }
+        walk(v, name)
+    };
+    assert!(has_tab(&tree, "Document"), "tab node must exist in the accessibility tree: {tree}");
 
     // Hover swaps the Saved mark out for the close button.
     let r = tab.rect;
@@ -92,7 +100,7 @@ fn saved_status_draws_keyed_check_in_close_slot_swaps_on_hover_and_speaks_descri
     // Custom TabWords::saved overrides the tab's accessible description.
     rt.update(|s, _| s.words = TabWords { saved: "Stored", ..TabWords::default() });
     rt.frame(1.0 / 60.0);
-    assert_eq!(elem_of(&rt, "t-doc").description.as_deref(), Some("Stored"));
+    assert_eq!(child_of(&rt, "t-doc", "pill").description.as_deref(), Some("Stored"));
 }
 
 #[test]
@@ -126,7 +134,7 @@ fn saved_status_stays_in_close_slot_for_icon_only_and_pinned_tabs() {
     rt.frame(1.0 / 60.0);
 
     for (tab_key, saved_key) in [("t-pin", "tab-saved-pin"), ("t-act", "tab-saved-act"), ("t-bg", "tab-saved-bg")] {
-        assert_eq!(elem_of(&rt, tab_key).description.as_deref(), Some("Saved"));
+        assert_eq!(child_of(&rt, tab_key, "pill").description.as_deref(), Some("Saved"));
         assert!(has_child(&rt, tab_key, saved_key), "{tab_key} must mount {saved_key}");
         assert!(!has_child(&rt, tab_key, "badge"), "{tab_key} must not draw an avatar corner dot");
         assert!(child_of(&rt, tab_key, "status").opacity > 0.99, "{tab_key} status slot must be visible at rest");
@@ -147,11 +155,12 @@ fn saved_status_stays_in_close_slot_for_icon_only_and_pinned_tabs() {
     assert!(child_of(&rt, "t-act", "status-mark").opacity < 0.01);
     assert!(child_of(&rt, "t-act", "close").opacity > 0.99);
 
-    // Inactive IconOnly tab has no close button and keeps Saved visible on hover.
-    assert!(!has_child(&rt, "t-bg", "close"));
+    // Inactive IconOnly tab keeps its close button hidden (for AT/keyboard) and keeps Saved visible on hover.
+    assert!(child_of(&rt, "t-bg", "close").opacity < 0.01);
     let r_bg = rect_of(&rt, "t-bg");
     rt.pointer_move(r_bg[0] + r_bg[2] / 2.0, r_bg[1] + r_bg[3] / 2.0);
     rt.frame(1.0 / 60.0);
+    assert!(child_of(&rt, "t-bg", "close").opacity < 0.01);
     assert!(child_of(&rt, "t-bg", "status-mark").opacity > 0.99);
 }
 

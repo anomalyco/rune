@@ -23,7 +23,7 @@ mod slot;
 pub(super) use heading::{intrinsic_width, title_font};
 use heading::{title, title_hides_on_hover};
 pub(super) use press::{DragTarget, drag_down, drag_move, drag_up};
-use slot::{dot_color, status_slot, status_words};
+use slot::{close_slot, dot_color, status_slot, status_words};
 
 /// 4 points in from the tab's end.
 const SLOT_END: f32 = 4.0;
@@ -138,6 +138,7 @@ pub(super) fn build(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&st
     let opaque_unversioned = item.memo_version.is_none()
         && (st.memo.has_handlers
             || item.wrap.is_some()
+            || item.on_secondary_press.is_some()
             || item.avatar.is_some()
             || (item.status == Some(TabItemStatus::Busy) && st.custom_busy));
     if lifted || item.editor.is_some() || opaque_unversioned {
@@ -226,11 +227,13 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
         (_, Some(t)) => pill.child(lead_el).child(t),
         (_, None) => pill.child(lead_el),
     };
-    if has_slot {
-        // What the pointer lays over the slot's ground where the tab has no overlay of its own.
-        let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
-        let look = SlotLook { status, active: at.active, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
-        pill = attach_status_slot(pill, look, item.close_label, st, bind, id, k);
+    // What the pointer lays over the slot's ground where the tab has no overlay of its own.
+    let look = SlotLook {
+        status, active: at.active, icon_only, hover_overlay: (overlay == Color::TRANSPARENT).then_some(c.hover),
+        closable, composite, h, width: at.width, touch,
+    };
+    if has_slot && let Some(s) = status_slot(&look, st, id, k) {
+        pill = pill.child(s);
     }
     if let Some(accent) = at.group_accent {
         pill = attach_group_accent(pill, accent, vertical);
@@ -247,25 +250,16 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
     let shift = st.drag.tab_shift(at.index, at.unit, vertical);
     let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
     let mut slot = apply_help(
-        keyed_joined("t-", id, ""),
-        item.help,
-        item.help_detail,
-        item.title.as_ref(),
+        keyed_joined("t-", id, ""), item.help, item.help_detail, item.title.as_ref(),
         (slot_auto_title, auto_label_help, two_line),
     );
-    slot = slot.label(item.title.into_owned());
-    slot = match status {
-        Some(s) => slot.description(status_words(st.words, s)),
-        None => slot.description_static(""),
-    };
     slot = slot
         // `:is(:hover, :has(:focus-visible))`: Tab reaching it shows its close button and wash.
         .hover_group_focus()
         // The separator after it hides with it.
         .hover_group_shared(hover_key(&st.list_key, id))
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
-        // closing or moving because another view reordered them) reflows.
+        // Tabs step aside for a drag on the reorder spring; everything else reflows.
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
         .offset(shift[0], shift[1]);
     slot = apply_slot_transition(slot, at.virtual_band);
@@ -281,34 +275,52 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
         build_torn_ghost(id, &pill, at.width, group_torn, (h, shift), st, k)
     });
     let has_ghost = ghost.is_some();
-    // While its copy flies, the tab keeps only its place.
-    slot = slot.child(if has_ghost { empty_pill(h) } else { pill });
-    if vertical {
-        slot = attach_vertical_pill_anchor(slot, id, before, h);
+    let mut pill = if has_ghost { empty_pill(h) } else { pill };
+    if !has_ghost {
+        pill = pill.label(item.title.into_owned());
+        pill = match item.description {
+            Some(d) => pill.description(d),
+            None => match status {
+                Some(s) => pill.description(status_words(st.words, s)),
+                None => pill.description_static(""),
+            },
+        };
+        if let Some(ctrl) = item.controls { pill = pill.controls(ctrl); }
     }
-    if tab_lifted && torn && bind.has_access() {
-        slot = attach_torn_anchor(slot, &st.list_key, before, h, bind);
-    }
-    if let Some(prefix) = &st.matched {
-        slot = apply_matched(slot, prefix, id);
-    }
-    if lifted {
-        slot = apply_lifted_state(slot, tab_lifted, torn, has_ghost, st, k);
+    if let Some(sec) = item.on_secondary_press {
+        if !has_ghost { pill = pill.on_secondary_press_local_handler(sec.clone()); }
+        slot = slot.on_secondary_press_local_handler(sec);
     }
     if !editing {
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
         let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
-        slot = bind.bind_tab(slot, TabBindCtx {
-            id, lane: at.lane, vertical, lock, ratio_lock, click_slop: st.drag_threshold, closable,
+        (pill, slot) = bind.bind_tab(pill, slot, TabBindCtx {
+            id, lane: at.lane, vertical, row_h: h, lock, ratio_lock, click_slop: st.drag_threshold, closable,
             select_early: st.select_on_drag_start, active: at.active, window_drag: item.window_drag,
-            drag_out: item.drag_out, scroll_key: &st.scroll_key, auto: &st.auto,
+            drag_out: item.drag_out, press_on_down: item.press_on_down, decorated: item.wrap.is_some(), scroll_key: &st.scroll_key, auto: &st.auto,
         });
     }
-    if let Some(f) = item.wrap {
-        slot = f(slot, at.density);
+    // After the handlers, which would make `pill` a button.
+    pill = if has_ghost {
+        pill.role("none").focusable(false)
+    } else {
+        rune_headless::tab_strip::aria_tab(pill, at.index, st.count, at.active, !editing)
+    };
+    slot = slot.child(pill);
+    if !has_ghost && let Some(close) = close_slot(&look, before, item.close_label, st, bind, id, k) {
+        slot = slot.child(close);
     }
-    // After the handlers, which would make it a button.
-    (rune_headless::tab_strip::aria_tab(slot, at.index, st.count, at.active, !editing), ghost)
+    if vertical { slot = attach_vertical_pill_anchor(slot, id, before, h); }
+    if tab_lifted && torn && bind.has_access() { slot = attach_torn_anchor(slot, &st.list_key, before, h, bind); }
+    if let Some(prefix) = &st.matched { slot = apply_matched(slot, prefix, id); }
+    if lifted { slot = apply_lifted_state(slot, tab_lifted, torn, has_ghost, st, k); }
+    slot = slot.role("none").focusable(false);
+    if let Some(f) = item.wrap {
+        let (had_down, base_thresh) = (slot.handlers.press_on_down, slot.handlers.drag_threshold);
+        slot = f(slot, at.density);
+        if !has_ghost { forward_decorated_props(&mut slot, had_down, base_thresh); }
+    }
+    (slot, ghost)
 }
 
 #[cold]
@@ -339,11 +351,50 @@ fn attach_two_line(pill: El, lead_el: El, title_el: El, sub: Cow<'_, str>, auto_
     pill.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(first).child(row().key("line2").w_full().pl(k.text_size(16.0) + 6.0).pr(SLOT_END + slot_side(k)).child(sub_el)))
 }
 
+/// Whether `slot` carries any handler that Windows `win32_bare_drag_region` keeps in `HTCLIENT`.
+pub(super) fn needs_client_messages(slot: &El) -> bool {
+    slot.handlers.get().is_some_and(|h| {
+        h.on_secondary_press.is_some() || h.on_hover.is_some() || h.on_hover_change.is_some()
+            || h.on_middle_press.is_some() || h.on_pointer_move.is_some() || h.gestures.is_some()
+    })
+}
+
+/// Forwards non-memo `decorate` overrides attached on `t-{id}` onto its `pill` child so clicks,
+/// OS `drag_out`, touch long-press secondary menus, and ARIA relations stay on the `role="tab"` node.
+/// Skips memoized roots so `same_root_el` stays intact.
 #[inline(never)]
-fn attach_status_slot(pill: El, look: SlotLook, close_label: Option<String>, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> El {
-    match status_slot(look, close_label, st, bind, id, k) {
-        Some(slot) => pill.child(slot),
-        None => pill,
+fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f32>) {
+    if slot.cold.memo_ref().is_some() { return; }
+    let Some(pi) = slot.children.iter().position(|c| c.key_ref() == Some("pill")) else { return };
+    let pill_sec = slot.children[pi].handlers.get().and_then(|h| h.on_secondary_press.as_ref());
+    let (sec, drag_out, start, end, thresh, down) = match slot.handlers.get() {
+        Some(h) => {
+            let r = h.mid.get().and_then(|m| m.rare.get());
+            let dt = r.and_then(|r| r.drag_threshold).filter(|&t| base_thresh.is_none_or(|b| b.to_bits() != t.to_bits()));
+            let sp = h.on_secondary_press.as_ref().filter(|f| pill_sec.is_none_or(|p| !Rc::ptr_eq(f, p))).cloned();
+            (sp, r.and_then(|r| r.drag_out.clone()), r.and_then(|r| r.on_drag_start.clone()), r.and_then(|r| r.on_drag_end.clone()), dt, h.press_on_down && !had_down)
+        }
+        None => (None, None, None, None, None, false),
+    };
+    let (controls, desc) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
+        Some(m) if m.controls.is_some() || m.description.is_some() => {
+            let mm = slot.cold.get_mut().a11y.more();
+            (mm.controls.take(), mm.description.take())
+        }
+        _ => (None, None),
+    };
+    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && controls.is_none() && desc.is_none() { return; }
+    let pill = &mut slot.children[pi];
+    if let Some(f) = sec { pill.handlers.on_secondary_press = Some(f); }
+    if let Some(f) = drag_out { pill.handlers.drag_out = Some(f); }
+    if let Some(f) = start { pill.handlers.on_drag_start = Some(f); }
+    if let Some(f) = end { pill.handlers.on_drag_end = Some(f); }
+    if let Some(t) = thresh { pill.handlers.drag_threshold = Some(t); }
+    if down { pill.handlers.press_on_down = true; }
+    if controls.is_some() || desc.is_some() {
+        let pm = pill.cold.get_mut().a11y.more();
+        if let Some(c) = controls { pm.controls = Some(c); }
+        if let Some(d) = desc { pm.description = Some(d); }
     }
 }
 
@@ -573,7 +624,7 @@ fn hidden(e: El) -> El {
 /// under its children, so it matches a translucent pill over the same ground exactly.
 #[inline(never)]
 fn grounded(e: El, ground: [Color; 2], radius: f32) -> El {
-    e.fill(ground[0]).child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).fill(ground[1]))
+    e.fill(ground[0]).child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).fill(ground[1]).a11y_hidden())
 }
 
 const TAB_MEMO_DOMAIN: &[u8] = b"rune-kit-core::tab_strip::tab::v1";
@@ -699,11 +750,13 @@ fn tab_memo_digest(id: &str, item: &TabItemCore<'_>, at: &Place, prev: Option<&s
     (st.memo.strip, id).hash(&mut h);
     let TabItemCore {
         id: _, title, subtitle, help, help_detail, avatar, icon, status, pinned, closable, close_label,
-        marked, pulse_seq, editor: _, window_drag, drag_out, allow_drop_onto, width: item_width, wrap, memo_version,
+        marked, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
+        allow_drop_onto, width: item_width, wrap, memo_version,
     } = item;
     (*memo_version, title, subtitle.as_deref(), help.as_deref(), help_detail.as_deref(), avatar.is_some()).hash(&mut h);
     (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked).hash(&mut h);
-    (*pulse_seq, *window_drag, *drag_out, *allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
+    (*pulse_seq, *window_drag, *drag_out, *press_on_down, on_secondary_press.is_some(), controls.as_deref(), description.as_deref()).hash(&mut h);
+    (*allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
     let Place {
         index, lane, unit, in_group, group_accent, width, content_width, density, active, separator, reach, virtual_band,
     } = at;
@@ -754,9 +807,9 @@ mod memo_tests {
         fn bind_reconcile_drag(&self, sentinel: El, _: &Rc<auto_scroll::View>) -> El { sentinel }
         fn bind_torn_anchor(&self, place: El) -> El { place }
         fn bind_close_button(&self, button: IconButton, _: String, _: f32, _: Option<f32>) -> IconButton { button }
-        fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El {
+        fn bind_tab(&self, pill: El, slot: El, ctx: TabBindCtx<'_>) -> (El, El) {
             self.pitches.borrow_mut().push(ctx.lane.pitches);
-            slot
+            (pill, slot)
         }
         fn bind_group_header(&self, header: El, _: GroupBindCtx<'_>) -> El { header }
         fn bind_list_key(&self, list: El, _: ListKeyCtx) -> El { list }

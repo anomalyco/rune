@@ -227,7 +227,7 @@ pub(super) fn publish_and_kbd(keyboard_reorder: bool, vertical: bool, st: &Strip
     let count = snap.slots.len();
     let kbd_ctx = keyboard_reorder.then(|| ListKeyCtx {
         ids: (0..count).map(|i| snap.slots.id(i).to_owned()).collect(),
-        partitions: snap.partitions.to_vec(), vertical, scroll_key: st.scroll_key.clone(),
+        partitions: snap.partitions.to_vec(), vertical, list_key: st.list_key.clone(), scroll_key: st.scroll_key.clone(),
     });
     auto_scroll::publish_strip_snapshot(&st.auto, snap);
     kbd_ctx

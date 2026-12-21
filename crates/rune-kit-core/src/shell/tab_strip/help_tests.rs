@@ -355,7 +355,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
 
     // Explicit help on truncated horizontal tab is not shadowed by the inner label, and preserves status description.
     let custom_slot = elem_by_key(&rt, "t-custom");
-    assert_eq!(custom_slot.description.as_deref(), Some("Unread"));
+    assert_eq!(child_by_suffix(&rt, "t-custom", "/pill").description.as_deref(), Some("Unread"));
     let custom_lbl = child_by_suffix(&rt, "t-custom", "/label");
     assert!(custom_lbl.text_cut);
     assert_eq!(custom_lbl.help, None);
