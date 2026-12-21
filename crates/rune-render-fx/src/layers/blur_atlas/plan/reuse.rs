@@ -1,12 +1,12 @@
-//! Pooled [`PackedPage`] recycling, `O(C log C)` depth-0 cohort layout reuse, and scratch-backed
-//! Frame-1 depth-0 cohort packing.
+//! Pooled [`PackedPage`] recycling, `O(C log C)` depth-0 cohort layout reuse, single-page
+//! non-cohort capture reuse, and scratch-backed Frame-1 depth-0 cohort packing.
+
+mod non_cohort;
 
 use crate::layers::LayersFxSlotExt as _;
 use crate::layers::plan::rect_of;
 
-use super::super::pack::{
-    area_u64, bucket_dim, pack_depth_pages_into, padded_tile_area, within_shrink_budget,
-};
+use super::super::pack::{area_u64, pack_depth_pages_into, padded_tile_area};
 use super::super::{
     BlurAtlasPlan, BlurAtlasScratch, BlurCohortSlot, CapturedTileRecord, CohortSlotPlacement,
     PackInput, PackedPage, PackedTile,
@@ -641,77 +641,8 @@ pub(in super::super) fn try_reuse_depth0_pages_into<'a>(
     }
 
     // 2. Non-cohort sub-rect capture reuse (e.g. static or direct-prepared blur shrinking σ).
-    if page_count == 1 {
-        let prev = page_at(0);
-        let have_tex = prev.tex_size;
-        if have_tex[0] <= atlas_max_dim
-            && have_tex[1] <= atlas_max_dim
-            && prev.occupied_tiles.len() == active.len()
-            && !prev.occupied_tiles.is_empty()
-        {
-            scratch.flat_matched.clear();
-            scratch.flat_matched.resize(prev.occupied_tiles.len(), false);
-            let mut page = scratch.take_page();
-            page.tiles.reserve(active.len());
-            let mut active_padded_area = 0u64;
-            let mut tight_w = 0u32;
-            let mut tight_h = 0u32;
-            let mut all_matched = true;
-            for &(layer_index, r) in active {
-                let mut best: Option<(usize, i64)> = None;
-                for (oi, occ) in prev.occupied_tiles.iter().enumerate() {
-                    if scratch.flat_matched[oi] || !rect_contains(occ.captured_rect, r) {
-                        continue;
-                    }
-                    let slack = i64::from(occ.captured_rect[2] - r[2])
-                        + i64::from(occ.captured_rect[3] - r[3]);
-                    if best.is_none_or(|(_, bs)| slack < bs) {
-                        best = Some((oi, slack));
-                    }
-                }
-                let Some((oi, _)) = best else {
-                    all_matched = false;
-                    break;
-                };
-                scratch.flat_matched[oi] = true;
-                let occ = prev.occupied_tiles[oi];
-                let sub_size = [r[2] as u32, r[3] as u32];
-                active_padded_area =
-                    active_padded_area.saturating_add(padded_tile_area(sub_size));
-                tight_w = tight_w.max(sub_size[0]);
-                tight_h = tight_h.max(sub_size[1]);
-                page.tiles.push(PackedTile {
-                    layer_index,
-                    atlas_pos: occ.atlas_pos,
-                    size: occ.size,
-                    capture_rect: occ.captured_rect,
-                    sub_offset: [
-                        (r[0] - occ.captured_rect[0]) as u32,
-                        (r[1] - occ.captured_rect[1]) as u32,
-                    ],
-                    sub_size,
-                });
-            }
-            if all_matched {
-                let min_need = [
-                    bucket_dim(tight_w, atlas_max_dim),
-                    bucket_dim(tight_h, atlas_max_dim),
-                ];
-                if within_shrink_budget(have_tex, min_need, active_padded_area, atlas_max_dim) {
-                    rune_core::sort::small_sort_unstable_by(&mut page.tiles, |a, b| {
-                        a.layer_index < b.layer_index
-                    });
-                    page.depth = 0;
-                    page.size = prev.active_size;
-                    page.reserved_padded_area = active_padded_area;
-                    pages.push(page);
-                    return true;
-                }
-            }
-            scratch.recycle_page(page);
-        }
-    }
-    false
+    page_count == 1
+        && non_cohort::try_reuse_non_cohort_page(page_at(0), active, atlas_max_dim, scratch, pages)
 }
 
 impl LayersBlurAtlasPlanReuseSuperFxExt for crate::Renderer {
