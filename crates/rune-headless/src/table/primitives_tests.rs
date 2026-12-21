@@ -645,3 +645,64 @@ fn plan_tsv_paste_in_range_enforces_fill_byte_budget() {
     );
     assert_eq!(single, [(CellCoord::new(1, 2), one_kb)]);
 }
+
+#[test]
+fn ordered_and_visible_column_indices_handle_fast_paths_duplicates_and_large_tables() {
+    assert!(ordered_column_indices(&[], &[]).is_empty());
+    assert!(ordered_column_indices(&[], &["missing".to_owned()]).is_empty());
+    assert_eq!(ordered_column_indices(&["a", "b", "c"], &[]), vec![0, 1, 2]);
+
+    // Duplicate declared IDs preserve first-match order on both linear and indexed lookup paths,
+    // while duplicate and unknown order entries are skipped and unlisted indices follow in order.
+    let small_dup = ["k", "dup", "m", "dup", "n"];
+    let small_order: Vec<String> =
+        ["dup", "ghost", "dup", "n", "k"].into_iter().map(str::to_owned).collect();
+    assert_eq!(ordered_column_indices(&small_dup, &small_order), vec![1, 4, 0, 2, 3]);
+
+    let medium_dup = ["c0", "dup", "c2", "dup", "c4", "c5", "c6", "c7", "dup", "c9"];
+    let short_order: Vec<String> =
+        ["dup", "ghost", "c9", "dup"].into_iter().map(str::to_owned).collect();
+    assert_eq!(
+        ordered_column_indices(&medium_dup, &short_order),
+        vec![1, 9, 0, 2, 3, 4, 5, 6, 7, 8]
+    );
+    let indexed_order: Vec<String> =
+        ["dup", "ghost", "c9", "dup", "c5"].into_iter().map(str::to_owned).collect();
+    assert_eq!(
+        ordered_column_indices(&medium_dup, &indexed_order),
+        vec![1, 9, 5, 0, 2, 3, 4, 6, 7, 8]
+    );
+
+    // Inline `[u64; 2]` bitset boundary (128) and heap spill (> 128), touching both word edges.
+    for count in [128_usize, 135_usize] {
+        let owned: Vec<String> = (0..count).map(|i| format!("c{i}")).collect();
+        let declared: Vec<&str> = owned.iter().map(String::as_str).collect();
+        assert_eq!(ordered_column_indices(&declared, &[]), (0..count).collect::<Vec<_>>());
+
+        let picks = [count - 1, 64, 63, 0, count - 1, 127];
+        let mut order: Vec<String> = picks.iter().map(|&i| format!("c{i}")).collect();
+        order.push("unknown".to_owned());
+
+        let mut expected = vec![count - 1, 64, 63, 0];
+        if count - 1 != 127 {
+            expected.push(127);
+        }
+        for i in 0..count {
+            if !picks.contains(&i) {
+                expected.push(i);
+            }
+        }
+        assert_eq!(ordered_column_indices(&declared, &order), expected);
+    }
+
+    let mut state = TableState::new();
+    assert_eq!(state.visible_column_indices(&medium_dup), (0..10).collect::<Vec<_>>());
+    state.set_column_order(["dup", "ghost", "c9", "dup", "c5"]);
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![1, 9, 5, 0, 2, 3, 4, 6, 7, 8]);
+    state.hide_column("dup");
+    state.hide_column("c5");
+    state.hide_column("absent");
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![9, 0, 2, 4, 6, 7]);
+    state.reset_column_order();
+    assert_eq!(state.visible_column_indices(&medium_dup), vec![0, 2, 4, 6, 7, 9]);
+}

@@ -37,7 +37,7 @@ pub use treegrid::{
 pub use tsv::{format_tsv, format_tsv_range, parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range};
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rune::{Direction, Drag, El, Key, KeyEvent, Mods, Orientation, Phase};
 
@@ -334,14 +334,78 @@ pub fn target_column_slot(widths: &[f32], from: usize, dx: f32) -> usize {
 /// Returns indices into `declared_ids` ordered by `order` (skipping unknown or duplicate IDs),
 /// followed by any unlisted declared columns in their original order.
 pub fn ordered_column_indices(declared_ids: &[&str], order: &[String]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(declared_ids.len());
-    let listed = order.iter().filter_map(|id| declared_ids.iter().position(|d| *d == id));
-    for idx in listed.chain(0..declared_ids.len()) {
-        if !out.contains(&idx) {
-            out.push(idx);
+    let len = declared_ids.len();
+    if order.is_empty() || len == 0 {
+        return (0..len).collect();
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut seen = SeenIndices::new(len);
+    if len > 8 && order.len() > 4 {
+        let mut first_index: HashMap<&str, usize> = HashMap::with_capacity(len);
+        for (i, &id) in declared_ids.iter().enumerate() {
+            first_index.entry(id).or_insert(i);
+        }
+        for id in order {
+            if let Some(&idx) = first_index.get(id.as_str()) {
+                if seen.insert(idx) {
+                    out.push(idx);
+                }
+            }
+        }
+    } else {
+        for id in order {
+            let id = id.as_str();
+            if let Some(idx) = declared_ids.iter().position(|&d| d == id) {
+                if seen.insert(idx) {
+                    out.push(idx);
+                }
+            }
+        }
+    }
+    if out.len() < len {
+        for idx in 0..len {
+            if !seen.contains(idx) {
+                out.push(idx);
+            }
         }
     }
     out
+}
+
+enum SeenIndices {
+    Inline([u64; 2]),
+    Heap(Vec<bool>),
+}
+
+impl SeenIndices {
+    fn new(len: usize) -> Self {
+        if len <= 128 { Self::Inline([0; 2]) } else { Self::Heap(vec![false; len]) }
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (bits[idx >> 6] & (1_u64 << (idx & 63))) != 0,
+            Self::Heap(seen) => seen[idx],
+        }
+    }
+
+    fn insert(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => {
+                let mask = 1_u64 << (idx & 63);
+                let word = &mut bits[idx >> 6];
+                let fresh = (*word & mask) == 0;
+                *word |= mask;
+                fresh
+            }
+            Self::Heap(seen) => {
+                let slot = &mut seen[idx];
+                let fresh = !*slot;
+                *slot = true;
+                fresh
+            }
+        }
+    }
 }
 
 /// Reorders visible column `from` to `to` while preserving hidden columns beside their existing
