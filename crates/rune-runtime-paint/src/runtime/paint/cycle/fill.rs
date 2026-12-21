@@ -8,6 +8,8 @@
 //! fails closed to an ordinary `build()`. Active `Rewind` recording stays eligible because
 //! `Rewind` records `(x, y, w, h, opacity)` only and never fill color.
 
+use rune_core::fx::{FxHashMap, FxHashSet};
+
 use crate::live::Property;
 use crate::render::Kind;
 use crate::runtime::motion::props::{P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C};
@@ -199,6 +201,19 @@ fn node_is_plain_fill_leaf(rt: &RuntimeCore, n: &Node, node_id: NodeId) -> bool 
             .all(|b| b.property == Property::Fill && !b.is_tween())
 }
 
+const ACTIVE_INDEX_THRESHOLD: usize = 16;
+
+fn count_active_nodes(ids: impl Iterator<Item = NodeId>, cap: usize) -> FxHashMap<NodeId, u8> {
+    let mut counts = FxHashMap::with_capacity_and_hasher(cap, Default::default());
+    for id in ids {
+        let entry = counts.entry(id).or_insert(0);
+        if *entry < 2 {
+            *entry += 1;
+        }
+    }
+    counts
+}
+
 pub(super) fn record_slots(rt: &mut RuntimeCore) {
     if rt.paint.is_snapshot()
         || rt.reduced_motion
@@ -219,7 +234,9 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
     if !k.recording || k.in_lifted || k.cycles.has_open_cycle() {
         return;
     }
-    if !rt.scene.store().active().any(|(_, pid)| pid == P_FILL.id) {
+    let active_len = rt.scene.store().active_len();
+    let fill_seen = rt.scene.store().active().filter(|&(_, pid)| pid == P_FILL.id).take(2).count();
+    if fill_seen == 0 {
         return;
     }
     let srgb = rt.paint.srgb_blend;
@@ -227,17 +244,26 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
     let inst_len = rt.instances.len();
     let mut recorded = std::mem::take(&mut rt.paint.keep.or_insert().cycles.fill_slots);
     recorded.clear();
+    let use_index = fill_seen > 1 && active_len > ACTIVE_INDEX_THRESHOLD;
+    let mut active_counts: Option<FxHashMap<NodeId, u8>> = None;
+    let mut seen_at: Option<FxHashSet<usize>> = None;
     let k = rt.paint.keep.or_init();
     for (node_id, pid) in rt.scene.store().active() {
         if pid != P_FILL.id {
             continue;
         }
+        // `recorded` starts empty and pushes only after `active_counts` is populated when
+        // `use_index` holds, so count `1` excludes both sibling active tracks and duplicates.
+        let dup_or_multi = match active_counts.as_ref() {
+            Some(counts) => counts.get(&node_id).copied() != Some(1),
+            None => recorded.iter().any(|fs: &FillTrackSlot| fs.node_id == node_id),
+        };
+        if dup_or_multi {
+            continue;
+        }
         let Some(&i) = rt.tree.node_index.get(&node_id) else {
             continue;
         };
-        if recorded.iter().any(|fs: &FillTrackSlot| fs.node_id == node_id) {
-            continue;
-        }
         if i == app_root
             || !rt.paint.seen.get(i).copied().unwrap_or(false)
             || !rt.is_unlifted_shape_leaf(i)
@@ -249,9 +275,18 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
             continue;
         };
         let store = rt.scene.store();
-        if !store.is_animating(node_id, P_FILL)
-            || store.active().filter(|&(id, _)| id == node_id).count() != 1
-        {
+        if !store.is_animating(node_id, P_FILL) {
+            continue;
+        }
+        if use_index && active_counts.is_none() {
+            let counts = active_counts.insert(count_active_nodes(
+                store.active().map(|(id, _)| id),
+                active_len,
+            ));
+            if counts.get(&node_id).copied() != Some(1) {
+                continue;
+            }
+        } else if !use_index && store.active().filter(|&(id, _)| id == node_id).count() != 1 {
             continue;
         }
         let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
@@ -318,7 +353,18 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
             continue;
         }
         let abs_idx = rec_inst[0] as usize;
-        if abs_idx >= inst_len || recorded.iter().any(|fs: &FillTrackSlot| fs.at == abs_idx) {
+        let dup_at = if abs_idx >= inst_len {
+            true
+        } else if let Some(set) = seen_at.as_ref() {
+            set.contains(&abs_idx)
+        } else if use_index && recorded.len() >= ACTIVE_INDEX_THRESHOLD {
+            let mut set = FxHashSet::with_capacity_and_hasher(recorded.len().saturating_mul(2), Default::default());
+            set.extend(recorded.iter().map(|fs| fs.at));
+            seen_at.insert(set).contains(&abs_idx)
+        } else {
+            recorded.iter().any(|fs: &FillTrackSlot| fs.at == abs_idx)
+        };
+        if dup_at {
             continue;
         }
         let wrapped_in_layer = abs_idx
@@ -361,6 +407,13 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
             dirty_since_build: false,
             invalidated_keep: false,
         });
+        if let Some(set) = seen_at.as_mut() {
+            set.insert(abs_idx);
+        }
+    }
+    // Keep `fill_slots` sorted by unique `node_id` so quiet-cycle lookups binary-search in place.
+    if recorded.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(&mut recorded, |a, b| a.node_id.0 < b.node_id.0);
     }
     rt.paint.keep.or_insert().cycles.fill_slots = recorded;
 }
@@ -405,5 +458,30 @@ pub(super) fn apply_single(
             node,
             node + 1,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ACTIVE_INDEX_THRESHOLD, NodeId, count_active_nodes};
+
+    #[test]
+    fn count_active_nodes_saturates_at_two_across_threshold() {
+        assert!(count_active_nodes(std::iter::empty(), 0).is_empty());
+
+        let small: Vec<NodeId> = (0..ACTIVE_INDEX_THRESHOLD as u64).map(NodeId).collect();
+        let small_counts = count_active_nodes(small.iter().copied(), small.len());
+        assert_eq!(small_counts.len(), ACTIVE_INDEX_THRESHOLD);
+        assert!(small.iter().all(|id| small_counts.get(id) == Some(&1)));
+
+        let mut large: Vec<NodeId> =
+            (0..(ACTIVE_INDEX_THRESHOLD + 12) as u64).map(NodeId).collect();
+        large.extend([NodeId(3), NodeId(3), NodeId(17)]);
+        let counts = count_active_nodes(large.iter().copied(), large.len());
+        assert_eq!(counts.get(&NodeId(0)), Some(&1));
+        assert_eq!(counts.get(&NodeId(3)), Some(&2));
+        assert_eq!(counts.get(&NodeId(17)), Some(&2));
+        assert_eq!(counts.get(&NodeId((ACTIVE_INDEX_THRESHOLD + 11) as u64)), Some(&1));
+        assert_eq!(counts.get(&NodeId(999)), None);
     }
 }
