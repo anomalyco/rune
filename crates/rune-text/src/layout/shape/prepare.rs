@@ -530,20 +530,15 @@ impl TextSystem {
         sans_tail_len: usize,
         mono: &[FontFamilyName<'static>],
         mono_tail_len: usize,
-        preferred_emoji: &[String],
-        selected_emoji_mono: &[String],
-        selected_emoji_sans: &[String],
         keyboard_families: &[String],
     ) {
-        let math = self.font_state.math.as_deref().unwrap_or(&[]);
-        let emoji = self.font_state.emoji.as_slice();
-        // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
-        // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
-        // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
-        // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
         if scratch.routes.is_empty() {
             return;
         }
+        let math = self.font_state.math.as_deref().unwrap_or(&[]);
+        // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
+        // included). `Route::Emoji` is populated separately in `route_emoji_stacks` so coalesced
+        // emoji split at span-family boundaries and preserve inline `SpanFamily` colour fonts.
         scratch.dirty |= DIRTY_STACKS;
         for s in &mut scratch.stacks {
             s.clear();
@@ -575,48 +570,7 @@ impl TextSystem {
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
-                Route::Emoji => {
-                    let selected = if mono_span {
-                        selected_emoji_mono
-                    } else {
-                        selected_emoji_sans
-                    };
-                    if preferred_emoji.is_empty() && selected.is_empty() && emoji.is_empty() {
-                        continue;
-                    }
-                    let stack = 2 + mono_span as usize;
-                    if scratch.stacks[stack].is_empty() {
-                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
-                        scratch.stacks[stack].extend(
-                            preferred_emoji
-                                .iter()
-                                .map(|name| {
-                                    FontFamilyName::Named(std::borrow::Cow::Owned(name.clone()))
-                                })
-                                .chain(
-                                    selected
-                                        .iter()
-                                        .filter(|name| !preferred_emoji.iter().any(|p| p == *name))
-                                        .map(|name| {
-                                            FontFamilyName::Named(std::borrow::Cow::Owned(
-                                                name.clone(),
-                                            ))
-                                        }),
-                                )
-                                .chain(
-                                    emoji
-                                        .iter()
-                                        .filter(|name| !preferred_emoji.iter().any(|p| p == **name))
-                                        .map(|&name| {
-                                            FontFamilyName::Named(std::borrow::Cow::Borrowed(name))
-                                        }),
-                                )
-                                .chain(base.iter().cloned()),
-                        );
-                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
-                    }
-                    scratch.routed.push((range.clone(), stack));
-                }
+                Route::Emoji => {}
                 Route::Keyboard => {
                     if keyboard_families.is_empty() {
                         continue;

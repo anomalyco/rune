@@ -33,6 +33,10 @@ const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
 
+/// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
+const ROUTE_EMOJI_SANS_STACK: usize = 2;
+const ROUTE_EMOJI_MONO_STACK: usize = ROUTE_EMOJI_SANS_STACK + 1;
+
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 pub(super) fn is_zero_width_format_control(c: char) -> bool {
@@ -162,6 +166,7 @@ fn predict_windows_weights_and_bold(
     resolved_families: &[(Range<usize>, super::shape_styles::FamilyStack)],
     resolved_scripts: &[(Range<usize>, super::shape_styles::FamilyStack)],
     routed: &[(Range<usize>, usize)],
+    extra_emoji_routed: &[(Range<usize>, usize)],
     pua_routed: &[(Range<usize>, usize)],
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
@@ -180,6 +185,7 @@ fn predict_windows_weights_and_bold(
         && resolved_families.is_empty()
         && resolved_scripts.is_empty()
         && routed.is_empty()
+        && extra_emoji_routed.is_empty()
         && pua_routed.is_empty();
     if simple {
         let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, sans, style.weight, style.italic);
@@ -188,7 +194,11 @@ fn predict_windows_weights_and_bold(
     } else {
         let len = text.len();
         let routed_map = SpanMap::new(
-            routed.iter().chain(pua_routed.iter()).map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
+            routed
+                .iter()
+                .chain(extra_emoji_routed.iter())
+                .chain(pua_routed.iter())
+                .map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
         );
         let script_map = SpanMap::new(resolved_scripts.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
         let family_map = SpanMap::new(resolved_families.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
@@ -210,7 +220,10 @@ fn predict_windows_weights_and_bold(
         }
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
+        for (r, _) in routed.iter().chain(extra_emoji_routed.iter()).chain(pua_routed.iter()) {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
         rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {

@@ -237,7 +237,11 @@ impl TextSystem {
         let mono_tail_len = mono_stack.as_ref().map_or(0, crate::layout::shape_styles::FamilyStack::tail_len);
         self.route_stacks(
             scratch, &mono_spans, sans, sans_stack.tail_len(), mono, mono_tail_len,
-            &preferred_emoji, &selected_emoji_mono, &selected_emoji_sans, &keyboard_families,
+            &keyboard_families,
+        );
+        let (extra_emoji_stacks, extra_emoji_routed) = self.route_emoji_stacks(
+            text, scratch, flat_styles, &mono_spans, sans, sans_stack.tail_len(), mono,
+            mono_tail_len, &preferred_emoji, &selected_emoji_sans, &selected_emoji_mono,
         );
         let (pua_ranges, pua_families) = if scan.is_ascii_or_ext_punct {
             (Vec::new(), Vec::new())
@@ -310,7 +314,8 @@ impl TextSystem {
             predict_windows_weights_and_bold(
                 fonts, sys_ids, text, spans, &weight_map,
                 &scratch.resolved_styles.families, &scratch.resolved_styles.scripts,
-                &scratch.routed, &pua_routed, style, sans, mono, &mut scratch.cuts, &mut pre_bold,
+                &scratch.routed, &extra_emoji_routed, &pua_routed, style, sans, mono,
+                &mut scratch.cuts, &mut pre_bold,
             )
         } else {
             Vec::new()
@@ -367,9 +372,11 @@ impl TextSystem {
             base_axes: &base_axes, features, ligated_features, unligated: unligated.as_ref(),
             predicted_family_feats: predicted_family_feats.as_deref(),
             mono_span_feats: mono_span_feats.as_ref(), default_vars: default_vars.as_slice(),
+            extra_emoji_stacks: &extra_emoji_stacks, extra_emoji_routed: &extra_emoji_routed,
             pua_stacks: &pua_stacks, pua_routed: &pua_routed, resized_ranges: &resized_ranges,
             widen: &widen, given_map: &given_map, span_ls: &span_ls, scratch, scale, max_width,
             align, indented, has_indented_blocks, fit, pretty, mono_style, has_mono_span, stripped,
+            selected_emoji_sans: &selected_emoji_sans, selected_emoji_mono: &selected_emoji_mono,
             explicit_trak, line_px, rel_ratio, base_spacing, engine_lang, scan, can_record_incr,
         };
         let mut bufs = rich::BuildBuffers {
@@ -383,6 +390,7 @@ impl TextSystem {
             &mut rich::BuildTargets {
                 target: layout, engine_scratch: &mut self.engine_scratch,
                 fonts: &self.font_state.fonts, aliases: &self.font_state.family_aliases,
+                preferred_emoji: self.font_state.preferred_emoji.as_deref(),
             },
             &mut bufs,
             recycled_shaped,
@@ -469,6 +477,249 @@ impl TextSystem {
             self.layouts.remember_owned_cap(&layout_rc, text.len(), recycled_cap);
         }
         layout_rc
+    }
+
+    /// Routes `Route::Emoji` clusters, splitting coalesced ranges at interior grapheme boundaries
+    /// of `mono_spans` and `resolved_styles.families`, and preserving each inline `SpanFamily`'s
+    /// selected colour fonts and fallback base stack ahead of the paragraph/platform fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn route_emoji_stacks(
+        &mut self,
+        text: &str,
+        scratch: &mut ShapeScratch,
+        flat_styles: &[crate::SpanStyle],
+        mono_spans: &SpanMap<()>,
+        sans: &[FontFamilyName<'static>],
+        sans_tail_len: usize,
+        mono: &[FontFamilyName<'static>],
+        mono_tail_len: usize,
+        preferred_emoji: &[String],
+        selected_emoji_sans: &[String],
+        selected_emoji_mono: &[String],
+    ) -> (Vec<rich::ExtraEmojiStack>, Vec<(Range<usize>, usize)>) {
+        if !scratch.routes.iter().any(|(_, r)| *r == Route::Emoji) {
+            return (Vec::new(), Vec::new());
+        }
+        let emoji_slot = self.font_state.fallback_emoji_families().first().copied();
+        let emoji = emoji_slot.as_slice();
+        let check_mono = !mono_spans.is_empty();
+        let check_spans = !scratch.resolved_styles.families.is_empty();
+        let text_len = text.len();
+        let mut extra_stacks: Vec<rich::ExtraEmojiStack> = Vec::new();
+        let mut extra_routed: Vec<(Range<usize>, usize)> = Vec::new();
+        let mut span_cache: Vec<Option<Option<usize>>> = Vec::new();
+        let mut cuts: Vec<usize> = Vec::new();
+
+        let font_state = &mut self.font_state;
+        let slot = (self.sans.as_str(), self.mono.as_str());
+        let routes = &scratch.routes;
+        let resolved_families = &scratch.resolved_styles.families;
+        let stacks = &mut scratch.stacks;
+        let stack_primary_lens = &mut scratch.stack_primary_lens;
+        let routed = &mut scratch.routed;
+
+        let mut push_sub = |sub: Range<usize>| {
+            if check_spans
+                && let Some((span_idx, (span_range, span_stack))) = resolved_families
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, (r, _))| r.start <= sub.start && sub.start < r.end)
+            {
+                if span_cache.is_empty() {
+                    span_cache.resize(resolved_families.len(), None);
+                }
+                let cached = match span_cache[span_idx] {
+                    Some(hit) => hit,
+                    None => {
+                        let span_fam = flat_styles
+                            .iter()
+                            .rev()
+                            .find(|s| {
+                                let rs = (s.start() as usize).min(text_len);
+                                let re = (s.end() as usize).min(text_len);
+                                s.span_family().is_some()
+                                    && rs < re
+                                    && text.is_char_boundary(rs)
+                                    && text.is_char_boundary(re)
+                                    && (rs..re) == *span_range
+                            })
+                            .and_then(crate::SpanStyle::span_family);
+                        let span_selected = match span_fam {
+                            Some(fam) => font_state.selected_color_family_names_for_span(slot, fam),
+                            None => Vec::new(),
+                        };
+                        let built = if preferred_emoji.is_empty()
+                            && span_selected.is_empty()
+                            && emoji.is_empty()
+                        {
+                            None
+                        } else {
+                            let mut families = Vec::with_capacity(
+                                preferred_emoji.len()
+                                    + span_selected.len()
+                                    + emoji.len()
+                                    + span_stack.len(),
+                            );
+                            let primary_len = append_emoji_stack(
+                                &mut families,
+                                preferred_emoji,
+                                &span_selected,
+                                emoji,
+                                span_stack.as_slice(),
+                                span_stack.tail_len(),
+                            );
+                            let idx = extra_stacks.len();
+                            extra_stacks.push(rich::ExtraEmojiStack {
+                                families,
+                                primary_len,
+                                span_idx,
+                                is_mono: span_fam.is_some_and(crate::SpanFamily::is_mono),
+                                selected_color: span_selected,
+                            });
+                            Some(idx)
+                        };
+                        span_cache[span_idx] = Some(built);
+                        built
+                    }
+                };
+                if let Some(extra_idx) = cached {
+                    extra_routed.push((sub, extra_idx));
+                }
+                return;
+            }
+            let mono_span = check_mono && mono_spans.get(sub.start).is_some();
+            let selected = if mono_span { selected_emoji_mono } else { selected_emoji_sans };
+            if preferred_emoji.is_empty() && selected.is_empty() && emoji.is_empty() {
+                return;
+            }
+            let stack = ROUTE_EMOJI_SANS_STACK + mono_span as usize;
+            if stacks[stack].is_empty() {
+                let (base, base_tail) =
+                    if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
+                stack_primary_lens[stack] = append_emoji_stack(
+                    &mut stacks[stack],
+                    preferred_emoji,
+                    selected,
+                    emoji,
+                    base,
+                    base_tail,
+                );
+            }
+            routed.push((sub, stack));
+        };
+
+        for (range, route) in routes {
+            if *route != Route::Emoji {
+                continue;
+            }
+            if !check_mono && !check_spans {
+                push_sub(range.clone());
+                continue;
+            }
+            collect_emoji_route_cuts(text, range, mono_spans, resolved_families, &mut cuts);
+            if cuts.is_empty() {
+                push_sub(range.clone());
+                continue;
+            }
+            let mut prev = range.start;
+            for &cut in &cuts {
+                push_sub(prev..cut);
+                prev = cut;
+            }
+            push_sub(prev..range.end);
+        }
+        (extra_stacks, extra_routed)
+    }
+}
+
+fn append_emoji_stack(
+    out: &mut Vec<FontFamilyName<'static>>,
+    preferred_emoji: &[String],
+    selected: &[String],
+    emoji: &[&'static str],
+    base: &[FontFamilyName<'static>],
+    base_tail: usize,
+) -> usize {
+    out.extend(
+        preferred_emoji
+            .iter()
+            .map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone())))
+            .chain(
+                selected
+                    .iter()
+                    .filter(|name| !preferred_emoji.iter().any(|p| p == *name))
+                    .map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone()))),
+            )
+            .chain(
+                emoji
+                    .iter()
+                    .filter(|name| {
+                        !preferred_emoji.iter().any(|p| p == **name)
+                            && !selected.iter().any(|s| s == **name)
+                    })
+                    .map(|&name| FontFamilyName::Named(std::borrow::Cow::Borrowed(name))),
+            )
+            .chain(base.iter().cloned()),
+    );
+    out.len().saturating_sub(base_tail)
+}
+
+/// Collects strictly interior UTF-8 grapheme-start offsets of `range` where `mono_spans` or
+/// `resolved_families` transitions, sorted and deduplicated in `cuts`.
+fn collect_emoji_route_cuts(
+    text: &str,
+    range: &Range<usize>,
+    mono_spans: &SpanMap<()>,
+    resolved_families: &[(Range<usize>, crate::layout::shape_styles::FamilyStack)],
+    cuts: &mut Vec<usize>,
+) {
+    cuts.clear();
+    for (r, _) in resolved_families {
+        if r.start < range.end && range.start < r.end {
+            if r.start > range.start {
+                cuts.push(r.start);
+            }
+            if r.end < range.end {
+                cuts.push(r.end);
+            }
+        }
+    }
+    if !mono_spans.is_empty() {
+        mono_spans.for_each_in(range.clone(), |sub, _| {
+            if sub.start > range.start {
+                cuts.push(sub.start);
+            }
+            if sub.end < range.end {
+                cuts.push(sub.end);
+            }
+        });
+    }
+    if cuts.is_empty() {
+        return;
+    }
+    rune_core::sort::sort_usize(cuts);
+    cuts.dedup();
+    if let Some(slice) = text.get(range.clone()) {
+        let mut graphemes = rune_text_types::segmenter::grapheme_indices(slice)
+            .map(|(off, _)| range.start + off)
+            .peekable();
+        let mut write = 0usize;
+        for read in 0..cuts.len() {
+            let c = cuts[read];
+            while graphemes.peek().is_some_and(|&g| g < c) {
+                graphemes.next();
+            }
+            let Some(&aligned) = graphemes.peek() else {
+                break;
+            };
+            if aligned < range.end && (write == 0 || cuts[write - 1] != aligned) {
+                cuts[write] = aligned;
+                write += 1;
+            }
+        }
+        cuts.truncate(write);
+    } else {
+        cuts.clear();
     }
 }
 

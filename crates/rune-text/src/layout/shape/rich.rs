@@ -120,6 +120,15 @@ pub(super) struct BuildPass<'a> {
     pub(super) mono_quant: &'a MonoQuant,
 }
 
+/// Per-span `Route::Emoji` stack overriding an inline `SpanStyle::family` slice.
+pub(super) struct ExtraEmojiStack {
+    pub(super) families: Vec<FontFamilyName<'static>>,
+    pub(super) primary_len: usize,
+    pub(super) span_idx: usize,
+    pub(super) is_mono: bool,
+    pub(super) selected_color: Vec<String>,
+}
+
 pub(super) struct BuildCtx<'a, 'b> {
     pub(super) spec: &'a TextInput<'b>,
     pub(super) text: &'a str,
@@ -135,6 +144,8 @@ pub(super) struct BuildCtx<'a, 'b> {
     pub(super) predicted_family_feats: Option<&'a [([u8; 4], u16)]>,
     pub(super) mono_span_feats: &'a [Feature],
     pub(super) default_vars: &'a [Variation],
+    pub(super) extra_emoji_stacks: &'a [ExtraEmojiStack],
+    pub(super) extra_emoji_routed: &'a [(Range<usize>, usize)],
     pub(super) pua_stacks: &'a [Vec<FontFamilyName<'a>>],
     pub(super) pua_routed: &'a [(Range<usize>, usize)],
     pub(super) resized_ranges: &'a [Range<usize>],
@@ -152,6 +163,8 @@ pub(super) struct BuildCtx<'a, 'b> {
     pub(super) mono_style: bool,
     pub(super) has_mono_span: bool,
     pub(super) stripped: bool,
+    pub(super) selected_emoji_sans: &'a [String],
+    pub(super) selected_emoji_mono: &'a [String],
     pub(super) explicit_trak: Option<bool>,
     pub(super) line_px: f32,
     pub(super) rel_ratio: f32,
@@ -166,6 +179,7 @@ pub(super) struct BuildTargets<'a> {
     pub(super) engine_scratch: &'a mut EngineScratch,
     pub(super) fonts: &'a Collection,
     pub(super) aliases: &'a FamilyAliases,
+    pub(super) preferred_emoji: Option<&'a str>,
 }
 
 pub(super) struct BuildBuffers<'a> {
@@ -265,9 +279,31 @@ pub(super) fn run_build_pass(
         **final_certified_ascii = None;
         sys.engine_scratch.shaper.clear_last_certified_ascii_table();
         let recycled = recycled_shaped.or_else(|| sys.target.take_shaped_if_unique());
-        let shaped = crate::fonts::web_fallback::with_platform_family_scope(
+        use crate::fonts::web_fallback::EmojiScopeStack;
+        let emoji_routed = ctx
+            .scratch
+            .routed
+            .iter()
+            .filter_map(|(r, stack)| match *stack {
+                ROUTE_EMOJI_SANS_STACK => Some((r.clone(), EmojiScopeStack::Base)),
+                ROUTE_EMOJI_MONO_STACK => Some((r.clone(), EmojiScopeStack::Mono)),
+                _ => None,
+            })
+            .chain(ctx.extra_emoji_routed.iter().map(|(r, stack)| {
+                let extra = &ctx.extra_emoji_stacks[*stack];
+                (
+                    r.clone(),
+                    EmojiScopeStack::Span {
+                        span_idx: extra.span_idx,
+                        is_mono: extra.is_mono,
+                        selected: &extra.selected_color,
+                    },
+                )
+            }));
+        let shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
             ctx.text, ctx.sans, ctx.mono, ctx.mono_style, ctx.spec.spans,
-            &ctx.scratch.resolved_styles.families,
+            &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
+            ctx.selected_emoji_sans, ctx.selected_emoji_mono,
             || {
                 sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
                     ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
@@ -340,6 +376,13 @@ fn populate_span_arena(
         ));
         arena.push(range.clone(), Prop::Families(fi));
     }
+    for (range, stack) in ctx.extra_emoji_routed {
+        let extra = &ctx.extra_emoji_stacks[*stack];
+        let fi = arena.intern_families(resolve_family_stack_split(
+            fonts, aliases, &extra.families, extra.primary_len,
+        ));
+        arena.push(range.clone(), Prop::Families(fi));
+    }
     for (range, stack) in ctx.pua_routed {
         let fi = arena.intern_families(resolve_family_stack(fonts, aliases, &ctx.pua_stacks[*stack]));
         arena.push(range.clone(), Prop::Families(fi));
@@ -387,6 +430,7 @@ fn build_correction_pass(
     let mut targets = BuildTargets {
         target, engine_scratch: &mut sys.engine_scratch,
         fonts: &sys.font_state.fonts, aliases: &sys.font_state.family_aliases,
+        preferred_emoji: sys.font_state.preferred_emoji.as_deref(),
     };
     run_build_pass(ctx, &mut targets, bufs, None, pass);
 }

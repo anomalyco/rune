@@ -26,7 +26,7 @@ use super::web_fallback::{
 #[cfg(test)]
 use super::width_cache::{CachedWidths, SCRATCH_CAP, UnitMode, UnitPlan, WidthSource};
 use super::width_cache::{
-    PlatformGlyph, PlatformText, ShapeScratch, ShapeStore, Unit, WidthCache, shape_with,
+    PlatformGlyph, PlatformText, ShapeScratch, ShapeStore, Unit, WidthCache, shape_with_families,
 };
 pub(super) use super::width_cache::{UnitKey, Units};
 
@@ -172,26 +172,32 @@ impl ShapeStore for ThreadLocalStore {
 }
 
 /// Parley's shaper for the face: delegates FFI-free planning, caching, and glyph emission to
-/// [`shape_with`], keeping `WIDTH_CACHE` and `UNITS` unborrowed during the single batched
+/// [`shape_with_families`], keeping `WIDTH_CACHE`, `UNITS`, and `FAMILY_SCOPE` unborrowed during each batched
 /// `measureRun` JS call.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let lang = run.language.unwrap_or("");
-    let family = FAMILY_SCOPE.with_borrow(|scope| {
-        scope
-            .as_ref()
-            .map_or(DEFAULT_WEB_SANS, |s| s.resolve(run.text))
-            .to_owned()
-    });
+    let (family, chunks): (String, Option<Vec<(std::ops::Range<usize>, String)>>) =
+        FAMILY_SCOPE.with_borrow(|scope| match scope.as_ref() {
+            Some(s) => match s.split_grapheme_families(run.text, run.graphemes) {
+                Some(split) => (
+                    String::new(),
+                    Some(split.into_iter().map(|(r, f)| (r, f.to_owned())).collect()),
+                ),
+                None => (s.resolve(run.text).to_owned(), None),
+            },
+            None => (DEFAULT_WEB_SANS.to_owned(), None),
+        });
     let current_gen = generation();
     let mut scratch_guard = ShapeScratchGuard::take();
     let scratch = scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
-    shape_with(
+    shape_with_families(
         run,
         &family,
+        chunks.as_deref(),
         current_gen,
         scratch,
         &mut ThreadLocalStore,
-        |font, spans, ends| measure_run(font, run.text, run.rtl, lang, spans, ends),
+        |font, text, spans, ends| measure_run(font, text, run.rtl, lang, spans, ends),
         out,
     );
 }
