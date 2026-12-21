@@ -25,25 +25,9 @@ pub use self::unfocused::{
         && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
-/// Whether active or just-retired non-identity spatial nodes require a whole-frame redraw.
-#[inline]
-#[doc(hidden)] pub fn spatial_forces_whole_frame(
-    had_non_identity: bool,
-    cur_non_identity: bool,
-    renderer_non_identity: bool,
-    spatial_hints_usable: bool,
-) -> bool {
-    (had_non_identity || cur_non_identity || renderer_non_identity) && !spatial_hints_usable
-}
-
-/// Returns the spatial table to install on the flat `prepare_ui` fallback (`&[]` when all
-/// active spatial nodes are `IDENTITY`, clearing any prior non-identity slots).
-#[inline]
-#[doc(hidden)] pub fn flat_fallback_spatial_nodes(
-    rt: &crate::runtime::RuntimeCore,
-) -> &[rune_paint::SpatialNode] {
-    if rt.has_non_identity_spatial_nodes() { rt.spatial_nodes() } else { &[] }
-}
+#[doc(hidden)] pub use crate::frame::host_step::{
+    flat_fallback_spatial_nodes, spatial_forces_whole_frame,
+};
 
 #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
 struct PendingSpatialArm {

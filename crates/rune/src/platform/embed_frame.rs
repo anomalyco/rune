@@ -33,3 +33,7 @@ mod timeout_tests;
 #[cfg(all(test, any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
 #[path = "embed_frame_prestep_tests.rs"]
 mod prestep_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "embed_frame_spatial_tests.rs"]
+mod spatial_tests;

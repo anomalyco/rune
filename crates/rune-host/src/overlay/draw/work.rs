@@ -5,8 +5,31 @@ use super::*;
 use crate::window::DriverBridge;
 use crate::frame::host_step::{
     FrameHost, PostStepCheck, ReacquireReason, RenderPrep, StepInfo, create_frame_encoder, draw_ui,
-    prepare_gpu_resources,
+    flat_fallback_spatial_nodes, prepare_gpu_resources, spatial_forces_whole_frame,
 };
+
+/// Whether an overlay frame must skip loop partial-damage arming and incremental present damage.
+#[inline]
+#[doc(hidden)] pub fn overlay_requires_whole_frame(
+    has_alpha: bool,
+    images_changed: bool,
+    has_compositor: bool,
+    gpu_forces_whole: bool,
+    had_non_identity_spatial: bool,
+    cur_non_identity_spatial: bool,
+    renderer_non_identity_spatial: bool,
+) -> bool {
+    has_alpha
+        || images_changed
+        || has_compositor
+        || gpu_forces_whole
+        || spatial_forces_whole_frame(
+            had_non_identity_spatial,
+            cur_non_identity_spatial,
+            renderer_non_identity_spatial,
+            false,
+        )
+}
 
 #[inline]
 #[doc(hidden)] pub fn post_step_check(overlay: &mut OverlayFrame<'_>, _info: &mut StepInfo) -> PostStepCheck {
@@ -214,9 +237,11 @@ use crate::frame::host_step::{
     let size = (live.config.width, live.config.height);
     let images_changed = overlay.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
     renderer.core.set_collect_sampled_surfaces(!overlay.prewarm && overlay.core.frame_reports.wanted());
+    let had_non_identity_spatial = renderer.has_non_identity_spatial_nodes();
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
+        renderer.set_spatial_nodes(flat_fallback_spatial_nodes(rt));
         let proof = rt.upload_prefix_proof(overlay.looped.is_some());
         rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
         renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.as_deref(), proof, &rt.instances);
@@ -230,7 +255,15 @@ use crate::frame::host_step::{
         let rt = overlay.app.rt();
         let clear = [0.0; 4];
         let copy_dst = crate::render::damage_restore_via_copy(live.config.usage, gpu.backend());
-        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor() || gpu.forces_whole_frames();
+        let whole = overlay_requires_whole_frame(
+            live.alpha.is_some(),
+            images_changed,
+            overlay.app.has_compositor(),
+            gpu.forces_whole_frames(),
+            had_non_identity_spatial,
+            rt.has_non_identity_spatial_nodes(),
+            renderer.has_non_identity_spatial_nodes(),
+        );
         let swap = crate::window::surface_generation(&live.surface);
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

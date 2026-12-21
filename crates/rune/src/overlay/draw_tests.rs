@@ -764,3 +764,37 @@ fn surface_input_focus_blur_keeps_hover_until_leave() {
     assert!(overlay.rt.pointer().is_none());
     assert_eq!(overlay.rt.state.hover, [true, false]);
 }
+
+#[test]
+fn overlay_whole_frame_guards_non_identity_spatial_nodes_and_resets_present_damage() {
+    use crate::window::damage::{GlyphAtlas, PresentDamage, PresentInput};
+
+    assert!(!super::overlay_requires_whole_frame(false, false, false, false, false, false, false));
+    assert!(super::overlay_requires_whole_frame(false, false, false, false, true, false, false));
+    assert!(super::overlay_requires_whole_frame(false, false, false, false, false, true, false));
+    assert!(super::overlay_requires_whole_frame(false, false, false, false, false, false, true));
+
+    let mut planner = PresentDamage::default();
+    let input = |whole: bool| PresentInput {
+        size: (120, 80),
+        swap: 1,
+        fade_stops: [0.0, 0.0],
+        atlas: GlyphAtlas::default(),
+        instances_only: !whole,
+    };
+    let clean = super::overlay_requires_whole_frame(false, false, false, false, false, false, false);
+    assert_eq!(planner.plan_and_commit_with(&[], input(clean), false), None);
+    #[cfg(feature = "partial-damage")]
+    assert_eq!(planner.plan_and_commit_with(&[], input(clean), false), Some(vec![[0, 0, 1, 1]]));
+
+    // Active and just-retired non-identity spatial nodes force whole present and reset baseline.
+    let active = super::overlay_requires_whole_frame(false, false, false, false, false, true, true);
+    let retired = super::overlay_requires_whole_frame(false, false, false, false, true, false, false);
+    assert_eq!(planner.plan_and_commit_with(&[], input(active), false), None);
+    assert_eq!(planner.plan_and_commit_with(&[], input(retired), false), None);
+
+    // Next clean frame re-seeds whole (baseline was reset) before narrowing to 1x1 again.
+    assert_eq!(planner.plan_and_commit_with(&[], input(clean), false), None);
+    #[cfg(feature = "partial-damage")]
+    assert_eq!(planner.plan_and_commit_with(&[], input(clean), false), Some(vec![[0, 0, 1, 1]]));
+}
