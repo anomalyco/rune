@@ -1,5 +1,7 @@
 //! Prepare the layer plan, commit its target moves, and paint the planned layers.
 
+mod cold;
+
 use super::drop_shadow::gpu::LayersDropShadowGpuLayerFxExt as _;
 use super::fx_ext::{
     LayersBindingsRebindFxExt as _, LayersBlurAtlasGpuFxExt as _, LayersBlurAtlasPlanFxExt as _,
@@ -7,7 +9,6 @@ use super::fx_ext::{
     LayersDropShadowGpuFxExt as _, LayersMaskFxExt as _,
     LayersMotionBlurGpuFxExt as _, LayersScanFxExt as _, LayersScanKeepFxExt as _,
     LayersScanReuseFxExt as _, LayersScrollFadeBlurGpuFxExt as _, LayersTilesGpuFxExt as _,
-    LayersTilesOverBudgetFxExt as _,
 };
 use super::*;
 
@@ -208,7 +209,7 @@ impl LayersPrepareFxExt for crate::Renderer {
         } else {
             self.layers.fx.layers_mut().unwrap().inline_cutouts.clear();
         }
-        let (isolate, shader_waiting_isolation) = self.check_layer_features(device);
+        let (isolate, shader_waiting_isolation) = cold::check_layer_features(self, device);
         if !self.layers.fx.layers_ref().unwrap().inline_cutouts.is_empty() {
             super::hooks::ensure_inline_cutout_pipelines(self, device);
         }
@@ -239,26 +240,11 @@ impl LayersPrepareFxExt for crate::Renderer {
         };
         let max_dim = self.max_texture_dim.min(MAX_CACHE_DIM);
         if plan_empty && self.layers.blur_cohort.is_empty() {
-            // No layers to plan: what closed at the last frame's end is all this frame keeps or
-            // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
-            let fx = self.layers.fx.layers_mut().unwrap();
-            fx.scroll_fade_blur.release_targets();
-            fx.drop_shadow.release_targets();
-            fx.blur_atlas.release_targets();
-            fx.release_blur_pool();
-            fx.trim_retained(0, cache_budget);
+            cold::release_empty_plan_targets(self, cache_budget);
         } else {
-            let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
-            let reserved_targets = self.plan_over_budget_tiled_layers(&mut tiled_plan, isolate, max_dim, bpp);
+            let (tiled_plan, reserved_targets) = cold::plan_tiled_and_over_budget(self, isolate, max_dim, bpp, spare_cap, max_targets);
             let mono_budget = self.layers.cache_budget.saturating_sub(tiled_plan.reserved_bytes);
             let mono_targets = MAX_RETAINED_TARGETS.saturating_sub(reserved_targets);
-            {
-                let fx = self.layers.fx.layers_mut().unwrap();
-                fx.drop_monolithic_for_tiled(&tiled_plan.accepted, spare_cap, max_targets);
-                for cand in &tiled_plan.accepted {
-                    fx.plan[cand.layer_index].planned = Planned::Hidden;
-                }
-            }
             let blur_atlas_plan = self.plan_blur_atlas(isolate);
             let (atlas_primary, atlas_work) = blur_atlas_plan.scratch_needs();
             let has_own_target_blur = {
@@ -297,56 +283,12 @@ impl LayersPrepareFxExt for crate::Renderer {
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
-            // Allocate/update per-layer `Globals` buffers for `ScrollFade::stops` overrides
-            // before `prepare_scroll_fade_blurs` so strip child composites bind them on Frame 0.
-            let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
-            #[cfg(any(test, feature = "test-hooks"))]
-            let plain_enabled = !self.uploads.disable_plain_image_view
-                && crate::pipelines::descriptors::supports_plain_image_view(device);
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
-            let fx = self.layers.fx.layers_mut().unwrap();
-            for index in 0..fx.plan.len() {
-                let Some(stops) = fx.plan[index].fade_stops else { continue };
-                let Some(t) = fx.targets[index].as_mut() else { continue };
-                let globals = Globals {
-                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                    pad: [plain_enabled as u8 as f32, 0.0],
-                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
-                };
-                let words: [u32; 8] = bytemuck::cast(globals);
-                match &mut t.composite_globals {
-                    Some((buf, cached)) => {
-                        if *cached != words {
-                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
-                            *cached = words;
-                        }
-                    }
-                    None => {
-                        let buf = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-                            label: Some("layer fade globals"),
-                            size: std::mem::size_of::<Globals>() as u64,
-                            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }));
-                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
-                        t.composite_globals = Some((buf, words));
-                        t.composite_globals_state = CompositeGlobalsState::Stale;
-                    }
-                }
+            if self.layers.fx.layers_ref().is_some_and(|fx| fx.plan.iter().any(|l| l.fade_stops.is_some())) {
+                cold::sync_fade_stop_globals(self, device, &staging);
             }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
-            self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
-            {
-                let fx = self.layers.fx.layers_mut().unwrap();
-                fx.drop_tiled_for_monolithic(spare_cap, max_targets);
-                fx.trim_combined_retained(self.layers.cache_budget);
-                if self.layers.spare_policy != SparePolicy::STANDARD {
-                    fx.trim_spare(spare_cap, max_targets);
-                    let _ = fx.compact_spare_slots();
-                }
-            }
+            cold::finish_tiled_and_trim(self, device, &staging, instances, tiled_plan, spare_cap, max_targets);
             self.rebind_stale_slab_targets(device);
             let ctx = self.descriptor_ctx(&staging);
             self.layers.fx.layers_mut().unwrap().slabs.flush_cached(&staging, ctx, &mut self.layers.descriptor_commit);
@@ -372,49 +314,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             }
             (fx.slabs.generation(), fx.plan.len())
         };
-        // Rebind child composites to their nearest materialized parent (opaque scopes flatten),
-        // and switch between frame-wide and per-layer `Globals` buffers for `ScrollFade::stops`.
-        for index in 0..plan_len {
-            let Some((l_stops, parent)) = self.layers.fx.layers_ref().and_then(|fx| {
-                fx.targets[index].as_ref()?;
-                let l = &fx.plan[index];
-                Some((l.fade_stops, l.parent))
-            }) else {
-                continue;
-            };
-            let parent_key = self.layer_parent_key(parent);
-            let want_state = if l_stops.is_some() {
-                CompositeGlobalsState::Custom
-            } else {
-                CompositeGlobalsState::Main
-            };
-            let fx = self.layers.fx.layers_mut().unwrap();
-            let t = fx.targets[index].as_ref().unwrap();
-            if t.composite_parent == parent_key
-                && (parent_key.is_none() || t.composite_slab_gen == slab_gen)
-                && t.composite_globals_state == want_state
-            {
-                continue;
-            }
-            let parent_proj = parent_key
-                .and_then(|(_, slot)| fx.slabs.projection_binding(slot))
-                .or_else(|| l_stops.map(|_| (&*self.globals, self.globals.size() - slab::PROJ_BYTES)));
-            let globals_buf = if l_stops.is_some() {
-                t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
-            } else {
-                &self.globals
-            };
-            let (composite, composite_mip0) = super::filter::composite_bind_groups(device, &self.bind_layout, globals_buf, &self.spatial_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj);
-            let t = fx.targets[index].as_mut().unwrap();
-            t.composite = composite;
-            t.composite_mip0 = composite_mip0;
-            t.composite_parent = parent_key;
-            t.composite_slab_gen = slab_gen;
-            t.composite_globals_state = want_state;
-            if l_stops.is_none() {
-                t.composite_globals = None;
-            }
-        }
+        if plan_len > 0 { cold::rebind_layer_composites(self, device, slab_gen, plan_len); }
         if !self.layers.fx.layers_ref().unwrap().tiled.active.is_empty() {
             self.rebind_tiled_composites(device);
         }
@@ -481,95 +381,12 @@ impl LayersPrepareFxExt for crate::Renderer {
         self.sync_layers_and_staging_gauges();
     }
 
-    fn prepare_layer_shader_impl(
-        &mut self,
-        device: &rune_gpu::Device,
-        staging: &rune_staging::Staging,
-        index: usize,
-        shader_idx: usize,
-        rect: [f32; 4],
-    ) {
-        let fx = self.layers.fx.layers_mut().expect("active layers FX state");
-        let t = fx.targets[index].as_mut().expect("a rendering layer has its target");
-        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
-        if t.shader.is_none() {
-            let tex_size = t.texture.size();
-            t.shader = Some(cache.scratch(device, tex_size));
-            fx.allocations += 1;
-            crate::build_obs::emit_layer_target_allocated(
-                [tex_size.width, tex_size.height],
-                t.texture.format(),
-                false,
-            );
-        }
-        let draw = &self.layers.pending_shaders[shader_idx];
-        t.shader.as_mut().unwrap().prepare(
-            device,
-            cache,
-            staging,
-            draw,
-            shader_idx,
-            draw.spec.content_hash(),
-            rect,
-            self.srgb_blend,
-            &self.images,
-            &self.layers.page_bindings,
-        );
+    fn prepare_layer_shader_impl(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, index: usize, shader_idx: usize, rect: [f32; 4]) {
+        cold::prepare_layer_shader(self, device, staging, index, shader_idx, rect);
     }
 
     fn check_layer_shaders_impl(&mut self, device: &rune_gpu::Device) {
-        let has_shaders = self
-            .layers
-            .fx
-            .layers_ref()
-            .is_some_and(|fx| fx.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some()));
-        if has_shaders {
-            #[cfg(target_arch = "wasm32")]
-            let wake = self.uber_check_wake.clone();
-            let layer_fmt = self.layer_format();
-            #[cfg(not(target_arch = "wasm32"))]
-            let sync_compile = self.layers.sync_element_shaders;
-            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device, layer_fmt));
-            let fx = self.layers.fx.layers_mut().unwrap();
-            for i in 0..fx.plan.len() {
-                if fx.plan[i].planned == Planned::Hidden { continue; }
-                if fx.plan[i].parent.is_some_and(|p| fx.plan[p].planned == Planned::Hidden) {
-                    fx.plan[i].planned = Planned::Hidden;
-                    fx.plan[i].shader = None;
-                    continue;
-                }
-                let Some(idx) = fx.plan[i].shader else { continue };
-                let draw = &self.layers.pending_shaders[idx];
-                let spec = &draw.spec;
-                let pending = draw.pending;
-                #[cfg(target_arch = "wasm32")]
-                let status = cache.prepare_pipeline_status(device, spec, &wake);
-                #[cfg(not(target_arch = "wasm32"))]
-                let status = match (&self.frame_wake, sync_compile) {
-                    (Some(wake), false) => {
-                        cache.prepare_pipeline_async(device, spec, &mut self.element_shader_worker, wake)
-                    }
-                    _ => cache.prepare_pipeline_sync_with_worker(device, spec, &mut self.element_shader_worker),
-                };
-                match status {
-                    element_shader::PipelineStatus::Ready(_) => {}
-                    element_shader::PipelineStatus::Pending => {
-                        fx.plan[i].shader = None;
-                        if pending == element_shader::ShaderPending::Hidden {
-                            fx.plan[i].planned = Planned::Hidden;
-                        }
-                    }
-                    element_shader::PipelineStatus::Broken => {
-                        fx.plan[i].shader = None;
-                    }
-                }
-            }
-        } else if let Some(cache) = &mut self.layers.element_shaders {
-            #[cfg(target_arch = "wasm32")]
-            let _ = cache.poll_checks();
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = cache.poll_worker(&mut self.element_shader_worker);
-        }
+        cold::check_layer_shaders(self, device);
     }
 
     /// Pre-checks the lazy layer pipelines (`Isolation`, `PlusLighter`, `LayerBlur`) that
@@ -828,77 +645,10 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             self.layers.fx.layers_mut().unwrap().watch_peak();
         }
     }
-
-    /// Builds and checks the pipelines this frame's layers need (`breaker`), and plans the frame
-    /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
-    /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
-    fn check_layer_features(&mut self, device: &rune_gpu::Device) -> (bool, bool) {
-        // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
-        // while pending shaders either fall back unshaded (default) or hide the layer until ready.
-        if let Some(sh) = element_shader::hooks::get() {
-            (sh.check_layer_shaders)(self, device);
-        } else if let Some(fx) = self.layers.fx.layers_mut() {
-            debug_assert!(
-                !fx.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some()),
-                "ElementShader layer prepared without ELEMENT_SHADER_RENDER_HOOK registered"
-            );
-            for l in &mut fx.plan {
-                l.shader = None;
-            }
-        }
-        // A layer a cache covers counts: the cache can still miss and draw it this frame.
-        let fx_plan = self.layers.fx.layers_ref().map_or(&[][..], |fx| fx.plan.as_slice());
-        let shown = || fx_plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);
-        let has_cohort = !self.layers.blur_cohort.is_empty();
-        let isolation = shown().any(|(index, _)| self.isolates(index)) || has_cohort;
-        let plus_lighter = shown().any(|(_, l)| l.blend == Blend::PlusLighter);
-        let blur_wanted = shown().any(|(_, l)| l.blur > 0.0) || has_cohort;
-        let blur = blur_wanted && super::hooks::shader_effects().is_some();
-        debug_assert!(!blur_wanted || blur, "blur layer prepared without LAYER_SHADER_EFFECTS_HOOK registered");
-        if !isolation && !plus_lighter && !blur && !self.breakers.checking() { return (false, false); }
-        self.check_features_inner(device, |feature| match feature {
-            breaker::Feature::Isolation => isolation,
-            breaker::Feature::PlusLighter => plus_lighter,
-            breaker::Feature::LayerBlur => blur,
-        });
-        let working = |feature| self.breakers.health(feature).working();
-        let (isolate, add, blur) = (working(breaker::Feature::Isolation), working(breaker::Feature::PlusLighter), working(breaker::Feature::LayerBlur));
-        let isolation_checking = matches!(self.breakers.health(breaker::Feature::Isolation), breaker::Health::Checking { .. });
-        let mut shader_waiting_isolation = false;
-        if let Some(fx) = self.layers.fx.layers_mut() {
-        for i in 0..fx.plan.len() {
-            if !add { fx.plan[i].blend = Blend::SourceOver; }
-            if !blur { fx.plan[i].blur = 0.0; }
-            if !isolate {
-                if fx.plan[i].planned != Planned::Hidden {
-                    let parent_hidden = fx.plan[i].parent.is_some_and(|p| fx.plan[p].planned == Planned::Hidden);
-                    let ready_shader = if isolation_checking { fx.plan[i].shader } else { None };
-                    if ready_shader.is_some() {
-                        shader_waiting_isolation = true;
-                    }
-                    let hide_pending = ready_shader.is_some_and(|idx| {
-                        self.layers.pending_shaders[idx].pending == element_shader::ShaderPending::Hidden
-                    });
-                    if parent_hidden || hide_pending {
-                        fx.plan[i].planned = Planned::Hidden;
-                    }
-                }
-                let l = &mut fx.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
-            }
-        }
-        }
-        if isolate {
-            self.ensure_blend_mode_pipelines(device);
-            super::hooks::ensure_shader_layer_pipelines(self, device, add && plus_lighter);
-        }
-        (isolate, shader_waiting_isolation)
-    }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersPreparePrivFxExt {
     fn commit(&mut self, p0: &rune_gpu::Device);
     fn paint_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: Option<[u32; 2]>, p3: Option<[u32; 2]>);
-    fn check_layer_features(&mut self, p0: &rune_gpu::Device) -> (bool, bool);
 }
