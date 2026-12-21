@@ -86,30 +86,33 @@ fn pending_trim_tracks_serial_mode_upgrades_and_cancel() {
 
     let pool = CommandPool::new(0, Arc::new(AtomicBool::new(false)));
     assert!(!pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(0, 0), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(0, 0, 0), TRIM_PENDING_NONE);
 
-    // Stale poll snapshot `N` or outstanding submission `N + 1` must not consume `(REST, N + 1)`.
+    // Stale poll snapshot `N`, outstanding `N + 1`, or publication lag (`published < target`)
+    // must not consume `(REST, N + 1)`.
     pool.arm_pending_trim(TRIM_PENDING_REST, 6);
     assert!(pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(5, 5), TRIM_PENDING_NONE);
-    assert_eq!(pool.take_pending_trim(6, 7), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(5, 5, 5), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(6, 7, 7), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(6, 6, 5), TRIM_PENDING_NONE);
     assert!(pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(6, 6), TRIM_PENDING_REST);
+    assert_eq!(pool.take_pending_trim(6, 6, 6), TRIM_PENDING_REST);
     assert!(!pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(6, 6), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(6, 6, 6), TRIM_PENDING_NONE);
 
     // Mode and target serial merge monotonically (`REST` never downgrades to `SOFT`).
     pool.arm_pending_trim(TRIM_PENDING_SOFT, 10);
     pool.arm_pending_trim(TRIM_PENDING_REST, 9);
-    assert_eq!(pool.take_pending_trim(9, 9), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(9, 9, 9), TRIM_PENDING_NONE);
     pool.arm_pending_trim(TRIM_PENDING_SOFT, 11);
-    assert_eq!(pool.take_pending_trim(10, 10), TRIM_PENDING_NONE);
-    assert_eq!(pool.take_pending_trim(11, 11), TRIM_PENDING_REST);
+    assert_eq!(pool.take_pending_trim(10, 10, 10), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(11, 11, 10), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(11, 11, 11), TRIM_PENDING_REST);
 
     // Target serial 0 remains distinguishable from unarmed `0`.
     pool.arm_pending_trim(TRIM_PENDING_SOFT, 0);
     assert!(pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(0, 0), TRIM_PENDING_SOFT);
+    assert_eq!(pool.take_pending_trim(0, 0, 0), TRIM_PENDING_SOFT);
 
     // Cancel clears strictly older target serials while preserving trims armed at `>= serial`.
     pool.arm_pending_trim(TRIM_PENDING_REST, 4);
@@ -117,7 +120,7 @@ fn pending_trim_tracks_serial_mode_upgrades_and_cancel() {
     assert!(pool.has_pending_trim());
     pool.cancel_pending_trim(5);
     assert!(!pool.has_pending_trim());
-    assert_eq!(pool.take_pending_trim(5, 5), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(5, 5, 5), TRIM_PENDING_NONE);
 
     pool.arm_pending_trim(TRIM_PENDING_REST, 0);
     pool.cancel_pending_trim(1);
@@ -692,5 +695,21 @@ fn trim_reaps_completed_work_drops_empty_placed_heaps_and_rest_drops_upload_slab
         PollStatus::QueueEmpty
     );
     assert_eq!(device.upload_ring_stats().recycled_slabs, 1);
+
+    // Contended `reap_lock` leaves deferred trim armed, and an unsubmitted (`serial == 0`) upload
+    // slab does not block deferred trim from dropping unrelated empty heaps once uncontended.
+    drop(device.sync.upload_ring.alloc_upload_slice(&device.raw, 64, 16).expect("unsealed slab"));
+    assert!(!device.sync.upload_ring.has_in_flight());
+    assert_eq!(device.upload_ring_stats().active_slabs, 1);
+    rune_core::rest_hooks::run_thread_rest_hooks();
     drop(buf2);
+    let reap_guard = queue.sync.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+    queue.sync.finish_pending_trim();
+    assert!(queue.sync.cmd_pool.has_pending_trim());
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    drop(reap_guard);
+    assert_eq!(device.poll(PollType::Poll).expect("poll unsealed"), PollStatus::QueueEmpty);
+    assert!(!queue.sync.cmd_pool.has_pending_trim());
+    assert_eq!(device.memory_stats().placed_heaps, 0);
+    assert_eq!(device.upload_ring_stats().active_slabs, 1);
 }

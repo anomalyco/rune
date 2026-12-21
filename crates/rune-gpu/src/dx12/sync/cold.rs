@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::iter::Peekable;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use rune_alloc::{SmallBuf, SmallBufIntoIter, SmallVec};
 
@@ -369,6 +369,14 @@ impl Dx12SyncState {
         }
     }
 
+    fn try_lock_reap(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.reap_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn peek_in_flight_serial(&self) -> Option<u64> {
         let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if q.is_empty() && q.capacity() > 8 {
@@ -377,14 +385,18 @@ impl Dx12SyncState {
         q.front().map(|s| s.serial)
     }
 
-    fn reap_for_trim(&self, front: Option<u64>, done: u64) -> bool {
+    fn reap_for_trim_locked(
+        &self,
+        reap_guard: &MutexGuard<'_, ()>,
+        front: Option<u64>,
+        done: u64,
+    ) -> bool {
         if front.is_some_and(|s| done >= s) {
-            let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.reap_completed_buffers_locked(&reap_guard, done);
+            self.reap_completed_buffers_locked(reap_guard, done);
         } else {
             self.upload_ring.retire_up_to(done);
         }
-        self.peek_in_flight_serial().is_some() || self.upload_ring.has_active_or_in_flight()
+        self.peek_in_flight_serial().is_some() || self.upload_ring.has_in_flight()
     }
 
     #[cold] #[inline(never)]
@@ -403,16 +415,21 @@ impl Dx12SyncState {
         let mut still_pending = false;
         if !self.removed.load(Ordering::Acquire) {
             let front = self.peek_in_flight_serial();
-            if (front.is_some() || self.upload_ring.has_active_or_in_flight())
+            if (front.is_some() || self.upload_ring.has_in_flight())
                 && let Some(done) = self.fence.reached(&self.device)
             {
-                still_pending = self.reap_for_trim(front, done);
+                let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                still_pending = self.reap_for_trim_locked(&reap_guard, front, done);
             }
         }
         self.trim_idle_pools(rest);
-        if !self.removed.load(Ordering::Acquire) && (arm_always || still_pending) {
+        let published = self.published_serial();
+        let last_submitted = self.fence.last_submitted();
+        if !self.removed.load(Ordering::Acquire)
+            && (arm_always || still_pending || published < last_submitted)
+        {
             let mode = if rest { TRIM_PENDING_REST } else { TRIM_PENDING_SOFT };
-            self.cmd_pool.arm_pending_trim(mode, self.fence.last_submitted());
+            self.cmd_pool.arm_pending_trim(mode, last_submitted);
         }
     }
 
@@ -421,16 +438,24 @@ impl Dx12SyncState {
         let Some(done) = self.fence.reached(&self.device) else {
             return;
         };
-        if self.fence.last_submitted() > done {
+        let published = self.published_serial();
+        let last_submitted = self.fence.last_submitted();
+        if published < last_submitted || last_submitted > done {
             return;
         }
+        let Some(reap_guard) = self.try_lock_reap() else {
+            return;
+        };
         let front = self.peek_in_flight_serial();
-        if (front.is_some() || self.upload_ring.has_active_or_in_flight())
-            && self.reap_for_trim(front, done)
+        if (front.is_some() || self.upload_ring.has_in_flight())
+            && self.reap_for_trim_locked(&reap_guard, front, done)
         {
             return;
         }
-        let mode = self.cmd_pool.take_pending_trim(done, self.fence.last_submitted());
+        let published = self.published_serial();
+        let last_submitted = self.fence.last_submitted();
+        let mode = self.cmd_pool.take_pending_trim(done, last_submitted, published);
+        drop(reap_guard);
         if mode != TRIM_PENDING_NONE {
             self.trim_idle_pools(mode >= TRIM_PENDING_REST);
         }

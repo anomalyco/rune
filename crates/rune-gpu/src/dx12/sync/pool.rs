@@ -315,13 +315,25 @@ impl CommandPool {
         }
     }
 
-    /// Consumes the armed trim mode only when `completed` reaches the armed target serial and no
-    /// newer submission is outstanding (`last_submitted <= completed`), leaving it armed on stale
-    /// snapshots or concurrent upgrades.
+    /// Consumes the armed trim mode only when `completed` reaches the armed target serial, no
+    /// newer submission is outstanding (`last_submitted <= completed`), and every submitted serial
+    /// is published (`published >= last_submitted` and `published >= target_serial`), leaving it
+    /// armed on stale snapshots, unpublished submissions, or concurrent upgrades.
     #[inline]
-    pub(super) fn take_pending_trim(&self, completed: u64, last_submitted: u64) -> u8 {
+    pub(super) fn take_pending_trim(
+        &self,
+        completed: u64,
+        last_submitted: u64,
+        published: u64,
+    ) -> u8 {
         let raw = self.pending_trim.load(Ordering::Acquire);
-        if raw == 0 || completed < (raw >> 2) || last_submitted > completed {
+        let target = raw >> 2;
+        if raw == 0
+            || completed < target
+            || last_submitted > completed
+            || published < last_submitted
+            || published < target
+        {
             return TRIM_PENDING_NONE;
         }
         if self
