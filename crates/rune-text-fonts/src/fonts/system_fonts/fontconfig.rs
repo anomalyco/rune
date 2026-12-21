@@ -5,10 +5,10 @@
 use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -239,6 +239,41 @@ pub fn installed_families() -> Vec<super::installed::RawFamily> {
     with_system(|system| system.installed_families())
 }
 
+/// Returns every deduplicated, sorted loadable font file path (`.ttf`, `.otf`, `.ttc`, `.otc`)
+/// from fontconfig's in-process catalog, or `None` when system fonts are disabled,
+/// `libfontconfig` is unavailable, or the catalog contains no loadable font files.
+pub(super) fn all_files() -> Option<Vec<PathBuf>> {
+    if !super::system_fonts_enabled() {
+        return None;
+    }
+    // `FontconfigSystem::empty()` leaves `families` empty whenever `libfontconfig` fails to load
+    // or config initialization fails, so returning `None` on empty covers those cases too.
+    with_system(|system| {
+        collect_sorted_paths(
+            system
+                .families
+                .iter()
+                .flat_map(|family| family.faces.iter())
+                .map(|face| face.path.as_path()),
+        )
+    })
+}
+
+fn collect_sorted_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<Vec<PathBuf>> {
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    for path in paths {
+        if seen.insert(path) && super::dirs::font_file_name(path).is_some() {
+            out.push(path.to_path_buf());
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
+    Some(out)
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn installed_families_from_collection(
     system: &FontCollection,
@@ -348,3 +383,36 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
 #[cfg(test)]
 #[path = "fontconfig_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod catalog_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::collect_sorted_paths;
+
+    #[test]
+    fn collect_sorted_paths_filters_dedups_and_returns_none_when_empty() {
+        assert_eq!(collect_sorted_paths(std::iter::empty()), None);
+        assert_eq!(
+            collect_sorted_paths([Path::new("/fonts/a.otb"), Path::new("/fonts/b.woff2")]),
+            None,
+        );
+        assert_eq!(
+            collect_sorted_paths([
+                Path::new("/fonts/Noto.ttc"),
+                Path::new("/fonts/skip.pfb"),
+                Path::new("/fonts/Alpha.OTF"),
+                Path::new("/fonts/Noto.ttc"),
+                Path::new("/fonts/DejaVu.ttf"),
+                Path::new("/fonts/skip.pcf.gz"),
+                Path::new("/fonts/Mono.otc"),
+            ]),
+            Some(vec![
+                PathBuf::from("/fonts/Alpha.OTF"),
+                PathBuf::from("/fonts/DejaVu.ttf"),
+                PathBuf::from("/fonts/Mono.otc"),
+                PathBuf::from("/fonts/Noto.ttc"),
+            ]),
+        );
+    }
+}
