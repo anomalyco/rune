@@ -16,7 +16,10 @@ use std::ops::Range;
 use rune::{ColorSpan, SharedSpans, Span, TextEdit};
 use rune_highlights::{Lang, SessionConfig, SessionPhase, StepBudget};
 
-use super::splice::{SpliceBuf, collect_range_spans, line_byte_offset_in_str, splice_session_lines};
+use super::splice::{
+    SpliceBuf, collect_range_spans, line_byte_offset_in_str, line_offset_from, line_start_before,
+    splice_session_lines,
+};
 use crate::syntax::{SYNTAX_GAUGE, SyntaxSession, SyntaxSessionPool, SyntaxTheme, hash_of};
 
 const INITIAL_STEP_BUDGET: StepBudget = StepBudget::new(4_096, 256 * 1024);
@@ -195,6 +198,29 @@ fn pending_cursor(session: &SyntaxSession) -> usize {
     match session.phase() {
         SessionPhase::Pending { next_line, .. } => next_line,
         _ => session.line_count(),
+    }
+}
+
+/// Byte offset of `next_pending` after splicing `dirty_start..dirty_end`, returning `src.len()` in
+/// O(1) when settled (matching `line_byte_offset_in_str(src, line_count)` for all line endings) and
+/// advancing locally from the closest preceding splice boundary while still pending.
+#[inline]
+fn pending_byte_after_splice(
+    src: &str,
+    pending: bool,
+    dirty_start: (usize, usize),
+    dirty_end: (usize, usize),
+    next_pending: usize,
+) -> usize {
+    if !pending {
+        return src.len();
+    }
+    if next_pending >= dirty_end.0 {
+        line_offset_from(src, dirty_end.0, dirty_end.1, next_pending)
+    } else if next_pending >= dirty_start.0 {
+        line_offset_from(src, dirty_start.0, dirty_start.1, next_pending)
+    } else {
+        line_byte_offset_in_str(src, next_pending)
     }
 }
 
@@ -428,7 +454,13 @@ impl EditorSyntaxCache {
             let buf = &mut self.meta[mi].1.splice_buf;
             let out =
                 splice_session_lines(session, &mut old, buf, dirty_start..dirty_end, start_byte, 0, doc_len, theme);
-            let nb = if dirty_end == next_pending { out.end_byte } else { line_byte_offset_in_str(src, next_pending) };
+            let nb = pending_byte_after_splice(
+                src,
+                pending,
+                (dirty_start, start_byte),
+                (dirty_end, out.end_byte),
+                next_pending,
+            );
             (out.spans, nb, out.keep_buf)
         } else {
             (old, hint_byte, true)
@@ -486,6 +518,7 @@ impl EditorSyntaxCache {
         let (hint_line, hint_byte) = (self.meta[mi].1.pending_line, self.meta[mi].1.pending_byte);
         let prev_settled = self.meta[mi].1.current.as_ref().is_some_and(|c| c.settled);
         let session = self.pool.get_mut(&key)?;
+        let edit_anchor = byte_range.start;
         let report = session.apply_byte_edit(byte_range, inserted).ok()?;
         if session.is_faulted() {
             self.meta[mi].1.current = None;
@@ -519,25 +552,36 @@ impl EditorSyntaxCache {
         let new_lc = session.line_count();
         let next_pending = pending_cursor(session);
         let (spans, next_byte, rotate_prev, keep_buf) = if !whole_doc {
-            let dirty_start = edit_start.min(before);
+            let dirty_start = edit_start.min(before).min(new_lc);
             let dirty_end = if prev_settled {
                 let tok_end = step_res
                     .settled_lines
                     .as_ref()
                     .map_or(before, |r| r.start.saturating_add(step_res.lines_processed).min(r.end));
-                tok_end.max(edit_new_end).min(new_lc)
+                tok_end.max(edit_new_end).min(new_lc).max(dirty_start)
             } else {
                 let settled_end = step_res.settled_lines.as_ref().map_or(before, |r| r.end);
-                settled_end.max(edit_new_end).min(new_lc)
+                settled_end.max(edit_new_end).min(new_lc).max(dirty_start)
             };
-            // Always derive `start_byte` from the widened `EditReport` line (`dirty_start`), never
-            // the raw pre-widening byte position, so CRLF / standalone-CR widening stays exact.
+            // Always derive `start_byte` from the widened `EditReport` line (`dirty_start`). Unless
+            // `edit_anchor` sits immediately after a standalone `\r` (where splitting a prior `\r\n`
+            // widens `edit_start` back to the preceding line), `edit_anchor` lies on `edit_start`, so
+            // scanning locally backward by `edit_start - dirty_start` lines avoids walking from 0.
             let start_byte = if dirty_start == 0 {
                 0
             } else if dirty_start == hint_line && dirty_start < edit_start {
                 hint_byte
             } else {
-                line_byte_offset_in_str(src, dirty_start)
+                let lines_back = edit_start - dirty_start;
+                let bytes = src.as_bytes();
+                let anchor_on_edit = edit_anchor > 0
+                    && edit_anchor <= bytes.len()
+                    && (bytes[edit_anchor - 1] != b'\r' || bytes.get(edit_anchor) == Some(&b'\n'));
+                if anchor_on_edit && lines_back <= dirty_start {
+                    line_start_before(src, edit_anchor, lines_back)
+                } else {
+                    line_byte_offset_in_str(src, dirty_start)
+                }
             };
             let delta = ctx.text_len as isize - old_len as isize;
             // Move `current.spans` out without cloning so unshared equal-span-count edits mutate
@@ -555,7 +599,13 @@ impl EditorSyntaxCache {
                 old_len,
                 ctx.theme,
             );
-            let nb = if dirty_end == next_pending { out.end_byte } else { line_byte_offset_in_str(src, next_pending) };
+            let nb = pending_byte_after_splice(
+                src,
+                pending,
+                (dirty_start, start_byte),
+                (dirty_end, out.end_byte),
+                next_pending,
+            );
             if !out.mutated_in_place
                 && let Some(cur) = self.meta[mi].1.current.as_mut()
             {

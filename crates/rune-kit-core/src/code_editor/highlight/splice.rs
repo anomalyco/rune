@@ -10,6 +10,7 @@
 //!   spans (`0` `CertifiedSpans` clones, `0` `Rc` reallocations); when shared, performs a single CoW
 //!   clone and in-place splice.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -86,12 +87,23 @@ pub(super) struct SpliceOutcome {
 /// Starting UTF-8 byte offset of 0-based `target_line` in `src` (LF / CRLF / CR aware, matching
 /// `rune-highlights`'s line-splitting semantics).
 pub(super) fn line_byte_offset_in_str(src: &str, target_line: usize) -> usize {
+    line_offset_from(src, 0, 0, target_line)
+}
+
+/// Starting UTF-8 byte offset of 0-based `target_line` in `src`, advancing forward from a known
+/// `(start_line, start_byte)` line boundary (LF / CRLF / CR aware, matching
+/// [`line_byte_offset_in_str`]). Falls back to scanning from byte `0` when
+/// `target_line < start_line`.
+pub(super) fn line_offset_from(src: &str, start_line: usize, start_byte: usize, target_line: usize) -> usize {
     if target_line == 0 {
         return 0;
     }
     let bytes = src.as_bytes();
-    let mut line = 0usize;
-    let mut i = 0usize;
+    let (mut line, mut i) = match target_line.cmp(&start_line) {
+        Ordering::Less => (0, 0),
+        Ordering::Equal => return start_byte.min(bytes.len()),
+        Ordering::Greater => (start_line, start_byte.min(bytes.len())),
+    };
     while i < bytes.len() {
         match bytes[i] {
             b'\n' => {
@@ -112,6 +124,30 @@ pub(super) fn line_byte_offset_in_str(src: &str, target_line: usize) -> usize {
         }
     }
     bytes.len()
+}
+
+/// Starting UTF-8 byte offset of the line `lines_back` lines before the line containing `anchor`
+/// (clamped to `0`), matching [`line_byte_offset_in_str`]'s LF / CRLF / CR semantics.
+///
+/// An `anchor` splitting `\r\n` belongs to the line terminated by that CRLF pair, matching
+/// `rune-highlights`'s `line_of_byte` semantics; `anchor > src.len()` is clamped to `src.len()`.
+pub(super) fn line_start_before(src: &str, anchor: usize, lines_back: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = anchor.min(bytes.len());
+    let mut rem = lines_back;
+    while i > 0 {
+        let prev = bytes[i - 1];
+        if prev == b'\n' || (prev == b'\r' && bytes.get(i) != Some(&b'\n')) {
+            if rem == 0 {
+                return i;
+            }
+            rem -= 1;
+            i -= if prev == b'\n' && i >= 2 && bytes[i - 2] == b'\r' { 2 } else { 1 };
+        } else {
+            i -= 1;
+        }
+    }
+    0
 }
 
 pub(super) fn decode_session_lines(
@@ -334,3 +370,102 @@ fn splice_session_lines_inner(
 #[cfg(test)]
 #[path = "splice_tests.rs"]
 mod splice_tests;
+
+#[cfg(test)]
+mod offset_tests {
+    use super::{line_byte_offset_in_str, line_offset_from, line_start_before};
+
+    fn line_starts(src: &str) -> Vec<usize> {
+        let bytes = src.as_bytes();
+        let mut starts = vec![0];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                i += 1;
+                starts.push(i);
+            } else if bytes[i] == b'\r' {
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                starts.push(i);
+            } else {
+                i += 1;
+            }
+        }
+        starts
+    }
+
+    fn assert_all_offsets(src: &str, check_all_bytes: bool) {
+        let starts = line_starts(src);
+        let line_count = starts.len();
+        assert_eq!(line_byte_offset_in_str(src, line_count), src.len(), "eof {src:?}");
+        for line in 0..=line_count + 1 {
+            let want = starts.get(line).copied().unwrap_or(src.len());
+            assert_eq!(line_byte_offset_in_str(src, line), want, "abs {src:?} line={line}");
+        }
+        for anchor in (0..=src.len()).chain([src.len() + 3]) {
+            if !check_all_bytes && anchor <= src.len() && !src.is_char_boundary(anchor) {
+                continue;
+            }
+            let clamped = anchor.min(src.len());
+            let cur = starts.partition_point(|&s| s <= clamped).saturating_sub(1);
+            for back in 0..=line_count + 1 {
+                let want = starts[cur.saturating_sub(back)];
+                assert_eq!(line_start_before(src, anchor, back), want, "back {src:?} @{anchor} -{back}");
+            }
+        }
+        for start_line in 0..=line_count + 1 {
+            let start_byte = starts.get(start_line).copied().unwrap_or(src.len());
+            for target_line in 0..=line_count + 1 {
+                let want = starts.get(target_line).copied().unwrap_or(src.len());
+                assert_eq!(
+                    line_offset_from(src, start_line, start_byte, target_line),
+                    want,
+                    "fwd {src:?} {start_line}->{target_line}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offset_helpers_match_linear_scan_exhaustively() {
+        const ALPHABET: [char; 3] = ['a', '\n', '\r'];
+        let mut src = String::with_capacity(6);
+        for len in 0..=6usize {
+            let total = 3usize.pow(len as u32);
+            for code in 0..total {
+                src.clear();
+                let mut v = code;
+                for _ in 0..len {
+                    src.push(ALPHABET[v % 3]);
+                    v /= 3;
+                }
+                assert_all_offsets(&src, true);
+            }
+        }
+    }
+
+    #[test]
+    fn offset_helpers_handle_utf8_and_trailing_eol_edges() {
+        let cases = [
+            "",
+            "é",
+            "a\n",
+            "a\r\n",
+            "a\r",
+            "\r\r\n",
+            "\n\r",
+            "é\r\n🎉\rβ\n\n中",
+            "let α = 1;\r\nlet β = 2;\r\n",
+            "let α = 1;\rlet β = 2;\r",
+        ];
+        for src in cases {
+            assert_all_offsets(src, false);
+        }
+        assert_eq!(line_start_before("é\r\n🎉", "é".len() + 1, 0), 0);
+        assert_eq!(line_start_before("é\r\n🎉", "é".len() + 2, 0), "é\r\n".len());
+        assert_eq!(line_start_before("é\r\n", "é\r\n".len(), 0), "é\r\n".len());
+        assert_eq!(line_start_before("é\r\n", "é\r\n".len(), 1), 0);
+        assert_eq!(line_start_before("é\r", "é\r".len(), 0), "é\r".len());
+        assert_eq!(line_start_before("é\n", "é\n".len(), 0), "é\n".len());
+        assert_eq!(line_start_before("é\n", 99, 0), "é\n".len());
+    }
+}
