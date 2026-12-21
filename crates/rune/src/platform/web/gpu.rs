@@ -1,6 +1,6 @@
 //! WebGPU and WebGL2 backend setup, canvas surface configuration, and GPU frame submission.
 
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{cell::{Cell, RefCell}, future::Future, pin::Pin, rc::Rc};
 use rune_window::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
@@ -105,7 +105,18 @@ impl Loss {
 /// `requestAdapter` or `requestDevice` then fails, blocking any WebGL2 fallback on the same
 /// canvas. wgpu's WebGPU backend does not need a surface to request an adapter or device, so
 /// the canvas surface is created only after both succeed.
-pub(super) async fn try_webgpu(
+#[inline(never)]
+pub(super) fn try_webgpu<'a>(
+    canvas: &'a web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(try_webgpu_inner(canvas, features, reject_software, target))
+}
+
+#[inline(never)]
+async fn try_webgpu_inner(
     canvas: &web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     reject_software: bool,
@@ -179,7 +190,21 @@ pub(super) async fn try_webgl2(
     Err("WebGL2 backend was retired; WebGPU is required".into())
 }
 
-pub(super) async fn gpu(
+/// Acquires a browser GPU backend in priority order behind a `wasm32`-only `!Send`
+/// `Pin<Box<dyn Future>>` so callers share one state machine.
+#[inline(never)]
+pub(super) fn gpu<'a>(
+    canvas: web_sys::HtmlCanvasElement,
+    features: rune_gpu::Features,
+    quitting: &'a std::sync::atomic::AtomicBool,
+    reject_software: bool,
+    target: super::surface::ProbeTarget,
+) -> Pin<Box<dyn Future<Output = Result<(Gpu, rune_gpu::Surface<'static>), String>> + 'a>> {
+    Box::pin(gpu_inner(canvas, features, quitting, reject_software, target))
+}
+
+#[inline(never)]
+async fn gpu_inner(
     canvas: web_sys::HtmlCanvasElement,
     features: rune_gpu::Features,
     quitting: &std::sync::atomic::AtomicBool,

@@ -5,7 +5,7 @@ use crate::platform::web::app::WebAppExt as _;
 use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]
-use super::deliver_gpu;
+use super::{DeliverGpu, deliver_gpu};
 #[cfg(feature = "webgl")]
 use super::super::gpu;
 use super::super::{
@@ -444,7 +444,10 @@ impl Browser {
             rune_core::web_promise::spawn_local(async move {
                 let result =
                     gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
-                deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, false).await;
+                deliver_gpu(DeliverGpu {
+                    result, canvas_now, srgb_blend, prewarm_effects,
+                    pending, proxy, shared, mark_answered: false,
+                }).await;
             });
         }
         #[cfg(not(feature = "webgl"))]
