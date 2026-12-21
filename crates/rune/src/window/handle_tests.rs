@@ -901,20 +901,43 @@ fn set_click_through_publishes_before_apply_and_converges_across_generations() {
     assert_eq!(direct_log, vec![true, false]);
     assert!(!handle.native.click_through.load(Ordering::Acquire));
 
-    // Uncontended failure rolls back; superseded failure leaves the newer override intact.
-    let err_handle = WindowHandle::new("err");
-    assert!(!err_handle.seed_click_through(false));
-    assert_eq!(err_handle.apply_click_through_with(true, |_| Err("unsupported".into())), Err("unsupported".into()));
-    assert!(!err_handle.resolve_click_through(true));
-    assert!(!err_handle.native.click_through.load(Ordering::Acquire));
-
-    let superseded = err_handle.apply_click_through_with(false, |_| {
-        assert_eq!(err_handle.set_click_through(true), Ok(()));
-        Err("unsupported".into())
+    // Overlapping failures restore the last committed state (false), never A's failed true:
+    // false -> A(true) -> B(false) -> A fails -> B fails => stays false.
+    let err_h = WindowHandle::new("err");
+    assert!(!err_h.seed_click_through(false));
+    let mut a_calls = 0;
+    let a_res = err_h.apply_click_through_with(true, |target| {
+        a_calls += 1;
+        if a_calls == 1 {
+            assert!(target);
+            let b_res = err_h.apply_click_through_with(false, |_| Err("b-fail".into()));
+            assert_eq!(b_res, Err("b-fail".into()));
+        }
+        Err("a-fail".into())
     });
-    assert_eq!(superseded, Err("unsupported".into()));
-    assert!(err_handle.resolve_click_through(false));
-    assert!(err_handle.native.click_through.load(Ordering::Acquire));
+    assert_eq!(a_res, Err("a-fail".into()));
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+
+    // Stable-generation failure in the convergence retry loop propagates Err and restores committed.
+    let mut r_calls = 0;
+    let retry_res = err_h.apply_click_through_with(true, |target| {
+        r_calls += 1;
+        if r_calls == 1 {
+            assert_eq!(err_h.set_click_through(false), Ok(()));
+            return Ok(());
+        }
+        assert!(!target);
+        Err("retry-fail".into())
+    });
+    assert_eq!(retry_res, Err("retry-fail".into()));
+    assert!(err_h.resolve_click_through(false) && err_h.native.click_through.load(Ordering::Acquire));
+    #[cfg(target_os = "windows")]
+    {
+        *err_h.native.owner_thread.lock().unwrap() = Some(std::thread::current().id());
+        assert!(!err_h.should_queue_click_through_off_thread());
+        let bg = err_h.clone();
+        assert!(std::thread::spawn(move || bg.should_queue_click_through_off_thread()).join().unwrap());
+    }
 }
 
 #[test]

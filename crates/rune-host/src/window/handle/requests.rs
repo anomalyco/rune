@@ -3,16 +3,24 @@
 
 use super::*;
 
-const CLICK_THROUGH_FALSE: u64 = 1;
-const CLICK_THROUGH_TRUE: u64 = 2;
-const CLICK_THROUGH_STATE_MASK: u64 = 0b11;
+const CLICK_THROUGH_FALSE: u8 = 1;
+const CLICK_THROUGH_TRUE: u8 = 2;
 
-const fn encode_click_through_state(generation: u64, click_through: bool) -> u64 {
-    (generation << 2) | if click_through { CLICK_THROUGH_TRUE } else { CLICK_THROUGH_FALSE }
+/// Desired vs last committed click-through state guarded by a monotonic generation counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct ClickThroughState {
+    generation: u64,
+    committed_gen: u64,
+    desired: u8,
+    committed: u8,
 }
 
-const fn decode_click_through_state(raw: u64) -> Option<bool> {
-    match raw & CLICK_THROUGH_STATE_MASK {
+const fn encode_click_through_slot(click_through: bool) -> u8 {
+    if click_through { CLICK_THROUGH_TRUE } else { CLICK_THROUGH_FALSE }
+}
+
+const fn decode_click_through_slot(raw: u8) -> Option<bool> {
+    match raw {
         CLICK_THROUGH_FALSE => Some(false),
         CLICK_THROUGH_TRUE => Some(true),
         _ => None,
@@ -110,68 +118,108 @@ impl WindowHandle {
     #[doc(hidden)] pub fn collection_behavior_override(&self) -> Option<Option<usize>> {
         *crate::sync::lock_unpoisoned(&self.native.collection_behavior)
     }
-    fn read_click_through_state(&self) -> u64 {
+    fn read_click_through_state(&self) -> ClickThroughState {
         *crate::sync::lock_unpoisoned(&self.native.click_through_state)
     }
-    fn begin_click_through(&self, click_through: bool) -> (u64, bool, u64) {
-        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
-        let prev = *guard;
-        let prev_flag = self.native.click_through.load(Ordering::Acquire);
-        let next = encode_click_through_state((prev >> 2).wrapping_add(1), click_through);
-        *guard = next;
+    fn record_click_through_pending(&self, click_through: bool) -> ClickThroughState {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        st.generation = st.generation.wrapping_add(1);
+        st.desired = encode_click_through_slot(click_through);
         self.native.click_through.store(click_through, Ordering::Release);
-        (prev, prev_flag, next)
+        *st
     }
-    fn rollback_click_through(&self, expected: u64, prev: u64, prev_flag: bool) {
-        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
-        if *guard == expected {
-            *guard = prev;
-            self.native.click_through.store(prev_flag, Ordering::Release);
+    fn record_click_through_committed(&self, click_through: bool) {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        let slot = encode_click_through_slot(click_through);
+        st.generation = st.generation.wrapping_add(1);
+        st.committed_gen = st.generation;
+        st.desired = slot;
+        st.committed = slot;
+        self.native.click_through.store(click_through, Ordering::Release);
+    }
+    fn commit_click_through(&self, expected_gen: u64, click_through: bool) -> Option<ClickThroughState> {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if expected_gen >= st.committed_gen {
+            st.committed = encode_click_through_slot(click_through);
+            st.committed_gen = expected_gen;
+        }
+        if st.generation == expected_gen {
+            self.native.click_through.store(click_through, Ordering::Release);
+            None
+        } else {
+            Some(*st)
         }
     }
-    fn record_click_through(&self, click_through: bool) {
-        self.begin_click_through(click_through);
+    fn fail_click_through(&self, expected_gen: u64) -> Option<ClickThroughState> {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if st.generation != expected_gen {
+            return Some(*st);
+        }
+        if st.desired != st.committed {
+            st.desired = st.committed;
+            st.generation = st.generation.wrapping_add(1);
+        }
+        self.native.click_through.store(
+            decode_click_through_slot(st.committed).unwrap_or(false),
+            Ordering::Release,
+        );
+        None
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn mark_click_through_committed(&self, click_through: bool) {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        st.committed = encode_click_through_slot(click_through);
+        st.committed_gen = st.generation;
     }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub fn seed_click_through(&self, default: bool) -> bool {
-        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
-        if let Some(existing) = decode_click_through_state(*guard) {
+        let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if let Some(existing) = decode_click_through_slot(st.desired) {
             return existing;
         }
-        *guard = encode_click_through_state(1, default);
+        let slot = encode_click_through_slot(default);
+        st.generation = st.generation.wrapping_add(1);
+        st.committed_gen = st.generation;
+        st.desired = slot;
+        st.committed = slot;
         self.native.click_through.store(default, Ordering::Release);
         default
     }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub fn resolve_click_through(&self, fallback: bool) -> bool {
-        decode_click_through_state(self.read_click_through_state()).unwrap_or(fallback)
+        decode_click_through_slot(self.read_click_through_state().desired).unwrap_or(fallback)
+    }
+    fn converge_click_through_with(
+        &self,
+        mut st: ClickThroughState,
+        fallback: bool,
+        mut apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        loop {
+            let target = decode_click_through_slot(st.desired).unwrap_or(fallback);
+            match apply(target) {
+                Ok(()) => match self.commit_click_through(st.generation, target) {
+                    None => return Ok(target),
+                    Some(latest) => st = latest,
+                },
+                Err(err) => match self.fail_click_through(st.generation) {
+                    None => return Err(err),
+                    Some(latest) => st = latest,
+                },
+            }
+        }
     }
     /// Publishes `click_through` before invoking `apply` (without holding a lock across `apply`),
-    /// rolls back only if no newer generation superseded it on failure, and converges onto any
-    /// newer generation written while `apply` was in flight.
+    /// converges onto any newer generation written in flight, and on a stable-generation failure
+    /// restores the last committed state (never an uncommitted concurrent write) and returns `Err`.
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub fn apply_click_through_with(
         &self,
         click_through: bool,
-        mut apply: impl FnMut(bool) -> Result<(), String>,
+        apply: impl FnMut(bool) -> Result<(), String>,
     ) -> Result<(), String> {
-        let (prev, prev_flag, next) = self.begin_click_through(click_through);
-        if let Err(err) = apply(click_through) {
-            self.rollback_click_through(next, prev, prev_flag);
-            return Err(err);
-        }
-        let mut applied = next;
-        loop {
-            let latest = self.read_click_through_state();
-            if latest == applied {
-                return Ok(());
-            }
-            let Some(target) = decode_click_through_state(latest) else {
-                return Ok(());
-            };
-            let _ = apply(target).is_ok();
-            applied = latest;
-        }
+        let initial = self.record_click_through_pending(click_through);
+        self.converge_click_through_with(initial, click_through, apply).map(|_| ())
     }
     /// Applies the latest recorded click-through state (or `fallback` when unset), retrying until
     /// the generation stops advancing so a stale wake cannot overwrite a concurrent setter.
@@ -179,28 +227,9 @@ impl WindowHandle {
     #[doc(hidden)] pub fn sync_click_through_with(
         &self,
         fallback: bool,
-        mut apply: impl FnMut(bool) -> Result<(), String>,
+        apply: impl FnMut(bool) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let mut raw = self.read_click_through_state();
-        loop {
-            let target = decode_click_through_state(raw).unwrap_or(fallback);
-            match apply(target) {
-                Ok(()) => {
-                    let latest = self.read_click_through_state();
-                    if latest == raw {
-                        return Ok(target);
-                    }
-                    raw = latest;
-                }
-                Err(err) => {
-                    let latest = self.read_click_through_state();
-                    if latest == raw {
-                        return Err(err);
-                    }
-                    raw = latest;
-                }
-            }
-        }
+        self.converge_click_through_with(self.read_click_through_state(), fallback, apply)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn apply_cursor_hittest(&self, window: &Window, click_through: bool) -> Result<(), String> {
@@ -225,17 +254,34 @@ impl WindowHandle {
     /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
     /// native recreation.
     ///
-    /// Applies synchronously when the native window is already attached. Before native creation
-    /// (or while temporarily hidden/released under `keep_running`), records the latest requested
-    /// state and queues application so it takes effect before initial order-in on macOS and once
-    /// the host runs. Returns `Err("window is closed")` after the handle permanently closes (and
-    /// on unsupported mobile winit paths).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn should_queue_click_through_off_thread(&self) -> bool {
+        crate::sync::lock_unpoisoned(&self.native.owner_thread)
+            .is_some_and(|owner| owner != std::thread::current().id())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn queue_click_through(&self, click_through: bool) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("window is closed".into());
+        }
+        self.record_click_through_pending(click_through);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::ClickThrough(slot, click_through));
+        Ok(())
+    }
+    /// Applies synchronously when the native window is already attached (on Windows, calls from
+    /// outside the owning event-loop thread publish the latest state and queue a wake so an older
+    /// posted update cannot overtake a newer inline UI-thread call). Before native creation (or
+    /// while temporarily hidden/released under `keep_running`), records the latest requested state
+    /// and queues application so it takes effect before initial order-in on macOS and once the
+    /// host runs. Returns `Err("window is closed")` after the handle permanently closes (and on
+    /// unsupported mobile winit paths).
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         if self.is_closed() {
             return Err("window is closed".into());
         }
         if self.native.non_winit.load(Ordering::Acquire) {
-            self.record_click_through(click_through);
+            self.record_click_through_committed(click_through);
             return Ok(());
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -246,15 +292,13 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             if let Ok(window) = self.window() {
+                #[cfg(target_os = "windows")]
+                if self.should_queue_click_through_off_thread() {
+                    return self.queue_click_through(click_through);
+                }
                 return self.apply_click_through_to_window(&window, click_through);
             }
-            if self.is_closed() {
-                return Err("window is closed".into());
-            }
-            self.record_click_through(click_through);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.send(move |slot| WakeEvent::ClickThrough(slot, click_through));
-            Ok(())
+            self.queue_click_through(click_through)
         }
     }
     /// Requests (`true`) or releases (`false`) display idle inhibition while this window is

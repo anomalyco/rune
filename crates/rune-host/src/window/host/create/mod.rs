@@ -255,13 +255,16 @@ impl Host {
         }
         let click_through = self.native_handle.resolve_click_through(self.options.click_through);
         self.options.click_through = click_through;
+        let mut applied_click_through = false;
         if click_through {
-            if let Err(error) = window.set_cursor_hittest(false) {
-                self.report_click_through_unavailable(&error);
+            match window.set_cursor_hittest(false) {
+                Ok(()) => applied_click_through = true,
+                Err(error) => self.report_click_through_unavailable(&error),
             }
             #[cfg(target_os = "windows")]
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
         }
+        self.native_handle.mark_click_through_committed(applied_click_through);
         #[cfg(target_os = "macos")]
         if panel.is_none() && mac_defer_show {
             // Match winit's `create_window` order: zoom before ordering front when not full
@@ -521,10 +524,10 @@ impl Host {
         if visible { self.life.show(); }
         self.idle = true;
         self.app.set_live_visible(visible);
-        *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
-        self.native_handle.set_shown(visible);
         #[cfg(target_os = "windows")]
         self.native_handle.set_win32_hwnd(&window);
+        *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        self.native_handle.set_shown(visible);
         #[cfg(target_os = "macos")]
         let miniaturize_observer = self
             .native_handle

@@ -107,8 +107,8 @@ pub enum Attention {
     #[doc(hidden)] pub system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     #[doc(hidden)] pub click_through: AtomicBool,
-    /// Packed `(generation << 2) | state` (`0` = unset, `1` = false, `2` = true) for `set_click_through`.
-    #[doc(hidden)] pub click_through_state: Mutex<u64>,
+    /// Monotonic generation with `desired` and last `committed` state for `set_click_through`.
+    #[doc(hidden)] pub click_through_state: Mutex<requests::ClickThroughState>,
     /// Latest `set_collection_behavior` override (`None` = unset, `Some(None)` = restore default).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub collection_behavior: Mutex<Option<Option<usize>>>,
@@ -125,6 +125,9 @@ pub enum Attention {
     /// Raw Win32 `HWND` published on the UI thread for lock-free cross-thread `IsIconic` queries.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub hwnd: std::sync::atomic::AtomicIsize,
+    /// Event-loop thread owning the live Win32 `HWND` so off-thread `set_click_through` queues a wake.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub owner_thread: Mutex<Option<std::thread::ThreadId>>,
     /// What the host's meter last published.
     #[doc(hidden)] pub stats: Arc<Mutex<SurfaceStats>>,
     #[doc(hidden)] pub residency: frame::ResidencyCell,
@@ -397,12 +400,13 @@ impl WindowHandle {
         self.native.panel.store(false, Ordering::Release);
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
         #[cfg(target_os = "windows")]
-        self.native.hwnd.store(0, Ordering::Release);
+        { self.native.hwnd.store(0, Ordering::Release); *crate::sync::lock_unpoisoned(&self.native.owner_thread) = None; }
     }
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn set_win32_hwnd(&self, window: &Window) {
         let raw = crate::platform::win32::hwnd(window).map_or(0, |h| h as isize);
         self.native.hwnd.store(raw, Ordering::Release);
+        *crate::sync::lock_unpoisoned(&self.native.owner_thread) = (raw != 0).then(|| std::thread::current().id());
     }
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn attach_macos_minimized(
