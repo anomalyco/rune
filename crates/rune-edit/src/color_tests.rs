@@ -1,5 +1,7 @@
 use super::*;
-use crate::html::color::{NAMED_COLORS, normalize_hex, parse_css_color, parse_font_color};
+use crate::html::color::{
+    NAMED_COLOR_COUNT, named_color_at, normalize_hex, parse_css_color, parse_font_color,
+};
 use rune_core::color::hex as srgb_hex;
 use rune_text::flatten_spans;
 
@@ -346,14 +348,18 @@ fn ime_preedit_and_rtl_and_unicode_with_color() {
 
 #[test]
 fn css_color_parser_covers_formats_named_table_and_rejects_unsafe_values() {
-    // Verify the 148-entry CSS named colour table is strictly sorted and every entry is valid #rrggbb.
-    assert_eq!(NAMED_COLORS.len(), 148);
-    for w in NAMED_COLORS.windows(2) {
-        assert!(w[0].0 < w[1].0, "NAMED_COLORS not sorted at {:?} >= {:?}", w[0].0, w[1].0);
+    // Verify the 148-entry CSS named colour table is strictly sorted and every entry round-trips to #rrggbb.
+    assert_eq!(NAMED_COLOR_COUNT, 148);
+    for i in 1..NAMED_COLOR_COUNT {
+        let (prev, _) = named_color_at(i - 1);
+        let (cur, _) = named_color_at(i);
+        assert!(prev < cur, "named colors not sorted at {prev:?} >= {cur:?}");
     }
-    for &(name, hex) in NAMED_COLORS {
-        assert_eq!(normalize_hex(hex).as_deref(), Some(hex), "invalid hex for {name}: {hex}");
-        assert_eq!(parse_css_color(name).as_deref(), Some(hex));
+    for i in 0..NAMED_COLOR_COUNT {
+        let (name, [r, g, b]) = named_color_at(i);
+        let hex = format!("#{r:02x}{g:02x}{b:02x}");
+        assert_eq!(normalize_hex(&hex).as_deref(), Some(hex.as_str()), "invalid hex for {name}: {hex}");
+        assert_eq!(parse_css_color(name).as_deref(), Some(hex.as_str()));
     }
 
     let cases = [
@@ -385,6 +391,9 @@ fn css_color_parser_covers_formats_named_table_and_rejects_unsafe_values() {
         ("ReBeCcApUrPlE", Some("#663399")),
         ("crimson", Some("#dc143c")),
         ("darkslategrey", Some("#2f4f4f")),
+        ("LIGHTGOLDENRODYELLOW", Some("#fafad2")),
+        ("lightgoldenrodyellowx", None),
+        ("café", None),
         ("currentColor", None),
         ("transparent", None),
         ("inherit", None),
