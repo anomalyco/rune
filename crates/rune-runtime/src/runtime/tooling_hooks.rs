@@ -68,6 +68,10 @@ use crate::time::Instant;
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub virtual_remount_fallback: fn(&str, &str),
     #[cfg(debug_assertions)]
+    #[doc(hidden)] pub virtual_list_feature_disabled: fn(&str, Option<&Location<'_>>, bool),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub retained_paint_caret_blink_fallback: fn(),
+    #[cfg(debug_assertions)]
     #[doc(hidden)] pub poll_round_cap: fn(usize),
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub handler_site: fn(&str, &str) -> String,
@@ -259,6 +263,26 @@ impl Drop for FirstView {
 #[doc(hidden)] pub fn virtual_remount_fallback(path: &str, reason: &str) {
     if let Some(hooks) = get() {
         (hooks.virtual_remount_fallback)(path, reason);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn virtual_list_feature_disabled(
+    path: &str,
+    site: Option<&Location<'_>>,
+    lazy: bool,
+) {
+    if let Some(hooks) = get() {
+        (hooks.virtual_list_feature_disabled)(path, site, lazy);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn retained_paint_caret_blink_fallback() {
+    if let Some(hooks) = get() {
+        (hooks.retained_paint_caret_blink_fallback)();
     }
 }
 

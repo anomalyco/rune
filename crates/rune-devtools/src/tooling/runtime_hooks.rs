@@ -323,6 +323,10 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         #[cfg(debug_assertions)]
         virtual_remount_fallback: super::perf_warn::virtual_remount_fallback,
         #[cfg(debug_assertions)]
+        virtual_list_feature_disabled: super::perf_warn::virtual_list_feature_disabled,
+        #[cfg(debug_assertions)]
+        retained_paint_caret_blink_fallback: super::perf_warn::retained_paint_caret_blink_fallback,
+        #[cfg(debug_assertions)]
         poll_round_cap: super::perf_warn::poll_round_cap,
         #[cfg(debug_assertions)]
         handler_site: super::perf_warn::handler_site,

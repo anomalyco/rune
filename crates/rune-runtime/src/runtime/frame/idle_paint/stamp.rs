@@ -49,6 +49,21 @@ impl IdlePaintStamp {
             ..other
         }
     }
+
+    #[cfg(all(
+        debug_assertions,
+        not(any(feature = "retained-paint", test, feature = "test-helpers")),
+    ))]
+    #[inline]
+    #[doc(hidden)] pub fn matches_ignoring_caret_blink(self, other: Self) -> bool {
+        Self {
+            caret_blink_stamp: 0,
+            ..self
+        } == Self {
+            caret_blink_stamp: 0,
+            ..other
+        }
+    }
 }
 
 impl RuntimeCore {
