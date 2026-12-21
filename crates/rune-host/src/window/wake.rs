@@ -25,6 +25,10 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     ExcludeFromCapture(usize, bool),
     #[cfg(not(target_arch = "wasm32"))]
+    ClickThrough(usize, bool),
+    #[cfg(not(target_arch = "wasm32"))]
+    CollectionBehavior(usize, Option<usize>),
+    #[cfg(not(target_arch = "wasm32"))]
     ColorScheme(usize, crate::ColorScheme),
     #[cfg(not(target_arch = "wasm32"))]
     WindowBackdrop(usize, crate::WindowBackdrop),

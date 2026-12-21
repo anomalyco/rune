@@ -107,6 +107,11 @@ pub enum Attention {
     #[doc(hidden)] pub system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     #[doc(hidden)] pub click_through: AtomicBool,
+    /// Monotonic generation with `desired` and last `committed` state for `set_click_through`.
+    #[doc(hidden)] pub click_through_state: Mutex<requests::ClickThroughState>,
+    /// Latest `set_collection_behavior` override (`None` = unset, `Some(None)` = restore default).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub collection_behavior: Mutex<Option<Option<usize>>>,
     /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.
     #[doc(hidden)] pub concealed: AtomicBool,
     /// Current window opacity XOR `1.0_f32.to_bits()` (`0` == `1.0`).
@@ -120,6 +125,9 @@ pub enum Attention {
     /// Raw Win32 `HWND` published on the UI thread for lock-free cross-thread `IsIconic` queries.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub hwnd: std::sync::atomic::AtomicIsize,
+    /// Event-loop thread owning the live Win32 `HWND` so off-thread `set_click_through` queues a wake.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub owner_thread: Mutex<Option<std::thread::ThreadId>>,
     /// What the host's meter last published.
     #[doc(hidden)] pub stats: Arc<Mutex<SurfaceStats>>,
     #[doc(hidden)] pub residency: frame::ResidencyCell,
@@ -193,13 +201,12 @@ impl NativeWindow {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl BoundSink {
-    #[doc(hidden)] pub fn send(&self, event: WakeEvent) {
+    #[doc(hidden)] pub fn send(&self, event: WakeEvent) { self.try_send(event); }
+    #[doc(hidden)] pub fn try_send(&self, event: WakeEvent) -> bool {
         match self {
-            Self::EventLoop(proxy) => {
-                proxy.send_event(event).ok();
-            }
+            Self::EventLoop(proxy) => proxy.send_event(event).is_ok(),
             #[cfg(any(test, feature = "test-hooks"))]
-            Self::Test(send) => send(event),
+            Self::Test(send) => { send(event); true }
         }
     }
 }
@@ -322,26 +329,24 @@ impl WindowHandle {
         matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
-    #[doc(hidden)] pub fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
+    #[doc(hidden)] pub fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) { self.try_send(request); }
+    #[doc(hidden)] pub fn try_send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) -> bool {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let dispatch = {
-            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
-            match &mut *route {
-                Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
-                Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
-                Route::Unbound { queued } => {
-                    queued.push(Box::new(request));
-                    return;
+        {
+            enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
+            let dispatch = {
+                let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+                match &mut *route {
+                    Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
+                    Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return true; }
+                    Route::Closed => return false,
                 }
-                Route::Closed => return,
+            };
+            match dispatch {
+                Dispatch::Bound(proxy, slot) => proxy.try_send(request(slot)),
+                Dispatch::Callback(send, slot) => { send(request(slot)); true }
             }
-        };
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        match dispatch {
-            Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
-            Dispatch::Callback(send, slot) => send(request(slot)),
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
@@ -349,11 +354,12 @@ impl WindowHandle {
                 let mut route = crate::sync::lock_unpoisoned(&self.native.route);
                 match &mut *route {
                     Route::Callback { send, slot } => (Arc::clone(send), *slot),
-                    Route::Unbound { queued } => { queued.push(Box::new(request)); return; }
-                    Route::Closed => return,
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return true; }
+                    Route::Closed => return false,
                 }
             };
             send(request(slot));
+            true
         }
     }
 
@@ -392,12 +398,13 @@ impl WindowHandle {
         self.native.panel.store(false, Ordering::Release);
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
         #[cfg(target_os = "windows")]
-        self.native.hwnd.store(0, Ordering::Release);
+        { self.native.hwnd.store(0, Ordering::Release); *crate::sync::lock_unpoisoned(&self.native.owner_thread) = None; }
     }
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn set_win32_hwnd(&self, window: &Window) {
         let raw = crate::platform::win32::hwnd(window).map_or(0, |h| h as isize);
         self.native.hwnd.store(raw, Ordering::Release);
+        *crate::sync::lock_unpoisoned(&self.native.owner_thread) = (raw != 0).then(|| std::thread::current().id());
     }
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn attach_macos_minimized(
@@ -599,22 +606,6 @@ impl WindowHandle {
     pub fn flash(&self, on: bool) {
         self.request_attention(on.then_some(Attention::Informational));
     }
-    pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
-        if self.native.non_winit.load(Ordering::Acquire) && !self.is_closed() {
-            self.native.click_through.store(click_through, Ordering::Release);
-            return Ok(());
-        }
-        #[cfg(any(target_os = "ios", target_os = "android"))] { Err("window is closed".into()) }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            let window = self.window()?;
-            let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
-            window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
-            self.native.click_through.store(click_through, Ordering::Release);
-            self.reapply_win32_styles(&window);
-            Ok(())
-        }
-    }
     /// Moves the pointer to `position` in logical window points from the top-left of the
     /// window's content (view points times [`Cx::zoom`](crate::Cx::zoom), independent of display
     /// scale), synchronously on the UI thread.
@@ -643,7 +634,7 @@ impl WindowHandle {
     #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
     #[doc(hidden)] pub fn reapply_win32_styles_base(&self, _: &Window) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    fn reapply_win32_styles(&self, window: &Window) { self.reapply_win32_styles_base(window); #[cfg(target_os = "windows")] self.reapply_win32_opacity(window); }
+    pub(super) fn reapply_win32_styles(&self, window: &Window) { self.reapply_win32_styles_base(window); #[cfg(target_os = "windows")] self.reapply_win32_opacity(window); }
     /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
     /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
     /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].

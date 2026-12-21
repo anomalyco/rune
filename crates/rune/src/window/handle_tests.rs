@@ -721,8 +721,6 @@ fn closed_window_handle_queries_and_direct_mutations_return_closed_without_panic
     assert!(!handle.set_concealed(true));
     assert!(!handle.set_concealed(false));
     assert!(!handle.raise());
-    assert_eq!(handle.set_click_through(true), Err("window is closed".into()));
-    assert!(!handle.native.click_through.load(Ordering::Acquire));
     assert_eq!(handle.set_pointer_position((10.0, 20.0)), Err("window is closed".into()));
     assert_eq!(handle.with_raw_handle(|_| ()), Err("window is closed".into()));
     assert_eq!(handle.with_raw_display_handle(|_| ()), Err("window is closed".into()));
@@ -779,4 +777,212 @@ fn windows_destroyed_hwnd_guards_stay_wired() {
         next_lines.contains("self.clear_native_handle();"),
         "destroy_window_now must immediately detach native_handle via self.clear_native_handle()",
     );
+}
+
+#[test]
+fn set_click_through_queues_before_creation_seeds_and_rejects_closed_handles() {
+    let handle = WindowHandle::new("preview");
+    assert_eq!(handle.set_click_through(true), Ok(()));
+    assert!(handle.native.click_through.load(Ordering::Acquire));
+    assert_eq!(handle.set_click_through(false), Ok(()));
+    assert!(!handle.native.click_through.load(Ordering::Acquire));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let taken = handle.take_headless();
+        assert!(matches!(
+            taken[..],
+            [WakeEvent::ClickThrough(0, true), WakeEvent::ClickThrough(0, false)]
+        ));
+    }
+    #[cfg(target_arch = "wasm32")]
+    assert!(!handle.headless_pending());
+
+    // `seed_click_through` preserves pre-create overrides (both true and false) and applies the
+    // creation default when no override was recorded.
+    let unset = WindowHandle::new("unset");
+    assert!(unset.seed_click_through(true));
+    assert!(unset.native.click_through.load(Ordering::Acquire));
+
+    let pre_false = WindowHandle::new("pre-false");
+    assert_eq!(pre_false.set_click_through(false), Ok(()));
+    assert!(!pre_false.seed_click_through(true));
+    assert!(!pre_false.native.click_through.load(Ordering::Acquire));
+    assert!(!pre_false.resolve_click_through(true));
+
+    let pre_true = WindowHandle::new("pre-true");
+    assert_eq!(pre_true.set_click_through(true), Ok(()));
+    assert!(pre_true.seed_click_through(false));
+    assert!(pre_true.resolve_click_through(false));
+
+    // Bound handles without a live native window still queue in FIFO order, and closed handles fail.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let queued = WindowHandle::new("pending");
+        assert_eq!(queued.set_click_through(true), Ok(()));
+        let seen = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        let sink = Arc::clone(&seen);
+        queued.bind_sink(
+            BoundSink::Test(Arc::new(move |ev| match ev {
+                WakeEvent::ClickThrough(slot, on) => sink.lock().unwrap().push((slot, on)),
+                _ => panic!("unexpected wake event"),
+            })),
+            3,
+            false,
+        );
+        assert_eq!(queued.set_click_through(false), Ok(()));
+        assert_eq!(*seen.lock().unwrap(), vec![(3, true), (3, false)]);
+        assert_eq!(
+            crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::ClickThrough(0, true)),
+            crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+        );
+    }
+
+    // Web/non-winit seeding (`seed_click_through` / `seed_click_through_flag`) must preserve
+    // pre-create overrides in both `true -> false` and `false -> true` directions.
+    let web_true_to_false = WindowHandle::new("web-t2f");
+    assert_eq!(web_true_to_false.set_click_through(false), Ok(()));
+    web_true_to_false.seed_click_through_flag(true);
+    assert!(!web_true_to_false.is_click_through_flag());
+    assert!(!web_true_to_false.seed_click_through(true));
+
+    let web_false_to_true = WindowHandle::new("web-f2t");
+    assert_eq!(web_false_to_true.set_click_through(true), Ok(()));
+    web_false_to_true.seed_click_through_flag(false);
+    assert!(web_false_to_true.is_click_through_flag());
+    assert!(web_false_to_true.seed_click_through(false));
+
+    let web_default = WindowHandle::new("web-default");
+    web_default.seed_click_through_flag(true);
+    assert!(web_default.is_click_through_flag());
+
+    let closed = WindowHandle::new("closed");
+    closed.mark_closed(None);
+    assert_eq!(closed.set_click_through(true), Err("window is closed".into()));
+    assert!(!closed.native.click_through.load(Ordering::Acquire));
+    assert!(!closed.headless_pending());
+}
+
+#[test]
+fn set_click_through_publishes_before_apply_and_converges_across_generations() {
+    use std::cell::RefCell;
+
+    // A stale wake running concurrently with a synchronous `set_click_through(false)` retries
+    // when the generation advances and converges to `false`.
+    let handle = WindowHandle::new("race-wake");
+    assert_eq!(handle.set_click_through(true), Ok(()));
+    let log = RefCell::new(Vec::<bool>::new());
+    let applied = handle.sync_click_through_with(true, |target| {
+        log.borrow_mut().push(target);
+        if log.borrow().len() == 1 {
+            handle.apply_click_through_with(false, |inner| {
+                // Published before the native setter runs so concurrent readers see `false`.
+                assert!(!handle.resolve_click_through(true));
+                assert!(!handle.native.click_through.load(Ordering::Acquire));
+                log.borrow_mut().push(inner);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    });
+    assert_eq!(applied, Ok(false));
+    assert_eq!(log.borrow().last().copied(), Some(false));
+    assert!(!handle.resolve_click_through(true));
+
+    // A direct setter superseded while its native apply is in flight also converges to the newer state.
+    let mut direct_log = Vec::new();
+    let res = handle.apply_click_through_with(true, |target| {
+        direct_log.push(target);
+        if direct_log.len() == 1 {
+            assert_eq!(handle.set_click_through(false), Ok(()));
+        }
+        Ok(())
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(direct_log, vec![true, false]);
+    assert!(!handle.native.click_through.load(Ordering::Acquire));
+
+    // Overlapping failures (both B-before-A and A-before-B) restore committed false, never A's failed true.
+    let err_h = WindowHandle::new("err");
+    assert!(!err_h.seed_click_through(false));
+    let mut a_calls = 0;
+    let a_res = err_h.apply_click_through_with(true, |target| {
+        a_calls += 1;
+        if a_calls == 1 {
+            assert!(target);
+            assert_eq!(err_h.apply_click_through_with(false, |_| Err("b-fail".into())), Err("b-fail".into()));
+        }
+        Err("a-fail".into())
+    });
+    assert_eq!(a_res, Err("a-fail".into()));
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+    let ga = err_h.record_click_through_pending(true).generation();
+    let gb = err_h.record_click_through_pending(false).generation();
+    assert_eq!(err_h.fail_click_through(ga).map(|s| s.generation()), Some(gb));
+    assert_eq!(err_h.fail_click_through(gb), None);
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+    // Failed wake delivery rolls back unsuperseded generation to committed, and skips rollback if superseded.
+    assert_eq!(err_h.queue_click_through_with(true, || false), Err("window is closed".into()));
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+    assert_eq!(err_h.queue_click_through_with(false, || { assert_eq!(err_h.set_click_through(true), Ok(())); false }), Err("window is closed".into()));
+    assert!(err_h.resolve_click_through(false) && err_h.native.click_through.load(Ordering::Acquire));
+    // Stable-generation failure in the convergence retry loop propagates Err and restores committed.
+    let mut r_calls = 0;
+    let retry_res = err_h.apply_click_through_with(true, |target| {
+        r_calls += 1;
+        if r_calls == 1 { assert_eq!(err_h.set_click_through(false), Ok(())); return Ok(()); }
+        assert!(!target);
+        Err("retry-fail".into())
+    });
+    assert_eq!(retry_res, Err("retry-fail".into()));
+    assert!(err_h.resolve_click_through(false) && err_h.native.click_through.load(Ordering::Acquire));
+    #[cfg(target_os = "windows")]
+    {
+        assert!(err_h.should_queue_click_through_off_thread());
+        *err_h.native.owner_thread.lock().unwrap() = Some(std::thread::current().id());
+        assert!(!err_h.should_queue_click_through_off_thread());
+        let bg = err_h.clone();
+        assert!(std::thread::spawn(move || bg.should_queue_click_through_off_thread()).join().unwrap());
+    }
+}
+
+#[test]
+fn set_collection_behavior_queues_tracks_override_and_resolves_default() {
+    use crate::window::spec::options::{
+        MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
+        MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE,
+    };
+    let preview = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE | MAC_COLLECTION_FULL_SCREEN_AUXILIARY | (1 << 12);
+    assert_eq!(
+        requests::resolve_window_collection_behavior(Some(preview | MAC_COLLECTION_CAN_JOIN_ALL_SPACES)),
+        preview,
+    );
+    assert_eq!(requests::resolve_window_collection_behavior(None), 0);
+
+    let handle = WindowHandle::new("torn");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), None);
+    handle.set_collection_behavior(Some(preview));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), Some(Some(preview)));
+    handle.set_collection_behavior(None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(handle.collection_behavior_override(), Some(None));
+        let taken = handle.take_headless();
+        assert_eq!(taken.len(), 2);
+        assert!(matches!(taken[0], WakeEvent::CollectionBehavior(0, Some(bits)) if bits == preview));
+        assert!(matches!(taken[1], WakeEvent::CollectionBehavior(0, None)));
+        assert_eq!(
+            crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::CollectionBehavior(0, None)),
+            crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    assert!(!handle.headless_pending());
+
+    handle.mark_closed(None);
+    handle.set_collection_behavior(Some(0x10));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), Some(None));
+    assert!(!handle.headless_pending());
 }

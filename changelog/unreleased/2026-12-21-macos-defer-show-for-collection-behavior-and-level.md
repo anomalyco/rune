@@ -1,0 +1,1 @@
+- Fix macOS full-screen Space switching and initial hit-test flicker by deferring initial `order_front` until `MacWindowOptions::collection_behavior`, `level`, `always_on_top`, and `click_through` are applied, adding `WindowHandle::set_collection_behavior(Option<usize>)`, and queuing `WindowHandle::set_click_through` before native window creation.

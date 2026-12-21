@@ -128,6 +128,23 @@ fn sanitize_collection_behavior_prevents_mutually_exclusive_space_bits() {
 }
 
 #[test]
+fn sanitize_collection_behavior_preserves_torn_tab_preview_flags_and_strips_conflict() {
+    const FULL_SCREEN_DISALLOWS_TILING: usize = 1 << 12;
+    let preview = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE
+        | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+        | FULL_SCREEN_DISALLOWS_TILING;
+    assert_eq!(sanitize_collection_behavior(preview), preview);
+    assert_valid_appkit_groups(sanitize_collection_behavior(preview), "torn tab preview");
+    let ordinary = MacWindowOptions::default().collection_behavior(preview);
+    assert_eq!(ordinary.window_collection_behavior(), Some(preview));
+
+    // Adding the mutually exclusive CanJoinAllSpaces bit clears only CanJoinAllSpaces.
+    let conflicting = preview | MAC_COLLECTION_CAN_JOIN_ALL_SPACES;
+    assert_eq!(sanitize_collection_behavior(conflicting), preview);
+    assert_valid_appkit_groups(sanitize_collection_behavior(conflicting), "torn tab preview sanitized");
+}
+
+#[test]
 fn rejoin_spaces_action_handles_all_spaces_and_move_to_active_space_panels() {
     // CanJoinAllSpaces panels (overlays): toggle Default -> mask unless already visible on active Space.
     assert_eq!(
@@ -303,16 +320,30 @@ fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbi
     use crate::windows::OpenAs;
     use winit::dpi::{LogicalPosition, Position};
 
-    // Ordinary windows defer when either restorable_state or explicit tabbing config is present.
-    assert!(!macos_defers_initial_show(false, false, false));
-    assert!(macos_defers_initial_show(false, true, false));
-    assert!(macos_defers_initial_show(false, false, true));
-    assert!(macos_defers_initial_show(false, true, true));
-    // Non-activating panels always keep their own hidden-creation path.
-    assert!(!macos_defers_initial_show(true, false, false));
-    assert!(!macos_defers_initial_show(true, true, false));
-    assert!(!macos_defers_initial_show(true, false, true));
-    assert!(!macos_defers_initial_show(true, true, true));
+    // Ordinary windows with default options order front immediately; any pre-show property defers.
+    assert!(!macos_defers_initial_show(false, false, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, true, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, true, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, true, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, true, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, true, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, false, true));
+    // Exhaustive check across all 128 flag combinations; panels always keep their own hidden path.
+    for bits in 0u8..(1 << 7) {
+        let panel = (bits & (1 << 0)) != 0;
+        let restorable = (bits & (1 << 1)) != 0;
+        let tabbing = (bits & (1 << 2)) != 0;
+        let collection = (bits & (1 << 3)) != 0;
+        let level = (bits & (1 << 4)) != 0;
+        let always_on_top = (bits & (1 << 5)) != 0;
+        let click_through = (bits & (1 << 6)) != 0;
+        let expected = !panel && (restorable || tabbing || collection || level || always_on_top || click_through);
+        assert_eq!(
+            macos_defers_initial_show(panel, restorable, tabbing, collection, level, always_on_top, click_through),
+            expected,
+            "bits={bits:#09b}",
+        );
+    }
 
     // Deferring open_as preserves explicit position and size while withholding maximized and
     // fullscreen until after `restoreStateWithCoder:` and tabbing setup run on the hidden NSWindow.

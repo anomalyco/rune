@@ -108,10 +108,12 @@ impl Host {
         let Some(w) = self.win.as_mut().filter(|_| self.life.shown()) else { return minimize_ignored("a hidden window") };
         let is_panel = w.is_panel() || self.macos_window.launcher;
         let has_minimize_button = w.window.enabled_buttons().contains(winit::window::WindowButtons::MINIMIZE);
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        self.options.click_through = click_through;
         if let Err(reason) = can_minimize(
             cfg!(target_os = "macos"),
             is_panel,
-            self.options.click_through,
+            click_through,
             self.options.borderless,
             self.options.resizable,
             has_minimize_button,
