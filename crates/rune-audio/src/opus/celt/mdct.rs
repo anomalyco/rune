@@ -4,6 +4,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::f64::consts::TAU;
 use core::mem::size_of;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 use super::math::sin_cos_f64;
 use super::tables::WINDOW120;
@@ -15,11 +17,12 @@ const TRIG_TOTAL: usize = 480 + 240 + 120 + 60;
 const TRIG_OFFSETS: [usize; 4] = [0, 480, 720, 840];
 
 /// Fixed heap size in bytes of `MdctPlan`'s precomputed FFT and MDCT twiddle tables.
+///
+/// Kept unchanged when `std` shares the tables so `DecodeLimits::max_bytes` checks stay exact.
 pub(super) const MDCT_HEAP_BYTES: usize = (MAX_FFT + TRIG_TOTAL) * size_of::<(f32, f32)>();
 
-/// Precomputed twiddle tables for the 480/240/120/60-point FFTs and 1920/960/480/240-point IMDCTs.
 #[derive(Clone, Debug)]
-pub struct MdctPlan {
+struct SharedCeltMdct {
     fft_tw: Box<[(f32, f32)]>,
     trig: Box<[(f32, f32)]>,
     c3: f32,
@@ -28,6 +31,32 @@ pub struct MdctPlan {
     s5a: f32,
     c5b: f32,
     s5b: f32,
+}
+
+#[cfg(feature = "std")]
+fn load_mdct() -> Result<&'static SharedCeltMdct, CeltError> {
+    static SHARED: OnceLock<SharedCeltMdct> = OnceLock::new();
+    if let Some(inner) = SHARED.get() {
+        return Ok(inner);
+    }
+    let built = SharedCeltMdct::build()?;
+    Ok(SHARED.get_or_init(|| built))
+}
+
+#[cfg(not(feature = "std"))]
+fn load_mdct() -> Result<SharedCeltMdct, CeltError> {
+    SharedCeltMdct::build()
+}
+
+/// Precomputed twiddle tables for the 480/240/120/60-point FFTs and 1920/960/480/240-point IMDCTs.
+///
+/// With the `std` feature enabled, all instances share one lazily initialized table set.
+#[derive(Clone, Debug)]
+pub struct MdctPlan {
+    #[cfg(feature = "std")]
+    inner: &'static SharedCeltMdct,
+    #[cfg(not(feature = "std"))]
+    inner: SharedCeltMdct,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -51,9 +80,8 @@ impl Cpx {
     }
 }
 
-impl MdctPlan {
-    /// Builds twiddle tables for all four standard CELT block sizes (`2.5 / 5 / 10 / 20 ms`).
-    pub fn new() -> Result<Self, CeltError> {
+impl SharedCeltMdct {
+    fn build() -> Result<Self, CeltError> {
         let mut fft_tw = Vec::new();
         fft_tw
             .try_reserve_exact(MAX_FFT)
@@ -91,6 +119,25 @@ impl MdctPlan {
             c5b: c5b as f32,
             s5b: -s5b as f32,
         })
+    }
+}
+
+impl MdctPlan {
+    /// Builds twiddle tables for all four standard CELT block sizes (`2.5 / 5 / 10 / 20 ms`).
+    pub fn new() -> Result<Self, CeltError> {
+        Ok(Self { inner: load_mdct()? })
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn tables(&self) -> &SharedCeltMdct {
+        self.inner
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[inline]
+    fn tables(&self) -> &SharedCeltMdct {
+        &self.inner
     }
 
     /// Computes an unscaled forward complex DFT of length `n` (`n` in `{60, 120, 240, 480}`)
@@ -138,6 +185,7 @@ impl MdctPlan {
     }
 
     fn stockham_stage(&self, n: usize, m: usize, r: usize, src: &[Cpx], dst: &mut [Cpx]) {
+        let t = self.tables();
         let rm = r * m;
         let q = n / rm;
         let tw_step = MAX_FFT / rm;
@@ -147,7 +195,7 @@ impl MdctPlan {
                     let ob = k * rm;
                     for j in 0..m {
                         let a0 = src[k * m + j];
-                        let a1 = src[(k + q) * m + j].mul_tw(self.fft_tw[j * tw_step]);
+                        let a1 = src[(k + q) * m + j].mul_tw(t.fft_tw[j * tw_step]);
                         dst[ob + j] = Cpx::new(a0.r + a1.r, a0.i + a1.i);
                         dst[ob + j + m] = Cpx::new(a0.r - a1.r, a0.i - a1.i);
                     }
@@ -159,14 +207,14 @@ impl MdctPlan {
                     for j in 0..m {
                         let jt = j * tw_step;
                         let a0 = src[k * m + j];
-                        let a1 = src[(k + q) * m + j].mul_tw(self.fft_tw[jt]);
-                        let a2 = src[(k + 2 * q) * m + j].mul_tw(self.fft_tw[2 * jt]);
+                        let a1 = src[(k + q) * m + j].mul_tw(t.fft_tw[jt]);
+                        let a2 = src[(k + 2 * q) * m + j].mul_tw(t.fft_tw[2 * jt]);
                         let tr = a1.r + a2.r;
                         let ti = a1.i + a2.i;
-                        let ur = a0.r + self.c3 * tr;
-                        let ui = a0.i + self.c3 * ti;
-                        let vr = self.s3 * (a1.r - a2.r);
-                        let vi = self.s3 * (a1.i - a2.i);
+                        let ur = a0.r + t.c3 * tr;
+                        let ui = a0.i + t.c3 * ti;
+                        let vr = t.s3 * (a1.r - a2.r);
+                        let vi = t.s3 * (a1.i - a2.i);
                         dst[ob + j] = Cpx::new(a0.r + tr, a0.i + ti);
                         dst[ob + j + m] = Cpx::new(ur - vi, ui + vr);
                         dst[ob + j + 2 * m] = Cpx::new(ur + vi, ui - vr);
@@ -179,10 +227,10 @@ impl MdctPlan {
                     for j in 0..m {
                         let jt = j * tw_step;
                         let a0 = src[k * m + j];
-                        let a1 = src[(k + q) * m + j].mul_tw(self.fft_tw[jt]);
-                        let a2 = src[(k + 2 * q) * m + j].mul_tw(self.fft_tw[2 * jt]);
-                        let a3 = src[(k + 3 * q) * m + j].mul_tw(self.fft_tw[3 * jt]);
-                        let a4 = src[(k + 4 * q) * m + j].mul_tw(self.fft_tw[4 * jt]);
+                        let a1 = src[(k + q) * m + j].mul_tw(t.fft_tw[jt]);
+                        let a2 = src[(k + 2 * q) * m + j].mul_tw(t.fft_tw[2 * jt]);
+                        let a3 = src[(k + 3 * q) * m + j].mul_tw(t.fft_tw[3 * jt]);
+                        let a4 = src[(k + 4 * q) * m + j].mul_tw(t.fft_tw[4 * jt]);
                         let t1r = a1.r + a4.r;
                         let t1i = a1.i + a4.i;
                         let t2r = a2.r + a3.r;
@@ -192,14 +240,14 @@ impl MdctPlan {
                         let t4r = a2.r - a3.r;
                         let t4i = a2.i - a3.i;
                         dst[ob + j] = Cpx::new(a0.r + t1r + t2r, a0.i + t1i + t2i);
-                        let u1r = a0.r + self.c5a * t1r + self.c5b * t2r;
-                        let u1i = a0.i + self.c5a * t1i + self.c5b * t2i;
-                        let u2r = a0.r + self.c5b * t1r + self.c5a * t2r;
-                        let u2i = a0.i + self.c5b * t1i + self.c5a * t2i;
-                        let v1r = self.s5a * t3r + self.s5b * t4r;
-                        let v1i = self.s5a * t3i + self.s5b * t4i;
-                        let v2r = self.s5b * t3r - self.s5a * t4r;
-                        let v2i = self.s5b * t3i - self.s5a * t4i;
+                        let u1r = a0.r + t.c5a * t1r + t.c5b * t2r;
+                        let u1i = a0.i + t.c5a * t1i + t.c5b * t2i;
+                        let u2r = a0.r + t.c5b * t1r + t.c5a * t2r;
+                        let u2i = a0.i + t.c5b * t1i + t.c5a * t2i;
+                        let v1r = t.s5a * t3r + t.s5b * t4r;
+                        let v1i = t.s5a * t3i + t.s5b * t4i;
+                        let v2r = t.s5b * t3r - t.s5a * t4r;
+                        let v2i = t.s5b * t3i - t.s5a * t4i;
                         dst[ob + j + m] = Cpx::new(u1r - v1i, u1i + v1r);
                         dst[ob + j + 4 * m] = Cpx::new(u1r + v1i, u1i - v1r);
                         dst[ob + j + 2 * m] = Cpx::new(u2r - v2i, u2i + v2r);
@@ -217,7 +265,7 @@ impl MdctPlan {
         let n = FULL_MDCT_N >> shift;
         let n2 = n >> 1;
         let n4 = n >> 2;
-        let trig = &self.trig[TRIG_OFFSETS[shift]..TRIG_OFFSETS[shift] + n4];
+        let trig = &self.tables().trig[TRIG_OFFSETS[shift]..TRIG_OFFSETS[shift] + n4];
         let mut buf_a = [Cpx::default(); MAX_FFT];
         let mut buf_b = [Cpx::default(); MAX_FFT];
 
@@ -249,5 +297,18 @@ impl MdctPlan {
             out[i] = w2 * x2 - w1 * x1;
             out[OVERLAP - 1 - i] = w1 * x2 + w2 * x1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "std")]
+    #[test]
+    fn new_and_clone_share_cached_tables() {
+        let first = super::MdctPlan::new().expect("first mdct plan");
+        let second = super::MdctPlan::new().expect("second mdct plan");
+        let cloned = first.clone();
+        assert!(core::ptr::eq(first.inner, second.inner));
+        assert!(core::ptr::eq(first.inner, cloned.inner));
     }
 }

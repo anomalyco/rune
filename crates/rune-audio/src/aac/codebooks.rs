@@ -6,6 +6,8 @@
 
 use alloc::vec::Vec;
 use core::mem::size_of;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 use super::imdct::{exp2_quarter_f32, pow43_f32};
 use super::{AacError, BitReader, reserve_exact};
@@ -143,9 +145,8 @@ pub const fn packed_table(tree_idx: usize) -> &'static [u32] {
     RAW_TABLES[tree_idx]
 }
 
-/// Flat Huffman binary-trie forest and inverse-quantization lookup tables for AAC-LC.
 #[derive(Clone, Debug)]
-pub struct Codebooks {
+struct CodebooksInner {
     /// Internal trie nodes: non-negative entries are child node offsets from the tree root;
     /// negative entries encode leaf symbol `!entry as u16`.
     nodes: Vec<[i16; 2]>,
@@ -158,23 +159,8 @@ pub struct Codebooks {
     intensity_scf: [f32; 256],
 }
 
-impl Codebooks {
-    /// Returns the fixed heap bytes allocated by [`Self::build`].
-    #[inline]
-    pub(super) const fn heap_bytes() -> usize {
-        let mut total_nodes = 0usize;
-        let mut i = 0;
-        while i < NUM_CODEBOOKS {
-            total_nodes += RAW_TABLES[i].len().saturating_sub(1);
-            i += 1;
-        }
-        total_nodes
-            .saturating_mul(size_of::<[i16; 2]>())
-            .saturating_add(POW43_LEN.saturating_mul(size_of::<f32>()))
-    }
-
-    /// Builds all 12 Huffman tries and precomputed dequantization tables with fallible allocation.
-    pub fn build() -> Result<Self, AacError> {
+impl CodebooksInner {
+    fn build() -> Result<Self, AacError> {
         let mut total_nodes = 0usize;
         for table in &RAW_TABLES {
             total_nodes = total_nodes
@@ -210,15 +196,66 @@ impl Codebooks {
             intensity_scf,
         })
     }
+}
+
+#[cfg(feature = "std")]
+fn load_codebooks() -> Result<&'static CodebooksInner, AacError> {
+    static SHARED: OnceLock<CodebooksInner> = OnceLock::new();
+    if let Some(inner) = SHARED.get() {
+        return Ok(inner);
+    }
+    let built = CodebooksInner::build()?;
+    Ok(SHARED.get_or_init(|| built))
+}
+
+#[cfg(not(feature = "std"))]
+fn load_codebooks() -> Result<CodebooksInner, AacError> {
+    CodebooksInner::build()
+}
+
+/// Flat Huffman binary-trie forest and inverse-quantization lookup tables for AAC-LC.
+///
+/// With the `std` feature enabled, all instances share one lazily initialized table set.
+#[derive(Clone, Debug)]
+pub struct Codebooks {
+    #[cfg(feature = "std")]
+    inner: &'static CodebooksInner,
+    #[cfg(not(feature = "std"))]
+    inner: CodebooksInner,
+}
+
+impl Codebooks {
+    /// Returns the fixed heap bytes allocated by [`Self::build`].
+    ///
+    /// Kept unchanged when `std` shares the tables so `DecodeLimits::max_bytes` checks stay exact.
+    #[inline]
+    pub(super) const fn heap_bytes() -> usize {
+        let mut total_nodes = 0usize;
+        let mut i = 0;
+        while i < NUM_CODEBOOKS {
+            total_nodes += RAW_TABLES[i].len().saturating_sub(1);
+            i += 1;
+        }
+        total_nodes
+            .saturating_mul(size_of::<[i16; 2]>())
+            .saturating_add(POW43_LEN.saturating_mul(size_of::<f32>()))
+    }
+
+    /// Builds all 12 Huffman tries and precomputed dequantization tables with fallible allocation.
+    pub fn build() -> Result<Self, AacError> {
+        Ok(Self {
+            inner: load_codebooks()?,
+        })
+    }
 
     /// Decodes one Huffman symbol from tree `tree_idx` (`0..11` spectral, `11` scalefactor).
     #[inline]
     pub fn decode_symbol(&self, tree_idx: usize, br: &mut BitReader<'_>) -> Result<u16, AacError> {
-        let root = self.roots[tree_idx];
+        let root = self.inner.roots[tree_idx];
         let mut rel = 0usize;
         loop {
             let bit = usize::from(br.read_bit()?);
-            let next = self.nodes[root + rel][bit];
+            let next = self.inner.nodes[root + rel][bit];
             if next < 0 {
                 return Ok((!next) as u16);
             }
@@ -233,8 +270,8 @@ impl Codebooks {
             return 0.0;
         }
         let mag = usize::from(q.unsigned_abs());
-        let val = if mag < self.pow43.len() {
-            self.pow43[mag]
+        let val = if mag < self.inner.pow43.len() {
+            self.inner.pow43[mag]
         } else {
             pow43_f32(mag as u32)
         };
@@ -244,13 +281,13 @@ impl Codebooks {
     /// Returns the normalized scalefactor gain for biased index `idx` (`0..256`).
     #[inline]
     pub(super) fn normal_scale(&self, idx: usize) -> f32 {
-        self.normal_scf[idx]
+        self.inner.normal_scf[idx]
     }
 
     /// Returns the intensity-stereo gain for biased index `idx` (`0..256`).
     #[inline]
     pub(super) fn intensity_scale(&self, idx: usize) -> f32 {
-        self.intensity_scf[idx]
+        self.inner.intensity_scf[idx]
     }
 }
 
@@ -490,3 +527,16 @@ static SCF_CB: [u32; 121] = [
     0x137ffea, 0x137ffeb, 0x137ffe6, 0x137ffe0, 0x137ffe1, 0x137ffe2, 0x137ffe3, 0x137ffe4, 0x137ffe5,
     0x137ffd7, 0x137ffec, 0x137fff4, 0x137fff3,
 ];
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "std")]
+    #[test]
+    fn build_and_clone_share_cached_tables() {
+        let first = super::Codebooks::build().expect("first codebooks");
+        let second = super::Codebooks::build().expect("second codebooks");
+        let cloned = first.clone();
+        assert!(core::ptr::eq(first.inner, second.inner));
+        assert!(core::ptr::eq(first.inner, cloned.inner));
+    }
+}

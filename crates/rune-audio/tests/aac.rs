@@ -812,3 +812,49 @@ fn rejects_out_of_range_or_special_band_pulses_and_reports_scratch_bytes() {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn cached_and_dynamic_imdct_and_cloned_decoders_match_and_stay_isolated() {
+    for n in [16usize, 64, 256, 2048] {
+        let mut plan = must_ok(Imdct::build(n), "imdct");
+        let mut spec = alloc::vec![0.0f32; n / 2];
+        spec[3] = 1.25;
+        let mut out = alloc::vec![0.0f32; n];
+        let scale = 2.0 / (n as f64);
+        plan.transform(&spec, &mut out, scale);
+        for (i, &sample) in out.iter().enumerate() {
+            let angle = (TAU / (n as f64)) * ((i as f64) + 0.5 + (n as f64) * 0.25) * 3.5;
+            let expected = (1.25 * sin_cos_f64(angle).1 * scale) as f32;
+            assert_close_f32(sample, expected, 1e-6, "imdct size parity");
+        }
+        let mut cloned = plan.clone();
+        let mut out_clone = alloc::vec![0.0f32; n];
+        cloned.transform(&spec, &mut out_clone, scale);
+        assert_eq!(out, out_clone);
+    }
+    for bad in [0usize, 8, 12, 48, 16_384] {
+        assert_eq!(Imdct::build(bad).err(), Some(AacError::InvalidData));
+    }
+
+    let cb_a = must_ok(Codebooks::build(), "cb a");
+    let cb_b = cb_a.clone();
+    let mut br_a = BitReader::new(&[0x00, 0x00, 0x00, 0x00]);
+    let mut br_b = BitReader::new(&[0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(
+        must_ok(cb_a.decode_symbol(0, &mut br_a), "sym a"),
+        must_ok(cb_b.decode_symbol(0, &mut br_b), "sym b"),
+    );
+
+    let frames: [&[u8]; 4] = [&TNS_RAW, &WIN_START_RAW, &WIN_SHORT_RAW, &WIN_STOP_RAW];
+    let mut dec_a = must_ok(AacDecoder::from_asc(&ASC_44K_MONO), "dec a");
+    let mut dec_b = must_ok(AacDecoder::from_asc(&ASC_44K_MONO), "dec b");
+    let mut dec_c = dec_a.clone();
+    let (mut out_a, mut out_b, mut out_c) = (Vec::new(), Vec::new(), Vec::new());
+    for pkt in frames {
+        assert_eq!(must_ok(dec_a.decode_frame(pkt, &mut out_a), "a"), 1024);
+        assert_eq!(must_ok(dec_b.decode_frame(pkt, &mut out_b), "b"), 1024);
+        assert_eq!(must_ok(dec_c.decode_frame(pkt, &mut out_c), "c"), 1024);
+    }
+    assert_eq!(out_a, out_b);
+    assert_eq!(out_a, out_c);
+}
