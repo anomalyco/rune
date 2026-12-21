@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use crate::aaa::{Mask, Rule, Scratch};
-use crate::blit::gradient::GradientSampler;
+use crate::blit::gradient::{GradientLut, GradientSampler};
 use crate::blit::layer::apply_rect_clip;
 use crate::blit::mask::{
     apply_rendered_mask, clear_mask_rect, ensure_zeroed_mask, rasterize_path_mask_bounded,
 };
 use crate::blit::pattern::{PatternSampler, PreparedPattern};
-use crate::blit::pixmap::Pixmap;
+use crate::blit::pixmap::{Pixmap, scale_premul, src_over_pixel};
 use crate::blit::render_compiled;
 use crate::compile::defs::{
     DefsTable, GradientDef, GradientStop, LinearGradient, MaskType, RadialGradient, SpreadMethod,
@@ -909,4 +909,82 @@ fn canvas_export_guards_and_pixmap_linear_slice_safety() {
     let mut long = [0xEEu8; 12];
     assert!(pm.to_linear_premul_into(&mut long));
     assert_eq!((&long[..4], long[7], &long[8..]), (&[10, 20, 30, 255][..], 128, &[0xEE; 4][..]));
+}
+
+#[test]
+fn gradient_lut_cache_and_composite_row_parity() {
+    let st = |offset, color, is_current_color, stop_opacity| GradientStop { offset, color, is_current_color, stop_opacity };
+    let s_a: Arc<[GradientStop]> = Arc::from([
+        st(0.0, [240, 20, 40, 255], false, 1.0), st(0.5, [20, 220, 80, 200], false, 1.0), st(1.0, [10, 40, 250, 255], false, 1.0),
+    ]);
+    let s_b: Arc<[GradientStop]> = Arc::from([
+        st(0.0, [10, 20, 30, 255], false, 1.0), st(0.0, [0, 0, 0, 255], true, 0.75), st(1.0, [250, 240, 10, 180], false, 1.0),
+    ]);
+    let s_short: Arc<[GradientStop]> = Arc::from([s_b[0], s_b[1]]);
+    let s_pad_zero: Arc<[GradientStop]> = Arc::from([s_b[0], s_b[1], st(0.0, [0; 4], false, 1.0)]);
+    let s_eight: Arc<[GradientStop]> = Arc::from((0..8u8).map(|i| st(f32::from(i) / 7.0, [i * 30, 255 - i * 30, 90, 240], false, 1.0)).collect::<Vec<_>>());
+    let s_long: Arc<[GradientStop]> = Arc::from((0..10u8).map(|i| st(f32::from(i) / 9.0, [i * 25, 255 - i * 25, 128, 220], false, 1.0)).collect::<Vec<_>>());
+    let lin = |stops: &Arc<[GradientStop]>, x2, tf, spread| GradientDef::Linear(LinearGradient {
+        x1: Length::Number(0.0), y1: Length::Number(0.0), x2: Length::Number(x2), y2: Length::Number(0.0),
+        units: Units::UserSpaceOnUse, transform: tf, spread, stops: Arc::clone(stops),
+    });
+    let rad = |stops: &Arc<[GradientStop]>, fx, fr, tf, spread| GradientDef::Radial(RadialGradient {
+        cx: Length::Number(8.0), cy: Length::Number(6.0), r: Length::Number(10.0),
+        fx: Some(Length::Number(fx)), fy: Some(Length::Number(4.0)), fr: Length::Number(fr),
+        units: Units::UserSpaceOnUse, transform: tf, spread, stops: Arc::clone(stops),
+    });
+    let (sk, id) = (Transform::new(0.8, 0.35, -0.45, 1.15, -3.25, 2.75), Transform::IDENTITY);
+    let (mut slot, mut slot_ptr): (Option<Box<GradientLut>>, Option<*const GradientLut>) = (None, None);
+    let cases = [
+        (lin(&s_a, 16.0, id, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+        (lin(&s_a, 16.0, sk, SpreadMethod::Reflect), 1.0, [255, 0, 0, 255]),
+        (lin(&s_a, 0.0, id, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+        (lin(&s_a, 16.0, sk, SpreadMethod::Repeat), 0.4, [0, 0, 0, 255]),
+        (lin(&s_b, 16.0, sk, SpreadMethod::Pad), 1.0, [10, 200, 240, 255]),
+        (lin(&s_b, 16.0, sk, SpreadMethod::Pad), 1.0, [200, 10, 90, 160]),
+        (lin(&s_short, 16.0, id, SpreadMethod::Pad), 0.7, [200, 10, 90, 160]),
+        (lin(&s_pad_zero, 16.0, id, SpreadMethod::Pad), 0.7, [200, 10, 90, 160]),
+        (lin(&s_eight, 16.0, id, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+        (rad(&s_long, 5.0, 1.5, sk, SpreadMethod::Repeat), 0.85, [0, 0, 0, 255]),
+        (lin(&s_eight, 16.0, id, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+        (rad(&s_b, 6.0, 0.0, id, SpreadMethod::Reflect), 0.6, [80, 160, 240, 200]),
+        (rad(&s_a, 8.0, 8.0, sk, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+        (rad(&s_a, 8.0, 10.0, sk, SpreadMethod::Pad), 1.0, [0, 0, 0, 255]),
+    ];
+    let mask = [0u8, 255, 1, 127, 128, 254, 0, 63, 255, 19, 255, 0];
+    let seed = [0u8, 0, 0, 0, 40, 20, 10, 120, 200, 200, 200, 255, 15, 30, 45, 90];
+    let bbox = [0.0, 0.0, 16.0, 16.0];
+    for (ci, (def, op, cc)) in cases.iter().enumerate() {
+        let mut fresh = None;
+        let exp = GradientSampler::new(def, bbox, id, *op, *cc, [16.0, 16.0], &mut fresh).unwrap();
+        let act = GradientSampler::new(def, bbox, id, *op, *cc, [16.0, 16.0], &mut slot).unwrap();
+        for (y, x0) in [(0u32, 0u32), (5, 3), (11, 7)] {
+            let mut got: Vec<u8> = seed.iter().copied().cycle().take(mask.len() * 4).collect();
+            let mut want = got.clone();
+            act.composite_row(y, x0, &mask, &mut got);
+            for (i, &cov) in mask.iter().enumerate() {
+                if cov != 0 {
+                    src_over_pixel(&mut want[i * 4..i * 4 + 4], scale_premul(exp.sample(x0 + i as u32, y), cov));
+                }
+            }
+            assert_eq!(got, want, "case={ci} y={y} x0={x0}");
+        }
+        drop(act);
+        let cur = slot.as_deref().map(std::ptr::from_ref).unwrap();
+        assert_eq!(*slot_ptr.get_or_insert(cur), cur);
+    }
+    for r in [20u8, 200, 110, 250] {
+        let tmp: Arc<[GradientStop]> = Arc::from([st(0.0, [r, 0, 0, 255], false, 1.0), st(1.0, [0, 0, r, 255], false, 1.0)]);
+        let def = lin(&tmp, 16.0, id, SpreadMethod::Pad);
+        let mut fresh = None;
+        let exp = GradientSampler::new(&def, bbox, id, 1.0, [0; 4], [16.0, 16.0], &mut fresh).unwrap();
+        let act = GradientSampler::new(&def, bbox, id, 1.0, [0; 4], [16.0, 16.0], &mut slot).unwrap();
+        assert_eq!(act.sample(0, 0), exp.sample(0, 0), "r={r}");
+    }
+    let s = GradientSampler::new(&cases[0].0, bbox, id, 1.0, [0; 4], [16.0, 16.0], &mut slot).unwrap();
+    let (mut short, mut want_short) = ([0xAAu8; 10], [0xAAu8; 10]);
+    s.composite_row(0, u32::MAX, &[255, 128, 255, 255], &mut short);
+    src_over_pixel(&mut want_short[0..4], scale_premul(s.sample(u32::MAX, 0), 255));
+    src_over_pixel(&mut want_short[4..8], scale_premul(s.sample(u32::MAX, 0), 128));
+    assert_eq!(short, want_short);
 }
