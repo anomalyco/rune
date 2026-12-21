@@ -32,13 +32,15 @@ impl El {
     pub fn isolate(mut self, range: Range<usize>, dir: Direction) -> Self {
         let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end && range.end <= t.content.len() && t.content.is_char_boundary(range.start) && t.content.is_char_boundary(range.end);
-        let (a, b) = (range.start as u32, range.end as u32);
-        if !ok || t.cold.isolates_slice().iter().any(|&(s, e, _)| s < b && a < e) {
+        if !ok {
             return self;
         }
+        let (a, b) = (range.start as u32, range.end as u32);
+        let Some(at) = crate::el::pills::disjoint_insert_at(t.cold.isolates_slice(), a, b, |&(s, e, _)| (s, e)) else {
+            return self;
+        };
         let isolates = t.cold.isolates.get_or_insert_with(|| Box::new(Vec::new()));
-        let at = isolates.partition_point(|r| r.0 < a);
-        isolates.insert(at, (a, b, dir));
+        crate::el::pills::insert_at(isolates, at, (a, b, dir));
         t.clear_shape();
         self
     }
@@ -80,9 +82,14 @@ fn collect_isolates(
                 && content[p.end as usize..].starts_with('\u{2069}')
         };
         for p in pills.iter().filter(|p| p.bare.is_none() && !marked_pill(p)) {
-            if !isolates.as_slice().iter().any(|&(a, b, _)| a < p.end && p.start < b) {
-                let at = isolates.as_slice().partition_point(|r| r.0 < p.start);
-                isolates.insert(at, (p.start, p.end, Direction::Auto));
+            let Some(at) = crate::el::pills::disjoint_insert_at(isolates.as_slice(), p.start, p.end, |&(a, b, _)| (a, b)) else {
+                continue;
+            };
+            let entry = (p.start, p.end, Direction::Auto);
+            if at == isolates.len() {
+                isolates.push(entry);
+            } else {
+                isolates.insert(at, entry);
             }
         }
     }
@@ -983,5 +990,107 @@ mod tests {
         assert!(cached.cold.strikes.is_empty());
         assert!(!cached.redacted);
         assert_eq!(cached.case(), None);
+    }
+
+    #[test]
+    fn isolate_insert_handles_order_touching_and_first_writer_wins() {
+        // Sorted append, touching boundaries, and invalid ranges.
+        let mut el = text("0123456789")
+            .isolate(0..3, Direction::Ltr)
+            .isolate(3..6, Direction::Rtl)
+            .isolate(6..9, Direction::Auto)
+            .isolate(2..2, Direction::Ltr)
+            .isolate(5..3, Direction::Ltr)
+            .isolate(0..99, Direction::Ltr);
+        el.text.as_mut().unwrap().key_shape(1.0);
+        let keyed = el.text.as_deref().unwrap().shape();
+        assert!(keyed.is_some());
+
+        // Overlapping inserts keep the first writer and leave the cached shape intact.
+        let el = el
+            .isolate(0..3, Direction::Rtl)
+            .isolate(1..4, Direction::Rtl)
+            .isolate(4..5, Direction::Ltr)
+            .isolate(5..7, Direction::Ltr)
+            .isolate(2..8, Direction::Auto);
+        let spec = el.text.as_deref().unwrap();
+        assert_eq!(
+            spec.cold.isolates_slice(),
+            &[(0, 3, Direction::Ltr), (3, 6, Direction::Rtl), (6, 9, Direction::Auto)],
+        );
+        assert_eq!(spec.shape(), keyed);
+
+        // Reverse and interleaved inserts stay sorted; touching middle fills the gap.
+        let rev = text("0123456789")
+            .isolate(6..9, Direction::Auto)
+            .isolate(0..3, Direction::Ltr)
+            .isolate(3..6, Direction::Rtl)
+            .isolate(9..10, Direction::Ltr);
+        assert_eq!(
+            rev.text.as_deref().unwrap().cold.isolates_slice(),
+            &[
+                (0, 3, Direction::Ltr),
+                (3, 6, Direction::Rtl),
+                (6, 9, Direction::Auto),
+                (9, 10, Direction::Ltr),
+            ],
+        );
+
+        // Invalid-only isolate does not allocate `TextCold`.
+        let invalid = text("abc").isolate(1..1, Direction::Ltr).isolate(0..10, Direction::Ltr);
+        assert!(invalid.text.as_deref().unwrap().cold.get().is_none());
+    }
+
+    #[test]
+    fn collect_isolates_and_disjoint_slot_match_linear_scan() {
+        let chip = |start: u32, end: u32| crate::text::PillChip {
+            start,
+            end,
+            icon: None,
+            icon_anim_rate: None,
+            icon_playback: None,
+            image: None,
+            bg: None,
+            fg: None,
+            ring: None,
+            radius: None,
+            pad_x: None,
+            margin_x: None,
+            bare: None,
+        };
+        let pills = [chip(0, 2), chip(1, 4), chip(3, 5), chip(5, 7), chip(8, 10)];
+        let got = collect_isolates("0123456789", &[(2, 5, Direction::Ltr)], &pills);
+        assert_eq!(
+            got.as_slice(),
+            &[
+                (0, 2, Direction::Auto),
+                (2, 5, Direction::Ltr),
+                (5, 7, Direction::Auto),
+                (8, 10, Direction::Auto),
+            ],
+        );
+
+        let sets: &[&[(u32, u32)]] = &[
+            &[],
+            &[(2, 5)],
+            &[(0, 3), (3, 6)],
+            &[(1, 2), (4, 6), (8, 9)],
+        ];
+        for &items in sets {
+            for start in 0..=10 {
+                for end in start..=10 {
+                    let want = if items.iter().any(|&(s, e)| s < end && start < e) {
+                        None
+                    } else {
+                        Some(items.partition_point(|&(s, _)| s < start))
+                    };
+                    assert_eq!(
+                        crate::el::pills::disjoint_insert_at(items, start, end, |&r| r),
+                        want,
+                        "items={items:?} range={start}..{end}",
+                    );
+                }
+            }
+        }
     }
 }
