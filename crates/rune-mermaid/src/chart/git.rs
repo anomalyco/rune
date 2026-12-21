@@ -163,11 +163,11 @@ impl ReachScratch {
 
 /// Whether `to` is `from` or one of its ancestors.
 fn reaches(commits: &[Commit], from: usize, to: usize, scratch: &mut ReachScratch) -> bool {
+    if from >= commits.len() || to >= commits.len() {
+        return false;
+    }
     if from == to {
         return true;
-    }
-    if from >= commits.len() {
-        return false;
     }
     let stamp = scratch.reset(commits.len());
     let seen = &mut scratch.seen_gen[..commits.len()];
@@ -178,7 +178,11 @@ fn reaches(commits: &[Commit], from: usize, to: usize, scratch: &mut ReachScratc
         }
         if seen[c] != stamp {
             seen[c] = stamp;
-            scratch.stack.extend(&commits[c].parents);
+            for &p in &commits[c].parents {
+                if p < commits.len() {
+                    scratch.stack.push(p);
+                }
+            }
         }
     }
     false
@@ -502,8 +506,10 @@ mod index_tests {
         let commits = [node(vec![]), node(vec![0]), node(vec![0]), node(vec![1, 2]), node(vec![1])];
         let mut scratch = ReachScratch::default();
         assert!(reaches(&commits, 2, 2, &mut scratch));
-        assert!(reaches(&[], 0, 0, &mut scratch));
+        assert!(!reaches(&[], 0, 0, &mut scratch));
         assert!(!reaches(&commits, commits.len(), 0, &mut scratch));
+        assert!(!reaches(&commits, 0, commits.len(), &mut scratch));
+        assert!(!reaches(&commits, commits.len(), commits.len(), &mut scratch));
         // Early return leaves node 1 on the stack; later queries must clear stack and advance stamp.
         assert!(reaches(&commits, 3, 2, &mut scratch));
         assert!(!reaches(&commits, 2, 1, &mut scratch));
@@ -527,6 +533,12 @@ mod index_tests {
         assert!(!reaches(&cyclic, 0, 1, &mut scratch));
         assert!(!reaches(&cyclic, 1, 0, &mut scratch));
         assert!(reaches(&cyclic, 1, 2, &mut scratch));
+
+        let oob = [node(vec![2]), node(vec![])];
+        assert!(!reaches(&oob, 0, 1, &mut scratch));
+        assert!(!reaches(&oob, 0, 2, &mut scratch));
+        let oob_with_valid = [node(vec![2, 1]), node(vec![])];
+        assert!(reaches(&oob_with_valid, 0, 1, &mut scratch));
     }
 
     #[test]
@@ -551,10 +563,11 @@ mod index_tests {
         assert!(((lane_center(&ordered, "bot")[1] - lane_center(&ordered, "main")[1]) - (gap + extra)).abs() < 1e-3);
         assert!(((lane_center(&ordered, "mid")[1] - lane_center(&ordered, "bot")[1]) - gap).abs() < 1e-3);
 
-        let down_plain = draw(&git_graph("gitGraph TB:\ncommit id: \"Alpha\"\nbranch dev\ncommit id: \"Beta\""), &paint).unwrap();
-        let down_tag = draw(&git_graph("gitGraph TB:\ncommit id: \"Alpha\"\nbranch dev\ncommit id: \"Beta\" tag: \"v1\""), &paint).unwrap();
+        let down_plain = draw(&git_graph("gitGraph TB:\ncommit id: \"commit-alpha\"\nbranch dev\ncommit id: \"commit-beta\""), &paint).unwrap();
+        let down_tag = draw(&git_graph("gitGraph TB:\ncommit id: \"commit-alpha\"\nbranch dev\ncommit id: \"commit-beta\" tag: \"v1\""), &paint).unwrap();
         let dx_plain = lane_center(&down_plain, "dev")[0] - lane_center(&down_plain, "main")[0];
         let dx_tag = lane_center(&down_tag, "dev")[0] - lane_center(&down_tag, "main")[0];
-        assert!(dx_tag > dx_plain + 9.0);
+        let tag_w = measure("v1", small(&paint)).size[0] + 2.0 * PAD[0];
+        assert!(((dx_tag - dx_plain) - (tag_w + 10.0)).abs() < 1e-3);
     }
 }
