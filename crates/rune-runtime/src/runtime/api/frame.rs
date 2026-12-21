@@ -2,39 +2,53 @@
 
 use super::*;
 
+struct OuterFrameGuard<'a, S: 'static> {
+    rt: &'a mut Runtime<S>,
+    owned: bool,
+}
+
+impl<S: 'static> Drop for OuterFrameGuard<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.owned {
+            end_outer_frame_outlined(self.rt.core_mut());
+        }
+    }
+}
+
+#[inline(never)]
+fn end_outer_frame_outlined(core: &mut RuntimeCore) {
+    core.end_outer_frame_scope();
+}
+
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
-    #[inline]
-    fn with_outer_frame<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        struct Guard<'a, S: 'static> {
-            rt: &'a mut Runtime<S>,
-            owned: bool,
-        }
-        impl<S: 'static> Drop for Guard<'_, S> {
-            fn drop(&mut self) {
-                if self.owned {
-                    self.rt.core_mut().end_outer_frame_scope();
-                }
-            }
-        }
+    #[inline(never)]
+    fn run_frame_step(&mut self, step: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         let owned = self.core_mut().begin_outer_frame_scope();
-        let guard = Guard { rt: self, owned };
-        f(&mut *guard.rt)
+        let guard = OuterFrameGuard { rt: self, owned };
+        guard.rt.drain_headless_handle_updates();
+        guard.rt.with_scoped_driver(|core, app| step(core, app));
+        if guard.rt.hooks.shared_windows.is_some() || guard.rt.hooks.headless_lifecycle.is_some() {
+            guard.rt.finish_headless_frame_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_headless_frame_cold(&mut self) {
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
     }
 
     /// Advances animation time by `dt` real seconds, runs queued handlers, re-runs the view only
     /// if state changed, steps `Scene`, growth, scroll and reveals, and builds this frame's
     /// instances.
-    #[inline]
     pub fn frame(&mut self, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame(app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame(app, dt));
+        out
     }
 
     /// Advances one frame identically to [`Self::frame`], returning the final resolved
@@ -43,16 +57,12 @@ impl<S: 'static> Runtime<S> {
     ///
     /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
     /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
-    #[inline]
     pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| hooks::paint::frame_snapshot(core, app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = None;
+        self.run_frame_step(&mut |core, app| {
+            out = Some(hooks::paint::frame_snapshot(core, app, dt));
+        });
+        out.expect("frame_snapshot step runs once")
     }
 
     /// Advances one frame without emitting GPU `Instance`s, `SnapshotFrame` commands, or
@@ -63,16 +73,12 @@ impl<S: 'static> Runtime<S> {
     /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
     /// and `on_visible`—so headless and TUI hosts can step cheaply and only call
     /// [`Self::frame_snapshot`] when `step_headless` returns `true`.
-    #[inline]
     pub fn step_headless(&mut self, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let changed = rt.with_scoped_driver(|core, app| hooks::paint::step_headless(core, app, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            changed
-        })
+        let mut changed = false;
+        self.run_frame_step(&mut |core, app| {
+            changed = hooks::paint::step_headless(core, app, dt);
+        });
+        changed
     }
 
     /// Advances one frame `gap` seconds after the previous frame using the same
@@ -80,28 +86,17 @@ impl<S: 'static> Runtime<S> {
     /// covered gaps: the logical app clock advances by the full `gap`, while animation time
     /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
     /// `dt` to all motion after).
-    #[inline]
     pub fn frame_after_gap(&mut self, gap: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame_after_gap(app, gap));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame_after_gap(app, gap));
+        out
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
-        self.with_outer_frame(|rt| {
-            rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame_split(app, catch_up, dt));
-            rt.drain_headless_shared_windows();
-            rt.run_headless_on_ready();
-            rt.poll_headless_quit_cleanup();
-            out
-        })
+    #[doc(hidden)]
+    pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
+        let mut out = false;
+        self.run_frame_step(&mut |core, app| out = core.frame_split(app, catch_up, dt));
+        out
     }
 
     #[inline(always)]

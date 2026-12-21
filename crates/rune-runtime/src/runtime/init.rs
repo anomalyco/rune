@@ -6,6 +6,26 @@ impl RuntimeCore {
         Self::new_inner(viewport, env, text, false)
     }
 
+    /// Creates a standalone headless [`RuntimeCore`] (building a deterministic [`TextSystem`] when
+    /// `text` is `None`), installs element hooks, marks layer effects used, and arms the
+    /// standalone headless foreground lease.
+    #[inline(never)]
+    pub(crate) fn new_standalone(viewport: (f32, f32), env: Env, text: Option<TextSystem>) -> Self {
+        crate::runtime::host_hooks::ensure_el_hooks();
+        let text = text.unwrap_or_else(|| {
+            let mut text = TextSystem::default();
+            // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
+            // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
+            // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
+            text.set_respect_user_font_smoothing(false);
+            text
+        });
+        rune_core::render_used::mark_layer_effects();
+        let mut core = Self::new(viewport, env, text);
+        core.host.foreground_lease.arm();
+        core
+    }
+
     /// Creates an isolated scratch runtime for idle-time input warmup: sets `wall_start` so
     /// time-based input paths match live hosts, omits global media `headless_reset()`, and
     /// leaves `HeadlessForegroundLease` unarmed.
