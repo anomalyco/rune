@@ -23,6 +23,7 @@
 //! and compiles them for macOS, iOS and the iOS simulator. `RUNE_DISABLE_METALLIB=1` turns
 //! precompiled libraries off.
 
+use std::fmt::{self, Write};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -278,12 +279,65 @@ pub(super) fn short_hash(hash: &rune_core::blake3::Hash) -> String {
     short(hash)
 }
 
+/// Stack-allocated 33-byte precompiled Metal function key (`"k"` plus 32 lowercase hex digits of
+/// the pipeline's BLAKE3 digest).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct BuiltinKey([u8; 33]);
+
+impl BuiltinKey {
+    fn from_hash(hash: &rune_core::blake3::Hash) -> Self {
+        let hex = hash.to_hex();
+        let mut bytes = [0u8; 33];
+        bytes[0] = b'k';
+        bytes[1..].copy_from_slice(&hex.as_bytes()[..32]);
+        Self(bytes)
+    }
+
+    /// Returns the key as a 33-byte lowercase ASCII `&str` (`"k<32 hex>"`).
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("builtin key bytes are valid ASCII")
+    }
+}
+
+impl std::ops::Deref for BuiltinKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for BuiltinKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for BuiltinKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// Infallible `fmt::Write` adapter streaming formatted bytes straight into a BLAKE3 hasher.
+struct HasherWriter<'a>(&'a mut rune_core::blake3::Hasher);
+
+impl Write for HasherWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 pub(super) fn key(
     ir: &Ir,
     point: &Point<'_>,
     resources: &EntryPointResources,
     points: bool,
-) -> String {
+) -> BuiltinKey {
     let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(ir.hash.as_bytes());
     let Point {
@@ -291,14 +345,13 @@ pub(super) fn key(
         entry,
         constants,
     } = point;
-    hasher.update(
-        format!(
-            "{kind:?}|{entry:?}|{constants:?}|{:?}|{points}|{resources:?}",
-            ir.checks
-        )
-        .as_bytes(),
-    );
-    format!("k{}", short(&hasher.finalize()))
+    write!(
+        HasherWriter(&mut hasher),
+        "{kind:?}|{entry:?}|{constants:?}|{:?}|{points}|{resources:?}",
+        ir.checks
+    )
+    .expect("BLAKE3 fmt::Write adapter is infallible");
+    BuiltinKey::from_hash(&hasher.finalize())
 }
 
 #[cfg(test)]

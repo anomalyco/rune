@@ -310,7 +310,7 @@ impl PipelineLayout {
                 for (s, stage) in STAGES.iter().enumerate() {
                     if !entry.visibility.contains(*stage) { continue }
                     storage[s] |= is_storage;
-                    stages[s].resources.insert(binding, try_target(entry, &mut counts[s])?);
+                    stages[s].insert(binding, try_target(entry, &mut counts[s])?);
                 }
             }
         }

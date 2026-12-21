@@ -16,6 +16,7 @@ use rune_objc::metal::{
 };
 
 
+use super::builtin::BuiltinKey;
 use super::cache::{ArchiveInner};
 use super::format::{compact_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw};
@@ -60,7 +61,7 @@ impl std::ops::Deref for PipelineStateRef<'_> {
 enum XrFunctions {
     /// Both stages came from `builtin_native.metallib`: functions are detached from `descriptor`
     /// between compiles so `drop_builtin_shader_library()` releases the `MTLLibrary` cleanly.
-    Builtin { vs: Box<str>, fs: Option<Box<str>> },
+    Builtin { vs: BuiltinKey, fs: Option<BuiltinKey> },
     /// Non-builtin stages (e.g. passthrough `uber_native.metallib` or custom WGSL) stay attached.
     Retained,
 }
