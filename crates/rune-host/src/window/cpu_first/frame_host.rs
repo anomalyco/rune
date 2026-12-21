@@ -812,7 +812,7 @@ mod tests {
         }
 
         fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
-            let _ = f.draw_ui_with(&mut |_| {});
+            let _result = f.draw_ui_with(&mut |_| {});
         }
     }
 
