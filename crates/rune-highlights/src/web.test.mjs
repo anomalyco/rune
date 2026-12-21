@@ -40,9 +40,23 @@ const LANGS_RS_PATH = path.join(HERE, 'langs.rs');
 const HIGHLIGHTS_WASM_PATH = path.join(HERE, '..', 'vendor', 'highlights.wasm');
 
 function parseLangId(langsRs, alias) {
-    const m = langsRs.match(new RegExp(`\\("${alias}",\\s*(\\d+)\\)`));
-    assert.ok(m, `could not locate lang alias "${alias}" in langs.rs`);
-    return Number.parseInt(m[1], 10);
+    const poolMatch = langsRs.match(/const ALIAS_POOL:\s*&str\s*=\s*concat!\(([\s\S]*?)\);/);
+    assert.ok(poolMatch, 'could not locate ALIAS_POOL in langs.rs');
+    const pool = Array.from(poolMatch[1].matchAll(/"((?:[^"\\]|\\.)*)"/g), (m) => m[1]).join('');
+    const parseNums = (name) => {
+        const m = langsRs.match(new RegExp(`(?:const|static)\\s+${name}:[^=]*=\\s*\\[([\\s\\S]*?)\\];`));
+        assert.ok(m, `could not locate ${name} in langs.rs`);
+        return m[1].match(/\d+/g).map((n) => Number.parseInt(n, 10));
+    };
+    const offs = parseNums('ALIAS_OFFS');
+    const ids = parseNums('ALIAS_IDS');
+    assert.equal(offs.length, ids.length + 1, 'ALIAS_OFFS length must equal ALIAS_IDS.length + 1');
+    for (let i = 0; i < ids.length; i++) {
+        if (pool.slice(offs[i], offs[i + 1]) === alias) {
+            return ids[i];
+        }
+    }
+    assert.fail(`could not locate lang alias "${alias}" in langs.rs`);
 }
 
 function makeRw01Request(id, payload) {

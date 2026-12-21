@@ -129,17 +129,17 @@ pub fn greet<'a, 'b>(name: &'a str, alt: &'b [u8], count: u32) -> Option<&'a str
 
 #[test]
 fn auto_tables_are_strictly_sorted() {
-    fn check_sorted(name: &str, list: &[&str]) {
-        for pair in list.windows(2) {
+    fn check_sorted(name: &str, list: auto::KwSet) {
+        for pair in list.iter().collect::<Vec<_>>().windows(2) {
             assert!(pair[0] < pair[1], "{name} out of order: {:?} >= {:?}", pair[0], pair[1]);
         }
     }
-    check_sorted("PLAIN_TAGS", &auto::PLAIN_TAGS);
-    check_sorted("CONTROL_KEYWORDS", &auto::CONTROL_KEYWORDS);
-    check_sorted("BUILTIN_CONSTANTS", &auto::BUILTIN_CONSTANTS);
-    check_sorted("KEYWORDS", &auto::KEYWORDS);
-    check_sorted("BUILTIN_TYPES", &auto::BUILTIN_TYPES);
-    check_sorted("PREPROC_DIRECTIVES", &auto::PREPROC_DIRECTIVES);
+    check_sorted("PLAIN_TAGS", auto::PLAIN_TAGS);
+    check_sorted("CONTROL_KEYWORDS", auto::CONTROL_KEYWORDS);
+    check_sorted("BUILTIN_CONSTANTS", auto::BUILTIN_CONSTANTS);
+    check_sorted("KEYWORDS", auto::KEYWORDS);
+    check_sorted("BUILTIN_TYPES", auto::BUILTIN_TYPES);
+    check_sorted("PREPROC_DIRECTIVES", auto::PREPROC_DIRECTIVES);
 }
 
 #[test]

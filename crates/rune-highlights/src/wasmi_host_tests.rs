@@ -105,7 +105,7 @@ fn wasmi_rejects_disabled_and_oob_lang_ids() {
         assert!(err.is_err(), "expected trap for disabled lang {id}");
     }
     let err = catch_unwind(AssertUnwindSafe(|| {
-        let _ = wasm.highlight_records(crate::Lang(langs::NAMES.len() as u8), "let x = 1;");
+        let _ = wasm.highlight_records(crate::Lang(langs::NAME_COUNT as u8), "let x = 1;");
     }));
     assert!(err.is_err(), "expected trap for out-of-range lang id");
     // Instance remains usable after pre-call validation traps.

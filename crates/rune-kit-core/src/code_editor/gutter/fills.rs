@@ -261,8 +261,10 @@ pub(super) struct StackBuf<const N: usize> {
     len: u8,
 }
 
+const STACK_KEY_CAP: usize = 48;
+
 /// 48-byte stack buffer covering every gutter line/fill key and fallback marker label through `u64::MAX`.
-pub(super) type StackKey = StackBuf<48>;
+pub(super) type StackKey = StackBuf<STACK_KEY_CAP>;
 
 impl<const N: usize> StackBuf<N> {
     #[inline]
@@ -321,152 +323,38 @@ impl<const N: usize> StackBuf<N> {
     }
 }
 
-enum FillKey {
-    Static(&'static str),
-    Stack(StackKey),
-}
-
-impl FillKey {
-    #[inline]
-    fn resolve(table: &[&'static str; 64], prefix: &str, idx: usize) -> Self {
-        match table.get(idx) {
-            Some(&s) => Self::Static(s),
-            None => Self::Stack(StackKey::prefixed(prefix, idx)),
-        }
-    }
-
-    #[inline]
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Static(s) => s,
-            Self::Stack(buf) => buf.as_str(),
-        }
-    }
-}
-
-#[rustfmt::skip]
-const CODE_LINE_FILL_BG_KEYS: [&str; 64] = [
-    "code-line-fill-bg-0", "code-line-fill-bg-1", "code-line-fill-bg-2", "code-line-fill-bg-3",
-    "code-line-fill-bg-4", "code-line-fill-bg-5", "code-line-fill-bg-6", "code-line-fill-bg-7",
-    "code-line-fill-bg-8", "code-line-fill-bg-9", "code-line-fill-bg-10", "code-line-fill-bg-11",
-    "code-line-fill-bg-12", "code-line-fill-bg-13", "code-line-fill-bg-14", "code-line-fill-bg-15",
-    "code-line-fill-bg-16", "code-line-fill-bg-17", "code-line-fill-bg-18", "code-line-fill-bg-19",
-    "code-line-fill-bg-20", "code-line-fill-bg-21", "code-line-fill-bg-22", "code-line-fill-bg-23",
-    "code-line-fill-bg-24", "code-line-fill-bg-25", "code-line-fill-bg-26", "code-line-fill-bg-27",
-    "code-line-fill-bg-28", "code-line-fill-bg-29", "code-line-fill-bg-30", "code-line-fill-bg-31",
-    "code-line-fill-bg-32", "code-line-fill-bg-33", "code-line-fill-bg-34", "code-line-fill-bg-35",
-    "code-line-fill-bg-36", "code-line-fill-bg-37", "code-line-fill-bg-38", "code-line-fill-bg-39",
-    "code-line-fill-bg-40", "code-line-fill-bg-41", "code-line-fill-bg-42", "code-line-fill-bg-43",
-    "code-line-fill-bg-44", "code-line-fill-bg-45", "code-line-fill-bg-46", "code-line-fill-bg-47",
-    "code-line-fill-bg-48", "code-line-fill-bg-49", "code-line-fill-bg-50", "code-line-fill-bg-51",
-    "code-line-fill-bg-52", "code-line-fill-bg-53", "code-line-fill-bg-54", "code-line-fill-bg-55",
-    "code-line-fill-bg-56", "code-line-fill-bg-57", "code-line-fill-bg-58", "code-line-fill-bg-59",
-    "code-line-fill-bg-60", "code-line-fill-bg-61", "code-line-fill-bg-62", "code-line-fill-bg-63",
-];
+const _: () = {
+    const MAX_USIZE_DEC_DIGITS: usize = 20;
+    assert!("code-line-fill-bg-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("code-line-fill-bar-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-bg-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-bar-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+    assert!("gutter-line-fill-dot-".len() + MAX_USIZE_DEC_DIGITS <= STACK_KEY_CAP);
+};
 
 #[inline]
-fn code_line_fill_bg_key(idx: usize) -> FillKey {
-    FillKey::resolve(&CODE_LINE_FILL_BG_KEYS, "code-line-fill-bg-", idx)
+fn code_line_fill_bg_key(idx: usize) -> StackKey {
+    StackKey::prefixed("code-line-fill-bg-", idx)
 }
 
-#[rustfmt::skip]
-const CODE_LINE_FILL_BAR_KEYS: [&str; 64] = [
-    "code-line-fill-bar-0", "code-line-fill-bar-1", "code-line-fill-bar-2", "code-line-fill-bar-3",
-    "code-line-fill-bar-4", "code-line-fill-bar-5", "code-line-fill-bar-6", "code-line-fill-bar-7",
-    "code-line-fill-bar-8", "code-line-fill-bar-9", "code-line-fill-bar-10", "code-line-fill-bar-11",
-    "code-line-fill-bar-12", "code-line-fill-bar-13", "code-line-fill-bar-14", "code-line-fill-bar-15",
-    "code-line-fill-bar-16", "code-line-fill-bar-17", "code-line-fill-bar-18", "code-line-fill-bar-19",
-    "code-line-fill-bar-20", "code-line-fill-bar-21", "code-line-fill-bar-22", "code-line-fill-bar-23",
-    "code-line-fill-bar-24", "code-line-fill-bar-25", "code-line-fill-bar-26", "code-line-fill-bar-27",
-    "code-line-fill-bar-28", "code-line-fill-bar-29", "code-line-fill-bar-30", "code-line-fill-bar-31",
-    "code-line-fill-bar-32", "code-line-fill-bar-33", "code-line-fill-bar-34", "code-line-fill-bar-35",
-    "code-line-fill-bar-36", "code-line-fill-bar-37", "code-line-fill-bar-38", "code-line-fill-bar-39",
-    "code-line-fill-bar-40", "code-line-fill-bar-41", "code-line-fill-bar-42", "code-line-fill-bar-43",
-    "code-line-fill-bar-44", "code-line-fill-bar-45", "code-line-fill-bar-46", "code-line-fill-bar-47",
-    "code-line-fill-bar-48", "code-line-fill-bar-49", "code-line-fill-bar-50", "code-line-fill-bar-51",
-    "code-line-fill-bar-52", "code-line-fill-bar-53", "code-line-fill-bar-54", "code-line-fill-bar-55",
-    "code-line-fill-bar-56", "code-line-fill-bar-57", "code-line-fill-bar-58", "code-line-fill-bar-59",
-    "code-line-fill-bar-60", "code-line-fill-bar-61", "code-line-fill-bar-62", "code-line-fill-bar-63",
-];
-
 #[inline]
-fn code_line_fill_bar_key(idx: usize) -> FillKey {
-    FillKey::resolve(&CODE_LINE_FILL_BAR_KEYS, "code-line-fill-bar-", idx)
+fn code_line_fill_bar_key(idx: usize) -> StackKey {
+    StackKey::prefixed("code-line-fill-bar-", idx)
 }
 
-#[rustfmt::skip]
-const GUTTER_LINE_FILL_BG_KEYS: [&str; 64] = [
-    "gutter-line-fill-bg-0", "gutter-line-fill-bg-1", "gutter-line-fill-bg-2", "gutter-line-fill-bg-3",
-    "gutter-line-fill-bg-4", "gutter-line-fill-bg-5", "gutter-line-fill-bg-6", "gutter-line-fill-bg-7",
-    "gutter-line-fill-bg-8", "gutter-line-fill-bg-9", "gutter-line-fill-bg-10", "gutter-line-fill-bg-11",
-    "gutter-line-fill-bg-12", "gutter-line-fill-bg-13", "gutter-line-fill-bg-14", "gutter-line-fill-bg-15",
-    "gutter-line-fill-bg-16", "gutter-line-fill-bg-17", "gutter-line-fill-bg-18", "gutter-line-fill-bg-19",
-    "gutter-line-fill-bg-20", "gutter-line-fill-bg-21", "gutter-line-fill-bg-22", "gutter-line-fill-bg-23",
-    "gutter-line-fill-bg-24", "gutter-line-fill-bg-25", "gutter-line-fill-bg-26", "gutter-line-fill-bg-27",
-    "gutter-line-fill-bg-28", "gutter-line-fill-bg-29", "gutter-line-fill-bg-30", "gutter-line-fill-bg-31",
-    "gutter-line-fill-bg-32", "gutter-line-fill-bg-33", "gutter-line-fill-bg-34", "gutter-line-fill-bg-35",
-    "gutter-line-fill-bg-36", "gutter-line-fill-bg-37", "gutter-line-fill-bg-38", "gutter-line-fill-bg-39",
-    "gutter-line-fill-bg-40", "gutter-line-fill-bg-41", "gutter-line-fill-bg-42", "gutter-line-fill-bg-43",
-    "gutter-line-fill-bg-44", "gutter-line-fill-bg-45", "gutter-line-fill-bg-46", "gutter-line-fill-bg-47",
-    "gutter-line-fill-bg-48", "gutter-line-fill-bg-49", "gutter-line-fill-bg-50", "gutter-line-fill-bg-51",
-    "gutter-line-fill-bg-52", "gutter-line-fill-bg-53", "gutter-line-fill-bg-54", "gutter-line-fill-bg-55",
-    "gutter-line-fill-bg-56", "gutter-line-fill-bg-57", "gutter-line-fill-bg-58", "gutter-line-fill-bg-59",
-    "gutter-line-fill-bg-60", "gutter-line-fill-bg-61", "gutter-line-fill-bg-62", "gutter-line-fill-bg-63",
-];
-
 #[inline]
-fn gutter_line_fill_bg_key(idx: usize) -> FillKey {
-    FillKey::resolve(&GUTTER_LINE_FILL_BG_KEYS, "gutter-line-fill-bg-", idx)
+fn gutter_line_fill_bg_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-bg-", idx)
 }
 
-#[rustfmt::skip]
-const GUTTER_LINE_FILL_BAR_KEYS: [&str; 64] = [
-    "gutter-line-fill-bar-0", "gutter-line-fill-bar-1", "gutter-line-fill-bar-2", "gutter-line-fill-bar-3",
-    "gutter-line-fill-bar-4", "gutter-line-fill-bar-5", "gutter-line-fill-bar-6", "gutter-line-fill-bar-7",
-    "gutter-line-fill-bar-8", "gutter-line-fill-bar-9", "gutter-line-fill-bar-10", "gutter-line-fill-bar-11",
-    "gutter-line-fill-bar-12", "gutter-line-fill-bar-13", "gutter-line-fill-bar-14", "gutter-line-fill-bar-15",
-    "gutter-line-fill-bar-16", "gutter-line-fill-bar-17", "gutter-line-fill-bar-18", "gutter-line-fill-bar-19",
-    "gutter-line-fill-bar-20", "gutter-line-fill-bar-21", "gutter-line-fill-bar-22", "gutter-line-fill-bar-23",
-    "gutter-line-fill-bar-24", "gutter-line-fill-bar-25", "gutter-line-fill-bar-26", "gutter-line-fill-bar-27",
-    "gutter-line-fill-bar-28", "gutter-line-fill-bar-29", "gutter-line-fill-bar-30", "gutter-line-fill-bar-31",
-    "gutter-line-fill-bar-32", "gutter-line-fill-bar-33", "gutter-line-fill-bar-34", "gutter-line-fill-bar-35",
-    "gutter-line-fill-bar-36", "gutter-line-fill-bar-37", "gutter-line-fill-bar-38", "gutter-line-fill-bar-39",
-    "gutter-line-fill-bar-40", "gutter-line-fill-bar-41", "gutter-line-fill-bar-42", "gutter-line-fill-bar-43",
-    "gutter-line-fill-bar-44", "gutter-line-fill-bar-45", "gutter-line-fill-bar-46", "gutter-line-fill-bar-47",
-    "gutter-line-fill-bar-48", "gutter-line-fill-bar-49", "gutter-line-fill-bar-50", "gutter-line-fill-bar-51",
-    "gutter-line-fill-bar-52", "gutter-line-fill-bar-53", "gutter-line-fill-bar-54", "gutter-line-fill-bar-55",
-    "gutter-line-fill-bar-56", "gutter-line-fill-bar-57", "gutter-line-fill-bar-58", "gutter-line-fill-bar-59",
-    "gutter-line-fill-bar-60", "gutter-line-fill-bar-61", "gutter-line-fill-bar-62", "gutter-line-fill-bar-63",
-];
-
 #[inline]
-fn gutter_line_fill_bar_key(idx: usize) -> FillKey {
-    FillKey::resolve(&GUTTER_LINE_FILL_BAR_KEYS, "gutter-line-fill-bar-", idx)
+fn gutter_line_fill_bar_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-bar-", idx)
 }
 
-#[rustfmt::skip]
-const GUTTER_LINE_FILL_DOT_KEYS: [&str; 64] = [
-    "gutter-line-fill-dot-0", "gutter-line-fill-dot-1", "gutter-line-fill-dot-2", "gutter-line-fill-dot-3",
-    "gutter-line-fill-dot-4", "gutter-line-fill-dot-5", "gutter-line-fill-dot-6", "gutter-line-fill-dot-7",
-    "gutter-line-fill-dot-8", "gutter-line-fill-dot-9", "gutter-line-fill-dot-10", "gutter-line-fill-dot-11",
-    "gutter-line-fill-dot-12", "gutter-line-fill-dot-13", "gutter-line-fill-dot-14", "gutter-line-fill-dot-15",
-    "gutter-line-fill-dot-16", "gutter-line-fill-dot-17", "gutter-line-fill-dot-18", "gutter-line-fill-dot-19",
-    "gutter-line-fill-dot-20", "gutter-line-fill-dot-21", "gutter-line-fill-dot-22", "gutter-line-fill-dot-23",
-    "gutter-line-fill-dot-24", "gutter-line-fill-dot-25", "gutter-line-fill-dot-26", "gutter-line-fill-dot-27",
-    "gutter-line-fill-dot-28", "gutter-line-fill-dot-29", "gutter-line-fill-dot-30", "gutter-line-fill-dot-31",
-    "gutter-line-fill-dot-32", "gutter-line-fill-dot-33", "gutter-line-fill-dot-34", "gutter-line-fill-dot-35",
-    "gutter-line-fill-dot-36", "gutter-line-fill-dot-37", "gutter-line-fill-dot-38", "gutter-line-fill-dot-39",
-    "gutter-line-fill-dot-40", "gutter-line-fill-dot-41", "gutter-line-fill-dot-42", "gutter-line-fill-dot-43",
-    "gutter-line-fill-dot-44", "gutter-line-fill-dot-45", "gutter-line-fill-dot-46", "gutter-line-fill-dot-47",
-    "gutter-line-fill-dot-48", "gutter-line-fill-dot-49", "gutter-line-fill-dot-50", "gutter-line-fill-dot-51",
-    "gutter-line-fill-dot-52", "gutter-line-fill-dot-53", "gutter-line-fill-dot-54", "gutter-line-fill-dot-55",
-    "gutter-line-fill-dot-56", "gutter-line-fill-dot-57", "gutter-line-fill-dot-58", "gutter-line-fill-dot-59",
-    "gutter-line-fill-dot-60", "gutter-line-fill-dot-61", "gutter-line-fill-dot-62", "gutter-line-fill-dot-63",
-];
-
 #[inline]
-fn gutter_line_fill_dot_key(idx: usize) -> FillKey {
-    FillKey::resolve(&GUTTER_LINE_FILL_DOT_KEYS, "gutter-line-fill-dot-", idx)
+fn gutter_line_fill_dot_key(idx: usize) -> StackKey {
+    StackKey::prefixed("gutter-line-fill-dot-", idx)
 }
 
 #[inline]
@@ -759,7 +647,7 @@ mod tests {
     use rune::TextStr;
 
     use super::{
-        AlignedGutterLine, Color, FillKey, GutterLineFill, GutterPlan, Kit, ProjectedRowFill, StackBuf, StackKey,
+        AlignedGutterLine, Color, GutterLineFill, GutterPlan, Kit, ProjectedRowFill, STACK_KEY_CAP, StackBuf, StackKey,
         build_aligned_gutter_lines, build_code_pane_row_fills, build_gutter_fills, code_line_fill_bar_key,
         code_line_fill_bg_key, gutter_line_fill_bar_key, gutter_line_fill_bg_key, gutter_line_fill_dot_key,
     };
@@ -775,7 +663,7 @@ mod tests {
                 (gutter_line_fill_dot_key(i), format!("gutter-line-fill-dot-{i}")),
             ] {
                 assert_eq!(got.as_str(), expected);
-                assert_eq!(matches!(got, FillKey::Static(_)), i < 64, "idx={i} expected={expected}");
+                assert!(got.as_str().len() <= STACK_KEY_CAP, "idx={i} expected={expected}");
             }
         }
     }
