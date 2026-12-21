@@ -1,10 +1,10 @@
 //! Per-node lazy evaluation and shared single-node clip evaluation for [`UnseenScratch`].
 //!
-//! When `skip` is empty and both trees are strict, portal-free, above-free DFS preorder with no
-//! exiting tail (`old_all_present`), [`UnseenState::Lazy`] defers all work until an unskipped,
-//! non-resting node queries its visibility. Memoized 6-state generation stamps avoid per-commit
-//! clearing and repeated subtree walks, and querying more than `nodes.len() / 4` nodes promotes
-//! seamlessly to [`RuntimeCore::unseen_before_and_after`].
+//! When both trees are strict, portal-free, above-free DFS preorder with no exiting tail
+//! (`old_all_present`), [`UnseenState::Lazy`] defers all work until an unskipped, non-resting
+//! node queries its visibility (whether or not `skip` is empty). Memoized 6-state generation
+//! stamps avoid per-commit clearing and repeated subtree walks, and querying more than
+//! `nodes.len() / 4` nodes promotes seamlessly to [`RuntimeCore::unseen_before_and_after`].
 
 use super::*;
 use crate::el::Flow;
@@ -43,27 +43,27 @@ fn has_geom(stamp: u32, base: u32) -> bool {
     d < ST_STRIDE && d != ST_SEEN_ONLY
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn find_old(
-    old_nodes: &[Node],
-    idx: usize,
-    id: NodeId,
-    hint: Option<usize>,
-    last: &mut paint_tracks::Finder,
-    restore_next: Option<usize>,
+    old_nodes: &[Node], skip: &[memo_reuse::CleanApplySpan], idx: usize, id: NodeId,
+    hint: Option<usize>, last: &mut paint_tracks::Finder, restore_next: Option<usize>,
 ) -> Option<usize> {
-    if let Some(h) = hint
-        && old_nodes.get(h).is_some_and(|n| n.id == id)
-    {
-        return Some(h);
+    if let Some(h) = hint && old_nodes.get(h).is_some_and(|n| n.id == id) { return Some(h); }
+    if old_nodes.get(idx).is_some_and(|n| n.id == id) { return Some(idx); }
+    if !skip.is_empty() {
+        let pos = skip.partition_point(|sp| sp.new_start <= idx);
+        if pos > 0 {
+            let sp = &skip[pos - 1];
+            if idx < sp.new_start + sp.len {
+                let o = sp.old_start + (idx - sp.new_start);
+                if old_nodes.get(o).is_some_and(|n| n.id == id) { return Some(o); }
+            }
+        }
     }
-    if old_nodes.get(idx).is_some_and(|n| n.id == id) {
-        return Some(idx);
-    }
-    let found = last.find(old_nodes, id);
-    if let Some(next) = restore_next {
-        last.advance(next);
-    }
+    // Reuse `apply`'s partial `Finder::map` when `skip` is non-empty so skipped spans are never indexed.
+    let found = if skip.is_empty() { last.find(old_nodes, id) } else { last.find_skipping(old_nodes, id, skip) };
+    if let Some(next) = restore_next { last.advance(next); }
     found
 }
 
@@ -94,37 +94,25 @@ fn mark_after_true(stamp: &mut [u32], nodes: &[Node], start: usize, stop_anc: us
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_at(
-    core: &RuntimeCore,
-    nodes: &[Node],
-    k: usize,
-    old_k: Option<usize>,
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    flags: &EvalFlags,
-    window: [f32; 4],
+    core: &RuntimeCore, nodes: &[Node], k: usize, old_k: Option<usize>,
+    old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+    skip: &[memo_reuse::CleanApplySpan], flags: &EvalFlags, window: [f32; 4],
     scratch: &mut UnseenScratch,
 ) -> (bool, f32, InnerClip) {
     #[cfg(any(test, feature = "test-helpers"))]
-    {
-        scratch.visited_nodes += 1;
-    }
+    { scratch.visited_nodes += 1; scratch.olds[k] = old_k; }
     let (parent_alpha, parent_inner) = match nodes[k].parent() {
         Some(p) => (scratch.alpha[p], scratch.inner[p]),
         None => (1.0, (window, [0.0; 2], [0.0; 2])),
     };
+    let skip_idx = if !skip.is_empty() && nodes[k].scroll.is_some() {
+        skip.partition_point(|sp| sp.new_start + sp.len <= k + 1)
+    } else {
+        0
+    };
     core.eval_unseen_node(
-        nodes,
-        k,
-        old_k,
-        parent_alpha,
-        parent_inner,
-        old_geom,
-        new_geom,
-        &[],
-        0,
-        flags,
-        #[cfg(any(test, feature = "test-helpers"))]
-        &mut scratch.visited_nodes,
+        nodes, k, old_k, parent_alpha, parent_inner, old_geom, new_geom, skip, skip_idx, flags,
+        #[cfg(any(test, feature = "test-helpers"))] &mut scratch.visited_nodes,
     )
 }
 
@@ -183,49 +171,35 @@ impl UnseenState {
     #[inline]
     #[doc(hidden)]
     pub fn is_unseen(
-        &mut self,
-        core: &RuntimeCore,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &mut self, core: &RuntimeCore, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
         match self {
             Self::Empty(_) => false,
             Self::Eager(scratch) => scratch.unseen.get(i).copied().unwrap_or(false),
-            Self::Lazy(_) => self.query_lazy(core, nodes, old_geom, new_geom, last, i, old_i),
+            Self::Lazy(_) => self.query_lazy(core, nodes, old_geom, new_geom, skip, last, i, old_i),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn promote_to_eager(
-        &mut self,
-        core: &RuntimeCore,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &mut self, core: &RuntimeCore, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        let Self::Lazy(lazy) = std::mem::replace(self, Self::Empty(UnseenScratch::default())) else {
-            return false;
-        };
+        let Self::Lazy(lazy) = std::mem::replace(self, Self::Empty(UnseenScratch::default())) else { return false };
         #[cfg(any(test, feature = "test-helpers"))]
         let was_started = lazy.started;
         let mut scratch = lazy.scratch;
         #[cfg(any(test, feature = "test-helpers"))]
         let sweeps_before = scratch.sweep_runs;
         let unseen_vec = core.unseen_before_and_after(
-            nodes, old_geom, new_geom, &[], true, false, false, true, &mut scratch, last,
+            nodes, old_geom, new_geom, skip, true, false, false, true, &mut scratch, last,
         );
         #[cfg(any(test, feature = "test-helpers"))]
-        if was_started && scratch.sweep_runs > sweeps_before {
-            scratch.sweep_runs = sweeps_before;
-        }
+        if was_started && scratch.sweep_runs > sweeps_before { scratch.sweep_runs = sweeps_before; }
         last.advance(old_i.map_or(i + 1, |o| o + 1));
         scratch.unseen = unseen_vec;
         let ans = scratch.unseen.get(i).copied().unwrap_or(false);
@@ -236,14 +210,9 @@ impl UnseenState {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn query_lazy(
-        &mut self,
-        core: &RuntimeCore,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &mut self, core: &RuntimeCore, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
         let n_len = nodes.len();
         if i >= n_len {
@@ -276,34 +245,22 @@ impl UnseenState {
             lazy.queries += 1;
             lazy.queries > n_len / 4
         };
-        if promote {
-            return self.promote_to_eager(core, nodes, old_geom, new_geom, last, i, old_i);
-        }
-        let Self::Lazy(lazy) = self else {
-            return false;
-        };
+        if promote { return self.promote_to_eager(core, nodes, old_geom, new_geom, skip, last, i, old_i); }
+        let Self::Lazy(lazy) = self else { return false };
         if !lazy.started {
             lazy.started = true;
             let scratch = &mut lazy.scratch;
             #[cfg(any(test, feature = "test-helpers"))]
             {
                 scratch.sweep_runs += 1;
+                if scratch.olds.len() < n_len { scratch.olds.resize(n_len, None); }
             }
-            if scratch.generation > u32::MAX - ST_STRIDE {
-                scratch.stamp.clear();
-                scratch.generation = 0;
-            }
+            if scratch.generation > u32::MAX - ST_STRIDE { scratch.stamp.clear(); scratch.generation = 0; }
             lazy.base_gen = scratch.generation + 1;
             scratch.generation = lazy.base_gen + ST_STRIDE - 1;
-            if scratch.stamp.len() < n_len {
-                scratch.stamp.resize(n_len, 0);
-            }
-            if scratch.inner.len() < n_len {
-                scratch.inner.resize(n_len, ([0.0; 4], [0.0; 2], [0.0; 2]));
-            }
-            if scratch.alpha.len() < n_len {
-                scratch.alpha.resize(n_len, 1.0);
-            }
+            if scratch.stamp.len() < n_len { scratch.stamp.resize(n_len, 0); }
+            if scratch.inner.len() < n_len { scratch.inner.resize(n_len, ([0.0; 4], [0.0; 2], [0.0; 2])); }
+            if scratch.alpha.len() < n_len { scratch.alpha.resize(n_len, 1.0); }
             lazy.window = [0.0, 0.0, core.viewport.0, core.viewport.1];
             lazy.flags = EvalFlags {
                 has_retained: core.paint.has_active_retained_layers(),
@@ -324,6 +281,8 @@ impl UnseenState {
                 )
                 .0
         {
+            #[cfg(any(test, feature = "test-helpers"))]
+            { lazy.scratch.olds[i] = Some(o); }
             lazy.scratch.stamp[i] =
                 base + if lazy.scratch.stamp[i] == base + ST_GEOM { ST_GEOM_SEEN } else { ST_SEEN_ONLY };
             return false;
@@ -340,24 +299,23 @@ impl UnseenState {
                 cur = nodes[a].parent().filter(|&p| p < a);
             }
             while let Some(a) = lazy.scratch.visited.pop() {
-                let old_a = find_old(&core.tree.nodes, a, nodes[a].id, None, last, restore_next);
+                let old_a = find_old(&core.tree.nodes, skip, a, nodes[a].id, None, last, restore_next);
                 let (sa, al, inn) = eval_at(
-                    core, nodes, a, old_a, old_geom, new_geom, &lazy.flags, lazy.window, &mut lazy.scratch,
+                    core, nodes, a, old_a, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
                 );
                 lazy.scratch.alpha[a] = al;
                 lazy.scratch.inner[a] = inn;
                 let prev = lazy.scratch.stamp[a];
-                lazy.scratch.stamp[a] = base
-                    + if sa {
-                        ST_GEOM_AFTER_TRUE
-                    } else if prev == base + ST_SEEN_ONLY {
-                        ST_GEOM_SEEN
-                    } else {
-                        ST_GEOM
-                    };
+                lazy.scratch.stamp[a] = base + if sa {
+                    ST_GEOM_AFTER_TRUE
+                } else if prev == base + ST_SEEN_ONLY {
+                    ST_GEOM_SEEN
+                } else {
+                    ST_GEOM
+                };
             }
             let (sa, al, inn) = eval_at(
-                core, nodes, i, old_i, old_geom, new_geom, &lazy.flags, lazy.window, &mut lazy.scratch,
+                core, nodes, i, old_i, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
             );
             lazy.scratch.alpha[i] = al;
             lazy.scratch.inner[i] = inn;
@@ -400,9 +358,9 @@ impl UnseenState {
                 continue;
             }
             let hint_j = old_i.and_then(|oi| oi.checked_add(j - i));
-            let old_j = find_old(&core.tree.nodes, j, nodes[j].id, hint_j, last, restore_next);
+            let old_j = find_old(&core.tree.nodes, skip, j, nodes[j].id, hint_j, last, restore_next);
             let (sa, al, inn) = eval_at(
-                core, nodes, j, old_j, old_geom, new_geom, &lazy.flags, lazy.window, &mut lazy.scratch,
+                core, nodes, j, old_j, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
             );
             lazy.scratch.alpha[j] = al;
             lazy.scratch.inner[j] = inn;
@@ -637,59 +595,33 @@ impl RuntimeCore {
     }
 
     /// Constructs the commit's [`UnseenState`], deferring into [`UnseenState::Lazy`] whenever
-    /// `skip` is empty and both trees are portal-free, above-free, strict DFS preorder with no
-    /// exiting tail (and `nodes.len() > old_len || !any_gone` to match the eager `!mounts` gate).
+    /// both trees are portal-free, above-free, strict DFS preorder with no exiting tail (and
+    /// `nodes.len() > old_len || !any_gone` to match the eager `!mounts` gate). `skip` may be
+    /// non-empty because `apply` never queries nodes inside `skip`, and `find_old` /
+    /// `promote_to_eager` forward `skip` to reuse the shared partial `Finder::map`.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn unseen_state(
-        &self,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        skip: &[memo_reuse::CleanApplySpan],
-        needed: bool,
-        has_non_preorder: bool,
-        has_above: bool,
-        old_preorder: bool,
-        new_has_portal: bool,
-        old_all_present: bool,
-        any_gone: bool,
-        mut scratch: UnseenScratch,
-        last: &mut paint_tracks::Finder,
+        &self, nodes: &[Node], old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
+        old_preorder: bool, new_has_portal: bool, old_all_present: bool, any_gone: bool,
+        mut scratch: UnseenScratch, last: &mut paint_tracks::Finder,
     ) -> UnseenState {
         let old_len = self.tree.nodes.len();
-        if !needed
-            || nodes.is_empty()
-            || !self.tree.built
-            || old_len == 0
-            || self.paint.seen().len() != old_len
-            || self.paint.inh_scratch.len() != old_len
+        if !needed || nodes.is_empty() || !self.tree.built || old_len == 0
+            || self.paint.seen().len() != old_len || self.paint.inh_scratch.len() != old_len
             || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())
         {
             return UnseenState::Empty(scratch);
         }
-        if skip.is_empty()
-            && !has_non_preorder
-            && !has_above
-            && !self.tree.has_portal
-            && !new_has_portal
-            && old_preorder
-            && old_all_present
-            && (nodes.len() > old_len || !any_gone)
+        if !has_non_preorder && !has_above && !self.tree.has_portal && !new_has_portal
+            && old_preorder && old_all_present && (nodes.len() > old_len || !any_gone)
         {
             return UnseenState::Lazy(LazyUnseen::new(scratch));
         }
         scratch.unseen = self.unseen_before_and_after(
-            nodes,
-            old_geom,
-            new_geom,
-            skip,
-            needed,
-            has_non_preorder,
-            has_above,
-            old_preorder,
-            &mut scratch,
-            last,
+            nodes, old_geom, new_geom, skip, needed, has_non_preorder, has_above, old_preorder,
+            &mut scratch, last,
         );
         UnseenState::Eager(scratch)
     }
@@ -698,16 +630,11 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)]
     pub fn is_unseen_at(
-        &self,
-        unseen: &mut UnseenState,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &self, unseen: &mut UnseenState, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        unseen.is_unseen(self, nodes, old_geom, new_geom, last, i, old_i)
+        unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i)
     }
 
     /// [`Self::enters_unseen`] backed by [`UnseenState`], short-circuiting on `matched`.
@@ -715,17 +642,11 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)]
     pub fn enters_unseen_at(
-        &self,
-        unseen: &mut UnseenState,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &self, unseen: &mut UnseenState, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        nodes[i].matched.is_none()
-            && unseen.is_unseen(self, nodes, old_geom, new_geom, last, i, old_i)
+        nodes[i].matched.is_none() && unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i)
     }
 
     /// [`Self::mounts_unseen`] backed by [`UnseenState`], avoiding lazy queries when `matched` or
@@ -734,24 +655,15 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)]
     pub fn mounts_unseen_at(
-        &self,
-        unseen: &mut UnseenState,
-        nodes: &[Node],
-        old_geom: types::NodeGeom<'_>,
-        new_geom: types::NodeGeom<'_>,
-        last: &mut paint_tracks::Finder,
-        i: usize,
-        old_i: Option<usize>,
+        &self, unseen: &mut UnseenState, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        if nodes[i].matched.is_some() {
-            return false;
-        }
+        if nodes[i].matched.is_some() { return false; }
         if unseen.is_lazy() {
-            rest_group_hidden(nodes, i)
-                || unseen.is_unseen(self, nodes, old_geom, new_geom, last, i, old_i)
+            rest_group_hidden(nodes, i) || unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i)
         } else {
-            unseen.is_unseen(self, nodes, old_geom, new_geom, last, i, old_i)
-                || rest_group_hidden(nodes, i)
+            unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i) || rest_group_hidden(nodes, i)
         }
     }
 }

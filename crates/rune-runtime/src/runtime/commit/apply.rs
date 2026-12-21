@@ -413,7 +413,7 @@ impl RuntimeCore {
                     && !was_exiting && !self.reduced_motion;
                 let already_initial = enters_at_once || nodes[i].instant_entrances() || mount_whole_now || nodes[i].virtual_mount() || quiet_row;
                 let enters_unseen = if !already_initial || (tracing && !first) {
-                    self.mounts_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), last, i, old)
+                    self.mounts_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &skip_spans, last, i, old)
                 } else { false };
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter || mount_whole_now) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
@@ -464,7 +464,7 @@ impl RuntimeCore {
                 // Out of sight before and after: nobody would see it move.
                 let out_of_sight = nodes[i].matched.is_none()
                     && !is_flying
-                    && self.is_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), last, i, old);
+                    && self.is_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &skip_spans, last, i, old);
                 if !out_of_sight && !nodes[i].instant_changes() && live_row.is_some_and(|(root, _)| root == i) {
                     reorder_jump = shift.unwrap_or(0.0);
                 }
@@ -665,7 +665,7 @@ impl RuntimeCore {
                 self.apply_rotations_cold(&nodes[i], rot, sequence_playing, was_present, rest_base_quiet, spring_l);
             }
             self.apply_visual_channels(channels::VisualChannelCtx {
-                nodes: &nodes, unseen: &mut unseen, taffy: &taffy, overrides: &next_overrides, origins: &next_origins, last, i, old, id, was_present, instant, riding, hidden_snap,
+                nodes: &nodes, unseen: &mut unseen, skip: &skip_spans, taffy: &taffy, overrides: &next_overrides, origins: &next_origins, last, i, old, id, was_present, instant, riding, hidden_snap,
                 mount_whole_enter: mount_whole_now && (!was_present || was_exiting),
                 first, concealing, keeps_flights, reflow, time_scaled, now,
                 spring_l, spring_c, spring_tc, tx_commit: tx.commit, tx_unprompted: tx.unprompted,

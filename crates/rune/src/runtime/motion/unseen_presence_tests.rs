@@ -1181,7 +1181,7 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
                 nodes, geom, geom, &[], true, false, false, true, false, true, false,
                 UnseenScratch::default(), &mut f,
             );
-            let got = core.is_unseen_at(&mut st, nodes, geom, geom, &mut f, i, Some(i));
+            let got = core.is_unseen_at(&mut st, nodes, geom, geom, &[], &mut f, i, Some(i));
             assert!(st.is_lazy(), "single query at {i} must stay lazy");
             assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", nodes[i].key);
         }
@@ -1191,7 +1191,7 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
             UnseenScratch::default(), &mut sf,
         );
         for i in 0..nodes.len() {
-            let got = core.is_unseen_at(&mut shared, nodes, geom, geom, &mut sf, i, Some(i));
+            let got = core.is_unseen_at(&mut shared, nodes, geom, geom, &[], &mut sf, i, Some(i));
             assert_eq!(got, eager[i], "shared lazy/eager mismatch at {i}");
         }
         assert!(!shared.is_lazy(), "full-tree lazy queries must promote to Eager");
@@ -1281,4 +1281,17 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
         "coalesced clean sibling subtrees before dirty sibling must be jumped: visited {}",
         csc.visited_nodes,
     );
+    // Lazy mode also activates when `skip` is non-empty, stays lazy on sparse queries, and matches Eager.
+    let mut lf = paint_tracks::Finder::default();
+    let mut lst = ccore.unseen_state(
+        cnodes, cgeom, cgeom, &coalesced, true, false, false, true, false, true, false,
+        UnseenScratch::default(), &mut lf,
+    );
+    assert!(lst.is_lazy());
+    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
+    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, off_idx, Some(off_idx)), full[off_idx]);
+    assert!(lst.is_lazy());
+    let lsc = lst.into_scratch();
+    assert_eq!(lsc.sweep_runs, 1);
+    assert!(lsc.visited_nodes <= 64, "lazy queries with non-empty skip must stay O(depth): {}", lsc.visited_nodes);
 }
