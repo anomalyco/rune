@@ -3,11 +3,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use rune::Align;
 
-use super::pie::number;
 use super::{chart_room, hue, s_curve, sanitize_fit_paint, small, solid};
 use crate::canvas::{Canvas, Scene, measure};
 use crate::error::{ParseFail, Skipped, SourceLine};
@@ -31,7 +29,7 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Sankey,
             skipped.record(line.line, l);
             continue;
         };
-        let Some(v) = v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0) else {
+        let Some(v) = crate::syntax::parse_f32(v.trim()).filter(|&v| v >= 0.0) else {
             skipped.record(line.line, l);
             continue;
         };
@@ -304,7 +302,9 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         let x = x_of(col[i]);
         c.fill(vec![[x, y[i]], [x + NODE_W, y[i]], [x + NODE_W, y[i] + h[i]], [x, y[i] + h[i]]], solid(paint, hue(i)));
         label.clear();
-        write!(label, "{} {}", s.nodes[i], number(value[i])).ok();
+        label.push_str(&s.nodes[i]);
+        label.push(' ');
+        crate::syntax::push_trimmed_fixed(&mut label, value[i], 2);
         let m = measure(&label, note);
         let mid = y[i] + h[i] / 2.0 - m.size[1] / 2.0;
         if col[i] + 1 == cols && cols > 1 {

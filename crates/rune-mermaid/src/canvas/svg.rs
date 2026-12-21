@@ -5,7 +5,6 @@
 //! HTML/DOCX/PDF export, and lightbox save-as-SVG.
 
 use std::borrow::Cow;
-use std::fmt::Write;
 
 use rune::{Align, Color, LineCap, TextStyle};
 
@@ -309,7 +308,13 @@ fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
         (s * 255.0).round().clamp(0.0, 255.0) as u8
     };
     let (r, g, b) = (ch(c.r), ch(c.g), ch(c.b));
-    write!(out, " {attr}=\"#{r:02x}{g:02x}{b:02x}\"").expect("writing to a String cannot fail");
+    out.push(' ');
+    out.push_str(attr);
+    out.push_str("=\"#");
+    crate::syntax::push_hex_byte(out, r);
+    crate::syntax::push_hex_byte(out, g);
+    crate::syntax::push_hex_byte(out, b);
+    out.push('"');
     let a = c.a.clamp(0.0, 1.0);
     if a < 0.999 {
         out.push(' ');
@@ -325,27 +330,11 @@ fn fmt_num(out: &mut String, v: f32) {
         out.push('0');
         return;
     }
-    let r = (v * 100.0).round() / 100.0;
-    let r = if r == 0.0 { 0.0 } else { r };
-    if (r - r.round()).abs() < 1e-4 {
-        write!(out, "{}", r.round() as i64).expect("writing to a String cannot fail");
-    } else {
-        push_trimmed(out, format_args!("{r:.2}"));
-    }
+    crate::syntax::push_trimmed_fixed(out, f64::from(v), 2);
 }
 
 fn fmt_alpha(out: &mut String, a: f32) {
-    let r = (a * 1000.0).round() / 1000.0;
-    push_trimmed(out, format_args!("{r:.3}"));
-}
-
-/// Writes a fixed-precision number straight into `out`, then drops its trailing zeros and any
-/// bare decimal point, without a temporary `String`.
-fn push_trimmed(out: &mut String, num: std::fmt::Arguments<'_>) {
-    let start = out.len();
-    out.write_fmt(num).expect("writing to a String cannot fail");
-    let kept = out[start..].trim_end_matches('0').trim_end_matches('.').len();
-    out.truncate(start + kept);
+    crate::syntax::push_trimmed_fixed(out, f64::from(a), 3);
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {

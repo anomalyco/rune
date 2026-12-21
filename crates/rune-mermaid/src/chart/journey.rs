@@ -51,14 +51,10 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<Journey
             skipped.record(line.line, l);
             continue;
         };
-        let Ok(score) = score.trim().parse::<f32>() else {
+        let Some(score) = crate::syntax::parse_f32(score.trim()) else {
             skipped.record(line.line, l);
             continue;
         };
-        if !score.is_finite() {
-            skipped.record(line.line, l);
-            continue;
-        }
         if j.tasks.len() + j.sections.len() + j.actors.len() >= max_items {
             return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
         }
