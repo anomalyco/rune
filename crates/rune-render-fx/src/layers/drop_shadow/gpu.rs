@@ -81,9 +81,7 @@ pub(super) struct CachedAlphaBlur {
 }
 
 impl CachedAlphaBlur {
-    fn bytes(&self) -> u64 {
-        crate::residency::texture_logical_bytes(&self.texture)
-    }
+    pub(super) fn bytes(&self) -> u64 { crate::residency::texture_logical_bytes(&self.texture) }
 }
 
 pub(super) struct WorkR8 {
@@ -95,7 +93,7 @@ pub(super) struct WorkR8 {
 }
 
 impl WorkR8 {
-    fn bytes(&self) -> u64 { crate::residency::texture_logical_bytes(&self.texture) }
+    pub(super) fn bytes(&self) -> u64 { crate::residency::texture_logical_bytes(&self.texture) }
 }
 
 /// One cache-missed alpha-blur job queued for encoding.
@@ -147,15 +145,14 @@ pub struct DropShadowState {
     pub pipelines: Option<DropShadowPipelines>,
     pub(super) cache: Vec<CachedAlphaBlur>,
     pub(super) spare_r8: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
-    spare_accum: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    pub(super) spare_accum: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub(super) work_r8: Option<WorkR8>,
     pub active: Vec<ActiveDropShadow>,
     pub(super) scratch: DropShadowScratch,
     pub(super) borrowed_read_pending: AtomicBool,
     clock: u64,
     last_layer_stamp: u64,
-    last_blur_gen: u64,
-    last_comp_gen: u64,
+    pub(super) last_slab_gen: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub blur_passes_encoded: AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -165,12 +162,6 @@ pub struct DropShadowState {
 }
 
 impl DropShadowState {
-    #[inline]
-    pub fn has_targets(&self) -> bool {
-        !self.cache.is_empty() || !self.spare_r8.is_empty() || !self.spare_accum.is_empty()
-            || self.work_r8.is_some() || self.active.iter().any(|a| a.accum.is_some())
-    }
-
     #[inline]
     pub(super) fn advance_clock(&mut self, layer_stamp: u64, force_advance: bool) -> u64 {
         let layer_advanced = layer_stamp > self.last_layer_stamp;
@@ -184,16 +175,17 @@ impl DropShadowState {
     }
 
     #[inline]
-    fn has_unsubmitted_work(&self) -> bool {
+    pub(super) fn has_unsubmitted_work(&self) -> bool {
         self.cache.iter().any(|e| sync_busy(&e.encode_sync))
             || self.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync))
             || self.active.iter().any(|a| a.accum.as_ref().is_some_and(|acc| sync_busy(&acc.encode_sync)))
     }
 
     pub fn release_targets(&mut self) {
-        let borrowed = self.borrowed_read_pending.swap(false, Ordering::AcqRel);
-        if (self.has_unsubmitted_work() || borrowed) && let Some(p) = self.pipelines.as_mut() {
-            p.mark_rotate_pending();
+        let busy = self.has_unsubmitted_work() || self.borrowed_read_pending.swap(false, Ordering::AcqRel);
+        if let Some(p) = self.pipelines.as_mut() {
+            if busy { p.mark_rotate_pending(); }
+            p.mark_shrink_pending();
         }
         self.active = Vec::new();
         self.cache.clear();
@@ -206,67 +198,6 @@ impl DropShadowState {
     pub fn clear_all(&mut self) {
         self.release_targets();
         self.pipelines = None;
-    }
-
-    pub fn invalidate_render_reuse(&mut self) {
-        for entry in &self.cache {
-            entry.encode_sync.invalidate();
-        }
-    }
-
-    pub fn get(&self, layer_index: usize) -> Option<&ActiveDropShadow> {
-        self.active.iter().find(|a| a.layer_index == layer_index)
-    }
-
-    pub fn collect_residency(&self, blur_out: &mut crate::residency::OwnerResidency) {
-        for entry in &self.cache {
-            let b = entry.bytes();
-            if entry.encode_sync.is_confirmed() { blur_out.add_evictable(b, b, 1); } else { blur_out.add_pinned(b, b, 1); }
-        }
-        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
-            blur_out.add_evictable(e.bytes, 0, 1);
-        }
-        for a in &self.active {
-            if let Some(acc) = &a.accum {
-                let b = crate::residency::texture_logical_bytes(&acc.texture);
-                blur_out.add_pinned(b, b, 1);
-            }
-        }
-        if let Some(w) = &self.work_r8 { let b = w.bytes(); blur_out.add_evictable(b, b, 1); }
-        if let Some(p) = &self.pipelines {
-            let b = crate::residency::texture_logical_bytes(&p.dummy_r8);
-            blur_out.add_pinned(b, b, 1);
-        }
-    }
-
-    pub fn collect_gpu_resources(&self, out: &mut crate::residency::GpuResourceUsage) {
-        use crate::residency::{GpuResourceKind as K, texture_logical_bytes};
-        for entry in &self.cache { out.kind_mut(K::LayerBlurScratch).add(entry.bytes(), 1); }
-        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
-            out.kind_mut(K::LayerBlurScratch).add(e.bytes, 1);
-        }
-        for a in &self.active {
-            if let Some(acc) = &a.accum {
-                out.kind_mut(K::LayerBlurScratch).add(texture_logical_bytes(&acc.texture), 1);
-            }
-        }
-        if let Some(w) = &self.work_r8 { out.kind_mut(K::LayerBlurScratch).add(w.bytes(), 1); }
-        if let Some(p) = &self.pipelines {
-            out.kind_mut(K::LayerBlurScratch).add(texture_logical_bytes(&p.dummy_r8), 1);
-            out.kind_mut(K::UniformBuffers).add(p.uniform_bytes(), 2);
-        }
-    }
-
-    pub fn add_layer_stats(&self, stats: &mut crate::LayerStats) {
-        for entry in &self.cache { stats.bytes += entry.bytes(); }
-        if let Some(w) = &self.work_r8 { stats.bytes += w.bytes(); }
-        for a in &self.active {
-            if let Some(acc) = &a.accum {
-                stats.bytes += crate::residency::texture_logical_bytes(&acc.texture);
-                stats.extra_passes += acc.batches.len();
-            }
-            for job in &a.blur_jobs { stats.extra_passes += if job.direct { 2 } else { 3 }; }
-        }
     }
 
     fn alloc_r8(&mut self, device: &rune_gpu::Device, want: [u32; 2], allow_spare: bool) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
@@ -326,19 +257,13 @@ impl DropShadowState {
         if drop_work { self.work_r8 = None; }
     }
 
-    fn drop_stale_binds(&mut self, blur_gen: u64, comp_gen: u64, drop_blur: bool, drop_comp: bool) {
-        if drop_blur {
-            if let Some(w) = self.work_r8.as_mut() && w.bind.as_ref().is_some_and(|(g, _)| *g != blur_gen) {
-                w.bind = None;
-            }
-            for e in &mut self.cache {
-                if e.out_bind.as_ref().is_some_and(|(g, _)| *g != blur_gen) { e.out_bind = None; }
-            }
+    pub(super) fn drop_stale_binds(&mut self, slab_gen: u64) {
+        if let Some(w) = self.work_r8.as_mut() && w.bind.as_ref().is_some_and(|(g, _)| *g != slab_gen) {
+            w.bind = None;
         }
-        if drop_comp {
-            for e in &mut self.cache {
-                if e.single_composite_bind.as_ref().is_some_and(|(g, _)| *g != comp_gen) { e.single_composite_bind = None; }
-            }
+        for e in &mut self.cache {
+            if e.out_bind.as_ref().is_some_and(|(g, _)| *g != slab_gen) { e.out_bind = None; }
+            if e.single_composite_bind.as_ref().is_some_and(|(g, _)| *g != slab_gen) { e.single_composite_bind = None; }
         }
     }
 }
@@ -514,7 +439,14 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             let ds = &mut fx.drop_shadow;
             ds.spare_accum.clear();
             ds.trim_idle_work(stamp, rotate_in_flight);
-            if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+            if rotate_in_flight {
+                if let Some(p) = ds.pipelines.as_mut() {
+                    p.mark_rotate_pending();
+                    if !has_any { p.mark_shrink_pending(); }
+                }
+            } else if !has_any && !ds.has_targets() {
+                ds.shrink_uniforms_to_initial(device);
+            }
             if !has_any && !ds.has_targets() { ds.scratch.clear_and_shrink(); }
             return;
         }
@@ -631,22 +563,24 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         let fx = self.layers.fx.layers_mut().unwrap();
         let ds = &mut fx.drop_shadow;
         let pipes = ds.pipelines.as_mut().expect("drop shadow pipelines checked above");
-        let (blur_cap, blur_replaced) = pipes.ensure_blur_capacity_or_recreate(device, scratch.blur_uniforms.len(), rotate_in_flight);
-        let (comp_cap, comp_replaced) = pipes.ensure_comp_capacity_or_recreate(device, scratch.comp_uniforms.len(), rotate_in_flight);
-        let (blur_gen, comp_gen) = (pipes.blur_slab_gen, pipes.comp_slab_gen);
+        let (blur_cap, comp_cap, replaced) = pipes.ensure_uniform_capacity_or_recreate(
+            device, scratch.blur_uniforms.len(), scratch.comp_uniforms.len(), rotate_in_flight,
+        );
+        let slab_gen = pipes.slab_gen;
         let (blur_write_len, comp_write_len) = (scratch.blur_uniforms.len().min(blur_cap), scratch.comp_uniforms.len().min(comp_cap));
         if blur_write_len > 0 || comp_write_len > 0 {
+            let comp_base = pipes.comp_base_offset();
             let mut batch = staging.write_batch();
             for (idx, u) in scratch.blur_uniforms[..blur_write_len].iter().enumerate() {
-                batch.write_buffer(&pipes.blur_uniforms, u64::from(pipes.blur_stride) * (idx as u64), bytemuck::bytes_of(u));
+                batch.write_buffer(&pipes.uniforms, u64::from(pipes.blur_stride) * (idx as u64), bytemuck::bytes_of(u));
             }
             for (idx, u) in scratch.comp_uniforms[..comp_write_len].iter().enumerate() {
-                batch.write_buffer(&pipes.comp_uniforms, u64::from(pipes.comp_stride) * (idx as u64), bytemuck::bytes_of(u));
+                batch.write_buffer(&pipes.uniforms, comp_base + u64::from(pipes.comp_stride) * (idx as u64), bytemuck::bytes_of(u));
             }
         }
-        let (blur_changed, comp_changed) = (blur_replaced || ds.last_blur_gen != blur_gen, comp_replaced || ds.last_comp_gen != comp_gen);
-        ds.last_blur_gen = blur_gen; ds.last_comp_gen = comp_gen;
-        if blur_changed || comp_changed { ds.drop_stale_binds(blur_gen, comp_gen, blur_changed, comp_changed); }
+        let changed = replaced || ds.last_slab_gen != slab_gen;
+        ds.last_slab_gen = slab_gen;
+        if changed { ds.drop_stale_binds(slab_gen); }
 
         if let Some(want_work) = max_work.filter(|_| blur_write_len > 0) {
             let force_new = rotate_in_flight || ds.work_r8.as_ref().is_some_and(|w| sync_busy(&w.encode_sync));
@@ -660,9 +594,9 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             } else if let Some(w) = ds.work_r8.as_mut() {
                 w.last_used = stamp;
             }
-            if let Some(w) = ds.work_r8.as_mut() && w.bind.as_ref().is_none_or(|(g, _)| *g != blur_gen) {
+            if let Some(w) = ds.work_r8.as_mut() && w.bind.as_ref().is_none_or(|(g, _)| *g != slab_gen) {
                 let pipes = ds.pipelines.as_ref().unwrap();
-                w.bind = Some((blur_gen, pipes.make_blur_bind(device, "drop shadow work bind", &w.view)));
+                w.bind = Some((slab_gen, pipes.make_blur_bind(device, "drop shadow work bind", &w.view)));
             }
         } else {
             ds.trim_idle_work(stamp, rotate_in_flight);
@@ -703,19 +637,19 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                 let comp_bind = match item.distinct_count {
                     0 => {
                         let pipes = fx.drop_shadow.pipelines.as_mut().unwrap();
-                        if pipes.zero_blur_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
+                        if pipes.zero_blur_composite_bind.as_ref().is_none_or(|(g, _)| *g != slab_gen) {
                             let views = [&pipes.dummy_view; MAX_DROP_SHADOW_BLUR_SLOTS];
-                            pipes.zero_blur_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
+                            pipes.zero_blur_composite_bind = Some((slab_gen, pipes.make_composite_bind(device, views)));
                         }
                         CompositeBindRef::Zero
                     }
                     1 => {
                         let Some(c_idx) = item.blur_cache_indices[0] else { continue };
                         let entry = &mut fx.drop_shadow.cache[c_idx];
-                        if entry.single_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
+                        if entry.single_composite_bind.as_ref().is_none_or(|(g, _)| *g != slab_gen) {
                             let pipes = fx.drop_shadow.pipelines.as_ref().unwrap();
                             let views = [&entry.view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view];
-                            entry.single_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
+                            entry.single_composite_bind = Some((slab_gen, pipes.make_composite_bind(device, views)));
                         }
                         CompositeBindRef::Single(c_idx)
                     }
@@ -735,8 +669,8 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                 let src_bind = pipes.make_blur_bind(device, "drop shadow src bind", target_view);
                 if !bp.direct {
                     let entry = &mut fx.drop_shadow.cache[bp.cache_idx];
-                    if entry.out_bind.as_ref().is_none_or(|(g, _)| *g != blur_gen) {
-                        entry.out_bind = Some((blur_gen, pipes.make_blur_bind(device, "drop shadow out bind", &entry.view)));
+                    if entry.out_bind.as_ref().is_none_or(|(g, _)| *g != slab_gen) {
+                        entry.out_bind = Some((slab_gen, pipes.make_blur_bind(device, "drop shadow out bind", &entry.view)));
                     }
                 }
                 blur_jobs.push(PendingBlurJob { cache_idx: bp.cache_idx, direct: bp.direct, used: bp.used, pass_uniforms: bp.uniform_indices, src_bind });
@@ -762,7 +696,9 @@ impl LayersDropShadowGpuLayerFxExt for crate::Renderer {
     #[inline]
     fn tick_drop_shadow_idle(&mut self) {
         if self.layers.fx.layers_ref().is_none_or(|fx| {
-            !fx.drop_shadow.has_targets() || !fx.drop_shadow.active.is_empty()
+            let ds = &fx.drop_shadow;
+            (!ds.has_targets() && !ds.pipelines.as_ref().is_some_and(|p| p.is_oversized() && !p.shrink_pending))
+                || !ds.active.is_empty()
         }) || !self.layers.pending_drop_shadows.is_empty()
         {
             return;
@@ -791,8 +727,23 @@ impl LayersDropShadowGpuPrivFxExt for crate::Renderer {
         let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
         ds.spare_accum.clear();
         ds.trim_idle_work(stamp, rotate_in_flight);
-        if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+        let try_shrink = if rotate_in_flight {
+            if let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); p.mark_shrink_pending(); }
+            false
+        } else {
+            !ds.has_targets() && ds.has_oversized_uniforms()
+        };
         if !ds.has_targets() { ds.scratch.clear_and_shrink(); }
+        if try_shrink {
+            let dev = self.live_device_for_trim();
+            if let Some(fx) = self.layers.fx.layers_mut() {
+                if let Some(d) = dev.as_ref() {
+                    fx.drop_shadow.shrink_uniforms_to_initial(d);
+                } else if let Some(p) = fx.drop_shadow.pipelines.as_mut() {
+                    p.mark_shrink_pending();
+                }
+            }
+        }
     }
 
     #[inline]

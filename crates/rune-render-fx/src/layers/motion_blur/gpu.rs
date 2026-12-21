@@ -9,6 +9,8 @@ use rune_core::BlendMode;
 use std::mem::size_of;
 use std::num::NonZeroU64;
 
+const INITIAL_CAPACITY: usize = 8;
+
 /// Group 1 bind-group layout entries for shutter motion-blurred layer composites.
 pub const fn bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
     [rune_gpu::BindGroupLayoutEntry {
@@ -131,7 +133,7 @@ impl MotionBlurPipelines {
         });
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let stride = (size_of::<MotionBlurUniforms>() as u32).next_multiple_of(align);
-        let capacity = 8;
+        let capacity = INITIAL_CAPACITY;
         let (uniforms, bind_group) = make_uniform_slab(device, &mb_layout, stride, capacity);
         Self {
             uber_key,
@@ -278,22 +280,48 @@ impl MotionBlurPipelines {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_oversized(&self) -> bool {
+        self.capacity > INITIAL_CAPACITY
+    }
+
+    fn replace_slab(&mut self, device: &rune_gpu::Device, new_cap: usize) {
+        let (uniforms, bind_group) =
+            make_uniform_slab(device, &self.mb_layout, self.stride, new_cap);
+        self.uniforms = uniforms;
+        self.bind_group = bind_group;
+        self.capacity = new_cap;
+    }
+
+    pub(crate) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        if self.capacity > INITIAL_CAPACITY {
+            self.replace_slab(device, INITIAL_CAPACITY);
+        }
+    }
+
     fn upload(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         blurs: &[LayerMotionBlurDraw],
+        allow_shrink: bool,
     ) {
         if blurs.is_empty() {
             return;
         }
-        if blurs.len() > self.capacity {
-            let new_cap = blurs.len().next_power_of_two();
-            let (uniforms, bind_group) =
-                make_uniform_slab(device, &self.mb_layout, self.stride, new_cap);
-            self.uniforms = uniforms;
-            self.bind_group = bind_group;
-            self.capacity = new_cap;
+        let target = if blurs.len() > self.capacity {
+            blurs.len().next_power_of_two().max(INITIAL_CAPACITY)
+        } else if allow_shrink {
+            crate::backdrop_blur::plan::shrink_uniform_slab_capacity(
+                blurs.len(),
+                self.capacity,
+                INITIAL_CAPACITY,
+            )
+        } else {
+            self.capacity
+        };
+        if target != self.capacity {
+            self.replace_slab(device, target);
         }
         for (idx, draw) in blurs.iter().enumerate() {
             let u = MotionBlurUniforms::from_draw(draw);
@@ -382,12 +410,21 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
     ) {
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.motion_blur.is_none()) {
+            return;
+        }
+        let in_flight = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let can_shrink = !in_flight && !self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
         let core = &mut self.layers;
         if let Some(fx) = core.fx.layers_mut()
             && let Some(cache) = fx.motion_blur.as_mut()
-            && fx.plan.iter().any(|l| l.motion_blur.is_some())
         {
-            cache.upload(device, staging, &core.pending_motion_blurs);
+            if fx.plan.iter().any(|l| l.motion_blur.is_some()) {
+                cache.upload(device, staging, &core.pending_motion_blurs, can_shrink);
+            } else if can_shrink {
+                cache.shrink_to_initial(device);
+            }
         }
     }
 

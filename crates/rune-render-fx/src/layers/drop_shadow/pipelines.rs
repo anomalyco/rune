@@ -5,6 +5,9 @@ use std::mem::size_of;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::encode::{
+    SlabAction, SlabRegion, packed_drop_shadow_strides, packed_uniform_layout, plan_combined_slab,
+};
 use super::{
     ALPHA_BLUR_WGSL, DropShadowBlurUniforms, DropShadowCompositeUniforms,
     MAX_DROP_SHADOW_BLUR_SLOTS, composite_source,
@@ -22,29 +25,6 @@ static NEXT_SLAB_GEN: AtomicU64 = AtomicU64::new(1);
 pub(super) fn next_slab_gen() -> u64 {
     let g = NEXT_SLAB_GEN.fetch_add(1, Ordering::Relaxed);
     if g == 0 { NEXT_SLAB_GEN.fetch_add(1, Ordering::Relaxed) } else { g }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SlabAction { Reuse, DeferRotate, Allocate(usize), FailClosed }
-
-/// Computes the next uniform-slab slot count without exceeding `max_buffer_size` or `u32::MAX`.
-pub(super) fn uniform_slab_capacity(current: usize, needed: usize, stride: u32, min_cap: usize, max_buffer_size: u64) -> usize {
-    if stride == 0 { return 0; }
-    let max_cap = (max_buffer_size.min(u32::MAX as u64) / u64::from(stride)) as usize;
-    if needed <= current { return current.min(max_cap); }
-    needed.checked_next_power_of_two().unwrap_or(usize::MAX).max(min_cap).min(max_cap).max(current.min(max_cap))
-}
-
-pub(super) fn plan_uniform_slab(
-    current: usize, needed: usize, stride: u32, min_cap: usize, max_buffer_size: u64, force_recreate: bool, rotate_pending: bool,
-) -> SlabAction {
-    if needed == 0 {
-        return if force_recreate { SlabAction::DeferRotate } else { SlabAction::Reuse };
-    }
-    let recreate = force_recreate || rotate_pending;
-    if !recreate && needed <= current { return SlabAction::Reuse; }
-    let target = uniform_slab_capacity(current, needed, stride, min_cap, max_buffer_size);
-    if target == 0 { SlabAction::FailClosed } else if !recreate && target <= current { SlabAction::Reuse } else { SlabAction::Allocate(target) }
 }
 
 #[inline]
@@ -280,14 +260,15 @@ pub(super) fn make_accum_texture(
 }
 
 fn make_uniform_buffer(
-    device: &rune_gpu::Device,
-    label: &'static str,
-    stride: u32,
-    capacity: usize,
+    device: &rune_gpu::Device, blur_stride: u32, blur_cap: usize, comp_stride: u32, comp_cap: usize,
 ) -> rune_staging::OwnedBuffer {
+    let min_size = u64::from(blur_stride).saturating_add(u64::from(comp_stride));
+    let size = packed_uniform_layout(blur_cap.max(1), comp_cap.max(1), blur_stride, comp_stride)
+        .map_or(min_size, |(_, total)| total)
+        .max(min_size);
     rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-        label: Some(label),
-        size: u64::from(stride).saturating_mul(capacity.max(1) as u64),
+        label: Some("drop shadow uniforms"),
+        size,
         usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }))
@@ -305,10 +286,7 @@ pub struct DropShadowPipelines {
     blur_built_precompiled: bool,
     pub(super) blur_pipeline: Option<rune_gpu::RenderPipeline>,
     pub(super) blur_stride: u32,
-    blur_capacity: usize,
-    pub(super) blur_uniforms: rune_staging::OwnedBuffer,
-    pub(super) blur_slab_gen: u64,
-    pub(super) blur_rotate_pending: bool,
+    pub(super) blur_capacity: usize,
 
     comp_bind_layout: rune_gpu::BindGroupLayout,
     comp_pipeline_layout: rune_gpu::PipelineLayout,
@@ -319,10 +297,11 @@ pub struct DropShadowPipelines {
     comp_built_precompiled: bool,
     comp_entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     pub(super) comp_stride: u32,
-    comp_capacity: usize,
-    pub(super) comp_uniforms: rune_staging::OwnedBuffer,
-    pub(super) comp_slab_gen: u64,
-    pub(super) comp_rotate_pending: bool,
+    pub(super) comp_capacity: usize,
+    pub(super) uniforms: rune_staging::OwnedBuffer,
+    pub(super) slab_gen: u64,
+    pub(super) rotate_pending: bool,
+    pub(super) shrink_pending: bool,
 
     linear_sampler: rune_gpu::Sampler,
     pub(super) dummy_r8: rune_staging::OwnedTexture,
@@ -341,7 +320,8 @@ impl DropShadowPipelines {
         uber_key: Option<cache::UberKey>,
     ) -> Self {
         rune_gpu::register_effects_metallib();
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(4);
+        let (blur_stride, comp_stride) =
+            packed_drop_shadow_strides(device.limits().min_uniform_buffer_offset_alignment);
         let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow blur bind layout"),
             entries: &blur_bind_entries(),
@@ -351,10 +331,6 @@ impl DropShadowPipelines {
             bind_group_layouts: &[Some(&blur_bind_layout)],
             immediate_size: 0,
         });
-        let blur_stride = (size_of::<DropShadowBlurUniforms>() as u32).next_multiple_of(align);
-        let blur_capacity = INITIAL_BLUR_CAPACITY;
-        let blur_uniforms = make_uniform_buffer(device, "drop shadow blur uniforms", blur_stride, blur_capacity);
-
         let comp_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow composite bind layout"),
             entries: &composite_bind_entries(),
@@ -364,9 +340,8 @@ impl DropShadowPipelines {
             bind_group_layouts: &[Some(base_bind_layout), Some(&comp_bind_layout)],
             immediate_size: 0,
         });
-        let comp_stride = (size_of::<DropShadowCompositeUniforms>() as u32).next_multiple_of(align);
-        let comp_capacity = INITIAL_COMP_CAPACITY;
-        let comp_uniforms = make_uniform_buffer(device, "drop shadow composite uniforms", comp_stride, comp_capacity);
+        let (blur_capacity, comp_capacity) = (INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY);
+        let uniforms = make_uniform_buffer(device, blur_stride, blur_capacity, comp_stride, comp_capacity);
 
         let linear_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("drop shadow linear sampler"),
@@ -388,9 +363,6 @@ impl DropShadowPipelines {
             blur_pipeline: None,
             blur_stride,
             blur_capacity,
-            blur_uniforms,
-            blur_slab_gen: next_slab_gen(),
-            blur_rotate_pending: false,
             comp_bind_layout,
             comp_pipeline_layout,
             comp_shader: None,
@@ -401,9 +373,10 @@ impl DropShadowPipelines {
             comp_entries: Vec::new(),
             comp_stride,
             comp_capacity,
-            comp_uniforms,
-            comp_slab_gen: next_slab_gen(),
-            comp_rotate_pending: false,
+            uniforms,
+            slab_gen: next_slab_gen(),
+            rotate_pending: false,
+            shrink_pending: false,
             linear_sampler,
             dummy_r8,
             dummy_view,
@@ -432,11 +405,7 @@ impl DropShadowPipelines {
     }
 
     #[inline]
-    pub fn uniform_bytes(&self) -> u64 {
-        self.blur_uniforms
-            .size()
-            .saturating_add(self.comp_uniforms.size())
-    }
+    pub fn uniform_bytes(&self) -> u64 { self.uniforms.size() }
 
     fn ensure_blur_shaders(&mut self, device: &rune_gpu::Device) {
         if self.blur_shader.is_some() {
@@ -658,43 +627,42 @@ impl DropShadowPipelines {
     }
 
     #[inline]
-    pub(super) fn mark_rotate_pending(&mut self) { self.blur_rotate_pending = true; self.comp_rotate_pending = true; }
+    pub(super) fn is_oversized(&self) -> bool { self.blur_capacity > INITIAL_BLUR_CAPACITY || self.comp_capacity > INITIAL_COMP_CAPACITY }
+    #[inline]
+    pub(super) fn mark_rotate_pending(&mut self) { self.rotate_pending = true; }
+    #[inline]
+    pub(super) fn mark_shrink_pending(&mut self) { if self.is_oversized() { self.shrink_pending = true; } }
+    #[inline]
+    pub(super) fn comp_base_offset(&self) -> u64 { u64::from(self.blur_stride).saturating_mul(self.blur_capacity as u64) }
 
-    fn ensure_slab(
-        device: &rune_gpu::Device, label: &'static str, stride: u32, min_cap: usize,
-        capacity: &mut usize, buffer: &mut rune_staging::OwnedBuffer, slab_gen: &mut u64,
-        rotate_pending: &mut bool, needed: usize, force_recreate: bool,
-    ) -> (usize, bool) {
-        match plan_uniform_slab(*capacity, needed, stride, min_cap, device.limits().max_buffer_size, force_recreate, *rotate_pending) {
-            SlabAction::Reuse => (*capacity, false),
-            SlabAction::DeferRotate => { *rotate_pending = true; (*capacity, false) }
-            SlabAction::Allocate(new_cap) => {
-                *buffer = make_uniform_buffer(device, label, stride, new_cap);
-                *capacity = new_cap;
-                *slab_gen = next_slab_gen();
-                *rotate_pending = false;
-                (new_cap, true)
+    fn replace_uniforms(&mut self, device: &rune_gpu::Device, blur_cap: usize, comp_cap: usize) {
+        self.uniforms = make_uniform_buffer(device, self.blur_stride, blur_cap, self.comp_stride, comp_cap);
+        (self.blur_capacity, self.comp_capacity) = (blur_cap, comp_cap);
+        self.slab_gen = next_slab_gen();
+        (self.rotate_pending, self.shrink_pending, self.zero_blur_composite_bind) = (false, false, None);
+    }
+
+    pub(super) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) -> bool {
+        if !self.is_oversized() { self.shrink_pending = false; return false; }
+        if self.rotate_pending { self.shrink_pending = true; return false; }
+        self.replace_uniforms(device, INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY);
+        true
+    }
+
+    pub(super) fn ensure_uniform_capacity_or_recreate(
+        &mut self, device: &rune_gpu::Device, blur_needed: usize, comp_needed: usize, force_recreate: bool,
+    ) -> (usize, usize, bool) {
+        let blur = SlabRegion { current: self.blur_capacity, needed: blur_needed, stride: self.blur_stride, initial: INITIAL_BLUR_CAPACITY };
+        let comp = SlabRegion { current: self.comp_capacity, needed: comp_needed, stride: self.comp_stride, initial: INITIAL_COMP_CAPACITY };
+        match plan_combined_slab(blur, comp, device.limits().max_buffer_size, force_recreate, self.rotate_pending, self.shrink_pending) {
+            SlabAction::Reuse => {
+                if blur_needed > 0 || comp_needed > 0 { self.shrink_pending = false; }
+                (self.blur_capacity, self.comp_capacity, false)
             }
-            SlabAction::FailClosed => (0, false),
+            SlabAction::DeferRotate => { self.rotate_pending = true; (self.blur_capacity, self.comp_capacity, false) }
+            SlabAction::Allocate(b, c) => { self.replace_uniforms(device, b, c); (b, c, true) }
+            SlabAction::FailClosed => (0, 0, false),
         }
-    }
-
-    pub(super) fn ensure_blur_capacity_or_recreate(&mut self, device: &rune_gpu::Device, needed: usize, force_recreate: bool) -> (usize, bool) {
-        Self::ensure_slab(
-            device, "drop shadow blur uniforms", self.blur_stride, INITIAL_BLUR_CAPACITY,
-            &mut self.blur_capacity, &mut self.blur_uniforms, &mut self.blur_slab_gen,
-            &mut self.blur_rotate_pending, needed, force_recreate,
-        )
-    }
-
-    pub(super) fn ensure_comp_capacity_or_recreate(&mut self, device: &rune_gpu::Device, needed: usize, force_recreate: bool) -> (usize, bool) {
-        let (cap, replaced) = Self::ensure_slab(
-            device, "drop shadow composite uniforms", self.comp_stride, INITIAL_COMP_CAPACITY,
-            &mut self.comp_capacity, &mut self.comp_uniforms, &mut self.comp_slab_gen,
-            &mut self.comp_rotate_pending, needed, force_recreate,
-        );
-        if replaced { self.zero_blur_composite_bind = None; }
-        (cap, replaced)
     }
 
     pub(super) fn make_blur_bind(
@@ -718,7 +686,7 @@ impl DropShadowPipelines {
                 rune_gpu::BindGroupEntry {
                     binding: 2,
                     resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
-                        buffer: &self.blur_uniforms,
+                        buffer: &self.uniforms,
                         offset: 0,
                         size: NonZeroU64::new(size_of::<DropShadowBlurUniforms>() as u64),
                     }),
@@ -739,8 +707,8 @@ impl DropShadowPipelines {
                 rune_gpu::BindGroupEntry {
                     binding: 0,
                     resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
-                        buffer: &self.comp_uniforms,
-                        offset: 0,
+                        buffer: &self.uniforms,
+                        offset: self.comp_base_offset(),
                         size: NonZeroU64::new(size_of::<DropShadowCompositeUniforms>() as u64),
                     }),
                 },

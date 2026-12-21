@@ -176,3 +176,47 @@ fn layer_blur_scratch_and_atlas_page_pack_uniforms_and_defer_optional_quads() {
         assert_eq!(usage.count(GpuResourceKind::InstanceBuffers), 3);
     }
 }
+
+#[test]
+fn uniform_slab_hysteresis_shrink_and_pending_latch_boundaries() {
+    use crate::backdrop_blur::plan::{
+        pending_uniform_slab_capacity, shrink_uniform_slab_capacity, target_capacity,
+    };
+    use crate::backdrop_blur::{MAX_BACKDROP_BLURS, SLOT, SLOTS};
+
+    // 4× hysteresis threshold, floor at `initial_cap`, zero-needed retention, and overflow safety.
+    for init in [4usize, 8, 16, 32] {
+        assert_eq!(shrink_uniform_slab_capacity(0, 512, init), 512);
+        assert_eq!(shrink_uniform_slab_capacity(129, 512, init), 512);
+        assert_eq!(shrink_uniform_slab_capacity(128, 512, init), 256);
+        assert_eq!(shrink_uniform_slab_capacity(64, 512, init), 128);
+        assert_eq!(shrink_uniform_slab_capacity(1, 512, init), init);
+        assert_eq!(shrink_uniform_slab_capacity(1, init, init), init);
+        assert_eq!(shrink_uniform_slab_capacity(1, init / 2, init), init / 2);
+        assert_eq!(shrink_uniform_slab_capacity(usize::MAX, usize::MAX, init), usize::MAX);
+    }
+    // Oscillation immunity: 32 -> 8 shrinks to 16; rising back to 9..=16 stays at 16.
+    assert_eq!(shrink_uniform_slab_capacity(8, 32, 16), 16);
+    assert_eq!(shrink_uniform_slab_capacity(9, 32, 16), 32);
+    assert_eq!(shrink_uniform_slab_capacity(1, 16, 16), 16);
+    assert_eq!(shrink_uniform_slab_capacity(3, 12, 4), 8);
+    assert!(shrink_uniform_slab_capacity(usize::MAX / 4, usize::MAX, 4) < usize::MAX);
+
+    // Deferred idle shrink latch fits the next frame without exceeding current capacity.
+    assert_eq!(pending_uniform_slab_capacity(0, 512, 16), 16);
+    assert_eq!(pending_uniform_slab_capacity(1, 512, 16), 16);
+    assert_eq!(pending_uniform_slab_capacity(17, 512, 16), 32);
+    assert_eq!(pending_uniform_slab_capacity(200, 512, 16), 256);
+    assert_eq!(pending_uniform_slab_capacity(400, 512, 16), 512);
+    assert_eq!(pending_uniform_slab_capacity(4, 8, 16), 8);
+    assert_eq!(pending_uniform_slab_capacity(usize::MAX, usize::MAX, 4), usize::MAX);
+
+    // `BackdropBlur` `target_capacity` grows, shrinks past 4×, keeps `count == 0`, and caps `u32::MAX`.
+    let stride = SLOTS as u64 * SLOT;
+    assert_eq!(target_capacity(MAX_BACKDROP_BLURS, 512, u64::MAX), 512);
+    assert_eq!(target_capacity(512, 129, u64::MAX), 512);
+    assert_eq!(target_capacity(512, 128, u64::MAX), 256);
+    assert_eq!(target_capacity(512, 1, u64::MAX), MAX_BACKDROP_BLURS);
+    assert_eq!(target_capacity(512, 0, u64::MAX), 512);
+    assert_eq!(target_capacity(MAX_BACKDROP_BLURS, usize::MAX, u64::MAX), (u32::MAX as u64 / stride) as usize);
+}

@@ -573,6 +573,20 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
             * std::mem::size_of::<(rune_gpu::TextureFormat, super::super::filter::FilterPipelines)>(),
     );
     drop((enc1, enc2, enc3, b1, f1, b2, f2, b3, f3, b4, f4, b5, f5));
+    // `give_back` drops `filter` (pipelines stay in `DevicePipelineCache`) and latches `shrink_pending`.
+    assert!(renderer.backdrop_blur_fx().is_some());
+    if let Some(blur) = renderer.backdrop_blur_fx_mut() {
+        let burst = super::super::MAX_BACKDROP_BLURS * 16;
+        assert_eq!(blur.ensure_capacity(&device, burst, &[]), burst);
+        assert!(blur.filter.is_some());
+        blur.give_back();
+        assert!(blur.filter.is_none());
+        assert!(blur.shrink_pending);
+        assert!(blur.is_idle());
+        blur.shrink_to_initial(&device);
+        assert_eq!(blur.capacity, super::super::MAX_BACKDROP_BLURS);
+        assert!(!blur.shrink_pending);
+    }
 }
 
 #[test]

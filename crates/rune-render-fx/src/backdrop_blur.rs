@@ -179,6 +179,7 @@ pub struct BackdropBlur {
     pub white_uploaded: bool,
     pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
+    pub(crate) shrink_pending: bool,
     pub pyramid: Option<Pyramid>,
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
     pub pyramid_retention: pass::BackdropRetention,
@@ -240,7 +241,7 @@ impl BackdropBlur {
         }));
         let mut out = BackdropBlur {
             warmed, _dummy_texture, dummy, white, white_view, white_uploaded: false, uniforms, capacity,
-            pyramid: None, pyramid_retention: pass::BackdropRetention::Active,
+            shrink_pending: false, pyramid: None, pyramid_retention: pass::BackdropRetention::Active,
             first: Vec::new(), records: Vec::new(), batches: Vec::new(), batch_members: Vec::new(),
             batch_regions: Vec::new(), inputs: Vec::new(), surface_positions: Vec::new(), levels: Vec::new(),
             prepared_prefix_sig: None, prepared_image_gen: 0, prev_unsubmitted_flush: false, filter: None,
@@ -282,6 +283,7 @@ impl BackdropBlur {
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
         if let Some(f) = &mut self.filter { f.drop_result(); }
+        if self.capacity > MAX_BACKDROP_BLURS { self.shrink_pending = true; }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
         self.inputs = Vec::new();
@@ -340,61 +342,27 @@ impl BackdropBlur {
         self.records.is_empty() && self.pyramid.is_none()
     }
 
-    /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
-    /// drops; the next blurred frame makes them again.
+    /// Drops the pyramid, optional filter slab/state (compiled filter pipelines stay cached in
+    /// `DevicePipelineCache`), and pooled backdrop bindings on rest; the next blurred frame
+    /// recreates them.
     pub fn give_back(&mut self) {
         self.drop_pyramid();
+        self.filter = None;
         self.first = Vec::new();
         self.sync_cpu_gauge();
     }
 
-    /// Estimated retained Rust-heap capacity of CPU-side vectors on this `BackdropBlur`.
-    pub fn cpu_heap_bytes(&self) -> usize {
-        let filter_bytes = self.filter.as_ref().map_or(0, filter::BackdropFilterGpu::cpu_heap_bytes);
-        self.warmed.composites.capacity()
-            * std::mem::size_of::<(rune_gpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
-            + self.first.capacity() * std::mem::size_of::<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>()
-            + self.records.capacity() * std::mem::size_of::<Record>()
-            + self.batches.capacity() * std::mem::size_of::<Batch>()
-            + self.batch_members.capacity() * std::mem::size_of::<u32>()
-            + self.batch_regions.capacity() * std::mem::size_of::<[f32; 4]>()
-            + self.inputs.capacity() * std::mem::size_of::<plan::PreparedInput>()
-            + self.surface_positions.capacity() * std::mem::size_of::<u32>()
-            + self.levels.capacity()
-            + filter_bytes
+    #[inline]
+    pub(crate) fn has_oversized_uniforms(&self) -> bool {
+        self.capacity > MAX_BACKDROP_BLURS
+            || self.filter.as_ref().is_some_and(filter::BackdropFilterGpu::is_oversized)
     }
 
-    /// Syncs the `rune.render.backdrop_blur_cpu` heap lease when `procwatch::gauges_enabled()`.
-    pub fn sync_cpu_gauge(&mut self) {
-        if procwatch::gauges_enabled() {
-            let bytes = self.cpu_heap_bytes();
-            self.cpu_gauge.set(bytes);
-        }
-    }
-
-    /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
-    pub fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
-        let filter_used = (self.records.iter().filter(|r| r.filter_slot.is_some()).count() as u64).saturating_mul(SLOT);
-        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).saturating_add(filter_used).min(uniforms);
-        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3 + filter_allocs)
-    }
-
-    /// Returns `(texture_bytes, texture_count, uniform_buffer_bytes, uniform_buffer_count)`.
-    pub fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
-        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1 + filter_allocs)
-    }
-
-    fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
-        let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
-        let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
-            let down = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
-            let up = super::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
-            (down.saturating_add(up), 2)
-        });
-        let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
-        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
+    pub(crate) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        if !self.is_idle() { return; }
+        if let Some(f) = self.filter.as_mut() { f.shrink_to_initial(device); }
+        if self.capacity <= MAX_BACKDROP_BLURS { self.shrink_pending = false; return; }
+        self.replace_uniforms(device, MAX_BACKDROP_BLURS);
     }
 
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
@@ -420,38 +388,51 @@ impl BackdropBlur {
         if after != before { self.sync_cpu_gauge(); }
     }
 
-    /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
+    /// Grows or shrinks (4× hysteresis or deferred idle shrink) the level uniform buffer,
     /// rebuilding the bind groups that reference it. Returns the usable slot capacity.
     #[inline]
     fn ensure_capacity(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
-        if count <= self.capacity {
+        if count <= self.capacity
+            && !self.shrink_pending
+            && plan::shrink_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS) == self.capacity
+        {
             return self.capacity;
         }
-        self.grow_capacity_cold(device, count, backdrops)
+        self.resize_capacity_cold(device, count, backdrops)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn grow_capacity_cold(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
-        let target = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
-        if target <= self.capacity {
-            return self.capacity;
-        }
-        let stride = SLOTS as u64 * SLOT;
+    fn replace_uniforms(&mut self, device: &rune_gpu::Device, target: usize) {
         self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
-            size: target as u64 * stride,
+            size: target as u64 * (SLOTS as u64 * SLOT),
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }).into();
         self.capacity = target;
-        // Pyramid and backdrop bind groups reference `self.uniforms`; drop the pyramid so
-        // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
+        self.shrink_pending = false;
         self.pyramid = None;
-        self.first.clear();
-        for bd in backdrops {
-            self.bind_backdrop(device, bd.format, &bd.view);
+        if let Some(f) = &mut self.filter {
+            f.result = None;
+            f.result_pyramid_gen = 0;
         }
+        self.first.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resize_capacity_cold(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
+        let base = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
+        let target = if self.shrink_pending && count <= self.capacity {
+            plan::pending_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS).min(base)
+        } else {
+            base
+        };
+        if target == self.capacity || target == 0 {
+            self.shrink_pending = false;
+            return self.capacity;
+        }
+        self.replace_uniforms(device, target);
+        for bd in backdrops { self.bind_backdrop(device, bd.format, &bd.view); }
         self.capacity
     }
 
@@ -573,19 +554,19 @@ impl BackdropBlur {
     ) -> bool {
         let Some(pyramid) = &self.pyramid else {
             if crate::gpu_log_enabled() {
-                log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
+                plan::log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
             }
             return false;
         };
         let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else {
             if crate::gpu_log_enabled() {
-                log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
+                plan::log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
             }
             return false;
         };
         let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else {
             if crate::gpu_log_enabled() {
-                log_encode_batch_fallback("empty batch members", format, in_layer, &self.first, 0);
+                plan::log_encode_batch_fallback("empty batch members", format, in_layer, &self.first, 0);
             }
             return false;
         };
@@ -678,23 +659,6 @@ impl BackdropBlur {
         }
         true
     }
-}
-
-#[cold]
-#[inline(never)]
-fn log_encode_batch_fallback(
-    reason: &'static str,
-    format: rune_gpu::TextureFormat,
-    in_layer: bool,
-    first: &[(rune_gpu::TextureFormat, rune_gpu::BindGroup)],
-    members: usize,
-) {
-    crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
-        let bound: Vec<rune_gpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
-        format!(
-            "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
-        )
-    });
 }
 
 /// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's

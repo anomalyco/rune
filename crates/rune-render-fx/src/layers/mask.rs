@@ -15,6 +15,8 @@ use super::*;
 pub use rune_paint::MAX_MASK_STOPS;
 pub use rune_paint::effects_pod::{LAYER_MASK_PARAM, LayerMaskDraw};
 
+const INITIAL_CAPACITY: usize = 8;
+
 /// GPU uniform block matching `MaskUniforms` in [`WGSL`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +322,7 @@ pub struct MaskPipelines {
     uniforms: rune_staging::OwnedBuffer,
     pub bind_group: rune_gpu::BindGroup,
     upload_meta: super::descriptor::SlotMeta,
+    shrink_pending: bool,
 }
 
 impl MaskPipelines {
@@ -345,7 +348,7 @@ impl MaskPipelines {
         });
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let stride = (size_of::<MaskUniforms>() as u32).next_multiple_of(align);
-        let capacity = 8;
+        let capacity = INITIAL_CAPACITY;
         let (uniforms, bind_group) = make_uniform_slab(device, &mask_layout, stride, capacity);
         Self {
             uber_key,
@@ -362,6 +365,7 @@ impl MaskPipelines {
             uniforms,
             bind_group,
             upload_meta: super::descriptor::SlotMeta::new(),
+            shrink_pending: false,
         }
     }
 
@@ -497,6 +501,36 @@ impl MaskPipelines {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_oversized(&self) -> bool {
+        self.capacity > INITIAL_CAPACITY
+    }
+
+    #[inline]
+    pub(crate) fn mark_shrink_pending(&mut self) {
+        if self.capacity > INITIAL_CAPACITY {
+            self.shrink_pending = true;
+        }
+    }
+
+    fn replace_slab(&mut self, device: &rune_gpu::Device, new_cap: usize) {
+        let (uniforms, bind_group) = make_uniform_slab(device, &self.mask_layout, self.stride, new_cap);
+        self.uniforms = uniforms;
+        self.bind_group = bind_group;
+        self.capacity = new_cap;
+        self.shrink_pending = false;
+        self.upload_meta.on_new_buffer();
+        self.upload_meta.reset();
+    }
+
+    pub(crate) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        if self.capacity <= INITIAL_CAPACITY {
+            self.shrink_pending = false;
+            return;
+        }
+        self.replace_slab(device, INITIAL_CAPACITY);
+    }
+
     fn upload(
         &mut self,
         device: &rune_gpu::Device,
@@ -504,18 +538,24 @@ impl MaskPipelines {
         masks: &[LayerMaskDraw],
         ctx: super::descriptor::DescriptorCtx,
         commit: &mut super::descriptor::DescriptorCommit,
+        allow_shrink: bool,
     ) {
         if masks.is_empty() {
             return;
         }
-        if masks.len() > self.capacity {
-            let new_cap = masks.len().next_power_of_two();
-            let (uniforms, bind_group) = make_uniform_slab(device, &self.mask_layout, self.stride, new_cap);
-            self.uniforms = uniforms;
-            self.bind_group = bind_group;
-            self.capacity = new_cap;
-            self.upload_meta.on_new_buffer();
-            self.upload_meta.reset();
+        let target = if masks.len() > self.capacity {
+            masks.len().next_power_of_two().max(INITIAL_CAPACITY)
+        } else if !allow_shrink || ctx.device_lost {
+            self.capacity
+        } else if self.shrink_pending {
+            crate::backdrop_blur::plan::pending_uniform_slab_capacity(masks.len(), self.capacity, INITIAL_CAPACITY)
+        } else {
+            crate::backdrop_blur::plan::shrink_uniform_slab_capacity(masks.len(), self.capacity, INITIAL_CAPACITY)
+        };
+        if target != self.capacity {
+            self.replace_slab(device, target);
+        } else if allow_shrink && !ctx.device_lost {
+            self.shrink_pending = false;
         }
         for (idx, draw) in masks.iter().enumerate() {
             let u = MaskUniforms::from_draw(draw);
@@ -594,14 +634,30 @@ impl LayersMaskFxExt for crate::Renderer {
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
     fn upload_layer_masks(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
-        if self.layers.fx.layers_ref().is_some_and(|fx| fx.mask.is_some() && fx.plan.iter().any(|l| l.mask.is_some())) {
-            let ctx = self.descriptor_ctx(staging);
-            let core = &mut self.layers;
-            if let Some(layers) = core.fx.layers_mut()
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.mask.is_none()) {
+            return;
+        }
+        let in_flight = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.plan.iter().all(|l| l.mask.is_none())) {
+            let host_lost = self.host_hooks.as_ref().is_some_and(|h| h.is_lost());
+            if let Some(layers) = self.layers.fx.layers_mut()
                 && let Some(cache) = layers.mask.as_mut()
             {
-                cache.upload(device, staging, &core.pending_masks, ctx, &mut core.descriptor_commit);
+                if in_flight || host_lost {
+                    cache.mark_shrink_pending();
+                } else {
+                    cache.shrink_to_initial(device);
+                }
             }
+            return;
+        }
+        let ctx = self.descriptor_ctx(staging);
+        let core = &mut self.layers;
+        if let Some(layers) = core.fx.layers_mut()
+            && let Some(cache) = layers.mask.as_mut()
+        {
+            cache.upload(device, staging, &core.pending_masks, ctx, &mut core.descriptor_commit, !in_flight);
         }
     }
 
