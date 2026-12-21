@@ -164,11 +164,30 @@ pub(crate) fn warm_and_flush_pipelines(
 #[cfg(target_os = "macos")]
 #[inline(never)]
 fn warm_unix_gpu_cache() -> Result<(), String> {
+    let mode = crate::CpuFirst::Auto;
+    let env = crate::env::var("RUNE_CPU_FIRST");
+    let policy = crate::gpu::pick::env_policy();
+    let resolved = mode.resolve(env.as_deref());
+    // Match `render::prewarm`: skip `RUNE_CPU_FIRST=only` without touching ObjC/Metal, then run
+    // the Metal/IOKit deferral probe inside `autoreleasepool` and pass `resolved` to
+    // `with_intel_deferral` so `gpu`/`off` do not defer Intel adapters.
+    if cfg!(feature = "cpu-boot")
+        && super::device::should_skip_macos_prewarm(mode, env.as_deref(), policy, || true)
+    {
+        return Ok(());
+    }
     rune_objc::autoreleasepool(|| {
+        if cfg!(feature = "cpu-boot")
+            && super::device::should_skip_macos_prewarm(mode, env.as_deref(), policy, || {
+                crate::platform::macos::has_metal_device_for(resolved)
+            })
+        {
+            return Ok(());
+        }
         if let Some(err) = super::surface_setup::apple_unavailable_backend_error() {
             return Err(err.message);
         }
-        let gpu = crate::window::macos::with_intel_deferral(crate::CpuFirst::Auto, || {
+        let gpu = crate::window::macos::with_intel_deferral(resolved, || {
             super::Gpu::try_for_display(super::Gpu::instance(), rune_gpu::Features::empty())
         })?;
         let mut renderer = Renderer::try_new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm)?;

@@ -123,8 +123,16 @@ fn save_coordinator_wait_until_flushed_tracks_terminal_transitions() {
             waiter_coord.wait_until_flushed(Duration::from_secs(5))
         });
         barrier.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!waiter.is_finished(), "{label}: waiter returned before trigger");
+        let triggered_at = rune_core::time::now();
         trigger();
         assert!(waiter.join().expect("waiter thread panicked"), "{label}");
+        let wake_elapsed = triggered_at.elapsed();
+        assert!(
+            wake_elapsed < Duration::from_secs(2),
+            "{label}: waiter did not wake promptly after trigger (took {wake_elapsed:?})"
+        );
     }
 
     let coord = Arc::new(SaveCoordinator::new(None));
