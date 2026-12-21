@@ -205,6 +205,20 @@ fn rotate_deque_left<T>(d: &mut VecDeque<T>, start: usize, end: usize, mid: usiz
     }
 }
 
+/// Splices `src` into `d[range]` and drains `src` in place without inlining [`splice_deque`]
+/// into callers.
+#[inline(never)]
+fn splice_deque_vec<T>(d: &mut VecDeque<T>, range: Range<usize>, src: &mut Vec<T>) {
+    splice_deque(d, range, src.drain(..));
+}
+
+/// Splices `src` into `v[range]` and drains `src` in place so repeated `Vec::splice` call sites
+/// (such as `known` and `estimates`, both `Vec<OptExtent>`) share one outlined instantiation.
+#[inline(never)]
+fn splice_vec_drain<T>(v: &mut Vec<T>, range: Range<usize>, src: &mut Vec<T>) {
+    v.splice(range, src.drain(..));
+}
+
 impl VirtualList {
     /// Applies a bounded contiguous splice `old_range -> new_keys` on a non-grid list with exact
     /// parity to [`Self::set_keys_deduping`] (preserving `born`, `measured`, `known`, `estimates`,
@@ -238,6 +252,7 @@ impl VirtualList {
 
     /// Like [`Self::try_splice_rekey`], draining `new_keys` in place so callers can reuse a pooled
     /// key buffer across frames with zero heap allocations.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn try_splice_rekey_with_buf(
         &mut self,
@@ -247,6 +262,26 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         mut on_dropped: impl FnMut(&str),
+    ) -> Option<Option<(RowKey, f64)>> {
+        self.try_splice_rekey_inner(
+            old_range,
+            new_keys,
+            commit,
+            offset,
+            skip_anchor_on_reorder,
+            &mut on_dropped,
+        )
+    }
+
+    #[inline(never)]
+    fn try_splice_rekey_inner(
+        &mut self,
+        old_range: Range<usize>,
+        new_keys: &mut Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        skip_anchor_on_reorder: bool,
+        on_dropped: &mut dyn FnMut(&str),
     ) -> Option<Option<(RowKey, f64)>> {
         let old_len = self.keys.len();
         if self.grid_cols > 0
@@ -459,36 +494,37 @@ impl VirtualList {
             self.extents.prepend_stale(new_mid);
         } else if any_mid_extent {
             self.extents
-                .replace_range_fresh(old_range.clone(), scratch.mid_extents.drain(..));
+                .replace_range_fresh(old_range.clone(), scratch.mid_extents.iter().copied());
         } else {
             self.extents.splice_default(old_range.clone(), new_mid);
         }
-        splice_deque(&mut self.born, old_range.clone(), scratch.mid_born.drain(..));
-        splice_deque(
-            &mut self.measured,
-            old_range.clone(),
-            scratch.mid_measured.drain(..),
-        );
+        splice_deque_vec(&mut self.born, old_range.clone(), &mut scratch.mid_born);
+        splice_deque_vec(&mut self.measured, old_range.clone(), &mut scratch.mid_measured);
         if track_known {
             let kept_any_new = scratch.mid_known.iter().any(|k| k.is_some());
-            self.known
-                .splice(old_range.clone(), scratch.mid_known.drain(..));
+            splice_vec_drain(&mut self.known, old_range.clone(), &mut scratch.mid_known);
             if removed_known && !kept_any_new && !self.known.iter().any(|k| k.is_some()) {
                 self.known = Vec::new();
             }
         }
         if track_est {
             let kept_any_new = scratch.mid_estimates.iter().any(|e| e.is_some());
-            self.estimates
-                .splice(old_range.clone(), scratch.mid_estimates.drain(..));
+            splice_vec_drain(
+                &mut self.estimates,
+                old_range.clone(),
+                &mut scratch.mid_estimates,
+            );
             if removed_est && !kept_any_new && !self.estimates.iter().any(|e| e.is_some()) {
                 self.estimates = Vec::new();
             }
         }
         if track_no_anchor {
             let kept_any_new = scratch.mid_no_anchor.iter().any(|&v| v);
-            self.row_no_anchor
-                .splice(old_range.clone(), scratch.mid_no_anchor.drain(..));
+            splice_vec_drain(
+                &mut self.row_no_anchor,
+                old_range.clone(),
+                &mut scratch.mid_no_anchor,
+            );
             if removed_no_anchor
                 && !kept_any_new
                 && !self.row_no_anchor.iter().any(|&v| v)
