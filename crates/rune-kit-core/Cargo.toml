@@ -122,8 +122,18 @@ serde = ["rune-headless/serde"]
 frame-profile = ["rune/frame-profile"]
 
 [dev-dependencies]
-rune = { workspace = true, default-features = true, features = ["test-hooks"] }
-rune-theme-opencode = { workspace = true }
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "aat",
+    "autohint",
+    "desktop-shell",
+    "devtools",
+    "embedded-fonts",
+    "retained-paint",
+    "test-hooks",
+    "text-edit",
+    "tt-hinting",
+] }
 
 [lints]
 workspace = true
