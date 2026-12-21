@@ -1,9 +1,9 @@
 //! Pass 1: last-wins SVG `id` table (ignoring unknown non-SVG elements), gradient href chains,
 //! `<clipPath>`, `<mask>`, `<pattern>`, `<marker>`, and `<filter>` metadata extraction.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune_core::HashMap as FxHashMap;
 use crate::geom::Transform;
 
 use crate::css::{PropId, ResolvedProps, Stylesheet};
@@ -102,17 +102,20 @@ pub(crate) enum MaskType {
 }
 
 /// Pass 1 indexed definitions table built once per document.
+///
+/// Uses `std::collections::HashMap` (SipHash) because `id` attributes and `currentColor` values
+/// come from untrusted SVG input.
 pub(crate) struct DefsTable {
     /// Last-wins SVG-namespace `id` -> `NodeId` map (ignores non-SVG foreign tags).
-    pub(crate) ids: FxHashMap<Box<str>, NodeId>,
+    pub(crate) ids: HashMap<Box<str>, NodeId>,
     /// Cached resolved stop slices keyed by `(gradient_node, current_color)`, including empty slices.
-    stops_cache: FxHashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
+    stops_cache: HashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
 }
 
 impl DefsTable {
     /// Collects all SVG elements with an `id` attribute (last-wins, matching `usvg`).
     pub(crate) fn build(doc: &XmlDoc) -> Self {
-        let mut ids: FxHashMap<Box<str>, NodeId> = FxHashMap::default();
+        let mut ids: HashMap<Box<str>, NodeId> = HashMap::new();
         for id in 0..doc.nodes.len() as NodeId {
             if let Some((NsKind::Svg, tag)) = doc.element_tag(id) {
                 if !is_known_svg_tag(tag) {
@@ -128,7 +131,7 @@ impl DefsTable {
         }
         Self {
             ids,
-            stops_cache: FxHashMap::default(),
+            stops_cache: HashMap::new(),
         }
     }
 

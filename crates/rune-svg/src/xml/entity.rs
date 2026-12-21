@@ -1,6 +1,6 @@
 //! Bounded XML entity & character reference decoding and DTD `<!ENTITY>` extraction.
 
-use rune_core::HashMap as FxHashMap;
+use std::collections::HashMap;
 
 use crate::limits::SvgError;
 
@@ -12,9 +12,11 @@ pub(crate) const MAX_ENTITY_DEPTH: usize = 10;
 pub(crate) const MAX_ENTITY_REFS_PER_SITE: usize = 255;
 
 /// Parsed DTD entity table (`<!ENTITY name "val">` and `<!ENTITY % name "val">`).
+///
+/// Uses `std::collections::HashMap` (SipHash) because entity names come from untrusted SVG input.
 #[derive(Default)]
 pub(crate) struct EntityTable<'a> {
-    pub(crate) map: FxHashMap<&'a [u8], &'a [u8]>,
+    pub(crate) map: HashMap<&'a [u8], &'a [u8]>,
 }
 
 impl<'a> EntityTable<'a> {

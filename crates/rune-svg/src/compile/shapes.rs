@@ -120,39 +120,33 @@ pub(crate) fn parse_transform(raw: &str) -> Transform {
         let args_str = &raw[args_start..i];
         i += 1;
         let mut cur = NumCursor::new(args_str);
-        let mut nums = Vec::new();
+        let mut nums = [0.0f32; 6];
+        let mut len = 0usize;
         while let Some(v) = cur.next_f32() {
-            nums.push(v);
+            if let Some(slot) = nums.get_mut(len) { *slot = v; }
+            len = len.saturating_add(1);
         }
         cur.skip_sep();
         if cur.peek().is_some() {
             return Transform::IDENTITY;
         }
-        let t = match name {
-            "matrix" if nums.len() == 6 => {
-                Transform::new(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
-            }
-            "translate" if nums.len() == 1 => Transform::new(1.0, 0.0, 0.0, 1.0, nums[0], 0.0),
-            "translate" if nums.len() == 2 => Transform::new(1.0, 0.0, 0.0, 1.0, nums[0], nums[1]),
-            "scale" if nums.len() == 1 => Transform::new(nums[0], 0.0, 0.0, nums[0], 0.0, 0.0),
-            "scale" if nums.len() == 2 => Transform::new(nums[0], 0.0, 0.0, nums[1], 0.0, 0.0),
-            "rotate" if nums.len() == 1 => {
-                let rad = nums[0].to_radians();
-                let (s, c) = rad.sin_cos();
+        let Some(args) = nums.get(..len) else { continue };
+        let t = match (name, args) {
+            ("matrix", &[a, b, c, d, e, f]) => Transform::new(a, b, c, d, e, f),
+            ("translate", &[tx]) => Transform::new(1.0, 0.0, 0.0, 1.0, tx, 0.0),
+            ("translate", &[tx, ty]) => Transform::new(1.0, 0.0, 0.0, 1.0, tx, ty),
+            ("scale", &[sx]) => Transform::new(sx, 0.0, 0.0, sx, 0.0, 0.0),
+            ("scale", &[sx, sy]) => Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0),
+            ("rotate", &[deg]) => {
+                let (s, c) = deg.to_radians().sin_cos();
                 Transform::new(c, s, -s, c, 0.0, 0.0)
             }
-            "rotate" if nums.len() == 3 => {
-                let rad = nums[0].to_radians();
-                let (s, c) = rad.sin_cos();
-                let (cx, cy) = (nums[1], nums[2]);
+            ("rotate", &[deg, cx, cy]) => {
+                let (s, c) = deg.to_radians().sin_cos();
                 Transform::new(c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy)
             }
-            "skewX" if nums.len() == 1 => {
-                Transform::new(1.0, 0.0, nums[0].to_radians().tan(), 1.0, 0.0, 0.0)
-            }
-            "skewY" if nums.len() == 1 => {
-                Transform::new(1.0, nums[0].to_radians().tan(), 0.0, 1.0, 0.0, 0.0)
-            }
+            ("skewX", &[deg]) => Transform::new(1.0, 0.0, deg.to_radians().tan(), 1.0, 0.0, 0.0),
+            ("skewY", &[deg]) => Transform::new(1.0, deg.to_radians().tan(), 0.0, 1.0, 0.0, 0.0),
             _ => continue,
         };
         let next = concat_tf(acc, t);
@@ -340,15 +334,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
             }
             b'C' | b'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                ) else { break };
                 let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
                     (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
                 } else {
@@ -361,14 +349,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'S' | b's' => {
-                let (Some(x2), Some(y2), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                let (Some(x2), Some(y2), Some(x), Some(y)) =
+                    (cur.next_f32(), cur.next_f32(), cur.next_f32(), cur.next_f32())
+                else { break };
                 let (ax1, ay1) = match last_cubic_ctrl {
                     Some((px, py)) => (2.0 * cx - px, 2.0 * cy - py),
                     None => (cx, cy),
@@ -385,14 +368,9 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'Q' | b'q' => {
-                let (Some(x1), Some(y1), Some(x), Some(y)) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                ) else {
-                    break;
-                };
+                let (Some(x1), Some(y1), Some(x), Some(y)) =
+                    (cur.next_f32(), cur.next_f32(), cur.next_f32(), cur.next_f32())
+                else { break };
                 let (ax1, ay1, ax, ay) = if cmd == b'q' {
                     (cx + x1, cy + y1, cx + x, cy + y)
                 } else {
@@ -424,26 +402,10 @@ pub(crate) fn parse_path_d(d: &str) -> Option<PathBuf> {
                 cy = ay;
             }
             b'A' | b'a' => {
-                let (
-                    Some(rx),
-                    Some(ry),
-                    Some(x_rot),
-                    Some(large_arc),
-                    Some(sweep),
-                    Some(x),
-                    Some(y),
-                ) = (
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                    cur.next_flag(),
-                    cur.next_flag(),
-                    cur.next_f32(),
-                    cur.next_f32(),
-                )
-                else {
-                    break;
-                };
+                let (Some(rx), Some(ry), Some(x_rot), Some(large_arc), Some(sweep), Some(x), Some(y)) = (
+                    cur.next_f32(), cur.next_f32(), cur.next_f32(),
+                    cur.next_flag(), cur.next_flag(), cur.next_f32(), cur.next_f32(),
+                ) else { break };
                 let (ax, ay) = if cmd == b'a' {
                     (cx + x, cy + y)
                 } else {
