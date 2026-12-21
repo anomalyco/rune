@@ -2,17 +2,17 @@
 
 use alloc::vec::Vec;
 
-use rune_deflate::InflateScratch;
+use rune_deflate::{DeflateError, InflateScratch, ZlibInflater, decompress_zlib_with_scratch};
 
-use crate::error::{try_alloc_vec, try_alloc_zeroed};
+use crate::error::{map_deflate_err, try_alloc_vec, try_alloc_zeroed};
 use crate::{AlphaMode, CodecError, DecodeLimits};
 
 use super::adam7::{pass_dimensions, scatter_row_bytes, scatter_row_native};
-use super::chunks::{ChunkIter, ChunkRun, ParseMode, inflate_run, parse_ihdr, parse_png};
-use super::filter::{unfilter_row, unfilter_row_shifted};
-use super::pixel::{
-    PaletteLut, expand_row_rgb8, expand_row_rgb8_into, expand_row_rgba8, expand_row_rgba8_into,
+use super::chunks::{
+    ChunkCursor, ChunkIter, ChunkRun, ParseMode, inflate_run, parse_ihdr, parse_png,
 };
+use super::filter::{unfilter_row, unfilter_row_shifted};
+use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8};
 use super::{
     BitDepth, ColorType, DecodedPng, DecodedPngRaw, InterlaceMethod, PngHeader, PngInfo,
 };
@@ -98,10 +98,23 @@ pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, Cod
         max: limits.max_bytes,
     })?;
     let expected_raw = limits.check_bytes(expected_raw_u64)?;
+    let row_bytes = limits.check_bytes(
+        header
+            .row_bytes(w)
+            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
+    )?;
     let palette = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
-    let mut inflated = inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?;
+    let tail = tail_offset(header.interlace, row_bytes, (w as usize) * 3, h, out_len, expected_raw);
+    let (inflated, src_base) = match tail {
+        Some(t) => {
+            (inflate_run_into_tail(bytes, parsed.idat_run, t, out_len, limits, &mut scratch)?, t)
+        }
+        None => (inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?, 0),
+    };
 
-    let pixels = reconstruct_rgb8(&header, palette.as_ref(), w, h, out_len, limits, &mut inflated)?;
+    let pixels = reconstruct_rgb8(
+        &header, palette.as_ref(), row_bytes, out_len, limits, inflated, src_base,
+    )?;
     Ok(DecodedPng { info: parsed.info, pixels })
 }
 
@@ -199,8 +212,6 @@ pub(crate) fn decode_frame_rgba8(
         max: limits.max_bytes,
     })?;
     let expected_raw = limits.check_bytes(expected_raw_u64)?;
-    let mut inflated = inflate_run(bytes, run, expected_raw, limits, scratch)?;
-
     let row_bytes = limits.check_bytes(
         header
             .row_bytes(w)
@@ -208,6 +219,11 @@ pub(crate) fn decode_frame_rgba8(
     )?;
     let bpp = header.filter_bpp();
     let dst_row_bytes = (w as usize) * 4;
+    let tail = tail_offset(header.interlace, row_bytes, dst_row_bytes, h, out_len, expected_raw);
+    let (mut inflated, src_base) = match tail {
+        Some(t) => (inflate_run_into_tail(bytes, run, t, out_len, limits, scratch)?, t),
+        None => (inflate_run(bytes, run, expected_raw, limits, scratch)?, 0),
+    };
 
     match header.interlace {
         InterlaceMethod::None => {
@@ -215,6 +231,7 @@ pub(crate) fn decode_frame_rgba8(
                 == (ColorType::Rgba, BitDepth::Eight, AlphaMode::Straight)
             {
                 debug_assert!(info.trns.is_none());
+                debug_assert_eq!(src_base, 0);
                 unfilter_in_place_rows(&mut inflated, h as usize, row_bytes, bpp)?;
                 inflated.truncate(out_len);
                 if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
@@ -226,56 +243,39 @@ pub(crate) fn decode_frame_rgba8(
             let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
             let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
 
-            // When `src_stride >= dst_row_bytes` (RGBA8, RGBA16, RGB16, LA16), each output row
-            // lands strictly at or before the consumed input row, avoiding a second frame buffer.
-            if src_stride >= dst_row_bytes {
-                for y in 0..(h as usize) {
-                    let s = y * src_stride;
-                    let filter = inflated[s];
-                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
-                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
-                    let d = y * dst_row_bytes;
-                    expand_row_rgba8(
-                        info.color_type,
-                        info.bit_depth,
-                        info.trns.as_ref(),
-                        palette,
-                        w as usize,
-                        alpha,
-                        &cur_row,
-                        &mut inflated[d..d + dst_row_bytes],
-                    )?;
-                    core::mem::swap(&mut prev_row, &mut cur_row);
-                }
-                inflated.truncate(out_len);
-                if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
-                    inflated.shrink_to_fit();
-                }
-                Ok(inflated)
-            } else {
-                let mut out = try_alloc_vec(out_len, limits.max_bytes)?;
-                for y in 0..(h as usize) {
-                    let s = y * src_stride;
-                    let filter = inflated[s];
-                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
-                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
-                    expand_row_rgba8_into(
-                        info.color_type,
-                        info.bit_depth,
-                        info.trns.as_ref(),
-                        palette,
-                        w as usize,
-                        alpha,
-                        &cur_row,
-                        &mut out,
-                    )?;
-                    core::mem::swap(&mut prev_row, &mut cur_row);
-                }
-                debug_assert_eq!(out.len(), out_len);
-                Ok(out)
+            // Single-buffer forward scan: for `src_stride > dst_row_bytes`, `src_base == 0` so
+            // writes stay behind unread rows; for `src_stride <= dst_row_bytes`,
+            // `src_base == out_len - expected_raw` gives
+            // `(src_base + (y + 1) * src_stride) - (y + 1) * dst_row_bytes
+            //   == (h - 1 - y) * (dst_row_bytes - src_stride) >= 0`.
+            // Row `y` is unfiltered into `cur_row` (with the prior row kept in `prev_row`) before
+            // overwriting `inflated[d..d + dst_row_bytes]`.
+            for y in 0..(h as usize) {
+                let s = src_base + y * src_stride;
+                let filter = inflated[s];
+                let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                let d = y * dst_row_bytes;
+                expand_row_rgba8(
+                    info.color_type,
+                    info.bit_depth,
+                    info.trns.as_ref(),
+                    palette,
+                    w as usize,
+                    alpha,
+                    &cur_row,
+                    &mut inflated[d..d + dst_row_bytes],
+                )?;
+                core::mem::swap(&mut prev_row, &mut cur_row);
             }
+            inflated.truncate(out_len);
+            if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
+                inflated.shrink_to_fit();
+            }
+            Ok(inflated)
         }
         InterlaceMethod::Adam7 => {
+            debug_assert_eq!(src_base, 0);
             let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
             let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
             let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
@@ -322,79 +322,57 @@ pub(crate) fn decode_frame_rgba8(
 fn reconstruct_rgb8(
     header: &PngHeader,
     palette: Option<&PaletteLut>,
-    w: u32,
-    h: u32,
+    row_bytes: usize,
     out_len: usize,
     limits: DecodeLimits,
-    inflated: &mut Vec<u8>,
+    mut inflated: Vec<u8>,
+    src_base: usize,
 ) -> Result<Vec<u8>, CodecError> {
-    let row_bytes = limits.check_bytes(
-        header
-            .row_bytes(w)
-            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
-    )?;
+    let (w, h) = (header.width, header.height);
     let bpp = header.filter_bpp();
     let dst_row_bytes = (w as usize) * 3;
 
     match header.interlace {
         InterlaceMethod::None => {
             if (header.color_type, header.bit_depth) == (ColorType::Rgb, BitDepth::Eight) {
-                unfilter_in_place_rows(inflated, h as usize, row_bytes, bpp)?;
-                let mut out = core::mem::take(inflated);
-                out.truncate(out_len);
-                if out.capacity() > out_len.saturating_add(out_len >> 2) {
-                    out.shrink_to_fit();
+                debug_assert_eq!(src_base, 0);
+                unfilter_in_place_rows(&mut inflated, h as usize, row_bytes, bpp)?;
+                inflated.truncate(out_len);
+                if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
+                    inflated.shrink_to_fit();
                 }
-                return Ok(out);
+                return Ok(inflated);
             }
             let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
             let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
             let src_stride = row_bytes + 1;
-            if src_stride >= dst_row_bytes {
-                for y in 0..(h as usize) {
-                    let s = y * src_stride;
-                    let filter = inflated[s];
-                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
-                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
-                    let d = y * dst_row_bytes;
-                    expand_row_rgb8(
-                        header.color_type,
-                        header.bit_depth,
-                        palette,
-                        w as usize,
-                        &cur_row,
-                        &mut inflated[d..d + dst_row_bytes],
-                    )?;
-                    core::mem::swap(&mut prev_row, &mut cur_row);
-                }
-                let mut out = core::mem::take(inflated);
-                out.truncate(out_len);
-                if out.capacity() > out_len.saturating_add(out_len >> 2) {
-                    out.shrink_to_fit();
-                }
-                Ok(out)
-            } else {
-                let mut out = try_alloc_vec(out_len, limits.max_bytes)?;
-                for y in 0..(h as usize) {
-                    let s = y * src_stride;
-                    let filter = inflated[s];
-                    let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
-                    unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
-                    expand_row_rgb8_into(
-                        header.color_type,
-                        header.bit_depth,
-                        palette,
-                        w as usize,
-                        &cur_row,
-                        &mut out,
-                    )?;
-                    core::mem::swap(&mut prev_row, &mut cur_row);
-                }
-                debug_assert_eq!(out.len(), out_len);
-                Ok(out)
+            // Same single-buffer invariant as `decode_frame_rgba8`: `src_base` is `0` when
+            // `src_stride > dst_row_bytes` and `out_len - expected_raw` when
+            // `src_stride <= dst_row_bytes`, so writing row `y` never touches row `y + 1..h - 1`.
+            for y in 0..(h as usize) {
+                let s = src_base + y * src_stride;
+                let filter = inflated[s];
+                let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
+                unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+                let d = y * dst_row_bytes;
+                expand_row_rgb8(
+                    header.color_type,
+                    header.bit_depth,
+                    palette,
+                    w as usize,
+                    &cur_row,
+                    &mut inflated[d..d + dst_row_bytes],
+                )?;
+                core::mem::swap(&mut prev_row, &mut cur_row);
             }
+            inflated.truncate(out_len);
+            if inflated.capacity() > out_len.saturating_add(out_len >> 2) {
+                inflated.shrink_to_fit();
+            }
+            Ok(inflated)
         }
         InterlaceMethod::Adam7 => {
+            debug_assert_eq!(src_base, 0);
             let mut out = try_alloc_zeroed(out_len, limits.max_bytes)?;
             let mut prev_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
             let mut cur_row = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
@@ -434,6 +412,120 @@ fn reconstruct_rgb8(
             Ok(out)
         }
     }
+}
+
+/// Incremental zero-fill step for multi-chunk tail inflation so each span is initialized once.
+const TAIL_ZERO_STEP: usize = 64 * 1024;
+
+/// Returns `Some(out_len - expected_raw)` when a non-interlaced frame fits inside the tail of its
+/// expanded output buffer (`src_stride <= dst_row_bytes`), enabling single-allocation decode.
+#[inline]
+fn tail_offset(
+    interlace: InterlaceMethod,
+    row_bytes: usize,
+    dst_row_bytes: usize,
+    height: u32,
+    out_len: usize,
+    expected_raw: usize,
+) -> Option<usize> {
+    if !matches!(interlace, InterlaceMethod::None) {
+        return None;
+    }
+    let src_stride = row_bytes.checked_add(1)?;
+    if src_stride > dst_row_bytes || src_stride.checked_mul(height as usize) != Some(expected_raw) {
+        return None;
+    }
+    out_len.checked_sub(expected_raw)
+}
+
+/// Inflates `run` directly into `out[tail_start..out_len]` of one `out_len`-byte allocation,
+/// matching `inflate_run` errors (checksum, trailing bytes, output limit). `rune_deflate` anchors
+/// LZ77 back-references and Adler-32 at `out_base = tail_start` for single-chunk streams, and
+/// `ZlibInflater` writes strictly into `&mut out[dst_start..init_end]` with its own window.
+fn inflate_run_into_tail(
+    bytes: &[u8],
+    run: ChunkRun,
+    tail_start: usize,
+    out_len: usize,
+    limits: DecodeLimits,
+    scratch: &mut InflateScratch,
+) -> Result<Vec<u8>, CodecError> {
+    if run.is_empty() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let expected_len = out_len.checked_sub(tail_start).ok_or(CodecError::InvalidDimensions)?;
+    let cap_limit = expected_len.min(limits.max_bytes);
+    let mut out = try_alloc_vec(out_len, limits.max_bytes)?;
+    out.resize(tail_start, 0);
+
+    if run.non_empty_count == 1 {
+        let (s, e) = run.first_payload;
+        let compressed = &bytes[s..e];
+        let consumed = decompress_zlib_with_scratch(compressed, &mut out, out_len, scratch)
+            .map_err(|err| match err {
+                DeflateError::OutputLimitExceeded { needed } => CodecError::MemoryLimitExceeded {
+                    needed: needed.map(|n| n.saturating_sub(tail_start)),
+                    max: cap_limit,
+                },
+                other => map_deflate_err(other, cap_limit),
+            })?;
+        if consumed != compressed.len() {
+            return Err(CodecError::TrailingData);
+        }
+        return if out.len() == out_len { Ok(out) } else { Err(CodecError::UnexpectedEof) };
+    }
+
+    let mut inflater = ZlibInflater::new_with_limit(expected_len as u64);
+    let mut cursor = ChunkCursor::new(run, false);
+    let mut written = 0usize;
+    let mut init_end = tail_start;
+    let pump = |inf: &mut ZlibInflater,
+                buf: &mut Vec<u8>,
+                done_bytes: &mut usize,
+                zeroed: &mut usize,
+                slice: &[u8]|
+     -> Result<(), CodecError> {
+        let mut pos = 0usize;
+        loop {
+            let dst_start = tail_start + *done_bytes;
+            if dst_start == *zeroed && *zeroed < out_len {
+                *zeroed = out_len.min((*zeroed).saturating_add(TAIL_ZERO_STEP));
+                buf.resize(*zeroed, 0);
+            }
+            let p = inf
+                .decompress(&slice[pos..], &mut buf[dst_start..*zeroed])
+                .map_err(|err| map_deflate_err(err, cap_limit))?;
+            *done_bytes += p.written;
+            pos += p.consumed;
+            if p.done {
+                return if pos < slice.len() { Err(CodecError::TrailingData) } else { Ok(()) };
+            }
+            if p.consumed == 0 && p.written == 0 {
+                return Ok(());
+            }
+        }
+    };
+
+    while let Some((s, e)) = cursor.next_payload_range(bytes)? {
+        if inflater.is_done() {
+            return Err(CodecError::TrailingData);
+        }
+        pump(&mut inflater, &mut out, &mut written, &mut init_end, &bytes[s..e])?;
+    }
+    if !inflater.is_done() {
+        pump(&mut inflater, &mut out, &mut written, &mut init_end, &[])?;
+    }
+    if !inflater.is_done() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    if inflater.buffered_input() > 0 {
+        return Err(CodecError::TrailingData);
+    }
+    if written != expected_len {
+        return Err(CodecError::UnexpectedEof);
+    }
+    debug_assert_eq!(out.len(), out_len);
+    Ok(out)
 }
 
 /// Reverses PNG scanline filters across all `height` contiguous non-interlaced rows in place,
