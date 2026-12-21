@@ -269,7 +269,7 @@ fn split_lines_by_ranges(
                     let (vis_text, vis_lengths) = strip_trailing_break(slice_str, &seg_lengths);
                     let mut ws = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
                     if !is_first_overall
-                        && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && super::runs::first_segment_is_word(vis_text)
                         && ws.first() != Some(&0)
                     {
                         ws.insert(0, 0);

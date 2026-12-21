@@ -209,7 +209,7 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
             let start_word = if chunk_idx == 0 {
                 false
             } else if !chunk.continues_line {
-                vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+                super::runs::first_segment_is_word(vis_text)
             } else {
                 is_continuation_word_start(text, line_start, chunk.range.start, line_vis_end)
             };

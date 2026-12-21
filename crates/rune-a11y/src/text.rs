@@ -253,12 +253,47 @@ impl<'a> TextPosition<'a> {
         &self.inner.node
     }
 
+    #[inline]
+    fn at(&self, node: NodeRef<'a>, character_index: usize) -> Self {
+        Self { root_node: self.root_node, inner: InnerPosition { node, character_index } }
+    }
+
     fn word_starts(&self, node: &NodeRef<'a>) -> &'a [u8] {
+        if self.root_node.is_password_input() { &[] } else { node.data().word_starts() }
+    }
+
+    fn run_starts_with_word(&self, node: &NodeRef<'a>) -> bool {
         if self.root_node.is_password_input() {
-            &[]
-        } else {
-            node.data().word_starts()
+            return true;
         }
+        let lengths = node.data().character_lengths();
+        let Some(&first_len) = lengths.first() else {
+            return false;
+        };
+        let Some(v) = node.data().value() else {
+            return true;
+        };
+        if first_len > 0
+            && let Some(&b) = v.as_bytes().first()
+            && b < 0x80
+            && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+        {
+            return true;
+        }
+        let end_char = self
+            .word_starts(node)
+            .iter()
+            .map(|&s| usize::from(s))
+            .filter(|&s| s > 0 && s < lengths.len())
+            .min()
+            .unwrap_or_else(|| lengths.len().min(256));
+        let end_byte: usize = lengths[..end_char].iter().map(|&n| usize::from(n)).sum();
+        v.get(..end_byte).is_some_and(rune_text_types::segmenter::is_word_segment)
+    }
+
+    #[inline]
+    fn is_word_paragraph_start(&self) -> bool {
+        self.is_paragraph_start() && self.run_starts_with_word(&self.inner.node)
     }
 
     #[inline]
@@ -274,7 +309,7 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn is_word_start(&self) -> bool {
-        if self.is_paragraph_start() {
+        if self.is_word_paragraph_start() {
             return true;
         }
         let len = run_character_len(&self.inner.node);
@@ -483,13 +518,7 @@ impl<'a> TextPosition<'a> {
 
     pub fn backward_to_format_start(&self) -> Self {
         if self.inner.character_index != 0 {
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition {
-                    node: self.inner.node,
-                    character_index: 0,
-                },
-            };
+            let candidate = self.at(self.inner.node, 0);
             if candidate.is_format_start() {
                 return candidate;
             }
@@ -498,10 +527,7 @@ impl<'a> TextPosition<'a> {
             if run_character_len(&node) == 0 {
                 continue;
             }
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
+            let candidate = self.at(node, 0);
             if candidate.is_format_start() {
                 return candidate;
             }
@@ -519,31 +545,18 @@ impl<'a> TextPosition<'a> {
             .filter(|&s| s > pos.character_index && s < len)
             .min()
         {
-            return Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node: pos.node, character_index: start },
-            };
+            return self.at(pos.node, start);
         }
         for node in pos.node.following_text_runs(&self.root_node) {
-            let start_pos = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
-            if start_pos.is_paragraph_start() {
+            let start_pos = self.at(node, 0);
+            if start_pos.is_word_paragraph_start() {
                 return start_pos;
             }
             let len = node.data().character_lengths().len();
-            if let Some(start) = self
-                .word_starts(&node)
-                .iter()
-                .map(|&s| usize::from(s))
-                .filter(|&s| s < len)
-                .min()
+            if let Some(start) =
+                self.word_starts(&node).iter().map(|&s| usize::from(s)).filter(|&s| s < len).min()
             {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition { node, character_index: start },
-                };
+                return self.at(node, start);
             }
         }
         self.document_end()
@@ -563,42 +576,23 @@ impl<'a> TextPosition<'a> {
             .filter(|&s| s < self.inner.character_index && s < len)
             .max()
         {
-            return Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node: self.inner.node, character_index: start },
-            };
+            return self.at(self.inner.node, start);
         }
         if self.inner.character_index != 0 {
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition {
-                    node: self.inner.node,
-                    character_index: 0,
-                },
-            };
-            if candidate.is_paragraph_start() {
+            let candidate = self.at(self.inner.node, 0);
+            if candidate.is_word_paragraph_start() {
                 return candidate;
             }
         }
         for node in self.inner.node.preceding_text_runs(&self.root_node) {
             let len = node.data().character_lengths().len();
-            if let Some(start) = self
-                .word_starts(&node)
-                .iter()
-                .map(|&s| usize::from(s))
-                .filter(|&s| s < len)
-                .max()
+            if let Some(start) =
+                self.word_starts(&node).iter().map(|&s| usize::from(s)).filter(|&s| s < len).max()
             {
-                return Self {
-                    root_node: self.root_node,
-                    inner: InnerPosition { node, character_index: start },
-                };
+                return self.at(node, start);
             }
-            let candidate = Self {
-                root_node: self.root_node,
-                inner: InnerPosition { node, character_index: 0 },
-            };
-            if candidate.is_paragraph_start() {
+            let candidate = self.at(node, 0);
+            if candidate.is_word_paragraph_start() {
                 return candidate;
             }
         }

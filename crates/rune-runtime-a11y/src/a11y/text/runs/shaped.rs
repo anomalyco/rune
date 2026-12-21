@@ -27,8 +27,8 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut byte_pos = 0usize;
     let mut char_idx = 0usize;
-    for (w, _) in rune_text::segmenter::split_word_bound_indices(text) {
-        if w == 0 || w >= text.len() {
+    for (w, seg) in rune_text::segmenter::split_word_bound_indices(text) {
+        if w == 0 || w >= text.len() || !rune_text::segmenter::is_word_segment(seg) {
             continue;
         }
         while char_idx < lengths.len() && byte_pos < w {
@@ -44,12 +44,69 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
 
 /// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks.
 #[doc(hidden)] pub fn chunk_lines(content: &str, lines: Vec<Line>) -> Vec<Line> {
-    if lines.iter().all(|l| l.lengths.len() <= A11Y_MAX_CHARS) {
+    chunk_lines_with_pills(content, lines, &[])
+}
+
+fn line_labelled_starts(line: &Line, labelled: &[(usize, usize, &str)]) -> Vec<usize> {
+    if labelled.is_empty() {
+        return Vec::new();
+    }
+    let (Some(text), Some(raw)) = (line.text.as_deref(), line.raw_offsets.as_deref()) else {
+        return Vec::new();
+    };
+    let (vis, vis_lens) = strip_trailing_break(text, &line.lengths);
+    labelled_image_word_starts(vis, vis_lens, raw, labelled)
+}
+
+fn merge_u8_starts(word_starts: &mut Vec<u8>, extra: &[usize]) {
+    let mut added = false;
+    for &idx in extra {
+        if let Ok(u) = u8::try_from(idx) && u > 0 && !word_starts.contains(&u) {
+            word_starts.push(u);
+            added = true;
+        }
+    }
+    if added {
+        word_starts.sort_unstable();
+    }
+}
+
+/// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks,
+/// preserving start indices of labelled replaced inline images whose first segment is a word
+/// (including on `<= 255`-char sub-runs recomputed after language, link, or spelling splits).
+pub(crate) fn chunk_lines_with_pills(
+    content: &str,
+    mut lines: Vec<Line>,
+    pills: &[crate::text::PillChip],
+) -> Vec<Line> {
+    let needs_chunk = lines.iter().any(|l| l.lengths.len() > A11Y_MAX_CHARS);
+    let labelled: Vec<(usize, usize, &str)> = if !pills.is_empty()
+        && lines.iter().any(|l| l.raw_offsets.is_some())
+    {
+        pills
+            .iter()
+            .filter_map(|p| {
+                let lbl = p.bare.as_deref().filter(|b| b.replace.is_some())?.label.as_deref()?;
+                first_segment_is_word(lbl).then_some((p.start as usize, p.end as usize, lbl))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !needs_chunk && labelled.is_empty() {
+        return lines;
+    }
+    if !needs_chunk {
+        for line in &mut lines {
+            let extra = line_labelled_starts(line, &labelled);
+            merge_u8_starts(&mut line.word_starts, &extra);
+        }
         return lines;
     }
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        push_chunked_line(line, content, &mut out);
+        let extra = line_labelled_starts(&line, &labelled);
+        push_chunked_line_with(line, content, &extra, &mut out);
     }
     out
 }
@@ -57,7 +114,17 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
 /// Pushes `line` into `out`, splitting runs exceeding [`A11Y_MAX_CHARS`] into linked chunks after
 /// computing full-run Unicode word starts once and rebasing them into each chunk.
 #[doc(hidden)] pub fn push_chunked_line(line: Line, content: &str, out: &mut Vec<Line>) {
+    push_chunked_line_with(line, content, &[], out);
+}
+
+fn push_chunked_line_with(
+    mut line: Line,
+    content: &str,
+    extra_starts: &[usize],
+    out: &mut Vec<Line>,
+) {
     if line.lengths.len() <= A11Y_MAX_CHARS {
+        merge_u8_starts(&mut line.word_starts, extra_starts);
         out.push(line);
         return;
     }
@@ -67,7 +134,12 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
         .unwrap_or_else(|| content.get(line.range.clone()).unwrap_or_default());
     let (vis_full, vis_lens) = strip_trailing_break(full, &line.lengths);
     let mut all_ws = full_word_starts(vis_full, vis_lens);
-    if line.word_starts.first() == Some(&0) && !vis_lens.is_empty() {
+    if !extra_starts.is_empty() {
+        all_ws.extend(extra_starts.iter().copied().filter(|&i| i > 0 && i < vis_lens.len()));
+        all_ws.sort_unstable();
+        all_ws.dedup();
+    }
+    if line.word_starts.first() == Some(&0) && !vis_lens.is_empty() && all_ws.first() != Some(&0) {
         all_ws.insert(0, 0);
     }
     let (mut c_start, mut t_start, mut ws_idx) = (0usize, 0usize, 0usize);
@@ -291,6 +363,14 @@ fn push_bidi_line_runs(
         raw_clusters.push((r, vis_left, vis_w, true, line_rtl, label));
     }
     rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _, _, _)| r.start as u64);
+    clear_whitespace_word_starts(
+        raw_clusters,
+        range.end,
+        |c| &c.0,
+        |c| c.3,
+        |c| if c.5.is_none() { c.3 = false; },
+        |s, e| content.get(s..e).is_none_or(rune_text::segmenter::is_word_segment),
+    );
 
     if raw_clusters.is_empty() {
         let (mut lengths, mut positions, mut widths) = (Vec::new(), Vec::new(), Vec::new());
@@ -345,6 +425,7 @@ fn push_bidi_line_runs(
         if has_label {
             let mut spoken = String::new();
             let mut raw_offsets = Vec::new();
+            let mut label_starts = Vec::new();
             for (r, vis_left, vis_w, _, _, label_pill) in slice {
                 if r.end <= cur_byte { continue; }
                 let pos = if run_rtl {
@@ -372,8 +453,11 @@ fn push_bidi_line_runs(
                     .and_then(|pill| pill.bare.as_deref())
                     .and_then(|b| b.label.as_deref())
                 {
-                    spoken.push_str(lbl);
                     let start_len = lengths.len();
+                    if start_len > 0 && start_len < 256 && first_segment_is_word(lbl) {
+                        label_starts.push(start_len as u8);
+                    }
+                    spoken.push_str(lbl);
                     if lbl.is_ascii() { lengths.resize(start_len + lbl.len(), 1); } else { lengths.extend(lbl.chars().map(|ch| ch.len_utf8() as u8)); }
                     let count = lengths.len() - start_len;
                     let cw = if count > 0 { vis_w.max(0.0) / count as f32 } else { 0.0 };
@@ -411,7 +495,12 @@ fn push_bidi_line_runs(
             }
             raw_offsets.push(cur_byte);
             word_starts = rune_text::segmenter::word_starts_for_lengths(&spoken, &lengths);
-            if (si > 0 || li > 0) && spoken.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            if !label_starts.is_empty() {
+                word_starts.extend(label_starts);
+                word_starts.sort_unstable();
+                word_starts.dedup();
+            }
+            if (si > 0 || li > 0) && first_segment_is_word(&spoken) && word_starts.first() != Some(&0) {
                 word_starts.insert(0, 0);
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
@@ -482,6 +571,84 @@ fn push_bidi_line_runs(
         idx = end_idx;
     }
     true
+}
+
+/// Whether `s`'s first UAX #29 word-bound segment satisfies `is_word_segment` (with an `O(1)`
+/// visible-ASCII fast path).
+pub(crate) fn first_segment_is_word(s: &str) -> bool {
+    if let Some(&b) = s.as_bytes().first()
+        && b < 0x80
+        && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    {
+        return true;
+    }
+    rune_text::segmenter::split_word_bound_indices(s)
+        .next()
+        .is_some_and(|(_, seg)| rune_text::segmenter::is_word_segment(seg))
+}
+
+/// Start character indices (`1..vis_lens.len()`) of labelled replaced inline images inside a
+/// `Line` whose spoken `vis` text is aligned with `raw_offsets`.
+pub(crate) fn labelled_image_word_starts(
+    vis: &str,
+    vis_lens: &[u8],
+    raw_offsets: &[usize],
+    labelled: &[(usize, usize, &str)],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let (mut i, mut text_pos) = (0usize, 0usize);
+    while i < vis_lens.len() {
+        let Some(&raw_start) = raw_offsets.get(i) else { break };
+        let mut g_end = i + 1;
+        while g_end < vis_lens.len() && raw_offsets.get(g_end).copied() == Some(raw_start) {
+            g_end += 1;
+        }
+        let group_bytes: usize = vis_lens[i..g_end].iter().map(|&n| usize::from(n)).sum();
+        if i > 0
+            && let Some(group_text) = vis.get(text_pos..text_pos + group_bytes)
+            && first_segment_is_word(group_text)
+            && labelled.iter().any(|&(pa, pb, lbl)| pa <= raw_start && raw_start < pb && group_text == lbl)
+        {
+            out.push(i);
+        }
+        text_pos += group_bytes;
+        i = g_end;
+    }
+    out
+}
+
+/// Clears `is_word_boundary` flags whose logical segment (including any skipped ignorable gap
+/// before the next boundary or `line_end`) contains only whitespace or `Format` characters.
+pub(super) fn clear_whitespace_word_starts<T>(
+    clusters: &mut [T],
+    line_end: usize,
+    range_of: impl Fn(&T) -> &std::ops::Range<usize>,
+    wb_of: impl Fn(&T) -> bool,
+    clear_wb: impl Fn(&mut T),
+    is_word: impl Fn(usize, usize) -> bool,
+) {
+    let mut i = 0;
+    while i < clusters.len() {
+        if !wb_of(&clusters[i]) {
+            i += 1;
+            continue;
+        }
+        let mut b_start = range_of(&clusters[i]).start;
+        let mut b_end = range_of(&clusters[i]).end;
+        let mut j = i + 1;
+        while j < clusters.len() && !wb_of(&clusters[j]) {
+            let r = range_of(&clusters[j]);
+            b_start = b_start.min(r.start);
+            b_end = b_end.max(r.end);
+            j += 1;
+        }
+        let next_start = clusters.get(j).map_or(line_end, |c| range_of(c).start);
+        b_end = b_end.max(next_start).min(line_end);
+        if !is_word(b_start, b_end) {
+            clear_wb(&mut clusters[i]);
+        }
+        i = j;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

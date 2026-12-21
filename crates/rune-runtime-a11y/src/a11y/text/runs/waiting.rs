@@ -242,7 +242,7 @@ pub(crate) fn push_waiting_ascii_line(
         rune_text::segmenter::word_starts_for_lengths(words, &lengths)
     };
     if has_prior_output
-        && words.chars().next().is_some_and(|c| !c.is_whitespace())
+        && super::first_segment_is_word(words)
         && word_starts.first() != Some(&0)
     {
         word_starts.insert(0, 0);

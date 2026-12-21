@@ -449,7 +449,7 @@ fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
         let (vis_text, vis_lengths) = runs::strip_trailing_break(&text, &lengths);
         let mut word_starts = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
         if run_idx > 0
-            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+            && runs::first_segment_is_word(vis_text)
             && word_starts.first() != Some(&0)
         {
             word_starts.insert(0, 0);
@@ -653,7 +653,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
                 }
             }
         }
-        lines = runs::chunk_lines(&content, lines);
+        lines = runs::chunk_lines_with_pills(&content, lines, &spec.cold.pills);
         if lines.len() > (LINK_BASE as usize - 2) {
             return None;
         }
@@ -751,7 +751,7 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
     if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
         lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
     }
-    lines = runs::chunk_lines(&content, lines);
+    lines = runs::chunk_lines_with_pills(&content, lines, &spec.cold.pills);
     if lines.len() > (LINK_BASE as usize - 2) {
         return None;
     }

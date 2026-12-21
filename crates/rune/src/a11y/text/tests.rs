@@ -711,7 +711,7 @@ fn long_text_run_over_255_chars_chunks_with_links_and_local_word_starts() {
     assert_eq!(runs[2].1.next_on_line(), Some(runs[3].0));
     assert_eq!(runs[3].1.previous_on_line(), Some(runs[2].0));
     assert_eq!(runs[3].1.next_on_line(), None);
-    assert_eq!(runs[3].1.word_starts(), &[0, 5, 6]);
+    assert_eq!(runs[3].1.word_starts(), &[0, 6]);
 
     // Contraction spanning the 255-char split ("...acan" | "'t") must not get a bogus break at 't'.
     let contraction = format!("{}can't", "a".repeat(252));
@@ -764,12 +764,12 @@ fn geometry_lines_multibyte_utf8_word_starts_and_over_255_chunking() {
     let accent = "é alpha beta";
     let accent_lines = runs::geometry_lines(&make_geo(accent), accent, [10.0, 20.0], 1.0);
     assert_eq!(accent_lines.len(), 1);
-    assert_eq!(accent_lines[0].word_starts, vec![1, 2, 7, 8]);
+    assert_eq!(accent_lines[0].word_starts, vec![2, 8]);
 
     let emoji = "🚀 hello world";
     let emoji_lines = runs::geometry_lines(&make_geo(emoji), emoji, [0.0, 0.0], 1.0);
     assert_eq!(emoji_lines.len(), 1);
-    assert_eq!(emoji_lines[0].word_starts, vec![1, 2, 7, 8]);
+    assert_eq!(emoji_lines[0].word_starts, vec![2, 8]);
 
     // >255-char multi-byte line splits cleanly with valid local word_starts and contiguous ranges.
     let long = format!("{} alpha beta", "é".repeat(254));
@@ -777,10 +777,10 @@ fn geometry_lines_multibyte_utf8_word_starts_and_over_255_chunking() {
     assert_eq!(long_lines.len(), 2);
     assert_eq!(long_lines[0].lengths.len(), 255);
     assert!(!long_lines[0].continues_line);
-    assert_eq!(long_lines[0].word_starts, vec![254]);
+    assert!(long_lines[0].word_starts.is_empty());
     assert_eq!(long_lines[1].lengths.len(), 10);
     assert!(long_lines[1].continues_line);
-    assert_eq!(long_lines[1].word_starts, vec![0, 5, 6]);
+    assert_eq!(long_lines[1].word_starts, vec![0, 6]);
     assert_eq!(long_lines[0].range.start, 0);
     assert_eq!(long_lines[0].range.end, long_lines[1].range.start);
     assert_eq!(long_lines[1].range.end, long.len());
@@ -842,8 +842,8 @@ fn grid_rows_300_col_chunks_at_255_without_duplicate_word_starts_and_maps_caret(
     assert_eq!(runs[0].1.value(), Some(format!("{} ", "a".repeat(254)).as_str()));
     assert_eq!(runs[1].1.value(), Some(format!("alpha beta gamma {}\n", "z".repeat(28)).as_str()));
     assert_eq!(runs[2].1.value(), Some("second row"));
-    assert_eq!(runs[1].1.word_starts(), &[0, 5, 6, 10, 11, 16, 17]);
-    assert_eq!(runs[2].1.word_starts(), &[0, 6, 7]);
+    assert_eq!(runs[1].1.word_starts(), &[0, 6, 11, 17]);
+    assert_eq!(runs[2].1.word_starts(), &[0, 7]);
 
     let sel = node.text_selection().expect("grid caret selection");
     assert_eq!(sel.anchor, TextPosition { node: runs[1].0, character_index: 11 });

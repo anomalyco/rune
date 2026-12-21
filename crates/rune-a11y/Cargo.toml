@@ -19,7 +19,7 @@ windows = ["dep:rune-win32"]
 
 [dependencies]
 rune-core = { workspace = true }
-
+rune-text-types = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
