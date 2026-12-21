@@ -45,6 +45,7 @@ pub(crate) struct Cache<T> {
     culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
     prob_ring: Option<Box<prob_ring::ProbRing>>,
+    evict_scratch: Option<Box<retire::EvictScratch>>,
     l1_len: usize,
     has_probationary: bool,
     prob_ring_state: prob_ring::ProbRingState,
@@ -68,6 +69,7 @@ impl<T> Cache<T> {
             culled_shapes: None,
             l1: None,
             prob_ring: None,
+            evict_scratch: None,
             l1_len: 0,
             has_probationary: false,
             prob_ring_state: prob_ring::ProbRingState::Active,
@@ -856,7 +858,7 @@ impl crate::TextSystem {
 #[path = "cache_evict.rs"]
 mod evict;
 use evict::{evict_shared_slru, evict_to};
-pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES};
+pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, SlruScratch};
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]

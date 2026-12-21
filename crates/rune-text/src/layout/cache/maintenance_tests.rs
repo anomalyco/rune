@@ -293,7 +293,7 @@ fn active_soft_clears_layout_hints_and_aux_caches_attribute_to_caches_gauge() {
 
 #[test]
 fn evict_to_shrinks_oversized_sparse_table_after_large_to_small_transition() {
-    use super::super::{Cache, Entry, evict_to};
+    use super::super::{Cache, Entry, SlruScratch, evict_to};
 
     let mut cache: Cache<u32> = Cache::default();
     let budget: usize = 8 << 10;
@@ -310,7 +310,8 @@ fn evict_to_shrinks_oversized_sparse_table_after_large_to_small_transition() {
     // Transition to a small 1-entry view on commit 1: stale entries evict AND the sparse table
     // shrinks below `budget` so future commits do not starve at a 0-byte entry budget.
     cache.insert(10_000, Entry::new(1, 1, 16, 10_000));
-    evict_to(&mut cache, 1, budget);
+    let mut scratch = SlruScratch::default();
+    evict_to(&mut cache, 1, budget, &mut scratch);
     assert_eq!(cache.len(), 1);
     assert!(cache.contains_key(&10_000));
     assert!(
@@ -321,7 +322,7 @@ fn evict_to_shrinks_oversized_sparse_table_after_large_to_small_transition() {
 
     // Next commit keeps commit 1's small entry warm inside `budget`.
     cache.insert(10_001, Entry::new(2, 2, 16, 10_001));
-    evict_to(&mut cache, 2, budget);
+    evict_to(&mut cache, 2, budget, &mut scratch);
     assert_eq!(cache.len(), 2, "previous small entry must stay warm once table shrunk");
     assert!(cache.contains_key(&10_000));
     assert!(cache.contains_key(&10_001));
@@ -690,7 +691,7 @@ fn evicted_paragraph_layouts_recycle_inner_broken_buffers_without_double_countin
 
 #[test]
 fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot_scans() {
-    use super::super::{Cache, Entry, STALE_BYTES, evict_to};
+    use super::super::{Cache, Entry, STALE_BYTES, SlruScratch, evict_to};
 
     // 1. Unit-level 2-segment SLRU scan resistance + protected overflow demotion.
     let mut cache: Cache<u32> = Cache::default();
@@ -708,7 +709,8 @@ fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot
         cache.insert(k, Entry::new(k as u32, 2 + i as u32, 200, k));
     }
     let budget = entry_cap + cache.map_bytes();
-    evict_to(&mut cache, 20, budget);
+    let mut scratch = SlruScratch::default();
+    evict_to(&mut cache, 20, budget, &mut scratch);
 
     for k in 0..5u64 {
         assert!(
@@ -734,7 +736,7 @@ fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot
     ov.insert(50, Entry::new(50, 20, 200, 50));
     ov.insert(51, Entry::new(51, 20, 200, 51));
     let ov_budget = 10 * unit_cost + ov.map_bytes();
-    evict_to(&mut ov, 21, ov_budget);
+    evict_to(&mut ov, 21, ov_budget, &mut scratch);
     assert!(ov.contains_key(&50) && ov.contains_key(&51), "fresh probationary entries keep >=20% window");
     assert!(ov.contains_key(&9), "newest promoted entry stays protected");
     assert!(!ov.contains_key(&0), "oldest promoted entry overflows protected cap and evicts");
@@ -776,7 +778,7 @@ fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot
 }
 #[test]
 fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_promoted_on_fill() {
-    use super::super::{Cache, Entry, evict_to};
+    use super::super::{Cache, Entry, SlruScratch, evict_to};
 
     // (P2 #4) Evicting an older ParagraphLayout whose unchanged lines are shared by an edited
     // ParagraphLayout must NOT forget LayoutId for those shared lines, while recycling the 1
@@ -913,7 +915,7 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
     // Probationary entry costing 6,280 B (125 * 40 + 1280) fits in 7,720 B but NOT in 3,400 B!
     headroom.insert(10, Entry::new(10, 3, 125, 10));
     let h_budget = 17_000 + headroom.map_bytes();
-    evict_to(&mut headroom, 5, h_budget);
+    evict_to(&mut headroom, 5, h_budget, &mut SlruScratch::default());
     assert!(headroom.contains_key(&0), "newest promoted entry stays protected");
     assert!(
         headroom.contains_key(&10),

@@ -86,6 +86,7 @@ impl TextSystem {
         self.cluster_scratch = Vec::new();
         self.raster.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
+        self.slru_scratch = Default::default();
         self.family_stacks.clear();
         self.feature_cache.clear();
         self.raster.paths = Default::default();

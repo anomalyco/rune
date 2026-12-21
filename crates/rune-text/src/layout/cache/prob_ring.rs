@@ -27,9 +27,9 @@ const _: () = assert!(
 /// [`ProbRingState::Overflow`] so memory stays bounded and eviction falls back to a full scan.
 pub(super) const PROB_RING_BUCKET_CAP: usize = 4_096;
 
-/// Steady-state capacity retained per drained bucket (`512 B` each, `2 KiB` max) so single-hit
-/// typing/streaming avoids reallocating while post-spike buffers shrink promptly.
-const PROB_RING_RETAIN_CAP: usize = 64;
+/// Steady-state capacity retained per drained bucket (`4 KiB` each, `16 KiB` max) so single-hit
+/// typing/streaming and live-resize bursts avoid reallocating while post-spike buffers shrink promptly.
+const PROB_RING_RETAIN_CAP: usize = 512;
 
 /// Lifecycle state of [`Cache::prob_ring`] (1 byte, packed into existing `Cache` padding).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,7 +42,10 @@ pub(super) enum ProbRingState {
     /// Fail-closed latch: a bucket exceeded [`PROB_RING_BUCKET_CAP`], two distinct live
     /// generations collided on the same slot, a pinned probationary entry survived past
     /// `PROB_MAX_AGE_COMMITS`, a promoted entry was demoted, or `drop_prob_ring` freed the ring
-    /// while probationary entries remained. Cleared by a full scan once no expired entry remains.
+    /// while probationary entries remained. A pinned survivor may retain the cleared `Box<ProbRing>`
+    /// parked in `prob_ring` for reuse on the next `ProbTracker` rebuild (still freed by
+    /// `drop_prob_ring`, `reset_prob_ring`, and `mark_prob_ring_overflow`). Cleared by a full scan
+    /// once no expired entry remains.
     Overflow,
     /// Permanently disabled for caches that never run SLRU age expiry (`GridLayoutCache`,
     /// `CulledShapeCache`), avoiding throwaway allocations on monotonic per-insert clocks.
@@ -82,6 +85,18 @@ impl ProbRing {
         if procwatch::gauges_enabled() {
             self.lease.set(self.heap_bytes());
         }
+    }
+
+    #[inline]
+    fn clear_for_reuse(&mut self) {
+        for (bucket_gen, keys) in &mut self.buckets {
+            *bucket_gen = 0;
+            keys.clear();
+            if keys.capacity() > PROB_RING_RETAIN_CAP {
+                keys.shrink_to(PROB_RING_RETAIN_CAP);
+            }
+        }
+        self.sync_gauge();
     }
 
     #[inline]
@@ -184,6 +199,30 @@ impl<T> Cache<T> {
         }
     }
 
+    /// Parks a cleared `ProbRing` while latching [`ProbRingState::Overflow`] so the next
+    /// `ProbTracker` rebuild reuses its allocation instead of calling [`ProbRing::new_boxed`].
+    #[inline]
+    pub(super) fn park_prob_ring(&mut self, mut ring: Box<ProbRing>) {
+        if self.prob_ring_state == ProbRingState::Disabled {
+            return;
+        }
+        ring.clear_for_reuse();
+        self.prob_ring_state = ProbRingState::Overflow;
+        self.prob_ring = Some(ring);
+    }
+
+    /// Takes a previously parked, cleared `ProbRing` while in [`ProbRingState::Overflow`].
+    #[inline]
+    pub(super) fn take_parked_prob_ring(&mut self) -> Option<Box<ProbRing>> {
+        if self.prob_ring_state == ProbRingState::Overflow {
+            let ring = self.prob_ring.take()?;
+            debug_assert!(ring.buckets.iter().all(|(_, keys)| keys.is_empty()));
+            Some(ring)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(super) fn reset_prob_ring(&mut self) {
         self.prob_ring = None;
@@ -253,7 +292,7 @@ impl<T> Cache<T> {
             }
             self.has_probationary = true;
             self.oldest_prob_gen = oldest;
-            self.mark_prob_ring_overflow();
+            self.park_prob_ring(ring);
             return;
         }
         let mut has_prob = false;
@@ -303,6 +342,12 @@ impl<T> Cache<T> {
     #[inline]
     pub(super) fn prob_ring_is_allocated(&self) -> bool {
         self.prob_ring.is_some()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn prob_ring_ptr(&self) -> usize {
+        self.prob_ring.as_deref().map_or(0, |r| std::ptr::from_ref(r).addr())
     }
 }
 
