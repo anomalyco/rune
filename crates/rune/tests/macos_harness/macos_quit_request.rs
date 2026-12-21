@@ -22,7 +22,7 @@ mod mac {
     use rune_objc::foundation::NSThread;
     use rune_objc::runtime::object_getClass;
     use rune_objc::{AnyObject, BOOL, Class, Imp, Method, RcBlock, Retained, Sel, msg_send, sel};
-    use rune::{App, AppSpec, QuitResponse, RunOptions, WindowSpec, el};
+    use rune::{App, AppSpec, QuitResponse, RunOptions, Tx, WindowOptions, WindowSpec, el};
 
     const CASE: &str = "RUNE_MACOS_QUIT_REQUEST_CASE";
     const TERMINATE_NOW: usize = 1;
@@ -146,6 +146,10 @@ mod mac {
             Some("tx_quit_inside_hook") => case_tx_quit_inside_hook(),
             Some("two_hosts_order_and_short_circuit") => case_two_hosts_order_and_short_circuit(),
             Some("app_initiated_no_spurious_mac_reply") => case_app_initiated_no_spurious_mac_reply(),
+            Some("open_windows_tx_quit_orderly") => case_open_windows_tx_quit(true),
+            Some("open_windows_tx_quit_fast") => case_open_windows_tx_quit(false),
+            Some("open_windows_terminate_now") => case_open_windows_terminate(false),
+            Some("open_windows_terminate_later_allow") => case_open_windows_terminate(true),
             _ => parent(),
         }
     }
@@ -207,6 +211,47 @@ mod mac {
             let (status, log) = run_child(case);
             assert_eq!(status.signal(), None, "{case} aborted with signal: {status:?}\n{log}");
             assert!(status.success(), "{case} failed: {status:?}\n{log}");
+            for marker in expected_markers {
+                assert!(log.contains(marker), "{case} missing {marker:?} in:\n{log}");
+            }
+        }
+        for (case, expected_events, expected_markers) in [
+            (
+                "open_windows_tx_quit_orderly",
+                &["quit:a:quitting=true", "quit:b:quitting=true"][..],
+                &[][..],
+            ),
+            (
+                "open_windows_tx_quit_fast",
+                &["quit:a:quitting=true", "quit:b:quitting=true"][..],
+                &[][..],
+            ),
+            (
+                "open_windows_terminate_now",
+                &[
+                    "quit:a:quitting=true",
+                    "quit:b:quitting=true",
+                    "close:a:quitting=true",
+                    "close:b:quitting=true",
+                ][..],
+                &[][..],
+            ),
+            (
+                "open_windows_terminate_later_allow",
+                &[
+                    "quit:a:quitting=true",
+                    "quit:b:quitting=true",
+                    "close:a:quitting=true",
+                    "close:b:quitting=true",
+                ][..],
+                &["REQ=a", "REQ=b"][..],
+            ),
+        ] {
+            let (status, log) = run_child(case);
+            assert_eq!(status.signal(), None, "{case} aborted with signal: {status:?}\n{log}");
+            assert!(status.success(), "{case} failed: {status:?}\n{log}");
+            let events: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("EVENT=")).collect();
+            assert_eq!(events, expected_events, "{case} unexpected hook order in:\n{log}");
             for marker in expected_markers {
                 assert!(log.contains(marker), "{case} missing {marker:?} in:\n{log}");
             }
@@ -586,5 +631,121 @@ mod mac {
         assert_eq!(replies, 0, "app-initiated request_quit_then must never call replyToApplicationShouldTerminate:");
         assert_eq!(*decisions.lock().unwrap(), vec![false, true]);
         assert_eq!(QUIT_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    fn open_window_options() -> WindowOptions {
+        WindowOptions::default()
+            .transparent(true)
+            .borderless(true)
+            .click_through(true)
+            .resizable(false)
+            .macos(|m| m.shadow(false))
+    }
+
+    fn check_open_windows_app(expected: usize) -> Retained<NSApplication> {
+        assert!(NSThread::is_main_thread(), "main thread");
+        // SAFETY: verified above to run on the macOS main thread.
+        let app = unsafe { NSApplication::shared_application() };
+        assert!(
+            matches!(
+                app.activation_policy(),
+                NSApplicationActivationPolicy::Accessory | NSApplicationActivationPolicy::Prohibited
+            ),
+            "unexpected activation policy: {:?}",
+            app.activation_policy(),
+        );
+        let count = app.windows().count();
+        assert!(count >= expected, "expected at least {expected} open NSWindows, got {count}");
+        app
+    }
+
+    fn open_window_app(
+        name: &str,
+        on_quit: fn(&mut (), &mut Tx),
+        on_close: fn(&mut (), &mut Tx),
+        on_quit_request: Option<fn(&mut (), &mut Tx) -> QuitResponse>,
+    ) -> App<()> {
+        let app = App::new(AppSpec::new(name, (120.0, 80.0), || (), |_, _| el()))
+            .open_inactive()
+            .window_options(open_window_options())
+            .on_ready(|w| w.set_opacity(0.0, None))
+            .on_quit(on_quit)
+            .on_close(on_close);
+        if let Some(hook) = on_quit_request { app.on_quit_request(hook) } else { app }
+    }
+
+    fn record_quit_a(_: &mut (), _: &mut Tx) {
+        eprintln!("EVENT=quit:a:quitting={}", rune::quitting());
+    }
+
+    fn record_quit_b(_: &mut (), _: &mut Tx) {
+        eprintln!("EVENT=quit:b:quitting={}", rune::quitting());
+    }
+
+    fn record_close_a(_: &mut (), _: &mut Tx) {
+        eprintln!("EVENT=close:a:quitting={}", rune::quitting());
+    }
+
+    fn record_close_b(_: &mut (), _: &mut Tx) {
+        eprintln!("EVENT=close:b:quitting={}", rune::quitting());
+    }
+
+    fn allow_quit_a(_: &mut (), _: &mut Tx) -> QuitResponse {
+        assert!(!rune::quitting(), "quitting() must be false in on_quit_request");
+        eprintln!("REQ=a");
+        QuitResponse::Allow
+    }
+
+    fn allow_quit_b(_: &mut (), _: &mut Tx) -> QuitResponse {
+        assert!(!rune::quitting(), "quitting() must be false in on_quit_request");
+        eprintln!("REQ=b");
+        QuitResponse::Allow
+    }
+
+    fn case_open_windows_tx_quit(orderly: bool) {
+        if orderly {
+            rune::orderly_exit();
+        }
+        let res = rune::try_run_windows_with_args(
+            RunOptions { accessory: true },
+            std::iter::empty::<String>(),
+            |_| {
+                let a = open_window_app("a", record_quit_a, record_close_a, None);
+                let a_handle = a.handle();
+                let b = open_window_app("b", record_quit_b, record_close_b, None);
+                let quit_handle = a_handle.clone();
+                after_resumed(&a_handle, move || {
+                    let _ns = check_open_windows_app(2);
+                    quit_handle.update(|_, tx| tx.quit());
+                });
+                vec![WindowSpec::from_app("a", a), WindowSpec::from_app("b", b)]
+            },
+        );
+        assert!(res.is_ok(), "try_run_windows_with_args failed: {res:?}");
+    }
+
+    fn case_open_windows_terminate(use_hook: bool) {
+        if use_hook {
+            rune::orderly_exit();
+        }
+        let res = rune::try_run_windows_with_args(
+            RunOptions { accessory: true },
+            std::iter::empty::<String>(),
+            |_| {
+                let req_a: Option<fn(&mut (), &mut Tx) -> QuitResponse> =
+                    use_hook.then_some(allow_quit_a);
+                let req_b: Option<fn(&mut (), &mut Tx) -> QuitResponse> =
+                    use_hook.then_some(allow_quit_b);
+                let a = open_window_app("a", record_quit_a, record_close_a, req_a);
+                let a_handle = a.handle();
+                let b = open_window_app("b", record_quit_b, record_close_b, req_b);
+                after_resumed(&a_handle, move || {
+                    let ns = check_open_windows_app(2);
+                    trigger_real_terminate(&ns);
+                });
+                vec![WindowSpec::from_app("a", a), WindowSpec::from_app("b", b)]
+            },
+        );
+        assert!(res.is_ok(), "try_run_windows_with_args failed: {res:?}");
     }
 }

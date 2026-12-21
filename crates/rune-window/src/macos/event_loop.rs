@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use raw_window_handle::{AppKitDisplayHandle, DisplayHandle, HandleError, RawDisplayHandle};
 use rune_core::time::{self, Instant};
-use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
+use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
 use rune_objc::cf::{
     CFIndex, CFOptionFlags, CFRunLoop, CfRef, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
@@ -89,20 +89,17 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
+    // SAFETY: `app` is a live `NSApplication` on the main thread; `isRunning` returns `BOOL`.
+    let running: BOOL = unsafe { msg_send![app.as_objc_ptr(), isRunning] };
+    if !from_objc_bool(running) {
+        return;
+    }
     autoreleasepool(|| {
         app.stop(None);
         if let Some(ev) = dummy_event() {
             app.post_event(&ev, true);
         }
     });
-}
-
-pub(crate) fn notify_windows_of_exit(app: &NSApplication) {
-    for obj in app.windows().to_vec() {
-        // SAFETY: Every element of `NSApplication.windows` is an `NSWindow`.
-        let window = unsafe { obj.cast::<NSWindow>() };
-        window.close();
-    }
 }
 
 #[inline]
@@ -777,15 +774,17 @@ impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
                     self.delegate.dispatch_init_events();
                 }
 
-                self.app.run();
-
-                if let Some(payload) = self.panic_info.take() {
-                    resume_unwind(payload);
+                if !self.panic_info.is_panicking() {
+                    self.app.run();
                 }
 
                 self.delegate.internal_exit();
             });
         });
+
+        if let Some(payload) = self.panic_info.take() {
+            resume_unwind(payload);
+        }
 
         Ok(())
     }
