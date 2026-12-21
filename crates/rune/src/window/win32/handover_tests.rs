@@ -213,16 +213,22 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
             }
         }
 
-        // Hard degradable blockers (NativeSurface, LayerMask, ElementShader, Effect, LinearBlend):
-        // mid-session paints degraded live while handing over to WARP; frame 1 waits for WARP.
+        // Hard degradable blockers: on Windows, mid-session SoftwareDeferred keeps non-NativeSurface
+        // blockers on degraded CPU to avoid D3D12 WARP; NativeSurface and non-Windows still escalate.
         for reason in hard_degradable {
             let (c, state, p) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((true, reason)));
-            assert_eq!(state, "handed", "{env:?} {reason:?}");
-            assert_eq!(
-                p,
-                Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
-            );
-            assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
+            if cfg!(target_os = "windows") && !matches!(reason, NeedsGpu::NativeSurface) {
+                assert_eq!(state, "software_deferred", "{env:?} {reason:?}");
+                assert_eq!(c, FakeCounters::default(), "{env:?} {reason:?} must stay off WARP");
+                assert_eq!(p, Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }));
+            } else {
+                assert_eq!(state, "handed", "{env:?} {reason:?}");
+                assert_eq!(
+                    p,
+                    Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
+                );
+                assert_eq!((c.d3d12_devices, c.swapchains, c.shader_compiles, c.committed), (1, 1, 1, true));
+            }
 
             let (c1, s1, p1) = simulate_handover(env, CpuFirst::Auto, Policy::Automatic, Some((false, reason)));
             assert_eq!(s1, "handed", "{env:?} frame1 {reason:?}");
@@ -316,8 +322,8 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
     assert_eq!(s_gpu_hw, "handed");
     assert!(c_gpu_hw.committed);
 
-    // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
-    // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
+    // 5. CpuFirst::Only: stays on CPU with 0 GPU work under Policy::Automatic (even for hard
+    // content like NativeSurface, LayerMask, ElementShader, Effect); Policy::Pinned still hands over.
     let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
     assert_eq!(s_only, "waiting");
     assert_eq!(c_only, FakeCounters::default());
@@ -332,14 +338,15 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
             );
         }
     }
-    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader] {
+    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader, NeedsGpu::Effect] {
         let (c_hard, s_hard, p_hard) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Automatic, Some((true, hard)));
-        assert_eq!(s_hard, "handed", "Only hard {hard:?}");
-        assert_eq!(
-            p_hard,
-            Some(NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }),
-        );
-        assert!(c_hard.committed);
+        assert_eq!(s_hard, "waiting", "Only + Automatic hard {hard:?} must stay on CPU");
+        assert_eq!(c_hard, FakeCounters::default(), "Only + Automatic hard {hard:?} must do zero GPU work");
+        let paint = if matches!(hard, NeedsGpu::NativeSurface) { NeedsGpuPaint::KeepPreviousFrame } else { NeedsGpuPaint::PaintDegraded };
+        assert_eq!(p_hard, Some(NeedsGpuPolicy { paint, escalation: NeedsGpuEscalation::GpuUnavailable }));
+        let (c_pin, s_pin, _) = simulate_handover(AdapterEnv::SoftwareOnly, CpuFirst::Only, Policy::Pinned, Some((true, hard)));
+        assert_eq!(s_pin, "handed", "Only + Pinned hard {hard:?} must still escalate");
+        assert!(c_pin.committed);
     }
 }
 
@@ -786,4 +793,24 @@ fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_
         };
         assert!(!should_retry_warp_on_hwnd(true, true, &hw), "{name} must keep DirectComposition");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hardware_only_prepare_policy_defers_no_hardware_adapter() {
+    use super::{PrepareResult, prepare_setup_error, should_pick_hardware_only};
+    use crate::gpu::fallback::{Failure, Policy};
+    use crate::render::{SurfaceSetupError, surface_setup::SurfaceSetupFailure};
+
+    assert!(should_pick_hardware_only(true, Policy::Automatic));
+    assert!(!should_pick_hardware_only(false, Policy::Automatic));
+    assert!(!should_pick_hardware_only(true, Policy::Pinned));
+    assert!(!should_pick_hardware_only(false, Policy::Pinned));
+
+    let no_hw = || SurfaceSetupFailure::NoHardwareAdapter("tier 1 only".into());
+    assert_eq!(prepare_setup_error::<()>(true, no_hw(), |_| unreachable!()), PrepareResult::SoftwareDeferred);
+    assert_eq!(prepare_setup_error::<()>(false, no_hw(), |_| unreachable!()), PrepareResult::Failed("tier 1 only".into()));
+
+    let real = SurfaceSetupFailure::Error(SurfaceSetupError { kind: Failure::DeviceCreate, message: "boom".into() });
+    assert_eq!(prepare_setup_error::<()>(true, real, |e| format!("wrapped: {}", e.message)), PrepareResult::Failed("wrapped: boom".into()));
 }

@@ -1,0 +1,1 @@
+- Keep `CpuFirst::Only` (under `Policy::Automatic`) and Windows `CpuGpuState::SoftwareDeferred` (under `CpuFirst::Auto` + `Policy::Automatic`, for degradable non-`NativeSurface` blockers) on `CpuPainter` instead of escalating to D3D12 WARP, and skip WARP before `request_device` during hardware-only Windows idle handover (Refs anomalyco/opencode#74156).
