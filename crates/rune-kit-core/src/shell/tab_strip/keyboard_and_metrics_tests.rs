@@ -500,3 +500,204 @@ fn tab_item_controls_description_and_press_on_down_land_on_pill_inside_memo_deco
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.state.selected, ["a"], "release does not duplicate on_select");
 }
+
+#[test]
+fn press_on_down_with_drag_state_and_select_on_drag_start_fires_on_select_once() {
+    #[derive(Default)]
+    struct App {
+        drag: TabDragState,
+        selected: Vec<String>,
+        use_decorate: bool,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let b = if s.use_decorate {
+            TabItem::new("b", "Beta").decorate(|slot, _| slot.press_on_down())
+        } else {
+            TabItem::new("b", "Beta").press_on_down(true)
+        };
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs([TabItem::new("a", "Alpha"), b])
+            .active(Some("a"))
+            .viewport_width(Some(320.0))
+            .drag_state(&s.drag, |a: &mut App| &mut a.drag)
+            .on_select(|a: &mut App, id, _| a.selected.push(id.to_owned()))
+            .build(&k);
+        col().size(320.0, 60.0).child(strip)
+    }
+
+    for use_decorate in [false, true] {
+        let mut rt = Runtime::new(App { use_decorate, ..App::default() }, view, (320.0, 60.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let r = child_of(&rt, "t-b", "pill").rect;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["b"], "use_decorate={use_decorate}: down selects once");
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["b"], "use_decorate={use_decorate}: up does not duplicate");
+
+        // Subsequent keyboard Space is not swallowed by a stale release swallow_click flag.
+        rt.state.selected.clear();
+        rt.update(|_, tx| tx.focus("t-b", true));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["b"], "use_decorate={use_decorate}: next Space fires");
+    }
+}
+
+#[test]
+fn touch_long_press_and_right_click_fire_once_on_decorated_and_memo_tabs() {
+    #[derive(Default)]
+    struct App {
+        drag: TabDragState,
+        menus: Vec<String>,
+        use_memo: bool,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let item = if s.use_memo {
+            TabItem::new("a", "Alpha")
+                .on_secondary_press(|a: &mut App, _, _| a.menus.push("a".into()))
+                .decorate(|slot, _| rune::memo::cached((0x74474, 2), move || slot))
+        } else {
+            TabItem::new("a", "Alpha")
+                .decorate(|slot, _| slot.on_secondary_press(|a: &mut App, _, _| a.menus.push("a".into())))
+        };
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs([item])
+            .viewport_width(Some(320.0))
+            .drag_state(&s.drag, |a: &mut App| &mut a.drag)
+            .on_close(|_: &mut App, _, _| {})
+            .build(&k);
+        col().size(320.0, 60.0).child(strip)
+    }
+
+    for use_memo in [false, true] {
+        let mut rt = Runtime::new(App { use_memo, ..App::default() }, view, (320.0, 60.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let pr = child_of(&rt, "t-a", "pill").rect;
+        let (px, py) = (pr[0] + 12.0, pr[1] + pr[3] / 2.0);
+        rt.secondary_down(px, py);
+        rt.secondary_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.menus, ["a"], "use_memo={use_memo}: right-click pill fires once");
+
+        rt.state.menus.clear();
+        let cr = child_of(&rt, "t-a", "close").rect;
+        let (cx, cy) = (cr[0] + cr[2] / 2.0, cr[1] + cr[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_down(cx, cy);
+        rt.secondary_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.menus, ["a"], "use_memo={use_memo}: right-click close fires once");
+
+        rt.state.menus.clear();
+        rt.touch(1, rune::TouchPhase::Started, px, py, 0.0);
+        assert!(rt.wake_deadline().is_some(), "use_memo={use_memo}: draggable tab must arm touch long-press");
+        rt.frame(0.75);
+        rt.frame(0.05);
+        assert_eq!(rt.state.menus, ["a"], "use_memo={use_memo}: touch long-press fires once");
+        rt.touch(1, rune::TouchPhase::Ended, px, py, 0.80);
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn nonclosable_window_drag_pill_thresholds_only_when_slot_handles_client_events() {
+    fn pill_wd_raw(root: &El) -> Option<u16> {
+        if root.key_ref() == Some("pill") { return Some(root.flags.window_drag_raw()); }
+        root.children.iter().find_map(pill_wd_raw)
+    }
+    let k = Kit::neutral(true);
+    let drag = TabDragState::default();
+    let bare = TabStrip::<()>::new("s0", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true)])
+        .viewport_width(Some(200.0))
+        .build(&k);
+    assert_eq!(pill_wd_raw(&bare), Some(1), "bare nonclosable window_drag stays WindowDrag::Drag");
+
+    let hover = TabStrip::<()>::new("s1", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true)])
+        .viewport_width(Some(200.0))
+        .on_hover(|_: &mut (), _, _, _| {})
+        .build(&k);
+    assert_eq!(pill_wd_raw(&hover), Some(3), "on_hover upgrades pill to WindowDrag::Thresholded");
+
+    let with_drag = TabStrip::<TabDragState>::new("s2", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true)])
+        .viewport_width(Some(200.0))
+        .drag_state(&drag, |d: &mut TabDragState| d)
+        .build(&k);
+    assert_eq!(pill_wd_raw(&with_drag), Some(3), "drag_state hover tracking upgrades pill to Thresholded");
+
+    let sec = TabStrip::<()>::new("s3", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true).on_secondary_press(|_: &mut (), _, _| {})])
+        .viewport_width(Some(200.0))
+        .build(&k);
+    assert_eq!(pill_wd_raw(&sec), Some(3), "TabItem::on_secondary_press upgrades pill to Thresholded");
+
+    let dec = TabStrip::<()>::new("s4", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true).decorate(|s, _| s.on_hover(|_: &mut ()| {}))])
+        .viewport_width(Some(200.0))
+        .build(&k);
+    assert_eq!(pill_wd_raw(&dec), Some(3), "decorated on_hover upgrades pill to Thresholded");
+}
+
+#[test]
+fn keyboard_reorder_ignores_nested_tab_strip_and_ancestor_t_key() {
+    struct App {
+        outer: Vec<&'static str>,
+        inner: Vec<&'static str>,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let inner = TabStrip::new("inner", TabOrientation::Horizontal)
+            .tabs(s.inner.iter().map(|&id| TabItem::new(id, id)))
+            .viewport_width(Some(200.0))
+            .keyboard_reorder(true)
+            .on_reorder(|a: &mut App, r, _| { let x = a.inner.remove(r.from); a.inner.insert(r.to, x); })
+            .build(&k);
+        let mut inner_opt = Some(inner);
+        let outer = TabStrip::new("outer", TabOrientation::Horizontal)
+            .tabs(s.outer.iter().map(|&id| {
+                let item = TabItem::new(id, id);
+                if id == "a" {
+                    let nested = inner_opt.take().unwrap();
+                    item.decorate(move |slot, _| {
+                        slot.child(nested).child(col().key("extra").child(rune::el().key("pill").size(10.0, 10.0).focusable(true)))
+                    })
+                } else {
+                    item
+                }
+            }))
+            .viewport_width(Some(400.0))
+            .keyboard_reorder(true)
+            .on_reorder(|a: &mut App, r, _| { let x = a.outer.remove(r.from); a.outer.insert(r.to, x); })
+            .build(&k);
+        col().key("t-a").size(400.0, 100.0).child(outer)
+    }
+
+    let mut rt = Runtime::new(App { outer: vec!["a", "b"], inner: vec!["a", "b"] }, view, (400.0, 100.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Focus inner `t-a/pill`: Alt+Right reorders ONLY inner, not outer.
+    rt.update(|_, tx| tx.focus_in("inner-list", "t-a", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.inner, ["b", "a"]);
+    assert_eq!(rt.state.outer, ["a", "b"]);
+
+    // Focus descendant `extra/pill` inside outer `t-a`: Alt+Right reorders neither strip.
+    rt.update(|_, tx| tx.focus_in("extra", "pill", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.inner, ["b", "a"]);
+    assert_eq!(rt.state.outer, ["a", "b"]);
+}

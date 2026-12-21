@@ -43,6 +43,7 @@ pub(super) struct ListKeyCtx {
     pub ids: Vec<String>,
     pub partitions: Vec<(usize, usize)>,
     pub vertical: bool,
+    pub list_key: String,
     pub scroll_key: String,
 }
 
@@ -79,6 +80,7 @@ pub(super) struct TabItemCore<'a> {
     pub window_drag: bool,
     pub drag_out: bool,
     pub press_on_down: bool,
+    pub on_secondary_press: Option<rune::PointerHandler>,
     pub controls: Option<String>,
     pub description: Option<String>,
     pub allow_drop_onto: Option<bool>,
@@ -93,7 +95,7 @@ impl<'a> TabItemCore<'a> {
             id, title, subtitle: None, help: None, help_detail: None, avatar: None, icon: None,
             status: None, pinned: false, closable: true, close_label: None, marked: false,
             pulse_seq: 0, editor: None, window_drag: false, drag_out: false, press_on_down: false,
-            controls: None, description: None, allow_drop_onto: None, width: None, wrap: None,
+            on_secondary_press: None, controls: None, description: None, allow_drop_onto: None, width: None, wrap: None,
             memo_version: None,
         }
     }

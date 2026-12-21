@@ -142,21 +142,21 @@ impl TabDragState {
     /// (the press already selected the tab).
     pub(in super::super) fn release(&mut self, cancelled: bool, on_target: bool, swallow: bool) -> Release {
         let (gesture, release) = match std::mem::take(&mut self.gesture) {
-            Gesture::Pressed { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && !grab.past_slop && swallow }, Release::Click),
+            Gesture::Pressed { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && !grab.past_slop && !grab.pressed_on_down && swallow }, Release::Click),
             Gesture::Dragging {
                 active: ActiveDrag::Tab { mode: TabDragMode::Reorder { .. }, .. },
                 grab,
                 drop_onto: DropOntoDwell::Latched { target_id, .. },
                 ..
             } if !cancelled => (
-                Gesture::Idle { swallow_click: on_target && !grab.past_slop },
+                Gesture::Idle { swallow_click: on_target && !grab.past_slop && !grab.pressed_on_down },
                 Release::DropOnto(target_id.into_boxed_str()),
             ),
             Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::Reorder { from, to, .. }, .. }, grab, .. } if !cancelled && from != to => {
-                (Gesture::Dropping { drop: DropState::Tab { from, to }, swallow_click: on_target && !grab.past_slop }, Release::Reorder { to })
+                (Gesture::Dropping { drop: DropState::Tab { from, to }, swallow_click: on_target && !grab.past_slop && !grab.pressed_on_down }, Release::Reorder { to })
             }
             Gesture::Dragging { active: ActiveDrag::Tab { mode: TabDragMode::TearOut { offset, .. }, .. }, grab, .. } if !cancelled => {
-                (Gesture::Idle { swallow_click: on_target && !grab.past_slop }, Release::TearOut { offset })
+                (Gesture::Idle { swallow_click: on_target && !grab.past_slop && !grab.pressed_on_down }, Release::TearOut { offset })
             }
             Gesture::Dragging {
                 active: ActiveDrag::Group(GroupDragActive::Reorder { id, from_unit, to_unit, from, to, to_group, .. }),
@@ -165,7 +165,7 @@ impl TabDragState {
             } if !cancelled && from_unit != to_unit => (
                 Gesture::Dropping {
                     drop: DropState::Group { id: id.clone(), from, to },
-                    swallow_click: on_target && !grab.past_slop,
+                    swallow_click: on_target && !grab.past_slop && !grab.pressed_on_down,
                 },
                 Release::GroupReorder(Box::new(GroupReorderRelease { id, to, to_group })),
             ),
@@ -174,10 +174,10 @@ impl TabDragState {
                 grab,
                 ..
             } if !cancelled => (
-                Gesture::Idle { swallow_click: on_target && !grab.past_slop },
+                Gesture::Idle { swallow_click: on_target && !grab.past_slop && !grab.pressed_on_down },
                 Release::GroupTearOut(Box::new(GroupTearOutRelease { id, offset })),
             ),
-            Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_target && !grab.past_slop }, Release::None),
+            Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_target && !grab.past_slop && !grab.pressed_on_down }, Release::None),
             other => (other, Release::None),
         };
         self.gesture = gesture;

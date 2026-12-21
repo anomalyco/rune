@@ -27,6 +27,7 @@ pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &D
     // `onMouseDown`); a press on the selected tab changes nothing that shows.
     if has_select && t.select_early {
         if !t.active {
+            drag.note_selected_on_down();
             return true;
         }
         tx.live_only();

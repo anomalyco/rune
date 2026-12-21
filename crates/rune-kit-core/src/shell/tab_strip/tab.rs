@@ -138,6 +138,7 @@ pub(super) fn build(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&st
     let opaque_unversioned = item.memo_version.is_none()
         && (st.memo.has_handlers
             || item.wrap.is_some()
+            || item.on_secondary_press.is_some()
             || item.avatar.is_some()
             || (item.status == Some(TabItemStatus::Busy) && st.custom_busy));
     if lifted || item.editor.is_some() || opaque_unversioned {
@@ -286,6 +287,10 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
         };
         if let Some(ctrl) = item.controls { pill = pill.controls(ctrl); }
     }
+    if let Some(sec) = item.on_secondary_press {
+        if !has_ghost { pill = pill.on_secondary_press_local_handler(sec.clone()); }
+        slot = slot.on_secondary_press_local_handler(sec);
+    }
     if !editing {
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
         let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
@@ -346,21 +351,32 @@ fn attach_two_line(pill: El, lead_el: El, title_el: El, sub: Cow<'_, str>, auto_
     pill.child(col().key("lines").grow(1.0).shrink().min_w(0.0).child(first).child(row().key("line2").w_full().pl(k.text_size(16.0) + 6.0).pr(SLOT_END + slot_side(k)).child(sub_el)))
 }
 
+/// Whether `slot` carries any handler that Windows `win32_bare_drag_region` keeps in `HTCLIENT`.
+pub(super) fn needs_client_messages(slot: &El) -> bool {
+    slot.handlers.get().is_some_and(|h| {
+        h.on_secondary_press.is_some() || h.on_hover.is_some() || h.on_hover_change.is_some()
+            || h.on_middle_press.is_some() || h.on_pointer_move.is_some() || h.gestures.is_some()
+    })
+}
+
 /// Forwards non-memo `decorate` overrides attached on `t-{id}` onto its `pill` child so clicks,
-/// OS `drag_out`, and ARIA relations stay on the `role="tab"` node. Skips memoized roots so
-/// `same_root_el` stays intact.
+/// OS `drag_out`, touch long-press secondary menus, Windows `HTCLIENT` gating, and ARIA relations
+/// stay on the `role="tab"` node. Skips memoized roots so `same_root_el` stays intact.
 #[inline(never)]
 fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f32>) {
     if slot.cold.memo_ref().is_some() { return; }
     let Some(pi) = slot.children.iter().position(|c| c.key_ref() == Some("pill")) else { return };
-    let (drag_out, start, end, thresh, down) = match slot.handlers.get() {
+    let pill_sec = slot.children[pi].handlers.get().and_then(|h| h.on_secondary_press.as_ref());
+    let (sec, drag_out, start, end, thresh, down) = match slot.handlers.get() {
         Some(h) => {
             let r = h.mid.get().and_then(|m| m.rare.get());
             let dt = r.and_then(|r| r.drag_threshold).filter(|&t| base_thresh.is_none_or(|b| b.to_bits() != t.to_bits()));
-            (r.and_then(|r| r.drag_out.clone()), r.and_then(|r| r.on_drag_start.clone()), r.and_then(|r| r.on_drag_end.clone()), dt, h.press_on_down && !had_down)
+            let sp = h.on_secondary_press.as_ref().filter(|f| pill_sec.is_none_or(|p| !Rc::ptr_eq(f, p))).cloned();
+            (sp, r.and_then(|r| r.drag_out.clone()), r.and_then(|r| r.on_drag_start.clone()), r.and_then(|r| r.on_drag_end.clone()), dt, h.press_on_down && !had_down)
         }
-        None => (None, None, None, None, false),
+        None => (None, None, None, None, None, false),
     };
+    let threshold_drag = needs_client_messages(slot) && slot.children[pi].flags.window_drag_raw() == 1;
     let (controls, desc) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
         Some(m) if m.controls.is_some() || m.description.is_some() => {
             let mm = slot.cold.get_mut().a11y.more();
@@ -368,13 +384,15 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
         }
         _ => (None, None),
     };
-    if drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && controls.is_none() && desc.is_none() { return; }
+    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && !threshold_drag && controls.is_none() && desc.is_none() { return; }
     let pill = &mut slot.children[pi];
+    if let Some(f) = sec { pill.handlers.on_secondary_press = Some(f); }
     if let Some(f) = drag_out { pill.handlers.drag_out = Some(f); }
     if let Some(f) = start { pill.handlers.on_drag_start = Some(f); }
     if let Some(f) = end { pill.handlers.on_drag_end = Some(f); }
     if let Some(t) = thresh { pill.handlers.drag_threshold = Some(t); }
     if down { pill.handlers.press_on_down = true; }
+    if threshold_drag { let p = std::mem::replace(pill, el()); *pill = p.window_drag_thresholded(); }
     if controls.is_some() || desc.is_some() {
         let pm = pill.cold.get_mut().a11y.more();
         if let Some(c) = controls { pm.controls = Some(c); }
@@ -734,12 +752,12 @@ fn tab_memo_digest(id: &str, item: &TabItemCore<'_>, at: &Place, prev: Option<&s
     (st.memo.strip, id).hash(&mut h);
     let TabItemCore {
         id: _, title, subtitle, help, help_detail, avatar, icon, status, pinned, closable, close_label,
-        marked, pulse_seq, editor: _, window_drag, drag_out, press_on_down, controls, description,
+        marked, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
         allow_drop_onto, width: item_width, wrap, memo_version,
     } = item;
     (*memo_version, title, subtitle.as_deref(), help.as_deref(), help_detail.as_deref(), avatar.is_some()).hash(&mut h);
     (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked).hash(&mut h);
-    (*pulse_seq, *window_drag, *drag_out, *press_on_down, controls.as_deref(), description.as_deref()).hash(&mut h);
+    (*pulse_seq, *window_drag, *drag_out, *press_on_down, on_secondary_press.is_some(), controls.as_deref(), description.as_deref()).hash(&mut h);
     (*allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
     let Place {
         index, lane, unit, in_group, group_accent, width, content_width, density, active, separator, reach, virtual_band,

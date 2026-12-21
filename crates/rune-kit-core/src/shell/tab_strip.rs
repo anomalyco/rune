@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, Spring, Tx, TxHandler};
+use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, Tx, TxHandler};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
@@ -231,9 +231,51 @@ impl<'a, S: 'static> TabItem<'a, S> {
         self.core.memo_version = ver;
         self
     }
+    /// Attaches a secondary-press (right-click / touch long-press) handler on both the tab wrapper
+    /// and `pill`, so touch long-press works on draggable tabs and inside `rune::memo`.
+    pub fn on_secondary_press(mut self, f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static) -> Self {
+        self.core.on_secondary_press = Some(PointerHandler::new(move |s: &mut S, p, tx| f(s, p.window(), tx)));
+        self
+    }
     /// Wraps the built tab: a context menu handler, a hover card's anchor, or a pane chip with
     /// `.on_drag(...).claims_drag_axis(vertical).touch_drag_axis(vertical)`.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
+}
+
+fn seg_matches(seg: &str, key: &str) -> bool {
+    let Some(body) = seg.strip_prefix("#!") else {
+        let b = seg.as_bytes();
+        let synthetic = b.len() > 1 && b[0] == b'#'
+            && (b[1..].iter().all(u8::is_ascii_digit) || (b[1] == b'p' && b[2..].iter().all(u8::is_ascii_digit)));
+        return !synthetic && seg == key;
+    };
+    if !body.as_bytes().contains(&b'%') { return body == key; }
+    let (mut out, b, mut i, mut s) = (String::with_capacity(body.len()), body.as_bytes(), 0, 0);
+    while i < b.len() {
+        let ch = (b[i] == b'%' && i + 2 < b.len()).then(|| match (b[i + 1], b[i + 2]) {
+            (b'2', b'F') => Some('/'), (b'2', b'5') => Some('%'), _ => None,
+        }).flatten();
+        if let Some(c) = ch { out.push_str(&body[s..i]); out.push(c); i += 3; s = i; } else { i += 1; }
+    }
+    out.push_str(&body[s..]);
+    out == key
+}
+
+/// Matches `path` ending in `[..., list_key, (#n...), "t-{id}", "pill"]` so nested strips and
+/// unrelated ancestors keyed `t-{id}` cannot trigger another strip's keyboard reorder.
+fn focused_tab_in_list(path: &str, list_key: &str, ids: &[String]) -> Option<usize> {
+    let rest = path.strip_suffix("/pill")?;
+    let (mut above, slot_seg) = rest.rsplit_once('/').unwrap_or(("", rest));
+    let mut buf = String::new();
+    let idx = ids.iter().position(|id| { buf.clear(); buf.push_str("t-"); buf.push_str(id); seg_matches(slot_seg, &buf) })?;
+    while !above.is_empty() {
+        let (head, seg) = above.rsplit_once('/').unwrap_or(("", above));
+        if seg_matches(seg, list_key) { return Some(idx); }
+        let b = seg.as_bytes();
+        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; continue; }
+        break;
+    }
+    None
 }
 
 fn close_handler<S: 'static>(access: Option<Access<S>>, close: Option<Each<S>>, id: String, lock: f32, ratio_lock: Option<f32>) -> impl Fn(&mut S, &mut Tx) + 'static {
@@ -329,9 +371,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
         if let Some(close) = self.close.clone().filter(|_| ctx.closable) {
-            let middle = TxHandler::new(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
-            if ctx.window_drag { pill = pill.on_middle_press(middle.clone()); }
-            slot = slot.on_middle_press(middle);
+            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
         }
         if access.is_some() || self.hover.is_some() {
             let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
@@ -344,13 +384,14 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             });
         }
         if ctx.window_drag {
-            return (pill.window_drag(), slot.window_drag());
+            let pill = if tab::needs_client_messages(&slot) { pill.window_drag_thresholded() } else { pill.window_drag() };
+            return (pill, slot.window_drag());
         }
         if let Some(slop) = ctx.click_slop { (pill, slot) = (pill.click_slop(slop), slot.click_slop(slop)); }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
             let press = TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                if let Some(a) = &access && a(s).take_swallowed_click() { tx.live_only(); return; }
+                if let Some(a) = &access && a(s).take_swallowed_press(tx.press_point().is_some()) { tx.live_only(); return; }
                 if let Some(f) = &select {
                     f(s, &id, tx);
                     tx.scroll_into_view_in(reveal.0.clone(), reveal.1.clone());
@@ -491,7 +532,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 _ => return false,
             };
             if tx.focused() != Some("pill") { return false; }
-            let Some(idx) = ctx.ids.iter().position(|id| tx.focus_within(&["t-", id.as_str()].concat())) else {
+            let Some(idx) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
                 return false;
             };
             let (lo, hi) = ctx.partitions[idx];
@@ -503,7 +544,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 let id = ctx.ids[idx].clone();
                 let tab_key = ["t-", id.as_str()].concat();
                 reorder(s, TabReorder { id, from: idx, to: dst }, tx);
-                tx.focus(tab_key.clone(), true);
+                tx.focus_in(ctx.list_key.clone(), tab_key.clone(), true);
                 tx.scroll_into_view_in(ctx.scroll_key.clone(), tab_key);
             }
             true
