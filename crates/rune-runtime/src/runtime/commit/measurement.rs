@@ -326,6 +326,82 @@ impl Measurement<'_> {
         self.recycle_windowed_scratch();
         self.recycle_shader_reads_scratch();
     }
+
+    /// Restores non-committing probe mutations when measurement unwinds before returning `Measured`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rollback_probe_on_unwind(&mut self) {
+        self.recycle_all_scratch();
+        self.memo_reuse.parked.rollback_spliced(None);
+        self.memo_reuse.sync_tables_gauge();
+        self.parked_scroll_seed = None;
+        if let Some(mut cp) = self.splice_undo.take() {
+            if let Some(diag) = cp.take_probe_key_diagnostics() {
+                *self.key_diagnostics = diag;
+            }
+            let saved_next_id = cp.saved_next_id();
+            cp.rollback_measurement(self);
+            restore_probe_path_ids(self.path_ids, self.next_id, saved_next_id);
+        }
+        self.recent_virtuals.rollback_probes(self.virtuals);
+        self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        restore_node_index(self.node_index, self.nodes);
+    }
+}
+
+/// RAII guard restoring non-committing probe mutations if `Measurement::finish_from` unwinds
+/// before returning `Measured` to `RuntimeCore::discard_measured`.
+pub(super) struct ProbeRollbackGuard<'a, 'b> {
+    pub(super) m: &'a mut Measurement<'b>,
+    defused: bool,
+}
+
+impl<'a, 'b> ProbeRollbackGuard<'a, 'b> {
+    #[inline]
+    pub(super) fn new(m: &'a mut Measurement<'b>) -> Self {
+        let defused = m.committing;
+        Self { m, defused }
+    }
+
+    #[inline]
+    pub(super) fn disarm(mut self) {
+        self.defused = true;
+    }
+}
+
+impl Drop for ProbeRollbackGuard<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.defused && !self.m.committing {
+            self.m.rollback_probe_on_unwind();
+        }
+    }
+}
+
+#[inline]
+fn restore_probe_path_ids(
+    path_ids: &mut HashMap<types::NodePath, NodeId>,
+    next_id: &mut u64,
+    saved_next_id: Option<u64>,
+) {
+    if let Some(saved) = saved_next_id && *next_id > saved {
+        path_ids.retain(|_, id| id.0 < saved);
+        *next_id = saved;
+    }
+}
+
+#[inline]
+fn restore_node_index(node_index: &mut NodeIndex, nodes: &[Node]) {
+    if nodes.is_empty() {
+        *node_index = NodeIndex::default();
+    } else {
+        node_index.rebuild(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            node_index.insert(n.id, i);
+        }
+        node_index.mark_synced_unscanned(nodes.len());
+    }
 }
 
 impl CommitState {
@@ -441,20 +517,9 @@ impl RuntimeCore {
             measured,
             reason,
         );
-        if let Some(saved_next_id) = saved_next_id && self.tree.next_id > saved_next_id {
-            self.tree.path_ids.retain(|_, id| id.0 < saved_next_id);
-            self.tree.next_id = saved_next_id;
-        }
+        restore_probe_path_ids(&mut self.tree.path_ids, &mut self.tree.next_id, saved_next_id);
         if was_retained || !owns_layout {
-            if self.tree.nodes.is_empty() {
-                self.tree.node_index = NodeIndex::default();
-            } else {
-                self.tree.node_index.rebuild(self.tree.nodes.len());
-                for (i, n) in self.tree.nodes.iter().enumerate() {
-                    self.tree.node_index.insert(n.id, i);
-                }
-                self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len());
-            }
+            restore_node_index(&mut self.tree.node_index, &self.tree.nodes);
         } else {
             self.tree.node_index.clear_solve_meta();
         }

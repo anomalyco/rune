@@ -460,3 +460,194 @@ fn non_committing_probe_preserves_key_diagnostics_and_warnings() {
     assert_eq!(rt.duplicate_keys().len(), 1);
     assert_eq!(rt.duplicate_keys()[0].key, "dup-b");
 }
+
+#[cfg(not(panic = "abort"))]
+#[test]
+fn recovered_non_committing_probe_panic_does_not_persist_into_next_frame() {
+    struct State {
+        broken: bool,
+    }
+
+    fn panic_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        if s.broken {
+            panic!("recovered probe boom");
+        }
+        crate::col().key("root").size(160.0, 80.0).child(crate::el().key("ok").size(80.0, 40.0))
+    }
+
+    let mut rt = crate::Runtime::new(State { broken: false }, panic_view, (160.0, 80.0), Env::new(true, 1.0));
+    rt.core_mut().commit.panic.set_enabled(true);
+    rt.frame(0.0);
+    let next_id0 = rt.core().tree.next_id;
+    let path_ids_len0 = rt.core().tree.path_ids.len();
+    assert!(!rt.core().is_panicked());
+    assert!(rt.core().panic_report().is_none());
+    assert!(rt.core().tree.path_ids.contains_key("root/ok"));
+
+    rt.update(|s, _| s.broken = true);
+    let _ = rt.content_height();
+
+    assert!(!rt.core().is_panicked(), "recovered probe panic must not latch panic recovery state");
+    assert!(rt.core().panic_report().is_none(), "recovered probe panic must not store a live PanicReport");
+    assert!(!rt.core().commit.panic.caught_in_frame(), "recovered probe panic must not set caught_in_frame");
+    assert_eq!(rt.core().tree.next_id, next_id0);
+    assert_eq!(rt.core().tree.path_ids.len(), path_ids_len0);
+    assert!(rt.core().tree.path_ids.contains_key("root/ok"));
+    assert_node_index_matches_tree(rt.core());
+
+    rt.update(|s, _| s.broken = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().is_panicked());
+    assert!(rt.core().panic_report().is_none());
+    assert!(rt.core().tree.path_ids.contains_key("root/ok"));
+    assert!(!rt.core().tree.path_ids.contains_key("rune-panic-details"));
+}
+
+#[cfg(not(panic = "abort"))]
+#[test]
+fn unrecovered_non_committing_probe_panic_rolls_back_all_probe_state() {
+    struct State {
+        skip: usize,
+        boom: bool,
+    }
+
+    fn boom_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let dup = if s.boom { "dup-b" } else { "dup-a" };
+        crate::col()
+            .key("root")
+            .size(160.0, 120.0)
+            .child(crate::el().key(dup).size(10.0, 10.0))
+            .child(crate::el().key(dup).size(10.0, 10.0))
+            .child(
+                crate::col()
+                    .key("scroll")
+                    .size(160.0, 100.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(
+                        crate::col()
+                            .key("rows")
+                            .w_full()
+                            .growth(crate::GrowthSpec::default())
+                            .virtual_rows(
+                                80 - s.skip,
+                                40.0,
+                                |s: &State, i| format!("row-{}", i + s.skip).into(),
+                                |s: &State, i| {
+                                    if s.boom && i == 0 {
+                                        panic!("unrecovered probe row boom");
+                                    }
+                                    crate::el().w_full().h(40.0)
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    // Grab a real boxed InputSpec from the module's existing Form fixture so virtual_inputs is
+    // deterministically populated before the probe's `abandon_build_staging` clears it.
+    let mut form_rt = crate::Runtime::new(Form::default(), view, (80.0, 60.0), Env::default());
+    form_rt.frame(0.0);
+    let input = form_rt
+        .core_mut()
+        .tree
+        .nodes
+        .iter_mut()
+        .find_map(|n| n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take()))
+        .expect("form fixture has an input");
+
+    let mut rt = crate::Runtime::new(State { skip: 0, boom: false }, boom_view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 55.0));
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().commit.virtual_inputs.insert("root/scroll/rows/row-0/inp".to_owned(), input);
+
+    let list_path = "root/scroll/rows";
+    let scroll_id = rt.core().tree.path_ids["root/scroll"];
+    let keys0: Vec<String> = rt.core().commit.virtuals[list_path].keys.iter().map(|k| k.as_str().to_owned()).collect();
+    let offset0 = rt.core().scroll.scrolls[&scroll_id].offset;
+    let dups0 = rt.duplicate_keys().to_vec();
+    let warns0 = rt.key_warnings().map(<[String]>::to_vec);
+    let next_id0 = rt.core().tree.next_id;
+    let path_ids_len0 = rt.core().tree.path_ids.len();
+
+    rt.update(|s, tx| {
+        s.skip = 2;
+        s.boom = true;
+        tx.instant();
+    });
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rt.content_height();
+    }));
+    assert!(res.is_err(), "unrecovered probe panic must propagate");
+
+    let keys_after: Vec<String> = rt.core().commit.virtuals[list_path].keys.iter().map(|k| k.as_str().to_owned()).collect();
+    assert_eq!(keys_after, keys0, "unwind must roll back virtuals");
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, offset0, "unwind must roll back scroll offset");
+    assert!(rt.core().commit.virtual_inputs.contains_key("root/scroll/rows/row-0/inp"), "unwind must restore virtual_inputs");
+    assert_eq!(rt.duplicate_keys(), dups0.as_slice(), "unwind must restore duplicate_keys");
+    assert_eq!(rt.key_warnings(), warns0.as_deref(), "unwind must restore key_warnings");
+    assert_eq!(rt.core().tree.next_id, next_id0, "unwind must restore next_id");
+    assert_eq!(rt.core().tree.path_ids.len(), path_ids_len0, "unwind must restore path_ids");
+    assert_node_index_matches_tree(rt.core());
+
+    // Also exercise an unwind on Pass 2 (after Pass 1 already flattened/solved new node identities).
+    struct RetryState {
+        boom: bool,
+        calls: std::cell::Cell<u32>,
+    }
+    fn retry_view(s: &RetryState, _: &mut crate::Cx<RetryState>) -> crate::El {
+        let n = s.calls.get() + 1;
+        s.calls.set(n);
+        if s.boom && n >= 2 {
+            panic!("unrecovered probe pass2 boom");
+        }
+        let mut root = crate::col().key("root").size(160.0, 200.0);
+        if s.boom {
+            root = root.child(crate::el().key("probe-only").size(10.0, 10.0)).child(
+                crate::col()
+                    .key("scroll")
+                    .size(160.0, 200.0)
+                    .scroll(crate::ScrollSpec { stick_bottom: false })
+                    .child(
+                        crate::col()
+                            .key("rows")
+                            .w_full()
+                            .growth(crate::GrowthSpec::default())
+                            .virtual_rows(
+                                300,
+                                500.0,
+                                |_: &RetryState, i| format!("r-{i}").into(),
+                                |_: &RetryState, _| crate::el().w_full().h(1.0),
+                            ),
+                    ),
+            );
+        } else {
+            root = root.child(crate::el().key("steady").size(10.0, 10.0));
+        }
+        root
+    }
+
+    let mut rrt = crate::Runtime::new(
+        RetryState { boom: false, calls: std::cell::Cell::new(0) },
+        retry_view,
+        (160.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rrt.frame(0.0);
+    let r_next0 = rrt.core().tree.next_id;
+    let r_paths0 = rrt.core().tree.path_ids.len();
+    rrt.update(|s, _| {
+        s.boom = true;
+        s.calls.set(0);
+    });
+    let r_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rrt.content_height();
+    }));
+    assert!(r_res.is_err(), "pass-2 probe panic must propagate");
+    assert_eq!(rrt.core().tree.next_id, r_next0, "pass-2 unwind must restore next_id");
+    assert_eq!(rrt.core().tree.path_ids.len(), r_paths0, "pass-2 unwind must restore path_ids");
+    assert!(!rrt.core().tree.path_ids.contains_key("root/probe-only"), "pass-2 unwind must strip probe-only path_id");
+    assert!(rrt.core().commit.virtuals.is_empty(), "pass-2 unwind must drop temporary probe virtual list");
+    assert_node_index_matches_tree(rrt.core());
+}

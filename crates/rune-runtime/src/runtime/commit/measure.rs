@@ -385,7 +385,7 @@ impl Measurement<'_> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
             Ok((root, cx)) => {
                 drop(loc_guard);
-                self.panic.note_healthy_build(self.clock);
+                if self.committing { self.panic.note_healthy_build(self.clock); }
                 (root, cx, memo)
             }
             Err(payload) => {
@@ -394,13 +394,12 @@ impl Measurement<'_> {
                 drop(memo);
                 if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                 self.abandon_build_staging();
-                let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
-                let report = self.panic.note_view_panic(
-                    panic_recovery::panic_message(&*payload),
-                    location,
-                    context,
-                    self.clock,
-                );
+                let (msg, ctx) = (panic_recovery::panic_message(&*payload), panic_recovery::format_panic_context(self.window_key.as_deref(), None));
+                let report = if self.committing {
+                    self.panic.note_view_panic(msg, location, ctx, self.clock)
+                } else {
+                    panic_recovery::PanicReport::with_meta(panic_recovery::PanicPhase::View, msg, 1, false, self.clock, location, ctx)
+                };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
             }
         }
@@ -486,14 +485,18 @@ impl Measurement<'_> {
 
     #[doc(hidden)] pub fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
         let had_memo_cull_overlap = flatten::plain_reuse::DeferTextPatchGuard::has_memo_cull_overlap(&self);
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
-            passes += 1; self.pass = Pass::of(passes);
-            self.abandon_build_staging();
-            // Degenerate zero-height runs fall back to a full measurement instead of
-            // an unbounded retry loop. Normal transcripts need one pass.
-            let vm = self.measure_view(text, tx, self.pass.forced(), had_memo_cull_overlap);
-            if !self.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
-            self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = {
+            let mut guard = measurement::ProbeRollbackGuard::new(&mut self);
+            let vm = loop {
+                passes += 1; guard.m.pass = Pass::of(passes); let forced = guard.m.pass.forced();
+                guard.m.abandon_build_staging();
+                // Degenerate zero-height runs fall back to a full measurement instead of
+                // an unbounded retry loop. Normal transcripts need one pass.
+                let vm = guard.m.measure_view(text, tx, forced, had_memo_cull_overlap);
+                if !guard.m.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || forced { break vm; }
+                guard.m.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+            };
+            guard.disarm(); vm
         };
         if self.committing {
             self.stats.layout_commit_kind = Some("rebuild");
@@ -574,7 +577,7 @@ impl Measurement<'_> {
                 #[cfg(feature = "hot")]
                 let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_root(&mut *text, cx, tx, force_all, keep_windows))) {
                     Ok((root, cx)) => {
-                        if recover { self.panic.note_healthy_build(self.clock); }
+                        if recover && self.committing { self.panic.note_healthy_build(self.clock); }
                         (root, cx, memo)
                     }
                     Err(_) => {
