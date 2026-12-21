@@ -721,8 +721,6 @@ fn closed_window_handle_queries_and_direct_mutations_return_closed_without_panic
     assert!(!handle.set_concealed(true));
     assert!(!handle.set_concealed(false));
     assert!(!handle.raise());
-    assert_eq!(handle.set_click_through(true), Err("window is closed".into()));
-    assert!(!handle.native.click_through.load(Ordering::Acquire));
     assert_eq!(handle.set_pointer_position((10.0, 20.0)), Err("window is closed".into()));
     assert_eq!(handle.with_raw_handle(|_| ()), Err("window is closed".into()));
     assert_eq!(handle.with_raw_display_handle(|_| ()), Err("window is closed".into()));
@@ -779,4 +777,111 @@ fn windows_destroyed_hwnd_guards_stay_wired() {
         next_lines.contains("self.clear_native_handle();"),
         "destroy_window_now must immediately detach native_handle via self.clear_native_handle()",
     );
+}
+
+#[test]
+fn set_click_through_queues_before_creation_seeds_and_rejects_closed_handles() {
+    let handle = WindowHandle::new("preview");
+    assert_eq!(handle.set_click_through(true), Ok(()));
+    assert!(handle.native.click_through.load(Ordering::Acquire));
+    assert_eq!(handle.set_click_through(false), Ok(()));
+    assert!(!handle.native.click_through.load(Ordering::Acquire));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let taken = handle.take_headless();
+        assert!(matches!(
+            taken[..],
+            [WakeEvent::ClickThrough(0, true), WakeEvent::ClickThrough(0, false)]
+        ));
+    }
+    #[cfg(target_arch = "wasm32")]
+    assert!(!handle.headless_pending());
+
+    // `seed_click_through` preserves pre-create overrides (both true and false) and applies the
+    // creation default when no override was recorded.
+    let unset = WindowHandle::new("unset");
+    assert!(unset.seed_click_through(true));
+    assert!(unset.native.click_through.load(Ordering::Acquire));
+
+    let pre_false = WindowHandle::new("pre-false");
+    assert_eq!(pre_false.set_click_through(false), Ok(()));
+    assert!(!pre_false.seed_click_through(true));
+    assert!(!pre_false.native.click_through.load(Ordering::Acquire));
+    assert!(!pre_false.resolve_click_through(true));
+
+    let pre_true = WindowHandle::new("pre-true");
+    assert_eq!(pre_true.set_click_through(true), Ok(()));
+    assert!(pre_true.seed_click_through(false));
+    assert!(pre_true.resolve_click_through(false));
+
+    // Bound handles without a live native window still queue in FIFO order, and closed handles fail.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let queued = WindowHandle::new("pending");
+        assert_eq!(queued.set_click_through(true), Ok(()));
+        let seen = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        let sink = Arc::clone(&seen);
+        queued.bind_sink(
+            BoundSink::Test(Arc::new(move |ev| match ev {
+                WakeEvent::ClickThrough(slot, on) => sink.lock().unwrap().push((slot, on)),
+                _ => panic!("unexpected wake event"),
+            })),
+            3,
+            false,
+        );
+        assert_eq!(queued.set_click_through(false), Ok(()));
+        assert_eq!(*seen.lock().unwrap(), vec![(3, true), (3, false)]);
+        assert_eq!(
+            crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::ClickThrough(0, true)),
+            crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+        );
+    }
+
+    let closed = WindowHandle::new("closed");
+    closed.mark_closed(None);
+    assert_eq!(closed.set_click_through(true), Err("window is closed".into()));
+    assert!(!closed.native.click_through.load(Ordering::Acquire));
+    assert!(!closed.headless_pending());
+}
+
+#[test]
+fn set_collection_behavior_queues_tracks_override_and_resolves_default() {
+    use crate::window::spec::options::{
+        MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
+        MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE,
+    };
+    let preview = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE | MAC_COLLECTION_FULL_SCREEN_AUXILIARY | (1 << 12);
+    assert_eq!(
+        requests::resolve_window_collection_behavior(Some(preview | MAC_COLLECTION_CAN_JOIN_ALL_SPACES)),
+        preview,
+    );
+    assert_eq!(requests::resolve_window_collection_behavior(None), 0);
+
+    let handle = WindowHandle::new("torn");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), None);
+    handle.set_collection_behavior(Some(preview));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), Some(Some(preview)));
+    handle.set_collection_behavior(None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(handle.collection_behavior_override(), Some(None));
+        let taken = handle.take_headless();
+        assert_eq!(taken.len(), 2);
+        assert!(matches!(taken[0], WakeEvent::CollectionBehavior(0, Some(bits)) if bits == preview));
+        assert!(matches!(taken[1], WakeEvent::CollectionBehavior(0, None)));
+        assert_eq!(
+            crate::window::host::gpu_loss::classify_latched_wake_event(&WakeEvent::CollectionBehavior(0, None)),
+            crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell,
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    assert!(!handle.headless_pending());
+
+    handle.mark_closed(None);
+    handle.set_collection_behavior(Some(0x10));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handle.collection_behavior_override(), Some(None));
+    assert!(!handle.headless_pending());
 }

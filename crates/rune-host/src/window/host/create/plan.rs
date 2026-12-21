@@ -27,17 +27,27 @@ use super::*;
 }
 
 /// Whether macOS defers ordering a newly created ordinary window front (and its initial
-/// maximized/full-screen transition) until after `MacWindowOptions::restorable_state` is restored
-/// and explicit native tabbing properties (`tabbingIdentifier` / `tabbingMode`) are applied.
-/// Non-activating panels already create winit's backing window hidden and order their `NSPanel`
-/// front separately.
+/// maximized/full-screen transition) until after `MacWindowOptions::restorable_state`, explicit
+/// native tabbing properties, `collection_behavior`, window level (`level` / `always_on_top`),
+/// and `click_through` hit-testing are applied. Non-activating panels already create winit's
+/// backing window hidden and order their `NSPanel` front separately.
 #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub const fn macos_defers_initial_show(
     nonactivating_panel: bool,
     has_restorable_state: bool,
     has_tabbing_config: bool,
+    has_collection_behavior: bool,
+    has_level: bool,
+    always_on_top: bool,
+    click_through: bool,
 ) -> bool {
-    !nonactivating_panel && (has_restorable_state || has_tabbing_config)
+    !nonactivating_panel
+        && (has_restorable_state
+            || has_tabbing_config
+            || has_collection_behavior
+            || has_level
+            || always_on_top
+            || click_through)
 }
 
 /// Whether X11 defers mapping a newly created window until pre-map hints (`WM_TRANSIENT_FOR`,
@@ -68,10 +78,18 @@ impl Host {
             effective_theme,
         ).with_active(focus);
         #[cfg(target_os = "macos")]
+        if let Some(behavior) = self.native_handle.collection_behavior_override() {
+            self.macos_window.collection_behavior = behavior;
+        }
+        #[cfg(target_os = "macos")]
         let defer_show = macos_defers_initial_show(
             self.macos_window.nonactivating_panel,
             self.macos_window.has_restorable_state(),
             self.macos_window.has_tabbing_config(),
+            self.macos_window.collection_behavior.is_some(),
+            self.macos_window.level.is_some(),
+            self.options.always_on_top,
+            self.native_handle.resolve_click_through(self.options.click_through),
         );
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;

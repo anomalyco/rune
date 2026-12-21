@@ -442,4 +442,45 @@ impl Host {
             self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
         }
     }
+
+    #[doc(hidden)] pub fn report_click_through_unavailable(&self, error: &dyn std::fmt::Display) {
+        let key = self.native_handle.key();
+        eprintln!("click-through unavailable for {key}: {error}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+            Some(key),
+            format!("click-through unavailable: {error}"),
+        );
+    }
+
+    #[doc(hidden)] pub fn set_click_through(&mut self, click_through: bool) {
+        let target = self.native_handle.resolve_click_through(click_through);
+        self.options.click_through = target;
+        if let Some(w) = &self.win
+            && let Err(error) = self.native_handle.apply_click_through_to_window(&w.window, target)
+        {
+            self.report_click_through_unavailable(&error);
+        }
+    }
+
+    #[doc(hidden)] pub fn set_collection_behavior(&mut self, behavior: Option<usize>) {
+        #[cfg(target_os = "macos")]
+        {
+            let target = self.native_handle.collection_behavior_override().unwrap_or(behavior);
+            self.macos_window.collection_behavior = target;
+            let Some(w) = &self.win else { return };
+            if let Some(panel) = &w.native.panel {
+                crate::platform::macos::collection_behavior::apply_panel(
+                    panel,
+                    self.macos_window.panel_collection_behavior(),
+                );
+            } else {
+                crate::platform::macos::collection_behavior::apply_window(&w.window, target);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = behavior;
+    }
 }

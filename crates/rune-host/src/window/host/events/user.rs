@@ -97,6 +97,12 @@ impl Host {
                     WakeEvent::ExcludeFromCapture(_, exclude) => {
                         self.set_exclude_from_capture(exclude)
                     }
+                    WakeEvent::ClickThrough(_, click_through) => {
+                        self.set_click_through(click_through)
+                    }
+                    WakeEvent::CollectionBehavior(_, behavior) => {
+                        self.set_collection_behavior(behavior)
+                    }
                     WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
                     WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
@@ -266,6 +272,8 @@ impl Host {
             }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
+            WakeEvent::ClickThrough(_, click_through) => self.set_click_through(click_through),
+            WakeEvent::CollectionBehavior(_, behavior) => self.set_collection_behavior(behavior),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => {
                 #[cfg(target_os = "macos")]

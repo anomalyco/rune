@@ -107,6 +107,11 @@ pub enum Attention {
     #[doc(hidden)] pub system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     #[doc(hidden)] pub click_through: AtomicBool,
+    /// Explicit `set_click_through` override (`0` = unset, `1` = false, `2` = true).
+    #[doc(hidden)] pub click_through_override: std::sync::atomic::AtomicU8,
+    /// Latest `set_collection_behavior` override (`None` = unset, `Some(None)` = restore default).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub collection_behavior: Mutex<Option<Option<usize>>>,
     /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.
     #[doc(hidden)] pub concealed: AtomicBool,
     /// Current window opacity XOR `1.0_f32.to_bits()` (`0` == `1.0`).
@@ -599,22 +604,6 @@ impl WindowHandle {
     pub fn flash(&self, on: bool) {
         self.request_attention(on.then_some(Attention::Informational));
     }
-    pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
-        if self.native.non_winit.load(Ordering::Acquire) && !self.is_closed() {
-            self.native.click_through.store(click_through, Ordering::Release);
-            return Ok(());
-        }
-        #[cfg(any(target_os = "ios", target_os = "android"))] { Err("window is closed".into()) }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        {
-            let window = self.window()?;
-            let hittest = appearance::accepts_pointer_hittest_for(click_through, self.native.concealed.load(Ordering::Acquire), self.opacity());
-            window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
-            self.native.click_through.store(click_through, Ordering::Release);
-            self.reapply_win32_styles(&window);
-            Ok(())
-        }
-    }
     /// Moves the pointer to `position` in logical window points from the top-left of the
     /// window's content (view points times [`Cx::zoom`](crate::Cx::zoom), independent of display
     /// scale), synchronously on the UI thread.
@@ -643,7 +632,7 @@ impl WindowHandle {
     #[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
     #[doc(hidden)] pub fn reapply_win32_styles_base(&self, _: &Window) {}
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    fn reapply_win32_styles(&self, window: &Window) { self.reapply_win32_styles_base(window); #[cfg(target_os = "windows")] self.reapply_win32_opacity(window); }
+    pub(super) fn reapply_win32_styles(&self, window: &Window) { self.reapply_win32_styles_base(window); #[cfg(target_os = "windows")] self.reapply_win32_opacity(window); }
     /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
     /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
     /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].

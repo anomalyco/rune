@@ -385,7 +385,7 @@ impl Host {
             overlay_defaults,
             chrome,
             titlebar,
-            options,
+            mut options,
             logical_position,
             initial_placement,
             centered,
@@ -566,7 +566,7 @@ impl Host {
         let file_dialog = crate::overlay::runtime_hooks::shell_presenters::FileDialogSlot::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
         shared.set_native_window(Some(Arc::downgrade(&native_handle.native)));
-        native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
+        options.click_through = native_handle.seed_click_through(options.click_through);
         #[cfg(target_os = "windows")]
         {
             native_handle.native.no_activate.store(windows_window.no_activate, Ordering::Release);

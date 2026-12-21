@@ -151,6 +151,8 @@ impl Host {
         | WakeEvent::Place(_, _)
         | WakeEvent::Level(_, _)
         | WakeEvent::ExcludeFromCapture(_, _)
+        | WakeEvent::ClickThrough(_, _)
+        | WakeEvent::CollectionBehavior(_, _)
         | WakeEvent::ColorScheme(_, _)
         | WakeEvent::ResizeAnchor(_, _)
         | WakeEvent::SizeLimits(_, _)

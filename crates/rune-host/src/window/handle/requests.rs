@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Resolves an optional macOS `NSWindow.CollectionBehavior` mask for runtime application on an
+/// ordinary window (`None` restores `NSWindowCollectionBehavior::Default`, i.e. `0`).
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub const fn resolve_window_collection_behavior(behavior: Option<usize>) -> usize {
+    match behavior {
+        Some(bits) => crate::window::spec::options::sanitize_collection_behavior(bits),
+        None => 0,
+    }
+}
+
 impl NativeWindow {
     #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         if self.closed.load(Ordering::Acquire) {
@@ -55,6 +65,104 @@ impl WindowHandle {
         self.send(move |slot| WakeEvent::ExcludeFromCapture(slot, exclude));
         #[cfg(target_arch = "wasm32")]
         let _ = exclude;
+    }
+    /// Sets or clears this window's macOS `NSWindow.collectionBehavior` bit mask at runtime,
+    /// retained across native recreation and overriding
+    /// [`MacWindowOptions::collection_behavior`](crate::MacWindowOptions::collection_behavior).
+    ///
+    /// Passing `Some(bits)` replaces the existing mask (clearing `CanJoinAllSpaces` when both
+    /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) are set). Passing `None`
+    /// restores `NSWindowCollectionBehavior::Default` (`0`) for ordinary windows, or Rune's
+    /// default panel mask for non-activating panels.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply before first
+    /// order-in. Ignored when closed and on non-macOS, headless, and web runs.
+    pub fn set_collection_behavior(&self, behavior: Option<usize>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_closed() {
+                return;
+            }
+            *crate::sync::lock_unpoisoned(&self.native.collection_behavior) = Some(behavior);
+            self.send(move |slot| WakeEvent::CollectionBehavior(slot, behavior));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = behavior;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn collection_behavior_override(&self) -> Option<Option<usize>> {
+        *crate::sync::lock_unpoisoned(&self.native.collection_behavior)
+    }
+    fn record_click_through(&self, click_through: bool) {
+        self.native.click_through.store(click_through, Ordering::Release);
+        self.native.click_through_override.store(if click_through { 2 } else { 1 }, Ordering::Release);
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn seed_click_through(&self, default: bool) -> bool {
+        let encoded = if default { 2 } else { 1 };
+        match self.native.click_through_override.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                self.native.click_through.store(default, Ordering::Release);
+                default
+            }
+            Err(existing) => existing == 2,
+        }
+    }
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn resolve_click_through(&self, fallback: bool) -> bool {
+        match self.native.click_through_override.load(Ordering::Acquire) {
+            1 => false,
+            2 => true,
+            _ => fallback,
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn apply_click_through_to_window(&self, window: &Window, click_through: bool) -> Result<(), String> {
+        let hittest = appearance::accepts_pointer_hittest_for(
+            click_through,
+            self.native.concealed.load(Ordering::Acquire),
+            self.opacity(),
+        );
+        window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
+        self.record_click_through(click_through);
+        self.reapply_win32_styles(window);
+        Ok(())
+    }
+    /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
+    /// native recreation.
+    ///
+    /// Applies synchronously when the native window is already attached. Before native creation
+    /// (or while temporarily hidden/released under `keep_running`), records the latest requested
+    /// state and queues application so it takes effect before initial order-in on macOS and once
+    /// the host runs. Returns `Err("window is closed")` after the handle permanently closes (and
+    /// on unsupported mobile winit paths).
+    pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("window is closed".into());
+        }
+        if self.native.non_winit.load(Ordering::Acquire) {
+            self.record_click_through(click_through);
+            return Ok(());
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = click_through;
+            Err("window is closed".into())
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            if let Ok(window) = self.window() {
+                return self.apply_click_through_to_window(&window, click_through);
+            }
+            if self.is_closed() {
+                return Err("window is closed".into());
+            }
+            self.record_click_through(click_through);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.send(move |slot| WakeEvent::ClickThrough(slot, click_through));
+            Ok(())
+        }
     }
     /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
     /// shown, retained across native window recreation and overriding any creation-time

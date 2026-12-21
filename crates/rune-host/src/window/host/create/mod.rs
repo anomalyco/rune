@@ -223,6 +223,10 @@ impl Host {
         #[cfg(target_os = "macos")]
         let initial_restorable_state = self.macos_window.restorable_state.take();
         #[cfg(target_os = "macos")]
+        if let Some(behavior) = self.native_handle.collection_behavior_override() {
+            self.macos_window.collection_behavior = behavior;
+        }
+        #[cfg(target_os = "macos")]
         let mut mac_opts = self
             .macos_window
             .with_portable_exclude(self.exclude_from_capture)
@@ -248,23 +252,33 @@ impl Host {
                 crate::platform::macos::restorable_state::restore(&window, bytes);
             }
             crate::platform::macos::configure_window(&window, &mac_opts, self.wide_color);
-            if mac_defer_show {
-                // Match winit's `create_window` order: zoom before ordering front when not full
-                // screen (avoiding a visible zoom animation), set full screen, order front onto
-                // the restored Space, then apply deferred maximize for full-screen exit.
-                let maximize_first = open_as.maximizes() && !open_as.full_screens();
-                if maximize_first {
-                    window.set_maximized(true);
-                }
-                if open_as.full_screens() {
-                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-                }
-                if visible {
-                    crate::platform::macos::order_front(&window, focus);
-                }
-                if open_as.maximizes() && !maximize_first {
-                    window.set_maximized(true);
-                }
+        }
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        self.options.click_through = click_through;
+        if click_through {
+            if let Err(error) = window.set_cursor_hittest(false) {
+                self.report_click_through_unavailable(&error);
+            }
+            #[cfg(target_os = "windows")]
+            crate::platform::win32::apply_window_styles(&window, &self.windows_window);
+        }
+        #[cfg(target_os = "macos")]
+        if panel.is_none() && mac_defer_show {
+            // Match winit's `create_window` order: zoom before ordering front when not full
+            // screen (avoiding a visible zoom animation), set full screen, order front onto
+            // the restored Space, then apply deferred maximize for full-screen exit.
+            let maximize_first = open_as.maximizes() && !open_as.full_screens();
+            if maximize_first {
+                window.set_maximized(true);
+            }
+            if open_as.full_screens() {
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+            if visible {
+                crate::platform::macos::order_front(&window, focus);
+            }
+            if open_as.maximizes() && !maximize_first {
+                window.set_maximized(true);
             }
         }
         #[cfg(target_os = "macos")]
@@ -272,21 +286,6 @@ impl Host {
             let rt = self.app.rt_mut();
             rt.host.represented_file.mark_applied();
             rt.host.document_edited.mark_applied();
-        }
-        if self.options.click_through {
-            if let Err(error) = window.set_cursor_hittest(false) {
-                let key = self.native_handle.key();
-                eprintln!("click-through unavailable for {key}: {error}");
-                rune_core::diagnostic::emit(
-                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                    Some(key),
-                    format!("click-through unavailable: {error}"),
-                );
-            }
-            #[cfg(target_os = "windows")]
-            crate::platform::win32::apply_window_styles(&window, &self.windows_window);
         }
         window.set_ime_allowed(false);
         self.ime.clear();
