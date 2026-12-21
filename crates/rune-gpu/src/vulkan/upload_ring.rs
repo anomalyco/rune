@@ -163,7 +163,7 @@ impl Drop for UploadSliceGuard<'_> {
 
 /// Outcome flags returned by a non-blocking [`UploadRing::trim_to`] pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UploadTrimOutcome {
+pub(in crate::vulkan) struct UploadTrimOutcome {
     pub(crate) contended: bool,
     pub(crate) has_pinned: bool,
 }
@@ -450,7 +450,7 @@ impl UploadRing {
     ///
     /// Callers must destroy every returned slab even when `outcome.contended` is `true`, because
     /// `UploadSlab` holds no `VkDevice` back-reference.
-    pub(crate) fn take_idle_for_trim(
+    pub(in crate::vulkan) fn take_idle_for_trim(
         &self,
         retain: usize,
     ) -> (SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS>, UploadTrimOutcome) {
@@ -500,7 +500,7 @@ impl UploadRing {
 
     /// Trims idle oversized slabs and excess idle standard slabs beyond `retain` without blocking
     /// on `self.state` or `slab.meta`, destroying removed Vulkan handles strictly outside locks.
-    pub(crate) fn trim_to(
+    pub(in crate::vulkan) fn trim_to(
         &self,
         raw: &vk::Device,
         allocator: &VulkanAllocator,

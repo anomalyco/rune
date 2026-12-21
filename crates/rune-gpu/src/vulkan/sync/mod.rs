@@ -204,7 +204,7 @@ pub struct VulkanSync {
     fb_destroy_lock: Mutex<()>,
     state: Mutex<SyncState>,
     callback_retires: CallbackRetireTracker,
-    pub(super) trim: trim::TrimState,
+    trim: trim::TrimState,
 }
 
 impl VulkanSync {
@@ -455,7 +455,7 @@ impl VulkanSync {
     }
 
     pub fn poll_completed_up_to(&self, shared: &VulkanDeviceShared, max_serial: u64) -> Result<u64, VulkanError> { self.poll_completed_inner(shared, max_serial, true).map(Option::unwrap_or_default) }
-    pub(super) fn poll_completed_inner(&self, shared: &VulkanDeviceShared, max_serial: u64, run_callbacks: bool) -> Result<Option<u64>, VulkanError> {
+    fn poll_completed_inner(&self, shared: &VulkanDeviceShared, max_serial: u64, run_callbacks: bool) -> Result<Option<u64>, VulkanError> {
         if shared.is_hardware_lost() {
             if run_callbacks { self.drain_hardware_lost(shared); }
             return Err(VulkanError::DeviceLost);
@@ -504,7 +504,7 @@ impl VulkanSync {
                     self.advance_completed(capped);
                     let batches = state.retained.take_completed_batches(capped);
                     let guard = batches.iter().find(|(_, b)| b.iter().any(|o| matches!(o, RetainedObject::Callback(_)))).map(|(s, _)| self.callback_retires.begin(*s));
-                    Ok((capped, batches, guard, self.trim.begin_reap(!batches.is_empty())))
+                    let reap_guard = self.trim.begin_reap(!batches.is_empty()); Ok((capped, batches, guard, reap_guard))
                 }
                 Err(err) => {
                     let drained = if run_callbacks && matches!(err, VulkanError::DeviceLost) {

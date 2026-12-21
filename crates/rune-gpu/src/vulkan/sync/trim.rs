@@ -2,9 +2,10 @@
 //!
 //! Registers each live `VulkanDeviceShared` weakly once on first queue creation and installs
 //! `rune_core::rest_hooks` trim/rest callbacks via `Once`. Soft trim retains one warm 2 MiB upload
-//! slab; full rest drops the final warm slab. Both passes reap completed non-callback retirements
-//! without blocking on `VulkanSync::state`, clear `EncoderScratchPool` via `try_lock`, and arm a
-//! packed `AtomicU64` `(target_serial << 2) | mode` deferred trim consumed on the next empty poll.
+//! slab; full rest drops the final warm slab. Both passes enter `VulkanSync::state` and pool locks
+//! via `try_lock` (retiring popped objects still uses existing blocking destroy/allocator locks),
+//! cap explicit reaping strictly before the earliest queued callback, and arm a packed `AtomicU64`
+//! `(target_serial << 2) | mode` deferred trim consumed on the next empty explicit poll.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
@@ -25,9 +26,7 @@ const IDLE_QUEUE_SHRINK_CAP: usize = 8;
 /// Process-global weak registry of live Vulkan logical devices (strict leaf lock).
 static GLOBAL_DEVICES: WeakRegistry<VulkanDeviceShared> = WeakRegistry::new();
 
-#[inline] fn pack_pending_trim(serial: u64, mode: u8) -> u64 {
-    (serial.min(TRIM_MAX_SERIAL) << 2) | (u64::from(mode) & TRIM_MODE_MASK)
-}
+#[inline] fn pack_pending_trim(serial: u64, mode: u8) -> u64 { (serial.min(TRIM_MAX_SERIAL) << 2) | (u64::from(mode) & TRIM_MODE_MASK) }
 
 /// Packed `(target_serial << 2) | mode` deferred post-poll trim state (`0` when unarmed).
 pub(super) struct PendingTrim { raw: AtomicU64 }
@@ -108,9 +107,7 @@ pub(super) struct TrimState {
 }
 
 impl TrimState {
-    pub(super) const fn new() -> Self {
-        Self { pending: PendingTrim::new(), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new() }
-    }
+    pub(super) const fn new() -> Self { Self { pending: PendingTrim::new(), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new() } }
 
     #[inline] pub(super) fn active_reaps(&self) -> usize { self.reap_in_flight.load(Ordering::Acquire) }
     #[inline] pub(super) fn cancel(&self, serial: u64) { self.pending.cancel(serial); }
@@ -128,18 +125,21 @@ impl TrimState {
     }
 }
 
-fn run_all_devices(rest: bool) {
-    for shared in GLOBAL_DEVICES.snapshot_live() { shared.sync.trim_idle(&shared, rest); }
-}
+/// Runs `trim_idle` for each live device after releasing `GLOBAL_DEVICES`.
+///
+/// Teardown boundary: if the last external `Arc<VulkanDeviceShared>` drops mid-hook after
+/// `snapshot_live` upgrades it, dropping `shared` here runs `VulkanDeviceShared::drop` ->
+/// `VulkanSync::shutdown` off-lock on the hook thread (so `unregister()` cannot deadlock). The
+/// callback-free cap in `trim_idle` governs only the explicit reap pass; concurrent final-`Arc`
+/// teardown delegates to `VulkanDeviceShared::drop` (matching DX12 `#11301`).
+fn run_all_devices(rest: bool) { for shared in GLOBAL_DEVICES.snapshot_live() { shared.sync.trim_idle(&shared, rest); } }
 
 fn trim_all_devices() { run_all_devices(false); }
 fn rest_all_devices() { run_all_devices(true); }
 
 /// Ensures `shared` is weakly registered for process-global trim and rest hooks.
 /// Single `Acquire` load once registered so per-present `VulkanQueue::new` takes zero locks.
-#[inline] pub(super) fn register_device(shared: &Arc<VulkanDeviceShared>) {
-    if !shared.sync.trim.registered.load(Ordering::Acquire) { register_device_slow(shared); }
-}
+#[inline] pub(super) fn register_device(shared: &Arc<VulkanDeviceShared>) { if !shared.sync.trim.registered.load(Ordering::Acquire) { register_device_slow(shared); } }
 
 #[cold] #[inline(never)] fn register_device_slow(shared: &Arc<VulkanDeviceShared>) {
     static HOOKS_REGISTERED: Once = Once::new();
@@ -183,9 +183,7 @@ impl VulkanSync {
         if had_reap && self.trim.active_reaps() == 0 { trim_idle_pools(shared, rest); }
     }
 
-    #[inline] pub(super) fn finish_pending_trim(&self, shared: &VulkanDeviceShared) {
-        if self.trim.pending.is_armed() { self.finish_pending_trim_slow(shared); }
-    }
+    #[inline] pub(super) fn finish_pending_trim(&self, shared: &VulkanDeviceShared) { if self.trim.pending.is_armed() { self.finish_pending_trim_slow(shared); } }
 
     #[cold] #[inline(never)] fn finish_pending_trim_slow(&self, shared: &VulkanDeviceShared) {
         if shared.is_hardware_lost() { self.trim.pending.clear(); return; }
@@ -202,8 +200,16 @@ impl VulkanSync {
             }
             (mode, published)
         };
-        if mode != TRIM_PENDING_NONE && trim_idle_pools(shared, mode >= TRIM_PENDING_REST) && !shared.is_hardware_lost() && self.last_submitted_serial() == published {
-            self.trim.pending.arm(mode, published);
+        if mode != TRIM_PENDING_NONE && trim_idle_pools(shared, mode >= TRIM_PENDING_REST) && !shared.is_hardware_lost() {
+            self.rearm_if_unchanged(mode, published);
         }
+    }
+
+    /// Re-arms `(mode, published)` under `self.state` so a concurrent `commit_submit` cannot
+    /// publish and cancel between the serial check and `arm` (no extra `SeqCst` fence on submit).
+    pub(super) fn rearm_if_unchanged(&self, mode: u8, published: u64) -> bool {
+        let _state = lock_unpoison(&self.state);
+        if self.last_submitted.load(Ordering::Acquire) != published { return false; }
+        self.trim.pending.arm(mode, published); true
     }
 }

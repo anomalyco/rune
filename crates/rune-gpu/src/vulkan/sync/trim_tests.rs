@@ -1,6 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Barrier, Mutex, Weak};
 
 use super::trim::{
     PendingTrim, TRIM_PENDING_NONE, TRIM_PENDING_REST, TRIM_PENDING_SOFT, TrimState, WeakRegistry,
@@ -149,10 +149,7 @@ fn upload_ring_take_idle_for_trim_retains_floor_and_handles_contention() {
     assert!(empty.is_empty());
     assert_eq!(out, UploadTrimOutcome::default());
 
-    let s1 = ring.push_test_slab(false, 0, 0);
-    let s2 = ring.push_test_slab(false, 0, 0);
-    let s3 = ring.push_test_slab(false, 0, 0);
-    let big = ring.push_test_slab(true, 0, 0);
+    let (s1, s2, s3, big) = (ring.push_test_slab(false, 0, 0), ring.push_test_slab(false, 0, 0), ring.push_test_slab(false, 0, 0), ring.push_test_slab(true, 0, 0));
     let weaks = [Arc::downgrade(&s1), Arc::downgrade(&s2), Arc::downgrade(&s3)];
     drop((s1, s2, s3, big));
 
@@ -167,9 +164,7 @@ fn upload_ring_take_idle_for_trim_retains_floor_and_handles_contention() {
     drop(survivors);
 
     let (dead_rest, out_rest) = ring.take_idle_for_trim(0);
-    assert_eq!(dead_rest.len(), 1);
-    assert_eq!(out_rest, UploadTrimOutcome::default());
-    assert_eq!(ring.live_slab_count(), 0);
+    assert_eq!((dead_rest.len(), out_rest, ring.live_slab_count()), (1, UploadTrimOutcome::default(), 0));
 
     // Unsubmitted external `Arc` stays preserved without reporting `has_pinned`.
     let external = ring.push_test_slab(false, 0, 0);
@@ -179,10 +174,7 @@ fn upload_ring_take_idle_for_trim_retains_floor_and_handles_contention() {
     assert_eq!(ring.live_slab_count(), 1);
 
     // Active lease and pinned submission stay preserved; `pinned_submissions > 0` sets `has_pinned`.
-    let leased = ring.push_test_slab(false, 1, 0);
-    let pinned = ring.push_test_slab(false, 0, 1);
-    let idle = ring.push_test_slab(false, 0, 0);
-    drop((leased, pinned, idle));
+    drop((ring.push_test_slab(false, 1, 0), ring.push_test_slab(false, 0, 1), ring.push_test_slab(false, 0, 0)));
     let (dead_mix, out_mix) = ring.take_idle_for_trim(0);
     assert_eq!(dead_mix.len(), 1);
     assert_eq!(out_mix, UploadTrimOutcome { contended: false, has_pinned: true });
@@ -205,23 +197,15 @@ fn upload_ring_take_idle_for_trim_retains_floor_and_handles_contention() {
 #[test]
 fn scratch_try_clear_reap_guard_commit_cancel_and_poison_recovery() {
     let pool = EncoderScratchPool::default();
-    let scratch = pool.acquire();
-    pool.release(scratch);
-    assert_eq!(pool.len(), 1);
+    pool.release(pool.acquire());
     assert!(!pool.with_locked_items_for_test(|| pool.try_clear()));
-    assert_eq!(pool.len(), 1);
-    assert!(pool.try_clear());
-    assert_eq!(pool.len(), 0);
+    assert_eq!(pool.len(), 1); assert!(pool.try_clear()); assert_eq!(pool.len(), 0);
 
     let trim = TrimState::new();
     assert!(trim.begin_reap(false).is_none());
-    assert_eq!(trim.active_reaps(), 0);
-    let g1 = trim.begin_reap(true).expect("reap guard 1");
-    let g2 = trim.begin_reap(true).expect("reap guard 2");
-    assert_eq!(trim.active_reaps(), 2);
-    drop(g1);
-    assert_eq!(trim.active_reaps(), 1);
-    drop(g2);
+    let (g1, g2) = (trim.begin_reap(true).expect("g1"), trim.begin_reap(true).expect("g2"));
+    assert_eq!(trim.active_reaps(), 2); drop(g1);
+    assert_eq!(trim.active_reaps(), 1); drop(g2);
     assert_eq!(trim.active_reaps(), 0);
 
     let sync = VulkanSync::new_fence_ring();
@@ -230,16 +214,31 @@ fn scratch_try_clear_reap_guard_commit_cancel_and_poison_recovery() {
     assert!(sync.trim.pending.is_armed());
     sync.commit_submit(SubmitSignal::Timeline { semaphore: vk::Semaphore::null(), value: 4 }, Vec::new());
     assert!(!sync.trim.pending.is_armed());
-    sync.trim.pending.arm(TRIM_PENDING_SOFT, 4);
-    sync.trim.unregister();
+    assert!(sync.rearm_if_unchanged(TRIM_PENDING_REST, 4));
+    assert!(sync.rearm_if_unchanged(TRIM_PENDING_SOFT, 4));
+    assert_eq!(sync.trim.pending.take(4, 4, 4), TRIM_PENDING_REST);
+    assert!(!sync.rearm_if_unchanged(TRIM_PENDING_REST, 3));
     assert!(!sync.trim.pending.is_armed());
 
+    // Racing `rearm_if_unchanged(REST, base)` against `commit_submit(base + 1)` never leaves a stale trim armed.
+    let barrier = Barrier::new(2);
+    let mut leaked = false;
+    std::thread::scope(|scope| {
+        scope.spawn(|| { for i in 0..256u64 { barrier.wait(); sync.rearm_if_unchanged(TRIM_PENDING_REST, 10 + 2 * i); barrier.wait(); } });
+        for i in 0..256u64 {
+            let base = 10 + 2 * i;
+            sync.trim.pending.clear();
+            sync.commit_submit(SubmitSignal::Timeline { semaphore: vk::Semaphore::null(), value: base }, Vec::new());
+            barrier.wait();
+            sync.commit_submit(SubmitSignal::Timeline { semaphore: vk::Semaphore::null(), value: base + 1 }, Vec::new());
+            barrier.wait();
+            leaked |= sync.trim.pending.is_armed();
+        }
+    });
+    assert!(!leaked);
+    sync.trim.pending.arm(TRIM_PENDING_SOFT, 1024); sync.trim.unregister(); assert!(!sync.trim.pending.is_armed());
+
     let mutex = Mutex::new(7u32);
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        let _guard = lock_unpoison(&mutex);
-        panic!("poison mutex");
-    }))
-    .is_err();
-    assert!(panicked);
+    assert!(catch_unwind(AssertUnwindSafe(|| { let _guard = lock_unpoison(&mutex); panic!("poison"); })).is_err());
     assert_eq!(*try_lock_unpoison(&mutex).expect("recover poisoned"), 7);
 }
