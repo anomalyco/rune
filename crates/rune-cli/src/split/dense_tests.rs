@@ -18,8 +18,8 @@ use crate::split::names::{
 use crate::split::patch::{write_custom_section, write_str, write_uleb128_u32};
 use crate::split::plan::{ModulePlan, PlannedExportWrapper, PlannedFuncImport};
 use crate::split::reloc::{
-    BodyReloc, LinkingMetadata, LinkingSymbol, ParsedElement, ParsedElementKind, ParsedExport,
-    ParsedFuncBody, ParsedModule, parse_wasm_module,
+    BodyReloc, LinkingMetadata, LinkingSymbol, ParsedElemItem, ParsedElement, ParsedElementKind,
+    ParsedExport, ParsedFuncBody, ParsedModule, parse_wasm_module,
 };
 
 fn empty_body() -> ParsedFuncBody {
@@ -153,6 +153,12 @@ fn dense_map_get_insert_len_and_ascending_iter() {
     assert!(!map.contains_key(11));
     assert_eq!(map.iter().collect::<Vec<_>>(), vec![(0, 7), (2, 99), (10, 0)]);
     assert_eq!(map.clone(), map);
+    assert_eq!(map.remove(5), None);
+    assert_eq!(map.remove(2), Some(99));
+    assert_eq!(map.remove(2), None);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get(2), None);
+    assert_eq!(map.iter().collect::<Vec<_>>(), vec![(0, 7), (10, 0)]);
 }
 
 #[test]
@@ -219,7 +225,7 @@ fn build_split_plan_rejects_out_of_range_indices_without_allocating() {
     let mut bad_elem = minimal_split_module();
     bad_elem.elements.push(ParsedElement {
         kind: ParsedElementKind::Active { table_index: 0, offset_const: Some(1) },
-        funcs: vec![HUGE],
+        funcs: vec![ParsedElemItem::Func(HUGE)],
     });
     assert!(build_split_plan(&bad_elem).is_err());
 

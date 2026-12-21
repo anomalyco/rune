@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use wasmparser::{BinaryReader, ExternalKind, GlobalType, MemoryType, Operator, OperatorsReader, RelocationType, TableType};
+use wasmparser::{ExternalKind, GlobalType, MemoryType, RelocationType, TableType};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -12,15 +12,14 @@ use crate::split::abi::{
 };
 use crate::split::bridge::{
     GENERIC_WRAPPER_PREFIX, HOST_BRIDGE_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX,
-    MAIN_GLOBAL_BRIDGE_PREFIX, ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX,
-    count_generic_wrapper_ranks, next_bridge_name, rank_by_symbol, rank_host_imports,
+    MAIN_GLOBAL_BRIDGE_PREFIX, ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX, SPLIT_GUARD_PREFIX,
+    collect_kept_main_globals, count_generic_wrapper_ranks, global_reloc_target, next_bridge_name,
+    rank_by_symbol, rank_host_imports,
 };
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::{Owner, OwnerSlot, SlotMap, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
-use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
-
-const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
+use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable, is_weak_undef};
 
 /// Planned forwarding wrapper thunk emitted in `main` for a host import or `wasm-bindgen` generic
 /// import shim so `wasm-bindgen`'s call-site rewrites run on a defined local function body.
@@ -127,8 +126,8 @@ pub(super) fn plan_cross_module_exports(
     split_func_set: &DenseBitSet,
     wbg: &WbindgenDescriptors,
     func_slots: &[OwnerSlot],
-    shared_funcs: &[u32],
-    chunk_funcs: &[u32],
+    shared_items: (&[u32], &[u32]),
+    chunk_items: (&[usize], &[u32], &[usize], &[u32]),
 ) -> Result<ExportMaps, CliError> {
     let total_funcs = module.total_funcs() as usize;
     let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
@@ -140,39 +139,67 @@ pub(super) fn plan_cross_module_exports(
         ModuleStampCursor::new(),
     );
 
-    for &f in shared_funcs.iter().chain(chunk_funcs) {
-        if let Some(off) = module.defined_func_offset(f) {
-            let body = &module.bodies[off];
-            let caller_slot = func_slot(module.num_imported_funcs, func_slots, f);
-            let stamp = stamp_cursor.stamp_for(caller_slot);
-            for &callee in module.edges.direct_funcs(&body.direct_funcs) {
-                if callee < module.num_imported_funcs {
-                    if wbg.marker_imports.contains(callee) {
-                        let caller = module.func_names.get(f).unwrap_or("<unnamed>");
-                        let marker = module.imported_func(callee).map(|(i, _)| i.name.as_str()).unwrap_or("<unknown>");
-                        return Err(error_fmt(format_args!(
-                            "split-chunk function `{caller}` (index {f}) references compile-time `__wbindgen_placeholder__::{marker}` marker import (index {callee}), which cannot be referenced across split-module boundaries"
-                        )));
-                    }
-                    main_needed_hosts.insert(callee);
+    let mut record_callee = |caller_desc: Option<u32>, caller_slot: OwnerSlot, stamp: u32, callee: u32| -> Result<(), CliError> {
+        if callee < module.num_imported_funcs {
+            if wbg.marker_imports.contains(callee) {
+                let marker = module.imported_func(callee).map(|(i, _)| i.name.as_str()).unwrap_or("<unknown>");
+                let src = match caller_desc {
+                    Some(f) => format!("function `{}` (index {f})", module.func_names.get(f).unwrap_or("<unnamed>")),
+                    None => "data segment".into(),
+                };
+                return Err(error_fmt(format_args!(
+                    "split-chunk {src} references compile-time `__wbindgen_placeholder__::{marker}` marker import (index {callee}), which cannot be referenced across split-module boundaries"
+                )));
+            }
+            main_needed_hosts.insert(callee);
+            func_importers.record(callee, stamp);
+        } else if !wbg.pure_describe_funcs.contains(callee) {
+            match func_slot(module.num_imported_funcs, func_slots, callee) {
+                OwnerSlot::Main => { main_needed_funcs.insert(callee); func_importers.record(callee, stamp); }
+                OwnerSlot::Shared if caller_slot != OwnerSlot::Shared => {
+                    shared_needed_funcs.insert(callee);
                     func_importers.record(callee, stamp);
-                } else if !wbg.pure_describe_funcs.contains(callee) {
-                    match func_slot(module.num_imported_funcs, func_slots, callee) {
-                        OwnerSlot::Main => {
-                            main_needed_funcs.insert(callee);
-                            func_importers.record(callee, stamp);
-                        }
-                        OwnerSlot::Shared if caller_slot != OwnerSlot::Shared => {
-                            shared_needed_funcs.insert(callee);
-                            func_importers.record(callee, stamp);
-                        }
-                        _ => {}
-                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    let (func_off, chunk_funcs, data_off, chunk_data) = chunk_items;
+    let num_chunks = func_off.len().saturating_sub(1);
+    let modules = std::iter::once((OwnerSlot::Shared, shared_items.0, shared_items.1)).chain(
+        (0..num_chunks).map(|c| {
+            (OwnerSlot::Chunk(c as u32), &chunk_funcs[func_off[c]..func_off[c + 1]], &chunk_data[data_off[c]..data_off[c + 1]])
+        }),
+    );
+    for (owner_slot, funcs, segs) in modules {
+        if funcs.is_empty() && segs.is_empty() { continue; }
+        let stamp = stamp_cursor.stamp_for(owner_slot);
+        for &f in funcs {
+            if let Some(off) = module.defined_func_offset(f) {
+                let body = &module.bodies[off];
+                for &callee in module.edges.direct_funcs(&body.direct_funcs) {
+                    record_callee(Some(f), owner_slot, stamp, callee)?;
+                }
+                let used_globals = module.edges.used_globals(&body.used_globals);
+                insert_checked_globals(module, used_globals, &mut main_needed_globals)?;
+                global_importers.record_all(used_globals, stamp);
+            }
+        }
+        for &d in segs {
+            for reloc in &module.data_segments[d as usize].relocs {
+                if reloc.entry.ty == RelocationType::FunctionIndexI32
+                    && let Some(LinkingSymbol::Func { flags, index, .. }) =
+                        module.linking.symbols.get(reloc.entry.index as usize)
+                    && !is_weak_undef(*flags)
+                {
+                    record_callee(None, owner_slot, stamp, *index)?;
+                } else if let Some(g) = global_reloc_target(module, reloc.entry.ty, reloc.entry.index) {
+                    insert_checked_globals(module, &[g], &mut main_needed_globals)?;
+                    global_importers.record(g, stamp);
                 }
             }
-            let used_globals = module.edges.used_globals(&body.used_globals);
-            insert_checked_globals(module, used_globals, &mut main_needed_globals)?;
-            global_importers.record_all(used_globals, stamp);
         }
     }
 
@@ -300,6 +327,28 @@ pub(super) fn build_main_plan(
             for &callee in module.edges.direct_funcs(&module.bodies[off].direct_funcs) {
                 if callee < module.num_imported_funcs { host_funcs.insert(callee); }
                 else if dispatch_slots.contains_key(callee) { trampolines.insert(callee); }
+            }
+        }
+    }
+    for &d in main_data {
+        for reloc in &module.data_segments[d as usize].relocs {
+            if let Some(LinkingSymbol::Func { flags, index, .. }) =
+                module.linking.symbols.get(reloc.entry.index as usize)
+                && !is_weak_undef(*flags)
+            {
+                match reloc.entry.ty {
+                    RelocationType::FunctionIndexI32 if *index < module.num_imported_funcs => {
+                        host_funcs.insert(*index);
+                    }
+                    RelocationType::FunctionIndexI32
+                    | RelocationType::FunctionOffsetI32
+                    | RelocationType::FunctionOffsetI64
+                        if dispatch_slots.contains_key(*index) =>
+                    {
+                        trampolines.insert(*index);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -504,8 +553,9 @@ pub(super) fn build_chunk_plan(
                             {
                                 refs_shared_symbol = true;
                             }
-                            Some(LinkingSymbol::Func { index, .. })
-                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
+                            Some(LinkingSymbol::Func { flags, index, .. })
+                                if !is_weak_undef(*flags)
+                                    && func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
                             {
                                 refs_shared_symbol = true;
                             }
@@ -516,22 +566,40 @@ pub(super) fn build_chunk_plan(
             }
         }
     }
-    if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
-        for &d in owned_data {
-            for reloc in &module.data_segments[d as usize].relocs {
-                match module.linking.symbols.get(reloc.entry.index as usize) {
-                    Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                        if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
-                    {
-                        refs_shared_symbol = true;
-                    }
-                    Some(LinkingSymbol::Func { index, .. })
-                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
-                    {
-                        refs_shared_symbol = true;
-                    }
-                    _ => {}
+    for &d in owned_data {
+        for reloc in &module.data_segments[d as usize].relocs {
+            if let Some(g) = global_reloc_target(module, reloc.entry.ty, reloc.entry.index) {
+                insert_checked_globals(module, &[g], &mut needed_globals)?;
+                continue;
+            }
+            match module.linking.symbols.get(reloc.entry.index as usize) {
+                Some(LinkingSymbol::Data { symbol: Some(def), .. })
+                    if owner_slot != OwnerSlot::Shared
+                        && ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
+                {
+                    refs_shared_symbol = true;
                 }
+                Some(LinkingSymbol::Func { flags, index, .. }) if !is_weak_undef(*flags) => {
+                    let callee = *index;
+                    let slot = func_slot(imported, ctx.func_slots, callee);
+                    if owner_slot != OwnerSlot::Shared && slot == OwnerSlot::Shared {
+                        refs_shared_symbol = true;
+                    }
+                    if reloc.entry.ty == RelocationType::FunctionIndexI32 && !ctx.wbg.pure_describe_funcs.contains(callee) {
+                        if callee < imported || slot == OwnerSlot::Main { main_funcs.insert(callee); }
+                        else if slot == OwnerSlot::Shared && owner_slot != OwnerSlot::Shared { shared_funcs.insert(callee); }
+                        else if slot != owner_slot && ctx.dispatch_slots.contains_key(callee) {
+                            trampolines.insert(callee);
+                            needs_table = true;
+                        }
+                    } else if matches!(reloc.entry.ty, RelocationType::FunctionOffsetI32 | RelocationType::FunctionOffsetI64)
+                        && slot != owner_slot && ctx.dispatch_slots.contains_key(callee)
+                    {
+                        trampolines.insert(callee);
+                        needs_table = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -697,79 +765,4 @@ fn collect_chunk_manifest_imports(
     }
     out.extend(external);
     out
-}
-
-fn collect_kept_main_globals(
-    module: &ParsedModule, main_funcs: &[u32], main_data: &[u32],
-    exports: &[PlannedExport], table_init_expr: Option<&[u8]>,
-) -> Result<Vec<u32>, CliError> {
-    let (base, total_def) = (module.num_imported_globals, module.defined_globals.len() as u32);
-    let total = base as usize + module.defined_globals.len();
-    let mut guards = DenseBitSet::new();
-    for exp in &module.exports {
-        if exp.kind == ExternalKind::Global && exp.name.starts_with(SPLIT_GUARD_PREFIX) && exp.index >= base && (exp.index as usize) < total {
-            guards.insert(exp.index);
-        }
-    }
-    if guards.is_empty() { return Ok((0..total_def).map(|i| base + i).collect()); }
-    let (mut kept, mut work, mut min_prunable) = (DenseBitSet::with_capacity_bits(total), Vec::new(), base);
-    let push = |g: u32, kept: &mut DenseBitSet, work: &mut Vec<u32>| {
-        if g >= base && (g as usize) < total && kept.insert(g) { work.push(g); }
-    };
-    for i in 0..total_def {
-        if !guards.contains(base + i) { push(base + i, &mut kept, &mut work); }
-    }
-    for exp in exports {
-        if let PlannedExportTarget::Global(g) = exp.target { push(g, &mut kept, &mut work); }
-    }
-    for &f in main_funcs {
-        let Some(off) = module.defined_func_offset(f) else { continue };
-        let body = &module.bodies[off];
-        for &g in module.edges.used_globals(&body.used_globals) { push(g, &mut kept, &mut work); }
-        for r in &body.relocs {
-            if let Some(g) = global_reloc_target(module, r.entry.ty, r.entry.index) { push(g, &mut kept, &mut work); }
-        }
-    }
-    // Dynamic active data offsets and table init exprs are copied verbatim without global remapping,
-    // so pin every defined global at or below any defined global they read to avoid shifting indices.
-    let mut raw_exprs: Vec<(&[u8], bool)> = table_init_expr.into_iter().map(|e| (e, true)).collect();
-    for &d in main_data {
-        let seg = &module.data_segments[d as usize];
-        for r in &seg.relocs {
-            if let Some(g) = global_reloc_target(module, r.entry.ty, r.entry.index) { push(g, &mut kept, &mut work); }
-        }
-        if let ParsedDataKind::Active { offset_expr, offset_const, .. } = &seg.kind {
-            raw_exprs.push((offset_expr.as_slice(), offset_const.is_none()));
-        }
-    }
-    for (expr, unremapped) in raw_exprs {
-        visit_const_expr_globals(expr, 0, |g| {
-            push(g, &mut kept, &mut work);
-            if unremapped && g >= base && (g as usize) < total { min_prunable = min_prunable.max(g.saturating_add(1)); }
-        })?;
-    }
-    for g in base..min_prunable.min(base.saturating_add(total_def)) { push(g, &mut kept, &mut work); }
-    while let Some(g) = work.pop() {
-        let range = &module.defined_globals[(g - base) as usize].init_expr_range;
-        visit_const_expr_globals(&module.raw[range.clone()], range.start, |r| push(r, &mut kept, &mut work))?;
-    }
-    Ok((0..total_def).map(|i| base + i).filter(|&g| kept.contains(g)).collect())
-}
-
-fn global_reloc_target(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -> Option<u32> {
-    if !matches!(ty, RelocationType::GlobalIndexLeb | RelocationType::GlobalIndexI32) { return None; }
-    match module.linking.symbols.get(sym_idx as usize) {
-        Some(LinkingSymbol::Global { index, .. }) => Some(*index),
-        _ => None,
-    }
-}
-
-fn visit_const_expr_globals(bytes: &[u8], offset: usize, mut visit: impl FnMut(u32)) -> Result<(), CliError> {
-    for op in OperatorsReader::new(BinaryReader::new(bytes, offset)) {
-        match op.map_err(|e| error_fmt(format_args!("invalid const expr: {e}")))? {
-            Operator::GlobalGet { global_index } | Operator::GlobalSet { global_index } => visit(global_index),
-            _ => {}
-        }
-    }
-    Ok(())
 }

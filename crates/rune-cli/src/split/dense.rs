@@ -304,6 +304,16 @@ impl DenseMap {
         }
     }
 
+    /// Removes `key` from the map, returning its previous value if present.
+    pub fn remove(&mut self, key: u32) -> Option<u32> {
+        let slot = self.entries.get_mut(key as usize)?;
+        if *slot == EMPTY_VALUE {
+            return None;
+        }
+        self.count -= 1;
+        Some(std::mem::replace(slot, EMPTY_VALUE))
+    }
+
     /// Returns the number of populated entries.
     pub fn len(&self) -> usize {
         self.count

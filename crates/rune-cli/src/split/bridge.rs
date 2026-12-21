@@ -17,10 +17,17 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
+use wasmparser::{BinaryReader, ExternalKind, Operator, OperatorsReader, RelocationType};
+
+use crate::CliError;
+use crate::args::error_fmt;
 use crate::split::dense::DenseBitSet;
 use crate::split::graph::OwnerSlot;
 use crate::split::names::DenseNames;
-use crate::split::reloc::ParsedModule;
+use crate::split::plan::{PlannedExport, PlannedExportTarget};
+use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule};
+
+pub(super) const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
 
 pub(super) const HOST_BRIDGE_PREFIX: &str = "_h";
 pub(super) const GENERIC_WRAPPER_PREFIX: &str = "_w";
@@ -240,4 +247,79 @@ pub(super) fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> Str
         }
     }
     unreachable!()
+}
+
+pub(super) fn collect_kept_main_globals(
+    module: &ParsedModule, main_funcs: &[u32], main_data: &[u32],
+    exports: &[PlannedExport], table_init_expr: Option<&[u8]>,
+) -> Result<Vec<u32>, CliError> {
+    let (base, total_def) = (module.num_imported_globals, module.defined_globals.len() as u32);
+    let total = base as usize + module.defined_globals.len();
+    let mut guards = DenseBitSet::new();
+    for exp in &module.exports {
+        if exp.kind == ExternalKind::Global && exp.name.starts_with(SPLIT_GUARD_PREFIX) && exp.index >= base && (exp.index as usize) < total {
+            guards.insert(exp.index);
+        }
+    }
+    if guards.is_empty() { return Ok((0..total_def).map(|i| base + i).collect()); }
+    let (mut kept, mut work, mut min_prunable) = (DenseBitSet::with_capacity_bits(total), Vec::new(), base);
+    let push = |g: u32, kept: &mut DenseBitSet, work: &mut Vec<u32>| {
+        if g >= base && (g as usize) < total && kept.insert(g) { work.push(g); }
+    };
+    for i in 0..total_def {
+        if !guards.contains(base + i) { push(base + i, &mut kept, &mut work); }
+    }
+    for exp in exports {
+        if let PlannedExportTarget::Global(g) = exp.target { push(g, &mut kept, &mut work); }
+    }
+    for &f in main_funcs {
+        let Some(off) = module.defined_func_offset(f) else { continue };
+        let body = &module.bodies[off];
+        for &g in module.edges.used_globals(&body.used_globals) { push(g, &mut kept, &mut work); }
+        for r in &body.relocs {
+            if let Some(g) = global_reloc_target(module, r.entry.ty, r.entry.index) { push(g, &mut kept, &mut work); }
+        }
+    }
+    // Dynamic active data offsets and table init exprs are copied verbatim without global remapping,
+    // so pin every defined global at or below any defined global they read to avoid shifting indices.
+    let mut raw_exprs: Vec<(&[u8], bool)> = table_init_expr.into_iter().map(|e| (e, true)).collect();
+    for &d in main_data {
+        let seg = &module.data_segments[d as usize];
+        for r in &seg.relocs {
+            if let Some(g) = global_reloc_target(module, r.entry.ty, r.entry.index) { push(g, &mut kept, &mut work); }
+        }
+        if let ParsedDataKind::Active { offset_expr, offset_const, .. } = &seg.kind {
+            raw_exprs.push((offset_expr.as_slice(), offset_const.is_none()));
+        }
+    }
+    for (expr, unremapped) in raw_exprs {
+        visit_const_expr_globals(expr, 0, |g| {
+            push(g, &mut kept, &mut work);
+            if unremapped && g >= base && (g as usize) < total { min_prunable = min_prunable.max(g.saturating_add(1)); }
+        })?;
+    }
+    for g in base..min_prunable.min(base.saturating_add(total_def)) { push(g, &mut kept, &mut work); }
+    while let Some(g) = work.pop() {
+        let range = &module.defined_globals[(g - base) as usize].init_expr_range;
+        visit_const_expr_globals(&module.raw[range.clone()], range.start, |r| push(r, &mut kept, &mut work))?;
+    }
+    Ok((0..total_def).map(|i| base + i).filter(|&g| kept.contains(g)).collect())
+}
+
+pub(super) fn global_reloc_target(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -> Option<u32> {
+    if !matches!(ty, RelocationType::GlobalIndexLeb | RelocationType::GlobalIndexI32) { return None; }
+    match module.linking.symbols.get(sym_idx as usize) {
+        Some(LinkingSymbol::Global { index, .. }) => Some(*index),
+        _ => None,
+    }
+}
+
+fn visit_const_expr_globals(bytes: &[u8], offset: usize, mut visit: impl FnMut(u32)) -> Result<(), CliError> {
+    for op in OperatorsReader::new(BinaryReader::new(bytes, offset)) {
+        match op.map_err(|e| error_fmt(format_args!("invalid const expr: {e}")))? {
+            Operator::GlobalGet { global_index } | Operator::GlobalSet { global_index } => visit(global_index),
+            _ => {}
+        }
+    }
+    Ok(())
 }

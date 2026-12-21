@@ -49,11 +49,22 @@ pub struct ParsedExport {
     pub index: u32,
 }
 
+/// One item in a parsed element segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedElemItem {
+    /// Direct function reference (`ElementItems::Functions` or `ref.func` expression).
+    Func(u32),
+    /// Explicit `ref.null` expression.
+    Null,
+    /// Non-null expression without a statically resolved function index (e.g. `global.get`).
+    OtherExpr,
+}
+
 /// An element segment in the input module.
 #[derive(Debug, Clone)]
 pub struct ParsedElement {
     pub kind: ParsedElementKind,
-    pub funcs: Vec<u32>,
+    pub funcs: Vec<ParsedElemItem>,
 }
 
 /// Kind of element segment.
@@ -400,32 +411,15 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                     let kind = match elem.kind {
                         ElementKind::Passive => ParsedElementKind::Passive,
                         ElementKind::Declared => ParsedElementKind::Declared,
-                        ElementKind::Active { table_index, offset_expr } => {
-                            ParsedElementKind::Active {
-                                table_index: table_index.unwrap_or(0),
-                                offset_const: eval_const_i32(
-                                    bytes, offset_expr.get_binary_reader().range(),
-                                    num_imported_globals, &defined_globals,
-                                )?,
-                            }
-                        }
+                        ElementKind::Active { table_index, offset_expr } => ParsedElementKind::Active {
+                            table_index: table_index.unwrap_or(0),
+                            offset_const: eval_const_i32(
+                                bytes, offset_expr.get_binary_reader().range(),
+                                num_imported_globals, &defined_globals,
+                            )?,
+                        },
                     };
-                    let mut funcs = Vec::new();
-                    match elem.items {
-                        ElementItems::Functions(r) => {
-                            for f in r {
-                                funcs.push(f.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?);
-                            }
-                        }
-                        ElementItems::Expressions(_, r) => {
-                            for expr in r {
-                                let expr =
-                                    expr.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?;
-                                funcs.extend(scan_const_expr_funcs(&expr)?);
-                            }
-                        }
-                    }
-                    elements.push(ParsedElement { kind, funcs });
+                    elements.push(ParsedElement { kind, funcs: parse_elem_items(elem.items)? });
                 }
             }
             Payload::CodeSectionStart { range, .. } => {
@@ -522,7 +516,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         &mut bodies,
         &mut data_segments,
     )?;
-    let (mut func_names, mut global_names) = collect_symbol_names(
+    let (mut func_names, mut global_names) = crate::split::names::collect_symbol_names(
         &linking, &exports,
         num_imported_funcs as usize + defined_func_types.len(),
         num_imported_globals as usize + defined_globals.len(),
@@ -642,45 +636,50 @@ fn unmapped_reloc(section: &str, entry: &RelocationEntry, target: &str) -> CliEr
     error_fmt(format_args!("`{section}` {ty:?} at offset {off} falls outside any {target}"))
 }
 
-fn collect_symbol_names(
-    linking: &LinkingMetadata, exports: &[ParsedExport], func_limit: usize, global_limit: usize,
-) -> (DenseNames, DenseNames) {
-    let (mut func_names, mut global_names) =
-        (DenseNames::with_limit(func_limit), DenseNames::with_limit(global_limit));
-    for sym in &linking.symbols {
-        match sym {
-            LinkingSymbol::Func { index, name: Some(n), .. } => {
-                func_names.or_insert_with(*index, || n.clone());
-            }
-            LinkingSymbol::Global { index, name: Some(n), .. } => {
-                global_names.or_insert_with(*index, || n.clone());
-            }
-            _ => {}
-        }
-    }
-    for exp in exports {
-        match exp.kind {
-            ExternalKind::Func => func_names.or_insert_with(exp.index, || exp.name.clone()),
-            ExternalKind::Global => global_names.or_insert_with(exp.index, || exp.name.clone()),
-            _ => {}
-        }
-    }
-    (func_names, global_names)
-}
-
 fn scan_const_expr_funcs(expr: &ConstExpr<'_>) -> Result<Vec<u32>, CliError> {
     let mut funcs = Vec::new();
     for op in expr.get_operators_reader() {
-        if let Operator::RefFunc { function_index } =
-            op.map_err(|e| error_fmt(format_args!("invalid const expr: {e}")))?
-        {
+        if let Operator::RefFunc { function_index } = op.map_err(|e| error_fmt(format_args!("invalid const expr: {e}")))? {
             funcs.push(function_index);
         }
     }
     Ok(funcs)
 }
 
-fn eval_const_i32(
+pub(crate) fn is_weak_undef(flags: SymbolFlags) -> bool {
+    flags.contains(SymbolFlags::UNDEFINED) && flags.contains(SymbolFlags::BINDING_WEAK)
+}
+
+pub(crate) fn parse_elem_items(items: ElementItems<'_>) -> Result<Vec<ParsedElemItem>, CliError> {
+    let mut funcs = Vec::new();
+    match items {
+        ElementItems::Functions(r) => {
+            for f in r {
+                funcs.push(ParsedElemItem::Func(f.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?));
+            }
+        }
+        ElementItems::Expressions(_, r) => {
+            for expr in r {
+                let expr = expr.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?;
+                let mut item = None;
+                for op in expr.get_operators_reader() {
+                    match op.map_err(|e| error_fmt(format_args!("invalid const expr: {e}")))? {
+                        Operator::End => break,
+                        Operator::RefNull { .. } if item.is_none() => item = Some(ParsedElemItem::Null),
+                        Operator::RefFunc { function_index } if item.is_none() => {
+                            item = Some(ParsedElemItem::Func(function_index));
+                        }
+                        _ => item = Some(ParsedElemItem::OtherExpr),
+                    }
+                }
+                funcs.push(item.unwrap_or(ParsedElemItem::OtherExpr));
+            }
+        }
+    }
+    Ok(funcs)
+}
+
+pub(crate) fn eval_const_i32(
     bytes: &[u8], range: Range<usize>, num_imported_globals: u32, defined_globals: &[ParsedGlobal],
 ) -> Result<Option<u32>, CliError> {
     Ok(eval_const_i32_depth(bytes, range, num_imported_globals, defined_globals, 0)?

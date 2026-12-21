@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 
-use wasmparser::{Name, NameSectionReader};
+use wasmparser::{ExternalKind, Name, NameSectionReader};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -11,7 +11,7 @@ use crate::split::dense::DenseMap;
 use crate::split::graph::Owner;
 use crate::split::patch::{write_custom_section, write_uleb128_u32};
 use crate::split::plan::ModulePlan;
-use crate::split::reloc::ParsedModule;
+use crate::split::reloc::{LinkingMetadata, LinkingSymbol, ParsedExport, ParsedModule};
 
 /// Borrowed `(output_index, (prefix, suffix))` entry for zero-clone `name` subsection emission.
 type NameEntry<'a> = (u32, (&'a str, &'a str));
@@ -322,4 +322,30 @@ pub fn emit_name_section(
     write_name_map_subsection(0x01, &mut remapped_funcs, &mut payload);
     write_name_map_subsection(0x07, &mut remapped_globals, &mut payload);
     write_custom_section("name", &payload, out);
+}
+
+pub(crate) fn collect_symbol_names(
+    linking: &LinkingMetadata, exports: &[ParsedExport], func_limit: usize, global_limit: usize,
+) -> (DenseNames, DenseNames) {
+    let (mut func_names, mut global_names) =
+        (DenseNames::with_limit(func_limit), DenseNames::with_limit(global_limit));
+    for sym in &linking.symbols {
+        match sym {
+            LinkingSymbol::Func { index, name: Some(n), .. } => {
+                func_names.or_insert_with(*index, || n.clone());
+            }
+            LinkingSymbol::Global { index, name: Some(n), .. } => {
+                global_names.or_insert_with(*index, || n.clone());
+            }
+            _ => {}
+        }
+    }
+    for exp in exports {
+        match exp.kind {
+            ExternalKind::Func => func_names.or_insert_with(exp.index, || exp.name.clone()),
+            ExternalKind::Global => global_names.or_insert_with(exp.index, || exp.name.clone()),
+            _ => {}
+        }
+    }
+    (func_names, global_names)
 }

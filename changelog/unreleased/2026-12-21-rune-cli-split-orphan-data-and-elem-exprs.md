@@ -1,0 +1,1 @@
+- `rune-cli`: close `reloc.DATA` reachability transitively when promoting orphan active data segments into `main` in `rune split`, preserve `ref.null` slot holes in `ElementItems::Expressions` active `Table(0)` element segments, and cross-check post-opt bridge linkage, declared split-point exports, and active `Table(0)` slots during `--finalize-manifest`.

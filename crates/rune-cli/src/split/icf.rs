@@ -23,7 +23,7 @@ use crate::split::dense::{DenseBitSet, check_dense_index};
 use crate::split::graph::{
     WBINDGEN_DESCRIBE_GENERIC_IMPORT, WBINDGEN_DESCRIBE_IMPORT, WBINDGEN_PLACEHOLDER_MODULE,
 };
-use crate::split::reloc::{BodyReloc, LinkingSymbol, ParsedFuncBody, ParsedModule};
+use crate::split::reloc::{BodyReloc, LinkingSymbol, ParsedElemItem, ParsedFuncBody, ParsedModule};
 
 const MAX_ICF_PASSES: usize = 4;
 const SELF_FUNC_MARKER: u32 = u32::MAX;
@@ -121,9 +121,11 @@ fn collect_pinned(
     }
     // Pin every address-taken function in active, passive, and declarative element segments.
     for elem in &module.elements {
-        for &f in &elem.funcs {
-            check_dense_index(f, total, "element segment function")?;
-            pinned.insert(f);
+        for &item in &elem.funcs {
+            if let ParsedElemItem::Func(f) = item {
+                check_dense_index(f, total, "element segment function")?;
+                pinned.insert(f);
+            }
         }
     }
     for &f in &module.edges.ref_funcs {

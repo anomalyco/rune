@@ -20,6 +20,7 @@ pub mod names;
 pub mod patch;
 pub mod plan;
 pub mod reloc;
+mod verify;
 
 #[cfg(test)]
 mod bridge_tests;
@@ -35,6 +36,8 @@ mod reachability_tests;
 mod tests;
 #[cfg(test)]
 mod variant_tests;
+#[cfg(test)]
+mod verify_tests;
 #[cfg(test)]
 mod wbindgen_tests;
 

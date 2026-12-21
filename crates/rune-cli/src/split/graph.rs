@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use wasmparser::{ExternalKind, RefType, RelocationType, TableType, TypeRef};
+use wasmparser::{ExternalKind, RefType, RelocationType, SymbolFlags, TableType, TypeRef};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -15,7 +15,8 @@ use crate::split::plan::{
     build_main_plan, plan_cross_module_exports,
 };
 use crate::split::reloc::{
-    LinkingSymbol, ParsedDataKind, ParsedElementKind, ParsedFuncBody, ParsedModule,
+    LinkingSymbol, ParsedDataKind, ParsedElemItem, ParsedElementKind, ParsedFuncBody, ParsedModule,
+    is_weak_undef,
 };
 
 pub(crate) const WBINDGEN_PLACEHOLDER_MODULE: &str = "__wbindgen_placeholder__";
@@ -71,6 +72,7 @@ impl SlotMap {
     pub(super) fn new(limit: usize) -> Self { Self { dense: DenseMap::new(), overflow: BTreeMap::new(), limit: limit.min((isize::MAX as usize / std::mem::size_of::<u32>()).min(1 << 24)) } }
     pub(super) fn is_empty(&self) -> bool { self.dense.is_empty() && self.overflow.is_empty() }
     pub(super) fn insert(&mut self, k: u32, v: u32) { if (k as usize) < self.limit { self.dense.insert(k, v); } else { self.overflow.insert(k, v); } }
+    pub(super) fn remove(&mut self, k: u32) { if (k as usize) < self.limit { self.dense.remove(k); } else { self.overflow.remove(&k); } }
     pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ { self.dense.iter().chain(self.overflow.iter().map(|(&k, &v)| (k, v))) }
 }
 
@@ -99,7 +101,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let main_roots = collect_main_roots(module, &split_func_set, &wbg)?;
     // Follow explicit `TableIndex*` relocations (avoid sweeping all type-matching table slots).
     let empty_set = DenseBitSet::new();
-    let main_reach = traverse_reachable(module, &main_roots, &split_func_set, &empty_set)?;
+    let main_reach = traverse_reachable(module, &main_roots, &empty_set, &split_func_set, &empty_set)?;
 
     let mut chunk_reach = BTreeMap::new();
     for (logical, entries) in &logical_entries {
@@ -109,7 +111,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         }
         chunk_reach.insert(
             logical.clone(),
-            traverse_reachable(module, entries, &stop, &main_reach.funcs)?,
+            traverse_reachable(module, entries, &empty_set, &stop, &main_reach.funcs)?,
         );
     }
 
@@ -140,12 +142,9 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     for c in 0..chunk_list.len() { sort_data_canonical(module, &mut chunk_data[data_off[c]..data_off[c + 1]]); }
 
     let export_maps = plan_cross_module_exports(
-        module,
-        &split_func_set,
-        &wbg,
-        &func_slots,
-        &shared_funcs,
-        &chunk_funcs,
+        module, &split_func_set, &wbg, &func_slots,
+        (&shared_funcs, &shared_data),
+        (&func_off, &chunk_funcs, &data_off, &chunk_data),
     )?;
     let main = build_main_plan(
         module,
@@ -244,8 +243,9 @@ fn for_each_direct_call(module: &ParsedModule, body: &ParsedFuncBody, mut f: imp
             && reloc.body_offset > 0
             && matches!(module.raw[body.body_range.start + reloc.body_offset - 1], 0x10 | 0x12)
         {
-            if let Some(LinkingSymbol::Func { index, .. }) =
+            if let Some(LinkingSymbol::Func { flags, index, .. }) =
                 module.linking.symbols.get(reloc.entry.index as usize)
+                && !is_weak_undef(*flags)
             {
                 f(*index);
             }
@@ -346,8 +346,10 @@ fn classify_wbindgen_descriptors(
             runtime_roots.insert(f);
         }
     }
-    let runtime_reach =
-        traverse_reachable(module, &runtime_roots, &desc.generic_import_shims, &desc.marker_imports)?;
+    let empty_set = DenseBitSet::new();
+    let runtime_reach = traverse_reachable(
+        module, &runtime_roots, &empty_set, &desc.generic_import_shims, &desc.marker_imports,
+    )?;
 
     let is_excluded = |f: u32| {
         split_func_set.contains(f)
@@ -405,14 +407,13 @@ fn classify_wbindgen_descriptors(
 
     if !desc.generic_import_shims.is_empty() {
         let mut record_shim_table_ref = |ty: RelocationType, sym_idx: u32| {
-            if is_table_index_reloc(ty) {
-                if let Some(LinkingSymbol::Func { index, .. }) =
+            if is_table_index_reloc(ty)
+                && let Some(LinkingSymbol::Func { flags, index, .. }) =
                     module.linking.symbols.get(sym_idx as usize)
-                {
-                    if desc.generic_import_shims.contains(*index) {
-                        desc.runtime_table_referenced_shims.insert(*index);
-                    }
-                }
+                && !flags.contains(SymbolFlags::UNDEFINED)
+                && desc.generic_import_shims.contains(*index)
+            {
+                desc.runtime_table_referenced_shims.insert(*index);
             }
         };
         for (def_idx, body) in module.bodies.iter().enumerate() {
@@ -442,11 +443,21 @@ fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError
     let mut slots = SlotMap::new(elems.saturating_mul(2).saturating_add(module.split_points.len()).saturating_add(4096));
     for elem in &module.elements {
         if let ParsedElementKind::Active { table_index: 0, offset_const: Some(base) } = elem.kind {
-            for (i, &func_idx) in elem.funcs.iter().enumerate() {
-                check_dense_index(func_idx, total_funcs, "element segment function")?;
+            for (i, &item) in elem.funcs.iter().enumerate() {
                 let slot = u32::try_from(i).ok().and_then(|n| base.checked_add(n)).filter(|&s| s != u32::MAX)
                     .ok_or_else(|| error_fmt(format_args!("active element segment slot overflow at base {base} + {i}")))?;
-                slots.insert(slot, func_idx);
+                match item {
+                    ParsedElemItem::Func(func_idx) => {
+                        check_dense_index(func_idx, total_funcs, "element segment function")?;
+                        slots.insert(slot, func_idx);
+                    }
+                    ParsedElemItem::Null => slots.remove(slot),
+                    ParsedElemItem::OtherExpr => {
+                        return Err(error_fmt(format_args!(
+                            "unsupported non-null element expression in active Table(0) segment at slot {slot}"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -542,6 +553,7 @@ fn assign_ownership(
     }
 
     // Keep orphan active table-0 targets AND all data/functions reachable from them in `main`.
+    let empty_set = DenseBitSet::new();
     let orphan_table: DenseBitSet = existing_slots
         .iter()
         .map(|(_, f)| f)
@@ -551,29 +563,40 @@ fn assign_ownership(
         })
         .collect();
     if !orphan_table.is_empty() {
-        let extra = traverse_reachable(module, &orphan_table, split_func_set, &DenseBitSet::new())?;
-        for f in extra.funcs {
-            if let Some(off) = module.defined_func_offset(f)
-                && !wbg.pure_describe_funcs.contains(f)
-            {
-                func_slots[off] = OwnerSlot::Main;
-            }
-        }
-        for d in extra.data {
-            data_slots[d as usize] = OwnerSlot::Main;
-        }
+        let extra = traverse_reachable(module, &orphan_table, &empty_set, split_func_set, &empty_set)?;
+        promote_reachable_to_main(module, wbg, &extra, &mut func_slots, &mut data_slots);
     }
 
+    let mut orphan_active_data = DenseBitSet::new();
     for (d_usize, seg) in module.data_segments.iter().enumerate() {
         if data_slots[d_usize] != OwnerSlot::Unassigned {
             continue;
         }
         data_slots[d_usize] = match scan_chunk_owner(chunks, |r| r.data.contains(d_usize as u32)) {
-            OwnerSlot::Unassigned if matches!(seg.kind, ParsedDataKind::Active { .. }) => OwnerSlot::Main,
+            OwnerSlot::Unassigned if matches!(seg.kind, ParsedDataKind::Active { .. }) => {
+                orphan_active_data.insert(d_usize as u32);
+                OwnerSlot::Main
+            }
             slot => slot,
         };
     }
+    if !orphan_active_data.is_empty() {
+        let extra = traverse_reachable(module, &empty_set, &orphan_active_data, split_func_set, &empty_set)?;
+        promote_reachable_to_main(module, wbg, &extra, &mut func_slots, &mut data_slots);
+    }
     Ok((func_slots, data_slots))
+}
+
+fn promote_reachable_to_main(
+    module: &ParsedModule, wbg: &WbindgenDescriptors, extra: &Reachable,
+    func_slots: &mut [OwnerSlot], data_slots: &mut [OwnerSlot],
+) {
+    for f in extra.funcs.iter() {
+        if let Some(off) = module.defined_func_offset(f) && !wbg.pure_describe_funcs.contains(f) {
+            func_slots[off] = OwnerSlot::Main;
+        }
+    }
+    for d in extra.data.iter() { data_slots[d as usize] = OwnerSlot::Main; }
 }
 
 fn assign_dispatch_slots(
@@ -670,7 +693,8 @@ fn group_by_owner(num_chunks: usize, base_idx: u32, slots: &[OwnerSlot]) -> (Vec
 
 fn traverse_reachable(
     module: &ParsedModule,
-    roots: &DenseBitSet,
+    func_roots: &DenseBitSet,
+    data_roots: &DenseBitSet,
     stop: &DenseBitSet,
     exclude: &DenseBitSet,
 ) -> Result<Reachable, CliError> {
@@ -681,59 +705,36 @@ fn traverse_reachable(
     };
     let (mut f_q, mut d_q) = (VecDeque::new(), VecDeque::new());
 
-    for r in roots {
+    for r in func_roots {
         check_dense_index(r, total_funcs, "function")?;
-        if !stop.contains(r) && !exclude.contains(r) && reach.funcs.insert(r) {
-            f_q.push_back(r);
-        }
+        if !stop.contains(r) && !exclude.contains(r) && reach.funcs.insert(r) { f_q.push_back(r); }
+    }
+    for d in data_roots {
+        check_dense_index(d, module.data_segments.len(), "data segment")?;
+        if reach.data.insert(d) { d_q.push_back(d); }
     }
     while !f_q.is_empty() || !d_q.is_empty() {
         while let Some(f) = f_q.pop_front() {
-            let Some(off) = module.defined_func_offset(f) else {
-                continue;
-            };
+            let Some(off) = module.defined_func_offset(f) else { continue };
             let body = &module.bodies[off];
             for &callee in module.edges.direct_funcs(&body.direct_funcs) {
                 check_dense_index(callee, total_funcs, "function reference")?;
-                if !stop.contains(callee)
-                    && !exclude.contains(callee)
-                    && reach.funcs.insert(callee)
-                {
+                if !stop.contains(callee) && !exclude.contains(callee) && reach.funcs.insert(callee) {
                     f_q.push_back(callee);
                 }
             }
             for &d in module.edges.used_data(&body.used_data) {
                 check_dense_index(d, module.data_segments.len(), "data segment")?;
-                if reach.data.insert(d) {
-                    d_q.push_back(d);
-                }
+                if reach.data.insert(d) { d_q.push_back(d); }
             }
             for reloc in &body.relocs {
-                enqueue_reloc(
-                    module,
-                    reloc.entry.ty,
-                    reloc.entry.index,
-                    stop,
-                    exclude,
-                    &mut reach,
-                    &mut f_q,
-                    &mut d_q,
-                )?;
+                enqueue_reloc(module, reloc.entry.ty, reloc.entry.index, stop, exclude, &mut reach, &mut f_q, &mut d_q)?;
             }
         }
         while let Some(d) = d_q.pop_front() {
             if let Some(seg) = module.data_segments.get(d as usize) {
                 for reloc in &seg.relocs {
-                    enqueue_reloc(
-                        module,
-                        reloc.entry.ty,
-                        reloc.entry.index,
-                        stop,
-                        exclude,
-                        &mut reach,
-                        &mut f_q,
-                        &mut d_q,
-                    )?;
+                    enqueue_reloc(module, reloc.entry.ty, reloc.entry.index, stop, exclude, &mut reach, &mut f_q, &mut d_q)?;
                 }
             }
         }
@@ -761,16 +762,14 @@ fn enqueue_reloc(
         return Ok(());
     }
     match module.linking.symbols.get(index as usize) {
-        Some(LinkingSymbol::Func { index: fn_idx, .. }) => {
+        Some(LinkingSymbol::Func { flags, index: fn_idx, .. }) if !flags.contains(SymbolFlags::UNDEFINED) => {
             check_dense_index(*fn_idx, module.total_funcs() as usize, "relocation function symbol")?;
-            if !stop.contains(*fn_idx) && !exclude.contains(*fn_idx) && reach.funcs.insert(*fn_idx)
-            {
+            if !stop.contains(*fn_idx) && !exclude.contains(*fn_idx) && reach.funcs.insert(*fn_idx) {
                 f_q.push_back(*fn_idx);
             }
         }
         Some(LinkingSymbol::Data { symbol: Some(def), .. })
-            if (def.index as usize) < module.data_segments.len()
-                && reach.data.insert(def.index) =>
+            if (def.index as usize) < module.data_segments.len() && reach.data.insert(def.index) =>
         {
             d_q.push_back(def.index);
         }

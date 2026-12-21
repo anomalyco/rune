@@ -438,6 +438,18 @@ pub fn finalize_manifest_dir_with_tag(
     }
     rune_core::sort::small_sort_unstable_by(&mut chunks_loaded, |a, b| a.0.name < b.0.name);
 
+    // 2b. Cross-check post-opt bridge linkage, declared split-point exports, and Table(0) slots
+    // before writing `main.wasm` or renaming chunks on disk.
+    let verify_chunks: Vec<(&str, &[u8], &[String])> = chunks_loaded
+        .iter()
+        .map(|(meta, bytes, _, _)| (meta.name.as_str(), bytes.as_slice(), meta.split_points.as_slice()))
+        .collect();
+    crate::split::verify::verify_split_module_set(
+        &main_canon,
+        shared_loaded.as_ref().map(|(_, bytes, _, _)| bytes.as_slice()),
+        &verify_chunks,
+    )?;
+
     // 3. Compute unified post-opt 16-hex-char `build_id`.
     let mut hash_entries: Vec<(&str, &str)> = Vec::new();
     hash_entries.push((MAIN_MODULE_NAME, main_hash.as_str()));
