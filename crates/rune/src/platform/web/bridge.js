@@ -373,7 +373,22 @@ function isMacFieldControlChord(event, inField) {
     if (!key || key === 'Process' || key === 'Dead' || MOD_KEYS.includes(key)) return false;
     if (key === 'Backspace' || key === 'Delete' || FIELD_NAV_KEYS.includes(key)) return false;
     if (FUNCTION_KEY.test(key) || MEDIA_KEYS.includes(key) || BROWSER_NAV_KEYS.includes(key)) return false;
-    if (!event.altKey && MAC_CONTROL_BINDINGS.includes(key.toLowerCase())) return false;
+    // Match Rust `web_key` (`crates/rune-runtime-a11y/src/runtime/web/runtime.rs`): keep single
+    // non-control ASCII characters (preserving ASCII remaps like Dvorak/Colemak) and fall back to
+    // physical `KeyA`–`KeyZ` for single non-ASCII characters.
+    if (!event.altKey) {
+        const chars = Array.from(key);
+        if (chars.length === 1) {
+            const cp = chars[0].codePointAt(0);
+            if (cp > 0x1f && (cp < 0x7f || cp > 0x9f)) {
+                const code = typeof event.code === 'string' ? event.code : '';
+                const ch = cp <= 0x7f
+                    ? chars[0].toLowerCase()
+                    : /^Key[A-Z]$/.test(code) ? code[3].toLowerCase() : '';
+                if (MAC_CONTROL_BINDINGS.includes(ch)) return false;
+            }
+        }
+    }
     return true;
 }
 

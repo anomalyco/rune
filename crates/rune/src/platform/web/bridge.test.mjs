@@ -13138,7 +13138,7 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
         h = bridge.mount(canvas, msg => {
             const ev = JSON.parse(msg);
             events.push(ev);
-            if (ev.kind === 'key' && consumeCtrlW && ev.ctrl && ev.key.toLowerCase() === 'w') {
+            if (ev.kind === 'key' && consumeCtrlW && ev.ctrl && (ev.key.toLowerCase() === 'w' || ev.code === 'KeyW')) {
                 bridge.syncKey(h, true);
             }
         }, false, false, false, 'data-testid', automation);
@@ -13190,6 +13190,15 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
             );
         }
         assert.equal(dispatchKeydown(mac.h.textarea, { key: 'K', code: 'KeyK', ctrlKey: true }), true);
+        // Non-ASCII layouts fall back to physical KeyA-KeyZ (matching Rust `web_key`), while ASCII
+        // layouts preserve logical `event.key` (e.g. Dvorak/Colemak).
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ф', code: 'KeyA', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), false);
+        mac.setConsume(true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), true);
+        mac.setConsume(false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyA', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'a', code: 'KeyQ', ctrlKey: true }), true);
 
         // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
         for (const ev of [
