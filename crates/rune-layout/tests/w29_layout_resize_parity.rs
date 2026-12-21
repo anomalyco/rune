@@ -262,7 +262,8 @@ fn fast_row_single_shrink_guards_and_negative_free_space_parity() {
 
 #[test]
 fn blockquote_h_full_and_nested_list_perform_layout_parity() {
-    // Blockquote rule (`h_full()`) must fail closed and match generic flex bit-for-bit.
+    // Blockquote rule (`h_full()`) stays two-pass per child while keeping the outer col and
+    // sibling paragraph on single-pass `fast_col` with bit-exact generic-flex parity.
     for def_h in [None, Some(300.0f32)] {
         let run = |slow: bool| {
             let mut st = LayoutStore::new();
@@ -290,18 +291,29 @@ fn blockquote_h_full_and_nested_list_perform_layout_parity() {
             let root = add_node(&mut st, 1, 0, rs, None, &[para, qrow]);
             st.finish_flatten();
             let para_cs = Cell::new(0usize);
+            let qrow_cs = Cell::new(0usize);
             st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
-                if ctx == Some(100) && inp.run_mode == RunMode::ComputeSize {
-                    para_cs.set(para_cs.get() + 1);
+                if inp.run_mode == RunMode::ComputeSize {
+                    if ctx == Some(100) {
+                        para_cs.set(para_cs.get() + 1);
+                    } else if ctx == Some(6) {
+                        qrow_cs.set(qrow_cs.get() + 1);
+                    }
                 }
                 wrap_measure(inp, ctx, s)
             });
-            (st, vec![root, para, qrow, rule, drawn, qtxt], para_cs.get())
+            (st, vec![root, para, qrow, rule, drawn, qtxt], para_cs.get(), qrow_cs.get())
         };
-        let (fast, fs, f_cs) = run(false);
-        let (slow, ss, _) = run(true);
+        let (fast, fs, f_cs, q_cs) = run(false);
+        let (slow, ss, _, _) = run(true);
         assert_tree_parity(&fast, &slow, &fs, &ss, &format!("blockquote def_h={def_h:?}"));
-        assert!(f_cs >= 1, "blockquote h_full() must keep outer col on generic flex");
+        assert_eq!(f_cs, 0, "def_h={def_h:?}: sibling para must stay single-pass in fast_col");
+        assert!(q_cs >= 1, "def_h={def_h:?}: blockquote row child must stay two-pass");
+        assert_eq!(
+            fast.box_layout(fs[3]).h.to_bits(),
+            fast.box_layout(fs[4]).h.to_bits(),
+            "def_h={def_h:?}: blockquote rule.h must match drawn.h",
+        );
     }
 
     // Nested Markdown-style list under definite parent height enters single-pass fast_col and

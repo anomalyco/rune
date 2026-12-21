@@ -192,11 +192,10 @@ fn auto_height_nested_columns_rows_and_percent_grandchild_parity() {
         fast.compute_layout(fr, Size::MAX_CONTENT, |inp, ctx, st| wrap_text_measure(inp, ctx, st, &mut fc, chars, base));
         slow.compute_layout(sr, Size::MAX_CONTENT, |inp, ctx, st| wrap_text_measure(inp, ctx, st, &mut sc, chars, base));
         assert_tree_parity(&fast, &slow, &fslots, &sslots, &format!("nested row_pct={row_pct}"));
-        if !row_pct {
-            assert_eq!((fc[0], fc[1], fc[3]), (1, 1, 1), "nested auto-col leaves must measure once");
-        } else {
-            assert!(fc[3] >= 2, "row with percent-height grandchild must fail closed");
-        }
+        // W32-1 isolates the percent-height row onto per-child 2-pass while keeping the enclosing
+        // column (and its sibling `inner_col` / `top_leaf`) on single-pass `fast_col` with 0-ULP
+        // parity checked by `assert_tree_parity` above.
+        assert_eq!((fc[0], fc[1], fc[3]), (1, 1, 1), "outer column sibling leaves must measure once (row_pct={row_pct})");
     }
 }
 

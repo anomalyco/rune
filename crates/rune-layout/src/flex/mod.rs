@@ -1,12 +1,14 @@
 //! Iterative, concrete, scratch-backed CSS Flexbox solver.
 
 mod align;
+mod auto_height;
 mod basis;
 pub(crate) mod cull;
 mod cull_cache;
 mod fast_col;
 mod fast_row;
 mod flexible;
+mod row_cross;
 mod setup;
 
 pub(crate) use cull::step_culled_column;
@@ -74,7 +76,14 @@ fn resolve_flex_box_metrics(
             eff_size,
         );
     }
-    let (eff_size, aspect_ratio) = resolve_container_size_and_ratio(st, ctx);
+    let (eff_size, aspect_ratio) = if ctx.sizing_mode == SizingMode::InherentSize {
+        resolve_container_size_and_ratio(st, ctx)
+    } else {
+        (
+            Size::new(Dimension::AUTO, Dimension::AUTO),
+            st.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
+        )
+    };
     let border = st.border().resolve_or_zero(parent_size.width);
     let pb_sum = padding.sum_axes() + border.sum_axes();
     let box_sizing = st.box_sizing();
@@ -335,21 +344,13 @@ pub(crate) fn enter_flex(
     if !is_cull_target {
         match solver.store.styles[idx].flex_direction() {
             FlexDirection::Row => {
-                if let Some((st, oc)) = fast_row::try_enter_fast_row(solver, node, eff_inputs, &metrics) {
-                    return match (st, oc) {
-                        (None, done @ StepOutcome::Done(_)) => (None, done),
-                        (Some(rs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_row(rs)), push),
-                        _ => unreachable!(),
-                    };
+                if let Some(res) = fast_row::try_enter_fast_row(solver, frames, node, eff_inputs, &metrics) {
+                    return res;
                 }
             }
             FlexDirection::Column => {
-                if let Some((st, oc)) = fast_col::try_enter_fast_col(solver, node, eff_inputs, &metrics, whole_col) {
-                    return match (st, oc) {
-                        (None, done @ StepOutcome::Done(_)) => (None, done),
-                        (Some(cs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_col(cs)), push),
-                        _ => unreachable!(),
-                    };
+                if let Some(res) = fast_col::try_enter_fast_col(solver, frames, node, eff_inputs, &metrics, whole_col) {
+                    return res;
                 }
             }
             _ => {}
