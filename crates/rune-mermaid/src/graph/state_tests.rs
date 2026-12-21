@@ -226,3 +226,66 @@ fn state_descriptions_respect_member_cap_and_entity_semicolons() {
         }
     );
 }
+
+#[test]
+fn lr_composite_state_contains_self_loops_below_title_band() {
+    let s = state(
+        "stateDiagram-v2\n  direction LR\n  state \"Working\" as W {\n    \
+         Idle --> Busy\n    Busy --> Done\n    \
+         Idle --> Idle : wait\n    Busy --> Busy : poll\n    \
+         Busy --> Busy : retry\n    Done --> Done : hold\n  }",
+    );
+    let paint = DiagramStyle { max_width: 4000.0, ..DiagramStyle::neutral(true) };
+    let scene = draw(&s, &paint, None).expect("draws");
+    assert!(!scene.turned);
+    let p_rect = |p: &crate::canvas::model::Piece| [p.at[0], p.at[1], p.at[0] + p.size[0], p.at[1] + p.size[1]];
+    let frame = p_rect(
+        scene
+            .pieces
+            .iter()
+            .find(|p| p.kind == Some(crate::canvas::model::Kind::Frame))
+            .expect("composite frame"),
+    );
+    let title = scene.labels.iter().find(|l| l.text == "Working").expect("composite title");
+    let title_bottom = title.at[1] + title.size[1];
+
+    let mut loop_pieces = 0usize;
+    for p in &scene.pieces {
+        let Some(rest) = p.key.strip_prefix("e:") else { continue };
+        let Some((a, b)) = rest.split_once('>') else { continue };
+        let is_self = b == a || b.strip_prefix(a).is_some_and(|s| s.starts_with('~'));
+        if !is_self {
+            continue;
+        }
+        loop_pieces += 1;
+        assert!(p.far.is_none(), "self-loop {} must not set far", p.key);
+        let fills: Vec<usize> = p
+            .shape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                rune::shape::Op::Fill { points, .. } => Some(points.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [3], "self-loop {} must not emit a label-chip fill: {fills:?}", p.key);
+        let r = p_rect(p);
+        assert!(
+            r[0] > frame[0] + 1.0 && r[2] < frame[2] - 1.0 && r[1] > frame[1] + 1.0 && r[3] < frame[3] - 1.0,
+            "self-loop {} {r:?} escapes composite frame {frame:?}",
+            p.key
+        );
+        assert!(r[1] > title_bottom, "self-loop {} {r:?} enters title band (bottom {title_bottom})", p.key);
+    }
+    assert_eq!(loop_pieces, 4);
+
+    for text in ["wait", "poll", "retry", "hold"] {
+        let l = scene.labels.iter().find(|l| l.text == text).unwrap_or_else(|| panic!("missing {text}"));
+        let r = [l.at[0], l.at[1], l.at[0] + l.size[0], l.at[1] + l.size[1]];
+        assert!(
+            r[0] > frame[0] + 1.0 && r[2] < frame[2] - 1.0 && r[1] > frame[1] + 1.0 && r[3] < frame[3] - 1.0,
+            "self-loop label {text:?} {r:?} escapes composite frame {frame:?}"
+        );
+        assert!(r[1] > title_bottom, "self-loop label {text:?} {r:?} enters title band (bottom {title_bottom})");
+    }
+}

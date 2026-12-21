@@ -29,6 +29,7 @@ pub(super) fn positions(
     graph: LGraph<'_>,
     layers: &FlatLayers,
     node_chains: &[&[usize]],
+    pad: &[[f32; 4]],
     floor: impl Fn(usize) -> Option<f32>,
     solver: &mut Solver,
 ) -> (Vec<f32>, FlatSeps) {
@@ -50,7 +51,9 @@ pub(super) fn positions(
                 let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
                 let closing = (ca.len() - common) as f32 * sp.cluster;
                 let opening: f32 = cb[common..].iter().map(|&c| sp.cluster + g.clusters[c].lead[0]).sum();
-                data.push((a.size[0] + b.size[0]) / 2.0 + gap + closing + opening);
+                let pad_a = pad.get(w[0]).map_or(0.0, |p| p[2]);
+                let pad_b = pad.get(w[1]).map_or(0.0, |p| p[0]);
+                data.push((a.size[0] + b.size[0]) / 2.0 + pad_a + pad_b + gap + closing + opening);
             }
             offs.push(data.len());
         }

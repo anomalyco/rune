@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use super::draw::{ClusterChains, NodeShape, boundary, outline, outline_with_radius};
 use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
-use super::layered::Placed;
+use super::layered::{LoopSide, Placed};
 use curve::{along, anchor_slopes, curve_with_slopes, samples_ok, seg_dist};
 use crate::canvas::contains_polygon as inside;
 
@@ -399,23 +399,30 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Right-most `x` on node `v`'s screen-space outline at screen coordinate `y`,
-    /// falling back to its bounding-box right edge if no segment crosses `y`.
-    pub(crate) fn right_outline_x(&self, v: usize, y: f32) -> f32 {
+    /// Outermost coordinate on node `v`'s screen-space outline on `side` at screen coordinate
+    /// `cross` (`y` for `Left`/`Right`, `x` for `Top`/`Bottom`), falling back to its bounding-box
+    /// edge if no segment crosses.
+    pub(crate) fn outline_at(&self, v: usize, side: LoopSide, cross: f32) -> f32 {
+        let (out_ax, cross_ax, sign) = match side {
+            LoopSide::Right => (0, 1, 1.0),
+            LoopSide::Left => (0, 1, -1.0),
+            LoopSide::Bottom => (1, 0, 1.0),
+            LoopSide::Top => (1, 0, -1.0),
+        };
         let poly = self.outline(v);
         let mut best: Option<f32> = None;
         for i in 0..poly.len() {
             let a = self.screen(poly[i]);
             let b = self.screen(poly[(i + 1) % poly.len()]);
-            if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-4 {
+            if (a[cross_ax] - cross) * (b[cross_ax] - cross) > 0.0 || (a[cross_ax] - b[cross_ax]).abs() < 1e-4 {
                 continue;
             }
-            let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
-            if best.is_none_or(|x0| x > x0) {
-                best = Some(x);
+            let val = a[out_ax] + (b[out_ax] - a[out_ax]) * (cross - a[cross_ax]) / (b[cross_ax] - a[cross_ax]);
+            if best.is_none_or(|prev| (val - prev) * sign > 0.0) {
+                best = Some(val);
             }
         }
-        best.unwrap_or_else(|| self.screen(self.centers[v])[0] + self.sizes[v][0] / 2.0)
+        best.unwrap_or_else(|| self.screen(self.centers[v])[out_ax] + sign * self.sizes[v][out_ax] / 2.0)
     }
 
     /// Whether `p` keeps `gap` away from node `v`.
