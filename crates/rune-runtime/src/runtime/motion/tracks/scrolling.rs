@@ -114,7 +114,7 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
         if has_virtuals && let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
             dy += origin;
         }
-        if let Some(st) = scrolls.get(&pn.id) {
+        if pn.scroll.is_some() && let Some(st) = scrolls.get(&pn.id) {
             dx -= st.x.shift();
             dy -= st.offset;
         }
