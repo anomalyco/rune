@@ -149,7 +149,7 @@ fn push_uncopied_outside_reps<'a>(
 }
 
 /// Wipes every replacement string held for static text and clears the list.
-fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
+pub(super) fn wipe_replacements(replacements: &mut Vec<(u32, u32, String)>) {
     for (_, _, rep) in replacements.iter_mut() {
         wipe_string(rep);
     }
@@ -210,25 +210,10 @@ fn split_spans_at_rings(spans: &mut SharedSpans, rings: &[(u32, u32, crate::Colo
 }
 
 impl Drop for TextSpec {
+    #[inline]
     fn drop(&mut self) {
         if self.redacted {
-            self.content.wipe();
-            if let Some(extra) = self
-                .cold
-                .get_mut_unique()
-                .and_then(|c| c.rare.get_mut_unique())
-                .and_then(|r| r.extra.get_mut_unique())
-            {
-                if let Some(src) = &mut extra.source {
-                    wipe_string(&mut src.text);
-                }
-                wipe_replacements(&mut extra.replacements);
-                wipe_replacements(&mut extra.a11y_replacements);
-                wipe_replacements(&mut extra.source_a11y_replacements);
-                if let Some(mut copy_edit) = extra.copy_edit.take() {
-                    super::wipe_rich_copy_spec(&mut copy_edit);
-                }
-            }
+            self.wipe_redacted();
         }
     }
 }

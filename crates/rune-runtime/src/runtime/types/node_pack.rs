@@ -61,25 +61,32 @@ impl Drop for super::Node {
 impl Drop for NodeColdSlot {
     #[inline]
     fn drop(&mut self) {
-        if let Some(mut extra) = self.0.take() {
-            // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
-            let discard_cold = extra.text.as_ref().is_some_and(|nt| text_is_secure(&nt.spec));
-            if let Some(nt) = extra.text.take() {
-                drop(nt.layout);
-                crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
-            }
-            if discard_cold {
-                extra.cold.discard();
-            } else {
-                extra.cold = crate::cold::Cold::NONE;
-            }
-            recycle_extra_box(extra);
+        if let Some(extra) = self.0.take() {
+            Self::drop_extra(extra);
         }
     }
 }
 
 impl NodeColdSlot {
     #[doc(hidden)] pub const NONE: Self = Self(None);
+
+    /// Outlined slow path for dropping payload fields and recycling a populated [`NodeExtra`] box.
+    #[cold]
+    #[inline(never)]
+    fn drop_extra(mut extra: Box<NodeExtra>) {
+        // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
+        let discard_cold = extra.text.as_ref().is_some_and(|nt| text_is_secure(&nt.spec));
+        if let Some(nt) = extra.text.take() {
+            drop(nt.layout);
+            crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
+        }
+        if discard_cold {
+            extra.cold.discard();
+        } else {
+            extra.cold = crate::cold::Cold::NONE;
+        }
+        recycle_extra_box(extra);
+    }
 
     #[inline]
     #[doc(hidden)] pub fn from_parts(text: Option<NodeText>, cold: crate::cold::Cold<super::NodeCold>) -> Self {

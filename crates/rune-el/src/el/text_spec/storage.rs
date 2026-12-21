@@ -510,6 +510,29 @@ impl TextSpec {
         }
         bytes
     }
+
+    /// Outlined slow path for zeroizing uniquely owned buffers when a redacted [`TextSpec`] drops.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wipe_redacted(&mut self) {
+        self.content.wipe();
+        if let Some(extra) = self
+            .cold
+            .get_mut_unique()
+            .and_then(|c| c.rare.get_mut_unique())
+            .and_then(|r| r.extra.get_mut_unique())
+        {
+            if let Some(src) = &mut extra.source {
+                super::wipe_string(&mut src.text);
+            }
+            super::ranges::wipe_replacements(&mut extra.replacements);
+            super::ranges::wipe_replacements(&mut extra.a11y_replacements);
+            super::ranges::wipe_replacements(&mut extra.source_a11y_replacements);
+            if let Some(mut copy_edit) = extra.copy_edit.take() {
+                super::wipe_rich_copy_spec(&mut copy_edit);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
