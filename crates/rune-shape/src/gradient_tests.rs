@@ -1,4 +1,5 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::sync::Arc;
 
 use rune_core::color::Color;
 use crate::{Area, FillRule, Gradient, GradientKind, LineCap, Op, Path, RadialRadius, Shape, rounded_rect_points};
@@ -273,7 +274,7 @@ fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
         let expected = reference_normalize(raw);
         assert_eq!(grad.stops(), expected.as_slice());
 
-        let as_heap = super::Stops::Heap(expected.clone().into_boxed_slice());
+        let as_heap = super::Stops::Heap(Arc::from(expected.as_slice()));
         assert_eq!(grad.stops, as_heap);
         assert_eq!(format!("{:?}", grad.stops), format!("{expected:?}"));
         assert_eq!(hash_of(&grad.stops), hash_of(&as_heap));
@@ -290,7 +291,7 @@ fn gradient_heap_promotion_and_trait_parity_across_stop_counts() {
     }
 
     // Empty inline and empty heap agree on PartialEq, Debug, and Hash.
-    let empty_heap = super::Stops::Heap(Box::default());
+    let empty_heap = super::Stops::Heap(Arc::from([]));
     assert_eq!(super::Stops::Empty, empty_heap);
     assert_eq!(format!("{:?}", super::Stops::Empty), format!("{empty_heap:?}"));
     assert_eq!(hash_of(&super::Stops::Empty), hash_of(&empty_heap));
@@ -443,4 +444,46 @@ fn gradient_transformed_handles_reflections_rotated_ellipses_shears_and_singular
     // Huge angles whose f32 ULP exceeds FRAC_PI_2 must not snap onto a cardinal axis.
     let huge = angle_dir(&Gradient::linear_angle(1e8_f32, stops).transformed(x_mirror));
     assert!(huge[0].abs() > 0.1 && huge[1].abs() > 0.1, "1e8 rad snapped to {huge:?}");
+}
+
+#[test]
+fn gradient_heap_stops_share_arc_across_clones_transforms_and_unity_alpha() {
+    let shares_heap = |a: &Gradient, b: &Gradient| match (&a.stops, &b.stops) {
+        (super::Stops::Heap(lhs), super::Stops::Heap(rhs)) => Arc::ptr_eq(lhs, rhs),
+        _ => false,
+    };
+    let stops = [(0.0, RED), (0.5, Color { a: 0.5, ..GREEN }), (1.0, BLUE)];
+    let g = Gradient::linear([0.0, 0.0], [100.0, 0.0], stops);
+    assert!(!g.stops.is_inline());
+
+    let cloned = g.clone();
+    assert!(shares_heap(&g, &cloned));
+    assert_eq!(g, cloned);
+
+    let rotated = g.rotated(FRAC_PI_2, [0.0, 0.0]);
+    assert!(shares_heap(&g, &rotated));
+    assert_eq!(g.stops, rotated.stops);
+
+    let transformed = g.transformed([2.0, 0.0, 0.0, 1.5, 10.0, -4.0]);
+    assert!(shares_heap(&g, &transformed));
+    assert_eq!(g.stops, transformed.stops);
+
+    for alpha in [1.0, 2.0, f32::NAN] {
+        let same = g.with_alpha(alpha);
+        assert!(shares_heap(&g, &same));
+        assert_eq!(g, same);
+    }
+
+    let dimmed = g.with_alpha(0.5);
+    assert!(!dimmed.stops.is_inline());
+    assert!(!shares_heap(&g, &dimmed));
+    assert_ne!(g, dimmed);
+    assert!((dimmed.stops()[0].1.a - 0.5).abs() < 1e-5);
+    assert!((dimmed.stops()[1].1.a - 0.25).abs() < 1e-5);
+    assert!((dimmed.stops()[2].1.a - 0.5).abs() < 1e-5);
+
+    let distinct = Gradient::linear([0.0, 0.0], [100.0, 0.0], stops);
+    assert!(!shares_heap(&g, &distinct));
+    assert_eq!(g, distinct);
+    assert_eq!(super::Stops::Empty, super::Stops::Heap(Arc::from([])));
 }
