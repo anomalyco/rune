@@ -301,21 +301,47 @@ impl<'a> FilterExecState<'a> {
                 }
                 FilterPrimKind::ColorMatrix { input, op } => {
                     self.ensure_input_ready(input, budget)?;
-                    self.run_single_input_op(input, interp, budget, |p| ops::fe_color_matrix(p, op))?
+                    self.run_single_input_op(
+                        input,
+                        interp,
+                        budget,
+                        |p| ops::fe_color_matrix(p, op),
+                        |p| ops::fe_color_matrix_in_place(p, op),
+                    )?
                 }
                 FilterPrimKind::Blend { in1, in2, mode } => {
                     let m = *mode;
                     self.ensure_input_ready(in1, budget)?;
                     self.ensure_input_ready(in2, budget)?;
-                    self.run_dual_input_op(in1, in2, interp, budget, |a, b| ops::fe_blend(a, b, m))?
+                    self.run_dual_input_op(
+                        in1,
+                        in2,
+                        interp,
+                        budget,
+                        |a, b| ops::fe_blend(a, b, m),
+                        |a, mut b| {
+                            ops::fe_blend_in_place(&a, &mut b, m);
+                            drop(a);
+                            b
+                        },
+                    )?
                 }
                 FilterPrimKind::Composite { in1, in2, op } => {
                     let o = *op;
                     self.ensure_input_ready(in1, budget)?;
                     self.ensure_input_ready(in2, budget)?;
-                    self.run_dual_input_op(in1, in2, interp, budget, |a, b| {
-                        ops::fe_composite(a, b, o)
-                    })?
+                    self.run_dual_input_op(
+                        in1,
+                        in2,
+                        interp,
+                        budget,
+                        |a, b| ops::fe_composite(a, b, o),
+                        |mut a, b| {
+                            ops::fe_composite_in_place(&mut a, &b, o);
+                            drop(b);
+                            a
+                        },
+                    )?
                 }
                 FilterPrimKind::Merge { inputs } => {
                     for inp in inputs {
@@ -324,28 +350,42 @@ impl<'a> FilterExecState<'a> {
                     budget.charge_bytes(plane)?;
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
                     let mut out = blur::try_new_pixmap(w, h)?;
+                    let mut scratch: Option<Pixmap> = None;
                     for inp in inputs {
                         let layer = self.borrow_input(inp);
                         if interp == ColorInterp::LinearRgb {
-                            let lin = charge_and_make(budget, plane, || {
-                                ops::srgb_to_linear_pixmap(layer)
-                            })?;
+                            let lin = match scratch.take() {
+                                Some(mut buf)
+                                    if buf.width() == layer.width()
+                                        && buf.height() == layer.height()
+                                        && buf.data().len() == layer.data().len() =>
+                                {
+                                    buf.data_mut().copy_from_slice(layer.data());
+                                    ops::srgb_to_linear_in_place(&mut buf);
+                                    buf
+                                }
+                                other => {
+                                    if let Some(old) = other {
+                                        drop(old);
+                                        budget.release_bytes(plane);
+                                    }
+                                    charge_and_make(budget, plane, || {
+                                        ops::srgb_to_linear_pixmap(layer)
+                                    })?
+                                }
+                            };
                             out.composite_pixmap(&lin, 0, 0, 1.0, BlendMode::Normal);
-                            drop(lin);
-                            budget.release_bytes(plane);
+                            scratch = Some(lin);
                         } else {
                             out.composite_pixmap(layer, 0, 0, 1.0, BlendMode::Normal);
                         }
                     }
-                    if interp == ColorInterp::LinearRgb {
-                        let srgb = charge_and_make(budget, plane, || {
-                            ops::linear_to_srgb_pixmap(&out)
-                        });
-                        drop(out);
+                    if let Some(buf) = scratch {
+                        drop(buf);
                         budget.release_bytes(plane);
-                        self.extra_live_bytes = self.extra_live_bytes.saturating_sub(plane);
-                        out = srgb?;
-                        self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                    }
+                    if interp == ColorInterp::LinearRgb {
+                        ops::linear_to_srgb_in_place(&mut out);
                     }
                     out
                 }
@@ -383,47 +423,38 @@ impl<'a> FilterExecState<'a> {
         }
     }
 
-    fn run_single_input_op<F>(
+    fn run_single_input_op(
         &mut self,
         input: &FilterInput,
         interp: ColorInterp,
         budget: &mut CompileBudget,
-        op: F,
-    ) -> Result<Pixmap, SvgError>
-    where
-        F: FnOnce(&Pixmap) -> Result<Pixmap, SvgError>,
-    {
+        op_srgb: impl FnOnce(&Pixmap) -> Result<Pixmap, SvgError>,
+        op_in_place: impl FnOnce(&mut Pixmap),
+    ) -> Result<Pixmap, SvgError> {
         let plane = self.plane_bytes;
         let out = if interp == ColorInterp::LinearRgb {
-            let lin = charge_and_make(budget, plane, || {
+            let mut lin = charge_and_make(budget, plane, || {
                 ops::srgb_to_linear_pixmap(self.borrow_input(input))
             })?;
-            let out_lin = charge_and_make(budget, plane, || op(&lin));
-            drop(lin);
-            budget.release_bytes(plane);
-            let out_lin = out_lin?;
-            let srgb = charge_and_make(budget, plane, || ops::linear_to_srgb_pixmap(&out_lin));
-            drop(out_lin);
-            budget.release_bytes(plane);
-            srgb?
+            op_in_place(&mut lin);
+            ops::linear_to_srgb_in_place(&mut lin);
+            lin
         } else {
-            charge_and_make(budget, plane, || op(self.borrow_input(input)))?
+            charge_and_make(budget, plane, || op_srgb(self.borrow_input(input)))?
         };
         self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
         Ok(out)
     }
 
-    fn run_dual_input_op<F>(
+    fn run_dual_input_op(
         &mut self,
         in1: &FilterInput,
         in2: &FilterInput,
         interp: ColorInterp,
         budget: &mut CompileBudget,
-        op: F,
-    ) -> Result<Pixmap, SvgError>
-    where
-        F: FnOnce(&Pixmap, &Pixmap) -> Result<Pixmap, SvgError>,
-    {
+        op_srgb: impl FnOnce(&Pixmap, &Pixmap) -> Result<Pixmap, SvgError>,
+        op_in_place: impl FnOnce(Pixmap, Pixmap) -> Pixmap,
+    ) -> Result<Pixmap, SvgError> {
         let plane = self.plane_bytes;
         let out = if interp == ColorInterp::LinearRgb {
             let a_lin = charge_and_make(budget, plane, || {
@@ -439,18 +470,13 @@ impl<'a> FilterExecState<'a> {
                     return Err(e);
                 }
             };
-            let out_lin = charge_and_make(budget, plane, || op(&a_lin, &b_lin));
-            drop(a_lin);
-            drop(b_lin);
-            budget.release_bytes(plane.saturating_mul(2));
-            let out_lin = out_lin?;
-            let srgb = charge_and_make(budget, plane, || ops::linear_to_srgb_pixmap(&out_lin));
-            drop(out_lin);
+            let mut out_lin = op_in_place(a_lin, b_lin);
             budget.release_bytes(plane);
-            srgb?
+            ops::linear_to_srgb_in_place(&mut out_lin);
+            out_lin
         } else {
             charge_and_make(budget, plane, || {
-                op(self.borrow_input(in1), self.borrow_input(in2))
+                op_srgb(self.borrow_input(in1), self.borrow_input(in2))
             })?
         };
         self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
