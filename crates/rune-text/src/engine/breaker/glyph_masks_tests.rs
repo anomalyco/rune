@@ -240,3 +240,181 @@ fn moved_rebreak_after_paint_does_not_ratchet_layout_cache_bytes() {
         ts.end_commit();
     }
 }
+
+#[test]
+fn inline_glyph_pool_recycles_bounds_bypasses_redacted_and_drains() {
+    use super::InlineGlyphStorage;
+    use super::super::glyph_pool;
+
+    glyph_pool::clear();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 1. Pointer/capacity reuse, MaskEpochStamp reset, and sparse large_broken_glyph_ids drop.
+    let mut boxed = Box::new(InlineGlyphStorage::default());
+    boxed.line_glyph_ranges.reserve(8);
+    boxed.broken_runs.reserve(8);
+    boxed.broken_glyphs.reserve(300);
+    boxed.glyph_masks.reserve(300);
+    boxed.large_broken_glyph_ids.reserve(64);
+    boxed.large_broken_glyph_ids.push((0, 70_000));
+    boxed.mask_stamp.set(MaskEpochStamp {
+        owner_id: 99,
+        k_bits: 1.0_f32.to_bits(),
+        ..MaskEpochStamp::default()
+    });
+    let expected_box_ptr = std::ptr::from_ref(boxed.as_ref()).addr();
+    let expected_glyphs_ptr = boxed.broken_glyphs.as_ptr().addr();
+    let expected_glyphs_cap = boxed.broken_glyphs.capacity();
+    let large_bytes = boxed.large_broken_glyph_ids.capacity() * std::mem::size_of::<(u32, u32)>();
+    let expected_bytes = boxed.heap_bytes() - large_bytes;
+
+    glyph_pool::park(boxed);
+    assert_eq!(glyph_pool::stats(), (1, expected_bytes, expected_bytes));
+
+    let reused = glyph_pool::take(300);
+    assert_eq!(std::ptr::from_ref(reused.as_ref()).addr(), expected_box_ptr);
+    assert_eq!(reused.broken_glyphs.as_ptr().addr(), expected_glyphs_ptr);
+    assert_eq!(reused.broken_glyphs.capacity(), expected_glyphs_cap);
+    assert!(reused.broken_glyphs.is_empty());
+    assert_eq!(reused.large_broken_glyph_ids.capacity(), 0);
+    assert_eq!(reused.mask_stamp.get().owner_id, 0);
+    assert_eq!(reused.mask_stamp.get().k_bits, 0);
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+    drop(reused);
+
+    // 2. Disproportionate-buffer rejection (cap > 4 * max(n, 256)) and best-fit reclaim.
+    let mut huge = Box::new(InlineGlyphStorage::default());
+    huge.broken_glyphs.reserve(2_048);
+    let huge_ptr = std::ptr::from_ref(huge.as_ref()).addr();
+    glyph_pool::park(huge);
+    let tiny = glyph_pool::take(16);
+    assert_ne!(std::ptr::from_ref(tiny.as_ref()).addr(), huge_ptr);
+    assert_eq!(glyph_pool::stats().0, 1);
+    let matched = glyph_pool::take(1_000);
+    assert_eq!(std::ptr::from_ref(matched.as_ref()).addr(), huge_ptr);
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+    drop((tiny, matched));
+
+    // 3. Single-entry oversized rejection (> MAX_BYTES).
+    let mut too_big = Box::new(InlineGlyphStorage::default());
+    too_big
+        .broken_glyphs
+        .reserve(glyph_pool::MAX_BYTES / std::mem::size_of::<BrokenGlyph>() + 1);
+    assert!(too_big.heap_bytes() > glyph_pool::MAX_BYTES);
+    glyph_pool::park(too_big);
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 4. MAX_SLOTS eviction bound.
+    for _ in 0..(glyph_pool::MAX_SLOTS + 12) {
+        let mut s = Box::new(InlineGlyphStorage::default());
+        s.broken_glyphs.reserve(16);
+        glyph_pool::park(s);
+    }
+    let (count, bytes, leased) = glyph_pool::stats();
+    assert_eq!(count, glyph_pool::MAX_SLOTS);
+    assert_eq!(leased, bytes);
+    assert!(bytes <= glyph_pool::MAX_BYTES);
+    glyph_pool::clear();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 5. MAX_BYTES eviction bound.
+    let per_glyphs = 2_048;
+    let iters = (glyph_pool::MAX_BYTES / (per_glyphs * std::mem::size_of::<BrokenGlyph>())) + 4;
+    for _ in 0..iters {
+        let mut s = Box::new(InlineGlyphStorage::default());
+        s.broken_glyphs.reserve(per_glyphs);
+        glyph_pool::park(s);
+    }
+    let (count, bytes, leased) = glyph_pool::stats();
+    assert!(count > 0 && count < iters && count < glyph_pool::MAX_SLOTS);
+    assert!(bytes <= glyph_pool::MAX_BYTES);
+    assert_eq!(leased, bytes);
+    glyph_pool::clear();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 6. Drop recycling and redacted bypass (never takes or parks).
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let plain = (*ts.layout_rich("Pooled inline glyph paragraph", &[], style, 1.0, None)).clone();
+    assert!(plain.ensure_inline_glyphs(&mut Vec::new()));
+    let plain_ptr = std::ptr::from_ref(plain.inline_glyphs.borrow().as_deref().unwrap()).addr();
+    drop(plain);
+    assert_eq!(glyph_pool::stats().0, 1);
+
+    let mut redacted =
+        (*ts.layout_rich("Secret inline glyph paragraph", &[], style, 1.0, None)).clone();
+    redacted.redacted.set(true);
+    assert!(redacted.ensure_inline_glyphs(&mut Vec::new()));
+    let red_ptr = std::ptr::from_ref(redacted.inline_glyphs.borrow().as_deref().unwrap()).addr();
+    assert_ne!(red_ptr, plain_ptr, "redacted paragraph must not take a pooled box");
+    assert_eq!(glyph_pool::stats().0, 1);
+    redacted.invalidate_inline_glyphs();
+    assert_eq!(glyph_pool::stats().0, 1, "redacted invalidate must not park");
+    assert!(redacted.ensure_inline_glyphs(&mut Vec::new()));
+    let _ = redacted.clear_taking_shaped();
+    assert_eq!(glyph_pool::stats().0, 1, "redacted clear_taking_shaped must not park");
+
+    let redacted_drop =
+        (*ts.layout_rich("Secret dropped glyph paragraph", &[], style, 1.0, None)).clone();
+    redacted_drop.redacted.set(true);
+    assert!(redacted_drop.ensure_inline_glyphs(&mut Vec::new()));
+    drop(redacted_drop);
+    assert_eq!(glyph_pool::stats().0, 1, "redacted drop must not park");
+
+    // 7. IdleRest (`rest`) drains both parked boxes and stale painted layouts dropped during trim.
+    let mut quads = Vec::new();
+    ts.begin_frame();
+    let stale = ts.layout_rich("Stale painted paragraph evicted on rest", &[], style, 1.0, None);
+    ts.glyphs_in_lines_cached(&stale, 0..stale.len(), [0.0, 0.0], 1.0, false, &mut quads);
+    assert!(stale.has_inline_glyphs());
+    drop(stale);
+    ts.end_commit();
+    ts.begin_frame();
+    let _ = ts.layout_rich("Current commit paragraph", &[], style, 1.0, None);
+    ts.end_commit();
+    let _ = ts.rest();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 8. `release_hidden` drains boxes dropped from the live cache to 0 B.
+    ts.begin_frame();
+    let live = ts.layout_rich("Hidden-release painted paragraph", &[], style, 1.0, None);
+    quads.clear();
+    ts.glyphs_in_lines_cached(&live, 0..live.len(), [0.0, 0.0], 1.0, false, &mut quads);
+    assert!(live.has_inline_glyphs());
+    drop(live);
+    ts.end_commit();
+    ts.release_hidden();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    // 9. Thread rest hook drains independently parked boxes.
+    glyph_pool::park(Box::new(InlineGlyphStorage::default()));
+    assert_eq!(glyph_pool::stats().0, 1);
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    assert_eq!(glyph_pool::stats(), (0, 0, 0));
+
+    drop(ts);
+    glyph_pool::clear();
+
+    // 10. Thread-exit safety when a populated BrokenParagraph drops during TLS teardown.
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(|| {
+        rune_core::tls::thread_local! {
+            static HELD: std::cell::RefCell<Option<super::BrokenParagraph>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let mut thread_ts = TextSystem::default();
+        let bp = (*thread_ts.layout_rich(
+            "Thread exit paragraph",
+            &[],
+            TextStyle::new(14.0, 400.0),
+            1.0,
+            None,
+        ))
+        .clone();
+        assert!(bp.ensure_inline_glyphs(&mut Vec::new()));
+        HELD.with(|cell| *cell.borrow_mut() = Some(bp));
+        drop(thread_ts);
+    })
+    .join()
+    .expect("thread exit with TLS-held BrokenParagraph must not panic");
+}
