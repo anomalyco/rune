@@ -188,3 +188,68 @@ fn synced_idle_compact_glyphs_downgrade_safely_when_spatial_fade_enables() {
     assert_eq!(cg.sync, CompactGpuSync::SyncedIdle);
     assert!(cg.plan.glyphs.is_empty());
 }
+
+#[test]
+fn idle_release_keeps_the_unfaded_pipeline_for_unfaded_safe_slots() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
+    let size = (256u32, 96u32);
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let (mut text, uv, page) = seed_glyph();
+
+    // Slot 1 is unfaded-safe; slot 2 fades, so every compact run is checked against its slot.
+    // The non-dyadic glyph origin and offset make the two compact shaders round a texel apart,
+    // so a pipeline switch on the idle release shows up in the pixels.
+    let fade_clip = [0.0, 0.0, 64.0, 32.0];
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [24.2, 3.0], ..SpatialNode::IDENTITY },
+        SpatialNode {
+            meta: SPATIAL_FLAG_HAS_FADE,
+            clip: fade_clip,
+            fade: pack_fade([8.0; 4], [0.0; 4], fade_clip),
+            ..SpatialNode::IDENTITY
+        },
+    ];
+    let insts: Vec<Instance> = (0..10u32)
+        .map(|i| {
+            gray_glyph(8.3 + i as f32 * 18.0, 40.0, uv[0], uv[1], page, [0.95, 0.95, 0.95, 1.0])
+                .with_spatial_id(1)
+        })
+        .collect();
+
+    let mut r = Renderer::try_create(&gpu.device, format, false).expect("renderer");
+    r.set_srgb_blend(true);
+    r.set_compact_glyphs_enabled(true);
+    r.set_glyph_pack_telemetry(true);
+    r.pinned_building.cancel_and_join();
+    r.pinned = Some(Vec::new());
+    r.set_spatial_nodes(&nodes);
+    r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &insts, size);
+    let mut before = draw_once(&gpu, &mut r, &target);
+    for _ in 0..2 {
+        if r.compact_glyphs.is_active() {
+            break;
+        }
+        r.wait_compact_glyphs();
+        r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &insts, size);
+        before = draw_once(&gpu, &mut r, &target);
+    }
+    let _ = r.take_glyph_pack_stats();
+    before = draw_once(&gpu, &mut r, &target);
+    assert!(r.take_glyph_pack_stats().compact_drawn_runs >= 1);
+
+    {
+        let cg = r.compact_glyphs.active_mut().expect("active compact glyphs");
+        assert!(cg.plan.runs.iter().all(|run| run.unfaded));
+        cg.trim_cpu_shadow(None);
+        assert_eq!(cg.sync, CompactGpuSync::SyncedIdle);
+        assert!(cg.plan.glyphs.is_empty());
+    }
+
+    let after = draw_once(&gpu, &mut r, &target);
+    assert!(r.take_glyph_pack_stats().compact_drawn_runs >= 1);
+    assert!(after == before, "idle release changed the pixels of an unfaded-safe compact run");
+}

@@ -727,7 +727,7 @@ impl Renderer {
                             return;
                         }
                         is_split = true;
-                        let unfaded = self.uploads.resolve_compact_unfaded(unfaded, sp_blocks.1, &cg.plan.glyphs, compact.clone());
+                        let unfaded = self.uploads.resolve_compact_unfaded(unfaded, sp_blocks.1, &cg.plan, compact.clone());
                         let mut push_compact = |sub_wide: std::ops::Range<u32>, sub_compact: std::ops::Range<u32>| {
                             let payload = runs::ScheduledDrawPayload::Compact {
                                 wide_start: sub_wide.start,
