@@ -7,7 +7,7 @@ use rune_json::{Value, json};
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
-use crate::runtime::Env;
+use crate::runtime::{Env, Waker};
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::WindowHandle;
@@ -152,7 +152,13 @@ impl HostedWindow {
             shared.core.connect(wake.waker());
             let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, wake.waker(), true, false);
             let mut menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
-            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            let setup_waker: Waker = {
+                let core = Arc::clone(&shared.core);
+                Arc::new(move || core.wake_app())
+            };
+            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), setup_waker, Some(runtime));
+            // Keep Live updates on their own wake lane so they do not trip `SharedCore::wake_app`'s `woken` flag.
+            rt.set_live_waker(wake.waker());
             menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
         };

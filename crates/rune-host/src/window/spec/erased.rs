@@ -731,9 +731,7 @@ mod hosted {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             let overlay_defaults = req.attach_guards.then(|| crate::overlay::headless::overlay_defaults_from_app(&app));
             let observability = req.scope_observability.then(|| crate::frame::stage::new_host_observability(app.observability.take(), Some(&key)));
-            let on_frame_observation = if req.take_observation_slot {
-                app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new)
-            } else { None };
+            let on_frame_observation = if req.take_observation_slot { app.observability.on_frame_observation.take().map(crate::frame::stage::ObservationSlot::new) } else { None };
             let (playground, attach_playground, shared_state) = (app.playground.take(), app.attach_playground, app.shared_state.take());
             let (native, initial_gpu, frame_sink, gpu_frame_sink, comp) = (std::mem::take(&mut app.macos_window), app.gpu.take().map(Arc::new), app.frame_sink.take(), app.gpu_frame_sink.take(), app.compositor.take());
             let (on_ready, on_frame_encoded, on_share, on_services, settle_ready) = (app.on_ready.take().filter(|_| req.keep_on_ready), app.on_frame_encoded.take(), app.on_share.take(), std::mem::take(&mut app.on_services), app.settle_ready.take());
@@ -744,18 +742,19 @@ mod hosted {
                 let (spec, state, shared, mut runtime) = app.try_into_parts(req.scene).map_err(StartError::Headless)?;
                 runtime.respect_user_font_smoothing = false;
                 if let Some(mode) = req.font_smoothing { runtime.font_smoothing = mode; }
-                if req.connect_shared { shared.core.connect(req.waker.clone()); }
-                let (shortcuts, mut menus) = if req.attach_guards {
-                    (Some(ShortcutsGuard::attach(&shared, req.waker.clone(), true, false)), Some(MenuGuard::attach(&shared, true)))
-                } else { (None, None) };
-                let mut rt = runtime_for_configured(&spec, state, req.size, Env::new(req.dark, req.scale), req.waker.clone(), Some(runtime));
+                let setup_waker: Waker = if req.connect_shared {
+                    shared.core.connect(req.waker.clone());
+                    let core = Arc::clone(&shared.core);
+                    Arc::new(move || core.wake_app())
+                } else { req.waker.clone() };
+                let (shortcuts, mut menus) = if req.attach_guards { (Some(ShortcutsGuard::attach(&shared, req.waker.clone(), true, false)), Some(MenuGuard::attach(&shared, true))) } else { (None, None) };
+                let mut rt = runtime_for_configured(&spec, state, req.size, Env::new(req.dark, req.scale), setup_waker, Some(runtime));
+                if req.connect_shared { rt.set_live_waker(req.waker.clone()); }
                 if let Some(menus) = menus.as_mut() { menus.sync_app_menu_title(rt.core_mut()); }
                 (spec, rt, shared, shortcuts, menus)
             };
             on_core(rt.core_mut());
-            if let Some(attach) = attach_playground {
-                attach(&mut rt, playground, &spec, req.playground, req.variant, false).map_err(StartError::Headless)?;
-            }
+            if let Some(attach) = attach_playground { attach(&mut rt, playground, &spec, req.playground, req.variant, false).map_err(StartError::Headless)?; }
             #[cfg(feature = "hot")]
             let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn std::any::Any as *const ());
             let (shared_core, shortcuts_core, min_size) = (shared.core.clone(), shared.shortcuts.core_arc(), spec.min_size);
