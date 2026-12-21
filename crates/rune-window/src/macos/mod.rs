@@ -9,6 +9,7 @@ pub(crate) mod event_loop;
 pub(crate) mod fullscreen;
 pub(crate) mod gestures;
 pub(crate) mod hooks;
+pub(crate) mod ime;
 pub(crate) mod keyboard;
 pub(crate) mod menu;
 pub(crate) mod monitor;
@@ -27,6 +28,8 @@ mod cursor_tests;
 mod event_loop_tests;
 #[cfg(test)]
 mod fullscreen_tests;
+#[cfg(test)]
+mod ime_tests;
 #[cfg(test)]
 mod tests;
 
