@@ -189,7 +189,7 @@ impl Messages {
         self.embedded.is_some() || self.loaded.get().is_some()
     }
 
-    fn slice_in((text, spans): (&'static str, &'static [u8]), key: usize) -> Option<&'static str> {
+    pub(super) fn slice_in((text, spans): (&'static str, &'static [u8]), key: usize) -> Option<&'static str> {
         match parse_header(spans)? {
             SpanFormat::PackedU16 { count, lens_offset } => {
                 if key >= count {
@@ -254,6 +254,14 @@ impl Messages {
     /// intermediate LTR locales never allocate unnecessarily.
     pub(crate) fn get_isolated(&self, key: usize) -> Option<&'static str> {
         let raw = self.embedded.or_else(|| self.loaded.get().copied())?;
+        self.get_isolated_in(raw, key)
+    }
+
+    pub(super) fn get_isolated_in(
+        &self,
+        raw: (&'static str, &'static [u8]),
+        key: usize,
+    ) -> Option<&'static str> {
         Self::slice_in(raw, key)?;
         let iso = self.isolated.get_or_init(|| {
             let count = span_count(raw.1);

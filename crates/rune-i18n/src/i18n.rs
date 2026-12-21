@@ -343,11 +343,10 @@ impl I18n {
     }
 
     fn get_in_for(&self, req_rtl: bool, anc: usize, key: usize) -> Option<&'static str> {
-        let messages = self.catalog.messages(anc)?;
         if req_rtl && !self.catalog.is_rtl(anc) {
-            messages.get_isolated(key)
+            self.catalog.get_message_isolated(anc, key)
         } else {
-            messages.get(key)
+            self.catalog.get_message(anc, key)
         }
     }
 
