@@ -113,13 +113,13 @@ fn key_distinguishes_all_eleven_fields_and_float_bit_patterns() {
     push(&mut variants, |k| k.resources.immediates_buffer = Some(0));
     push(&mut variants, |k| k.resources.sizes_buffer = Some(2));
     push(&mut variants, |k| {
-        k.resources.resources.insert(
+        k.resources.insert(
             ResourceBinding { group: 0, binding: 0 },
             BindTarget { buffer: Some(0), mutable: false, ..Default::default() },
         );
     });
     push(&mut variants, |k| {
-        k.resources.resources.insert(
+        k.resources.insert(
             ResourceBinding { group: 0, binding: 0 },
             BindTarget { buffer: Some(0), mutable: true, ..Default::default() },
         );
@@ -175,6 +175,46 @@ fn key_distinguishes_all_eleven_fields_and_float_bit_patterns() {
     assert_eq!(&*pl.raw.stage_binding_arrays(0), &[(0, 2, 4), (1, 0, 8)]);
     assert_eq!(&*pl.raw.stage_binding_arrays(1), &[(0, 0, 2), (0, 2, 4)]);
     assert!(pl.raw.stage_binding_arrays(2).is_empty());
+}
+
+#[test]
+fn stage_cache_key_ignores_resource_insertion_order() {
+    let mut asc = sample_key(9);
+    asc.resources.insert(
+        ResourceBinding { group: 0, binding: 0 },
+        BindTarget { buffer: Some(0), mutable: false, ..Default::default() },
+    );
+    asc.resources.insert(
+        ResourceBinding { group: 0, binding: 2 },
+        BindTarget { buffer: Some(2), mutable: true, ..Default::default() },
+    );
+    asc.resources.insert(
+        ResourceBinding { group: 1, binding: 0 },
+        BindTarget { texture: Some(0), ..Default::default() },
+    );
+
+    let mut scrambled = sample_key(9);
+    scrambled.resources.insert(
+        ResourceBinding { group: 1, binding: 0 },
+        BindTarget { texture: Some(0), ..Default::default() },
+    );
+    scrambled.resources.insert(
+        ResourceBinding { group: 0, binding: 2 },
+        BindTarget { buffer: Some(9), mutable: false, ..Default::default() },
+    );
+    scrambled.resources.insert(
+        ResourceBinding { group: 0, binding: 0 },
+        BindTarget { buffer: Some(0), mutable: false, ..Default::default() },
+    );
+    scrambled.resources.insert(
+        ResourceBinding { group: 0, binding: 2 },
+        BindTarget { buffer: Some(2), mutable: true, ..Default::default() },
+    );
+
+    assert_eq!(asc, scrambled);
+    let mut cache = StageCache::with_capacity(4);
+    assert_eq!(cache.insert(asc, sample_val(42)), None);
+    assert_eq!(cache.get(&scrambled).map(|v| v.function), Some(42));
 }
 
 #[cfg(feature = "metal-wgsl-compiler")]

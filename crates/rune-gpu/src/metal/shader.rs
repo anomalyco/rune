@@ -14,11 +14,12 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
+use rune_alloc::SmallBuf;
 #[cfg(feature = "metal-wgsl-compiler")]
 use rune_objc::metal::MTLCompileOptions;
 use rune_objc::metal::{MTLFunction, MTLLibrary};
@@ -98,11 +99,47 @@ pub(super) struct BindTarget {
 ///
 /// Field names, order, and `Debug` output match `naga::back::msl::EntryPointResources`
 /// byte-for-byte so [`builtin::key`] matches `builtin_table.rs` without referencing `naga`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+/// Entries in `resources` stay strictly sorted and deduplicated by `(group, binding)` via
+/// [`Self::insert`] so `Debug`, `PartialEq`, and `Hash` match `BTreeMap`.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct EntryPointResources {
-    pub(super) resources: BTreeMap<ResourceBinding, BindTarget>,
+    pub(super) resources: SmallBuf<(ResourceBinding, BindTarget), 8>,
     pub(super) immediates_buffer: Option<Slot>,
     pub(super) sizes_buffer: Option<Slot>,
+}
+
+impl EntryPointResources {
+    /// Inserts or replaces `binding`, keeping `resources` strictly sorted by `(group, binding)`.
+    pub(super) fn insert(&mut self, binding: ResourceBinding, target: BindTarget) {
+        let mut carry = (binding, target);
+        if self.resources.last().is_some_and(|e| e.0 >= carry.0) {
+            for slot in self.resources.iter_mut() {
+                match slot.0.cmp(&carry.0) {
+                    Ordering::Less => {}
+                    Ordering::Equal => { slot.1 = carry.1; return; }
+                    Ordering::Greater => carry = std::mem::replace(slot, carry),
+                }
+            }
+        }
+        self.resources.push(carry);
+    }
+}
+
+impl std::fmt::Debug for EntryPointResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct ResourcesMap<'a>(&'a SmallBuf<(ResourceBinding, BindTarget), 8>);
+        impl std::fmt::Debug for ResourcesMap<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map().entries(self.0.iter().map(|entry| (&entry.0, &entry.1))).finish()
+            }
+        }
+        debug_assert!(self.resources.iter().is_sorted_by(|a, b| a.0 < b.0));
+        f.debug_struct("EntryPointResources")
+            .field("resources", &ResourcesMap(&self.resources))
+            .field("immediates_buffer", &self.immediates_buffer)
+            .field("sizes_buffer", &self.sizes_buffer)
+            .finish()
+    }
 }
 
 /// Type-erased parsed shader IR so `ShaderModule` / `Ir` drop glue never references `naga` types
@@ -639,7 +676,7 @@ fn translate_raw_builtin(
     let bindings: Vec<crate::wgsl_hooks::MslBindEntry> = resources
         .resources
         .iter()
-        .map(|(&k, v)| crate::wgsl_hooks::MslBindEntry {
+        .map(|(k, v)| crate::wgsl_hooks::MslBindEntry {
             group: k.group,
             binding: k.binding,
             buffer: v.buffer,
