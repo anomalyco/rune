@@ -259,6 +259,7 @@ impl<'a> FilterExecState<'a> {
                                 // `self.last` holds an unaliased owned `Pixmap` (named entries
                                 // store clones) and is immediately replaced on `Ok`; detach its
                                 // charge before transferring ownership to `gaussian_blur_owned`.
+                                debug_assert!(self.extra_live_bytes >= plane);
                                 self.extra_live_bytes = self.extra_live_bytes.saturating_sub(plane);
                                 blur::gaussian_blur_owned(prev, sx, sy, budget)?
                             }

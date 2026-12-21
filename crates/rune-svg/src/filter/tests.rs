@@ -641,3 +641,39 @@ fn named_filter_results_overwrite_and_resume_sub_render_without_extra_charge() {
     assert_eq!(out, sub);
     assert_eq!(b.live_alloc_bytes, 0);
 }
+
+#[test]
+fn short_surface_srgb_previous_blur_skips_oversized_row_acc() {
+    let color = [200, 120, 40, 255];
+    for h in [2u32, 3] {
+        let src = Pixmap::new(2, h).unwrap();
+        let plane = src.data().len() as u64;
+        let mut rb = CompileBudget::root();
+        let flooded = ops::fe_flood(2, h, color).unwrap();
+        let expected = blur::gaussian_blur(&flooded, 0.0, 1.0, &mut rb).unwrap();
+
+        let mut prims: Vec<FilterPrim> = (0..13)
+            .map(|_| FilterPrim {
+                kind: FilterPrimKind::Flood { color },
+                result: None,
+                interp: ColorInterp::SRgb,
+            })
+            .collect();
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 0.0,
+                std_y: 1.0,
+            },
+            result: Some("blurred".into()),
+            interp: ColorInterp::SRgb,
+        });
+        let plan = empty_plan(prims);
+        let mut b = CompileBudget::root();
+        b.max_alloc_bytes = plane * 4;
+        let st = Box::new(FilterExecState::new(src, &plan, Transform::IDENTITY, [2.0, h as f32]));
+        assert_eq!(st.step(&mut b).unwrap().ok(), Some(expected));
+        assert_eq!(b.live_alloc_bytes, 0);
+        assert!(b.alloc_bytes_used <= plane * 16);
+    }
+}

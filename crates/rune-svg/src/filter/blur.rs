@@ -232,7 +232,14 @@ fn run_box_blur(
         active_y_band(buf, w * 4, h)
     };
     if dy > 1 {
-        let mut row_acc = try_acquire_row_acc(w, budget);
+        // Owned in-place blurs skip the optional `16 * w`-byte accumulator when `h < 4`
+        // (`16 * w > 4 * w * h`), so saving one output plane cannot let the accumulator fit and
+        // exceed the out-of-place peak or cumulative budget (leaves `gaussian_blur` unchanged).
+        let mut row_acc = if src.is_some() || h >= 4 {
+            try_acquire_row_acc(w, budget)
+        } else {
+            None
+        };
         let acc = row_acc.as_mut().map(|(a, _)| a.as_mut_slice());
         let v_src = if dx > 1 { None } else { src };
         box_blur_3pass_v(v_src, buf, tmp, acc, dims, dy, band);
