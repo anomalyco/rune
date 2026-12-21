@@ -13,6 +13,11 @@ mod layout_text;
 mod scene;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod spring;
+#[cfg(all(
+    test,
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+mod tests;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -124,7 +129,7 @@ mod native {
 
     use super::ViewFn;
     use super::el::Tx;
-    use super::gpu_pass::FlatGpu;
+    use super::gpu_pass::{FlatGpu, RenderOutcome};
     use super::layout_text::{ATLAS_INIT_ROWS, DrawList, FlatLayoutText};
     use super::scene::{FlatScene, NO_NODE};
     use super::spring::SpringTable;
@@ -151,9 +156,9 @@ mod native {
         event_loop.run_app(&mut app).ok();
     }
 
-    struct AppPayload {
-        state: Box<dyn Any>,
-        view: ViewFn,
+    pub(super) struct AppPayload {
+        pub(super) state: Box<dyn Any>,
+        pub(super) view: ViewFn,
     }
 
     struct LaunchSpec {
@@ -179,7 +184,7 @@ mod native {
         Window(WindowEvent, Option<[u32; 2]>),
     }
 
-    enum Effect {
+    pub(super) enum Effect {
         CreateWindow(Cow<'static, str>, (f32, f32), Option<(f32, f32)>),
         InitGpu(Arc<Window>, u32, u32),
         HandleWindowEvent(WindowEvent, Option<[u32; 2]>),
@@ -189,8 +194,8 @@ mod native {
         Exit,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FrameSync {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FrameSync {
         Clean,
         PaintOnly,
         Rebuild,
@@ -294,7 +299,7 @@ mod native {
                 }
                 Effect::HandleWindowEvent(ev, scale_inner_size) => {
                     if let State::Ready(app) = &mut self.state {
-                        next_effects.extend(app.handle_event(ev, scale_inner_size));
+                        next_effects.extend(app.core.handle_event(ev, scale_inner_size));
                     }
                 }
                 Effect::ResizeGpu(w, h) => {
@@ -341,21 +346,7 @@ mod native {
     struct Ready {
         window: Arc<Window>,
         gpu: FlatGpu,
-        state: Box<dyn Any>,
-        view: ViewFn,
-        scene: FlatScene,
-        layout: FlatLayoutText,
-        springs: SpringTable,
-        draw: DrawList,
-        phys: [u32; 2],
-        scale: f32,
-        cursor: Option<[f64; 2]>,
-        hovered: Option<u64>,
-        focused: Option<u64>,
-        pressed: Option<u64>,
-        modifiers: ModifiersState,
-        sync: FrameSync,
-        last_tick: Option<Instant>,
+        core: Core,
     }
 
     impl Ready {
@@ -369,6 +360,72 @@ mod native {
             Self {
                 window,
                 gpu,
+                core: Core::new(payload, phys, scale),
+            }
+        }
+
+        fn redraw(&mut self) -> bool {
+            let [pw, ph] = self.core.phys;
+            if pw == 0 || ph == 0 {
+                return false;
+            }
+            let tick = now();
+            let dt = self.core.last_tick.map_or(0.0, |p| {
+                tick.saturating_duration_since(p).as_secs_f32().min(0.05)
+            });
+            let was_moving = self.core.last_tick.is_some();
+            let did_rebuild = self.core.rebuild_if_needed();
+            let moving = self.core.springs.advance(dt);
+            self.core.scene.apply_world_rects(&self.core.springs);
+            let hover_changed = (was_moving || moving) && self.core.refresh_hover();
+            let still_moving = moving || (hover_changed && self.core.springs.advance(0.0));
+            self.core.last_tick = still_moving.then_some(tick);
+            let srgb = self.gpu.srgb_blend();
+            self.core.layout.build_draw_list(
+                &self.core.scene,
+                self.core.scale,
+                srgb,
+                &mut self.core.draw,
+            );
+            if self.core.layout.atlas.rows != self.gpu.atlas_rows() {
+                self.gpu.recreate_atlas(self.core.layout.atlas.rows);
+            }
+            if let Some(rect) = self.core.layout.atlas.take_dirty_rect() {
+                self.gpu
+                    .upload_atlas_dirty(&self.core.layout.atlas.pixels, rect);
+            }
+            let outcome = self.gpu.render(
+                [pw as f32, ph as f32],
+                &self.core.draw.rects,
+                &self.core.draw.glyphs,
+                &self.core.draw.styles,
+                &self.core.draw.cmds,
+            );
+            self.core.finish_render(outcome, did_rebuild, still_moving)
+        }
+    }
+
+    pub(super) struct Core {
+        state: Box<dyn Any>,
+        view: ViewFn,
+        scene: FlatScene,
+        layout: FlatLayoutText,
+        springs: SpringTable,
+        draw: DrawList,
+        phys: [u32; 2],
+        scale: f32,
+        cursor: Option<[f64; 2]>,
+        hovered: Option<u64>,
+        focused: Option<u64>,
+        pressed: Option<u64>,
+        modifiers: ModifiersState,
+        pub(super) sync: FrameSync,
+        last_tick: Option<Instant>,
+    }
+
+    impl Core {
+        pub(super) fn new(payload: AppPayload, phys: [u32; 2], scale: f32) -> Self {
+            Self {
                 state: payload.state,
                 view: payload.view,
                 scene: FlatScene::default(),
@@ -392,7 +449,7 @@ mod native {
                 .map(|[x, y]| [x as f32 / self.scale, y as f32 / self.scale])
         }
 
-        fn handle_event(
+        pub(super) fn handle_event(
             &mut self,
             event: WindowEvent,
             scale_inner_size: Option<[u32; 2]>,
@@ -458,6 +515,9 @@ mod native {
                         }
                         _ => {}
                     }
+                }
+                WindowEvent::Occluded(false) => {
+                    request_redraw = self.phys[0] > 0 && self.phys[1] > 0;
                 }
                 WindowEvent::RedrawRequested => effects.push(Effect::Redraw),
                 _ => {}
@@ -619,38 +679,12 @@ mod native {
             true
         }
 
-        fn redraw(&mut self) -> bool {
-            let [pw, ph] = self.phys;
-            if pw == 0 || ph == 0 {
-                return false;
-            }
-            let tick = now();
-            let dt = self.last_tick.map_or(0.0, |p| {
-                tick.saturating_duration_since(p).as_secs_f32().min(0.05)
-            });
-            let was_moving = self.last_tick.is_some();
-            let did_rebuild = self.rebuild_if_needed();
-            let moving = self.springs.advance(dt);
-            self.scene.apply_world_rects(&self.springs);
-            let hover_changed = (was_moving || moving) && self.refresh_hover();
-            let still_moving = moving || (hover_changed && self.springs.advance(0.0));
-            self.last_tick = still_moving.then_some(tick);
-            let srgb = self.gpu.srgb_blend();
-            self.layout
-                .build_draw_list(&self.scene, self.scale, srgb, &mut self.draw);
-            if self.layout.atlas.rows != self.gpu.atlas_rows() {
-                self.gpu.recreate_atlas(self.layout.atlas.rows);
-            }
-            if let Some(rect) = self.layout.atlas.take_dirty_rect() {
-                self.gpu.upload_atlas_dirty(&self.layout.atlas.pixels, rect);
-            }
-            let outcome = self.gpu.render(
-                [pw as f32, ph as f32],
-                &self.draw.rects,
-                &self.draw.glyphs,
-                &self.draw.styles,
-                &self.draw.cmds,
-            );
+        pub(super) fn finish_render(
+            &mut self,
+            outcome: RenderOutcome,
+            did_rebuild: bool,
+            still_moving: bool,
+        ) -> bool {
             self.sync = if outcome.presented() {
                 FrameSync::Clean
             } else if did_rebuild || self.sync == FrameSync::Rebuild {
@@ -658,7 +692,7 @@ mod native {
             } else {
                 FrameSync::PaintOnly
             };
-            still_moving || outcome.should_retry()
+            outcome.should_retry() || (outcome.presented() && still_moving)
         }
     }
 
