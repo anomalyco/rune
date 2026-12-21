@@ -1,7 +1,7 @@
 //! Flex container constant computation and anonymous flex item generation.
 
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::length::{CompactLength, LengthPercentage, LengthPercentageAuto};
+use crate::length::LengthPercentageAuto;
 use crate::scratch::{
     FlexItem, RectAxisExt, SizeAxisExt, compute_scrollable_overflow_contribution,
     resolve_self_alignment_safety, sort_by_order_keys, wrap_is_multi_line, wrap_is_reverse,
@@ -13,7 +13,7 @@ use crate::style::LayoutStyle;
 use crate::solver::StepOutcome;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxGenerationMode,
-    BoxSizing, Direction, Display, FlexDirection, FlexWrap, JustifyContent, Layout, LayoutInput,
+    BoxSizing, Direction, FlexWrap, JustifyContent, Layout, LayoutInput,
     LayoutOutput, OofCandidates, OofPositioningArea, Overflow, Position, SizingMode,
 };
 
@@ -498,276 +498,77 @@ pub(in crate::flex) fn item_known_dimension_definiteness(c: &AlgoConstants, item
     let cross_def = stretched || item.size.cross_axis(dir).is_some() || (!c.is_row && c.cross_axis_available_space_is_definite);
     Size { width: true, height: true }.with_main_axis(dir, main_def).with_cross_axis(dir, cross_def)
 }
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn def_finite_lp(r: CompactLength) -> bool {
-    (r.is_length() || r.is_percent()) && r.value().is_finite()
-}
 
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn has_zero_vert_pb(st: &LayoutStyle) -> bool {
-    let z = |lp: LengthPercentage| { let r = lp.into_raw(); (r.is_length() || r.is_percent()) && r.value() == 0.0 };
-    let p = st.padding();
-    z(p.top) && z(p.bottom) && (st.is_inline_only() || { let b = st.border(); z(b.top) && z(b.bottom) })
-}
-
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn row_child_main_definite(gc: &LayoutStyle) -> bool {
-    let fb = gc.flex_basis().into_raw();
-    let main_def = def_finite_lp(fb) || (fb.is_auto() && def_finite_lp(gc.size().width.into_raw()));
-    main_def && ((gc.flex_grow() == 0.0 && gc.flex_shrink() == 0.0 && fb.is_auto())
-        || def_finite_lp(gc.min_size().width.into_raw()) || gc.overflow().x.is_scroll_container())
-}
-
-fn auto_height_container_safe(
-    store: &LayoutStore, node: SlotId, cs: &LayoutStyle, meta: SlotMeta,
-    definite_parent_h: bool, depth: u8,
+#[cold]
+#[inline(never)]
+pub(super) fn verify_fast_col_extreme(
+    store: &LayoutStore,
+    s: &super::fast_col::FastColResumeState,
 ) -> bool {
-    if !store.scroll_cull_targets.is_empty()
-        && store.scroll_cull_targets.iter().any(|t| t.list_slot == node || t.vp_slot == node)
-    { return false; }
-    if cs.display() != Display::Flex || cs.flex_wrap() != FlexWrap::NoWrap
-        || cs.gap().height.into_raw().is_percent()
-        || (cs.overflow().x == Overflow::Scroll && cs.scrollbar_width() != 0.0)
-    { return false; }
-    let dir = cs.flex_direction();
-    let is_row = dir.is_row();
-    let align_items = resolve_normal_alignment(cs.align_items());
-    let row_relax_ok = dir == FlexDirection::Row && cs.direction() == Direction::Ltr
-        && align_items.keyword != AlignItemsKeyword::Baseline
-        && has_zero_vert_pb(cs) && cs.box_sizing() == BoxSizing::BorderBox
-        && matches!(cs.align_content().keyword(), AlignContentKeyword::Normal
-            | AlignContentKeyword::Stretch | AlignContentKeyword::Start | AlignContentKeyword::FlexStart);
-    if definite_parent_h && (if is_row { !row_relax_ok } else {
-        dir != FlexDirection::Column || !matches!(cs.justify_content().keyword(),
-            AlignContentKeyword::Normal | AlignContentKeyword::FlexStart | AlignContentKeyword::Start)
-    }) { return false; }
-    let gc_start = meta.child_start as usize;
-    for j in 0..meta.child_len() as usize {
-        let gc_raw = store.curr_children[gc_start + j];
-        let gc_idx = gc_raw as usize;
-        let gc = &store.styles[gc_idx];
-        if gc.box_generation_mode() == BoxGenerationMode::None || gc.position().is_out_of_flow() { continue; }
-        let (mut auto_vm, mut auto_hm) = (false, false);
-        if !gc.is_inline_only() {
-            if gc.position() == Position::Relative {
-                let ins = gc.inset();
-                if ins.top.into_raw().uses_percentage() || ins.bottom.into_raw().uses_percentage() { return false; }
+    let active_count = s.active_count as usize;
+    let mut cursor_y = s.inset.top;
+    let mut active_k = 0usize;
+    let mut check_fc = |fc: FastChild| -> bool {
+        let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
+        let off_m = crate::scratch::compute_alignment_offset(
+            s.free_main,
+            active_count,
+            s.gap,
+            s.jmode,
+            false,
+            active_k == 0,
+        );
+        let cy = cursor_y + off_m + fc.margin.top;
+        cursor_y += off_m + fc.margin.vertical_axis_sum() + main;
+        active_k += 1;
+        off_m.is_finite()
+            && cy.is_finite()
+            && cursor_y.is_finite()
+            && cross_pos_is_finite(
+                s.inset.left,
+                s.eff_inner_w,
+                fc.cross,
+                fc.margin.left,
+                fc.margin.right,
+                fc.aself,
+            )
+    };
+    if s.fast_base != NO_FAST_SLICE {
+        let base = s.fast_base as usize;
+        for &fc in &store.scratch.fast_children[base..base + active_count] {
+            if !check_fc(fc) {
+                return false;
             }
-            let m = gc.margin();
-            (auto_vm, auto_hm) = (m.top.is_auto() || m.bottom.is_auto(), m.left.is_auto() || m.right.is_auto());
-            if definite_parent_h && !is_row && auto_vm { return false; }
         }
-        let gc_meta = store.meta[gc_idx];
-        let gc_len = gc_meta.child_len();
-        let h_raw = gc.size().height.into_raw();
-        let aself = resolve_normal_alignment(gc.align_self().unwrap_or(align_items)).keyword;
-        if is_row {
-            if !gc.ignores_parent_height() { return false; }
-            if !definite_parent_h && gc_len == 0 && h_raw.is_length() && h_raw.value().is_finite() { continue; }
-            if !row_relax_ok || aself == AlignItemsKeyword::Baseline || !row_child_main_definite(gc)
-                || (gc_len > 0 && gc.display() != Display::Flex)
-            { return false; }
-            if h_raw.is_length() && h_raw.value().is_finite() && h_raw.value() >= 0.0 { continue; }
-            if h_raw.is_auto() && node_height_monotonic(gc, gc_len > 0) {
-                if aself == AlignItemsKeyword::Stretch && !auto_vm { continue; }
-                if depth > 0 && gc_len > 0 && gc.flex_direction() == FlexDirection::Column
-                    && gc.min_size().height.is_auto() && gc.max_size().height.is_auto()
-                    && auto_height_container_safe(store, SlotId(gc_raw), gc, gc_meta, true, depth - 1)
-                { continue; }
-            }
-            return false;
-        } else if definite_parent_h {
-            let fb_raw = gc.flex_basis().into_raw();
-            if !gc.ignores_parent_height() || gc.flex_grow() != 0.0 || gc.flex_shrink() != 0.0
-                || !(h_raw.is_auto() || (h_raw.is_length() && h_raw.value().is_finite()))
-                || !(fb_raw.is_auto() || (fb_raw.is_length() && fb_raw.value().is_finite()))
-            { return false; }
-            if gc_len == 0 { continue; }
-            if cs.whole_rows_column() || gc.display() != Display::Flex || !node_height_monotonic(gc, true)
-                || !gc.min_size().height.is_auto() || !gc.max_size().height.is_auto()
-            { return false; }
-            if h_raw.is_length() && h_raw.value() >= 0.0 && (fb_raw.is_auto() || fb_raw.value() == h_raw.value()) {
-                continue;
-            }
-            let def_w = def_finite_lp(gc.size().width.into_raw())
-                || (gc.size().width.is_auto() && !auto_hm && aself == AlignItemsKeyword::Stretch);
-            if h_raw.is_auto() && fb_raw.is_auto() && depth > 0 && def_w
-                && auto_height_container_safe(store, SlotId(gc_raw), gc, gc_meta, true, depth - 1)
-            { continue; }
-            return false;
-        } else if gc.flex_grow() != 0.0 { return false; }
-    }
-    true
-}
-
-/// Checks whether evaluating an auto-height child once in `PerformLayout` with
-/// `known_dimensions.height = None` matches generic `enter_flex`'s two-pass `ComputeSize` +
-/// `PerformLayout` (`known_dimensions.height = Some(h)`) output, using a bounded (`depth <= 2`)
-/// height-independence check for nested `Row` and `Column` containers.
-pub(super) fn auto_height_child_safe(
-    store: &LayoutStore, child: SlotId, cs: &LayoutStyle, meta: SlotMeta,
-    fc: &FastChild, definite_parent_h: bool,
-) -> bool {
-    if meta.child_len() == 0 {
-        // `compute_leaf_layout` passes `known.width` on `ComputeSize` and `Size::NONE` plus
-        // `avail.width = known.width - inset_sum.width` on `PerformLayout`. Require zero
-        // horizontal inset so callbacks such as `picture_size` see the identical width.
-        return fc.padding.left == 0.0 && fc.padding.right == 0.0
-            && fc.border.left == 0.0 && fc.border.right == 0.0
-            && (fc.overflow.y != Overflow::Scroll || fc.scrollbar_width == 0.0);
-    }
-    auto_height_container_safe(store, child, cs, meta, definite_parent_h, 2)
-}
-
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn raw_is_neg_or_non_finite(raw: CompactLength) -> bool {
-    if raw.is_auto() {
-        false
     } else {
-        let v = raw.value();
-        !v.is_finite() || v < 0.0
-    }
-}
-
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> bool {
-    let fg = st.flex_grow();
-    let fs = st.flex_shrink();
-    if st.aspect_ratio().is_some()
-        || !fg.is_finite()
-        || fg < 0.0
-        || !fs.is_finite()
-        || fs < 0.0
-        || st.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-    {
-        return false;
-    }
-    if has_children
-        && (st.display() != Display::Flex
-            || st.flex_wrap() != FlexWrap::NoWrap
-            || st.whole_rows_column()
-            || st.align_items().keyword == AlignItemsKeyword::Baseline
-            || raw_is_neg_or_non_finite(st.gap().height.into_raw()))
-    {
-        return false;
-    }
-    let pad = st.padding();
-    if raw_is_neg_or_non_finite(pad.top.into_raw())
-        || raw_is_neg_or_non_finite(pad.bottom.into_raw())
-    {
-        return false;
-    }
-    if !st.is_inline_only() {
-        let m = st.margin();
-        let (mt, mb) = (m.top.into_raw(), m.bottom.into_raw());
-        let b = st.border();
-        let sw = st.scrollbar_width();
-        let zero_or_auto = |r: CompactLength| r.is_auto() || ((r.is_length() || r.is_percent()) && r.value() == 0.0);
-        if raw_is_neg_or_non_finite(mt)
-            || raw_is_neg_or_non_finite(mb)
-            || (!(zero_or_auto(mt) && zero_or_auto(mb)) && !st.max_size().height.is_auto())
-            || raw_is_neg_or_non_finite(b.top.into_raw())
-            || raw_is_neg_or_non_finite(b.bottom.into_raw())
-            || !sw.is_finite()
-            || sw < 0.0
-        {
-            return false;
+        let c_start = s.child_start as usize;
+        for k in 0..s.count as usize {
+            let cs_idx = store.curr_children[c_start + k] as usize;
+            let cs = &store.styles[cs_idx];
+            if cs.box_generation_mode() == BoxGenerationMode::None {
+                continue;
+            }
+            let Some(fc) = resolve_fast_child(
+                cs,
+                store.meta[cs_idx],
+                s.inner_w,
+                s.main_pct,
+                s.inner_w,
+                Some(s.eff_inner_w),
+                s.align_items,
+                true,
+                s.whole_rows,
+                false,
+                s.total_grow > 0.0,
+                false,
+                false,
+            ) else {
+                return false;
+            };
+            if !check_fc(fc) {
+                return false;
+            }
         }
     }
     true
-}
-
-/// Returns whether `root`'s in-flow subtree is guaranteed monotonic in vertical available space
-/// (`MinContent <= MaxContent`), memoized across solves in `SolverScratch::height_mono` and
-/// invalidated via `LayoutStore::invalidate_cull_column_slot` / `clear_cull_column_caches`.
-///
-/// Rejects non-flex containers (`Grid` / `Block`), wrapped flex containers (preventing cross-axis
-/// wrap coupling), `aspect_ratio`, `whole_rows_column`, `baseline` alignment, non-finite/negative
-/// flex factors, and non-finite/negative vertical margins, padding, borders, gaps, or scrollbars.
-/// Out-of-flow and `Display::None` descendants are skipped because they do not affect intrinsic height.
-pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) -> bool {
-    let root_idx = root.0 as usize;
-    if let Some(&cached) = store.scratch.height_mono.get(root_idx)
-        && cached != 0
-    {
-        return cached == 1;
-    }
-    let n = store.meta.len();
-    if store.scratch.height_mono.len() < n {
-        store.scratch.height_mono.resize(n, 0);
-        store.scratch.peak_height_mono = store.scratch.peak_height_mono.max(n);
-    }
-    let meta = &store.meta;
-    let styles = &store.styles;
-    let children = &store.curr_children;
-    let memo = &mut store.scratch.height_mono;
-    let stack = &mut store.scratch.height_mono_stack;
-    stack.clear();
-    stack.push((root.0, 0));
-    let mut last_bad = false;
-    'dfs: while let Some(&(raw, mut next_j)) = stack.last() {
-        let top_idx = stack.len() - 1;
-        let idx = raw as usize;
-        if next_j > 0 && last_bad {
-            memo[idx] = 2;
-            stack.pop();
-            continue;
-        }
-        last_bad = false;
-        let m = meta[idx];
-        let c_len = m.child_len();
-        if next_j == 0 {
-            match memo[idx] {
-                1 => {
-                    stack.pop();
-                    continue;
-                }
-                2 => {
-                    last_bad = true;
-                    stack.pop();
-                    continue;
-                }
-                _ => {}
-            }
-            let st = &styles[idx];
-            if st.box_generation_mode() == BoxGenerationMode::None {
-                memo[idx] = 1;
-                stack.pop();
-                continue;
-            }
-            if !node_height_monotonic(st, c_len > 0) {
-                memo[idx] = 2;
-                last_bad = true;
-                stack.pop();
-                continue;
-            }
-        }
-        let c_start = m.child_start as usize;
-        while next_j < c_len {
-            let c_raw = children[c_start + next_j as usize];
-            next_j += 1;
-            let ci = c_raw as usize;
-            let cs = &styles[ci];
-            if cs.position().is_out_of_flow() || cs.box_generation_mode() == BoxGenerationMode::None {
-                continue;
-            }
-            match memo[ci] {
-                1 => continue,
-                2 => {
-                    memo[idx] = 2;
-                    last_bad = true;
-                    stack.pop();
-                    continue 'dfs;
-                }
-                _ => {
-                    stack[top_idx].1 = next_j;
-                    stack.push((c_raw, 0));
-                    continue 'dfs;
-                }
-            }
-        }
-        memo[idx] = 1;
-        stack.pop();
-    }
-    memo[root_idx] == 1
 }

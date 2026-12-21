@@ -188,7 +188,7 @@ pub(super) fn step_resolve_flexible_lengths(
                     solver.store.scratch.flex_items[item_idx].resolved_minimum_main_size = min_main;
                 } else {
                     *waiting = true;
-                    return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                    return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                 }
             } else {
                 min_main = pb_main;
@@ -326,7 +326,7 @@ fn finish_remeasure_main(
             Some(out.size.get_abs(main_axis))
         } else {
             *wait = HypCrossWait::ReMeasureMin(new_raw_main);
-            return Some(StepOutcome::PushChild {
+            return Some(StepOutcome::PushUncachedChild {
                 slot,
                 input: inp,
                 round_for_parent: in_whole_rows_col,
@@ -477,7 +477,7 @@ pub(super) fn step_hypothetical_cross_size(
                         (raw, raw.maybe_clamp(t_min_c, t_max_c).max(pb_cross), true)
                     } else {
                         *wait = HypCrossWait::Cross;
-                        return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                        return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                     }
                 }
             }
@@ -517,7 +517,7 @@ pub(super) fn step_hypothetical_cross_size(
                 }
             } else {
                 *wait = HypCrossWait::ReMeasureMain;
-                return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
             }
         }
         *i += 1;

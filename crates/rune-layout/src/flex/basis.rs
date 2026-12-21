@@ -13,7 +13,7 @@ use crate::types::{
     AlignItemsKeyword, AlignSelf, BoxSizing, Display, FlexWrap, LayoutOutput, SizingMode,
 };
 
-use super::setup::subtree_height_monotonic;
+use super::auto_height::subtree_height_monotonic;
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -177,7 +177,7 @@ pub(super) fn step_flex_base_size(
                     *raw_flex_basis = out.size.get_abs(main_axis);
                 } else {
                     *wait = BaseWait::Basis;
-                    return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                    return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                 }
             }
         } else if *wait == BaseWait::Basis {
@@ -223,7 +223,7 @@ pub(super) fn step_flex_base_size(
                         out.size.get_abs(main_axis).maybe_min(size.main_axis(dir)).maybe_min(t_max.main_axis(dir)).max(pb_main)
                     } else {
                         *wait = BaseWait::MinContent;
-                        return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                        return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                     }
                 }
             }
@@ -560,7 +560,7 @@ pub(super) fn step_container_main_size(
                         } else {
                             *waiting = true;
                             *pending_cross_known = ckd.cross_axis(dir);
-                            return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                            return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                         }
                     }
                 }

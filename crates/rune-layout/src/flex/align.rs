@@ -89,7 +89,7 @@ pub(super) fn step_children_baselines(
                 out
             } else {
                 *waiting = true;
-                return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
             }
         };
         let h = measured.size.height;
@@ -429,7 +429,7 @@ pub(super) fn step_final_layout_pass(
                 out
             } else {
                 *waiting = true;
-                return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
             }
         };
         let size = lo.size;
