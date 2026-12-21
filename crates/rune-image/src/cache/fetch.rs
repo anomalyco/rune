@@ -1,6 +1,10 @@
 //! Background keyed image fetching (dedicated bounded fetch pool on native, `spawn_local` / sync
 //! on `wasm32`) and browser-side encoded/URL decode dispatch.
 
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+use std::future::Future;
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::Mutex;
@@ -641,57 +645,58 @@ impl ImageCache {
 }
 
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-pub(crate) async fn decode_input_web(
-    input: Input,
-    svg_fonts: SvgFontSnapshot,
-    weak: &Weak<State>,
-    alive: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, DecodeFailure>> {
+enum WebDecodePlan {
+    Url { url: String, opts: from_url::FetchOptions },
+    Encoded {
+        bytes: Arc<[u8]>,
+        limits: ImageLimits,
+        max_px: Option<u32>,
+        allow_anim: bool,
+        intrinsic_override: Option<[f32; 2]>,
+    },
+    #[cfg(not(feature = "svg"))]
+    Svg { bytes: Arc<[u8]>, px: u32, limits: ImageLimits },
+    Sync(Input),
+}
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+fn plan_web_decode(input: Input) -> WebDecodePlan {
+    let allow_anim = crate::animated::web::allow_browser_animation;
+    let url_plan = |url, svg_px, max_raster_px, limits, allow_animation| WebDecodePlan::Url {
+        url,
+        opts: from_url::FetchOptions { svg_px, max_raster_px, limits, allow_animation },
+    };
+    let encoded_plan = |bytes, limits, max_px, allow_animation, intrinsic_override| {
+        WebDecodePlan::Encoded { bytes, limits, max_px, allow_anim: allow_animation, intrinsic_override }
+    };
     match input {
-        Input::Url(url, px) => from_url::fetch_and_land_in_slices(&url, px, &svg_fonts, weak, alive)
-            .await
-            .map(|res| res.map_err(DecodeFailure::from)),
+        Input::Url(url, px) => url_plan(url, px, None, ImageLimits::new(), true),
         Input::UrlLimited(limited) => {
             let (url, px, limits) = *limited;
-            from_url::fetch_and_land_with_limits_in_slices(&url, px, limits, &svg_fonts, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            url_plan(url, px, None, limits, allow_anim(None, limits))
         }
         Input::UrlScaled(scaled) => {
             let (url, max_px, limits) = *scaled;
-            from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, &svg_fonts, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            url_plan(url, max_px, Some(max_px), limits, allow_anim(Some(max_px), limits))
         }
         Input::UrlResized(resized) => {
             let (url, target, limits) = *resized;
-            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, &svg_fonts, weak, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            let max_px = target.max_px();
+            url_plan(url, max_px, Some(max_px), limits, allow_anim(Some(max_px), limits))
         }
         Input::Encoded(bytes) if browser_decodes(&bytes) => {
-            decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            encoded_plan(bytes, ImageLimits::new(), None, true, None)
         }
         Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
             let limits = *limits;
-            let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
-            decode_encoded_in_browser(&bytes, limits, None, allow_anim, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            encoded_plan(bytes, limits, None, allow_anim(None, limits), None)
         }
         Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-            decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            encoded_plan(bytes, ImageLimits::new(), Some(max_px), false, None)
         }
         Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
             let limits = *limits;
-            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            encoded_plan(bytes, limits, Some(max_px), allow_anim(Some(max_px), limits), None)
         }
         Input::EncodedResized(resized) if browser_decodes(&resized.0) => {
             let (bytes, target, limits) = *resized;
@@ -700,33 +705,65 @@ pub(crate) async fn decode_input_web(
                 let (tw, th) = target.dimensions(w, h);
                 tw.max(th)
             });
-            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
-            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
-                .await
-                .map(|mut res| {
-                    if let (Ok(decoded), Some([w, h])) = (&mut res, orig)
-                        && decoded.intrinsic.is_none()
-                    {
-                        decoded.intrinsic = Some([w as f32, h as f32]);
-                    }
-                    res.map_err(DecodeFailure::from)
-                })
+            let intrinsic_override = orig.map(|[w, h]| [w as f32, h as f32]);
+            encoded_plan(bytes, limits, Some(max_px), allow_anim(Some(max_px), limits), intrinsic_override)
         }
         #[cfg(not(feature = "svg"))]
-        Input::Svg(bytes, px) => {
-            from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
-        }
+        Input::Svg(bytes, px) => WebDecodePlan::Svg { bytes, px, limits: ImageLimits::new() },
         #[cfg(not(feature = "svg"))]
         Input::SvgLimited(svg) => {
             let (bytes, px, limits) = *svg;
-            from_url::decode_svg_in_browser("svg", &bytes, px, limits, alive)
-                .await
-                .map(|res| res.map_err(DecodeFailure::from))
+            WebDecodePlan::Svg { bytes, px, limits }
         }
-        input => input.decode(&svg_fonts, alive),
+        input => WebDecodePlan::Sync(input),
     }
+}
+
+/// Type-erases the browser decode future behind `Pin<Box<dyn Future>>` so every outer `.await` site
+/// polls one shared state machine and keeps only an 8-byte fat pointer live on `wasm32`.
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+#[inline(never)]
+pub(crate) fn decode_input_web<'a>(
+    input: Input,
+    svg_fonts: SvgFontSnapshot,
+    weak: &'a Weak<State>,
+    alive: &'a dyn Fn() -> bool,
+) -> Pin<Box<dyn Future<Output = Option<Result<Decoded, DecodeFailure>>> + 'a>> {
+    Box::pin(decode_input_web_inner(input, svg_fonts, weak, alive))
+}
+
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+#[inline(never)]
+async fn decode_input_web_inner(
+    input: Input,
+    svg_fonts: SvgFontSnapshot,
+    weak: &Weak<State>,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, DecodeFailure>> {
+    let decoded = match plan_web_decode(input) {
+        WebDecodePlan::Url { url, opts } => {
+            from_url::fetch_and_land_in_slices_with_limits(&url, opts, &svg_fonts, weak, alive)
+                .await
+        }
+        WebDecodePlan::Encoded { bytes, limits, max_px, allow_anim, intrinsic_override } => {
+            decode_encoded_in_browser(&bytes, limits, max_px, allow_anim, alive)
+                .await
+                .map(|mut res| {
+                    if let (Ok(decoded), Some(intrinsic)) = (&mut res, intrinsic_override)
+                        && decoded.intrinsic.is_none()
+                    {
+                        decoded.intrinsic = Some(intrinsic);
+                    }
+                    res
+                })
+        }
+        #[cfg(not(feature = "svg"))]
+        WebDecodePlan::Svg { bytes, px, limits } => {
+            from_url::decode_svg_in_browser("svg", &bytes, px, limits, alive).await
+        }
+        WebDecodePlan::Sync(input) => return input.decode(&svg_fonts, alive),
+    };
+    decoded.map(|res| res.map_err(DecodeFailure::from))
 }
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
