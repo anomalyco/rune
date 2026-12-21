@@ -148,15 +148,15 @@ fn shift_past(side: LoopSide, r: [f32; 4], obs: [f32; 4], gap: f32) -> f32 {
 
 /// Pushes self-loops on one node outward until no pair of orthogonal labels or curves/labels
 /// overlap within [`CLEAR_GAP`] and every same-face stacked loop stays past its inner neighbour.
-fn relax(list: &mut [Entry], size_scr: [f32; 2]) {
+fn relax(list: &mut [(usize, Entry)], size_scr: [f32; 2]) {
     let (hw, hh) = (size_scr[0] / 2.0, size_scr[1] / 2.0);
     let max_passes = (list.len() * 4 + 8).min(64);
     for _ in 0..max_passes {
         let mut changed = false;
         for i in 0..list.len() {
             let (head, tail) = list.split_at_mut(i + 1);
-            let a = &mut head[i];
-            for b in tail {
+            let a = &mut head[i].1;
+            for (_, b) in tail {
                 if a.side == b.side {
                     let need = a.reach() + STACK_GAP;
                     if b.offset < need - 1e-3 {
@@ -212,7 +212,8 @@ pub(super) fn assign(
     layers: &FlatLayers,
     node_chains: &[&[usize]],
 ) -> (Vec<Option<LoopSlot>>, Vec<[f32; 4]>) {
-    if !g.edges.iter().any(|e| e.from == e.to && !e.invisible) {
+    let loop_count = g.edges.iter().filter(|e| e.from == e.to && !e.invisible).count();
+    if loop_count == 0 {
         return (Vec::new(), Vec::new());
     }
     let n = g.sizes.len();
@@ -251,7 +252,7 @@ pub(super) fn assign(
     let mut count = vec![[0usize; 4]; n];
     let mut extent = vec![[0.0f32; 4]; n];
     let mut cross = vec![[0.0f32; 4]; n];
-    let mut by_node: Vec<Vec<Entry>> = (0..n).map(|_| Vec::new()).collect();
+    let mut entries: Vec<(usize, Entry)> = Vec::with_capacity(loop_count);
 
     for (i, e) in g.edges.iter().enumerate() {
         if e.from != e.to || e.invisible {
@@ -289,20 +290,22 @@ pub(super) fn assign(
         count[v][si] += 1;
         extent[v][si] = entry.reach();
         cross[v][si] = entry.half_cross();
-        by_node[v].push(entry);
+        entries.push((v, entry));
+    }
+
+    if entries.len() > 1 && !entries.windows(2).all(|w| (w[0].0, w[0].1.edge) < (w[1].0, w[1].1.edge)) {
+        crate::sort::small_sort_unstable_by(&mut entries, |a, b| (a.0, a.1.edge) < (b.0, b.1.edge));
     }
 
     let mut slots = vec![None; g.edges.len()];
     let mut pad = vec![[0.0f32; 4]; n];
-    for (v, mut list) in by_node.into_iter().enumerate() {
-        if list.is_empty() {
-            continue;
-        }
+    for group in entries.chunk_by_mut(|a, b| a.0 == b.0) {
+        let v = group[0].0;
         let size_scr = to_scr(g.sizes[v]);
-        if list.len() > 1 {
-            relax(&mut list, size_scr);
+        if group.len() > 1 {
+            relax(group, size_scr);
         }
-        for e in list {
+        for (_, e) in group.iter() {
             let node_half_cross = if e.side.is_horiz() { size_scr[1] / 2.0 } else { size_scr[0] / 2.0 };
             let overhang = (e.half_cross() - node_half_cross).max(0.0);
             let face = e.side.layout_face(g.across);
