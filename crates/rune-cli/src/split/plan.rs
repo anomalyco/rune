@@ -10,6 +10,11 @@ use crate::args::error_fmt;
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
+use crate::split::bridge::{
+    GENERIC_WRAPPER_PREFIX, HOST_BRIDGE_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX,
+    MAIN_GLOBAL_BRIDGE_PREFIX, ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX,
+    count_generic_wrapper_ranks, next_bridge_name, rank_by_symbol, rank_host_imports,
+};
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::{Owner, OwnerSlot, SlotMap, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
@@ -125,13 +130,21 @@ pub(super) fn plan_cross_module_exports(
     shared_funcs: &[u32],
     chunk_funcs: &[u32],
 ) -> Result<ExportMaps, CliError> {
+    let total_funcs = module.total_funcs() as usize;
+    let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
     let (mut main_needed_funcs, mut main_needed_hosts, mut main_needed_globals, mut shared_needed_funcs) =
         (DenseBitSet::new(), DenseBitSet::new(), DenseBitSet::new(), DenseBitSet::new());
+    let (mut func_importers, mut global_importers, mut stamp_cursor) = (
+        ImporterCounts::with_limit(total_funcs),
+        ImporterCounts::with_limit(total_globals),
+        ModuleStampCursor::new(),
+    );
 
     for &f in shared_funcs.iter().chain(chunk_funcs) {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
             let caller_slot = func_slot(module.num_imported_funcs, func_slots, f);
+            let stamp = stamp_cursor.stamp_for(caller_slot);
             for &callee in module.edges.direct_funcs(&body.direct_funcs) {
                 if callee < module.num_imported_funcs {
                     if wbg.marker_imports.contains(callee) {
@@ -142,24 +155,29 @@ pub(super) fn plan_cross_module_exports(
                         )));
                     }
                     main_needed_hosts.insert(callee);
+                    func_importers.record(callee, stamp);
                 } else if !wbg.pure_describe_funcs.contains(callee) {
                     match func_slot(module.num_imported_funcs, func_slots, callee) {
-                        OwnerSlot::Main => { main_needed_funcs.insert(callee); }
+                        OwnerSlot::Main => {
+                            main_needed_funcs.insert(callee);
+                            func_importers.record(callee, stamp);
+                        }
                         OwnerSlot::Shared if caller_slot != OwnerSlot::Shared => {
                             shared_needed_funcs.insert(callee);
+                            func_importers.record(callee, stamp);
                         }
                         _ => {}
                     }
                 }
             }
-            insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut main_needed_globals)?;
+            let used_globals = module.edges.used_globals(&body.used_globals);
+            insert_checked_globals(module, used_globals, &mut main_needed_globals)?;
+            global_importers.record_all(used_globals, stamp);
         }
     }
 
     let (mut used_main, mut main_exports, mut main_export_wrappers) =
         (HashSet::new(), Vec::new(), Vec::new());
-    let total_funcs = module.total_funcs() as usize;
-    let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
     let (mut main_func_names, mut main_global_names) =
         (DenseNames::with_limit(total_funcs), DenseNames::with_limit(total_globals));
 
@@ -208,45 +226,45 @@ pub(super) fn plan_cross_module_exports(
             });
         }
     }
-    for (f, key) in sorted_host_imports(module, &main_needed_hosts) {
-        let base = key
-            .map(|(m, n)| compact_export_name("_h", &format!("{m}\0{n}")))
-            .unwrap_or_else(|| format!("__rune_host_{f}"));
-        let name = unique_name(&base, &mut used_main);
+    let (mut next_h_rank, mut next_w_rank, mut next_m_rank, mut next_g_rank) = (0u32, 0, 0, 0);
+    for (f, key) in rank_host_imports(module, &main_needed_hosts, &func_importers) {
+        let name = next_bridge_name(HOST_BRIDGE_PREFIX, key.is_some(), &mut next_h_rank, "__rune_host_", f, &mut used_main);
         let w_idx = main_export_wrappers.len();
         main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
         main_func_names.insert(f, name.clone());
         main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
     }
-    for f in sorted_by_symbol(&main_needed_funcs, &module.func_names) {
+    for f in rank_by_symbol(&main_needed_funcs, &module.func_names, &func_importers) {
         if !main_func_names.contains_key(f) {
-            let sym = module.func_names.get(f);
+            let has_name = module.func_names.get(f).is_some();
             if wbg.generic_import_shims.contains(f) {
-                let name = unique_name(&compact_or_fallback("_w", sym, "__rune_gen_", f), &mut used_main);
+                let name = next_bridge_name(GENERIC_WRAPPER_PREFIX, has_name, &mut next_w_rank, "__rune_gen_", f, &mut used_main);
                 let w_idx = main_export_wrappers.len();
                 main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
                 main_func_names.insert(f, name.clone());
                 main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
                 continue;
             }
-            let name = unique_name(&compact_or_fallback("_m", sym, "__rune_main_fn_", f), &mut used_main);
+            let name = next_bridge_name(MAIN_FUNC_BRIDGE_PREFIX, has_name, &mut next_m_rank, "__rune_main_fn_", f, &mut used_main);
             main_func_names.insert(f, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
         }
     }
-    for g in sorted_by_symbol(&main_needed_globals, &module.global_names) {
+    for g in rank_by_symbol(&main_needed_globals, &module.global_names, &global_importers) {
         if !main_global_names.contains_key(g) {
-            let name = unique_name(&compact_or_fallback("_g", module.global_names.get(g), "__rune_main_global_", g), &mut used_main);
+            let has_name = module.global_names.get(g).is_some();
+            let name = next_bridge_name(MAIN_GLOBAL_BRIDGE_PREFIX, has_name, &mut next_g_rank, "__rune_main_global_", g, &mut used_main);
             main_global_names.insert(g, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
         }
     }
     rune_core::sort::small_sort_unstable_by(&mut main_exports, |a, b| a.name < b.name);
 
-    let (mut used_shared, mut shared_func_names, mut shared_exports) =
-        (HashSet::new(), DenseNames::with_limit(total_funcs), Vec::new());
-    for f in sorted_by_symbol(&shared_needed_funcs, &module.func_names) {
-        let name = unique_name(&compact_or_fallback("_s", module.func_names.get(f), "__rune_shared_fn_", f), &mut used_shared);
+    let (mut used_shared, mut shared_func_names, mut shared_exports, mut next_s_rank) =
+        (HashSet::new(), DenseNames::with_limit(total_funcs), Vec::new(), 0u32);
+    for f in rank_by_symbol(&shared_needed_funcs, &module.func_names, &func_importers) {
+        let has_name = module.func_names.get(f).is_some();
+        let name = next_bridge_name(SHARED_FUNC_BRIDGE_PREFIX, has_name, &mut next_s_rank, "__rune_shared_fn_", f, &mut used_shared);
         shared_func_names.insert(f, name.clone());
         shared_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
@@ -317,30 +335,45 @@ pub(super) fn build_main_plan(
     // `wasm-bindgen` descriptors (which `--keep-lld-exports` would otherwise keep GC-rooted).
     // If a generic import shim's slot is referenced outside descriptor functions or from data,
     // keep the slot populated via a forwarding wrapper thunk so `wasm-bindgen` rewrites its call.
-    let (mut active_elements, mut used_names): (Vec<_>, Option<HashSet<String>>) = (Vec::new(), None);
-    let (total_funcs, mut wrapper_by_func) = (module.total_funcs() as usize, DenseMap::new());
+    let (mut active_elements, total_funcs, mut wrapper_by_func) =
+        (Vec::new(), module.total_funcs() as usize, DenseMap::new());
     let is_shim = |f| wbg.generic_import_shims.contains(f) && wbg.runtime_table_referenced_shims.contains(f);
-    let init = if !wbg.runtime_table_referenced_shims.is_empty() && !existing_slots.is_empty() { export_wrappers.as_slice() } else { &[] };
-    for (idx, w) in init.iter().enumerate() {
-        if is_shim(w.target_input_func) && !wrapper_by_func.contains_key(w.target_input_func) {
-            check_dense_index(w.target_input_func, total_funcs, "export wrapper function")?;
-            wrapper_by_func.insert(w.target_input_func, checked_dense_value(idx, "export wrapper")?);
+    if !wbg.runtime_table_referenced_shims.is_empty() && !existing_slots.is_empty() {
+        for (idx, w) in export_wrappers.iter().enumerate() {
+            if is_shim(w.target_input_func) && !wrapper_by_func.contains_key(w.target_input_func) {
+                check_dense_index(w.target_input_func, total_funcs, "export wrapper function")?;
+                wrapper_by_func.insert(w.target_input_func, checked_dense_value(idx, "export wrapper")?);
+            }
+        }
+        let mut table_only = DenseBitSet::new();
+        for (_, func_idx) in existing_slots.iter() {
+            if is_shim(func_idx) && !wrapper_by_func.contains_key(func_idx) {
+                check_dense_index(func_idx, total_funcs, "export wrapper function")?;
+                table_only.insert(func_idx);
+            }
+        }
+        if !table_only.is_empty() {
+            let mut next_w_rank = count_generic_wrapper_ranks(export_wrappers.iter().map(|w| w.export_name.as_str()));
+            let mut used: HashSet<String> = exports
+                .iter()
+                .map(|e| e.name.clone())
+                .chain(export_wrappers.iter().map(|w| w.export_name.clone()))
+                .collect();
+            for func_idx in rank_by_symbol(&table_only, &module.func_names, &ImporterCounts::new()) {
+                let idx = export_wrappers.len();
+                wrapper_by_func.insert(func_idx, checked_dense_value(idx, "export wrapper")?);
+                let has_name = module.func_names.get(func_idx).is_some();
+                let export_name = next_bridge_name(GENERIC_WRAPPER_PREFIX, has_name, &mut next_w_rank, "__rune_gen_", func_idx, &mut used);
+                export_wrappers.push(PlannedExportWrapper { export_name, target_input_func: func_idx });
+            }
         }
     }
     for (slot, func_idx) in existing_slots.iter() {
         if is_shim(func_idx) {
-            let w_idx = if let Some(idx) = wrapper_by_func.get(func_idx) { idx as usize } else {
-                let idx = export_wrappers.len();
-                check_dense_index(func_idx, total_funcs, "export wrapper function")?;
-                wrapper_by_func.insert(func_idx, checked_dense_value(idx, "export wrapper")?);
-                let used = used_names.get_or_insert_with(|| {
-                    exports.iter().map(|e| e.name.clone()).chain(export_wrappers.iter().map(|w| w.export_name.clone())).collect()
-                });
-                let base = compact_or_fallback("_w", module.func_names.get(func_idx), "__rune_gen_", func_idx);
-                export_wrappers.push(PlannedExportWrapper { export_name: unique_name(&base, used), target_input_func: func_idx });
-                idx
+            let Some(w_idx) = wrapper_by_func.get(func_idx) else {
+                unreachable!("table-referenced generic import shim registered before element emission");
             };
-            active_elements.push((slot, PlannedElemTarget::Wrapper(w_idx)));
+            active_elements.push((slot, PlannedElemTarget::Wrapper(w_idx as usize)));
             continue;
         }
         if wbg.is_compile_time_descriptor(func_idx) || wbg.marker_imports.contains(func_idx) {
@@ -666,27 +699,6 @@ fn collect_chunk_manifest_imports(
     out
 }
 
-const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
-const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/// Returns a deterministic, CDN-cache-stable `<prefix><8 base-62 chars>` bridge export name
-/// derived from the 64-bit FNV-1a hash of `symbol`.
-pub(crate) fn compact_export_name(prefix: &str, symbol: &str) -> String {
-    let mut hash = FNV1A_64_OFFSET;
-    for &byte in symbol.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
-    }
-    let mut out = String::with_capacity(prefix.len() + 8);
-    out.push_str(prefix);
-    for _ in 0..8 {
-        out.push(char::from(BASE62[(hash % 62) as usize]));
-        hash /= 62;
-    }
-    out
-}
-
 fn collect_kept_main_globals(
     module: &ParsedModule, main_funcs: &[u32], main_data: &[u32],
     exports: &[PlannedExport], table_init_expr: Option<&[u8]>,
@@ -760,47 +772,4 @@ fn visit_const_expr_globals(bytes: &[u8], offset: usize, mut visit: impl FnMut(u
         }
     }
     Ok(())
-}
-
-fn compact_or_fallback(prefix: &str, name: Option<&str>, fallback: &str, idx: u32) -> String {
-    name.map(|s| compact_export_name(prefix, s)).unwrap_or_else(|| format!("{fallback}{idx}"))
-}
-
-fn sorted_host_imports<'a>(module: &'a ParsedModule, hosts: &DenseBitSet) -> Vec<(u32, Option<(&'a str, &'a str)>)> {
-    if hosts.is_empty() { return Vec::new(); }
-    let mut out: Vec<_> = hosts
-        .iter()
-        .map(|f| (f, module.imported_func(f).map(|(i, _)| (i.module.as_str(), i.name.as_str()))))
-        .collect();
-    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (a.1, a.0) < (b.1, b.0));
-    out
-}
-
-fn sorted_by_symbol(ids: &DenseBitSet, names: &DenseNames) -> Vec<u32> {
-    let mut out: Vec<u32> = ids.iter().collect();
-    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (names.get(*a), *a) < (names.get(*b), *b));
-    out
-}
-
-fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
-    if !used.contains(base) { used.insert(base.to_owned()); return base.to_owned(); }
-    for n in 1u32.. {
-        let candidate = format!("{base}_{n}");
-        if !used.contains(candidate.as_str()) { used.insert(candidate.clone()); return candidate; }
-    }
-    unreachable!()
-}
-
-#[cfg(test)]
-pub(crate) fn unique_export_name(base: &str, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    for n in 1u32.. {
-        let candidate = format!("{base}_{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-    unreachable!()
 }

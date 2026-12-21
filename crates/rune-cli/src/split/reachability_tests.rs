@@ -8,7 +8,7 @@ use wasmparser::{ExternalKind, KnownCustom, Name, Operator, Parser, Payload, Val
 use crate::split::abi::{MAIN_IMPORT_MODULE, SPLIT_POINTS_SECTION};
 use crate::split::graph::{Owner, build_split_plan};
 use crate::split::names::{TRAMPOLINE_NAME_PREFIX, WRAPPER_NAME_PREFIX};
-use crate::split::plan::compact_export_name;
+use crate::split::bridge::encode_ranked_export_name;
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
@@ -512,11 +512,12 @@ fn push_func_sym(symtab: &mut Vec<u8>, flags: u32, idx: u32, name: Option<&str>)
 
 #[test]
 fn compact_host_and_generic_wrappers_are_index_invariant_and_avoid_collisions() {
-    let host_name = compact_export_name("_h", "env\0ping");
-    let gen_name = compact_export_name("_w", "my_gen_shim");
-    let tbl_gen_name = compact_export_name("_w", "tbl_only_shim");
+    let host_name = encode_ranked_export_name("_h", 0);
+    let gen_name = encode_ranked_export_name("_w", 0);
+    let tbl_gen_name = encode_ranked_export_name("_w", 1);
+    assert_eq!((host_name.as_str(), gen_name.as_str(), tbl_gen_name.as_str()), ("_h0", "_w0", "_w1"));
     for (prefix, name) in [("_h", &host_name), ("_w", &gen_name), ("_w", &tbl_gen_name)] {
-        assert!(name.len() == 10 && name.starts_with(prefix), "{name}");
+        assert!(name.len() == 3 && name.starts_with(prefix), "{name}");
         assert!(name.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric), "{name}");
     }
 
@@ -696,7 +697,7 @@ fn prunes_unreferenced_split_guard_globals_and_remaps_kept_indices() {
     assert_eq!(main.global_init_gets[2], vec![2]);
     assert_eq!(main.exports.get("real_g"), Some(&(ExternalKind::Global, 3)));
     assert_eq!(main.exports.get("after_g"), Some(&(ExternalKind::Global, 4)));
-    let chunk_g = compact_export_name("_g", "__rune_split_guard_chunk");
+    let chunk_g = encode_ranked_export_name("_g", 0);
     assert_eq!(main.exports.get(&chunk_g), Some(&(ExternalKind::Global, 5)));
     assert!(!main.exports.keys().any(|k| k.starts_with("__rune_split_guard_")));
     assert_eq!(main.code_global_gets[0], vec![1, 4]);
