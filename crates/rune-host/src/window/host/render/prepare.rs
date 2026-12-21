@@ -41,7 +41,7 @@ pub use self::unfocused::{
 #[inline]
 #[doc(hidden)] pub fn flat_fallback_spatial_nodes(
     rt: &crate::runtime::RuntimeCore,
-) -> &[crate::render::SpatialNode] {
+) -> &[rune_paint::SpatialNode] {
     if rt.has_non_identity_spatial_nodes() { rt.spatial_nodes() } else { &[] }
 }
 
