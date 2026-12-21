@@ -3,8 +3,8 @@
 
 use super::{Delays, Effect, Event, Target, Tip, step, suppress_at};
 use crate::{
-    Cx, El, Env, HelpLook, Link, PointerButton, PointerKind, Runtime, Span, TextEdit, TextStyle,
-    TouchPhase, col, el, rich, text, text_input,
+    Cx, El, Env, HelpLook, Key, KeyEvent, Link, Mods, PointerButton, PointerKind, Runtime, Span,
+    TextEdit, TextStyle, TouchPhase, col, el, rich, text, text_input,
 };
 
 #[derive(Default)]
@@ -389,4 +389,73 @@ fn touch_tap_and_forced_help_sibling_click_behave_cleanly() {
     rt.update(|s, _| s.forced_a = false);
     rt.frame(0.6);
     hover_open(&mut rt, bx, by, "Tip B");
+}
+
+#[test]
+fn keyboard_focus_suppression_survives_forced_help_while_pointer_is_over_empty_space() {
+    fn focus_view(forced_a: &bool, cx: &mut Cx<bool>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5).skip_delay(0.5).fade(0.0, 0.2, 0.96).on_focus(true));
+        col()
+            .size(400.0, 200.0)
+            .gap(6.0)
+            .child(el().key("a").size(120.0, 30.0).help("Tip A").help_open(*forced_a))
+            .child(el().key("b").size(120.0, 30.0).focusable(true).help("Tip B"))
+            .child(el().key("c").size(120.0, 30.0).focusable(true).help("Tip C"))
+    }
+    let key = |rt: &mut Runtime<bool>, k: Key, shift: bool| {
+        rt.key(KeyEvent { key: k, mods: Mods { shift, ..Default::default() } });
+    };
+    fn tip_of(rt: &Runtime<bool>) -> Option<&str> { rt.help_tooltip().map(|(t, _)| t) }
+    let mut rt = Runtime::new(false, focus_view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (ex, ey) = (360.0, 170.0);
+    let c_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("c")).unwrap();
+    let (cx, cy) = mid(rt.drawn_box(c_idx));
+
+    // Place pointer on empty space and keyboard-focus "b".
+    rt.pointer_move(ex, ey);
+    key(&mut rt, Key::Tab, false);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), Some("Tip B"));
+
+    // Force "a" open, dismiss via Escape while pointer stays over empty space, and step a frame.
+    rt.update(|f, _| *f = true);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), Some("Tip A"));
+    key(&mut rt, Key::Escape, false);
+    assert!(matches!(&rt.core().pointer.help.state, Tip::Suppressed { target } if target.path.ends_with("b")));
+    rt.frame(0.0);
+    assert_eq!(tip_of(&rt), Some("Tip A"));
+    assert!(!rt.core().help_changes());
+
+    // Closing forced "a" keeps "b" suppressed (no warm skip-open or immediate focus reopen).
+    rt.update(|f, _| *f = false);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), None, "keyboard-focused b must stay suppressed after forced a closes");
+    assert!(rt.core().pointer.help.leaving.is_some());
+    assert!(matches!(&rt.core().pointer.help.state, Tip::Suppressed { target } if target.path.ends_with("b")));
+    rt.frame(1.0);
+    assert_eq!(tip_of(&rt), None);
+
+    // Moving focus away to "c" and back to "b" re-arms "b".
+    key(&mut rt, Key::Tab, false);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), Some("Tip C"));
+    key(&mut rt, Key::Tab, true);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), Some("Tip B"));
+
+    // Moving the pointer onto a different reachable help element ("c") while "a" is forced clears
+    // the stashed keyboard suppression on "b", so returning to empty space and closing "a" re-arms "b".
+    rt.update(|f, _| *f = true);
+    rt.frame(0.01);
+    key(&mut rt, Key::Escape, false);
+    rt.frame(0.0);
+    rt.pointer_move(cx, cy);
+    assert!(rt.core().help_changes());
+    rt.frame(0.01);
+    rt.pointer_move(ex, ey);
+    rt.update(|f, _| *f = false);
+    rt.frame(0.01);
+    assert_eq!(tip_of(&rt), Some("Tip B"));
 }

@@ -464,8 +464,15 @@ impl RuntimeCore {
     fn suppressed_target_active(&self, target: &Target) -> bool {
         if !self.host.popups.is_empty() { return true; }
         if let Some((x, y)) = self.pointer_help_pos() {
-            return self.held_hover().is_some()
-                || self.help_under(x, y).is_some_and(|(i, link, _)| target.matches(self.help_target_ref(i, link)));
+            if self.held_hover().is_some() {
+                if self.hover_live(&target.path).is_some() { return true; }
+            } else if let Some((i, link, _)) = self.help_under(x, y) {
+                let at = self.help_target_ref(i, link);
+                if target.matches(at) { return true; }
+                if !self.pointer.captured() || self.pointer.help.state.target().is_some_and(|t| t.matches(at)) {
+                    return false;
+                }
+            }
         }
         self.focused_help().is_some_and(|(i, link)| target.matches(self.help_target_ref(i, link)))
     }
