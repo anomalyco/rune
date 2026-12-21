@@ -38,45 +38,45 @@ impl RuntimeCore {
         self.element_at_within(Some(within), x, y, pick)
     }
 
+    #[cold] #[inline(never)] fn resolve_within(&self, key: &str) -> Option<usize> { self.tree.selects_index(key) }
+    #[cold] #[inline(never)] fn within_contains(&self, scope: usize, i: usize) -> bool { self.tree.contains_descendant(scope, i) }
+
+    #[cold] #[inline(never)] fn resolve_pick_hit(&self, id: NodeId, scope: Option<usize>) -> Option<usize> {
+        let i = *self.tree.node_index.get(&id)?;
+        (self.paint.drawn.get(i).is_some() && !self.subtree_exiting(i) && self.allowed(i) && scope.is_none_or(|s| self.within_contains(s, i))).then_some(i)
+    }
+
+    #[inline(never)] fn element_at_packed_interactive(&self, x: f32, y: f32, scope: Option<usize>) -> Option<Picked> {
+        self.find_packed_interactive_hit_at(x, y, scope).map(|p| self.picked_fast(p, x, y))
+    }
+
+    #[cold] #[inline(never)] fn element_at_hit_slow(&self, x: f32, y: f32, pick: Pick, scope: Option<usize>) -> Option<usize> {
+        match (pick.interactive, pick.drop_targets) {
+            (true, false) => self.find_hit_at(x, y, |id, r| self.hit_contains(id, r, x, y).then(|| self.resolve_pick_hit(id, scope)).flatten()),
+            (false, true) => self.find_drop_hit_at(x, y, |id, r, _| self.hit_contains(id, r, x, y).then(|| self.resolve_pick_hit(id, scope)).flatten()),
+            (true, true) => self.top_drop_or_hit_at(x, y, |id| self.resolve_pick_hit(id, scope)),
+            (false, false) => None,
+        }
+    }
+
+    #[cold] #[inline(never)] fn element_at_scan_slow(&self, x: f32, y: f32, pick: Pick, scope: Option<usize>) -> Option<usize> {
+        let order = self.paint.layer_paint_order();
+        let ok = |i: usize| scope.is_none_or(|s| self.within_contains(s, i)) && self.pickable(i, x, y, pick);
+        if order.is_empty() { crate::runtime::input::find_rev_present_safe(&self.tree, ok) }
+        else { order.iter().rev().map(|&k| k as usize).find(|&i| ok(i)) }
+    }
+
     #[doc(hidden)] pub fn element_at_within(&self, within: Option<&str>, x: f32, y: f32, pick: Pick) -> Option<Picked> {
-        let scope = match within {
-            Some(key) => Some(self.tree.selects_index(key)?),
-            None => None,
-        };
+        let scope = match within { Some(key) => Some(self.resolve_within(key)?), None => None };
         if pick.interactive && !pick.drop_targets && !self.paint.has_active_retained_layers() {
-            return self
-                .find_packed_interactive_hit_at(x, y, scope)
-                .map(|p| self.picked_fast(p, x, y));
+            return self.element_at_packed_interactive(x, y, scope);
         }
         let hit = if pick.interactive || pick.drop_targets {
-            let resolve = |id: NodeId| {
-                let i = *self.tree.node_index.get(&id)?;
-                (self.paint.drawn.get(i).is_some()
-                    && !self.subtree_exiting(i)
-                    && self.allowed(i)
-                    && scope.is_none_or(|scope| self.tree.contains_descendant(scope, i)))
-                    .then_some(i)
-            };
-            match (pick.interactive, pick.drop_targets) {
-                (true, false) => self.find_hit_at(x, y, |id, r| {
-                    self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
-                }),
-                (false, true) => self.find_drop_hit_at(x, y, |id, r, _| {
-                    self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
-                }),
-                (true, true) => self.top_drop_or_hit_at(x, y, resolve),
-                (false, false) => None,
-            }
+            self.element_at_hit_slow(x, y, pick, scope)
         } else if let Some(hit) = self.pick_top_in_grid(x, y, pick.transparent, scope) {
             return hit.map(|p| self.picked_fast(p, x, y));
         } else {
-            let order = self.paint.layer_paint_order();
-            let ok = |i: usize| scope.is_none_or(|s| self.tree.contains_descendant(s, i)) && self.pickable(i, x, y, pick);
-            if order.is_empty() {
-                crate::runtime::input::find_rev_present_safe(&self.tree, ok)
-            } else {
-                order.iter().rev().map(|&k| k as usize).find(|&i| ok(i))
-            }
+            self.element_at_scan_slow(x, y, pick, scope)
         };
         hit.map(|i| self.picked(i, x, y))
     }
@@ -106,37 +106,14 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn elements_at_within(&self, within: Option<&str>, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
-        let scope = match within {
-            Some(key) => match self.tree.selects_index(key) {
-                Some(i) => Some(i),
-                None => return Vec::new(),
-            },
-            None => None,
-        };
+        let scope = match within { Some(key) => match self.resolve_within(key) { Some(i) => Some(i), None => return Vec::new() }, None => None };
         let mut indices = Vec::new();
         if pick.interactive || pick.drop_targets {
-            let resolve = |id: NodeId| {
-                let i = *self.tree.node_index.get(&id)?;
-                (self.paint.drawn.get(i).is_some()
-                    && !self.subtree_exiting(i)
-                    && self.allowed(i)
-                    && scope.is_none_or(|scope| self.tree.contains_descendant(scope, i)))
-                    .then_some(i)
-            };
-            self.collect_hits_at(
-                x,
-                y,
-                pick.interactive,
-                pick.drop_targets,
-                resolve,
-                &mut indices,
-            );
+            self.collect_hits_at(x, y, pick.interactive, pick.drop_targets, |id| self.resolve_pick_hit(id, scope), &mut indices);
         } else if !self.collect_pick_in_grid(x, y, pick.transparent, scope, &mut indices) {
             let order = self.paint.layer_paint_order();
             let mut push = |i: usize| {
-                if scope.is_none_or(|s| self.tree.contains_descendant(s, i)) && self.pickable(i, x, y, pick) {
-                    indices.push(i);
-                }
+                if scope.is_none_or(|s| self.within_contains(s, i)) && self.pickable(i, x, y, pick) { indices.push(i); }
             };
             if order.is_empty() {
                 let _ = crate::runtime::input::for_each_rev_present_safe(&self.tree, |i| { push(i); std::ops::ControlFlow::<()>::Continue(()) });
@@ -197,7 +174,7 @@ impl RuntimeCore {
         self.picked(p.node_idx, x, y)
     }
 
-    fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
+    #[inline(never)] fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
         let rect = self.paint.drawn.get(i).copied().map_or_else(
             || {
                 let fb = self.target_rect_in_window(i);
@@ -222,7 +199,7 @@ impl RuntimeCore {
     }
 
     /// `El::data` values from node `i` up to the root, nearest first.
-    fn data_path(&self, i: usize) -> Vec<crate::el::data::ElData> {
+    #[cold] #[inline(never)] fn data_path(&self, i: usize) -> Vec<crate::el::data::ElData> {
         let mut data = Vec::new();
         let mut at = Some(i);
         while let Some(j) = at {
@@ -334,13 +311,13 @@ impl RuntimeCore {
         Some((self.tree.node(i).path.to_string(), id))
     }
 
-    fn push_hover_leaf(paths: &mut Vec<String>, path: &str) {
+    #[cold] #[inline(never)] fn push_hover_leaf(paths: &mut Vec<String>, path: &str) {
         if paths.iter().any(|p| super::hover::holds(path, p)) { return; }
         paths.retain(|p| !super::hover::holds(p, path));
         paths.push(path.to_owned());
     }
 
-    fn push_hover_leaf_index(&self, leaves: &mut Vec<usize>, j: usize) {
+    #[cold] #[inline(never)] fn push_hover_leaf_index(&self, leaves: &mut Vec<usize>, j: usize) {
         let path = self.tree.node(j).path.as_str();
         if leaves.iter().any(|&k| super::hover::holds(path, &self.tree.node(k).path)) { return; }
         leaves.retain(|&k| !super::hover::holds(&self.tree.node(k).path, path));
@@ -348,7 +325,7 @@ impl RuntimeCore {
     }
 
     // EG2-PR7A: tests swap `tree.nodes` without `sync_topo()`; already falls back to `node_holds`.
-    fn ensure_hover_tree_index(&self, scratch: &mut HoverPickScratch) {
+    #[cold] #[inline(never)] fn ensure_hover_tree_index(&self, scratch: &mut HoverPickScratch) {
         let nodes = &self.tree.nodes;
         let present_len = self.commit.memo.present_len.min(nodes.len());
         let exiting_len = self.scene.exiting().len();
@@ -431,7 +408,7 @@ impl RuntimeCore {
         scratch.sync_gauge();
     }
 
-    fn finish_keyed_matches(&self, scratch: &mut HoverPickScratch, paths: &mut Vec<String>) {
+    #[cold] #[inline(never)] fn finish_keyed_matches(&self, scratch: &mut HoverPickScratch, paths: &mut Vec<String>) {
         if scratch.found.is_empty() { return; }
         if scratch.found.len() == 1 {
             paths.push(self.tree.node(scratch.found[0]).path.to_string());
@@ -524,7 +501,7 @@ impl RuntimeCore {
         });
     }
 
-    fn compute_hover_snapshot(&self, x: f32, y: f32) -> Option<crate::el::HoverSnapshot> {
+    #[cold] #[inline(never)] fn compute_hover_snapshot(&self, x: f32, y: f32) -> Option<crate::el::HoverSnapshot> {
         let mut paths = Vec::new();
         let mut link = None;
         let mut hit = false;
@@ -594,7 +571,7 @@ impl RuntimeCore {
         Some(crate::el::HoverSnapshot { key, paths, link })
     }
 
-    fn live_hover_snapshot(&self, prev: Option<&crate::el::HoverSnapshot>, allow_ancestors: bool) -> Option<crate::el::HoverSnapshot> {
+    #[cold] #[inline(never)] fn live_hover_snapshot(&self, prev: Option<&crate::el::HoverSnapshot>, allow_ancestors: bool) -> Option<crate::el::HoverSnapshot> {
         let mut paths = Vec::new();
         let mut keep = |p: &str| {
             if self.hover_node(p).is_some() {
@@ -739,7 +716,7 @@ impl HoverPickScratch {
         self.rank_next = (idx + 1) & 3;
     }
 
-    fn sync_gauge(&mut self) {
+    #[cold] #[inline(never)] fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             let mut bytes = self.found.capacity().saturating_mul(std::mem::size_of::<usize>())
                 .saturating_add(self.leaves.capacity().saturating_mul(std::mem::size_of::<usize>()))
@@ -760,7 +737,7 @@ rune_core::tls::thread_local! {
     static HOVER_PICK_HOOKS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn clear_hover_pick_scratch() {
+#[cold] #[inline(never)] fn clear_hover_pick_scratch() {
     HOVER_PICK_SCRATCH.try_with(|cell| {
         if let Ok(mut s) = cell.try_borrow_mut() {
             s.found = Vec::new();
@@ -774,7 +751,7 @@ fn clear_hover_pick_scratch() {
     }).ok();
 }
 
-fn trim_hover_pick_scratch() {
+#[cold] #[inline(never)] fn trim_hover_pick_scratch() {
     HOVER_PICK_SCRATCH.try_with(|cell| {
         if let Ok(mut s) = cell.try_borrow_mut() {
             crate::runtime::rest::shrink_clear(&mut s.found, 64);

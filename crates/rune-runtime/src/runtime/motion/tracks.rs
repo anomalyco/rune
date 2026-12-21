@@ -7,6 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod reveals;
 #[doc(hidden)] pub mod scrolling;
 #[doc(hidden)] pub mod wrap_glide;
+mod cold;
 
 #[doc(hidden)] pub use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
 #[doc(hidden)] pub use wrap_glide::{DepartingGlide, DepartingGlides, record_departing_glide};
@@ -201,57 +202,9 @@ impl MotionState {
         }
     }
 
+    #[inline]
     #[doc(hidden)] pub fn rest(&mut self, node_index: &NodeIndex) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
-        shrink_vec(&mut self.flying, 16);
-        shrink_vec(&mut self.flights, 16);
-        shrink_map(&mut self.loops, 16);
-        self.retreating_shadows
-            .retain(|id, _| node_index.contains_key(id));
-        shrink_map(&mut self.retreating_shadows, 16);
-        self.launches.rest();
-        self.flight_clips.rest();
-        shrink_map(&mut self.grows, 32);
-        for stack in self.stacks.values_mut() {
-            shrink_vec(&mut stack.order, 16);
-            shrink_map(&mut stack.closing, 8);
-            shrink_map(&mut stack.tops, 16);
-            shrink_map(&mut stack.margins, 16);
-            shrink_map(&mut stack.nested_deficits, 8);
-            shrink_map(&mut stack.pending_heights, 8);
-            shrink_map(&mut stack.layout_slots, 16);
-            shrink_map(&mut stack.pinned_after, 16);
-            stack.reorder.rest();
-            shrink_vec(&mut stack.seams, 8);
-            shrink_vec(&mut stack.runs, 8);
-            stack.shut_exits.retain(|id| node_index.contains_key(id));
-            shrink_vec(&mut stack.shut_exits, 8);
-        }
-        shrink_map(&mut self.stacks, 16);
-        shrink_clear(&mut self.order_scratch, 16);
-        self.fold_headers
-            .retain(|id, _| node_index.contains_key(id));
-        shrink_map(&mut self.fold_headers, 16);
-        self.ride_dy.retain(|id, _| node_index.contains_key(id));
-        shrink_map(&mut self.ride_dy, 16);
-        shrink_map(&mut self.reflow_widths, 16);
-        shrink_map(&mut self.wrap_glides, 16);
-        self.landing_holds.rest();
-        self.landed.rest();
-        shrink_map(&mut self.reveals, 32);
-        shrink_vec(&mut self.reveals_kept, 16);
-        shrink_vec(&mut self.matched, 16);
-        shrink_vec(&mut self.handovers, 16);
-        self.completions.rest();
-        if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
-            shrink_clear(&mut scratch, 32);
-        }
-        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-        if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
-            cache.rest();
-        }
-        #[cfg(debug_assertions)]
-        crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
+        cold::rest(self, node_index);
     }
 
     /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
@@ -277,117 +230,21 @@ impl MotionState {
     /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
     /// handover buffers (measured by `.capacity()`). Deliberately excludes `rewind` because a
     /// `Rewind` tape (`Arc<Mutex<Tape>>`) can be shared across windows.
+    #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
-        #[inline(always)]
-        fn vb<T>(v: &Vec<T>) -> usize {
-            v.capacity().saturating_mul(size_of::<T>())
-        }
-        #[inline(always)]
-        fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
-            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
-        }
-        #[cfg(debug_assertions)]
-        let dbg = self
-            .matched_warned
-            .capacity()
-            .saturating_mul(size_of::<Rc<str>>() + 1);
-        #[cfg(not(debug_assertions))]
-        let dbg = 0;
-        let mut bytes = vb(&self.flying)
-            .saturating_add(vb(&self.flights))
-            .saturating_add(mb(&self.loops))
-            .saturating_add(mb(&self.retreating_shadows))
-            .saturating_add(vb(&self.launches.launches))
-            .saturating_add(vb(&self.launches.recent_sources))
-            .saturating_add(self.flight_clips.retained_bytes())
-            .saturating_add(mb(&self.grows))
-            .saturating_add(mb(&self.stacks))
-            .saturating_add(mb(&self.fold_headers))
-            .saturating_add(mb(&self.ride_dy))
-            .saturating_add(mb(&self.reflow_widths))
-            .saturating_add(mb(&self.wrap_glides))
-            .saturating_add(self.wrap_glides.values().map(|g| g.retained_bytes()).sum::<usize>())
-            .saturating_add(mb(&self.reveals))
-            .saturating_add(vb(&self.reveals_kept))
-            .saturating_add(vb(&self.matched))
-            .saturating_add(vb(&self.handovers))
-            .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
-            .saturating_add({
-                #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-                {
-                    self.rewind_cache
-                        .try_borrow()
-                        .map_or(0, |c| c.retained_bytes())
-                }
-                #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
-                {
-                    0
-                }
-            })
-            .saturating_add(dbg);
-        for list in self.retreating_shadows.values() {
-            bytes = bytes.saturating_add(vb(list));
-        }
-        for header in self.fold_headers.values() {
-            bytes = bytes.saturating_add(header.capacity());
-        }
-        for rev in self.reveals.values() {
-            if let RevealPhase::Fading { words, .. } = rev {
-                bytes = bytes.saturating_add(vb(words));
-            }
-        }
-        for h in &self.handovers {
-            bytes = bytes
-                .saturating_add(h.from_path.capacity())
-                .saturating_add(h.to_path.capacity());
-        }
-        for stack in self.stacks.values() {
-            bytes = bytes
-                .saturating_add(vb(&stack.order))
-                .saturating_add(mb(&stack.closing))
-                .saturating_add(mb(&stack.tops))
-                .saturating_add(mb(&stack.margins))
-                .saturating_add(mb(&stack.pending_heights))
-                .saturating_add(mb(&stack.layout_slots))
-                .saturating_add(mb(&stack.pinned_after))
-                .saturating_add(stack.reorder.estimated_bytes())
-                .saturating_add(vb(&stack.seams))
-                .saturating_add(vb(&stack.runs))
-                .saturating_add(vb(&stack.shut_exits));
-        }
-        bytes
+        cold::retained_bytes(self)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn bloat_for_rest_test(
-        &mut self,
-        live: NodeId,
-        live_path: String,
-        dead: NodeId,
-    ) {
-        self.flying.reserve(512);
-        self.grows.reserve(512);
-        self.reveals.reserve(512);
-        self.matched.reserve(512);
-        self.fold_headers.reserve(512);
-        self.fold_headers.insert(live, live_path);
-        self.fold_headers.insert(dead, "dead/header".to_owned());
-        self.motion_scratch.borrow_mut().reserve(512);
+    #[inline]
+    #[doc(hidden)] pub fn bloat_for_rest_test(&mut self, live: NodeId, live_path: String, dead: NodeId) {
+        cold::bloat_for_rest_test(self, live, live_path, dead);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn rest_test_state(
-        &self,
-        id: NodeId,
-    ) -> (usize, usize, usize, usize, usize, bool) {
-        (
-            self.flying.capacity(),
-            self.grows.capacity(),
-            self.reveals.capacity(),
-            self.matched.capacity(),
-            self.motion_scratch.borrow().capacity(),
-            self.fold_headers.contains_key(&id),
-        )
+    #[inline]
+    #[doc(hidden)] pub fn rest_test_state(&self, id: NodeId) -> (usize, usize, usize, usize, usize, bool) {
+        cold::rest_test_state(self, id)
     }
 
     #[inline]
@@ -556,22 +413,9 @@ impl MotionState {
 
     /// Records a matched handover for the current frame, collapsing chained commits (`A -> B -> C`
     /// into `A -> C`, or dropping `A -> B -> A`) within the same frame.
+    #[inline]
     #[doc(hidden)] pub fn record_handover(&mut self, h: RecordedHandover) {
-        if let Some(pos) = self
-            .handovers
-            .iter()
-            .position(|prev| prev.to_path == h.from_path)
-        {
-            if self.handovers[pos].from_path == h.to_path {
-                self.handovers.remove(pos);
-            } else {
-                self.handovers[pos].to_path = h.to_path;
-                self.handovers[pos].to_id = h.to_id;
-                self.handovers[pos].start_rect = h.start_rect;
-            }
-            return;
-        }
-        self.handovers.push(h);
+        cold::record_handover(self, h);
     }
 
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
@@ -610,67 +454,13 @@ impl MotionState {
         if self.flying.is_empty() {
             return (false, false);
         }
-        self.prune_landed_flights_cold(scene, tracing)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn prune_landed_flights_cold(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
-        let before = self.flying.len();
-        // Screen travel ends once it lands and no ancestor still moves. An exiting flight
-        // stays lifted until it's gone.
-        self.flying.retain(|(id, _)| {
-            scene.store().has(*id, prop::TRAVEL)
-                || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. }))
-        });
-        if self.flying.len() != before {
-            let flipped = self.launches.keep(&self.flying, tracing);
-            self.flight_clips.keep(&self.flying);
-            (true, flipped)
-        } else {
-            (false, false)
-        }
+        cold::prune_landed_flights(self, scene, tracing)
     }
 
     /// Prunes loop, reveal, growth-stack, flying and launch entries for detached nodes.
-    #[doc(hidden)] pub fn prune_detached(
-        &mut self,
-        scene: &Scene,
-        node_index: &NodeIndex,
-        reveals_limit: usize,
-        tracing: bool,
-    ) {
-        if !self.loops.is_empty() {
-            self.loops.retain(|id, _| scene.contains(*id));
-        }
-        if !self.retreating_shadows.is_empty() {
-            self.retreating_shadows
-                .retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
-        }
-        self.cap_reveals(node_index, reveals_limit);
-        // A growth stack whose container left the window (a closed tab) goes, and its rows'
-        // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
-        if !self.stacks.is_empty() {
-            let (before, grows) = (self.stacks.len(), &mut self.grows);
-            self.stacks.retain(|id, stack| {
-                let keep = node_index.contains_key(id) || scene.contains(*id);
-                if !keep {
-                    for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
-                }
-                keep
-            });
-            if self.stacks.len() != before {
-                self.growth_active = !self.stacks.is_empty();
-                for stack in self.stacks.values_mut() { stack.invalidate_prefixes(); }
-            }
-        }
-        if !self.ride_dy.is_empty() {
-            self.ride_dy.retain(|id, _| node_index.contains_key(id));
-        }
-        // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
-        self.flying.retain(|(id, _)| node_index.contains_key(id));
-        self.launches.keep(&self.flying, tracing);
-        self.flight_clips.keep(&self.flying);
+    #[inline]
+    #[doc(hidden)] pub fn prune_detached(&mut self, scene: &Scene, node_index: &NodeIndex, reveals_limit: usize, tracing: bool) {
+        cold::prune_detached(self, scene, node_index, reveals_limit, tracing);
     }
 }
 /// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
@@ -682,66 +472,17 @@ impl MotionState {
     if rare.live.is_empty() && rare.retired_size_frac == 0 {
         return [None, None];
     }
-    let mut mask = rare.retired_size_frac;
-    for b in &rare.live {
-        match b.property {
-            crate::live::Property::WidthFrac => mask |= types::NodeRare::RETIRED_W_FRAC,
-            crate::live::Property::HeightFrac => mask |= types::NodeRare::RETIRED_H_FRAC,
-            _ => {}
-        }
-    }
-    if mask == 0 {
-        return [None, None];
-    }
-    [
-        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0)
-            .then(|| scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
-        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0)
-            .then(|| scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
-    ]
+    cold::size_frac_slow(scene, n.id, rare)
 }
 
 /// Scales `[x0, y0, x1, y1]` along X and/or Y by `frac` (`>= 0.0`) anchored at `origin`
 /// (default `[0.5, 0.5]`), leaving unbound axes bit-identical.
 #[inline(always)]
-#[doc(hidden)] pub fn apply_size_frac(mut edges: [f32; 4], origin: Option<[f32; 2]>, frac: [Option<f32>; 2]) -> [f32; 4] {
+#[doc(hidden)] pub fn apply_size_frac(edges: [f32; 4], origin: Option<[f32; 2]>, frac: [Option<f32>; 2]) -> [f32; 4] {
     if frac[0].is_none() && frac[1].is_none() {
         return edges;
     }
-    let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
-    if let Some(wf) = frac[0] {
-        let wf = if wf.is_finite() { wf.max(0.0) } else { 0.0 };
-        if wf != 1.0 {
-            let w = (edges[2] - edges[0]).max(0.0);
-            let nw = (w * wf).min(1e15);
-            if ox == 0.0 {
-                edges[2] = edges[0] + nw;
-            } else if ox == 1.0 {
-                edges[0] = edges[2] - nw;
-            } else {
-                let x0 = edges[0] + ox * (w - nw);
-                edges[0] = x0;
-                edges[2] = x0 + nw;
-            }
-        }
-    }
-    if let Some(hf) = frac[1] {
-        let hf = if hf.is_finite() { hf.max(0.0) } else { 0.0 };
-        if hf != 1.0 {
-            let h = (edges[3] - edges[1]).max(0.0);
-            let nh = (h * hf).min(1e15);
-            if oy == 0.0 {
-                edges[3] = edges[1] + nh;
-            } else if oy == 1.0 {
-                edges[1] = edges[3] - nh;
-            } else {
-                let y0 = edges[1] + oy * (h - nh);
-                edges[1] = y0;
-                edges[3] = y0 + nh;
-            }
-        }
-    }
-    edges
+    cold::apply_size_frac_slow(edges, origin, frac)
 }
 
 /// Destination transform a lifted matched flight blends into as `prop::TRAVEL` runs from 0 to 1.
@@ -801,100 +542,10 @@ pub struct FlightDest {
     {
         return [0.0; 4];
     }
-    let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-    let (end_rect, anc_off) = match scene.path_end(n.id) {
-        Some(r) => (r.translated(own_off), anc_off),
-        // Path ended while exiting: `p_rect` already rides `parent_origin` (includes `anc_off`).
-        None => (p_rect, [0.0; 2]),
-    };
-    let mut end = end_rect.edges();
-    if row_h >= 0.0 {
-        end[3] = end[1] + row_h;
-    }
-    let rest_raw = apply_size_frac([
-        end[0] + anc_off[0] + dxy[0],
-        end[1] + anc_off[1] + dxy[1],
-        end[2] + anc_off[0] + dxy[0],
-        end[3] + anc_off[1] + dxy[1],
-    ], n.vis.origin, frac);
-    let rest = if (own_sc - 1.0).abs() > 1e-5 {
-        let pivot = match n.vis.origin {
-            Some([ox, oy]) => [end_rect.x + anc_off[0] + ox * end_rect.w, end_rect.y + anc_off[1] + oy * end_rect.h],
-            None => [end_rect.x + anc_off[0] + 0.5 * end_rect.w, end_rect.y + anc_off[1] + 0.5 * end_rect.h],
-        };
-        let centre = [pivot[0] + dxy[0], pivot[1] + dxy[1]];
-        let centre_to = [a_to[0] + (centre[0] - a_d[0]) * k_d, a_to[1] + (centre[1] - a_d[1]) * k_d];
-        let full = k_d * own_sc;
-        [
-            centre_to[0] + (rest_raw[0] - centre[0]) * full,
-            centre_to[1] + (rest_raw[1] - centre[1]) * full,
-            centre_to[0] + (rest_raw[2] - centre[0]) * full,
-            centre_to[1] + (rest_raw[3] - centre[1]) * full,
-        ]
-    } else if (k_d - 1.0).abs() > 1e-5 || a_d != a_to {
-        [
-            a_to[0] + (rest_raw[0] - a_d[0]) * k_d,
-            a_to[1] + (rest_raw[1] - a_d[1]) * k_d,
-            a_to[0] + (rest_raw[2] - a_d[0]) * k_d,
-            a_to[1] + (rest_raw[3] - a_d[1]) * k_d,
-        ]
-    } else {
-        rest_raw
-    };
-    [rest[0] - end[0], rest[1] - (end[1] + root_dy), rest[2] - end[2], rest[3] - (end[3] + root_dy)]
+    cold::flight_rest_delta_slow(scene, n, p_rect, own_sc, row_h, cold::FlightRestArgs { held, dxy, anc_off, root_dy, frac })
 }
 
 impl MotionState {
-    #[allow(clippy::too_many_arguments)]
-    fn settle_lifted(
-        &self,
-        node_id: NodeId,
-        node_parent: Option<usize>,
-        paint: &mut paint_state::PaintState,
-        pinh: &mut Inh,
-        pinh_clips: &mut ([f32; 4], [f32; 4]),
-        pcold: &mut InhCold,
-        scale: f32,
-        dxy: [f32; 2],
-        anchor: [f32; 2],
-        anchor_to: [f32; 2],
-    ) {
-        let [clip, fade, fade_origin]: [[f32; 4]; 3] = if self.launches().flying(node_id) {
-            [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
-        } else {
-            pcold.outer.unwrap_or_else(|| {
-                let clip = if paint.inh_mod_of(pinh).turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
-                [clip, pcold.fade, pcold.fade_origin]
-            })
-        };
-        pinh.opacity = 1.0;
-        *pinh_clips = (clip, clip);
-        paint.update_inh_mod(pinh, |m| { m.paint_opacity = 1.0; m.hit_opacity = 1.0; m.scale = scale; m.turn = 0; });
-        pinh.dx = dxy[0];
-        pinh.dy = dxy[1];
-        pinh.scale_motion = ScaleMotion::Still;
-        pinh.set_scale_tracked(false);
-        pinh.set_in_cache(false);
-        pinh.set_skip_paint(false);
-        pcold.fade = fade;
-        pcold.fade_origin = fade_origin;
-        pcold.paint_fade = fade;
-        pcold.paint_fade_origin = fade_origin;
-        pcold.rounded = None;
-        pcold.group_hidden = false;
-        pcold.anchor = anchor;
-        pcold.anchor_to = anchor_to;
-        pcold.blur = 0.0;
-        pcold.brightness = 1.0;
-        pcold.color_matrix = None;
-        pcold.cover = [0.0; 2];
-        pcold.outer = None;
-        pcold.scale_target = scale;
-        pcold.scale_lands_at_one = (scale - 1.0).abs() <= 1e-5;
-        pcold.press_off_by = [0.0; 2];
-        pcold.snap_layer = 0;
-        pcold.snap_parent = None;
-    }
 
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn flight_inh(
@@ -941,7 +592,7 @@ impl MotionState {
                 orig_hit_top_fade
             };
             let (scale, anchor, anchor_to) = pcold.still;
-            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, anchor, anchor_to);
+            cold::settle_lifted(self, cold::LiftedTarget { node_id, node_parent }, paint, cold::LiftedPose { scale, dxy, anchor, anchor_to }, cold::InhSlot { inh: pinh, clips: pinh_clips, cold: pcold });
             let raw_dy = pinh.dy;
             let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
@@ -1027,7 +678,7 @@ impl MotionState {
         let scale = 1.0 + (held.0 - 1.0) * k_t;
         let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
         if lifted {
-            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
+            cold::settle_lifted(self, cold::LiftedTarget { node_id, node_parent }, paint, cold::LiftedPose { scale, dxy, anchor: [0.0; 2], anchor_to: [0.0; 2] }, cold::InhSlot { inh: pinh, clips: pinh_clips, cold: pcold });
             self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
         } else {
             paint.update_inh_mod(pinh, |m| m.scale = scale);
@@ -1047,7 +698,7 @@ impl MotionState {
         Some(FlightDest { held, dxy, anc_off, travel, root_dy })
     }
 
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn schedule_loop_wake(
         &mut self,
@@ -1060,49 +711,7 @@ impl MotionState {
         now: f64,
         ambient: &mut Option<f64>,
     ) {
-        if let Some(track) = self.loop_track(node_id).copied() {
-            let node_k = scene.store().node_time_scale(node_id) as f64;
-            let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
-            let active = track.active(lnow);
-            let running = time_scale > 0.0 && node_k > 0.0;
-            let armed_dwell = if active && running && let Some(rem) = track.dwell_remaining(lnow) {
-                let window_rem = rem / node_k;
-                let window_wake = now + window_rem;
-                let wall_rem = window_rem / f64::from(time_scale);
-                let wake = clock + wall_rem;
-                if wall_rem.is_finite() && wall_rem > 0.0 && window_wake.is_finite() && wake.is_finite() && wake > clock && window_wake > now {
-                    paint.note_cycle_other_deadline();
-                    self.arm_loop_wake(wake, window_wake);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if armed_dwell {
-                // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
-            } else if let Some(dt) = track.frame_interval().filter(|_| active) {
-                if wall_clock || running {
-                    *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
-                    let wake = clock + dt;
-                    self.arm_loop_wake(wake, now + dt * time_scale as f64);
-                }
-            } else if running {
-                self.mark_loops_active(active);
-            }
-            if running && let Some(start) = track.pending_start(lnow) {
-                let window_start = now + (start - lnow) / node_k;
-                // Non-moving sequences preserve their pending start wake in `rearm_loop_wake`,
-                // fail closed at `start` in `sequence::plan_opacities_into`, and still block
-                // `PoseOnly` deferral in `can_defer_ambient_loop_wake`.
-                if !matches!(track.spec().kind, rune_motion::LoopKind::Sequence(seq) if !seq.moves()) {
-                    paint.note_cycle_other_deadline();
-                }
-                let wake = clock + (window_start - now) / time_scale as f64;
-                self.arm_loop_wake(wake, window_start);
-            }
-        }
+        cold::schedule_loop_wake(self, paint, scene, node_id, cold::LoopWakeArgs { clock, time_scale, lnow, now }, ambient);
     }
 }
 
@@ -1117,8 +726,5 @@ impl MotionState {
     if !has_press && !has_hover && !has_group {
         return 1.0;
     }
-    let pk = if has_press { scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let hk = if has_hover { scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let gk = if has_group { scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
-    pk * hk * gk
+    cold::interaction_scale_slow(scene, n.id, has_press, has_hover, has_group)
 }
