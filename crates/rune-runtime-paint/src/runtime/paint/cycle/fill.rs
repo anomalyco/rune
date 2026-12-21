@@ -278,15 +278,17 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         if !store.is_animating(node_id, P_FILL) {
             continue;
         }
-        if use_index && active_counts.is_none() {
-            let counts = active_counts.insert(count_active_nodes(
-                store.active().map(|(id, _)| id),
-                active_len,
-            ));
-            if counts.get(&node_id).copied() != Some(1) {
-                continue;
-            }
-        } else if !use_index && store.active().filter(|&(id, _)| id == node_id).count() != 1 {
+        let Some(rec) = k.recs.get(i) else {
+            continue;
+        };
+        let rec_inst = rec.inst(&k.rec_extras);
+        if rec.id != node_id
+            || rec.end as usize != i + 1
+            || rec.capture_slot() != 0
+            || rec.has_marker()
+            || rec.epoch != n.epoch
+            || rec_inst[1].saturating_sub(rec_inst[0]) != 1
+        {
             continue;
         }
         let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
@@ -311,17 +313,15 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         {
             continue;
         }
-        let Some(rec) = k.recs.get(i) else {
-            continue;
-        };
-        let rec_inst = rec.inst(&k.rec_extras);
-        if rec.id != node_id
-            || rec.end as usize != i + 1
-            || rec.capture_slot() != 0
-            || rec.has_marker()
-            || rec.epoch != n.epoch
-            || rec_inst[1].saturating_sub(rec_inst[0]) != 1
-        {
+        if use_index && active_counts.is_none() {
+            let counts = active_counts.insert(count_active_nodes(
+                store.active().map(|(id, _)| id),
+                active_len,
+            ));
+            if counts.get(&node_id).copied() != Some(1) {
+                continue;
+            }
+        } else if !use_index && store.active().filter(|&(id, _)| id == node_id).count() != 1 {
             continue;
         }
         let Some(inh) = rt.paint.inh_scratch.get(i).copied() else {

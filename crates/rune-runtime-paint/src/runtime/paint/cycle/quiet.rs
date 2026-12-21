@@ -153,6 +153,15 @@ fn find_monotone_owner<T>(
     None
 }
 
+#[inline]
+fn find_owner_checked<T>(
+    items: &[T], mono: bool, starts_le: impl Fn(&T) -> bool, contains: impl Fn(&T) -> bool,
+    parent_of: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    if mono { return find_monotone_owner(items, starts_le, contains, parent_of); }
+    items.iter().enumerate().rev().find_map(|(i, item)| if contains(item) { Some(i) } else { None })
+}
+
 fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId]) -> bool {
     let queries = a.len().saturating_add(b.len());
     if queries == 0 { return true; }
@@ -425,13 +434,17 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if !keep.is_recording() || self.paint.has_active_retained_layers() || recs.len() != nodes.len() {
             return true;
         }
-        // `recs` has non-decreasing `inst_start` and nested spans iff paint walked `0..n` with no
-        // lifted pass, cached-layer truncation, or retained capture/truncation on the same tree.
-        let mono_recs = keep.cur_nodes_gen == Some(self.tree.nodes_gen())
+        // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached/
+        // retained shrinking, and `recs` is verified non-decreasing by `inst_start` (empty
+        // scroll-fade-blur layers closed before a sticky child skip `unmark_after`, leaving e.g.
+        // `[0, 0, 1, 0]`).
+        let mono_recs = draws.len() > 2
+            && keep.cur_nodes_gen == Some(self.tree.nodes_gen())
             && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order)
             && !keep.has_lifted && !self.tree.has_raise && !self.paint.has_lifted_anchors()
             && !keep.retained.has_cur() && !self.tree.has_cache && !self.tree.has_retained_layer
-            && self.motion.flying.is_empty();
+            && self.motion.flying.is_empty()
+            && recs.is_sorted_by_key(|r| r.inst_start);
         let (mut seen_layers, mut prev_layer, mut sorted_draws) = (None::<FxHashSet<u32>>, 0u32, true);
         for (draw_idx, draw) in draws.iter().enumerate() {
             let layer_idx = draw.layer_instance;
@@ -446,17 +459,11 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let Some(inst) = (!dup).then(|| self.instances.get(layer_idx as usize)).flatten() else { return true; };
             if inst.kind() != Some(crate::render::Kind::Layer) || inst.params[3] != crate::render::LAYER_SHADER_PARAM
                 || inst.uv != crate::render::pack_u64_f32(draw.state_hash) { return true; }
-            let owner = if mono_recs {
-                find_monotone_owner(recs, |r| r.inst_start <= layer_idx,
-                    |r| r.capture_slot() == 0 && (r.inst_start..r.inst_end(extras)).contains(&layer_idx),
-                    |i| nodes[i].parent())
-            } else {
-                recs.iter().enumerate().rev().find_map(|(i, rec)| {
-                    let span = rec.inst(extras);
-                    if rec.capture_slot() == 0 && (span[0]..span[1]).contains(&layer_idx) { Some(i) } else { None }
-                })
-            };
-            let Some(owner) = owner else { return true; };
+            let Some(owner) = find_owner_checked(
+                recs, mono_recs, |r| r.inst_start <= layer_idx,
+                |r| r.capture_slot() == 0 && (r.inst_start..r.inst_end(extras)).contains(&layer_idx),
+                |i| nodes[i].parent(),
+            ) else { return true; };
             let node = self.tree.node(owner);
             if recs[owner].id != node.id || node.hidden() { return true; }
             let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else { return true; };
@@ -777,7 +784,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
 
 #[cfg(test)]
 mod tests {
-    use super::{disjoint_span_idx, find_monotone_owner, sort_merge_spans};
+    use super::{disjoint_span_idx, find_monotone_owner, find_owner_checked, sort_merge_spans};
 
     #[test]
     fn disjoint_and_merged_spans_match_linear_scan() {
@@ -829,6 +836,30 @@ mod tests {
         assert_eq!(find_monotone_owner(recs, |r| r.2 <= 7, |r| r.1 == 0 && (r.2..r.3).contains(&7), |i| recs[i].0), Some(2));
         // Cyclic parent pointers (`p >= i`) terminate cleanly.
         let cyclic: &[(Option<usize>, u32, u32)] = &[(Some(0), 0, 0)];
-        assert_eq!(find_monotone_owner(cyclic, |r| r.1 <= 0, |r| (r.1..r.2).contains(&0), |i| cyclic[i].0), None);
+        assert_eq!(find_monotone_owner(cyclic, |r| r.1 == 0, |r| (r.1..r.2).contains(&0), |i| cyclic[i].0), None);
+    }
+
+    #[test]
+    fn find_owner_checked_falls_back_on_scroll_fade_blur_inst_start_inversion() {
+        // Empty scroll-fade-blur closed before a direct sticky child leaves the preceding empty
+        // sibling at `L + 1` while the sticky shader starts at `L` (`[0, 0, 1, 0]`).
+        let recs: &[(Option<usize>, u8, u32, u32)] = &[
+            (None, 0, 0, 2),
+            (Some(0), 0, 0, 2),
+            (Some(1), 0, 1, 1),
+            (Some(1), 0, 0, 2),
+        ];
+        let sorted = recs.is_sorted_by_key(|r| r.2);
+        assert!(!sorted);
+        for &(layer, want) in &[(0u32, Some(3)), (1, Some(3)), (2, None)] {
+            assert_eq!(
+                find_owner_checked(
+                    recs, sorted, |r| r.2 <= layer,
+                    |r| r.1 == 0 && (r.2..r.3).contains(&layer), |i| recs[i].0,
+                ),
+                want,
+                "layer={layer}",
+            );
+        }
     }
 }
