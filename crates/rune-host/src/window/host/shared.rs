@@ -1,18 +1,20 @@
 //! Native window host construction for secondary windows sharing an app's `S`.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::app::{TypedWindowApp, WindowApp};
 use super::init::{
     PreparedHostBase, app_overlay_defaults, configure_runtime_core_common, connect_shared_core,
     prepare_host_base, runtime_size_and_env, should_extract_startup_token,
 };
-use super::{Host, HostInit, SpecGeometry};
+use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
 use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
 use crate::app::{Args, Shared};
+use crate::render::Gpu;
 use crate::runtime::{Env, SharedState};
 use crate::window::WindowHandle;
 use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
@@ -60,8 +62,16 @@ struct SharedFrameConfigCore {
     observability: crate::frame::stage::HostObservability,
 }
 
+// Kept in original declaration order so unwind drops `prepared` -> `native_handle` -> `gpu_pool`.
 struct PreparedSharedHost {
-    base: PreparedHostBase,
+    prepared: HostWaker,
+    native_handle: WindowHandle,
+    slot: usize,
+    gpu_pool: Rc<RefCell<Weak<Gpu>>>,
+    wayland: bool,
+    dynamic: bool,
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+    inspect_socket: bool,
     rt_size: (f32, f32),
     env: Env,
 }
@@ -175,7 +185,16 @@ fn prepare_shared_host(
     args: &Args,
 ) -> PreparedSharedHost {
     let mut empty_overlays = Vec::new();
-    let base = prepare_host_base(
+    let PreparedHostBase {
+        prepared,
+        native_handle,
+        slot,
+        gpu_pool,
+        wayland,
+        dynamic,
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+        inspect_socket,
+    } = prepare_host_base(
         key,
         Some(handle),
         &mut empty_overlays,
@@ -184,7 +203,18 @@ fn prepare_shared_host(
         extract_startup_token,
     );
     let (rt_size, env) = runtime_size_and_env(args, spec_size);
-    PreparedSharedHost { base, rt_size, env }
+    PreparedSharedHost {
+        prepared,
+        native_handle,
+        slot,
+        gpu_pool,
+        wayland,
+        dynamic,
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+        inspect_socket,
+        rt_size,
+        env,
+    }
 }
 
 #[inline(never)]
@@ -225,11 +255,11 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
         size: p.size,
         min_size: p.min_size,
     };
-    let base = p.prep.base;
+    let prep = p.prep;
     Host::from_app(
         typed,
         HostInit {
-            prepared: base.prepared,
+            prepared: prep.prepared,
             shared: p.shared_core,
             overlay_defaults,
             chrome: p.chrome,
@@ -257,7 +287,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             vsync,
             present_mode,
             retain_large_damage,
-            native_handle: base.native_handle,
+            native_handle: prep.native_handle,
             hooks,
             on_frame_encoded,
             observability,
@@ -269,9 +299,9 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             geometry,
             args: p.args,
             keep_running: p.keep_running,
-            dynamic: base.dynamic,
+            dynamic: prep.dynamic,
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-            inspect_socket: base.inspect_socket,
+            inspect_socket: prep.inspect_socket,
             release_gpu: false,
             release_gpu_minimized: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -294,10 +324,10 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             open_as: p.open_as,
             shortcuts: p.shortcuts,
             menus: p.menus,
-            slot: base.slot,
+            slot: prep.slot,
             initial_gpu: None,
-            gpu_pool: base.gpu_pool,
-            wayland: base.wayland,
+            gpu_pool: prep.gpu_pool,
+            wayland: prep.wayland,
             keeps_loop: false,
             incoming: IncomingListeners::default(),
         },
@@ -367,13 +397,13 @@ impl Host {
             should_extract_startup_token(spec.macos_window.launcher, true, spec.options.visible);
         let prep = prepare_shared_host(&spec.key, handle, cx, extract_startup_token, spec.size, &args);
         let shared: Arc<Shared<S>> = Arc::default();
-        let shared_core = connect_shared_core(&shared.core, &prep.base.prepared.waker);
+        let shared_core = connect_shared_core(&shared.core, &prep.prepared.waker);
         let shortcuts =
-            ShortcutsGuard::attach(&shared, prep.base.prepared.waker.clone(), false, prep.base.wayland);
+            ShortcutsGuard::attach(&shared, prep.prepared.waker.clone(), false, prep.wayland);
         let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
         // Bind `on_frame_drawn` before `frame` so unwind drops `frame` first.
         let (on_frame_drawn, frame) =
-            take_shared_frame_config_parts(&mut spec, &defaults, prep.base.native_handle.key());
+            take_shared_frame_config_parts(&mut spec, &defaults, prep.native_handle.key());
         let mut shared_rt = {
             let _startup_stages = frame.observability.scope_stages(None);
             shared_runtime_for_spec(
@@ -381,7 +411,7 @@ impl Host {
                 shared_state,
                 prep.rt_size,
                 prep.env,
-                prep.base.prepared.waker.clone(),
+                prep.prepared.waker.clone(),
                 args.font_smoothing,
                 args.font_smoothing.is_none(),
             )
@@ -397,7 +427,7 @@ impl Host {
         let typed: Box<dyn WindowApp> = Box::new(TypedWindowApp {
             rt: HostRuntime::Shared(shared_rt),
             shared,
-            shared_waker: prep.base.prepared.waker.clone(),
+            shared_waker: prep.prepared.waker.clone(),
             shared_defaults: Some(defaults.clone()),
             comp,
             on_frame_drawn,
