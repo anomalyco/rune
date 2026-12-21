@@ -337,7 +337,8 @@ fn refract_bounds(n: f64, slab_h: f64, gap: f64) -> (f64, f64) {
     (slab_h * (sin1 / cos1) + gap * (sin2 / cos2), slab_h / cos1)
 }
 
-/// Max outward bulge of `glass.wgsl`'s `sd_continuous` (`CONTINUOUS_K * (P(±1) - 1) ≈ 0.00155`),
+/// Max axis-projected outward bulge of `glass.wgsl`'s `sd_continuous` at `u = ±1`
+/// (`CONTINUOUS_K * (P(±1) - 1) ≈ 0.001549898`, not raw radial `K * (P(0) - 1) ≈ 0.2232`),
 /// rounded up for `f32` rounding headroom.
 const CONTINUOUS_OVERSHOOT: f64 = 0.0016;
 
@@ -359,9 +360,8 @@ fn slab_sample_bounds(g: &Glass, vw: f64, vh: f64) -> Option<([f64; 4], f64)> {
         return None;
     }
     let has_union = g.b[2] > 0.0;
-    if has_union && (g.b.iter().any(|v| v.is_nan()) || g.r[2].is_nan() || g.r[3].is_nan()) {
-        return None;
-    }
+    if has_union && !g.b.iter().all(|v| v.is_finite()) { return Some(([0.0, 0.0, vw, vh], f64::INFINITY)); }
+    if has_union && (g.r[2].is_nan() || g.r[3].is_nan()) { return None; }
     let morph = f64::from(g.r[3]);
     let morph_ok = morph.is_finite() && (0.0..=1.0).contains(&morph);
     let (px0, py0, px1, py1) = if has_union && !morph_ok {
@@ -381,7 +381,7 @@ fn slab_sample_bounds(g: &Glass, vw: f64, vh: f64) -> Option<([f64; 4], f64)> {
     };
     if px0 >= px1 || py0 >= py1 { return None; }
     let ([thick, _, gap, dome], [ior, disp, frost, _]) = (g.p0, g.p1);
-    let degenerate = g.a[2] <= 0.0 || g.a[3] <= 0.0 || (has_union && (!g.b[3].is_finite() || g.b[3] < 0.0));
+    let degenerate = g.a[2] <= 0.0 || g.a[3] <= 0.0 || (has_union && g.b[3] < 0.0);
     if !g.p0.iter().all(|v| v.is_finite()) || !g.p1.iter().all(|v| v.is_finite()) || !morph_ok || degenerate || thick < 0.0 || gap < 0.0 || dome < 0.0 {
         return Some(([0.0, 0.0, vw, vh], f64::INFINITY));
     }
@@ -838,7 +838,6 @@ mod scissor_tests {
             Glass::rounded(40.0, 40.0, 100.0, f32::NAN, 8.0),
             Glass::rounded(40.0, 40.0, -10.0, 60.0, 8.0),
             Glass::rounded(40.0, 40.0, 100.0, -10.0, 8.0),
-            ok.union([f32::NAN, 0.0, 20.0, 20.0], 4.0, 8.0, 0.5),
             ok.union([0.0, 0.0, f32::NAN, 20.0], 4.0, 8.0, 0.5),
         ];
         for s in inactive {
@@ -920,8 +919,11 @@ mod scissor_tests {
             Glass::rounded(40.0, 40.0, 0.0, 60.0, 8.0),
             Glass::rounded(40.0, 40.0, 100.0, -0.5, 8.0),
             off.union([40.0, 100.5, 120.0, -0.5], 12.0, 8.0, 1.0),
+            Glass::rounded(40.0, 40.0, 120.0, 60.0, 12.0).union([40.0, 40.0, 20.0, f32::NAN], 4.0, 8.0, 0.5),
+            Glass::rounded(40.0, 40.0, 120.0, 60.0, 12.0).union([f32::NAN, 0.0, 20.0, 20.0], 4.0, 8.0, 0.5),
         ] {
             let dp = compute_mip_scissors(&[deg], 3840, 2160, &dims).expect("degenerate visible slab");
+            assert_eq!(dp.count, LEVELS as usize);
             assert_eq!(dp.rects[0], [0, 0, dims[0].0, dims[0].1]);
         }
     }
