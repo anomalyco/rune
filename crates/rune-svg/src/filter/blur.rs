@@ -232,10 +232,10 @@ fn run_box_blur(
         active_y_band(buf, w * 4, h)
     };
     if dy > 1 {
-        // Owned in-place blurs skip the optional `16 * w`-byte accumulator when `h < 4`
-        // (`16 * w > 4 * w * h`), so saving one output plane cannot let the accumulator fit and
-        // exceed the out-of-place peak or cumulative budget (leaves `gaussian_blur` unchanged).
-        let mut row_acc = if src.is_some() || h >= 4 {
+        // Skip the optional `16 * w`-byte accumulator when `h < 4` (`16 * w > 4 * w * h`), so a
+        // saved plane cannot let an oversized accumulator fit and exceed the prior peak or
+        // cumulative budget (and `<= 3`-row column-major passes avoid extra scratch).
+        let mut row_acc = if h >= 4 {
             try_acquire_row_acc(w, budget)
         } else {
             None
@@ -904,11 +904,11 @@ mod tests {
             for (sx, sy) in [(0.0, 2.5), (1.8, 2.5), (2.2, 0.0)] {
                 let expected = ref_gaussian_blur(&raw, w, h, sx, sy);
 
-                // Generous budget: row-major vertical pass charges and releases `acc_bytes`.
+                // Generous budget: row-major vertical pass charges and releases `acc_bytes` when `h >= 4`.
                 let mut generous = CompileBudget::root();
                 let fast = gaussian_blur(&pm, sx, sy, &mut generous).unwrap();
                 assert_eq!(fast.data(), expected.as_slice());
-                let want_extra = if sy > 0.0 && h > 1 { acc_bytes } else { 0 };
+                let want_extra = if sy > 0.0 && h >= 4 { acc_bytes } else { 0 };
                 assert_eq!(generous.live_alloc_bytes, plane);
                 assert_eq!(generous.peak_alloc_bytes, plane * 2 + want_extra);
                 assert_eq!(generous.alloc_bytes_used, plane * 2 + want_extra);

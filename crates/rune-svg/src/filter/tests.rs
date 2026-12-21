@@ -677,3 +677,50 @@ fn short_surface_srgb_previous_blur_skips_oversized_row_acc() {
         assert!(b.alloc_bytes_used <= plane * 16);
     }
 }
+
+#[test]
+fn short_surface_mixed_blur_chain_skips_oversized_row_acc() {
+    let color = [200, 120, 40, 255];
+    for h in [2u32, 3] {
+        let src_px: Vec<u8> = (0..(2 * h) as u8)
+            .flat_map(|i| premul_rgba(i.wrapping_mul(47), i.wrapping_mul(83), 120, 255))
+            .collect();
+        let src = Pixmap::from_premul_vec(2, h, src_px).unwrap();
+        let plane = src.data().len() as u64;
+        let mut rb = CompileBudget::root();
+        let expected = blur::gaussian_blur(&src, 0.0, 1.0, &mut rb).unwrap();
+
+        let mut prims: Vec<FilterPrim> = (0..15)
+            .map(|_| FilterPrim {
+                kind: FilterPrimKind::Flood { color },
+                result: None,
+                interp: ColorInterp::SRgb,
+            })
+            .collect();
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 1.0,
+                std_y: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        });
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::SourceGraphic,
+                std_x: 0.0,
+                std_y: 1.0,
+            },
+            result: Some("blurred".into()),
+            interp: ColorInterp::SRgb,
+        });
+        let plan = empty_plan(prims);
+        let mut b = CompileBudget::root();
+        b.max_alloc_bytes = plane * 5;
+        let st = Box::new(FilterExecState::new(src, &plan, Transform::IDENTITY, [2.0, h as f32]));
+        assert_eq!(st.step(&mut b).unwrap().ok(), Some(expected));
+        assert_eq!(b.live_alloc_bytes, 0);
+        assert!(b.alloc_bytes_used <= plane * 20);
+    }
+}
