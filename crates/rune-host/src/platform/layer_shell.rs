@@ -426,22 +426,24 @@ impl State {
         )
     }
 
-    /// Emits `Input::ClearEnteredKeys` for modifiers drained from a leaving/re-entered seat that
-    /// no remaining focused seat still holds (seeded or live-pressed). Returns `true` if emitted.
+    /// Emits `Input::ClearEnteredKeys` (deduplicated by canonical `Modifier`) for modifiers drained
+    /// from a leaving/re-entered seat that no remaining focused seat still holds (seeded or
+    /// live-pressed). Returns `true` if emitted.
     pub(super) fn emit_clear_entered(&mut self, drained: Vec<SeededKey>) -> bool {
         if drained.is_empty() || !self.keyboard_focus.focused() || self.focused_seats.is_empty() {
             return false;
         }
         use rune_runtime::runtime::input::modifier_keys::modifier;
-        let to_clear: Vec<_> = drained
-            .into_iter()
-            .filter_map(|(_, code, logical)| {
-                let target = modifier(code, logical)?;
-                self.focused_modifier_holder(None, target)
-                    .is_none()
-                    .then_some((code, logical))
-            })
-            .collect();
+        let mut seen = Vec::with_capacity(drained.len());
+        let mut to_clear = Vec::new();
+        for (_, code, logical) in drained {
+            let Some(target) = modifier(code, logical) else { continue };
+            if seen.contains(&target) || self.focused_modifier_holder(None, target).is_some() {
+                continue;
+            }
+            seen.push(target);
+            to_clear.push((code, logical));
+        }
         if to_clear.is_empty() {
             return false;
         }

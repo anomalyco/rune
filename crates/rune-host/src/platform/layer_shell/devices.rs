@@ -88,9 +88,10 @@ impl State {
                             crate::PointerButton::Primary => {
                                 self.input.push(Input::Button(pressed));
                                 if pressed && let Some((mods, mod_state)) = self.seat_xkb_mods(Some(seat)) {
+                                    let merged = self.merge_focused_held_mods(Some(seat), mods);
                                     self.input.push(Input::KeyModifierState(mod_state));
                                     self.input.push(Input::Physical(
-                                        crate::PhysicalInput::Modifiers(mods),
+                                        crate::PhysicalInput::Modifiers(merged),
                                         None,
                                         None,
                                     ));
@@ -512,7 +513,9 @@ impl State {
 
     fn merge_focused_held_mods(&self, exclude_seat: Option<u32>, mut mods: crate::Mods) -> crate::Mods {
         if !self.keyboard_focus.focused()
-            || self.focused_seats.len() <= usize::from(exclude_seat.is_some())
+            || self.focused_seats.is_empty()
+            || (self.focused_seats.len() == 1
+                && exclude_seat.is_some_and(|s| self.focused_seats.contains(&s)))
         {
             return mods;
         }
@@ -556,15 +559,11 @@ impl State {
 
     fn finish_seat_modifier_drop(
         &mut self,
-        prev_seeded: Vec<super::SeededKey>,
+        mut prev_seeded: Vec<super::SeededKey>,
         prev_pressed: Vec<super::SeededKey>,
     ) {
-        let cleared = self.emit_clear_entered(prev_seeded);
-        let dropped_pressed = prev_pressed.into_iter().any(|(_, code, logical)| {
-            rune_runtime::runtime::input::modifier_keys::modifier(code, logical)
-                .is_some_and(|m| self.focused_modifier_holder(None, m).is_none())
-        });
-        if cleared || dropped_pressed {
+        prev_seeded.extend(prev_pressed);
+        if self.emit_clear_entered(prev_seeded) {
             self.emit_keyboard_seat_modifiers();
         }
     }

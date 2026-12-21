@@ -734,15 +734,16 @@ fn keyboard_enter_emits_entered_keys_and_defers_until_keymap() -> std::io::Resul
 
 #[test]
 fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::Result<()> {
-    use crate::PhysicalKeyCode;
+    use crate::{Modifier, PhysicalKeyCode};
 
     const ALT_KEYMAP: &str = r#"xkb_keymap {
-        xkb_keycodes "test" { minimum = 8; maximum = 255; <TAB> = 23; <LALT> = 64; };
+        xkb_keycodes "test" { minimum = 8; maximum = 255; <TAB> = 23; <LALT> = 64; <RALT> = 108; };
         xkb_types "test" { type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; }; };
         xkb_compat "test" {};
         xkb_symbols "test" {
             key <TAB> { [ Tab ] };
             key <LALT> { [ Alt_L ] };
+            key <RALT> { [ ISO_Level3_Shift ] };
             modifier_map Mod1 { <LALT> };
         };
     };"#;
@@ -772,13 +773,14 @@ fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::
     let (_, srv) = spawn_seat_compositor(server, vec![(3, 2), (4, 2)]);
     let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
     let display = display_of(&host);
-    let opts = OverlayOptions { input: OverlayInput::None, keys: KeyPolicy::OnDemand, ..Default::default() };
-    let mut ov = LayerSurface::new(display, "multi-seed", test_placement(), false, &opts, None, false).expect("ov");
+    let opts = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, ..Default::default() };
+    let mut ov = LayerSurface::new(display, "multi-seed", test_placement(), true, &opts, None, false).expect("ov");
     pump_until(&host, &mut [&mut ov], |ss| {
         ss[0].is_configured()
-            && ss[0].globals.seat_device_ids(3).is_some_and(|d| d.keyboard.is_some())
+            && ss[0].globals.seat_device_ids(3).is_some_and(|d| d.keyboard.is_some() && d.pointer.is_some())
             && ss[0].globals.seat_device_ids(4).is_some_and(|d| d.keyboard.is_some())
     });
+    let ptr_a = ov.globals.seat_device_ids(3).unwrap().pointer.unwrap();
     let kbd_a = ov.globals.seat_device_ids(3).unwrap().keyboard.unwrap();
     let kbd_b = ov.globals.seat_device_ids(4).unwrap().keyboard.unwrap();
     let surf = ov.surface.id().protocol_id();
@@ -900,8 +902,21 @@ fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::
         );
     }
 
-    send_key(&mut tx, kbd_b, 24, 31, 56, 0)?;
-    send_mods(&mut tx, kbd_b, 25, 0)?;
+    // 5b. Seat A clicking primary button while seat B still holds AltLeft must keep merged alt.
+    let mut p_enter = Vec::new();
+    for w in [24u32, surf, 10 << 8, 10 << 8] { push_u32(&mut p_enter, w); }
+    send_msg(&mut tx, ptr_a, 0, &p_enter)?;
+    let mut p_btn = Vec::new();
+    for w in [25u32, 31, 0x110, 1] { push_u32(&mut p_btn, w); }
+    send_msg(&mut tx, ptr_a, 3, &p_btn)?;
+    host_read_once(&host);
+    let after_ptr = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_ptr.iter().any(|e| matches!(e, Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if m.alt)));
+    }
+
+    send_key(&mut tx, kbd_b, 26, 32, 56, 0)?;
+    send_mods(&mut tx, kbd_b, 27, 0)?;
     host_read_once(&host);
     let after_b_rel = ov.dispatch().input;
     if has_xkb {
@@ -913,6 +928,23 @@ fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::
         assert!(after_b_rel.iter().any(|e| matches!(
             e,
             Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if !m.alt
+        )));
+    }
+
+    // 6. Overlapping live AltGraph (no Mods flag): A and B press 100, A releases (re-seeding B),
+    //    then B leaves while A stays focused -> emits ClearEnteredKeys for AltGraph.
+    send_key(&mut tx, kbd_a, 28, 40, 100, 1)?;
+    send_key(&mut tx, kbd_b, 29, 41, 100, 1)?;
+    send_key(&mut tx, kbd_a, 30, 42, 100, 0)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 31, surf)?;
+    host_read_once(&host);
+    let after_ag_leave = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_ag_leave.iter().any(|e| matches!(
+            e,
+            Input::ClearEnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltRight, Some(Modifier::AltGraph))]
         )));
     }
 
