@@ -102,7 +102,7 @@ impl Host {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_defer_show = plan.x11_defer_show;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let own_frame = plan.own_frame;
+        let (own_frame, forced_native_frame) = (plan.own_frame, plan.forced_native_frame);
         let center_on_create = plan.center_on_create;
         #[cfg(target_os = "windows")]
         let created = if effective_theme.is_none() {
@@ -400,7 +400,7 @@ impl Host {
         }
         #[cfg(target_os = "linux")]
         let (window, mut a11y, mut wayland_transient) = if cfg!(feature = "cpu-boot") && crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
-            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }) {
+            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame, forced_native_frame }) {
                 Ok(()) => {
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                     if let (Some(pending), Some(w)) = (x11_pending_show, self.win.as_ref()) {
@@ -413,7 +413,7 @@ impl Host {
         } else { (window, a11y, wayland_transient) };
         let srgb_blend = self.app.rt().srgb_blend();
         #[cfg(target_os = "linux")]
-        let gpu_parts = match self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame }, srgb_blend) {
+        let gpu_parts = match self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher, own_frame, forced_native_frame }, srgb_blend) {
             Ok(parts) => parts,
             Err(err) => {
                 #[cfg(feature = "dbus")]
@@ -716,6 +716,7 @@ impl Host {
                 })),
                 float_on_open: float_on_open::State::new(self.float_on_open),
                 own_frame,
+                forced_native_frame,
                 #[cfg(target_os = "linux")]
                 a11y_start,
                 ..Default::default()

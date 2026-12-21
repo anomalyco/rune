@@ -389,6 +389,27 @@ static CACHED_FALLBACK_LAYOUT: crate::platform::preferences::CachedPref<ButtonLa
     probe_wayland_needs_frame()
 }
 
+/// Resolves whether a Linux/BSD window uses Rune's own frame from its creation-time `own_frame`
+/// choice, whether `RUNE_LINUX_FRAME=0` forced native decorations, whether it runs on Wayland,
+/// and the compositor's latest confirmed [`crate::DecorationMode`].
+///
+/// Compositors such as KWin (when no decoration plugin is loaded) and COSMIC advertise
+/// `zxdg_decoration_manager_v1` and then reply `client_side` in `configure`; falling back to
+/// Rune's own frame on Wayland when `RUNE_LINUX_FRAME=0` is not set keeps caption controls and
+/// resize edges visible. X11 stays excluded so tiling WMs with zero `_NET_FRAME_EXTENTS` keep
+/// their native framing unless `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` is set.
+#[doc(hidden)] pub const fn effective_own_frame(
+    own_frame: bool,
+    forced_native: bool,
+    is_wayland: bool,
+    decoration_mode: crate::DecorationMode,
+) -> bool {
+    own_frame
+        || (is_wayland
+            && !forced_native
+            && matches!(decoration_mode, crate::DecorationMode::Client))
+}
+
 /// Pure decision helper behind [`wayland_uses_csd_corners`]: whether a window with `titlebar`
 /// and `borderless` on `is_wayland` opts into Rune's Wayland 4-corner CSD rounding.
 #[cfg_attr(
@@ -440,15 +461,27 @@ static CACHED_FALLBACK_LAYOUT: crate::platform::preferences::CachedPref<ButtonLa
     event_loop: &winit::event_loop::ActiveEventLoop,
     titlebar: Option<crate::Titlebar>,
 ) -> bool {
+    choose_frame(event_loop, titlebar).0
+}
+
+/// Returns `(own_frame, forced_native)` for a newly created Linux/BSD window, reading
+/// `RUNE_LINUX_FRAME` once so both flags always agree (`forced_native` is `true` only when
+/// `RUNE_LINUX_FRAME=0` explicitly pinned native decorations).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[doc(hidden)] pub fn choose_frame(
+    event_loop: &winit::event_loop::ActiveEventLoop,
+    titlebar: Option<crate::Titlebar>,
+) -> (bool, bool) {
     use winit::platform::wayland::ActiveEventLoopExtWayland;
     use winit::platform::x11::ActiveEventLoopExtX11;
 
     let wayland = event_loop.is_wayland();
     if !wayland && !event_loop.is_x11() {
-        return false;
+        return (false, false);
     }
     let forced = forced(crate::env::var("RUNE_LINUX_FRAME").as_deref());
-    decide_own_frame(titlebar, forced, wayland, || !event_loop.has_server_decorations())
+    let own_frame = decide_own_frame(titlebar, forced, wayland, || !event_loop.has_server_decorations());
+    (own_frame, forced == Some(false))
 }
 
 /// Whether the Wayland compositor draws server-side decorations without exterior grab borders

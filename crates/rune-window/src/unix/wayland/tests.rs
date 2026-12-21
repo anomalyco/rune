@@ -18,8 +18,8 @@ use super::window::configure::{
     clamp_u32_to_xdg_i32,
     clamp_xdg_size, commit_pending_configure, evaluate_configure, normalize_xdg_min_max,
     opaque_region_rects, parse_wm_capabilities, plan_xdg_size_constraint_ops,
-    resolve_configure_size, resolve_resize_bounds, resolve_xdg_size_constraints,
-    xdg_window_geometry,
+    resolve_configure_size, resolve_has_server_decorations, resolve_resize_bounds,
+    resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 fn build_synthetic_xcursor(width: u32, height: u32, xhot: u32, yhot: u32, fill: [u8; 4]) -> Vec<u8> {
@@ -909,4 +909,47 @@ fn fixed_size_rejected_resize_signals_constraint_resync_on_unmaximize_and_untile
         None,
     );
     assert!(!resizable_out.resync_size_constraints);
+}
+
+#[test]
+fn has_server_decorations_prefers_confirmed_configure_over_proxy_presence() {
+    // Before the initial configure arrives, follow proxy presence gated on requested decorations.
+    assert!(resolve_has_server_decorations(true, true, None));
+    assert!(!resolve_has_server_decorations(true, false, None));
+    assert!(!resolve_has_server_decorations(false, true, None));
+    assert!(!resolve_has_server_decorations(false, false, None));
+
+    // Once confirmed, the compositor's decoration_mode is authoritative even when
+    // zxdg_decoration_manager_v1 is advertised (e.g. KWin with NoPlugin=true or COSMIC).
+    let client = ConfirmedConfigure {
+        decoration_mode: XdgDecorationMode::Client,
+        ..Default::default()
+    };
+    let server = ConfirmedConfigure {
+        decoration_mode: XdgDecorationMode::Server,
+        ..Default::default()
+    };
+    for has_deco in [false, true] {
+        for decorate in [false, true] {
+            assert!(!resolve_has_server_decorations(has_deco, decorate, Some(client)));
+            assert!(resolve_has_server_decorations(has_deco, decorate, Some(server)));
+        }
+    }
+
+    // Live Server <-> Client configure transitions toggle the result and mark a resize.
+    let sz = LogicalSize::new(800, 600);
+    let mut pending = PendingConfigure {
+        decoration_mode: XdgDecorationMode::Client,
+        ..Default::default()
+    };
+    let (c_client, _, out1) =
+        commit_pending_configure(6, &mut pending, Some(server), true, sz, sz, None, None);
+    assert!(out1.resized);
+    assert!(!resolve_has_server_decorations(true, true, Some(c_client)));
+
+    pending.decoration_mode = XdgDecorationMode::Server;
+    let (c_server, _, out2) =
+        commit_pending_configure(6, &mut pending, Some(c_client), true, sz, sz, None, None);
+    assert!(out2.resized);
+    assert!(resolve_has_server_decorations(true, true, Some(c_server)));
 }

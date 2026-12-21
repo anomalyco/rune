@@ -326,6 +326,21 @@ impl ConfirmedConfigure {
     }
 }
 
+/// Resolves whether a Wayland window currently uses server-side decorations from its latest
+/// confirmed configure, falling back to `has_decoration && decorate` only before the initial
+/// `xdg_surface.configure` arrives.
+#[inline]
+pub(crate) const fn resolve_has_server_decorations(
+    has_decoration: bool,
+    decorate: bool,
+    last_configure: Option<ConfirmedConfigure>,
+) -> bool {
+    match last_configure {
+        Some(configure) => matches!(configure.decoration_mode, XdgDecorationMode::Server),
+        None => has_decoration && decorate,
+    }
+}
+
 /// Outcome of applying a committed `xdg_surface.configure`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConfigureOutcome {

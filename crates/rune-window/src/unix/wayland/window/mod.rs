@@ -42,7 +42,7 @@ use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
 #[cfg(feature = "wayland-full")]
 use self::configure::position_within_surface;
-use self::configure::{XdgWindowStates, accept_requested_inner_size};
+use self::configure::{XdgWindowStates, accept_requested_inner_size, resolve_has_server_decorations};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -108,7 +108,8 @@ impl WaylandWindow {
     }
 
     pub(crate) fn has_server_decorations(&self) -> bool {
-        self.state.lock().unwrap().decoration.is_some()
+        let st = self.state.lock().unwrap();
+        resolve_has_server_decorations(st.decoration.is_some(), st.decorate, st.last_configure)
     }
 
     pub(crate) fn set_wayland_parent(&self, parent: Option<&WaylandWindow>) -> bool {

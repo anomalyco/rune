@@ -172,8 +172,11 @@ impl Host {
         // mode, tiled edges, allowed actions, full screen, maximize) from winit's cached state
         // with no IPC; skip full chrome sync when none of those inputs changed.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && let Some(l) = &self.win {
-            sync_wayland_chrome_if_changed(self.app.rt_mut(), l, self.chrome, self.titlebar);
+        if self.wayland
+            && let Some(l) = &self.win
+            && sync_wayland_chrome_if_changed(self.app.rt_mut(), l, self.chrome, self.titlebar)
+        {
+            self.sync_corner_radius_points(l);
         }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
         // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
@@ -372,7 +375,7 @@ fn sync_windows_chrome_if_changed(
     WIN_CHROME_STAMPS.with(|c| c.borrow_mut().record(window_id, after));
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 #[derive(Clone, Copy, PartialEq)]
 struct WaylandChromeKey {
     wm: crate::WindowManagerState,
@@ -382,9 +385,47 @@ struct WaylandChromeKey {
     scale_bits: u32,
     layout_gen: u64,
     own_frame: bool,
+    csd_alpha: bool,
     titlebar_set: crate::titlebar::TitlebarSet,
     resize_edges: (crate::ResizeEdges, bool),
     rtl: bool,
+}
+
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+impl WaylandChromeKey {
+    fn from_parts(
+        wm: crate::WindowManagerState,
+        maximized: bool,
+        full_screen: bool,
+        resizable: bool,
+        scale_factor: f32,
+        layout_gen: u64,
+        own_frame: bool,
+        forced_native_frame: bool,
+        alpha_mode: rune_gpu::CompositeAlphaMode,
+        titlebar_set: crate::titlebar::TitlebarSet,
+        resize_edges: (crate::ResizeEdges, bool),
+        rtl: bool,
+    ) -> Self {
+        Self {
+            wm,
+            maximized,
+            full_screen,
+            resizable,
+            scale_bits: scale_factor.to_bits(),
+            layout_gen,
+            own_frame: crate::titlebar::linux::effective_own_frame(
+                own_frame,
+                forced_native_frame,
+                true,
+                wm.decoration_mode,
+            ),
+            csd_alpha: crate::window::surface::corners::surface_has_csd_alpha(alpha_mode),
+            titlebar_set,
+            resize_edges,
+            rtl,
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -399,30 +440,37 @@ fn sync_wayland_chrome_if_changed(
     l: &crate::window::surface::Win,
     chrome: crate::app::Chrome,
     titlebar: Option<crate::Titlebar>,
-) {
+) -> bool {
     let window_id = rt.residency_window_id();
-    let key = WaylandChromeKey {
-        wm: chrome::linux_wm_state::read_wayland(&l.window),
-        maximized: l.is_maximized(),
-        full_screen: l.is_full_screen(),
-        resizable: l.window.is_resizable(),
-        scale_bits: (l.window.scale_factor() as f32).to_bits(),
-        layout_gen: crate::titlebar::linux::desktop_layout_generation(),
-        own_frame: l.native.own_frame,
-        titlebar_set: rt.titlebar_set(),
-        resize_edges: rt.resize_edges_config(),
-        rtl: crate::labels::rtl(),
-    };
+    let wm = chrome::linux_wm_state::read_wayland(&l.window);
+    let key = WaylandChromeKey::from_parts(
+        wm,
+        l.is_maximized(),
+        l.is_full_screen(),
+        l.window.is_resizable(),
+        l.window.scale_factor() as f32,
+        crate::titlebar::linux::desktop_layout_generation(),
+        l.native.own_frame,
+        l.native.forced_native_frame,
+        l.config.alpha_mode,
+        rt.titlebar_set(),
+        rt.resize_edges_config(),
+        crate::labels::rtl(),
+    );
     if WAYLAND_CHROME_STAMPS.with(|c| c.borrow().matches(window_id, key)) {
-        return;
+        return false;
     }
     sync_chrome_core(rt, l, chrome, titlebar);
     WAYLAND_CHROME_STAMPS.with(|c| c.borrow_mut().record(window_id, key));
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PAINT_PROVENANCE, PaintProvenance, PaintProvenanceGuard, PaintStampCache};
+    use super::{
+        PAINT_PROVENANCE, PaintKeyCache, PaintProvenance, PaintProvenanceGuard, PaintStampCache,
+        WaylandChromeKey,
+    };
 
     #[test]
     fn paint_provenance_guard_tracks_unsolicited_os_and_restores_on_drop() {
@@ -470,5 +518,66 @@ mod tests {
         assert!(cache.matches(1, 1), "front slot stays pinned");
         assert_eq!(cache.extra.len(), PaintStampCache::MAX_EXTRA);
         assert!(cache.matches(PaintStampCache::MAX_EXTRA as u64 + 10, 3));
+    }
+
+    #[test]
+    fn wayland_chrome_key_invalidates_on_decoration_mode_and_csd_alpha_changes() {
+        use crate::titlebar::TitlebarSet;
+        use crate::{DecorationMode, ResizeEdges, WindowManagerState};
+        use rune_gpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+        let make = |own_frame: bool, forced_native: bool, mode: DecorationMode, alpha| {
+            WaylandChromeKey::from_parts(
+                WindowManagerState::default().with_decoration_mode(mode),
+                false,
+                false,
+                true,
+                1.0,
+                1,
+                own_frame,
+                forced_native,
+                alpha,
+                TitlebarSet::default(),
+                (ResizeEdges::Auto, false),
+                false,
+            )
+        };
+
+        let mut cache = PaintKeyCache::new();
+        let initial_server = make(false, false, DecorationMode::Server, Opaque);
+        assert!(!initial_server.own_frame);
+        assert!(!initial_server.csd_alpha);
+        cache.record(1, initial_server);
+
+        let client_opaque = make(false, false, DecorationMode::Client, Opaque);
+        assert!(client_opaque.own_frame);
+        assert!(!client_opaque.csd_alpha);
+        assert!(!cache.matches(1, client_opaque));
+        cache.record(1, client_opaque);
+
+        // Vulkan `Auto` stays opaque for CSD corner rounding so an optimistic-SSD GPU surface
+        // never gets rounded corner clears onto an opaque swapchain.
+        let client_auto = make(false, false, DecorationMode::Client, Auto);
+        assert!(!client_auto.csd_alpha);
+        assert!(cache.matches(1, client_auto));
+
+        // CPU-first (`Opaque`) -> GPU (`PreMultiplied`) handover invalidates the chrome key so
+        // `caption.csd_radius` and the floating border ring resync on the next paint.
+        for alpha in [PreMultiplied, PostMultiplied, Inherit] {
+            let client_alpha = make(false, false, DecorationMode::Client, alpha);
+            assert!(client_alpha.csd_alpha);
+            assert!(!cache.matches(1, client_alpha));
+        }
+        let client_pre = make(false, false, DecorationMode::Client, PreMultiplied);
+        cache.record(1, client_pre);
+
+        // Live Client -> Server transition clears effective own_frame and invalidates the cache.
+        let back_to_server = make(false, false, DecorationMode::Server, PreMultiplied);
+        assert!(!back_to_server.own_frame);
+        assert!(!cache.matches(1, back_to_server));
+
+        // RUNE_LINUX_FRAME=0 suppresses the Wayland Client fallback.
+        let forced_native = make(false, true, DecorationMode::Client, PreMultiplied);
+        assert!(!forced_native.own_frame);
     }
 }

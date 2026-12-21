@@ -320,3 +320,74 @@ fn can_maximize_window_requires_both_resizable_and_maximize_button() {
     assert!(!can_maximize_window(true, WindowButtons::all() - WindowButtons::MAXIMIZE));
     assert!(!can_maximize_window(false, WindowButtons::CLOSE));
 }
+
+#[test]
+fn wayland_client_decoration_fallback_mounts_chrome_unless_borderless_or_forced_native() {
+    use super::{linux_caption, linux_system_caption, linux_uses_own_frame};
+    use crate::titlebar::CaptionButton::{Close, Maximize, Minimize};
+    use crate::titlebar::linux::{
+        ButtonLayout, SYSTEM_HEADERBAR_HEIGHT, Sides, WindowState, server_resize_edges,
+    };
+    use crate::{DecorationMode, ResizeEdges, Titlebar, WindowManagerState};
+
+    let floating = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+
+    // Wayland compositor advertised zxdg_decoration_manager_v1 (own_frame = false at creation).
+    let unknown_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Unknown);
+    assert!(!unknown_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Unknown, true, false, unknown_own, floating),
+        None,
+    );
+
+    let server_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Server);
+    assert!(!server_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, true, false, server_own, floating),
+        Some(Sides::ALL),
+    );
+
+    // Compositor replies Client (e.g. KWin with no decoration plugin or COSMIC):
+    // custom_frame activates, caption mounts for both custom and default titlebars, and
+    // server-side resize edges step aside so interior CSD edges take over cleanly.
+    let client_own = linux_uses_own_frame(false, false, true, false, DecorationMode::Client);
+    assert!(client_own);
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Client, true, false, client_own, floating),
+        None,
+    );
+    let wm_client = WindowManagerState::default().with_decoration_mode(DecorationMode::Client);
+    let custom = linux_caption(Titlebar::new(40.0), ButtonLayout::default(), false, false, true, wm_client);
+    assert!(!custom.system_bar && custom.height == 40.0);
+    assert_eq!(custom.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(custom.edges, Sides::ALL);
+    let system = linux_system_caption(ButtonLayout::default(), false, false, true, wm_client);
+    assert!(system.system_bar && system.height == SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(system.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(system.edges, Sides::ALL);
+
+    // Returning to Server drops own_frame so no double titlebar appears.
+    assert!(!linux_uses_own_frame(false, false, true, false, DecorationMode::Server));
+
+    // Borderless windows never mount Rune's own frame or server resize edges, even on Client.
+    for own_frame in [false, true] {
+        for mode in [DecorationMode::Unknown, DecorationMode::Server, DecorationMode::Client] {
+            assert!(!linux_uses_own_frame(own_frame, false, true, true, mode));
+            assert_eq!(
+                server_resize_edges(ResizeEdges::Always, true, mode, true, true, own_frame, floating),
+                None,
+            );
+        }
+    }
+
+    // RUNE_LINUX_FRAME=0 and X11 tiling WMs reporting Client stay off the Wayland fallback.
+    assert!(!linux_uses_own_frame(false, true, true, false, DecorationMode::Client));
+    assert!(!linux_uses_own_frame(false, false, false, false, DecorationMode::Client));
+}
