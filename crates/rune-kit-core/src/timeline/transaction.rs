@@ -4,57 +4,136 @@ use std::collections::{HashMap, HashSet};
 
 use rune_core::SmallVec;
 
-use super::math::{SnapCandidate, find_best_snap, quantize_delta};
+use super::math::{RulerTick, quantize_delta};
 use super::types::{
-    ClipDiff, ClipId, Frame, FrameDelta, RippleScope, SnapConfig, TimelineClip, TimelineDragKind,
-    TimelineDragPreview, TimelineRejectReason, TimelineTrack, TrackId,
+    ClipDiff, ClipId, Frame, FrameDelta, MarkerId, RippleScope, SnapConfig, SnapMatch, SnapSource,
+    TimelineClip, TimelineDragKind, TimelineDragPreview, TimelineMarker, TimelineRejectReason,
+    TimelineTrack, TrackId,
 };
 
 /// Context required to evaluate a drag preview without mutating committed state.
 pub(crate) struct PreviewInput<'a> {
     pub tracks: &'a [TimelineTrack],
     pub clips: &'a [TimelineClip],
+    pub clip: &'a TimelineClip,
     pub kind: &'a TimelineDragKind,
     pub raw_delta_f64: f64,
-    pub px_per_frame: f64,
-    pub snap: SnapConfig,
-    pub snap_candidates: &'a [SnapCandidate],
+    pub snap_match: Option<(FrameDelta, SnapMatch)>,
     pub alt_bypass: bool,
     pub ripple_scope: RippleScope,
+}
+
+/// Borrowed inputs for allocation-free snap candidate scanning during drag preview.
+pub(crate) struct SnapScan<'a> {
+    pub edges: &'a [(f64, Frame)],
+    pub playhead: Frame,
+    pub markers: &'a [TimelineMarker],
+    pub clips: &'a [TimelineClip],
+    pub exclude_clip: &'a ClipId,
+    pub grid_ticks: &'a [RulerTick],
+    pub snap: SnapConfig,
+    pub px_per_frame: f64,
+}
+
+#[derive(Clone, Copy)]
+enum SnapRef<'a> {
+    Playhead,
+    Marker(&'a MarkerId),
+    ClipStart(&'a ClipId),
+    ClipEnd(&'a ClipId),
+    Grid,
+}
+
+impl SnapRef<'_> {
+    #[inline]
+    fn priority(self) -> u8 {
+        match self {
+            Self::Playhead => 0,
+            Self::Marker(_) => 1,
+            Self::ClipStart(_) | Self::ClipEnd(_) => 2,
+            Self::Grid => 3,
+        }
+    }
+}
+
+#[inline]
+fn consider_snap<'a>(
+    best: &mut Option<(f64, FrameDelta, Frame, SnapRef<'a>)>,
+    edge: (f64, Frame),
+    scale: (f64, f64),
+    frame: Frame,
+    source: SnapRef<'a>,
+) {
+    let dist_px = ((frame as f64) - edge.0).abs() * scale.0;
+    if dist_px <= scale.1 {
+        let replace = match *best {
+            None => true,
+            Some((bd, _, _, bs)) => {
+                dist_px < bd - 1e-6 || ((dist_px - bd).abs() <= 1e-6 && source.priority() < bs.priority())
+            }
+        };
+        if replace {
+            *best = Some((dist_px, frame.saturating_sub(edge.1), frame, source));
+        }
+    }
+}
+
+/// Finds the closest snap match without allocating a candidate list or cloning non-winning IDs,
+/// preserving exact iteration order and `1e-6` priority tie-breaking of `find_best_snap`.
+pub(crate) fn pick_best_snap(scan: &SnapScan<'_>) -> Option<(FrameDelta, SnapMatch)> {
+    let scale = (scan.px_per_frame, f64::from(scan.snap.threshold_px));
+    let mut best: Option<(f64, FrameDelta, Frame, SnapRef<'_>)> = None;
+    for &edge in scan.edges {
+        if !edge.0.is_finite() { continue; }
+        if scan.snap.snap_to_playhead {
+            consider_snap(&mut best, edge, scale, scan.playhead, SnapRef::Playhead);
+        }
+        if scan.snap.snap_to_markers {
+            for m in scan.markers { consider_snap(&mut best, edge, scale, m.frame, SnapRef::Marker(&m.id)); }
+        }
+        if scan.snap.snap_to_clips {
+            for c in scan.clips {
+                if &c.id == scan.exclude_clip { continue; }
+                consider_snap(&mut best, edge, scale, c.start, SnapRef::ClipStart(&c.id));
+                consider_snap(&mut best, edge, scale, c.end(), SnapRef::ClipEnd(&c.id));
+            }
+        }
+        for tick in scan.grid_ticks {
+            if tick.major { consider_snap(&mut best, edge, scale, tick.frame, SnapRef::Grid); }
+        }
+    }
+    best.map(|(dist_px, delta, frame, src)| {
+        let source = match src {
+            SnapRef::Playhead => SnapSource::Playhead,
+            SnapRef::Marker(id) => SnapSource::Marker(id.clone()),
+            SnapRef::ClipStart(id) => SnapSource::ClipStart(id.clone()),
+            SnapRef::ClipEnd(id) => SnapSource::ClipEnd(id.clone()),
+            SnapRef::Grid => SnapSource::Grid,
+        };
+        (delta, SnapMatch { frame, source, distance_px: dist_px as f32 })
+    })
 }
 
 /// Computes a full [`TimelineDragPreview`] (snapped/quantized delta, primary diff, ripple diffs,
 /// and live validation) strictly without mutating `tracks` or `clips`.
 pub(crate) fn compute_drag_preview(
-    input: &PreviewInput<'_>,
+    input: PreviewInput<'_>,
     custom_validator: Option<&dyn Fn(&TimelineDragPreview) -> Result<(), String>>,
-) -> Result<TimelineDragPreview, TimelineRejectReason> {
-    let clip_id = input.kind.clip_id();
-    let clip = input
-        .clips
-        .iter()
-        .find(|c| &c.id == clip_id)
-        .ok_or_else(|| TimelineRejectReason::ClipMissing { clip_id: clip_id.clone() })?;
-
+) -> TimelineDragPreview {
     let raw_delta = quantize_delta(input.raw_delta_f64);
-    let (edges, edge_count) = drag_snap_edges(clip, input.kind, input.raw_delta_f64);
-    let (delta, snap_match) = if input.snap.enabled && !input.alt_bypass {
-        match find_best_snap(
-            &edges[..edge_count],
-            input.snap_candidates,
-            input.px_per_frame,
-            input.snap.threshold_px,
-            false,
-        ) {
-            Some((snapped_delta, matched)) => (snapped_delta, Some(matched)),
-            None => (raw_delta, None),
-        }
-    } else {
-        (raw_delta, None)
+    let (delta, snap_match) = match input.snap_match {
+        Some((snapped_delta, matched)) => (snapped_delta, Some(matched)),
+        None => (raw_delta, None),
     };
 
-    let (primary_diff, ripple_diffs, mut rejection) =
-        build_diffs_and_validate(input.tracks, input.clips, clip, input.kind, delta, input.ripple_scope);
+    let (primary_diff, ripple_diffs, mut rejection) = build_diffs_and_validate(
+        input.tracks,
+        input.clips,
+        input.clip,
+        input.kind,
+        delta,
+        input.ripple_scope,
+    );
 
     let mut preview = TimelineDragPreview {
         kind: input.kind.clone(),
@@ -74,10 +153,10 @@ pub(crate) fn compute_drag_preview(
         rejection = Some(TimelineRejectReason::Custom(msg));
     }
     preview.rejection = rejection;
-    Ok(preview)
+    preview
 }
 
-fn drag_snap_edges(
+pub(crate) fn drag_snap_edges(
     clip: &TimelineClip,
     kind: &TimelineDragKind,
     raw_delta_f64: f64,
