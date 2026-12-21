@@ -3,6 +3,8 @@
 use super::*;
 
 mod cold;
+#[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(unused_imports))]
+pub(crate) use cold::ride_bottom_total_shift;
 
 #[inline]
 fn settled_top_tol(y: f64, top_rel: f64) -> f32 {

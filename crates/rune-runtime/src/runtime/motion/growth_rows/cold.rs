@@ -7,6 +7,27 @@
 use super::*;
 use crate::el::RowBottom;
 
+/// Total vertical shift of a live `RowBottom::Move` element relative to its enclosing growth
+/// row's presented top, clamped at `min_top` below the row's top. Shared by
+/// `apply_ride_bottom_cold` and `enclosing_growth` viewport projection.
+#[inline]
+pub(super) fn ride_bottom_total_shift(
+    row_h: f32,
+    layout_h: f32,
+    deficit: f32,
+    local_y: f32,
+    min_top_bits: u32,
+) -> f64 {
+    let min_top = f32::from_bits(min_top_bits);
+    let effective_layout_h = if deficit > 0.0 {
+        (layout_h - deficit).max(row_h.min(layout_h)).max(0.0)
+    } else {
+        (layout_h - deficit).max(0.0)
+    };
+    (f64::from(row_h) - f64::from(effective_layout_h))
+        .max(f64::from((min_top - local_y).min(0.0)))
+}
+
 #[inline]
 fn is_growth_row_stop(tree: &types::TreeState, paint: &paint_state::PaintState, anc: usize) -> bool {
     paint.row_h[anc] >= 0.0
@@ -237,16 +258,11 @@ impl RuntimeCore {
                         self.paint.mark_growth_dirty(i);
                     }
                     if any_row_unsettled {
-                        let min_top = f32::from_bits(min_top_bits);
                         let local_y = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)[1] - anct[1];
                         let deficit = self.nested_growth_height_delta(i);
-                        let effective_layout_h = if deficit > 0.0 {
-                            (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
-                        } else {
-                            (layout_h - deficit).max(0.0)
-                        };
-                        let total_shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
-                            .max(f64::from((min_top - local_y).min(0.0)));
+                        let total_shift64 = ride_bottom_total_shift(
+                            self.paint.row_h[anc], layout_h, deficit, local_y, min_top_bits,
+                        );
                         let shift64 = total_shift64 - carried_dy;
                         let shift = shift64 as f32;
                         if shift.abs() > 1e-4 {

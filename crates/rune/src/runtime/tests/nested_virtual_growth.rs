@@ -422,3 +422,328 @@ fn detached_scroll_still_snaps_growing_virtual_row_to_preserve_reader_anchor() {
         anchor_after[1]
     );
 }
+
+fn find_virtual<'a, S: 'static>(
+    rt: &'a Runtime<S>,
+    suffix: &str,
+) -> (&'a str, &'a crate::el::virtual_list::VirtualList) {
+    rt.commit
+        .virtuals
+        .iter()
+        .find(|(p, _)| p.ends_with(suffix))
+        .map(|(p, v)| (p.as_str(), v))
+        .unwrap_or_else(|| panic!("missing virtual list ending with {suffix:?}"))
+}
+
+fn grow_height_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
+    let id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key) && !n.geom_flags.is_exiting())
+        .unwrap_or_else(|| panic!("missing live node {key:?}"))
+        .id;
+    rt.motion.grows.get(&id).unwrap_or_else(|| panic!("missing GrowTrack for {key:?}")).h
+}
+
+#[test]
+fn ride_bottom_nested_virtual_mounts_bottom_rows_while_parent_grows() {
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut card = col()
+            .key("card")
+            .w_full()
+            .fold_glide(Spring::new(0.28, 0.0))
+            .child(el().key("hdr").w_full().h(28.0));
+        if s.open {
+            let diff = col()
+                .key("diff")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    200,
+                    20.0,
+                    |_: &State, i| Cow::Owned(format!("d{i}")),
+                    |_: &State, _| el().w_full().h(20.0),
+                );
+            card = card.child(col().key("body").w_full().ride_bottom(f32::NEG_INFINITY).child(diff));
+        }
+        let mut outer = col().key("outer").w_full().growth(GrowthSpec::default());
+        for i in 0..12 {
+            outer = outer.child(el().key(format!("p{i}")).w_full().h(80.0));
+        }
+        outer = outer.child(card);
+        col().key("scroll").size(600.0, 400.0).scroll(ScrollSpec { stick_bottom: true }).child(outer)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_pinned("scroll"), Some(true));
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let gh0 = grow_height_of(&rt, "card");
+    assert!(gh0 < 2000.0, "expected card still actively growing on frame 1, got g.h={gh0}");
+    let (_, diff) = find_virtual(&rt, "/diff");
+    assert_eq!(diff.range.end, 200, "ride_bottom list must mount bottom rows, got {:?}", diff.range);
+    assert!(diff.range.start > 0, "ride_bottom list must not anchor at row 0, got {:?}", diff.range);
+
+    for f in 0..30 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.scroll_pinned("scroll"), Some(true), "frame {f}: lost bottom pin");
+        let (_, diff) = find_virtual(&rt, "/diff");
+        assert!(!diff.passed(), "frame {f}: diff unexpectedly marked passed");
+        assert_eq!(diff.range.end, 200, "frame {f}: lost bottom rows ({:?})", diff.range);
+    }
+}
+
+#[test]
+fn double_nested_virtual_in_ride_bottom_records_row_height_and_grows_monotonically() {
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let open = s.open;
+        let timeline = col()
+            .key("timeline")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                11,
+                100.0,
+                |_: &State, i| Cow::Owned(if i == 10 { "c-0".to_owned() } else { format!("m{i}") }),
+                move |_: &State, i| {
+                    if i < 10 {
+                        return el().w_full().h(100.0);
+                    }
+                    let mut card = col()
+                        .w_full()
+                        .fold_glide(Spring::new(0.32, 0.0))
+                        .child(el().key("hdr").w_full().h(28.0));
+                    if open {
+                        let rows = col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                8,
+                                36.0,
+                                |_: &State, r| Cow::Owned(format!("r{r}")),
+                                |_: &State, r| {
+                                    if r == 0 {
+                                        col().w_full().child(
+                                            col()
+                                                .key("diff")
+                                                .w_full()
+                                                .growth(GrowthSpec::default())
+                                                .virtual_rows(
+                                                    200,
+                                                    20.0,
+                                                    |_: &State, l| Cow::Owned(format!("l{l}")),
+                                                    |_: &State, _| el().w_full().h(20.0),
+                                                ),
+                                        )
+                                    } else {
+                                        el().w_full().h(36.0)
+                                    }
+                                },
+                            );
+                        card = card.child(
+                            col().key("steps").w_full().ride_bottom(f32::NEG_INFINITY).child(rows),
+                        );
+                    }
+                    card
+                },
+            );
+        col().key("scroll").size(800.0, 600.0).scroll(ScrollSpec { stick_bottom: true }).child(timeline)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_pinned("scroll"), Some(true));
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let (_, rows) = find_virtual(&rt, "/rows");
+    let row0_h = rows.measured_height(0).expect("rows must record row 0 measured height on pass 1");
+    assert!((row0_h - 4000.0).abs() <= 1.0, "row 0 height stuck at {row0_h}, expected 4000.0");
+    assert!(rows.extent() >= 4250.0, "rows extent collapsed to {}", rows.extent());
+    assert!(!rows.passed() && !rows.range.is_empty(), "rows evicted: passed={} range={:?}", rows.passed(), rows.range);
+    let (_, diff) = find_virtual(&rt, "/diff");
+    assert_eq!(diff.range.end, 200, "diff must mount bottom lines on frame 1, got {:?}", diff.range);
+    assert!(diff.range.start > 0, "diff must not mount from line 0 on frame 1, got {:?}", diff.range);
+
+    let mut prev_gh = grow_height_of(&rt, "c-0");
+    let mut crossed_threshold = false;
+    for f in 1..=45 {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.scroll_pinned("scroll"), Some(true), "frame {f}: lost bottom pin");
+        let gh = grow_height_of(&rt, "c-0");
+        assert!(gh >= prev_gh - 0.5, "frame {f}: g.h oscillated backward from {prev_gh} to {gh}");
+        if gh > 1.5 * 600.0 {
+            crossed_threshold = true;
+        }
+        prev_gh = gh;
+        let (_, rows) = find_virtual(&rt, "/rows");
+        assert!(!rows.passed(), "frame {f}: rows set passed=true at g.h={gh}");
+        assert!(!rows.range.is_empty(), "frame {f}: rows evicted all rows at g.h={gh}");
+        assert!(rows.extent() >= 4250.0, "frame {f}: rows extent collapsed to {}", rows.extent());
+        let (_, diff) = find_virtual(&rt, "/diff");
+        assert_eq!(diff.range.end, 200, "frame {f}: diff lost bottom rows ({:?}) at g.h={gh}", diff.range);
+    }
+    assert!(crossed_threshold, "expected g.h to cross 1.5 * viewport (900 pt), ended at {prev_gh}");
+}
+
+#[test]
+fn non_ride_bottom_and_clamped_or_stretch_growing_parent_and_steady_state_unchanged() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Plain,
+        Stretch,
+        ClampedAtTop,
+    }
+    struct State {
+        open: bool,
+        mode: Mode,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut card = col()
+            .key("card")
+            .w_full()
+            .fold_glide(Spring::new(0.28, 0.0))
+            .child(el().key("hdr").w_full().h(28.0));
+        if s.open {
+            let diff = col()
+                .key("diff")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    200,
+                    20.0,
+                    |_: &State, i| Cow::Owned(format!("d{i}")),
+                    |_: &State, _| el().w_full().h(20.0),
+                );
+            let body = col().key("body").w_full().child(diff);
+            let body = match s.mode {
+                Mode::Plain => body,
+                Mode::Stretch => body.stretch_bottom(),
+                Mode::ClampedAtTop => body.ride_bottom(28.0),
+            };
+            card = card.child(body);
+        }
+        let mut outer = col().key("outer").w_full().growth(GrowthSpec::default());
+        for i in 0..12 {
+            outer = outer.child(el().key(format!("p{i}")).w_full().h(80.0));
+        }
+        outer = outer.child(card);
+        col().key("scroll").size(600.0, 400.0).scroll(ScrollSpec { stick_bottom: true }).child(outer)
+    }
+
+    for mode in [Mode::Plain, Mode::Stretch, Mode::ClampedAtTop] {
+        let mut rt = Runtime::new(State { open: false, mode }, view, (600.0, 400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.open = true;
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        let (_, diff) = find_virtual(&rt, "/diff");
+        assert_eq!(diff.range.start, 0, "early growth must keep top rows mounted, got {:?}", diff.range);
+
+        for _ in 0..240 {
+            rt.frame(1.0 / 60.0);
+            if !rt.animating {
+                break;
+            }
+        }
+        assert!(!rt.animating, "expected growth animation to settle");
+        assert_eq!(rt.scroll_pinned("scroll"), Some(true));
+        let (_, diff) = find_virtual(&rt, "/diff");
+        assert_eq!(diff.range.end, 200, "steady-state bottom-pinned list must mount tail, got {:?}", diff.range);
+    }
+}
+
+#[test]
+fn enclosing_growth_does_not_clamp_negative_eff_top_for_ride_bottom() {
+    use crate::runtime::virtual_list::enclosing_growth::{
+        TreeGrowthMode, at_in_tree, locate_in_tree, project_in_tree,
+    };
+
+    struct State {
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut card = col()
+            .key("card")
+            .w_full()
+            .fold_glide(Spring::new(0.4, 0.0))
+            .child(el().key("hdr").w_full().h(28.0));
+        if s.open {
+            let diff = col()
+                .key("diff")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    200,
+                    20.0,
+                    |_: &State, i| Cow::Owned(format!("d{i}")),
+                    |_: &State, _| el().w_full().h(20.0),
+                );
+            card = card.child(col().key("body").w_full().ride_bottom(f32::NEG_INFINITY).child(diff));
+        }
+        let outer = col()
+            .key("outer")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .children([el().key("pad").w_full().h(72.0), card]);
+        col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(outer)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let (diff_path, diff_ref) = find_virtual(&rt, "/diff");
+    assert_eq!(diff_ref.range.end, 200, "short-timeline ride_bottom must mount bottom rows, got {:?}", diff_ref.range);
+    let list_idx = rt.tree.index_of_path(diff_path).expect("diff node");
+    let scroll_idx = rt.tree.index_of_path(&diff_ref.scroll_path).expect("scroll node");
+    let geom = rt.tree.geom(&rt.commit.layout);
+    let proj = project_in_tree(&rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
+    assert!(proj.unsettled, "expected unsettled enclosing growth projection");
+    assert!(proj.dy < -2000.0, "expected deeply negative ride_bottom dy, got {}", proj.dy);
+    assert!(diff_ref.top + proj.dy < 0.0, "expected top + dy < 0, got top={} dy={}", diff_ref.top, proj.dy);
+
+    for raw_scroll in [0.0, 500.0] {
+        let expected = (raw_scroll - (diff_ref.top + proj.dy)).max(0.0);
+        let (off, pinned) = at_in_tree(
+            &rt.tree.nodes, geom, list_idx, scroll_idx, Some(&rt.motion), diff_ref,
+            raw_scroll, true, TreeGrowthMode::Applied,
+        );
+        assert!(!pinned);
+        assert!(
+            (off - expected).abs() <= 1e-6,
+            "raw_scroll={raw_scroll}: expected unclamped offset {expected}, got {off} (top={}, dy={})",
+            diff_ref.top, proj.dy
+        );
+        let mut cloned = diff_ref.clone();
+        let (loc_off, loc_pinned) = locate_in_tree(
+            &rt.tree.nodes, geom, list_idx, scroll_idx, Some(&rt.motion), &mut cloned,
+            raw_scroll, true, TreeGrowthMode::Applied,
+        );
+        assert!(!loc_pinned);
+        assert!((loc_off - expected).abs() <= 1e-6);
+    }
+}
