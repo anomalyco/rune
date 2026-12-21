@@ -103,8 +103,9 @@ fn main() {
         .arg("2024")
         .arg("--target")
         .arg(&target)
+        // Keep at opt-level=0 (opt-level=1 is banned on aarch64 under rustc 1.99.1).
         .arg("-C")
-        .arg("opt-level=1")
+        .arg("opt-level=0")
         .arg("-C")
         .arg(&link_arg)
         .arg(&shim_src)
