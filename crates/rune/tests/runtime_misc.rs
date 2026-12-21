@@ -526,6 +526,8 @@ pub mod runtime {
         #[cfg(all(feature = "text-edit", feature = "text-full"))]
         #[path = "layout_read/field_selection_cache_tests.rs"]
         mod field_selection_cache_tests;
+        #[path = "layout_read/scroll_motion_tests.rs"]
+        mod scroll_motion_tests;
         #[path = "layout_read/sticky_tests.rs"]
         mod sticky_tests;
         #[path = "layout_read/tests.rs"]

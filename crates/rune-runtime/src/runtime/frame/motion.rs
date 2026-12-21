@@ -266,7 +266,7 @@ impl RuntimeCore {
                 } else {
                     crate::el::Commit::Instant
                 },
-                preserve_scroll_slack: true,
+                preserve_scroll_slack: true, unprompted: self.commit.layout_seen.pending_unprompted_scroll_read || (!self.commit.layout_seen.is_empty() && self.layout_reads_moved_peek()),
                 ..Tx::default()
             };
             self.commit.dirty = false;
@@ -426,6 +426,7 @@ impl RuntimeCore {
         if self.reveal_fps() <= 0.0 {
             animating |= source(reveals, AnimSource::REVEAL);
         }
+        let mut read_followup = !self.commit.layout_seen.is_empty() && self.scroll_offset_changed_for_reads() && self.recommit_after_scroll_reads_cold(app, completions_queued, &mut sources, &mut waits, &mut animating);
         // Values set from `on_scroll_offset` show in the frame that scrolled.
         let dirty_before_tell = self.commit.dirty;
         let reads_held_before_tell = self.commit.record_view_reads && self.view_reads_unchanged();
@@ -451,9 +452,8 @@ impl RuntimeCore {
                 }
             }
         }
-        if !scroll_tell_followup && !self.scroll_tell_pending() {
-            self.scroll.tell_followups = 0;
-        }
+        if !scroll_tell_followup && !self.scroll_tell_pending() { self.scroll.tell_followups = 0; }
+        if told_scroll && !self.commit.layout_seen.is_empty() && self.scroll_reads_changed_after_tell_cold() { read_followup = true; }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
@@ -519,7 +519,7 @@ impl RuntimeCore {
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
-        let mut post_anim = build_anim | self.paint.drawn_rect_wrote | pre_obs_dirty | scroll_tell_followup;
+        let mut post_anim = build_anim | self.paint.drawn_rect_wrote | pre_obs_dirty | scroll_tell_followup | read_followup;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {

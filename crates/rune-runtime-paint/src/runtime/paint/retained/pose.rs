@@ -485,6 +485,14 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         } else {
             None
         };
+        if !self.commit.layout_seen.is_empty() && self.layout_reads_moved_peek() {
+            self.commit.layout_seen.pending_unprompted_scroll_read = true;
+            return Err(self.finish_pose_slide_reject(
+                wheel_step,
+                PoseRejectReason::OutsidePaintedCoverage,
+                false,
+            ));
+        }
         if let Some(drv) = app
             && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(drv)
         {

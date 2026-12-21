@@ -238,6 +238,8 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn follow_keeps_repaint_loop_cold(",
                 "fn edge_scroll_repaint_cold(",
                 "fn finish_motion_wakes_cold(",
+                "fn recommit_after_scroll_reads_cold(",
+                "fn scroll_reads_changed_after_tell_cold(",
             ][..],
         ),
         (
@@ -247,6 +249,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn fire_frame_input_timers_cold(",
                 "fn release_pointer_for_popup_cold(",
                 "fn deliver_end_of_frame_requests_cold(",
+                "fn flush_pending_unprompted_scroll_read_cold(",
             ][..],
         ),
         ("frame/drain.rs", drain, &["fn run_action_queue_active("][..]),
