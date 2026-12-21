@@ -156,7 +156,7 @@ pub(crate) fn gaussian_blur(
 ///
 /// Releases `tmp` (if allocated) on `Ok`, leaving the surviving plane's charge with the caller; on
 /// `Err`, drops `src` (and `tmp` if allocated) and releases `src`'s charge so nothing leaks.
-fn gaussian_blur_owned(
+pub(super) fn gaussian_blur_owned(
     src: Pixmap, std_x: f32, std_y: f32, budget: &mut CompileBudget,
 ) -> Result<Pixmap, SvgError> {
     let owned_len = src.data().len() as u64;
@@ -278,42 +278,38 @@ pub(crate) fn drop_shadow(
         budget.release_bytes(byte_len);
         return Err(SvgError::new("SVG filter buffer is empty"));
     };
-    let ox = dx.round() as i32;
-    let oy = dy.round() as i32;
-    let tint = premul_rgba(color[0], color[1], color[2], color[3]);
-    let y0 = oy.clamp(0, hi);
-    let y1 = oy.saturating_add(hi).clamp(0, hi);
-    let x0 = ox.clamp(0, wi);
-    let x1 = ox.saturating_add(wi).clamp(0, wi);
-    let wu = w as usize;
-    let src_data = src.data();
-    let dst_data = shadow.data_mut();
-
-    for y in y0..y1 {
-        let Some(sy) = y.checked_sub(oy) else {
-            continue;
-        };
-        if sy < 0 || sy >= hi {
-            continue;
-        }
-        for x in x0..x1 {
-            let Some(sx) = x.checked_sub(ox) else {
-                continue;
-            };
-            if sx < 0 || sx >= wi {
-                continue;
+    let (wi, hi) = (i64::from(wi), i64::from(hi));
+    let ox = i64::from(dx.round() as i32);
+    let oy = i64::from(dy.round() as i32);
+    let dst_y0 = oy.clamp(0, hi) as usize;
+    let dst_y1 = (oy + hi).clamp(0, hi) as usize;
+    let dst_x0 = ox.clamp(0, wi) as usize;
+    let dst_x1 = (ox + wi).clamp(0, wi) as usize;
+    if dst_x0 < dst_x1 && dst_y0 < dst_y1 {
+        let tint = premul_rgba(color[0], color[1], color[2], color[3]);
+        let src_x0 = (dst_x0 as i64 - ox) as usize;
+        let src_y0 = (dst_y0 as i64 - oy) as usize;
+        let row_bytes = (dst_x1 - dst_x0) * 4;
+        let stride = (w as usize) * 4;
+        let src_data = src.data();
+        let dst_data = shadow.data_mut();
+        for row in 0..(dst_y1 - dst_y0) {
+            let s_off = (src_y0 + row) * stride + src_x0 * 4;
+            let d_off = (dst_y0 + row) * stride + dst_x0 * 4;
+            for (dst_px, src_px) in dst_data[d_off..d_off + row_bytes]
+                .chunks_exact_mut(4)
+                .zip(src_data[s_off..s_off + row_bytes].chunks_exact(4))
+            {
+                let a = src_px[3];
+                if a == 0 {
+                    continue;
+                }
+                let k = u16::from(a);
+                dst_px[0] = mul255(tint[0], k);
+                dst_px[1] = mul255(tint[1], k);
+                dst_px[2] = mul255(tint[2], k);
+                dst_px[3] = mul255(tint[3], k);
             }
-            let s_idx = ((sy as usize) * wu + (sx as usize)) * 4;
-            let a = src_data[s_idx + 3];
-            if a == 0 {
-                continue;
-            }
-            let d_idx = ((y as usize) * wu + (x as usize)) * 4;
-            let k = u16::from(a);
-            dst_data[d_idx] = mul255(tint[0], k);
-            dst_data[d_idx + 1] = mul255(tint[1], k);
-            dst_data[d_idx + 2] = mul255(tint[2], k);
-            dst_data[d_idx + 3] = mul255(tint[3], k);
         }
     }
 
