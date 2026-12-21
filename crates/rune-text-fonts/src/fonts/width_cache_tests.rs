@@ -1,7 +1,14 @@
+use super::super::web_fallback::format_canvas_font;
 use super::*;
 
 fn key(font: &str, rtl: bool, lang: &str) -> FontKey {
     FontKey { font: font.to_owned(), rtl, lang: lang.to_owned() }
+}
+
+impl FontKey {
+    fn as_key(&self) -> FontKeyRef<'_> {
+        FontKeyRef { font: &self.font, rtl: self.rtl, lang: &self.lang }
+    }
 }
 
 struct DirectStore<'a> {
@@ -109,47 +116,47 @@ fn hit_miss_single_and_multi_and_generation_reset() {
     let mut cache = WidthCache::default();
     let k = key("400 14px sans-serif", false, "en");
     let k_rtl = key("400 14px sans-serif", true, "ar");
-    assert!(cache.get_bucket(&k).is_none());
+    assert!(cache.get_bucket(k.as_key()).is_none());
 
-    cache.insert(&k, " ", CachedWidths::Single(4.0));
-    cache.insert(&k, "\u{1F525}", CachedWidths::from_slice(&[14.0]).unwrap());
-    cache.insert(&k, "hello", CachedWidths::from_slice(&[6.0, 12.0, 15.0, 18.0, 24.0]).unwrap());
+    cache.insert(k.as_key(), " ", CachedWidths::Single(4.0));
+    cache.insert(k.as_key(), "\u{1F525}", CachedWidths::from_slice(&[14.0]).unwrap());
+    cache.insert(k.as_key(), "hello", CachedWidths::from_slice(&[6.0, 12.0, 15.0, 18.0, 24.0]).unwrap());
     assert_eq!((cache.entries, cache.total_prefixes), (3, 7));
 
-    let b = cache.get_bucket(&k).unwrap();
+    let b = cache.get_bucket(k.as_key()).unwrap();
     assert_eq!(b.get(" "), Some(&CachedWidths::Single(4.0)));
     assert_eq!(b.get("\u{1F525}"), Some(&CachedWidths::Single(14.0)));
     assert_eq!(
         b.get("hello").map(CachedWidths::as_slice),
         Some(&[6.0, 12.0, 15.0, 18.0, 24.0][..])
     );
-    assert!(cache.get_bucket(&k_rtl).is_none());
+    assert!(cache.get_bucket(k_rtl.as_key()).is_none());
 
     cache.sync_generation(0);
     assert_eq!(cache.entries, 3);
     cache.sync_generation(1);
     assert_eq!((cache.entries, cache.total_prefixes), (0, 0));
-    assert!(cache.get_bucket(&k).is_none());
+    assert!(cache.get_bucket(k.as_key()).is_none());
 }
 
 #[test]
 fn replacement_updates_total_prefixes_and_oversized_is_skipped() {
     let mut cache = WidthCache::default();
     let k = key("400 14px sans-serif", false, "");
-    cache.insert(&k, "ab", CachedWidths::from_slice(&[5.0, 10.0]).unwrap());
+    cache.insert(k.as_key(), "ab", CachedWidths::from_slice(&[5.0, 10.0]).unwrap());
     assert_eq!((cache.entries, cache.total_prefixes), (1, 2));
 
-    cache.insert(&k, "ab", CachedWidths::from_slice(&[3.0, 6.0, 9.0, 12.0]).unwrap());
+    cache.insert(k.as_key(), "ab", CachedWidths::from_slice(&[3.0, 6.0, 9.0, 12.0]).unwrap());
     assert_eq!((cache.entries, cache.total_prefixes), (1, 4));
 
-    cache.insert(&k, "ab", CachedWidths::Single(7.0));
+    cache.insert(k.as_key(), "ab", CachedWidths::Single(7.0));
     assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
 
     // Oversized unit (> MAX_SINGLE_CACHED_PREFIXES) is skipped without clearing existing entries.
     let huge = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES + 1];
-    cache.insert(&k, "huge", CachedWidths::from_slice(&huge).unwrap());
+    cache.insert(k.as_key(), "huge", CachedWidths::from_slice(&huge).unwrap());
     assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
-    assert!(cache.get_bucket(&k).unwrap().get("huge").is_none());
+    assert!(cache.get_bucket(k.as_key()).unwrap().get("huge").is_none());
 }
 
 #[test]
@@ -157,25 +164,25 @@ fn entry_and_prefix_caps_evict_cleanly() {
     let mut cache = WidthCache::default();
     let k = key("400 14px sans-serif", false, "");
     for i in 0..MAX_WIDTH_CACHE_ENTRIES {
-        cache.insert(&k, &format!("u{i}"), CachedWidths::Single(i as f32));
+        cache.insert(k.as_key(), &format!("u{i}"), CachedWidths::Single(i as f32));
     }
     assert_eq!(
         (cache.entries, cache.total_prefixes),
         (MAX_WIDTH_CACHE_ENTRIES, MAX_WIDTH_CACHE_ENTRIES)
     );
-    cache.insert(&k, "overflow", CachedWidths::Single(99.0));
+    cache.insert(k.as_key(), "overflow", CachedWidths::Single(99.0));
     assert_eq!((cache.entries, cache.total_prefixes), (1, 1));
-    assert_eq!(cache.get_bucket(&k).unwrap().get("overflow"), Some(&CachedWidths::Single(99.0)));
+    assert_eq!(cache.get_bucket(k.as_key()).unwrap().get("overflow"), Some(&CachedWidths::Single(99.0)));
 
     // Prefix budget cap triggers before entry cap for large cached words.
     let mut pcache = WidthCache::default();
     let chunk = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES];
     let fit = MAX_WIDTH_CACHE_PREFIXES / MAX_SINGLE_CACHED_PREFIXES;
     for i in 0..fit {
-        pcache.insert(&k, &format!("w{i}"), CachedWidths::from_slice(&chunk).unwrap());
+        pcache.insert(k.as_key(), &format!("w{i}"), CachedWidths::from_slice(&chunk).unwrap());
     }
     assert_eq!((pcache.entries, pcache.total_prefixes), (fit, MAX_WIDTH_CACHE_PREFIXES));
-    pcache.insert(&k, "next", CachedWidths::Single(2.0));
+    pcache.insert(k.as_key(), "next", CachedWidths::Single(2.0));
     assert_eq!((pcache.entries, pcache.total_prefixes), (1, 1));
 }
 
@@ -244,7 +251,7 @@ fn cjk_fullwidth_punctuation_uses_isolated_widths_and_deduplicates() {
         assert!(recorded.iter().all(|&(_, count)| count == 1), "{text}: {recorded:?}");
         assert_eq!(glyphs.len(), labels.len());
 
-        let bucket = cache.get_bucket(&fk).expect("populated bucket");
+        let bucket = cache.get_bucket(fk.as_key()).expect("populated bucket");
         assert!(bucket.get("（主").is_none() && bucket.get("點）：").is_none());
         for (g, label) in glyphs.iter().zip(&labels) {
             assert_eq!(g.x_offset, 0.0);
@@ -406,7 +413,7 @@ fn latin_kerning_preserves_prefix_deltas_and_multi_cache() {
     }
 
     let fk = key(&format_canvas_font(16.0, 400, false, "sans-serif"), false, "en");
-    let bucket = cache.get_bucket(&fk).expect("Latin bucket");
+    let bucket = cache.get_bucket(fk.as_key()).expect("Latin bucket");
     assert!(matches!(bucket.get("AV"), Some(CachedWidths::Multi(ws)) if &**ws == [10.0, 18.5]));
     assert!(matches!(bucket.get("To"), Some(CachedWidths::Multi(ws)) if &**ws == [9.0, 16.5]));
     assert!(matches!(bucket.get("fi"), Some(CachedWidths::Multi(ws)) if &**ws == [5.0, 9.0]));
@@ -519,7 +526,7 @@ fn multi_scalar_grapheme_clusters_measure_and_intern_whole_cluster() {
         );
         assert!(recorded.iter().all(|&(_, count)| count == 1), "{text}: {recorded:?}");
         assert_eq!(glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), expected, "{text}");
-        let bucket = cache.get_bucket(&fk).expect("cluster bucket");
+        let bucket = cache.get_bucket(fk.as_key()).expect("cluster bucket");
         for ((g, label), &w) in glyphs.iter().zip(&labels).zip(expected) {
             assert_ne!(g.id, BLANK);
             assert_eq!(units.text_of(g.id), Some(label.as_str()));
@@ -741,4 +748,157 @@ fn shape_with_snaps_fractional_cjk_weights_for_measure_and_raster_key() {
         &mut out,
     );
     assert!(!remeasured, "exact 400 CJK run should hit the snapped 440 width-cache bucket");
+}
+
+#[test]
+fn overwrite_keeps_slot_and_enforces_caps_and_clears_fonts() {
+    let mut cache = WidthCache::default();
+    let k = key("400 14px sans-serif", false, "en");
+    cache.insert(k.as_key(), "ab", CachedWidths::from_slice(&[5.0, 10.0]).unwrap());
+    let key_ptr = cache.get_bucket(k.as_key()).unwrap().get_key_value("ab").unwrap().0.as_ptr();
+    let font_ptr = cache.fonts[0].0.font.as_ptr();
+    let lang_ptr = cache.fonts[0].0.lang.as_ptr();
+
+    cache.insert(k.as_key(), "ab", CachedWidths::from_slice(&[3.0, 6.0, 9.0]).unwrap());
+    let (stored_k, stored_v) = cache.get_bucket(k.as_key()).unwrap().get_key_value("ab").unwrap();
+    assert_eq!((stored_k.as_ptr(), cache.fonts[0].0.font.as_ptr(), cache.fonts[0].0.lang.as_ptr()), (key_ptr, font_ptr, lang_ptr));
+    assert_eq!(stored_v.as_slice(), &[3.0, 6.0, 9.0][..]);
+    assert_eq!((cache.entries, cache.total_prefixes, cache.fonts.len()), (1, 3, 1));
+
+    // Overwriting an existing entry at the entry cap stays in place without clearing.
+    for i in 1..MAX_WIDTH_CACHE_ENTRIES {
+        cache.insert(k.as_key(), &format!("e{i}"), CachedWidths::Single(1.0));
+    }
+    assert_eq!(cache.entries, MAX_WIDTH_CACHE_ENTRIES);
+    cache.insert(k.as_key(), "ab", CachedWidths::Single(7.0));
+    assert_eq!(cache.entries, MAX_WIDTH_CACHE_ENTRIES);
+    assert_eq!(cache.get_bucket(k.as_key()).unwrap().get_key_value("ab").unwrap().0.as_ptr(), key_ptr);
+    assert_eq!(cache.get_bucket(k.as_key()).unwrap().get("ab"), Some(&CachedWidths::Single(7.0)));
+
+    // Growing an existing entry past the prefix cap clears both `by_font` and `fonts`.
+    let mut pcache = WidthCache::default();
+    let chunk = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES];
+    let fit = MAX_WIDTH_CACHE_PREFIXES / MAX_SINGLE_CACHED_PREFIXES;
+    for i in 0..fit - 1 {
+        pcache.insert(k.as_key(), &format!("w{i}"), CachedWidths::from_slice(&chunk).unwrap());
+    }
+    let tail = vec![1.0f32; MAX_SINGLE_CACHED_PREFIXES - 1];
+    pcache.insert(k.as_key(), "tail", CachedWidths::from_slice(&tail).unwrap());
+    pcache.insert(k.as_key(), "one", CachedWidths::Single(1.0));
+    assert_eq!((pcache.entries, pcache.total_prefixes), (fit + 1, MAX_WIDTH_CACHE_PREFIXES));
+    pcache.insert(k.as_key(), "one", CachedWidths::from_slice(&[1.0, 2.0]).unwrap());
+    assert_eq!((pcache.entries, pcache.total_prefixes, pcache.fonts.len()), (1, 2, 1));
+    assert_eq!(pcache.get_bucket(k.as_key()).unwrap().get("one").map(CachedWidths::as_slice), Some(&[1.0, 2.0][..]));
+}
+
+#[test]
+fn font_key_buckets_isolate_distinct_keys_and_digest_collisions() {
+    let mut cache = WidthCache::default();
+    let ka = key("400 16px sans-serif", false, "en");
+    let kb = key("400 16px serif", false, "en");
+    let kc = key("400 16px sans-serif", true, "en");
+    let kd = key("400 16px sans-serif", false, "fr");
+
+    // Seed a synthetic outer-digest collision pointing `digest(kb)` at `ka`.
+    let digest_b = cache.hasher.hash_one((kb.font.as_str(), kb.rtl, kb.lang.as_str()));
+    let mut bucket_a = WordBucket::new();
+    bucket_a.insert(Box::from("a"), CachedWidths::Single(5.0));
+    cache.fonts.push((ka, bucket_a));
+    cache.by_font.insert(digest_b, Bucket::One(0));
+    cache.entries = 1;
+    cache.total_prefixes = 1;
+
+    cache.insert(kb.as_key(), "b", CachedWidths::Single(9.0));
+    cache.insert(kc.as_key(), "c", CachedWidths::Single(11.0));
+    cache.insert(kd.as_key(), "d", CachedWidths::Single(13.0));
+    assert_eq!(cache.fonts.len(), 4);
+    assert_eq!(cache.by_font.get(&digest_b).unwrap().as_slice(), &[0, 1]);
+    assert_eq!(cache.get_bucket(kb.as_key()).unwrap().get("b"), Some(&CachedWidths::Single(9.0)));
+    assert!(cache.get_bucket(kb.as_key()).unwrap().get("a").is_none());
+    assert_eq!(cache.get_bucket(kc.as_key()).unwrap().get("c"), Some(&CachedWidths::Single(11.0)));
+    assert_eq!(cache.get_bucket(kd.as_key()).unwrap().get("d"), Some(&CachedWidths::Single(13.0)));
+
+    cache.sync_generation(1);
+    assert!(cache.fonts.is_empty() && cache.by_font.is_empty());
+    assert_eq!((cache.entries, cache.total_prefixes), (0, 0));
+}
+
+#[test]
+fn write_canvas_font_matches_format_canvas_font_and_trims_scratch_buf() {
+    let sizes = [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -12.0, -0.0, 0.0, f32::MIN_POSITIVE, 12.5, 14.0, 16.0, 96.75];
+    let weights = [0u16, 1, 100, 400, 440, 700, 1000, 2000];
+    let families = ["", "   ", "\t\n\u{00A0}", "sans-serif", "  serif  ", "\"Inter\", system-ui, sans-serif"];
+    let mut buf = String::new();
+    for &size in &sizes {
+        for &weight in &weights {
+            for italic in [false, true] {
+                for &family in &families {
+                    write_canvas_font(&mut buf, size, weight, italic, family);
+                    assert_eq!(buf, format_canvas_font(size, weight, italic, family));
+                }
+            }
+        }
+    }
+
+    let mut scratch = ShapeScratch::default();
+    scratch.font_buf.reserve(SCRATCH_CAP);
+    let ptr = scratch.font_buf.as_ptr();
+    let cap = scratch.font_buf.capacity();
+    write_canvas_font(&mut scratch.font_buf, 16.0, 400, false, "sans-serif");
+    assert_eq!(scratch.font_buf, "400 16px sans-serif");
+    assert_eq!((scratch.font_buf.as_ptr(), scratch.font_buf.capacity()), (ptr, cap));
+
+    let long_family = "a".repeat(256);
+    write_canvas_font(&mut scratch.font_buf, 16.0, 400, false, &long_family);
+    let big_cap = scratch.font_buf.capacity();
+    assert!(big_cap >= 256);
+    scratch.clear_and_trim();
+    assert!(scratch.font_buf.is_empty());
+    assert!(scratch.font_buf.capacity() >= SCRATCH_CAP && scratch.font_buf.capacity() < big_cap);
+}
+
+#[test]
+fn ascii_fast_path_and_monotonic_cursor_handle_edges() {
+    for b in 0u8..=127u8 {
+        let c = b as char;
+        assert!(!joins(c) && !isolates_graphemes(c), "ASCII byte {b:#04x} must bypass join/isolate");
+    }
+
+    // Trailing vertical tab (U+000B) remains Unicode `char::is_whitespace` (`BLANK`).
+    let mut cache = WidthCache::default();
+    let mut units = Units::default();
+    let mut scratch = ShapeScratch::default();
+    let (vt_glyphs, _, _) = shape_run("A\x0b", &[0], &[0, 1], false, "en", &mut cache, &mut units, &mut scratch, |_| 8.0);
+    assert_eq!(vt_glyphs.len(), 2);
+    assert_ne!(vt_glyphs[0].id, BLANK);
+    assert_eq!(vt_glyphs[1].id, BLANK);
+
+    // Leading skipped graphemes (`units[0] > 0`) and duplicate empty unit (`2, 2`).
+    let (sub_glyphs, sub_rec, _) = shape_run(
+        "abcdefgh", &[3, 6], &[0, 1, 2, 3, 4, 5, 6, 7], false, "en", &mut cache, &mut units, &mut scratch,
+        |s| s.len() as f64 * 7.0,
+    );
+    let sub_segs: Vec<&str> = sub_rec.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(sub_segs, vec!["d", "de", "def", "g", "gh"]);
+    assert_eq!(sub_glyphs.len(), 5);
+
+    let (dup_glyphs, dup_rec, _) = shape_run(
+        "AV To", &[0, 2, 2], &[0, 1, 2, 3, 4], false, "en", &mut cache, &mut units, &mut scratch,
+        |s| match s { "A" => 10.0, "AV" => 8.0, " " => 4.0, " T" => 12.0, " To" => 19.0, other => panic!("{other:?}") },
+    );
+    let dup_segs: Vec<&str> = dup_rec.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(dup_segs, vec!["A", "AV", " ", " T", " To"]);
+    assert_eq!(dup_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![10.0, -2.0, 4.0, 8.0, 7.0]);
+
+    // Warm `shape_with` call hits the cache without reallocating `font_buf` or `FontKey`.
+    scratch.font_buf.reserve(SCRATCH_CAP);
+    let (buf_ptr, buf_cap) = (scratch.font_buf.as_ptr(), scratch.font_buf.capacity());
+    let font_ptr = cache.fonts[0].0.font.as_ptr();
+    let run = PlatformText { text: "AV To", size: 16.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0, 2, 2], graphemes: &[0, 1, 2, 3, 4] };
+    let mut out = Vec::new();
+    let mut store = DirectStore { cache: &mut cache, units: &mut units };
+    shape_with(&run, "sans-serif", 0, &mut scratch, &mut store, |_, _, _| panic!("expected cache hit"), &mut out);
+    assert_eq!((scratch.font_buf.as_ptr(), scratch.font_buf.capacity()), (buf_ptr, buf_cap));
+    assert_eq!(cache.fonts[0].0.font.as_ptr(), font_ptr);
+    assert_eq!(out, dup_glyphs);
 }

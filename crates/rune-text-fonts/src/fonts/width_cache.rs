@@ -4,13 +4,15 @@
 //! Kept free of browser FFI so native unit tests exercise eviction, generation invalidation,
 //! zero-allocation lookups, and per-grapheme vs. prefix-delta shaping directly.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 
 use rune_core::fx::FxHashMap;
 
 use super::system_fonts::is_cjk;
-use super::web_fallback::{canvas_weight_for_run, format_canvas_font};
+use super::web_fallback::{DEFAULT_WEB_SANS, canvas_weight_for_run};
 
 /// The glyph that draws nothing: a unit's graphemes after the one carrying its image, or a space.
 pub(super) const BLANK: u32 = 1;
@@ -75,6 +77,14 @@ pub(super) struct FontKey {
     pub(super) lang: String,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FontKeyRef<'a> { pub(super) font: &'a str, pub(super) rtl: bool, pub(super) lang: &'a str }
+pub(super) type WordBucket = HashMap<Box<str>, CachedWidths>;
+impl FontKeyRef<'_> {
+    fn matches(self, key: &FontKey) -> bool { key.rtl == self.rtl && key.font == self.font && key.lang == self.lang }
+    fn owned(self) -> FontKey { FontKey { font: self.font.to_owned(), rtl: self.rtl, lang: self.lang.to_owned() } }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CachedWidths {
     /// Single-grapheme unit (space, emoji, CJK ideograph, or 1-cluster word): zero heap alloc.
@@ -112,7 +122,8 @@ pub(super) struct WidthCache {
     generation: u32,
     entries: usize,
     total_prefixes: usize,
-    by_font: FxHashMap<FontKey, FxHashMap<Box<str>, CachedWidths>>,
+    // SipHash-1-3 (`RandomState`) digest of `(font, rtl, lang)` indexed in `FxHashMap` (like `Units`).
+    hasher: RandomState, by_font: FxHashMap<u64, Bucket>, fonts: Vec<(FontKey, WordBucket)>,
 }
 
 impl WidthCache {
@@ -123,52 +134,43 @@ impl WidthCache {
         }
     }
 
-    fn clear(&mut self) {
-        self.by_font.clear();
-        self.entries = 0;
-        self.total_prefixes = 0;
+    fn clear(&mut self) { self.by_font.clear(); self.fonts.clear(); self.entries = 0; self.total_prefixes = 0; }
+
+    fn font_index(&self, key: FontKeyRef<'_>, digest: u64) -> Option<usize> {
+        self.by_font.get(&digest)?.as_slice().iter().map(|&i| i as usize).find(|&i| key.matches(&self.fonts[i].0))
     }
 
     #[inline]
-    pub(super) fn get_bucket(
-        &self,
-        font_key: &FontKey,
-    ) -> Option<&FxHashMap<Box<str>, CachedWidths>> {
-        self.by_font.get(font_key)
+    pub(super) fn get_bucket(&self, font_key: FontKeyRef<'_>) -> Option<&WordBucket> {
+        let idx = self.font_index(font_key, self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang)))?;
+        Some(&self.fonts[idx].1)
     }
 
-    pub(super) fn insert(&mut self, font_key: &FontKey, text: &str, widths: CachedWidths) {
+    pub(super) fn insert(&mut self, font_key: FontKeyRef<'_>, text: &str, widths: CachedWidths) {
         let new_len = widths.len();
-        if new_len == 0 || new_len > MAX_SINGLE_CACHED_PREFIXES {
-            return;
+        if new_len == 0 || new_len > MAX_SINGLE_CACHED_PREFIXES { return; }
+        let digest = self.hasher.hash_one((font_key.font, font_key.rtl, font_key.lang));
+        let mut idx = self.font_index(font_key, digest);
+        if let Some(i) = idx && let Some(slot) = self.fonts[i].1.get_mut(text) {
+            let next_prefixes = self.total_prefixes.saturating_sub(slot.len()).saturating_add(new_len);
+            if next_prefixes <= MAX_WIDTH_CACHE_PREFIXES { *slot = widths; self.total_prefixes = next_prefixes; return; }
+            self.clear(); idx = None;
+        } else if self.entries.saturating_add(1) > MAX_WIDTH_CACHE_ENTRIES
+            || self.total_prefixes.saturating_add(new_len) > MAX_WIDTH_CACHE_PREFIXES
+        {
+            self.clear(); idx = None;
         }
-        let old_len = self
-            .by_font
-            .get(font_key)
-            .and_then(|b| b.get(text))
-            .map(CachedWidths::len);
-        let next_entries = if old_len.is_some() {
-            self.entries
-        } else {
-            self.entries.saturating_add(1)
+        let bucket = match idx {
+            Some(i) => &mut self.fonts[i].1,
+            None => {
+                let i = self.fonts.len() as u32;
+                self.fonts.push((font_key.owned(), HashMap::new()));
+                self.by_font.entry(digest).and_modify(|b| b.push(i)).or_insert(Bucket::One(i));
+                &mut self.fonts[i as usize].1
+            }
         };
-        let next_prefixes = self
-            .total_prefixes
-            .saturating_sub(old_len.unwrap_or(0))
-            .saturating_add(new_len);
-        if next_entries > MAX_WIDTH_CACHE_ENTRIES || next_prefixes > MAX_WIDTH_CACHE_PREFIXES {
-            self.clear();
-        }
-        let bucket = match self.by_font.get_mut(font_key) {
-            Some(b) => b,
-            None => self.by_font.entry(font_key.clone()).or_default(),
-        };
-        if let Some(prev) = bucket.insert(text.into(), widths) {
-            self.total_prefixes = self.total_prefixes.saturating_sub(prev.len());
-        } else {
-            self.entries += 1;
-        }
-        self.total_prefixes += new_len;
+        bucket.insert(Box::from(text), widths);
+        self.entries += 1; self.total_prefixes += new_len;
     }
 }
 
@@ -396,19 +398,25 @@ pub(super) struct ShapeScratch {
     pub(super) plans: Vec<UnitPlan>, pub(super) spans: Vec<u32>, pub(super) prefix_ends: Vec<u32>,
     pub(super) cached_widths: Vec<CachedWidths>, pub(super) run_units: RunUnits,
     // `(start, end, prefix_base, prefix_count)` byte ranges into `run.text`.
-    pub(super) uncached: Vec<(usize, usize, usize, usize)>,
+    pub(super) uncached: Vec<(usize, usize, usize, usize)>, pub(super) font_buf: String,
+}
+
+/// Formats a Canvas 2D CSS `font` shorthand into `out`, matching `web_fallback::format_canvas_font`.
+fn write_canvas_font(out: &mut String, size_px: f32, weight: u16, italic: bool, css_family: &str) {
+    out.clear();
+    let weight = weight.clamp(1, 1000);
+    let size = if size_px.is_finite() && size_px > 0.0 { size_px } else { 14.0 };
+    let family = if css_family.trim().is_empty() { DEFAULT_WEB_SANS } else { css_family };
+    write!(out, "{}{weight} {size}px {family}", if italic { "italic " } else { "" }).ok();
 }
 
 /// Tracks monotonic UTF-16 offset into `run.text` in O(run.text.len()).
-struct Utf16Cursor {
-    byte: usize,
-    utf16: u32,
-}
+struct Utf16Cursor { byte: usize, utf16: u32, ascii: bool }
 
 impl Utf16Cursor {
     fn at(&mut self, text: &str, byte_pos: usize) -> u32 {
         if byte_pos > self.byte {
-            self.utf16 += text[self.byte..byte_pos].encode_utf16().count() as u32;
+            self.utf16 += if self.ascii { (byte_pos - self.byte) as u32 } else { text[self.byte..byte_pos].encode_utf16().count() as u32 };
             self.byte = byte_pos;
         }
         self.utf16
@@ -423,12 +431,13 @@ fn end_of(text: &str, i: usize, ends: &[u32]) -> usize {
 impl ShapeScratch {
     fn clear(&mut self) {
         self.plans.clear(); self.spans.clear(); self.prefix_ends.clear();
-        self.cached_widths.clear(); self.run_units.clear(); self.uncached.clear();
+        self.cached_widths.clear(); self.run_units.clear(); self.uncached.clear(); self.font_buf.clear();
     }
 
     pub(super) fn clear_and_trim(&mut self) {
         trim_vec(&mut self.plans); trim_vec(&mut self.spans); trim_vec(&mut self.prefix_ends);
         trim_vec(&mut self.cached_widths); self.run_units.clear_and_trim(); trim_vec(&mut self.uncached);
+        self.font_buf.clear(); if self.font_buf.capacity() > SCRATCH_CAP { self.font_buf.shrink_to(SCRATCH_CAP); }
     }
 
     #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(dead_code))]
@@ -437,6 +446,7 @@ impl ShapeScratch {
             plans: std::mem::take(&mut self.plans), spans: std::mem::take(&mut self.spans),
             prefix_ends: std::mem::take(&mut self.prefix_ends), cached_widths: std::mem::take(&mut self.cached_widths),
             run_units: self.run_units.take(), uncached: std::mem::take(&mut self.uncached),
+            font_buf: std::mem::take(&mut self.font_buf),
         }
     }
 
@@ -445,7 +455,7 @@ impl ShapeScratch {
         run_text: &str,
         s_from: usize,
         s_to: usize,
-        bucket: Option<&FxHashMap<Box<str>, CachedWidths>>,
+        bucket: Option<&WordBucket>,
         cursor: &mut Utf16Cursor,
     ) {
         let seg = &run_text[s_from..s_to];
@@ -475,7 +485,7 @@ impl ShapeScratch {
         word_end: usize,
         first: usize,
         inked: usize,
-        bucket: Option<&FxHashMap<Box<str>, CachedWidths>>,
+        bucket: Option<&WordBucket>,
         cursor: &mut Utf16Cursor,
     ) -> WidthSource {
         let word = &run.text[start..word_end];
@@ -495,7 +505,7 @@ impl ShapeScratch {
         for i in 0..inked {
             let from = end_of(run.text, first + i, run.graphemes).min(word_end).max(start);
             let to = end_of(run.text, first + i + 1, run.graphemes).min(word_end);
-            utf16 += run.text[from..to].encode_utf16().count() as u32;
+            utf16 += if cursor.ascii { (to - from) as u32 } else { run.text[from..to].encode_utf16().count() as u32 };
             self.prefix_ends.push(utf16);
         }
         let u16_end = cursor.at(run.text, word_end);
@@ -530,22 +540,26 @@ pub(super) fn shape_with(
 ) {
     let weight = canvas_weight_for_run(run.weight, run.text);
     let lang = run.language.unwrap_or("");
-    let font = format_canvas_font(run.size, weight, run.italic, family);
-    let font_key = FontKey { font, rtl: run.rtl, lang: lang.to_owned() };
+    let run_ascii = run.text.is_ascii();
 
     // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
     // can never drop widths needed by this run, plus within-run deduplication of uncached units.
     scratch.clear();
+    write_canvas_font(&mut scratch.font_buf, run.size, weight, run.italic, family);
     scratch.plans.reserve(run.units.len());
 
-    let mut cursor = Utf16Cursor { byte: 0, utf16: 0 };
+    let mut cursor = Utf16Cursor { byte: 0, utf16: 0, ascii: run_ascii };
     store.with_cache(|cache| {
         cache.sync_generation(current_gen);
-        let bucket = cache.get_bucket(&font_key);
+        let bucket = cache.get_bucket(FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang });
+        debug_assert!(run.graphemes.is_sorted() && run.units.is_sorted() && run.units.last().is_none_or(|&u| u as usize <= run.text.len()));
+        let mut g_cursor = 0usize;
         for (u, &start) in run.units.iter().enumerate() {
             let (start, end) = (start as usize, end_of(run.text, u + 1, run.units));
-            let first = run.graphemes.partition_point(|&g| (g as usize) < start);
-            let last = run.graphemes.partition_point(|&g| (g as usize) < end);
+            while g_cursor < run.graphemes.len() && (run.graphemes[g_cursor] as usize) < start { g_cursor += 1; }
+            let first = g_cursor;
+            while g_cursor < run.graphemes.len() && (run.graphemes[g_cursor] as usize) < end { g_cursor += 1; }
+            let last = g_cursor;
             let graphemes = &run.graphemes[first..last];
             let mut inked = graphemes.len();
             while inked > 0
@@ -561,11 +575,11 @@ pub(super) fn shape_with(
                 UnitMode::Isolated
             } else {
                 let word = &run.text[start..word_end];
-                if word.chars().any(joins) {
+                if !run_ascii && word.chars().any(joins) {
                     UnitMode::Whole(scratch.plan_prefixes(
                         run, start, word_end, first, inked, bucket, &mut cursor,
                     ))
-                } else if inked == 1 || word.chars().any(isolates_graphemes) {
+                } else if inked == 1 || (!run_ascii && word.chars().any(isolates_graphemes)) {
                     for i in 0..inked {
                         let g_from = graphemes[i] as usize;
                         let g_to = end_of(run.text, first + i + 1, run.graphemes).min(word_end);
@@ -590,11 +604,12 @@ pub(super) fn shape_with(
     let measured = if scratch.prefix_ends.is_empty() {
         Vec::new()
     } else {
-        measure(&font_key.font, &scratch.spans, &scratch.prefix_ends)
+        measure(&scratch.font_buf, &scratch.spans, &scratch.prefix_ends)
     };
 
     if !scratch.uncached.is_empty() {
         let mut tmp: Vec<f32> = Vec::new();
+        let font_key = FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang };
         store.with_cache(|cache| {
             cache.sync_generation(current_gen);
             for &(start, end, base, count) in &scratch.uncached {
@@ -606,13 +621,13 @@ pub(super) fn shape_with(
                     if let Some(&raw) = measured.get(base) {
                         let w = raw as f32;
                         if w.is_finite() {
-                            cache.insert(&font_key, text, CachedWidths::Single(w));
+                            cache.insert(font_key, text, CachedWidths::Single(w));
                         }
                     }
                 } else if collect_cacheable_prefixes(&measured, base, count, &mut tmp)
                     && let Some(cw) = CachedWidths::from_slice(&tmp)
                 {
-                    cache.insert(&font_key, text, cw);
+                    cache.insert(font_key, text, cw);
                 }
             }
         });
