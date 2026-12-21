@@ -47,6 +47,8 @@ mod icu;
 mod loader;
 #[cfg(feature = "runtime")]
 mod locale;
+#[cfg(any(feature = "runtime", feature = "codegen"))]
+mod packed_keys;
 #[cfg(feature = "runtime")]
 mod system;
 #[cfg(feature = "runtime")]
@@ -102,6 +104,8 @@ pub use loader::LocaleFetcher;
 pub use loader::LocaleLoader;
 #[cfg(feature = "runtime")]
 pub use locale::negotiate;
+#[cfg(feature = "runtime")]
+pub use packed_keys::PackedKeys;
 #[cfg(feature = "runtime")]
 pub use rune_core::DateFieldFormat;
 #[cfg(feature = "runtime")]
