@@ -564,6 +564,8 @@ fn family(f: crate::tok::Family) -> Cow<'static, str> {
             crate::text::HangingIndent::None => {}
             crate::text::HangingIndent::Points(pt) => { let mut v = String::with_capacity(28); write_px(&mut v, pt); v.push_str(" hanging each-line"); d.push(("text-indent", Cow::Owned(v))); }
             crate::text::HangingIndent::Chars(n) => { let mut v = String::with_capacity(26); write_u64(&mut v, u64::from(n)); v.push_str("ch hanging each-line"); d.push(("text-indent", Cow::Owned(v))); }
+            // CSS has no per-line indent from a line's own leading whitespace: wrap flush instead.
+            crate::text::HangingIndent::LeadingWhitespace { .. } => {}
         }
     }
     if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {

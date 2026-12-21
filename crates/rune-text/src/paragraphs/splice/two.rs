@@ -374,7 +374,7 @@ impl TextSystem {
         let Some((h, certified)) = valid_hint else {
             return SpliceOutcome::Fallback;
         };
-        if matches!(spec.hanging_indent, HangingIndent::Chars(_))
+        if spec.hanging_indent.reads_text()
             || spec.is_byte_order()
             || h.preedit.is_some()
         {

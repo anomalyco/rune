@@ -394,6 +394,7 @@ fn resolve_fw_cfg(
                 spec.mono_tab_columns,
                 spec.wrap_anywhere,
             )
+            .and_then(|c| c.with_hanging(spec.hanging_indent))
             .filter(|c| input || !c.proportional)
         })
         .flatten()

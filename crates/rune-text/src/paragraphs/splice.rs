@@ -193,7 +193,7 @@ impl TextSystem {
         );
         let has_probe_runs = probe_ascii.is_some();
         let probe_runs = if let Some(m) = probe_ascii.as_deref() {
-            let fixed_wrap = (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+            let fixed_wrap = (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere).and_then(|c| c.with_hanging(spec.hanging_indent))).flatten();
             Some(Runs { ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END), pairs: None, fixed_wrap, wrap_stage: fixed_wrap.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
         } else { None };
         let mut dirty_found = take_dirty_found();
@@ -699,7 +699,7 @@ impl TextSystem {
         let (scale, max_width, align, line) = geom;
         let (is_blank, rebind_id) = flags;
         let old_id = if rebind_id { crate::layout::id::of(layout) } else { None };
-        let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
+        let text = if spec.hanging_indent.reads_text() { words } else { "" };
         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, layout, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
         let new_id = crate::layout::id::stamp(layout);
         if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
@@ -723,7 +723,7 @@ impl TextSystem {
             let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
             if multi && (want_frac - p.y_frac).abs() > 1e-5 {
                 note_tail_layout_read();
-                let words = if matches!(cfg.spec.hanging_indent, HangingIndent::Chars(_)) { &content[new_s..new_e] } else { "" };
+                let words = if cfg.spec.hanging_indent.reads_text() { &content[new_s..new_e] } else { "" };
                 let is_blank = p.is_blank();
                 (p.height, p.widths) = self.rebreak_plain_layout(cfg.spec, cfg.geom, &mut p.layout, words, want_frac, (is_blank, true));
                 p.refresh_visual_lines();

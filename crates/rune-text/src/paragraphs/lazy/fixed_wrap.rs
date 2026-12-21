@@ -9,7 +9,7 @@
 use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
-use super::super::{Alignment, Family, Flow, TextInput};
+use super::super::{Alignment, Family, Flow, HangingIndent, TextInput};
 use super::{AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab, tab_advance};
 
 /// Maximum source-paragraph byte length deferred via proportional `AsciiShapeTable` wrapping.
@@ -25,6 +25,8 @@ pub(crate) struct FixedWrapCfg {
     pub(in crate::paragraphs) tab_columns: u8,
     pub(in crate::paragraphs) wrap_anywhere: bool,
     pub(in crate::paragraphs) proportional: bool,
+    /// `HangingIndent::LeadingWhitespace { extra_cols }` continuation indent (fixed-pitch only).
+    pub(in crate::paragraphs) hang: Option<u8>,
 }
 
 /// Measured summary of one source line (no `\n`) broken under [`FixedWrapCfg`].
@@ -55,6 +57,8 @@ pub(crate) struct FixedVisualLine {
     pub(in crate::paragraphs) hanging: f32,
     /// `true` when this line ended at a soft wrap (`Regular` / `Emergency`), `false` on the last line.
     pub(in crate::paragraphs) soft_wrap_end: bool,
+    /// Hanging indent before this line (device px): `0.0` on a source line's first visual line.
+    pub(in crate::paragraphs) indent: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +108,8 @@ impl FixedWrapCfg {
     /// Editable inputs retain full eligibility; read-only `by_line` blocks qualify strictly for
     /// start-aligned LTR monospace with `wrap_anywhere`, greedy wrapping, no letter spacing, and
     /// no redaction (line-clamp and ellipsis are already excluded by `TextSpec::by_paragraph_for`).
+    /// Read-only blocks may also carry `HangingIndent::LeadingWhitespace`, resolved per source line
+    /// by [`Self::hang_px`].
     #[inline]
     pub(in crate::paragraphs) fn input_eligible(
         input: bool,
@@ -120,16 +126,22 @@ impl FixedWrapCfg {
                 && !spec.pretty
                 && !spec.redacted
                 && spec.style.tracking == 0.0);
+        let hang_ok = match spec.hanging_indent {
+            HangingIndent::None => true,
+            HangingIndent::LeadingWhitespace { .. } => !input,
+            HangingIndent::Points(_) | HangingIndent::Chars(_) => false,
+        };
         mode_ok
             && can_defer
-            && spec.hanging_indent.is_none()
+            && hang_ok
             && !spec.total_fit
             && align != Alignment::Justify
     }
 
     /// Builds a [`FixedWrapCfg`] when `max_width` is finite and strictly positive and `ascii` is
     /// either an unkerned fixed-pitch face (allowing `\t`) or carries a verified
-    /// `AsciiShapePlan` (printable ASCII only, no `\t`, `<= PROP_WRAP_MAX_BYTES`).
+    /// `AsciiShapePlan` (printable ASCII only, no `\t`, `<= PROP_WRAP_MAX_BYTES`). Carries no
+    /// hanging indent: see [`Self::with_hanging`].
     #[inline]
     pub(crate) fn from_ascii(
         ascii: &AsciiLine,
@@ -161,7 +173,21 @@ impl FixedWrapCfg {
             tab_columns: mono_tab_columns.get(),
             wrap_anywhere,
             proportional,
+            hang: None,
         })
+    }
+
+    /// Applies the layout's hanging indent: `HangingIndent::LeadingWhitespace` qualifies on
+    /// fixed-pitch faces only; any other hanging indent returns `None` (shape eagerly instead).
+    #[inline]
+    pub(crate) fn with_hanging(self, hanging: HangingIndent) -> Option<Self> {
+        match hanging {
+            HangingIndent::None => Some(self),
+            HangingIndent::LeadingWhitespace { extra_cols } if !self.proportional => {
+                Some(Self { hang: Some(extra_cols), ..self })
+            }
+            HangingIndent::LeadingWhitespace { .. } | HangingIndent::Points(_) | HangingIndent::Chars(_) => None,
+        }
     }
 
     /// Reconstructs a [`FixedWrapCfg`] from an attached [`Lazy`] payload.
@@ -170,6 +196,7 @@ impl FixedWrapCfg {
         lazy: &Lazy,
         max_width: Option<f32>,
         align: Alignment,
+        hanging: HangingIndent,
     ) -> Option<Self> {
         if !lazy.spans.is_empty() || align == Alignment::Justify {
             return None;
@@ -181,7 +208,25 @@ impl FixedWrapCfg {
             max_width,
             lazy.mono_tab_columns,
             lazy.wrap_anywhere,
-        )
+        )?
+        .with_hanging(hanging)
+    }
+
+    /// Continuation-line indent (device px) of source line `bytes` once it wraps, matching
+    /// `layout::indent::resolve_hanging` for `HangingIndent::LeadingWhitespace` to 0 ULP: the
+    /// forward `f32` sum of its leading whitespace and `extra_cols` more byte advances (tabs
+    /// expanded), clamped to half the line width. `0.0` without a hanging indent.
+    #[inline]
+    pub(in crate::paragraphs) fn hang_px(self, ascii: &AsciiLine, bytes: &[u8]) -> f32 {
+        let Some(extra) = self.hang else { return 0.0 };
+        let n = (crate::layout::indent::leading_whitespace_chars(bytes) + usize::from(extra)).min(bytes.len());
+        let mut col = 0u32;
+        let mut px = 0.0f32;
+        for i in 0..n {
+            px += self.byte_advance(ascii, bytes[i], bytes.get(i + 1).copied(), &mut col);
+        }
+        let px = if px.is_finite() { px.clamp(0.0, 1e7) } else { 0.0 };
+        px.min(self.max_width * 0.5)
     }
 
     /// Whether a printable-ASCII (`0x20..=0x7E`) source paragraph can be deferred as wrapped
@@ -375,8 +420,8 @@ impl FixedWrapCfg {
         let mut lines = 0u32;
         let (w_lo, w_hi) =
             self.for_each_visual_line_inner(ascii, bytes, has_tab, pairs, true, &mut |vl| {
-                width = width.max(vl.advance - vl.hanging);
-                full_width = full_width.max(vl.advance);
+                width = width.max(vl.indent + vl.advance - vl.hanging);
+                full_width = full_width.max(vl.indent + vl.advance);
                 lines = lines.saturating_add(1);
                 true
             });
@@ -430,6 +475,7 @@ impl FixedWrapCfg {
                 advance: 0.0,
                 hanging: 0.0,
                 soft_wrap_end: false,
+                indent: 0.0,
             });
             return (f32::INFINITY, 0.0);
         }
@@ -437,7 +483,8 @@ impl FixedWrapCfg {
             super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f);
             return (f32::INFINITY, 0.0);
         }
-        let avail = self.max_width;
+        let mut avail = self.max_width;
+        let mut indent = 0.0f32;
         if !track_bounds && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
             let mut adv = 0.0f32;
             for &b in bytes {
@@ -451,6 +498,7 @@ impl FixedWrapCfg {
                     advance: adv,
                     hanging: 0.0,
                     soft_wrap_end: false,
+                    indent: 0.0,
                 });
                 return (f32::INFINITY, 0.0);
             }
@@ -565,8 +613,16 @@ impl FixedWrapCfg {
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
+                    indent,
                 }) {
                     return (f32::INFINITY, 0.0);
+                }
+                if self.hang.is_some() && line_start == 0 {
+                    // Continuation lines start past the hanging indent, so the width interval
+                    // below no longer describes this line's breaks: fail closed.
+                    indent = self.hang_px(ascii, bytes);
+                    avail = self.max_width - indent;
+                    valid = false;
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -591,8 +647,16 @@ impl FixedWrapCfg {
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
+                    indent,
                 }) {
                     return (f32::INFINITY, 0.0);
+                }
+                if self.hang.is_some() && line_start == 0 {
+                    // Continuation lines start past the hanging indent, so the width interval
+                    // below no longer describes this line's breaks: fail closed.
+                    indent = self.hang_px(ascii, bytes);
+                    avail = self.max_width - indent;
+                    valid = false;
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -643,6 +707,7 @@ impl FixedWrapCfg {
                 advance: cur_x,
                 hanging,
                 soft_wrap_end: false,
+                indent,
             }) {
                 return (f32::INFINITY, 0.0);
             }

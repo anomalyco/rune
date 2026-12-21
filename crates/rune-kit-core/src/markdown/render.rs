@@ -15,7 +15,7 @@ pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
-pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows_at};
+pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows};
 #[cfg(test)]
 pub(super) use code::{diff_line_builds, reset_diff_line_builds};
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};

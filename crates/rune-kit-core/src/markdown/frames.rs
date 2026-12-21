@@ -53,19 +53,30 @@ pub struct CodeFrame<'a> {
 }
 
 impl CodeFrame<'_> {
-    /// Whether at least one unwrapped line exceeds this block's inner width at `scale = 1.0`
+    /// Whether at least one unwrapped line exceeds this block's inner width
     /// (`MarkdownStyle::text_width`, capped by `MarkdownStyle::prose_width` where that caps the
-    /// block, less surrounding list/quote indents, padding, and snapped border). Computed lazily
-    /// on demand and cached per `(content, font, width, font_epoch)`. Always `false` when no width
-    /// is known or `source` is empty.
+    /// block, less surrounding list/quote indents and padding). The card's hairline border takes
+    /// no layout width, so this is the same at every device scale. Computed lazily on demand and
+    /// cached per `(content, font, width, font_epoch)`. Always `false` when no width is known or
+    /// `source` is empty.
     pub fn overflows(&self) -> bool {
-        self.overflows_at(1.0)
+        self.overflows_in_width(self.text_width)
     }
 
-    /// Like [`Self::overflows`], using the exact `border_layout()` border thickness for device
-    /// `scale` (for example `2.0 pt` total at `1.0`, `1.333 pt` at `1.5`, `1.0 pt` at `2.0`).
-    pub fn overflows_at(&self, scale: f32) -> bool {
-        render::code_overflows_at(self.source, self.digest, self.stream, self.font, self.text_width, self.inset, self.pad_x, scale)
+    /// Like [`Self::overflows`]. The border no longer depends on `scale`, which is ignored.
+    pub fn overflows_at(&self, _scale: f32) -> bool {
+        self.overflows()
+    }
+
+    /// Like [`Self::overflows`], measuring against a card laid out in `width` points instead of
+    /// the style's text width (for example the column's measured width while a window narrows),
+    /// still less this block's list/quote indents and padding.
+    pub fn overflows_in(&self, width: f32) -> bool {
+        self.overflows_in_width(Some(width).filter(|w| w.is_finite()))
+    }
+
+    fn overflows_in_width(&self, width: Option<f32>) -> bool {
+        render::code_overflows(self.source, self.digest, self.stream, self.font, width, self.inset, self.pad_x)
     }
 }
 

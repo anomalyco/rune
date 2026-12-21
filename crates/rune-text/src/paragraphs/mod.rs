@@ -37,6 +37,8 @@ mod fill_reuse_wrap_tests;
 mod fixed_wrap_evict_tests;
 #[cfg(test)]
 mod fresh_reuse_tests;
+#[cfg(test)]
+mod hanging_wrap_tests;
 mod flow;
 pub(crate) mod keying;
 mod layout;

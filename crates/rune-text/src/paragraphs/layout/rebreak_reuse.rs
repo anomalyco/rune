@@ -782,7 +782,7 @@ pub(super) fn finish_layout_lazy(
     };
     let prev_wc = if prev_info.is_some() { source.take_wrap_cache() } else { None };
     let fw = (ctx.can_fw_now && ctx.stamped_epoch == ctx.epoch_start)
-        .then(|| lazy::FixedWrapCfg::from_ascii(&ascii, ctx.spec.style.family, ctx.scale, ctx.max_width, ctx.spec.mono_tab_columns, ctx.spec.wrap_anywhere))
+        .then(|| lazy::FixedWrapCfg::from_ascii(&ascii, ctx.spec.style.family, ctx.scale, ctx.max_width, ctx.spec.mono_tab_columns, ctx.spec.wrap_anywhere).filter(|_| ctx.spec.hanging_indent.is_none()))
         .flatten();
     let (stamps, edit) = match fw {
         Some(fw) => {

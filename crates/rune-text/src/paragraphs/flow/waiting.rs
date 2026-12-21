@@ -21,6 +21,8 @@ pub(in crate::paragraphs) struct WaitingLine {
     pub start_col: u32,
     pub line_adv: f32,
     pub hanging: f32,
+    /// Hanging indent before this visual line (device px; `0.0` on a source line's first).
+    pub indent: f32,
     pub src_start: usize,
     pub src_end: usize,
 }
@@ -110,7 +112,7 @@ pub(super) fn make_waiting_line(
     } else {
         (y, y + height, y, y + height)
     };
-    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, src_start: start, src_end: end }
+    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, indent: 0.0, src_start: start, src_end: end }
 }
 
 /// Resolves the waiting line holding document byte `at` (with `side` affinity) inside unshaped piece `p`.
