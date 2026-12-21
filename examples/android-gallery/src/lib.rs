@@ -47,6 +47,25 @@ mod tests {
             manifest.contains(perm),
             "android-gallery manifest must declare ACCESS_NETWORK_STATE for network status",
         );
+        let app_tag = manifest
+            .split_once("<application")
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .expect("android-gallery manifest must declare <application>")
+            .0;
+        assert!(
+            !app_tag.contains("android:hardwareAccelerated"),
+            "android-gallery manifest must keep <application> hardware-accelerated",
+        );
+        let activity_tag = manifest
+            .split_once("<activity")
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .expect("android-gallery manifest must declare <activity>")
+            .0;
+        assert!(
+            activity_tag.contains(r#"android:name="dev.rune.RuneActivity""#)
+                && activity_tag.contains(r#"android:hardwareAccelerated="false""#),
+            "android-gallery manifest must set android:hardwareAccelerated=\"false\" on RuneActivity",
+        );
 
         let mut rt = kit_gallery::build_app().headless_runtime((390.0, 844.0), Env::new(true, 3.0));
         rt.set_safe_area([48.0, 0.0, 34.0, 0.0]);
