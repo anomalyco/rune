@@ -5,6 +5,8 @@
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::collections::HashMap;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::io::{ErrorKind, Read};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use std::sync::Arc;
 
@@ -71,7 +73,12 @@ fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
-pub(super) fn encode_entry(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Vec<u8> {
+fn encode_prefix_with_extra(
+    key: CacheKey,
+    bytes: &[u8],
+    meta: &CachedMeta,
+    extra_capacity: usize,
+) -> Vec<u8> {
     let etag = meta
         .etag
         .as_deref()
@@ -106,7 +113,8 @@ pub(super) fn encode_entry(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Ve
         meta.last_accessed_secs
     };
     let hash = blake3_bytes(bytes);
-    let mut out = Vec::with_capacity(HEADER_BYTES + etag.len() + lm.len() + ct.len() + bytes.len());
+    let cap = (HEADER_BYTES + etag.len() + lm.len() + ct.len()).saturating_add(extra_capacity);
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
@@ -124,94 +132,193 @@ pub(super) fn encode_entry(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Ve
     out.extend_from_slice(etag.as_bytes());
     out.extend_from_slice(lm.as_bytes());
     out.extend_from_slice(ct.as_bytes());
+    out
+}
+
+/// Encodes the fixed `RNICACH1` header and UTF-8 metadata prefix (`<= 1,524` bytes) for streaming
+/// writes without copying `bytes` into an intermediate staging buffer.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn encode_prefix(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Vec<u8> {
+    encode_prefix_with_extra(key, bytes, meta, 0)
+}
+
+#[cfg(any(
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown"))),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+))]
+pub(super) fn encode_entry(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Vec<u8> {
+    let mut out = encode_prefix_with_extra(key, bytes, meta, bytes.len());
     out.extend_from_slice(bytes);
     out
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn decode_header(hdr: &[u8; HEADER_BYTES]) -> Option<(CacheKey, u64, u64)> {
-    if hdr[..8] != MAGIC || u16::from_le_bytes(hdr[8..10].try_into().ok()?) != VERSION {
-        return None;
-    }
-    let flags = u16::from_le_bytes(hdr[10..12].try_into().ok()?);
-    if (flags & !(FLAG_HAS_EXPIRES | FLAG_MUST_REVALIDATE)) != 0 {
-        return None;
-    }
-    let etag_len = usize::from(u16::from_le_bytes(hdr[68..70].try_into().ok()?));
-    let lm_len = usize::from(u16::from_le_bytes(hdr[70..72].try_into().ok()?));
-    let ct_len = usize::from(u16::from_le_bytes(hdr[72..74].try_into().ok()?));
-    let reserved = u16::from_le_bytes(hdr[74..76].try_into().ok()?);
-    if reserved != 0
-        || etag_len > MAX_ETAG_BYTES
-        || lm_len > MAX_LAST_MOD_BYTES
-        || ct_len > MAX_CONTENT_TYPE_BYTES
-    {
-        return None;
-    }
-    let key: CacheKey = hdr[12..44].try_into().ok()?;
-    let accessed = u64::from_le_bytes(hdr[52..60].try_into().ok()?);
-    let payload_len = u64::from_le_bytes(hdr[76..84].try_into().ok()?);
-    Some((key, accessed, payload_len))
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+struct ParsedHeader {
+    key: CacheKey,
+    flags: u16,
+    stored: u64,
+    accessed: u64,
+    expires_raw: u64,
+    etag_len: usize,
+    lm_len: usize,
+    ct_len: usize,
+    payload_len: u64,
+    hash: [u8; 32],
 }
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+impl ParsedHeader {
+    fn parse(hdr: &[u8; HEADER_BYTES]) -> Option<Self> {
+        if hdr[..8] != MAGIC || u16::from_le_bytes(hdr[8..10].try_into().ok()?) != VERSION {
+            return None;
+        }
+        let flags = u16::from_le_bytes(hdr[10..12].try_into().ok()?);
+        if (flags & !(FLAG_HAS_EXPIRES | FLAG_MUST_REVALIDATE)) != 0 {
+            return None;
+        }
+        let etag_len = usize::from(u16::from_le_bytes(hdr[68..70].try_into().ok()?));
+        let lm_len = usize::from(u16::from_le_bytes(hdr[70..72].try_into().ok()?));
+        let ct_len = usize::from(u16::from_le_bytes(hdr[72..74].try_into().ok()?));
+        let reserved = u16::from_le_bytes(hdr[74..76].try_into().ok()?);
+        if reserved != 0
+            || etag_len > MAX_ETAG_BYTES
+            || lm_len > MAX_LAST_MOD_BYTES
+            || ct_len > MAX_CONTENT_TYPE_BYTES
+        {
+            return None;
+        }
+        Some(Self {
+            key: hdr[12..44].try_into().ok()?,
+            flags,
+            stored: u64::from_le_bytes(hdr[44..52].try_into().ok()?),
+            accessed: u64::from_le_bytes(hdr[52..60].try_into().ok()?),
+            expires_raw: u64::from_le_bytes(hdr[60..68].try_into().ok()?),
+            etag_len,
+            lm_len,
+            ct_len,
+            payload_len: u64::from_le_bytes(hdr[76..84].try_into().ok()?),
+            hash: hdr[84..116].try_into().ok()?,
+        })
+    }
+
+    fn meta_len(&self) -> usize {
+        self.etag_len + self.lm_len + self.ct_len
+    }
+
+    fn decode_meta(&self, meta_bytes: &[u8]) -> Option<CachedMeta> {
+        if meta_bytes.len() != self.meta_len() {
+            return None;
+        }
+        let etag_end = self.etag_len;
+        let lm_end = etag_end + self.lm_len;
+        let etag_s = core::str::from_utf8(meta_bytes.get(..etag_end)?).ok()?;
+        let lm_s = core::str::from_utf8(meta_bytes.get(etag_end..lm_end)?).ok()?;
+        let ct_s = core::str::from_utf8(meta_bytes.get(lm_end..)?).ok()?;
+        Some(CachedMeta {
+            etag: (!etag_s.is_empty()).then(|| Arc::from(etag_s)),
+            last_modified: (!lm_s.is_empty()).then(|| Arc::from(lm_s)),
+            content_type: (!ct_s.is_empty()).then(|| Arc::from(ct_s)),
+            stored_at_secs: self.stored,
+            last_accessed_secs: self.accessed,
+            expires_at_secs: if (self.flags & FLAG_HAS_EXPIRES) != 0 {
+                Some(self.expires_raw)
+            } else {
+                None
+            },
+            must_revalidate: (self.flags & FLAG_MUST_REVALIDATE) != 0,
+        })
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn decode_header(hdr: &[u8; HEADER_BYTES]) -> Option<(CacheKey, u64, u64)> {
+    let parsed = ParsedHeader::parse(hdr)?;
+    Some((parsed.key, parsed.accessed, parsed.payload_len))
+}
+
+/// Validates the header and metadata prefix from `reader`, streams the payload directly into a
+/// single `Arc<[u8]>` allocation, confirms EOF, and verifies the BLAKE3 payload digest.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn read_entry_from_file(
+    reader: &mut dyn Read,
+    file_len: u64,
+    expected_key: CacheKey,
+    max_entry_bytes: u64,
+) -> Option<CachedEntry> {
+    let max_file = (HEADER_BYTES as u64)
+        .saturating_add(MAX_META_STRINGS_BYTES as u64)
+        .saturating_add(max_entry_bytes);
+    // Cap at `isize::MAX` so `Arc<[u8]>` layout (with `ArcInner` counters inside `HEADER_BYTES`
+    // headroom) never panics on 32-bit targets when `max_entry_bytes` is raised.
+    if file_len < HEADER_BYTES as u64 || file_len > max_file || file_len > isize::MAX as u64 {
+        return None;
+    }
+    let mut hdr = [0_u8; HEADER_BYTES];
+    reader.read_exact(&mut hdr).ok()?;
+    let parsed = ParsedHeader::parse(&hdr)?;
+    if parsed.key != expected_key || parsed.payload_len > max_entry_bytes {
+        return None;
+    }
+    let meta_len = parsed.meta_len();
+    let expected_len = (HEADER_BYTES as u64)
+        .checked_add(meta_len as u64)?
+        .checked_add(parsed.payload_len)?;
+    if expected_len != file_len {
+        return None;
+    }
+    let payload_usize = usize::try_from(parsed.payload_len).ok()?;
+    let mut meta_buf = [0_u8; MAX_META_STRINGS_BYTES];
+    let meta_slice = meta_buf.get_mut(..meta_len)?;
+    reader.read_exact(meta_slice).ok()?;
+    let meta = parsed.decode_meta(meta_slice)?;
+    let mut bytes: Arc<[u8]> = core::iter::repeat_n(0_u8, payload_usize).collect();
+    let Some(dst) = Arc::get_mut(&mut bytes) else {
+        unreachable!();
+    };
+    reader.read_exact(dst).ok()?;
+    let mut trailing = [0_u8; 1];
+    loop {
+        match reader.read(&mut trailing) {
+            Ok(0) => break,
+            Ok(_) => return None,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if blake3_bytes(&bytes) != parsed.hash {
+        return None;
+    }
+    Some(CachedEntry { bytes, meta })
+}
+
+#[cfg(any(
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown"))),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+))]
 pub(super) fn decode_entry(
     raw: &[u8],
     expected_key: CacheKey,
     max_entry_bytes: u64,
 ) -> Option<CachedEntry> {
-    if raw.len() < HEADER_BYTES || raw[..8] != MAGIC {
+    let hdr: &[u8; HEADER_BYTES] = raw.get(..HEADER_BYTES)?.try_into().ok()?;
+    let parsed = ParsedHeader::parse(hdr)?;
+    if parsed.key != expected_key || parsed.payload_len > max_entry_bytes {
         return None;
     }
-    if u16::from_le_bytes(raw[8..10].try_into().ok()?) != VERSION {
-        return None;
-    }
-    let flags = u16::from_le_bytes(raw[10..12].try_into().ok()?);
-    if (flags & !(FLAG_HAS_EXPIRES | FLAG_MUST_REVALIDATE)) != 0 || raw[12..44] != expected_key {
-        return None;
-    }
-    let stored = u64::from_le_bytes(raw[44..52].try_into().ok()?);
-    let accessed = u64::from_le_bytes(raw[52..60].try_into().ok()?);
-    let expires_raw = u64::from_le_bytes(raw[60..68].try_into().ok()?);
-    let etag_len = usize::from(u16::from_le_bytes(raw[68..70].try_into().ok()?));
-    let lm_len = usize::from(u16::from_le_bytes(raw[70..72].try_into().ok()?));
-    let ct_len = usize::from(u16::from_le_bytes(raw[72..74].try_into().ok()?));
-    let reserved = u16::from_le_bytes(raw[74..76].try_into().ok()?);
-    let payload_len = u64::from_le_bytes(raw[76..84].try_into().ok()?);
-    if reserved != 0
-        || etag_len > MAX_ETAG_BYTES
-        || lm_len > MAX_LAST_MOD_BYTES
-        || ct_len > MAX_CONTENT_TYPE_BYTES
-        || payload_len > max_entry_bytes
-    {
-        return None;
-    }
-    let payload_usize = usize::try_from(payload_len).ok()?;
-    let meta_end = HEADER_BYTES.checked_add(etag_len + lm_len + ct_len)?;
+    let payload_usize = usize::try_from(parsed.payload_len).ok()?;
+    let meta_end = HEADER_BYTES.checked_add(parsed.meta_len())?;
     let total = meta_end.checked_add(payload_usize)?;
     if raw.len() != total {
         return None;
     }
-    let etag_s = core::str::from_utf8(&raw[HEADER_BYTES..HEADER_BYTES + etag_len]).ok()?;
-    let lm_s =
-        core::str::from_utf8(&raw[HEADER_BYTES + etag_len..HEADER_BYTES + etag_len + lm_len])
-            .ok()?;
-    let ct_s = core::str::from_utf8(&raw[HEADER_BYTES + etag_len + lm_len..meta_end]).ok()?;
-    let payload = &raw[meta_end..total];
-    if blake3_bytes(payload) != raw[84..116] {
+    let meta = parsed.decode_meta(raw.get(HEADER_BYTES..meta_end)?)?;
+    let payload = raw.get(meta_end..total)?;
+    if blake3_bytes(payload) != parsed.hash {
         return None;
     }
     Some(CachedEntry {
         bytes: Arc::from(payload),
-        meta: CachedMeta {
-            etag: (!etag_s.is_empty()).then(|| Arc::from(etag_s)),
-            last_modified: (!lm_s.is_empty()).then(|| Arc::from(lm_s)),
-            content_type: (!ct_s.is_empty()).then(|| Arc::from(ct_s)),
-            stored_at_secs: stored,
-            last_accessed_secs: accessed,
-            expires_at_secs: ((flags & FLAG_HAS_EXPIRES) != 0).then_some(expires_raw),
-            must_revalidate: (flags & FLAG_MUST_REVALIDATE) != 0,
-        },
+        meta,
     })
 }
 
