@@ -288,23 +288,47 @@ fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::V
     paint_wake::repaint_owed(hwnd)
 }
 
-/// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on a thread of
-/// its own. D3D12 starts them at idle priority (base 1) for the driver's shader work, and a thread
-/// has to run to end: on a busy machine they sat Ready, never scheduled, after the process was
-/// ended (a kill, the uninstaller closing running copies), keeping it alive for seconds, once
-/// 106 s. Called once a first GPU frame is done; a second pass 2 s later takes any D3D12 started
-/// since. Returns how many it raised.
+/// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on the
+/// shared `rune_core::task` pool (falling back to a `rune-unidle` OS thread if dispatch fails).
+/// D3D12 starts them at idle priority (base 1) for the driver's shader work, and a thread has to
+/// run to end: on a busy machine they sat Ready, never scheduled, after the process was ended (a
+/// kill, the uninstaller closing running copies), keeping it alive for seconds, once 106 s. Called
+/// once a first GPU frame is done; a second pass is scheduled 2 s later via
+/// `rune_core::task::spawn_after` to catch any D3D12 started since without parking a thread in
+/// `sleep`.
 #[doc(hidden)] pub fn unidle_d3d_threads_soon() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::Builder::new()
-            .name("rune-unidle".into())
-            .spawn(|| {
-                unidle_d3d_threads();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                unidle_d3d_threads();
-            })
-            .ok();
+        const NAME: &str = "rune-unidle";
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        if rune_core::task::spawn(NAME, || {
+            unidle_d3d_threads();
+        })
+        .is_err()
+        {
+            std::thread::Builder::new()
+                .name(NAME.into())
+                .spawn(|| {
+                    unidle_d3d_threads();
+                    std::thread::sleep(DELAY);
+                    unidle_d3d_threads();
+                })
+                .ok();
+            return;
+        }
+        if rune_core::task::spawn_after(NAME, DELAY, || {
+            unidle_d3d_threads();
+        })
+        .is_err()
+        {
+            std::thread::Builder::new()
+                .name(NAME.into())
+                .spawn(|| {
+                    std::thread::sleep(DELAY);
+                    unidle_d3d_threads();
+                })
+                .ok();
+        }
     });
 }
 
