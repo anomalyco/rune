@@ -384,156 +384,208 @@ fn partition_balanced(bounds: &[(f32, f32)], count: usize) -> Vec<Range<usize>> 
 /// Maps each visual line in `0..line_count` to its enclosing paragraph range `(p_start, p_end)`
 /// using [`BreakReason::Explicit`] to identify paragraph ends.
 fn paragraph_bounds(layout: &BrokenParagraph, line_count: usize) -> Vec<(usize, usize)> {
-    let mut explicit = Vec::with_capacity(line_count);
+    let mut para = Vec::with_capacity(line_count);
+    let mut p_start = 0usize;
+    let mut len = 0usize;
     for li in 0..line_count {
-        if let Some(line) = layout.get(li) {
-            explicit.push(line.break_reason() == BreakReason::Explicit);
+        let Some(line) = layout.get(li) else {
+            continue;
+        };
+        len += 1;
+        if line.break_reason() == BreakReason::Explicit {
+            para.resize(len, (p_start, len));
+            p_start = len;
         }
     }
-    let len = explicit.len();
-    let mut para = vec![(0usize, 0usize); len];
-    let mut p_start = 0usize;
-    while p_start < len {
-        let mut p_end = p_start + 1;
-        while p_end < len && !explicit[p_end - 1] {
-            p_end += 1;
-        }
-        para[p_start..p_end].fill((p_start, p_end));
-        p_start = p_end;
+    if p_start < len {
+        para.resize(len, (p_start, len));
     }
     para
 }
 
-/// Exact `O(cols * n)` backward feasibility DP for constrained multi-column partitioning.
+const DP_NONE: u32 = u32::MAX;
+const _: () = assert!(MAX_CONSTRAINED_DP_CELLS < DP_NONE as usize);
+
+/// Reusable scratch buffers for constrained multi-column DP partitions.
+#[derive(Default)]
+struct DpScratch {
+    valid_start: Vec<bool>,
+    end_ok: Vec<bool>,
+    max_end: Vec<u32>,
+    prev_reach: Vec<bool>,
+    cur_reach: Vec<bool>,
+    prev_good: Vec<u32>,
+    prev_good_ok: Vec<u32>,
+    next: Vec<u32>,
+}
+
+/// Prepared `O(cols * n)` backward feasibility DP bound to one `(bounds, para, orphans, widows)`
+/// constraint set.
 ///
 /// Every column slice `s..e` obeys CSS Fragmentation `orphans` and `widows`: a fragment starting
 /// mid-paragraph (`s > p_start`) keeps `>= widows` lines of that paragraph at its top, and a
 /// fragment ending mid-paragraph (`e < q_end`) keeps `>= orphans` lines at its bottom. Ties prefer
 /// fullest earlier columns.
-#[allow(clippy::too_many_arguments)]
-fn dp_partition(
-    bounds: &[(f32, f32)],
-    para: &[(usize, usize)],
-    count: usize,
-    cap: f64,
-    allow_last_overflow: bool,
+struct DpRun<'a> {
+    scratch: &'a mut DpScratch,
+    bounds: &'a [(f32, f32)],
+    para: &'a [(usize, usize)],
+    cols: usize,
+    cells: usize,
     orphans: usize,
     widows: usize,
-    reconstruct: bool,
-) -> Option<Vec<Range<usize>>> {
-    let len = bounds.len();
-    let cols = count.min(len);
-    let cells = cols.checked_mul(len).filter(|&c| c > 0 && c <= MAX_CONSTRAINED_DP_CELLS)?;
+}
 
-    let mut valid_start = vec![false; len + 1];
-    for (i, (&(p_start, p_end), slot)) in para.iter().zip(&mut valid_start[..len]).enumerate() {
-        *slot = i == p_start || p_end - i >= widows;
-    }
-    valid_start[len] = true;
+impl<'a> DpRun<'a> {
+    fn new(
+        scratch: &'a mut DpScratch,
+        bounds: &'a [(f32, f32)],
+        para: &'a [(usize, usize)],
+        count: usize,
+        orphans: usize,
+        widows: usize,
+    ) -> Option<Self> {
+        let len = bounds.len();
+        let cols = count.min(len);
+        let cells = cols.checked_mul(len).filter(|&c| c > 0 && c <= MAX_CONSTRAINED_DP_CELLS)?;
+        debug_assert!(len < DP_NONE as usize);
 
-    let mut end_ok = vec![false; len + 1];
-    for (i, (&(q_start, q_end), slot)) in para.iter().zip(&mut end_ok[1..=len]).enumerate() {
-        let e = i + 1;
-        *slot = e == q_end || e - q_start >= orphans;
-    }
-
-    let mut max_end = vec![0usize; len];
-    let mut r = 1usize;
-    for (s, slot) in max_end.iter_mut().enumerate() {
-        if r <= s {
-            r = s + 1;
+        scratch.valid_start.clear();
+        scratch.valid_start.resize(len + 1, false);
+        for (i, (&(p_start, p_end), slot)) in
+            para.iter().zip(&mut scratch.valid_start[..len]).enumerate()
+        {
+            *slot = i == p_start || p_end - i >= widows;
         }
-        while r > s + 1 && span_height(bounds, s, r) > cap {
-            r -= 1;
+        scratch.valid_start[len] = true;
+
+        scratch.end_ok.clear();
+        scratch.end_ok.resize(len + 1, false);
+        for (i, (&(q_start, q_end), slot)) in
+            para.iter().zip(&mut scratch.end_ok[1..=len]).enumerate()
+        {
+            let e = i + 1;
+            *slot = e == q_end || e - q_start >= orphans;
         }
-        while r < len && span_height(bounds, s, r + 1) <= cap {
-            r += 1;
-        }
-        *slot = r;
+
+        Some(Self { scratch, bounds, para, cols, cells, orphans, widows })
     }
 
-    let mut prev_reach = vec![false; len + 1];
-    prev_reach[len] = true;
-    let mut cur_reach = vec![false; len + 1];
-    let mut prev_good = vec![usize::MAX; len + 1];
-    let mut prev_good_ok = vec![usize::MAX; len + 1];
-    // `cols >= 1` and `cells <= MAX_CONSTRAINED_DP_CELLS < u32::MAX` guarantee `len <= u32::MAX`.
-    let mut next = if reconstruct { vec![0u32; cells] } else { Vec::new() };
+    fn solve(
+        &mut self,
+        cap: f64,
+        allow_last_overflow: bool,
+        reconstruct: bool,
+    ) -> Option<Vec<Range<usize>>> {
+        let len = self.bounds.len();
+        let scratch = &mut *self.scratch;
 
-    for rem in 1..=cols {
-        let mut last_good = usize::MAX;
-        let mut last_good_ok = usize::MAX;
-        for e in 0..=len {
-            if prev_reach[e] && valid_start[e] {
-                last_good = e;
-                if end_ok[e] {
-                    last_good_ok = e;
+        scratch.max_end.resize(len, 0);
+        let mut r = 1usize;
+        for (s, slot) in scratch.max_end.iter_mut().enumerate() {
+            if r <= s {
+                r = s + 1;
+            }
+            while r > s + 1 && span_height(self.bounds, s, r) > cap {
+                r -= 1;
+            }
+            while r < len && span_height(self.bounds, s, r + 1) <= cap {
+                r += 1;
+            }
+            // `cols >= 1` and `cells <= MAX_CONSTRAINED_DP_CELLS < DP_NONE` ensure `r < DP_NONE`.
+            *slot = r as u32;
+        }
+
+        scratch.prev_reach.clear();
+        scratch.prev_reach.resize(len + 1, false);
+        scratch.prev_reach[len] = true;
+        scratch.cur_reach.resize(len + 1, false);
+        scratch.prev_good.resize(len + 1, DP_NONE);
+        scratch.prev_good_ok.resize(len + 1, DP_NONE);
+        // Only slots where `cur_reach[s]` becomes `true` in this call are read during playback.
+        if reconstruct {
+            scratch.next.resize(self.cells, 0);
+        }
+
+        for rem in 1..=self.cols {
+            let mut last_good = DP_NONE;
+            let mut last_good_ok = DP_NONE;
+            for e in 0..=len {
+                if scratch.prev_reach[e] && scratch.valid_start[e] {
+                    last_good = e as u32;
+                    if scratch.end_ok[e] {
+                        last_good_ok = e as u32;
+                    }
                 }
+                scratch.prev_good[e] = last_good;
+                scratch.prev_good_ok[e] = last_good_ok;
             }
-            prev_good[e] = last_good;
-            prev_good_ok[e] = last_good_ok;
-        }
 
-        cur_reach.fill(false);
-        cur_reach[len] = true;
-        let overflow_col = allow_last_overflow && rem == 1;
-        let row_off = (rem - 1) * len;
+            scratch.cur_reach.fill(false);
+            scratch.cur_reach[len] = true;
+            let overflow_col = allow_last_overflow && rem == 1;
+            let row_off = (rem - 1) * len;
 
-        for s in 0..len {
-            if !valid_start[s] {
-                continue;
-            }
-            let (p_start, p_end) = para[s];
-            let hi = if overflow_col { len } else { max_end[s] };
-            let mut chosen = 0usize;
-
-            if hi >= p_end {
-                let e2 = prev_good_ok[hi];
-                if e2 != usize::MAX && e2 >= p_end {
-                    chosen = e2;
+            for s in 0..len {
+                if !scratch.valid_start[s] {
+                    continue;
                 }
-            }
-            if chosen == 0 && p_end > 1 {
-                let min_step = if s == p_start { orphans } else { orphans.max(widows) };
-                let lo1 = s.saturating_add(min_step);
-                let hi1 = hi.min(p_end - 1);
-                if lo1 <= hi1 {
-                    let e1 = prev_good[hi1];
-                    if e1 != usize::MAX && e1 >= lo1 {
-                        chosen = e1;
+                let (p_start, p_end) = self.para[s];
+                let hi = if overflow_col { len } else { scratch.max_end[s] as usize };
+                let mut chosen = 0u32;
+
+                if hi >= p_end {
+                    let e2 = scratch.prev_good_ok[hi];
+                    if e2 != DP_NONE && e2 as usize >= p_end {
+                        chosen = e2;
+                    }
+                }
+                if chosen == 0 && p_end > 1 {
+                    let min_step = if s == p_start {
+                        self.orphans
+                    } else {
+                        self.orphans.max(self.widows)
+                    };
+                    let lo1 = s.saturating_add(min_step);
+                    let hi1 = hi.min(p_end - 1);
+                    if lo1 <= hi1 {
+                        let e1 = scratch.prev_good[hi1];
+                        if e1 != DP_NONE && e1 as usize >= lo1 {
+                            chosen = e1;
+                        }
+                    }
+                }
+
+                if chosen > 0 {
+                    scratch.cur_reach[s] = true;
+                    if reconstruct {
+                        scratch.next[row_off + s] = chosen;
                     }
                 }
             }
+            std::mem::swap(&mut scratch.prev_reach, &mut scratch.cur_reach);
+        }
 
-            if chosen > 0 {
-                cur_reach[s] = true;
-                if reconstruct {
-                    next[row_off + s] = chosen as u32;
-                }
+        if !scratch.prev_reach[0] {
+            return None;
+        }
+        if !reconstruct {
+            return Some(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(self.cols);
+        let mut s = 0usize;
+        for rem in (1..=self.cols).rev() {
+            if s >= len {
+                break;
             }
+            let e = scratch.next[(rem - 1) * len + s] as usize;
+            debug_assert!(e > s && e <= len);
+            out.push(s..e);
+            s = e;
         }
-        std::mem::swap(&mut prev_reach, &mut cur_reach);
+        Some(out)
     }
-
-    if !prev_reach[0] {
-        return None;
-    }
-    if !reconstruct {
-        return Some(Vec::new());
-    }
-
-    let mut out = Vec::with_capacity(cols);
-    let mut s = 0usize;
-    for rem in (1..=cols).rev() {
-        if s >= len {
-            break;
-        }
-        let e = next[(rem - 1) * len + s] as usize;
-        debug_assert!(e > s && e <= len);
-        out.push(s..e);
-        s = e;
-    }
-    Some(out)
 }
 
 fn partition_sequential_constrained(
@@ -549,17 +601,23 @@ fn partition_sequential_constrained(
         return Vec::from([0..len]);
     };
     let limit = f64::from(cap.max(0.0)) + SEQUENTIAL_SLACK_PX;
-    dp_partition(bounds, para, count, limit, false, orphans, widows, true)
-        .or_else(|| dp_partition(bounds, para, count, limit, true, orphans, widows, true))
-        .or_else(|| {
-            (widows > 1 && orphans > 1)
-                .then(|| {
-                    dp_partition(bounds, para, count, limit, false, orphans, 1, true)
-                        .or_else(|| dp_partition(bounds, para, count, limit, true, orphans, 1, true))
-                })
-                .flatten()
-        })
-        .unwrap_or_else(|| partition_sequential(bounds, count, max_height))
+    let mut scratch = DpScratch::default();
+    if let Some(mut dp) = DpRun::new(&mut scratch, bounds, para, count, orphans, widows) {
+        if let Some(out) = dp.solve(limit, false, true).or_else(|| dp.solve(limit, true, true)) {
+            return out;
+        }
+    } else {
+        return partition_sequential(bounds, count, max_height);
+    }
+    if widows > 1 && orphans > 1 {
+        if let Some(mut dp) = DpRun::new(&mut scratch, bounds, para, count, orphans, 1) {
+            if let Some(out) = dp.solve(limit, false, true).or_else(|| dp.solve(limit, true, true))
+            {
+                return out;
+            }
+        }
+    }
+    partition_sequential(bounds, count, max_height)
 }
 
 fn partition_balanced_constrained(
@@ -569,25 +627,25 @@ fn partition_balanced_constrained(
     orphans: usize,
     widows: usize,
 ) -> Vec<Range<usize>> {
-    let len = bounds.len();
-    if count.min(len).checked_mul(len).is_none_or(|c| c > MAX_CONSTRAINED_DP_CELLS) {
+    let mut scratch = DpScratch::default();
+    let Some(mut dp) = DpRun::new(&mut scratch, bounds, para, count, orphans, widows) else {
         return partition_balanced(bounds, count);
-    }
+    };
+    let len = bounds.len();
     let mut lo = (0..len)
         .map(|i| span_height(bounds, i, i + 1))
         .fold(0.0f64, f64::max);
     let mut hi = span_height(bounds, 0, len);
     for _ in 0..48 {
         let mid = lo + (hi - lo) * 0.5;
-        if dp_partition(bounds, para, count, mid, false, orphans, widows, false).is_some() {
+        if dp.solve(mid, false, false).is_some() {
             hi = mid;
         } else {
             lo = mid;
         }
     }
     let best = hi + 1e-5 * hi.max(1.0);
-    dp_partition(bounds, para, count, best, false, orphans, widows, true)
-        .unwrap_or_else(|| partition_balanced(bounds, count))
+    dp.solve(best, false, true).unwrap_or_else(|| partition_balanced(bounds, count))
 }
 
 impl TextSystem {
