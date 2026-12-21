@@ -743,3 +743,88 @@ fn fast_diff_cross_codec_parity_with_pure_rust_apply() {
         );
     }
 }
+
+#[test]
+fn delta_parallel_matches_single_worker_byte_for_byte() {
+    let ws = TempDir::new("delta-par-det");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(old_dir.join("empty-dir")).unwrap();
+    fs::create_dir_all(new_dir.join("empty-dir")).unwrap();
+    let mut rng = SplitMix64::new(0x7061_7261_6c6c_656c);
+
+    for (idx, &size) in [8 * 1024, 28 * 1024, 6 * 1024, 40 * 1024, 12 * 1024, 20 * 1024]
+        .iter()
+        .enumerate()
+    {
+        let mut base = vec![0u8; size];
+        rng.fill_bytes(&mut base);
+        let mut next = base.clone();
+        let off = (idx * 997) % (size - 64);
+        for b in &mut next[off..off + 48] {
+            *b ^= 0x3c;
+        }
+        if idx % 2 == 1 {
+            next.extend_from_slice(b"extra-tail-bytes");
+        }
+        let rel = format!("mod/f{idx:02}.bin");
+        write_file(&old_dir, &rel, &base, idx == 0);
+        write_file(&new_dir, &rel, &next, idx == 0);
+    }
+    for idx in 0..2 {
+        let (mut base, mut next) = (vec![0u8; 8 * 1024], vec![0u8; 8 * 1024]);
+        rng.fill_bytes(&mut base);
+        rng.fill_bytes(&mut next);
+        let rel = format!("mod/r{idx:02}.bin");
+        write_file(&old_dir, &rel, &base, false);
+        write_file(&new_dir, &rel, &next, false);
+    }
+    for (rel, body) in [
+        ("same/a.txt", b"unchanged-alpha".as_slice()),
+        ("same/b.bin", b"unchanged-beta-0123456789".as_slice()),
+        ("same/empty.bin", b"".as_slice()),
+    ] {
+        write_file(&old_dir, rel, body, false);
+        write_file(&new_dir, rel, body, false);
+    }
+    let mut moved = vec![0u8; 5 * 1024];
+    rng.fill_bytes(&mut moved);
+    write_file(&old_dir, "moved/orig.bin", &moved, false);
+    write_file(&new_dir, "mod/z-moved.bin", &moved, false);
+    write_file(&old_dir, "mod/a-tiny.txt", b"before", false);
+    write_file(&new_dir, "mod/a-tiny.txt", b"after!", false);
+    write_file(&new_dir, "added/small.txt", b"brand new", false);
+    write_file(&new_dir, "mod/m-added.bin", &[0x5au8; 10 * 1024], false);
+    write_file(&old_dir, "removed.txt", b"gone", false);
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(old_dir.join("mod/links")).unwrap();
+        fs::create_dir_all(new_dir.join("mod/links")).unwrap();
+        std::os::unix::fs::symlink("../f00.bin", old_dir.join("mod/links/cur")).unwrap();
+        std::os::unix::fs::symlink("../f01.bin", new_dir.join("mod/links/cur")).unwrap();
+        std::os::unix::fs::symlink("../../same/a.txt", new_dir.join("mod/links/same")).unwrap();
+    }
+
+    let opts = DiffOptions {
+        zstd_level: 1,
+        zstd_threads: Some(1),
+        ..DiffOptions::default()
+    };
+    let (seq_path, par_path) = (ws.join("seq.rnpatch"), ws.join("par.rnpatch"));
+    let seq =
+        delta::diff::create_patch_with_workers(&old_dir, &new_dir, &seq_path, &opts, 1).unwrap();
+    let par =
+        delta::diff::create_patch_with_workers(&old_dir, &new_dir, &par_path, &opts, 4).unwrap();
+    assert!(seq.patched_files >= 6, "expected >= 6 patched: {seq:?}");
+    assert_eq!(seq.copied_files, 4);
+    assert!(seq.replaced_files >= 4, "expected >= 4 replaced: {seq:?}");
+    #[cfg(unix)]
+    assert_eq!(seq.symlinks, 2);
+    assert_eq!(par, seq);
+    assert_eq!(par.patch_sha256, seq.patch_sha256);
+    assert_eq!(fs::read(&par_path).unwrap(), fs::read(&seq_path).unwrap());
+
+    let out_dir = ws.join("out");
+    apply_patch(&old_dir, &par_path, &out_dir, None, None, None).unwrap();
+    assert_eq!(snapshot_tree(&out_dir), snapshot_tree(&new_dir));
+}

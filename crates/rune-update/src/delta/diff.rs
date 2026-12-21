@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(not(unix))]
 use super::format::DEFAULT_FILE_MODE;
@@ -25,6 +27,8 @@ const IO_BUF_BYTES: usize = 64 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 19;
 const DEFAULT_MIN_PATCH_BYTES: u64 = 4096;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIFF_WORKERS: usize = 8;
+const MAX_BATCH_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
@@ -213,11 +217,49 @@ struct ScannedTree {
     entries: BTreeMap<String, ScannedEntry>,
 }
 
+type PendingFile = (String, PathBuf, u64, u32);
+type PatchCandidate<'a> = (&'a str, &'a ScannedFile, &'a ScannedFile);
+
+struct OldIndex<'a> {
+    by_path: BTreeMap<&'a str, &'a ScannedFile>,
+    by_sha: BTreeMap<&'a str, &'a str>,
+}
+
+enum Pending<'a> {
+    Symlink(&'a str, &'a str),
+    Copy(&'a str, &'a str, &'a ScannedFile),
+    Replace(&'a str, &'a ScannedFile),
+    Patch,
+}
+
+struct PatchSink<'a, W: Write> {
+    encoder: &'a mut W,
+    entries: Vec<Entry>,
+    stats: DiffStats,
+    io_buf: Vec<u8>,
+}
+
+fn default_diff_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_DIFF_WORKERS)
+}
+
 pub fn create_patch(
     old_dir: &Path,
     new_dir: &Path,
     out_path: &Path,
     opts: &DiffOptions,
+) -> Result<DiffStats, String> {
+    create_patch_with_workers(old_dir, new_dir, out_path, opts, default_diff_workers())
+}
+
+pub(crate) fn create_patch_with_workers(
+    old_dir: &Path,
+    new_dir: &Path,
+    out_path: &Path,
+    opts: &DiffOptions,
+    max_workers: usize,
 ) -> Result<DiffStats, String> {
     for (sha, label) in [
         (&opts.from_sha256, "from_sha256"),
@@ -227,32 +269,30 @@ pub fn create_patch(
             format::validate_sha256(sha, label)?;
         }
     }
+    let max_workers = max_workers.clamp(1, MAX_DIFF_WORKERS);
     let diff_params = DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
         .map_err(|e| format!("invalid bidiff params: {e}"))?;
-    let old_tree = scan_tree(old_dir)?;
-    let new_tree = scan_tree(new_dir)?;
-    let mut old_by_path: BTreeMap<&str, &ScannedFile> = BTreeMap::new();
-    let mut old_by_sha: BTreeMap<&str, &str> = BTreeMap::new();
+    let old_tree = scan_tree(old_dir, max_workers)?;
+    let new_tree = scan_tree(new_dir, max_workers)?;
+    let mut old = OldIndex { by_path: BTreeMap::new(), by_sha: BTreeMap::new() };
     for (rel, entry) in &old_tree.entries {
         if let ScannedEntry::File(f) = entry {
-            old_by_path.insert(rel.as_str(), f);
-            old_by_sha.entry(f.sha256.as_str()).or_insert(rel.as_str());
+            old.by_path.insert(rel.as_str(), f);
+            old.by_sha.entry(f.sha256.as_str()).or_insert(rel.as_str());
         }
     }
-
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| format!("could not create output dir: {e}"))?;
     }
-
     let tmp_payload = out_path.with_extension(format!("payload-{}.tmp", std::process::id()));
     let result = build_patch_files(
-        &old_by_path,
-        &old_by_sha,
+        &old,
         &new_tree,
         &diff_params,
         opts,
+        max_workers,
         &tmp_payload,
         out_path,
     );
@@ -260,13 +300,12 @@ pub fn create_patch(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_patch_files(
-    old_by_path: &BTreeMap<&str, &ScannedFile>,
-    old_by_sha: &BTreeMap<&str, &str>,
+    old: &OldIndex<'_>,
     new_tree: &ScannedTree,
     diff_params: &DiffParams,
     opts: &DiffOptions,
+    max_workers: usize,
     tmp_payload: &Path,
     out_path: &Path,
 ) -> Result<DiffStats, String> {
@@ -317,84 +356,53 @@ fn build_patch_files(
         enc
     };
 
-    let mut entries = Vec::with_capacity(new_tree.entries.len());
-    let mut stats = DiffStats::default();
-    let mut io_buf = vec![0u8; IO_BUF_BYTES];
-
+    let mut sink = PatchSink {
+        encoder: &mut encoder,
+        entries: Vec::with_capacity(new_tree.entries.len()),
+        stats: DiffStats::default(),
+        io_buf: vec![0u8; IO_BUF_BYTES],
+    };
+    let (mut pending, mut cands, mut bytes) = (Vec::new(), Vec::new(), 0u64);
     for (rel, scanned) in &new_tree.entries {
         match scanned {
-            ScannedEntry::Symlink(target) => {
-                format::validate_symlink_syntax(rel, target)?;
-                entries.push(Entry::Symlink {
-                    path: rel.clone(),
-                    target: target.clone(),
-                });
-                stats.symlinks += 1;
-            }
+            ScannedEntry::Symlink(target) => pending.push(Pending::Symlink(rel, target)),
             ScannedEntry::File(new_file) => {
-                let copy_source = old_by_path
+                let copy_source = old
+                    .by_path
                     .get(rel.as_str())
                     .filter(|old_same| old_same.sha256 == new_file.sha256)
-                    .map(|_| rel.clone())
-                    .or_else(|| {
-                        old_by_sha
-                            .get(new_file.sha256.as_str())
-                            .map(|&r| r.to_owned())
-                    });
+                    .map(|_| rel.as_str())
+                    .or_else(|| old.by_sha.get(new_file.sha256.as_str()).copied());
                 if let Some(source) = copy_source {
-                    entries.push(copy_entry(rel, source, new_file));
-                    stats.copied_files += 1;
-                    continue;
-                }
-                if let Some(old_same) = old_by_path.get(rel.as_str())
+                    pending.push(Pending::Copy(rel, source, new_file));
+                } else if let Some(&old_same) = old.by_path.get(rel.as_str())
                     && new_file.size >= opts.min_patch_bytes
                     && old_same.size >= opts.min_patch_bytes
                 {
-                    let old_bytes = fs::read(&old_same.full)
-                        .map_err(|e| format!("could not read {}: {e}", old_same.full.display()))?;
-                    let new_bytes = fs::read(&new_file.full)
-                        .map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
-                    let mut raw_patch = Vec::with_capacity(new_bytes.len().saturating_add(4096));
-                    super::gear::diff_file_bytes(
-                        &old_bytes,
-                        &new_bytes,
-                        &mut raw_patch,
-                        diff_params,
-                    )
-                    .map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
-                    let payload_size = raw_patch.len() as u64;
-                    if patch_is_worthwhile(&raw_patch, new_file.size) {
-                        encoder
-                            .write_all(&raw_patch)
-                            .map_err(|e| format!("zstd write failed for {rel}: {e}"))?;
-                        let (base_size, base_sha256) = (old_same.size, old_same.sha256.clone());
-                        entries.push(Entry::Patch {
-                            path: rel.clone(),
-                            source: rel.clone(),
-                            base_size,
-                            base_sha256,
-                            size: new_file.size,
-                            sha256: new_file.sha256.clone(),
-                            payload_size,
-                            mode: new_file.mode,
-                        });
-                        stats.patched_files += 1;
-                        add_payload_bytes(&mut stats.raw_payload_bytes, payload_size)?;
-                        continue;
+                    let pair = old_same.size.saturating_add(new_file.size);
+                    if !cands.is_empty() && bytes.saturating_add(pair) > MAX_BATCH_INPUT_BYTES {
+                        flush_batch(
+                            &mut pending, &mut cands, &mut bytes,
+                            diff_params, max_workers, &mut sink,
+                        )?;
                     }
+                    cands.push((rel.as_str(), old_same, new_file));
+                    pending.push(Pending::Patch);
+                    bytes = bytes.saturating_add(pair);
+                    if max_workers <= 1 || bytes >= MAX_BATCH_INPUT_BYTES {
+                        flush_batch(
+                            &mut pending, &mut cands, &mut bytes,
+                            diff_params, max_workers, &mut sink,
+                        )?;
+                    }
+                } else {
+                    pending.push(Pending::Replace(rel, new_file));
                 }
-                stream_file_exact(&new_file.full, new_file.size, &mut encoder, &mut io_buf)?;
-                entries.push(Entry::Replace {
-                    path: rel.clone(),
-                    size: new_file.size,
-                    sha256: new_file.sha256.clone(),
-                    mode: new_file.mode,
-                });
-                stats.replaced_files += 1;
-                add_payload_bytes(&mut stats.raw_payload_bytes, new_file.size)?;
             }
         }
     }
+    flush_batch(&mut pending, &mut cands, &mut bytes, diff_params, max_workers, &mut sink)?;
+    let PatchSink { entries, mut stats, mut io_buf, .. } = sink;
 
     let mut payload_writer = encoder
         .finish()
@@ -422,6 +430,144 @@ fn build_patch_files(
     stats.patch_file_bytes = patch_bytes;
     stats.patch_sha256 = patch_sha;
     Ok(stats)
+}
+
+fn emit_replace(
+    sink: &mut PatchSink<'_, impl Write>, rel: &str, f: &ScannedFile,
+) -> Result<(), String> {
+    stream_file_exact(&f.full, f.size, sink.encoder, &mut sink.io_buf)?;
+    sink.entries.push(Entry::Replace {
+        path: rel.to_owned(), size: f.size, sha256: f.sha256.clone(), mode: f.mode,
+    });
+    sink.stats.replaced_files += 1;
+    add_payload_bytes(&mut sink.stats.raw_payload_bytes, f.size)
+}
+
+fn compute_patch(
+    cand: &PatchCandidate<'_>, params: &DiffParams,
+) -> Result<Option<Vec<u8>>, String> {
+    let (rel, old_file, new_file) = *cand;
+    let old_bytes = fs::read(&old_file.full)
+        .map_err(|e| format!("could not read {}: {e}", old_file.full.display()))?;
+    let new_bytes = fs::read(&new_file.full)
+        .map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
+    let mut raw = Vec::with_capacity(new_bytes.len().saturating_add(4096));
+    super::gear::diff_file_bytes(&old_bytes, &new_bytes, &mut raw, params)
+        .map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
+    if !patch_is_worthwhile(&raw, new_file.size) {
+        return Ok(None);
+    }
+    if raw.capacity() > raw.len().saturating_mul(2) {
+        raw.shrink_to_fit();
+    }
+    Ok(Some(raw))
+}
+
+fn flush_batch<W: Write>(
+    pending: &mut Vec<Pending<'_>>,
+    cands: &mut Vec<PatchCandidate<'_>>,
+    bytes: &mut u64,
+    params: &DiffParams,
+    max_workers: usize,
+    sink: &mut PatchSink<'_, W>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let results = run_lpt_with_state(
+        cands,
+        max_workers,
+        || (),
+        |&(_, old_f, new_f)| old_f.size.saturating_add(new_f.size),
+        |_, cand| compute_patch(cand, params),
+    );
+    let mut patches = cands.iter().zip(results);
+    for item in pending.drain(..) {
+        match item {
+            Pending::Symlink(rel, target) => {
+                format::validate_symlink_syntax(rel, target)?;
+                let (path, target) = (rel.to_owned(), target.to_owned());
+                sink.entries.push(Entry::Symlink { path, target });
+                sink.stats.symlinks += 1;
+            }
+            Pending::Copy(rel, source, new_file) => {
+                sink.entries.push(copy_entry(rel, source.to_owned(), new_file));
+                sink.stats.copied_files += 1;
+            }
+            Pending::Replace(rel, new_file) => emit_replace(sink, rel, new_file)?,
+            Pending::Patch => {
+                let (&(rel, old_f, new_f), res) = patches
+                    .next()
+                    .ok_or_else(|| "internal patch batch mismatch".to_owned())?;
+                match res? {
+                    Some(raw) => {
+                        let payload_size = raw.len() as u64;
+                        sink.encoder
+                            .write_all(&raw)
+                            .map_err(|e| format!("zstd write failed for {rel}: {e}"))?;
+                        sink.entries.push(Entry::Patch {
+                            path: rel.to_owned(), source: rel.to_owned(),
+                            base_size: old_f.size, base_sha256: old_f.sha256.clone(),
+                            size: new_f.size, sha256: new_f.sha256.clone(),
+                            payload_size, mode: new_f.mode,
+                        });
+                        sink.stats.patched_files += 1;
+                        add_payload_bytes(&mut sink.stats.raw_payload_bytes, payload_size)?;
+                    }
+                    None => emit_replace(sink, rel, new_f)?,
+                }
+            }
+        }
+    }
+    cands.clear();
+    *bytes = 0;
+    Ok(())
+}
+
+/// Runs `work` over `items` largest-weight-first (LPT) across at most `max_workers` scoped
+/// threads with per-worker scratch state from `init`, returning results in original input order.
+fn run_lpt_with_state<T: Sync, S, R: Send>(
+    items: &[T],
+    max_workers: usize,
+    init: impl Fn() -> S + Sync,
+    weight: impl Fn(&T) -> u64,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = max_workers.min(items.len());
+    if workers <= 1 {
+        let mut state = init();
+        return items.iter().map(|item| work(&mut state, item)).collect();
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        weight(&items[b]).cmp(&weight(&items[a])).then_with(|| a.cmp(&b))
+    });
+    let (order_ref, next) = (order.as_slice(), AtomicUsize::new(0));
+    let (next_ref, init_ref, work_ref) = (&next, &init, &work);
+    let mut slots = Vec::with_capacity(items.len());
+    slots.resize_with(items.len(), Option::default);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(move || {
+                let (mut state, mut local) = (init_ref(), Vec::new());
+                while let Some(&idx) = order_ref.get(next_ref.fetch_add(1, Ordering::Relaxed)) {
+                    local.push((idx, work_ref(&mut state, &items[idx])));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(pairs) => pairs.into_iter().for_each(|(idx, val)| slots[idx] = Some(val)),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+    slots.into_iter().flatten().collect()
 }
 
 fn patch_is_worthwhile(raw_patch: &[u8], new_size: u64) -> bool {
@@ -466,16 +612,28 @@ fn stream_file_exact(
     Ok(())
 }
 
-fn scan_tree(root: &Path) -> Result<ScannedTree, String> {
+fn scan_tree(root: &Path, max_workers: usize) -> Result<ScannedTree, String> {
     let meta =
         fs::metadata(root).map_err(|e| format!("could not inspect {}: {e}", root.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", root.display()));
     }
-    let mut dirs = Vec::new();
-    let mut entries = BTreeMap::new();
-    let mut hash_buf = vec![0u8; IO_BUF_BYTES];
-    walk_dir(root, "", &mut dirs, &mut entries, &mut hash_buf)?;
+    let (mut dirs, mut entries, mut files) = (Vec::new(), BTreeMap::new(), Vec::new());
+    let walk_err = walk_dir(root, "", &mut dirs, &mut entries, &mut files).err();
+    let hashed = run_lpt_with_state(
+        &files,
+        max_workers,
+        || vec![0u8; IO_BUF_BYTES],
+        |file| file.2,
+        |hash_buf, file| format::sha256_file_with_buf(&file.1, hash_buf),
+    );
+    for ((rel, full, _, mode), digest) in files.into_iter().zip(hashed) {
+        let (size, sha256) = digest?;
+        entries.insert(rel, ScannedEntry::File(ScannedFile { full, size, sha256, mode }));
+    }
+    if let Some(err) = walk_err {
+        return Err(err);
+    }
     dirs.sort_unstable();
     Ok(ScannedTree { dirs, entries })
 }
@@ -485,7 +643,7 @@ fn walk_dir(
     prefix: &str,
     dirs: &mut Vec<String>,
     entries: &mut BTreeMap<String, ScannedEntry>,
-    hash_buf: &mut [u8],
+    files: &mut Vec<PendingFile>,
 ) -> Result<(), String> {
     let mut children: Vec<(std::ffi::OsString, fs::DirEntry)> = fs::read_dir(current)
         .map_err(|e| format!("could not read dir {}: {e}", current.display()))?
@@ -514,18 +672,9 @@ fn walk_dir(
             entries.insert(rel, ScannedEntry::Symlink(target_str.to_owned()));
         } else if meta.is_dir() {
             dirs.push(rel.clone());
-            walk_dir(&full, &rel, dirs, entries, hash_buf)?;
+            walk_dir(&full, &rel, dirs, entries, files)?;
         } else if meta.is_file() {
-            let (size, sha256) = format::sha256_file_with_buf(&full, hash_buf)?;
-            entries.insert(
-                rel,
-                ScannedEntry::File(ScannedFile {
-                    full,
-                    size,
-                    sha256,
-                    mode: file_mode(&meta),
-                }),
-            );
+            files.push((rel, full, meta.len(), file_mode(&meta)));
         } else {
             return Err(format!("unsupported special file in bundle: {rel}"));
         }
