@@ -879,3 +879,66 @@ fn same_id_topo_rebuild_fires_layout_and_screen_callbacks_on_sticky_removal() {
         g0
     );
 }
+
+#[test]
+fn queued_layout_and_screen_reports_request_delivery_frame_and_settle() {
+    use std::cell::Cell;
+    use crate::runtime::input::action::Action;
+    #[derive(Default)]
+    struct IdleS { local: Vec<[f32; 4]>, screen: Vec<[f32; 4]>, opened: bool, done: Cell<bool> }
+    fn idle_view(s: &IdleS, _: &mut crate::Cx<IdleS>) -> crate::El {
+        s.done.set(s.opened);
+        col().w_full().h_full().padding(10.0).child(
+            el().key("card").w(100.0).h(40.0)
+                .on_layout(|s: &mut IdleS, r| { s.local.push(r); s.opened = r[2] >= 100.0; })
+                .on_screen_layout(|s: &mut IdleS, r| s.screen.push(r)),
+        )
+    }
+    let mut rt = Runtime::new(IdleS::default(), idle_view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(!rt.set_window_origin((400.0, 250.0)), "nothing laid out yet");
+    assert!(rt.frame(0.0), "queued layout reports must request a delivery frame");
+    let commits0 = rt.stats.commits;
+    assert!(rt.core().frame.queue.iter().any(|a| matches!(a, Action::Layout(..))));
+    assert!(rt.core().frame.queue.iter().any(|a| matches!(a, Action::ScreenLayout(..))));
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16, "observer did not settle"); }
+    assert_eq!(rt.state.local, [[10.0, 10.0, 100.0, 40.0]]);
+    assert_eq!(rt.state.screen, [[410.0, 260.0, 100.0, 40.0]]);
+    assert!(rt.state.done.get(), "derived state committed on delivery");
+    assert!(rt.stats.commits > commits0);
+    assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating);
+}
+
+#[test]
+fn settled_layout_observer_requests_no_extra_frames() {
+    let mut rt = Runtime::new(S::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0));
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16); }
+    assert_eq!((rt.state.local.len(), rt.state.screen.len()), (1, 1));
+    for _ in 0..4 {
+        assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating, "settled observer stays idle");
+    }
+    assert_eq!((rt.state.local.len(), rt.state.screen.len()), (1, 1));
+}
+
+#[test]
+fn oscillating_layout_handler_stops_at_feedback_echo_budget() {
+    #[derive(Default)]
+    struct OscS { wide: bool, calls: usize }
+    fn osc_view(s: &OscS, _: &mut crate::Cx<OscS>) -> crate::El {
+        col().w_full().h_full().child(
+            el().key("card").w(if s.wide { 120.0 } else { 80.0 }).h(40.0).on_layout_tx(
+                |s: &mut OscS, _, tx| { s.wide = !s.wide; s.calls += 1; tx.instant(); },
+            ),
+        )
+    }
+    let mut rt = Runtime::new(OscS::default(), osc_view, (300.0, 200.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0), "initial layout report requests a delivery frame");
+    let mut steps = 0;
+    while rt.frame(1.0 / 60.0) { steps += 1; assert!(steps <= 16, "echo budget must stop"); }
+    assert!(!rt.core().layout_feedback_open(), "4-echo feedback budget closed");
+    assert_eq!(rt.state.calls, 4, "echo budget caps oscillating callbacks");
+    assert!(!rt.frame(1.0 / 60.0) && !rt.core().animating);
+    assert_eq!(rt.state.calls, 4);
+}

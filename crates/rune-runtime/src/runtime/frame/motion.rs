@@ -537,7 +537,7 @@ impl RuntimeCore {
         post_anim |= self.report_scroll_snap();
         post_anim |= self.report_scroll_offset_tx(app);
         post_anim |= self.report_visible_rows();
-        self.report_layout();
+        post_anim |= self.report_layout();
         let lock_changed = self.sync_pointer_lock();
         // A report waits for the next frame: draw one to deliver it.
         post_anim |= self.report_drawn() | self.report_visible() | lock_changed;
