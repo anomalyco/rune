@@ -1,6 +1,8 @@
 //! Retained, renderer-agnostic animated vector scene graph ([`VectorScene`], [`VectorGroup`],
 //! [`VectorNode`], [`VectorFit`]).
 
+use std::sync::OnceLock;
+
 use rune_shape::{FillRule, Path, Shape};
 
 use super::item::{VectorShape, clamp_alpha};
@@ -252,11 +254,15 @@ impl VectorGroup {
         }
     }
 
-    fn duration(&self, depth: usize) -> f32 {
+    fn summary(&self, depth: usize, check_constant: bool) -> (f32, bool) {
         if !self.visible || depth >= MAX_GROUP_DEPTH {
-            return 0.0;
+            return (0.0, check_constant);
         }
         let mut d = max_dur(self.transform.duration(), self.opacity.duration());
+        let mut constant = check_constant
+            && self.time_range.is_none()
+            && self.transform.is_constant()
+            && self.opacity.is_constant();
         if let Some([s, e]) = self.time_range
             && s.is_finite()
             && e.is_finite()
@@ -266,26 +272,18 @@ impl VectorGroup {
         }
         if let Some(clip) = &self.clip {
             d = max_dur(d, clip.path.duration());
+            constant = constant && clip.path.is_constant();
         }
         if let Some(matte) = &self.matte {
             d = max_dur(d, matte.path.duration());
+            constant = constant && matte.path.is_constant();
         }
         for child in &self.children {
-            d = max_dur(d, child.duration(depth + 1));
+            let (cd, cc) = child.summary(depth + 1, constant);
+            d = max_dur(d, cd);
+            constant = cc;
         }
-        d
-    }
-
-    fn is_constant(&self, depth: usize) -> bool {
-        if !self.visible || depth >= MAX_GROUP_DEPTH {
-            return true;
-        }
-        self.time_range.is_none()
-            && self.transform.is_constant()
-            && self.opacity.is_constant()
-            && self.clip.as_ref().is_none_or(|c| c.path.is_constant())
-            && self.matte.as_ref().is_none_or(|m| m.path.is_constant())
-            && self.children.iter().all(|c| c.is_constant(depth + 1))
+        (d, constant)
     }
 
     fn activity_at(&self, t: f64, forward: bool, depth: usize) -> TrackActivity {
@@ -427,17 +425,10 @@ impl VectorNode {
         }
     }
 
-    fn duration(&self, depth: usize) -> f32 {
+    fn summary(&self, depth: usize, check_constant: bool) -> (f32, bool) {
         match self {
-            Self::Group(g) => g.duration(depth),
-            Self::Shape(s) => s.duration(),
-        }
-    }
-
-    fn is_constant(&self, depth: usize) -> bool {
-        match self {
-            Self::Group(g) => g.is_constant(depth),
-            Self::Shape(s) => s.is_constant(),
+            Self::Group(g) => g.summary(depth, check_constant),
+            Self::Shape(s) => (s.duration(), check_constant && s.is_constant()),
         }
     }
 
@@ -464,6 +455,42 @@ impl VectorNode {
     }
 }
 
+/// Lazily cached `(duration, is_static)` summary derived solely from a [`VectorScene`]'s
+/// `explicit_duration` and `nodes`. Stored inline with zero heap allocation while keeping
+/// `VectorScene` `Send + Sync`; ignored by [`PartialEq`] and cleared on every mutation via
+/// `&mut self`.
+#[derive(Debug, Default)]
+struct SceneSummary(OnceLock<(f32, bool)>);
+
+impl SceneSummary {
+    #[inline]
+    fn get_or_init(&self, f: impl FnOnce() -> (f32, bool)) -> (f32, bool) {
+        *self.0.get_or_init(f)
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.0.take();
+    }
+}
+
+impl Clone for SceneSummary {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.0.get() {
+            Some(&v) => Self(OnceLock::from(v)),
+            None => Self(OnceLock::new()),
+        }
+    }
+}
+
+impl PartialEq for SceneSummary {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// A retained, multicolour, resolution-independent animated vector scene decoupled from SVG and
 /// from any specific rendering backend.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -472,6 +499,7 @@ pub struct VectorScene {
     explicit_duration: Option<f32>,
     indefinite: bool,
     nodes: Vec<VectorNode>,
+    summary: SceneSummary,
 }
 
 impl VectorScene {
@@ -484,6 +512,7 @@ impl VectorScene {
             explicit_duration: None,
             indefinite: false,
             nodes: Vec::new(),
+            summary: SceneSummary::default(),
         }
     }
 
@@ -491,6 +520,7 @@ impl VectorScene {
     /// hold before looping). Non-finite or negative values clear the override.
     pub fn duration_secs(mut self, seconds: f32) -> Self {
         self.explicit_duration = (seconds.is_finite() && seconds >= 0.0).then_some(seconds);
+        self.summary.invalidate();
         self
     }
 
@@ -506,18 +536,21 @@ impl VectorScene {
     /// Appends a top-level [`VectorShape`].
     pub fn shape(mut self, shape: VectorShape) -> Self {
         self.nodes.push(VectorNode::Shape(shape));
+        self.summary.invalidate();
         self
     }
 
     /// Appends a top-level [`VectorGroup`].
     pub fn group(mut self, group: VectorGroup) -> Self {
         self.nodes.push(VectorNode::Group(group));
+        self.summary.invalidate();
         self
     }
 
     /// Appends a top-level [`VectorNode`].
     pub fn node(mut self, node: impl Into<VectorNode>) -> Self {
         self.nodes.push(node.into());
+        self.summary.invalidate();
         self
     }
 
@@ -536,6 +569,7 @@ impl VectorScene {
     /// Mutable top-level nodes in painter order.
     #[inline]
     pub fn nodes_mut(&mut self) -> &mut Vec<VectorNode> {
+        self.summary.invalidate();
         &mut self.nodes
     }
 
@@ -557,19 +591,31 @@ impl VectorScene {
         self.indefinite
     }
 
+    #[inline]
+    fn summary(&self) -> (f32, bool) {
+        self.summary.get_or_init(|| {
+            let mut duration = self.explicit_duration.unwrap_or(0.0);
+            let mut is_static = true;
+            for node in &self.nodes {
+                let (nd, ns) = node.summary(0, is_static);
+                duration = max_dur(duration, nd);
+                is_static = ns;
+            }
+            (duration, is_static)
+        })
+    }
+
     /// Effective clip duration in seconds: maximum of every visible animated track's duration and
     /// any explicit [`Self::duration_secs`] override.
+    #[inline]
     pub fn duration(&self) -> f32 {
-        let mut d = self.explicit_duration.unwrap_or(0.0);
-        for node in &self.nodes {
-            d = max_dur(d, node.duration(0));
-        }
-        d
+        self.summary().0
     }
 
     /// True when every visible node has only constant tracks (zero per-frame animation needed).
+    #[inline]
     pub fn is_static(&self) -> bool {
-        self.nodes.iter().all(|n| n.is_constant(0))
+        self.summary().1
     }
 
     /// Classifies whether any visible track in the scene is changing at `time_secs` or resting on
@@ -694,5 +740,75 @@ impl VectorScene {
         let t = (p as f64) * dur;
         let hold_end = p >= 1.0 && dur > 0.0;
         self.sample_into_at(t, hold_end, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn animated_shape(end_secs: f32) -> VectorShape {
+        VectorShape::rect([0.0, 0.0, 10.0, 10.0])
+            .opacity(Track::at(0.0, 0.0).linear(end_secs, 1.0))
+    }
+
+    #[test]
+    fn summary_caches_preserves_on_clone_and_invalidates_on_mutation() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<VectorScene>();
+
+        // Explicit duration does not turn a constant scene into an animated one.
+        let base = VectorScene::new(100.0, 100.0)
+            .duration_secs(5.0)
+            .shape(VectorShape::rect([0.0, 0.0, 10.0, 10.0]));
+        let scene = base.clone();
+        assert_eq!(scene.summary.0.get(), None);
+        assert_eq!(scene.duration(), 5.0);
+        assert!(scene.is_static());
+        assert_eq!(scene.summary.0.get().copied(), Some((5.0, true)));
+        // Evaluated and unevaluated identical scenes compare equal.
+        assert_eq!(base.summary.0.get(), None);
+        assert_eq!(scene, base);
+
+        // Clone preserves the populated cache independently of later mutations.
+        let mut cloned = scene.clone();
+        assert_eq!(cloned.summary.0.get().copied(), Some((5.0, true)));
+        assert_eq!(cloned.duration(), 5.0);
+        assert!(cloned.is_static());
+
+        // `nodes_mut` invalidates the cache so appended animated nodes take effect.
+        cloned.nodes_mut().push(VectorNode::Shape(animated_shape(8.0)));
+        assert_eq!(cloned.summary.0.get(), None);
+        assert_eq!(cloned.duration(), 8.0);
+        assert!(!cloned.is_static());
+        assert_eq!(scene.summary.0.get().copied(), Some((5.0, true)));
+
+        // Raising and clearing `duration_secs` both invalidate and recompute.
+        let extended = cloned.duration_secs(12.0);
+        assert_eq!(extended.summary.0.get(), None);
+        assert_eq!(extended.duration(), 12.0);
+        let cleared = extended.duration_secs(f32::NAN);
+        assert_eq!(cleared.summary.0.get(), None);
+        assert_eq!(cleared.duration(), 8.0);
+        assert!(!cleared.is_static());
+
+        // `indefinite` leaves the cache intact; node builders and clearing invalidate it.
+        let mut scene = cleared.indefinite(true);
+        assert_eq!(scene.summary.0.get().copied(), Some((8.0, false)));
+        scene = scene.shape(animated_shape(14.0));
+        assert_eq!(scene.summary.0.get(), None);
+        assert!(!scene.is_static());
+        assert_eq!(scene.summary.0.get().copied(), Some((14.0, false)));
+        assert_eq!(scene.duration(), 14.0);
+        scene = scene.group(VectorGroup::new().time_range(0.0, 16.0));
+        assert_eq!(scene.summary.0.get(), None);
+        assert_eq!(scene.duration(), 16.0);
+        scene = scene.node(animated_shape(20.0));
+        assert_eq!(scene.summary.0.get(), None);
+        assert_eq!(scene.duration(), 20.0);
+        scene.nodes_mut().clear();
+        assert_eq!(scene.summary.0.get(), None);
+        assert_eq!(scene.duration(), 0.0);
+        assert!(scene.is_static());
     }
 }
