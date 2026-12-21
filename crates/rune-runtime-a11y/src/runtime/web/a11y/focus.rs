@@ -442,7 +442,11 @@ impl WebA11yFocusHelpers for RuntimeCore {
         if aria.modal() { o["mo"] = json!(true); }
         if let Some(so) = aria.sorted_aria() { o["so"] = json!(so); }
         if let Some(rd) = aria.role_description.as_deref() { o["rd"] = json!(rd); }
-        if let Some(ph) = aria.placeholder.as_deref() { o["ph"] = json!(ph); }
+        if let Some(ph) = aria.placeholder.as_deref()
+            && !aria.placeholder_html_only()
+        {
+            o["ph"] = json!(ph);
+        }
         if let Some(ks) = aria.shortcut.as_deref() { o["ks"] = json!(ks); }
         if n.input.is_some() && in_secure { o["sec"] = json!(true); }
         if n.input.is_some() && n.role() != "combobox" && focus_role == "textbox"

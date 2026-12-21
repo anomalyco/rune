@@ -49,6 +49,12 @@ impl MirrorSink for SubSink<'_> {
     #[inline] fn last_lang(&self) -> Option<Option<Language>> {
         self.sub_items.last().map(|c| c.lang).or_else(|| self.base_len.checked_sub(1).map(|i| self.prev_items[i].lang))
     }
+    #[inline] fn role_at(&self, idx: usize) -> Option<&str> {
+        if idx < self.base_len { self.prev_items[idx].item.role } else { self.sub_items[idx - self.base_len].item.role }
+    }
+    #[inline] fn parent_at(&self, idx: usize) -> Option<usize> {
+        if idx < self.base_len { self.prev_items[idx].parent } else { self.sub_items[idx - self.base_len].parent }
+    }
     #[inline] fn last_item(&self) -> Option<&A11yItem> {
         self.sub_items.last().map(|c| c.item.as_ref()).or_else(|| self.base_len.checked_sub(1).map(|i| self.prev_items[i].item.as_ref()))
     }

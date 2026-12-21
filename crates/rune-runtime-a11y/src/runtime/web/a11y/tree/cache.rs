@@ -446,7 +446,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             );
 
             // Reuse unchanged container head while still walking its dirty descendants.
-            if contiguous && let Some(o) = matched_o {
+            if contiguous && !has_tablist_ancestor(self, i) && let Some(o) = matched_o {
                 let prev_r = prev_nodes[o];
                 let pp1 = prev_r.flags & F_EVAL_MASK;
                 if prev_r.id == n.id && prev_r.epoch == n.epoch() && (pp1 & F_NON_CONTIG) == 0

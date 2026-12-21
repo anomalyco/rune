@@ -226,3 +226,106 @@ fn semantic_container_roles_emit_web_mirror_wrappers_and_preserve_leaf_text() {
         );
     }
 }
+
+#[test]
+fn tablist_lifts_non_tab_children_to_its_parent() {
+    struct State {
+        presses: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        row().key("bar").role("toolbar").label("Bar").size(320.0, 48.0)
+            .child(
+                row().key("tabs").role("tablist").label("Tabs").size(220.0, 32.0)
+                    .child(
+                        row().key("tab-a").role("tab").label("Alpha").size(100.0, 28.0)
+                            .on_press(|s: &mut State| s.presses += 1),
+                    )
+                    .child(
+                        row().key("stray").role("button").label("Stray").size(24.0, 24.0)
+                            .on_press(|s: &mut State| s.presses += 10),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new(State { presses: 0 }, view, (320.0, 48.0), Env::default());
+    rt.frame(0.0);
+    let items = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
+    let idx = |key: &str| {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .position(|v| v["p"].as_str().is_some_and(|p| p == key || p.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("missing {key}: {items:?}"))
+    };
+    let bar = idx("bar");
+    let tabs = idx("tabs");
+    let tab = idx("tab-a");
+    let stray = idx("stray");
+    assert_eq!((&items[bar]["k"], &items[bar]["o"]), (&json!("group"), &json!("toolbar")));
+    assert_eq!(items[tabs]["a"], json!(bar));
+    assert_eq!(items[tab]["a"], json!(tabs));
+    assert_eq!(
+        items[stray].get("a"),
+        items[tabs].get("a"),
+        "non-tab child attaches to the tablist's parent: {items:?}",
+    );
+}
+
+#[test]
+fn tablist_lift_tracks_incremental_cache_parent_remap() {
+    struct State {
+        lead: bool,
+        stray: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").role("main").label("Root").size(360.0, 120.0);
+        if s.lead {
+            root = root.child(row().key("lead").role("button").label("Lead").size(80.0, 24.0));
+        }
+        let mut tabs = row().key("tabs").role("tablist").label("Tabs").size(220.0, 32.0)
+            .child(row().key("tab-a").role("tab").label("Alpha").size(100.0, 28.0).on_press(|_: &mut State| {}));
+        if s.stray {
+            tabs = tabs.child(row().key("stray").role("button").label("Stray").size(24.0, 24.0));
+        }
+        root.child(row().key("bar").role("toolbar").label("Bar").size(320.0, 48.0).child(tabs))
+    }
+    let mut rt = Runtime::new(State { lead: false, stray: false }, view, (360.0, 120.0), Env::default());
+    let mut mirror = crate::runtime::web_a11y::A11yMirror::default();
+    let cached = |mirror: &crate::runtime::web_a11y::A11yMirror| {
+        mirror.tree_cache.items().iter().map(|ci| (ci.item.path.clone(), ci.parent)).collect::<Vec<_>>()
+    };
+    let index = |items: &[(String, Option<usize>)], key: &str| {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .position(|(p, _)| p == key || p.ends_with(&suffix))
+            .unwrap_or_else(|| panic!("missing {key}: {items:?}"))
+    };
+    rt.frame(0.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    let initial = cached(&mirror);
+    let bar = index(&initial, "bar");
+    let tabs = index(&initial, "tabs");
+    assert_eq!(initial[tabs].1, Some(bar), "initial: {initial:?}");
+
+    rt.update(|s, _| { s.lead = true; s.stray = true; });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    let expanded = cached(&mirror);
+    let bar = index(&expanded, "bar");
+    let tabs = index(&expanded, "tabs");
+    let tab = index(&expanded, "tab-a");
+    let stray = index(&expanded, "stray");
+    assert_eq!(expanded[tabs].1, Some(bar), "tabs after shift: {expanded:?}");
+    assert_eq!(expanded[tab].1, Some(tabs), "tab stays in tablist: {expanded:?}");
+    assert_eq!(expanded[stray].1, Some(bar), "fresh stray child lifts to shifted parent: {expanded:?}");
+
+    rt.update(|s, _| s.lead = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    let shifted_back = cached(&mirror);
+    let bar = index(&shifted_back, "bar");
+    let tabs = index(&shifted_back, "tabs");
+    let stray = index(&shifted_back, "stray");
+    assert_eq!(shifted_back[tabs].1, Some(bar), "tabs after reverse shift: {shifted_back:?}");
+    assert_eq!(shifted_back[stray].1, Some(bar), "stray tracks reversed parent index: {shifted_back:?}");
+}
