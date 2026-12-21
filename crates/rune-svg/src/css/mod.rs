@@ -344,23 +344,23 @@ impl RuleIndex {
 
     fn collect_candidates(
         &self,
-        tag: &str,
-        id: Option<&str>,
-        class: Option<&str>,
+        target: ElementKey<'_>,
         candidates: &mut Vec<u32>,
-    ) {
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
         candidates.clear();
         let mut needs_sort = false;
         let mut needs_dedup = false;
 
-        if let Some(id) = id
+        if let Some(id) = target.id
             && !id.is_empty()
             && !self.by_id.is_empty()
             && let Some(bucket) = self.by_id.get(id)
         {
+            charge_or_clear(budget, candidates, bucket.len())?;
             append_bucket(candidates, bucket, &mut needs_sort);
         }
-        if let Some(cls) = class
+        if let Some(cls) = target.class
             && !cls.is_empty()
             && !self.by_class.is_empty()
         {
@@ -370,12 +370,14 @@ impl RuleIndex {
                 // without allocating or amplifying `candidates`.
                 let mut seen = [0u64; CLASS_SEEN_WORDS];
                 for tok in cls.split_ascii_whitespace() {
+                    charge_or_clear(budget, candidates, 1)?;
                     let Some(bucket) = self.by_class.get(tok) else {
                         continue;
                     };
                     let Some(&first) = bucket.first() else {
                         continue;
                     };
+                    charge_or_clear(budget, candidates, bucket.len())?;
                     let bit_idx = first as usize;
                     if let Some(word) = seen.get_mut(bit_idx >> 6) {
                         let bit = 1u64 << (bit_idx & 63);
@@ -388,16 +390,22 @@ impl RuleIndex {
                     }
                     append_bucket(candidates, bucket, &mut needs_sort);
                 }
-            } else if let Some(bucket) = self.by_class.get(cls) {
-                append_bucket(candidates, bucket, &mut needs_sort);
+            } else {
+                charge_or_clear(budget, candidates, 1)?;
+                if let Some(bucket) = self.by_class.get(cls) {
+                    charge_or_clear(budget, candidates, bucket.len())?;
+                    append_bucket(candidates, bucket, &mut needs_sort);
+                }
             }
         }
         if !self.by_tag.is_empty()
-            && let Some(bucket) = self.by_tag.get(tag)
+            && let Some(bucket) = self.by_tag.get(target.tag)
         {
+            charge_or_clear(budget, candidates, bucket.len())?;
             append_bucket(candidates, bucket, &mut needs_sort);
         }
         if !self.universal.is_empty() {
+            charge_or_clear(budget, candidates, self.universal.len())?;
             append_bucket(candidates, &self.universal, &mut needs_sort);
         }
 
@@ -407,6 +415,7 @@ impl RuleIndex {
                 candidates.dedup();
             }
         }
+        Ok(())
     }
 }
 
@@ -416,6 +425,19 @@ fn insert_bucket(map: &mut HashMap<Box<str>, Vec<u32>>, key: &str, rule_idx: u32
     } else {
         map.insert(Box::from(key), vec![rule_idx]);
     }
+}
+
+#[inline]
+fn charge_or_clear(
+    budget: &mut CompileBudget,
+    candidates: &mut Vec<u32>,
+    work: usize,
+) -> Result<(), SvgError> {
+    let res = budget.charge_css_work(work);
+    if res.is_err() {
+        candidates.clear();
+    }
+    res
 }
 
 #[inline]
@@ -584,15 +606,15 @@ impl Stylesheet {
             && !self.index.is_empty()
             && let Some((_, tag)) = doc.element_tag(node)
         {
+            let target = ElementKey {
+                tag,
+                id: elem_id,
+                class: elem_class,
+            };
             self.index
-                .collect_candidates(tag, elem_id, elem_class, candidates_buf);
+                .collect_candidates(target, candidates_buf, budget)?;
             if !candidates_buf.is_empty() {
                 matched_buf.clear();
-                let target = ElementKey {
-                    tag,
-                    id: elem_id,
-                    class: elem_class,
-                };
                 for &idx in candidates_buf.as_slice() {
                     let rule = &self.rules[idx as usize];
                     if rule.selector.matches(doc, ancestors, target, budget)? {
@@ -701,7 +723,7 @@ impl Stylesheet {
 
 #[cfg(test)]
 mod index_tests {
-    use super::{PropId, Stylesheet};
+    use super::{PropId, ResolvedProps, Stylesheet};
     use crate::compile::defs::ancestor_chain;
     use crate::limits::CompileBudget;
     use crate::xml::{NodeId, NsKind, XmlDoc};
@@ -735,8 +757,9 @@ mod index_tests {
         let dup_anc = ancestor_chain(&doc, find_by_id(&doc, "dup"));
         let before = budget.css_match_work_used;
         let dup = sheet.resolve_props(&doc, &dup_anc, &mut budget).unwrap();
-        // `.a` matches (1 selector + 1 decl), `.a.b` misses (1 selector), `.b` is skipped.
-        assert_eq!(budget.css_match_work_used - before, 3);
+        // Each `"a"` token charges 1 lookup + 2 bucket entries (6 total, deduped to `[0, 1]`),
+        // then `.a` matches (1 selector + 1 decl), `.a.b` misses (1 selector), `.b` is skipped.
+        assert_eq!(budget.css_match_work_used - before, 9);
         assert_eq!(dup.get(PropId::Fill), Some("#111"));
         assert_eq!(dup.get(PropId::Stroke), None);
         assert_eq!(dup.get(PropId::Opacity), None);
@@ -904,7 +927,8 @@ mod index_tests {
             .unwrap();
         assert_eq!(props.get(PropId::Fill), Some("#0a0"));
         assert_eq!(props.get(PropId::Stroke), Some("#00a"));
-        assert_eq!(budget.css_match_work_used, 4);
+        // 1 class token lookup + 1 bucket entry + 1 selector match + 3 declarations.
+        assert_eq!(budget.css_match_work_used, 6);
 
         let no_style = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="urn:x">
             <rect id="r" fill="#111" x:style="fill:#bad" style="stroke:#222"/>
@@ -923,5 +947,55 @@ mod index_tests {
             .resolve_props(&doc, &ancestor_chain(&doc, find_by_id(&doc, "plain")), &mut budget)
             .unwrap();
         assert_eq!(p_props.get(PropId::Fill), Some("#333"));
+    }
+
+    #[test]
+    fn repeated_class_tokens_exhaust_budget_and_clear_scratch() {
+        let repeated = "a ".repeat(200);
+        let misses = "x ".repeat(200);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><style>#id {{ stroke: #111; }} .a {{ fill: #222; }} .a.b {{ opacity: 0.5; }}</style><rect id="id" class="{repeated}"/><rect id="miss" class="{misses}"/><rect id="ok" class="a"/></svg>"##
+        );
+        let mut budget = CompileBudget::root();
+        let doc = XmlDoc::parse(&svg, &mut budget).unwrap();
+        let sheet = Stylesheet::from_doc(&doc, &mut budget).unwrap();
+        let heavy_anc = ancestor_chain(&doc, find_by_id(&doc, "id"));
+        let miss_anc = ancestor_chain(&doc, find_by_id(&doc, "miss"));
+        let ok_anc = ancestor_chain(&doc, find_by_id(&doc, "ok"));
+
+        let mut props = ResolvedProps::new();
+        sheet
+            .resolve_props_into(&doc, &ok_anc, &mut budget, &mut props)
+            .unwrap();
+        assert_eq!(props.get(PropId::Fill), Some("#222"));
+
+        // `by_id` (1) + 4 × (`"a"` lookup 1 + 2 bucket entries) = 13 > 12; aborts early and clears.
+        let mut tight = CompileBudget::root();
+        tight.max_css_match_work = 12;
+        let err = sheet
+            .resolve_props_into(&doc, &heavy_anc, &mut tight, &mut props)
+            .expect_err("repeated matching class tokens must exhaust CSS work budget");
+        assert!(err.as_str().contains("12"), "{err}");
+        assert_eq!(tight.css_match_work_used, 13);
+        assert!(props.scratch.candidates.is_empty());
+
+        // Reuse succeeds once budget is available, repopulating `props.scratch.candidates`.
+        let mut fresh = CompileBudget::root();
+        sheet
+            .resolve_props_into(&doc, &ok_anc, &mut fresh, &mut props)
+            .unwrap();
+        assert_eq!(props.get(PropId::Fill), Some("#222"));
+        assert_eq!(props.get(PropId::Stroke), None);
+        assert!(!props.scratch.candidates.is_empty());
+
+        // Repeated missing class tokens are also charged before lookup (11th token exceeds 10).
+        let mut tight_miss = CompileBudget::root();
+        tight_miss.max_css_match_work = 10;
+        let err = sheet
+            .resolve_props_into(&doc, &miss_anc, &mut tight_miss, &mut props)
+            .expect_err("repeated missing class tokens must exhaust CSS work budget");
+        assert!(err.as_str().contains("10"), "{err}");
+        assert_eq!(tight_miss.css_match_work_used, 11);
+        assert!(props.scratch.candidates.is_empty());
     }
 }
