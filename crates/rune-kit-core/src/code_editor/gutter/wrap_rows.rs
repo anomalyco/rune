@@ -463,6 +463,11 @@ fn line_metrics_per_logical_line_in_budget(
     });
 
     let is_full = best.is_none();
+    let pre_invalidation = if is_full && pre.is_some_and(|(_, settled)| settled) {
+        rune::text::metrics_invalidation_epoch()
+    } else {
+        None
+    };
     let mut cached = match best {
         Some(DiffPlan::SameLenBlocks { cand_idx, .. }) => build_same_len_blocks(
             &candidates[cand_idx],
@@ -496,11 +501,13 @@ fn line_metrics_per_logical_line_in_budget(
     };
     // A cold full pass starting settled can trigger lazy synchronous additive font loads (such as
     // `ui-monospace`, bundled Inter weights, or script/CJK fallbacks) or record a `.notdef` glyph
-    // without changing `font_epoch()` or invalidating earlier lines; keep it under `post_metrics`
-    // instead of measuring the whole document twice. Re-measure once from scratch on incremental
-    // mismatches, `font_epoch()` shifts, or transitions out of an unsettled scope.
+    // without invalidating earlier lines; keep it under `post_metrics` only when the non-additive
+    // invalidation epoch (`font_epoch`, `text_epoch`, config/language, `pretty_wrap`, and shared
+    // non-additive mutation epoch) stayed unchanged.
     let same_metrics = pre_metrics == Some(post_metrics);
-    let additive_cold_full = is_full && pre.is_some_and(|(m, settled)| settled && m.0 == post_metrics.0);
+    let additive_cold_full = !same_metrics
+        && pre_invalidation.is_some()
+        && pre_invalidation == rune::text::metrics_invalidation_epoch();
     if !same_metrics && !additive_cold_full {
         cached = full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, false);
         if wrap_metrics_key().map(|(m, _)| m) != Some(post_metrics) {

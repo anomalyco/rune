@@ -268,3 +268,96 @@ fn metrics_stamp_returns_none_when_called_reentrantly() {
         });
     });
 }
+
+#[test]
+fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
+    use super::super::{lend, metrics_invalidation_epoch, metrics_scope_stamp, metrics_stamp};
+
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut w1 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let mut w2 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+
+    // 1. Purely additive bundled Inter inflation bumps `mutation_epoch` but not `metrics_invalidation_epoch`.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::fonts::default_fonts::BundledInterMask;
+        let mut_before = shared.state.mutation_epoch();
+        let inv_before = lend(&mut w2, metrics_invalidation_epoch).expect("invalidation epoch");
+        assert!(
+            shared.state.ensure_bundled_inter(&mut w1.font_state.fonts, BundledInterMask::MEDIUM_500),
+            "first Medium500 inflation must register into shared collection",
+        );
+        assert!(shared.state.mutation_epoch() > mut_before);
+        assert_eq!(
+            lend(&mut w2, metrics_invalidation_epoch),
+            Some(inv_before),
+            "additive bundled Inter inflation must not advance metrics_invalidation_epoch",
+        );
+    }
+
+    // 2. Unresolved `.notdef` on `w2` suppresses `metrics_stamp` while keeping a distinct, stable
+    // `metrics_scope_stamp` that still advances on sibling shared mutations.
+    let settled_w1 = lend(&mut w1, metrics_scope_stamp).expect("settled w1 scope stamp");
+    w2.font_state.has_unresolved_fallback = true;
+    assert_eq!(lend(&mut w2, metrics_stamp), None);
+    let s0 = lend(&mut w2, metrics_scope_stamp).expect("unresolved w2 scope stamp");
+    assert_ne!(s0, settled_w1);
+    assert_eq!(lend(&mut w2, metrics_scope_stamp), Some(s0));
+    let inv0 = lend(&mut w2, metrics_invalidation_epoch).expect("w2 invalidation epoch");
+
+    w1.push_installed_family_for_test(
+        "AsyncScopeProbeA".to_owned(),
+        vec![(std::path::PathBuf::from("async-scope-probe-a.ttf"), crate::fonts::blob::FontBlob::from_static(PLEX))],
+    );
+    assert!(w1.follow_async_fallbacks(), "w1 must apply shared async fallback");
+    assert_eq!(lend(&mut w2, metrics_stamp), None);
+    let s1 = lend(&mut w2, metrics_scope_stamp).expect("updated w2 scope stamp");
+    assert_ne!(s1, s0, "sibling async fallback arrival must advance unresolved metrics_scope_stamp");
+    let inv1 = lend(&mut w2, metrics_invalidation_epoch).expect("updated w2 invalidation epoch");
+    assert_ne!(inv1, inv0, "sibling async fallback arrival must advance metrics_invalidation_epoch");
+
+    let shared_ep_before = shared.state.mutation_epoch();
+    let inter_id = w1.font_state.fonts.family_id("Inter").expect("Inter family present");
+    let key = crate::fonts::locale::FallbackKey::new(
+        crate::fonts::locale::Script::from_bytes(*b"Zyyy"),
+        None,
+    );
+    w1.font_state.fonts.append_fallbacks(key, [inter_id]);
+    assert_eq!(shared.state.mutation_epoch(), shared_ep_before);
+    let s2 = lend(&mut w2, metrics_scope_stamp).expect("collection-mutated w2 scope stamp");
+    assert_ne!(s2, s1, "FontCollection::mutation_epoch alone must advance unresolved metrics_scope_stamp");
+
+    assert!(w1.font_state.family_aliases.record_requested(
+        &w1.font_state.fonts,
+        "RuneScopeAliasProbe",
+        &[inter_id],
+    ));
+    let s3 = lend(&mut w2, metrics_scope_stamp).expect("alias-mutated w2 scope stamp");
+    assert_ne!(s3, s2, "shared FamilyAliases insertion must advance unresolved metrics_scope_stamp");
+
+    // 3. Staggered `pending_installed` on `w2` also advances when `w1` installs another shared family.
+    w2.font_state.has_unresolved_fallback = false;
+    w2.font_state.pending_installed.insert("still-pending-scope".to_owned());
+    assert_eq!(lend(&mut w2, metrics_stamp), None);
+    let p0 = lend(&mut w2, metrics_scope_stamp).expect("pending w2 scope stamp");
+    w1.push_installed_family_for_test(
+        "AsyncScopeProbeB".to_owned(),
+        vec![(std::path::PathBuf::from("async-scope-probe-b.ttf"), crate::fonts::blob::FontBlob::from_static(PLEX))],
+    );
+    assert!(w1.follow_async_fallbacks(), "w1 must apply second shared async fallback");
+    let p1 = lend(&mut w2, metrics_scope_stamp).expect("updated pending w2 scope stamp");
+    assert_ne!(p1, p0, "sibling fallback arrival must advance pending metrics_scope_stamp");
+
+    // 4. Local `drop_shaped` advances `metrics_invalidation_epoch`, and re-entrancy returns `None`.
+    let inv_before_drop = lend(&mut w2, metrics_invalidation_epoch).expect("pre-drop epoch");
+    w2.drop_shaped();
+    assert_ne!(lend(&mut w2, metrics_invalidation_epoch), Some(inv_before_drop));
+    lend(&mut w2, || {
+        with_text(|_| {
+            assert_eq!(metrics_scope_stamp(), None);
+            assert_eq!(metrics_invalidation_epoch(), None);
+        });
+    });
+}
