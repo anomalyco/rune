@@ -449,7 +449,32 @@ pub(super) unsafe fn streams(reader: &IMFSourceReader) -> (Option<u32>, Option<u
     (video, audio)
 }
 
-/// Stream `index` set up as float audio. It stays selected; the decoder deselects it while muted.
+/// Reads and validates stream `index`'s current decoded 32-bit float audio format.
+unsafe fn current_sound(reader: &IMFSourceReader, index: u32) -> Result<Sound, String> {
+    // SAFETY: `reader` is live and owned by this thread; `index` is a configured audio stream.
+    unsafe {
+        let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
+        if current.GetMajorType().map_err(mf_message)? != MFMediaType_Audio {
+            return Err("audio stream major type is not audio".into());
+        }
+        if current.GetGUID(&MF_MT_SUBTYPE).map_err(mf_message)? != MFAudioFormat_Float {
+            return Err("audio stream subtype is not 32-bit float PCM".into());
+        }
+        let bits = current.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).map_err(mf_message)?;
+        if bits != 32 {
+            return Err(format!("audio stream uses {bits}-bit samples instead of 32-bit float PCM"));
+        }
+        let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(mf_message)?;
+        if !(1..=8).contains(&channels) {
+            return Err(format!("audio channel count {channels} outside supported range 1..=8"));
+        }
+        let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(mf_message)?;
+        super::machine::validate_mf_audio_rate(rate)?;
+        Ok(Sound { channels: channels as u16, rate })
+    }
+}
+
+/// Stream `index` set up as float audio. It stays selected; the decoder deselects it if audio fails.
 unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<Sound, String> {
     // SAFETY: as in `open`.
     unsafe {
@@ -461,11 +486,44 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
             reader.SetStreamSelection(index, false).ok();
             return Err(no_decoder(e, "audio"));
         }
-        let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
-        let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).clamp(1, 8) as u16;
-        let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
-        super::machine::validate_mf_audio_rate(rate)?;
-        Ok(Sound { channels, rate })
+        current_sound(reader, index).inspect_err(|_| {
+            reader.SetStreamSelection(index, false).ok();
+        })
+    }
+}
+
+/// Reads and validates the reader's active audio stream's current decoded float format, if any.
+pub(super) fn current_sound_opt(reader: &Reader) -> Result<Option<Sound>, String> {
+    let (Some(raw), Some(index)) = (reader.reader.as_ref(), reader.audio) else {
+        return Ok(None);
+    };
+    // SAFETY: `raw` is live and owned by this thread; `index` is the active audio stream.
+    unsafe { current_sound(raw, index) }.map(Some)
+}
+
+/// Re-queries stream `index`'s decoded float audio format when `flags` signals a media-type change.
+pub(super) fn refresh_sound(reader: &Reader, index: u32, flags: i32) -> Result<Option<Sound>, String> {
+    let native = flags & MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 != 0;
+    let current = flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0;
+    if !native && !current {
+        return Ok(None);
+    }
+    let raw = reader.reader.as_ref().ok_or("no active source reader")?;
+    // SAFETY: `raw` is live and owned by this thread; `index` is the audio stream index.
+    unsafe {
+        if native { sound(reader.lib, raw, index) } else { current_sound(raw, index) }
+    }
+    .map(Some)
+}
+
+/// Deselects stream `index` (and drops it from future reader rebuilds) so video can stay silent.
+pub(super) fn deselect_stream(reader: &mut Reader, index: u32) {
+    if reader.audio == Some(index) {
+        reader.audio = None;
+    }
+    if let Some(raw) = reader.reader.as_ref() {
+        // SAFETY: `raw` is live and owned by this thread.
+        unsafe { raw.SetStreamSelection(index, false) }.ok();
     }
 }
 

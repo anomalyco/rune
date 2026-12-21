@@ -833,3 +833,34 @@ fn unknown_duration_live_time_and_eos_preserve_position_and_end_without_audio_en
     assert_eq!(rig.player.state(), PlayerState::Ended);
     assert!((rig.player.time() - 4.1).abs() < 1e-9, "time={}", rig.player.time());
 }
+
+#[test]
+fn audio_lost_news_clears_has_sound_and_keeps_video_playing() {
+    let rig = rig();
+    {
+        let mut ctl = rig.player.shared.ctl.lock().unwrap();
+        ctl.muted = false;
+        ctl.volume = 1.0;
+        ctl.meta.as_mut().unwrap().sound = true;
+    }
+    {
+        let mut native = rig.native();
+        let facts = native.facts.as_mut().unwrap();
+        facts.meta.sound = true;
+        facts.sound = Some(mf::Sound { channels: 2, rate: 48_000 });
+    }
+    rig.plays_from_two(rune_core::time::now());
+    rig.reconcile();
+    assert_eq!(rig.player.has_sound(), Some(true));
+    assert!(rig.native().sounding(&rig.player.shared.ctl.lock().unwrap()));
+    assert_eq!(rig.pipe.lock().sound, Some(1.0));
+
+    rig.pipe.lock().news.push(News::AudioLost);
+    rig.reconcile();
+
+    assert_eq!(rig.player.has_sound(), Some(false));
+    assert!(!rig.native().sounding(&rig.player.shared.ctl.lock().unwrap()));
+    assert_eq!(rig.native().facts.unwrap().sound, None);
+    assert_eq!(rig.pipe.lock().sound, None);
+    assert_eq!(rig.player.state(), PlayerState::Playing);
+}

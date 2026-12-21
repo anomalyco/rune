@@ -52,6 +52,8 @@ pub(super) struct Inbox {
 
 pub(super) enum News {
     Opened(Facts),
+    /// Audio stream failed mid-playback on a video clip; video continues silently.
+    AudioLost,
     Failed(String),
     /// Let go after `PARK` undrawn.
     Parked,
