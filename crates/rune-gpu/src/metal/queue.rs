@@ -262,6 +262,7 @@ impl MetalQueue {
             }
             if drawable {
                 st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+                self.0.trim.record_submit(value);
             } else {
                 self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
             }
@@ -272,7 +273,7 @@ impl MetalQueue {
     /// Retires completed command buffers, dispatches pending callbacks, and trims idle spares.
     pub(crate) fn drain_callbacks(&self) {
         self.0.retire();
-        self.0.trim_spares(false);
+        self.0.trim_spares_guarded(false, false);
     }
 
     pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {

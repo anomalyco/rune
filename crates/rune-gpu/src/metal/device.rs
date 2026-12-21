@@ -79,6 +79,8 @@ pub(crate) struct Shared {
     pub(super) state: Mutex<State>,
     /// Bounded steady-frame submission recycling pool (strict leaf lock).
     pub(super) pool: super::pool::SubmitPool,
+    /// Deferred idle-trim coordination and process-global `rest_hooks` registration slot.
+    pub(super) trim: super::trim::TrimState,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.

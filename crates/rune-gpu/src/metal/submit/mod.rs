@@ -676,6 +676,7 @@ impl Drop for Shared {
     /// releasing their resources and the device's own buffers, since command buffers don't
     /// retain what they use.
     fn drop(&mut self) {
+        self.trim.unregister();
         let waiter = {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);

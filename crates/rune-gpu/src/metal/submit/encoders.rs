@@ -194,7 +194,9 @@ impl Shared {
         pending.keep.stamp_submit_with_pool(pending.value, Some(&self.pool));
         pending.cb.encode_signal_event(&self.event, pending.value);
         pending.cb.commit();
+        let value = pending.value;
         st.retire.push_back(pending);
+        self.trim.record_submit(value);
     }
 
     /// Assigns the next signal value and commits a standalone command buffer with no drawable or

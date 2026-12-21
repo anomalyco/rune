@@ -15,6 +15,7 @@ use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
 
 use super::BufferMapCallback;
 use super::super::device::Lost;
+use super::super::trim::{IDLE_QUEUE_SHRINK_CAP, TRIM_PENDING_NONE, TRIM_PENDING_REST};
 use super::super::{Obj, Shared};
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, TextureUses, completed, failed};
 
@@ -455,23 +456,51 @@ impl Shared {
     /// it checks every entry so an errored buffer that skipped its signal still retires. Runs the
     /// callbacks retired work owes only when `run_callbacks` (`reap` leaves them queued).
     pub(super) fn retire_inner(&self, check_unsignaled: bool, run_callbacks: bool) -> u64 {
+        let done = self.retire_completed(check_unsignaled, true).map_or(0, |(retired, _)| retired);
+        if run_callbacks {
+            self.dispatch();
+        }
+        done
+    }
+
+    /// Non-blockingly reaps completed command buffers without running callbacks. Returns `Some`
+    /// with the observed `State::last` once drained, or `None` if `Shared::state` was contended.
+    pub(in super::super) fn try_reap(&self) -> Option<u64> {
+        self.retire_completed(false, false).map(|(_, last)| last)
+    }
+
+    fn retire_completed(&self, check_unsignaled: bool, blocking: bool) -> Option<(u64, u64)> {
         let signaled = if check_unsignaled {
             u64::MAX
         } else {
             self.event.signaled_value()
         };
+        // Declare `reap_guard` before `emptied` so an unwind drops `emptied` before
+        // `reap_in_flight` decrements (without running `finish_pending_trim` while unwinding).
+        let mut reap_guard = None;
         let mut emptied: Option<Keep> = None;
-        let done = loop {
+        let result = loop {
             let pending = {
-                let mut st = self.lock();
+                let mut st = if blocking {
+                    self.lock()
+                } else if let Some(st) = self.state.try_lock() {
+                    st
+                } else {
+                    break None;
+                };
                 if let Some(keep) = emptied.take()
                     && st.spare.len() < SPARE_KEEPS
                 {
                     st.spare.push(keep);
                 }
                 match self.pop_completed(&mut st, signaled) {
-                    Some(p) => p,
-                    None => break st.retired,
+                    Some(p) => {
+                        if reap_guard.is_none() {
+                            reap_guard = Some(self.trim.begin_reap());
+                        }
+                        p
+                    }
+                    None => break Some((st.retired, st.last)),
                 }
             };
             let Pending {
@@ -488,10 +517,49 @@ impl Shared {
                 emptied = Some(keep);
             }
         };
-        if run_callbacks {
-            self.dispatch();
+        drop(emptied);
+        if let Some(guard) = reap_guard {
+            self.finish_reap(guard);
         }
-        done
+        result
+    }
+
+    /// Checks queue emptiness under `state.try_lock()` and consumes any armed deferred trim whose
+    /// target serial has retired. Returns `(mode, last, dropped_keeps)` so the caller drops
+    /// `dropped_keeps` outside `state` inside an autoreleasepool.
+    pub(in super::super) fn take_idle_pending_trim(&self) -> Option<(u8, u64, Vec<Keep>)> {
+        if !self.trim.pending.is_armed_seq_cst() {
+            return None;
+        }
+        let mut st = self.state.try_lock()?;
+        if self.trim.active_reaps() != 0
+            || self.recording.load(Ordering::Acquire) != 0
+            || !st.queue_empty()
+            || st.clears.is_some()
+            || st.uploads.is_some()
+        {
+            return None;
+        }
+        let last = st.last;
+        let mode = self.trim.pending.take(st.retired, last);
+        if mode == TRIM_PENDING_NONE {
+            return None;
+        }
+        let dropped_keeps = if mode >= TRIM_PENDING_REST {
+            std::mem::take(&mut st.spare)
+        } else {
+            Vec::new()
+        };
+        if st.retire.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.retire.shrink_to_fit();
+        }
+        if st.callbacks.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.callbacks.shrink_to_fit();
+        }
+        if st.frames.is_empty() && st.frames.capacity() > IDLE_QUEUE_SHRINK_CAP {
+            st.frames.shrink_to_fit();
+        }
+        Some((mode, last, dropped_keeps))
     }
 
     /// Reaps completed command buffers without running callbacks when at least one pending buffer
@@ -524,12 +592,13 @@ impl Shared {
     }
 
     fn finish_wait(&self, force_idle: bool) -> crate::types::PollStatus {
-        self.trim_spares(force_idle);
+        self.trim_spares_guarded(force_idle, force_idle);
         if force_idle {
             self.trim_submit_pool();
         }
-        let st = self.lock();
-        if st.queue_empty() {
+        let empty = self.lock().queue_empty();
+        if empty {
+            self.finish_pending_trim();
             crate::types::PollStatus::QueueEmpty
         } else {
             crate::types::PollStatus::WaitSucceeded
@@ -548,9 +617,14 @@ impl Shared {
             // Empty only as of the value retire ran callbacks up to: work finishing after it
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
-            self.trim_spares(false);
-            let st = self.lock();
-            let idle = done >= st.last && st.queue_empty();
+            self.trim_spares_guarded(false, false);
+            let idle = {
+                let st = self.lock();
+                done >= st.last && st.queue_empty()
+            };
+            if idle {
+                self.finish_pending_trim();
+            }
             return Ok(if idle {
                 crate::types::PollStatus::QueueEmpty
             } else {
@@ -571,7 +645,7 @@ impl Shared {
             if t.is_zero() {
                 let done = self.retire();
                 if done < target || !self.wait_callbacks_through(target, deadline) {
-                    self.trim_spares(false);
+                    self.trim_spares_guarded(false, false);
                     return Err(crate::types::PollError::Timeout);
                 }
                 return Ok(self.finish_wait(submission_index.is_none()));
@@ -587,12 +661,12 @@ impl Shared {
         // signals on the GPU before Metal finishes completing the command buffer, so retiring or
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         if !self.wait_cbs_through_until(target, deadline) {
-            self.trim_spares(false);
+            self.trim_spares_guarded(false, false);
             return Err(crate::types::PollError::Timeout);
         }
         self.retire_inner(true, true);
         if !self.wait_callbacks_through(target, deadline) {
-            self.trim_spares(false);
+            self.trim_spares_guarded(false, false);
             return Err(crate::types::PollError::Timeout);
         }
         Ok(self.finish_wait(submission_index.is_none()))
