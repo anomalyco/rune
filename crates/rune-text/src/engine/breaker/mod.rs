@@ -6,6 +6,7 @@
 
 pub mod align;
 pub mod glyph_masks;
+pub(crate) mod glyph_pool;
 pub(crate) mod splice;
 mod step;
 
@@ -323,6 +324,12 @@ impl Clone for BrokenParagraph {
 impl Default for BrokenParagraph {
     fn default() -> Self {
         Self::empty()
+    }
+}
+
+impl Drop for BrokenParagraph {
+    fn drop(&mut self) {
+        glyph_pool::park_opt(self.inline_glyphs.get_mut().take(), self.redacted.get());
     }
 }
 

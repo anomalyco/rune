@@ -563,6 +563,9 @@ impl TextSystem {
         if trim_measurer {
             crate::measure::rest();
         }
+        if clear_probe_and_pool {
+            crate::engine::breaker::glyph_pool::clear();
+        }
         reclaimed_atlas_pages
     }
 

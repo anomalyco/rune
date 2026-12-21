@@ -354,10 +354,10 @@ impl BrokenParagraph {
             .then(|| std::mem::replace(&mut self.shaped, ShapedParagraph::empty()))
     }
 
-    /// Drops cached inline glyph storage back to `None` and clears the oversized flag in `O(1)`.
+    /// Parks cached inline glyph storage (when not redacted) and resets the slot to `None` in `O(1)`.
     #[inline]
     pub(super) fn invalidate_inline_glyphs(&mut self) {
-        *self.inline_glyphs.get_mut() = None;
+        super::glyph_pool::park_opt(self.inline_glyphs.get_mut().take(), self.redacted.get());
         self.inline_glyphs_oversized.set(false);
     }
 
@@ -497,7 +497,7 @@ impl BrokenParagraph {
         self.inline_glyphs_oversized.set(false);
         let line_count = self.lines.len();
         if line_count == 0 {
-            *slot = None;
+            super::glyph_pool::park_opt(slot.take(), self.redacted.get());
             return;
         }
         // Fast O(slices) admission pass honoring `#7662`'s 32,768-glyph cap.
@@ -534,12 +534,12 @@ impl BrokenParagraph {
             }
         }
         if exceeds {
-            *slot = None;
+            super::glyph_pool::park_opt(slot.take(), self.redacted.get());
             self.inline_glyphs_oversized.set(true);
             return;
         }
 
-        let storage: &mut InlineGlyphStorage = slot.get_or_insert_with(Box::default);
+        let storage: &mut InlineGlyphStorage = slot.get_or_insert_with(|| super::glyph_pool::take_for(total_glyphs, self.redacted.get()));
         storage.clear();
         storage.line_glyph_ranges.reserve(line_count);
         storage.broken_runs.reserve(total_runs);
@@ -625,7 +625,7 @@ impl BrokenParagraph {
 
     #[inline]
     fn mark_inline_glyphs_oversized(&mut self) {
-        *self.inline_glyphs.get_mut() = None;
+        self.invalidate_inline_glyphs();
         self.inline_glyphs_oversized.set(true);
     }
 
@@ -713,7 +713,7 @@ impl BrokenParagraph {
 
         self.inline_glyphs_oversized.set(false);
         let mut dst_guard = self.inline_glyphs.borrow_mut();
-        let dst: &mut InlineGlyphStorage = dst_guard.get_or_insert_with(Box::default);
+        let dst: &mut InlineGlyphStorage = dst_guard.get_or_insert_with(|| super::glyph_pool::take_for(total_glyphs, self.redacted.get() || old.redacted.get()));
         dst.clear();
         dst.line_glyph_ranges.reserve(line_count);
         dst.broken_runs.reserve(total_runs);
