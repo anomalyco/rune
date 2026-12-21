@@ -6,6 +6,7 @@ use std::rc::Rc;
 use rune::{BoolHandler, Cursor, El, KeyHandler, LiveRegion, TxHandler, el, text};
 
 use super::geometry::rects_intersect;
+use super::groups::build_node_index;
 use super::look::NodeGraphLook;
 use super::navigation::KeyTarget;
 use super::state::NodeGraphState;
@@ -134,10 +135,10 @@ fn wire_edge_select_button(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_edge_overlays(
+pub(super) fn push_edge_overlays<'a>(
     out: &mut Vec<El>,
-    state: &NodeGraphState,
-    node_index: &HashMap<&GraphNodeId, usize>,
+    state: &'a NodeGraphState,
+    node_index: &HashMap<&'a GraphNodeId, usize>,
     eff_rects: &[[f32; 4]],
     visible_world: [f32; 4],
     scale: f32,
@@ -148,6 +149,11 @@ pub(super) fn push_edge_overlays(
     shared: &Rc<SharedCtx>,
     look: NodeGraphLook,
 ) {
+    // `node_index_map()` keeps the last index on duplicate IDs; rebuild a first-match table only
+    // when duplicates exist so accessible names match `state.node()` with zero cost otherwise.
+    let nodes = state.nodes();
+    let first_index = (node_index.len() != nodes.len()).then(|| build_node_index(nodes));
+    let name_index = first_index.as_ref().unwrap_or(node_index);
     for edge in state.edges() {
         let has_label = show_labels && edge.label.is_some();
         let make_edge_stop = focusable_edges && edge.selectable;
@@ -180,7 +186,7 @@ pub(super) fn push_edge_overlays(
                 let press_ctx = shared.clone();
                 let key_ctx = shared.clone();
                 let key_id = edge.id.clone();
-                let accessible_name = edge_accessible_name(state, node_index, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge);
                 let mut pill = base
                     .role("button")
                     .role_description("edge label")
@@ -218,7 +224,7 @@ pub(super) fn push_edge_overlays(
                 }
                 out.push(pill.focus_ring(look.focus_ring_width, 1.0, look.focus_ring));
             } else if make_edge_stop {
-                let accessible_name = edge_accessible_name(state, node_index, edge);
+                let accessible_name = edge_accessible_name(state, name_index, edge);
                 out.push(wire_edge_select_button(
                     base,
                     edge.id.clone(),
@@ -244,7 +250,7 @@ pub(super) fn push_edge_overlays(
                 .size(EDGE_STOP_SIZE, EDGE_STOP_SIZE)
                 .radius(EDGE_STOP_SIZE * 0.5)
                 .paint_order(4);
-            let accessible_name = edge_accessible_name(state, node_index, edge);
+            let accessible_name = edge_accessible_name(state, name_index, edge);
             out.push(wire_edge_select_button(
                 base,
                 edge.id.clone(),

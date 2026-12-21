@@ -707,3 +707,54 @@ fn thick_edge_outside_viewport_centerline_is_not_culled_when_stroke_or_glow_inte
     g.prepare_build(glow_look, GridStyle::None, 0.0);
     assert!(!g.edges_shape().get().is_empty());
 }
+
+#[test]
+fn edge_accessible_name_uses_first_match_for_duplicate_node_ids() {
+    struct App {
+        graph: NodeGraphState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("dup-edge")
+                .focusable_edges(true)
+                .build(&s.graph, [800.0, 600.0]),
+        )
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(step_node("a", "First A", [-240.0, 0.0]));
+    graph.add_node(step_node("a_dup", "Second A", [-240.0, 120.0]));
+    graph.add_node(step_node("b", "First B", [80.0, 0.0]));
+    graph.add_node(step_node("b_dup", "Second B", [80.0, 120.0]));
+    graph.node_mut(&"a_dup".into()).expect("a_dup").id = GraphNodeId::from("a");
+    graph.node_mut(&"b_dup".into()).expect("b_dup").id = GraphNodeId::from("b");
+    graph.add_edge(GraphEdge::new(
+        "e_dup",
+        PortEndpoint::new("a", "out"),
+        PortEndpoint::new("b", "in"),
+    ));
+
+    let mut rt = Runtime::new(App { graph }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let key = edge_el_key("dup-edge", &"e_dup".into());
+    let tree = rt.accessibility_json();
+    let edge_a11y = find_a11y(&tree, &key).expect("focusable edge stop");
+    assert_eq!(edge_a11y["name"], "From First A to First B");
+}
+
+#[test]
+fn reparent_unparent_preserves_child_to_root_f32_addition_order() {
+    let mut g = NodeGraphState::new();
+    g.add_node(GraphNode::new("root", "Root", [16_777_216.0, 0.0]));
+    g.add_node(GraphNode::new("parent", "Parent", [1.0, 0.0]).parent("root"));
+    g.add_node(GraphNode::new("child", "Child", [-16_777_216.0, 0.0]).parent("parent"));
+
+    let changed = g.reparent_nodes(&["child".into()], None);
+    assert_eq!(changed, vec![GraphNodeId::from("child")]);
+    let child = g.node(&"child".into()).expect("child");
+    assert_eq!(child.parent, None);
+    // Child-to-root: (-16_777_216.0 + 1.0) + 16_777_216.0 = 1.0; top-down rounds to 0.0.
+    assert_eq!(child.position, [1.0, 0.0]);
+}

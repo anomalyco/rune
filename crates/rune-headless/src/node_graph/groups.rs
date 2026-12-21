@@ -21,7 +21,7 @@ struct Hierarchy {
 }
 
 /// Builds a first-match `GraphNodeId -> index` table backed by std SipHash.
-fn build_node_index(nodes: &[GraphNode]) -> HashMap<&GraphNodeId, usize> {
+pub(super) fn build_node_index(nodes: &[GraphNode]) -> HashMap<&GraphNodeId, usize> {
     let mut index = HashMap::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
         index.entry(&node.id).or_insert(i);
@@ -382,28 +382,26 @@ pub(crate) fn apply_reparent_in_place(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let h = build_hierarchy(nodes, &index);
-    let mut world_before = vec![[0.0; 2]; n];
-    for &i in h.acyclic_bottom_up.iter().rev() {
-        let base = h.parent_idx[i].map_or([0.0, 0.0], |p| world_before[p]);
-        world_before[i] = [base[0] + nodes[i].position[0], base[1] + nodes[i].position[1]];
-    }
-    for i in 0..n {
-        if h.in_cycle[i] {
-            world_before[i] = resolve_world_position_indexed(nodes, &h.parent_idx, i);
-        }
-    }
-    let target_world = target_idx.map_or([0.0, 0.0], |i| world_before[i]);
-    let mut parent_idx = h.parent_idx;
+    let mut parent_idx: Vec<Option<usize>> = nodes
+        .iter()
+        .map(|node| node.parent.as_ref().and_then(|pid| index.get(pid).copied()))
+        .collect();
+    // Resolve pre-mutation positions child-to-root for target + candidates only so f32 rounding
+    // stays bit-exact with `resolve_world_position` without touching unrelated nodes.
+    let target_world = target_idx
+        .map_or([0.0, 0.0], |i| resolve_world_position_indexed(nodes, &parent_idx, i));
+    let candidate_worlds: Vec<[f32; 2]> = candidates
+        .iter()
+        .map(|&(_, idx)| resolve_world_position_indexed(nodes, &parent_idx, idx))
+        .collect();
 
     let mut changed = Vec::with_capacity(candidates.len());
-    for (id, idx) in candidates {
+    for ((id, idx), w) in candidates.into_iter().zip(candidate_worlds) {
         if let Some(t_idx) = target_idx
             && (t_idx == idx || has_ancestor_idx(&parent_idx, t_idx, idx))
         {
             continue;
         }
-        let w = world_before[idx];
         nodes[idx].parent = parent.clone();
         nodes[idx].position = [w[0] - target_world[0] + 0.0, w[1] - target_world[1] + 0.0];
         parent_idx[idx] = target_idx;
