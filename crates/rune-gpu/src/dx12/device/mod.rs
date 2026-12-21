@@ -250,6 +250,14 @@ impl Dx12Device {
         Dx12ShaderModule::from_dxbc(label, bytecode)
     }
 
+    pub(crate) fn create_shader_dxbc_static(
+        &self,
+        label: types::Label<'_>,
+        bytecode: &'static [u8],
+    ) -> Result<Dx12ShaderModule, ShaderError> {
+        Dx12ShaderModule::from_dxbc_static(label, bytecode)
+    }
+
     pub fn create_shader_dxil(
         &self,
         label: types::Label<'_>,

@@ -543,7 +543,10 @@ impl Device {
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
             ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(Arc::new(super::shader::Dx12ShaderModule::from_wgsl_cow(desc.label, src))),
+                raw: Some(Arc::new(super::shader::Dx12ShaderModule::from_wgsl_cow(
+                    desc.label,
+                    std::borrow::Cow::Owned(src.into_owned()),
+                ))),
             },
             _ => {
                 self.0
@@ -556,7 +559,20 @@ impl Device {
 
     #[must_use]
     pub fn create_shader_dxbc(&self, label: Label<'_>, bytecode: &[u8]) -> ShaderModule {
-        match self.0.create_shader_dxbc(label, bytecode) {
+        self.finish_shader_module(self.0.create_shader_dxbc(label, bytecode))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_shader_dxbc_static(&self, label: Label<'_>, bytecode: &'static [u8]) -> ShaderModule {
+        self.finish_shader_module(self.0.create_shader_dxbc_static(label, bytecode))
+    }
+
+    fn finish_shader_module(
+        &self,
+        created: Result<super::shader::Dx12ShaderModule, super::shader::ShaderError>,
+    ) -> ShaderModule {
+        match created {
             Ok(m) => ShaderModule { raw: Some(Arc::new(m)) },
             Err(err) => {
                 self.0.error_hub.report_validation(err.to_string());
@@ -744,6 +760,20 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+
+// Windows `test-gpu-noop` parity for `Device::create_shader_dxbc_static` without touching `noop_interop.rs`.
+#[cfg(any(test, feature = "test-gpu-noop"))]
+impl crate::noop::NoopDevice {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_shader_dxbc_static(
+        &self,
+        label: Label<'_>,
+        bytecode: &'static [u8],
+    ) -> crate::noop::resources::NoopShaderModule {
+        self.create_shader_dxbc(label, bytecode)
+    }
+}
 
 #[cfg(test)]
 mod resources_tests;

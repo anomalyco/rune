@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use std::borrow::Cow;
 use std::ffi::{CString, c_void};
 use std::fmt;
 use std::ptr;
@@ -150,11 +151,11 @@ fn compile_dx12_via_hooks(
 #[derive(Clone, Debug)]
 pub enum Dx12ShaderBinary {
     /// Precompiled FXC DXBC bytecode (SM 5.0 / 5.1) — zero compiler DLL needed.
-    Dxbc(Vec<u8>),
+    Dxbc(Cow<'static, [u8]>),
     /// Precompiled DXC DXIL bytecode (SM 6.x) — zero compiler DLL needed.
-    Dxil(Vec<u8>),
+    Dxil(Cow<'static, [u8]>),
     /// Uncompiled WGSL source resolved on demand via [`Dx12WgslCompilerHooks`].
-    Wgsl(String),
+    Wgsl(Cow<'static, str>),
 }
 
 /// Concrete DX12 shader module holding validated bytecode or WGSL source until pipeline creation.
@@ -163,8 +164,13 @@ pub enum Dx12ShaderBinary {
 /// after `create_render_pipeline` / `create_compute_pipeline` returns.
 #[derive(Clone, Debug)]
 pub struct Dx12ShaderModule {
-    pub label: Option<String>,
+    pub label: Option<Cow<'static, str>>,
     pub binary: Dx12ShaderBinary,
+}
+
+#[inline]
+fn owned_label(label: Option<&str>) -> Option<Cow<'static, str>> {
+    label.map(|s| Cow::Owned(s.to_owned()))
 }
 
 impl Dx12ShaderModule {
@@ -172,8 +178,21 @@ impl Dx12ShaderModule {
     pub fn from_dxbc(label: Option<&str>, bytes: &[u8]) -> Result<Self, ShaderError> {
         validate_dxbc_container(bytes)?;
         Ok(Self {
-            label: label.map(str::to_owned),
-            binary: Dx12ShaderBinary::Dxbc(bytes.to_vec()),
+            label: owned_label(label),
+            binary: Dx12ShaderBinary::Dxbc(Cow::Owned(bytes.to_vec())),
+        })
+    }
+
+    /// Creates a shader module borrowing static precompiled DXBC bytes without copying or
+    /// loading any shader compiler DLL.
+    pub(crate) fn from_dxbc_static(
+        label: Option<&str>,
+        bytes: &'static [u8],
+    ) -> Result<Self, ShaderError> {
+        validate_dxbc_container(bytes)?;
+        Ok(Self {
+            label: owned_label(label),
+            binary: Dx12ShaderBinary::Dxbc(Cow::Borrowed(bytes)),
         })
     }
 
@@ -181,8 +200,8 @@ impl Dx12ShaderModule {
     pub fn from_dxil(label: Option<&str>, bytes: &[u8]) -> Result<Self, ShaderError> {
         validate_dxbc_container(bytes)?;
         Ok(Self {
-            label: label.map(str::to_owned),
-            binary: Dx12ShaderBinary::Dxil(bytes.to_vec()),
+            label: owned_label(label),
+            binary: Dx12ShaderBinary::Dxil(Cow::Owned(bytes.to_vec())),
         })
     }
 
@@ -195,22 +214,22 @@ impl Dx12ShaderModule {
     ) -> Result<Self, ShaderError> {
         let bytecode = compile_hlsl_fxc(hlsl, entry_point, target_profile)?;
         Ok(Self {
-            label: label.map(str::to_owned),
-            binary: Dx12ShaderBinary::Dxbc(bytecode),
+            label: owned_label(label),
+            binary: Dx12ShaderBinary::Dxbc(Cow::Owned(bytecode)),
         })
     }
 
     /// Creates a shader module from WGSL source (compiled via [`Dx12WgslCompilerHooks`] during
     /// pipeline creation).
     pub fn from_wgsl(label: Option<&str>, wgsl: &str) -> Self {
-        Self::from_wgsl_cow(label, std::borrow::Cow::Borrowed(wgsl))
+        Self::from_wgsl_cow(label, Cow::Owned(wgsl.to_owned()))
     }
 
-    /// Creates a shader module from borrowed or owned WGSL source without cloning `Cow::Owned`.
-    pub(crate) fn from_wgsl_cow(label: Option<&str>, wgsl: std::borrow::Cow<'_, str>) -> Self {
+    /// Creates a shader module from borrowed or owned `'static` WGSL source without cloning.
+    pub(crate) fn from_wgsl_cow(label: Option<&str>, wgsl: Cow<'static, str>) -> Self {
         Self {
-            label: label.map(str::to_owned),
-            binary: Dx12ShaderBinary::Wgsl(wgsl.into_owned()),
+            label: owned_label(label),
+            binary: Dx12ShaderBinary::Wgsl(wgsl),
         }
     }
 
@@ -224,7 +243,7 @@ impl Dx12ShaderModule {
         constants: &[(&str, f64)],
     ) -> Option<&'a [u8]> {
         match &self.binary {
-            Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => Some(bytes.as_slice()),
+            Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => Some(bytes.as_ref()),
             Dx12ShaderBinary::Wgsl(src) => {
                 crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
                     .filter(|precompiled| {
@@ -262,7 +281,7 @@ impl Dx12ShaderModule {
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
-                Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
+                Ok(Cow::Borrowed(bytes.as_ref()))
             }
             Dx12ShaderBinary::Wgsl(src) => {
                 if let Some(bytes) = precompiled {
@@ -679,6 +698,63 @@ mod tests {
         assert!(matches!(
             module.binary,
             Dx12ShaderBinary::Wgsl(ref src) if src.as_ptr() == ptr && src.len() == len
+        ));
+    }
+
+    #[test]
+    fn from_wgsl_cow_borrows_static_source_without_cloning() {
+        static SRC: &str = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }";
+        let module = Dx12ShaderModule::from_wgsl_cow(Some("static"), Cow::Borrowed(SRC));
+        assert_eq!(module.label.as_deref(), Some("static"));
+        assert!(matches!(
+            &module.binary,
+            Dx12ShaderBinary::Wgsl(Cow::Borrowed(src))
+                if src.as_ptr() == SRC.as_ptr() && src.len() == SRC.len()
+        ));
+    }
+
+    #[test]
+    fn from_dxbc_static_borrows_without_cloning_and_validates_header() {
+        static VALID: [u8; DXBC_MIN_LEN] = {
+            let mut buf = [0u8; DXBC_MIN_LEN];
+            buf[0] = b'D';
+            buf[1] = b'X';
+            buf[2] = b'B';
+            buf[3] = b'C';
+            buf
+        };
+        static SHORT: [u8; 4] = *b"DXBC";
+        static BAD_MAGIC: [u8; DXBC_MIN_LEN] = [0u8; DXBC_MIN_LEN];
+
+        let module = Dx12ShaderModule::from_dxbc_static(Some("uber"), &VALID).expect("valid dxbc");
+        assert_eq!(module.label.as_deref(), Some("uber"));
+        assert!(matches!(
+            &module.binary,
+            Dx12ShaderBinary::Dxbc(Cow::Borrowed(bytes))
+                if bytes.as_ptr() == VALID.as_ptr() && bytes.len() == VALID.len()
+        ));
+        let cloned = module.clone();
+        assert!(matches!(
+            &cloned.binary,
+            Dx12ShaderBinary::Dxbc(Cow::Borrowed(bytes))
+                if bytes.as_ptr() == VALID.as_ptr() && bytes.len() == VALID.len()
+        ));
+        let bindings = RootSignatureBindings::default();
+        assert!(matches!(
+            module.resolve_bytecode("vs", ShaderStageKind::Vertex, &bindings, &[]),
+            Ok(Cow::Borrowed(bytes))
+                if bytes.as_ptr() == VALID.as_ptr() && bytes.len() == VALID.len()
+        ));
+        let owned = Dx12ShaderModule::from_dxbc(None, &VALID).expect("owned dxbc");
+        assert_eq!(owned.label.as_deref(), None);
+        assert!(matches!(&owned.binary, Dx12ShaderBinary::Dxbc(Cow::Owned(b)) if b.as_slice() == VALID));
+        assert!(matches!(
+            Dx12ShaderModule::from_dxbc_static(None, &SHORT),
+            Err(ShaderError::InvalidBytecode(_))
+        ));
+        assert!(matches!(
+            Dx12ShaderModule::from_dxbc_static(None, &BAD_MAGIC),
+            Err(ShaderError::InvalidBytecode(_))
         ));
     }
 }
