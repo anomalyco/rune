@@ -41,6 +41,7 @@ const SECONDARY_SELECTS_WORD: bool = cfg!(target_os = "macos");
 #[doc(hidden)] pub mod runs;
 #[doc(hidden)] pub mod units;
 #[doc(hidden)] pub use bands::{group_bands, pick_band_text};
+use bands::group_box_lt;
 #[doc(hidden)] pub use copy_join::CopyJoin;
 #[doc(hidden)] pub use text_selection::LazyVirtualSelection;
 #[doc(hidden)] pub use text_selection::{Heard, Snapshot};
@@ -172,11 +173,6 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
         .eq(kb.split('/').filter(|s| !element_path::is_unkeyed_segment(s)))
 }
 
-/// Orders `selection_group` boxes by top edge (`f32::total_cmp`), then node index.
-fn group_box_lt(a: &(usize, [f32; 4]), b: &(usize, [f32; 4])) -> bool {
-    (rune_core::sort::f32_sort_key(a.1[1]), a.0) < (rune_core::sort::f32_sort_key(b.1[1]), b.0)
-}
-
 impl RuntimeCore {
     #[doc(hidden)] pub fn is_selectable(&self, i: usize) -> bool {
         let n = self.tree.node(i);
@@ -206,7 +202,9 @@ impl RuntimeCore {
 
     /// Group `g`'s selectable texts, in tree order.
     #[doc(hidden)] pub fn group_texts(&self, g: usize) -> Vec<usize> {
-        self.tree.walk_preorder(g).skip(1).filter(|&j| self.member(j, g)).collect()
+        let mut out = Vec::new();
+        self.visit_group_texts(g, |j| out.push(j));
+        out
     }
 
     /// The range of `unit` at byte `at` of node `i`'s text, a word without uncopied ends.
@@ -538,52 +536,6 @@ impl RuntimeCore {
         let px = s / z;
         let at = flow.hit((x - ox) * px, (y - oy) * px).index;
         Some(n.elided.map_or(at, |e| e.content(at)).min(spec.content.len()))
-    }
-
-    /// The text of group `g` a drag from `anchor` reaches at (x, y), and the byte there. Texts
-    /// whose boxes overlap vertically past rounding (a table row's cells) form a band; in a band
-    /// the point prefers a box containing it, then nearest across, then nearest vertically, then
-    /// `anchor` on exact overlap ties. Between bands a drag down stops at the end of the band
-    /// above, and a drag up at the start of the band below, so it reaches no further than the
-    /// pointer has.
-    #[doc(hidden)] pub fn group_point(&mut self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
-        use virtual_selection::EndRef;
-        let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
-        rune_core::sort::small_sort_unstable_by(&mut boxes, group_box_lt);
-        let bands = group_bands(&boxes);
-        let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
-        if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {
-            self.ensure_text_layout(j);
-            return Some((j, self.text_index_at(j, x, y)?));
-        }
-        let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
-        let above = bands.iter().rev().find(|b| b.1 <= y);
-        let below = bands.iter().find(|b| b.0 > y);
-        match (above, below) {
-            (a, Some(b)) if a.is_none() || self.tree_order(EndRef::Mounted(texts(b).min()?)) <= self.tree_order(anchor) => {
-                Some((texts(b).min()?, 0))
-            }
-            (Some(a), _) => texts(a).max().map(|j| (j, self.content_of(j).len())),
-            _ => None,
-        }
-    }
-
-    /// The part of text `j` (x0, y0, x1, y1) that shows inside the clips around it, None when
-    /// none does. Text clipped out of sight can lie under the words that show (a folded part
-    /// above them, or the hidden lines of a long folded prompt), and a drag that reached it
-    /// selected everything between it and the press.
-    #[doc(hidden)] pub fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
-        if self.is_text_hidden(j) { return None; }
-        let r = self.drawn_box(j);
-        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
-            return Some(r);
-        }
-        if self.paint.drawn.get(j).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
-            return None;
-        }
-        let c = self.presented_clip_for(j, self.screen_clip_of_parent(Some(j)).map(|v| v / self.env.scale), true);
-        let v = [r[0].max(c[0]), r[1].max(c[1]), r[2].min(c[2]), r[3].min(c[3])];
-        (v[0] < v[2] && v[1] < v[3]).then_some(v)
     }
 
     /// Snapshot of an in-progress text selection drag's endpoints, used to detect whether a

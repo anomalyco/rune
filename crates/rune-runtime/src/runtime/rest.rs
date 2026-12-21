@@ -283,6 +283,8 @@ impl RuntimeCore {
         hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
+        #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+        self.edit.selectable.rest();
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
         self.commit.rest();
@@ -338,6 +340,8 @@ impl RuntimeCore {
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();
+        #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+        self.edit.selectable.rest();
         self.frame.rest();
         shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
