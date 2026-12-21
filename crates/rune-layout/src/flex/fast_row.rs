@@ -339,19 +339,6 @@ pub(super) fn try_enter_fast_row(
     let idx = node.0 as usize;
     let st = &solver.store.styles[idx];
     let bx = resolve_fast_box(st, metrics, solver.store.meta[idx], inputs, false)?;
-    // Early-reject 2-child overflowing shrink rows (e.g. list marker + `w_full().shrink()`) before
-    // resolving either child or touching `SolverScratch::fast_children`.
-    if bx.count == 2 && bx.gap >= 0.0 && let Some(iw) = bx.main_pct {
-        let s1 = &solver.store.styles[solver.store.curr_children[bx.c_start + 1] as usize];
-        let s0 = &solver.store.styles[solver.store.curr_children[bx.c_start] as usize];
-        if s1.box_generation_mode() != BoxGenerationMode::None && !s1.position().is_out_of_flow()
-            && s1.flex_grow() == 0.0 && s1.flex_shrink() > 0.0 && s1.flex_basis().is_auto()
-            && s0.box_generation_mode() != BoxGenerationMode::None && !s0.position().is_out_of_flow()
-            && s0.flex_basis().is_auto()
-            && let (Some(w0), Some(w1)) = (s0.size().width.maybe_resolve(iw), s1.size().width.maybe_resolve(iw))
-            && w0.is_finite() && w1.is_finite() && w0.max(0.0) + w1.max(0.0) + bx.gap > iw
-        { return None; }
-    }
     let known = inputs.known_dimensions;
     let row_avail_h = inputs.available_space.height.maybe_sub(bx.inset_sum.height).maybe_max(0.0);
     let fast_base = solver.store.scratch.fast_children.len();
@@ -374,6 +361,48 @@ pub(super) fn try_enter_fast_row(
         solver.store.scratch.fast_children.truncate(fast_base);
     }
     res
+}
+
+/// Closed-form single-shrink for an overflowing 2-active-child `Row`, matching `flexible.rs`.
+fn try_shrink_two_child_row(
+    store: &mut LayoutStore, bx: &FastContainerBox, pair_idx: [usize; 2], shrink_active: usize,
+    total_gap: f32, iw: f32, auto_cross_eligible: bool, fast_base: usize,
+) -> Option<f32> {
+    if !iw.is_finite() || iw < 0.0 || iw > EXTREME_LAYOUT_COORD { return None; }
+    if !auto_cross_eligible {
+        let resolve = |ci: usize| resolve_fast_child(
+            &store.styles[ci], store.meta[ci], bx.inner_w, bx.main_pct, bx.inner_h, bx.inner_h,
+            bx.align_items, false, false, false, false, true, false,
+        );
+        let (fc0, fc1) = (resolve(pair_idx[0])?, resolve(pair_idx[1])?);
+        store.scratch.fast_children.truncate(fast_base);
+        store.scratch.fast_children.extend_from_slice(&[fc0, fc1]);
+    }
+    debug_assert_eq!(store.scratch.fast_children.len(), fast_base + 2);
+    let (s_pos, o_pos) = (shrink_active, 1 - shrink_active);
+    let (fc_s, fc_o) = (store.scratch.fast_children[fast_base + s_pos], store.scratch.fast_children[fast_base + o_pos]);
+    let cs_s = &store.styles[pair_idx[s_pos]];
+    let (fs_s, min_raw) = (cs_s.flex_shrink(), cs_s.min_size().width.into_raw());
+    let min_w_s = min_raw.value();
+    let rects_ok = |f: &FastChild| is_finite_non_neg_rect(f.padding) && is_finite_non_neg_rect(f.border) && is_finite_non_neg_rect(f.margin);
+    if !fs_s.is_finite() || fs_s < 1.0 || cs_s.flex_grow() != 0.0 || !cs_s.flex_basis().is_auto()
+        || !min_raw.is_length() || !min_w_s.is_finite() || min_w_s < 0.0
+        || !fc_s.flex_shrink_pos || fc_o.flex_shrink_pos || !rects_ok(&fc_s) || !rects_ok(&fc_o)
+    { return None; }
+    let (main_val_s, cmax_s) = (cs_s.size().width.maybe_resolve(Some(iw))?, cs_s.max_size().width.maybe_resolve(Some(iw)));
+    if !main_val_s.is_finite() || !opt_is_finite(cmax_s) { return None; }
+    let fb_s = main_val_s.max(fc_s.cpb_main);
+    let ifb_s = fb_s - fc_s.cpb_main;
+    if !fb_s.is_finite() || fb_s > EXTREME_LAYOUT_COORD || fb_s < fc_s.main || !ifb_s.is_finite() || ifb_s < 0.0 || !(ifb_s * fs_s).is_finite() { return None; }
+    let (mh_s, outer_o) = (fc_s.margin.horizontal_axis_sum(), fc_o.main + fc_o.margin.horizontal_axis_sum());
+    let free = iw - (total_gap + ((fb_s + mh_s) + outer_o));
+    let target = if free.is_normal() && ifb_s > 0.0 { fb_s + free } else { fc_s.main };
+    if !free.is_finite() || !target.is_finite() { return None; }
+    let shrunk_s = target.maybe_clamp(Some(min_w_s), cmax_s).max(0.0);
+    let (outer_s, used_after) = (shrunk_s + mh_s, total_gap + ((shrunk_s + mh_s) + outer_o));
+    if !shrunk_s.is_finite() || shrunk_s > fc_s.main || shrunk_s < fc_s.cpb_main || shrunk_s > EXTREME_LAYOUT_COORD || !outer_s.is_finite() || !used_after.is_finite() || used_after > EXTREME_LAYOUT_COORD { return None; }
+    store.scratch.fast_children[fast_base + s_pos].main = shrunk_s;
+    Some(used_after)
 }
 
 #[cold]
@@ -437,15 +466,13 @@ fn try_enter_fast_row_inner(
     let mut extreme = bx.inset.left > EXTREME_LAYOUT_COORD
         || bx.inset.top > EXTREME_LAYOUT_COORD
         || bx.gap.abs() > EXTREME_LAYOUT_COORD;
-    let mut active_count = 0usize;
-    let mut baseline_cnt = 0usize;
+    let (mut active_count, mut baseline_cnt, mut shrink_count, mut shrink_active) = (0usize, 0usize, 0usize, 0usize);
+    let mut pair_idx = [0usize; 2];
     for k in 0..bx.count {
-        let (fc, auto_leaf_minmax_auto) = {
+        let (cs_idx, fc, auto_leaf_minmax_auto) = {
             let cs_idx = solver.store.curr_children[bx.c_start + k] as usize;
             let cs = &solver.store.styles[cs_idx];
-            if cs.box_generation_mode() == BoxGenerationMode::None {
-                continue;
-            }
+            if cs.box_generation_mode() == BoxGenerationMode::None { continue; }
             let fc = resolve_fast_child(
                 cs, solver.store.meta[cs_idx], bx.inner_w, bx.main_pct, bx.inner_h, bx.inner_h,
                 bx.align_items, false, false, false, allow_grow && !has_shrink,
@@ -453,7 +480,7 @@ fn try_enter_fast_row_inner(
             )?;
             let mm_auto = !fc.unmeasured_auto_cross
                 || (cs.min_size().height.is_auto() && cs.max_size().height.is_auto());
-            (fc, mm_auto)
+            (cs_idx, fc, mm_auto)
         };
         if bx.inner_w.is_none() && fc.main_clamped {
             return None;
@@ -485,25 +512,29 @@ fn try_enter_fast_row_inner(
         has_auto_cross_leaf |= fc.unmeasured_auto_cross;
         if bx.inner_h.is_none() && !fc.is_auto_cross { max_h = max_h.max(fc.cross + mv); }
         extreme |= fast_child_is_extreme(&fc, mh, mv, total_w);
+        if active_count < 2 { pair_idx[active_count] = cs_idx; }
+        if fc.flex_shrink_pos { shrink_active = active_count; shrink_count += 1; }
         active_count += 1;
+        let single_shrink_ok = active_count <= 2 && shrink_count == 1
+            && !bx.is_scroll && baseline_cnt == 0 && bx.main_pct.is_some();
         if has_shrink
             && (total_grow > 0.0
-                || (bx.gap >= 0.0
+                || (bx.gap >= 0.0 && !single_shrink_ok
                     && bx.inner_w.is_some_and(|iw| total_w + sum_axis_gaps(bx.gap, active_count) > iw)))
-        {
-            return None;
-        }
-        if auto_cross_eligible {
-            solver.store.scratch.fast_children.push(fc);
-        }
+        { return None; }
+        if auto_cross_eligible { solver.store.scratch.fast_children.push(fc); }
     }
     let total_gap = sum_axis_gaps(bx.gap, active_count);
     total_w += total_gap;
-    if !total_w.is_finite()
-        || !max_h.is_finite()
-        || (has_shrink && (total_grow > 0.0 || bx.inner_w.is_none_or(|iw| total_w > iw)))
-    {
-        return None;
+    if !total_w.is_finite() || !max_h.is_finite() || (has_shrink && total_grow > 0.0) { return None; }
+    let mut did_shrink = false;
+    if has_shrink && bx.inner_w.is_none_or(|iw| total_w > iw) {
+        let iw = bx.main_pct.filter(|_| active_count == 2 && shrink_count == 1 && !bx.is_scroll
+            && baseline_cnt == 0 && bx.gap >= 0.0 && !extreme && fast_base < NO_FAST_SLICE as usize)?;
+        total_w = try_shrink_two_child_row(
+            solver.store, bx, pair_idx, shrink_active, total_gap, iw, auto_cross_eligible, fast_base,
+        )?;
+        did_shrink = true;
     }
     if has_auto_cross {
         if !auto_cross_eligible
@@ -535,20 +566,18 @@ fn try_enter_fast_row_inner(
         };
         return match step_fast_row(solver, &mut state, None) {
             done @ StepOutcome::Done(_) => Some((None, done)),
-            push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+            push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
         };
     }
-    solver.store.scratch.fast_children.truncate(fast_base);
+    if !did_shrink { solver.store.scratch.fast_children.truncate(fast_base); }
     if (total_grow > 0.0 || has_shrink)
         && (has_auto_cross_leaf
             || !total_grow.is_finite()
-            || bx.inner_w.is_none_or(|iw| total_w > iw)
+            || (!did_shrink && bx.inner_w.is_none_or(|iw| total_w > iw))
             || (known.height.is_none()
                 && inputs.sizing_mode != SizingMode::InherentSize
                 && (bx.raw_min.height.is_some() || bx.raw_max.height.is_some())))
-    {
-        return None;
-    }
+    { return None; }
 
     let outer_w = match known.width {
         Some(w) => if total_grow > 0.0 || has_shrink { bx.inner_w.unwrap_or(w) + bx.inset_sum.width } else { w },
@@ -558,21 +587,14 @@ fn try_enter_fast_row_inner(
         Some(h) => h,
         None => (max_h + bx.inset_sum.height).maybe_clamp(bx.min_sz.height, bx.max_sz.height).max(bx.pb_sum.height),
     };
-    if !outer_w.is_finite() || !outer_h.is_finite() || outer_h < bx.inset_sum.height {
-        return None;
-    }
+    if !outer_w.is_finite() || !outer_h.is_finite() || outer_h < bx.inset_sum.height { return None; }
     if inputs.run_mode == RunMode::ComputeSize {
-        return Some((
-            None,
-            StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h })),
-        ));
+        if did_shrink { cleanup_fast_slice(solver, fast_base as u32); }
+        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
     }
-
     let eff_inner_w = bx.inner_w.unwrap_or_else(|| (outer_w - bx.inset_sum.width).max(0.0));
     let eff_inner_h = (outer_h - bx.inset_sum.height).max(0.0);
-    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() {
-        return None;
-    }
+    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() { return None; }
     let (grow_free, free_main, extreme) = if total_grow > 0.0 {
         finalize_fast_grow(
             solver.store, None, bx.c_start, bx.count, bx.inner_w, bx.main_pct, bx.inner_h,
@@ -587,7 +609,7 @@ fn try_enter_fast_row_inner(
     let jmode = apply_alignment_fallback(free_main, active_count, bx.justify);
     let mut state = FastRowResumeState {
         child_start: bx.child_start, count: bx.count as u32, dom_cursor: 0, active_cursor: 0,
-        active_count: active_count as u32, fast_base: NO_FAST_SLICE, pending: None,
+        active_count: active_count as u32, fast_base: if did_shrink { fast_base as u32 } else { NO_FAST_SLICE }, pending: None,
         is_scroll: bx.is_scroll, measuring_cross: false, compute_only: false,
         row_avail_h: AvailableSpace::MaxContent, max_h: 0.0, inset_sum_h: bx.inset_sum.height,
         outer_w, outer_h, eff_inner_w, eff_inner_h, inner_w: bx.inner_w, main_pct: bx.main_pct,
@@ -602,13 +624,11 @@ fn try_enter_fast_row_inner(
         || eff_inner_h > EXTREME_LAYOUT_COORD
         || total_w.abs() > EXTREME_LAYOUT_COORD
         || free_main.abs() > EXTREME_LAYOUT_COORD)
-        && !verify_fast_row_extreme(solver.store, &state)
-    {
-        return None;
-    }
+        && (did_shrink || !verify_fast_row_extreme(solver.store, &state))
+    { return None; }
     match step_fast_row(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
-        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
     }
 }
 
@@ -655,7 +675,7 @@ fn step_fast_row_measure_cross(
             };
             let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
                 s.pending = Some(PendingFastChild { fc, off_m: 0.0, cx: 0.0, cy: 0.0 });
-                return Some(StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false });
+                return Some(StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false });
             };
             let hyp_h = lo.size.height.max(fc.cpb_cross);
             solver.store.scratch.fast_children[(s.fast_base + s.active_cursor) as usize].cross = hyp_h;
@@ -745,7 +765,7 @@ pub(crate) fn step_fast_row(
                 (fc, off_m, cx, cy, out)
             } else {
                 s.pending = Some(PendingFastChild { fc, off_m, cx, cy });
-                return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
+                return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
             }
         };
         let size = record_fast_child(

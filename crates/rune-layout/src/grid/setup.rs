@@ -313,6 +313,6 @@ fn enter_general_grid(
     };
     match step_grid(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => (None, done),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
     }
 }

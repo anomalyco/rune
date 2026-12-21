@@ -265,7 +265,7 @@ pub(super) fn try_enter_uniform_grid(
             };
             return Some(match step_uniform_grid(solver, &mut state, None) {
                 done @ StepOutcome::Done(_) => (None, done),
-                push @ StepOutcome::PushChild { .. } => (Some(state), push),
+                push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
             });
         }
     }
@@ -306,7 +306,7 @@ pub(super) fn try_enter_uniform_grid(
     };
     Some(match step_uniform_grid(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => (None, done),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
     })
 }
 

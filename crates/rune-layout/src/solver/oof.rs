@@ -305,7 +305,7 @@ pub(crate) fn begin_oof_pass(
             *out = done;
             None
         }
-        push @ StepOutcome::PushChild { .. } => Some((state, push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((state, push)),
     }
 }
 

@@ -322,7 +322,9 @@ pub(crate) fn resolve_flex_child_sizing(
         max_size.height = round_lpa(max_size.height);
         flex_basis = round_dim(flex_basis);
     }
-    if let Some(ov) = flex_child_aspect_override(parent_style, parent_ctx, child_style, round_height) {
+    if aspect_ratio.is_some()
+        && let Some(ov) = flex_child_aspect_override(parent_style, parent_ctx, child_style, round_height)
+    {
         FlexChildSizing {
             size: ov.size,
             min_size: ov.min_size,

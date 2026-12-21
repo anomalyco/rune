@@ -209,7 +209,7 @@ fn try_enter_fast_col_single(
                     false, true, inputs, outer_w, fixed_outer_h, eff_inner_w, 0.0, bx.inner_h,
                     0.0, 0.0, 0.0, AlignContentKeyword::Start,
                 );
-                return SingleCol::Done(Some((Some(st), StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false })));
+                return SingleCol::Done(Some((Some(st), StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false })));
             };
             let total_h = auto_main_term(out.size.height.max(fc.cpb_main), mv, avail_main_definite);
             let outer_h = auto_outer_h(total_h, bx.inset_sum.height, bx.raw_min.height, bx.raw_max.height, bx.scrollbar_gutter.y);
@@ -232,7 +232,7 @@ fn try_enter_fast_col_single(
                 true, inputs, outer_w, fixed_outer_h, eff_inner_w, 0.0, bx.inner_h, 0.0, 0.0, 0.0,
                 AlignContentKeyword::Start,
             );
-            return SingleCol::Done(Some((Some(st), StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false })));
+            return SingleCol::Done(Some((Some(st), StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false })));
         };
         let outer_h = if bx.inner_h.is_some() { fixed_outer_h } else {
             let total_h = auto_main_term(lo.size.height.max(fc.cpb_main), mv, avail_main_definite);
@@ -278,7 +278,7 @@ fn try_enter_fast_col_single(
             bx, 1, NO_FAST_SLICE, Some(PendingFastChild { fc, off_m, cx, cy }), whole_rows, false,
             inputs, outer_w, outer_h, eff_inner_w, eff_inner_h, None, free_main, 0.0, 0.0, jmode,
         );
-        return SingleCol::Done(Some((Some(st), StepOutcome::PushChild { slot: child, input: inp, round_for_parent: whole_rows })));
+        return SingleCol::Done(Some((Some(st), StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: whole_rows })));
     };
     SingleCol::Done(Some((None, finish_single_col_child(solver.store, bx, cs_idx, cx, cy, outer_w, outer_h, &fc, lo))))
 }
@@ -485,7 +485,7 @@ fn try_enter_fast_col_multi(
         );
         return match step_fast_col_auto(solver, &mut state, None) {
             done @ StepOutcome::Done(_) => Some((None, done)),
-            push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+            push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
         };
     }
     let total_gap = sum_axis_gaps(bx.gap, active_count);
@@ -560,7 +560,7 @@ fn try_enter_fast_col_multi(
     }
     match step_fast_col_fixed(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
-        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
     }
 }
 
@@ -624,7 +624,7 @@ fn step_fast_col_auto(
                     out.size.height.max(fc.cpb_main)
                 } else {
                     s.pending = Some(PendingFastChild { fc, off_m: 0.0, cx: 0.0, cy: 0.0 });
-                    return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
+                    return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
                 }
             };
             s.total_h += auto_main_term(child_h, mv, s.avail_main_definite);
@@ -660,7 +660,7 @@ fn step_fast_col_auto(
         };
         let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
             s.pending = Some(PendingFastChild { fc, off_m, cx, cy });
-            return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: false };
+            return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
         };
         let size = commit_col_child(solver.store, s, cs_idx, dom_k, active_k, cx, cy, &fc, lo);
         if s.fixed_inner_h.is_none() {
@@ -745,7 +745,7 @@ fn step_fast_col_fixed(
                 (fc, off_m, cx, cy, out)
             } else {
                 s.pending = Some(PendingFastChild { fc, off_m, cx, cy });
-                return StepOutcome::PushChild {
+                return StepOutcome::PushUncachedChild {
                     slot: child,
                     input: inp,
                     round_for_parent: s.whole_rows,
