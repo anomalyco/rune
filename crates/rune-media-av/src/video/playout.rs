@@ -307,6 +307,7 @@ impl Feed {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 || !pts.is_finite() {
             return None;
         }
+        samples.truncate((samples.len() / channels) * channels);
         let end = pts + (samples.len() / channels) as f64 / rate;
         if !end.is_finite()
             || skip_before == f64::INFINITY

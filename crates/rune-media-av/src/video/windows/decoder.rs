@@ -28,7 +28,8 @@ use std::time::Duration;
 use super::still::ComGuard;
 use crate::win_com::mf::{
     IMFDXGIBuffer, IMFMediaSource, IMFSample, MF_SOURCE_READER_ANY_STREAM,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
 };
 use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
 
@@ -314,6 +315,40 @@ impl Decoder {
         }
     }
 
+    /// Re-queries decoded audio format on MF media-type change; returns `false` if audio was dropped.
+    fn refresh_audio_format(
+        &mut self,
+        pipe: &Pipe,
+        job: &Job,
+        stream: u32,
+        flags: i32,
+        audio_end: &mut Option<f64>,
+    ) -> Result<bool, String> {
+        let next = match mf::refresh_sound(&self.reader, stream, flags) {
+            Ok(Some(next)) if self.facts.sound != Some(next) => next,
+            Ok(_) => return Ok(true),
+            Err(e) if job.kind == Kind::Audio => return Err(e),
+            Err(e) => {
+                if logging() { log!("audio format change failed ({e}); continuing silently"); }
+                mf::deselect_stream(&mut self.reader, stream);
+                self.output = None;
+                self.audio_queue = None;
+                self.facts.sound = None;
+                self.audio = StreamTrack::Absent;
+                *audio_end = None;
+                return Ok(false);
+            }
+        };
+        if logging() { log!("audio format changed {:?} -> {:?}", self.facts.sound, next); }
+        self.output = None;
+        self.facts.sound = Some(next);
+        self.audio_queue = Some(Queue::new(next));
+        *audio_end = None;
+        let (want, want_device) = { let s = pipe.lock(); (s.sound, s.output_device.clone()) };
+        self.set_output(want, &want_device, &job.clock);
+        Ok(true)
+    }
+
     fn decode(&mut self, pipe: &Pipe, job: &Job) -> Result<(), String> {
         let mut generation = job.generation;
         // Pictures before a seek's target are decoded only to reach it; a keyframe seek keeps the
@@ -484,6 +519,15 @@ impl Decoder {
             let video = self.video.matches_stream(read.stream);
             if read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                 if video { self.video.mark_ended(); } else { self.audio.mark_ended(); }
+            }
+            let fmt_changed = MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
+                | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
+            if !video
+                && self.audio.matches_stream(read.stream)
+                && read.flags & fmt_changed != 0
+                && !self.refresh_audio_format(pipe, job, read.stream, read.flags, &mut audio_end)?
+            {
+                read.sample = None;
             }
             if let Some(sample) = read.sample.take() {
                 if video {
