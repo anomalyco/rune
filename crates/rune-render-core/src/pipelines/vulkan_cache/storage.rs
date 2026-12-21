@@ -143,8 +143,10 @@ pub fn read_cache_file(path: &Path, expected_key: &[u8; 32]) -> Option<(Vec<u8>,
     if buf.len() as u64 > max_total {
         return None;
     }
-    let (payload, hash) = decode_cache(&buf, expected_key).ok()?;
-    Some((payload.to_vec(), hash))
+    let hash = decode_cache(&buf, expected_key).ok()?.1;
+    // Strip the validated `RUNEVPC1` header in place instead of cloning into a second `Vec<u8>`.
+    buf.drain(..HEADER_LEN);
+    Some((buf, hash))
 }
 
 fn open_temp_file(path: &Path) -> io::Result<File> {

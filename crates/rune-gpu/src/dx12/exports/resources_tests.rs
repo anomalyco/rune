@@ -519,3 +519,30 @@ fn error_hub_callback_capturing_bind_group_does_not_leak() {
     assert_eq!(counters.texture_views.load(Ordering::Relaxed), 0);
     assert_eq!(counters.bind_groups.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn shader_module_static_dxbc_borrows_and_compares_by_slice_identity() {
+    static A: [u8; 32] = *b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01";
+    static B: [u8; 32] = *b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02";
+    let a1 = ShaderModule { raw: Some(super::resources::ShaderBacking::StaticDxbc(&A)) };
+    let a2 = ShaderModule { raw: Some(super::resources::ShaderBacking::StaticDxbc(&A)) };
+    let b = ShaderModule { raw: Some(super::resources::ShaderBacking::StaticDxbc(&B)) };
+    let owned = ShaderModule::from_module(
+        super::super::shader::Dx12ShaderModule::from_dxbc(Some("a"), &A).expect("valid dxbc"),
+    );
+    let invalid = ShaderModule { raw: None };
+
+    assert_eq!(a1, a1.clone());
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert_ne!(a1, owned);
+    assert_ne!(a1, invalid);
+    assert_eq!(invalid, ShaderModule { raw: None });
+    assert!(format!("{a1:?}").contains("valid: true"));
+    assert!(format!("{invalid:?}").contains("valid: false"));
+    assert!(matches!(
+        a1.raw.as_ref().map(super::resources::ShaderBacking::as_shader_ref),
+        Some(super::super::shader::Dx12ShaderRef::StaticDxbc(bytes))
+            if bytes.as_ptr() == A.as_ptr() && bytes.len() == A.len()
+    ));
+}

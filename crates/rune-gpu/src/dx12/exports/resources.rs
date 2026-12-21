@@ -22,7 +22,7 @@ use super::super::pipeline::{
     Dx12PipelineLayout, Dx12RenderPipeline,
 };
 use super::super::readback::{Dx12OwnedBufferView, Dx12OwnedBufferViewMut};
-use super::super::shader::Dx12ShaderModule;
+use super::super::shader::{Dx12ShaderModule, Dx12ShaderRef};
 use super::super::upload::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
 use super::command::{BindingResource, BufferBinding};
 
@@ -503,13 +503,29 @@ impl fmt::Debug for PipelineLayout {
 }
 
 #[derive(Clone)]
+pub(crate) enum ShaderBacking {
+    Module(Arc<Dx12ShaderModule>),
+    StaticDxbc(&'static [u8]),
+}
+impl ShaderBacking {
+    pub(super) fn as_shader_ref(&self) -> Dx12ShaderRef<'_> {
+        match self {
+            Self::Module(module) => Dx12ShaderRef::Module(module),
+            Self::StaticDxbc(bytes) => Dx12ShaderRef::StaticDxbc(*bytes),
+        }
+    }
+}
+#[derive(Clone)]
 pub struct ShaderModule {
-    pub(crate) raw: Option<Arc<Dx12ShaderModule>>,
+    pub(crate) raw: Option<ShaderBacking>,
 }
 impl PartialEq for ShaderModule {
     fn eq(&self, other: &Self) -> bool {
         match (&self.raw, &other.raw) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(ShaderBacking::Module(a)), Some(ShaderBacking::Module(b))) => Arc::ptr_eq(a, b),
+            (Some(ShaderBacking::StaticDxbc(a)), Some(ShaderBacking::StaticDxbc(b))) => {
+                a.as_ptr() == b.as_ptr() && a.len() == b.len()
+            }
             (None, None) => true,
             _ => false,
         }
@@ -522,6 +538,9 @@ impl fmt::Debug for ShaderModule {
     }
 }
 impl ShaderModule {
+    pub(crate) fn from_module(module: Dx12ShaderModule) -> Self {
+        Self { raw: Some(ShaderBacking::Module(Arc::new(module))) }
+    }
     pub fn get_compilation_info(&self) -> core::future::Ready<CompilationInfo> {
         core::future::ready(CompilationInfo { messages: Vec::new() })
     }

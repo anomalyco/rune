@@ -369,7 +369,7 @@ fn load_modules_inner(
     }
     let modules: Vec<rune_gpu::ShaderModule> = blobs
         .iter()
-        .map(|&(blob, _entry)| device.create_shader_dxbc(Some(what), blob))
+        .map(|&(blob, _entry)| device.create_shader_dxbc_static(Some(what), blob))
         .collect();
     checked_inner(device, what, otherwise, &mut || make_pipelines(&modules))
 }

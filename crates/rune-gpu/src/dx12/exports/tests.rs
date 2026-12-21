@@ -211,22 +211,18 @@ float4 ps_main(VsOut i) : SV_Target {
     return float4(0.0, 1.0, 0.0, 1.0);
 }
 ";
-    let vs = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
-                .expect("compile HLSL VS"),
-        )),
-    };
-    let ps = super::resources::ShaderModule {
-        raw: Some(Arc::new(
-            device
-                .0
-                .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
-                .expect("compile HLSL PS"),
-        )),
-    };
+    let vs = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("vs"), hlsl, "vs_main", "vs_5_1")
+            .expect("compile HLSL VS"),
+    );
+    let ps = super::resources::ShaderModule::from_module(
+        device
+            .0
+            .create_shader_hlsl(Some("ps"), hlsl, "ps_main", "ps_5_1")
+            .expect("compile HLSL PS"),
+    );
     let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
         label: Some("empty_pl"),
         bind_group_layouts: &[],

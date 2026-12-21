@@ -19,6 +19,9 @@ pub use cache::{
     DX12_PIPELINE_CACHE_MAGIC, Dx12PipelineCache, MAX_PIPELINE_CACHE_BYTES, PipelineCacheIdentity,
     decode_cache_blob, encode_cache_blob,
 };
+pub(crate) use pso::{
+    Dx12ComputePipelineRef, Dx12FragmentStageRef, Dx12RenderPipelineRef, Dx12VertexStageRef,
+};
 pub use pso::{
     DX12_PSO_LOCK, Dx12ComputePipeline, Dx12ComputePipelineDescriptor, Dx12FragmentState,
     Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState,
