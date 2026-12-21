@@ -1,6 +1,6 @@
 use rune_codecs::png::{
     ApngDecoder, BitDepth, ColorType, EncodeOptions, FilterStrategy, PNG_SIGNATURE, PngRowReader,
-    PngStreamReader, decode_premultiplied_rgba8, decode_rgb8, decode_rgba8, encode_raw,
+    PngStreamReader, decode_premultiplied_rgba8, decode_raw, decode_rgb8, decode_rgba8, encode_raw,
     encode_rgba8_with_options, read_info,
 };
 use rune_codecs::{AlphaMode, CodecError, DecodeLimits};
@@ -739,4 +739,238 @@ fn tail_inflate_error_parity_single_and_multi_chunk_and_lz77_isolation() {
         decode_rgb8(&build_raw_idat_png(4, 2, 8, 0, &[&backref_at_zero]), limits).unwrap_err(),
         CodecError::Deflate(DeflateError::InvalidDistance)
     );
+}
+
+fn with_empty_idats(png: &[u8]) -> Vec<u8> {
+    let (mut out, mut pos, mut saw) = (PNG_SIGNATURE.to_vec(), 8usize, false);
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let is_idat = &png[pos + 4..pos + 8] == b"IDAT";
+        if is_idat && !saw { out.extend_from_slice(&make_chunk(*b"IDAT", &[])); saw = true; }
+        out.extend_from_slice(&png[pos..pos + 12 + len]);
+        if is_idat { out.extend_from_slice(&make_chunk(*b"IDAT", &[])); }
+        pos += 12 + len;
+    }
+    out
+}
+
+fn filter_row(ftype: u8, bpp: usize, prev: &[u8], row: &[u8], out: &mut Vec<u8>) {
+    out.push(ftype);
+    for (i, &cur) in row.iter().enumerate() {
+        let (a, b) = (if i >= bpp { row[i - bpp] } else { 0 }, prev.get(i).copied().unwrap_or(0));
+        let c = if i >= bpp { prev.get(i - bpp).copied().unwrap_or(0) } else { 0 };
+        let pred = match ftype {
+            0 => 0, 1 => a, 2 => b, 3 => ((u16::from(a) + u16::from(b)) >> 1) as u8,
+            _ => {
+                let (ai, bi, ci) = (i16::from(a), i16::from(b), i16::from(c));
+                let p = ai + bi - ci;
+                let (pa, pb, pc) = ((p - ai).abs(), (p - bi).abs(), (p - ci).abs());
+                if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+            }
+        };
+        out.push(cur.wrapping_sub(pred));
+    }
+}
+
+fn build_adam7_filtered(w: u32, h: u32, ct: ColorType, depth: BitDepth, native: &[u8]) -> Vec<u8> {
+    const PASS: [[u32; 4]; 7] = [[0,0,8,8],[4,0,8,8],[0,4,4,8],[2,0,4,4],[0,2,2,4],[1,0,2,2],[0,1,1,2]];
+    let (bits, ch) = (usize::from(depth.bits()), ct.channels());
+    let (full_rb, bpp) = (((w as usize) * ch * bits).div_ceil(8), (ch * bits).div_ceil(8));
+    let (mut filtered, mut row_idx) = (Vec::new(), 1u8);
+    for [x0, y0, dx, dy] in PASS {
+        if w <= x0 || h <= y0 { continue; }
+        let (pw, ph) = (((w - 1 - x0) / dx + 1) as usize, ((h - 1 - y0) / dy + 1) as usize);
+        let (prb, mut prev) = ((pw * ch * bits).div_ceil(8), Vec::new());
+        for py in 0..ph {
+            let src = &native[((y0 as usize) + py * (dy as usize)) * full_rb..];
+            let mut cur = vec![0u8; prb];
+            for px in 0..pw {
+                let x = (x0 as usize) + px * (dx as usize);
+                if bits >= 8 {
+                    let pb = ch * (bits / 8);
+                    cur[px * pb..(px + 1) * pb].copy_from_slice(&src[x * pb..(x + 1) * pb]);
+                } else {
+                    let (mask, ppb) = ((1u8 << bits) - 1, 8 / bits);
+                    let v = (src[x / ppb] >> (bits * (ppb - 1 - (x % ppb)))) & mask;
+                    cur[px / ppb] |= v << (bits * (ppb - 1 - (px % ppb)));
+                }
+            }
+            filter_row(row_idx % 5, bpp, &prev, &cur, &mut filtered);
+            prev = cur;
+            row_idx = row_idx.wrapping_add(1);
+        }
+    }
+    filtered
+}
+
+fn build_png_chunks(ihdr: [u8; 13], extra: &[([u8; 4], &[u8])], idats: &[&[u8]]) -> Vec<u8> {
+    let mut out = PNG_SIGNATURE.to_vec();
+    out.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+    for &(kind, data) in extra { out.extend_from_slice(&make_chunk(kind, data)); }
+    for part in idats { out.extend_from_slice(&make_chunk(*b"IDAT", part)); }
+    out.extend_from_slice(&make_chunk(*b"IEND", &[]));
+    out
+}
+
+#[test]
+fn wide_stream_and_row_reader_match_across_formats_filters_and_chunks() {
+    let limits = DecodeLimits::default();
+    let (trns_rgb16, trns_gray16) = ([0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc], [0xabu8, 0xcd]);
+    let formats: [(ColorType, BitDepth, Option<&[u8]>); 7] = [
+        (ColorType::Rgba, BitDepth::Eight, None), (ColorType::Rgba, BitDepth::Sixteen, None),
+        (ColorType::Rgb, BitDepth::Sixteen, None), (ColorType::Rgb, BitDepth::Sixteen, Some(&trns_rgb16)),
+        (ColorType::GrayscaleAlpha, BitDepth::Sixteen, None),
+        (ColorType::Grayscale, BitDepth::Sixteen, None), (ColorType::Grayscale, BitDepth::Sixteen, Some(&trns_gray16)),
+    ];
+    let mut seed = 3301u64;
+    for (ct, depth, trns) in formats {
+        let opaque = !ct.has_alpha() && trns.is_none();
+        for (w, h) in [(1u32, 1u32), (3, 5), (17, 9)] {
+            let rb = ((w as usize) * ct.channels() * usize::from(depth.bits())).div_ceil(8);
+            seed = seed.wrapping_add(1);
+            let mut raw = prng_bytes(seed, rb * (h as usize));
+            if let Some(t) = trns { raw[..t.len()].copy_from_slice(t); }
+            for filter in [FilterStrategy::None, FilterStrategy::Sub, FilterStrategy::Up, FilterStrategy::Average, FilterStrategy::Paeth] {
+                let opts = EncodeOptions { compression: 1, filter, ..Default::default() };
+                let single = encode_raw(w, h, ct, depth, &raw, None, trns, &opts).unwrap();
+                let multi = split_idat(&single, 7);
+                let padded = with_empty_idats(&multi);
+                let exp_s = row_reader_rgba8(&single, AlphaMode::Straight, w, h);
+                let exp_p = row_reader_rgba8(&single, AlphaMode::Premultiplied, w, h);
+                let exp_rgb = if opaque { Some(row_reader_rgb8(&multi, w, h)) } else { None };
+                assert_eq!(row_reader_rgba8(&multi, AlphaMode::Straight, w, h), exp_s);
+                let (mut sr, mut sr_out, mut sr_row) = (PngStreamReader::new(&padded, limits).unwrap(), Vec::new(), vec![0u8; (w as usize) * 4]);
+                while sr.next_row_rgba8(AlphaMode::Premultiplied, &mut sr_row).unwrap() { sr_out.extend_from_slice(&sr_row); }
+                assert_eq!(sr_out, exp_p);
+                for png in [&single, &multi, &padded] {
+                    assert_eq!(decode_rgba8(png, limits).unwrap().pixels, exp_s);
+                    assert_eq!(decode_premultiplied_rgba8(png, limits).unwrap().pixels, exp_p);
+                    assert_eq!(decode_raw(png, limits).unwrap().pixels, raw);
+                    if let Some(rgb) = &exp_rgb { assert_eq!(&decode_rgb8(png, limits).unwrap().pixels, rgb); }
+                }
+            }
+        }
+    }
+    // Wide RGBA16 exceeding the 32 KiB DEFLATE window (80 * 513 = 41_040 bytes).
+    let (raw16, opts) = (prng_bytes(3399, 64 * 80 * 8), EncodeOptions { compression: 1, filter: FilterStrategy::Paeth, ..Default::default() });
+    let big = encode_raw(64, 80, ColorType::Rgba, BitDepth::Sixteen, &raw16, None, None, &opts).unwrap();
+    let big_m = split_idat(&big, 1024);
+    let exp_big = row_reader_rgba8(&big, AlphaMode::Premultiplied, 64, 80);
+    assert_eq!(decode_premultiplied_rgba8(&big, limits).unwrap().pixels, exp_big);
+    assert_eq!(decode_premultiplied_rgba8(&big_m, limits).unwrap().pixels, exp_big);
+    let (mut rr, mut rr_raw, mut rbuf) = (PngRowReader::new(&big_m, limits).unwrap(), Vec::new(), [0u8; 64 * 8]);
+    while rr.next_row_raw(&mut rbuf).unwrap() { rr_raw.extend_from_slice(&rbuf); }
+    assert_eq!(rr_raw, raw16);
+}
+
+#[test]
+fn adam7_stream_matches_non_interlaced_across_sizes_depths_trns_and_apng() {
+    let limits = DecodeLimits::default();
+    let pal = [[10u8, 20, 30], [40, 80, 120], [200, 150, 50], [5, 250, 128]];
+    let pal_flat: Vec<u8> = pal.iter().copied().flatten().collect();
+    let (trns_idx, trns_rgb16, trns_gray16) = ([0u8, 128, 255], [1u8, 2, 3, 4, 5, 6], [0u8, 0x7f]);
+    let opts = EncodeOptions { compression: 1, filter: FilterStrategy::None, ..Default::default() };
+    let mut seed = 4401u64;
+    for (ct, depth, with_pal, trns) in [
+        (ColorType::Rgba, BitDepth::Eight, false, None), (ColorType::Rgba, BitDepth::Sixteen, false, None),
+        (ColorType::Rgb, BitDepth::Sixteen, false, None), (ColorType::Rgb, BitDepth::Sixteen, false, Some(&trns_rgb16[..])),
+        (ColorType::Grayscale, BitDepth::Sixteen, false, None), (ColorType::Grayscale, BitDepth::Sixteen, false, Some(&trns_gray16[..])),
+        (ColorType::Grayscale, BitDepth::Four, false, None), (ColorType::Indexed, BitDepth::Eight, true, Some(&trns_idx[..])),
+    ] {
+        for (w, h) in [(1u32, 1u32), (3, 5), (8, 8), (9, 9)] {
+            let rb = ((w as usize) * ct.channels() * usize::from(depth.bits())).div_ceil(8);
+            seed = seed.wrapping_add(1);
+            let mut raw = prng_bytes(seed, rb * (h as usize));
+            if with_pal { raw.iter_mut().for_each(|b| *b %= 4); } else if let Some(t) = trns { raw[..t.len()].copy_from_slice(t); }
+            if depth == BitDepth::Four && w % 2 == 1 { raw.chunks_exact_mut(rb).for_each(|r| r[rb - 1] &= 0xf0); }
+            let pal_arg = if with_pal { Some(&pal[..]) } else { None };
+            let flat = encode_raw(w, h, ct, depth, &raw, pal_arg, trns, &opts).unwrap();
+            let mut ihdr = ihdr_payload(w, h, depth.bits(), ct as u8);
+            ihdr[12] = 1;
+            let mut extra: Vec<([u8; 4], &[u8])> = Vec::new();
+            if with_pal { extra.push((*b"PLTE", &pal_flat)); }
+            if let Some(t) = trns { extra.push((*b"tRNS", t)); }
+            let z = compress_zlib(&build_adam7_filtered(w, h, ct, depth, &raw), 2);
+            let single = build_png_chunks(ihdr, &extra, &[&z]);
+            let multi = with_empty_idats(&split_idat(&single, 11));
+            let exp_s = row_reader_rgba8(&flat, AlphaMode::Straight, w, h);
+            let exp_p = row_reader_rgba8(&flat, AlphaMode::Premultiplied, w, h);
+            let exp_rgb = if !ct.has_alpha() && trns.is_none() { Some(row_reader_rgb8(&flat, w, h)) } else { None };
+            for png in [&single, &multi] {
+                assert_eq!(decode_rgba8(png, limits).unwrap().pixels, exp_s);
+                assert_eq!(decode_premultiplied_rgba8(png, limits).unwrap().pixels, exp_p);
+                assert_eq!(decode_raw(png, limits).unwrap().pixels, raw);
+                if let Some(rgb) = &exp_rgb { assert_eq!(&decode_rgb8(png, limits).unwrap().pixels, rgb); }
+            }
+        }
+    }
+    // Adam7 3x5 RGBA16 APNG sub-frame split across fdAT chunks with an empty fdAT and tEXt.
+    let (sub, def_raw) = (prng_bytes(4499, 3 * 5 * 8), [0u8; 5 * 6 * 8]);
+    let def_z = compress_zlib(&build_adam7_filtered(5, 6, ColorType::Rgba, BitDepth::Sixteen, &def_raw), 1);
+    let sub_z = compress_zlib(&build_adam7_filtered(3, 5, ColorType::Rgba, BitDepth::Sixteen, &sub), 1);
+    let (mid, mut ihdr) = (sub_z.len() / 2, ihdr_payload(5, 6, 16, 6));
+    ihdr[12] = 1;
+    let (mut fd1, mut fd3) = (1u32.to_be_bytes().to_vec(), 3u32.to_be_bytes().to_vec());
+    fd1.extend_from_slice(&sub_z[..mid]);
+    fd3.extend_from_slice(&sub_z[mid..]);
+    let mut apng = PNG_SIGNATURE.to_vec();
+    for c in [
+        make_chunk(*b"IHDR", &ihdr), make_chunk(*b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]),
+        make_chunk(*b"IDAT", &def_z), make_chunk(*b"fcTL", &fctl_payload(0, 3, 5)),
+        make_chunk(*b"fdAT", &fd1), make_chunk(*b"fdAT", &2u32.to_be_bytes()),
+        make_chunk(*b"tEXt", b"k\0v"), make_chunk(*b"fdAT", &fd3), make_chunk(*b"IEND", &[]),
+    ] { apng.extend_from_slice(&c); }
+    let exp_sub = encode_raw(3, 5, ColorType::Rgba, BitDepth::Sixteen, &sub, None, None, &opts).unwrap();
+    let got = ApngDecoder::new(&apng, limits).unwrap().next_frame(AlphaMode::Premultiplied).unwrap().unwrap();
+    assert_eq!(got.pixels, row_reader_rgba8(&exp_sub, AlphaMode::Premultiplied, 3, 5));
+}
+
+#[test]
+fn wide_adam7_and_row_reader_reject_corrupt_streams() {
+    let limits = DecodeLimits::default();
+    let check_cases = |ihdr: [u8; 13], raw_len: usize, mode: u8| {
+        let ok_z = compress_zlib(&vec![0u8; raw_len], 1);
+        let run = |png: &[u8]| match mode {
+            0 => decode_rgba8(png, limits).unwrap_err(), 1 => decode_premultiplied_rgba8(png, limits).unwrap_err(),
+            2 => decode_rgb8(png, limits).unwrap_err(), 3 => decode_raw(png, limits).unwrap_err(),
+            _ => PngRowReader::new(png, limits).unwrap_err(),
+        };
+        assert_eq!(run(&build_png_chunks(ihdr, &[], &[&[]])), CodecError::UnexpectedEof);
+        let (short_z, over_z) = (compress_zlib(&vec![0u8; raw_len - 1], 1), compress_zlib(&vec![0u8; raw_len + 1], 0));
+        let (mut trail_z, mut bad_adler) = (ok_z.clone(), ok_z.clone());
+        trail_z.push(0x00);
+        *bad_adler.last_mut().unwrap() ^= 0xff;
+        let over_err = CodecError::MemoryLimitExceeded { needed: Some(raw_len + 1), max: raw_len };
+        for (z, expected) in [
+            (&ok_z[..ok_z.len() - 1], CodecError::UnexpectedEof),
+            (short_z.as_slice(), CodecError::UnexpectedEof), (over_z.as_slice(), over_err),
+            (trail_z.as_slice(), CodecError::TrailingData),
+            (bad_adler.as_slice(), CodecError::Deflate(DeflateError::ChecksumMismatch)),
+        ] {
+            let (a, b) = z.split_at(z.len() / 2);
+            assert_eq!(run(&build_png_chunks(ihdr, &[], &[z])), expected, "mode={mode}");
+            assert_eq!(run(&build_png_chunks(ihdr, &[], &[a, b])), expected, "mode={mode}");
+        }
+        let over_h = compress_zlib(&vec![0u8; raw_len + 1], 1);
+        assert!(matches!(run(&build_png_chunks(ihdr, &[], &[&over_h])), CodecError::MemoryLimitExceeded { max, .. } if max == raw_len));
+        assert_eq!(run(&build_png_chunks(ihdr, &[], &[&ok_z, &[0x00]])), CodecError::TrailingData);
+        let (a, b) = ok_z.split_at(ok_z.len() / 2);
+        let mut bad_crc = build_png_chunks(ihdr, &[], &[a, b]);
+        let crc_pos = bad_crc.len() - 13;
+        bad_crc[crc_pos] ^= 0xff;
+        assert!(matches!(run(&bad_crc), CodecError::CrcMismatch { chunk, .. } if &chunk == b"IDAT"));
+    };
+    let (mut a7_rgba16, mut a7_rgb16) = (ihdr_payload(3, 3, 16, 6), ihdr_payload(3, 3, 16, 2));
+    (a7_rgba16[12], a7_rgb16[12]) = (1, 1);
+    for (ihdr, raw_len, mode) in [
+        (ihdr_payload(2, 2, 16, 6), 34, 0), (ihdr_payload(2, 2, 8, 6), 18, 1),
+        (ihdr_payload(2, 2, 16, 2), 26, 2), (a7_rgba16, 78, 0), (a7_rgba16, 78, 3),
+        (a7_rgb16, 60, 2), (ihdr_payload(2, 2, 16, 6), 34, 4),
+    ] { check_cases(ihdr, raw_len, mode); }
+    let ok1 = compress_zlib(&[0, 1, 2, 3, 4], 1);
+    let mut bad_empty = build_png_chunks(ihdr_payload(1, 1, 8, 6), &[], &[&ok1, &[]]);
+    let bad_len = bad_empty.len();
+    bad_empty[bad_len - 13] ^= 0xff;
+    let mut sr = PngStreamReader::new(&bad_empty, limits).unwrap();
+    assert!(matches!(sr.next_row_rgba8(AlphaMode::Straight, &mut [0u8; 4]), Err(CodecError::CrcMismatch { chunk, .. }) if &chunk == b"IDAT"));
 }
