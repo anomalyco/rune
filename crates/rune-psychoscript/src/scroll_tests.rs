@@ -416,3 +416,99 @@ fn scroll_state_respects_track_cap() {
     assert_eq!(state.last_len(), crate::scroll::TRACK_CAP);
     assert_eq!(state.pending_len(), 0);
 }
+
+/// `ScrollState` backs its script-keyed maps with SipHash (`std::collections::HashMap`), keeps
+/// `last_scroll_to` bounded at `SCROLL_TO_CAP`, preserves FIFO ordering and single-viewport
+/// fast-path delivery, and reuses `pending`/`order` capacities until `trim_idle()` releases them.
+#[test]
+fn scroll_state_uses_siphash_reuses_pending_buffers_and_caps_scroll_to() {
+    fn assert_siphash_map<K, V>(_: &std::collections::HashMap<K, V>) {}
+
+    let mut state = super::ScrollState::default();
+    assert_siphash_map(&state.last);
+    assert_siphash_map(&state.pending);
+    assert_siphash_map(&state.last_scroll_to);
+
+    for i in 0..(super::SCROLL_TO_CAP + 16) {
+        let key = format!("list-{i}");
+        assert!(state.should_scroll_to(&key, i));
+        state.queue_scroll_to(key, format!("row-{i}"), i, false);
+    }
+    assert_eq!(state.last_scroll_to.len(), super::SCROLL_TO_CAP);
+    assert_eq!(state.take_scroll_to().len(), super::SCROLL_TO_CAP + 16);
+    state.clear();
+    assert_eq!(state.last_scroll_to.len(), 0);
+    state.trim();
+    assert_eq!(state.last_scroll_to.capacity(), 0);
+
+    let src = r#"
+const ui = require("@rune/ui");
+const seen = [];
+module.exports = {
+    render() {
+        const make = (key) => {
+            const rows = [];
+            for (let i = 0; i < 6; i += 1) rows.push(ui.box({ key: `${key}-${i}`, w: 100, h: 40 }));
+            return ui.col({ key, w: 100, h: 60, scrollY: true, onScroll(e) { seen.push(`${e.key}:${e.y}`); } }, rows);
+        };
+        return ui.col({ w: 100, h: 120 }, [make("a"), make("b")]);
+    },
+    seen() { return seen.join(","); },
+};
+"#;
+    let script = Script::new("scroll_reuse", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (100.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.update_if(|s, tx| s.poll(0.016, tx)));
+    rt.frame(0.016);
+    let (pending_cap, order_cap) = {
+        let scroll = rt.state.inner.scroll.borrow();
+        (scroll.pending.capacity(), scroll.order.capacity())
+    };
+    assert!(pending_cap > 0, "take_pending must keep pending capacity warm");
+    assert!(order_cap > 0, "take_pending must keep order capacity warm");
+
+    rt.update(|_, tx| {
+        tx.scroll_to_y("b", 50.0);
+    });
+    rt.frame(0.016);
+    rt.update(|_, tx| {
+        tx.scroll_to_y("a", 30.0);
+    });
+    rt.frame(0.016);
+    assert!(rt.update_if(|s, tx| s.poll(0.048, tx)));
+    let after_multi = {
+        let scroll = rt.state.inner.scroll.borrow();
+        (scroll.pending.capacity(), scroll.order.capacity())
+    };
+    assert_eq!(after_multi, (pending_cap, order_cap));
+
+    rt.update(|_, tx| {
+        tx.scroll_to_y("a", 70.0);
+    });
+    rt.frame(0.016);
+    assert!(rt.update_if(|s, tx| s.poll(0.064, tx)));
+    let after_single = {
+        let scroll = rt.state.inner.scroll.borrow();
+        assert_eq!(scroll.pending.len(), 0);
+        assert_eq!(scroll.order.len(), 0);
+        (scroll.pending.capacity(), scroll.order.capacity())
+    };
+    assert_eq!(after_single, (pending_cap, order_cap));
+    rt.state.trim_idle();
+    let after_trim = {
+        let scroll = rt.state.inner.scroll.borrow();
+        (scroll.pending.capacity(), scroll.order.capacity())
+    };
+    assert_eq!(after_trim, (0, 0));
+
+    let seen = rt.state.query("seen", []).expect("seen");
+    let got = seen.as_str().expect("seen string");
+    assert!(got.ends_with("b:50,a:30,a:70"), "unexpected scroll order: {got}");
+}

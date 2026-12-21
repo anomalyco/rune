@@ -3,7 +3,7 @@
 //! paths strictly confined inside the script's folder, with module caching and cycle detection.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::{Rc, Weak};
 
@@ -61,7 +61,7 @@ fn freeze_template(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, V
 pub(crate) struct ModuleLoader {
     compiled: Compiled,
     builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    cache: RefCell<FxHashMap<String, CachedModule>>,
+    cache: RefCell<HashMap<String, CachedModule>>,
     loading: RefCell<Vec<String>>,
     freeze_fn: Cell<Option<FnHandle>>,
 }
@@ -74,7 +74,7 @@ impl ModuleLoader {
         Rc::new(ModuleLoader {
             compiled,
             builtins,
-            cache: RefCell::new(FxHashMap::default()),
+            cache: RefCell::new(HashMap::new()),
             loading: RefCell::new(Vec::new()),
             freeze_fn: Cell::new(None),
         })
@@ -110,7 +110,7 @@ impl ModuleLoader {
     /// Evaluates the script's entry module and returns its exports.
     pub(crate) fn load_entry(self: &Rc<Self>, ctx: &mut HostCtx<'_>) -> Result<Val, Val> {
         let entry = self.compiled.entry.clone();
-        let res = self.load_file(ctx, &entry);
+        let res = self.load_file(ctx, entry);
         self.trim();
         res
     }
@@ -235,16 +235,16 @@ impl ModuleLoader {
             return Err(escapes_folder(ctx, spec));
         };
 
-        let Some(path) = self.find_file(&base) else {
+        let Some(path) = self.find_file(base) else {
             return Err(module_not_found(ctx, spec));
         };
 
-        self.load_file(ctx, &path)
+        self.load_file(ctx, path)
     }
 
-    fn find_file(&self, base: &str) -> Option<String> {
-        if self.compiled.module(base).is_some() || self.compiled.json(base).is_some() {
-            return Some(base.to_owned());
+    fn find_file(&self, base: String) -> Option<String> {
+        if self.compiled.module(&base).is_some() || self.compiled.json(&base).is_some() {
+            return Some(base);
         }
         if let Some(stem) = base.strip_suffix(".js") {
             // One buffer for every candidate: `.tsx`/`.jsx` is the longest suffix.
@@ -287,7 +287,7 @@ impl ModuleLoader {
         let mut cand = String::with_capacity(base.len() + 10);
         for suffix in SUFFIXES {
             cand.clear();
-            cand.push_str(base);
+            cand.push_str(&base);
             cand.push_str(suffix);
             if self.compiled.module(&cand).is_some() || self.compiled.json(&cand).is_some() {
                 return Some(cand);
@@ -296,21 +296,21 @@ impl ModuleLoader {
         None
     }
 
-    fn load_file(self: &Rc<Self>, ctx: &mut HostCtx<'_>, path: &str) -> Result<Val, Val> {
-        if let Some(cached) = self.cache.borrow().get(path).cloned() {
+    fn load_file(self: &Rc<Self>, ctx: &mut HostCtx<'_>, path: String) -> Result<Val, Val> {
+        if let Some(cached) = self.cache.borrow().get(path.as_str()).cloned() {
             return match cached {
                 CachedModule::Loaded(handle) => Ok(ctx.get_val(handle)),
                 CachedModule::Failed(msg) => Err(ctx.error(&msg)),
             };
         }
 
-        if let Some(json_text) = self.compiled.json(path) {
-            return match eval_json(ctx, json_text, path) {
+        if let Some(json_text) = self.compiled.json(&path) {
+            return match eval_json(ctx, json_text, &path) {
                 Ok(val) => {
                     let handle = ctx.pin_val(val);
                     self.cache
                         .borrow_mut()
-                        .insert(path.to_owned(), CachedModule::Loaded(handle));
+                        .insert(path, CachedModule::Loaded(handle));
                     Ok(val)
                 }
                 Err(err_val) => {
@@ -318,23 +318,23 @@ impl ModuleLoader {
                         let msg = ctx.format_val(err_val);
                         self.cache
                             .borrow_mut()
-                            .insert(path.to_owned(), CachedModule::Failed(msg));
+                            .insert(path, CachedModule::Failed(msg));
                     }
                     Err(err_val)
                 }
             };
         }
 
-        let Some(module) = self.compiled.module(path) else {
-            return Err(no_module(ctx, path));
+        let Some(module) = self.compiled.module(&path) else {
+            return Err(no_module(ctx, &path));
         };
 
         let cycle_msg = {
             let loading = self.loading.borrow();
             loading
                 .iter()
-                .any(|p| p == path)
-                .then(|| format!("require cycle: {}", CycleChain(loading.as_slice(), path)))
+                .any(|p| p.as_str() == path.as_str())
+                .then(|| format!("require cycle: {}", CycleChain(loading.as_slice(), &path)))
         };
         if let Some(msg) = cycle_msg {
             return Err(ctx.error(&msg));
@@ -344,14 +344,15 @@ impl ModuleLoader {
             Ok(m) => m,
             Err(err) => {
                 let msg = err.message;
+                let err_val = ctx.error(&msg);
                 self.cache
                     .borrow_mut()
-                    .insert(path.to_owned(), CachedModule::Failed(msg.clone()));
-                return Err(ctx.error(&msg));
+                    .insert(path, CachedModule::Failed(msg));
+                return Err(err_val);
             }
         };
 
-        self.loading.borrow_mut().push(path.to_owned());
+        self.loading.borrow_mut().push(path.clone());
         let outcome = (|| -> Result<Val, Val> {
             let eval_res = ctx.eval_compiled(&compiled_mod);
             // `Vm::load_module` deep-clones `FuncProto`s into `vm.protos` and clones
@@ -361,7 +362,7 @@ impl ModuleLoader {
             drop(compiled_mod);
             module.release_compiled();
             let factory = eval_res?;
-            let req = self.make_require(ctx, path.to_owned());
+            let req = self.make_require(ctx, path);
             let exports_obj = ctx.new_object(4);
             let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);
             // `eval_compiled` just returned `factory` with no user code run yet; its own virtual
@@ -387,14 +388,18 @@ impl ModuleLoader {
             };
             Ok(result)
         })();
-        self.loading.borrow_mut().pop();
+        let popped = self
+            .loading
+            .borrow_mut()
+            .pop()
+            .expect("loading stack holds current module path");
 
         match outcome {
             Ok(result) => {
                 let handle = ctx.pin_val(result);
                 self.cache
                     .borrow_mut()
-                    .insert(path.to_owned(), CachedModule::Loaded(handle));
+                    .insert(popped, CachedModule::Loaded(handle));
                 Ok(result)
             }
             Err(err_val) => {
@@ -402,7 +407,7 @@ impl ModuleLoader {
                     let msg = ctx.format_val(err_val);
                     self.cache
                         .borrow_mut()
-                        .insert(path.to_owned(), CachedModule::Failed(msg));
+                        .insert(popped, CachedModule::Failed(msg));
                 }
                 Err(err_val)
             }

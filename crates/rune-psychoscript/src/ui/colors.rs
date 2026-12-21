@@ -1,7 +1,8 @@
 //! Generation-stamped O(1) colour lookup cache reused across renders on a VM.
 
+use std::collections::HashMap;
+
 use rune::Color;
-use rune_core::fx::FxHashMap;
 
 /// Upper bound on cached colour entries per VM so dynamic `#rrggbb` strings stay bounded.
 pub(crate) const COLOR_CACHE_CAP: usize = 512;
@@ -12,7 +13,7 @@ pub(crate) const MAX_COLOR_KEY_BYTES: usize = 128;
 /// `Box<str>` keys are reused in place while preserving dynamic [`super::Palette`] semantics.
 #[derive(Default)]
 pub(crate) struct ColorCache {
-    entries: FxHashMap<Box<str>, (u64, Color)>,
+    entries: HashMap<Box<str>, (u64, Color)>,
     last_render: u64,
     pruned_render: u64,
 }
