@@ -199,6 +199,9 @@ impl Prime {
     /// Whether this window opened without native decorations so Rune draws its caption buttons
     /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
     #[doc(hidden)] pub own_frame: bool,
+    /// Whether `RUNE_LINUX_FRAME=0` explicitly forced native decorations at window creation,
+    /// suppressing the Wayland fallback to Rune's own frame on `DecorationMode::Client`.
+    #[doc(hidden)] pub forced_native_frame: bool,
     /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
     #[doc(hidden)] pub desktop_layout_gen: std::cell::Cell<u64>,
     /// X11: keeps a replacement window created for runtime transparency switching unmapped until

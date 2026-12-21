@@ -93,6 +93,7 @@ impl RetiredCpu {
     #[doc(hidden)] pub built: bool,
     #[doc(hidden)] pub visible: bool,
     #[doc(hidden)] pub own_frame: bool,
+    #[doc(hidden)] pub forced_native_frame: bool,
 }
 
 #[doc(hidden)] pub type HandoverRejected = (
@@ -145,7 +146,7 @@ impl Host {
         open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
-        let CpuOpen { built, visible, own_frame } = open;
+        let CpuOpen { built, visible, own_frame, forced_native_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -193,6 +194,7 @@ impl Host {
             wayland_transient,
             float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
             own_frame,
+            forced_native_frame,
             // AT-SPI's adapter waits for the first frame, where the loop makes it
             // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
             a11y_start: if crate::a11y::env_a11y_disabled() {

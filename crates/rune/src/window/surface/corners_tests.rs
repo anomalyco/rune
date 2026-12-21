@@ -1,4 +1,4 @@
-use super::{live_csd_corner_radius_points, radius_in_device_pixels};
+use super::{live_csd_corner_radius_points, radius_in_device_pixels, surface_has_csd_alpha};
 use crate::{Cx, El, Env, Runtime, el};
 
 #[test]
@@ -112,4 +112,27 @@ fn maximize_then_restore_syncs_live_corner_radius_before_backdrop_region() {
     assert_eq!(live_csd_corner_radius_points(false, true, true, false, false, Sides::NONE), 0.0);
     assert_eq!(live_csd_corner_radius_points(true, false, true, false, false, Sides::NONE), 0.0);
     assert_eq!(live_csd_corner_radius_points(true, true, false, false, false, Sides::NONE), 0.0);
+}
+
+#[test]
+fn surface_has_csd_alpha_and_wayland_fallback_corner_radius_follow_mode_transitions() {
+    use crate::DecorationMode;
+    use crate::titlebar::linux::{SYSTEM_CORNER_RADIUS, Sides, effective_own_frame};
+    use rune_gpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    assert!(!surface_has_csd_alpha(Opaque));
+    assert!(!surface_has_csd_alpha(Auto));
+    assert!(surface_has_csd_alpha(PreMultiplied));
+    assert!(surface_has_csd_alpha(PostMultiplied));
+    assert!(surface_has_csd_alpha(Inherit));
+
+    let server = effective_own_frame(false, false, true, DecorationMode::Server);
+    let client = effective_own_frame(false, false, true, DecorationMode::Client);
+    assert_eq!(live_csd_corner_radius_points(true, true, server, false, false, Sides::NONE), 0.0);
+    assert_eq!(live_csd_corner_radius_points(true, false, client, false, false, Sides::NONE), 0.0);
+    assert_eq!(
+        live_csd_corner_radius_points(true, surface_has_csd_alpha(PreMultiplied), client, false, false, Sides::NONE),
+        SYSTEM_CORNER_RADIUS,
+    );
+    assert_eq!(live_csd_corner_radius_points(true, true, server, false, false, Sides::NONE), 0.0);
 }

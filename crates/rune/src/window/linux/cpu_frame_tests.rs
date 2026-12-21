@@ -153,7 +153,7 @@ fn hidden_x11_cpu_open_stays_unopened_with_zero_redraw_until_reveal() {
     assert!(CpuFirst::linux_can_open_on_cpu(false, false));
     assert!(!CpuFirst::linux_can_open_on_cpu(false, true));
 
-    let open = CpuOpen { built: false, visible: false, own_frame: false };
+    let open = CpuOpen { built: false, visible: false, own_frame: false, forced_native_frame: false };
     assert!(!open.visible);
 
     // Hidden X11 CPU-first startup leaves `host.life` at `Life::Unopened` and emits no redraw.
