@@ -300,6 +300,7 @@ impl RuntimeCore {
                     .map(|idx| self.tree.node(idx).path.clone());
                 let restore = carried.or(fallback);
                 let first_path = self.tree.node(first_new).path.clone();
+                if self.kbd.pending_nav_key { self.kbd.focus.step(focus_machine::FocusEvent::Navigated); }
                 let first_opened = if self.is_menu_or_listbox_modal(first_new)
                     && (!self.kbd.focus.keyboard() || carried_pointer_menu)
                 {
@@ -368,6 +369,7 @@ impl RuntimeCore {
             }
             .map(|p| self.share_modal_path(p));
             let is_menu = self.is_menu_or_listbox_modal(i);
+            if self.kbd.pending_nav_key { self.kbd.focus.step(focus_machine::FocusEvent::Navigated); }
             let opened = if is_menu && !self.kbd.focus.keyboard() { Opened::PointerMenu } else { Opened::Dialog };
             cb_dirty |= self.modal_step(app, ModalEvent::Opened { path: path.clone(), restore, opened });
             if !inside {

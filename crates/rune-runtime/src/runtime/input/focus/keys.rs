@@ -611,15 +611,15 @@ impl RuntimeCore {
         } else if self.tree.node(i).role() == "combobox" && self.tree.node(i).input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
             if repeat { tx.local_only = true; return Local; }
-            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
             if !self.node_press_disabled(i)
                 && let Some(f) = self.tree.node(i).handlers.on_press.clone()
             {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
             }
-            tx.local_only = true;
+            self.kbd.pending_nav_key = false; tx.local_only = true;
             return Local;
         }
         if self.tree.node(i).input.is_none()

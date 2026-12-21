@@ -430,3 +430,50 @@ fn select_key_repeat_press_on_return_autofocus_and_emit_position_in_set() {
     send_physical_key(&mut rt_no_ret, PhysicalKeyCode::ArrowDown, Key::Down, true);
     assert_eq!(rt_no_ret.state.current.as_deref(), Some("b"));
 }
+#[test]
+fn select_step_closed_restores_focus_ring_only_when_value_changes() {
+    struct App {
+        current: Option<String>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let opts = [SelectOption::new("a", "Alpha"), SelectOption::new("b", "Beta")];
+        let mut layer = Vec::new();
+        let trigger = Select::new("pick")
+            .label("Pick")
+            .options(&opts)
+            .current(s.current.as_deref())
+            .step_closed(true)
+            .trigger(row().size(140.0, 28.0))
+            .render_option(|opt| row().size(140.0, 24.0).child(text(opt.label).a11y_hidden()))
+            .on_choose(|a: &mut App, id, _| a.current = Some(id.to_owned()))
+            .build(&mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let click_trigger = |rt: &mut Runtime<App>| {
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pick-trigger")).unwrap().rect;
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+    };
+    let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App { current: Some("a".into()) }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_trigger(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("pick-trigger"));
+    assert!(!has_ring(&rt));
+    // Clamped at start: value does not change, focus ring stays hidden.
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.current.as_deref(), Some("a"));
+    assert!(!has_ring(&rt));
+    // Steps to "b": focus ring appears.
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.current.as_deref(), Some("b"));
+    assert!(has_ring(&rt));
+    // Re-click clears ring; clamped at end keeps ring hidden.
+    click_trigger(&mut rt);
+    assert!(!has_ring(&rt));
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.current.as_deref(), Some("b"));
+    assert!(!has_ring(&rt));
+}

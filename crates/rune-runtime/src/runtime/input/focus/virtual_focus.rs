@@ -698,15 +698,15 @@ impl RuntimeCore {
                 tx.local_only = true;
                 return Local;
             }
-            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
             if !press_disabled && let Some(f) = vf.on_press.clone() {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if node_local {
                     tx.local_only = true;
                 }
                 return Handled;
             }
-            tx.local_only = true;
+            self.kbd.pending_nav_key = false; tx.local_only = true;
             return Local;
         }
 

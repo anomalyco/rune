@@ -641,3 +641,52 @@ fn date_field_picker_focus_ring_tracks_input_modality() {
     assert_eq!(focused_key(&rt).as_deref(), Some("hdf-picker"));
     assert!(has_ring(&rt), "Escape close must return focus with ring");
 }
+#[test]
+fn date_field_segment_step_restores_focus_ring_after_click() {
+    struct App {
+        date: DateFieldState,
+        ro: DateFieldState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let make = |key: &str, st: &DateFieldState| {
+            DateField::new(st)
+                .key(key)
+                .label(key)
+                .render_segment(|seg| {
+                    row().size(36.0, 20.0).child(text(seg.display.to_owned()).a11y_hidden())
+                })
+                .show_picker(false)
+        };
+        let df = make("hdf", &s.date).on_edit(|s: &mut App| &mut s.date).build(&mut layer);
+        let rdf = make("rdf", &s.ro).read_only(true).on_edit(|s: &mut App| &mut s.ro).build(&mut layer);
+        root(col().padding(8.0).gap(8.0).child(df).child(rdf), layer)
+    }
+    let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let d0 = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::new(Some(d0)), ro: DateFieldState::new(Some(d0)) },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    click_key(&mut rt, "hdf-day");
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdf-day"));
+    assert!(!has_ring(&rt));
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.date.value(), Some(DateValue::new(2026, 4, 16).unwrap()));
+    assert!(has_ring(&rt), "ArrowUp stepping an editable segment must restore focus ring");
+
+    click_key(&mut rt, "hdf-day");
+    assert!(!has_ring(&rt));
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.date.value(), Some(DateValue::new(2026, 4, 1).unwrap()));
+    assert!(has_ring(&rt), "Home jumping an editable segment must restore focus ring");
+
+    click_key(&mut rt, "rdf-day");
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.ro.value(), Some(d0));
+    assert!(!has_ring(&rt), "read-only segment must not gain focus ring on ArrowUp");
+}

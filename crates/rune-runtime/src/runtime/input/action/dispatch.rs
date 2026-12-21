@@ -242,6 +242,7 @@ impl RuntimeCore {
                 true
             }
             Action::Press(path, button, touch, point, clicks) => {
+                self.kbd.pending_nav_key = false;
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else {
                     return false;
                 };

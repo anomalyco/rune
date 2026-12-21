@@ -245,7 +245,7 @@ impl RuntimeCore {
         let restore = if !blurred && has_return_to {
             self.resolve_focus_restore(nodes, old_geom, new_geom, summary_ready, old_present_len, &mut restore_suppressed)
         } else { None };
-        let entered = if self.commit.defaults.focus_into_popovers && !blurred && self.kbd.focus.keyboard() {
+        let entered = if self.commit.defaults.focus_into_popovers && !blurred && (self.kbd.focus.keyboard() || self.kbd.pending_nav_key) {
             self.resolve_popover_entry(nodes)
         } else { None };
         let mut return_suppressed = false;
@@ -329,8 +329,10 @@ impl RuntimeCore {
             .or_else(|| virtual_hit.map(|(_, link, _)| *link))
             .or_else(|| restored.map(|(_, link)| *link));
         let keep_entry = explicit.is_none() && virtual_hit.is_none() && next.as_deref() == self.kbd.focus.path();
+        if explicit.is_some() || blurred { self.kbd.pending_nav_key = false; }
+        let nav_entered = self.kbd.pending_nav_key && entered.is_some() && next.as_deref() == entered.as_deref();
         let keyboard = explicit.map_or_else(
-            || virtual_hit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring)| *ring),
+            || virtual_hit.map_or_else(|| self.kbd.focus.keyboard() || nav_entered, |(_, _, ring)| *ring),
             |(_, _, ring, _)| *ring,
         );
         let preserve_returned = revalidating
