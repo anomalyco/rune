@@ -3,6 +3,8 @@
 //! one lane per branch in its own colour. Commits without an `id` are drawn unlabelled, since
 //! Mermaid would label them with random hashes.
 
+use std::collections::HashMap;
+
 use rune::{Align, Color};
 
 use super::{bold, hue, ink, small, solid};
@@ -57,7 +59,10 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
         _ => Flow::Right,
     };
     let mut g = GitGraph { flow, branches: vec![Branch { name: "main".into(), order: None }], commits: Vec::new() };
+    let mut branch_by_name: HashMap<String, usize> = HashMap::from([("main".to_owned(), 0)]);
+    let mut commit_by_id: HashMap<String, usize> = HashMap::new();
     let mut heads: Vec<Option<usize>> = vec![None];
+    let mut reach = ReachScratch::default();
     let mut cur = 0;
     let mut skipped = Skipped::default();
     for &line in body {
@@ -67,50 +72,51 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
             if g.commits.len() + g.branches.len() > max_items {
                 return Err(ParseFail::ItemLimit { limit: max_items, kind: "items" });
             }
-            let find = |g: &GitGraph, name: &str| g.branches.iter().position(|b| b.name == name);
             match cmd {
                 "commit" => {
                     let a = attrs(rest);
                     let kind = kind(&a).unwrap_or(Kind::Normal);
-                    g.commits.push(Commit { id: get(&a, "id"), tag: get(&a, "tag"), kind, branch: cur, parents: heads[cur].into_iter().collect(), picked: None });
-                    heads[cur] = Some(g.commits.len() - 1);
+                    let idx = push_commit(&mut g.commits, &mut commit_by_id, Commit { id: get(&a, "id"), tag: get(&a, "tag"), kind, branch: cur, parents: heads[cur].into_iter().collect(), picked: None });
+                    heads[cur] = Some(idx);
                 }
                 "branch" => {
                     let (name, rest) = name(rest);
-                    if name.is_empty() || find(&g, &name).is_some() {
+                    if name.is_empty() || branch_by_name.contains_key(&name) {
                         continue;
                     }
                     let order = get_str(&attrs(rest), "order").and_then(|o| o.parse::<f32>().ok()).filter(|o| o.is_finite());
+                    let idx = g.branches.len();
+                    branch_by_name.insert(name.clone(), idx);
                     g.branches.push(Branch { name, order });
                     heads.push(heads[cur]);
-                    cur = g.branches.len() - 1;
+                    cur = idx;
                 }
                 "checkout" | "switch" => {
-                    if let Some(b) = find(&g, &name(rest).0) {
+                    if let Some(b) = branch_by_name.get(&name(rest).0).copied() {
                         cur = b;
                     }
                 }
                 "merge" => {
                     let (name, rest) = name(rest);
-                    let Some(b) = find(&g, &name).filter(|&b| b != cur) else { continue };
+                    let Some(b) = branch_by_name.get(&name).copied().filter(|&b| b != cur) else { continue };
                     let (Some(theirs), ours) = (heads[b], heads[cur]) else { continue };
                     // Nothing to merge when ours already has theirs.
-                    if ours.is_some_and(|o| reaches(&g.commits, o, theirs)) {
+                    if ours.is_some_and(|o| reaches(&g.commits, o, theirs, &mut reach)) {
                         continue;
                     }
                     let a = attrs(rest);
                     let parents = ours.into_iter().chain([theirs]).collect();
-                    g.commits.push(Commit { id: get(&a, "id"), tag: get(&a, "tag"), kind: kind(&a).unwrap_or(Kind::Merge), branch: cur, parents, picked: None });
-                    heads[cur] = Some(g.commits.len() - 1);
+                    let idx = push_commit(&mut g.commits, &mut commit_by_id, Commit { id: get(&a, "id"), tag: get(&a, "tag"), kind: kind(&a).unwrap_or(Kind::Merge), branch: cur, parents, picked: None });
+                    heads[cur] = Some(idx);
                 }
                 "cherry-pick" => {
                     let a = attrs(rest);
-                    let Some(src) = get_str(&a, "id").and_then(|id| g.commits.iter().position(|c| c.id.as_deref() == Some(id))) else { continue };
+                    let Some(src) = get_str(&a, "id").and_then(|id| commit_by_id.get(id).copied()) else { continue };
                     if g.commits[src].branch == cur {
                         continue;
                     }
-                    g.commits.push(Commit { id: None, tag: get(&a, "tag"), kind: Kind::CherryPick, branch: cur, parents: heads[cur].into_iter().collect(), picked: Some(src) });
-                    heads[cur] = Some(g.commits.len() - 1);
+                    let idx = push_commit(&mut g.commits, &mut commit_by_id, Commit { id: None, tag: get(&a, "tag"), kind: Kind::CherryPick, branch: cur, parents: heads[cur].into_iter().collect(), picked: Some(src) });
+                    heads[cur] = Some(idx);
                 }
                 _ => skipped.record(line.line, stmt),
             }
@@ -122,16 +128,61 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
     Ok(g)
 }
 
+/// Appends `commit` and indexes its `id` on first appearance, matching linear `.position()`.
+fn push_commit(commits: &mut Vec<Commit>, commit_by_id: &mut HashMap<String, usize>, commit: Commit) -> usize {
+    let idx = commits.len();
+    if let Some(cid) = commit.id.as_ref() {
+        commit_by_id.entry(cid.clone()).or_insert(idx);
+    }
+    commits.push(commit);
+    idx
+}
+
+/// Reusable generational DFS scratch for [`reaches`], avoiding per-merge allocations and resets.
+#[derive(Default)]
+struct ReachScratch {
+    seen_gen: Vec<u32>,
+    cur_gen: u32,
+    stack: Vec<usize>,
+}
+
+impl ReachScratch {
+    fn reset(&mut self, len: usize) -> u32 {
+        if self.seen_gen.len() < len {
+            self.seen_gen.resize(len, 0);
+        }
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.seen_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        self.stack.clear();
+        self.cur_gen
+    }
+}
+
 /// Whether `to` is `from` or one of its ancestors.
-fn reaches(commits: &[Commit], from: usize, to: usize) -> bool {
-    let mut seen = vec![false; commits.len()];
-    let mut stack = vec![from];
-    while let Some(c) = stack.pop() {
+fn reaches(commits: &[Commit], from: usize, to: usize, scratch: &mut ReachScratch) -> bool {
+    if from >= commits.len() || to >= commits.len() {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let stamp = scratch.reset(commits.len());
+    let seen = &mut scratch.seen_gen[..commits.len()];
+    scratch.stack.push(from);
+    while let Some(c) = scratch.stack.pop() {
         if c == to {
             return true;
         }
-        if !std::mem::replace(&mut seen[c], true) {
-            stack.extend(&commits[c].parents);
+        if seen[c] != stamp {
+            seen[c] = stamp;
+            for &p in &commits[c].parents {
+                if p < commits.len() {
+                    scratch.stack.push(p);
+                }
+            }
         }
     }
     false
@@ -217,6 +268,8 @@ pub(crate) fn draw(g: &GitGraph, paint: &DiagramStyle) -> Option<Scene> {
     // Along the flow: each commit after the last, and clear of the label before it on its lane.
     let mut along = vec![0.0f32; g.commits.len()];
     let mut last_on: Vec<Option<usize>> = vec![None; g.branches.len()];
+    let mut branch_tagged = vec![false; g.branches.len()];
+    let mut has_tags = false;
     for (k, c) in g.commits.iter().enumerate() {
         let mut u = if k == 0 { 0.0 } else { along[k - 1] + STEP };
         if across && let Some(p) = last_on[c.branch] {
@@ -225,15 +278,19 @@ pub(crate) fn draw(g: &GitGraph, paint: &DiagramStyle) -> Option<Scene> {
         }
         along[k] = u;
         last_on[c.branch] = Some(k);
+        if !tags[k].text.is_empty() {
+            has_tags = true;
+            if let Some(slot) = branch_tagged.get_mut(c.branch) {
+                *slot = true;
+            }
+        }
     }
-    let has_tags = tags.iter().any(|t| !t.text.is_empty());
     // Across, each lane is as tall as its labels and tags; down, as wide as the widest.
     let mut lane_v = vec![0.0f32; lanes.len()];
     if across {
         let mut v = 0.0;
         for (pos, &b) in lanes.iter().enumerate() {
-            let tagged = g.commits.iter().zip(&tags).any(|(c, t)| c.branch == b && !t.text.is_empty());
-            if tagged {
+            if branch_tagged.get(b).copied().unwrap_or(false) {
                 v += line_h + 10.0;
             }
             lane_v[pos] = v;
@@ -362,3 +419,155 @@ fn glyph(c: &mut Canvas, kind: Kind, at: [f32; 2], fill: Color, paint: &DiagramS
 #[cfg(test)]
 #[path = "git_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn git_graph(src: &str) -> GitGraph {
+        match crate::parse(src).map(|p| p.diagram) {
+            Some(crate::Diagram::Git(g)) => g,
+            _ => panic!("not a git graph: {src:?}"),
+        }
+    }
+
+    fn node(parents: Vec<usize>) -> Commit {
+        Commit { id: None, tag: None, kind: Kind::Normal, branch: 0, parents, picked: None }
+    }
+
+    #[test]
+    fn cherry_pick_matches_first_duplicate_commit_id() {
+        let g = git_graph(
+            "gitGraph\n\
+             commit id: \"root\"\n\
+             branch b1\n\
+             commit id: \"dup\"\n\
+             checkout main\n\
+             branch b2\n\
+             commit id: \"dup\"\n\
+             checkout main\n\
+             cherry-pick id: \"dup\"\n\
+             commit id: \"same\"\n\
+             checkout b1\n\
+             commit id: \"same\"\n\
+             checkout main\n\
+             cherry-pick id: \"same\"\n\
+             merge b2 id: \"dup\"\n\
+             merge b1 id: \"m1\"\n\
+             checkout b2\n\
+             cherry-pick id: \"dup\"\n\
+             cherry-pick id: \"m1\"\n\
+             cherry-pick id: \"missing\"",
+        );
+        assert_eq!(g.commits.len(), 10);
+        assert_eq!(g.commits[3].picked, Some(1));
+        assert_eq!(g.commits[8].picked, Some(1));
+        assert_eq!(g.commits[9].picked, Some(7));
+    }
+
+    #[test]
+    fn duplicate_branch_checkout_switch_and_sequential_merges() {
+        let g = git_graph(
+            "gitGraph\n\
+             commit id: \"c0\"\n\
+             branch feat order: 3\n\
+             commit id: \"f1\"\n\
+             switch main\n\
+             branch main\n\
+             branch feat order: 9\n\
+             checkout unknown\n\
+             switch unknown\n\
+             commit id: \"m1\"\n\
+             merge feat id: \"mf1\"\n\
+             merge feat id: \"mf1-dup\"\n\
+             branch fix\n\
+             commit id: \"x1\"\n\
+             checkout main\n\
+             merge fix id: \"mx1\"\n\
+             checkout feat\n\
+             commit id: \"f2\"\n\
+             switch main\n\
+             merge feat id: \"mf2\"\n\
+             merge fix id: \"mx1-dup\"",
+        );
+        let names: Vec<&str> = g.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["main", "feat", "fix"]);
+        assert_eq!(g.branches[1].order, Some(3.0));
+        let ids: Vec<Option<&str>> = g.commits.iter().map(|c| c.id.as_deref()).collect();
+        assert_eq!(ids, [Some("c0"), Some("f1"), Some("m1"), Some("mf1"), Some("x1"), Some("mx1"), Some("f2"), Some("mf2")]);
+        assert_eq!(g.commits[2].branch, 0);
+        assert_eq!(g.commits[3].parents, [2, 1]);
+        assert_eq!(g.commits[5].parents, [3, 4]);
+        assert_eq!(g.commits[7].parents, [5, 6]);
+    }
+
+    #[test]
+    fn reaches_scratch_reuse_wraparound_and_cycles() {
+        let commits = [node(vec![]), node(vec![0]), node(vec![0]), node(vec![1, 2]), node(vec![1])];
+        let mut scratch = ReachScratch::default();
+        assert!(reaches(&commits, 2, 2, &mut scratch));
+        assert!(!reaches(&[], 0, 0, &mut scratch));
+        assert!(!reaches(&commits, commits.len(), 0, &mut scratch));
+        assert!(!reaches(&commits, 0, commits.len(), &mut scratch));
+        assert!(!reaches(&commits, commits.len(), commits.len(), &mut scratch));
+        // Early return leaves node 1 on the stack; later queries must clear stack and advance stamp.
+        assert!(reaches(&commits, 3, 2, &mut scratch));
+        assert!(!reaches(&commits, 2, 1, &mut scratch));
+        assert!(reaches(&commits, 3, 0, &mut scratch));
+        assert!(!reaches(&commits, 4, 2, &mut scratch));
+        let seen_cap = scratch.seen_gen.capacity();
+        let stack_cap = scratch.stack.capacity();
+        assert!(reaches(&commits, 3, 0, &mut scratch));
+        assert_eq!(scratch.seen_gen.capacity(), seen_cap);
+        assert_eq!(scratch.stack.capacity(), stack_cap);
+
+        // Wraparound u32::MAX -> 0 -> 1 clears poisoned entries matching the wrapped stamp.
+        scratch.cur_gen = u32::MAX;
+        scratch.seen_gen = vec![1; commits.len()];
+        assert!(reaches(&commits, 3, 0, &mut scratch));
+        assert_eq!(scratch.cur_gen, 1);
+        assert!(!reaches(&commits, 1, 2, &mut scratch));
+        assert_eq!(scratch.cur_gen, 2);
+
+        let cyclic = [node(vec![0]), node(vec![2]), node(vec![1])];
+        assert!(!reaches(&cyclic, 0, 1, &mut scratch));
+        assert!(!reaches(&cyclic, 1, 0, &mut scratch));
+        assert!(reaches(&cyclic, 1, 2, &mut scratch));
+
+        let oob = [node(vec![2]), node(vec![])];
+        assert!(!reaches(&oob, 0, 1, &mut scratch));
+        assert!(!reaches(&oob, 0, 2, &mut scratch));
+        let oob_with_valid = [node(vec![2, 1]), node(vec![])];
+        assert!(reaches(&oob_with_valid, 0, 1, &mut scratch));
+    }
+
+    #[test]
+    fn draw_reserves_lane_height_for_tagged_branches() {
+        let paint = DiagramStyle::neutral(false);
+        let extra = small(&paint).line_height + 2.0 * PAD[1] + 10.0;
+        let lane_center = |s: &Scene, name: &str| {
+            let l = s.labels.iter().find(|l| l.text == name).unwrap();
+            [l.at[0] + l.size[0] / 2.0, l.at[1] + l.size[1] / 2.0]
+        };
+        let plain = draw(&git_graph("gitGraph\ncommit id: \"A\"\nbranch mid\ncommit id: \"B\"\nbranch bot\ncommit id: \"C\""), &paint).unwrap();
+        let mid = draw(&git_graph("gitGraph\ncommit id: \"A\"\nbranch mid\ncommit id: \"B\" tag: \"v1\"\nbranch bot\ncommit id: \"C\""), &paint).unwrap();
+        let outer = draw(&git_graph("gitGraph\ncommit id: \"A\" tag: \"v0\"\nbranch mid\ncommit id: \"B\"\nbranch bot\ncommit id: \"C\" tag: \"v2\""), &paint).unwrap();
+        let ordered = draw(&git_graph("gitGraph\ncommit id: \"A\"\nbranch mid order: 2\ncommit id: \"B\"\nbranch bot order: 1\ncommit id: \"C\" tag: \"v1\""), &paint).unwrap();
+
+        let gap = lane_center(&plain, "mid")[1] - lane_center(&plain, "main")[1];
+        assert!(((lane_center(&plain, "bot")[1] - lane_center(&plain, "mid")[1]) - gap).abs() < 1e-3);
+        assert!(((lane_center(&mid, "mid")[1] - lane_center(&mid, "main")[1]) - (gap + extra)).abs() < 1e-3);
+        assert!(((lane_center(&mid, "bot")[1] - lane_center(&mid, "mid")[1]) - gap).abs() < 1e-3);
+        assert!(((lane_center(&outer, "mid")[1] - lane_center(&outer, "main")[1]) - gap).abs() < 1e-3);
+        assert!(((lane_center(&outer, "bot")[1] - lane_center(&outer, "mid")[1]) - (gap + extra)).abs() < 1e-3);
+        assert!(((lane_center(&ordered, "bot")[1] - lane_center(&ordered, "main")[1]) - (gap + extra)).abs() < 1e-3);
+        assert!(((lane_center(&ordered, "mid")[1] - lane_center(&ordered, "bot")[1]) - gap).abs() < 1e-3);
+
+        let down_plain = draw(&git_graph("gitGraph TB:\ncommit id: \"commit-alpha\"\nbranch dev\ncommit id: \"commit-beta\""), &paint).unwrap();
+        let down_tag = draw(&git_graph("gitGraph TB:\ncommit id: \"commit-alpha\"\nbranch dev\ncommit id: \"commit-beta\" tag: \"v1\""), &paint).unwrap();
+        let dx_plain = lane_center(&down_plain, "dev")[0] - lane_center(&down_plain, "main")[0];
+        let dx_tag = lane_center(&down_tag, "dev")[0] - lane_center(&down_tag, "main")[0];
+        let tag_w = measure("v1", small(&paint)).size[0] + 2.0 * PAD[0];
+        assert!(((dx_tag - dx_plain) - (tag_w + 10.0)).abs() < 1e-3);
+    }
+}
