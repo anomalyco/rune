@@ -619,7 +619,7 @@ fn scan_tree(root: &Path, max_workers: usize) -> Result<ScannedTree, String> {
         return Err(format!("{} is not a directory", root.display()));
     }
     let (mut dirs, mut entries, mut files) = (Vec::new(), BTreeMap::new(), Vec::new());
-    walk_dir(root, "", &mut dirs, &mut entries, &mut files)?;
+    let walk_err = walk_dir(root, "", &mut dirs, &mut entries, &mut files).err();
     let hashed = run_lpt_with_state(
         &files,
         max_workers,
@@ -630,6 +630,9 @@ fn scan_tree(root: &Path, max_workers: usize) -> Result<ScannedTree, String> {
     for ((rel, full, _, mode), digest) in files.into_iter().zip(hashed) {
         let (size, sha256) = digest?;
         entries.insert(rel, ScannedEntry::File(ScannedFile { full, size, sha256, mode }));
+    }
+    if let Some(err) = walk_err {
+        return Err(err);
     }
     dirs.sort_unstable();
     Ok(ScannedTree { dirs, entries })
