@@ -34,6 +34,7 @@ mod spv_tests;
 mod support;
 #[cfg(test)]
 mod tests;
+mod wgsl;
 
 pub use catalog::Choice;
 pub use catalog::Param;

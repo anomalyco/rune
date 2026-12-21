@@ -44,6 +44,7 @@ mod spv;
 mod spv_tests;
 mod targets;
 mod timing;
+mod wgsl;
 
 pub use glass::Glass;
 pub use glass::GlassCapacityError;
@@ -386,7 +387,7 @@ impl LightRenderer {
         });
 
         let gbuf_bgl = layout(device, "gbuf", &[bgl::uniform(0, vf), bgl::storage(1, vf)]);
-        let gm = module(device, "light gbuffer", include_str!("shaders/gbuffer.wgsl"));
+        let gm = module(device, "light gbuffer", wgsl::GBUFFER);
         let gpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
         let gbuf_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light gbuffer"),
@@ -409,7 +410,7 @@ impl LightRenderer {
         });
 
         let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, rune_gpu::TextureViewDimension::D2)]);
-        let fm = module(device, "light field", include_str!("shaders/field.wgsl"));
+        let fm = module(device, "light field", wgsl::FIELD);
         let field_pipe = compute(device, "light field", &fm, "main", &[&field_bgl]);
 
         let shadow_bgl = layout(
@@ -425,7 +426,7 @@ impl LightRenderer {
                 bgl::store(6, rune_gpu::TextureViewDimension::D2Array),
             ],
         );
-        let sm = module(device, "light shadow", include_str!("shaders/shadow.wgsl"));
+        let sm = module(device, "light shadow", wgsl::SHADOW);
         let shadow_pipe = compute(device, "light shadow", &sm, "main", &[&shadow_bgl]);
 
         let gi_bgl0 = layout(device, "gi0", &[bgl::uniform(0, c)]);
@@ -481,7 +482,7 @@ impl LightRenderer {
                 bgl::sampler(11, f),
             ],
         );
-        let cm = module(device, "light composite", include_str!("shaders/composite.wgsl"));
+        let cm = module(device, "light composite", wgsl::COMPOSITE);
         let cpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&comp_bgl)], immediate_size: 0 });
         let comp_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("light composite"),

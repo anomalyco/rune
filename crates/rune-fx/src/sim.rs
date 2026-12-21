@@ -32,7 +32,7 @@ const WARMUP_STEPS: usize = 72;
 const WARMUP_STEPS_PER_FRAME: usize = 6;
 const SLOTS: usize = 80;
 const SLOT: usize = 256;
-const FIRESIM_WGSL: &str = include_str!("shaders/firesim.wgsl");
+const FIRESIM_WGSL: &str = crate::wgsl::FIRESIM;
 
 pub(crate) const PIPELINE_COUNT: usize = 6;
 

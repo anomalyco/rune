@@ -13,17 +13,17 @@ use crate::pack::KINDS;
 // `tests::clip_wgsl_matches_rune`) so `rune-fx` builds without reaching outside its crate root
 // under name-version vendoring (e.g. Nix `importCargoLock`) or `cargo package`, while keeping
 // `rune-fx` free of a runtime dependency on `rune`.
-pub(crate) const CLIP: &str = include_str!("shaders/clip.wgsl");
-pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
+pub(crate) const CLIP: &str = crate::wgsl::CLIP;
+pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 pub(crate) const SOURCES: [(&str, &str); KINDS] = [
-    ("glow", include_str!("shaders/glow.wgsl")),
-    ("pulse", include_str!("shaders/pulse.wgsl")),
-    ("electric", include_str!("shaders/electric.wgsl")),
-    ("fire", include_str!("shaders/fire.wgsl")),
-    ("distort", include_str!("shaders/distort.wgsl")),
-    ("motion", include_str!("shaders/motion.wgsl")),
-    ("extras", include_str!("shaders/extras.wgsl")),
-    ("fill", include_str!("shaders/fill.wgsl")),
+    ("glow", crate::wgsl::GLOW),
+    ("pulse", crate::wgsl::PULSE),
+    ("electric", crate::wgsl::ELECTRIC),
+    ("fire", crate::wgsl::FIRE),
+    ("distort", crate::wgsl::DISTORT),
+    ("motion", crate::wgsl::MOTION),
+    ("extras", crate::wgsl::EXTRAS),
+    ("fill", crate::wgsl::FILL),
 ];
 
 pub(crate) const BLENDS: usize = 2;

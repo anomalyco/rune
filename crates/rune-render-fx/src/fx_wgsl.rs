@@ -1,5 +1,5 @@
 //! Embedded FX WGSL shader sources and precompiled DX12 pass metadata (`5` FX `.wgsl` files,
-//! `10` pre-minified `wasm32` inline FX WGSL constants across `7` modules, and `33` FX `.dxbc`
+//! `11` pre-minified `wasm32` inline FX WGSL constants across `8` modules, and `33` FX `.dxbc`
 //! stage files across `14` standalone, paired, and inline passes).
 //!
 //! When `uber-shaders` (or `test`) is enabled, constants come directly from `fx_wgsl_gen.rs.inc`
@@ -51,6 +51,7 @@ mod flat_core_stub {
         CUTOUT,
         DROP_SHADOW_ALPHA_BLUR,
         DROP_SHADOW_COMPOSITE,
+        LAYER_FILTER,
         LAYER_MASK,
         MOTION_BLUR,
         SCROLL_FADE_BLUR_COMPOSITE_BODY,
