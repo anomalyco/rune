@@ -379,8 +379,12 @@ pub(super) fn plan_swapchain_create(
     };
     let present_mode = select_present_mode(config.present_mode, modes);
     // `clipped = VK_TRUE` lets drivers discard obscured swapchain pixels, which would corrupt
-    // preserving sub-rect copies when those regions are later uncovered.
-    let allows_preserving = allow_preserving && present_mode == vk::PresentModeKHR::FIFO;
+    // preserving sub-rect copies when those regions are later uncovered. `MAILBOX` is safe here
+    // alongside `FIFO` because Wayland paces commits via `wl_surface.frame`, `clipped = VK_FALSE`
+    // retains replaced images' `PRESENT_SRC_KHR` texels, and indexed `CopyRing` replays per-image
+    // `image_seq` history rather than assuming sequential FIFO order.
+    let allows_preserving = allow_preserving
+        && matches!(present_mode, vk::PresentModeKHR::FIFO | vk::PresentModeKHR::MAILBOX);
     let create_info = vk::SwapchainCreateInfoKHR {
         flags,
         surface,
@@ -497,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_swapchain_create_sets_clipped_false_only_for_preserving_fifo() {
+    fn plan_swapchain_create_sets_clipped_false_only_for_preserving_fifo_and_mailbox() {
         let caps = vk::SurfaceCapabilitiesKHR {
             min_image_count: 2,
             max_image_count: 8,
@@ -532,13 +536,15 @@ mod tests {
             view_formats: Vec::new(),
         };
 
-        let non_pres = plan_swapchain_create(
-            vk::SurfaceKHR::from_raw(0x88), &cfg_for(PresentMode::Fifo), &caps, &formats, &all_modes,
-            false, false, vk::SwapchainKHR::null(),
-        ).unwrap().expect("plan");
-        assert!(!non_pres.allows_preserving && non_pres.create_info.clipped == vk::TRUE);
+        for mode in [PresentMode::Fifo, PresentMode::Mailbox] {
+            let non_pres = plan_swapchain_create(
+                vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
+                false, false, vk::SwapchainKHR::null(),
+            ).unwrap().expect("plan");
+            assert!(!non_pres.allows_preserving && non_pres.create_info.clipped == vk::TRUE);
+        }
 
-        for mode in [PresentMode::Fifo, PresentMode::AutoVsync] {
+        for mode in [PresentMode::Fifo, PresentMode::AutoVsync, PresentMode::Mailbox] {
             let plan = plan_swapchain_create(
                 vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
                 false, true, vk::SwapchainKHR::null(),
@@ -546,7 +552,7 @@ mod tests {
             assert!(plan.allows_preserving && plan.create_info.clipped == vk::FALSE);
         }
 
-        for mode in [PresentMode::Mailbox, PresentMode::Immediate, PresentMode::FifoRelaxed] {
+        for mode in [PresentMode::Immediate, PresentMode::FifoRelaxed, PresentMode::AutoNoVsync] {
             let plan = plan_swapchain_create(
                 vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
                 false, true, vk::SwapchainKHR::null(),
