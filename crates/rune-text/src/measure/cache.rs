@@ -726,6 +726,8 @@ pub(crate) fn padded_code_insert(
         c.sync_gauge();
     });
 }
+/// Callers must pass a `TextSystem` already synced via `with_text` (`follow_full_faces` and
+/// `follow_global_epochs`), matching `with_content_widths` and `ink::ink`.
 pub(super) fn get_or_measure(
     t: &mut TextSystem,
     kind: MeasureKind,
@@ -735,8 +737,6 @@ pub(super) fn get_or_measure(
     options: RichLayoutOptions,
     compute: impl FnOnce(&mut TextSystem) -> (f32, f32),
 ) -> (f32, f32) {
-    t.follow_full_faces();
-    t.follow_global_epochs();
     let mut scope = scope_of(t);
     get_or_measure_with_scope(t, &mut scope, kind, text, style, max_width, options, |t| (compute(t), true))
 }

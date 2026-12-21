@@ -45,12 +45,7 @@ fn id_slice_bytes(slice: Option<&[FamilyId]>) -> usize {
     })
 }
 
-/// Cached active non-emoji `FamilyId` slices for `Family::Sans`, `Family::Mono`,
-/// `Family::SystemMono`, and bounded `Family::Named` lists (`MAX_NAMED_IDS`).
-///
-/// Owned directly by [`FontState`] so `fonts::system_fonts::coverage` stays decoupled from
-/// `layout::shape_styles`'s shaping-only `PlainAsciiPlanCache` and `ShapeScratch`.
-pub struct ActiveFamilyIdCache {
+struct ActiveFamilyIdCacheInner {
     valid: bool,
     sans_key: String,
     mono_key: String,
@@ -74,16 +69,10 @@ pub struct ActiveFamilyIdCache {
     nnbsp_cov_identity: (u64, u64),
     nnbsp_cov_len: u8,
     nnbsp_cov: [(NnbspCovKey, bool); MAX_NNBSP_COV],
-    #[cfg(any(test, feature = "test-hooks"))]
-    nnbsp_cov_hits: u32,
-    #[cfg(any(test, feature = "test-hooks"))]
-    nnbsp_cov_misses: u32,
-    #[cfg(any(test, feature = "test-hooks"))]
-    load_fallbacks_calls: u32,
     lease: procwatch::Lease,
 }
 
-impl Default for ActiveFamilyIdCache {
+impl Default for ActiveFamilyIdCacheInner {
     fn default() -> Self {
         Self {
             valid: false,
@@ -109,19 +98,19 @@ impl Default for ActiveFamilyIdCache {
             nnbsp_cov_identity: (0, 0),
             nnbsp_cov_len: 0,
             nnbsp_cov: [(EMPTY_NNBSP_KEY, false); MAX_NNBSP_COV],
-            #[cfg(any(test, feature = "test-hooks"))]
-            nnbsp_cov_hits: 0,
-            #[cfg(any(test, feature = "test-hooks"))]
-            nnbsp_cov_misses: 0,
-            #[cfg(any(test, feature = "test-hooks"))]
-            load_fallbacks_calls: 0,
             lease: procwatch::Lease::empty(&super::FONTS_GAUGE),
         }
     }
 }
 
-impl ActiveFamilyIdCache {
-    pub fn heap_bytes(&self) -> usize {
+#[cold]
+#[inline(never)]
+fn alloc_inner() -> Box<ActiveFamilyIdCacheInner> {
+    Box::default()
+}
+
+impl ActiveFamilyIdCacheInner {
+    fn heap_bytes(&self) -> usize {
         let sys_mono_bytes = self
             .system_mono_key
             .capacity()
@@ -147,8 +136,8 @@ impl ActiveFamilyIdCache {
             .iter()
             .map(|(k, v)| k.len().saturating_add(id_slice_bytes(Some(v))))
             .sum();
-        self.sans_key
-            .capacity()
+        std::mem::size_of::<Self>()
+            .saturating_add(self.sans_key.capacity())
             .saturating_add(self.mono_key.capacity())
             .saturating_add(sys_mono_bytes)
             .saturating_add(static_keys)
@@ -159,38 +148,41 @@ impl ActiveFamilyIdCache {
             .saturating_add(entries)
     }
 
-    /// Drops cached slices and releases backing allocations (for idle teardown and `rest()`).
-    pub fn clear(&mut self) {
-        self.valid = false;
-        self.sans_key = String::new();
-        self.mono_key = String::new();
-        self.system_mono_key = Vec::new();
-        self.symbol_key = Vec::new();
-        self.math_key = Vec::new();
-        self.mono_scripts_key = Vec::new();
-        self.alias_len = 0;
-        self.invalidation_epoch = 0;
-        self.shared_epoch = 0;
-        self.font_files_len = 0;
-        self.collection_identity = (0, 0);
-        self.collection_families = 0;
-        self.full_faces_count = 0;
-        self.emoji_key = None;
-        self.lazy_pua_key = (0, 0);
-        self.sans_ids = None;
-        self.mono_ids = None;
-        self.system_mono_ids = None;
-        self.named_ids = FxHashMap::default();
-        self.nnbsp_cov_identity = (0, 0);
-        self.nnbsp_cov_len = 0;
-        self.sync_gauge();
-    }
-
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             self.lease.set(self.heap_bytes());
         }
+    }
+}
+
+/// Cached active non-emoji `FamilyId` slices for `Family::Sans`, `Family::Mono`,
+/// `Family::SystemMono`, and bounded `Family::Named` lists (`MAX_NAMED_IDS`).
+///
+/// Owned directly by [`FontState`] so `fonts::system_fonts::coverage` stays decoupled from
+/// `layout::shape_styles`'s shaping-only `PlainAsciiPlanCache` and `ShapeScratch`.
+/// Cold state is boxed lazily behind `Option<Box<_>>` so unpopulated instances pay `0 B` heap.
+#[derive(Default)]
+pub struct ActiveFamilyIdCache {
+    inner: Option<Box<ActiveFamilyIdCacheInner>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    nnbsp_cov_hits: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    nnbsp_cov_misses: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    load_fallbacks_calls: u32,
+}
+
+impl ActiveFamilyIdCache {
+    pub fn heap_bytes(&self) -> usize {
+        self.inner
+            .as_deref()
+            .map_or(0, ActiveFamilyIdCacheInner::heap_bytes)
+    }
+
+    /// Drops cached slices and releases backing allocations (for idle teardown and `rest()`).
+    pub fn clear(&mut self) {
+        self.inner = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -212,103 +204,118 @@ impl ActiveFamilyIdCache {
         emoji: Option<&'static str>,
         lazy_pua_key: (usize, u64),
     ) {
-        if self.valid
-            && self.alias_len == alias_len
-            && self.invalidation_epoch == invalidation_epoch
-            && self.shared_epoch == shared_epoch
-            && self.font_files_len == font_files_len
-            && self.collection_identity == collection_identity
-            && self.collection_families == collection_families
-            && self.full_faces_count == full_faces_count
-            && self.emoji_key == emoji
-            && self.lazy_pua_key == lazy_pua_key
-            && self.sans_key == sans
-            && self.mono_key == mono
-            && self.symbol_key.as_slice() == symbols
-            && self.math_key.as_slice() == math
-            && self.mono_scripts_key.as_slice() == mono_scripts
-            && self.system_mono_key.as_slice() == system_mono
+        if let Some(inner) = self.inner.as_deref()
+            && inner.valid
+            && inner.alias_len == alias_len
+            && inner.invalidation_epoch == invalidation_epoch
+            && inner.shared_epoch == shared_epoch
+            && inner.font_files_len == font_files_len
+            && inner.collection_identity == collection_identity
+            && inner.collection_families == collection_families
+            && inner.full_faces_count == full_faces_count
+            && inner.emoji_key == emoji
+            && inner.lazy_pua_key == lazy_pua_key
+            && inner.sans_key == sans
+            && inner.mono_key == mono
+            && inner.symbol_key.as_slice() == symbols
+            && inner.math_key.as_slice() == math
+            && inner.mono_scripts_key.as_slice() == mono_scripts
+            && inner.system_mono_key.as_slice() == system_mono
         {
             return;
         }
-        self.valid = true;
-        self.sans_key.clear();
-        self.sans_key.push_str(sans);
-        self.mono_key.clear();
-        self.mono_key.push_str(mono);
-        self.system_mono_key.clear();
-        self.system_mono_key.extend_from_slice(system_mono);
-        self.symbol_key.clear();
-        self.symbol_key.extend_from_slice(symbols);
-        self.math_key.clear();
-        self.math_key.extend_from_slice(math);
-        self.mono_scripts_key.clear();
-        self.mono_scripts_key.extend_from_slice(mono_scripts);
-        self.alias_len = alias_len;
-        self.invalidation_epoch = invalidation_epoch;
-        self.shared_epoch = shared_epoch;
-        self.font_files_len = font_files_len;
-        self.collection_identity = collection_identity;
-        self.collection_families = collection_families;
-        self.full_faces_count = full_faces_count;
-        self.emoji_key = emoji;
-        self.lazy_pua_key = lazy_pua_key;
-        self.sans_ids = None;
-        self.mono_ids = None;
-        self.system_mono_ids = None;
-        self.named_ids.clear();
-        self.nnbsp_cov_identity = (0, 0);
-        self.nnbsp_cov_len = 0;
-        self.sync_gauge();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        inner.valid = true;
+        inner.sans_key.clear();
+        inner.sans_key.push_str(sans);
+        inner.mono_key.clear();
+        inner.mono_key.push_str(mono);
+        inner.system_mono_key.clear();
+        inner.system_mono_key.extend_from_slice(system_mono);
+        inner.symbol_key.clear();
+        inner.symbol_key.extend_from_slice(symbols);
+        inner.math_key.clear();
+        inner.math_key.extend_from_slice(math);
+        inner.mono_scripts_key.clear();
+        inner.mono_scripts_key.extend_from_slice(mono_scripts);
+        inner.alias_len = alias_len;
+        inner.invalidation_epoch = invalidation_epoch;
+        inner.shared_epoch = shared_epoch;
+        inner.font_files_len = font_files_len;
+        inner.collection_identity = collection_identity;
+        inner.collection_families = collection_families;
+        inner.full_faces_count = full_faces_count;
+        inner.emoji_key = emoji;
+        inner.lazy_pua_key = lazy_pua_key;
+        inner.sans_ids = None;
+        inner.mono_ids = None;
+        inner.system_mono_ids = None;
+        inner.named_ids.clear();
+        inner.nnbsp_cov_identity = (0, 0);
+        inner.nnbsp_cov_len = 0;
+        inner.sync_gauge();
     }
 
     #[inline]
     pub fn sans_ids(&self) -> Option<Rc<[FamilyId]>> {
-        self.sans_ids.as_ref().map(Rc::clone)
+        self.inner
+            .as_deref()
+            .and_then(|inner| inner.sans_ids.as_ref().map(Rc::clone))
     }
     #[inline]
     pub fn set_sans_ids(&mut self, ids: Rc<[FamilyId]>) {
-        self.sans_ids = Some(ids);
-        self.sync_gauge();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        inner.sans_ids = Some(ids);
+        inner.sync_gauge();
     }
     #[inline]
     pub fn mono_ids(&self) -> Option<Rc<[FamilyId]>> {
-        self.mono_ids.as_ref().map(Rc::clone)
+        self.inner
+            .as_deref()
+            .and_then(|inner| inner.mono_ids.as_ref().map(Rc::clone))
     }
     #[inline]
     pub fn set_mono_ids(&mut self, ids: Rc<[FamilyId]>) {
-        self.mono_ids = Some(ids);
-        self.sync_gauge();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        inner.mono_ids = Some(ids);
+        inner.sync_gauge();
     }
     #[inline]
     pub fn system_mono_ids(&self) -> Option<Rc<[FamilyId]>> {
-        self.system_mono_ids.as_ref().map(Rc::clone)
+        self.inner
+            .as_deref()
+            .and_then(|inner| inner.system_mono_ids.as_ref().map(Rc::clone))
     }
     #[inline]
     pub fn set_system_mono_ids(&mut self, ids: Rc<[FamilyId]>) {
-        self.system_mono_ids = Some(ids);
-        self.sync_gauge();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        inner.system_mono_ids = Some(ids);
+        inner.sync_gauge();
     }
     #[inline]
     pub fn named_ids(&self, list: &str) -> Option<Rc<[FamilyId]>> {
-        self.named_ids.get(list).map(Rc::clone)
+        self.inner
+            .as_deref()
+            .and_then(|inner| inner.named_ids.get(list).map(Rc::clone))
     }
     #[inline]
     pub fn set_named_ids(&mut self, list: &str, ids: Rc<[FamilyId]>) {
-        if self.named_ids.len() >= MAX_NAMED_IDS {
-            self.named_ids.clear();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        if inner.named_ids.len() >= MAX_NAMED_IDS {
+            inner.named_ids.clear();
         }
-        self.named_ids.insert(Box::from(list), ids);
-        self.sync_gauge();
+        inner.named_ids.insert(Box::from(list), ids);
+        inner.sync_gauge();
     }
     #[inline]
     pub(crate) fn nnbsp_covered(&mut self, identity: (u64, u64), key: NnbspCovKey) -> Option<bool> {
-        if self.nnbsp_cov_identity != identity {
-            self.nnbsp_cov_identity = identity;
-            self.nnbsp_cov_len = 0;
+        let inner = self.inner.as_deref_mut()?;
+        if inner.nnbsp_cov_identity != identity {
+            inner.nnbsp_cov_identity = identity;
+            inner.nnbsp_cov_len = 0;
             return None;
         }
-        for &(k, covered) in &self.nnbsp_cov[..usize::from(self.nnbsp_cov_len)] {
+        for &(k, covered) in &inner.nnbsp_cov[..usize::from(inner.nnbsp_cov_len)] {
             if k == key {
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
@@ -321,21 +328,26 @@ impl ActiveFamilyIdCache {
     }
     #[inline]
     pub(crate) fn set_nnbsp_covered(&mut self, identity: (u64, u64), key: NnbspCovKey, covered: bool) {
-        if self.nnbsp_cov_identity != identity {
-            self.nnbsp_cov_identity = identity;
-            self.nnbsp_cov_len = 0;
-        }
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.nnbsp_cov_misses = self.nnbsp_cov_misses.saturating_add(1);
         }
-        let len = usize::from(self.nnbsp_cov_len);
+        let created = self.inner.is_none();
+        let inner = self.inner.get_or_insert_with(alloc_inner);
+        if inner.nnbsp_cov_identity != identity {
+            inner.nnbsp_cov_identity = identity;
+            inner.nnbsp_cov_len = 0;
+        }
+        let len = usize::from(inner.nnbsp_cov_len);
         if len >= MAX_NNBSP_COV {
-            self.nnbsp_cov[0] = (key, covered);
-            self.nnbsp_cov_len = 1;
+            inner.nnbsp_cov[0] = (key, covered);
+            inner.nnbsp_cov_len = 1;
         } else {
-            self.nnbsp_cov[len] = (key, covered);
-            self.nnbsp_cov_len = (len + 1) as u8;
+            inner.nnbsp_cov[len] = (key, covered);
+            inner.nnbsp_cov_len = (len + 1) as u8;
+        }
+        if created {
+            inner.sync_gauge();
         }
     }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -361,11 +373,11 @@ impl ActiveFamilyIdCache {
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn named_ids_len(&self) -> usize {
-        self.named_ids.len()
+        self.inner.as_deref().map_or(0, |inner| inner.named_ids.len())
     }
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn gauge_bytes(&self) -> usize {
-        self.lease.bytes()
+        self.inner.as_deref().map_or(0, |inner| inner.lease.bytes())
     }
 }

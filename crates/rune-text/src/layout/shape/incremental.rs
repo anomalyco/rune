@@ -193,7 +193,7 @@ impl IncrementalSlot {
 /// `rune.text.caches` (`CACHES_GAUGE`) and retaining `0 B` on `Keep::Secret` / `spec.redacted`.
 #[derive(Default)]
 pub(crate) struct IncrementalEditCache {
-    pub(super) slots: [Option<IncrementalSlot>; INCR_SLOTS],
+    pub(super) slots: [Option<Box<IncrementalSlot>>; INCR_SLOTS],
     next_evict: usize,
     lease: CacheLease,
     pub(super) last_diff: Option<LastIncrementalDiff>,
@@ -208,7 +208,7 @@ impl IncrementalEditCache {
     }
 
     fn sync_gauge(&mut self) {
-        let bytes: usize = self.slots.iter().flatten().map(IncrementalSlot::heap_bytes).sum();
+        let bytes: usize = self.slots.iter().filter_map(Option::as_deref).map(IncrementalSlot::heap_bytes).sum();
         self.lease.set(bytes);
     }
 
@@ -417,12 +417,12 @@ impl TextSystem {
             return;
         }
 
-        self.incremental_edit.slots[target_idx] = Some(IncrementalSlot {
+        self.incremental_edit.slots[target_idx] = Some(Box::new(IncrementalSlot {
             config, default_span, verified_default_faces, shape_key, last_key: key, layout_id,
             text: Zeroizing::new(owned), text_hash, model_id, is_plain_ascii, has_bidi,
             has_brackets_or_explicit, top2_width, same_commit_diff: None, certified_ascii_table,
             min_content_top2: None,
-        });
+        }));
         self.incremental_edit.sync_gauge();
     }
 
@@ -437,7 +437,7 @@ impl TextSystem {
             return None;
         }
         for (idx, slot_opt) in self.incremental_edit.slots.iter().enumerate() {
-            let Some(slot) = slot_opt else { continue };
+            let Some(slot) = slot_opt.as_deref() else { continue };
             if slot.config != *cfg { continue; }
             if let Some(prev_bp) = prev_hint {
                 if crate::layout::id::of(prev_bp) == Some(slot.layout_id) {
@@ -518,7 +518,7 @@ impl TextSystem {
             self.find_matching_incremental_slot(&cfg, hint_model, cache, prev_hint)?;
 
         let matched = {
-            let slot = self.incremental_edit.slots[slot_idx].as_ref()?;
+            let slot = self.incremental_edit.slots[slot_idx].as_deref()?;
             let (edit_start, old_edit_end, new_edit_end, new_model_id, new_text_hash) =
                 tight_edit_bounds(slot.text.as_str(), text, slot.model_id, slot.text_hash, spec.shape_key);
             if edit_start == old_edit_end && edit_start == new_edit_end { return None; }
@@ -559,7 +559,7 @@ impl TextSystem {
         };
 
         let s1 = {
-            let slot = self.incremental_edit.slots[slot_idx].as_ref()?;
+            let slot = self.incremental_edit.slots[slot_idx].as_deref()?;
             let old_bp: &BrokenParagraph = match prev_hint {
                 Some(bp) => bp,
                 None => &self.layouts.get(&old_cache_key?)?.value,
@@ -656,7 +656,7 @@ impl TextSystem {
         let mut drop_slot = false;
         let mut updated_diff = None;
         if let Some(max_cap) = self.incremental_edit.prepare_update(slot_idx, text.len())
-            && let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut()
+            && let Some(slot) = self.incremental_edit.slots[slot_idx].as_deref_mut()
         {
             let inserted = &text[matched.edit_start..matched.new_edit_end];
             if budget::update_slot_text(&mut slot.text, matched.edit_start, matched.old_edit_end, inserted, text.len(), max_cap) {
@@ -718,7 +718,7 @@ impl TextSystem {
         target: &mut BrokenParagraph,
     ) -> Option<(usize, [Top2Width; 2])> {
         let (slot_idx, scd) = self.incremental_edit.slots.iter().enumerate().find_map(|(i, s)| {
-            let scd = s.as_ref()?.same_commit_diff?;
+            let scd = s.as_deref()?.same_commit_diff?;
             (scd.generation == g && scd.new_shape_key == shape_key).then_some((i, scd))
         })?;
         let break_params = build_incremental_break_params(shaped, spec.content, spec, scale, max_width, align)?;
@@ -744,7 +744,7 @@ impl TextSystem {
         layout_id: LayoutId,
         top2: [Top2Width; 2],
     ) {
-        if let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut() {
+        if let Some(slot) = self.incremental_edit.slots[slot_idx].as_deref_mut() {
             slot.last_key = definite_key;
             slot.layout_id = layout_id;
             slot.top2_width = Some(top2);
