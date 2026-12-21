@@ -94,10 +94,12 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # opt-level="s" below matches macos-tests.yml, while codegen-units=32 shrinks per-CGU LLVM
-      # peak RSS. Warm dependencies under CARGO_BUILD_JOBS=2, then build and run the heavy test
-      # harnesses serially under CARGO_BUILD_JOBS=1 so large test crates cannot overlap in RAM.
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.3-80.3 MiB __text
+      # at -O0, >= 47.7 MiB / 37.3% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -113,26 +115,19 @@ jobs:
           shared-key: linux-shard-2-rune-core
           cache-on-failure: true
       # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
-      # Keep the four --config flags character-for-character identical across warmup and test run
+      # Keep the seven --config flags character-for-character identical across warmup and test run
       # so Cargo reuses `librune.rlib` without rebuilding it.
       - name: Warm up Shard 2 dependencies
         shell: bash
         run: |
           set -euo pipefail
           CARGO_BUILD_JOBS=2 cargo test --no-run \
-            --config 'profile.test.package.rune.opt-level="s"' \
             --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
             --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
@@ -141,19 +136,12 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
-            --config 'profile.test.package.rune.opt-level="s"' \
             --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
             --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
@@ -327,10 +315,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # opt-level="s" below matches macos-tests.yml, while codegen-units=32 shrinks per-CGU LLVM
-      # peak RSS. Warm dependencies under CARGO_BUILD_JOBS=2, then build and run the heavy test
-      # harnesses serially under CARGO_BUILD_JOBS=1 so large test crates cannot overlap in RAM.
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml, matching macos-tests.yml (after
+      # #10956 and #10981 split the monolithic `rune --lib` into 17 targets of 49.3-80.3 MiB __text
+      # at -O0, >= 47.7 MiB / 37.3% headroom under +/-128 MiB arm64_b26; opt-level = 1 remains banned
+      # on aarch64 due to the rustc 1.99.1 PartialEq miscompile). Keep codegen-units=32 to shrink
+      # per-CGU LLVM peak RSS on 16 GB runners: warm dependencies under CARGO_BUILD_JOBS=2, then
+      # build and run test harnesses serially under CARGO_BUILD_JOBS=1 so they cannot overlap in RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -342,27 +332,20 @@ jobs:
           shared-key: windows-shard-2-rune-core
           cache-on-failure: true
       # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
-      # Use bash so single quotes preserve the inner TOML quotes around "s" identically to Linux/macOS.
-      # Keep the four --config flags character-for-character identical across warmup and test run
+      # Use bash so inline CARGO_BUILD_JOBS= env assignments and line continuations match Linux.
+      # Keep the seven --config flags character-for-character identical across warmup and test run
       # so Cargo reuses `librune.rlib` without rebuilding it.
       - name: Warm up Shard 2 dependencies
         shell: bash
         run: |
           set -euo pipefail
           CARGO_BUILD_JOBS=2 cargo test --no-run \
-            --config 'profile.test.package.rune.opt-level="s"' \
             --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
             --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
@@ -371,19 +354,12 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
-            --config 'profile.test.package.rune.opt-level="s"' \
             --config 'profile.test.package.rune.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime.opt-level="s"' \
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-a11y.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-a11y.codegen-units=32' \
-            --config 'profile.test.package.rune-runtime-paint.opt-level="s"' \
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
-            --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            --config 'profile.test.package.rune-shell.opt-level="s"' \
             --config 'profile.test.package.rune-shell.codegen-units=32' \
-            --config 'profile.test.package.rune-devtools.opt-level="s"' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters

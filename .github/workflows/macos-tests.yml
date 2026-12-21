@@ -89,9 +89,11 @@ jobs:
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 120
     env:
-      # At opt-level=0, `rune --lib` test __text hits 644.5 MiB, exceeding Xcode ld-prime's +/-128 MiB arm64_b26
-      # reach; opt-level="s" below shrinks it ~3-4x while avoiding the rustc 1.99.1 aarch64 opt-level=1 PartialEq
-      # miscompile (Cargo.toml:258). Cap parallel jobs at 4 to bound rustc RSS on 6-vCPU runners.
+      # Uses [profile.test.package.*] opt-level = 0 from Cargo.toml. Pre-split `rune --lib` test __text
+      # hit 644.5 MiB at -O0; after #10956 and #10981 the 17 targets are 49.3-80.3 MiB __text at -O0
+      # (>= 47.7 MiB / 37.3% headroom under Xcode ld-prime's +/-128 MiB arm64_b26 reach). Do not use
+      # opt-level = 1 on aarch64: it remains banned due to the rustc 1.99.1 PartialEq miscompile
+      # (Cargo.toml [profile.test]). Cap parallel jobs at 4 to bound rustc RSS on 6-vCPU runners.
       CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@v5
@@ -102,17 +104,9 @@ jobs:
           cache-on-failure: true
       # Keep shader freshness, pipeline, rendering, font, menu, and macos_harness tests enabled.
       # Timestamp query tests self-skip when the virtual Metal adapter lacks TIMESTAMP_QUERY.
-      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
       - name: Run unified rune unit, integration, motion stability, and macos_harness tests
         run: >-
           cargo nextest run --profile ci --no-fail-fast
-          --config 'profile.test.package.rune.opt-level="s"'
-          --config 'profile.test.package.rune-runtime.opt-level="s"'
-          --config 'profile.test.package.rune-runtime-a11y.opt-level="s"'
-          --config 'profile.test.package.rune-runtime-paint.opt-level="s"'
-          --config 'profile.test.package.rune-host.opt-level="s"'
-          --config 'profile.test.package.rune-shell.opt-level="s"'
-          --config 'profile.test.package.rune-devtools.opt-level="s"'
           -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
