@@ -368,108 +368,297 @@ module.exports = {
     assert!(rt.find("3").is_some(), "row 3 mounted under borrowed key \"3\"");
 }
 
-/// `KeyBatch` caches one aligned `ROW_KEY_BATCH` window, reuses its arena buffer across refills,
-/// preserves empty and multi-byte UTF-8 keys, and falls back to decimal indices on short, empty,
-/// missing, or out-of-range fetches.
+/// Multi-batch `ui.virtualList` (65 and 130 rows, spanning multiple `ROW_KEY_BATCH` chunks below
+/// the 256-row frame-zero prefix threshold) calls `rowKey(i)` once per row on initial mount,
+/// version bumps, and reorders, keeping probe and memo keys consistent on stateful callbacks.
 #[test]
-fn key_batch_window_refill_edges_and_fallbacks() {
+fn virtual_list_calls_row_key_once_per_row_across_batches() {
+    for count in [65usize, 130] {
+        let src = format!(
+            r#"
+const ui = require("@rune/ui");
+const count = {count};
+let ids = [];
+const keyCalls = [];
+for (let i = 0; i < count; i += 1) {{
+    ids.push("item-" + i);
+    keyCalls.push(0);
+}}
+let listVersion = 1;
+let rowBuilds = 0;
+function resetCalls() {{
+    for (let i = 0; i < count; i += 1) keyCalls[i] = 0;
+}}
+module.exports = {{
+    render() {{
+        return ui.virtualList({{
+            key: "vlist",
+            w: 200,
+            h: 300,
+            count: ids.length,
+            estimatedRowHeight: 30,
+            version: listVersion,
+            rowKey(i) {{
+                keyCalls[i] += 1;
+                return ids[i] + "-c" + keyCalls[i];
+            }},
+            renderRow(i) {{
+                rowBuilds += 1;
+                return ui.box({{ w: 200, h: 30 }}, [ui.text(ids[i])]);
+            }},
+        }});
+    }},
+    bumpVersion() {{
+        listVersion += 1;
+        resetCalls();
+    }},
+    reorder() {{
+        const next = [];
+        for (let i = count - 1; i >= 0; i -= 1) next.push(ids[i]);
+        ids = next;
+        listVersion += 1;
+        resetCalls();
+    }},
+    stats() {{
+        let total = 0;
+        let max = 0;
+        for (let i = 0; i < count; i += 1) {{
+            total += keyCalls[i];
+            if (keyCalls[i] > max) max = keyCalls[i];
+        }}
+        return {{ total, max, rowBuilds, keyCalls }};
+    }},
+}};
+"#
+        );
+        let name = format!("vlist_row_key_once_{count}");
+        let script = Script::new(&name, Sources::single(src.as_str()));
+        assert!(script.error().is_none(), "start: {:?}", script.error());
+        let mut rt = Runtime::new(
+            script,
+            |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+            (200.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        let ones = Data::List((0..count).map(|_| 1.into()).collect());
+
+        rt.frame(0.0);
+        assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+        let s0 = eval_state(&rt.state, "stats");
+        let b0 = s0.get("rowBuilds").as_i64().unwrap_or(0);
+        assert!(b0 > 0, "count={count}: initial mount must build visible rows");
+        assert_eq!(s0.get("total").as_i64(), Some(count as i64));
+        assert_eq!(s0.get("max").as_i64(), Some(1));
+        assert_eq!(s0.get("keyCalls"), &ones);
+        assert!(rt.find("item-0-c1").is_some());
+        assert!(rt.find("item-0-c2").is_none());
+
+        // Version bump with unchanged keys scans all rows and rebuilds visible rows without
+        // re-calling `rowKey` for batch 0.
+        assert!(rt.state.call("bumpVersion", []).is_ok(), "bumpVersion");
+        rt.invalidate();
+        rt.frame(0.016);
+        let s1 = eval_state(&rt.state, "stats");
+        let b1 = s1.get("rowBuilds").as_i64().unwrap_or(0);
+        assert!(b1 > b0, "count={count}: version bump must rebuild visible rows");
+        assert_eq!(s1.get("total").as_i64(), Some(count as i64));
+        assert_eq!(s1.get("max").as_i64(), Some(1));
+        assert_eq!(s1.get("keyCalls"), &ones);
+        assert!(rt.find("item-0-c1").is_some());
+        assert!(rt.find("item-0-c2").is_none());
+
+        // Reorder + version bump also probes and builds each row with a single `rowKey` call.
+        assert!(rt.state.call("reorder", []).is_ok(), "reorder");
+        rt.invalidate();
+        rt.frame(0.032);
+        let s2 = eval_state(&rt.state, "stats");
+        assert_eq!(s2.get("total").as_i64(), Some(count as i64));
+        assert_eq!(s2.get("max").as_i64(), Some(1));
+        assert_eq!(s2.get("keyCalls"), &ones);
+        let b2 = s2.get("rowBuilds").as_i64().unwrap_or(0);
+        assert!(b2 > b1, "count={count}: reorder version bump must rebuild visible rows");
+        let moved_first = format!("item-{}-c1", count - 1);
+        let moved_dup = format!("item-{}-c2", count - 1);
+        assert!(
+            rt.find(&moved_first).is_some() || rt.find("item-0-c1").is_some(),
+            "count={count}: reordered mounted row must keep its single-call key"
+        );
+        assert!(rt.find("item-0-c2").is_none());
+        assert!(rt.find(&moved_dup).is_none());
+    }
+}
+
+/// `KeyCache` retains multiple aligned `ROW_KEY_BATCH` windows in one flat arena up to
+/// `KEY_CACHE_CAP`, preserves probe-vs-memo parity on stateful fetches, distinguishes `""` from
+/// missing/short/empty batch fallback, and saturates near `usize::MAX`.
+#[test]
+fn key_cache_multi_batch_edges_and_cap() {
     use std::cell::RefCell;
 
-    let cache = RefCell::new(super::KeyBatch::new());
-    let mut fetches = Vec::new();
-    let probe = |count: usize, i: usize, fetches: &mut Vec<(usize, usize)>| {
-        super::with_row_key(
-            &cache,
-            count,
-            i,
-            |start, end| {
-                assert!(
-                    cache.try_borrow_mut().is_ok(),
-                    "cache must not stay borrowed during batch fetch"
-                );
-                fetches.push((start, end));
-                Some((start..end).map(|idx| format!("k{idx:04}")).collect())
-            },
-            str::to_owned,
-        )
-    };
-
-    assert_eq!(probe(130, 0, &mut fetches), "k0000");
-    assert_eq!(probe(130, 63, &mut fetches), "k0063");
-    assert_eq!(fetches, [(0, 64)]);
-
-    let (cap_before, ptr_before) = {
-        let batch = cache.borrow();
-        (batch.arena.capacity(), batch.arena.as_ptr())
-    };
-    assert_eq!(probe(130, 64, &mut fetches), "k0064");
-    assert_eq!(probe(130, 127, &mut fetches), "k0127");
-    assert_eq!(fetches, [(0, 64), (64, 128)]);
-    {
-        let batch = cache.borrow();
-        assert_eq!(batch.arena.capacity(), cap_before);
-        assert_eq!(batch.arena.as_ptr(), ptr_before);
+    for count in [65usize, 130] {
+        let cache = RefCell::new(super::KeyCache::new());
+        let calls = RefCell::new(vec![0usize; count]);
+        let fetches = RefCell::new(Vec::new());
+        let probe = |i: usize| {
+            super::with_row_key(
+                &cache,
+                count,
+                i,
+                |start, end| {
+                    assert!(
+                        cache.try_borrow_mut().is_ok(),
+                        "cache must not stay borrowed during batch fetch"
+                    );
+                    fetches.borrow_mut().push((start, end));
+                    let mut c = calls.borrow_mut();
+                    Some(
+                        (start..end)
+                            .map(|idx| {
+                                c[idx] += 1;
+                                format!("k{idx:04}-c{}", c[idx])
+                            })
+                            .collect(),
+                    )
+                },
+                str::to_owned,
+            )
+        };
+        let probed: Vec<String> = (0..count).map(&probe).collect();
+        let memo_pass: Vec<String> = (0..count).map(&probe).collect();
+        assert_eq!(probed, memo_pass, "probe and memo keys must match");
+        assert!(calls.borrow().iter().all(|&n| n == 1));
+        assert_eq!(cache.borrow().spans.len(), count);
+        assert_eq!(
+            cache.borrow().batches.len(),
+            count.div_ceil(super::ROW_KEY_BATCH)
+        );
+        assert_eq!(fetches.borrow().len(), count.div_ceil(super::ROW_KEY_BATCH));
     }
 
-    assert_eq!(probe(130, 129, &mut fetches), "k0129");
-    assert_eq!(probe(130, 128, &mut fetches), "k0128");
-    assert_eq!(probe(130, 5, &mut fetches), "k0005");
-    assert_eq!(probe(130, 0, &mut fetches), "k0000");
-    assert_eq!(fetches, [(0, 64), (64, 128), (128, 130), (0, 64)]);
-
-    // Out-of-range indices never fetch and reuse decimal fallback (including >= 1024).
-    fetches.clear();
-    assert_eq!(probe(0, 0, &mut fetches), "0");
-    assert_eq!(probe(10, 10, &mut fetches), "10");
-    assert_eq!(probe(10, 1024, &mut fetches), "1024");
-    assert_eq!(probe(10, usize::MAX, &mut fetches), usize::MAX.to_string());
-    assert!(fetches.is_empty());
-
-    // Empty keys and multi-byte UTF-8 round-trip verbatim without extra fetches.
-    let utf8_cache = RefCell::new(super::KeyBatch::new());
-    let mut calls = 0usize;
-    let expected = ["", "\u{03b1}\u{03b2}", "", "\u{1f680}"];
-    for (idx, want) in expected.iter().enumerate() {
+    // Out-of-order batch fetches keep `batches` strictly sorted and hit without refetching.
+    let ooo = RefCell::new(super::KeyCache::new());
+    let mut ooo_fetches = 0usize;
+    for i in [199usize, 5, 100, 130, 5, 199, 100, 130] {
         let got = super::with_row_key(
-            &utf8_cache,
-            expected.len(),
-            idx,
+            &ooo,
+            200,
+            i,
             |start, end| {
-                assert_eq!((start, end), (0, 4));
-                calls += 1;
-                Some(expected.iter().map(|s| (*s).to_owned()).collect())
+                ooo_fetches += 1;
+                Some((start..end).map(|idx| format!("r{idx}")).collect())
             },
             str::to_owned,
         );
-        assert_eq!(got, *want);
+        assert_eq!(got, format!("r{i}"));
+    }
+    assert_eq!(ooo_fetches, 4);
+    let bases: Vec<usize> = ooo.borrow().batches.iter().map(|b| b.base).collect();
+    assert_eq!(bases, [0, 64, 128, 192]);
+
+    // Empty keys and multi-byte UTF-8 stay distinct from index fallback without extra fetches.
+    let utf8_cache = RefCell::new(super::KeyCache::new());
+    let mut calls = 0usize;
+    let expected = ["", "\u{03b1}\u{03b2}", "", "\u{1f680}"];
+    for pass in 0..2 {
+        for (idx, want) in expected.iter().enumerate() {
+            let got = super::with_row_key(
+                &utf8_cache,
+                expected.len(),
+                idx,
+                |start, end| {
+                    assert_eq!((start, end), (0, 4));
+                    calls += 1;
+                    Some(expected.iter().map(|s| (*s).to_owned()).collect())
+                },
+                str::to_owned,
+            );
+            assert_eq!(got, *want, "pass={pass} idx={idx}");
+        }
     }
     assert_eq!(calls, 1);
 
     // Short batch, empty batch, `None` (detached), and over-long batch handling.
-    let short_cache = RefCell::new(super::KeyBatch::new());
+    let short_cache = RefCell::new(super::KeyCache::new());
+    let mut short_fetches = 0usize;
     let got = super::with_row_key(
         &short_cache,
         70,
         10,
-        |_, _| Some(vec!["only0".to_owned(), "only1".to_owned()]),
+        |_, _| {
+            short_fetches += 1;
+            Some(vec!["only0".to_owned(), String::new()])
+        },
         str::to_owned,
     );
     assert_eq!(got, "10");
-    let hit = super::with_row_key(&short_cache, 70, 1, |_, _| None, str::to_owned);
-    assert_eq!(hit, "only1");
-    let detached = super::with_row_key(&short_cache, 70, 66, |_, _| None, str::to_owned);
-    assert_eq!(detached, "66");
-    let still_cached = super::with_row_key(&short_cache, 70, 0, |_, _| None, str::to_owned);
-    assert_eq!(still_cached, "only0");
-    let empty = super::with_row_key(&short_cache, 70, 65, |_, _| Some(Vec::new()), str::to_owned);
-    assert_eq!(empty, "65");
+    for (idx, want) in [(0usize, "only0"), (1, ""), (10, "10")] {
+        let hit = super::with_row_key(
+            &short_cache,
+            70,
+            idx,
+            |_, _| {
+                short_fetches += 1;
+                None
+            },
+            str::to_owned,
+        );
+        assert_eq!(hit, want, "idx={idx}");
+    }
+    assert_eq!(short_fetches, 1);
+    // `None` (detached) falls back without caching or clobbering existing batches.
+    assert_eq!(super::with_row_key(&short_cache, 70, 66, |_, _| None, str::to_owned), "66");
+    assert_eq!(short_cache.borrow().batches.len(), 1);
+    assert_eq!(super::with_row_key(&short_cache, 70, 0, |_, _| None, str::to_owned), "only0");
+    // Empty `Some(vec![])` caches fallback spans for the batch.
+    let mut empty_fetches = 0usize;
+    let got_empty = super::with_row_key(
+        &short_cache,
+        70,
+        65,
+        |_, _| {
+            empty_fetches += 1;
+            Some(Vec::new())
+        },
+        str::to_owned,
+    );
+    assert_eq!(got_empty, "65");
+    assert_eq!(
+        super::with_row_key(
+            &short_cache,
+            70,
+            66,
+            |_, _| {
+                empty_fetches += 1;
+                Some(Vec::new())
+            },
+            str::to_owned,
+        ),
+        "66"
+    );
+    assert_eq!(empty_fetches, 1);
 
-    // Near `usize::MAX`, `end` saturates instead of overflowing.
+    // Out-of-range and `usize::MAX` saturation.
+    let edge_cache = RefCell::new(super::KeyCache::new());
+    let mut edge_calls = 0usize;
+    for (count, i) in [(0usize, 0usize), (10, 10), (10, 1024), (10, usize::MAX)] {
+        let got = super::with_row_key(
+            &edge_cache,
+            count,
+            i,
+            |_, _| {
+                edge_calls += 1;
+                None
+            },
+            str::to_owned,
+        );
+        assert_eq!(got, i.to_string());
+    }
+    assert_eq!(edge_calls, 0);
     let edge_i = usize::MAX - 1;
     let edge_start = (edge_i / super::ROW_KEY_BATCH) * super::ROW_KEY_BATCH;
     let mut edge_range = None;
     let edge = super::with_row_key(
-        &short_cache,
+        &edge_cache,
         usize::MAX,
         edge_i,
         |start, end| {
@@ -481,11 +670,68 @@ fn key_batch_window_refill_edges_and_fallbacks() {
     assert_eq!(edge_range, Some((edge_start, usize::MAX)));
     assert_eq!(edge, edge_i.to_string());
 
-    // Excess entries beyond `ROW_KEY_BATCH` are ignored cleanly without out-of-bounds writes.
+    // Excess entries beyond `ROW_KEY_BATCH` are ignored cleanly.
     let overlong: Vec<String> = (0..super::ROW_KEY_BATCH + 6).map(|n| n.to_string()).collect();
-    short_cache.borrow_mut().populate(0, &overlong);
-    assert_eq!(short_cache.borrow().get(super::ROW_KEY_BATCH - 1), Some("63"));
-    assert_eq!(short_cache.borrow().get(super::ROW_KEY_BATCH), None);
+    edge_cache.borrow_mut().insert(0, super::ROW_KEY_BATCH, &overlong);
+    assert_eq!(edge_cache.borrow().spans.len(), super::ROW_KEY_BATCH);
+    assert!(matches!(
+        edge_cache.borrow().get(super::ROW_KEY_BATCH - 1),
+        Some(super::CachedKey::Str("63"))
+    ));
+    assert!(edge_cache.borrow().get(super::ROW_KEY_BATCH).is_none());
+
+    // Cap at `KEY_CACHE_CAP`: earlier batches stay retained; batches past the cap are served
+    // directly without growing `spans` or evicting existing entries.
+    let cap_cache = RefCell::new(super::KeyCache::new());
+    let total = super::KEY_CACHE_CAP + super::ROW_KEY_BATCH;
+    let batch_count = super::KEY_CACHE_CAP / super::ROW_KEY_BATCH;
+    for b in 0..batch_count {
+        let base = b * super::ROW_KEY_BATCH;
+        let got = super::with_row_key(
+            &cap_cache,
+            total,
+            base,
+            |_, _| Some(vec![String::new(); super::ROW_KEY_BATCH]),
+            str::to_owned,
+        );
+        assert_eq!(got, "");
+    }
+    assert_eq!(cap_cache.borrow().spans.len(), super::KEY_CACHE_CAP);
+    assert_eq!(cap_cache.borrow().batches.len(), batch_count);
+    let over0 = super::with_row_key(
+        &cap_cache,
+        total,
+        super::KEY_CACHE_CAP,
+        |_, _| Some(vec!["overflow-0".to_owned()]),
+        str::to_owned,
+    );
+    assert_eq!(over0, "overflow-0");
+    assert_eq!(cap_cache.borrow().spans.len(), super::KEY_CACHE_CAP);
+    let over1 = super::with_row_key(
+        &cap_cache,
+        total,
+        super::KEY_CACHE_CAP,
+        |_, _| Some(vec!["overflow-1".to_owned()]),
+        str::to_owned,
+    );
+    assert_eq!(over1, "overflow-1");
+    let over_short = super::with_row_key(
+        &cap_cache,
+        total,
+        super::KEY_CACHE_CAP + 5,
+        |_, _| Some(vec!["only".to_owned()]),
+        str::to_owned,
+    );
+    assert_eq!(over_short, (super::KEY_CACHE_CAP + 5).to_string());
+    // Earlier cached entries remain intact without refetching.
+    assert!(matches!(
+        cap_cache.borrow().get(0),
+        Some(super::CachedKey::Str(""))
+    ));
+    assert!(matches!(
+        cap_cache.borrow().get(super::KEY_CACHE_CAP - 1),
+        Some(super::CachedKey::Str(""))
+    ));
 }
 
 /// `MemoKeyBuf::from_row_key` keeps `<= INLINE_KEY_BYTES` keys on the stack and spills losslessly

@@ -1,7 +1,7 @@
 //! `ui.virtualList({ count, estimatedRowHeight, renderRow, rowKey?, version?, rowVersions?, onVisibleRows?, scrollToIndex?, key, ... })`:
 //! vertical virtualized list over `El::virtual_rows_key_with` using JS 0-based indexing (`0..count`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{DirectArgs, HostCtx, Val};
@@ -15,8 +15,11 @@ use super::view::{
 use super::{Callback, Event, top, wrap_handle};
 use crate::script::Inner;
 
+const KEY_CACHE_CAP: usize = 65_536;
 const ROW_KEY_BATCH: usize = 64;
 const MAX_USIZE_BYTES: usize = 20;
+const _: () = assert!(ROW_KEY_BATCH <= u8::MAX as usize);
+const _: () = assert!(KEY_CACHE_CAP <= u32::MAX as usize);
 const _: () = assert!(usize::BITS <= 64);
 const SMALL_INDEX_KEYS_LEN: usize = 1024;
 const SMALL_INDEX_BYTES_LEN: usize = 10 + 90 * 2 + 900 * 3 + 24 * 4;
@@ -337,75 +340,164 @@ fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, 
     Ok(out)
 }
 
-/// Reusable single-window cache holding up to [`ROW_KEY_BATCH`] contiguous row keys in one flat
-/// UTF-8 arena, reusing its heap buffer across batch refills instead of allocating an `FxHashMap`
-/// and per-row `Rc<str>`s.
-struct KeyBatch {
-    base: usize,
-    count: usize,
-    arena: String,
-    ends: [usize; ROW_KEY_BATCH],
+#[derive(Clone, Copy)]
+struct KeySpan {
+    start: u32,
+    len: u32,
 }
 
-impl KeyBatch {
+impl KeySpan {
+    const FALLBACK: Self = Self {
+        start: 0,
+        len: u32::MAX,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct BatchSlot {
+    base: usize,
+    offset: u32,
+    len: u8,
+}
+
+impl BatchSlot {
+    const EMPTY: Self = Self {
+        base: 0,
+        offset: 0,
+        len: 0,
+    };
+}
+
+enum CachedKey<'a> {
+    Str(&'a str),
+    Index,
+}
+
+/// Multi-batch chunked arena storing aligned [`ROW_KEY_BATCH`] windows (up to [`KEY_CACHE_CAP`]
+/// total rows) in one flat UTF-8 buffer plus compact `(start, len)` spans, preserving
+/// once-per-row-per-build `rowKey` calls without per-key `Rc<str>` allocations or an `FxHashMap`.
+struct KeyCache {
+    arena: String,
+    spans: Vec<KeySpan>,
+    batches: Vec<BatchSlot>,
+    last_batch: Cell<BatchSlot>,
+}
+
+impl KeyCache {
     const fn new() -> Self {
         Self {
-            base: 0,
-            count: 0,
             arena: String::new(),
-            ends: [0; ROW_KEY_BATCH],
+            spans: Vec::new(),
+            batches: Vec::new(),
+            last_batch: Cell::new(BatchSlot::EMPTY),
         }
     }
 
     #[inline]
-    fn get(&self, i: usize) -> Option<&str> {
-        let slot = i.checked_sub(self.base)?;
-        if slot >= self.count {
+    fn lookup_slot(&self, batch: BatchSlot, i: usize) -> Option<CachedKey<'_>> {
+        let slot = i.checked_sub(batch.base)?;
+        if slot >= usize::from(batch.len) {
             return None;
         }
-        let start = if slot == 0 { 0 } else { self.ends[slot - 1] };
-        let end = self.ends[slot];
-        self.arena.get(start..end)
+        let span = *self.spans.get(batch.offset as usize + slot)?;
+        if span.len == u32::MAX {
+            return Some(CachedKey::Index);
+        }
+        let start = span.start as usize;
+        Some(
+            start
+                .checked_add(span.len as usize)
+                .and_then(|end| self.arena.get(start..end))
+                .map_or(CachedKey::Index, CachedKey::Str),
+        )
     }
 
-    fn populate(&mut self, base: usize, batch: &[String]) {
-        let n = batch.len().min(ROW_KEY_BATCH);
-        let bytes: usize = batch[..n].iter().map(String::len).sum();
-        self.base = base;
-        self.count = 0;
-        self.arena.clear();
-        self.arena.reserve(bytes);
-        for (slot, key) in batch[..n].iter().enumerate() {
-            self.arena.push_str(key);
-            self.ends[slot] = self.arena.len();
+    #[inline]
+    fn get(&self, i: usize) -> Option<CachedKey<'_>> {
+        if let Some(found) = self.lookup_slot(self.last_batch.get(), i) {
+            return Some(found);
         }
-        self.count = n;
+        let base = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
+        let pos = self.batches.binary_search_by_key(&base, |b| b.base).ok()?;
+        let batch = self.batches[pos];
+        let found = self.lookup_slot(batch, i)?;
+        self.last_batch.set(batch);
+        Some(found)
+    }
+
+    fn insert(&mut self, base: usize, width: usize, batch: &[String]) {
+        let width = width.min(ROW_KEY_BATCH);
+        let remaining = KEY_CACHE_CAP.saturating_sub(self.spans.len());
+        if width == 0 || width > remaining {
+            return;
+        }
+        let stored = batch.len().min(width);
+        let Some(added_bytes) = batch[..stored]
+            .iter()
+            .try_fold(0usize, |acc, key| acc.checked_add(key.len()))
+        else {
+            return;
+        };
+        let Some(new_arena_len) = self.arena.len().checked_add(added_bytes) else {
+            return;
+        };
+        // Keep `len < u32::MAX` so no valid key collides with `KeySpan::FALLBACK`.
+        if new_arena_len >= u32::MAX as usize {
+            return;
+        }
+        let offset = self.spans.len() as u32;
+        self.arena.reserve(added_bytes);
+        self.spans.reserve(width);
+        for key in &batch[..stored] {
+            let start = self.arena.len() as u32;
+            self.arena.push_str(key);
+            self.spans.push(KeySpan {
+                start,
+                len: key.len() as u32,
+            });
+        }
+        self.spans.resize(offset as usize + width, KeySpan::FALLBACK);
+        let slot = BatchSlot {
+            base,
+            offset,
+            len: width as u8,
+        };
+        match self.batches.binary_search_by_key(&base, |b| b.base) {
+            Ok(pos) => self.batches[pos] = slot,
+            Err(pos) => self.batches.insert(pos, slot),
+        }
+        self.last_batch.set(slot);
     }
 }
 
-/// Passes row `i`'s cached key as a short-lived `&str` to `use_key`, refilling the aligned
-/// [`ROW_KEY_BATCH`] window on a miss (with the `RefCell` unborrowed while `compute_batch` runs)
-/// and falling back to decimal `i` when out of range, detached, or missing from a short batch.
+/// Passes row `i`'s cached key as a short-lived `&str` to `use_key`, fetching and retaining the
+/// aligned [`ROW_KEY_BATCH`] window on a miss (with the `RefCell` unborrowed while `compute_batch`
+/// runs) and falling back to decimal `i` when out of range, detached, or missing from a short
+/// batch.
 fn with_row_key<R>(
-    cache: &RefCell<KeyBatch>,
+    cache: &RefCell<KeyCache>,
     count: usize,
     i: usize,
     compute_batch: impl FnOnce(usize, usize) -> Option<Vec<String>>,
     use_key: impl FnOnce(&str) -> R,
 ) -> R {
     if i < count {
-        {
-            let batch = cache.borrow();
-            if let Some(key) = batch.get(i) {
-                return use_key(key);
+        let hit_index = {
+            let cache_ref = cache.borrow();
+            match cache_ref.get(i) {
+                Some(CachedKey::Str(key)) => return use_key(key),
+                Some(CachedKey::Index) => true,
+                None => false,
             }
-        }
-        let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
-        let end = start.saturating_add(ROW_KEY_BATCH).min(count);
-        if let Some(fetched) = compute_batch(start, end) {
-            cache.borrow_mut().populate(start, &fetched);
-            if let Some(key) = fetched.get(i - start) {
-                return use_key(key.as_str());
+        };
+        if !hit_index {
+            let start = (i / ROW_KEY_BATCH) * ROW_KEY_BATCH;
+            let end = start.saturating_add(ROW_KEY_BATCH).min(count);
+            if let Some(fetched) = compute_batch(start, end) {
+                cache.borrow_mut().insert(start, end - start, &fetched);
+                if let Some(key) = fetched.get(i - start) {
+                    return use_key(key.as_str());
+                }
             }
         }
     }
@@ -417,7 +509,7 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
     let keys = spec.clone();
     let rows = spec.clone();
     let (keys_cache, rows_cache) = if spec.key.is_some() {
-        let cache = Rc::new(RefCell::new(KeyBatch::new()));
+        let cache = Rc::new(RefCell::new(KeyCache::new()));
         (Some(Rc::clone(&cache)), Some(cache))
     } else {
         (None, None)
