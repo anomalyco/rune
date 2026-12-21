@@ -401,3 +401,178 @@ fn concurrent_text_systems_set_emoji_family_do_not_disturb_each_other() {
     assert_eq!(ep_before, ep_after, "another thread's set_emoji_family changed this thread's font_epoch");
     assert_ne!(ep_wide, ep_cleared, "clearing emoji_family advanced the writer thread's own font_epoch");
 }
+
+/// Browser-style `"Rune Platform"` fallback routes `Route::Emoji` clusters ahead of monochrome
+/// text faces that map the same base code points, keeps `emoji_family()` / `font_state.emoji` as
+/// `None` and out of `symbol_families`, respects `system_fonts(false)`, and ranks explicit
+/// `emoji_family` and loaded on-demand colour (not monochrome) fallback fonts ahead of it.
+#[test]
+fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precedence() {
+    use crate::fonts::on_demand::{LazyFont, LocalOnDemand, OnDemandState};
+    use crate::fonts::web_fallback::PLATFORM_FAMILY_NAME as PLATFORM;
+
+    if !crate::system_fonts_enabled() {
+        return;
+    }
+
+    let mock_sans = make_test_font(
+        "Mock Sans",
+        &[' ', '1', 'a', 'b', 'c', '\u{2600}', '\u{2764}', '\u{2B1C}', '\u{2318}'],
+        false,
+    );
+    let mock_mono = make_test_font("Mock Mono", &[' ', 'a', '\u{274C}'], false);
+    let platform = make_test_font(
+        PLATFORM,
+        &[
+            ' ', '1', 'a', '\u{2600}', '\u{2764}', '\u{2705}', '\u{274C}', '\u{2B1C}', '\u{1F600}',
+            '\u{20E3}', '\u{2318}',
+        ],
+        false,
+    );
+
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .bundled_fonts(false)
+            .system_fonts(true)
+            .with_font(mock_sans)
+            .with_font(mock_mono)
+            .families("Mock Sans", "Mock Mono"),
+    );
+    assert!(ts.font_state.fallback_emoji_families_with(true).is_empty());
+
+    register_test_font(&mut ts, platform.clone());
+    assert!(ts.font_state.fallback_emoji_families_with(false).is_empty());
+    assert_eq!(ts.font_state.fallback_emoji_families_with(true), &[PLATFORM][..]);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+    {
+        ts.font_state.fallbacks.platform_emoji_fallback = true;
+    }
+    ts.font_state.fallbacks.symbols = true;
+    ts.font_state.fallbacks.asked.extend([
+        '\u{FE0F}', '\u{2600}', '\u{2764}', '\u{2705}', '\u{274C}', '\u{2B1C}', '\u{1F600}',
+        '\u{20E3}', '\u{2318}',
+    ]);
+
+    let style = TextStyle::new(16.0, 400.0);
+    for sample in [
+        "\u{2600}\u{FE0F}",
+        "\u{2764}\u{FE0F}",
+        "\u{2705}",
+        "\u{274C}",
+        "\u{2B1C}",
+        "\u{1F600}",
+        "1\u{FE0F}\u{20E3}",
+    ] {
+        let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
+        assert!(
+            glyphs.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+                && !glyphs.iter().any(|(fam, _)| fam == "Mock Sans" || fam == "Mock Mono"),
+            "emoji {sample:?} must route to {PLATFORM}: {glyphs:?}"
+        );
+    }
+
+    // Mono-covered default-presentation emoji also routes to "Rune Platform" in mono.
+    let (mono_cross, _, _) = glyph_signature(&mut ts, "\u{274C}", &[], style.mono());
+    assert!(
+        mono_cross.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+            && !mono_cross.iter().any(|(fam, _)| fam == "Mock Mono"),
+        "mono U+274C must route to {PLATFORM}: {mono_cross:?}"
+    );
+    let (mono_ascii, _, _) = glyph_signature(&mut ts, "a", &[], style.mono());
+    assert!(mono_ascii.iter().all(|(fam, gid)| fam == "Mock Mono" && *gid != 0), "{mono_ascii:?}");
+
+    // Public reset semantics stay intact and "Rune Platform" is never added to `symbol_families`.
+    assert_eq!(ts.emoji_family(), None);
+    assert_eq!(ts.font_state.emoji, None);
+    assert!(!ts.font_state.symbol_families.contains(&PLATFORM));
+
+    // Plain ASCII and text-presentation symbols stay on the text face.
+    for sample in ["abc", "\u{2600}", "\u{2600}\u{FE0E}", "\u{2764}", "\u{2318}"] {
+        let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
+        assert!(
+            glyphs.iter().all(|(fam, _)| fam == "Mock Sans")
+                && glyphs.iter().any(|(_, gid)| *gid != 0),
+            "text {sample:?} must stay on Mock Sans: {glyphs:?}"
+        );
+    }
+
+    // Disabling system fonts suppresses the platform emoji fallback.
+    ts.font_state.system_fonts = Some(false);
+    assert!(ts.font_state.fallback_emoji_families().is_empty());
+    ts.font_state.system_fonts = Some(true);
+
+    // Loaded on-demand colour fallback fonts outrank "Rune Platform"; monochrome ones stay behind.
+    let mut od = OnDemandState::default();
+    od.register(LazyFont::for_ranges("fonts/lazy-color.woff2", [0x2600..=0x2600, 0x1F600..=0x1F600]));
+    od.register(LazyFont::for_ranges("fonts/lazy-mono.woff2", [0x2705..=0x2705]));
+    ts.font_state.local_on_demand = Some(Box::new(LocalOnDemand { state: od, fetcher: None }));
+    let color_fams = ts.add_font_bytes(make_test_font("Lazy Color Emoji", &['\u{2600}', '\u{1F600}'], true));
+    let mono_fams = ts.add_font_bytes(make_test_font("Lazy Mono Sym", &['\u{2705}'], false));
+    let local = ts.font_state.local_on_demand.as_deref_mut().unwrap();
+    assert!(local.state.mark_loaded("fonts/lazy-color.woff2", color_fams));
+    assert!(local.state.mark_loaded("fonts/lazy-mono.woff2", mono_fams));
+    ts.drop_shaped();
+
+    for sample in ["\u{2600}\u{FE0F}", "\u{1F600}"] {
+        let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
+        assert!(
+            glyphs.iter().any(|(fam, gid)| fam == "Lazy Color Emoji" && *gid != 0)
+                && !glyphs.iter().any(|(fam, _)| fam == PLATFORM),
+            "on-demand colour emoji must outrank {PLATFORM} for {sample:?}: {glyphs:?}"
+        );
+    }
+    let (check_glyphs, _, _) = glyph_signature(&mut ts, "\u{2705}", &[], style);
+    assert!(
+        check_glyphs.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+            && !check_glyphs.iter().any(|(fam, _)| fam == "Lazy Mono Sym"),
+        "monochrome on-demand fallback must stay behind {PLATFORM}: {check_glyphs:?}"
+    );
+    let (heart_glyphs, _, _) = glyph_signature(&mut ts, "\u{2764}\u{FE0F}", &[], style);
+    assert!(
+        heart_glyphs.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0),
+        "uncovered emoji must fall back to {PLATFORM}: {heart_glyphs:?}"
+    );
+
+    // Explicit `emoji_family` outranks both on-demand colour fonts and "Rune Platform".
+    register_test_font(&mut ts, make_test_font("App Emoji", &['\u{1F600}'], true));
+    ts.apply_emoji_family(Some("App Emoji"));
+    let (grin, _, _) = glyph_signature(&mut ts, "\u{1F600}", &[], style);
+    assert!(grin.iter().any(|(fam, gid)| fam == "App Emoji" && *gid != 0), "{grin:?}");
+    let (sun, _, _) = glyph_signature(&mut ts, "\u{2600}\u{FE0F}", &[], style);
+    assert!(sun.iter().any(|(fam, gid)| fam == "Lazy Color Emoji" && *gid != 0), "{sun:?}");
+    ts.apply_emoji_family(None);
+    assert_eq!(ts.emoji_family(), None);
+
+    // An explicitly loaded system `emoji` family supersedes the platform fallback slice.
+    ts.font_state.emoji = Some("Sys Emoji");
+    assert_eq!(ts.font_state.fallback_emoji_families_with(true), &["Sys Emoji"][..]);
+
+    // Bundled Inter + IBM Plex Mono: U+2764 U+FE0F routes to "Rune Platform", U+2764 stays Inter.
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+    let mut bundled = TextSystem::with_config(
+        FontConfig::new()
+            .bundled_fonts(false)
+            .system_fonts(true)
+            .with_font(INTER.to_vec())
+            .with_font(PLEX.to_vec())
+            .families("Inter", "IBM Plex Mono"),
+    );
+    register_test_font(&mut bundled, platform);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+    {
+        bundled.font_state.fallbacks.platform_emoji_fallback = true;
+    }
+    bundled.font_state.fallbacks.symbols = true;
+    bundled.font_state.fallbacks.asked.extend(['\u{FE0F}', '\u{2764}']);
+    let (b_emoji, _, _) = glyph_signature(&mut bundled, "\u{2764}\u{FE0F}", &[], style);
+    assert!(
+        b_emoji.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+            && !b_emoji.iter().any(|(fam, _)| fam == "Inter"),
+        "bundled Inter U+2764 U+FE0F must route to {PLATFORM}: {b_emoji:?}"
+    );
+    let (b_text, _, _) = glyph_signature(&mut bundled, "\u{2764}", &[], style);
+    assert!(b_text.iter().all(|(fam, gid)| fam == "Inter" && *gid != 0), "{b_text:?}");
+    let (b_mono, _, _) = glyph_signature(&mut bundled, "abc", &[], style.mono());
+    assert!(b_mono.iter().all(|(fam, gid)| fam == "IBM Plex Mono" && *gid != 0), "{b_mono:?}");
+}

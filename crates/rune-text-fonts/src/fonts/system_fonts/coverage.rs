@@ -172,12 +172,13 @@ impl FontState {
     }
 
     /// `FamilyId`s of colour fonts explicitly selected by name in the active stack for `family`
-    /// (or the mono-span stack when `mono_span` is true), in shaping order and excluding
-    /// `symbol_families`, `math`, and `mono_scripts`.
+    /// (or the mono-span stack when `mono_span` is true) plus loaded on-demand fallback colour
+    /// fonts, in shaping order and excluding `symbol_families`, `math`, and `mono_scripts`.
     fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
         use rune_core::tok::Family;
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
+        let on_demand = self.on_demand_fallback_families();
         let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let mut push_named_only = |list: Vec<FontFamilyName<'_>>| {
@@ -193,8 +194,44 @@ impl FontState {
         }
         let primary = if mono { slot.1 } else { slot.0 };
         push_named_only(family_list(primary, system, slot.0));
+        push_named_ids(collection, aliases, on_demand.iter().map(String::as_str), &mut candidates);
         candidates.retain(|&id| self.is_color_family(id));
         candidates
+    }
+
+    /// Target-independent resolver for [`Self::fallback_emoji_families`].
+    ///
+    /// Returns `self.emoji` when loaded, else `&["Rune Platform"]` when `use_platform_face` is
+    /// `true`, system fonts are allowed, and the synthetic platform face is registered. Leaves
+    /// `self.emoji` and `emoji_family()` untouched.
+    pub fn fallback_emoji_families_with(&self, use_platform_face: bool) -> &[&'static str] {
+        if self.emoji.is_some() {
+            return self.emoji.as_slice();
+        }
+        if use_platform_face
+            && self.allows_system_fonts()
+            && self.fonts.family_id(crate::fonts::web_fallback::PLATFORM_FAMILY_NAME).is_some()
+        {
+            const PLATFORM: &[&str] = &[crate::fonts::web_fallback::PLATFORM_FAMILY_NAME];
+            return PLATFORM;
+        }
+        &[]
+    }
+
+    /// Fallback emoji families tried by `Route::Emoji` after explicit `preferred_emoji` and
+    /// selected colour fonts.
+    ///
+    /// On browser `wasm32` (`web-browser`), falls back to `"Rune Platform"` while system fonts are
+    /// allowed and the platform face is registered so emoji with monochrome base glyphs in text
+    /// fonts still reach the browser's colour emoji stack.
+    pub fn fallback_emoji_families(&self) -> &[&'static str] {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        let use_platform_face = true;
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), any(test, feature = "test-hooks")))]
+        let use_platform_face = self.fallbacks.platform_emoji_fallback;
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), not(any(test, feature = "test-hooks"))))]
+        let use_platform_face = false;
+        self.fallback_emoji_families_with(use_platform_face)
     }
 
     /// `FamilyId`s resolved from the app's opt-in `preferred_emoji` setting, lazily loading any

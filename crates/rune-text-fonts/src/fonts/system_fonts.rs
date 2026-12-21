@@ -247,6 +247,10 @@ pub struct Fallbacks {
     /// Bumped when a synchronous fallback load covers a tracked `.notdef` character or when
     /// unresolved/pending fallback state has no exact recorded code points.
     pub unresolved_resolved_epoch: u64,
+    /// Enables the browser `"Rune Platform"` emoji fallback path in non-browser tests.
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), any(test, feature = "test-hooks")))]
+    #[doc(hidden)]
+    pub platform_emoji_fallback: bool,
 }
 
 impl Fallbacks {

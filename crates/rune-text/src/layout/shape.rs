@@ -33,6 +33,10 @@ const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
 
+/// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
+const ROUTE_EMOJI_SANS_STACK: usize = 2;
+const ROUTE_EMOJI_MONO_STACK: usize = ROUTE_EMOJI_SANS_STACK + 1;
+
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 pub(super) fn is_zero_width_format_control(c: char) -> bool {

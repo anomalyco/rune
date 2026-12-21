@@ -152,6 +152,8 @@ pub(super) struct BuildCtx<'a, 'b> {
     pub(super) mono_style: bool,
     pub(super) has_mono_span: bool,
     pub(super) stripped: bool,
+    pub(super) selected_emoji_sans: &'a [String],
+    pub(super) selected_emoji_mono: &'a [String],
     pub(super) explicit_trak: Option<bool>,
     pub(super) line_px: f32,
     pub(super) rel_ratio: f32,
@@ -166,6 +168,7 @@ pub(super) struct BuildTargets<'a> {
     pub(super) engine_scratch: &'a mut EngineScratch,
     pub(super) fonts: &'a Collection,
     pub(super) aliases: &'a FamilyAliases,
+    pub(super) preferred_emoji: Option<&'a str>,
 }
 
 pub(super) struct BuildBuffers<'a> {
@@ -265,9 +268,15 @@ pub(super) fn run_build_pass(
         **final_certified_ascii = None;
         sys.engine_scratch.shaper.clear_last_certified_ascii_table();
         let recycled = recycled_shaped.or_else(|| sys.target.take_shaped_if_unique());
-        let shaped = crate::fonts::web_fallback::with_platform_family_scope(
+        let emoji_routed = ctx.scratch.routed.iter().filter_map(|(r, stack)| match *stack {
+            ROUTE_EMOJI_SANS_STACK => Some((r.clone(), false)),
+            ROUTE_EMOJI_MONO_STACK => Some((r.clone(), true)),
+            _ => None,
+        });
+        let shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
             ctx.text, ctx.sans, ctx.mono, ctx.mono_style, ctx.spec.spans,
-            &ctx.scratch.resolved_styles.families,
+            &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
+            ctx.selected_emoji_sans, ctx.selected_emoji_mono,
             || {
                 sys.engine_scratch.shape_analyzed_paragraph_with_recycled(
                     ctx.text, &default_span, override_spans, engine_boxes, true, sys.fonts, recycled,
@@ -387,6 +396,7 @@ fn build_correction_pass(
     let mut targets = BuildTargets {
         target, engine_scratch: &mut sys.engine_scratch,
         fonts: &sys.font_state.fonts, aliases: &sys.font_state.family_aliases,
+        preferred_emoji: sys.font_state.preferred_emoji.as_deref(),
     };
     run_build_pass(ctx, &mut targets, bufs, None, pass);
 }

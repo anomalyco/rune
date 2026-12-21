@@ -3,7 +3,8 @@ use crate::fonts::locale::GenericFamily;
 
 use super::{
     DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
-    format_canvas_font, format_css_family_stack, web_default_families, web_slot_families,
+    build_platform_family_scope, format_canvas_font, format_css_family_stack, web_default_families,
+    web_slot_families,
 };
 
 #[test]
@@ -224,4 +225,103 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
     assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k2), id2);
     assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k3), id3);
     assert_eq!(collided.len(), 3);
+}
+
+#[test]
+fn build_platform_family_scope_prepends_emoji_for_routed_ranges_and_preserves_neighbors() {
+    use rune_text_types::Span;
+    use std::ops::Range;
+
+    let sans = [
+        FontFamilyName::named("InterVariable"),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let mono = [
+        FontFamilyName::named("OpenMono"),
+        FontFamilyName::Generic(GenericFamily::UiMonospace),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let no_sf: &[(Range<usize>, &[FontFamilyName<'static>])] = &[];
+    let base_sans = "\"InterVariable\", system-ui, sans-serif";
+    let base_mono = "\"OpenMono\", ui-monospace, monospace";
+    let emoji_sans = "emoji, \"InterVariable\", system-ui, sans-serif";
+    let emoji_mono = "emoji, \"OpenMono\", ui-monospace, monospace";
+
+    // Unrouted text-presentation base glyph and explicit U+FE0E stay on the base sans stack.
+    for text in ["\u{2600}", "\u{2600}\u{FE0E}"] {
+        let scope = build_platform_family_scope(
+            text, &sans, &mono, false, &[], no_sf, std::iter::empty(), None, &[], &[],
+        );
+        assert_eq!(scope.resolve(text), base_sans, "unrouted {text:?}");
+    }
+
+    // Routed U+2600 U+FE0F and keycap 1\u{FE0F}\u{20E3} prepend `emoji` ahead of InterVariable.
+    for text in ["\u{2600}\u{FE0F}", "1\u{FE0F}\u{20E3}"] {
+        let scope = build_platform_family_scope(
+            text, &sans, &mono, false, &[], no_sf, [(0..text.len(), false)], None, &[], &[],
+        );
+        assert_eq!(scope.resolve(text), emoji_sans, "routed {text:?}");
+    }
+
+    // Routed U+274C in a mono paragraph prepends `emoji` ahead of OpenMono.
+    let cross = "\u{274C}";
+    let mono_para = build_platform_family_scope(
+        cross, &mono, &[], true, &[], no_sf, [(0..cross.len(), false)], None, &[], &[],
+    );
+    assert_eq!(mono_para.resolve(cross), emoji_mono);
+
+    // Inline mono span: only the routed emoji range gets `emoji`; adjacent bytes stay on OpenMono.
+    let in_mono = "a \u{274C} b";
+    let c_start = "a ".len();
+    let c_end = c_start + cross.len();
+    let mono_span = [Span::new(0, in_mono.len()).mono()];
+    let inline_scope = build_platform_family_scope(
+        in_mono, &sans, &mono, false, &mono_span, no_sf, [(c_start..c_end, true)], None, &[], &[],
+    );
+    assert_eq!(inline_scope.resolve(&in_mono[..c_start]), base_mono);
+    assert_eq!(inline_scope.resolve(&in_mono[c_start..c_end]), emoji_mono);
+    assert_eq!(inline_scope.resolve(&in_mono[c_end..]), base_mono);
+
+    // Explicit `preferred_emoji` and `selected_color` precede `emoji`, stripping "Rune Platform".
+    let sun = "\u{2600}\u{FE0F}";
+    let pref_scope = build_platform_family_scope(
+        sun, &sans, &mono, false, &[], no_sf, [(0..sun.len(), false)],
+        Some("Noto Color Emoji"), &[], &[],
+    );
+    assert_eq!(
+        pref_scope.resolve(sun),
+        "\"Noto Color Emoji\", emoji, \"InterVariable\", system-ui, sans-serif",
+    );
+    let selected = vec!["Twemoji".to_owned()];
+    let full_scope = build_platform_family_scope(
+        sun, &sans, &mono, false, &[], no_sf, [(0..sun.len(), false)],
+        Some("\"Noto Color Emoji\", \"Rune Platform\""), &selected, &[],
+    );
+    assert_eq!(
+        full_scope.resolve(sun),
+        "\"Noto Color Emoji\", \"Twemoji\", emoji, \"InterVariable\", system-ui, sans-serif",
+    );
+
+    // Mixed text keeps surrounding bytes on the base stack or their explicit span family override.
+    let mixed = "hi \u{2600}\u{FE0F} bye";
+    let s_start = "hi ".len();
+    let s_end = s_start + sun.len();
+    let mixed_scope = build_platform_family_scope(
+        mixed, &sans, &mono, false, &[], no_sf, [(s_start..s_end, false)], None, &[], &[],
+    );
+    assert_eq!(mixed_scope.resolve(&mixed[..s_start]), base_sans);
+    assert_eq!(mixed_scope.resolve(&mixed[s_start..s_end]), emoji_sans);
+    assert_eq!(mixed_scope.resolve(&mixed[s_end..]), base_sans);
+
+    let georgia = [
+        FontFamilyName::named("Georgia"),
+        FontFamilyName::Generic(GenericFamily::Serif),
+    ];
+    let span_families = [(0..mixed.len(), georgia.as_slice())];
+    let styled_scope = build_platform_family_scope(
+        mixed, &sans, &mono, false, &[], &span_families, [(s_start..s_end, false)], None, &[], &[],
+    );
+    assert_eq!(styled_scope.resolve(&mixed[..s_start]), "\"Georgia\", serif, system-ui, sans-serif");
+    assert_eq!(styled_scope.resolve(&mixed[s_start..s_end]), emoji_sans);
+    assert_eq!(styled_scope.resolve(&mixed[s_end..]), "\"Georgia\", serif, system-ui, sans-serif");
 }

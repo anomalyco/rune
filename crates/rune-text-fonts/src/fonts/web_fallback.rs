@@ -247,12 +247,141 @@ impl PlatformFamilyScope {
     }
 }
 
-/// Builds `layout` from Parley's `RangedBuilder`, scoping the resolved browser CSS family stacks
-/// on `wasm32` so runs delegated to `platform_face` inherit the exact requested sans, mono, or
-/// named browser/system font families.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+fn format_emoji_css_family_stack(
+    base: &[FontFamilyName<'_>],
+    is_mono: bool,
+    preferred_emoji: Option<&str>,
+    selected_color: &[String],
+) -> String {
+    let mut combined: Vec<FontFamilyName<'_>> =
+        Vec::with_capacity(selected_color.len() + base.len() + 2);
+    if let Some(list) = preferred_emoji {
+        combined.extend(rune_text_types::font_types::emoji_family_list(list));
+    }
+    combined.extend(selected_color.iter().map(|name| FontFamilyName::named(name.as_str())));
+    combined.push(FontFamilyName::Generic(GenericFamily::Emoji));
+    combined.extend(base.iter().cloned());
+    format_css_family_stack(&combined, is_mono)
+}
+
+/// Builds a [`PlatformFamilyScope`] mapping byte ranges of `text` to their browser CSS
+/// `font-family` stacks. Appends overrides for `routed_emoji` `(range, is_mono_span)` entries
+/// last so `Route::Emoji` slices prepend `preferred_emoji`, any `selected_color` prefix, and
+/// CSS generic `emoji` ahead of the base text stack (preventing `document.fonts` text faces
+/// from drawing default-emoji glyphs monochrome on Canvas 2D).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub fn build_platform_family_scope<S: AsRef<[FontFamilyName<'static>]>>(
+    text: &str,
+    sans: &[FontFamilyName<'_>],
+    mono: &[FontFamilyName<'_>],
+    mono_style: bool,
+    spans: &[rune_text_types::Span],
+    span_families: &[(Range<usize>, S)],
+    routed_emoji: impl IntoIterator<Item = (Range<usize>, bool)>,
+    preferred_emoji: Option<&str>,
+    selected_emoji_sans: &[String],
+    selected_emoji_mono: &[String],
+) -> PlatformFamilyScope {
+    let default_css = format_css_family_stack(sans, mono_style);
+    let mut overrides: Vec<(Range<usize>, String)> = Vec::new();
+    let mut mono_css: Option<String> = None;
+    for s in spans {
+        if !s.mono || s.start >= s.end {
+            continue;
+        }
+        let start = (s.start as usize).min(text.len());
+        let end = (s.end as usize).min(text.len());
+        if start < end {
+            let css = mono_css
+                .get_or_insert_with(|| format_css_family_stack(mono, true))
+                .clone();
+            overrides.push((start..end, css));
+        }
+    }
+    for (range, stack) in span_families {
+        let stack = stack.as_ref();
+        let is_mono = stack.iter().any(|f| {
+            matches!(
+                f,
+                FontFamilyName::Generic(GenericFamily::Monospace | GenericFamily::UiMonospace)
+            )
+        });
+        overrides.push((range.clone(), format_css_family_stack(stack, is_mono)));
+    }
+    let mut emoji_sans_css: Option<String> = None;
+    let mut emoji_mono_css: Option<String> = None;
+    for (range, is_mono_span) in routed_emoji {
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start >= end {
+            continue;
+        }
+        let css = if is_mono_span {
+            emoji_mono_css
+                .get_or_insert_with(|| {
+                    format_emoji_css_family_stack(mono, true, preferred_emoji, selected_emoji_mono)
+                })
+                .clone()
+        } else {
+            emoji_sans_css
+                .get_or_insert_with(|| {
+                    format_emoji_css_family_stack(
+                        sans,
+                        mono_style,
+                        preferred_emoji,
+                        selected_emoji_sans,
+                    )
+                })
+                .clone()
+        };
+        overrides.push((start..end, css));
+    }
+    PlatformFamilyScope::new(text, default_css, overrides)
+}
+
+/// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`),
+/// including `Route::Emoji` overrides constructed by [`build_platform_family_scope`].
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(unused_variables))]
+pub fn with_platform_family_scope_routed<R, S: AsRef<[FontFamilyName<'static>]>>(
+    text: &str,
+    sans: &[FontFamilyName<'_>],
+    mono: &[FontFamilyName<'_>],
+    mono_style: bool,
+    spans: &[rune_text_types::Span],
+    span_families: &[(Range<usize>, S)],
+    routed_emoji: impl IntoIterator<Item = (Range<usize>, bool)>,
+    preferred_emoji: Option<&str>,
+    selected_emoji_sans: &[String],
+    selected_emoji_mono: &[String],
+    f: impl FnOnce() -> R,
+) -> R {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    {
+        let scope = build_platform_family_scope(
+            text,
+            sans,
+            mono,
+            mono_style,
+            spans,
+            span_families,
+            routed_emoji,
+            preferred_emoji,
+            selected_emoji_sans,
+            selected_emoji_mono,
+        );
+        crate::fonts::platform_face::with_family_scope(scope, f)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+    {
+        f()
+    }
+}
+
 /// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`).
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")), allow(unused_variables))]
 pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     text: &str,
     sans: &[FontFamilyName<'_>],
@@ -262,41 +391,9 @@ pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     span_families: &[(Range<usize>, S)],
     f: impl FnOnce() -> R,
 ) -> R {
-    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-    {
-        let default_css = format_css_family_stack(sans, mono_style);
-        let mut overrides: Vec<(Range<usize>, String)> = Vec::new();
-        let mut mono_css: Option<String> = None;
-        for s in spans {
-            if !s.mono || s.start >= s.end {
-                continue;
-            }
-            let start = (s.start as usize).min(text.len());
-            let end = (s.end as usize).min(text.len());
-            if start < end {
-                let css = mono_css
-                    .get_or_insert_with(|| format_css_family_stack(mono, true))
-                    .clone();
-                overrides.push((start..end, css));
-            }
-        }
-        for (range, stack) in span_families {
-            let stack = stack.as_ref();
-            let is_mono = stack.iter().any(|f| {
-                matches!(
-                    f,
-                    FontFamilyName::Generic(GenericFamily::Monospace | GenericFamily::UiMonospace)
-                )
-            });
-            overrides.push((range.clone(), format_css_family_stack(stack, is_mono)));
-        }
-        let scope = PlatformFamilyScope::new(text, default_css, overrides);
-        crate::fonts::platform_face::with_family_scope(scope, f)
-    }
-    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
-    {
-        f()
-    }
+    with_platform_family_scope_routed(
+        text, sans, mono, mono_style, spans, span_families, std::iter::empty(), None, &[], &[], f,
+    )
 }
 
 #[cfg(test)]

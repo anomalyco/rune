@@ -535,15 +535,15 @@ impl TextSystem {
         selected_emoji_sans: &[String],
         keyboard_families: &[String],
     ) {
+        if scratch.routes.is_empty() {
+            return;
+        }
         let math = self.font_state.math.as_deref().unwrap_or(&[]);
-        let emoji = self.font_state.emoji.as_slice();
+        let emoji = self.font_state.fallback_emoji_families();
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
         // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
-        if scratch.routes.is_empty() {
-            return;
-        }
         scratch.dirty |= DIRTY_STACKS;
         for s in &mut scratch.stacks {
             s.clear();
@@ -584,7 +584,7 @@ impl TextSystem {
                     if preferred_emoji.is_empty() && selected.is_empty() && emoji.is_empty() {
                         continue;
                     }
-                    let stack = 2 + mono_span as usize;
+                    let stack = ROUTE_EMOJI_SANS_STACK + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
                         let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
