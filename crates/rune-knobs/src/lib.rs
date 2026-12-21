@@ -37,14 +37,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(feature = "panel")]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "panel")]
 mod drag;
 #[cfg(feature = "panel")]
 mod icons;
 mod keys;
 #[cfg(feature = "panel")]
 mod lens;
+#[cfg(feature = "panel")]
 mod menu;
 mod presets;
 #[cfg(feature = "panel")]
@@ -55,6 +59,7 @@ mod side;
 mod side_list;
 mod state;
 mod style;
+#[cfg(feature = "panel")]
 mod tree;
 #[cfg(feature = "panel")]
 mod view;
@@ -217,6 +222,7 @@ impl Knob {
         (offset as usize).min(last)
     }
     /// Stored value for zero-based option `idx` of a choice (relative to [`Self::min`]).
+    #[cfg(feature = "panel")]
     pub(crate) fn choice_value(&self, idx: usize) -> f32 {
         if !self.min.is_finite() {
             return self.clamp(self.min);
@@ -347,33 +353,48 @@ pub struct Knobs {
     /// it does, the field owns the keys it edits with.
     pub filtering: bool,
     /// The filter field's model: caret, selection, undo. `query` mirrors its text.
+    #[cfg(feature = "panel")]
     edit: rune::TextEdit,
     /// The page the side panel's Tabs layout shows, once one is picked.
     pub tab: Option<String>,
     /// The side panel's keyboard row.
+    #[cfg(feature = "panel")]
     at: Option<tree::Node>,
     /// Exclusive popover state for the searchable group picker and multi-choice dropdown menu.
+    #[cfg(feature = "panel")]
     menu: menu::Menu,
     /// The group whose region is outlined: under the pointer while picking, or hovered in the
     /// group picker or side header.
+    #[cfg(feature = "panel")]
     hover: Option<String>,
     /// The active knob for the keyboard, and whether the keyboard is driving the panel.
+    #[cfg(feature = "panel")]
     cursor: usize,
+    #[cfg(feature = "panel")]
     kbd: bool,
     /// The floating panel's shift from its default top-right dock, in window points.
     /// Persists across toggle open/close within the session and clamps to window bounds on draw.
+    #[cfg(feature = "panel")]
     panel_offset: [f32; 2],
     /// Shared interior drag phase and live GPU offset for the floating panel header.
+    #[cfg(feature = "panel")]
     panel_drag: drag::DragState,
     /// The slider under the pointer, and the one being dragged.
+    #[cfg(feature = "panel")]
     hot: Option<String>,
     /// The option of a choice under the pointer: its knob and index.
+    #[cfg(feature = "panel")]
     hot_opt: Option<(String, usize)>,
+    #[cfg(feature = "panel")]
     drag: Option<String>,
     /// The preset each group last applied.
+    #[cfg(feature = "panel")]
     active: BTreeMap<String, String>,
+    #[cfg(feature = "panel")]
     undo: VecDeque<BTreeMap<String, f32>>,
+    #[cfg(feature = "panel")]
     redo: Vec<BTreeMap<String, f32>>,
+    #[cfg(feature = "panel")]
     seed: u64,
 }
 
