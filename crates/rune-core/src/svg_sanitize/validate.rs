@@ -35,6 +35,7 @@ const FORBIDDEN_ATTRS: [&str; 17] = [
     "marker-end",
 ];
 
+/// Every entry must contain `(`, `:`, or `@` so [`check_forbidden_attr`] can prefilter on them.
 const FORBIDDEN_REFS: [&str; 15] = [
     "url(",
     "javascript:",
@@ -73,6 +74,11 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> 
             name,
             format!("disallowed attribute {name:?} on <{tag}>"),
         ));
+    }
+    // Every `FORBIDDEN_REFS` entry contains `(`, `:`, or `@`, and neither ASCII-case folding nor
+    // stripping whitespace/control bytes can produce those bytes from any other byte.
+    if !val.bytes().any(|b| matches!(b, b'(' | b':' | b'@')) {
+        return Ok(());
     }
     // Strip ASCII whitespace and control bytes before checking schemes/functions so obfuscations
     // such as `java\tscript:` or `u r l (` cannot bypass admission.
@@ -166,7 +172,7 @@ fn shape_num_attr(kind: ShapeKind, name: &str) -> Option<(&'static str, bool)> {
 pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
 
 pub(super) fn validate_root(
-    attrs: &[(&str, String)],
+    attrs: &[(&str, Cow<'_, str>)],
     limits: &SvgLimits,
 ) -> SanitizeResult<RootMeta> {
     let mut view_box: Option<[f32; 4]> = None;
@@ -175,6 +181,7 @@ pub(super) fn validate_root(
     let mut pres = Vec::new();
     let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
+        let val: &str = val;
         if check_svg_xmlns("svg", name, val)? {
             continue;
         }
@@ -244,7 +251,7 @@ pub(super) fn validate_root(
                     "geometricPrecision",
                 ],
             )?,
-            "style" => inline_style = Some(val.as_str()),
+            "style" => inline_style = Some(val),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" | "focusable" | "tabindex" => {}
             _ if name.starts_with("data-") => {}
             other => apply_presentation("svg", other, val, &mut pres, limits)?,
@@ -283,8 +290,9 @@ pub(super) fn validate_root(
 }
 
 /// Validates attributes on skipped metadata elements (`<title>`, `<desc>`) fail-closed.
-pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> SanitizeResult<()> {
+pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, Cow<'_, str>)]) -> SanitizeResult<()> {
     for (name, val) in attrs {
+        let val: &str = val;
         if check_svg_xmlns(tag, name, val)? {
             continue;
         }
@@ -315,7 +323,7 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Sanitize
 }
 
 pub(super) fn validate_group(
-    attrs: &[(&str, String)],
+    attrs: &[(&str, Cow<'_, str>)],
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
 ) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
@@ -323,6 +331,7 @@ pub(super) fn validate_group(
     let mut ctm = parent_ctm;
     let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
+        let val: &str = val;
         if check_svg_xmlns("g", name, val)? {
             continue;
         }
@@ -333,7 +342,7 @@ pub(super) fn validate_group(
                 ctm = next;
                 set_attr(&mut out, "transform", s);
             }
-            "style" => inline_style = Some(val.as_str()),
+            "style" => inline_style = Some(val),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" => {}
             _ if name.starts_with("data-") => {}
             other => apply_presentation("g", other, val, &mut out, limits)?,
@@ -347,7 +356,7 @@ pub(super) fn validate_group(
 
 pub(super) fn validate_shape(
     kind: ShapeKind,
-    attrs: &[(&str, String)],
+    attrs: &[(&str, Cow<'_, str>)],
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
 ) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
@@ -358,6 +367,7 @@ pub(super) fn validate_shape(
     let mut has_points = false;
     let mut inline_style: Option<&str> = None;
     for (name, val) in attrs {
+        let val: &str = val;
         if check_svg_xmlns(tag, name, val)? {
             continue;
         }
@@ -395,7 +405,7 @@ pub(super) fn validate_shape(
                     ));
                 }
             }
-            (_, "style") => inline_style = Some(val.as_str()),
+            (_, "style") => inline_style = Some(val),
             (_, "id" | "class" | "role" | "aria-hidden" | "aria-label") => {}
             (_, n) if n.starts_with("data-") => {}
             (_, other) => apply_presentation(tag, other, val, &mut out, limits)?,
