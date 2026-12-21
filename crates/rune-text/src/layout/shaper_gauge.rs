@@ -2,6 +2,7 @@
 //! active shaping, commit, reset, trim, rest, and drop with zero overhead on cache hits and when
 //! gauges are disabled.
 
+use std::cell::OnceCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
@@ -61,8 +62,14 @@ enum ScratchTrim {
     Oversized { touched_this_commit: bool, quiet_commits: u8 },
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_scratch() -> Box<EngineScratch> {
+    Box::new(EngineScratch::new())
+}
+
 pub(crate) struct TrackedEngineScratch {
-    scratch: EngineScratch,
+    scratch: OnceCell<Box<EngineScratch>>,
     dirty: bool,
     trim: ScratchTrim,
     _sync_on_drop: ShaperGaugeDrop,
@@ -71,7 +78,7 @@ pub(crate) struct TrackedEngineScratch {
 impl TrackedEngineScratch {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { scratch: EngineScratch::new(), dirty: false, trim: ScratchTrim::Normal, _sync_on_drop: ShaperGaugeDrop }
+        Self { scratch: OnceCell::new(), dirty: false, trim: ScratchTrim::Normal, _sync_on_drop: ShaperGaugeDrop }
     }
 
     #[inline]
@@ -113,7 +120,9 @@ impl TrackedEngineScratch {
             return;
         }
         self.dirty = false;
-        self.scratch.clear_caches();
+        if let Some(scratch) = self.scratch.get_mut() {
+            scratch.clear_caches();
+        }
         sync_shaper_gauge();
     }
 }
@@ -121,14 +130,17 @@ impl TrackedEngineScratch {
 impl Deref for TrackedEngineScratch {
     type Target = EngineScratch;
     #[inline]
-    fn deref(&self) -> &Self::Target { &self.scratch }
+    fn deref(&self) -> &Self::Target {
+        self.scratch.get_or_init(alloc_scratch)
+    }
 }
 
 impl DerefMut for TrackedEngineScratch {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.dirty = true;
-        &mut self.scratch
+        self.scratch.get_or_init(alloc_scratch);
+        self.scratch.get_mut().expect("scratch initialized above")
     }
 }
 
