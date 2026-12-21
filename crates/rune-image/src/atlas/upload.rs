@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{Backing, Held, ImageAtlas, ImagePage};
 use crate::pixels::{FrameData, FrameInner, GpuOnlyRgbaBytes};
+use crate::shelf::PendingFullIndex;
 use crate::slots::Slot;
 use crate::{Decoded, GpuOnlyImage};
 
@@ -399,10 +400,11 @@ impl ImageAtlas {
         let mut to_release: Vec<CpuRelease> = Vec::new();
         let mut reload_pixels: Vec<Arc<FrameInner>> = Vec::new();
         let mut had_missing_gpu_only = false;
+        let pending_index = PendingFullIndex::new(if need_full { &pending } else { &[] });
         if need_full {
             let mut upload_one = |next_rev: &mut u64, slot: &mut Slot, level: usize| {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h
-                    || pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+                    || pending_index.has_full_slot(slot.x, slot.y, slot.w, slot.h)
                 {
                     return;
                 }
@@ -434,10 +436,7 @@ impl ImageAtlas {
             }
         }
         for p in &pending {
-            if need_full
-                && p.data.is_patch()
-                && !pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
+            if need_full && p.data.is_patch() && !pending_index.has_full_same_slot(p.slot_x, p.slot_y, p.slot_w) {
                 continue;
             }
             if p.x + p.w <= page_w && p.y + p.h <= page_h
@@ -461,6 +460,7 @@ impl ImageAtlas {
         } else if need_full || !pending.is_empty() {
             self.pages[index].gpu_uploaded = true;
         }
+        drop(pending_index);
         drop(pending);
         if fallback_changed && let Some(page) = self.pages.get_mut(index) {
             page.bump_content_gen();
@@ -509,9 +509,10 @@ impl ImageAtlas {
                 out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
             }
         };
+        let pending_index = PendingFullIndex::new(&page.pending);
         let mut copy_slot = |key: crate::slots::SlotKey, slot: &Slot| {
             if slot.page == index && slot.x + slot.w <= page.width && slot.y + slot.h <= page.height
-                && !page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h))
+                && !pending_index.has_full_slot(slot.x, slot.y, slot.w, slot.h)
             {
                 match Self::read_live_slot(slot, key.1, false, |b| blit(&mut out, slot.x, slot.y, slot.w, slot.h, b)) {
                     LiveSlotResult::GpuOnlyMissing(handle) => {
@@ -551,9 +552,7 @@ impl ImageAtlas {
             for (&key, slot) in self.slots.iter() { copy_slot(key, slot); }
         }
         for p in &page.pending {
-            if p.data.is_patch()
-                && !page.pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
-            {
+            if p.data.is_patch() && !pending_index.has_full_same_slot(p.slot_x, p.slot_y, p.slot_w) {
                 continue;
             }
             if p.x + p.w <= page.width && p.y + p.h <= page.height
