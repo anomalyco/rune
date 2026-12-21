@@ -7,6 +7,7 @@ use std::rc::Rc;
 use crate::engine::Feature as FontFeature;
 use crate::fonts::css::FontFamilyName;
 use rune_core::tok::{Family, TextStyle};
+use rune_core::{SmallBuf, SmallVec};
 
 use crate::layout::span::merge_features;
 use crate::layout::span_map::SpanMap;
@@ -469,7 +470,7 @@ impl TextSystem {
         //    SpanStyle::family boundary so every subrange keeps its own families FIRST, then the
         //    registered script fallbacks, then mono-script/symbol/math/platform fallbacks.
         if !script_runs.is_empty() {
-            // Collect mono span ranges (even on ASCII if `Latn` was registered).
+            // Collect, sort, and coalesce overlapping/adjacent mono ranges once.
             mono_ranges.clear();
             mono_ranges.extend(
                 spans
@@ -478,57 +479,107 @@ impl TextSystem {
                     .map(|s| (s.start as usize).min(len)..(s.end as usize).min(len))
                     .filter(|r| !r.is_empty()),
             );
-            rune_core::sort::small_sort_unstable_by(mono_ranges, |a, b| a.start < b.start);
+            if mono_ranges.len() > 1 {
+                rune_core::sort::small_sort_unstable_by(mono_ranges, |a, b| {
+                    (a.start, a.end) < (b.start, b.end)
+                });
+                mono_ranges.dedup_by(|next, prev| {
+                    let merge = next.start <= prev.end;
+                    if merge { prev.end = prev.end.max(next.end); }
+                    merge
+                });
+            }
+            let family_styles: SmallVec<usize, 8> = flat_styles
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.start() < s.end() && s.span_family().is_some())
+                .map(|(i, _)| i)
+                .collect();
+            let mut script_cache: SmallBuf<ScriptStackEntry<'_>, 8> = SmallBuf::new();
+            let mut mono_cursor = 0usize;
+            let mut prev_script_start = 0usize;
 
             for (script_range, tag) in script_runs {
+                if script_range.is_empty() { continue; }
+                let (rs_start, rs_end) = (script_range.start, script_range.end);
+                if rs_start < prev_script_start {
+                    mono_cursor = mono_ranges.partition_point(|r| r.end <= rs_start);
+                } else {
+                    while mono_ranges.get(mono_cursor).is_some_and(|r| r.end <= rs_start) {
+                        mono_cursor += 1;
+                    }
+                }
+                prev_script_start = rs_start;
                 cuts.clear();
-                cuts.push(script_range.start);
-                cuts.push(script_range.end);
-                for r in mono_ranges.iter() {
-                    if r.start < script_range.end && r.end > script_range.start {
-                        cuts.push(r.start.max(script_range.start));
-                        cuts.push(r.end.min(script_range.end));
+                cuts.push(rs_start);
+                cuts.push(rs_end);
+                for r in &mono_ranges[mono_cursor..] {
+                    if r.start >= rs_end { break; }
+                    if r.start > rs_start { cuts.push(r.start); }
+                    if r.end < rs_end { cuts.push(r.end); }
+                }
+                if !family_styles.is_empty() {
+                    for &idx in family_styles.iter() {
+                        let s = &flat_styles[idx];
+                        let (fs, fe) = ((s.start() as usize).min(len), (s.end() as usize).min(len));
+                        if fs < rs_end && fe > rs_start {
+                            if fs > rs_start { cuts.push(fs); }
+                            if fe < rs_end { cuts.push(fe); }
+                        }
                     }
                 }
-                for s in flat_styles {
-                    if s.span_family().is_none() {
-                        continue;
-                    }
-                    let rs = (s.start() as usize).min(len);
-                    let re = (s.end() as usize).min(len);
-                    if rs < script_range.end && re > script_range.start {
-                        cuts.push(rs.max(script_range.start));
-                        cuts.push(re.min(script_range.end));
-                    }
+                if cuts.len() > 2 {
+                    rune_core::sort::sort_usize(cuts);
+                    cuts.dedup();
                 }
-                rune_core::sort::sort_usize(cuts);
-                cuts.dedup();
+                let has_script_fb = self
+                    .font_state
+                    .script_fallbacks
+                    .get(tag)
+                    .is_some_and(|names| !names.is_empty());
+                let mut sub_mono = mono_cursor;
                 for w in cuts.windows(2) {
                     let (a, b) = (w[0], w[1]);
-                    if a >= b {
-                        continue;
+                    if a >= b { continue; }
+                    while mono_ranges.get(sub_mono).is_some_and(|r| r.end <= a) {
+                        sub_mono += 1;
                     }
-                    let span_fam = flat_styles
-                        .iter()
-                        .rev()
-                        .find(|s| (s.start() as usize) <= a && b <= (s.end() as usize) && s.span_family().is_some())
-                        .and_then(SpanStyle::span_family);
+                    let span_fam = if family_styles.is_empty() {
+                        None
+                    } else {
+                        family_styles
+                            .iter()
+                            .rev()
+                            .map(|&idx| &flat_styles[idx])
+                            .find(|s| (s.start() as usize) <= a && b <= (s.end() as usize))
+                            .and_then(SpanStyle::span_family)
+                    };
                     let family_ref = if let Some(sf) = span_fam {
                         SpanFamilyRef::from_span(sf)
-                    } else if mono_ranges.iter().any(|r| r.start <= a && b <= r.end) {
+                    } else if mono_ranges
+                        .get(sub_mono)
+                        .is_some_and(|r| r.start <= a && b <= r.end)
+                    {
                         SpanFamilyRef::Mono
                     } else {
                         SpanFamilyRef::from_tok(style.family)
                     };
-                    let has_script_fb = self
-                        .font_state
-                        .script_fallbacks
-                        .get(tag)
-                        .is_some_and(|names| !names.is_empty());
                     let stack = if has_script_fb {
-                        let (own, is_mono) = self.own_family_names(family_ref);
-                        let (vec, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
-                        FamilyStack::Owned(vec, primary_len)
+                        let is_mono = family_ref.is_mono();
+                        let key = (*tag, family_ref, is_mono);
+                        let cached = script_cache.iter().find_map(|(k, rc, n)| {
+                            (*k == key).then(|| FamilyStack::Shared(Rc::clone(rc), *n))
+                        });
+                        if let Some(hit) = cached {
+                            hit
+                        } else {
+                            let (own, own_is_mono) = self.own_family_names(family_ref);
+                            debug_assert_eq!(own_is_mono, is_mono);
+                            let (vec, n) = self.finish_family_stack(own, Some(*tag), own_is_mono);
+                            let rc: Rc<[FontFamilyName<'static>]> = Rc::from(vec);
+                            script_cache.push((key, Rc::clone(&rc), n));
+                            FamilyStack::Shared(rc, n)
+                        }
                     } else {
                         if !synced_stacks {
                             self.sync_family_stacks();
@@ -536,16 +587,33 @@ impl TextSystem {
                         }
                         self.resolve_family_stack_synced(family_ref)
                     };
-                    let primary_len = stack.primary_len();
-                    resolved.scripts.push((a..b, stack));
-                    resolved.script_primary_lens.push(primary_len);
+                    push_script_stack(resolved, a..b, stack);
                 }
             }
         }
     }
 }
 
-#[derive(Clone, Copy)]
+type ScriptStackKey<'a> = ([u8; 4], SpanFamilyRef<'a>, bool);
+type ScriptStackEntry<'a> = (ScriptStackKey<'a>, Rc<[FontFamilyName<'static>]>, usize);
+
+#[inline]
+fn push_script_stack(resolved: &mut ResolvedSpanStyles, range: Range<usize>, stack: FamilyStack) {
+    let primary_len = stack.primary_len();
+    let merge_prev = matches!(
+        (resolved.scripts.last(), &stack),
+        (Some((prev, FamilyStack::Shared(a, n))), FamilyStack::Shared(b, _))
+            if prev.end == range.start && *n == primary_len && Rc::ptr_eq(a, b)
+    );
+    if merge_prev {
+        if let Some((prev, _)) = resolved.scripts.last_mut() { prev.end = range.end; }
+    } else {
+        resolved.scripts.push((range, stack));
+        resolved.script_primary_lens.push(primary_len);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpanFamilyRef<'a> {
     Sans,
     Mono,
@@ -570,6 +638,10 @@ impl<'a> SpanFamilyRef<'a> {
             Family::SystemMono => Self::SystemMono,
             Family::Named(list) => Self::Named(list),
         }
+    }
+
+    fn is_mono(self) -> bool {
+        matches!(self, Self::Mono | Self::SystemMono)
     }
 }
 
@@ -688,7 +760,8 @@ mod tests {
         let (exp_cyrl, exp_cyrl_len) = ts.finish_family_stack(own_cyrl, Some(*b"Cyrl"), mono_cyrl);
         assert_eq!(resolved.scripts.len(), 1);
         assert_eq!(resolved.scripts[0].1.as_slice(), exp_cyrl.as_slice());
-        assert!(matches!(resolved.scripts[0].1, FamilyStack::Owned(..)));
+        assert!(matches!(resolved.scripts[0].1, FamilyStack::Shared(..)));
+        assert!(!std::ptr::eq(resolved.scripts[0].1.as_ptr(), resolved.families[0].1.as_ptr()));
         assert_eq!(resolved.script_primary_lens[0], exp_cyrl_len);
         assert!(exp_cyrl[..exp_cyrl_len].contains(&FontFamilyName::named("SpanCacheTest")));
 
@@ -793,5 +866,114 @@ mod tests {
         ts.rest();
         assert_eq!(ts.family_stacks.heap_bytes(), 0);
         assert_eq!(ts.family_stacks.gauge_bytes(), 0);
+    }
+
+    fn script_test_system() -> TextSystem {
+        let cfg = crate::FontConfig::new()
+            .families("Inter", "IBM Plex Mono").system_fonts(false).fonts(&[INTER, PLEX]);
+        let mut ts = TextSystem::with_config(cfg);
+        ts.font_state.symbol_families.clear();
+        ts
+    }
+    fn shared_rc_eq(a: &FamilyStack, b: &FamilyStack) -> bool {
+        matches!((a, b), (FamilyStack::Shared(x, _), FamilyStack::Shared(y, _)) if Rc::ptr_eq(x, y))
+    }
+    fn run_scripts(
+        ts: &mut TextSystem, spans: &[Span], flat: &[SpanStyle],
+        runs: &[(Range<usize>, [u8; 4])], mono: &mut Vec<Range<usize>>,
+    ) -> ResolvedSpanStyles {
+        let (mut res, mut cuts) = (ResolvedSpanStyles::default(), Vec::new());
+        ts.resolve_span_and_script_styles_into(
+            "abcdefghijkl", spans, flat, runs, TextStyle::new(14.0, 400.0),
+            &[], &[], None, false, &SpanMap::empty(), &mut res, mono, &mut cuts,
+        );
+        res
+    }
+    fn assert_script(
+        ts: &mut TextSystem, res: &ResolvedSpanStyles, idx: usize,
+        range: Range<usize>, fam: SpanFamilyRef<'_>, tag: [u8; 4],
+    ) {
+        let (own, is_mono) = ts.own_family_names(fam);
+        let (exp, exp_len) = ts.finish_family_stack(own, Some(tag), is_mono);
+        assert_eq!(res.scripts[idx].0, range);
+        assert_eq!(res.scripts[idx].1.as_slice(), exp.as_slice());
+        assert_eq!(res.script_primary_lens[idx], exp_len);
+    }
+
+    #[test]
+    fn alternating_script_runs_share_cached_rc_stacks() {
+        let mut ts = script_test_system();
+        assert!(ts.set_script_fallback(*b"Hani", "HaniFb"));
+        assert!(ts.set_script_fallback(*b"Latn", "LatnFb"));
+        let runs = [(0..3, *b"Hani"), (3..6, *b"Latn"), (6..9, *b"Hani")];
+        let res = run_scripts(&mut ts, &[], &[], &runs, &mut Vec::new());
+        let s = &res.scripts;
+        assert_eq!(s.len(), 3);
+        assert!(shared_rc_eq(&s[0].1, &s[2].1) && !shared_rc_eq(&s[0].1, &s[1].1));
+        assert!(matches!(s[1].1, FamilyStack::Shared(..)));
+        assert_script(&mut ts, &res, 0, 0..3, SpanFamilyRef::Sans, *b"Hani");
+        assert_script(&mut ts, &res, 1, 3..6, SpanFamilyRef::Sans, *b"Latn");
+        assert_script(&mut ts, &res, 2, 6..9, SpanFamilyRef::Sans, *b"Hani");
+    }
+
+    #[test]
+    fn script_cache_separates_mono_and_coalesces_mono_ranges() {
+        let mut ts = script_test_system();
+        ts.font_state.mono_scripts = Some(vec!["MockMonoFb"]);
+        assert!(ts.set_script_fallback(*b"Hani", "HaniFb"));
+        let spans = [
+            Span::new(6, 9).mono(), Span::new(2, 5).mono(),
+            Span::new(4, 6).mono(), Span::new(10, 10).mono(),
+        ];
+        let mut mono = Vec::new();
+        let res = run_scripts(&mut ts, &spans, &[], &[(0..12, *b"Hani")], &mut mono);
+        let s = &res.scripts;
+        assert_eq!((mono.as_slice(), s.len()), (&[2..9][..], 3));
+        assert!(shared_rc_eq(&s[0].1, &s[2].1) && !shared_rc_eq(&s[0].1, &s[1].1));
+        assert!(matches!(s[1].1, FamilyStack::Shared(..)));
+        assert!(!s[0].1.contains(&FontFamilyName::named("MockMonoFb")));
+        assert!(s[1].1.contains(&FontFamilyName::named("MockMonoFb")));
+        assert_script(&mut ts, &res, 0, 0..2, SpanFamilyRef::Sans, *b"Hani");
+        assert_script(&mut ts, &res, 1, 2..9, SpanFamilyRef::Mono, *b"Hani");
+        assert_script(&mut ts, &res, 2, 9..12, SpanFamilyRef::Sans, *b"Hani");
+    }
+
+    #[test]
+    fn overlapping_span_family_overrides_keep_last_wins_and_merge() {
+        let mut ts = script_test_system();
+        assert!(ts.set_script_fallback(*b"Hani", "HaniFb"));
+        let flat = [
+            SpanStyle::new(0, 10).family(SpanFamily::Named("FamA".to_owned())),
+            SpanStyle::new(2, 6).family(SpanFamily::Named("FamB".to_owned())),
+            SpanStyle::new(4, 8).family(SpanFamily::Named("FamA".to_owned())),
+            SpanStyle::new(8, 10).feature(*b"tnum", 1),
+        ];
+        let spans = [Span::new(4, 8).mono()];
+        let res = run_scripts(&mut ts, &spans, &flat, &[(0..12, *b"Hani")], &mut Vec::new());
+        let s = &res.scripts;
+        assert_eq!(s.len(), 4);
+        assert!(shared_rc_eq(&s[0].1, &s[2].1) && !shared_rc_eq(&s[0].1, &s[1].1));
+        assert_script(&mut ts, &res, 0, 0..2, SpanFamilyRef::Named("FamA"), *b"Hani");
+        assert_script(&mut ts, &res, 1, 2..4, SpanFamilyRef::Named("FamB"), *b"Hani");
+        assert_script(&mut ts, &res, 2, 4..10, SpanFamilyRef::Named("FamA"), *b"Hani");
+        assert_script(&mut ts, &res, 3, 10..12, SpanFamilyRef::Sans, *b"Hani");
+    }
+
+    #[test]
+    fn unmapped_and_unsorted_script_runs_use_base_stack_and_cursor() {
+        let mut ts = script_test_system();
+        assert!(ts.set_script_fallback(*b"Hani", "HaniFb"));
+        assert!(ts.font_state.script_fallbacks.insert(*b"Armn", Vec::new()).is_none());
+        let (base, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+        let builds = ts.family_stacks.builds;
+        let runs = [(6..9, *b"Armn"), (3..3, *b"Hani"), (0..3, *b"Grek"), (3..6, *b"Hani")];
+        let spans = [Span::new(3, 6).mono()];
+        let res = run_scripts(&mut ts, &spans, &[], &runs, &mut Vec::new());
+        let s = &res.scripts;
+        assert_eq!((ts.family_stacks.builds, s.len()), (builds, 3));
+        assert_eq!((&s[0].0, &s[1].0), (&(6..9), &(0..3)));
+        assert!(shared_rc_eq(&s[0].1, &base) && shared_rc_eq(&s[1].1, &base));
+        assert!(matches!(s[2].1, FamilyStack::Shared(..)) && !shared_rc_eq(&s[2].1, &base));
+        assert_script(&mut ts, &res, 2, 3..6, SpanFamilyRef::Mono, *b"Hani");
     }
 }
