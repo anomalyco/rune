@@ -488,16 +488,15 @@ pub(super) fn insert_event_target_window_data(hwnd: HWND, runner: EventLoopRunne
     unsafe { set_window_long(hwnd, GWL_USERDATA, data.expose_provenance() as isize) };
 }
 
-const FIFTY_DAYS: Duration = Duration::from_secs(50 * 24 * 60 * 60);
+// Cap below `u32::MAX` (`INFINITE`) so `dur2timeout` never turns a finite wait into a hang.
+const MAX_WAIT_UNTIL: Duration = Duration::from_millis((u32::MAX - 1) as u64);
 const MIN_WAIT: Duration = Duration::from_nanos(100);
 
 fn dur2timeout(dur: Duration) -> u32 {
-    dur.as_secs()
-        .checked_mul(1000)
-        .and_then(|ms| ms.checked_add(u64::from(dur.subsec_millis())))
-        .and_then(|ms| if dur.subsec_nanos() % 1_000_000 > 0 { ms.checked_add(1) } else { Some(ms) })
-        .map(|ms| if ms > u64::from(u32::MAX) { INFINITE } else { ms as u32 })
-        .unwrap_or(INFINITE)
+    let ms = dur.as_secs().saturating_mul(1_000).saturating_add(u64::from(dur.subsec_millis()));
+    let has_sub_ms = dur.subsec_nanos() % 1_000_000 != 0;
+    let ms = if has_sub_ms { ms.saturating_add(1) } else { ms };
+    ms.min(u64::from(u32::MAX - 1)) as u32
 }
 
 fn create_high_resolution_timer() -> Option<OwnedHandle> {
@@ -531,7 +530,7 @@ fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow
         ControlFlow::WaitUntil(deadline) => {
             let dur = deadline.saturating_duration_since(now());
             if dur.is_zero() { return; }
-            Some(dur.min(FIFTY_DAYS).max(MIN_WAIT))
+            Some(dur.min(MAX_WAIT_UNTIL).max(MIN_WAIT))
         }
     };
     if timeout.is_some() && high_res_timer.is_none() {
@@ -543,7 +542,8 @@ fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow
         (Some(handle), Some(dur)) => unsafe { set_high_resolution_timer(handle, dur) }.is_ok(),
         _ => false,
     };
-    let wait_ms = timeout.map_or(INFINITE, dur2timeout);
+    // Skip arming a redundant kernel thread-wait timer when `handles[0]` is already armed.
+    let wait_ms = if use_timer { INFINITE } else { timeout.map_or(INFINITE, dur2timeout) };
     let handles = [raw_timer.unwrap_or(ptr::null_mut())];
     let (count, ptr) = if use_timer { (1, handles.as_ptr()) } else { (0, ptr::null()) };
     // SAFETY: `QS_ALLINPUT` ensures UIA accessibility and posted wake messages unblock the wait.
@@ -555,5 +555,33 @@ fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow
         // `diag_log!` can touch environment lookup or stderr I/O.
         let err = unsafe { GetLastError() };
         crate::diag_log!(warn, "MsgWaitForMultipleObjectsEx failed: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{INFINITE, MAX_WAIT_UNTIL, MIN_WAIT, dur2timeout};
+
+    #[test]
+    fn dur2timeout_rounds_up_and_clamps_below_infinite() {
+        let max_finite_ms = u32::MAX - 1;
+        let max_finite = Duration::from_millis(u64::from(max_finite_ms));
+        let one_ns = Duration::from_nanos(1);
+
+        assert_eq!(dur2timeout(Duration::ZERO), 0);
+        assert_eq!(dur2timeout(one_ns), 1);
+        assert_eq!(dur2timeout(MIN_WAIT), 1);
+        assert_eq!(dur2timeout(Duration::from_millis(1)), 1);
+        assert_eq!(dur2timeout(Duration::from_millis(1) + one_ns), 2);
+        assert_eq!(dur2timeout(max_finite), max_finite_ms);
+        assert_eq!(dur2timeout(max_finite + one_ns), max_finite_ms);
+        assert_eq!(dur2timeout(Duration::from_millis(u64::from(u32::MAX))), max_finite_ms);
+        assert_eq!(dur2timeout(Duration::from_secs(50 * 24 * 60 * 60)), max_finite_ms);
+        assert_eq!(dur2timeout(Duration::MAX), max_finite_ms);
+        assert_eq!(MAX_WAIT_UNTIL, max_finite);
+        assert_eq!(dur2timeout(MAX_WAIT_UNTIL), max_finite_ms);
+        assert_ne!(dur2timeout(MAX_WAIT_UNTIL), INFINITE);
     }
 }
