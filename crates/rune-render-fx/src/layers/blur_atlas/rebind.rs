@@ -113,6 +113,16 @@ fn target_buffer_cap(cap: usize, need: usize, min_cap: usize) -> Option<usize> {
     }
 }
 
+#[inline]
+fn make_vertex_buffer<T>(device: &rune_gpu::Device, cap: usize, label: &'static str) -> rune_staging::OwnedBuffer {
+    rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: Some(label),
+        size: cap.saturating_mul(size_of::<T>()) as u64,
+        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }))
+}
+
 /// Grows or shrinks (4× hysteresis) a vertex buffer only when the caller is about to overwrite it.
 #[inline]
 pub(super) fn resize_vertex_buffer<T>(
@@ -126,13 +136,36 @@ pub(super) fn resize_vertex_buffer<T>(
     let Some(next_cap) = target_buffer_cap(*cap, need, min_cap) else {
         return;
     };
-    *buf = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-        label: Some(label),
-        size: next_cap.saturating_mul(size_of::<T>()) as u64,
-        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    }));
+    *buf = make_vertex_buffer::<T>(device, next_cap, label);
     *cap = next_cap;
+}
+
+/// Lazily allocates an optional vertex buffer on the first non-empty write, then applies the same
+/// 4× grow/shrink hysteresis as [`resize_vertex_buffer`].
+#[inline]
+pub(super) fn resize_opt_vertex_buffer<'a, T>(
+    device: &rune_gpu::Device,
+    buf: &'a mut Option<rune_staging::OwnedBuffer>,
+    cap: &mut usize,
+    need: usize,
+    min_cap: usize,
+    label: &'static str,
+) -> Option<&'a rune_staging::OwnedBuffer> {
+    if need == 0 {
+        if let Some(existing) = buf.as_mut() {
+            resize_vertex_buffer::<T>(device, existing, cap, 0, min_cap, label);
+        }
+        return None;
+    }
+    match buf {
+        Some(existing) => resize_vertex_buffer::<T>(device, existing, cap, need, min_cap, label),
+        None => {
+            let next_cap = target_buffer_cap(0, need, min_cap)?;
+            *buf = Some(make_vertex_buffer::<T>(device, next_cap, label));
+            *cap = next_cap;
+        }
+    }
+    buf.as_ref()
 }
 
 /// Shrinks `v` with 4× hysteresis once its capacity reaches 4× its rounded floor.
@@ -438,22 +471,30 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             needed_images: Vec::new(),
             needed_glyphs: Vec::new(),
         };
-        let pass_uniforms = std::array::from_fn(|_| {
-            rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-                label: Some("blur atlas pass uniform"),
-                size: size_of::<BlurPassUniform>() as u64,
-                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        });
+        let pass_uniform_stride = crate::layer_blur::packed_uniform_stride(
+            size_of::<BlurPassUniform>() as u64,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
+        let pass_uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas pass uniforms"),
+            size: (crate::layer_blur::UNIFORM_SLOTS as u64) * pass_uniform_stride,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
         let pipelines = fx
             .blur_atlas
             .pipelines
             .as_ref()
             .expect("breaker-validated blur atlas pipelines");
         let atlas_binds = [
-            pipelines.bind_blur_input(device, "blur atlas direct h", &view, &pass_uniforms[0]),
-            pipelines.bind_blur_input(device, "blur atlas red pre", &view, &pass_uniforms[1]),
+            pipelines.bind_blur_input_at(device, "blur atlas direct h", &view, &pass_uniforms, 0),
+            pipelines.bind_blur_input_at(
+                device,
+                "blur atlas red pre",
+                &view,
+                &pass_uniforms,
+                crate::layer_blur::uniform_slot_offset(1, pass_uniform_stride),
+            ),
         ];
         let quad_cap = tile_count.max(INITIAL_QUAD_CAP).next_power_of_two();
         let inst_cap = (tile_count * 2).max(INITIAL_QUAD_CAP).next_power_of_two();
@@ -463,21 +504,9 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        let nested_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas nested quads"),
-            size: (INITIAL_QUAD_CAP * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
         let direct_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("blur atlas direct quads"),
             size: (quad_cap * size_of::<BlurAtlasQuad>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let reduced_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas reduced quads"),
-            size: (quad_cap * 3 * size_of::<BlurAtlasQuad>()) as u64,
             usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
@@ -515,8 +544,8 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             tile_slots: Vec::new(),
             capture_instances,
             capture_instances_cap: inst_cap,
-            nested_quads,
-            nested_quads_cap: INITIAL_QUAD_CAP,
+            nested_quads: None,
+            nested_quads_cap: 0,
             capture_cmds: Vec::new(),
             capture_mode: PageCaptureMode::Full,
             skip_blur: false,
@@ -528,6 +557,7 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             reduced_extent: [0, 0],
             reduced_count: 0,
             pass_uniforms,
+            pass_uniform_stride,
             atlas_binds,
             primary_v_bind: None,
             primary_gen: 0,
@@ -535,8 +565,8 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             work_gen: 0,
             direct_quads,
             direct_quads_cap: quad_cap,
-            reduced_quads,
-            reduced_quads_cap: quad_cap * 3,
+            reduced_quads: None,
+            reduced_quads_cap: 0,
             composite_quads,
             composite_quads_cap: quad_cap,
             main_composite,

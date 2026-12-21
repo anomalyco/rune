@@ -172,6 +172,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                         source,
                                         Some((ATLAS_PARENT_ID, page.capture.slab_slot.index())),
                                     )
+                                    && let Some(nested_quads) = page.nested_quads.as_ref()
                                 {
                                     if cur_scissor != scissor {
                                         pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
@@ -185,7 +186,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                         fx.blur_atlas.encoded_pipeline_switches.fetch_add(2, Ordering::Relaxed);
                                         fx.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    pass.set_vertex_buffer(0, page.nested_quads.slice(byte_start..byte_start + inst_stride));
+                                    pass.set_vertex_buffer(0, nested_quads.slice(byte_start..byte_start + inst_stride));
                                     self.frame_draw_counters.add_draws(1);
                                     pass.draw(0..4, 0..1);
                                     let restore = if active_additive {
@@ -253,6 +254,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                         && let Some(red_h_bind) = red_h_bind
                         && let Some(primary_view) = fx.blur_pool.primary_view()
                         && let Some(primary_v_bind) = page.primary_v_bind.as_ref()
+                        && let Some(reduced_quads) = page.reduced_quads.as_ref()
                     {
                         let r_bytes = u64::from(page.reduced_count) * qsize;
                         let rw = page.reduced_extent[0] as f32;
@@ -265,7 +267,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                             [rw, rh],
                             blur_pipeline,
                             &page.atlas_binds[1],
-                            page.reduced_quads.slice(0..r_bytes),
+                            reduced_quads.slice(0..r_bytes),
                             page.reduced_count,
                             first,
                             timestamps,
@@ -278,7 +280,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                             [rw, rh],
                             blur_pipeline,
                             red_h_bind,
-                            page.reduced_quads.slice(r_bytes..2 * r_bytes),
+                            reduced_quads.slice(r_bytes..2 * r_bytes),
                             page.reduced_count,
                             first,
                             timestamps,
@@ -291,7 +293,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                             [rw, rh],
                             blur_pipeline,
                             primary_v_bind,
-                            page.reduced_quads.slice(2 * r_bytes..3 * r_bytes),
+                            reduced_quads.slice(2 * r_bytes..3 * r_bytes),
                             page.reduced_count,
                             first,
                             timestamps,

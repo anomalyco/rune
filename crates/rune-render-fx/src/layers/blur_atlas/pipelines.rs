@@ -115,13 +115,31 @@ impl BlurAtlasPipelines {
         view: &rune_gpu::TextureView,
         uniform: &rune_gpu::Buffer,
     ) -> rune_gpu::BindGroup {
+        self.bind_blur_input_at(device, label, view, uniform, 0)
+    }
+
+    pub(super) fn bind_blur_input_at(
+        &self,
+        device: &rune_gpu::Device,
+        label: &'static str,
+        view: &rune_gpu::TextureView,
+        uniform: &rune_gpu::Buffer,
+        offset: u64,
+    ) -> rune_gpu::BindGroup {
         device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.blur_bind_layout,
             entries: &[
                 rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(view) },
                 rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.blur_sampler) },
-                rune_gpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                rune_gpu::BindGroupEntry {
+                    binding: 2,
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                        buffer: uniform,
+                        offset,
+                        size: std::num::NonZeroU64::new(size_of::<BlurPassUniform>() as u64),
+                    }),
+                },
             ],
         })
     }
