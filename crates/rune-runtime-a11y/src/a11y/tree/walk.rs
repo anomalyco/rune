@@ -111,6 +111,7 @@ impl BuiltNode {
 fn repeats_control(
     view: SemanticView<'_>,
     i: usize,
+    resolved_role: Role,
     slot: &Slot,
     spoken: &mut SpokenCache,
     rels: &Relations<'_>,
@@ -142,7 +143,16 @@ fn repeats_control(
                     .as_deref()
                     .is_some_and(|b| b.replace.is_none() && b.label.is_some())
             });
-            !words.is_empty() && t.cold.links.is_empty() && !named_icon && name.contains(words)
+            !words.is_empty()
+                && t.cold.links.is_empty()
+                && !named_icon
+                && (name.contains(words)
+                    || (resolved_role == Role::Label
+                        && matches!(slot.role, Role::Button | Role::DefaultButton)
+                        && node::acc_author_name(view.node(c), |k| {
+                            rels.keyed(view, c, k).map(|j| node::words(view, j))
+                        })
+                        .is_some()))
         }
         None => {
             n.label
@@ -232,7 +242,7 @@ fn control_words(
         node::role(view, i)
     };
     let Some(resolved_role) = resolved_role
-        .filter(|_| !repeats_control(view, i, &out.slots[w.slot], out.spoken, ctx.rels))
+        .filter(|&r| !repeats_control(view, i, r, &out.slots[w.slot], out.spoken, ctx.rels))
     else {
         return VisitResult {
             emitted: false,

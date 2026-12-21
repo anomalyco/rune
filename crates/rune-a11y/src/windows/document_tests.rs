@@ -378,9 +378,23 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
         -1
     );
 
-    // Embedded `TextInput` boundary -> degenerate range (does not include `"edit"`).
+    // Embedded `TextInput` boundary -> non-collapsed 1-cell `U+FFFC` range (does not include `"edit"`).
     let r_in = range_from_child_raw(&tp, simple_of(&ctx, NodeId(13)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_in), "");
+    assert_eq!(range_text(&r_in), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_in), "nested-in");
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(
+        unsafe {
+            test_client::range_compare_endpoints(
+                &r_in,
+                TextPatternRangeEndpoint_Start,
+                &r_in,
+                TextPatternRangeEndpoint_End,
+            )
+        }
+        .unwrap(),
+        -1
+    );
 
     // Invalid pointers and out-of-scope nodes -> E_INVALIDARG.
     let foreign = make_foreign_simple();

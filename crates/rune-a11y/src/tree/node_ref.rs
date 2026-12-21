@@ -415,7 +415,8 @@ impl<'a> NodeRef<'a> {
             && !self.is_text_input()
             && !matches!(self.role(), Role::Document | Role::Terminal)
             && !self.supports_toggle()
-            && !self.supports_expand_collapse()
+            && (!self.supports_expand_collapse()
+                || matches!(self.role(), Role::Button | Role::DefaultButton))
             && self.is_selected().is_none()
     }
 

@@ -492,7 +492,10 @@ impl RuntimeCore {
         let inside = |j: usize| j != i && self.modal_own_member(i, j);
         let autofocus = self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).focus.autofocus && self.can_focus(j));
         let first = if self.commit.defaults.web_focus {
-            self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).input.is_some() && self.can_focus(j))
+            self.tree
+                .walk_present()
+                .find(|&j| inside(j) && self.tree.node(j).input.is_some() && self.can_focus(j))
+                .or_else(|| self.tab_order().into_iter().find(|&j| inside(j)))
         } else {
             self.tab_order().into_iter().find(|&j| inside(j))
         };

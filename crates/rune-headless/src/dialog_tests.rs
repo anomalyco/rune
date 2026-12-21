@@ -866,16 +866,13 @@ fn dialog_and_alert_on_key_fire_under_web_focus_on_open_and_button_disable() {
             Env::new(true, 1.0),
         );
         settle(&mut rt);
-        assert_eq!(focused_key(&rt).as_deref(), Some("wf-dialog"), "alert={alert}");
+        assert_eq!(focused_key(&rt).as_deref(), Some("action"), "alert={alert}");
 
         press_key(&mut rt, Key::Enter);
         press_key(&mut rt, Key::Escape);
         settle(&mut rt);
         assert!(rt.state.open, "alert={alert}: consumed Escape must not dismiss");
         assert_eq!(rt.state.log, ["enter", "escape"], "alert={alert}");
-
-        press_key(&mut rt, Key::Tab);
-        assert_eq!(focused_key(&rt).as_deref(), Some("action"), "alert={alert}");
         rt.update(|s, _| {
             s.disabled = true;
             s.log.clear();

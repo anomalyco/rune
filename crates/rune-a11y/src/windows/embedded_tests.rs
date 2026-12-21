@@ -11,7 +11,8 @@ use rune_core::com::{BStr, ComPtr, Variant};
 use rune_win32::Win32::{System::Variant::VT_BSTR, UI::Accessibility::*};
 
 use crate::{
-    A11yTree, ActionRequest, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind,
+    A11yTree, Action, ActionRequest, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeInfo,
+    TreeUpdate, UpdateKind,
 };
 
 use super::com::{IRawElementProviderSimple, ITextProvider, ITextRangeProvider, test_client};
@@ -431,4 +432,186 @@ fn inline_link_owning_its_text_run_keeps_single_line_without_duplication() {
         "Here is a paragraph with a Example Link for inline link testing."
     );
     assert_eq!(enclosing_aid(&line), "b2");
+}
+
+#[test]
+fn embedded_button_between_runs_preserves_preorder_and_transitivity() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(
+                Role::Document,
+                "doc",
+                vec![NodeId(2), NodeId(4), NodeId(5), NodeId(7)],
+            ),
+        ),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "btn", vec![])),
+        (NodeId(5), box_n(Role::Paragraph, "p2", vec![NodeId(6)])),
+        (NodeId(6), run_n("World")),
+        (NodeId(7), box_n(Role::Paragraph, "p3", vec![NodeId(8)])),
+        (NodeId(8), run_n("Tail")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let p1 = rfc(&ctx, &tp, 2);
+    let btn = rfc(&ctx, &tp, 4);
+    let p2 = rfc(&ctx, &tp, 5);
+    let p3 = rfc(&ctx, &tp, 7);
+
+    let pts = [
+        (&p1, TextPatternRangeEndpoint_Start),
+        (&p1, TextPatternRangeEndpoint_End),
+        (&btn, TextPatternRangeEndpoint_Start),
+        (&btn, TextPatternRangeEndpoint_End),
+        (&p2, TextPatternRangeEndpoint_Start),
+        (&p2, TextPatternRangeEndpoint_End),
+    ];
+    for (i, (ra, ea)) in pts.iter().enumerate() {
+        for (j, (rb, eb)) in pts.iter().enumerate() {
+            let want = i.cmp(&j) as i32;
+            assert_eq!(cmp(ra, *ea, rb, *eb), want, "pair ({i}, {j})");
+        }
+    }
+    // Adjacent runs with no intervening embedded control still compare equal at the seam.
+    assert_eq!(
+        cmp(&p2, TextPatternRangeEndpoint_End, &p3, TextPatternRangeEndpoint_Start),
+        0
+    );
+    assert_eq!(
+        cmp(&p3, TextPatternRangeEndpoint_Start, &p2, TextPatternRangeEndpoint_End),
+        0
+    );
+}
+
+#[test]
+fn trailing_embedded_button_follows_last_run_and_stays_inside_document_range() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(4)])),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Last")),
+        (NodeId(4), box_n(Role::Button, "send", vec![])),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+    let p1 = rfc(&ctx, &tp, 2);
+    let send = rfc(&ctx, &tp, 4);
+
+    assert_eq!(cmp(&doc, TextPatternRangeEndpoint_Start, &p1, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&p1, TextPatternRangeEndpoint_End, &send, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&send, TextPatternRangeEndpoint_Start, &p1, TextPatternRangeEndpoint_End), 1);
+    assert_eq!(cmp(&send, TextPatternRangeEndpoint_Start, &send, TextPatternRangeEndpoint_End), -1);
+    assert_eq!(cmp(&send, TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_End), -1);
+    assert_eq!(cmp(&doc, TextPatternRangeEndpoint_End, &send, TextPatternRangeEndpoint_End), 1);
+    assert_eq!(text_of(&doc), "Last");
+
+    let expanded = clone_r(&p1);
+    // SAFETY: in-process COM call in unit test.
+    unsafe { test_client::range_expand_to_enclosing_unit(&expanded, TextUnit_Document) }.unwrap();
+    assert_eq!(cmp(&send, TextPatternRangeEndpoint_End, &expanded, TextPatternRangeEndpoint_End), -1);
+}
+
+#[test]
+fn embedded_multiline_text_input_is_non_collapsed_without_leaking_inner_runs() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(
+                Role::Document,
+                "doc",
+                vec![NodeId(2), NodeId(4), NodeId(6), NodeId(8), NodeId(10)],
+            ),
+        ),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Before")),
+        (NodeId(4), box_n(Role::MultilineTextInput, "prompt", vec![NodeId(5)])),
+        (NodeId(5), run_n("draft inside input")),
+        (NodeId(6), box_n(Role::Document, "nested-doc", vec![NodeId(7)])),
+        (NodeId(7), run_n("nested")),
+        (NodeId(8), box_n(Role::Terminal, "term", vec![NodeId(9)])),
+        (NodeId(9), run_n("$ pwd")),
+        (NodeId(10), box_n(Role::Paragraph, "p2", vec![NodeId(11)])),
+        (NodeId(11), run_n("After")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+    let p1 = rfc(&ctx, &tp, 2);
+    let prompt = rfc(&ctx, &tp, 4);
+    let nested_doc = rfc(&ctx, &tp, 6);
+    let term = rfc(&ctx, &tp, 8);
+    let p2 = rfc(&ctx, &tp, 10);
+
+    assert_eq!(text_of(&prompt), "\u{FFFC}");
+    assert_eq!(enclosing_aid(&prompt), "prompt");
+    assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_Start, &prompt, TextPatternRangeEndpoint_End), -1);
+    assert_eq!(cmp(&p1, TextPatternRangeEndpoint_End, &prompt, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_End, &p2, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&p1, TextPatternRangeEndpoint_End, &p2, TextPatternRangeEndpoint_Start), -1);
+
+    // Nested document/terminal boundaries remain degenerate and inner runs stay out of `doc`.
+    assert_eq!(text_of(&nested_doc), "");
+    assert_eq!(text_of(&term), "");
+    let doc_text = text_of(&doc);
+    assert!(!doc_text.contains("draft inside input"));
+    assert!(!doc_text.contains("nested"));
+    assert!(!doc_text.contains("$ pwd"));
+
+    let inner_el = ctx.get_or_create_platform_node(NodeId(5)).unwrap().into_simple();
+    let mut raw = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    let hr = unsafe { (tp.vtbl().RangeFromChild)(tp.as_raw(), inner_el.as_raw(), &mut raw) };
+    assert!(hr.is_err());
+    assert!(raw.is_null());
+}
+
+#[test]
+fn expandable_buttons_keep_invoke_pattern_while_composite_roles_stay_non_invocable() {
+    let mk = |role: Role, expanded: Option<bool>, popup: Option<HasPopup>| {
+        let mut n = box_n(role, "x", vec![]);
+        n.add_action(Action::Click);
+        if let Some(exp) = expanded {
+            n.set_expanded(exp);
+        }
+        if let Some(hp) = popup {
+            n.set_has_popup(hp);
+        }
+        n
+    };
+    let ctx = make_ctx(vec![
+        (
+            NodeId(0),
+            box_n(
+                Role::Window,
+                "win",
+                vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)],
+            ),
+        ),
+        (NodeId(1), mk(Role::Button, Some(false), None)),
+        (NodeId(2), mk(Role::DefaultButton, None, Some(HasPopup::Menu))),
+        (NodeId(3), mk(Role::ComboBox, Some(false), Some(HasPopup::Listbox))),
+        (NodeId(4), mk(Role::EditableComboBox, Some(false), Some(HasPopup::Listbox))),
+        (NodeId(5), mk(Role::TreeItem, Some(true), None)),
+        (NodeId(6), mk(Role::MenuItem, None, Some(HasPopup::Menu))),
+    ]);
+    let has_pat = |id: u64, pat: i32| {
+        let el = ctx.get_or_create_platform_node(NodeId(id)).unwrap().into_simple();
+        // SAFETY: in-process COM call in unit test.
+        unsafe { test_client::get_pattern_provider(&el, pat) }.unwrap().is_some()
+    };
+    for (id, want_invoke, label) in [
+        (1, true, "Button expanded"),
+        (2, true, "DefaultButton has_popup"),
+        (3, false, "ComboBox"),
+        (4, false, "EditableComboBox"),
+        (5, false, "TreeItem"),
+        (6, false, "MenuItem popup"),
+    ] {
+        assert_eq!(has_pat(id, UIA_InvokePatternId), want_invoke, "{label} InvokePattern");
+        assert!(has_pat(id, UIA_ExpandCollapsePatternId), "{label} ExpandCollapsePattern");
+    }
 }

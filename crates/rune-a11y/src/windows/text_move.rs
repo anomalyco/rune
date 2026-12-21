@@ -556,8 +556,8 @@ impl PlatformRange {
                     if r1.node().id() != r2.node().id() {
                         return Ok(false);
                     }
-                    Ok(r1.start().partial_cmp(&r2.start()) == Some(Ordering::Equal)
-                        && r1.end().partial_cmp(&r2.end()) == Some(Ordering::Equal))
+                    Ok(super::embedded::cmp_run_positions(&tree, *r1.node(), r1.start(), r2.start()) == Some(Ordering::Equal)
+                        && super::embedded::cmp_run_positions(&tree, *r1.node(), r1.end(), r2.end()) == Some(Ordering::Equal))
                 }
                 _ => {
                     validate_live_range(&tree, &mine)?;
@@ -622,7 +622,7 @@ impl PlatformRange {
                     };
                     let pos = position_from_endpoint(&range, endpoint)?;
                     let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
-                    let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
+                    let result = super::embedded::cmp_run_positions(&tree, *range.node(), pos, other_pos).ok_or_else(invalid_arg)?;
                     Ok(result as i32)
                 }
                 _ => {

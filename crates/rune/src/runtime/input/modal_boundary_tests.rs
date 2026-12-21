@@ -258,3 +258,38 @@ fn anchored_sibling_overlay_stops_at_popover_without_jumping_or_leaking() {
     press_ctrls(&mut rt, &['r', 'o', 'k', 'p']);
     assert_eq!(rt.state.log, ["pop-ex", "pop", "pop-act"]);
 }
+
+#[test]
+fn web_focus_modal_without_input_focuses_first_tab_button_else_container() {
+    struct S {
+        with_buttons: bool,
+        autofocus_second: bool,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let mut dlg = col().key("dlg").size(240.0, 140.0).role("dialog").modal(true, |_: &mut S| {});
+        if s.with_buttons {
+            let mut confirm = button("confirm").on_press(|_: &mut S| {});
+            if s.autofocus_second {
+                confirm = confirm.autofocus();
+            }
+            dlg = dlg.child(button("close").on_press(|_: &mut S| {})).child(confirm);
+        }
+        col().key("root").size(400.0, 300.0).child(dlg)
+    }
+    for (with_buttons, autofocus_second, want) in [
+        (true, false, "close"),
+        (true, true, "confirm"),
+        (false, false, "dlg"),
+    ] {
+        let mut rt = Runtime::new(
+            S { with_buttons, autofocus_second },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.016);
+        let got = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_eq!(got.as_deref(), Some(want), "with_buttons={with_buttons} autofocus={autofocus_second}");
+    }
+}
