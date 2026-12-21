@@ -13,6 +13,7 @@ procwatch = { workspace = true }
 rune = { workspace = true, default-features = false, features = [
     "aat",
     "autohint",
+    "css-grid",
     "embedded-fonts",
     "full-runtime",
     "retained-paint",
