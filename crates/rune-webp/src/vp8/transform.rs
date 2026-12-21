@@ -163,18 +163,24 @@ fn chroma_deltas(u: u8, v: u8) -> (i32, i32, i32) {
 }
 
 #[inline]
-fn write_yuv_pixel<const N: usize>(out: &mut [u8], y: u8, r_v: i32, g_uv: i32, b_u: i32) {
+fn write_yuv_pixel<const N: usize, const KEEP_ALPHA: bool>(
+    out: &mut [u8],
+    y: u8,
+    r_v: i32,
+    g_uv: i32,
+    b_u: i32,
+) {
     let luma = i32::from(y) * 19077;
     out[0] = ((luma + r_v) >> 14).clamp(0, 255) as u8;
     out[1] = ((luma + g_uv) >> 14).clamp(0, 255) as u8;
     out[2] = ((luma + b_u) >> 14).clamp(0, 255) as u8;
-    if N == 4 {
+    if N == 4 && !KEEP_ALPHA {
         out[3] = 255;
     }
 }
 
 #[inline]
-fn convert_yuv_row_pair<const N: usize>(
+fn convert_yuv_row_pair<const N: usize, const KEEP_ALPHA: bool>(
     y0: &[u8],
     y1: &[u8],
     u_row: &[u8],
@@ -195,21 +201,26 @@ fn convert_yuv_row_pair<const N: usize>(
         let (r_v, g_uv, b_u) = chroma_deltas(u, v);
         let (o0_l, o0_r) = o0.split_at_mut(N);
         let (o1_l, o1_r) = o1.split_at_mut(N);
-        write_yuv_pixel::<N>(o0_l, y0p[0], r_v, g_uv, b_u);
-        write_yuv_pixel::<N>(o0_r, y0p[1], r_v, g_uv, b_u);
-        write_yuv_pixel::<N>(o1_l, y1p[0], r_v, g_uv, b_u);
-        write_yuv_pixel::<N>(o1_r, y1p[1], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o0_l, y0p[0], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o0_r, y0p[1], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o1_l, y1p[0], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o1_r, y1p[1], r_v, g_uv, b_u);
     }
     if (width & 1) != 0 {
         let x = width - 1;
         let (r_v, g_uv, b_u) = chroma_deltas(u_row[pair_cols], v_row[pair_cols]);
-        write_yuv_pixel::<N>(&mut out0[x * N..], y0[x], r_v, g_uv, b_u);
-        write_yuv_pixel::<N>(&mut out1[x * N..], y1[x], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(&mut out0[x * N..], y0[x], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(&mut out1[x * N..], y1[x], r_v, g_uv, b_u);
     }
 }
 
 #[inline]
-fn convert_yuv_row<const N: usize>(y0: &[u8], u_row: &[u8], v_row: &[u8], out0: &mut [u8]) {
+fn convert_yuv_row<const N: usize, const KEEP_ALPHA: bool>(
+    y0: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    out0: &mut [u8],
+) {
     let width = y0.len();
     let pair_cols = width >> 1;
     let pair_stride = N * 2;
@@ -221,13 +232,13 @@ fn convert_yuv_row<const N: usize>(y0: &[u8], u_row: &[u8], v_row: &[u8], out0: 
     {
         let (r_v, g_uv, b_u) = chroma_deltas(u, v);
         let (o0_l, o0_r) = o0.split_at_mut(N);
-        write_yuv_pixel::<N>(o0_l, y0p[0], r_v, g_uv, b_u);
-        write_yuv_pixel::<N>(o0_r, y0p[1], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o0_l, y0p[0], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(o0_r, y0p[1], r_v, g_uv, b_u);
     }
     if (width & 1) != 0 {
         let x = width - 1;
         let (r_v, g_uv, b_u) = chroma_deltas(u_row[pair_cols], v_row[pair_cols]);
-        write_yuv_pixel::<N>(&mut out0[x * N..], y0[x], r_v, g_uv, b_u);
+        write_yuv_pixel::<N, KEEP_ALPHA>(&mut out0[x * N..], y0[x], r_v, g_uv, b_u);
     }
 }
 
@@ -245,7 +256,7 @@ fn push_yuv_row<const N: usize>(
         let uv_off = (idx * chunk_pixels) >> 1;
         let uv_len = yc.len().div_ceil(2);
         let out_len = yc.len() * N;
-        convert_yuv_row::<N>(
+        convert_yuv_row::<N, false>(
             yc,
             &u_row[uv_off..uv_off + uv_len],
             &v_row[uv_off..uv_off + uv_len],
@@ -255,18 +266,25 @@ fn push_yuv_row<const N: usize>(
     }
 }
 
-/// Limited-range ITU-R BT.601 YUV420 to `RGB8` (`N = 3`) or opaque `RGBA8` (`N = 4`).
+/// Borrowed padded YUV420 planes with a 1-pixel top/left prediction border (RFC 6386).
+pub(crate) struct YuvPlanes<'a> {
+    pub(crate) y: &'a [u8],
+    pub(crate) u: &'a [u8],
+    pub(crate) v: &'a [u8],
+    pub(crate) y_stride: usize,
+    pub(crate) uv_stride: usize,
+}
+
+/// Limited-range ITU-R BT.601 YUV420 to `RGB8` (`N = 3`) or `RGBA8` (`N = 4`).
 ///
+/// When `KEEP_ALPHA` is `true` (and `N == 4`), leaves `dst[i * 4 + 3]` untouched so callers can
+/// decode `ALPH` into the alpha lane in place before writing RGB; otherwise writes `255`.
 /// Hoists chroma loads and fixed-point multiplies once per `2x2` pixel quad, matching
 /// single-pixel rounding and clamping identically on even and odd dimensions.
-pub(crate) fn yuv420_to_rgb<const N: usize>(
+pub(crate) fn yuv420_to_rgb_with_alpha<const N: usize, const KEEP_ALPHA: bool>(
     width: usize,
     height: usize,
-    y_plane: &[u8],
-    u_plane: &[u8],
-    v_plane: &[u8],
-    y_stride: usize,
-    uv_stride: usize,
+    planes: YuvPlanes<'_>,
     dst: &mut [u8],
 ) {
     if width == 0 || height == 0 {
@@ -277,24 +295,44 @@ pub(crate) fn yuv420_to_rgb<const N: usize>(
     let pair_rows = height >> 1;
     for py in 0..pair_rows {
         let y = py * 2;
-        let y0 = &y_plane[(y + 1) * y_stride + 1..][..width];
-        let y1 = &y_plane[(y + 2) * y_stride + 1..][..width];
-        let uv_start = (py + 1) * uv_stride + 1;
-        let u_row = &u_plane[uv_start..uv_start + uv_width];
-        let v_row = &v_plane[uv_start..uv_start + uv_width];
+        let y0 = &planes.y[(y + 1) * planes.y_stride + 1..][..width];
+        let y1 = &planes.y[(y + 2) * planes.y_stride + 1..][..width];
+        let uv_start = (py + 1) * planes.uv_stride + 1;
+        let u_row = &planes.u[uv_start..uv_start + uv_width];
+        let v_row = &planes.v[uv_start..uv_start + uv_width];
         let (out0, out1) =
             dst[y * row_bytes..y * row_bytes + row_bytes * 2].split_at_mut(row_bytes);
-        convert_yuv_row_pair::<N>(y0, y1, u_row, v_row, out0, out1);
+        convert_yuv_row_pair::<N, KEEP_ALPHA>(y0, y1, u_row, v_row, out0, out1);
     }
     if (height & 1) != 0 {
         let y = height - 1;
-        let y0 = &y_plane[(y + 1) * y_stride + 1..][..width];
-        let uv_start = (pair_rows + 1) * uv_stride + 1;
-        let u_row = &u_plane[uv_start..uv_start + uv_width];
-        let v_row = &v_plane[uv_start..uv_start + uv_width];
+        let y0 = &planes.y[(y + 1) * planes.y_stride + 1..][..width];
+        let uv_start = (pair_rows + 1) * planes.uv_stride + 1;
+        let u_row = &planes.u[uv_start..uv_start + uv_width];
+        let v_row = &planes.v[uv_start..uv_start + uv_width];
         let out0 = &mut dst[y * row_bytes..y * row_bytes + row_bytes];
-        convert_yuv_row::<N>(y0, u_row, v_row, out0);
+        convert_yuv_row::<N, KEEP_ALPHA>(y0, u_row, v_row, out0);
     }
+}
+
+/// Limited-range ITU-R BT.601 YUV420 to `RGB8` (`N = 3`) or opaque `RGBA8` (`N = 4`).
+#[inline]
+pub(crate) fn yuv420_to_rgb<const N: usize>(
+    width: usize,
+    height: usize,
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    dst: &mut [u8],
+) {
+    yuv420_to_rgb_with_alpha::<N, false>(
+        width,
+        height,
+        YuvPlanes { y: y_plane, u: u_plane, v: v_plane, y_stride, uv_stride },
+        dst,
+    );
 }
 
 /// Appends converted limited-range BT.601 YUV420 pixels into a pre-reserved `dst` without
@@ -325,7 +363,7 @@ pub(crate) fn yuv420_to_rgb_vec<const N: usize>(
             let uv_start = (py + 1) * uv_stride + 1;
             let u_row = &u_plane[uv_start..uv_start + uv_width];
             let v_row = &v_plane[uv_start..uv_start + uv_width];
-            convert_yuv_row_pair::<N>(
+            convert_yuv_row_pair::<N, false>(
                 y0,
                 y1,
                 u_row,
