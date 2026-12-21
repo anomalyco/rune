@@ -14,12 +14,13 @@ use crate::{
 
 use super::super::fallback_retain::{self, PrimaryFace};
 use super::super::flow;
-use super::super::keying::{CodeRunCursor, Found, with_isolates};
+use super::super::keying::{CodeRunCursor, Found};
 use super::super::lazy::{self, AsciiLine};
 use super::super::types::{
     Paragraph, ParagraphLayout, Top2Width, no_wrap_ranges_in, pills_in, span_boxes_in,
     span_styles_in, spans_in, take_paragraph_vec,
 };
+use super::super::with_isolates;
 use super::defer_rebreak;
 use super::rebreak_reuse::{self, FreshRowReuse, RebreakReuseCache, RebreakSource};
 
