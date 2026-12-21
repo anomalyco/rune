@@ -172,6 +172,7 @@ pub struct ParsedModule {
     pub preserved_customs: Vec<PreservedCustomSection>,
     pub func_names: DenseNames,
     pub global_names: DenseNames,
+    pub icf_redirects: Vec<(u32, u32)>,
 }
 
 impl ParsedModule {
@@ -534,7 +535,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         imported_funcs, imported_globals,
         defined_func_types, defined_tables, defined_memories, defined_globals, exports, start_func,
         elements, bodies, edges, data_segments, split_points, has_split_points_section, linking,
-        preserved_customs, func_names, global_names,
+        preserved_customs, func_names, global_names, icf_redirects: Vec::new(),
     })
 }
 

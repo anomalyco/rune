@@ -948,8 +948,8 @@ fn compact_bridge_exports_are_stable_omit_guards_and_handle_collisions() {
         };
         for _ in 0..pad { push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]); }
         push_calls(&mut code, &mut relocs, &[], &[helper, alpha, beta]);
-        push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
-        push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
+        push_body(&mut code, &mut relocs, &[0x00, 0x41, 0x01, 0x1A, 0x0B], &[]);
+        push_body(&mut code, &mut relocs, &[0x00, 0x41, 0x02, 0x1A, 0x0B], &[]);
         push_calls(&mut code, &mut relocs, &[0x23, 0x01, 0x1A], &[helper, shared]);
         push_calls(&mut code, &mut relocs, &[], &[shared]);
         write_section(10, &code, &mut wasm); // ord 6

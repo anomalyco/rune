@@ -65,6 +65,7 @@ fn empty_module(data_segments: Vec<ParsedData>) -> ParsedModule {
         preserved_customs: Vec::new(),
         func_names: DenseNames::new(),
         global_names: DenseNames::new(),
+        icf_redirects: Vec::new(),
     }
 }
 
