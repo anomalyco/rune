@@ -271,11 +271,11 @@ impl LayerSurface {
         self.state.want_overlay_pointer = input != OverlayInput::None;
         if !self.state.want_overlay_pointer {
             self.state.pointer_over.retain(|_, o| !o.inside_overlay());
+            self.state.pointer_axes.clear();
             if self.state.over.inside_overlay() {
                 self.state.pointer_seat = None;
                 self.state.sync_over_summary();
                 self.state.last_pointer_local = None;
-                self.state.step_pointer(pointer::Event::Reset);
                 self.state.step_pinch(pinch::Event::Reset);
             }
         }
@@ -603,7 +603,7 @@ impl LayerSurface {
         self.turn(false);
         self.state.stop_surface_repeats();
         self.state.reset_compose();
-        self.state.step_pointer(pointer::Event::Reset);
+        self.state.pointer_axes.clear();
         self.state.step_pinch(pinch::Event::Reset);
         if !self.is_ending() && self.state.drain_text_input(&self.globals, self.seat_token) { self.flush_checked(); }
         self.state.input.clear();
@@ -626,13 +626,12 @@ impl LayerSurface {
             watchdog.record_turn();
         }
         let qh = self.queue.handle();
-        let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
         // Dispatch our surface queue first so `wl_surface.enter` / `leave` events from this read
         // update `state.output` before `flush_globals_queue` releases removed `WlOutput` proxies
         // or `reconcile_output` checks live globals. Any `CloseSync` `wl_callback.done` in this
         // read marks `CloseSyncState::Answered` and waits until after `reconcile_output` so an
         // output unplug in the same read still resolves as `OutputGone` rather than `Closed`.
-        let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
+        let dispatch_err = self.globals.dispatch_peer_pending(&mut self.queue, &mut self.state).err();
         self.globals.flush_globals_queue();
         let (seat_events, seat_err) = self.globals.pump_seat_events(self.seat_token, &self.seat_pending);
         for event in seat_events {
@@ -754,6 +753,7 @@ impl Drop for LayerSurface {
         self.state.focused_seats.clear();
         self.state.fingers.clear();
         self.state.pointer_over.clear();
+        self.state.pointer_axes.clear();
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.globals.unregister_seat_surface(self.seat_token);
@@ -766,7 +766,7 @@ impl Drop for LayerSurface {
         // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
         self.globals.dispatch_inner_queue().ok();
-        drain_event_queue(&mut self.queue, &mut self.state);
+        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.state));
         self.globals.drain_seat_queue();
         // Destroy shortcuts inhibitor strictly before unregistering from the shared seat so
         // `DestroyInhibitor` precedes any `ReleaseKeyboard` when the last key consumer drops.
@@ -780,7 +780,7 @@ impl Drop for LayerSurface {
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
         self.globals.dispatch_inner_queue().ok();
-        drain_event_queue(&mut self.queue, &mut self.state);
+        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.state));
         self.globals.drain_seat_queue();
         self.queue.flush().ok();
     }

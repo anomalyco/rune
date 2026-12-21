@@ -373,8 +373,7 @@ impl SessionLockWire {
         if self.dead {
             return Vec::new();
         }
-        let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
-        let dispatch_err = self.queue.dispatch_pending(&mut self.queue_state).err().or(inner_err);
+        let dispatch_err = self.globals.dispatch_peer_pending(&mut self.queue, &mut self.queue_state).err();
         self.globals.flush_globals_queue();
         self.seen_drain_gen = self.globals.inner_drain_gen();
 

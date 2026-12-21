@@ -17,7 +17,7 @@ impl State {
                     self.step_catcher_gesture_on(seat, prev, outside_machine::GestureEvent::PointerLeave);
                 }
                 // Until the surface sets a cursor, the pointer keeps the one it arrived with.
-                self.step_pointer(pointer::Event::Reset);
+                self.pointer_axes.remove(&seat);
                 self.pointer_over.insert(seat, Over::Overlay { serial, cursor: None, pos: (x, y) });
                 self.pointer_seat = Some(seat);
                 self.sync_over_summary();
@@ -52,11 +52,11 @@ impl State {
             RoutedSeatEvent::PointerLeaveOverlay { seat } => {
                 if self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay()) {
                     self.pointer_over.remove(&seat);
+                    self.pointer_axes.remove(&seat);
                     if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
                     self.sync_over_summary();
                     if !self.over.inside_overlay() {
                         self.last_pointer_local = None;
-                        self.step_pointer(pointer::Event::Reset);
                         self.step_pinch(pinch::Event::Reset);
                         self.input.push(Input::Leave);
                     }
@@ -116,35 +116,35 @@ impl State {
             RoutedSeatEvent::PointerAxis { seat, axis, value, framed }
                 if self.seat_over_overlay(seat) =>
             {
-                self.step_pointer(pointer::Event::Axis { axis, value });
+                self.step_pointer_for(seat, pointer::Event::Axis { axis, value });
                 if !framed { self.flush_pointer_frame(seat, false); }
             }
             RoutedSeatEvent::PointerAxisSource { seat, source } if self.seat_over_overlay(seat) => {
-                self.step_pointer(pointer::Event::AxisSource(source));
+                self.step_pointer_for(seat, pointer::Event::AxisSource(source));
             }
             RoutedSeatEvent::PointerAxisDiscrete { seat, axis, discrete }
                 if self.seat_over_overlay(seat) =>
             {
-                self.step_pointer(pointer::Event::AxisDiscrete { axis, discrete });
+                self.step_pointer_for(seat, pointer::Event::AxisDiscrete { axis, discrete });
             }
             RoutedSeatEvent::PointerAxisValue120 { seat, axis, value120 }
                 if self.seat_over_overlay(seat) =>
             {
-                self.step_pointer(pointer::Event::AxisValue120 { axis, value120 });
+                self.step_pointer_for(seat, pointer::Event::AxisValue120 { axis, value120 });
             }
             RoutedSeatEvent::PointerAxisStop { seat, axis } if self.seat_over_overlay(seat) => {
-                self.step_pointer(pointer::Event::AxisStop { axis });
+                self.step_pointer_for(seat, pointer::Event::AxisStop { axis });
             }
             RoutedSeatEvent::PointerFrame { seat } if self.seat_over_overlay(seat) => {
                 self.flush_pointer_frame(seat, true);
             }
             RoutedSeatEvent::PointerGone { seat, reset_dnd } => {
                 let was_overlay = self.pointer_over.remove(&seat).is_some_and(|o| o.inside_overlay());
+                self.pointer_axes.remove(&seat);
                 if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
                 self.sync_over_summary();
                 if was_overlay && !self.over.inside_overlay() {
                     self.last_pointer_local = None;
-                    self.step_pointer(pointer::Event::Reset);
                     self.step_pinch(pinch::Event::Reset);
                 }
                 self.step_all_catcher_gestures_for_seat(seat, outside_machine::GestureEvent::PointerLeave);

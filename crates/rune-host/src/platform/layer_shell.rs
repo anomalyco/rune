@@ -14,7 +14,7 @@ use rune_wayland::protocol::wl_callback::{self, WlCallback};
 use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_surface::{self, WlSurface};
 use rune_wayland::protocol::wl_seat::WlSeat;
-use rune_wayland::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
@@ -168,7 +168,8 @@ impl CloseSyncState {
     #[doc(hidden)] pub text_input_seat: Option<u32>,
     /// Registry global name of the shared `wl_seat` that produced `input_serial`.
     #[doc(hidden)] pub input_serial_seat: Option<u32>,
-    #[doc(hidden)] pub pointer_axis: pointer::State,
+    /// Per-seat pending pointer axis/scroll accumulator (flushed on that seat's `wl_pointer.frame`).
+    #[doc(hidden)] pub pointer_axes: rune_core::fx::FxHashMap<u32, pointer::State>,
     /// Per-seat active finger state; one finger per seat acts as the primary button.
     #[doc(hidden)] pub fingers: rune_core::fx::FxHashMap<u32, touch::State>,
     #[doc(hidden)] pub pinch: pinch::State,
@@ -351,8 +352,23 @@ impl State {
         destroyed
     }
 
-    fn step_pointer(&mut self, event: pointer::Event) {
-        for effect in pointer::step(&mut self.pointer_axis, event) {
+    pub(super) fn step_pointer_for(&mut self, seat: u32, event: pointer::Event) {
+        let effects = match event {
+            pointer::Event::Reset => {
+                let Some(mut axis) = self.pointer_axes.remove(&seat) else { return };
+                pointer::step(&mut axis, pointer::Event::Reset)
+            }
+            pointer::Event::Frame { .. } => {
+                let Some(axis) = self.pointer_axes.get_mut(&seat) else { return };
+                let effects = pointer::step(axis, event);
+                if *axis == pointer::State::Idle { pending: None } {
+                    self.pointer_axes.remove(&seat);
+                }
+                effects
+            }
+            _ => pointer::step(self.pointer_axes.entry(seat).or_default(), event),
+        };
+        for effect in effects {
             let pointer::Effect::Wheel(wheel) = effect;
             self.input.push(Input::Wheel(wheel));
         }
@@ -382,7 +398,7 @@ impl State {
 
     fn flush_pointer_frame(&mut self, seat: u32, framed: bool) {
         let mods = self.seat_xkb_mods(Some(seat)).map_or_else(crate::Mods::default, |(m, _)| m);
-        self.step_pointer(pointer::Event::Frame { mods, framed });
+        self.step_pointer_for(seat, pointer::Event::Frame { mods, framed });
     }
     fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -613,10 +629,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     #[doc(hidden)] pub globals: Arc<globals::SharedGlobals>,
 }
 
-
-fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-    let _ = crate::platform::wayland::drain_queue(queue, state);
-}
 
 fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity {
     match mode {

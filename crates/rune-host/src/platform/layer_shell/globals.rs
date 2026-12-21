@@ -382,6 +382,10 @@ impl SharedGlobals {
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {
         self.globals_dirty.store(false, Ordering::Release);
         let res = drain_queue(&mut inner.queue, &mut inner.state);
+        if res.any || res.fatal {
+            self.seat_dirty.store(true, Ordering::Release);
+            self.drain_tracker.note_inner_drain(1);
+        }
         if !inner.state.pending_seat_events.is_empty() {
             self.seat_registry_dirty.store(true, Ordering::Release);
         }

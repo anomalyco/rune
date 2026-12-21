@@ -503,3 +503,89 @@ fn multiseat_pointer_catcher_click_stays_outside_press_while_other_seat_hovers_o
     srv.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn multiseat_pointer_axis_accumulators_and_modifiers_are_isolated() -> std::io::Result<()> {
+    let (client, server) = UnixStream::pair()?;
+    let mut tx = server.try_clone()?;
+    let (_counts, srv) = spawn_seat_compositor(server, vec![(3, 3), (4, 3)]);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let display = display_of(&host);
+    let opts = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, ..Default::default() };
+
+    let mut layer = LayerSurface::new(display, "axis", test_placement(), true, &opts, None, false)
+        .expect("layer");
+    pump_until(&host, &mut [&mut layer], |ss| {
+        ss[0].is_configured()
+            && ss[0].globals.seat_device_ids(3).is_some_and(|d| d.pointer.is_some() && d.keyboard.is_some())
+            && ss[0].globals.seat_device_ids(4).is_some_and(|d| d.pointer.is_some() && d.keyboard.is_some())
+    });
+    let d3 = layer.globals.seat_device_ids(3).unwrap();
+    let d4 = layer.globals.seat_device_ids(4).unwrap();
+    let (p3, k3) = (d3.pointer.unwrap(), d3.keyboard.unwrap());
+    let (p4, k4) = (d4.pointer.unwrap(), d4.keyboard.unwrap());
+    let surf_id = layer.surface.id().protocol_id();
+    let has_xkb = xkb::Context::new().is_some();
+
+    send_keymap(&tx, k3, MINIMAL_KEYMAP)?;
+    send_keymap(&tx, k4, MINIMAL_KEYMAP)?;
+    let mut setup = Vec::new();
+    append_wire_msg(&mut setup, k3, 4, &[1, 1, 0, 0, 0]); // Seat 3: Shift
+    append_wire_msg(&mut setup, k4, 4, &[2, 0, 0, 0, 0]); // Seat 4: no Shift
+    append_wire_msg(&mut setup, p3, 0, &[3, surf_id, 10 << 8, 10 << 8]);
+    append_wire_msg(&mut setup, p3, 4, &[100, 0, 10 << 8]); // Seat 3 vertical +10 (no frame yet)
+    tx.write_all(&setup)?;
+    host_read_once(&host);
+    let initial = layer.dispatch().input;
+    assert!(initial.iter().all(|e| !matches!(e, Input::Wheel(_))), "unframed axis must stay pending");
+
+    // Seat 4 enters and flushes its own axis (-25) -> must not reset or consume Seat 3's axis.
+    let mut s4_scroll = Vec::new();
+    append_wire_msg(&mut s4_scroll, p4, 0, &[4, surf_id, 20 << 8, 20 << 8]);
+    append_wire_msg(&mut s4_scroll, p4, 4, &[110, 0, (-25i32 << 8) as u32]);
+    append_wire_msg(&mut s4_scroll, p4, 5, &[]);
+    tx.write_all(&s4_scroll)?;
+    host_read_once(&host);
+    let wheels4: Vec<_> = layer.dispatch().input.into_iter().filter_map(|e| match e {
+        Input::Wheel(w) => Some(w),
+        _ => None,
+    }).collect();
+    assert_eq!(wheels4.len(), 1);
+    assert!((wheels4[0].dy - 25.0).abs() < 1e-2, "Seat 4 dy={}", wheels4[0].dy);
+    assert!(!wheels4[0].mods.shift);
+
+    // Seat 3 flushes its frame -> receives its preserved +10 scroll (-10 dy, gain 1.0) with Shift.
+    let mut s3_frame = Vec::new();
+    append_wire_msg(&mut s3_frame, p3, 5, &[]);
+    tx.write_all(&s3_frame)?;
+    host_read_once(&host);
+    let wheels3: Vec<_> = layer.dispatch().input.into_iter().filter_map(|e| match e {
+        Input::Wheel(w) => Some(w),
+        _ => None,
+    }).collect();
+    assert_eq!(wheels3.len(), 1);
+    assert!((wheels3[0].dy + 10.0).abs() < 1e-2, "Seat 3 dy={}", wheels3[0].dy);
+    if has_xkb {
+        assert!(wheels3[0].mods.shift, "Seat 3 frame must use Seat 3's Shift modifier");
+    }
+
+    // Seat 4 leaving does not clear Seat 3's pending axis; Seat 3 leaving prunes it.
+    let mut leaves = Vec::new();
+    append_wire_msg(&mut leaves, p3, 4, &[120, 0, 10 << 8]);
+    append_wire_msg(&mut leaves, p4, 1, &[5, surf_id]);
+    tx.write_all(&leaves)?;
+    host_read_once(&host);
+    drop(layer.dispatch());
+    assert!(layer.state.pointer_axes.contains_key(&3));
+
+    send_msg(&mut tx, p3, 1, &[6u32.to_ne_bytes(), surf_id.to_ne_bytes()].concat())?;
+    host_read_once(&host);
+    drop(layer.dispatch());
+    assert!(layer.state.pointer_axes.is_empty());
+
+    drop(layer);
+    drop(host);
+    drop(tx);
+    srv.join().unwrap();
+    Ok(())
+}
