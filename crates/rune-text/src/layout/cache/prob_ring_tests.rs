@@ -559,7 +559,8 @@ fn evict_scratch_slru_scratch_and_prob_ring_reuse_and_drain_on_idle_rest() {
     for k in 0..200u64 {
         synth.insert(k, Entry::new(k as u32, 0, 100, k));
     }
-    evict_to(&mut synth, 2, 10 * unit + synth.map_bytes(), &mut ts.slru_scratch);
+    let synth_budget = 10 * unit + synth.map_bytes();
+    evict_to(&mut synth, 2, synth_budget, &mut ts.slru_scratch);
     assert_eq!(ts.slru_scratch.len(), 0);
     assert!(ts.slru_scratch.max_cap() >= 200);
     if procwatch::gauges_enabled() {
