@@ -343,166 +343,182 @@ fn parse_alpha_u8(s: &str) -> Option<u8> {
 }
 
 fn parse_named_color(s: &str) -> Option<[u8; 3]> {
-    if s.len() > 24 || !s.is_ascii() {
+    if s.is_empty() || s.len() > MAX_NAMED_COLOR_LEN || !s.is_ascii() {
         return None;
     }
-    let mut lower = [0u8; 24];
+    let mut lower = [0u8; MAX_NAMED_COLOR_LEN];
     for (dst, &src) in lower.iter_mut().zip(s.as_bytes()) {
         *dst = src.to_ascii_lowercase();
     }
-    let key = std::str::from_utf8(&lower[..s.len()]).ok()?;
-    NAMED_COLORS
-        .binary_search_by_key(&key, |&(name, _)| name)
-        .ok()
-        .map(|idx| NAMED_COLORS[idx].1)
+    let key = &lower[..s.len()];
+    let (mut lo, mut hi) = (0usize, NAMED_COLOR_COUNT);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        let start = usize::from(NAMED_COLOR_OFFSETS[mid]);
+        let end = usize::from(NAMED_COLOR_OFFSETS[mid + 1]);
+        match NAMED_COLOR_POOL[start..end].cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Some(NAMED_COLOR_RGB[mid]),
+        }
+    }
+    None
 }
 
-const NAMED_COLORS: &[(&str, [u8; 3])] = &[    ("aliceblue", [240, 248, 255]),
-    ("antiquewhite", [250, 235, 215]),
-    ("aqua", [0, 255, 255]),
-    ("aquamarine", [127, 255, 212]),
-    ("azure", [240, 255, 255]),
-    ("beige", [245, 245, 220]),
-    ("bisque", [255, 228, 196]),
-    ("black", [0, 0, 0]),
-    ("blanchedalmond", [255, 235, 205]),
-    ("blue", [0, 0, 255]),
-    ("blueviolet", [138, 43, 226]),
-    ("brown", [165, 42, 42]),
-    ("burlywood", [222, 184, 135]),
-    ("cadetblue", [95, 158, 160]),
-    ("chartreuse", [127, 255, 0]),
-    ("chocolate", [210, 105, 30]),
-    ("coral", [255, 127, 80]),
-    ("cornflowerblue", [100, 149, 237]),
-    ("cornsilk", [255, 248, 220]),
-    ("crimson", [220, 20, 60]),
-    ("cyan", [0, 255, 255]),
-    ("darkblue", [0, 0, 139]),
-    ("darkcyan", [0, 139, 139]),
-    ("darkgoldenrod", [184, 134, 11]),
-    ("darkgray", [169, 169, 169]),
-    ("darkgreen", [0, 100, 0]),
-    ("darkgrey", [169, 169, 169]),
-    ("darkkhaki", [189, 183, 107]),
-    ("darkmagenta", [139, 0, 139]),
-    ("darkolivegreen", [85, 107, 47]),
-    ("darkorange", [255, 140, 0]),
-    ("darkorchid", [153, 50, 204]),
-    ("darkred", [139, 0, 0]),
-    ("darksalmon", [233, 150, 122]),
-    ("darkseagreen", [143, 188, 143]),
-    ("darkslateblue", [72, 61, 139]),
-    ("darkslategray", [47, 79, 79]),
-    ("darkslategrey", [47, 79, 79]),
-    ("darkturquoise", [0, 206, 209]),
-    ("darkviolet", [148, 0, 211]),
-    ("deeppink", [255, 20, 147]),
-    ("deepskyblue", [0, 191, 255]),
-    ("dimgray", [105, 105, 105]),
-    ("dimgrey", [105, 105, 105]),
-    ("dodgerblue", [30, 144, 255]),
-    ("firebrick", [178, 34, 34]),
-    ("floralwhite", [255, 250, 240]),
-    ("forestgreen", [34, 139, 34]),
-    ("fuchsia", [255, 0, 255]),
-    ("gainsboro", [220, 220, 220]),
-    ("ghostwhite", [248, 248, 255]),
-    ("gold", [255, 215, 0]),
-    ("goldenrod", [218, 165, 32]),
-    ("gray", [128, 128, 128]),
-    ("green", [0, 128, 0]),
-    ("greenyellow", [173, 255, 47]),
-    ("grey", [128, 128, 128]),
-    ("honeydew", [240, 255, 240]),
-    ("hotpink", [255, 105, 180]),
-    ("indianred", [205, 92, 92]),
-    ("indigo", [75, 0, 130]),
-    ("ivory", [255, 255, 240]),
-    ("khaki", [240, 230, 140]),
-    ("lavender", [230, 230, 250]),
-    ("lavenderblush", [255, 240, 245]),
-    ("lawngreen", [124, 252, 0]),
-    ("lemonchiffon", [255, 250, 205]),
-    ("lightblue", [173, 216, 230]),
-    ("lightcoral", [240, 128, 128]),
-    ("lightcyan", [224, 255, 255]),
-    ("lightgoldenrodyellow", [250, 250, 210]),
-    ("lightgray", [211, 211, 211]),
-    ("lightgreen", [144, 238, 144]),
-    ("lightgrey", [211, 211, 211]),
-    ("lightpink", [255, 182, 193]),
-    ("lightsalmon", [255, 160, 122]),
-    ("lightseagreen", [32, 178, 170]),
-    ("lightskyblue", [135, 206, 250]),
-    ("lightslategray", [119, 136, 153]),
-    ("lightslategrey", [119, 136, 153]),
-    ("lightsteelblue", [176, 196, 222]),
-    ("lightyellow", [255, 255, 224]),
-    ("lime", [0, 255, 0]),
-    ("limegreen", [50, 205, 50]),
-    ("linen", [250, 240, 230]),
-    ("magenta", [255, 0, 255]),
-    ("maroon", [128, 0, 0]),
-    ("mediumaquamarine", [102, 205, 170]),
-    ("mediumblue", [0, 0, 205]),
-    ("mediumorchid", [186, 85, 211]),
-    ("mediumpurple", [147, 112, 219]),
-    ("mediumseagreen", [60, 179, 113]),
-    ("mediumslateblue", [123, 104, 238]),
-    ("mediumspringgreen", [0, 250, 154]),
-    ("mediumturquoise", [72, 209, 204]),
-    ("mediumvioletred", [199, 21, 133]),
-    ("midnightblue", [25, 25, 112]),
-    ("mintcream", [245, 255, 250]),
-    ("mistyrose", [255, 228, 225]),
-    ("moccasin", [255, 228, 181]),
-    ("navajowhite", [255, 222, 173]),
-    ("navy", [0, 0, 128]),
-    ("oldlace", [253, 245, 230]),
-    ("olive", [128, 128, 0]),
-    ("olivedrab", [107, 142, 35]),
-    ("orange", [255, 165, 0]),
-    ("orangered", [255, 69, 0]),
-    ("orchid", [218, 112, 214]),
-    ("palegoldenrod", [238, 232, 170]),
-    ("palegreen", [152, 251, 152]),
-    ("paleturquoise", [175, 238, 238]),
-    ("palevioletred", [219, 112, 147]),
-    ("papayawhip", [255, 239, 213]),
-    ("peachpuff", [255, 218, 185]),
-    ("peru", [205, 133, 63]),
-    ("pink", [255, 192, 203]),
-    ("plum", [221, 160, 221]),
-    ("powderblue", [176, 224, 230]),
-    ("purple", [128, 0, 128]),
-    ("rebeccapurple", [102, 51, 153]),
-    ("red", [255, 0, 0]),
-    ("rosybrown", [188, 143, 143]),
-    ("royalblue", [65, 105, 225]),
-    ("saddlebrown", [139, 69, 19]),
-    ("salmon", [250, 128, 114]),
-    ("sandybrown", [244, 164, 96]),
-    ("seagreen", [46, 139, 87]),
-    ("seashell", [255, 245, 238]),
-    ("sienna", [160, 82, 45]),
-    ("silver", [192, 192, 192]),
-    ("skyblue", [135, 206, 235]),
-    ("slateblue", [106, 90, 205]),
-    ("slategray", [112, 128, 144]),
-    ("slategrey", [112, 128, 144]),
-    ("snow", [255, 250, 250]),
-    ("springgreen", [0, 255, 127]),
-    ("steelblue", [70, 130, 180]),
-    ("tan", [210, 180, 140]),
-    ("teal", [0, 128, 128]),
-    ("thistle", [216, 191, 216]),
-    ("tomato", [255, 99, 71]),
-    ("turquoise", [64, 224, 208]),
-    ("violet", [238, 130, 238]),
-    ("wheat", [245, 222, 179]),
-    ("white", [255, 255, 255]),
-    ("whitesmoke", [245, 245, 245]),
-    ("yellow", [255, 255, 0]),
-    ("yellowgreen", [154, 205, 50]),
+const NAMED_COLOR_COUNT: usize = 148;
+const MAX_NAMED_COLOR_LEN: usize = 20;
+
+/// All 148 standard CSS Color Module Level 4 named colors, sorted by ASCII lowercase name.
+/// Compile-time source only; packed into `NAMED_COLOR_*` statics with zero runtime relocations.
+#[rustfmt::skip]
+const RAW: [(&str, [u8; 3]); NAMED_COLOR_COUNT] = [
+    ("aliceblue", [240, 248, 255]), ("antiquewhite", [250, 235, 215]),
+    ("aqua", [0, 255, 255]), ("aquamarine", [127, 255, 212]),
+    ("azure", [240, 255, 255]), ("beige", [245, 245, 220]),
+    ("bisque", [255, 228, 196]), ("black", [0, 0, 0]),
+    ("blanchedalmond", [255, 235, 205]), ("blue", [0, 0, 255]),
+    ("blueviolet", [138, 43, 226]), ("brown", [165, 42, 42]),
+    ("burlywood", [222, 184, 135]), ("cadetblue", [95, 158, 160]),
+    ("chartreuse", [127, 255, 0]), ("chocolate", [210, 105, 30]),
+    ("coral", [255, 127, 80]), ("cornflowerblue", [100, 149, 237]),
+    ("cornsilk", [255, 248, 220]), ("crimson", [220, 20, 60]),
+    ("cyan", [0, 255, 255]), ("darkblue", [0, 0, 139]),
+    ("darkcyan", [0, 139, 139]), ("darkgoldenrod", [184, 134, 11]),
+    ("darkgray", [169, 169, 169]), ("darkgreen", [0, 100, 0]),
+    ("darkgrey", [169, 169, 169]), ("darkkhaki", [189, 183, 107]),
+    ("darkmagenta", [139, 0, 139]), ("darkolivegreen", [85, 107, 47]),
+    ("darkorange", [255, 140, 0]), ("darkorchid", [153, 50, 204]),
+    ("darkred", [139, 0, 0]), ("darksalmon", [233, 150, 122]),
+    ("darkseagreen", [143, 188, 143]), ("darkslateblue", [72, 61, 139]),
+    ("darkslategray", [47, 79, 79]), ("darkslategrey", [47, 79, 79]),
+    ("darkturquoise", [0, 206, 209]), ("darkviolet", [148, 0, 211]),
+    ("deeppink", [255, 20, 147]), ("deepskyblue", [0, 191, 255]),
+    ("dimgray", [105, 105, 105]), ("dimgrey", [105, 105, 105]),
+    ("dodgerblue", [30, 144, 255]), ("firebrick", [178, 34, 34]),
+    ("floralwhite", [255, 250, 240]), ("forestgreen", [34, 139, 34]),
+    ("fuchsia", [255, 0, 255]), ("gainsboro", [220, 220, 220]),
+    ("ghostwhite", [248, 248, 255]), ("gold", [255, 215, 0]),
+    ("goldenrod", [218, 165, 32]), ("gray", [128, 128, 128]),
+    ("green", [0, 128, 0]), ("greenyellow", [173, 255, 47]),
+    ("grey", [128, 128, 128]), ("honeydew", [240, 255, 240]),
+    ("hotpink", [255, 105, 180]), ("indianred", [205, 92, 92]),
+    ("indigo", [75, 0, 130]), ("ivory", [255, 255, 240]),
+    ("khaki", [240, 230, 140]), ("lavender", [230, 230, 250]),
+    ("lavenderblush", [255, 240, 245]), ("lawngreen", [124, 252, 0]),
+    ("lemonchiffon", [255, 250, 205]), ("lightblue", [173, 216, 230]),
+    ("lightcoral", [240, 128, 128]), ("lightcyan", [224, 255, 255]),
+    ("lightgoldenrodyellow", [250, 250, 210]), ("lightgray", [211, 211, 211]),
+    ("lightgreen", [144, 238, 144]), ("lightgrey", [211, 211, 211]),
+    ("lightpink", [255, 182, 193]), ("lightsalmon", [255, 160, 122]),
+    ("lightseagreen", [32, 178, 170]), ("lightskyblue", [135, 206, 250]),
+    ("lightslategray", [119, 136, 153]), ("lightslategrey", [119, 136, 153]),
+    ("lightsteelblue", [176, 196, 222]), ("lightyellow", [255, 255, 224]),
+    ("lime", [0, 255, 0]), ("limegreen", [50, 205, 50]),
+    ("linen", [250, 240, 230]), ("magenta", [255, 0, 255]),
+    ("maroon", [128, 0, 0]), ("mediumaquamarine", [102, 205, 170]),
+    ("mediumblue", [0, 0, 205]), ("mediumorchid", [186, 85, 211]),
+    ("mediumpurple", [147, 112, 219]), ("mediumseagreen", [60, 179, 113]),
+    ("mediumslateblue", [123, 104, 238]), ("mediumspringgreen", [0, 250, 154]),
+    ("mediumturquoise", [72, 209, 204]), ("mediumvioletred", [199, 21, 133]),
+    ("midnightblue", [25, 25, 112]), ("mintcream", [245, 255, 250]),
+    ("mistyrose", [255, 228, 225]), ("moccasin", [255, 228, 181]),
+    ("navajowhite", [255, 222, 173]), ("navy", [0, 0, 128]),
+    ("oldlace", [253, 245, 230]), ("olive", [128, 128, 0]),
+    ("olivedrab", [107, 142, 35]), ("orange", [255, 165, 0]),
+    ("orangered", [255, 69, 0]), ("orchid", [218, 112, 214]),
+    ("palegoldenrod", [238, 232, 170]), ("palegreen", [152, 251, 152]),
+    ("paleturquoise", [175, 238, 238]), ("palevioletred", [219, 112, 147]),
+    ("papayawhip", [255, 239, 213]), ("peachpuff", [255, 218, 185]),
+    ("peru", [205, 133, 63]), ("pink", [255, 192, 203]),
+    ("plum", [221, 160, 221]), ("powderblue", [176, 224, 230]),
+    ("purple", [128, 0, 128]), ("rebeccapurple", [102, 51, 153]),
+    ("red", [255, 0, 0]), ("rosybrown", [188, 143, 143]),
+    ("royalblue", [65, 105, 225]), ("saddlebrown", [139, 69, 19]),
+    ("salmon", [250, 128, 114]), ("sandybrown", [244, 164, 96]),
+    ("seagreen", [46, 139, 87]), ("seashell", [255, 245, 238]),
+    ("sienna", [160, 82, 45]), ("silver", [192, 192, 192]),
+    ("skyblue", [135, 206, 235]), ("slateblue", [106, 90, 205]),
+    ("slategray", [112, 128, 144]), ("slategrey", [112, 128, 144]),
+    ("snow", [255, 250, 250]), ("springgreen", [0, 255, 127]),
+    ("steelblue", [70, 130, 180]), ("tan", [210, 180, 140]),
+    ("teal", [0, 128, 128]), ("thistle", [216, 191, 216]),
+    ("tomato", [255, 99, 71]), ("turquoise", [64, 224, 208]),
+    ("violet", [238, 130, 238]), ("wheat", [245, 222, 179]),
+    ("white", [255, 255, 255]), ("whitesmoke", [245, 245, 245]),
+    ("yellow", [255, 255, 0]), ("yellowgreen", [154, 205, 50]),
 ];
+
+const fn total_name_len(items: &[(&str, [u8; 3])]) -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < items.len() {
+        sum += items[i].0.len();
+        i += 1;
+    }
+    sum
+}
+
+const fn pack_pool<const B: usize>(items: &[(&str, [u8; 3])]) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < items.len() {
+        let (bytes, mut j) = (items[i].0.as_bytes(), 0);
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == B, "named color pool length mismatch");
+    out
+}
+
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const fn pack_offsets<const N: usize>(items: &[(&str, [u8; 3])]) -> [u16; N] {
+    assert!(items.len() + 1 == N, "named color offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < items.len() {
+        let cur = items[i].0.as_bytes();
+        assert!(!cur.is_empty(), "named color must be non-empty");
+        assert!(cur.len() <= MAX_NAMED_COLOR_LEN, "named color exceeds max length");
+        let mut j = 0;
+        while j < cur.len() {
+            assert!(cur[j].is_ascii_lowercase(), "named color must be ASCII lowercase");
+            j += 1;
+        }
+        if i > 0 {
+            assert!(bytes_lt(items[i - 1].0.as_bytes(), cur), "named colors must be strictly sorted");
+        }
+        assert!(pos <= u16::MAX as usize, "named color pool exceeds u16::MAX");
+        out[i] = pos as u16;
+        pos += cur.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "named color pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+const fn pack_rgb<const N: usize>(items: &[(&str, [u8; 3])]) -> [[u8; 3]; N] {
+    assert!(items.len() == N, "named color rgb count mismatch");
+    let (mut out, mut i) = ([[0u8; 3]; N], 0);
+    while i < items.len() {
+        out[i] = items[i].1;
+        i += 1;
+    }
+    out
+}
+
+const POOL_LEN: usize = total_name_len(&RAW);
+static NAMED_COLOR_POOL: [u8; POOL_LEN] = pack_pool(&RAW);
+static NAMED_COLOR_OFFSETS: [u16; NAMED_COLOR_COUNT + 1] = pack_offsets(&RAW);
+static NAMED_COLOR_RGB: [[u8; 3]; NAMED_COLOR_COUNT] = pack_rgb(&RAW);
