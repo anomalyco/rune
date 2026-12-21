@@ -63,7 +63,11 @@ impl OutputSink<'_> {
         if shot.snap {
             let px = rgba8.as_deref().expect("snap frame requires RGBA8 pixels");
             if let (Some(path), Some(r)) = (&self.args.snap, self.snap_crop.get()) {
-                crate::render::write_png(path, r[2], r[3], &crate::tooling::crop::crop(px, wp, r))
+                let cropped = (r != [0, 0, wp, hp]).then(|| crate::tooling::crop::crop(px, wp, r));
+                crate::render::write_png(path, r[2], r[3], cropped.as_deref().unwrap_or(px))
+                    .map_err(|e| crate::tooling::path_error(path, &e))?;
+            } else if let Some(path) = &self.args.snap && !shot.dump && !shot.video && !shot.sink {
+                crate::render::write_png(path, wp, hp, px)
                     .map_err(|e| crate::tooling::path_error(path, &e))?;
             } else {
                 self.writer.set_size((wp, hp));
@@ -164,12 +168,13 @@ impl OutputSink<'_> {
     }
 }
 
-/// Readback ring slot count for `args`: single-frame runs (`--frames 1` or bare
-/// `--first-pixels`) allocate `1` staging slot instead of [`crate::tooling::record::DEPTH`]
-/// (`3`), saving 2 full-frame DMA buffers (`32.8 MiB` at 2560×1600).
+/// Readback ring slot count for `args`: single-frame runs (`--frames 1`, bare `--first-pixels`,
+/// or `--snap` without a multi-frame capture range or output) allocate `1` staging slot instead
+/// of [`crate::tooling::record::DEPTH`] (`3`), saving 2 full-frame DMA buffers (`31.25 MiB` at
+/// 2560×1600 RGBA8).
 #[doc(hidden)] pub fn readback_depth_for(args: &Args) -> usize {
     if args.frames == Some(1)
-        || (args.first_pixels
+        || ((args.first_pixels || args.snap.is_some())
             && args.frames.is_none()
             && args.duration.is_none()
             && args.video.is_none()
@@ -264,7 +269,19 @@ impl HeadlessLoop<'_> {
         let res = {
             let Some(g) = self.gpu.as_mut() else { return };
             let (wp, hp, fmt, premul) = (self.wp, self.hp, g.target_format, g.alpha.is_none());
-            let depth = readback_depth_for(self.args);
+            // `Args` cannot observe a programmatic `FrameSink`; keep `DEPTH` when a sink captures
+            // multiple frames, and allocate 1 slot when no multi-frame output (`--video`, `--out`,
+            // `--strip`, or `FrameSink`) is active.
+            let depth = if self.has_sink && self.frames > 1 {
+                crate::tooling::record::DEPTH
+            } else if self.args.video.is_none()
+                && self.args.out.is_none()
+                && self.args.strip.is_none()
+            {
+                1
+            } else {
+                readback_depth_for(self.args)
+            };
             let rb = g.readback.get_or_insert_with(|| {
                 crate::tooling::record::Readback::with_format(
                     &g.gpu.device,
