@@ -435,14 +435,16 @@ fn find_virtual<'a, S: 'static>(
         .unwrap_or_else(|| panic!("missing virtual list ending with {suffix:?}"))
 }
 
-fn grow_height_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
-    let id = rt
-        .tree
+fn node_of<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
+    rt.tree
         .nodes
         .iter()
         .find(|n| n.key.as_deref() == Some(key) && !n.geom_flags.is_exiting())
         .unwrap_or_else(|| panic!("missing live node {key:?}"))
-        .id;
+}
+
+fn grow_height_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
+    let id = node_of(rt, key).id;
     rt.motion.grows.get(&id).unwrap_or_else(|| panic!("missing GrowTrack for {key:?}")).h
 }
 
@@ -583,6 +585,10 @@ fn double_nested_virtual_in_ride_bottom_records_row_height_and_grows_monotonical
     assert!(diff.range.start > 0, "diff must not mount from line 0 on frame 1, got {:?}", diff.range);
 
     let mut prev_gh = grow_height_of(&rt, "c-0");
+    assert!(
+        prev_gh < 1.5 * 600.0,
+        "expected c-0 to start actively growing below 1.5 * viewport (900 pt), got {prev_gh}"
+    );
     let mut crossed_threshold = false;
     for f in 1..=45 {
         rt.frame(1.0 / 60.0);
@@ -746,4 +752,177 @@ fn enclosing_growth_does_not_clamp_negative_eff_top_for_ride_bottom() {
         assert!(!loc_pinned);
         assert!((loc_off - expected).abs() <= 1e-6);
     }
+}
+
+fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId { node_of(rt, key).id }
+fn node_path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String { node_of(rt, key).path.to_string() }
+
+#[test]
+fn nested_move_riders_on_growth_row_stop_apply_both_shifts() {
+    use crate::growth::GrowTrack;
+    use crate::runtime::virtual_list::enclosing_growth::{
+        EnclosingGrowth, GrowthLink, GrowthRowLink, PrelayoutInput, RideBottomLink,
+        TreeGrowthMode, project_in_tree, project_prelayout,
+    };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let diff = col().key("diff").w_full().growth(GrowthSpec::default())
+            .virtual_rows(100, 20.0, |_: &(), i| Cow::Owned(format!("d{i}")), |_: &(), _| el().w_full().h(20.0));
+        let child = col().key("child").w_full().ride_bottom(f32::NEG_INFINITY).child(diff);
+        let inner_row = col().key("inner_row").w_full().ride_bottom(f32::NEG_INFINITY).child(child);
+        let inner_stack = col().key("inner_stack").w_full().growth(GrowthSpec::default())
+            .children([el().key("sib").w_full().h(100.0), inner_row]);
+        let outer_row = col().key("outer_row").w_full().children([el().key("hdr").w_full().h(28.0), inner_stack]);
+        let outer_stack = col().key("outer_stack").w_full().growth(GrowthSpec::default()).child(outer_row);
+        col().key("scroll").size(600.0, 400.0).scroll(ScrollSpec { stick_bottom: true }).child(outer_stack)
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let outer_stack_id = node_id_of(&rt, "outer_stack");
+    let outer_row_id = node_id_of(&rt, "outer_row");
+    let inner_row_id = node_id_of(&rt, "inner_row");
+    let sib_id = node_id_of(&rt, "sib");
+    let outer_stack_path = node_path_of(&rt, "outer_stack");
+    let outer_row_path = node_path_of(&rt, "outer_row");
+    let inner_stack_path = node_path_of(&rt, "inner_stack");
+    let inner_row_path = node_path_of(&rt, "inner_row");
+    let child_path = node_path_of(&rt, "child");
+
+    // `sib` lags by 60 pt (`40` vs `100`), `inner_row` lags by 1500 pt (`500` vs `2000`),
+    // so `inner_stack` deficit is 1560 pt. `outer_row` presents `1760 - 1560 = 200 pt`
+    // against `2128 pt` layout. `apply_ride_bottom_cold` gives `child` `-1500` against
+    // `inner_row` and `inner_row` `-1928` against `outer_row` (absorbing `sib`'s `-60`),
+    // for a combined shift of `-3428 pt`.
+    rt.motion.grows.insert(sib_id, GrowTrack::settled(40.0));
+    rt.motion.grows.insert(inner_row_id, GrowTrack::settled(500.0));
+    rt.motion.grows.insert(outer_row_id, GrowTrack::settled(1760.0));
+    rt.motion.stacks.get_mut(&outer_stack_id).expect("outer stack").nested_deficits.insert(outer_row_id, 1560.0);
+
+    let (diff_path, diff_ref) = find_virtual(&rt, "/diff");
+    let list_idx = rt.tree.index_of_path(diff_path).expect("diff node");
+    let scroll_idx = rt.tree.index_of_path(&diff_ref.scroll_path).expect("scroll node");
+    let geom = rt.tree.geom(&rt.commit.layout);
+    let expected_dy = -3428.0f64;
+
+    let applied = project_in_tree(&rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
+    assert!(applied.unsettled);
+    assert!((applied.dy - expected_dy).abs() <= 1e-3, "Applied dy={} != {expected_dy}", applied.dy);
+
+    let mut tx = Tx::default();
+    tx.animated();
+    let pre = project_in_tree(
+        &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+        TreeGrowthMode::PreApply { tx: Some(&tx), first: false, reduced_motion: false, viewport: (600.0, 400.0), geom },
+    );
+    assert!(pre.unsettled);
+    assert!((pre.dy - expected_dy).abs() <= 1e-3, "PreApply dy={} != {expected_dy}", pre.dy);
+
+    let neg_inf = f32::NEG_INFINITY.to_bits();
+    let outer_link = GrowthLink {
+        row: Some(GrowthRowLink { stack_path: &outer_stack_path, row_path: &outer_row_path, virtual_mount: false, is_ride_stop: true }),
+        ride: None,
+        prev: EnclosingGrowth::Empty,
+    };
+    let inner_link = GrowthLink {
+        row: Some(GrowthRowLink { stack_path: &inner_stack_path, row_path: &inner_row_path, virtual_mount: false, is_ride_stop: true }),
+        ride: Some(RideBottomLink { path: &inner_row_path, min_top_bits: neg_inf }),
+        prev: EnclosingGrowth::Linked(&outer_link),
+    };
+    let child_link = GrowthLink {
+        row: None,
+        ride: Some(RideBottomLink { path: &child_path, min_top_bits: neg_inf }),
+        prev: EnclosingGrowth::Linked(&inner_link),
+    };
+    let eff_top = project_prelayout(PrelayoutInput {
+        enclosing: EnclosingGrowth::Linked(&child_link), list_path: diff_path, list_committed: Some(list_idx),
+        prev_scroll: Some(scroll_idx), prior_list_extent: diff_ref.extent(), trusts_estimates: false,
+        nodes: &rt.tree.nodes, geom, path_ids: &rt.tree.path_ids, node_index: &rt.tree.node_index,
+        motion: Some(&rt.motion), virtuals: &rt.commit.virtuals, v: diff_ref, raw_scroll: 0.0,
+        held: true, tx: &tx, first: false, reduced_motion: false, viewport: (600.0, 400.0),
+    })
+    .expect("prelayout must report unsettled");
+    let expected_eff_top = diff_ref.top + expected_dy;
+    assert!((eff_top - expected_eff_top).abs() <= 1e-3, "prelayout eff_top={eff_top} != {expected_eff_top}");
+}
+
+#[test]
+fn pre_apply_ride_bottom_counts_newly_closing_nested_row() {
+    use crate::growth::GrowTrack;
+    use crate::runtime::virtual_list::enclosing_growth::{TreeGrowthMode, project_in_tree};
+
+    struct State {
+        show_keep: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner_stack = col().key("inner_stack").w_full().gap(8.0).growth(GrowthSpec::default());
+        if s.show_keep {
+            inner_stack = inner_stack.child(el().key("keep").w_full().h(100.0));
+        }
+        let list = col().key("list").w_full().growth(GrowthSpec::default())
+            .virtual_rows(40, 20.0, |_: &State, i| Cow::Owned(format!("l{i}")), |_: &State, _| el().w_full().h(20.0));
+        let steps = col().key("steps").w_full().ride_bottom(f32::NEG_INFINITY).children([inner_stack, list]);
+        let outer_row = col().key("outer_row").w_full().children([el().key("hdr").w_full().h(28.0), steps]);
+        let outer_stack = col().key("outer_stack").w_full().growth(GrowthSpec::default()).child(outer_row);
+        col().key("scroll").size(400.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(outer_stack)
+    }
+
+    let tall_id = NodeId(999_999);
+    let mut anim_tx = Tx::default();
+    anim_tx.animated();
+
+    // Case 1: removing a 2000 pt row while a 100 pt sibling survives (`gap = 8` included).
+    let mut rt = Runtime::new(State { show_keep: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let outer_row_id = node_id_of(&rt, "outer_row");
+    let inner_stack_id = node_id_of(&rt, "inner_stack");
+    rt.motion.grows.insert(tall_id, GrowTrack::settled(2000.0));
+    rt.motion.stacks.get_mut(&inner_stack_id).expect("inner stack").order.insert(0, tall_id);
+    rt.motion.grows.insert(outer_row_id, GrowTrack::settled(2936.0));
+    let (list_path, list_ref) = find_virtual(&rt, "/list");
+    let list_idx = rt.tree.index_of_path(list_path).expect("list node");
+    let scroll_idx = rt.tree.index_of_path(&list_ref.scroll_path).expect("scroll node");
+    {
+        let geom = rt.tree.geom(&rt.commit.layout);
+        let proj = project_in_tree(
+            &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+            TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
+        );
+        assert!(proj.dy.abs() <= 1e-3, "newly closing 2000 pt row must not inject spurious shift: dy={}", proj.dy);
+    }
+
+    // While outer_row is also actively growing (`500` vs `2936`), deficit still offsets layout.
+    rt.motion.grows.get_mut(&outer_row_id).unwrap().h = 500.0;
+    let geom = rt.tree.geom(&rt.commit.layout);
+    let proj_grow = project_in_tree(
+        &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+        TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
+    );
+    assert!(
+        (proj_grow.dy - (500.0 - 2936.0)).abs() <= 1e-3,
+        "expected dy=-2436.0 while outer_row grows, got {}",
+        proj_grow.dy
+    );
+
+    // Case 2: removing the sole row (`live_count == 0`, no trailing gap) with nested deficit 400 pt.
+    let mut rt_empty = Runtime::new(State { show_keep: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_empty.frame(0.0);
+    let outer_row_id = node_id_of(&rt_empty, "outer_row");
+    let inner_stack_id = node_id_of(&rt_empty, "inner_stack");
+    rt_empty.motion.grows.insert(tall_id, GrowTrack::settled(2000.0));
+    let inner = rt_empty.motion.stacks.get_mut(&inner_stack_id).expect("inner stack");
+    inner.order.push(tall_id);
+    inner.nested_deficits.insert(tall_id, 400.0);
+    // `outer_row` layout is `28 + 800 = 828`; sole newly closing row has `eff_h = 1600`, no gap.
+    rt_empty.motion.grows.insert(outer_row_id, GrowTrack::settled(2428.0));
+    let (list_path, list_ref) = find_virtual(&rt_empty, "/list");
+    let list_idx = rt_empty.tree.index_of_path(list_path).expect("list node");
+    let scroll_idx = rt_empty.tree.index_of_path(&list_ref.scroll_path).expect("scroll node");
+    let geom = rt_empty.tree.geom(&rt_empty.commit.layout);
+    let proj_empty = project_in_tree(
+        &rt_empty.tree.nodes, geom, list_idx, scroll_idx, &rt_empty.motion,
+        TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
+    );
+    assert!(proj_empty.dy.abs() <= 1e-3, "sole newly closing row dy={} != 0.0", proj_empty.dy);
 }

@@ -126,27 +126,14 @@ fn pre_apply_stack_shift(
         while c_end < nodes.len() && nodes[c_end].parent().is_some_and(|par| par >= c) {
             c_end += 1;
         }
-        let rid = nodes[r].id;
-        for &old_id in &stack.order {
-            if old_id == rid {
-                break;
-            }
-            let already_closing = stack.closing.contains_key(&old_id);
-            if !already_closing && !can_newly_close {
-                continue;
-            }
-            if nodes[c + 1..c_end]
-                .iter()
-                .any(|n| n.parent() == Some(c) && n.id == old_id)
-            {
-                continue;
-            }
-            if let Some(pg) = motion.grows.get(&old_id).filter(|g| g.h > 0.01) {
-                let (mt, mb) = stack.row_margin(&old_id, pg.h);
-                dy += f64::from(mt) + f64::from(pg.h) + f64::from(mb) + f64::from(stack.gap);
+        ride::for_each_closing_row(
+            nodes, c, c_end, stack, motion, can_newly_close, Some(nodes[r].id),
+            |old_id, eff_h| {
+                let (mt, mb) = stack.row_margin(&old_id, eff_h);
+                dy += f64::from(mt) + f64::from(eff_h) + f64::from(mb) + f64::from(stack.gap);
                 has_closing_above = true;
-            }
-        }
+            },
+        );
     }
     (dy, has_closing_above)
 }
@@ -247,12 +234,6 @@ fn stack_unsettled_outside_row(
         if r != list_idx && node_r.scroll.is_some() {
             pending_ride = None;
         }
-        if pending_ride.is_none()
-            && !node_r.geom_flags.is_exiting()
-            && let Some(min_top_bits) = ride::node_ride_move(node_r)
-        {
-            pending_ride = Some(ride::PendingTreeRide { ride_idx: r, min_top_bits, dy_before: dy });
-        }
         let Some(c) = node_r.parent() else {
             break;
         };
@@ -268,6 +249,7 @@ fn stack_unsettled_outside_row(
                 TreeGrowthMode::Applied => {
                     if node_c.instant_changes() {
                         ride::clear_tree_ride_stop(&mut pending_ride, node_r, r, &mut dy);
+                        ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                     } else if let Some(g) = motion.grows.get(&node_r.id) {
                         let rt = geom.target(nodes, r);
                         let layout_h = rt[3] - rt[1];
@@ -281,6 +263,12 @@ fn stack_unsettled_outside_row(
                                 ride::shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
                             },
                         );
+                        if !consumed_ride && r != list_idx && !under_fold_header(motion, node_r.id, list_path) {
+                            dy -= f64::from(g.lift());
+                        }
+                        // Register `node_r`'s own ride after consuming any descendant ride and
+                        // before adding `node_r`'s own stack-top shift (which `carried_dy` absorbs).
+                        ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                         let top = stack
                             .tops
                             .get(&node_r.id)
@@ -290,9 +278,6 @@ fn stack_unsettled_outside_row(
                             stack.presented_row_top(&stack.order, &motion.grows, node_r.id)
                         {
                             dy += pres_top - f64::from(top);
-                        }
-                        if !consumed_ride && r != list_idx && !under_fold_header(motion, node_r.id, list_path) {
-                            dy -= f64::from(g.lift());
                         }
                         if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
                             || g.moving()
@@ -325,6 +310,7 @@ fn stack_unsettled_outside_row(
                     let resized = stack.window != viewport;
                     if lands || first || reduced_motion || node_c.instant_changes() {
                         ride::clear_tree_ride_stop(&mut pending_ride, node_r, r, &mut dy);
+                        ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                     } else {
                         let (stack_dy, has_closing_above) = pre_apply_stack_shift(
                             nodes, geom, c, r, stack, motion, instant, explicit_instant,
@@ -362,10 +348,11 @@ fn stack_unsettled_outside_row(
                                     ride::shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
                                 },
                             );
-                            dy += stack_dy;
                             if !consumed_ride && r != list_idx && !under_fold_header(motion, node_r.id, list_path) {
                                 dy -= f64::from(g.lift());
                             }
+                            ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
+                            dy += stack_dy;
                             if !(snap_change || snap_resized_fold)
                                 && ((f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
                                     || g.moving()
@@ -386,12 +373,14 @@ fn stack_unsettled_outside_row(
                                     ride::shift_for_row(0.0, layout_h, deficit, local_y, min_top_bits)
                                 },
                             );
+                            ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                             dy += stack_dy;
                             if layout_h > 0.5 || stack.moving || stack.growing {
                                 unsettled = true;
                             }
                         } else {
                             ride::clear_tree_ride_stop(&mut pending_ride, node_r, r, &mut dy);
+                            ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                             dy += stack_dy;
                             if !instant && !resized && (stack.moving || stack.growing) {
                                 unsettled = true;
@@ -401,6 +390,7 @@ fn stack_unsettled_outside_row(
                 }
             }
         }
+        ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
         r = c;
     }
     EnclosingGrowthProjection { unsettled, dy }
@@ -561,21 +551,12 @@ fn stack_logical_top(
     let mut pending_ride: Option<ride::PendingPrelayoutRide<'_>> = None;
 
     input.enclosing.for_each(|row, ride_link| {
-        if pending_ride.is_none()
-            && let Some(rl) = ride_link
-        {
-            pending_ride = Some(ride::PendingPrelayoutRide {
-                ride_path: rl.path,
-                min_top_bits: rl.min_top_bits,
-                dy_before: dy,
-                outer_dy_before: outer_dy_above_base,
-                had_base_before: brand_new_base_top.is_some(),
-            });
-        }
         let Some(GrowthRowLink { stack_path, row_path, virtual_mount, is_ride_stop }) = row else {
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         };
         let Some(&cid) = input.path_ids.get(stack_path) else {
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         };
         let stack_node = committed_node_in(input.nodes, input.node_index, cid, stack_path);
@@ -584,9 +565,11 @@ fn stack_logical_top(
                 pending_ride = None;
                 ride::clear_prelayout_ride(p, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base);
             }
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         }
         let Some(stack) = motion.stacks.get(&cid) else {
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         };
         let resized = stack.window != input.viewport;
@@ -646,6 +629,10 @@ fn stack_logical_top(
             let top = stack.tops.get(&rid).copied().unwrap_or(0.0);
             let pres_top = stack.presented_row_top(&stack.order, &motion.grows, rid);
             let link_top_dy = pres_top.map_or(0.0, |pt| pt - f64::from(top));
+            let row_layout_base = || {
+                let (ci, si) = (stack_node?, input.prev_scroll?);
+                Some(stack_logical_top(input.nodes, input.geom, input.virtuals, ci, si, stack_path) + f64::from(top))
+            };
             if let Some(p) = stop_ride {
                 let shift = if snap_change || snap_resized_fold {
                     0.0
@@ -664,12 +651,8 @@ fn stack_logical_top(
                     non_height_diff_unsettled = true;
                 }
                 ride::apply_prelayout_ride(
-                    p, shift, link_top_dy, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base,
-                    || {
-                        let (ci, si) = (committed_node_in(input.nodes, input.node_index, cid, stack_path)?, input.prev_scroll?);
-                        let stack_top = stack_logical_top(input.nodes, input.geom, input.virtuals, ci, si, stack_path);
-                        Some(stack_top + pres_top.unwrap_or_else(|| f64::from(top)))
-                    },
+                    p, shift, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base,
+                    row_layout_base,
                 );
             } else {
                 let lift = if row_path != input.list_path && !under_fold_header(motion, rid, input.list_path) {
@@ -677,23 +660,20 @@ fn stack_logical_top(
                 } else {
                     0.0
                 };
-                let link_dy = link_top_dy - lift;
                 if has_known_top {
-                    dy += link_dy;
+                    dy -= lift;
                 } else if brand_new_base_top.is_none() {
-                    if let (Some(ci), Some(si)) = (
-                        committed_node_in(input.nodes, input.node_index, cid, stack_path),
-                        input.prev_scroll,
-                    ) {
-                        let stack_top = stack_logical_top(input.nodes, input.geom, input.virtuals, ci, si, stack_path);
-                        brand_new_base_top = Some(stack_top + pres_top.unwrap_or_else(|| f64::from(top)) - lift);
+                    if let Some(base) = row_layout_base() {
+                        brand_new_base_top = Some(base - lift);
                     } else {
-                        dy += link_dy;
+                        dy -= lift;
                     }
                 } else {
-                    outer_dy_above_base += link_dy;
+                    outer_dy_above_base -= lift;
                 }
             }
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
+            ride::add_prelayout_row_top_dy(link_top_dy, has_known_top, &mut dy, brand_new_base_top, &mut outer_dy_above_base);
         } else {
             if !cut && !virtual_mount {
                 if list_extent > 0.5 || stack.moving || stack.growing {
@@ -723,12 +703,13 @@ fn stack_logical_top(
                     non_height_diff_unsettled = true;
                 }
                 ride::apply_prelayout_ride(
-                    p, shift, 0.0, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base,
+                    p, shift, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base,
                     stack_end_base,
                 );
             } else if !has_known_top && brand_new_base_top.is_none() {
                 brand_new_base_top = stack_end_base();
             }
+            ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
         }
     });
 

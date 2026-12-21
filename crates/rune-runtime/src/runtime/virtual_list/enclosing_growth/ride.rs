@@ -196,6 +196,50 @@ pub(super) fn ride_nested_deficit(
     .0 as f32
 }
 
+/// Visits already-closing rows and rows removed in the current commit (still in `stack.order`
+/// / `motion.grows`, absent from `c`'s new direct children, and not yet inserted into
+/// `stack.closing` before `apply_growth_stack` runs), yielding `(old_id, eff_h)` with
+/// `stack.nested_deficits` subtracted for newly closing rows to match `apply/growth.rs`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn for_each_closing_row(
+    nodes: &[Node],
+    c: usize,
+    c_end: usize,
+    stack: &Stack,
+    motion: &tracks::MotionState,
+    can_newly_close: bool,
+    stop_before: Option<NodeId>,
+    mut f: impl FnMut(NodeId, f32),
+) {
+    if stack.order.is_empty() || (stack.closing.is_empty() && !can_newly_close) {
+        return;
+    }
+    for &old_id in &stack.order {
+        if stop_before == Some(old_id) {
+            break;
+        }
+        let already_closing = stack.closing.contains_key(&old_id);
+        if !already_closing && !can_newly_close {
+            continue;
+        }
+        if nodes[c + 1..c_end].iter().any(|n| n.parent() == Some(c) && n.id == old_id) {
+            continue;
+        }
+        let Some(pg) = motion.grows.get(&old_id) else {
+            continue;
+        };
+        let prev_d = if already_closing || stack.nested_deficits.is_empty() {
+            0.0
+        } else {
+            stack.nested_deficits.get(&old_id).copied().unwrap_or(0.0)
+        };
+        let eff_h = (f64::from(pg.h) - prev_d).max(0.0) as f32;
+        if eff_h > 0.01 {
+            f(old_id, eff_h);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pre_apply_ride_nested_deficit(
     nodes: &[Node],
@@ -228,12 +272,14 @@ pub(super) fn pre_apply_ride_nested_deficit(
             return 0.0;
         }
         let mut deficit = 0.0f64;
+        let mut live_count = 0usize;
         let mut p = c + 1;
         while p < nodes.len() && nodes[p].parent().is_some_and(|par| par >= c) {
             if nodes[p].parent() == Some(c)
                 && nodes[p].in_flow()
                 && !nodes[p].geom_flags.is_exiting()
             {
+                live_count += 1;
                 let pid = nodes[p].id;
                 let pt = geom.target(nodes, p);
                 let p_h = (pt[3] - pt[1]).max(0.0);
@@ -260,12 +306,14 @@ pub(super) fn pre_apply_ride_nested_deficit(
             }
             p += 1;
         }
-        for &old_id in stack.closing.keys() {
-            if let Some(pg) = motion.grows.get(&old_id).filter(|g| g.h > 0.01) {
-                let (mt, mb) = stack.row_margin(&old_id, pg.h);
-                deficit -= f64::from(mt) + f64::from(pg.h) + f64::from(mb) + f64::from(stack.gap);
-            }
-        }
+        let can_newly_close = !nodes[c].virtual_list() && (!cut || asks_growth);
+        let mut seen_closing = 0usize;
+        for_each_closing_row(nodes, c, p, stack, motion, can_newly_close, None, |old_id, eff_h| {
+            let (mt, mb) = stack.row_margin(&old_id, eff_h);
+            let gap = if live_count > 0 || seen_closing > 0 { f64::from(stack.gap) } else { 0.0 };
+            deficit -= f64::from(mt) + f64::from(eff_h) + f64::from(mb) + gap;
+            seen_closing += 1;
+        });
         deficit
     };
     compute_nested_growth_deficit_with(
@@ -279,6 +327,42 @@ pub(super) fn pre_apply_ride_nested_deficit(
         ride_idx,
     )
     .0 as f32
+}
+
+#[inline]
+pub(super) fn record_tree_ride(
+    pending: &mut Option<PendingTreeRide>,
+    node_r: &Node,
+    r: usize,
+    dy_before: f64,
+) {
+    if pending.is_none()
+        && !node_r.geom_flags.is_exiting()
+        && let Some(min_top_bits) = node_ride_move(node_r)
+    {
+        *pending = Some(PendingTreeRide { ride_idx: r, min_top_bits, dy_before });
+    }
+}
+
+#[inline]
+pub(super) fn record_prelayout_ride<'a>(
+    pending: &mut Option<PendingPrelayoutRide<'a>>,
+    ride_link: Option<RideBottomLink<'a>>,
+    dy_before: f64,
+    outer_dy_before: f64,
+    had_base_before: bool,
+) {
+    if pending.is_none()
+        && let Some(rl) = ride_link
+    {
+        *pending = Some(PendingPrelayoutRide {
+            ride_path: rl.path,
+            min_top_bits: rl.min_top_bits,
+            dy_before,
+            outer_dy_before,
+            had_base_before,
+        });
+    }
 }
 
 #[inline]
@@ -334,12 +418,10 @@ pub(super) fn prelayout_local_y(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn apply_prelayout_ride(
     p: PendingPrelayoutRide<'_>,
     shift: f64,
-    link_top_dy: f64,
     has_known_top: bool,
     dy: &mut f64,
     brand_new_base_top: &mut Option<f64>,
@@ -347,16 +429,31 @@ pub(super) fn apply_prelayout_ride(
     base_top: impl FnOnce() -> Option<f64>,
 ) {
     if has_known_top {
-        *dy = p.dy_before + shift + link_top_dy;
+        *dy = p.dy_before + shift;
     } else if !p.had_base_before {
         if let Some(base) = base_top() {
             *brand_new_base_top = Some(base + shift);
             *outer_dy_above_base = 0.0;
         } else {
-            *dy = p.dy_before + shift + link_top_dy;
+            *dy = p.dy_before + shift;
         }
     } else {
-        *outer_dy_above_base = p.outer_dy_before + shift + link_top_dy;
+        *outer_dy_above_base = p.outer_dy_before + shift;
+    }
+}
+
+#[inline]
+pub(super) fn add_prelayout_row_top_dy(
+    link_top_dy: f64,
+    has_known_top: bool,
+    dy: &mut f64,
+    brand_new_base_top: Option<f64>,
+    outer_dy_above_base: &mut f64,
+) {
+    if has_known_top || brand_new_base_top.is_none() {
+        *dy += link_top_dy;
+    } else {
+        *outer_dy_above_base += link_top_dy;
     }
 }
 
