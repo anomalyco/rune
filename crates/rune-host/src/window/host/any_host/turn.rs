@@ -405,9 +405,13 @@ impl Host {
                     }
                 }
             } else {
-                // Match `Host::covered_frame`: clear `loop_wake` and caret blink before
-                // `covered_wake` so a minimized window cannot leave a past deadline spinning.
-                self.app.set_live_visible(false);
+                // Match `Host::covered_frame`: clear `loop_wake` and caret blink only when covered
+                // or minimized, not when entering solely due to recoverable `backing_off`.
+                if (!launcher && self.life.covered())
+                    || self.win.as_ref().is_some_and(Win::minimized)
+                {
+                    self.app.set_live_visible(false);
+                }
                 self.app.covered_wake();
                 self.clipboard.flush_core(self.app.rt_mut());
                 self.shell(event_loop);

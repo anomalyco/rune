@@ -42,6 +42,9 @@ pub(crate) const HIDDEN_EWMH: u8 = 1 << 0;
 pub(crate) const HIDDEN_ICONIC: u8 = 1 << 1;
 /// Cached X11 hidden/minimized flag: window was externally unmapped (`UnmapNotify`).
 pub(crate) const HIDDEN_UNMAPPED: u8 = 1 << 2;
+const HIDDEN_MASK: u8 = HIDDEN_EWMH | HIDDEN_ICONIC | HIDDEN_UNMAPPED;
+/// Last emitted `WindowEvent::Occluded` edge; preserved across `set_visible` clears.
+const OCCLUDED_REPORTED: u8 = 1 << 3;
 /// ICCCM §4.1.3.1 `WM_STATE` value for an iconified window.
 pub(crate) const WM_STATE_ICONIC: u32 = 3;
 
@@ -620,7 +623,7 @@ impl X11WindowInner {
 
     #[inline]
     pub(crate) fn is_minimized(&self) -> bool {
-        self.hidden_state.load(Ordering::Acquire) != 0
+        (self.hidden_state.load(Ordering::Acquire) & HIDDEN_MASK) != 0
     }
 
     #[inline]
@@ -715,16 +718,23 @@ impl X11WindowInner {
     }
 }
 
-/// Updates one `HIDDEN_*` bit in `hidden_state` and returns `Some(occluded)` when the effective
-/// `(ewmh_hidden || iconic || unmapped)` state changes.
+/// Updates one `HIDDEN_*` bit and reconciles `OCCLUDED_REPORTED`, returning `Some(occluded)`
+/// only when the effective hidden state differs from the last reported edge.
 pub(crate) fn update_hidden_flag(hidden_state: &AtomicU8, flag: u8, on: bool) -> Option<bool> {
-    let prev = if on {
-        hidden_state.fetch_or(flag, Ordering::AcqRel)
-    } else {
-        hidden_state.fetch_and(!flag, Ordering::AcqRel)
-    };
-    let next = if on { prev | flag } else { prev & !flag };
-    ((prev != 0) != (next != 0)).then_some(next != 0)
+    let mut prev = hidden_state.load(Ordering::Acquire);
+    loop {
+        let updated = if on { prev | flag } else { prev & !flag };
+        let now_hidden = (updated & HIDDEN_MASK) != 0;
+        let was_reported = (prev & OCCLUDED_REPORTED) != 0;
+        let next = if now_hidden { updated | OCCLUDED_REPORTED } else { updated & !OCCLUDED_REPORTED };
+        if next == prev {
+            return None;
+        }
+        match hidden_state.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return (now_hidden != was_reported).then_some(now_hidden),
+            Err(cur) => prev = cur,
+        }
+    }
 }
 
 /// Clamps physical dimensions to `i32::MAX` so `hints::cast_size_to_hint` never wraps `u32` into
@@ -781,4 +791,38 @@ fn pick_visual(
         }
     }
     (screen.root_depth, screen.root_visual)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::{HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_MASK, HIDDEN_UNMAPPED, update_hidden_flag};
+
+    #[test]
+    fn hidden_state_preserves_pending_occluded_false_across_set_visible_clear() {
+        let state = AtomicU8::new(0);
+        // Initial with_visible(false) -> set_visible(true) -> MapNotify stays silent.
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+        assert_eq!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+
+        // External UnmapNotify emits Occluded(true); set_visible clears HIDDEN_UNMAPPED
+        // (keeping is_minimized false) while preserving OCCLUDED_REPORTED until MapNotify.
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, true), Some(true));
+        assert_ne!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), Some(false));
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+
+        // Overlapping flags never duplicate Occluded(true) or emit Occluded(false) early.
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, true), Some(true));
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_EWMH, true), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_ICONIC, true), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_EWMH, false), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_ICONIC, false), Some(false));
+    }
 }

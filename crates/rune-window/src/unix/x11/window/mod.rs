@@ -206,6 +206,7 @@ impl WindowBackend for X11Window {
 
     fn set_visible(&self, visible: bool) {
         let mut st = self.inner.state.lock().unwrap();
+        // Clear only `HIDDEN_UNMAPPED` so `OCCLUDED_REPORTED` survives until the next `MapNotify`.
         if visible {
             if st.visibility == Visibility::No {
                 st.visibility = Visibility::YesWait;
