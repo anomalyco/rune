@@ -142,6 +142,7 @@ pub(crate) fn decode_jpeg_alive(
             }
             row_buf.resize(row_bytes, 0);
         }
+        // Matches streaming PNG/EXR; 24-bit separable weights stay overflow-free and within ±1 LSB of `downsample_rgb_to_rgba` (`[0,6;6,6]` -> 5 vs 4).
         let mut downsampler = match RowDownsampler::new(dw, dh, tw, th, true) {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),

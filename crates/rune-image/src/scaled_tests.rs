@@ -545,3 +545,69 @@ fn streamed_jpeg_downscale_matches_full_icc_conversion_and_preserves_display_p3(
     assert_eq!(got_p3.gamut, crate::ColorGamut::DisplayP3);
     assert_eq!(got_p3.rgba, expected_p3);
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn streamed_jpeg_downscale_dyadic_and_extreme_ratio_parity() {
+    let lim = ImageLimits::new();
+    let jlim = rune_jpeg::DecodeLimits::default();
+
+    for (w, h, dst) in [(2u32, 2u32, 1u32), (4, 4, 1), (32, 32, 16), (256, 256, 1)] {
+        let jpg = crate::test_fixtures::encode_jpeg_rgb(w, h, &gradient_rgb(w, h), 92, None);
+        let ref_rgb = rune_jpeg::decode_rgb8(&jpg, jlim).expect("ref rgb8").pixels;
+        let expected_row = downsample_rgb_via_rows(w, h, &ref_rgb, dst, dst);
+        let (_, _, expected_area) =
+            mips::downsample_rgb_to_rgba(w, h, &ref_rgb, dst, dst).expect("area");
+        let target = mips::ResizeTarget::max_square(dst);
+        let got = crate::decode::jpeg::decode_jpeg_alive(&jpg, lim, Some(target), &|| true)
+            .expect("alive")
+            .expect("dyadic decode");
+        assert_eq!((got.width, got.height), (dst, dst));
+        assert_eq!(got.rgba, expected_row, "{w}x{h}->{dst}x{dst} must match RowDownsampler");
+        assert!(got.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let max_diff =
+            got.rgba.iter().zip(&expected_area).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "{w}x{h}->{dst}x{dst}: max LSB diff {max_diff} > 1");
+    }
+
+    // Pin accepted ±1 LSB dyadic rounding delta (2D linear halving vs separable H+V).
+    let quad = [0u8, 0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6];
+    let (_, _, dyad_px) = mips::downsample_rgb_to_rgba(2, 2, &quad, 1, 1).expect("dyad 2x2");
+    assert_eq!(dyad_px, vec![4, 4, 4, 255]);
+    assert_eq!(downsample_rgb_via_rows(2, 2, &quad, 1, 1), vec![5, 5, 5, 255]);
+
+    // Extreme ratio (> MAX_FIXED_POINT_RATIO = 16,384): exercises f64 reference without overflow.
+    let wide_w = 16_385u32;
+    let mut wide = Vec::with_capacity(wide_w as usize * 3);
+    for x in 0..wide_w {
+        let v = if x % 3 == 1 { 255u8 } else { 0u8 };
+        wide.extend_from_slice(&[v, 255 - v, if x % 2 == 0 { 180 } else { 20 }]);
+    }
+    let wide_jpg = crate::test_fixtures::encode_jpeg_rgb(wide_w, 1, &wide, 92, None);
+    let wide_jlim =
+        rune_jpeg::DecodeLimits::new(wide_w, 1, u64::from(wide_w), wide_w as usize * 4);
+    let wide_ref = rune_jpeg::decode_rgb8(&wide_jpg, wide_jlim).expect("wide ref").pixels;
+    let wide_row = downsample_rgb_via_rows(wide_w, 1, &wide_ref, 1, 1);
+    let (_, _, wide_f64) = mips::downsample_rgb_to_rgba_with_max_source_alive(
+        wide_w,
+        1,
+        &wide_ref,
+        1,
+        1,
+        wide_w,
+        &|| true,
+    )
+    .expect("alive")
+    .expect("wide f64");
+    let wide_got = crate::decode::jpeg::decode_jpeg_alive(
+        &wide_jpg,
+        lim.with_max_source_side(wide_w),
+        Some(mips::ResizeTarget::max_square(1)),
+        &|| true,
+    )
+    .expect("alive")
+    .expect("wide decode");
+    assert_eq!((wide_got.width, wide_got.height), (1, 1));
+    assert_eq!(wide_got.rgba, wide_row);
+    assert!(wide_got.rgba.iter().zip(&wide_f64).all(|(a, b)| a.abs_diff(*b) <= 1));
+}
