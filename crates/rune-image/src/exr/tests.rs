@@ -399,3 +399,75 @@ fn truncated_and_corrupt_exr_return_structured_error() {
     let hdr_only = build_exr_header((0, 0, 3, 3), (0, 0, 3, 3), &[("A", 1), ("B", 1), ("G", 1), ("R", 1)]);
     assert!(crate::decode(&hdr_only).is_err());
 }
+
+#[test]
+fn hoisted_srgb_lut_and_batch_tails_match_reference_and_non_finite() {
+    let specials = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -1.5,
+        f32::MIN_POSITIVE,
+        0.003_130_8,
+        0.25,
+        0.5,
+        1.0f32.next_down(),
+        1.0,
+        1.0f32.next_up(),
+        4.0,
+    ];
+    let sample = |i: usize, ch: usize| -> f32 {
+        let idx = i * 5 + ch * 3;
+        if idx % 7 == 0 {
+            specials[(idx / 7) % specials.len()]
+        } else {
+            ((idx % 257) as f32) / 256.0
+        }
+    };
+    for count in [1usize, 63, 64, 65, 127, 128, 129, 130] {
+        let mut rgb = Vec::with_capacity(count * 3);
+        let mut rgba = Vec::with_capacity(count * 4);
+        let mut want_rgb = Vec::with_capacity(count * 4);
+        let mut want_rgba = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let (r, g, b, a) = (sample(i, 0), sample(i, 1), sample(i, 2), sample(i, 3));
+            rgb.extend_from_slice(&[r, g, b]);
+            rgba.extend_from_slice(&[r, g, b, a]);
+            let er = crate::mips::srgb_encode_linear(r);
+            let eg = crate::mips::srgb_encode_linear(g);
+            let eb = crate::mips::srgb_encode_linear(b);
+            want_rgb.extend_from_slice(&[er, eg, eb, 255]);
+            want_rgba.extend_from_slice(&[er, eg, eb, alpha_f32_to_u8(a)]);
+        }
+        assert_eq!(linear_rgb32f_to_srgb_rgba(count as u32, 1, &rgb).unwrap(), want_rgb, "rgb count={count}");
+        assert_eq!(linear_rgba32f_to_srgb_rgba(count as u32, 1, &rgba).unwrap(), want_rgba, "rgba count={count}");
+    }
+
+    // Confirm a bright first batch cannot leak into a partial tail containing non-finite samples
+    // (including `+Inf`, which must map to `0`, not `255`).
+    let mut tail_rgb = [1.0f32; PIXEL_BATCH * 3].to_vec();
+    tail_rgb.extend_from_slice(&[f32::INFINITY, f32::NAN, f32::NEG_INFINITY]);
+    let tail_rgb_out = linear_rgb32f_to_srgb_rgba((PIXEL_BATCH + 1) as u32, 1, &tail_rgb).unwrap();
+    assert_eq!(&tail_rgb_out[PIXEL_BATCH * 4..], &[0, 0, 0, 255]);
+
+    let mut tail_rgba = [1.0f32; PIXEL_BATCH * 4].to_vec();
+    tail_rgba.extend_from_slice(&[f32::INFINITY, f32::NAN, f32::NEG_INFINITY, f32::INFINITY]);
+    let tail_out = linear_rgba32f_to_srgb_rgba((PIXEL_BATCH + 1) as u32, 1, &tail_rgba).unwrap();
+    assert_eq!(&tail_out[PIXEL_BATCH * 4..], &[0, 0, 0, 0]);
+
+    let ds_rgba = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 0.5f32].repeat(65 * 2);
+    let ds_rgba_zero = [0.0f32, 0.0, 0.0, 0.5].repeat(65 * 2);
+    assert_eq!(
+        downsample_linear_rgba32f_to_srgb_rgba(65, 2, &ds_rgba, 32, 1).unwrap(),
+        downsample_linear_rgba32f_to_srgb_rgba(65, 2, &ds_rgba_zero, 32, 1).unwrap(),
+    );
+
+    let ds_rgb = [0.5f32, f32::INFINITY, f32::NAN].repeat(65 * 2);
+    let ds_rgb_zero = [0.5f32, 0.0, 0.0].repeat(65 * 2);
+    assert_eq!(
+        downsample_linear_rgb32f_to_srgb_rgba(65, 2, &ds_rgb, 32, 1).unwrap(),
+        downsample_linear_rgb32f_to_srgb_rgba(65, 2, &ds_rgb_zero, 32, 1).unwrap(),
+    );
+}
