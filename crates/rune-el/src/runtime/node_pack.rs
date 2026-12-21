@@ -262,10 +262,7 @@ impl Clone for NodeKey {
     #[allow(unsafe_code)]
     fn clone(&self) -> Self {
         if let Some(str_ptr) = self.shared_raw_str() {
-            // SAFETY: `str_ptr` came from `Rc::into_raw` and `self` owns a live strong ref;
-            // `ManuallyDrop` borrows it to clone a new strong reference cleanly.
-            let borrowed = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(str_ptr) });
-            Self::from_rc(Rc::clone(&borrowed))
+            Self::clone_shared(str_ptr)
         } else {
             // SAFETY: Non-shared variants (`NONE` / inline) are plain copyable bytes.
             Self { repr: NodeKeyRepr { inline: unsafe { self.repr.inline } } }
@@ -275,13 +272,32 @@ impl Clone for NodeKey {
 
 impl Drop for NodeKey {
     #[inline]
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
         if let Some(str_ptr) = self.shared_raw_str() {
-            // SAFETY: `str_ptr` was created by `Rc::into_raw` and `self` owns this strong ref,
-            // released exactly once here.
-            drop(unsafe { Rc::from_raw(str_ptr) });
+            Self::drop_shared(str_ptr);
         }
+    }
+}
+
+#[allow(unsafe_code)]
+impl NodeKey {
+    /// Outlined slow path for cloning a heap-backed `Rc<str>` [`NodeKey`].
+    #[cold]
+    #[inline(never)]
+    fn clone_shared(str_ptr: *const str) -> Self {
+        // SAFETY: `str_ptr` came from `Rc::into_raw` and `self` owns a live strong ref;
+        // `ManuallyDrop` borrows it to clone a new strong reference cleanly.
+        let borrowed = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(str_ptr) });
+        Self::from_rc(Rc::clone(&borrowed))
+    }
+
+    /// Outlined slow path for dropping a heap-backed `Rc<str>` [`NodeKey`].
+    #[cold]
+    #[inline(never)]
+    fn drop_shared(str_ptr: *const str) {
+        // SAFETY: `str_ptr` was created by `Rc::into_raw` and `self` owns this strong ref,
+        // released exactly once here.
+        drop(unsafe { Rc::from_raw(str_ptr) });
     }
 }
 
