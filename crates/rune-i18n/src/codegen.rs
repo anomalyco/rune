@@ -244,6 +244,17 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
     let blobs = out_dir.join("i18n");
     fs::create_dir_all(&blobs)?;
 
+    let mut all_text = String::new();
+    let mut all_spans: Vec<u8> = Vec::new();
+    let mut text_offs: Vec<u32> = Vec::new();
+    let mut spans_offs: Vec<u32> = Vec::new();
+    if !later {
+        text_offs.reserve(locales.len() + 1);
+        spans_offs.reserve(locales.len() + 1);
+        text_offs.push(0);
+        spans_offs.push(0);
+    }
+
     let mut assets: Vec<LocaleAssets> = Vec::with_capacity(locales.len());
     for (index, (locale, map)) in locales.iter().zip(&messages).enumerate() {
         // A right-to-left locale's missing message is isolated with LRI/PDI only when the
@@ -270,6 +281,12 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
         let spans_hash = sha256::sha256_16(&spans);
         write_if_changed(&blobs.join(&txt_file), text.as_bytes())?;
         write_if_changed(&blobs.join(&spans_file), &spans)?;
+        if !later {
+            all_text.push_str(&text);
+            all_spans.extend_from_slice(&spans);
+            text_offs.push(u32_len(all_text.len(), "embedded i18n text")?);
+            spans_offs.push(u32_len(all_spans.len(), "embedded i18n spans")?);
+        }
         assets.push(LocaleAssets {
             txt_asset: format!("i18n/{}.{txt_hash}.txt", locale.id),
             spans_asset: format!("i18n/{}.{spans_hash}.spans", locale.id),
@@ -280,8 +297,19 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
         });
     }
 
+    let embedded = if later {
+        None
+    } else {
+        write_if_changed(&out_dir.join("i18n-all.txt"), all_text.as_bytes())?;
+        write_if_changed(&out_dir.join("i18n-all.spans"), &all_spans)?;
+        Some(EmbeddedOffsets {
+            text: text_offs,
+            spans: spans_offs,
+        })
+    };
+
     write_manifest(&blobs.join("manifest.json"), &locales, &assets, later)?;
-    let generated = source_file(&keys, &plurals, &locales, &assets, later)?;
+    let generated = source_file(&keys, &plurals, &locales, &assets, embedded.as_ref())?;
     write_if_changed(&out_dir.join("i18n.rs"), generated.as_bytes())
 }
 
@@ -299,6 +327,15 @@ struct LocaleAssets {
     spans_file: String,
     spans_asset: String,
     spans_hash: String,
+}
+
+struct EmbeddedOffsets {
+    text: Vec<u32>,
+    spans: Vec<u32>,
+}
+
+fn u32_len(len: usize, label: &str) -> io::Result<u32> {
+    u32::try_from(len).map_err(|_| invalid(format!("{label} exceeds u32::MAX bytes")))
 }
 
 fn write_asset_entry(
@@ -396,7 +433,7 @@ fn source_file(
     plurals: &[&str],
     locales: &[Locale],
     assets: &[LocaleAssets],
-    later: bool,
+    embedded: Option<&EmbeddedOffsets>,
 ) -> io::Result<String> {
     let key_count = u32::try_from(keys.len())
         .map_err(|_| invalid("catalog contains more than u32::MAX keys".into()))?;
@@ -406,7 +443,7 @@ fn source_file(
         512 + keys.len() * 32
             + checkpoints.len() * 8
             + packed_data.len() * 2
-            + plurals.len() * 64
+            + plurals.len() * 96
             + locales.len() * 224,
     );
     out.push_str(
@@ -419,9 +456,17 @@ fn source_file(
     for base in plurals {
         writeln!(out, "    {base:?},").ok();
     }
+    out.push_str("];\n\n");
+    write_str_pool(
+        &mut out,
+        "PLURAL_POOL",
+        "PLURAL_OFFS",
+        plurals.iter().copied(),
+        "packed i18n plurals",
+    )?;
     writeln!(
         out,
-        "];\n\nstatic PLURAL_FORMS: [[u32; 6]; {}] = [",
+        "\nstatic PLURAL_FORMS: [[u32; 6]; {}] = [",
         plurals.len()
     )
     .ok();
@@ -444,57 +489,132 @@ fn source_file(
     )
     .ok();
     for locale in locales {
+        let id_len = u32_len(locale.id.len(), "locale id")?;
+        let tag_len = u32_len(locale.tag.len(), "locale tag")?;
         writeln!(
             out,
-            "    ::rune_i18n::LocaleInfo::new({:?}, {:?}, {:?}, {}),",
-            locale.id, locale.tag, locale.label, locale.rtl
+            "    ::rune_i18n::LocaleInfo::from_packed(concat!({:?}, {:?}, {:?}), {}, {}, {}),",
+            locale.id, locale.tag, locale.label, id_len, tag_len, locale.rtl
         )
         .ok();
     }
-    writeln!(
-        out,
-        "];\n\nstatic MESSAGES: [::rune_i18n::Messages; {}] = [",
-        locales.len()
-    )
-    .ok();
-    for (i, (locale, asset)) in locales.iter().zip(assets).enumerate() {
-        if later && i > 0 {
-            writeln!(
-                out,
-                "    ::rune_i18n::Messages::later_web({:?}, {:?}),",
-                asset.txt_asset, asset.spans_asset
-            )
-            .ok();
-            continue;
-        }
+    out.push_str("];\n\n");
+    if let Some(offsets) = embedded {
         writeln!(
             out,
-            "    ::rune_i18n::Messages::new(include_str!(concat!(env!(\"OUT_DIR\"), \"/i18n/{0}.txt\")), \
-             include_bytes!(concat!(env!(\"OUT_DIR\"), \"/i18n/{0}.spans\"))),",
-            locale.id
+            "static MESSAGES: [::rune_i18n::Messages; {}] = [const {{ ::rune_i18n::Messages::later() }}; {}];\n",
+            locales.len(),
+            locales.len()
         )
         .ok();
+        write_static_u32_array(&mut out, "MESSAGE_TEXT_OFFS", &offsets.text);
+        out.push('\n');
+        write_static_u32_array(&mut out, "MESSAGE_SPANS_OFFS", &offsets.spans);
+    } else {
+        writeln!(
+            out,
+            "static SOURCE_MESSAGES: ::rune_i18n::Messages = ::rune_i18n::Messages::new(\
+             include_str!(concat!(env!(\"OUT_DIR\"), \"/i18n/{0}.txt\")), \
+             include_bytes!(concat!(env!(\"OUT_DIR\"), \"/i18n/{0}.spans\")));\n",
+            locales[0].id
+        )
+        .ok();
+        let rest_len = locales.len() - 1;
+        writeln!(
+            out,
+            "static LATER_MESSAGES: [::rune_i18n::Messages; {rest_len}] = [const {{ ::rune_i18n::Messages::later() }}; {rest_len}];\n"
+        )
+        .ok();
+        let web_items = assets
+            .iter()
+            .skip(1)
+            .flat_map(|asset| [asset.txt_asset.as_str(), asset.spans_asset.as_str()]);
+        write_str_pool(
+            &mut out,
+            "WEB_ASSET_POOL",
+            "WEB_ASSET_OFFS",
+            web_items,
+            "packed i18n web assets",
+        )?;
     }
     out.push_str(
-        "];\n\nstatic PACKED_KEYS: ::rune_i18n::PackedKeys = ::rune_i18n::PackedKeys::new(\n    ",
+        "\nstatic PACKED_KEYS: ::rune_i18n::PackedKeys = ::rune_i18n::PackedKeys::new(\n    ",
     );
     write_u32_slice(&mut out, &checkpoints);
     out.push_str(",\n    b\"");
     write_escaped_bytes(&mut out, &packed_data);
     writeln!(out, "\",\n    {key_count},\n);").ok();
-    out.push_str(
-        "\npub static CATALOG: ::rune_i18n::Catalog = \
-         ::rune_i18n::Catalog::new_packed(PACKED_KEYS, PLURALS, &PLURAL_FORMS, &LOCALES, &MESSAGES);\n",
-    );
+    if embedded.is_some() {
+        out.push_str(
+            "\npub static CATALOG: ::rune_i18n::Catalog = \
+             ::rune_i18n::Catalog::new_packed(PACKED_KEYS, &[], &PLURAL_FORMS, &LOCALES, &[])\
+             .with_packed_plurals(PLURAL_POOL, &PLURAL_OFFS)\
+             .with_embedded_messages(\
+             include_str!(concat!(env!(\"OUT_DIR\"), \"/i18n-all.txt\")), \
+             &MESSAGE_TEXT_OFFS, \
+             include_bytes!(concat!(env!(\"OUT_DIR\"), \"/i18n-all.spans\")), \
+             &MESSAGE_SPANS_OFFS, \
+             &MESSAGES);\n",
+        );
+    } else {
+        out.push_str(
+            "\npub static CATALOG: ::rune_i18n::Catalog = \
+             ::rune_i18n::Catalog::new_packed(PACKED_KEYS, &[], &PLURAL_FORMS, &LOCALES, &[])\
+             .with_packed_plurals(PLURAL_POOL, &PLURAL_OFFS)\
+             .with_split_messages(&SOURCE_MESSAGES, &LATER_MESSAGES, WEB_ASSET_POOL, &WEB_ASSET_OFFS);\n",
+        );
+    }
     Ok(out)
 }
 
+fn write_str_pool<'a>(
+    out: &mut String,
+    pool_name: &str,
+    offs_name: &str,
+    items: impl IntoIterator<Item = &'a str>,
+    label: &str,
+) -> io::Result<()> {
+    let mut offs: Vec<u32> = vec![0];
+    let mut cursor = 0usize;
+    let mut empty = true;
+    for item in items {
+        if empty {
+            writeln!(out, "const {pool_name}: &str = concat!(").ok();
+            empty = false;
+        }
+        writeln!(out, "    {item:?},").ok();
+        cursor = cursor
+            .checked_add(item.len())
+            .ok_or_else(|| invalid(format!("{label} exceeds u32::MAX bytes")))?;
+        offs.push(u32_len(cursor, label)?);
+    }
+    if empty {
+        writeln!(out, "const {pool_name}: &str = \"\";").ok();
+    } else {
+        out.push_str(");\n");
+    }
+    out.push('\n');
+    write_static_u32_array(out, offs_name, &offs);
+    Ok(())
+}
+
+fn write_static_u32_array(out: &mut String, name: &str, values: &[u32]) {
+    write!(out, "static {name}: [u32; {}] = ", values.len()).ok();
+    write_u32_array(out, values);
+    out.push_str(";\n");
+}
+
 fn write_u32_slice(out: &mut String, values: &[u32]) {
+    out.push('&');
+    write_u32_array(out, values);
+}
+
+fn write_u32_array(out: &mut String, values: &[u32]) {
     if values.is_empty() {
-        out.push_str("&[]");
+        out.push_str("[]");
         return;
     }
-    out.push_str("&[\n");
+    out.push_str("[\n");
     for chunk in values.chunks(16) {
         out.push_str("        ");
         for (idx, value) in chunk.iter().enumerate() {

@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use super::{Catalog, FallbackChain, Key, LocaleInfo, Messages, fallback_parents, normalize_tag};
+use super::{Catalog, FallbackChain, Key, LocaleInfo, Messages, PluralKey, fallback_parents, normalize_tag};
+use crate::{I18n, PackedKeys, PluralCategory};
 
 const fn span(start: u32, len: u32) -> [u8; 8] {
     let s = start.to_le_bytes();
@@ -433,4 +434,166 @@ fn load_json_on_rtl_child_stores_only_own_keys_without_baking_ltr_fallback() {
     CATALOG.load_json(2, r#"{"local": "مصري"}"#).expect("load ar-EG");
     assert_eq!(MESSAGES[2].get(0), Some("مصري"));
     assert_eq!(MESSAGES[2].get(1), None);
+}
+
+const PACKED_ZH: LocaleInfo = LocaleInfo::from_packed(concat!("zh", "zh-Hans", "简体中文"), 2, 7, false);
+const _: () = {
+    assert!(PACKED_ZH.id().len() == 2);
+    assert!(PACKED_ZH.tag().len() == 7);
+    assert!(PACKED_ZH.label().len() == 12);
+    assert!(!PACKED_ZH.rtl());
+};
+
+const fn locales_is_const(catalog: &Catalog) -> &'static [LocaleInfo] {
+    catalog.locales()
+}
+
+#[test]
+fn packed_locale_info_matches_direct_and_handles_bounds() {
+    let cases = [
+        ("en", "en", "English", false, LocaleInfo::from_packed(concat!("en", "en", "English"), 2, 2, false)),
+        ("zh", "zh-Hans", "简体中文", false, PACKED_ZH),
+        ("ar", "ar", "العربية", true, LocaleInfo::from_packed(concat!("ar", "ar", "العربية"), 2, 2, true)),
+        ("uz", "uz-Latn-UZ", "Oʻzbekcha", false, LocaleInfo::from_packed(concat!("uz", "uz-Latn-UZ", "Oʻzbekcha"), 2, 10, false)),
+        ("", "", "", false, LocaleInfo::from_packed("", 0, 0, false)),
+    ];
+    for (id, tag, label, rtl, packed) in cases {
+        let direct = LocaleInfo::new(id, tag, label, rtl);
+        assert_eq!(packed.id(), direct.id());
+        assert_eq!(packed.tag(), direct.tag());
+        assert_eq!(packed.label(), direct.label());
+        assert_eq!(packed.rtl(), direct.rtl());
+        assert_eq!(format!("{packed:?}"), format!("{direct:?}"));
+    }
+
+    let mid_utf8 = LocaleInfo::from_packed("café", 4, 1, false);
+    assert_eq!(mid_utf8.id(), "");
+    assert_eq!(mid_utf8.tag(), "");
+    assert_eq!(mid_utf8.label(), "");
+
+    let overflow = LocaleInfo::from_packed("abc", u32::MAX, 2, true);
+    assert_eq!(overflow.id(), "");
+    assert_eq!(overflow.tag(), "");
+    assert_eq!(overflow.label(), "");
+    assert!(overflow.rtl());
+}
+
+#[test]
+fn split_messages_and_packed_plurals_match_slice_catalog() {
+    static KEYS: [&str; 4] = ["hello", "items.one", "items.other", "missing"];
+    static PLURAL_FORMS: [[u32; 6]; 2] = [
+        [u32::MAX; 6],
+        [u32::MAX, 1, u32::MAX, u32::MAX, u32::MAX, 2],
+    ];
+    const PLURAL_POOL: &str = concat!("ghost", "items");
+    static PLURAL_OFFS: [u32; 3] = [0, 5, 10];
+    static LOCALES: [LocaleInfo; 3] = [
+        LocaleInfo::from_packed(concat!("en", "en", "English"), 2, 2, false),
+        LocaleInfo::from_packed(concat!("ar", "ar", "العربية"), 2, 2, true),
+        LocaleInfo::from_packed(concat!("fr", "fr", "Français"), 2, 2, false),
+    ];
+    static EN_SPANS: [[u8; 8]; 4] = [span(0, 5), span(5, 6), span(11, 7), span(u32::MAX, 0)];
+    static SOURCE: Messages = Messages::new("Hello1 itemn items", EN_SPANS.as_flattened());
+    static LATER: [Messages; 2] = [const { Messages::later() }; 2];
+    const WEB_POOL: &str = concat!(
+        "i18n/ar.0123456789abcdef.txt",
+        "i18n/ar.fedcba9876543210.spans",
+        "i18n/fr.1111111111111111.txt",
+        "i18n/fr.2222222222222222.spans",
+    );
+    static WEB_OFFS: [u32; 5] = [0, 28, 58, 86, 116];
+    static CAT: Catalog = Catalog::new(&KEYS, &[], &PLURAL_FORMS, &LOCALES, &[])
+        .with_packed_plurals(PLURAL_POOL, &PLURAL_OFFS)
+        .with_split_messages(&SOURCE, &LATER, WEB_POOL, &WEB_OFFS);
+
+    assert_eq!(locales_is_const(&CAT).len(), 3);
+    assert!(CAT.present(0));
+    assert!(!CAT.present(1));
+    assert!(!CAT.present(2));
+    assert!(!CAT.present(3));
+    assert_eq!(CAT.missing_chain(2), vec![2]);
+    assert_eq!(CAT.web_assets(0), None);
+    assert_eq!(
+        CAT.web_assets(1),
+        Some(("i18n/ar.0123456789abcdef.txt", "i18n/ar.fedcba9876543210.spans"))
+    );
+    assert_eq!(
+        CAT.web_assets(2),
+        Some(("i18n/fr.1111111111111111.txt", "i18n/fr.2222222222222222.spans"))
+    );
+    assert_eq!(CAT.web_assets(3), None);
+    assert_eq!(CAT.web_assets(usize::MAX), None);
+
+    assert_eq!(CAT.load_json(0, r#"{"hello":"override"}"#), Ok(()));
+    assert_eq!(CAT.revision(), 0);
+    assert!(CAT.load_json(3, "{}").is_err());
+    assert_eq!(CAT.load_json(2, r#"{"hello":"Bonjour"}"#), Ok(()));
+    assert_eq!(CAT.revision(), 1);
+    assert!(CAT.present(2));
+
+    let i18n = I18n::new(&CAT);
+    assert_eq!(i18n.text_in(0, Key::named(&KEYS, "hello")), "Hello");
+    assert_eq!(i18n.text_in(1, Key::named(&KEYS, "hello")), "\u{2066}Hello\u{2069}");
+    assert_eq!(i18n.text_in(2, Key::named(&KEYS, "hello")), "Bonjour");
+    assert_eq!(CAT.plural_name(PluralKey(0)), "ghost");
+    assert_eq!(CAT.plural_name(PluralKey(1)), "items");
+    assert_eq!(CAT.plural_name(PluralKey(2)), "");
+    assert_eq!(i18n.plural_form(PluralKey(1), PluralCategory::One), "1 item");
+    assert_eq!(i18n.plural_form(PluralKey(0), PluralCategory::Other), "ghost");
+
+    static EMPTY_PACKED: PackedKeys = PackedKeys::new(&[], b"", 0);
+    static EMPTY_LATER: [Messages; 0] = [const { Messages::later() }; 0];
+    static EMPTY_SOURCE: Messages = Messages::new("", &[]);
+    static EMPTY_OFFS: [u32; 1] = [0];
+    static SINGLE_LOC: [LocaleInfo; 1] = [LocaleInfo::from_packed(concat!("en", "en", "English"), 2, 2, false)];
+    static EMPTY_CAT: Catalog = Catalog::new_packed(EMPTY_PACKED, &[], &[], &SINGLE_LOC, &[])
+        .with_packed_plurals("", &EMPTY_OFFS)
+        .with_split_messages(&EMPTY_SOURCE, &EMPTY_LATER, "", &EMPTY_OFFS);
+    assert_eq!(EMPTY_CAT.plural_name(PluralKey(0)), "");
+    assert_eq!(EMPTY_CAT.web_assets(0), None);
+    assert_eq!(EMPTY_CAT.web_assets(1), None);
+    assert!(EMPTY_CAT.present(0));
+    assert!(!EMPTY_CAT.present(1));
+}
+
+#[test]
+fn packed_embedded_messages_and_malformed_offsets() {
+    static KEYS: [&str; 2] = ["greeting", "only_en"];
+    static LOCALES: [LocaleInfo; 2] = [
+        LocaleInfo::from_packed(concat!("en", "en", "English"), 2, 2, false),
+        LocaleInfo::from_packed(concat!("ar", "ar", "العربية"), 2, 2, true),
+    ];
+    static SLOTS: [Messages; 2] = [const { Messages::later() }; 2];
+    const ALL_TEXT: &str = concat!("Hi", "Stay", "مرحبا");
+    static TEXT_OFFS: [u32; 3] = [0, 6, 16];
+    static ALL_SPANS: [[u8; 8]; 4] = [
+        span(0, 2),
+        span(2, 4),
+        span(0, 10),
+        span(u32::MAX, 0),
+    ];
+    static SPANS_OFFS: [u32; 3] = [0, 16, 32];
+    static BAD_OFFS: [u32; 3] = [3, 1, 99];
+    static CAT: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &[])
+        .with_packed_plurals("café", &BAD_OFFS)
+        .with_embedded_messages(ALL_TEXT, &TEXT_OFFS, ALL_SPANS.as_flattened(), &SPANS_OFFS, &SLOTS);
+
+    assert!(CAT.present(0));
+    assert!(CAT.present(1));
+    assert!(!CAT.present(2));
+    assert_eq!(CAT.web_assets(0), None);
+    assert_eq!(CAT.web_assets(1), None);
+    assert_eq!(CAT.load_json(0, r#"{"greeting":"X"}"#), Ok(()));
+    assert_eq!(CAT.load_blob(1, "", &[]), Ok(()));
+    assert_eq!(CAT.load_blob_owned(1, String::new(), Vec::new()), Ok(()));
+    assert_eq!(CAT.revision(), 0);
+    assert!(CAT.load_blob(2, "", &[]).is_err());
+
+    let i18n = I18n::new(&CAT);
+    assert_eq!(i18n.text_in(0, Key::named(&KEYS, "greeting")), "Hi");
+    assert_eq!(i18n.text_in(1, Key::named(&KEYS, "greeting")), "مرحبا");
+    assert_eq!(i18n.text_in(1, Key::named(&KEYS, "only_en")), "\u{2066}Stay\u{2069}");
+    assert_eq!(CAT.plural_name(PluralKey(0)), "");
+    assert_eq!(CAT.plural_name(PluralKey(1)), "");
+    assert_eq!(CAT.plural_name(PluralKey(u32::MAX)), "");
 }

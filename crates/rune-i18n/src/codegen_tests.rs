@@ -267,8 +267,12 @@ fn generate_later_emits_manifest_and_hashed_later_web_paths() {
     assert_eq!(fr_spans_asset, format!("i18n/fr.{expected_spans_hash}.spans"));
 
     let generated_rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
-    let expected_call = format!("::rune_i18n::Messages::later_web({fr_txt_asset:?}, {fr_spans_asset:?})");
-    assert!(generated_rs.contains(&expected_call), "missing later_web in i18n.rs:\n{generated_rs}");
+    let expected_pool = format!("const WEB_ASSET_POOL: &str = concat!(\n    {fr_txt_asset:?},\n    {fr_spans_asset:?},\n);");
+    let expected_offs = format!("0, {}, {},", fr_txt_asset.len(), fr_txt_asset.len() + fr_spans_asset.len());
+    assert!(generated_rs.contains(&expected_pool), "missing WEB_ASSET_POOL in i18n.rs:\n{generated_rs}");
+    assert!(generated_rs.contains(&expected_offs), "missing WEB_ASSET_OFFS in i18n.rs:\n{generated_rs}");
+    assert!(generated_rs.contains("static LATER_MESSAGES: [::rune_i18n::Messages; 1] = [const { ::rune_i18n::Messages::later() }; 1];"));
+    assert!(generated_rs.contains(".with_split_messages(&SOURCE_MESSAGES, &LATER_MESSAGES, WEB_ASSET_POOL, &WEB_ASSET_OFFS);"));
 
     fs::remove_dir_all(&root).expect("cleanup");
 }
@@ -359,8 +363,8 @@ fn generate_with_pseudo_locales_en_xa_and_ar_xb() {
     .expect("always pseudo generate");
 
     let rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
-    assert!(rs.contains(r#"LocaleInfo::new("en-XA", "en-XA", "Pseudo (en-XA)", false)"#));
-    assert!(rs.contains(r#"LocaleInfo::new("ar-XB", "ar-XB", "Pseudo RTL (ar-XB)", true)"#));
+    assert!(rs.contains(r#"LocaleInfo::from_packed(concat!("en-XA", "en-XA", "Pseudo (en-XA)"), 5, 5, false)"#));
+    assert!(rs.contains(r#"LocaleInfo::from_packed(concat!("ar-XB", "ar-XB", "Pseudo RTL (ar-XB)"), 5, 5, true)"#));
 
     let sample_xa = super::pseudo::transform_en_xa("Hello {{name}}");
     assert!(sample_xa.starts_with('[') && sample_xa.ends_with(']'));

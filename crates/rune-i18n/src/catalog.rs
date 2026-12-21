@@ -14,6 +14,8 @@ use crate::format::PluralCategory;
 use crate::packed_keys::{KeyTable, PackedKeys};
 
 mod spans;
+#[cfg(feature = "runtime")]
+mod storage;
 
 #[cfg(feature = "runtime")]
 pub use self::spans::Messages;
@@ -22,43 +24,131 @@ pub(crate) use self::spans::BlobBuilder;
 #[cfg(feature = "runtime")]
 use self::spans::validate_spans;
 pub(crate) use self::spans::blob;
+#[cfg(feature = "runtime")]
+use self::storage::{MessageStore, StrTable};
 
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
 /// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
 #[cfg(feature = "runtime")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct LocaleInfo {
-    id: &'static str,
-    tag: &'static str,
-    label: &'static str,
-    rtl: bool,
+    repr: LocaleInfoRepr,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy)]
+enum LocaleInfoRepr {
+    Direct {
+        id: &'static str,
+        tag: &'static str,
+        label: &'static str,
+        rtl: bool,
+    },
+    Packed {
+        data: &'static str,
+        id_len: u32,
+        tag_len: u32,
+        rtl: bool,
+    },
+}
+
+#[cfg(feature = "runtime")]
+impl core::fmt::Debug for LocaleInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LocaleInfo")
+            .field("id", &self.id())
+            .field("tag", &self.tag())
+            .field("label", &self.label())
+            .field("rtl", &self.rtl())
+            .finish()
+    }
+}
+
+#[cfg(feature = "runtime")]
+const fn slice_str(data: &'static str, start: usize, end: usize) -> &'static str {
+    let bytes = data.as_bytes();
+    if start > end || end > bytes.len() {
+        return "";
+    }
+    let (head, _) = bytes.split_at(end);
+    let (_, tail) = head.split_at(start);
+    match core::str::from_utf8(tail) {
+        Ok(text) => text,
+        Err(_) => "",
+    }
 }
 
 #[cfg(feature = "runtime")]
 impl LocaleInfo {
     pub const fn new(id: &'static str, tag: &'static str, label: &'static str, rtl: bool) -> Self {
         Self {
-            id,
-            tag,
-            label,
-            rtl,
+            repr: LocaleInfoRepr::Direct {
+                id,
+                tag,
+                label,
+                rtl,
+            },
+        }
+    }
+
+    /// Creates a locale entry whose `id`, `tag`, and `label` sit back-to-back in `data`, replacing
+    /// three `&'static str` relocations with one while keeping `id`/`tag`/`label` `const fn`.
+    #[doc(hidden)]
+    pub const fn from_packed(data: &'static str, id_len: u32, tag_len: u32, rtl: bool) -> Self {
+        Self {
+            repr: LocaleInfoRepr::Packed {
+                data,
+                id_len,
+                tag_len,
+                rtl,
+            },
         }
     }
 
     pub const fn id(&self) -> &'static str {
-        self.id
+        match self.repr {
+            LocaleInfoRepr::Direct { id, .. } => id,
+            LocaleInfoRepr::Packed { data, id_len, .. } => slice_str(data, 0, id_len as usize),
+        }
     }
 
     pub const fn tag(&self) -> &'static str {
-        self.tag
+        match self.repr {
+            LocaleInfoRepr::Direct { tag, .. } => tag,
+            LocaleInfoRepr::Packed {
+                data,
+                id_len,
+                tag_len,
+                ..
+            } => {
+                let start = id_len as usize;
+                match start.checked_add(tag_len as usize) {
+                    Some(end) => slice_str(data, start, end),
+                    None => "",
+                }
+            }
+        }
     }
 
     pub const fn label(&self) -> &'static str {
-        self.label
+        match self.repr {
+            LocaleInfoRepr::Direct { label, .. } => label,
+            LocaleInfoRepr::Packed {
+                data,
+                id_len,
+                tag_len,
+                ..
+            } => match (id_len as usize).checked_add(tag_len as usize) {
+                Some(start) => slice_str(data, start, data.len()),
+                None => "",
+            },
+        }
     }
 
     pub const fn rtl(&self) -> bool {
-        self.rtl
+        match self.repr {
+            LocaleInfoRepr::Direct { rtl, .. } | LocaleInfoRepr::Packed { rtl, .. } => rtl,
+        }
     }
 }
 
@@ -271,10 +361,10 @@ fn ancestor_has_any_plural_form<'s>(
 pub struct Catalog {
     keys: KeyTable,
     unpacked_keys: OnceLock<&'static [&'static str]>,
-    plurals: &'static [&'static str],
+    plurals: StrTable,
     plural_forms: &'static [[u32; 6]],
     locales: &'static [LocaleInfo],
-    messages: &'static [Messages],
+    messages: MessageStore,
     parents: OnceLock<Box<[Option<usize>]>>,
     revision: AtomicU64,
     tracked: OnceLock<rune_core::Tracked<()>>,
@@ -292,10 +382,10 @@ impl Catalog {
         Self {
             keys,
             unpacked_keys: OnceLock::new(),
-            plurals,
+            plurals: StrTable::Slice(plurals),
             plural_forms,
             locales,
-            messages,
+            messages: MessageStore::Slice(messages),
             parents: OnceLock::new(),
             revision: AtomicU64::new(0),
             tracked: OnceLock::new(),
@@ -323,6 +413,55 @@ impl Catalog {
         Self::with_keys(KeyTable::Packed(keys), plurals, plural_forms, locales, messages)
     }
 
+    /// Backs plural base-name fallback with a contiguous UTF-8 pool and `u32` byte offsets.
+    #[doc(hidden)]
+    pub const fn with_packed_plurals(mut self, pool: &'static str, offs: &'static [u32]) -> Self {
+        self.plurals = StrTable::Packed { pool, offs };
+        self
+    }
+
+    /// Stores the source locale separately from zero-initialized deferred slots and a pooled
+    /// `(text_path, spans_path)` table for `codegen::generate_later` catalogs.
+    #[doc(hidden)]
+    pub const fn with_split_messages(
+        mut self,
+        source: &'static Messages,
+        rest: &'static [Messages],
+        web_pool: &'static str,
+        web_offs: &'static [u32],
+    ) -> Self {
+        self.messages = MessageStore::Split {
+            source,
+            rest,
+            web_assets: StrTable::Packed {
+                pool: web_pool,
+                offs: web_offs,
+            },
+        };
+        self
+    }
+
+    /// Stores all embedded locale blobs in concatenated `text`/`spans` buffers indexed by `u32`
+    /// byte offsets, keeping the per-locale `Messages` slots zero-initialized for isolation caches.
+    #[doc(hidden)]
+    pub const fn with_embedded_messages(
+        mut self,
+        text: &'static str,
+        text_offs: &'static [u32],
+        spans: &'static [u8],
+        spans_offs: &'static [u32],
+        slots: &'static [Messages],
+    ) -> Self {
+        self.messages = MessageStore::PackedEmbedded {
+            text,
+            text_offs,
+            spans,
+            spans_offs,
+            slots,
+        };
+        self
+    }
+
     /// Monotonic counter incremented each time a previously unloaded locale is published into this
     /// catalog. Does not record a reactive read.
     pub fn revision(&self) -> u64 {
@@ -348,7 +487,7 @@ impl Catalog {
 
     /// Relative `(text_path, spans_path)` web assets registered for `locale`, if any.
     pub fn web_assets(&self, locale: usize) -> Option<(&'static str, &'static str)> {
-        self.messages.get(locale).and_then(Messages::web_assets)
+        self.messages.web_assets(locale)
     }
 
     fn notify_loaded(&self) {
@@ -375,8 +514,12 @@ impl Catalog {
         self.locales
     }
 
-    pub(crate) fn messages(&self, locale: usize) -> Option<&'static Messages> {
-        self.messages.get(locale)
+    pub(crate) fn get_message(&self, locale: usize, key: usize) -> Option<&'static str> {
+        self.messages.get_message(locale, key)
+    }
+
+    pub(crate) fn get_message_isolated(&self, locale: usize, key: usize) -> Option<&'static str> {
+        self.messages.get_message_isolated(locale, key)
     }
 
     pub(crate) fn is_rtl(&self, locale: usize) -> bool {
@@ -396,7 +539,7 @@ impl Catalog {
 
     /// Whether `locale`'s messages are here (in the program, or loaded).
     pub fn present(&self, locale: usize) -> bool {
-        self.messages.get(locale).is_some_and(Messages::present)
+        self.messages.present(locale)
     }
 
     /// Fills a locale the build left for run time (`Messages::later`) from its messages as one
@@ -404,10 +547,10 @@ impl Catalog {
     /// the program doesn't have are skipped, and a key the object lacks falls back through its
     /// BCP 47 parent locales to the source locale. A locale that's here already is left as it is.
     pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else {
+        let Some(messages) = self.messages.slot(locale) else {
             return Err(no_locale(locale));
         };
-        if messages.present() {
+        if self.messages.present(locale) {
             return Ok(());
         }
         let (text, spans) = self.parse_json(json)?;
@@ -447,10 +590,10 @@ impl Catalog {
         text: &'static str,
         spans: &'static [u8],
     ) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else {
+        let Some(messages) = self.messages.slot(locale) else {
             return Err(no_locale(locale));
         };
-        if messages.present() {
+        if self.messages.present(locale) {
             return Ok(());
         }
         validate_spans(text, spans, self.key_count())?;
@@ -472,10 +615,10 @@ impl Catalog {
         text: String,
         spans: Vec<u8>,
     ) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else {
+        let Some(messages) = self.messages.slot(locale) else {
             return Err(no_locale(locale));
         };
-        if messages.present() {
+        if self.messages.present(locale) {
             return Ok(());
         }
         validate_spans(&text, &spans, self.key_count())?;
@@ -496,7 +639,7 @@ impl Catalog {
     }
 
     pub(crate) fn plural_name(&self, key: PluralKey) -> &'static str {
-        self.plurals.get(key.0 as usize).copied().unwrap_or("")
+        self.plurals.get(key.0 as usize).unwrap_or("")
     }
 }
 

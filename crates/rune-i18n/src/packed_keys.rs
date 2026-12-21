@@ -576,8 +576,10 @@ mod tests {
             "static PACKED_KEYS: ::rune_i18n::PackedKeys = ::rune_i18n::PackedKeys::new("
         ));
         assert!(generated.contains(
-            "::rune_i18n::Catalog::new_packed(PACKED_KEYS, PLURALS, &PLURAL_FORMS, &LOCALES, &MESSAGES);"
+            "::rune_i18n::Catalog::new_packed(PACKED_KEYS, &[], &PLURAL_FORMS, &LOCALES, &[]).with_packed_plurals(PLURAL_POOL, &PLURAL_OFFS).with_embedded_messages("
         ));
+        assert!(generated.contains("const PLURAL_POOL: &str = concat!(\n    \"a\",\n);"));
+        assert!(generated.contains("static PLURAL_OFFS: [u32; 2] = [\n        0, 1,\n    ];"));
         std::fs::write(layer.join("en.json"), "{}").expect("write empty en.json");
         crate::codegen::generate(&root.join("src"), &out).expect("codegen empty");
         let empty = std::fs::read_to_string(out.join("i18n.rs")).expect("read empty i18n.rs");
