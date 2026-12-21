@@ -711,7 +711,8 @@ impl Decoder {
             let cur = job.clock.get();
             let at = layer_due(clock, cur, pts)?;
             let now = rune_core::time::now();
-            if self.peek_pending_action(cur, now) != PendingAction::Wait {
+            let output_stale = !self.pending_audio.is_empty() && (self.output_on != s.sound.is_some() || self.output_device != s.output_device);
+            if output_stale || self.peek_pending_action(cur, now) != PendingAction::Wait {
                 let (want, want_device) = (s.sound, s.output_device.clone());
                 drop(s);
                 self.step_pending_or_output(cur, now, want, &want_device, &job.clock, audio_end);
