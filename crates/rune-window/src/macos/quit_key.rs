@@ -160,7 +160,7 @@ fn key_rune_window_id(app: &NSApplication) -> Option<WindowId> {
     Some(rune_view.window().id())
 }
 
-fn is_blocked(app: &NSApplication) -> bool {
+pub(super) fn is_blocked(app: &NSApplication) -> bool {
     if MENU_TRACKING_DEPTH.get() > 0 {
         return true;
     }

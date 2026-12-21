@@ -7,7 +7,11 @@ use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_objc::app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+#[cfg(not(feature = "apple-private-apis"))]
+use rune_objc::app_kit::NSWindow;
 use rune_objc::runtime::object_getClass;
+#[cfg(not(feature = "apple-private-apis"))]
+use rune_objc::{BOOL, Retained, from_objc_bool};
 use rune_objc::{Imp, Sel, msg_send, sel};
 
 use super::app::RuneApplicationDelegate;
@@ -40,6 +44,13 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
 
         // Opt-in pre-menu Command-Q interception (runs before Cmd+keyUp forwarding and NSMenu).
         if super::quit_key::handle_send_event(mtm, app, event) {
+            return;
+        }
+
+        // Without the opt-in `apple-private-apis` key-down hook, AppKit's `NSWindow::sendEvent:`
+        // swallows Ctrl+Tab, Ctrl+Shift+Tab, and Ctrl+Escape before `keyDown:`.
+        #[cfg(not(feature = "apple-private-apis"))]
+        if handle_ctrl_key_ui_bypass(app, event, ev_ptr) {
             return;
         }
 
@@ -103,6 +114,126 @@ pub(crate) fn override_send_event(global_app: &NSApplication) {
     // SAFETY: Swapping `sendEvent:` on the main thread and recording the previous IMP atomically.
     let original = unsafe { ffi::method_setImplementation(method, overridden) };
     ORIG_SEND_EVENT.store(original as usize, Ordering::Release);
+}
+
+#[cfg(any(test, not(feature = "apple-private-apis")))]
+const VK_TAB: u16 = 0x30;
+#[cfg(any(test, not(feature = "apple-private-apis")))]
+const VK_ESCAPE: u16 = 0x35;
+
+/// Returns `true` for `KeyDown` chords with `Control` (and without `Command`) that AppKit's
+/// `-[NSWindow sendEvent:]` routes into keyboard-UI handling before `keyDown:` unless the view
+/// opts in via the private key-down hook gated behind `apple-private-apis`.
+///
+/// Callers must pass `charactersIgnoringModifiers` (not `characters`) so `Ctrl+I`, `Ctrl+[`,
+/// and `Ctrl+Y` — whose control characters are `\t`, `\u{1b}`, and `\u{19}` — do not false-match.
+#[cfg(any(test, not(feature = "apple-private-apis")))]
+pub(super) fn is_appkit_swallowed_ctrl_key_down(
+    event_type: NSEventType,
+    flags: NSEventModifierFlags,
+    key_code: u16,
+    chars_ignoring_mods: Option<&str>,
+) -> bool {
+    if event_type != NSEventType::KeyDown
+        || !flags.contains(NSEventModifierFlags::Control)
+        || flags.contains(NSEventModifierFlags::Command)
+    {
+        return false;
+    }
+    matches!(key_code, VK_TAB | VK_ESCAPE)
+        || matches!(chars_ignoring_mods, Some("\t" | "\u{19}" | "\u{1b}"))
+}
+
+#[cfg(not(feature = "apple-private-apis"))]
+fn handle_ctrl_key_ui_bypass(
+    app: &NSApplication,
+    event: &NSEvent,
+    ev_ptr: *mut NSEvent,
+) -> bool {
+    let Some((target_window, rune_view, is_active)) = match_ctrl_key_target(app, event) else {
+        return false;
+    };
+    dispatch_ctrl_key_to_target(app, &target_window, &rune_view, ev_ptr, is_active);
+    true
+}
+
+#[cfg(not(feature = "apple-private-apis"))]
+pub(super) fn match_ctrl_key_target(
+    app: &NSApplication,
+    event: &NSEvent,
+) -> Option<(Retained<NSWindow>, Retained<RuneView>, bool)> {
+    let event_type = event.event_type();
+    if event_type != NSEventType::KeyDown {
+        return None;
+    }
+    let flags = event.modifier_flags();
+    if !flags.contains(NSEventModifierFlags::Control)
+        || flags.contains(NSEventModifierFlags::Command)
+    {
+        return None;
+    }
+    let key_code = event.key_code();
+    let chars = (!matches!(key_code, VK_TAB | VK_ESCAPE))
+        .then(|| event.characters_ignoring_modifiers().map(|s| s.to_string_utf8()))
+        .flatten();
+    if !is_appkit_swallowed_ctrl_key_down(event_type, flags, key_code, chars.as_deref()) {
+        return None;
+    }
+    if super::quit_key::is_blocked(app) {
+        return None;
+    }
+    let is_active = app.is_active();
+    let target_window = if let Some(key_window) = app.key_window() {
+        let event_window = event.window_number();
+        if event_window != 0 && event_window != key_window.window_number() {
+            return None;
+        }
+        key_window
+    } else if !is_active {
+        event.window()?
+    } else {
+        return None;
+    };
+    // SAFETY: `target_window` is a live `NSWindow` on the main thread; `-attachedSheet` returns a
+    // nullable `NSWindow *`.
+    let sheet: *mut NSWindow = unsafe { msg_send![target_window.as_objc_ptr(), attachedSheet] };
+    if !sheet.is_null() {
+        return None;
+    }
+    let responder = target_window.first_responder()?;
+    let rune_view = RuneView::downcast_ref(responder.as_any_object())?.retain();
+    Some((target_window, rune_view, is_active))
+}
+
+#[cfg(not(feature = "apple-private-apis"))]
+pub(super) fn dispatch_ctrl_key_to_target(
+    app: &NSApplication,
+    target_window: &NSWindow,
+    rune_view: &RuneView,
+    ev_ptr: *mut NSEvent,
+    check_main_menu: bool,
+) {
+    // SAFETY: `target_window` and `ev_ptr` are live AppKit objects on the main thread;
+    // `-performKeyEquivalent:` returns `BOOL`.
+    let handled_by_window: BOOL =
+        unsafe { msg_send![target_window.as_objc_ptr(), performKeyEquivalent: ev_ptr] };
+    if from_objc_bool(handled_by_window) {
+        return;
+    }
+    if check_main_menu && let Some(menu) = app.main_menu() {
+        // SAFETY: `menu` and `ev_ptr` are live AppKit objects on the main thread;
+        // `-performKeyEquivalent:` returns `BOOL`.
+        let handled_by_menu: BOOL =
+            unsafe { msg_send![menu.as_objc_ptr(), performKeyEquivalent: ev_ptr] };
+        if from_objc_bool(handled_by_menu) {
+            return;
+        }
+    }
+    // SAFETY: `rune_view` is a live `RuneView` retained by the caller and `ev_ptr` is a live
+    // `NSEvent` on the main thread.
+    unsafe {
+        let (): () = msg_send![rune_view.as_objc_ptr(), keyDown: ev_ptr];
+    }
 }
 
 fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEvent) {
