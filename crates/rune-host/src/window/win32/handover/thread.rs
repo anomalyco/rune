@@ -277,8 +277,11 @@ fn prepare_warp_hwnd(
     let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, None, FRAME_LATENCY, rune_gpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => {
-            prepared.renderer.core.start_pinned(&prepared.gpu.device);
-            prepared.renderer.wait_pinned();
+            crate::render::warmup::warm_and_flush_pipelines(
+                &prepared.gpu,
+                &mut prepared.renderer,
+                std::time::Duration::from_secs(2),
+            );
             Ok(())
         }
         PrepareOutcome::SoftwareDeferred => Ok(()),
