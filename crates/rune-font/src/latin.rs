@@ -80,6 +80,7 @@ impl AsciiCache {
             let first_occ: [u8; ASCII_LEN] = core::array::from_fn(|i| {
                 gid[..i].iter().position(|&g| g == gid[i]).unwrap_or(i) as u8
             });
+            let mut row_vals = [0i16; ASCII_LEN];
             for l in 0..ASCII_LEN {
                 let lg = GlyphId(gid[l]);
                 if lg.0 == 0 {
@@ -94,28 +95,14 @@ impl AsciiCache {
                     }
                     continue;
                 }
-                if !source.may_have_left(lg) {
+                if !source.fill_row(lg, &gid, &first_occ, &mut row_vals) {
                     continue;
                 }
-                for r in 0..ASCII_LEN {
-                    let rg = GlyphId(gid[r]);
-                    if rg.0 == 0 {
-                        continue;
-                    }
-                    let prev_r = first_occ[r] as usize;
-                    let val = if prev_r != r {
-                        kern.as_deref().map_or(0, |t| t[row | prev_r])
-                    } else {
-                        source.pair_value(lg, rg)
-                    };
-                    if val != 0 {
-                        let table = match kern {
-                            Some(ref mut t) => t,
-                            None => kern.insert(alloc_zeroed_kern()?),
-                        };
-                        table[row | r] = val;
-                    }
-                }
+                let table = match kern {
+                    Some(ref mut t) => t,
+                    None => kern.insert(alloc_zeroed_kern()?),
+                };
+                table[row..row + ASCII_LEN].copy_from_slice(&row_vals);
             }
         }
 
@@ -338,22 +325,11 @@ impl LatinKern {
                 }
                 continue;
             }
-            if !source.may_have_left(lg) {
+            if !source.fill_row(lg, &gids, &first_occ, &mut row_vals) {
                 continue;
             }
             let row_start = pairs.len();
-            for r in 0..LATIN_LEN {
-                let rg = GlyphId(gids[r]);
-                if rg.0 == 0 {
-                    continue;
-                }
-                let prev_r = first_occ[r] as usize;
-                let val = if prev_r != r {
-                    row_vals[prev_r]
-                } else {
-                    source.pair_value(lg, rg)
-                };
-                row_vals[r] = val;
+            for (r, &val) in row_vals.iter().enumerate() {
                 if val != 0 {
                     try_reserve(&mut pairs, 1)?;
                     pairs.push((hi | r as u16, val));

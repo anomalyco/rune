@@ -54,6 +54,48 @@ impl<'a> Kern<'a> {
     pub fn pair_value(&self, left: GlyphId, right: GlyphId) -> i16 {
         let needle = ((left.0 as u32) << 16) | right.0 as u32;
         let mut total = 0i16;
+        self.for_each_format_0(|pairs, is_override| {
+            if let Some(val) = search_kern_pairs(pairs, pairs.len() / 6, needle) {
+                total = if is_override { val } else { total.saturating_add(val) };
+            }
+        });
+        total
+    }
+
+    fn fill_row(&self, left: GlyphId, rights: &[u16], unique: [u64; 4], out: &mut [i16]) -> bool {
+        let mut touched = false;
+        let left_hi = (left.0 as u32) << 16;
+        self.for_each_format_0(|pairs, is_override| {
+            // Advance the shared binary-search prefix while `mid_left != left.0` so unsorted and
+            // duplicate-key tables stay bit-identical to `search_kern_pairs`.
+            let (mut lo, mut hi) = (0usize, pairs.len() / 6);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(mid_left) = u16_at(pairs, mid * 6) else { return; };
+                match mid_left.cmp(&left.0) {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Equal => break,
+                }
+            }
+            if lo == hi {
+                return;
+            }
+            let mut mask = unique;
+            for_each_set_bit(&mut mask, |r| {
+                if let Some(val) =
+                    search_kern_pairs_range(pairs, lo, hi, left_hi | rights[r] as u32)
+                {
+                    out[r] = if is_override { val } else { out[r].saturating_add(val) };
+                    touched |= out[r] != 0;
+                }
+                false
+            });
+        });
+        touched
+    }
+
+    fn for_each_format_0(&self, mut f: impl FnMut(&'a [u8], bool)) {
         let mut off = if self.is_aat { 8usize } else { 4 };
         for _ in 0..self.n_tables.min(MAX_LEGACY_KERN_SUBTABLES) {
             if off >= self.data.len() {
@@ -61,30 +103,24 @@ impl<'a> Kern<'a> {
             }
             let (sub_len, header_len, is_horiz, is_cross, is_min, is_override, format) =
                 if self.is_aat {
-                    let (Some(len), Some(cov)) = (u32_at(self.data, off), u16_at(self.data, off + 4)) else {
+                    let (Some(len), Some(cov)) =
+                        (u32_at(self.data, off), u16_at(self.data, off + 4))
+                    else {
                         break;
                     };
                     (
-                        len as usize,
-                        8usize,
-                        (cov & 0x8000) == 0,
-                        (cov & 0x4000) != 0,
-                        false,
-                        false,
-                        cov & 0x00FF,
+                        len as usize, 8usize, (cov & 0x8000) == 0, (cov & 0x4000) != 0,
+                        false, false, cov & 0x00FF,
                     )
                 } else {
-                    let (Some(len), Some(cov)) = (u16_at(self.data, off + 2), u16_at(self.data, off + 4)) else {
+                    let (Some(len), Some(cov)) =
+                        (u16_at(self.data, off + 2), u16_at(self.data, off + 4))
+                    else {
                         break;
                     };
                     (
-                        len as usize,
-                        6usize,
-                        (cov & 0x0001) != 0,
-                        (cov & 0x0004) != 0,
-                        (cov & 0x0002) != 0,
-                        (cov & 0x0008) != 0,
-                        cov >> 8,
+                        len as usize, 6usize, (cov & 0x0001) != 0, (cov & 0x0004) != 0,
+                        (cov & 0x0002) != 0, (cov & 0x0008) != 0, cov >> 8,
                     )
                 };
             if sub_len < header_len {
@@ -100,15 +136,15 @@ impl<'a> Kern<'a> {
             if format != 0 || !is_horiz || is_cross || is_min {
                 continue;
             }
-            if let Some(val) = search_kern_format_0(&sub[header_len..], needle) {
-                if is_override {
-                    total = val;
-                } else {
-                    total = total.saturating_add(val);
-                }
-            }
+            let body = &sub[header_len..];
+            let Some(pairs) = u16_at(body, 0)
+                .and_then(|n| (n as usize).checked_mul(6))
+                .and_then(|len| slice_at(body, 8, len))
+            else {
+                continue;
+            };
+            f(pairs, is_override);
         }
-        total
     }
 
     /// Returns `true` when this `kern` table uses Apple AAT version 1.0 framing.
@@ -134,11 +170,16 @@ impl<'a> Kern<'a> {
 }
 
 pub(crate) fn search_kern_pairs(pairs: &[u8], n_pairs: usize, needle: u32) -> Option<i16> {
-    if n_pairs == 0 {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = n_pairs;
+    search_kern_pairs_range(pairs, 0, n_pairs, needle)
+}
+
+#[inline]
+fn search_kern_pairs_range(
+    pairs: &[u8],
+    mut lo: usize,
+    mut hi: usize,
+    needle: u32,
+) -> Option<i16> {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let key = u32_at(pairs, mid * 6)?;
@@ -149,12 +190,6 @@ pub(crate) fn search_kern_pairs(pairs: &[u8], n_pairs: usize, needle: u32) -> Op
         }
     }
     None
-}
-
-fn search_kern_format_0(body: &[u8], needle: u32) -> Option<i16> {
-    let n_pairs = u16_at(body, 0)? as usize;
-    let pairs = slice_at(body, 8, n_pairs.checked_mul(6)?)?;
-    search_kern_pairs(pairs, n_pairs, needle)
 }
 
 /// Zero-copy `GPOS` `kern` feature reader supporting `PairPos` Format 1 & 2 and `ExtensionPos`.
@@ -300,15 +335,30 @@ impl<'a> GposKern<'a> {
         total
     }
 
-    /// Returns `true` if any resolved `PairPos` subtable covers `left`.
-    #[inline]
-    pub(crate) fn may_have_left(&self, left: GlyphId) -> bool {
-        self.subtables.iter().any(|&sub| {
-            u16_at(sub, 2)
-                .and_then(|off| tail_at(sub, off as usize))
-                .and_then(|cov| coverage_index(cov, left))
-                .is_some()
-        })
+    fn fill_row(&self, left: GlyphId, rights: &[u16], unique: [u64; 4], out: &mut [i16]) -> bool {
+        let mut touched = false;
+        for &(start, end) in &self.lookup_ranges {
+            let mut remaining = unique;
+            for &sub in &self.subtables[start as usize..end as usize] {
+                if remaining == [0; 4] { break; }
+                let Some(prepared) = prepare_pair_pos(sub, left) else { continue; };
+                match prepared {
+                    PairPosRow::Format1 { records, count, rec_size, vf1 } => {
+                        apply_pair_matches(&mut remaining, out, &mut touched, |r| {
+                            search_pair_set(records, count, rec_size, vf1, rights[r])
+                        });
+                    }
+                    PairPosRow::Format2 { cd2, row, valid_c2, cell_size, vf1 } => {
+                        apply_pair_matches(&mut remaining, out, &mut touched, |r| {
+                            let c2 = class_def(cd2, GlyphId(rights[r])) as usize;
+                            if c2 >= valid_c2 { return None; }
+                            Some(value_x_advance(row, c2 * cell_size, vf1))
+                        });
+                    }
+                }
+            }
+        }
+        touched
     }
 }
 
@@ -427,7 +477,12 @@ fn collect_feature_if_kern(
     Ok(())
 }
 
-fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
+enum PairPosRow<'a> {
+    Format1 { records: &'a [u8], count: usize, rec_size: usize, vf1: u16 },
+    Format2 { cd2: &'a [u8], row: &'a [u8], valid_c2: usize, cell_size: usize, vf1: u16 },
+}
+
+fn prepare_pair_pos(sub: &[u8], left: GlyphId) -> Option<PairPosRow<'_>> {
     let format = u16_at(sub, 0)?;
     let cov_off = u16_at(sub, 2)? as usize;
     let vf1 = u16_at(sub, 4)?;
@@ -438,28 +493,13 @@ fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
 
     match format {
         1 => {
-            let pair_set_count = u16_at(sub, 8)? as usize;
-            if cov_idx >= pair_set_count {
-                return None;
-            }
-            let ps_off = u16_at(sub, 10 + cov_idx * 2)? as usize;
-            let ps = tail_at(sub, ps_off)?;
+            if cov_idx >= u16_at(sub, 8)? as usize { return None; }
+            let ps = tail_at(sub, u16_at(sub, 10 + cov_idx * 2)? as usize)?;
             let count = u16_at(ps, 0)? as usize;
+            if count == 0 { return None; }
             let rec_size = 2usize.checked_add(sz1)?.checked_add(sz2)?;
             let records = slice_at(ps, 2, count.checked_mul(rec_size)?)?;
-            let mut lo = 0usize;
-            let mut hi = count;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let base = mid * rec_size;
-                let second = u16_at(records, base)?;
-                match second.cmp(&right.0) {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Equal => return Some(value_x_advance(records, base + 2, vf1)),
-                }
-            }
-            None
+            Some(PairPosRow::Format1 { records, count, rec_size, vf1 })
         }
         2 => {
             let cd1_off = u16_at(sub, 8)? as usize;
@@ -467,19 +507,81 @@ fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
             let c1_count = u16_at(sub, 12)? as usize;
             let c2_count = u16_at(sub, 14)? as usize;
             let c1 = class_def(tail_at(sub, cd1_off)?, left) as usize;
-            let c2 = class_def(tail_at(sub, cd2_off)?, right) as usize;
-            if c1 >= c1_count || c2 >= c2_count {
-                return None;
-            }
+            if c1 >= c1_count { return None; }
+            let cd2 = tail_at(sub, cd2_off)?;
             let cell_size = sz1.checked_add(sz2)?;
-            let cell_idx = c1.checked_mul(c2_count)?.checked_add(c2)?;
-            let off = 16usize.checked_add(cell_idx.checked_mul(cell_size)?)?;
-            if off.checked_add(cell_size)? > sub.len() {
-                return None;
-            }
-            Some(value_x_advance(sub, off, vf1))
+            let row_base = c1.checked_mul(c2_count)?.checked_mul(cell_size)?;
+            let row_tail = tail_at(sub, 16usize.checked_add(row_base)?)?;
+            // Preserve per-cell truncation parity: `c2 < valid_c2` matches, larger `c2` misses.
+            let valid_c2 = if cell_size > 0 {
+                c2_count.min(row_tail.len() / cell_size)
+            } else {
+                c2_count
+            };
+            if valid_c2 == 0 { return None; }
+            let row = &row_tail[..valid_c2 * cell_size];
+            Some(PairPosRow::Format2 { cd2, row, valid_c2, cell_size, vf1 })
         }
         _ => None,
+    }
+}
+
+fn search_pair_set(recs: &[u8], count: usize, stride: usize, vf1: u16, right: u16) -> Option<i16> {
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let base = mid * stride;
+        match u16_at(recs, base)?.cmp(&right) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Some(value_x_advance(recs, base + 2, vf1)),
+        }
+    }
+    None
+}
+
+fn eval_pair_pos(sub: &[u8], left: GlyphId, right: GlyphId) -> Option<i16> {
+    match prepare_pair_pos(sub, left)? {
+        PairPosRow::Format1 { records, count, rec_size, vf1 } => {
+            search_pair_set(records, count, rec_size, vf1, right.0)
+        }
+        PairPosRow::Format2 { cd2, row, valid_c2, cell_size, vf1 } => {
+            let c2 = class_def(cd2, right) as usize;
+            if c2 >= valid_c2 { return None; }
+            Some(value_x_advance(row, c2 * cell_size, vf1))
+        }
+    }
+}
+
+#[inline]
+fn apply_pair_matches(
+    remaining: &mut [u64; 4],
+    out: &mut [i16],
+    touched: &mut bool,
+    mut eval: impl FnMut(usize) -> Option<i16>,
+) {
+    for_each_set_bit(remaining, |r| {
+        let Some(delta) = eval(r) else { return false; };
+        if delta != 0 {
+            out[r] = out[r].saturating_add(delta);
+            *touched = true;
+        }
+        true
+    });
+}
+
+#[inline]
+fn for_each_set_bit(mask: &mut [u64; 4], mut f: impl FnMut(usize) -> bool) {
+    for (word_idx, slot) in mask.iter_mut().enumerate() {
+        let mut pending = *slot;
+        while pending != 0 {
+            let bit = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if f((word_idx << 6) | bit) {
+                *slot &= !(1u64 << bit);
+            }
+        }
     }
 }
 
@@ -501,22 +603,49 @@ impl<'a> KernSource<'a> {
         Self::None
     }
 
-    #[inline]
-    pub fn pair_value(&self, left: GlyphId, right: GlyphId) -> i16 {
-        match self {
-            Self::None => 0,
-            Self::Legacy(k) => k.pair_value(left, right),
-            Self::Gpos(g) => g.pair_value(left, right),
+    /// Fills `out` (up to 256 entries) with horizontal kerning for `(left, rights[r])`.
+    ///
+    /// Zero glyph IDs stay `0`; `first_occ[r]` must name the smallest index `<= r` sharing
+    /// `rights[r]`. Returns `true` iff at least one entry in `out` is non-zero.
+    pub(crate) fn fill_row(
+        &self,
+        left: GlyphId,
+        rights: &[u16],
+        first_occ: &[u8],
+        out: &mut [i16],
+    ) -> bool {
+        let n = rights.len().min(first_occ.len()).min(out.len()).min(256);
+        let out = &mut out[..n];
+        out.fill(0);
+        if n == 0 || self.is_none() {
+            return false;
         }
-    }
-
-    #[inline]
-    pub fn may_have_left(&self, left: GlyphId) -> bool {
-        match self {
+        let rights = &rights[..n];
+        let first_occ = &first_occ[..n];
+        let mut unique = [0u64; 4];
+        for r in 0..n {
+            if rights[r] != 0 && first_occ[r] as usize == r {
+                unique[r >> 6] |= 1u64 << (r & 63);
+            }
+        }
+        if unique == [0; 4] {
+            return false;
+        }
+        let touched = match self {
             Self::None => false,
-            Self::Legacy(_) => true,
-            Self::Gpos(g) => g.may_have_left(left),
+            Self::Legacy(k) => k.fill_row(left, rights, unique, out),
+            Self::Gpos(g) => g.fill_row(left, rights, unique, out),
+        };
+        if !touched || !out.iter().any(|&v| v != 0) {
+            return false;
         }
+        for r in 0..n {
+            let prev_r = first_occ[r] as usize;
+            if prev_r < r {
+                out[r] = out[prev_r];
+            }
+        }
+        true
     }
 
     #[inline]

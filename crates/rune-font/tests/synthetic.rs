@@ -775,3 +775,87 @@ fn adversarial_cyclic_and_diamond_composites_and_corruption() {
     }
     assert!(ok_calls > 0);
 }
+
+#[test]
+fn legacy_kern_format_0_cache_matches_pair_value_on_unsorted_and_duplicate_keys() {
+    let mut sub = Vec::new();
+    for v in [4u16, 32, 0, 4, 2, 0, 2, b'D' as u16, 0xFFFF, 0, b'A' as u16, 0xFFFF] {
+        push_u16(&mut sub, v);
+    }
+    push_i16(&mut sub, 1u16.wrapping_sub(b'A' as u16) as i16);
+    push_i16(&mut sub, 1);
+    push_u16(&mut sub, 0);
+    push_u16(&mut sub, 0);
+    let mut cmap = Vec::new();
+    for v in [0u16, 1, 3, 1] {
+        push_u16(&mut cmap, v);
+    }
+    push_u32(&mut cmap, 12);
+    cmap.extend_from_slice(&sub);
+
+    let make_kern = |pairs: &[(u16, u16, i16)], is_aat: bool| {
+        let mut k = Vec::new();
+        let body_len = 8 + pairs.len() * 6;
+        if is_aat {
+            push_u32(&mut k, 0x0001_0000);
+            push_u32(&mut k, 1);
+            push_u32(&mut k, (8 + body_len) as u32);
+            push_u16(&mut k, 0x0000);
+            push_u16(&mut k, 0);
+        } else {
+            push_u16(&mut k, 0);
+            push_u16(&mut k, 1);
+            push_u16(&mut k, 0);
+            push_u16(&mut k, (6 + body_len) as u16);
+            push_u16(&mut k, 0x0001);
+        }
+        push_u16(&mut k, pairs.len() as u16);
+        for _ in 0..3 {
+            push_u16(&mut k, 0);
+        }
+        for &(l, r, v) in pairs {
+            push_u16(&mut k, l);
+            push_u16(&mut k, r);
+            push_i16(&mut k, v);
+        }
+        k
+    };
+
+    let cases: &[&[(u16, u16, i16)]] = &[
+        &[(2, 1, 0), (1, 2, -40)],
+        &[(1, 2, -10), (1, 2, -25), (1, 2, -70), (2, 3, -5)],
+        &[(1, 2, -10), (1, 2, -50)],
+        &[(3, 1, 12), (1, 3, -9), (2, 2, 7), (1, 2, -33), (2, 1, 4)],
+    ];
+    for &pairs in cases {
+        for is_aat in [false, true] {
+            let kern_bytes = make_kern(pairs, is_aat);
+            let parsed = Kern::parse(&kern_bytes).unwrap();
+            let sfnt = build_sfnt(
+                SFNT_TRUETYPE,
+                vec![
+                    (tags::HEAD, build_head(1000, true)),
+                    (tags::HHEA, build_hhea(5)),
+                    (tags::MAXP, build_maxp(5)),
+                    (tags::HMTX, build_hmtx(&[(500, 0); 5])),
+                    (tags::CMAP, cmap.clone()),
+                    (tags::KERN, kern_bytes.clone()),
+                ],
+            );
+            let font = FontRef::from_data(&sfnt).unwrap();
+            let ascii = AsciiCache::from_font(&font).unwrap();
+            let latin = LatinKern::from_font(&font).unwrap();
+            for l in 0..4u8 {
+                for r in 0..4u8 {
+                    let want = parsed.pair_value(GlyphId(l as u16 + 1), GlyphId(r as u16 + 1));
+                    assert_eq!(ascii.kern(b'A' + l, b'A' + r), want);
+                    assert_eq!(latin.kern(b'A' + l, b'A' + r), want);
+                }
+            }
+        }
+    }
+    let counter = make_kern(cases[0], false);
+    assert_eq!(Kern::parse(&counter).unwrap().pair_value(GlyphId(1), GlyphId(2)), -40);
+    let dup = make_kern(cases[1], false);
+    assert_eq!(Kern::parse(&dup).unwrap().pair_value(GlyphId(1), GlyphId(2)), -70);
+}
