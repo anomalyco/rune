@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Direction, Drag, El, Icon, Key, KeyEvent, Phase, Spring, Tx};
+use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, Spring, Tx, TxHandler};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
@@ -188,6 +188,12 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// or pinned tab out of drop-onto targeting, or `true` to opt a single tab in when strip-level
         /// drop-onto is disabled.
         [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
+        /// Sets ARIA `aria-controls` ([`El::controls`]) on the tab element (`pill`), safe inside `rune::memo`.
+        [some_into] controls(id: impl Into<String>) => core.controls;
+        /// Overrides the tab element's accessible description ([`El::description`], replacing status words), safe inside `rune::memo`.
+        [some_into] description(text: impl Into<String>) => core.description;
+        /// Runs the tab's press handler on primary mouse-down ([`El::press_on_down`]), safe inside `rune::memo`.
+        [set] press_on_down(on: bool) => core.press_on_down;
     }
     /// Accessible label for this tab's close button, overriding [`TabWords::close`] (and the
     /// localized [`rune::Label::CloseTab`] fallback). Blank values restore the default fallback so
@@ -318,21 +324,19 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock, ratio_lock))
     }
 
-    fn bind_tab(&self, mut slot: El, ctx: TabBindCtx<'_>) -> El {
+    fn bind_tab(&self, mut pill: El, mut slot: El, ctx: TabBindCtx<'_>) -> (El, El) {
         let (access, lane, vertical, lock) = (self.access.clone(), ctx.lane, ctx.vertical, ctx.lock);
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
         if let Some(close) = self.close.clone().filter(|_| ctx.closable) {
-            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
+            let middle = TxHandler::new(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
+            if ctx.window_drag { pill = pill.on_middle_press(middle.clone()); }
+            slot = slot.on_middle_press(middle);
         }
         if access.is_some() || self.hover.is_some() {
             let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
             slot = slot.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                if let Some(a) = &access {
-                    a(s).set_hovered(&id, inside);
-                }
-                // The strip draws nothing from it (its hover groups do): only the app's handler can
-                // change what the view draws, and it says so.
+                if let Some(a) = &access { a(s).set_hovered(&id, inside); }
                 match &hover {
                     Some(f) => f(s, &id, inside, tx),
                     None => tx.live_only(),
@@ -340,42 +344,38 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             });
         }
         if ctx.window_drag {
-            return slot.window_drag();
+            return (pill.window_drag(), slot.window_drag());
         }
-        if let Some(slop) = ctx.click_slop { slot = slot.click_slop(slop); }
+        if let Some(slop) = ctx.click_slop { (pill, slot) = (pill.click_slop(slop), slot.click_slop(slop)); }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
-            slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
-                if let Some(a) = &access && a(s).take_swallowed_click() {
-                    tx.live_only();
-                    return;
-                }
+            let press = TxHandler::new(move |s: &mut S, tx: &mut Tx| {
+                if let Some(a) = &access && a(s).take_swallowed_click() { tx.live_only(); return; }
                 if let Some(f) = &select {
                     f(s, &id, tx);
                     tx.scroll_into_view_in(reveal.0.clone(), reveal.1.clone());
                 }
             });
+            (pill, slot) = (pill.on_press(press.clone()), slot.on_press(press));
         }
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
-            slot = slot.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            let dbl = TxHandler::new(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            (pill, slot) = (pill.on_double_press(dbl.clone()), slot.on_double_press(dbl));
         }
-        if ctx.drag_out {
-            return if select_early && self.select.is_some() { slot.press_on_down() } else { slot };
+        if ctx.press_on_down || (ctx.drag_out && select_early && self.select.is_some()) {
+            (pill, slot) = (pill.press_on_down(), slot.press_on_down());
         }
-        let Some(access) = access else { return slot };
+        if ctx.drag_out { return (pill, slot); }
+        let Some(access) = access else { return (pill, slot) };
 
         let claim_threshold = lane.slop;
         let (id, select, reorder, drop_onto, tear, tear_move) = (
-            ctx.id.to_owned(),
-            self.select.clone(),
-            self.reorder.clone(),
-            self.drop_onto.clone(),
-            self.tear_out.clone(),
-            self.tear_move.clone(),
+            ctx.id.to_owned(), self.select.clone(), self.reorder.clone(),
+            self.drop_onto.clone(), self.tear_out.clone(), self.tear_move.clone(),
         );
-        let target = tab::DragTarget { lane, vertical, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
-        slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+        let target = tab::DragTarget { lane, vertical, row_h: ctx.row_h, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
+        let drag = DragHandler::new(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
                 if tab::drag_down(access(s), &target, d, &id, select.is_some(), tx)
                     && let Some(f) = &select
@@ -422,7 +422,11 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 }
                 Release::GroupReorder(_) | Release::GroupTearOut(_) => {}
             },
-        })
+        });
+        (
+            pill.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag_handler(drag.clone()),
+            slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag_handler(drag),
+        )
     }
 
     fn bind_group_header(&self, mut header: El, ctx: GroupBindCtx<'_>) -> El {
@@ -486,10 +490,8 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 (false, Key::Right) => if tx.key_direction() == Direction::Rtl { -1 } else { 1 },
                 _ => return false,
             };
-            let Some(focused) = tx.focused().and_then(|k| k.strip_prefix("t-")) else {
-                return false;
-            };
-            let Some(idx) = ctx.ids.iter().position(|id| id == focused) else {
+            if tx.focused() != Some("pill") { return false; }
+            let Some(idx) = ctx.ids.iter().position(|id| tx.focus_within(&["t-", id.as_str()].concat())) else {
                 return false;
             };
             let (lo, hi) = ctx.partitions[idx];

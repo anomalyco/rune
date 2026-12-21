@@ -443,7 +443,7 @@ fn select_containers_and_shell_read_kit_focus_ring_metrics() {
         ("WheelPickerForced", ContainerKind::WheelPickerForced, "/wp", (2.0, 2.0), (1.5, 2.0)),
         ("SplitView", ContainerKind::SplitView, "/sidebar-grip", (2.0, -2.0), (1.5, 2.0)),
         ("SplitPane", ContainerKind::SplitPane, "/sp-handle", (2.0, -2.0), (1.5, 2.0)),
-        ("TabStrip", ContainerKind::TabStrip, "/t-t0", (2.0, -2.0), (1.5, 2.0)),
+        ("TabStrip", ContainerKind::TabStrip, "/t-t0/pill", (2.0, -2.0), (1.5, 2.0)),
         ("DiffView", ContainerKind::DiffView, "/dv", (2.0, -2.0), (1.5, 2.0)),
     ];
     for (name, kind, suffix, expected_default, expected_custom) in suffix_cases {

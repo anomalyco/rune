@@ -1,16 +1,16 @@
 //! A tab's status mark and close button, which share one slot.
 
-use rune::{Color, El, el, icon, row};
+use rune::{Anim, Color, El, el, icon, row};
 
 use super::{DOT, SLOT_END, SlotLook, grounded, hidden, slot_side};
 use super::super::layout::{Strip, TabBind};
 use super::super::TabItemStatus;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
-/// The status mark and close button, which share one slot: the close button shows in the
-/// mark's place while the pointer is on the tab, at once.
-pub(super) fn status_slot(look: SlotLook, close_label: Option<String>, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
-    let SlotLook { status, active, icon_only, hover_overlay, closable, composite, h, width, touch } = look;
+/// The visual status slot inside `pill`: opaque ground (so the title never shows through behind
+/// the sibling close button) plus the `a11y_hidden` status mark.
+pub(super) fn status_slot(look: &SlotLook, st: &Strip, id: &str, k: &Kit) -> Option<El> {
+    let SlotLook { status, active, icon_only, hover_overlay, closable, composite, h, width, touch } = *look;
     let busy = status == Some(TabItemStatus::Busy);
     let saved = status == Some(TabItemStatus::Saved);
     let in_slot_icon_only = busy || saved;
@@ -24,11 +24,10 @@ pub(super) fn status_slot(look: SlotLook, close_label: Option<String>, st: &Stri
         }
         _ => None,
     };
-    // An icon-only tab that isn't active has no close button, even under the pointer: a press
-    // on it selects it (`tab-nav.css`'s `@container (max-width: 44px)`); a busy one keeps
-    // spinning over its avatar. A middle click still closes it.
-    let close = closable && !(icon_only && !active);
-    if mark.is_none() && !close {
+    // An inactive icon-only tab shows no close button under the pointer: a press selects it
+    // (`tab-nav.css`'s `@container (max-width: 44px)`); a busy one keeps spinning over its avatar.
+    let pointer_close = closable && !(icon_only && !active);
+    if mark.is_none() && !pointer_close {
         return None;
     }
     // The slot paints the tab under it so a long title never shows through.
@@ -38,7 +37,7 @@ pub(super) fn status_slot(look: SlotLook, close_label: Option<String>, st: &Stri
     let painted = touch || (status.is_some() && !(icon_only && !in_slot_icon_only));
     let side = slot_side(k);
     let top = (h - side) / 2.0;
-    let mut slot = row().key("status").size(side, side).center();
+    let mut slot = row().key("status").size(side, side).center().a11y_hidden();
     let ground = |key: &'static str, fill: Color| hidden(el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(fill).group_opacity(0.0, 1.0));
     if painted {
         slot = grounded(slot, composite, 0.0);
@@ -63,30 +62,66 @@ pub(super) fn status_slot(look: SlotLook, close_label: Option<String>, st: &Stri
         let keep = icon_only && in_slot_icon_only && !active;
         let m = row().key("status-mark").size(side, side).absolute(0.0, 0.0).center().child(m).a11y_hidden();
         // Without hover the mark stays, beside the close button (`tab-status`'s `inset-inline-end: 20px`).
-        slot = slot.child(if touch { m.absolute(4.0 - side, 0.0) } else if close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
-    }
-    if close {
-        let lock = width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
-        let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
-        let button = bind
-            .bind_close_button(
-                IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
-                    .control_size(ControlSize::Small)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .label(close_label.unwrap_or_else(|| tab_word(st.words.close, super::super::TabWords::default().close, rune::Label::CloseTab))),
-                id.to_owned(),
-                lock,
-                ratio_lock,
-            )
-            .build(k);
-        // Pointer only unless the strip makes it a Tab stop: the strip's arrows move between tabs,
-        // and keyboard focus on the tab shows it without a ring of its own.
-        let button = if st.close_tab_stop { button } else { button.focusable(false).no_focus_ring() };
-        // Its glyph enters with it, unseen until the pointer comes, so the wrapper lands it at once.
-        let close = row().key("close").absolute(0.0, 0.0).instant_changes().child(button);
-        slot = slot.child(if touch { close } else { hidden(close.group_opacity(0.0, 1.0)) });
+        slot = slot.child(if touch { m.absolute(4.0 - side, 0.0) } else if pointer_close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
     }
     Some(slot)
+}
+
+/// The tab's close button mounted as a sibling of `pill` on the outer `t-{id}` wrapper so
+/// `role="button"` is never nested inside `role="tab"`.
+pub(super) fn close_slot(look: &SlotLook, before: f32, close_label: Option<String>, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
+    if !look.closable {
+        return None;
+    }
+    let side = slot_side(k);
+    let top = before + (look.h - side) / 2.0;
+    let lock = look.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
+    let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
+    let button = bind
+        .bind_close_button(
+            IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::GhostMuted)
+                .label(close_label.unwrap_or_else(|| tab_word(st.words.close, super::super::TabWords::default().close, rune::Label::CloseTab))),
+            id.to_owned(),
+            lock,
+            ratio_lock,
+        )
+        .build(k);
+    // Pointer only unless the strip makes it a Tab stop; when it is a Tab stop, opt it out of
+    // `tablist`'s roving focus group so arrow keys stay on tabs.
+    let button = if st.close_tab_stop { button.focus_group_item(false) } else { button.focusable(false).no_focus_ring() };
+    // Inactive icon-only tabs stay pointer-select-only: a 0x0 `hover_group_pointer` host keeps
+    // `close` unlit and hit-empty at rest and under hover while exposing it to AT and showing it
+    // (with opaque ground and focus ring) when focused via Tab.
+    if look.icon_only && !look.active {
+        let x = look.width.map_or(0.0, |w| (w - side) / 2.0);
+        let close = grounded(
+            row().key("close").role("none").absolute(0.0, 0.0).size(side, side).center().instant_changes(),
+            look.composite,
+            0.0,
+        )
+        .child(button);
+        return Some(
+            el().key("close-host")
+                .role("none")
+                .absolute(x, top)
+                .size(0.0, 0.0)
+                .hover_group_pointer()
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .child(hidden(close.group_opacity(0.0, 1.0))),
+        );
+    }
+    // Its glyph enters with it, unseen until the pointer comes, so the wrapper lands it at once.
+    let close = match (look.icon_only, look.width) {
+        (true, Some(w)) => row().key("close").role("none").absolute((w - side) / 2.0, top),
+        _ => row().key("close").role("none").pin(None, Some(top), Some(SLOT_END), None),
+    }
+    .size(side, side)
+    .center()
+    .instant_changes()
+    .child(button);
+    Some(if look.touch { close } else { hidden(close.group_opacity(0.0, 1.0)) })
 }
 
 pub(super) fn dot_color(status: Option<TabItemStatus>, k: &Kit) -> Color {

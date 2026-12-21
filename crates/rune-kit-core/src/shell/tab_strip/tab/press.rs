@@ -11,6 +11,7 @@ use super::super::TabTearMove;
 pub(in super::super) struct DragTarget {
     pub lane: Lane,
     pub vertical: bool,
+    pub row_h: f32,
     pub select_early: bool,
     pub active: bool,
     pub scroll: String,
@@ -19,7 +20,8 @@ pub(in super::super) struct DragTarget {
 
 pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &Drag, id: &str, has_select: bool, tx: &mut Tx) -> bool {
     let rtl_x = !t.vertical && d.direction() == Direction::Rtl;
-    let grab_along = (if t.vertical { d.y } else if rtl_x { d.w - d.x } else { d.x }) - t.lane.lead_pad;
+    let pad = if t.vertical && d.h > t.row_h + 0.5 { t.lane.lead_pad } else { 0.0 };
+    let grab_along = (if t.vertical { d.y } else if rtl_x { d.w - d.x } else { d.x }) - pad;
     drag.press(id, &t.lane, [d.x, d.y], grab_along, auto_scroll::offset(&t.auto, t.vertical), rtl_x);
     // The button going down switches to the tab, in this frame (`tab-nav.tsx`'s
     // `onMouseDown`); a press on the selected tab changes nothing that shows.

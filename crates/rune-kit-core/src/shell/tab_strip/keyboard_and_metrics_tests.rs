@@ -230,3 +230,273 @@ fn tab_item_close_label_overrides_default_and_tab_words_and_ignores_blank() {
     assert_eq!(close_label_of(&rt, "t-b").as_deref(), Some("Dismiss tab"));
     assert_eq!(close_label_of(&rt, "t-c").as_deref(), Some("Dismiss tab"));
 }
+
+fn find_a11y_by_role<'a>(v: &'a rune::rune_json::Value, role: &str, name: Option<&str>) -> Option<&'a rune::rune_json::Value> {
+    if v["role"] == role && name.is_none_or(|n| v["name"] == n) {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y_by_role(c, role, name))
+}
+
+fn child_of<S: 'static>(rt: &Runtime<S>, parent: &str, key: &str) -> rune::ElementInfo {
+    let needle = format!("/{parent}/");
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && e.path.contains(&needle))
+        .unwrap_or_else(|| panic!("missing {key:?} under {parent:?}"))
+}
+
+#[test]
+fn close_button_is_sibling_of_tab_and_excluded_from_roving_arrows() {
+    struct App {
+        active: &'static str,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs([
+                TabItem::new("a", "Alpha").close_label("Close Alpha"),
+                TabItem::new("b", "Beta").close_label("Close Beta"),
+            ])
+            .active(Some(s.active))
+            .close_tab_stop(true)
+            .viewport_width(Some(480.0))
+            .on_select(|s: &mut App, id, _| s.active = if id == "a" { "a" } else { "b" })
+            .on_close(|_: &mut App, _, _| {})
+            .build(&k);
+        col().size(480.0, 60.0).child(strip)
+    }
+
+    let mut rt = Runtime::new(App { active: "a" }, view, (480.0, 60.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Wrapper `t-a` is presentational (`role="none"`) and omitted; close button is a sibling of
+    // `role="tab"` under `tablist`, never nested inside `role="tab"`.
+    let tree = rt.accessibility_json();
+    let tablist = find_a11y_by_role(&tree, "tab-list", None).expect("tab-list");
+    let children = tablist["children"].as_array().expect("tablist children");
+    let roles_names: Vec<(&str, &str)> = children
+        .iter()
+        .filter_map(|c| Some((c["role"].as_str()?, c["name"].as_str()?)))
+        .collect();
+    assert_eq!(roles_names, vec![("tab", "Alpha"), ("button", "Close Alpha"), ("tab", "Beta"), ("button", "Close Beta")]);
+    for c in children.iter().filter(|c| c["role"] == "tab") {
+        assert!(find_a11y_by_role(c, "button", None).is_none(), "close button must not nest inside tab: {c}");
+    }
+
+    // Tab enters Alpha; Right arrow skips Close Alpha and moves straight to Beta; Left returns to Alpha.
+    let mut t = 2.0 / 60.0;
+    let press = |rt: &mut Runtime<App>, t: &mut f64, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        *t += 1.0 / 60.0;
+        rt.frame(*t);
+    };
+    let focused_info = |rt: &Runtime<App>| -> (String, &'static str, Option<String>) {
+        let e = rt.elements().into_iter().find(|e| e.focused).expect("focused");
+        (e.path, e.role, e.label)
+    };
+    press(&mut rt, &mut t, Key::Tab);
+    assert!(focused_info(&rt).0.ends_with("/t-a/pill"));
+    press(&mut rt, &mut t, Key::Right);
+    assert!(focused_info(&rt).0.ends_with("/t-b/pill"));
+    press(&mut rt, &mut t, Key::Left);
+    assert!(focused_info(&rt).0.ends_with("/t-a/pill"));
+
+    // Tab advances off the roving tab onto Close Alpha, then Close Beta (independent Tab stops).
+    press(&mut rt, &mut t, Key::Tab);
+    let (_, r, l) = focused_info(&rt);
+    assert_eq!((r, l.as_deref()), ("button", Some("Close Alpha")));
+    press(&mut rt, &mut t, Key::Tab);
+    let (_, r, l) = focused_info(&rt);
+    assert_eq!((r, l.as_deref()), ("button", Some("Close Beta")));
+}
+
+#[test]
+fn inactive_icon_only_close_is_at_and_tab_accessible_without_stealing_pointer_clicks() {
+    struct App {
+        active: &'static str,
+        selected: Vec<String>,
+        closed: Vec<String>,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll { min_width: 44.0, max_width: 44.0, pinned_width: 36.0, fade_width: 0.0 })
+            .viewport_width(Some(200.0))
+            .active(Some(s.active))
+            .close_tab_stop(true)
+            .tabs([
+                TabItem::new("a", "Alpha").close_label("Close Alpha"),
+                TabItem::new("b", "Beta").close_label("Close Beta"),
+            ])
+            .on_select(|s: &mut App, id, _| s.selected.push(id.to_owned()))
+            .on_close(|s: &mut App, id, _| s.closed.push(id.to_owned()))
+            .build(&k);
+        col().size(200.0, 60.0).child(strip).child(rune::el().key("after").size(20.0, 20.0).focusable(true))
+    }
+
+    let mut rt = Runtime::new(App { active: "a", selected: vec![], closed: vec![] }, view, (200.0, 60.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let host = child_of(&rt, "t-b", "close-host");
+    assert_eq!(host.rect[2], 0.0);
+    assert_eq!(host.rect[3], 0.0);
+    assert!(child_of(&rt, "t-b", "close").opacity < 0.01, "hidden at rest");
+    let tree = rt.accessibility_json();
+    assert!(find_a11y_by_role(&tree, "button", Some("Close Beta")).is_some(), "exposed in a11y tree: {tree}");
+
+    // Hover and click exact center of inactive 44 pt tab: selects Beta, does NOT close it.
+    let rb = child_of(&rt, "t-b", "pill").rect;
+    let (bx, by) = (rb[0] + rb[2] / 2.0, rb[1] + rb[3] / 2.0);
+    let mut t = 2.0 / 60.0;
+    rt.pointer_move(bx, by);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(child_of(&rt, "t-b", "close").opacity < 0.01, "stays hidden under pointer hover");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(rt.state.selected, ["b"]);
+    assert!(rt.state.closed.is_empty(), "must not intercept pointer click: {:?}", rt.state.closed);
+
+    // Move pointer away and also click exact close-host origin (x, top).
+    rt.state.selected.clear();
+    rt.pointer_move(host.rect[0], host.rect[1]);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(child_of(&rt, "t-b", "close").opacity < 0.01);
+    rt.pointer_down(host.rect[0], host.rect[1]);
+    rt.pointer_up(host.rect[0], host.rect[1]);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(rt.state.selected, ["b"]);
+    assert!(rt.state.closed.is_empty());
+
+    // Tab onto Close Beta (keeping `a` active): close becomes visible, Space invokes on_close, Tab away hides it.
+    rt.pointer_move(195.0, 55.0);
+    rt.pointer_down(195.0, 55.0);
+    rt.pointer_up(195.0, 55.0);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    for _ in 0..3 {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
+    let focused = rt.elements().into_iter().find(|e| e.focused).expect("focused close");
+    assert_eq!((focused.role, focused.label.as_deref()), ("button", Some("Close Beta")));
+    assert!(child_of(&rt, "t-b", "close").opacity > 0.99, "visible when Tab-focused");
+    rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(rt.state.closed, ["b"]);
+
+    // Blur back onto `after`: close hides again.
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(child_of(&rt, "t-b", "close").opacity < 0.01, "vanishes on blur");
+
+    // Assistive Action::Click also invokes on_close while inactive and hidden.
+    rt.state.closed.clear();
+    assert!(rt.accessibility_action_by_role("button", "Close Beta", rune::a11y::Action::Click, None).unwrap());
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(rt.state.closed, ["b"]);
+}
+
+#[test]
+fn pointer_close_and_middle_click_fire_once_on_normal_and_active_icon_only_tabs() {
+    struct App {
+        max_w: f32,
+        closed: Vec<String>,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll { min_width: 44.0, max_width: s.max_w, pinned_width: 36.0, fade_width: 0.0 })
+            .viewport_width(Some(320.0))
+            .active(Some("a"))
+            .tabs([TabItem::new("a", "Alpha"), TabItem::new("b", "Beta")])
+            .on_close(|a: &mut App, id, _| a.closed.push(id.to_owned()))
+            .build(&k);
+        col().size(320.0, 60.0).child(strip)
+    }
+    fn run(max_w: f32) {
+        let mut rt = Runtime::new(App { max_w, closed: vec![] }, view, (320.0, 60.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let mut t = 2.0 / 60.0;
+        let cr = child_of(&rt, "t-a", "close").rect;
+        let (cx, cy) = (cr[0] + cr[2] / 2.0, cr[1] + cr[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        assert_eq!(rt.state.closed, ["a"], "max_w={max_w}: primary click on close");
+
+        rt.state.closed.clear();
+        rt.button_down(cx, cy, rune::PointerButton::Middle);
+        rt.button_up(cx, cy, rune::PointerButton::Middle);
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        assert_eq!(rt.state.closed, ["a"], "max_w={max_w}: middle click on close fires once");
+
+        rt.state.closed.clear();
+        let pr = child_of(&rt, "t-a", "pill").rect;
+        let (px, py) = (pr[0] + 6.0, pr[1] + pr[3] / 2.0);
+        rt.pointer_move(px, py);
+        rt.button_down(px, py, rune::PointerButton::Middle);
+        rt.button_up(px, py, rune::PointerButton::Middle);
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        assert_eq!(rt.state.closed, ["a"], "max_w={max_w}: middle click on pill fires once");
+    }
+    run(140.0);
+    run(44.0);
+}
+
+#[test]
+fn tab_item_controls_description_and_press_on_down_land_on_pill_inside_memo_decorate() {
+    #[derive(Default)]
+    struct App {
+        selected: Vec<String>,
+    }
+    fn view(_: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let item = TabItem::new("a", "Alpha")
+            .status(Some(TabItemStatus::Unread))
+            .controls("panel-a")
+            .description("Custom tab summary")
+            .press_on_down(true)
+            .decorate(|slot, _| rune::memo::cached((0x74474, 1), move || slot));
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs([item])
+            .select_on_drag_start(false)
+            .viewport_width(Some(300.0))
+            .on_select(|s: &mut App, id, _| s.selected.push(id.to_owned()))
+            .build(&k);
+        col().size(300.0, 80.0).child(strip).child(col().key("panel-a").role("tabpanel").size(100.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (300.0, 80.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let tab = find_a11y_by_role(&tree, "tab", Some("Alpha")).expect("tab Alpha");
+    assert_eq!(tab["controls"], rune::rune_json::json!(["panel-a"]));
+    assert_eq!(tab["description"], "Custom tab summary");
+
+    let pr = child_of(&rt, "t-a", "pill").rect;
+    let (px, py) = (pr[0] + pr[2] / 2.0, pr[1] + pr[3] / 2.0);
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.selected, ["a"], "press_on_down fires on mouse-down");
+    rt.pointer_up(px, py);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.selected, ["a"], "release does not duplicate on_select");
+}
