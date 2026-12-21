@@ -5,15 +5,15 @@
 use core::time::Duration;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use super::{
     CacheKey, CachedEntry, CachedMeta, HEADER_BYTES, MAX_META_STRINGS_BYTES, PersistentCacheConfig,
-    PersistentCacheError, PersistentCacheStats, decode_entry, decode_header, encode_entry,
-    key_to_hex, now_unix_secs,
+    PersistentCacheError, PersistentCacheStats, decode_header, encode_prefix, key_to_hex,
+    now_unix_secs, read_entry_from_file,
 };
 
 const MAX_SCAN_FILES: usize = 65_536;
@@ -124,7 +124,12 @@ fn unlink_file(path: &Path) -> bool {
     }
 }
 
-fn write_atomic_file(path: &Path, encoded: &[u8], sync: bool) -> Result<(), PersistentCacheError> {
+fn write_atomic_file(
+    path: &Path,
+    prefix: &[u8],
+    payload: &[u8],
+    sync: bool,
+) -> Result<(), PersistentCacheError> {
     if let Some(parent) = path.parent()
         && let Ok(meta) = fs::symlink_metadata(parent)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -138,12 +143,11 @@ fn write_atomic_file(path: &Path, encoded: &[u8], sync: bool) -> Result<(), Pers
     {
         fs::remove_file(path).ok();
     }
-    let res = if sync {
-        rune_core::fs::write_atomic(path, encoded)
-    } else {
-        rune_core::fs::write_atomic_nosync(path, encoded)
-    };
-    res.map_err(|e| PersistentCacheError::Io(e.to_string()))
+    rune_core::fs::write_atomic_with(path, sync, |file| {
+        file.write_all(prefix)?;
+        file.write_all(payload)
+    })
+    .map_err(|e| PersistentCacheError::Io(e.to_string()))
 }
 
 enum ReadOutcome {
@@ -167,7 +171,7 @@ fn read_verified(path: &Path, key: CacheKey, max_entry_bytes: u64) -> ReadOutcom
     if meta.len() < HEADER_BYTES as u64 || meta.len() > max_file {
         return ReadOutcome::Corrupt;
     }
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return ReadOutcome::Missing,
         Err(_) => return ReadOutcome::Corrupt,
@@ -175,18 +179,10 @@ fn read_verified(path: &Path, key: CacheKey, max_entry_bytes: u64) -> ReadOutcom
     let Ok(hmeta) = file.metadata() else {
         return ReadOutcome::Corrupt;
     };
-    if !hmeta.is_file() || hmeta.len() > max_file {
+    if !hmeta.is_file() || hmeta.len() < HEADER_BYTES as u64 || hmeta.len() > max_file {
         return ReadOutcome::Corrupt;
     }
-    let mut raw = Vec::with_capacity((hmeta.len() as usize).min(64 * 1024));
-    if file
-        .take(max_file.saturating_add(1))
-        .read_to_end(&mut raw)
-        .is_err()
-    {
-        return ReadOutcome::Corrupt;
-    }
-    match decode_entry(&raw, key, max_entry_bytes) {
+    match read_entry_from_file(&mut file, hmeta.len(), key, max_entry_bytes) {
         Some(entry) => ReadOutcome::Hit(entry),
         None => ReadOutcome::Corrupt,
     }
@@ -459,12 +455,12 @@ impl DiskStore {
         bytes: &[u8],
         meta: &CachedMeta,
     ) -> Result<bool, PersistentCacheError> {
-        let encoded = encode_entry(key, bytes, meta);
+        let prefix = encode_prefix(key, bytes, meta);
         let payload_bytes = bytes.len() as u64;
         let path = entry_path(&self.inner.dir, key);
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_scanned(&mut st);
-        write_atomic_file(&path, &encoded, self.inner.config.sync_writes)?;
+        write_atomic_file(&path, &prefix, bytes, self.inner.config.sync_writes)?;
         let now_secs = now_unix_secs().max(meta.last_accessed_secs);
         record_index_entry(&mut st, key, payload_bytes, now_secs);
         st.puts_since_scan = st.puts_since_scan.saturating_add(1);
@@ -521,8 +517,8 @@ impl DiskStore {
             st.stats.bytes = st.total_bytes;
             return Ok(false);
         }
-        let encoded = encode_entry(key, &entry.bytes, &entry.meta);
-        write_atomic_file(&path, &encoded, self.inner.config.sync_writes)?;
+        let prefix = encode_prefix(key, &entry.bytes, &entry.meta);
+        write_atomic_file(&path, &prefix, &entry.bytes, self.inner.config.sync_writes)?;
         record_index_entry(&mut st, key, entry.bytes.len() as u64, now_secs);
         Ok(true)
     }

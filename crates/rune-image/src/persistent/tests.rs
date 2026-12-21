@@ -1,11 +1,14 @@
 use core::time::Duration;
 use std::fs;
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    CacheControl, CachedMeta, HEADER_BYTES, PersistentCache, PersistentCacheConfig,
-    PersistentCacheError, cache_key, cache_key_scoped, key_to_hex, now_unix_secs,
+    CacheControl, CachedMeta, HEADER_BYTES, MAX_CONTENT_TYPE_BYTES, MAX_ETAG_BYTES,
+    MAX_LAST_MOD_BYTES, PersistentCache, PersistentCacheConfig, PersistentCacheError, cache_key,
+    cache_key_scoped, decode_entry, encode_entry, encode_prefix, key_to_hex, now_unix_secs,
+    read_entry_from_file,
 };
 
 struct TempDir(PathBuf);
@@ -542,4 +545,250 @@ fn stale_while_revalidate_drops_previous_decoded_slot_and_updates_frame_ends() {
         "original Decoded allocation must be dropped after replacement"
     );
     assert_eq!(img.to_rgba(), Some((2, 2, green2x2)));
+}
+
+struct ChunkedReader<'a> {
+    data: &'a [u8],
+    step: usize,
+    interrupt_on_empty: bool,
+}
+
+impl Read for ChunkedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.data.is_empty() && self.interrupt_on_empty {
+            self.interrupt_on_empty = false;
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let n = self.data.len().min(buf.len()).min(self.step);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+fn fixed_meta(etag: &str) -> CachedMeta {
+    CachedMeta {
+        etag: Some(etag.into()),
+        last_modified: Some("Wed, 01 Jan 2026 00:00:00 GMT".into()),
+        content_type: Some("image/webp".into()),
+        stored_at_secs: 1_700_000_000,
+        last_accessed_secs: 1_700_000_123,
+        expires_at_secs: Some(1_700_003_600),
+        must_revalidate: true,
+    }
+}
+
+#[test]
+fn direct_io_prefix_and_reader_match_slice_codec() {
+    let key = cache_key("https://example.com/direct-io.webp");
+    let big: Vec<u8> = (0..131_149_usize)
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let max_meta = CachedMeta {
+        etag: Some("e".repeat(MAX_ETAG_BYTES).into()),
+        last_modified: Some("m".repeat(MAX_LAST_MOD_BYTES).into()),
+        content_type: Some("c".repeat(MAX_CONTENT_TYPE_BYTES).into()),
+        stored_at_secs: 1_700_000_001,
+        last_accessed_secs: 1_700_000_002,
+        expires_at_secs: None,
+        must_revalidate: false,
+    };
+    let cases: [(&[u8], CachedMeta); 3] = [
+        (
+            b"",
+            CachedMeta {
+                stored_at_secs: 1_700_000_000,
+                last_accessed_secs: 1_700_000_000,
+                ..CachedMeta::default()
+            },
+        ),
+        (&big[..4_097], fixed_meta("\"v1\"")),
+        (&big, max_meta),
+    ];
+
+    let max_entry = (big.len() as u64) + 16;
+    for (payload, meta) in cases {
+        let full = encode_entry(key, payload, &meta);
+        let prefix = encode_prefix(key, payload, &meta);
+        let mut combined = prefix.clone();
+        combined.extend_from_slice(payload);
+        assert_eq!(combined, full);
+        assert_eq!(prefix.len() + payload.len(), full.len());
+
+        let Some(expected) = decode_entry(&full, key, max_entry) else {
+            panic!("decode_entry must accept valid encoded entry");
+        };
+        let mut cursor = Cursor::new(full.as_slice());
+        let streamed = read_entry_from_file(&mut cursor, full.len() as u64, key, max_entry);
+        assert_eq!(streamed.as_ref(), Some(&expected));
+
+        let mut chunked = ChunkedReader {
+            data: &full,
+            step: 97,
+            interrupt_on_empty: true,
+        };
+        let streamed_chunked =
+            read_entry_from_file(&mut chunked, full.len() as u64, key, max_entry);
+        assert_eq!(streamed_chunked.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
+fn direct_io_reader_rejects_truncation_growth_and_header_mismatch() {
+    let key = cache_key("https://example.com/reject.png");
+    let payload = b"direct-io-payload-0123456789";
+    let raw = encode_entry(key, payload, &fixed_meta("\"r1\""));
+    let len = raw.len() as u64;
+    let limit = 1_024_u64;
+
+    // Truncated stream with stale (original) file_len in header, meta, and payload.
+    for cut in [0, HEADER_BYTES - 1, HEADER_BYTES + 1, raw.len() - 1] {
+        let mut r = Cursor::new(&raw[..cut]);
+        assert!(read_entry_from_file(&mut r, len, key, limit).is_none());
+    }
+
+    // Trailing 1-byte growth after metadata length check.
+    let mut grown = raw.clone();
+    grown.push(0xAB);
+    let mut r_grown = Cursor::new(grown.as_slice());
+    assert!(read_entry_from_file(&mut r_grown, len, key, limit).is_none());
+
+    // Declared file_len shorter/longer than header + meta + payload.
+    let mut r_short_len = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_short_len, len - 1, key, limit).is_none());
+    let mut r_long_len = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_long_len, len + 1, key, limit).is_none());
+
+    // meta_len mismatch (both alone and paired with payload_len - 1 so file_len still matches).
+    let mut bad_meta = raw.clone();
+    let etag_len = u16::from_le_bytes([bad_meta[68], bad_meta[69]]) + 1;
+    bad_meta[68..70].copy_from_slice(&etag_len.to_le_bytes());
+    let mut r_meta = Cursor::new(bad_meta.as_slice());
+    assert!(read_entry_from_file(&mut r_meta, len, key, limit).is_none());
+
+    let mut bad_split = bad_meta;
+    bad_split[76..84].copy_from_slice(&((payload.len() as u64) - 1).to_le_bytes());
+    let mut r_split = Cursor::new(bad_split.as_slice());
+    assert!(read_entry_from_file(&mut r_split, len, key, limit).is_none());
+
+    // Oversized etag_len, bad magic/version/flags/reserved, wrong key, and header bounds.
+    let mut bad_etag_cap = raw.clone();
+    bad_etag_cap[68..70].copy_from_slice(&((MAX_ETAG_BYTES + 1) as u16).to_le_bytes());
+    let mut r_etag_cap = Cursor::new(bad_etag_cap.as_slice());
+    assert!(read_entry_from_file(&mut r_etag_cap, len, key, limit).is_none());
+
+    let mut bad_magic = raw.clone();
+    bad_magic[0] ^= b'X';
+    let mut r_magic = Cursor::new(bad_magic.as_slice());
+    assert!(read_entry_from_file(&mut r_magic, len, key, limit).is_none());
+
+    let mut bad_ver = raw.clone();
+    bad_ver[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    let mut r_ver = Cursor::new(bad_ver.as_slice());
+    assert!(read_entry_from_file(&mut r_ver, len, key, limit).is_none());
+
+    let mut bad_flags = raw.clone();
+    bad_flags[10..12].copy_from_slice(&0x0004_u16.to_le_bytes());
+    let mut r_flags = Cursor::new(bad_flags.as_slice());
+    assert!(read_entry_from_file(&mut r_flags, len, key, limit).is_none());
+
+    let mut bad_reserved = raw.clone();
+    bad_reserved[74..76].copy_from_slice(&1_u16.to_le_bytes());
+    let mut r_reserved = Cursor::new(bad_reserved.as_slice());
+    assert!(read_entry_from_file(&mut r_reserved, len, key, limit).is_none());
+
+    let wrong_key = cache_key("https://example.com/other-key.png");
+    let mut r_key = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_key, len, wrong_key, limit).is_none());
+
+    let mut r_tiny_len = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_tiny_len, (HEADER_BYTES - 1) as u64, key, limit).is_none());
+    let mut r_huge_len = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_huge_len, u64::MAX, key, limit).is_none());
+
+    // payload_len mismatch (disagrees with file_len, overflows checked_add, or exceeds limit).
+    let mut bad_plen = raw.clone();
+    bad_plen[76..84].copy_from_slice(&((payload.len() as u64) + 1).to_le_bytes());
+    let mut r_plen = Cursor::new(bad_plen.as_slice());
+    assert!(read_entry_from_file(&mut r_plen, len, key, limit).is_none());
+
+    let mut bad_overflow = raw.clone();
+    bad_overflow[76..84].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut r_overflow = Cursor::new(bad_overflow.as_slice());
+    assert!(read_entry_from_file(&mut r_overflow, u64::MAX, key, u64::MAX).is_none());
+
+    let mut r_over = Cursor::new(raw.as_slice());
+    assert!(read_entry_from_file(&mut r_over, len, key, (payload.len() as u64) - 1).is_none());
+
+    // Invalid UTF-8 in metadata prefix is rejected before payload read.
+    let mut bad_utf8 = raw.clone();
+    bad_utf8[HEADER_BYTES] = 0xFF;
+    let mut r_utf8 = Cursor::new(bad_utf8.as_slice());
+    assert!(read_entry_from_file(&mut r_utf8, len, key, limit).is_none());
+
+    // Bad BLAKE3 digest in header is rejected.
+    let mut bad_hash = raw.clone();
+    bad_hash[84] ^= 0x01;
+    let mut r_hash = Cursor::new(bad_hash.as_slice());
+    assert!(read_entry_from_file(&mut r_hash, len, key, limit).is_none());
+
+    // Flipped payload byte is rejected.
+    let mut bad_body = raw;
+    let last = bad_body.len() - 1;
+    bad_body[last] ^= 0x80;
+    let mut r_body = Cursor::new(bad_body.as_slice());
+    assert!(read_entry_from_file(&mut r_body, len, key, limit).is_none());
+}
+
+#[test]
+fn direct_io_disk_roundtrip_and_touch_meta() {
+    let dir = TempDir::new("direct-io-disk");
+    let big: Vec<u8> = (0..98_321_usize).map(|i| (i.wrapping_mul(13)) as u8).collect();
+    for (idx, sync) in [false, true].into_iter().enumerate() {
+        let cfg = PersistentCacheConfig::new()
+            .with_max_bytes(512 * 1024)
+            .with_max_entry_bytes(256 * 1024)
+            .with_sync_writes(sync);
+        let Ok(cache) = PersistentCache::open_dir(&dir.0, cfg) else {
+            panic!("open_dir must succeed");
+        };
+        let k_empty = cache_key(&format!("https://example.com/empty-{idx}.bin"));
+        let k_big = cache_key(&format!("https://example.com/big-{idx}.bin"));
+
+        assert_eq!(cache.put(k_empty, b"", fixed_meta("\"e0\"")), Ok(true));
+        let Some(hit_empty) = cache.get(k_empty) else {
+            panic!("empty entry must hit");
+        };
+        assert!(hit_empty.bytes.is_empty());
+        assert_eq!(hit_empty.meta.etag.as_deref(), Some("\"e0\""));
+
+        assert_eq!(cache.put(k_big, &big, fixed_meta("\"b1\"")), Ok(true));
+        let Some(hit_big) = cache.get(k_big) else {
+            panic!("multi-KiB entry must hit");
+        };
+        assert_eq!(hit_big.bytes.as_ref(), big.as_slice());
+        assert_eq!(hit_big.meta.content_type.as_deref(), Some("image/webp"));
+
+        assert_eq!(
+            cache.touch_meta(k_big, Some("\"b2\""), None, Some("max-age=900")),
+            Ok(true)
+        );
+        let Some(hit_touched) = cache.get(k_big) else {
+            panic!("touched entry must hit");
+        };
+        assert_eq!(hit_touched.bytes.as_ref(), big.as_slice());
+        assert_eq!(hit_touched.meta.etag.as_deref(), Some("\"b2\""));
+        assert_eq!(hit_touched.meta.content_type.as_deref(), Some("image/webp"));
+
+        // Appending 1 trailing byte on disk triggers corruption eviction on get.
+        let hex = key_to_hex(k_big);
+        let path = dir.0.join(&hex[..2]).join(format!("{}.rnic", &hex[2..]));
+        let Ok(mut on_disk) = fs::read(&path) else {
+            panic!("cached file must exist on disk");
+        };
+        on_disk.push(0x00);
+        assert!(fs::write(&path, &on_disk).is_ok());
+        assert!(cache.get(k_big).is_none());
+        assert!(!path.exists());
+    }
 }

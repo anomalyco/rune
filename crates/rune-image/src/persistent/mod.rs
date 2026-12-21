@@ -30,10 +30,15 @@ use std::sync::Mutex;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use codec::MemCache;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use codec::decode_header;
+use codec::{decode_header, encode_prefix, read_entry_from_file};
 use codec::{MAX_CONTENT_TYPE_BYTES, MAX_ETAG_BYTES, MAX_LAST_MOD_BYTES, is_valid_ident};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
-use codec::{HEADER_BYTES, MAX_META_STRINGS_BYTES, decode_entry, encode_entry, key_to_hex};
+use codec::{HEADER_BYTES, MAX_META_STRINGS_BYTES, key_to_hex};
+#[cfg(any(
+    all(test, not(all(target_arch = "wasm32", target_os = "unknown"))),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+))]
+use codec::{decode_entry, encode_entry};
 
 /// 32-byte content/URL digest key shared with [`crate::ImageId`].
 pub type CacheKey = [u8; 32];
