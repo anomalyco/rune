@@ -379,6 +379,25 @@ impl TextSystem {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_probe_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        _spans: &[Span],
+        _pills: &[PillChip],
+        _span_boxes: &[SpanBoxRun],
+        _inline_boxes: &[InlineBoxRun],
+        _no_wrap_ranges: &[(u32, u32)],
+        _span_styles: &[SpanStyle],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<BrokenParagraph> {
+        self.shape_broken(text, spec.style, scale, max_width, align)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn layout_columns(
         &mut self,
         text: &str,

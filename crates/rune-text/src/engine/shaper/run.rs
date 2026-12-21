@@ -96,6 +96,8 @@ impl Shaper {
         *grew |= i_new;
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
         let Ok((plan, p_new)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+            #[cfg(test)]
+            super::note_plan_compile();
             ShapePlan::for_shaper(&harf_shaper, ctx.direction, Some(ctx.hb_script), hb_lang.as_ref(), &self.features_scratch)
         }) else {
             return !ctx.require_ascii_table;
