@@ -360,6 +360,23 @@ function shouldPreventKeydown(event, inField, used, copyText) {
     return Boolean(used);
 }
 
+// On macOS, calling `preventDefault()` on an unhandled Control chord inside a focused text field
+// stops browsers such as Firefox from calling `[NSTextInputContext handleEvent:]`, blocking Cocoa
+// `~/Library/KeyBindings/DefaultKeyBinding.dict` bindings (such as `^w` -> `deleteWordBackward:`).
+// Defer `preventDefault()` until after Rune runs, then cancel only if Rune consumes the key. Keep
+// Rune's built-in `control_binding_on` chords (and navigation, delete, function, media, browser,
+// modifier, and dead/IME keys) immediately prevented, and never defer outside an active text field.
+function isMacFieldControlChord(event, inField) {
+    if (!inField || !isMac()) return false;
+    if (!event.ctrlKey || event.metaKey || event.getModifierState?.('AltGraph')) return false;
+    const key = typeof event.key === 'string' ? event.key : '';
+    if (!key || key === 'Process' || key === 'Dead' || MOD_KEYS.includes(key)) return false;
+    if (key === 'Backspace' || key === 'Delete' || FIELD_NAV_KEYS.includes(key)) return false;
+    if (FUNCTION_KEY.test(key) || MEDIA_KEYS.includes(key) || BROWSER_NAV_KEYS.includes(key)) return false;
+    if (!event.altKey && MAC_CONTROL_BINDINGS.includes(key.toLowerCase())) return false;
+    return true;
+}
+
 function appWindow() {
     return navigator.standalone === true
         || matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)').matches;
@@ -381,6 +398,12 @@ const BROWSER_NAV_KEYS = [
     'BrowserFavorites',
     'BrowserStop',
 ];
+// Navigation keys shared between hidden text proxies and automation mirror textboxes.
+const FIELD_NAV_KEYS = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+// Built-in macOS Control-letter bindings handled directly by Rune (`KeyEvent::control_binding_on`
+// in `crates/rune-core/src/keys.rs`, matching `held & !SHIFT == CTRL`).
+const MAC_CONTROL_BINDINGS = ['a', 'b', 'e', 'f', 'p', 'n', 'd', 'h', 'k'];
+const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'Hyper'];
 
 const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -880,7 +903,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         target.addEventListener(name, handler, options);
         h.listeners.push(() => target.removeEventListener(name, handler, options));
     };
-    const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'Hyper'];
     listen(form, 'submit', event => event.preventDefault());
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
@@ -2053,7 +2075,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             // On Windows European layouts AltGr sets both ctrlKey and altKey; let those characters type.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-            const editing = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+            const editing = [...FIELD_NAV_KEYS];
             if (!inField) {
                 // A hidden proxy can still hold DOM focus for a turn after Rune focus leaves text
                 // (including an inactive <input> or password proxy after h.field resets). There
@@ -2087,11 +2109,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if ((inField || appImeField) && isPasteKeyChord(event)) return;
-            // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
-            // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
+            // Browser-reserved chords and non-built-in macOS Control chords in active text fields
+            // stay un-prevented unless a Rune handler consumes them synchronously (signaled via
+            // `syncKey`), while other text-editing chords always preventDefault.
             const browser = browserShortcut(event, inField);
             const deferTabPrevent = h.preserveHostFocus && event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey;
-            if (!browser && !deferTabPrevent) event.preventDefault();
+            const deferMacCtrl = isMacFieldControlChord(event, inField);
+            if (!browser && !deferTabPrevent && !deferMacCtrl) event.preventDefault();
             h.keyUsed = false;
             h.tabExiting = false;
             key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
@@ -2110,6 +2134,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     event.preventDefault();
                 }
             }
+            if (deferMacCtrl && used) event.preventDefault();
             if (h.preserveHostFocus && !used && !h.composing && event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
                 h.keyUsed = false;
                 if (h.key) send({ kind: 'field_blur', key: h.key, escape: true });
@@ -5597,7 +5622,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 if (el.getAttribute('aria-disabled') === 'true') return;
                 h.shift = ev.shiftKey;
                 const chord = (ev.metaKey || ev.ctrlKey) && !ev.getModifierState?.('AltGraph');
-                const nav = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+                const nav = FIELD_NAV_KEYS;
                 const sendBackDel = el._secure && (ev.key === 'Backspace' || ev.key === 'Delete');
                 const atBoundaryDel = !el._secure && (
                     (ev.key === 'Backspace' && el.selectionStart === 0 && el.selectionEnd === 0) ||
@@ -5608,7 +5633,8 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 if (h.key !== el._a11yPath) h.send({ kind: 'a11y_press', path: el._a11yPath });
                 const browser = browserShortcut(ev, true);
                 const deferTabPrevent = h.preserveHostFocus && ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
-                if (!browser && !deferTabPrevent) ev.preventDefault();
+                const deferMacCtrl = isMacFieldControlChord(ev, true);
+                if (!browser && !deferTabPrevent && !deferMacCtrl) ev.preventDefault();
                 h.keyUsed = false;
                 h.tabExiting = false;
                 h.send({ kind: 'key', key: ev.key, code: ev.code ?? '', shift: !!ev.shiftKey,
@@ -5628,6 +5654,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                         ev.preventDefault();
                     }
                 }
+                if (deferMacCtrl && used) ev.preventDefault();
                 if (h.preserveHostFocus && !used && ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
                     h.keyUsed = false;
                     if (h.key) h.send({ kind: 'field_blur', key: h.key, escape: true });
