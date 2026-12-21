@@ -4,7 +4,9 @@
 //! Emits a deterministic 32-bit Win32 `.res` binary directly (`RT_ICON`, `RT_GROUP_ICON`,
 //! `RT_VERSION`, and optional `RT_MANIFEST`). MSVC targets (`link.exe` and `lld-link`) consume
 //! `main_res.res` directly via `cargo:rustc-link-arg`; GNU targets convert it to `main_res.o` via
-//! `windres -J res -O coff` (honoring `WINDRES` and `CROSS_COMPILE`).
+//! `windres -J res -O coff` (emitting `cargo:rerun-if-env-changed` for `WINDRES` and
+//! `CROSS_COMPILE`, and skipping `windres` when `main_res.res`, the resolved tool stamp, and a
+//! non-empty `main_res.o` are unchanged).
 
 #![forbid(unsafe_code)]
 
@@ -116,18 +118,38 @@ fn env_str(name: &str) -> Option<String> {
     env_os(name).and_then(|v| v.into_string().ok())
 }
 
+fn rerun_env_directives(target_env: &str) -> &'static [&'static str] {
+    if target_env == "gnu" {
+        &[
+            "cargo:rerun-if-env-changed=WINDRES",
+            "cargo:rerun-if-env-changed=CROSS_COMPILE",
+        ]
+    } else {
+        &[]
+    }
+}
+
 fn embed_inner(r: &Resources<'_>, with_manifest: bool, file_type: u32) -> Result<(), String> {
     let out_dir = PathBuf::from(env_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
     let env = env_str("CARGO_CFG_TARGET_ENV").ok_or("CARGO_CFG_TARGET_ENV is not set")?;
     let pkg = env_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-    let arch = env_str("CARGO_CFG_TARGET_ARCH");
-    let wr = resolve_windres(
-        env_os("WINDRES").as_deref(),
-        env_os("CROSS_COMPILE").as_deref(),
-        env_str("HOST").as_deref(),
-        env_str("TARGET").as_deref(),
-        cfg!(all(windows, target_env = "msvc")),
-    );
+    for line in rerun_env_directives(&env) {
+        println!("{line}");
+    }
+    let (arch, wr) = if env == "gnu" {
+        (
+            env_str("CARGO_CFG_TARGET_ARCH"),
+            resolve_windres(
+                env_os("WINDRES").as_deref(),
+                env_os("CROSS_COMPILE").as_deref(),
+                env_str("HOST").as_deref(),
+                env_str("TARGET").as_deref(),
+                cfg!(all(windows, target_env = "msvc")),
+            ),
+        )
+    } else {
+        (None, OsString::new())
+    };
     let dirs = emit_for_target(
         r,
         with_manifest,
@@ -163,19 +185,60 @@ fn emit_for_target(
         .transpose()?;
     let res_bytes = build_res_bytes(&icon_bytes, manifest_bytes.as_deref(), r, file_type)?;
     let res_path = out_dir.join("main_res.res");
-    if !fs::read(&res_path).is_ok_and(|cur| cur == res_bytes) {
-        fs::write(&res_path, &res_bytes)
-            .map_err(|e| format!("write `{}`: {e}", res_path.display()))?;
-    }
+    let res_changed = !fs::read(&res_path).is_ok_and(|cur| cur == res_bytes);
     if target_env == "msvc" {
+        if res_changed {
+            write_file(&res_path, &res_bytes)?;
+        }
         return Ok(vec![format!("cargo:rustc-link-arg={}", res_path.display())]);
     }
     let obj_path = out_dir.join("main_res.o");
-    compile_res_to_coff_gnu(&res_path, &obj_path, windres, target_arch)?;
+    let stamp_path = out_dir.join("main_res.o.stamp");
+    if res_changed {
+        // Clear the stamp before updating `main_res.res` so an interrupted or failed `windres`
+        // run cannot leave an older `main_res.o` paired with a matching stamp on retry.
+        remove_if_exists(&stamp_path)?;
+        write_file(&res_path, &res_bytes)?;
+    }
+    let target_args = windres_target_args(windres, target_arch);
+    let stamp = windres_stamp(windres, target_args);
+    let obj_fresh = !res_changed
+        && obj_path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        && fs::read(&stamp_path).is_ok_and(|cur| cur == stamp);
+    if !obj_fresh {
+        if !res_changed {
+            remove_if_exists(&stamp_path)?;
+        }
+        compile_res_to_coff_gnu(&res_path, &obj_path, windres, target_args)?;
+        write_file(&stamp_path, &stamp)?;
+    }
     Ok(vec![
         format!("cargo:rustc-link-search=native={}", out_dir.display()),
         format!("cargo:rustc-link-arg={}", obj_path.display()),
     ])
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|e| format!("write `{}`: {e}", path.display()))
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove `{}`: {e}", path.display())),
+    }
+}
+
+fn windres_stamp(windres: &OsStr, target_args: &[&str]) -> Vec<u8> {
+    let tool = windres.as_encoded_bytes();
+    let mut stamp = Vec::with_capacity(tool.len() + 32);
+    stamp.extend_from_slice(tool);
+    for arg in target_args {
+        stamp.push(0);
+        stamp.extend_from_slice(arg.as_bytes());
+    }
+    stamp
 }
 
 fn read_input(path: &Path, manifest_dir: Option<&Path>, label: &str) -> Result<Vec<u8>, String> {
@@ -197,12 +260,12 @@ fn compile_res_to_coff_gnu(
     res: &Path,
     obj: &Path,
     windres: &OsStr,
-    target_arch: Option<&str>,
+    target_args: &[&str],
 ) -> Result<(), String> {
     let tool = windres.to_string_lossy();
     let out = Command::new(windres)
         .args(["-J", "res", "-O", "coff"])
-        .args(windres_target_args(windres, target_arch))
+        .args(target_args)
         .arg("-i")
         .arg(res)
         .arg("-o")
@@ -737,6 +800,7 @@ mod tests {
         let first = fs::read(&res).unwrap();
         assert_eq!(run("msvc").unwrap(), want);
         assert_eq!(fs::read(&res).unwrap(), first);
+        assert!(!out.join("main_res.o").exists() && !out.join("main_res.o.stamp").exists());
     }
 
     #[test]
@@ -766,5 +830,137 @@ mod tests {
         assert_eq!(ta("llvm-windres", "aarch64"), arm.as_slice());
         assert_eq!(ta("/usr/bin/llvm-windres-18", "aarch64"), arm.as_slice());
         assert!(ta("aarch64-w64-mingw32-windres", "aarch64").is_empty());
+    }
+
+    #[test]
+    fn rerun_env_directives_only_for_gnu() {
+        assert_eq!(
+            rerun_env_directives("gnu"),
+            [
+                "cargo:rerun-if-env-changed=WINDRES",
+                "cargo:rerun-if-env-changed=CROSS_COMPILE",
+            ]
+            .as_slice()
+        );
+        assert!(rerun_env_directives("msvc").is_empty());
+        assert!(rerun_env_directives("musl").is_empty());
+        assert!(rerun_env_directives("").is_empty());
+    }
+
+    #[cfg(unix)]
+    fn make_fake_windres(dir: &Path, name: &str, payload: Option<&str>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        let mut script =
+            "#!/bin/sh\nd=$(dirname \"$0\")\necho x >> \"$d/calls.log\"\n".to_owned();
+        match payload {
+            Some(data) => {
+                script.push_str("printf '%s' '");
+                script.push_str(data);
+                script.push_str("' > \"$d/out/main_res.o\"\n");
+            }
+            None => script.push_str("exit 1\n"),
+        }
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn make_fake_windres(dir: &Path, name: &str, payload: Option<&str>) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        let mut script = "@echo off\r\n>>\"%~dp0calls.log\" echo x\r\n".to_owned();
+        match payload {
+            Some(data) => {
+                script.push_str(">\"%~dp0out\\main_res.o\" echo ");
+                script.push_str(data);
+                script.push_str("\r\n");
+            }
+            None => script.push_str("exit /b 1\r\n"),
+        }
+        fs::write(&path, script).unwrap();
+        path
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn emit_for_target_gnu_skips_and_invalidates() {
+        let dir = std::env::temp_dir().join(format!("rune_update_res_gnu_{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let (pkg, out) = (dir.join("pkg"), dir.join("out"));
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let wr_a = make_fake_windres(&dir, "wr_a", Some("alpha"));
+        let wr_b = make_fake_windres(&dir, "wr_b", Some("beta"));
+        let wr_fail = make_fake_windres(&dir, "wr_fail", None);
+        let log = dir.join("calls.log");
+        let _guard = TempDir(dir);
+        fs::write(pkg.join("a.ico"), make_ico(&[(16, 16, 1, 32, PNG_MAGIC)])).unwrap();
+        fs::write(pkg.join("a.manifest"), b"<assembly/>").unwrap();
+        let (obj, stamp) = (out.join("main_res.o"), out.join("main_res.o.stamp"));
+        let want = [
+            format!("cargo:rustc-link-search=native={}", out.display()),
+            format!("cargo:rustc-link-arg={}", obj.display()),
+        ];
+        let calls = || fs::read_to_string(&log).map_or(0, |s| s.lines().count());
+        let obj_text = || fs::read_to_string(&obj).unwrap().trim().to_owned();
+        let run = |ver: &str, wr: &Path, arch: &str| {
+            let r = res_of("app.exe", ver);
+            emit_for_target(
+                &r,
+                true,
+                VFT_APP,
+                &out,
+                Some(&pkg),
+                "gnu",
+                Some(arch),
+                wr.as_os_str(),
+            )
+        };
+
+        assert_eq!(run("1.0.0", &wr_a, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 1);
+        assert_eq!(obj_text(), "alpha");
+        assert!(stamp.is_file());
+        // Identical `.res`, tool, arch, and non-empty `main_res.o` skip invoking `windres`.
+        assert_eq!(run("1.0.0", &wr_a, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 1);
+        // Missing stamp, empty `main_res.o`, or missing `main_res.o` force a rebuild.
+        fs::remove_file(&stamp).unwrap();
+        assert_eq!(run("1.0.0", &wr_a, "x86_64").unwrap(), want);
+        assert_eq!((calls(), stamp.is_file()), (2, true));
+        fs::write(&obj, b"").unwrap();
+        assert_eq!(run("1.0.0", &wr_a, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 3);
+        assert_eq!(obj_text(), "alpha");
+        fs::remove_file(&obj).unwrap();
+        assert_eq!(run("1.0.0", &wr_a, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 4);
+        assert_eq!(obj_text(), "alpha");
+        // Switching tool or target arch invalidates the stamp and rebuilds once.
+        assert_eq!(run("1.0.0", &wr_b, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 5);
+        assert_eq!(obj_text(), "beta");
+        assert_eq!(run("1.0.0", &wr_b, "x86_64").unwrap(), want);
+        assert_eq!(calls(), 5);
+        assert_eq!(run("1.0.0", &wr_b, "x86").unwrap(), want);
+        assert_eq!(calls(), 6);
+        // Changing `.res` content rebuilds.
+        assert_eq!(run("2.0.0", &wr_b, "x86").unwrap(), want);
+        assert_eq!(calls(), 7);
+        // A failing run after `.res` changes clears the stamp so retrying with the prior tool runs.
+        assert!(run("3.0.0", &wr_fail, "x86").is_err());
+        assert_eq!((calls(), stamp.exists()), (8, false));
+        assert_eq!(run("3.0.0", &wr_b, "x86").unwrap(), want);
+        assert_eq!(calls(), 9);
+        // A failing tool switch clears the stamp so switching back to the prior tool runs.
+        assert!(run("3.0.0", &wr_fail, "x86").is_err());
+        assert_eq!((calls(), stamp.exists()), (10, false));
+        assert_eq!(run("3.0.0", &wr_b, "x86").unwrap(), want);
+        assert_eq!(calls(), 11);
+        assert_eq!(run("3.0.0", &wr_b, "x86").unwrap(), want);
+        assert_eq!(calls(), 11);
     }
 }
