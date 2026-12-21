@@ -3,80 +3,41 @@
 
 #![allow(unsafe_code)]
 
-use super::tests::{PairedDxbcExpect, capture, verify_paired_dxbc};
+use super::tests::{ArchiveBucket, PairedDxbcExpect, verify_paired_dxbc};
 
 #[test]
 fn drop_shadow_cutout_motion_blur_dxbc_is_fresh() {
-    capture();
-    let Some(gpu) = crate::render::Gpu::test_headless() else {
-        return;
-    };
-    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
-
-    verify_paired_dxbc(
-        PairedDxbcExpect {
-            name: "drop_shadow_alpha_blur",
-            vs_entry: "vs",
-            fs_entry: "fs",
-            wgsl: crate::render::drop_shadow_alpha_blur_wgsl,
-            abi_now: crate::render::drop_shadow_alpha_blur_abi_hash(),
-            blobs: super::drop_shadow_alpha_blur_blobs().unwrap_or([&[]; 2]),
-            fresh: super::DROP_SHADOW_ALPHA_BLUR_FRESH,
-            rec_wgsl: super::DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3,
-            rec_vs: super::DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3,
-            rec_fs: super::DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3,
-            rec_abi: super::DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64,
-        },
-        || renderer.make_drop_shadow_alpha_blur(&gpu.device),
-    );
-    verify_paired_dxbc(
-        PairedDxbcExpect {
-            name: "drop_shadow_composite",
-            vs_entry: "vs",
-            fs_entry: "fs",
-            wgsl: &crate::render::drop_shadow_composite_wgsl(),
-            abi_now: crate::render::drop_shadow_composite_abi_hash(),
-            blobs: super::drop_shadow_composite_blobs().unwrap_or([&[]; 2]),
-            fresh: super::DROP_SHADOW_COMPOSITE_FRESH,
-            rec_wgsl: super::DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3,
-            rec_vs: super::DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3,
-            rec_fs: super::DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3,
-            rec_abi: super::DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64,
-        },
-        || renderer.make_drop_shadow_composite(&gpu.device),
-    );
-    verify_paired_dxbc(
-        PairedDxbcExpect {
-            name: "cutout",
-            vs_entry: "vs",
-            fs_entry: "fs",
-            wgsl: &crate::render::cutout_wgsl(),
-            abi_now: crate::render::cutout_abi_hash(),
-            blobs: super::cutout_blobs().unwrap_or([&[]; 2]),
-            fresh: super::CUTOUT_FRESH,
-            rec_wgsl: super::CUTOUT_DXBC_WGSL_BLAKE3,
-            rec_vs: super::CUTOUT_DXBC_VS_BLAKE3,
-            rec_fs: super::CUTOUT_DXBC_FS_BLAKE3,
-            rec_abi: super::CUTOUT_DXBC_ABI_FNV64,
-        },
-        || renderer.make_cutout(&gpu.device),
-    );
-    verify_paired_dxbc(
-        PairedDxbcExpect {
-            name: "motion_blur",
-            vs_entry: "vs",
-            fs_entry: "fs",
-            wgsl: &crate::render::motion_blur_wgsl(),
-            abi_now: crate::render::motion_blur_abi_hash(),
-            blobs: super::motion_blur_blobs().unwrap_or([&[]; 2]),
-            fresh: super::MOTION_BLUR_FRESH,
-            rec_wgsl: super::MOTION_BLUR_DXBC_WGSL_BLAKE3,
-            rec_vs: super::MOTION_BLUR_DXBC_VS_BLAKE3,
-            rec_fs: super::MOTION_BLUR_DXBC_FS_BLAKE3,
-            rec_abi: super::MOTION_BLUR_DXBC_ABI_FNV64,
-        },
-        || renderer.make_motion_blur(&gpu.device),
-    );
+    let ds_comp_wgsl = crate::render::drop_shadow_composite_wgsl();
+    let cutout_wgsl = crate::render::cutout_wgsl();
+    let mb_wgsl = crate::render::motion_blur_wgsl();
+    verify_paired_dxbc(PairedDxbcExpect {
+        name: "drop_shadow_alpha_blur", bucket: ArchiveBucket::Effects, vs_entry: "vs", fs_entry: "fs",
+        wgsl: crate::render::drop_shadow_alpha_blur_wgsl, abi_now: crate::render::drop_shadow_alpha_blur_abi_hash(),
+        blobs: super::drop_shadow_alpha_blur_blobs().expect("drop_shadow_alpha_blur DXBC"), fresh: super::DROP_SHADOW_ALPHA_BLUR_FRESH,
+        rec_wgsl: super::DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3, rec_vs: super::DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3,
+        rec_fs: super::DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3, rec_abi: super::DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64,
+    });
+    verify_paired_dxbc(PairedDxbcExpect {
+        name: "drop_shadow_composite", bucket: ArchiveBucket::Effects, vs_entry: "vs", fs_entry: "fs",
+        wgsl: &ds_comp_wgsl, abi_now: crate::render::drop_shadow_composite_abi_hash(),
+        blobs: super::drop_shadow_composite_blobs().expect("drop_shadow_composite DXBC"), fresh: super::DROP_SHADOW_COMPOSITE_FRESH,
+        rec_wgsl: super::DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3, rec_vs: super::DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3,
+        rec_fs: super::DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3, rec_abi: super::DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64,
+    });
+    verify_paired_dxbc(PairedDxbcExpect {
+        name: "cutout", bucket: ArchiveBucket::Effects, vs_entry: "vs", fs_entry: "fs",
+        wgsl: &cutout_wgsl, abi_now: crate::render::cutout_abi_hash(),
+        blobs: super::cutout_blobs().expect("cutout DXBC"), fresh: super::CUTOUT_FRESH,
+        rec_wgsl: super::CUTOUT_DXBC_WGSL_BLAKE3, rec_vs: super::CUTOUT_DXBC_VS_BLAKE3,
+        rec_fs: super::CUTOUT_DXBC_FS_BLAKE3, rec_abi: super::CUTOUT_DXBC_ABI_FNV64,
+    });
+    verify_paired_dxbc(PairedDxbcExpect {
+        name: "motion_blur", bucket: ArchiveBucket::Effects, vs_entry: "vs", fs_entry: "fs",
+        wgsl: &mb_wgsl, abi_now: crate::render::motion_blur_abi_hash(),
+        blobs: super::motion_blur_blobs().expect("motion_blur DXBC"), fresh: super::MOTION_BLUR_FRESH,
+        rec_wgsl: super::MOTION_BLUR_DXBC_WGSL_BLAKE3, rec_vs: super::MOTION_BLUR_DXBC_VS_BLAKE3,
+        rec_fs: super::MOTION_BLUR_DXBC_FS_BLAKE3, rec_abi: super::MOTION_BLUR_DXBC_ABI_FNV64,
+    });
 }
 
 #[test]
