@@ -651,3 +651,96 @@ fn unrecovered_non_committing_probe_panic_rolls_back_all_probe_state() {
     assert!(rrt.core().commit.virtuals.is_empty(), "pass-2 unwind must drop temporary probe virtual list");
     assert_node_index_matches_tree(rrt.core());
 }
+
+#[cfg(not(panic = "abort"))]
+#[test]
+fn non_committing_probe_panic_preserves_committed_panic_boundary() {
+    struct State {
+        card_broken: bool,
+        probe_boom: bool,
+        probe_card: bool,
+        card_runs: std::cell::Cell<u32>,
+    }
+
+    fn b_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let card = crate::panic_boundary(
+            "card",
+            0u32,
+            || {
+                s.card_runs.set(s.card_runs.get() + 1);
+                if s.card_broken {
+                    panic!("card boom");
+                }
+                crate::el().key("card-ok").size(40.0, 20.0)
+            },
+            |_| crate::el().key("card-fb").size(40.0, 20.0),
+        );
+        let mut root = crate::col().key("root").size(160.0, 80.0).child(card);
+        if s.probe_card {
+            root = root.child(crate::panic_boundary(
+                "probe-card",
+                0u32,
+                || panic!("probe boundary boom"),
+                |_| crate::el().key("probe-card-fb").size(20.0, 20.0),
+            ));
+        }
+        if s.probe_boom {
+            panic!("unrelated probe boom");
+        }
+        root.child(crate::el().key("sib-ok").size(20.0, 20.0))
+    }
+
+    let mut rt = crate::Runtime::new(
+        State {
+            card_broken: true,
+            probe_boom: false,
+            probe_card: false,
+            card_runs: std::cell::Cell::new(0),
+        },
+        b_view,
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().commit.panic.has_tracked_boundary("card"));
+    assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 1);
+    assert_eq!(rt.state.card_runs.get(), 1);
+
+    // Clear the underlying fault while keeping reset key 0 so "card" must stay latched unless
+    // its committed boundary entry is lost.
+    rt.update(|s, _| {
+        s.card_broken = false;
+        s.probe_card = true;
+        s.probe_boom = false;
+    });
+    let _ = rt.content_height();
+    assert!(rt.core().commit.panic.has_tracked_boundary("card"));
+    assert!(!rt.core().commit.panic.has_tracked_boundary("probe-card"));
+    assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 1);
+
+    // Recovered probe panic must preserve the committed boundary.
+    rt.core_mut().commit.panic.set_enabled(true);
+    rt.update(|s, _| s.probe_boom = true);
+    let _ = rt.content_height();
+    assert!(!rt.core().is_panicked());
+    assert!(rt.core().commit.panic.has_tracked_boundary("card"));
+    assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 1);
+
+    // Unrecovered unwinding probe panic must also preserve the committed boundary.
+    rt.core_mut().commit.panic.set_enabled(false);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rt.content_height();
+    }));
+    assert!(res.is_err());
+    assert!(rt.core().commit.panic.has_tracked_boundary("card"));
+    assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 1);
+
+    // Next real frame still observes the latched "card" boundary without re-running its body.
+    rt.update(|s, _| {
+        s.probe_boom = false;
+        s.probe_card = false;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().commit.panic.has_tracked_boundary("card"));
+    assert_eq!(rt.state.card_runs.get(), 1, "committed panic boundary stayed latched across probe panics");
+}

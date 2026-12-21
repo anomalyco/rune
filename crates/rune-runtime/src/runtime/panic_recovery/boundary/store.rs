@@ -41,6 +41,16 @@ impl BoundaryEntry {
     pub(super) fn bump_epoch(&self) {
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
+
+    pub(super) fn clone_isolated(&self) -> Self {
+        Self {
+            reset_hash: self.reset_hash,
+            state: self.state.clone(),
+            epoch: Rc::new(Cell::new(self.epoch.get())),
+            last_seen_commit: self.last_seen_commit,
+            touch_seq: self.touch_seq,
+        }
+    }
 }
 
 pub(super) struct BoundaryStore {
@@ -66,6 +76,26 @@ impl BoundaryStore {
             last_clock: clock,
             overflow_notified: false,
             overflow_epoch: None,
+        }
+    }
+
+    /// Returns an isolated copy with fresh generation cells so non-committing probes can read
+    /// latched boundaries without mutating live memo epochs or dropping committed state on unwind.
+    pub(super) fn clone_isolated(&self) -> Self {
+        Self {
+            entries: self
+                .entries
+                .iter()
+                .map(|(k, v)| (Rc::clone(k), v.clone_isolated()))
+                .collect(),
+            full_commit_seq: self.full_commit_seq,
+            touch_counter: self.touch_counter,
+            last_clock: self.last_clock,
+            overflow_notified: self.overflow_notified,
+            overflow_epoch: self
+                .overflow_epoch
+                .as_ref()
+                .map(|e| Rc::new(Cell::new(e.get()))),
         }
     }
 

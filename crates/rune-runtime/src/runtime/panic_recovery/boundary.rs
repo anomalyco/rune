@@ -251,7 +251,19 @@ impl PanicRecovery {
     }
 
     #[cfg(not(panic = "abort"))]
+    #[inline]
+    fn clone_boundaries(&self) -> Option<Box<BoundaryStore>> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.boundaries.as_deref())
+            .map(|b| Box::new(b.clone_isolated()))
+    }
+
+    #[cfg(not(panic = "abort"))]
     fn restore_boundary_scope(&mut self, mut scope: BoundaryScope) {
+        if !scope.committing {
+            return;
+        }
         if let Some(mut store) = scope.store.take() {
             if scope.committing {
                 store.last_clock = scope.clock;
@@ -321,7 +333,11 @@ impl Measurement<'_> {
     #[cfg(not(panic = "abort"))]
     #[inline]
     pub(crate) fn enter_boundaries(&mut self, full: bool) -> BoundaryScopeGuard {
-        let store = self.panic.take_boundaries();
+        let store = if self.committing {
+            self.panic.take_boundaries()
+        } else {
+            self.panic.clone_boundaries()
+        };
         let full_commit = full && self.committing && !self.panic.is_panicked();
         let commit_seq = match store.as_deref() {
             Some(s) if full_commit => s.full_commit_seq.saturating_add(1),
