@@ -18,8 +18,8 @@ use super::window::configure::{
     clamp_u32_to_xdg_i32,
     clamp_xdg_size, commit_pending_configure, evaluate_configure, normalize_xdg_min_max,
     opaque_region_rects, parse_wm_capabilities, plan_xdg_size_constraint_ops,
-    resolve_configure_size, resolve_has_server_decorations, resolve_resize_bounds,
-    resolve_xdg_size_constraints, xdg_window_geometry,
+    resolve_configure_size, resolve_effective_corner_radius, resolve_has_server_decorations,
+    resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 fn build_synthetic_xcursor(width: u32, height: u32, xhot: u32, yhot: u32, fill: [u8; 4]) -> Vec<u8> {
@@ -952,4 +952,29 @@ fn has_server_decorations_prefers_confirmed_configure_over_proxy_presence() {
         commit_pending_configure(6, &mut pending, Some(c_client), true, sz, sz, None, None);
     assert!(out2.resized);
     assert!(resolve_has_server_decorations(true, true, Some(c_server)));
+}
+
+#[test]
+fn effective_corner_radius_distinguishes_explicit_zero_from_unset() {
+    let client = ConfirmedConfigure { decoration_mode: XdgDecorationMode::Client, ..Default::default() };
+    let server = ConfirmedConfigure { decoration_mode: XdgDecorationMode::Server, ..Default::default() };
+    let max_client = ConfirmedConfigure { states: XdgWindowStates::MAXIMIZED, ..client };
+    let tiled_client = ConfirmedConfigure { states: XdgWindowStates::TILED_LEFT, ..client };
+
+    // Unset (`None`) keeps the 10.0 fallback only for decorated floating Client windows.
+    assert_eq!(resolve_effective_corner_radius(None, true, Some(client)), 10.0);
+    assert_eq!(resolve_effective_corner_radius(None, false, Some(client)), 0.0);
+    assert_eq!(resolve_effective_corner_radius(None, true, Some(server)), 0.0);
+    assert_eq!(resolve_effective_corner_radius(None, true, None), 0.0);
+
+    // Explicit `Some(0.0)` stays square on decorated floating Client windows (e.g. Auto/Opaque).
+    assert_eq!(resolve_effective_corner_radius(Some(0.0), true, Some(client)), 0.0);
+    assert_eq!(resolve_effective_corner_radius(Some(12.0), true, Some(client)), 12.0);
+    assert_eq!(resolve_effective_corner_radius(Some(12.0), true, None), 12.0);
+
+    // Maximized and tiled surfaces always square to 0.0 regardless of explicit radius.
+    for state in [max_client, tiled_client] {
+        assert_eq!(resolve_effective_corner_radius(None, true, Some(state)), 0.0);
+        assert_eq!(resolve_effective_corner_radius(Some(12.0), true, Some(state)), 0.0);
+    }
 }

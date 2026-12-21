@@ -722,11 +722,14 @@ impl WaylandWindow {
 
     pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
         let mut st = self.state.lock().unwrap();
-        let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+        let radius = Some(if radius.is_finite() && radius > 0.0 { radius } else { 0.0 });
         if st.content_corner_radius != radius {
+            let prev = st.effective_corner_radius();
             st.content_corner_radius = radius;
-            st.reload_opaque_region();
-            st.conn.flush().ok();
+            if st.effective_corner_radius() != prev {
+                st.reload_opaque_region();
+                st.conn.flush().ok();
+            }
         }
     }
 

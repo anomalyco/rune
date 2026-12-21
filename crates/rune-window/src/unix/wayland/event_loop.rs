@@ -206,7 +206,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             resizable: attrs.resizable,
             enabled_buttons: attrs.enabled_buttons,
             theme: attrs.preferred_theme,
-            content_corner_radius: 0.0,
+            content_corner_radius: None,
             initial_configure_done: false,
             frame_callback_state: FrameCallbackState::None,
             next_frame_callback_id: 0,

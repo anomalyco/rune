@@ -393,21 +393,33 @@ static CACHED_FALLBACK_LAYOUT: crate::platform::preferences::CachedPref<ButtonLa
 /// choice, whether `RUNE_LINUX_FRAME=0` forced native decorations, whether it runs on Wayland,
 /// and the compositor's latest confirmed [`crate::DecorationMode`].
 ///
-/// Compositors such as KWin (when no decoration plugin is loaded) and COSMIC advertise
-/// `zxdg_decoration_manager_v1` and then reply `client_side` in `configure`; falling back to
-/// Rune's own frame on Wayland when `RUNE_LINUX_FRAME=0` is not set keeps caption controls and
-/// resize edges visible. X11 stays excluded so tiling WMs with zero `_NET_FRAME_EXTENTS` keep
-/// their native framing unless `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` is set.
+/// On Wayland, per `xdg-decoration-unstable-v1`, `set_mode` is advisory and the compositor's
+/// confirmed `configure` is authoritative:
+/// - `DecorationMode::Server` returns `false` so Rune never draws a duplicate titlebar alongside
+///   compositor decorations (even when `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` was
+///   requested at creation).
+/// - `DecorationMode::Client` returns `!forced_native`, falling back to Rune's own frame when
+///   compositors such as KWin (without a decoration plugin) or COSMIC advertise
+///   `zxdg_decoration_manager_v1` yet configure `client_side`, while still honoring
+///   `RUNE_LINUX_FRAME=0`.
+/// - `DecorationMode::Unknown` (before the initial configure) preserves creation-time `own_frame`.
+///
+/// On non-Wayland displays (X11), creation-time `own_frame` is returned unchanged so tiling WMs
+/// with zero `_NET_FRAME_EXTENTS` do not gain unwanted CSD buttons.
 #[doc(hidden)] pub const fn effective_own_frame(
     own_frame: bool,
     forced_native: bool,
     is_wayland: bool,
     decoration_mode: crate::DecorationMode,
 ) -> bool {
-    own_frame
-        || (is_wayland
-            && !forced_native
-            && matches!(decoration_mode, crate::DecorationMode::Client))
+    if !is_wayland {
+        return own_frame;
+    }
+    match decoration_mode {
+        crate::DecorationMode::Server => false,
+        crate::DecorationMode::Client => !forced_native,
+        _ => own_frame,
+    }
 }
 
 /// Pure decision helper behind [`wayland_uses_csd_corners`]: whether a window with `titlebar`

@@ -576,6 +576,10 @@ mod tests {
         assert!(!back_to_server.own_frame);
         assert!(!cache.matches(1, back_to_server));
 
+        // Confirmed Wayland Server overrides creation-time own_frame; Unknown preserves it.
+        assert!(!make(true, false, DecorationMode::Server, PreMultiplied).own_frame);
+        assert!(make(true, false, DecorationMode::Unknown, PreMultiplied).own_frame);
+
         // RUNE_LINUX_FRAME=0 suppresses the Wayland Client fallback.
         let forced_native = make(false, true, DecorationMode::Client, PreMultiplied);
         assert!(!forced_native.own_frame);

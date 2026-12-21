@@ -855,13 +855,14 @@ fn effective_own_frame_matrix_covers_wayland_fallback_x11_and_env_overrides() {
                 for probe_needs_frame in [false, true] {
                     let initial = decide_own_frame(tb, forced_env, is_wayland, || probe_needs_frame);
                     for mode in modes {
-                        let expected = match forced_env {
-                            Some(false) => false,
-                            Some(true) => true,
-                            None if titlebar_own => true,
-                            None if !is_wayland => false,
-                            None if probe_needs_frame => true,
-                            None => mode == DecorationMode::Client,
+                        let expected = if !is_wayland {
+                            initial
+                        } else {
+                            match mode {
+                                DecorationMode::Server => false,
+                                DecorationMode::Client => !forced_native,
+                                _ => initial,
+                            }
                         };
                         assert_eq!(
                             effective_own_frame(initial, forced_native, is_wayland, mode),
@@ -873,4 +874,10 @@ fn effective_own_frame_matrix_covers_wayland_fallback_x11_and_env_overrides() {
             }
         }
     }
+
+    // Confirmed Wayland Server is authoritative over own_frame(true) / RUNE_LINUX_FRAME=1,
+    // while X11 retains creation-time own_frame and Unknown preserves it before configure.
+    assert!(!effective_own_frame(true, false, true, DecorationMode::Server));
+    assert!(effective_own_frame(true, false, true, DecorationMode::Unknown));
+    assert!(effective_own_frame(true, false, false, DecorationMode::Server));
 }

@@ -387,6 +387,11 @@ fn wayland_client_decoration_fallback_mounts_chrome_unless_borderless_or_forced_
         }
     }
 
+    // Confirmed Wayland Server overrides creation-time own_frame (no double titlebar),
+    // whereas X11 preserves creation-time own_frame regardless of reported DecorationMode.
+    assert!(!linux_uses_own_frame(true, false, true, false, DecorationMode::Server));
+    assert!(linux_uses_own_frame(true, false, false, false, DecorationMode::Server));
+
     // RUNE_LINUX_FRAME=0 and X11 tiling WMs reporting Client stay off the Wayland fallback.
     assert!(!linux_uses_own_frame(false, true, true, false, DecorationMode::Client));
     assert!(!linux_uses_own_frame(false, false, false, false, DecorationMode::Client));
