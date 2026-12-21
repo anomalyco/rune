@@ -512,3 +512,215 @@ fn claims_drag_axis_ancestor_catches_and_claims_over_non_pressable_rows() {
     assert!(rt.scroll.scrolls[&vlist].offset > before + 40.0);
     assert!(rt.state.drags.is_empty());
 }
+
+#[test]
+fn matching_touch_and_claims_drag_axis_ancestor_catches_and_reclaims() {
+    #[derive(Default)]
+    struct DrawerState {
+        drags: Vec<(Phase, bool, f32)>,
+    }
+    fn view(_: &DrawerState, _: &mut Cx<DrawerState>) -> El {
+        row()
+            .key("drawer")
+            .size(240.0, 240.0)
+            .on_drag(|s: &mut DrawerState, d: &mut Drag, _| {
+                s.drags.push((d.phase, d.cancelled(), d.dx))
+            })
+            .touch_drag_axis(true)
+            .claims_drag_axis(true)
+            .child(
+                col()
+                    .key("vlist")
+                    .size(240.0, 240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..40).map(|i| el().key(format!("row{i}")).w_full().h(40.0))),
+            )
+    }
+    let mut rt = Runtime::new(DrawerState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vlist = node_id(&rt, "vlist");
+    fling_y(&mut rt, 1, 120.0, 200.0, -100.0, 0.0);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    rt.state.drags.clear();
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.touch(2, TouchPhase::Moved, 140.0, 120.0, 0.12);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(2, TouchPhase::Ended, 140.0, 120.0, 0.14);
+    rt.frame(FRAME);
+    assert!(rt.state.drags.iter().any(|&(p, c, dx)| p == Phase::Move && !c && dx >= 50.0));
+    assert_eq!(rt.state.drags.last().map(|&(p, c, _)| (p, c)), Some((Phase::Up, false)));
+}
+
+#[test]
+fn touch_drag_axis_only_ancestor_bypasses_catch_and_drags_horizontally() {
+    #[derive(Default)]
+    struct DirectState {
+        drags: Vec<(Phase, bool, f32)>,
+    }
+    fn view(_: &DirectState, _: &mut Cx<DirectState>) -> El {
+        row()
+            .key("root")
+            .size(240.0, 240.0)
+            .on_drag(|s: &mut DirectState, d: &mut Drag, _| {
+                s.drags.push((d.phase, d.cancelled(), d.dx))
+            })
+            .touch_drag_axis(true)
+            .child(
+                col()
+                    .key("vlist")
+                    .size(240.0, 240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..40).map(|i| el().key(format!("row{i}")).w_full().h(40.0))),
+            )
+    }
+    let mut rt = Runtime::new(DirectState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vlist = node_id(&rt, "vlist");
+    fling_y(&mut rt, 1, 120.0, 200.0, -100.0, 0.0);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    rt.state.drags.clear();
+
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { .. })));
+    rt.touch(2, TouchPhase::Moved, 140.0, 120.0, 0.12);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(2, TouchPhase::Ended, 140.0, 120.0, 0.14);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.drags.first().map(|&(p, c, _)| (p, c)), Some((Phase::Down, false)));
+    assert!(rt.state.drags.iter().any(|&(p, c, dx)| p == Phase::Move && !c && dx >= 50.0));
+    assert_eq!(rt.state.drags.last().map(|&(p, c, _)| (p, c)), Some((Phase::Up, false)));
+}
+
+#[test]
+fn drag_payload_touch_drag_axis_ancestor_bypasses_catch_and_starts_payload_drag() {
+    struct DragResetGuard;
+    impl DragResetGuard {
+        fn acquire() -> Self {
+            crate::app_drag::reset_global_for_test();
+            Self
+        }
+    }
+    impl Drop for DragResetGuard {
+        fn drop(&mut self) {
+            crate::app_drag::reset_global_for_test();
+        }
+    }
+    #[derive(Default)]
+    struct PayloadState {
+        starts: Vec<u32>,
+    }
+    let _guard = DragResetGuard::acquire();
+    fn view(_: &PayloadState, _: &mut Cx<PayloadState>) -> El {
+        row()
+            .key("root")
+            .size(240.0, 240.0)
+            .drag_payload(7u32)
+            .touch_drag_axis(true)
+            .on_payload_drag_start(|s: &mut PayloadState, p, _| {
+                if let Some(&v) = p.downcast_ref::<u32>() {
+                    s.starts.push(v);
+                }
+            })
+            .child(
+                col()
+                    .key("vlist")
+                    .size(240.0, 240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..40).map(|i| el().key(format!("row{i}")).w_full().h(40.0))),
+            )
+    }
+    let mut rt = Runtime::new(PayloadState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vlist = node_id(&rt, "vlist");
+    fling_y(&mut rt, 1, 120.0, 200.0, -100.0, 0.0);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    assert!(rt.pointer.app_drag.is_idle());
+    rt.state.starts.clear();
+
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { .. })));
+    rt.touch(2, TouchPhase::Moved, 140.0, 120.0, 0.12);
+    rt.frame(FRAME);
+    assert!(rt.is_app_dragging());
+    rt.touch(2, TouchPhase::Ended, 140.0, 120.0, 0.14);
+    rt.frame(FRAME);
+    assert!(!rt.is_app_dragging());
+    assert_eq!(rt.state.starts, [7]);
+}
+
+#[test]
+fn conflicting_touch_drag_axis_keeps_precedence_over_claims_drag_axis_during_catch() {
+    #[derive(Default)]
+    struct ConflictState {
+        drags: Vec<(Phase, bool)>,
+    }
+    fn view(_: &ConflictState, _: &mut Cx<ConflictState>) -> El {
+        row()
+            .key("root")
+            .size(240.0, 240.0)
+            .on_drag(|s: &mut ConflictState, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())))
+            .touch_drag_axis(false)
+            .claims_drag_axis(true)
+            .child(
+                col()
+                    .key("vlist")
+                    .size(240.0, 240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..40).map(|i| {
+                        let item = el().key(format!("row{i}")).w_full().h(40.0);
+                        if i == 0 { item.on_press(|_: &mut ConflictState| {}) } else { item }
+                    })),
+            )
+    }
+    let start_coast = |rt: &mut Runtime<ConflictState>, vlist: NodeId| {
+        rt.update(|_, tx| tx.scroll_to_instant("vlist", 0.0, 0.0));
+        rt.frame(FRAME);
+        let st = rt.scroll.scrolls.get_mut(&vlist).unwrap();
+        st.mode = st.mode.to_momentum(1500.0);
+        *rt.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting {
+            id: vlist,
+            horizontal: false,
+            touch_origin: true,
+            curve: scroll_touch::StretchCurve::Touch,
+        });
+    };
+    let mut rt = Runtime::new(ConflictState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vlist = node_id(&rt, "vlist");
+
+    // 1. Direct fallthrough on non-pressable row bypasses catch and rejects horizontal drag.
+    start_coast(&mut rt, vlist);
+    rt.touch(1, TouchPhase::Started, 80.0, 120.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { .. })));
+    rt.touch(1, TouchPhase::Moved, 140.0, 120.0, 0.12);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Cancelled));
+    rt.touch(1, TouchPhase::Ended, 140.0, 120.0, 0.14);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 2. Vertical swipe on non-pressable row still honors explicit touch_drag_axis(false).
+    rt.state.drags.clear();
+    start_coast(&mut rt, vlist);
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.20);
+    rt.touch(2, TouchPhase::Moved, 80.0, 180.0, 0.22);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(2, TouchPhase::Ended, 80.0, 180.0, 0.24);
+    rt.frame(FRAME);
+    assert!(rt.state.drags.contains(&(Phase::Move, false)));
+    assert_eq!(rt.state.drags.last(), Some(&(Phase::Up, false)));
+
+    // 3. Horizontal swipe out of Mode::Caught on pressable row0 does not claim against touch_drag_axis(false).
+    rt.state.drags.clear();
+    start_coast(&mut rt, vlist);
+    rt.touch(3, TouchPhase::Started, 80.0, 20.0, 0.30);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.touch(3, TouchPhase::Moved, 140.0, 20.0, 0.32);
+    assert_ne!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    rt.touch(3, TouchPhase::Ended, 140.0, 20.0, 0.34);
+    rt.frame(FRAME);
+    assert!(rt.state.drags.is_empty());
+}
