@@ -39,6 +39,11 @@ pub(crate) fn upload_slice_if_changed(
 
 /// Cached upload state for two storage slices and one `U`-byte uniform buffer, invalidated on
 /// buffer reallocation or when `Staging::lost` advances.
+///
+/// On staged backends, callers must submit encoders in recording order (or drop an abandoned
+/// encoder before recording the next): abandoning frame A's encoder *after* recording frame B into
+/// a separate encoder before submitting B can cause B to skip A's upload; [`Self::sync_lost`]
+/// repairs subsequent recordings once A's encoder drops and `Staging::lost` increments.
 pub(crate) struct UploadCache<const U: usize> {
     lost: u64,
     pub(crate) a: Option<SliceDigest>,
@@ -57,6 +62,8 @@ impl<const U: usize> UploadCache<U> {
         }
     }
 
+    /// Writes the `U`-byte uniform slice when its bytes changed since the last cached upload
+    /// (subject to the struct-level in-order encoder submission contract on staged backends).
     pub(crate) fn write_uniform(&mut self, staging: &rune_staging::Staging, buffer: &rune_gpu::Buffer, bytes: &[u8]) {
         let mut raw = [0u8; U];
         raw.copy_from_slice(bytes);

@@ -337,38 +337,52 @@ fn refract_bounds(n: f64, slab_h: f64, gap: f64) -> (f64, f64) {
     (slab_h * (sin1 / cos1) + gap * (sin2 / cos2), slab_h / cos1)
 }
 
+/// Max outward bulge of `glass.wgsl`'s `sd_continuous` (`CONTINUOUS_K * (P(±1) - 1) ≈ 0.00155`),
+/// rounded up for `f32` rounding headroom.
+const CONTINUOUS_OVERSHOOT: f64 = 0.0016;
+
+/// Expanded `[x0, y0, x1, y1]` where `sd_rrect(p - center, half, r0) <= pad` can hold (`None` if
+/// empty or `NaN`), valid for positive, zero, and negative `w`/`h` since `P(u) >= 1` on `[-1, 1]`.
+fn rrect_bounds(rect: [f32; 4], r0: f32, pad: f64) -> Option<[f64; 4]> {
+    let (x, y, w, h) = (f64::from(rect[0]), f64::from(rect[1]), f64::from(rect[2]), f64::from(rect[3]));
+    let cont = if r0 < 0.0 { f64::from(-r0).min(w * 0.5).min(h * 0.5).max(0.0) * CONTINUOUS_OVERSHOOT } else { 0.0 };
+    let p = pad + cont;
+    let b = [x - p, y - p, x + w + p, y + h + p];
+    if b.iter().any(|v| v.is_nan()) || b[0] >= b[2] || b[1] >= b[3] { None } else { Some(b) }
+}
+
 /// Conservative `([qx0, qy0, qx1, qy1], max_radius)` of every `ui_at` query `glass.wgsl` can emit
-/// for `g` on `vw × vh`, or `None` when inactive, `NaN`/non-positive-sized, or offscreen.
+/// for `g` on `vw × vh`, or `None` when inactive, `NaN`, or guaranteed `d > 1.0` inside the view.
 fn slab_sample_bounds(g: &Glass, vw: f64, vh: f64) -> Option<([f64; 4], f64)> {
     let presence = f64::from(g.p1[3]);
-    if presence.is_nan() || presence <= 0.0 || g.b[2].is_nan() || g.a.iter().any(|v| v.is_nan()) || g.a[2] <= 0.0 || g.a[3] <= 0.0 {
+    if presence.is_nan() || presence <= 0.0 || g.b[2].is_nan() || g.a.iter().any(|v| v.is_nan()) {
         return None;
     }
-    let (mut sx0, mut sy0) = (f64::from(g.a[0]), f64::from(g.a[1]));
-    let (mut sx1, mut sy1) = (sx0 + f64::from(g.a[2]), sy0 + f64::from(g.a[3]));
     let has_union = g.b[2] > 0.0;
-    if has_union {
-        if g.b.iter().any(|v| v.is_nan()) || g.r[2].is_nan() || g.r[3].is_nan() { return None; }
-        if g.b[3] > 0.0 {
-            let (bx0, by0) = (f64::from(g.b[0]), f64::from(g.b[1]));
-            (sx0, sy0) = (sx0.min(bx0), sy0.min(by0));
-            (sx1, sy1) = (sx1.max(bx0 + f64::from(g.b[2])), sy1.max(by0 + f64::from(g.b[3])));
-        }
-        let pad = f64::from(g.r[2]).max(0.0) * 0.25;
-        (sx0, sy0, sx1, sy1) = (sx0 - pad, sy0 - pad, sx1 + pad, sy1 + pad);
+    if has_union && (g.b.iter().any(|v| v.is_nan()) || g.r[2].is_nan() || g.r[3].is_nan()) {
+        return None;
     }
-    if [sx0, sy0, sx1, sy1].iter().any(|v| v.is_nan()) { return None; }
     let morph = f64::from(g.r[3]);
     let morph_ok = morph.is_finite() && (0.0..=1.0).contains(&morph);
-    // `fs` enters `shade` only for `d <= 1.0` with `±0.375` px rotated-grid supersampling.
     let (px0, py0, px1, py1) = if has_union && !morph_ok {
         (0.0, 0.0, vw, vh)
     } else {
-        ((sx0 - 1.0).max(0.0), (sy0 - 1.0).max(0.0), (sx1 + 1.0).min(vw), (sy1 + 1.0).min(vh))
+        // `fs` enters `shade` only for `d <= 1.0`; `smin(da, db, k) >= min(da, db) - k * 0.25`.
+        let pad = 1.0 + if has_union { f64::from(g.r[2]).max(0.0) * 0.25 } else { 0.0 };
+        let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut add = |b: Option<[f64; 4]>| {
+            let Some([x0, y0, x1, y1]) = b else { return };
+            let (c0, c1, c2, c3) = (x0.max(0.0), y0.max(0.0), x1.min(vw), y1.min(vh));
+            if c0 < c2 && c1 < c3 { acc = [acc[0].min(c0), acc[1].min(c1), acc[2].max(c2), acc[3].max(c3)]; }
+        };
+        add(rrect_bounds(g.a, g.r[0], pad));
+        if has_union { add(rrect_bounds(g.b, g.r[1], pad)); }
+        (acc[0], acc[1], acc[2], acc[3])
     };
     if px0 >= px1 || py0 >= py1 { return None; }
     let ([thick, _, gap, dome], [ior, disp, frost, _]) = (g.p0, g.p1);
-    if !g.p0.iter().all(|v| v.is_finite()) || !g.p1.iter().all(|v| v.is_finite()) || !morph_ok || thick < 0.0 || gap < 0.0 || dome < 0.0 {
+    let degenerate = g.a[2] <= 0.0 || g.a[3] <= 0.0 || (has_union && (!g.b[3].is_finite() || g.b[3] < 0.0));
+    if !g.p0.iter().all(|v| v.is_finite()) || !g.p1.iter().all(|v| v.is_finite()) || !morph_ok || degenerate || thick < 0.0 || gap < 0.0 || dome < 0.0 {
         return Some(([0.0, 0.0, vw, vh], f64::INFINITY));
     }
     let (gap, ior, disp) = (f64::from(gap), f64::from(ior), f64::from(disp));
@@ -822,9 +836,8 @@ mod scissor_tests {
             Glass::rounded(40.0, f32::NAN, 100.0, 60.0, 8.0),
             Glass::rounded(40.0, 40.0, f32::NAN, 60.0, 8.0),
             Glass::rounded(40.0, 40.0, 100.0, f32::NAN, 8.0),
-            Glass::rounded(40.0, 40.0, 0.0, 60.0, 8.0),
             Glass::rounded(40.0, 40.0, -10.0, 60.0, 8.0),
-            Glass::rounded(40.0, 40.0, 100.0, -1.0, 8.0),
+            Glass::rounded(40.0, 40.0, 100.0, -10.0, 8.0),
             ok.union([f32::NAN, 0.0, 20.0, 20.0], 4.0, 8.0, 0.5),
             ok.union([0.0, 0.0, f32::NAN, 20.0], 4.0, 8.0, 0.5),
         ];
@@ -832,7 +845,7 @@ mod scissor_tests {
             assert!(compute_mip_scissors(&[s], 1920, 1080, &dims).is_none());
         }
         assert!(compute_mip_scissors(&inactive, 1920, 1080, &dims).is_none());
-        let mixed = [inactive[0], inactive[7], ok, inactive[12]];
+        let mixed = [inactive[0], inactive[7], ok, inactive[11]];
         assert_eq!(
             compute_mip_scissors(&mixed, 1920, 1080, &dims),
             compute_mip_scissors(&[ok], 1920, 1080, &dims),
@@ -877,5 +890,39 @@ mod scissor_tests {
         let fallback = compute_mip_scissors(&[pill.ior(0.5)], 3840, 2160, &dims).expect("fallback");
         assert_eq!(fallback.count, LEVELS as usize);
         assert_eq!(fallback.rects[0], [0, 0, dims[0].0, dims[0].1]);
+    }
+
+    #[test]
+    fn continuous_corner_overshoot_and_degenerate_shapes_stay_covered() {
+        let dims = pyramid_mip_dims(3840, 2160);
+        // `sd_continuous` bulges ~1.24 px past the right edge at r = -800 (d ≈ 0.269 at (0.5, 1222.5)).
+        let bulge = Glass::rounded(-2501.0, 0.0, 2500.0, 2500.0, -800.0).thickness(0.0).gap(0.0).frost(1.0);
+        let plan = compute_mip_scissors(&[bulge], 3840, 2160, &dims).expect("continuous bulge must not cull");
+        assert_monotonic(plan, &dims);
+        let [x, y, w, h] = plan.rects[0];
+        assert!(x == 0 && w >= 1 && y <= 611 && y + h > 611, "mip-0 scissor missed (0, 1222): {:?}", plan.rects[0]);
+
+        // Continuous-corner overshoot on union B with offscreen A.
+        let off = Glass::rounded(-500.0, -500.0, 100.0, 100.0, 8.0).thickness(0.0).gap(0.0).frost(1.0);
+        let b_bulge = off.union([-2501.0, 0.0, 2500.0, 2500.0], -800.0, 0.0, 1.0);
+        let b_plan = compute_mip_scissors(&[b_bulge], 3840, 2160, &dims).expect("union B continuous bulge");
+        assert_monotonic(b_plan, &dims);
+
+        // Zero-height union B (`b.w > 0`) with offscreen A produces antialiased coverage along B.
+        let thin_b = off.union([40.0, 100.5, 120.0, 0.0], 12.0, 8.0, 1.0);
+        let tb = compute_mip_scissors(&[thin_b], 3840, 2160, &dims).expect("zero-height union B must not cull");
+        assert_monotonic(tb, &dims);
+        let [tx, ty, tw, th] = tb.rects[0];
+        assert!(tx <= 20 && tx + tw >= 80 && ty <= 50 && ty + th >= 51, "mip-0 missed union B: {:?}", tb.rects[0]);
+
+        // Degenerate zero-width and shallow-negative A (`d < 0.5`) stay conservatively covered.
+        for deg in [
+            Glass::rounded(40.0, 40.0, 0.0, 60.0, 8.0),
+            Glass::rounded(40.0, 40.0, 100.0, -0.5, 8.0),
+            off.union([40.0, 100.5, 120.0, -0.5], 12.0, 8.0, 1.0),
+        ] {
+            let dp = compute_mip_scissors(&[deg], 3840, 2160, &dims).expect("degenerate visible slab");
+            assert_eq!(dp.rects[0], [0, 0, dims[0].0, dims[0].1]);
+        }
     }
 }
