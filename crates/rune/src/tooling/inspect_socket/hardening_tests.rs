@@ -103,17 +103,20 @@ fn record_start_rejects_url_schemes_and_ffmpeg_args_escape_schemes_and_dashes() 
     }
 
     // Core record::ffmpeg_args also escapes URL schemes while preserving ordinary relative paths.
-    let url_args =
-        crate::tooling::record::ffmpeg_args(Path::new("file:/tmp/out.mp4"), (64, 64), 30.0, false)
-            .expect("ffmpeg_args");
-    assert_eq!(
-        url_args.last().map(String::as_str),
-        Some("./file:/tmp/out.mp4")
-    );
-    let plain_args =
-        crate::tooling::record::ffmpeg_args(Path::new("out.mp4"), (64, 64), 30.0, false)
-            .expect("ffmpeg_args");
-    assert_eq!(plain_args.last().map(String::as_str), Some("out.mp4"));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let url_args =
+            crate::tooling::record::ffmpeg_args(Path::new("file:/tmp/out.mp4"), (64, 64), 30.0, false)
+                .expect("ffmpeg_args");
+        assert_eq!(
+            url_args.last().map(String::as_str),
+            Some("./file:/tmp/out.mp4")
+        );
+        let plain_args =
+            crate::tooling::record::ffmpeg_args(Path::new("out.mp4"), (64, 64), 30.0, false)
+                .expect("ffmpeg_args");
+        assert_eq!(plain_args.last().map(String::as_str), Some("out.mp4"));
+    }
 }
 
 #[test]
