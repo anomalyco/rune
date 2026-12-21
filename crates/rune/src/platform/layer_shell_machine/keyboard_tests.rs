@@ -504,3 +504,32 @@ fn a_wire_key_that_overflows_the_xkb_offset_is_dropped() {
     assert_eq!(xkb_keycode(u32::MAX - 8), Some(u32::MAX));
     assert_eq!(xkb_keycode(u32::MAX - 9), Some(u32::MAX - 1));
 }
+
+#[test]
+fn decode_entered_keys_handles_empty_partial_words_and_cap() {
+    use super::keyboard::{MAX_ENTERED_KEYS, decode_entered_keys};
+
+    assert_eq!(decode_entered_keys(&[]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1, 2]), Vec::<u32>::new());
+    assert_eq!(decode_entered_keys(&[1, 2, 3]), Vec::<u32>::new());
+
+    let mut with_tail = Vec::new();
+    with_tail.extend_from_slice(&56u32.to_ne_bytes());
+    with_tail.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+    assert_eq!(decode_entered_keys(&with_tail), vec![56]);
+
+    let mut multi = Vec::new();
+    for code in [56u32, 15, 100] {
+        multi.extend_from_slice(&code.to_ne_bytes());
+    }
+    assert_eq!(decode_entered_keys(&multi), vec![56, 15, 100]);
+
+    let mut oversized = Vec::with_capacity((MAX_ENTERED_KEYS + 17) * 4);
+    for code in 0..(MAX_ENTERED_KEYS as u32 + 17) {
+        oversized.extend_from_slice(&code.to_ne_bytes());
+    }
+    let decoded = decode_entered_keys(&oversized);
+    assert_eq!(decoded.len(), MAX_ENTERED_KEYS);
+    assert_eq!(decoded, (0..MAX_ENTERED_KEYS as u32).collect::<Vec<_>>());
+}

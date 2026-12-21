@@ -221,7 +221,7 @@ impl State {
                 let kb = self.keyboards.entry(seat).or_default();
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
             }
-            RoutedSeatEvent::KeyboardEnter { seat, serial, ours } => {
+            RoutedSeatEvent::KeyboardEnter { seat, serial, ours, keys } => {
                 self.stop_repeat_for(seat);
                 if ours {
                     let was_empty = self.focused_seats.is_empty();
@@ -232,6 +232,16 @@ impl State {
                         .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: true });
                     self.input_serial_seat = Some(seat);
                     self.step_keyboard_focus(keyboard::FocusEvent::EnterOurs);
+                    if self.is_seat_focused(seat) {
+                        if let Some(xkb) = self.keyboards.get(&seat).and_then(|kb| kb.xkb.as_ref()) {
+                            let entered = Self::translate_entered_keys(xkb, &keys);
+                            if !entered.is_empty() {
+                                self.input.push(Input::EnteredKeys(entered));
+                            }
+                        } else if !keys.is_empty() {
+                            self.keyboards.entry(seat).or_default().pending_entered_keys = keys;
+                        }
+                    }
                 } else {
                     self.input_serial
                         .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: false });
@@ -282,6 +292,9 @@ impl State {
                     KeyPressState::Released => {
                         self.emit_key(seat, key, false, false);
                         if let Some(kb) = self.keyboards.get_mut(&seat) {
+                            if kb.xkb.is_none() {
+                                kb.pending_entered_keys.retain(|&k| k != key);
+                            }
                             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Release { key });
                         }
                     }
@@ -374,7 +387,8 @@ impl State {
 
     fn apply_keymap(&mut self, seat: u32, map: &str) {
         let compiled = keymap::compile_keymap_ref(map);
-        let has_any_xkb = {
+        let focused = self.is_seat_focused(seat);
+        let (has_any_xkb, entered) = {
             let kb = self.keyboards.entry(seat).or_default();
             kb.xkb = compiled.and_then(|compiled| {
                 let mut xkb_state = xkb::State::new(&compiled.keymap)?;
@@ -394,8 +408,24 @@ impl State {
             }) {
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             }
-            self.keyboards.values().any(|k| k.xkb.is_some())
+            let entered = if let Some(xkb) = kb.xkb.as_ref() {
+                let pending = std::mem::take(&mut kb.pending_entered_keys);
+                if focused && !pending.is_empty() {
+                    Self::translate_entered_keys(xkb, &pending)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                if !focused {
+                    kb.pending_entered_keys.clear();
+                }
+                Vec::new()
+            };
+            (self.keyboards.values().any(|k| k.xkb.is_some()), entered)
         };
         self.compose.on_keymap(has_any_xkb);
+        if !entered.is_empty() {
+            self.input.push(Input::EnteredKeys(entered));
+        }
     }
 }

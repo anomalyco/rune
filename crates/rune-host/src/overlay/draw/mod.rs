@@ -107,7 +107,7 @@ impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;
-        let _input = (!matches!(input, Input::Focus(_))
+        let _input = (!matches!(input, Input::Focus(_) | Input::EnteredKeys(_))
             && !(matches!(input, Input::Ime(_)) && !self.options.keys.takes_keys()))
             .then(crate::input::time::arrived_now);
         match input {
@@ -205,6 +205,10 @@ impl OverlayCore {
             }
             Input::KeyModifierState(state) => {
                 app.rt_mut().set_key_modifier_state(state);
+                return;
+            }
+            Input::EnteredKeys(keys) => {
+                app.rt_mut().seed_held_modifiers(&keys);
                 return;
             }
             Input::Physical(event, fallback, logical_modifier) => {

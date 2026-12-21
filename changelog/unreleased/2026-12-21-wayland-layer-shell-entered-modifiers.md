@@ -1,0 +1,1 @@
+- Seed held modifier keys from Wayland layer-shell `wl_keyboard.enter` snapshots so overlays with `.modifier_keys()` receive the release callback for modifiers already held at keyboard focus enter without synthesizing a press.

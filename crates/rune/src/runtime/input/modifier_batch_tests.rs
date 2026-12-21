@@ -595,3 +595,144 @@ fn physical_key_input_with_modifier_pairs_key_base_and_updates_held_mods_on_esca
     assert!(!rt.pressing());
     assert_eq!(rt.state.drag_phases.last(), Some(&(Phase::Up, true)));
 }
+
+#[test]
+fn seed_held_modifiers_releases_without_press_and_preserves_focus_lost_order() {
+    type Seen = Vec<(Key, Mods, bool, Option<PhysicalKeyCode>)>;
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().size(120.0, 80.0)
+    }
+    let none = Mods::default();
+    let alt = Mods { alt: true, ..none };
+    let shift = Mods { shift: true, ..none };
+    let key_ev = |key, pressed, mods| PhysicalInput::Key {
+        key,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: none,
+    };
+
+    // 1. Disabled modifier_keys ignores seeded snapshots, even if enabled afterward.
+    let mut rt = Runtime::new(Seen::new(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, tx| {
+        s.push((ev.key.clone(), ev.mods, tx.key_inferred(), tx.physical_key()));
+        true
+    });
+    rt.frame(0.0);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_key_input_with_modifier(key_ev(PhysicalKeyCode::AltLeft, false, alt), None, None, None);
+    rt.frame(0.0);
+    assert!(rt.state.is_empty());
+    rt.set_modifier_keys(true);
+    rt.physical_key_input_with_modifier(key_ev(PhysicalKeyCode::AltLeft, false, alt), None, None, None);
+    rt.frame(0.0);
+    assert!(rt.state.is_empty());
+
+    // 2. Non-modifier keys are ignored and seeding never synthesizes a press.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::Tab, None)]);
+    rt.physical_key_input_with_modifier(key_ev(PhysicalKeyCode::Tab, false, none), None, None, None);
+    rt.frame(0.0);
+    assert!(rt.state.is_empty());
+
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::Tab, None)]);
+    assert!(rt.core().kbd.modifier_keys.has_held());
+    assert!(!rt.physical_key_input_with_modifier(PhysicalInput::Modifiers(alt), None, None, None));
+    rt.frame(0.0);
+    assert!(rt.state.is_empty(), "seeding must not emit a press callback");
+
+    // 3. Real key-up emits one non-inferred release; trailing Modifiers(none) does not duplicate it.
+    assert!(rt.physical_key_input_with_modifier(key_ev(PhysicalKeyCode::AltLeft, false, alt), None, None, None));
+    rt.physical_key_input_with_modifier(PhysicalInput::Modifiers(none), None, None, None);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+    assert!(!rt.core().kbd.modifier_keys.has_held());
+    rt.state.clear();
+
+    // 4. Dual-side AltLeft + AltRight keeps mods.alt set until both sides release.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::AltRight, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.physical_input(key_ev(PhysicalKeyCode::AltRight, false, alt));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, alt, false, Some(PhysicalKeyCode::AltLeft)),
+            (Key::Modifier { modifier: Modifier::AltRight, pressed: false }, none, false, Some(PhysicalKeyCode::AltRight)),
+        ]
+    );
+    rt.state.clear();
+
+    // 5. Layout-level logical modifier override (AltRight -> AltGraph) matches its release.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltRight, Some(Modifier::AltGraph))]);
+    assert!(rt.physical_key_input_with_modifier(
+        key_ev(PhysicalKeyCode::AltRight, false, none),
+        None,
+        None,
+        Some(Modifier::AltGraph),
+    ));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltGraph, pressed: false }, none, false, Some(PhysicalKeyCode::AltRight))]
+    );
+    rt.state.clear();
+
+    // 6. FocusLost releases a seeded modifier as inferred.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, true, None)]
+    );
+    rt.state.clear();
+
+    // 7. Same-turn FocusLost -> seed -> Key(Released) keeps FIFO order.
+    rt.physical_input(key_ev(PhysicalKeyCode::ShiftLeft, true, shift));
+    rt.frame(0.0);
+    rt.state.clear();
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    assert!(rt.core().kbd.modifier_keys.has_held());
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::ShiftLeft, pressed: false }, none, true, None),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+        ]
+    );
+    rt.state.clear();
+
+    // 8. Same-turn FocusLost -> seed -> FocusLost releases prior held key, then seeded key.
+    rt.physical_input(key_ev(PhysicalKeyCode::ShiftLeft, true, shift));
+    rt.frame(0.0);
+    rt.state.clear();
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::ShiftLeft, pressed: false }, none, true, None),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, true, None),
+        ]
+    );
+    rt.state.clear();
+
+    // 9. Toggling modifier_keys off discards queued pending seeds.
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.set_modifier_keys(false);
+    rt.set_modifier_keys(true);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.frame(0.0);
+    assert!(rt.state.is_empty());
+}

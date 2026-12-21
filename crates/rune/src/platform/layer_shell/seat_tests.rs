@@ -611,3 +611,123 @@ fn late_keyboard_overlay_receives_cached_keymap_modifiers_and_repeat_info() -> s
     srv.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn keyboard_enter_emits_entered_keys_and_defers_until_keymap() -> std::io::Result<()> {
+    use crate::{Modifier, PhysicalInput, PhysicalKeyCode};
+
+    const ALT_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "test" { minimum = 8; maximum = 255; <TAB> = 23; <LALT> = 64; <RALT> = 108; };
+        xkb_types "test" {
+            virtual_modifiers Alt, LevelThree;
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "test" {
+            virtual_modifiers Alt, LevelThree;
+            interpret Alt_L+AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
+            interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; action = SetMods(modifiers=modMapMods); };
+        };
+        xkb_symbols "test" {
+            key <TAB> { [ Tab ] };
+            key <LALT> { [ Alt_L ] };
+            key <RALT> { [ ISO_Level3_Shift ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod5 { <RALT> };
+        };
+    };"#;
+
+    let send_enter = |tx: &mut UnixStream, kbd_id, serial, surf, keys: &[u32]| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        push_u32(&mut payload, (keys.len() * 4) as u32);
+        for &k in keys { push_u32(&mut payload, k); }
+        send_msg(tx, kbd_id, 1, &payload)
+    };
+    let send_leave = |tx: &mut UnixStream, kbd_id, serial, surf| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        send_msg(tx, kbd_id, 2, &payload)
+    };
+    let send_key = |tx: &mut UnixStream, kbd_id, serial, time, key, state| {
+        let mut payload = Vec::new();
+        for w in [serial, time, key, state] { push_u32(&mut payload, w); }
+        send_msg(tx, kbd_id, 3, &payload)
+    };
+
+    let (client, server) = UnixStream::pair()?;
+    let mut tx = server.try_clone()?;
+    let (_, srv) = spawn_seat_compositor(server, vec![(3, 2)]);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let display = display_of(&host);
+    let opts = OverlayOptions { input: OverlayInput::None, keys: KeyPolicy::Exclusive, ..Default::default() };
+    let mut ov = LayerSurface::new(display, "entered", test_placement(), false, &opts, None, false).expect("ov");
+    pump_until(&host, &mut [&mut ov], |ss| ss[0].is_configured() && ss[0].keyboard_id().is_some());
+    let kbd_id = ov.keyboard_id().unwrap();
+    let surf = ov.surface.id().protocol_id();
+    let has_xkb = xkb::Context::new().is_some();
+
+    // 1. Enter before keymap buffers scancodes; leave clears them.
+    send_enter(&mut tx, kbd_id, 1, surf, &[56, 15])?;
+    host_read_once(&host);
+    let pre = ov.dispatch().input;
+    assert!(pre.iter().any(|e| matches!(e, Input::Focus(true))));
+    assert!(pre.iter().all(|e| !matches!(e, Input::EnteredKeys(_))));
+    assert_eq!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys, [56, 15]);
+    send_leave(&mut tx, kbd_id, 2, surf)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    assert!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys.is_empty());
+
+    // 2. Enter before keymap strips keys released pre-keymap, then flushes when keymap compiles.
+    send_enter(&mut tx, kbd_id, 3, surf, &[56, 100, 15])?;
+    send_key(&mut tx, kbd_id, 4, 10, 15, 0)?; // Tab released before keymap
+    host_read_once(&host);
+    drop(ov.dispatch());
+    assert_eq!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys, [56, 100]);
+    send_keymap(&tx, kbd_id, ALT_KEYMAP)?;
+    host_read_once(&host);
+    let after_km = ov.dispatch().input;
+    if has_xkb {
+        assert!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys.is_empty());
+        assert!(after_km.iter().any(|e| matches!(
+            e,
+            Input::EnteredKeys(keys)
+                if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::AltRight, Some(Modifier::AltGraph))]
+        )));
+    }
+    send_leave(&mut tx, kbd_id, 5, surf)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+
+    // 3. With keymap loaded, Focus(true) -> EnteredKeys -> Physical(Key release) arrive in order.
+    send_enter(&mut tx, kbd_id, 6, surf, &[56, 15])?;
+    send_key(&mut tx, kbd_id, 7, 20, 56, 0)?;
+    host_read_once(&host);
+    let got = ov.dispatch().input;
+    if has_xkb {
+        let focus_idx = got.iter().position(|e| matches!(e, Input::Focus(true))).expect("focus");
+        let entered_idx = got
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::EnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::Tab, None)]
+            ))
+            .expect("entered keys");
+        let rel_idx = got
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::Physical(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+            ))
+            .expect("alt release");
+        assert!(focus_idx < entered_idx && entered_idx < rel_idx);
+    }
+
+    drop(ov);
+    drop(host);
+    drop(tx);
+    srv.join().unwrap();
+    Ok(())
+}

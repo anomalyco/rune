@@ -65,6 +65,7 @@ use keymap::feed_compose;
     Pinch { delta: f64, phase: crate::GesturePhase, cancelled: bool },
     Rotate { degrees: f32, phase: crate::GesturePhase, cancelled: bool },
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
+    EnteredKeys(Vec<(rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)>),
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
@@ -126,6 +127,8 @@ impl CloseSyncState {
     #[doc(hidden)] pub xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
     #[doc(hidden)] pub mod_state: Option<keyboard::ModState>,
     #[doc(hidden)] pub repeat: repeat::State,
+    /// Evdev scancodes from `wl_keyboard.enter` awaiting this seat's first compiled keymap.
+    #[doc(hidden)] pub pending_entered_keys: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -264,16 +267,19 @@ impl State {
         }
     }
 
-    /// Stops held-key repeat across every seat when the surface itself releases keys, hides, or ends.
+    /// Stops held-key repeat and drops pending pre-keymap `wl_keyboard.enter` snapshots across
+    /// every seat when the surface itself releases keys, hides, or ends.
     pub(super) fn stop_surface_repeats(&mut self) {
         for kb in self.keyboards.values_mut() {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+            kb.pending_entered_keys.clear();
         }
     }
 
     pub(super) fn stop_repeat_for(&mut self, seat: u32) {
         if let Some(kb) = self.keyboards.get_mut(&seat) {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+            kb.pending_entered_keys.clear();
         }
     }
 
@@ -400,6 +406,24 @@ impl State {
         let mods = self.seat_xkb_mods(Some(seat)).map_or_else(crate::Mods::default, |(m, _)| m);
         self.step_pointer_for(seat, pointer::Event::Frame { mods, framed });
     }
+    pub(super) fn translate_entered_keys(
+        xkb: &xkb::State,
+        keys: &[u32],
+    ) -> Vec<(rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)> {
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        keys.iter()
+            .filter_map(|&key| {
+                let keycode = keyboard::xkb_keycode(key)?;
+                let winit::keyboard::PhysicalKey::Code(code) =
+                    rune_el::shortcuts::PhysicalKeyCode::from_scancode(key)
+                else {
+                    return None;
+                };
+                Some((code, keymap::logical_modifier_for_code(xkb, keycode)))
+            })
+            .collect()
+    }
+
     fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
         // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
