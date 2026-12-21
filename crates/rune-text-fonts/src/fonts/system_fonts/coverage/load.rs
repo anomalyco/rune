@@ -246,7 +246,7 @@ impl FontState {
                         let key = super::super::async_load::PendingJobKey::Script(i as u8);
                         if self.fallbacks.async_load.has_unpromoted(key) && !self.script_fallback_covers(i, ch, attributes) {
                             self.fallbacks.async_load.promote_unresolved(key);
-                            self.has_unresolved_fallback = true;
+                            self.mark_unresolved_fallback();
                             rune_core::marks::text_missed();
                         }
                     }
@@ -509,7 +509,7 @@ impl FontState {
                 });
                 if uncovered {
                     self.fallbacks.async_load.promote_unresolved(super::super::async_load::PendingJobKey::Script(i as u8));
-                    self.has_unresolved_fallback = true;
+                    self.mark_unresolved_fallback();
                 }
             }
         }

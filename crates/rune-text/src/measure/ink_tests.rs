@@ -473,16 +473,35 @@ fn sync_cached_cjk_fallback_resolving_earlier_notdef_advances_invalidation_epoch
     let reshaped = w.layout_rich("字体修复issue", &[], style, 1.0, None);
     assert!(!reshaped.shaped.has_notdef);
 
-    // Batching two CJK loads inside `load_cold_fallbacks` (e.g. Yu Gothic then Microsoft YaHei on
-    // Windows) keeps the epoch flat on first registration, while a later reorder advances it.
+    // Batching two CJK loads via `with_deferred_cjk_register` (as in `load_cold_fallbacks`)
+    // commits the ordered per-locale lists once without bumping the epoch on first registration.
     let shared_b = crate::system::shared_fonts::SharedDefaultFonts::new();
     let mut wb = crate::TextSystem::new_with_shared_default(&shared_b, ("Inter", "ui-monospace"));
     let inv_b0 = lend(&mut wb, metrics_invalidation_epoch).expect("inv_b0");
-    wb.font_state.fallbacks.cjk_register_deferred = true;
     let yu = FontBlob::from_vec(make_test_font("Yu Gothic Mock", &['中'], false));
     let yahei = FontBlob::from_vec(make_test_font("Microsoft YaHei Mock", &['文'], false));
-    assert!(wb.register_cjk_entries(vec![(PathBuf::from("batch-yu.ttf"), yu)]));
-    assert!(wb.register_cjk_entries(vec![(PathBuf::from("batch-yahei.ttf"), yahei)]));
-    wb.font_state.flush_deferred_cjk_fallbacks();
+    wb.with_deferred_cjk_register(|ts| {
+        assert!(ts.font_state.fallbacks.cjk_register_deferred);
+        assert!(ts.register_cjk_entries(vec![(PathBuf::from("batch-yu.ttf"), yu)]));
+        assert!(ts.register_cjk_entries(vec![(PathBuf::from("batch-yahei.ttf"), yahei)]));
+    });
+    assert!(!wb.font_state.fallbacks.cjk_register_deferred);
     assert_eq!(lend(&mut wb, metrics_invalidation_epoch), Some(inv_b0));
+    let yu_id = wb.font_state.fonts.family_id("Yu Gothic Mock").expect("Yu Gothic Mock");
+    let yahei_id = wb.font_state.fonts.family_id("Microsoft YaHei Mock").expect("Microsoft YaHei Mock");
+    let hani = crate::fonts::locale::Script::from_bytes(*b"Hani");
+    let ja = crate::fonts::locale::Language::parse("ja").ok();
+    assert_eq!(wb.font_state.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(hani, None)), vec![yahei_id, yu_id]);
+    assert_eq!(wb.font_state.fonts.fallback_families(crate::fonts::locale::FallbackKey::new(hani, ja.as_ref())), vec![yu_id, yahei_id]);
+
+    // Unwinding inside `with_deferred_cjk_register` restores the flag without leaving it stuck.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wb.with_deferred_cjk_register(|ts| {
+            ts.font_state.fallbacks.cjk_register_dirty = true;
+            panic!("simulated panic during deferred CJK batch");
+        });
+    }));
+    assert!(unwound.is_err());
+    assert!(!wb.font_state.fallbacks.cjk_register_deferred);
+    assert!(!wb.font_state.fallbacks.cjk_register_dirty);
 }

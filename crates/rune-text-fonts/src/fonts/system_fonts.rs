@@ -332,8 +332,6 @@ impl super::FontState {
         present_families(&self.fonts, &self.family_aliases, names)
     }
 
-    /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new
-    /// font files, symbol families, or an emoji family.
     /// Marks `has_unresolved_fallback` with conservative overflow when specific `.notdef` code
     /// points are not tracked (such as an async-deferred lookup or plain-ASCII fast path).
     #[inline]
@@ -343,8 +341,9 @@ impl super::FontState {
     }
 
     /// Bumps `fallbacks.unresolved_resolved_epoch` when a synchronous fallback registration may
-    /// have resolved an earlier `.notdef` glyph or pending fallback, leaving it flat when newly
-    /// loaded families cover none of the recorded `.notdef` code points.
+    /// have resolved an earlier `.notdef` glyph or pending fallback, checking every registered
+    /// face (all weights/styles) in each loaded system-font family so styled-only coverage is not
+    /// missed. Returns immediately when no unresolved or tracked `.notdef` state is active.
     pub fn note_sync_fallback_resolved(&mut self) {
         if !self.has_unresolved_or_pending_fallback()
             && self.fallbacks.unresolved_chars.is_empty()
@@ -359,22 +358,27 @@ impl super::FontState {
             self.fallbacks.bump_unresolved_resolved();
             return;
         }
-        let mut cov = coverage::FamilyCoverage::from_ids(
-            self.font_files.family_ids(),
-            crate::fonts::locale::Attributes::default(),
-        );
-        if self.fallbacks.unresolved_chars.iter().any(|&ch| cov.covers(&self.fonts, ch)) {
+        let ids = self.font_files.family_ids_arc();
+        let covered = ids.iter().any(|&id| {
+            self.fonts.family(id).is_some_and(|fam| {
+                fam.fonts().iter().any(|face| {
+                    face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                    })
+                })
+            })
+        });
+        if covered {
             self.fallbacks.bump_unresolved_resolved();
         }
     }
 
+    /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new
+    /// font files, symbol families, or an emoji family.
     pub fn with_shape_invalidation(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
         let before = (self.font_files.len(), self.symbol_families.len(), self.emoji);
         let changed = f(self) || self.font_files.len() > before.0 || self.symbol_families.len() > before.1 || self.emoji != before.2;
-        if changed {
-            self.note_sync_fallback_resolved();
-            self.drop_shaped_if_unresolved();
-        }
+        if changed { self.drop_shaped_if_unresolved(); }
         changed
     }
 

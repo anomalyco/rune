@@ -336,6 +336,10 @@ impl FontState {
 
     pub fn invalidate_for_system_fallback(&mut self) {
         self.note_sync_fallback_resolved();
+        self.clear_for_system_fallback();
+    }
+
+    fn clear_for_system_fallback(&mut self) {
         self.has_unresolved_fallback = false;
         self.clear_primary_caches();
         self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
@@ -373,8 +377,9 @@ impl FontState {
     }
 
     pub fn drop_shaped_if_unresolved(&mut self) {
+        self.note_sync_fallback_resolved();
         if self.has_unresolved_or_pending_fallback() {
-            self.invalidate_for_system_fallback();
+            self.clear_for_system_fallback();
         }
         self.sync_fonts_gauge();
     }

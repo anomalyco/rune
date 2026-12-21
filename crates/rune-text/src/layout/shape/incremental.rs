@@ -639,7 +639,7 @@ impl TextSystem {
         let certified_ascii_table = s1.certified_ascii_table;
         // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
         drop(s1);
-        if !self.font_state.has_unresolved_fallback && window_has_notdef {
+        if window_has_notdef && (!self.font_state.has_unresolved_fallback || !self.font_state.fallbacks.unresolved_overflow) {
             self.font_state.mark_unresolved_fallback();
         }
         let finished = self.finish_cold_layout(
