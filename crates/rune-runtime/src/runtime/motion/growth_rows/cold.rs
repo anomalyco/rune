@@ -11,7 +11,7 @@ use crate::el::RowBottom;
 /// row's presented top, clamped at `min_top` below the row's top. Shared by
 /// `apply_ride_bottom_cold` and `enclosing_growth` viewport projection.
 #[inline]
-pub(super) fn ride_bottom_total_shift(
+pub(crate) fn ride_bottom_total_shift(
     row_h: f32,
     layout_h: f32,
     deficit: f32,
