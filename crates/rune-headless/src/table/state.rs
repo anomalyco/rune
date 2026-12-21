@@ -185,7 +185,9 @@ impl TableState {
     /// [`Self::column_order`].
     pub fn visible_column_indices(&self, declared_ids: &[&str]) -> Vec<usize> {
         let mut indices = ordered_column_indices(declared_ids, &self.order);
-        indices.retain(|&idx| !self.hidden.contains(declared_ids[idx]));
+        if !self.hidden.is_empty() {
+            indices.retain(|&idx| !self.hidden.contains(declared_ids[idx]));
+        }
         indices
     }
 
