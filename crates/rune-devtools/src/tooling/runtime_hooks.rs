@@ -71,7 +71,7 @@ fn new_commit_meter() -> Box<dyn tooling_hooks::CommitMeterBackend> {
     Box::new(super::perf_warn::CommitMeter::default())
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 fn finish_interaction(
     tracker: &mut super::interaction::Tracker,
     finished: super::interaction::Finished,
@@ -121,7 +121,7 @@ fn finish_interaction(
     tracker.roll(false);
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
     fn note(
         &mut self,
@@ -237,15 +237,15 @@ impl tooling_hooks::InteractionTrackerBackend for super::interaction::Tracker {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 fn new_interaction_tracker() -> Box<dyn tooling_hooks::InteractionTrackerBackend> {
     Box::new(super::interaction::Tracker::default())
 }
 
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 #[doc(hidden)] pub struct NoopInteractionTracker;
 
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 impl tooling_hooks::InteractionTrackerBackend for NoopInteractionTracker {
     fn note(
         &mut self,
@@ -336,21 +336,21 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         new_idle_meter,
         #[cfg(debug_assertions)]
         new_commit_meter,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         interaction_on: super::interaction::on,
-        #[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         interaction_on: || false,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         interaction_active: super::interaction::active,
-        #[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         interaction_active: || false,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         interaction_add: super::interaction::add,
-        #[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         interaction_add: |_, _| {},
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         new_interaction_tracker,
-        #[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         new_interaction_tracker: || Box::new(NoopInteractionTracker),
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         is_playground_stage: crate::playground::is_stage,

@@ -127,7 +127,7 @@ pub mod tooling {
     #[doc(hidden)]
     #[path = "../../tests/facade_shim/tooling_inspect_socket.rs"]
     pub mod inspect_socket;
-    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
     #[doc(hidden)]
     #[path = "."]
     pub mod interaction {
@@ -222,7 +222,7 @@ pub mod tooling {
         #[path = "preview_tests.rs"]
         mod tests;
     }
-    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
     #[doc(hidden)]
     #[path = "."]
     pub mod record {

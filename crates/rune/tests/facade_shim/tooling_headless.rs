@@ -89,6 +89,7 @@ pub mod capture {
     use rune_json::json;
     #[allow(unused_imports)]
     use crate::tooling::{Args, Ev, Trace};
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(unused_imports)]
     use crate::tooling::record::DecodedFrame;
     #[allow(unused_imports)]

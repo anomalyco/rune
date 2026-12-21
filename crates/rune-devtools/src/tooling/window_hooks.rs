@@ -422,7 +422,7 @@ fn headless_window_spec(
         launch_first_frame: super::perf_warn::launch::first_frame,
         #[cfg(debug_assertions)]
         perf_warn_timed,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         flush_interaction: super::interaction::flush,
         #[cfg(any(
             feature = "tooling",
