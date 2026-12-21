@@ -835,3 +835,81 @@ fn fold_header_overlap_catches_sliver_peek_and_transparent_collision() {
     }
     assert!(!kinds(&r_clean).contains(&"fold-header-overlap"), "{:?}", check(&r_clean));
 }
+
+#[test]
+fn duplicate_container_frame_keys_keep_fold_sweep_detection() {
+    let mut r = rec(
+        vec![
+            (
+                "fold",
+                vec![
+                    (0, [0.0, 0.0, 400.0, 200.0], 1.0),
+                    (0, [0.0, 0.0, 400.0, 200.0], 1.0),
+                    (1, [0.0, 0.0, 400.0, 200.0], 1.0),
+                ],
+            ),
+            (
+                "fold/row",
+                vec![
+                    (0, [0.0, 20.0, 400.0, 20.0], 1.0),
+                    (1, [0.0, 80.0, 400.0, 20.0], 1.0),
+                ],
+            ),
+        ],
+        2,
+    );
+    r.tracks[0].frames[0].1.flags |= GROWING;
+    r.tracks[1].parent = Some(0);
+    r.watch_fold(FoldWitness::new("fold", "fold/row"));
+    let direct = check(&r);
+    assert!(
+        direct.iter().any(|f| f.kind == "fold-sweep" && f.frame == 1),
+        "expected fold-sweep at frame 1 from first duplicate frame-0 sample: {direct:?}"
+    );
+    let replayed = check_json(&r.to_json()).expect("replay duplicate container frames");
+    assert_eq!(
+        direct.iter().map(|f| (f.kind, f.element.as_str(), f.frame, f.detail.as_str())).collect::<Vec<_>>(),
+        replayed.iter().map(|f| (f.kind, f.element.as_str(), f.frame, f.detail.as_str())).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn duplicate_frame_keys_in_pushed_match_track_at() {
+    for (dup_29, dup_30, short_group) in [
+        ([28.0, 84.0], [84.0, 84.0], false),
+        ([84.0, 28.0], [84.0, 84.0], false),
+        ([28.0, 28.0], [84.0, 28.0], false),
+        ([28.0, 28.0], [28.0, 84.0], false),
+        ([28.0, 84.0], [84.0, 84.0], true),
+        ([84.0, 28.0], [84.0, 84.0], true),
+    ] {
+        let mut group = Vec::new();
+        for k in if short_group { 28..32 } else { 0..60 } {
+            if k == 29 {
+                group.push((29, [0.0, 100.0, 100.0, dup_29[0]], 1.0));
+                group.push((29, [0.0, 100.0, 100.0, dup_29[1]], 1.0));
+            } else if k == 30 {
+                group.push((30, [0.0, 100.0, 100.0, dup_30[0]], 1.0));
+                group.push((30, [0.0, 100.0, 100.0, dup_30[1]], 1.0));
+            } else {
+                group.push((k, [0.0, 100.0, 100.0, if k < 30 { 28.0 } else { 84.0 }], 1.0));
+            }
+        }
+        let below: Vec<_> = (0..60)
+            .map(|k| (k, [0.0, if k < 30 { 128.0 } else { 184.0 }, 100.0, 40.0], 1.0))
+            .collect();
+        let mut r = rec(vec![("g", group), ("b", below)], 60);
+        r.inputs.push((30, "tap".into()));
+        let expected_pushed = match (r.tracks[0].at(29), r.tracks[0].at(30)) {
+            (Some(oa), Some(ob)) => {
+                ((ob.rect[3] - oa.rect[3]).abs() - 56.0).abs() <= 0.25
+                    && oa.rect[1] + oa.rect[3] <= 128.0 + 0.5
+                    && (ob.rect[1] + ob.rect[3] - oa.rect[1] - oa.rect[3] - 56.0).abs() < 0.25
+            }
+            _ => false,
+        };
+        let findings = check(&r);
+        let below_jumped = findings.iter().any(|f| f.element == "b" && f.kind == "jump" && f.frame == 30);
+        assert_eq!(below_jumped, !expected_pushed, "dup_29={dup_29:?} dup_30={dup_30:?} short={short_group}: {findings:?}");
+    }
+}
