@@ -18,7 +18,8 @@ use crate::split::names::{
 use crate::split::patch::{write_custom_section, write_str, write_uleb128_u32};
 use crate::split::plan::{ModulePlan, PlannedExportWrapper, PlannedFuncImport};
 use crate::split::reloc::{
-    BodyReloc, LinkingMetadata, LinkingSymbol, ParsedElement, ParsedElementKind, ParsedExport,
+    BodyReloc, LinkingMetadata, LinkingSymbol, ParsedElemItem, ParsedElement, ParsedElementKind,
+    ParsedExport,
     ParsedFuncBody, ParsedModule, parse_wasm_module,
 };
 
@@ -189,6 +190,13 @@ fn dense_map_and_slot_map_remove_reinsert_and_max_end() {
     assert_eq!(slots.iter().collect::<Vec<_>>(), vec![(10, 100)]);
     assert_eq!(slots.remove(10), Some(100));
     assert!(slots.is_empty() && slots.max_end == 11);
+    slots.insert_null(2);
+    assert!(slots.null_slots.contains(&2));
+    slots.insert(2, 22);
+    assert!(!slots.null_slots.contains(&2));
+    slots.insert_null(2);
+    assert_eq!(slots.remove(2), None);
+    assert!(!slots.null_slots.contains(&2));
 }
 
 #[test]
@@ -255,14 +263,14 @@ fn build_split_plan_rejects_out_of_range_indices_without_allocating() {
     let mut bad_elem = minimal_split_module();
     bad_elem.elements.push(ParsedElement {
         kind: ParsedElementKind::Active { table_index: 0, offset_const: Some(1) },
-        funcs: vec![Some(HUGE)],
+        funcs: vec![ParsedElemItem::Func(HUGE)],
     });
     assert!(build_split_plan(&bad_elem).is_err());
 
     let mut overflow_null = minimal_split_module();
     overflow_null.elements.push(ParsedElement {
         kind: ParsedElementKind::Active { table_index: 0, offset_const: Some(u32::MAX) },
-        funcs: vec![None],
+        funcs: vec![ParsedElemItem::Null],
     });
     assert!(build_split_plan(&overflow_null).is_err());
 
@@ -444,6 +452,7 @@ fn emit_name_section_orders_dedups_and_streams_prefixes() {
         exports: Vec::new(),
         start_func: None,
         active_elements: Vec::new(),
+        null_elements: Vec::new(),
         data_segments: Vec::new(),
         manifest_imports: Vec::new(),
         split_point_symbols: Vec::new(),

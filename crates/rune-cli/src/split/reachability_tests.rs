@@ -17,7 +17,7 @@ use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
 };
-use crate::split::reloc::parse_wasm_module;
+use crate::split::reloc::{ParsedElemItem, parse_wasm_module};
 use crate::split::split_wasm_bytes;
 
 fn push_body(
@@ -931,8 +931,9 @@ fn element_expressions_preserve_slots_clear_overwrites_and_advance_dispatch_base
     Validator::new_with_features(WasmFeatures::all()).validate_all(&wasm).expect("valid elem-expr fixture");
 
     let parsed = parse_wasm_module(&wasm).expect("parse elem-expr");
-    assert_eq!(parsed.elements[0].funcs, vec![None, Some(4), None, Some(2), Some(3), Some(5)]);
-    assert_eq!(parsed.elements[1].funcs, vec![None]);
+    use ParsedElemItem::{Func, Null, Other};
+    assert_eq!(parsed.elements[0].funcs, vec![Null, Func(4), Other, Func(2), Func(3), Func(5)]);
+    assert_eq!(parsed.elements[1].funcs, vec![Null]);
     let plan = build_split_plan(&parsed).expect("plan elem-expr");
     assert_eq!(plan.main.active_elements, vec![(2, PlannedElemTarget::Func(4)), (5, PlannedElemTarget::Func(3))]);
     assert_eq!(plan.dispatch_slots[&1], 7);

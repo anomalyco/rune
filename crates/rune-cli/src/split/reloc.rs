@@ -49,11 +49,15 @@ pub struct ParsedExport {
     pub index: u32,
 }
 
+/// A single entry in a [`ParsedElement`] segment, preserving per-slot positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedElemItem { Func(u32), Null, Other }
+
 /// An element segment in the input module.
 #[derive(Debug, Clone)]
 pub struct ParsedElement {
     pub kind: ParsedElementKind,
-    pub funcs: Vec<Option<u32>>,
+    pub funcs: Vec<ParsedElemItem>,
 }
 
 /// Kind of element segment.
@@ -412,20 +416,13 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                     };
                     let mut funcs = Vec::new();
                     match elem.items {
-                        ElementItems::Functions(r) => {
-                            for f in r {
-                                funcs.push(Some(f.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?));
-                            }
-                        }
-                        ElementItems::Expressions(_, r) => {
-                            for expr in r {
-                                let expr = expr.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?;
-                                funcs.push(eval_const_func_expr(
-                                    bytes, expr.get_binary_reader().range(),
-                                    num_imported_globals, &defined_globals, 0,
-                                )?);
-                            }
-                        }
+                        ElementItems::Functions(r) => for f in r {
+                            funcs.push(ParsedElemItem::Func(f.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?));
+                        },
+                        ElementItems::Expressions(_, r) => for expr in r {
+                            let expr = expr.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?;
+                            funcs.push(eval_const_func_expr(bytes, expr.get_binary_reader().range(), num_imported_globals, &defined_globals, 0)?);
+                        },
                     }
                     elements.push(ParsedElement { kind, funcs });
                 }
@@ -646,24 +643,24 @@ fn unmapped_reloc(section: &str, entry: &RelocationEntry, target: &str) -> CliEr
 
 fn eval_const_func_expr(
     bytes: &[u8], range: Range<usize>, num_imported_globals: u32, defined_globals: &[ParsedGlobal], depth: u8,
-) -> Result<Option<u32>, CliError> {
-    if depth > 4 { return Ok(None); }
-    let mut result: Option<Option<u32>> = None;
+) -> Result<ParsedElemItem, CliError> {
+    if depth > 4 { return Ok(ParsedElemItem::Other); }
+    let mut result: Option<ParsedElemItem> = None;
     for op in OperatorsReader::new(BinaryReader::new(&bytes[range.clone()], range.start)) {
         let val = match op.map_err(|e| error_fmt(format_args!("invalid elem expr: {e}")))? {
-            Operator::RefFunc { function_index } => Some(function_index),
-            Operator::RefNull { .. } => None,
+            Operator::RefFunc { function_index } => ParsedElemItem::Func(function_index),
+            Operator::RefNull { .. } => ParsedElemItem::Null,
             Operator::GlobalGet { global_index } => {
-                let Some(g) = global_index.checked_sub(num_imported_globals).and_then(|i| defined_globals.get(i as usize)) else { return Ok(None); };
-                if g.ty.mutable { return Ok(None); }
+                let Some(g) = global_index.checked_sub(num_imported_globals).and_then(|i| defined_globals.get(i as usize)) else { return Ok(ParsedElemItem::Other); };
+                if g.ty.mutable { return Ok(ParsedElemItem::Other); }
                 eval_const_func_expr(bytes, g.init_expr_range.clone(), num_imported_globals, defined_globals, depth + 1)?
             }
             Operator::End => break,
-            _ => return Ok(None),
+            _ => return Ok(ParsedElemItem::Other),
         };
-        if result.replace(val).is_some() { return Ok(None); }
+        if result.replace(val).is_some() { return Ok(ParsedElemItem::Other); }
     }
-    Ok(result.flatten())
+    Ok(result.unwrap_or(ParsedElemItem::Other))
 }
 
 fn scan_const_expr_funcs(expr: &ConstExpr<'_>) -> Result<Vec<u32>, CliError> {

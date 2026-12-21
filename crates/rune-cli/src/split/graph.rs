@@ -15,7 +15,7 @@ use crate::split::plan::{
     build_main_plan, plan_cross_module_exports,
 };
 use crate::split::reloc::{
-    LinkingSymbol, ParsedDataKind, ParsedElementKind, ParsedFuncBody, ParsedModule,
+    LinkingSymbol, ParsedDataKind, ParsedElemItem, ParsedElementKind, ParsedFuncBody, ParsedModule,
 };
 
 pub(crate) const WBINDGEN_PLACEHOLDER_MODULE: &str = "__wbindgen_placeholder__";
@@ -131,12 +131,8 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     for c in 0..chunk_list.len() { sort_data_canonical(module, &mut chunk_data[data_off[c]..data_off[c + 1]]); }
 
     let export_maps = plan_cross_module_exports(
-        module,
-        &split_func_set,
-        &wbg,
-        &func_slots,
-        &shared_funcs,
-        &chunk_funcs,
+        module, &split_func_set, &wbg, &func_slots,
+        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data,
     )?;
     let main = build_main_plan(
         module,
@@ -438,11 +434,13 @@ fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError
                 let slot = u32::try_from(i).ok().and_then(|n| base.checked_add(n)).filter(|&s| s != u32::MAX)
                     .ok_or_else(|| error_fmt(format_args!("active element segment slot overflow at base {base} + {i}")))?;
                 slots.max_end = slots.max_end.max(slot.saturating_add(1));
-                if let Some(func_idx) = item {
-                    check_dense_index(func_idx, total_funcs, "element segment function")?;
-                    slots.insert(slot, func_idx);
-                } else {
-                    slots.remove(slot);
+                match item {
+                    ParsedElemItem::Func(func_idx) => {
+                        check_dense_index(func_idx, total_funcs, "element segment function")?;
+                        slots.insert(slot, func_idx);
+                    }
+                    ParsedElemItem::Null => slots.insert_null(slot),
+                    ParsedElemItem::Other => { slots.remove(slot); }
                 }
             }
         }

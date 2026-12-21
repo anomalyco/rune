@@ -9,7 +9,9 @@ use wasmparser::{BinaryReader, BlockType, FuncType, Operator, OperatorsReader, R
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::BUILD_ID_SECTION;
-use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
+use crate::split::data::{
+    coalesce_data_segments, collect_indexed_data_segments, write_data_section, write_element_section,
+};
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::Owner;
 use crate::split::patch::{
@@ -330,30 +332,7 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         mapped_active.push((slot, mapped));
     }
     let declared = collect_declared_ref_funcs(module, plan, &maps.func_map, &active_out)?;
-    if !mapped_active.is_empty() || !declared.is_empty() {
-        let runs = coalesce_element_runs(&mapped_active);
-        sec.clear();
-        write_uleb128_u32((runs.len() + usize::from(!declared.is_empty())) as u32, &mut sec);
-        for (start_slot, range) in runs {
-            sec.push(0x00);
-            sec.push(0x41);
-            write_sleb128_i64(start_slot as i64, &mut sec);
-            sec.push(0x0B);
-            write_uleb128_u32(range.len() as u32, &mut sec);
-            for &(_, mapped) in &mapped_active[range] {
-                write_uleb128_u32(mapped, &mut sec);
-            }
-        }
-        if !declared.is_empty() {
-            sec.push(0x03);
-            sec.push(0x00);
-            write_uleb128_u32(declared.len() as u32, &mut sec);
-            for out_idx in declared {
-                write_uleb128_u32(out_idx, &mut sec);
-            }
-        }
-        write_section(9, &sec, &mut out);
-    }
+    write_element_section(&mapped_active, &declared, &plan.null_elements, &mut sec, &mut out);
 
     // Section 12: DataCount
     if needs_data_count {
@@ -717,20 +696,6 @@ fn emit_remapped_or_raw_op(
         _ => out.extend_from_slice(raw_op),
     }
     Ok(())
-}
-
-fn coalesce_element_runs(entries: &[(u32, u32)]) -> Vec<(u32, Range<usize>)> {
-    let mut runs: Vec<(u32, Range<usize>)> = Vec::new();
-    for (idx, &(slot, _)) in entries.iter().enumerate() {
-        if let Some((start, range)) = runs.last_mut() {
-            if *start + range.len() as u32 == slot {
-                range.end = idx + 1;
-                continue;
-            }
-        }
-        runs.push((slot, idx..idx + 1));
-    }
-    runs
 }
 
 fn lookup_index(
