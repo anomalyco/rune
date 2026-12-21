@@ -8,9 +8,9 @@ use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, HCBT_ACTIVATE, HCBT_SETFOCUS,
-    HHOOK, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetWindowLongW, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_CBT, WS_EX_NOACTIVATE,
+    HHOOK, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetWindowLongW,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT, WS_EX_NOACTIVATE,
 };
 
 use super::state::WindowFlags;
@@ -191,8 +191,108 @@ pub(crate) unsafe fn execute_maximize_action(window: HWND, action: MaximizeActio
     }
 }
 
+/// One-shot post-`ShowWindow` recovery when Windows overrides the process's first `ShowWindow`
+/// call with `STARTUPINFOW.wShowWindow` (`SW_SHOWMINNOACTIVE`, `SW_MINIMIZE`, `SW_SHOWMINIMIZED`,
+/// or `SW_HIDE`), leaving a requested visible, unminimized window iconic or hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostShowRecovery {
+    None,
+    Restore,
+    RestoreNoActivate,
+    RetryShow,
+}
+
+/// Decides whether a `ShowWindow` call for `new` flags requires a single corrective call based on
+/// the live Win32 `IsIconic` and `IsWindowVisible` state.
+#[inline]
+pub(crate) fn plan_post_show_recovery(
+    new: WindowFlags,
+    iconic: bool,
+    visible: bool,
+    activate: bool,
+) -> PostShowRecovery {
+    if !new.contains(WindowFlags::VISIBLE) || new.contains(WindowFlags::MINIMIZED) {
+        return PostShowRecovery::None;
+    }
+    if iconic {
+        if activate {
+            PostShowRecovery::Restore
+        } else {
+            PostShowRecovery::RestoreNoActivate
+        }
+    } else if !visible {
+        PostShowRecovery::RetryShow
+    } else {
+        PostShowRecovery::None
+    }
+}
+
+/// Calls `ShowWindow(window, cmd)` and, when `new` requests a visible, unminimized window,
+/// recovers once if the process's first `ShowWindow` was overridden by `STARTUPINFOW.wShowWindow`.
+/// Restores under [`NoActivateShowGuard`] when `!activate` and never loops.
+pub(crate) unsafe fn show_window_with_startup_recovery(
+    window: HWND,
+    new: WindowFlags,
+    cmd: SHOW_WINDOW_CMD,
+    activate: bool,
+) {
+    // SAFETY: `window` is a valid HWND owned by the calling UI thread.
+    unsafe {
+        crate::win32::ignore(ShowWindow(window, cmd));
+        if !new.contains(WindowFlags::VISIBLE) || new.contains(WindowFlags::MINIMIZED) {
+            return;
+        }
+        match plan_post_show_recovery(
+            new,
+            IsIconic(window) != 0,
+            IsWindowVisible(window) != 0,
+            activate,
+        ) {
+            PostShowRecovery::None => {}
+            PostShowRecovery::Restore => {
+                crate::win32::ignore(ShowWindow(window, SW_RESTORE));
+            }
+            PostShowRecovery::RestoreNoActivate => {
+                let _guard = NoActivateShowGuard::enter(window);
+                crate::win32::ignore(ShowWindow(window, SW_RESTORE));
+            }
+            PostShowRecovery::RetryShow => {
+                crate::win32::ignore(ShowWindow(window, cmd));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[inline]
 pub(crate) fn dummy_null_hwnd() -> HWND {
     ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PostShowRecovery, plan_post_show_recovery};
+    use crate::win32::state::WindowFlags;
+
+    #[test]
+    fn post_show_recovery_handles_startupinfo_minimize_and_hide() {
+        let vis = WindowFlags::VISIBLE;
+        let vis_min = WindowFlags::VISIBLE | WindowFlags::MINIMIZED;
+        let hidden = WindowFlags::empty();
+
+        assert_eq!(plan_post_show_recovery(vis, true, true, false), PostShowRecovery::RestoreNoActivate);
+        assert_eq!(plan_post_show_recovery(vis, true, false, false), PostShowRecovery::RestoreNoActivate);
+        assert_eq!(plan_post_show_recovery(vis, true, true, true), PostShowRecovery::Restore);
+        assert_eq!(plan_post_show_recovery(vis, true, false, true), PostShowRecovery::Restore);
+        assert_eq!(plan_post_show_recovery(vis, false, false, false), PostShowRecovery::RetryShow);
+        assert_eq!(plan_post_show_recovery(vis, false, false, true), PostShowRecovery::RetryShow);
+        assert_eq!(plan_post_show_recovery(vis, false, true, false), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(vis, false, true, true), PostShowRecovery::None);
+
+        // Explicit minimized or hidden requests never trigger recovery.
+        assert_eq!(plan_post_show_recovery(vis_min, true, true, false), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(vis_min, false, false, true), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(hidden, true, false, true), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(hidden, false, false, false), PostShowRecovery::None);
+    }
 }
