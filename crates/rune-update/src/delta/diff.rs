@@ -13,6 +13,9 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "fast-diff")]
+use zstd::stream::raw::CParameter;
+
 #[cfg(not(unix))]
 use super::format::DEFAULT_FILE_MODE;
 use super::format::{self, DIFF_WINDOW_LOG, Entry, PatchManifest};
@@ -29,11 +32,18 @@ const DEFAULT_MIN_PATCH_BYTES: u64 = 4096;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_WORKERS: usize = 8;
 const MAX_BATCH_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(feature = "fast-diff")]
+const ZSTD_MT_OVERLAP_LOG: u32 = 8;
+#[cfg(feature = "fast-diff")]
+const ZSTD_MT_JOB_BYTES: u32 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
     pub format: PatchFormat,
     pub zstd_level: i32,
+    /// Worker count for `zstdmt` compression (under `fast-diff`, when `> 1`) and the cap
+    /// for [`create_patch`]'s scan/diff worker pool (clamped to `1..=8`). `None` uses
+    /// available parallelism capped at `8`; `Some(0)` or `Some(1)` stays single-threaded.
     pub zstd_threads: Option<u32>,
     pub sort_partitions: usize,
     pub scan_chunk_size: Option<usize>,
@@ -245,13 +255,27 @@ fn default_diff_workers() -> usize {
         .min(MAX_DIFF_WORKERS)
 }
 
+pub(crate) fn resolve_diff_workers(zstd_threads: Option<u32>) -> usize {
+    zstd_threads
+        .map_or_else(default_diff_workers, |w| {
+            usize::try_from(w).unwrap_or(MAX_DIFF_WORKERS)
+        })
+        .clamp(1, MAX_DIFF_WORKERS)
+}
+
 pub fn create_patch(
     old_dir: &Path,
     new_dir: &Path,
     out_path: &Path,
     opts: &DiffOptions,
 ) -> Result<DiffStats, String> {
-    create_patch_with_workers(old_dir, new_dir, out_path, opts, default_diff_workers())
+    create_patch_with_workers(
+        old_dir,
+        new_dir,
+        out_path,
+        opts,
+        resolve_diff_workers(opts.zstd_threads),
+    )
 }
 
 pub(crate) fn create_patch_with_workers(
@@ -322,19 +346,28 @@ fn build_patch_files(
             .map_err(|e| format!("could not set zstd window_log: {e}"))?;
         enc.include_checksum(true)
             .map_err(|e| format!("could not enable zstd checksum: {e}"))?;
-        match opts.zstd_threads {
-            Some(workers) if workers > 1 => enc
-                .multithread(workers)
-                .map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?,
-            Some(_) => {}
-            None => {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| u32::try_from(n.get().min(8)).unwrap_or(1))
-                    .unwrap_or(1);
-                if workers > 1 {
-                    enc.multithread(workers).ok();
-                }
+        let mt_enabled = match opts.zstd_threads {
+            Some(workers) if workers > 1 => {
+                enc.multithread(workers)
+                    .map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?;
+                true
             }
+            Some(_) => false,
+            None => {
+                let workers = u32::try_from(default_diff_workers()).unwrap_or(1);
+                workers > 1 && enc.multithread(workers).is_ok()
+            }
+        };
+        if mt_enabled {
+            // With `DIFF_WINDOW_LOG = 23` (8 MiB), `zstdmt` defaults to a 32 MiB job size
+            // (`1 << max(20, windowLog + 2)`), starving workers on smaller delta payloads.
+            // Level 19 (`ZSTD_btultra2`) also defaults to `overlapLog = 9` (full 8 MiB
+            // window), and libzstd clamps `jobSize >= overlapSize`; lowering `OverlapSizeLog`
+            // to `8` (4 MiB) before setting `JobSize` keeps 4 MiB jobs from clamping to 8 MiB.
+            enc.set_parameter(CParameter::OverlapSizeLog(ZSTD_MT_OVERLAP_LOG))
+                .map_err(|e| format!("could not set zstd overlap log: {e}"))?;
+            enc.set_parameter(CParameter::JobSize(ZSTD_MT_JOB_BYTES))
+                .map_err(|e| format!("could not set zstd job size: {e}"))?;
         }
         enc
     };
@@ -350,8 +383,8 @@ fn build_patch_files(
             rune_zstd::Encoder::new(BufWriter::with_capacity(IO_BUF_BYTES, payload_file), level);
         enc.window_log(DIFF_WINDOW_LOG)
             .map_err(|e| format!("could not set zstd window_log: {e}"))?;
-        // `rune-zstd` is strictly single-threaded; retain `DiffOptions::zstd_threads` for API
-        // compatibility without enabling multi-threaded libzstd (`zstdmt`).
+        // `rune-zstd` is strictly single-threaded; `opts.zstd_threads` still caps `create_patch`
+        // scan/diff workers without enabling multi-threaded libzstd (`zstdmt`).
         let _ = opts.zstd_threads;
         enc
     };

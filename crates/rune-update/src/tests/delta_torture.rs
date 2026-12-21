@@ -828,3 +828,101 @@ fn delta_parallel_matches_single_worker_byte_for_byte() {
     apply_patch(&old_dir, &par_path, &out_dir, None, None, None).unwrap();
     assert_eq!(snapshot_tree(&out_dir), snapshot_tree(&new_dir));
 }
+
+#[test]
+fn delta_diff_workers_bounded_by_zstd_threads() {
+    assert_eq!(delta::diff::resolve_diff_workers(Some(0)), 1);
+    assert_eq!(delta::diff::resolve_diff_workers(Some(1)), 1);
+    assert_eq!(delta::diff::resolve_diff_workers(Some(4)), 4);
+    assert_eq!(delta::diff::resolve_diff_workers(Some(5)), 5);
+    assert_eq!(delta::diff::resolve_diff_workers(Some(99)), 8);
+    let auto = delta::diff::resolve_diff_workers(None);
+    assert!((1..=8).contains(&auto), "unexpected auto workers: {auto}");
+}
+
+#[cfg(feature = "fast-diff")]
+#[test]
+fn fast_diff_multi_job_zstdmt_roundtrip_and_single_thread_determinism() {
+    const TILE_BYTES: usize = 64 * 1024;
+    const LARGE_BYTES: usize = 10 * 1024 * 1024;
+    const PATCHED_BYTES: usize = 64 * 1024;
+
+    let ws = TempDir::new("fast-diff-zstdmt-jobs");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    let mut rng = SplitMix64::new(0x5730_b200_0001);
+    let mut tile = vec![0u8; TILE_BYTES];
+    rng.fill_bytes(&mut tile);
+    // 10 MiB Replace file built from a 64 KiB random tile with per-tile index stamps so the raw
+    // stream crosses multiple 4 MiB zstdmt jobs and exercises cross-job overlap matches without
+    // collapsing to a pure-RLE frame.
+    let mut large = vec![0u8; LARGE_BYTES];
+    for (idx, chunk) in large.chunks_exact_mut(TILE_BYTES).enumerate() {
+        chunk.copy_from_slice(&tile);
+        chunk[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+    }
+    let mut base_small = vec![0u8; PATCHED_BYTES];
+    rng.fill_bytes(&mut base_small);
+    let mut next_small = base_small.clone();
+    for b in &mut next_small[12_345..12_409] {
+        *b ^= 0x5a;
+    }
+    write_file(&old_dir, "bin/app.bin", &base_small, true);
+    write_file(&new_dir, "bin/app.bin", &next_small, true);
+    write_file(&new_dir, "assets/blob.bin", &large, false);
+
+    let run = |tag: &str, level: i32, threads: u32| {
+        let patch_path = ws.join(&format!("{tag}.rnpatch"));
+        let opts = DiffOptions {
+            zstd_level: level,
+            zstd_threads: Some(threads),
+            ..DiffOptions::default()
+        };
+        let stats = create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+        assert_eq!((stats.patched_files, stats.replaced_files), (1, 1));
+        assert!(
+            stats.raw_payload_bytes >= LARGE_BYTES as u64,
+            "expected >= 10 MiB raw payload, got {}",
+            stats.raw_payload_bytes
+        );
+        assert!(
+            stats.patch_file_bytes < stats.raw_payload_bytes / 10,
+            "expected compressed patch well below raw size for {tag}: {stats:?}"
+        );
+        let out_dir = ws.join(&format!("out-{tag}"));
+        apply_patch(&old_dir, &patch_path, &out_dir, None, None, None).unwrap();
+        assert_eq!(fs::read(out_dir.join("bin/app.bin")).unwrap(), next_small);
+        assert_eq!(fs::read(out_dir.join("assets/blob.bin")).unwrap(), large);
+        fs::remove_dir_all(&out_dir).unwrap();
+        (stats, fs::read(&patch_path).unwrap())
+    };
+
+    let (st_a, bytes_a) = run("l19-t1-a", 19, 1);
+    let (st_b, bytes_b) = run("l19-t1-b", 19, 1);
+    assert_eq!(st_a.patch_sha256, st_b.patch_sha256);
+    assert_eq!(bytes_a, bytes_b, "zstd_threads=1 output must stay bit-identical");
+
+    for (tag, level, threads) in [
+        ("l3-t2", 3, 2),
+        ("l3-t4", 3, 4),
+        ("l19-t2", 19, 2),
+        ("l19-t4", 19, 4),
+    ] {
+        let (stats, raw) = run(tag, level, threads);
+        let manifest_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let frame = &raw[12 + manifest_len..];
+        assert_eq!(&frame[..4], &rune_zstd::ZSTD_MAGIC_BYTES);
+        assert_ne!(frame[4] & 0x04, 0, "expected content checksum flag for {tag}");
+        if level == 19 {
+            assert!(
+                stats.patch_file_bytes <= st_a.patch_file_bytes + TILE_BYTES as u64,
+                "expected {tag} ({}) to stay close to single-thread ({})",
+                stats.patch_file_bytes,
+                st_a.patch_file_bytes
+            );
+        }
+    }
+}
