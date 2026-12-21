@@ -295,7 +295,7 @@ fn line_atom_bounds(bp: &BrokenParagraph, line_idx: usize) -> Option<(AtomPos, A
     let mut first_start = None;
     let mut prev_end: Option<AtomPos> = None;
     for &item in items {
-        if item.is_inline_box() || item.bidi_level().to_u8() != 0 {
+        if item.is_inline_box() || item.bidi_level().is_rtl() {
             return None;
         }
         let sl = *bp.glyph_slices.get(item.index as usize)?;
@@ -348,7 +348,7 @@ pub(crate) fn compute_break_interval(
         || !shaped.para_base_levels.is_empty()
         // `isolate_events` (e.g. Markdown inline-code U+2066/U+2069 isolates) is a no-op in
         // `breaker/align.rs:334-338` once `base_level == 0`, `inline_boxes` is empty, and every
-        // run below has `bidi_level == 0`.
+        // run below is LTR (`!bidi_level.is_rtl()`).
         || !shaped.inline_boxes.is_empty()
         || !shaped.logical_items().is_empty()
         || !bp.large_line_item_lens.is_empty()
@@ -360,7 +360,9 @@ pub(crate) fn compute_break_interval(
     if shaped.span_flags.iter().any(|&f| (f & SPAN_FLAG_TEXT_WRAP) == 0) {
         return None;
     }
-    if shaped.runs.iter().any(|r| r.bidi_level.to_u8() != 0) {
+    // Even embedding levels (e.g. level 2 from Markdown inline-code U+2066/U+2069 LRI/PDI
+    // isolates) are strictly LTR and never reversed by UAX #9 L2.
+    if shaped.runs.iter().any(|r| r.bidi_level.is_rtl()) {
         return None;
     }
     for ex in &bp.line_extras {
