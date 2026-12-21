@@ -59,12 +59,15 @@ impl PhysicalKeyExtScancode for KeyCode {
 
 /// Converts a Win32 extended scancode (`0x00xx` or `0xe0xx`) to a [`PhysicalKey`].
 pub fn from_win32_scancode(scancode: u32) -> PhysicalKey {
-    for &(code, key) in WIN32_SCANCODES {
-        if code == scancode {
-            return PhysicalKey::Code(key);
-        }
+    let mapped = if let Some(offset) = scancode.checked_sub(WIN32_EXT_START) {
+        lookup_forward(&WIN32_EXT, offset)
+    } else {
+        lookup_forward(&WIN32_BASE, scancode)
+    };
+    match mapped {
+        Some(key) => PhysicalKey::Code(key),
+        None => PhysicalKey::Unidentified(NativeKeyCode::Windows(scancode as u16)),
     }
-    PhysicalKey::Unidentified(NativeKeyCode::Windows(scancode as u16))
 }
 
 /// Converts a [`PhysicalKey`] to its primary Win32 extended scancode, if mapped.
@@ -73,13 +76,11 @@ pub fn from_win32_scancode(scancode: u32) -> PhysicalKey {
 /// is active and return `None` here; use [`to_win32_scancode_with_layout`] when layout context is
 /// known.
 pub fn to_win32_scancode(key: PhysicalKey) -> Option<u32> {
-    let code = match key {
-        PhysicalKey::Code(KeyCode::Lang1 | KeyCode::Lang2) => return None,
-        PhysicalKey::Code(code) => code,
-        PhysicalKey::Unidentified(NativeKeyCode::Windows(sc)) => return Some(u32::from(sc)),
-        PhysicalKey::Unidentified(_) => return None,
-    };
-    WIN32_SCANCODES.iter().find_map(|&(sc, k)| (k == code).then_some(sc))
+    match key {
+        PhysicalKey::Code(code) => lookup_reverse(&WIN32_REV, code),
+        PhysicalKey::Unidentified(NativeKeyCode::Windows(sc)) => Some(u32::from(sc)),
+        PhysicalKey::Unidentified(_) => None,
+    }
 }
 
 /// Converts a [`PhysicalKey`] to its Win32 extended scancode, resolving Korean vs. Japanese
@@ -94,22 +95,19 @@ pub fn to_win32_scancode_with_layout(key: PhysicalKey, is_korean: bool) -> Optio
 
 /// Converts a macOS virtual key code (Carbon/AppKit `keyCode`) to a [`PhysicalKey`].
 pub fn from_macos_scancode(scancode: u32) -> PhysicalKey {
-    for &(code, key) in MACOS_SCANCODES {
-        if code == scancode {
-            return PhysicalKey::Code(key);
-        }
+    match lookup_forward(&MACOS_LUT, scancode) {
+        Some(key) => PhysicalKey::Code(key),
+        None => PhysicalKey::Unidentified(NativeKeyCode::MacOS(scancode as u16)),
     }
-    PhysicalKey::Unidentified(NativeKeyCode::MacOS(scancode as u16))
 }
 
 /// Converts a [`PhysicalKey`] to its primary macOS virtual key code, if mapped.
 pub fn to_macos_scancode(key: PhysicalKey) -> Option<u32> {
-    let code = match key {
-        PhysicalKey::Code(code) => code,
-        PhysicalKey::Unidentified(NativeKeyCode::MacOS(sc)) => return Some(u32::from(sc)),
-        PhysicalKey::Unidentified(_) => return None,
-    };
-    MACOS_SCANCODES.iter().find_map(|&(sc, k)| (k == code).then_some(sc))
+    match key {
+        PhysicalKey::Code(code) => lookup_reverse(&MACOS_REV, code),
+        PhysicalKey::Unidentified(NativeKeyCode::MacOS(sc)) => Some(u32::from(sc)),
+        PhysicalKey::Unidentified(_) => None,
+    }
 }
 
 /// Converts a Linux evdev scancode (XKB keycode minus 8) to a [`PhysicalKey`].
@@ -120,12 +118,10 @@ pub fn from_evdev_scancode(scancode: u32) -> PhysicalKey {
     if scancode == 240 {
         return PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
     }
-    for &(code, key) in EVDEV_SCANCODES {
-        if code == scancode {
-            return PhysicalKey::Code(key);
-        }
+    match lookup_forward(&EVDEV_LUT, scancode) {
+        Some(key) => PhysicalKey::Code(key),
+        None => PhysicalKey::Unidentified(NativeKeyCode::Xkb(scancode)),
     }
-    PhysicalKey::Unidentified(NativeKeyCode::Xkb(scancode))
 }
 
 /// Converts a raw X11/Wayland XKB keycode (evdev scancode + 8) to a [`PhysicalKey`].
@@ -136,17 +132,109 @@ pub fn from_xkb_keycode(keycode: u32) -> PhysicalKey {
 
 /// Converts a [`PhysicalKey`] to its Linux evdev scancode, if mapped.
 pub fn to_evdev_scancode(key: PhysicalKey) -> Option<u32> {
-    let code = match key {
-        PhysicalKey::Code(code) => code,
-        PhysicalKey::Unidentified(NativeKeyCode::Unidentified) => return Some(240),
-        PhysicalKey::Unidentified(NativeKeyCode::Xkb(raw)) => return Some(raw),
-        PhysicalKey::Unidentified(_) => return None,
-    };
-    EVDEV_SCANCODES.iter().find_map(|&(sc, k)| (k == code).then_some(sc))
+    match key {
+        PhysicalKey::Code(code) => lookup_reverse(&EVDEV_REV, code),
+        PhysicalKey::Unidentified(NativeKeyCode::Unidentified) => Some(240),
+        PhysicalKey::Unidentified(NativeKeyCode::Xkb(raw)) => Some(raw),
+        PhysicalKey::Unidentified(_) => None,
+    }
 }
 
-/// Win32 extended scancode table (`0x00xx` base, `0xe0xx` extended). Primary codes precede aliases.
-const WIN32_SCANCODES: &[(u32, KeyCode)] = &[
+#[inline]
+fn lookup_forward(table: &[Option<KeyCode>], scancode: u32) -> Option<KeyCode> {
+    *table.get(usize::try_from(scancode).ok()?)?
+}
+
+#[inline]
+fn lookup_reverse(table: &[u16; KEY_CODE_COUNT], code: KeyCode) -> Option<u32> {
+    // Bounds-checked via `.get` so future `#[non_exhaustive]` `KeyCode` variants stay panic-free.
+    table.get(code as usize).copied().filter(|&sc| sc != UNMAPPED).map(u32::from)
+}
+
+const KEY_CODE_COUNT: usize = KeyCode::F35 as usize + 1;
+const UNMAPPED: u16 = u16::MAX;
+const WIN32_BASE_LEN: usize = 128;
+const WIN32_EXT_START: u32 = 0xe000;
+const WIN32_EXT_LEN: usize = 256;
+const MACOS_LUT_LEN: usize = 128;
+const EVDEV_LUT_LEN: usize = 196;
+
+const fn build_win32_forward(
+    raw: &[(u16, KeyCode)],
+) -> ([Option<KeyCode>; WIN32_BASE_LEN], [Option<KeyCode>; WIN32_EXT_LEN]) {
+    let mut base = [None; WIN32_BASE_LEN];
+    let mut ext = [None; WIN32_EXT_LEN];
+    let ext_start = WIN32_EXT_START as usize;
+    let mut i = 0;
+    while i < raw.len() {
+        let (sc, key) = raw[i];
+        let idx = sc as usize;
+        if idx < WIN32_BASE_LEN {
+            assert!(base[idx].is_none(), "duplicate Win32 base scancode");
+            base[idx] = Some(key);
+        } else {
+            assert!(
+                idx >= ext_start && idx - ext_start < WIN32_EXT_LEN,
+                "Win32 scancode outside 0x0000..0x0080 and 0xe000..0xe100",
+            );
+            let slot = idx - ext_start;
+            assert!(ext[slot].is_none(), "duplicate Win32 extended scancode");
+            ext[slot] = Some(key);
+        }
+        i += 1;
+    }
+    (base, ext)
+}
+
+const fn build_dense<const N: usize>(
+    raw: &[(u16, KeyCode)],
+    forbid_zero: bool,
+) -> [Option<KeyCode>; N] {
+    let mut table = [None; N];
+    let mut i = 0;
+    while i < raw.len() {
+        let (sc, key) = raw[i];
+        let idx = sc as usize;
+        assert!(!forbid_zero || idx != 0, "evdev scancode 0 is reserved");
+        assert!(idx < N, "scancode exceeds dense LUT length");
+        assert!(table[idx].is_none(), "duplicate forward scancode");
+        table[idx] = Some(key);
+        i += 1;
+    }
+    table
+}
+
+const fn build_reverse(raw: &[(u16, KeyCode)], skip_win32_ime: bool) -> [u16; KEY_CODE_COUNT] {
+    let mut table = [UNMAPPED; KEY_CODE_COUNT];
+    // Iterate in reverse so primary scancodes (listed first) overwrite trailing aliases.
+    let mut i = raw.len();
+    while i > 0 {
+        i -= 1;
+        let (sc, key) = raw[i];
+        assert!(sc != UNMAPPED, "scancode collides with UNMAPPED sentinel");
+        let idx = key as usize;
+        assert!(idx < KEY_CODE_COUNT, "KeyCode discriminant exceeds KEY_CODE_COUNT");
+        if skip_win32_ime && matches!(key, KeyCode::Lang1 | KeyCode::Lang2) {
+            continue;
+        }
+        table[idx] = sc;
+    }
+    table
+}
+
+const WIN32_FWD: ([Option<KeyCode>; WIN32_BASE_LEN], [Option<KeyCode>; WIN32_EXT_LEN]) =
+    build_win32_forward(&RAW_WIN32);
+static WIN32_BASE: [Option<KeyCode>; WIN32_BASE_LEN] = WIN32_FWD.0;
+static WIN32_EXT: [Option<KeyCode>; WIN32_EXT_LEN] = WIN32_FWD.1;
+static MACOS_LUT: [Option<KeyCode>; MACOS_LUT_LEN] = build_dense(&RAW_MACOS, false);
+static EVDEV_LUT: [Option<KeyCode>; EVDEV_LUT_LEN] = build_dense(&RAW_EVDEV, true);
+
+static WIN32_REV: [u16; KEY_CODE_COUNT] = build_reverse(&RAW_WIN32, true);
+static MACOS_REV: [u16; KEY_CODE_COUNT] = build_reverse(&RAW_MACOS, false);
+static EVDEV_REV: [u16; KEY_CODE_COUNT] = build_reverse(&RAW_EVDEV, false);
+
+/// Compile-time Win32 extended scancode table (`0x00xx` base, `0xe0xx` extended). Primary codes precede aliases.
+const RAW_WIN32: [(u16, KeyCode); 149] = [
     (0x0029, KeyCode::Backquote), (0x002b, KeyCode::Backslash), (0x000e, KeyCode::Backspace),
     (0x001a, KeyCode::BracketLeft), (0x001b, KeyCode::BracketRight), (0x0033, KeyCode::Comma),
     (0x000b, KeyCode::Digit0), (0x0002, KeyCode::Digit1), (0x0003, KeyCode::Digit2),
@@ -199,8 +287,8 @@ const WIN32_SCANCODES: &[(u32, KeyCode)] = &[
     (0x0054, KeyCode::PrintScreen), (0xe046, KeyCode::Pause),
 ];
 
-/// macOS Carbon/AppKit virtual key code table. Primary ANSI codes precede ISO aliases.
-const MACOS_SCANCODES: &[(u32, KeyCode)] = &[
+/// Compile-time macOS Carbon/AppKit virtual key code table. Primary ANSI codes precede ISO aliases.
+const RAW_MACOS: [(u16, KeyCode); 114] = [
     (0x00, KeyCode::KeyA), (0x01, KeyCode::KeyS), (0x02, KeyCode::KeyD),
     (0x03, KeyCode::KeyF), (0x04, KeyCode::KeyH), (0x05, KeyCode::KeyG),
     (0x06, KeyCode::KeyZ), (0x07, KeyCode::KeyX), (0x08, KeyCode::KeyC),
@@ -241,8 +329,8 @@ const MACOS_SCANCODES: &[(u32, KeyCode)] = &[
     (0x7d, KeyCode::ArrowDown), (0x7e, KeyCode::ArrowUp), (0xa, KeyCode::Backquote),
 ];
 
-/// Linux evdev scancode table (XKB keycode minus 8).
-const EVDEV_SCANCODES: &[(u32, KeyCode)] = &[
+/// Compile-time Linux evdev scancode table (XKB keycode minus 8).
+const RAW_EVDEV: [(u16, KeyCode); 136] = [
     (1, KeyCode::Escape), (2, KeyCode::Digit1), (3, KeyCode::Digit2),
     (4, KeyCode::Digit3), (5, KeyCode::Digit4), (6, KeyCode::Digit5),
     (7, KeyCode::Digit6), (8, KeyCode::Digit7), (9, KeyCode::Digit8),
