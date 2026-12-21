@@ -423,6 +423,7 @@ impl Toast {
                         delay,
                         ..LoopSpec::slide(period, [0.0, 0.0], [-1.0, 0.0])
                             .easing(Easing::LINEAR)
+                            .fps(rune_motion::AnimRate::DEFAULT_ICON_FPS)
                             .follow_clock(true)
                     };
                     row()
