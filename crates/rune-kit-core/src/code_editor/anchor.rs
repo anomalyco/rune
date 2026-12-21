@@ -172,7 +172,7 @@ pub(super) fn line_index_for_byte(starts: &[usize], byte: usize) -> usize {
 
 #[inline]
 fn normalize_pad_y(pad_y: f32) -> f32 {
-    if pad_y.is_finite() { pad_y.max(0.0) } else { 0.0 }
+    if pad_y.is_finite() && pad_y > 0.0 { pad_y } else { 0.0 }
 }
 
 #[inline]
@@ -672,11 +672,12 @@ mod cache_tests {
     use rune::{Family, OpticalSize, TextEdit, TextStyle};
 
     use super::super::fold::source_line_starts;
+    use super::super::gutter::gutter_caches_slot;
     use super::super::view::count_newlines;
     use super::super::{CodeEditor, CodeView, FoldMap, FoldRange};
     use super::{
         CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, SnapshotCacheQuery, SnapshotTextProbe,
-        line_index_for_byte,
+        line_index_for_byte, normalize_pad_y,
     };
     use crate::Kit;
 
@@ -826,9 +827,15 @@ mod cache_tests {
                 secure,
             };
             handle.publish_or_reuse(query, settled, None, |folds| {
-                builds.set(builds.get() + 1);
-                let seen = handle.snapshot();
-                assert_eq!(seen.is_some(), builds.get() > 1);
+                let n = builds.get() + 1;
+                builds.set(n);
+                let prev_scroll = handle.scroll_offset();
+                let marker = [n as f32, (n * 2) as f32];
+                handle.set_scroll_offset(marker);
+                assert_eq!(handle.scroll_offset(), marker);
+                handle.set_scroll_offset(prev_scroll);
+                assert_eq!(handle.scroll_offset(), prev_scroll);
+                assert_eq!(handle.snapshot().is_some(), n > 1);
                 CodeLayoutSnapshot::build_with_folds_inner(src, starts, folds, None, opts, measure_rows, secure)
             })
         };
@@ -837,22 +844,28 @@ mod cache_tests {
         let s0 = publish(base, true, false, false);
         assert_eq!(builds.get(), 1);
         assert!(!handle.is_wrap_settled());
+        assert_eq!(handle.scroll_offset(), [0.0; 2]);
 
         // Normalized-equivalent pad_y / wrap_width hit and still update wrap_settled.
-        let equiv = CodeLayoutOptions { pad_y: -0.0, wrap_width: Some(f32::NAN), ..base };
-        let s1 = publish(equiv, true, false, true);
-        assert_eq!(builds.get(), 1);
-        assert!(Rc::ptr_eq(&s0, &s1));
+        assert_eq!(normalize_pad_y(3.5).to_bits(), 3.5f32.to_bits());
+        for pad_y in [-0.0, 0.0, -4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(normalize_pad_y(pad_y).to_bits(), 0.0f32.to_bits());
+            let equiv = CodeLayoutOptions { pad_y, wrap_width: Some(f32::NAN), ..base };
+            let hit = publish(equiv, true, false, true);
+            assert_eq!(builds.get(), 1);
+            assert!(Rc::ptr_eq(&s0, &hit));
+        }
         assert!(handle.is_wrap_settled());
 
         // Toggling measure_rows or secure invalidates at identical wrap_width.
         let s2 = publish(base, false, false, true);
         assert_eq!(builds.get(), 2);
-        assert!(!Rc::ptr_eq(&s1, &s2));
+        assert!(!Rc::ptr_eq(&s0, &s2));
 
-        let s3 = publish(base, false, true, true);
+        let s3 = publish(CodeLayoutOptions { pad_y: -0.0, ..base }, false, true, true);
         assert_eq!(builds.get(), 3);
         assert!(!Rc::ptr_eq(&s2, &s3));
+        assert_eq!(s3.pad_y().to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
@@ -965,6 +978,40 @@ mod cache_tests {
                     "src={src:?} byte={byte}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn editor_with_layout_handle_retains_gutter_superblocks() {
+        const LINES: usize = 22_017; // > 21,845 Tier 2 threshold (43 full 512-line superblocks).
+        let mut text = "a\n".repeat(LINES - 1);
+        text.push('a');
+        let base_bytes = LINES.div_ceil(32) * (std::mem::size_of::<u64>() + std::mem::size_of::<u32>()) + 96;
+        let sb_bytes = (LINES / 512) * 16;
+        let run = |with_handle: bool, wrap: bool| {
+            let doc = text.clone();
+            std::thread::spawn(move || {
+                let k = Kit::neutral(true);
+                let edit = TextEdit::new(&doc);
+                let handle = CodeLayoutHandle::new();
+                let mut editor = CodeEditor::new(&edit);
+                if wrap {
+                    editor = editor.wrap(true).wrap_width(Some(200.0));
+                }
+                if with_handle {
+                    editor = editor.layout_handle(&handle);
+                }
+                drop(editor.build(&k));
+                gutter_caches_slot().borrow().wrap_rows_bytes()
+            })
+            .join()
+            .unwrap()
+        };
+        for wrap in [false, true] {
+            let plain = run(false, wrap);
+            let with_handle = run(true, wrap);
+            assert!(plain >= base_bytes + sb_bytes, "wrap={wrap} plain={plain}");
+            assert_eq!(with_handle, plain, "wrap={wrap}");
         }
     }
 }
