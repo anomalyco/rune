@@ -372,8 +372,11 @@ impl TextSystem {
         certified_ascii_table: Option<NonZeroU64>,
     ) {
         let text = spec.content;
-        if keep == Keep::Secret || spec.redacted || !stamp_id || text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES {
-            if text.len() > MAX_INCR_TEXT_BYTES && keep != Keep::Secret && !spec.redacted && self.incremental_edit.slots.iter().any(Option::is_some) {
+        if keep == Keep::Secret || spec.redacted || !stamp_id {
+            return;
+        }
+        if text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES {
+            if text.len() > MAX_INCR_TEXT_BYTES && self.incremental_edit.slots.iter().any(Option::is_some) {
                 self.incremental_edit.release_owned(lookup_edit_hint(text).map(|h| h.model_id), None);
             }
             return;
@@ -484,12 +487,14 @@ impl TextSystem {
         prev_hint: Option<&BrokenParagraph>,
     ) -> Option<Rc<BrokenParagraph>> {
         let text = spec.content;
-        if text.len() > MAX_INCR_TEXT_BYTES && keep != Keep::Secret && !spec.redacted && self.incremental_edit.slots.iter().any(Option::is_some) {
+        if keep == Keep::Secret || spec.redacted || !stamp_id {
+            return None;
+        }
+        if text.len() > MAX_INCR_TEXT_BYTES && self.incremental_edit.slots.iter().any(Option::is_some) {
             self.incremental_edit.release_owned(lookup_edit_hint(text).map(|h| h.model_id), prev_hint.and_then(crate::layout::id::of));
             return None;
         }
-        if keep == Keep::Secret || spec.redacted || !stamp_id
-            || text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES
+        if text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES
             || self.incremental_edit.slots.iter().all(Option::is_none)
             || !spec.spans.is_empty()
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
