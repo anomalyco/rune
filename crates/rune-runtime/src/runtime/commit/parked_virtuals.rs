@@ -56,7 +56,6 @@ impl ParkedAt {
 struct StagedListDrops {
     keys: HashSet<RowKey>,
     overflowed: bool,
-    applied: bool,
 }
 
 #[derive(Clone, Default)]
@@ -65,15 +64,77 @@ struct StagedVirtualDrops {
     total_keys: usize,
 }
 
+impl StagedVirtualDrops {
+    #[inline]
+    fn contains_or_overflowed(&self, list_path: &str, key: &str) -> bool {
+        self.by_list
+            .get(list_path)
+            .is_some_and(|e| e.overflowed || e.keys.contains(key))
+    }
+
+    #[inline]
+    fn is_overflowed(&self, list_path: &str) -> bool {
+        self.by_list.get(list_path).is_some_and(|e| e.overflowed)
+    }
+
+    #[inline]
+    fn clear_if_allocated(&mut self) {
+        if !self.by_list.is_empty() || self.by_list.capacity() > 0 {
+            *self = Self::default();
+        }
+    }
+
+    fn shrink_slack(&mut self) {
+        if self.by_list.is_empty() {
+            if self.by_list.capacity() > 0 {
+                self.by_list.shrink_to_fit();
+            }
+            return;
+        }
+        for entry in self.by_list.values_mut() {
+            if entry.keys.is_empty() {
+                if entry.keys.capacity() > 0 {
+                    entry.keys.shrink_to_fit();
+                }
+            } else {
+                let cap = entry.keys.len().saturating_mul(2);
+                if entry.keys.capacity() > cap {
+                    entry.keys.shrink_to(cap);
+                }
+            }
+        }
+        let cap = self.by_list.len().saturating_mul(2);
+        if self.by_list.capacity() > cap {
+            self.by_list.shrink_to(cap);
+        }
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.by_list.iter().fold(
+            self.by_list
+                .capacity()
+                .saturating_mul(size_of::<(String, StagedListDrops)>() + 1),
+            |acc, (path, entry)| {
+                let keys_bytes = entry.keys.iter().fold(
+                    entry.keys.capacity().saturating_mul(size_of::<RowKey>() + 1),
+                    |kacc, k| kacc.saturating_add(k.heap_bytes()),
+                );
+                acc.saturating_add(path.capacity()).saturating_add(keys_bytes)
+            },
+        )
+    }
+}
+
 /// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
 /// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured` and
-/// per-commit staged virtual-row drops flushed before `MemoCache::keep_since`.
+/// per-commit pending/confirmed staged virtual-row drops flushed before `MemoCache::keep_since`.
 #[derive(Clone, Default)]
 #[doc(hidden)] pub struct RecentVirtuals {
     entries: VecDeque<ParkedVirtual>,
     #[doc(hidden)] pub total_keys: usize,
     probe_paths: Vec<Box<str>>,
-    staged_drops: StagedVirtualDrops,
+    pending_drops: StagedVirtualDrops,
+    confirmed_drops: StagedVirtualDrops,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_rollback_snapshot: Option<(Vec<(String, u64, usize, String)>, usize)>,
 }
@@ -185,28 +246,8 @@ impl RecentVirtuals {
                 self.probe_paths.shrink_to(cap);
             }
         }
-        if self.staged_drops.by_list.is_empty() {
-            if self.staged_drops.by_list.capacity() > 0 {
-                self.staged_drops.by_list.shrink_to_fit();
-            }
-        } else {
-            for entry in self.staged_drops.by_list.values_mut() {
-                if entry.keys.is_empty() {
-                    if entry.keys.capacity() > 0 {
-                        entry.keys.shrink_to_fit();
-                    }
-                } else {
-                    let cap = entry.keys.len().saturating_mul(2);
-                    if entry.keys.capacity() > cap {
-                        entry.keys.shrink_to(cap);
-                    }
-                }
-            }
-            let cap = self.staged_drops.by_list.len().saturating_mul(2);
-            if self.staged_drops.by_list.capacity() > cap {
-                self.staged_drops.by_list.shrink_to(cap);
-            }
-        }
+        self.pending_drops.shrink_slack();
+        self.confirmed_drops.shrink_slack();
     }
 
     /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
@@ -252,7 +293,7 @@ impl RecentVirtuals {
         mut matches: impl FnMut(&str) -> bool,
     ) -> Option<Self> {
         if self.entries.iter().any(|e| matches(&e.path))
-            || self.staged_drops.by_list.keys().any(|path| matches(path))
+            || self.pending_drops.by_list.keys().any(|path| matches(path))
         {
             Some(self.clone())
         } else {
@@ -290,44 +331,57 @@ impl RecentVirtuals {
         self.total_keys = kept_keys;
     }
 
-    /// Stages a dropped virtual-row `key` for `list_path` until commit-end memo retention.
+    /// Stages a dropped virtual-row `key` for `list_path` in the unconfirmed pending bucket until
+    /// `confirm_applied_drops` promotes it after a successful apply.
     #[doc(hidden)] pub fn note_dropped_row(&mut self, list_path: &str, key: &str) {
-        let entry = match self.staged_drops.by_list.get_mut(list_path) {
+        if self.confirmed_drops.contains_or_overflowed(list_path, key) {
+            return;
+        }
+        let shared_total = self
+            .pending_drops
+            .total_keys
+            .saturating_add(self.confirmed_drops.total_keys);
+        let entry = match self.pending_drops.by_list.get_mut(list_path) {
             Some(entry) => entry,
-            None => self.staged_drops.by_list.entry(list_path.to_owned()).or_default(),
+            None => self.pending_drops.by_list.entry(list_path.to_owned()).or_default(),
         };
         if entry.overflowed || entry.keys.contains(key) {
             return;
         }
-        if self.staged_drops.total_keys < MAX_DROPPED_VIRTUAL_TAGS {
+        if shared_total < MAX_DROPPED_VIRTUAL_TAGS {
             entry.keys.insert(RowKey::from(key));
-            self.staged_drops.total_keys += 1;
+            self.pending_drops.total_keys += 1;
         } else {
-            self.staged_drops.total_keys = self.staged_drops.total_keys.saturating_sub(entry.keys.len());
+            self.pending_drops.total_keys =
+                self.pending_drops.total_keys.saturating_sub(entry.keys.len());
             entry.keys.clear();
             entry.overflowed = true;
         }
     }
 
-    /// Marks staged dropped rows for `list_path` overflowed until commit-end memo retention.
+    /// Marks unconfirmed pending dropped rows for `list_path` overflowed until applied or cleared.
     #[doc(hidden)] pub fn note_dropped_rows_overflow(&mut self, list_path: &str) {
-        let entry = match self.staged_drops.by_list.get_mut(list_path) {
+        if self.confirmed_drops.is_overflowed(list_path) {
+            return;
+        }
+        let entry = match self.pending_drops.by_list.get_mut(list_path) {
             Some(entry) => entry,
-            None => self.staged_drops.by_list.entry(list_path.to_owned()).or_default(),
+            None => self.pending_drops.by_list.entry(list_path.to_owned()).or_default(),
         };
-        self.staged_drops.total_keys = self.staged_drops.total_keys.saturating_sub(entry.keys.len());
+        self.pending_drops.total_keys =
+            self.pending_drops.total_keys.saturating_sub(entry.keys.len());
         entry.keys.clear();
         entry.overflowed = true;
     }
 
-    /// Discards staged drops matching `matches` when a retained splice rolls back without a
-    /// full [`RecentVirtuals`] snapshot.
+    /// Discards unconfirmed pending drops matching `matches` when a retained splice rolls back
+    /// without a full [`RecentVirtuals`] snapshot, leaving already-confirmed drops intact.
     #[doc(hidden)] pub fn rollback_dropped_under(&mut self, mut matches: impl FnMut(&str) -> bool) {
-        if self.staged_drops.by_list.is_empty() {
+        if self.pending_drops.by_list.is_empty() {
             return;
         }
-        let total = &mut self.staged_drops.total_keys;
-        self.staged_drops.by_list.retain(|path, entry| {
+        let total = &mut self.pending_drops.total_keys;
+        self.pending_drops.by_list.retain(|path, entry| {
             if matches(path) {
                 *total = total.saturating_sub(entry.keys.len());
                 false
@@ -335,35 +389,94 @@ impl RecentVirtuals {
                 true
             }
         });
-        if self.staged_drops.by_list.is_empty() {
-            self.staged_drops = StagedVirtualDrops::default();
+        if self.pending_drops.by_list.is_empty() {
+            self.pending_drops = StagedVirtualDrops::default();
         }
     }
 
-    /// Marks staged drops for currently mounted virtual lists as applied so a later same-frame
-    /// follow-up pass that unmounts and parks the list still flushes them.
+    /// Discards all pending and confirmed staged drops and releases their backing capacity.
+    #[inline]
+    #[doc(hidden)] pub fn clear_staged_drops(&mut self) {
+        self.pending_drops.clear_if_allocated();
+        self.confirmed_drops.clear_if_allocated();
+    }
+
+    /// Promotes pending drops for currently mounted virtual lists into the confirmed bucket,
+    /// discards unconfirmed drops for lists absent from the applied tree, and prunes any keys
+    /// restored into a live list before apply.
     #[inline]
     #[doc(hidden)] pub fn confirm_applied_drops(&mut self, live_virtuals: &HashMap<String, VirtualList>) {
-        if self.staged_drops.by_list.is_empty() {
+        if self.pending_drops.by_list.is_empty() && self.confirmed_drops.by_list.is_empty() {
             return;
         }
-        for (path, entry) in &mut self.staged_drops.by_list {
-            if live_virtuals.contains_key(path.as_str()) {
-                entry.applied = true;
+        self.confirm_applied_drops_cold(live_virtuals);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn confirm_applied_drops_cold(&mut self, live_virtuals: &HashMap<String, VirtualList>) {
+        if !self.confirmed_drops.by_list.is_empty() {
+            let total = &mut self.confirmed_drops.total_keys;
+            self.confirmed_drops.by_list.retain(|path, entry| {
+                if entry.overflowed {
+                    return true;
+                }
+                let Some(v) = live_virtuals.get(path.as_str()) else {
+                    return true;
+                };
+                let before = entry.keys.len();
+                entry.keys.retain(|k| v.index_of(k.as_str()).is_none());
+                *total = total.saturating_sub(before - entry.keys.len());
+                !entry.keys.is_empty()
+            });
+        }
+        let pending = std::mem::take(&mut self.pending_drops);
+        for (path, mut entry) in pending.by_list {
+            let Some(v) = live_virtuals.get(path.as_str()) else {
+                continue;
+            };
+            if entry.overflowed {
+                let dst = self.confirmed_drops.by_list.entry(path).or_default();
+                self.confirmed_drops.total_keys =
+                    self.confirmed_drops.total_keys.saturating_sub(dst.keys.len());
+                dst.keys.clear();
+                dst.overflowed = true;
+                continue;
             }
+            if let Some(dst) = self.confirmed_drops.by_list.get_mut(path.as_str()) {
+                if !dst.overflowed {
+                    for key in entry.keys {
+                        if v.index_of(key.as_str()).is_none() && dst.keys.insert(key) {
+                            self.confirmed_drops.total_keys += 1;
+                        }
+                    }
+                }
+            } else {
+                entry.keys.retain(|k| v.index_of(k.as_str()).is_none());
+                if !entry.keys.is_empty() {
+                    self.confirmed_drops.total_keys += entry.keys.len();
+                    self.confirmed_drops.by_list.insert(path, entry);
+                }
+            }
+        }
+        if self.confirmed_drops.by_list.is_empty() {
+            self.confirmed_drops = StagedVirtualDrops::default();
         }
     }
 
-    /// Forwards staged virtual-row removals to `memo` only for keys still absent from the
-    /// committed `VirtualList` (or parked table once applied earlier in this commit), releasing
-    /// staging capacity before arena gauges sync.
+    /// Discards unconfirmed pending drops and forwards confirmed virtual-row removals to `memo`
+    /// for keys still absent from the committed or parked `VirtualList` (forwarding all confirmed
+    /// drops when neither lookup contains the list, such as after `park()` rejects an empty or
+    /// oversized table or a non-virtual node reuses its path), releasing staging capacity before
+    /// arena gauges sync.
     #[inline]
     #[doc(hidden)] pub fn flush_dropped_rows(
         &mut self,
         live_virtuals: &HashMap<String, VirtualList>,
         memo: &mut crate::memo::MemoCache,
     ) {
-        if self.staged_drops.by_list.is_empty() {
+        self.pending_drops.clear_if_allocated();
+        if self.confirmed_drops.by_list.is_empty() {
             return;
         }
         self.flush_dropped_rows_cold(live_virtuals, memo);
@@ -376,25 +489,17 @@ impl RecentVirtuals {
         live_virtuals: &HashMap<String, VirtualList>,
         memo: &mut crate::memo::MemoCache,
     ) {
-        let staged = std::mem::take(&mut self.staged_drops);
-        let mut resolved = Vec::with_capacity(staged.by_list.len());
-        let mut any_overflowed = false;
-        for (path, entry) in &staged.by_list {
-            let Some(v) = live_virtuals
-                .get(path.as_str())
-                .or_else(|| entry.applied.then(|| self.peek(path.as_str())).flatten())
-            else {
-                continue;
-            };
-            any_overflowed |= entry.overflowed;
-            resolved.push((path.as_str(), entry, v));
-        }
+        let confirmed = std::mem::take(&mut self.confirmed_drops);
+        let any_overflowed = confirmed.by_list.values().any(|entry| entry.overflowed);
         if !any_overflowed {
-            for (path, entry, v) in resolved {
+            for (path, entry) in &confirmed.by_list {
+                let current = live_virtuals
+                    .get(path.as_str())
+                    .or_else(|| self.peek(path.as_str()));
                 for key in &entry.keys {
-                    if v.index_of(key.as_str()).is_none() {
+                    if current.is_none_or(|v| v.index_of(key.as_str()).is_none()) {
                         memo.note_dropped_virtual_row(crate::memo::virtual_row_tag(
-                            path,
+                            path.as_str(),
                             key.as_str(),
                         ));
                     }
@@ -438,7 +543,7 @@ impl RecentVirtuals {
         self.total_keys = 0;
         self.probe_paths.clear();
         self.probe_paths.shrink_to_fit();
-        self.staged_drops = StagedVirtualDrops::default();
+        self.clear_staged_drops();
     }
 
     /// Estimates heap bytes retained by parked virtual tables, probe tracking, and staged drops.
@@ -451,20 +556,10 @@ impl RecentVirtuals {
             self.probe_paths.capacity().saturating_mul(size_of::<Box<str>>()),
             |acc, p| acc.saturating_add(p.len()),
         );
-        let staged_bytes = self.staged_drops.by_list.iter().fold(
-            self.staged_drops
-                .by_list
-                .capacity()
-                .saturating_mul(size_of::<(String, StagedListDrops)>() + 1),
-            |acc, (path, entry)| {
-                let keys_bytes = entry.keys.iter().fold(
-                    entry.keys.capacity().saturating_mul(size_of::<RowKey>() + 1),
-                    |kacc, k| kacc.saturating_add(k.heap_bytes()),
-                );
-                acc.saturating_add(path.capacity()).saturating_add(keys_bytes)
-            },
-        );
-        entries_bytes.saturating_add(probes_bytes).saturating_add(staged_bytes)
+        entries_bytes
+            .saturating_add(probes_bytes)
+            .saturating_add(self.pending_drops.estimated_bytes())
+            .saturating_add(self.confirmed_drops.estimated_bytes())
     }
 
     fn remove_path(&mut self, path: &str) {
