@@ -32,7 +32,7 @@ use super::com::{
     ITextRangeProviderVtbl, agile_iunknown_vtbl_for_slot, drop_ftm,
 };
 use super::context::Context;
-use super::document_search::{style_id_for_node, style_id_for_range};
+use super::document_search::{is_link_for_node, is_link_for_range, style_id_for_node, style_id_for_range};
 use super::node::com_out_ptr;
 use super::text_move::{
     State, long_endpoint, position_from_endpoint, runs, set_long_endpoint,
@@ -296,7 +296,11 @@ impl PlatformRange {
             let context = self.upgrade_context()?;
             if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
-            let range = self.upgrade_for_read(&tree)?;
+            let (range, healed) = {
+                let st = self.read_state();
+                super::text_move::upgrade_range_checked(runs(&st)?, &tree)?
+            };
+            if healed { *self.write_state() = State::Runs(range.downgrade()); }
             if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
             context.submit_action(tree, request);
@@ -314,6 +318,7 @@ impl PlatformRange {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => node.is_read_only().into(),
+                    UIA_LinkAttributeId => is_link_for_node(&node, node.id()).into(),
                     UIA_StyleIdAttributeId => style_id_for_node(&node, node.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(node.language()),
                     UIA_CaretPositionAttributeId => {
@@ -356,6 +361,7 @@ pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE
     {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
+                UIA_LinkAttributeId => Variant::from(is_link_for_range(range)),
                 UIA_StyleIdAttributeId => Variant::from(style_id_for_range(&range)),
                 UIA_CultureAttributeId => range_culture_variant(range.language()),
                 UIA_CaretPositionAttributeId => {

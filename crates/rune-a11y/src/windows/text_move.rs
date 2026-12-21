@@ -160,8 +160,21 @@ fn long_special_step(
     (cur, if forward { moved } else { -moved })
 }
 
+pub(crate) fn upgrade_range_checked<'a>(
+    weak: &WeakRange,
+    tree: &'a A11yTree,
+) -> ComResult<(Range<'a>, bool)> {
+    match weak.upgrade(tree) {
+        Some(range) => Ok((range, false)),
+        None => weak
+            .reanchor_document(tree)
+            .map(|range| (range, true))
+            .ok_or_else(element_not_available),
+    }
+}
+
 pub(crate) fn upgrade_range<'a>(weak: &WeakRange, tree: &'a A11yTree) -> ComResult<Range<'a>> {
-    weak.upgrade(tree).ok_or_else(element_not_available)
+    upgrade_range_checked(weak, tree).map(|(range, _)| range)
 }
 
 pub(crate) fn upgrade_range_node<'a>(
@@ -460,7 +473,7 @@ impl super::node::PlatformNode {
             return Ok(SupportedTextSelection_Single);
         }
         self.resolve_for_text_pattern(|node| {
-            if node.has_text_selection() || node.role() == Role::Document {
+            if node.has_text_selection() || matches!(node.role(), Role::Document | Role::RootWebArea) {
                 Ok(SupportedTextSelection_Single)
             } else {
                 Ok(SupportedTextSelection_None)
@@ -718,9 +731,13 @@ impl PlatformRange {
         }
         self.with_tree(|tree| {
             let mut state = self.write_state();
-            let range = upgrade_range(runs(&state)?, tree)?;
+            let (range, healed) = upgrade_range_checked(runs(&state)?, tree)?;
             let (next, moved) = super::embedded_move::move_runs_unit(tree, range, unit, count)?;
-            if let Some(st) = next { *state = st; }
+            if let Some(st) = next {
+                *state = st;
+            } else if healed {
+                *state = State::Runs(range.downgrade());
+            }
             Ok(moved)
         })
     }
@@ -755,9 +772,13 @@ impl PlatformRange {
         }
         self.with_tree(|tree| {
             let mut state = self.write_state();
-            let range = upgrade_range(runs(&state)?, tree)?;
+            let (range, healed) = upgrade_range_checked(runs(&state)?, tree)?;
             let (next, moved) = super::embedded_move::move_runs_endpoint(tree, range, endpoint, unit, count)?;
-            if let Some(st) = next { *state = st; }
+            if let Some(st) = next {
+                *state = st;
+            } else if healed {
+                *state = State::Runs(range.downgrade());
+            }
             Ok(moved)
         })
     }

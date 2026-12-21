@@ -13,6 +13,7 @@ mod commit;
 mod context;
 mod node;
 mod patterns;
+mod range_recovery;
 mod structure;
 mod table_scroll;
 mod text;
@@ -33,6 +34,8 @@ pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 mod adapter_tests;
 #[cfg(test)]
 mod nvda_tests;
+#[cfg(test)]
+mod root_doc_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]

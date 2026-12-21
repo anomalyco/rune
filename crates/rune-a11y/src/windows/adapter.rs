@@ -234,6 +234,7 @@ impl Adapter {
                     context.is_placeholder.store(false, Ordering::SeqCst);
                 });
                 let result = context.read_tree().focus()
+                    .filter(|node| !super::document::should_suppress_focus_event(None, node))
                     .and_then(|node| focus_event(context, node.id()))
                     .map(|ev| QueuedEvents(vec![ev]));
                 self.state = State::Active { context: Arc::clone(context), activated_at };

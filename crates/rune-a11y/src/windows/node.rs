@@ -721,8 +721,7 @@ unsafe extern "system" fn fragment_set_focus(this: *mut c_void) -> HResult {
     }
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
-        unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner }
-            .do_action(|| (Action::Focus, None))
+        unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner }.set_focus()
     })
 }
 

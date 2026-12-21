@@ -287,3 +287,95 @@ fn common_filter_excludes_distant_terminal_directly_inside_document() {
         }
     }
 }
+
+#[test]
+fn common_filter_clips_inner_scroll_views_inside_root_web_area_unless_in_document_or_feed() {
+    let mut nodes = Vec::new();
+    let expected_buf = [
+        FilterResult::ExcludeSubtree,
+        FilterResult::Include,
+        FilterResult::Include,
+        FilterResult::Include,
+        FilterResult::ExcludeSubtree,
+    ];
+
+    // Inner clipping ScrollView directly inside RootWebArea keeps the 1-item buffer.
+    let (sv_ids, sv_rows) = five_rows(10, Role::Paragraph);
+    let mut sv = bounded(Role::ScrollView, 0.0, 20.0);
+    sv.set_clips_children();
+    sv.set_children(sv_ids.clone());
+    nodes.push((NodeId(2), sv));
+    nodes.extend(sv_rows);
+
+    // Document -> clipping ScrollView inside RootWebArea keeps all five rows.
+    let (doc_ids, doc_rows) = five_rows(20, Role::Paragraph);
+    let mut doc_sv = bounded(Role::ScrollView, 0.0, 20.0);
+    doc_sv.set_clips_children();
+    doc_sv.set_children(doc_ids.clone());
+    let mut doc = bounded(Role::Document, 0.0, 20.0);
+    doc.set_children([NodeId(4)]);
+    nodes.extend([(NodeId(3), doc), (NodeId(4), doc_sv)]);
+    nodes.extend(doc_rows);
+
+    // Feed -> clipping ScrollView inside RootWebArea keeps all five rows.
+    let (feed_sv_ids, feed_sv_rows) = five_rows(30, Role::Article);
+    let mut feed_sv = bounded(Role::ScrollView, 0.0, 20.0);
+    feed_sv.set_clips_children();
+    feed_sv.set_children(feed_sv_ids.clone());
+    let mut feed = bounded(Role::Feed, 0.0, 20.0);
+    feed.set_children([NodeId(6)]);
+    nodes.extend([(NodeId(5), feed), (NodeId(6), feed_sv)]);
+    nodes.extend(feed_sv_rows);
+
+    // Direct clipping Feed inside RootWebArea keeps all five rows.
+    let (feed_ids, feed_rows) = five_rows(40, Role::Article);
+    let mut direct_feed = bounded(Role::Feed, 0.0, 20.0);
+    direct_feed.set_clips_children();
+    direct_feed.set_children(feed_ids.clone());
+    nodes.push((NodeId(7), direct_feed));
+    nodes.extend(feed_rows);
+
+    // Feed -> Terminal -> clipping ScrollView still keeps the 1-item buffer.
+    let (term_ids, term_rows) = five_rows(50, Role::Paragraph);
+    let mut term_sv = bounded(Role::ScrollView, 0.0, 20.0);
+    term_sv.set_clips_children();
+    term_sv.set_children(term_ids.clone());
+    let mut term = bounded(Role::Terminal, 0.0, 20.0);
+    term.set_children([NodeId(100)]);
+    let mut term_feed = bounded(Role::Feed, 0.0, 20.0);
+    term_feed.set_children([NodeId(9)]);
+    nodes.extend([(NodeId(8), term_feed), (NodeId(9), term), (NodeId(100), term_sv)]);
+    nodes.extend(term_rows);
+
+    let mut web = bounded(Role::RootWebArea, 0.0, 200.0);
+    web.set_children([NodeId(2), NodeId(3), NodeId(5), NodeId(7), NodeId(8)]);
+    nodes.push((NodeId(1), web));
+
+    // Direct clipping RootWebArea through GenericContainer keeps off-screen row included.
+    let mut wrap = Node::new(Role::GenericContainer);
+    wrap.set_children([NodeId(202)]);
+    let mut clip_web = bounded(Role::RootWebArea, 0.0, 20.0);
+    clip_web.set_clips_children();
+    clip_web.set_children([NodeId(201)]);
+    nodes.extend([
+        (NodeId(200), clip_web),
+        (NodeId(201), wrap),
+        (NodeId(202), bounded(Role::Paragraph, 120.0, 140.0)),
+    ]);
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1), NodeId(200)]);
+    nodes.push((NodeId(0), root));
+
+    let tree = make_tree(NodeId(0), nodes);
+    for (&id, want) in sv_ids.iter().zip(expected_buf) {
+        assert_eq!(common_filter(&tree.node_by_id(id).unwrap()), want, "sv {id:?}");
+    }
+    for (&id, want) in term_ids.iter().zip(expected_buf) {
+        assert_eq!(common_filter(&tree.node_by_id(id).unwrap()), want, "term {id:?}");
+    }
+    for id in doc_ids.iter().chain(&feed_sv_ids).chain(&feed_ids) {
+        assert_eq!(common_filter(&tree.node_by_id(*id).unwrap()), FilterResult::Include, "{id:?}");
+    }
+    assert_eq!(common_filter(&tree.node_by_id(NodeId(202)).unwrap()), FilterResult::Include);
+}

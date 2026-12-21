@@ -116,12 +116,19 @@ pub(crate) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
     }
 }
 
-/// Returns `true` when `node` lies strictly inside a `Role::Document` or `Role::RootWebArea`
-/// subtree (returning `false` for `Role::Terminal` itself or across a `Role::Terminal` ancestor,
-/// and capping traversal depth against cycles).
-fn has_document_ancestor(node: &NodeRef<'_>) -> bool {
+/// Returns `true` when `node` lies strictly inside a `Role::Document` or `Role::Feed` subtree,
+/// or is clipped directly by a `Role::RootWebArea` (`clip_parent`). Inner clipping containers
+/// (such as sidebars, menus, lists, and pickers) inside a `Role::RootWebArea` outside any
+/// `Role::Document` or `Role::Feed` keep the one-item scroll buffer. Returns `false` for
+/// `Role::Terminal` itself or across a `Role::Terminal` ancestor, capped against cycles.
+fn has_document_ancestor(node: &NodeRef<'_>, clip_parent: &NodeRef<'_>) -> bool {
     if node.role() == Role::Terminal {
         return false;
+    }
+    if clip_parent.role() == Role::RootWebArea {
+        // `common_filter_base` includes `Role::Terminal`, so no terminal can sit between
+        // `node` and its filtered clipping parent.
+        return true;
     }
     let mut cur = node.parent();
     for _ in 0..MAX_ANCESTOR_DEPTH {
@@ -129,8 +136,8 @@ fn has_document_ancestor(node: &NodeRef<'_>) -> bool {
             return false;
         };
         match ancestor.role() {
-            Role::Terminal => return false,
-            Role::Document | Role::RootWebArea => return true,
+            Role::Terminal | Role::RootWebArea => return false,
+            Role::Document | Role::Feed => return true,
             _ => cur = ancestor.parent(),
         }
     }
@@ -138,24 +145,23 @@ fn has_document_ancestor(node: &NodeRef<'_>) -> bool {
 }
 
 /// Standard filter excluding hidden subtrees, `GenericContainer` / `TextRun` wrappers,
-/// and off-screen clipped items beyond the one-item scroll buffer (except strictly inside
-/// `Role::Document` / `Role::RootWebArea` subtrees, where mounted off-screen descendants remain
-/// exposed so document navigation can reach them with `IsOffscreen = true`).
+/// and off-screen clipped items beyond the one-item scroll buffer (except directly under a
+/// clipping `Role::RootWebArea` or strictly inside `Role::Document` / `Role::Feed` subtrees,
+/// where mounted off-screen descendants remain exposed for navigation with `IsOffscreen = true`).
 pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
     if let Some(result) = common_filter_base(node) {
         return result;
     }
 
-    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks)
-        && common_filter(&parent) == FilterResult::ExcludeSubtree
-    {
-        return FilterResult::ExcludeSubtree;
-    }
-
-    if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks)
-        && !has_document_ancestor(node)
-    {
-        return FilterResult::ExcludeSubtree;
+    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks) {
+        if common_filter(&parent) == FilterResult::ExcludeSubtree {
+            return FilterResult::ExcludeSubtree;
+        }
+        if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks)
+            && !has_document_ancestor(node, &parent)
+        {
+            return FilterResult::ExcludeSubtree;
+        }
     }
 
     FilterResult::Include

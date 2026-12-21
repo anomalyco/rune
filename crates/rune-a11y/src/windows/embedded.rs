@@ -30,7 +30,7 @@ use super::document::{
     child_text_run_span, get_children_for_keys, insertion_range,
     is_strict_descendant_in_text_scope, is_text_boundary, mixed_enclosing_id,
 };
-use super::document_search::style_id_for_node;
+use super::document_search::{is_link_for_node, style_id_for_node};
 use super::text::{PlatformRange, attribute_value_for_range, write_range_text};
 use super::text_move::{
     State, position_from_endpoint, uia_catch, upgrade_range, validate_live_range,
@@ -114,7 +114,10 @@ pub(super) fn resolve_root<'a>(
     if !root_node.supports_text_ranges() || long_text(&root_node).is_some() {
         return Err(element_not_available());
     }
-    if empty_runs && root_node.text_runs().next().is_some() {
+    if empty_runs
+        && !matches!(root_node.role(), Role::Document | Role::RootWebArea)
+        && root_node.text_runs().next().is_some()
+    {
         return Err(element_not_available());
     }
     Ok(root_node)
@@ -145,7 +148,13 @@ pub(super) fn resolve_ep<'a>(
         DocEndpoint::DocStart => Ok(ResolvedEp::DocStart(root.document_range().start())),
         DocEndpoint::DocEnd => Ok(ResolvedEp::DocEnd(root.document_range().end())),
         DocEndpoint::Embedded { child, offset } => {
-            let child_node = resolve_child(tree, root.id(), *child)?;
+            let Ok(child_node) = resolve_child(tree, root.id(), *child) else {
+                return if matches!(root.role(), Role::Document | Role::RootWebArea) {
+                    Ok(ResolvedEp::DocStart(root.document_range().start()))
+                } else {
+                    Err(element_not_available())
+                };
+            };
             let anchor = anchor_range(root, &child_node)?.start();
             Ok(ResolvedEp::Embedded {
                 child: child_node,
@@ -544,10 +553,11 @@ fn state_to_ep<'a>(
             end,
             empty_runs,
         } => {
-            let root_node = resolve_root(tree, *root, *empty_runs)?;
+            let (root_node, ns, ne, _, _) =
+                super::range_recovery::resolve_mixed(tree, *root, start, end, *empty_runs)?;
             let chosen = match ep {
-                TextPatternRangeEndpoint_Start => start,
-                TextPatternRangeEndpoint_End => end,
+                TextPatternRangeEndpoint_Start => &ns,
+                TextPatternRangeEndpoint_End => &ne,
                 _ => return Err(invalid_arg()),
             };
             Ok((root_node, resolve_ep(tree, root_node, chosen)?))
@@ -655,7 +665,8 @@ impl PlatformRange {
         Some(uia_catch(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
-            let root_node = resolve_root(&tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, _) =
+                super::range_recovery::resolve_mixed(&tree, root, &start, &end, empty_runs)?;
             f(&tree, root_node, &start, &end, empty_runs, &context)
         }))
     }
@@ -734,6 +745,7 @@ impl PlatformRange {
                 let c = resolve_child(tree, root.id(), child)?;
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => root.is_read_only().into(),
+                    UIA_LinkAttributeId => is_link_for_node(&c, root.id()).into(),
                     UIA_StyleIdAttributeId => style_id_for_node(&c, root.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(c.language()),
                     UIA_CaretPositionAttributeId => {
@@ -756,6 +768,7 @@ impl PlatformRange {
             if empty_runs {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => root.is_read_only().into(),
+                    UIA_LinkAttributeId => is_link_for_node(&root, root.id()).into(),
                     UIA_StyleIdAttributeId => style_id_for_node(&root, root.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(root.language()),
                     _ => reserved_not_supported_value()?.into(),

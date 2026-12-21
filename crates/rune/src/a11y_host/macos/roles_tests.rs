@@ -163,6 +163,8 @@ fn feed_role_preserves_accesskit_feed_and_maps_to_ax_group_on_macos() {
 fn application_role_maps_to_ax_group_and_web_application_subrole() {
     assert_eq!(ns_role_rhs("Application"), "NSAccessibilityGroupRole,");
     assert!(MACOS_ROLES_RS.contains("Role::Application => Some(ns_string!(\"AXWebApplication\")),"));
+    assert_eq!(ns_role_rhs("Pane"), "NSAccessibilityGroupRole,");
+    assert_eq!(ns_role_rhs("RootWebArea"), "ns_string!(\"AXWebArea\"),");
 }
 
 #[test]

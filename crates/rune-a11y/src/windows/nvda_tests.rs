@@ -944,7 +944,8 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
         );
     }
 
-    // Removing the embedded child marks its range stale with UIA_E_ELEMENTNOTAVAILABLE.
+    // Removing the embedded child while the owning Document stays alive re-anchors the range
+    // (matching Chromium AXPosition::AsValidPosition; NVDA makeTextInfo only catches RuntimeError).
     let mut handler = AdapterChangeHandler::new(&ctx);
     let mut tree = ctx.write_tree();
     let mut updated_doc = box_node(Role::Document, vec![NodeId(2), NodeId(7)]);
@@ -962,7 +963,25 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
     drop(tree);
     let mut stale_enc = ptr::null_mut();
     // SAFETY: in-process COM provider call in unit test.
-    let hr = unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut stale_enc) };
-    assert_eq!(hr, element_not_available());
-    assert!(stale_enc.is_null());
+    assert_eq!(unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut stale_enc) }, HResult::S_OK);
+    // SAFETY: `GetEnclosingElement` returned an owned `IRawElementProviderSimple`.
+    let recovered = unsafe { ComPtr::<IRawElementProviderSimple>::from_raw(stale_enc) }.unwrap();
+    assert_eq!(prop_bstr(&recovered, UIA_AutomationIdPropertyId), "doc");
+
+    // Removing the Document itself still returns UIA_E_ELEMENTNOTAVAILABLE with a null out-pointer.
+    let mut rm_handler = AdapterChangeHandler::new(&ctx);
+    ctx.write_tree().apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), box_node(Role::Window, vec![]))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut rm_handler,
+    );
+    let mut dead_enc = ptr::null_mut();
+    // SAFETY: in-process COM provider call in unit test.
+    assert_eq!(unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut dead_enc) }, element_not_available());
+    assert!(dead_enc.is_null());
 }

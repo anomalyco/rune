@@ -19,7 +19,10 @@ use crate::{
 use super::adapter::init_uia;
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
-use super::document::{VisibleClip, is_text_boundary, visible_clip_rect};
+use super::document::{
+    VisibleClip, is_text_boundary, primary_focusable_document_child, should_suppress_focus_event,
+    visible_clip_rect,
+};
 use super::node::PlatformNode;
 use super::structure::StructureTracker;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
@@ -189,6 +192,8 @@ pub(crate) fn is_bounds_or_transform_only(
         return false;
     }
     old_node.is_focusable(&filter) == new_node.is_focusable(&filter)
+        && primary_focusable_document_child(old_node).is_none()
+            == primary_focusable_document_child(new_node).is_none()
         && old_node.is_invocable(&filter) == new_node.is_invocable(&filter)
 }
 
@@ -636,8 +641,9 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         }
     }
 
-    fn focus_moved(&mut self, _old_node: Option<&NodeRef<'_>>, new_node: Option<&NodeRef<'_>>) {
+    fn focus_moved(&mut self, old_node: Option<&NodeRef<'_>>, new_node: Option<&NodeRef<'_>>) {
         if let Some(new_node) = new_node
+            && !should_suppress_focus_event(old_node, new_node)
             && let Some(ev) = focus_event(self.context, new_node.id())
         {
             self.queue.push(ev);

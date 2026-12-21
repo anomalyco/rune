@@ -158,3 +158,28 @@ fn empty_document_anchor_round_trips_through_clamped_upgrade_and_text_selection(
             .is_none()
     );
 }
+
+#[test]
+fn empty_root_web_area_supports_text_ranges_and_anchor_upgrade() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let web = Node::new(Role::RootWebArea);
+    let tree = mk_tree(vec![(NodeId(0), root), (NodeId(1), web)]);
+    let node = tree.node_by_id(NodeId(1)).unwrap();
+    assert!(node.supports_text_ranges());
+    let r = node.document_range();
+    assert!(r.is_degenerate() && r.text().is_empty());
+    let weak = r.downgrade();
+    assert!(weak.upgrade(&tree).is_some());
+
+    let mut root2 = Node::new(Role::Window);
+    root2.set_children([NodeId(1)]);
+    let mut web2 = Node::new(Role::RootWebArea);
+    web2.set_children([NodeId(2)]);
+    let populated = mk_tree(vec![
+        (NodeId(0), root2),
+        (NodeId(1), web2),
+        (NodeId(2), text_run("hi")),
+    ]);
+    assert!(weak.upgrade(&populated).is_none());
+}

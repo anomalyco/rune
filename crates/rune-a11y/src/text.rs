@@ -42,7 +42,9 @@ pub(super) fn is_text_run_in_root(node: &NodeRef<'_>, root_id: NodeId) -> bool {
 
 #[inline]
 fn is_empty_document_anchor(node: &NodeRef<'_>, root_id: NodeId) -> bool {
-    node.id() == root_id && node.role() == Role::Document && node.text_runs().next().is_none()
+    node.id() == root_id
+        && matches!(node.role(), Role::Document | Role::RootWebArea)
+        && node.text_runs().next().is_none()
 }
 
 #[inline]

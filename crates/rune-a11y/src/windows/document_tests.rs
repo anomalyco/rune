@@ -772,7 +772,6 @@ fn text_changed_bubbles_through_hidden_intermediate_paragraph_and_stops_at_input
 #[test]
 fn empty_document_exposes_text_pattern_and_single_selection() {
     use super::com::ITextProvider2;
-    use super::util::element_not_available;
 
     let supported_sel = |tp: &ComPtr<ITextProvider>| -> SupportedTextSelection {
         let mut out = SupportedTextSelection_None;
@@ -844,8 +843,9 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
             kind: UpdateKind::Incremental,
         },
     );
-    // SAFETY: in-process COM provider call in unit test.
-    assert_eq!(unsafe { test_client::range_get_text(&r, -1) }.map(|_| ()), Err(element_not_available()));
+    // Owning Document is still alive: stale empty_runs range recovers cleanly instead of returning
+    // UIA_E_ELEMENTNOTAVAILABLE (NVDA UIAWebTreeInterceptor.makeTextInfo only catches RuntimeError).
+    assert_eq!(range_text(&r), "hi");
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
     assert_eq!(range_text(&r), "hi");

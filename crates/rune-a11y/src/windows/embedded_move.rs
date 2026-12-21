@@ -70,10 +70,11 @@ fn unpack_doc_state(
             end,
             empty_runs,
         } => {
-            let root_node = resolve_root(tree, *root, *empty_runs)?;
-            super::embedded::resolve_ep(tree, root_node, start)?;
-            super::embedded::resolve_ep(tree, root_node, end)?;
-            Ok((*root, start.clone(), end.clone(), *empty_runs))
+            let (root_node, ns, ne, now_empty, _) =
+                super::range_recovery::resolve_mixed(tree, *root, start, end, *empty_runs)?;
+            super::embedded::resolve_ep(tree, root_node, &ns)?;
+            super::embedded::resolve_ep(tree, root_node, &ne)?;
+            Ok((*root, ns, ne, now_empty))
         }
         State::Long { .. } => Err(invalid_arg()),
     }
@@ -519,7 +520,11 @@ impl PlatformRange {
                 *state = document_range_state(tree, root_node);
                 return Ok(());
             }
-            let root_node = resolve_root(tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, healed) =
+                super::range_recovery::resolve_mixed(tree, root, &start, &end, empty_runs)?;
+            if healed {
+                *state = State::Mixed { root, start: start.clone(), end: end.clone(), empty_runs };
+            }
             let rs = resolve_ep(tree, root_node, &start)?;
             resolve_ep(tree, root_node, &end)?;
             if let Some((child, _, _)) = single_embedded(&start, &end) {
@@ -574,7 +579,11 @@ impl PlatformRange {
             else {
                 return Err(invalid_arg());
             };
-            let root_node = resolve_root(tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, healed) =
+                super::range_recovery::resolve_mixed(tree, root, &start, &end, empty_runs)?;
+            if healed {
+                *state = State::Mixed { root, start: start.clone(), end: end.clone(), empty_runs };
+            }
             if count == 0 {
                 return Ok(0);
             }
@@ -636,7 +645,11 @@ impl PlatformRange {
             else {
                 return Err(invalid_arg());
             };
-            let root_node = resolve_root(tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, healed) =
+                super::range_recovery::resolve_mixed(tree, root, &start, &end, empty_runs)?;
+            if healed {
+                *state = State::Mixed { root, start: start.clone(), end: end.clone(), empty_runs };
+            }
             let to_end = match ep {
                 TextPatternRangeEndpoint_Start => false,
                 TextPatternRangeEndpoint_End => true,
@@ -711,7 +724,12 @@ impl PlatformRange {
                 return Err(element_not_enabled());
             }
             let tree = context.read_tree();
-            let root_node = resolve_root(&tree, root, empty_runs)?;
+            let (root_node, start, end, empty_runs, healed) =
+                super::range_recovery::resolve_mixed(&tree, root, &start, &end, empty_runs)?;
+            if healed {
+                *self.write_state() =
+                    State::Mixed { root, start: start.clone(), end: end.clone(), empty_runs };
+            }
             if root_node.is_disabled() {
                 return Err(element_not_enabled());
             }

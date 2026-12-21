@@ -12,7 +12,7 @@ use rune_win32::Win32::System::Com::SAFEARRAY;
 
 use crate::long_text::{drawn_lines, long_text};
 use crate::text::{InnerPosition, TextRange};
-use crate::{FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
+use crate::{Action, ActionRequest, FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
 
 use super::com::{
     IRawElementProviderSimple, IRawElementProviderSimpleVtbl, ITextChildProviderVtbl,
@@ -26,7 +26,7 @@ use super::embedded::{
     next_preorder,
 };
 use super::text_move::{State, uia_catch};
-use super::util::{element_not_available, invalid_arg, safe_array_from_com_slice};
+use super::util::{element_not_available, element_not_enabled, invalid_arg, safe_array_from_com_slice};
 
 const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_simple) == 0);
 
@@ -186,7 +186,10 @@ pub(super) fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Opt
         prev = Some(run);
     }
     prev.map(|run| degenerate_range(root, run, run.data().character_lengths().len()))
-        .or_else(|| (root.role() == Role::Document).then(|| root.document_range()))
+        .or_else(|| {
+            matches!(root.role(), Role::Document | Role::RootWebArea)
+                .then(|| root.document_range())
+        })
 }
 
 pub(super) fn included_ancestors_to_root(run: &NodeRef<'_>, root_id: NodeId) -> Vec<NodeId> {
@@ -385,7 +388,104 @@ impl PlatformNode {
     }
 }
 
+const MAX_WRAPPER_DEPTH: usize = 8;
+const MAX_FOCUS_ANCESTOR_DEPTH: usize = 4096;
+
+/// If `node` is a non-disabled `Role::ScrollView` or `Role::Pane` that exclusively wraps a single
+/// focusable, included `Role::Document` or `Role::RootWebArea` (ignoring `Role::ScrollBar`
+/// siblings and passive `Group` / `Region` / `Main` / `Section` wrappers), returns that document.
+///
+/// Prevents bare scroll viewports and pane wrappers (`ScrollView -> Document`,
+/// `Pane -> RootWebArea`) from trapping assistive-technology focus above the document while
+/// leaving standalone scrollable panes untouched.
+pub(super) fn primary_focusable_document_child<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    if !matches!(node.role(), Role::ScrollView | Role::Pane) || node.is_disabled() {
+        return None;
+    }
+    let mut cur = *node;
+    for _ in 0..MAX_WRAPPER_DEPTH {
+        let mut children = cur
+            .filtered_children(&filter)
+            .filter(|child| child.role() != Role::ScrollBar);
+        let first = children.next()?;
+        if children.next().is_some() {
+            return None;
+        }
+        match first.role() {
+            Role::Document | Role::RootWebArea => {
+                return (!first.is_disabled() && first.is_focusable(&filter)).then_some(first);
+            }
+            Role::Group | Role::Region | Role::Main | Role::Section
+                if !first.is_focusable(&filter)
+                    && !first.is_clickable(&filter)
+                    && !first.is_text_input()
+                    && !first.is_dialog() =>
+            {
+                cur = first;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn node_is_within(node: &NodeRef<'_>, ancestor_id: NodeId) -> bool {
+    let mut cur = Some(*node);
+    for _ in 0..MAX_FOCUS_ANCESTOR_DEPTH {
+        let Some(n) = cur else {
+            return false;
+        };
+        if n.id() == ancestor_id {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+/// Returns `true` when a `ScrollView` / `Pane` wrapping a focusable document should not emit a
+/// focus event because focus already sits inside (or just moved upward from) that document.
+pub(super) fn should_suppress_focus_event(
+    old_node: Option<&NodeRef<'_>>,
+    new_node: &NodeRef<'_>,
+) -> bool {
+    let Some(doc) = primary_focusable_document_child(new_node) else {
+        return false;
+    };
+    doc.tree
+        .focus()
+        .is_some_and(|focused| node_is_within(&focused, doc.id()))
+        || old_node.is_some_and(|old| node_is_within(old, doc.id()))
+}
+
 impl PlatformNode {
+    pub(super) fn set_focus(&self) -> ComResult<()> {
+        self.do_complex_action(|node, target_node, target_tree| {
+            if node.is_disabled() {
+                return Err(element_not_enabled());
+            }
+            let (target_node, target_tree) = match primary_focusable_document_child(&node) {
+                Some(doc) => {
+                    if doc
+                        .tree
+                        .focus()
+                        .is_some_and(|focused| node_is_within(&focused, doc.id()))
+                    {
+                        return Ok(None);
+                    }
+                    doc.locate()
+                }
+                None => (target_node, target_tree),
+            };
+            Ok(Some(ActionRequest {
+                action: Action::Focus,
+                target_tree,
+                target_node,
+                data: None,
+            }))
+        })
+    }
+
     pub(crate) fn text_child_container(&self) -> ComResult<*mut c_void> {
         self.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
