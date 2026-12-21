@@ -527,6 +527,27 @@ fn strip_line(
                 ws.push(m);
             }
         }
+        if !ws.is_empty() {
+            let (mut cur_c, mut cur_b) = (0usize, 0usize);
+            let mut advance = |target: usize| {
+                while cur_c < target && cur_c < vis_lengths.len() {
+                    cur_b += usize::from(vis_lengths[cur_c]);
+                    cur_c += 1;
+                }
+                cur_b.min(vis_text.len())
+            };
+            let mut kept = 0usize;
+            let mut s = advance(usize::from(ws[0]));
+            for i in 0..ws.len() {
+                let e = ws.get(i + 1).map_or(vis_text.len(), |&n| advance(usize::from(n)));
+                if vis_text.get(s..e).is_none_or(rune_text::segmenter::is_word_segment) {
+                    ws[kept] = ws[i];
+                    kept += 1;
+                }
+                s = e;
+            }
+            ws.truncate(kept);
+        }
         ws
     };
 

@@ -74,25 +74,45 @@ fn full_stop(c: char) -> bool {
     matches!(c, '.' | '\u{2024}' | '\u{FE52}' | '\u{FF0E}')
 }
 
+/// Whether UAX #29 word-bound segment `seg` contains at least one character other than whitespace
+/// and Unicode `Word_Break=Format` characters (such as BiDi isolates).
+#[doc(hidden)]
+#[inline]
+pub fn is_word_segment(seg: &str) -> bool {
+    let mut ascii_only = true;
+    for &b in seg.as_bytes() {
+        if b >= 0x80 {
+            ascii_only = false;
+        } else if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            return true;
+        }
+    }
+    if ascii_only {
+        return false;
+    }
+    seg.chars()
+        .any(|c| !c.is_whitespace() && rune_unicode::word_break(c) != rune_unicode::WordBreak::Format)
+}
+
 /// Non-complex-script word starts strictly inside `words` below `256` bytes, for waiting ASCII
-/// accessibility text runs (`a11y::text`).
+/// accessibility text runs (`a11y::text`), skipping whitespace-only segments.
 #[doc(hidden)]
 pub fn non_complex_word_starts(words: &str, max_byte: usize) -> Vec<u8> {
-    rune_unicode::word_break_boundaries(words)
-        .filter(|&w| w > 0 && w < max_byte && w < 256)
-        .map(|w| w as u8)
+    rune_unicode::split_word_bound_indices(words)
+        .filter(|&(w, seg)| w > 0 && w < max_byte && w < 256 && is_word_segment(seg))
+        .map(|(w, _)| w as u8)
         .collect()
 }
 
 /// Word start character indices (indices into `lengths`, `< 256`) for `text`, where `lengths`
-/// partitions `text` into UTF-8 chunks summing to `text.len()`.
+/// partitions `text` into UTF-8 chunks summing to `text.len()`, skipping whitespace-only segments.
 #[doc(hidden)]
 pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut byte_pos = 0usize;
     let mut char_idx = 0usize;
-    for w in rune_unicode::word_break_boundaries(text) {
-        if w == 0 || w >= text.len() {
+    for (w, seg) in rune_unicode::split_word_bound_indices(text) {
+        if w == 0 || w >= text.len() || !is_word_segment(seg) {
             continue;
         }
         while char_idx < lengths.len() && byte_pos < w {
@@ -227,5 +247,41 @@ mod tests {
         let (s, e) = word_window(accented, 7, 1);
         assert!(accented.is_char_boundary(s) && accented.is_char_boundary(e));
         assert!(s <= 6 && 6 <= e);
+    }
+
+    #[test]
+    fn word_starts_skip_whitespace_and_format_only_segments() {
+        for ws in ["", " ", "   ", "\t", "\n", "\r\n", "\x0b", "\x0c", "\u{00A0}", " \u{2066}"] {
+            assert!(!is_word_segment(ws), "expected non-word segment for {ws:?}");
+        }
+        for word in ["a", " \u{0300}", "\u{202f}ls", ",", ".", "(", "你", "п", "👋"] {
+            assert!(is_word_segment(word), "expected word segment for {word:?}");
+        }
+
+        let starts = |s: &str| {
+            let lens: Vec<u8> = s.chars().map(|c| c.len_utf8() as u8).collect();
+            let got = word_starts_for_lengths(s, &lens);
+            if s.is_ascii() {
+                assert_eq!(non_complex_word_starts(s, s.len()), got, "ASCII parity for {s:?}");
+            }
+            got
+        };
+
+        assert_eq!(starts("ab cd"), vec![3]);
+        assert_eq!(starts("ab   cd"), vec![5]);
+        assert_eq!(starts("  ab  "), vec![2]);
+        assert_eq!(starts("ab\tcd"), vec![3]);
+        assert_eq!(starts("ab\u{00A0}cd"), vec![3]);
+        assert_eq!(starts(" \u{2066}"), Vec::<u8>::new());
+        assert_eq!(starts("a \u{2066}b"), vec![3]);
+        assert_eq!(starts(" \u{0300}"), Vec::<u8>::new());
+        assert_eq!(starts("a \u{0300}b"), vec![1, 3]);
+        assert_eq!(starts("hello, world!"), vec![5, 7, 12]);
+        assert_eq!(starts("foo.bar"), Vec::<u8>::new());
+        assert_eq!(starts("a(b)"), vec![1, 2, 3]);
+        assert_eq!(starts("你好世界"), vec![1, 2, 3]);
+        assert_eq!(starts("привет мир"), vec![7]);
+        assert_eq!(starts("hi 👋 bye"), vec![3, 5]);
+        assert_eq!(starts("   "), Vec::<u8>::new());
     }
 }

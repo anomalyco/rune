@@ -540,3 +540,96 @@ fn rtl_positioned_text_publishes_rtl_direction_right_relative_positions_and_clip
     // Single-char line at x=130..140 is completely outside the x<=125 clip and omits bounds.
     assert_eq!(clipped[1].bounds(), None);
 }
+
+#[test]
+fn shaped_waiting_indented_pill_and_uncopied_skip_whitespace_word_starts() {
+    use super::super::runs;
+    use crate::{InlineImage, Pixels, TextStyle};
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+
+    fn runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> Vec<&'a rune_a11y::Node> {
+        let (_, owner) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap();
+        owner
+            .children()
+            .iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect()
+    }
+
+    // 1. Shaped indented, blank, and multi-space lines (plus waiting Exact/Fast parity).
+    const SAMPLE: &str = "  alpha   beta\n    gamma\n\ndelta";
+    let mut rt = Runtime::with_text(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col()
+                .size(600.0, 200.0)
+                .child(text(SAMPLE).key("shaped").selectable(true).font(TextStyle::new(14.0, 400.0).mono()))
+                .child(
+                    text("a  b")
+                        .key("pill")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("icon")),
+                )
+                .child(text("foo bar baz").key("unc").selectable(true).uncopied(4..7))
+        },
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    let tree = rt.accessibility_tree();
+
+    let shaped = runs_for(&tree, "shaped");
+    assert_eq!(shaped.len(), 4);
+    assert_eq!(shaped[0].word_starts(), &[2, 10], "line 0: {:?}", shaped[0].value());
+    assert_eq!(shaped[1].word_starts(), &[4], "indented line 1: {:?}", shaped[1].value());
+    assert!(shaped[2].word_starts().is_empty(), "blank line 2: {:?}", shaped[2].value());
+    assert!(shaped[3].word_starts().is_empty() || shaped[3].word_starts() == [0]);
+
+    // Labelled pill replaces byte 1 ("aicon b"): "aicon" (0..5), " " (5, skipped), "b" (6).
+    let pill = runs_for(&tree, "pill");
+    assert_eq!(pill.len(), 1);
+    assert_eq!(pill[0].value(), Some("aicon b"));
+    assert_eq!(pill[0].word_starts(), &[6]);
+
+    // Stripping "bar" leaves "foo  baz": remapped word start at 4 lands on space and is dropped.
+    let unc = runs_for(&tree, "unc");
+    assert_eq!(unc.len(), 1);
+    assert_eq!(unc[0].value(), Some("foo  baz"));
+    assert_eq!(unc[0].word_starts(), &[5]);
+
+    // 2. Waiting (deferred by_line) Exact and Fast parity on indented and multi-space lines.
+    let doc: String = (0..220).map(|i| format!("  {i:03}   word")).collect::<Vec<_>>().join("\n");
+    let mut rt_w = Runtime::with_text(
+        doc.clone(),
+        |s: &String, _: &mut Cx<String>| {
+            col().size(400.0, 120.0).child(
+                text(s.as_str()).key("log").selectable(true).font(TextStyle::new(14.0, 400.0).mono()).w(360.0).by_line(),
+            )
+        },
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt_w.frame(0.0);
+    let pl = {
+        let n = rt_w.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().unwrap() else { panic!() };
+        pl.clone()
+    };
+    assert!(pl.waiting());
+    let flow = crate::text::TextFlow::Paragraphs(&pl);
+    let exact = runs::lines_with_waiting(flow, &doc, &[], 1.0, [0.0, 0.0], runs::WaitingShape::Exact);
+    let fast = runs::lines_with_waiting(flow, &doc, &[], 1.0, [0.0, 0.0], runs::WaitingShape::Fast);
+    for (a, b) in exact.iter().zip(&fast) {
+        assert_eq!(a.word_starts, b.word_starts);
+        assert_eq!(a.word_starts, vec![2, 8]);
+    }
+}

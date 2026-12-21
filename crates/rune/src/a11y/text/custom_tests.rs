@@ -328,13 +328,12 @@ fn custom_multibyte_word_starts_use_char_indices_not_byte_limits() {
     rt.frame(0.0);
     let tree = rt.accessibility_tree();
 
-    // "éé x": char 0='é'(2B), 1='é'(2B), 2=' '(1B), 3='x'(1B) -> word starts at char 2 and 3.
+    // "éé x": char 0='é'(2B), 1='é'(2B), 2=' '(1B), 3='x'(1B) -> word start at char 3 only (space skipped).
     let (_, accent_runs) = text_runs_for(&tree, "accent");
     assert_eq!(accent_runs.len(), 1);
     let accent = accent_runs[0].1;
     assert_eq!(accent.character_lengths(), &[2, 2, 1, 1]);
-    assert!(accent.word_starts().contains(&2), "space boundary at char 2: {:?}", accent.word_starts());
-    assert!(accent.word_starts().contains(&3), "'x' word start at char 3: {:?}", accent.word_starts());
+    assert_eq!(accent.word_starts(), &[3], "space at char 2 skipped, 'x' at char 3");
     for &ws in accent.word_starts() {
         assert!((ws as usize) < accent.character_lengths().len(), "word_start {ws} out of bounds");
     }

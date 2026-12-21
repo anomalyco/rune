@@ -27,8 +27,8 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut byte_pos = 0usize;
     let mut char_idx = 0usize;
-    for (w, _) in rune_text::segmenter::split_word_bound_indices(text) {
-        if w == 0 || w >= text.len() {
+    for (w, seg) in rune_text::segmenter::split_word_bound_indices(text) {
+        if w == 0 || w >= text.len() || !rune_text::segmenter::is_word_segment(seg) {
             continue;
         }
         while char_idx < lengths.len() && byte_pos < w {
@@ -291,6 +291,14 @@ fn push_bidi_line_runs(
         raw_clusters.push((r, vis_left, vis_w, true, line_rtl, label));
     }
     rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _, _, _)| r.start as u64);
+    clear_whitespace_word_starts(
+        raw_clusters,
+        range.end,
+        |c| &c.0,
+        |c| c.3,
+        |c| if c.5.is_none() { c.3 = false; },
+        |s, e| content.get(s..e).is_none_or(rune_text::segmenter::is_word_segment),
+    );
 
     if raw_clusters.is_empty() {
         let (mut lengths, mut positions, mut widths) = (Vec::new(), Vec::new(), Vec::new());
@@ -482,6 +490,40 @@ fn push_bidi_line_runs(
         idx = end_idx;
     }
     true
+}
+
+/// Clears `is_word_boundary` flags whose logical segment (including any skipped ignorable gap
+/// before the next boundary or `line_end`) contains only whitespace or `Format` characters.
+pub(super) fn clear_whitespace_word_starts<T>(
+    clusters: &mut [T],
+    line_end: usize,
+    range_of: impl Fn(&T) -> &std::ops::Range<usize>,
+    wb_of: impl Fn(&T) -> bool,
+    clear_wb: impl Fn(&mut T),
+    is_word: impl Fn(usize, usize) -> bool,
+) {
+    let mut i = 0;
+    while i < clusters.len() {
+        if !wb_of(&clusters[i]) {
+            i += 1;
+            continue;
+        }
+        let mut b_start = range_of(&clusters[i]).start;
+        let mut b_end = range_of(&clusters[i]).end;
+        let mut j = i + 1;
+        while j < clusters.len() && !wb_of(&clusters[j]) {
+            let r = range_of(&clusters[j]);
+            b_start = b_start.min(r.start);
+            b_end = b_end.max(r.end);
+            j += 1;
+        }
+        let next_start = clusters.get(j).map_or(line_end, |c| range_of(c).start);
+        b_end = b_end.max(next_start).min(line_end);
+        if !is_word(b_start, b_end) {
+            clear_wb(&mut clusters[i]);
+        }
+        i = j;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

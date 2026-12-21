@@ -30,5 +30,8 @@ rune-dbus = { workspace = true, optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rune-text-types = { workspace = true }
+
 [lints]
 workspace = true
