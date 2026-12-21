@@ -1,6 +1,7 @@
 //! Fold body slice continuity (`fold-sweep`), single-contact sticky clamp impacts (`sticky-impact`),
 //! and final-step / active-target / velocity-integral trajectory checks (`finish-snap`).
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -9,8 +10,13 @@ use super::recording::seen_eff;
 use super::witness::{in_frame_range, matches_selector};
 use super::{
     AXES, EXITING, Finding, GROWING, LIVE, Recording, Snap, Track, VIRTUAL, on_window, own_edge,
-    rule, short, user_input_between,
+    rule, short,
 };
+
+fn has_input_in(sorted_inputs: &[usize], a: usize, b: usize) -> bool {
+    let pos = sorted_inputs.partition_point(|&k| k < a);
+    sorted_inputs.get(pos).is_some_and(|&k| k <= b)
+}
 
 fn format_window_strip(t: &Track, center_k: usize, max_frames: usize) -> String {
     let mut s = String::from("[");
@@ -34,11 +40,12 @@ fn format_window_strip(t: &Track, center_k: usize, max_frames: usize) -> String 
     s
 }
 
-fn check_sticky_impact_track(
-    rec: &Recording,
-    t: &Track,
+fn check_sticky_impact_track<'a>(
+    rec: &'a Recording,
+    t: &'a Track,
     range: Option<(usize, usize)>,
-    reported: &mut HashSet<(String, usize)>,
+    user_inputs: &[usize],
+    reported: &mut HashSet<(&'a str, usize)>,
     out: &mut Vec<Finding>,
 ) {
     let tol = rule("sticky-impact");
@@ -54,13 +61,13 @@ fn check_sticky_impact_track(
         if !seen_eff(&fs[j - 1].1, rec.size) || !seen_eff(&fs[j].1, rec.size) {
             continue;
         }
-        if user_input_between(rec, k, k_next) {
+        if has_input_in(user_inputs, k, k_next) {
             continue;
         }
         let step_in = fs[j].1.rect[1] - fs[j - 1].1.rect[1];
         let step_out = fs[j + 1].1.rect[1] - fs[j].1.rect[1];
         if step_in.abs() >= tol && step_out.abs() <= 0.15 {
-            if !reported.insert((t.path.clone(), k)) {
+            if !reported.insert((t.path.as_str(), k)) {
                 continue;
             }
             let dt_in = rec.dt_at(k);
@@ -91,35 +98,119 @@ fn check_sticky_impact_track(
     }
 }
 
-fn check_fold_sweeps(
+fn slice_at(rec: &Recording, cs: &Snap, k: usize, headers: &[usize]) -> ([f32; 4], f32, f32, f32) {
+    let size = rec.size;
+    let mut vis = on_window(&cs.vis, size);
+    for &hi in headers {
+        if let Some(hs) = rec.tracks[hi].at(k)
+            && seen_eff(hs, size)
+        {
+            let hv = on_window(&hs.vis, size);
+            let h_bot = hv[1] + hv[3];
+            if hv[1] <= vis[1] + 2.0 && h_bot > vis[1] {
+                let new_top = h_bot.min(vis[1] + vis[3]);
+                vis[3] = (vis[1] + vis[3] - new_top).max(0.0);
+                vis[1] = new_top;
+            }
+        }
+    }
+    let hidden_above = (vis[1] - cs.rect[1]).max(0.0);
+    let visible_h = vis[3].max(0.0);
+    let hidden_below = ((cs.rect[1] + cs.rect[3]) - (vis[1] + vis[3])).max(0.0);
+    (vis, hidden_above, visible_h, hidden_below)
+}
+
+fn fill_cohort(
     rec: &Recording,
-    sticky_reported: &mut HashSet<(String, usize)>,
+    fold_rows: &[usize],
+    skip_ci: usize,
+    k: usize,
+    slice: &[f32; 4],
+    out: &mut Vec<(usize, [f32; 3])>,
+) {
+    out.clear();
+    let size = rec.size;
+    for &ri in fold_rows {
+        if ri == skip_ci {
+            continue;
+        }
+        let Some(s) = rec.tracks[ri].at(k) else {
+            continue;
+        };
+        if !seen_eff(s, size) {
+            continue;
+        }
+        let inter = meet(&on_window(&s.vis, size), slice);
+        if inter[2] >= 1.0 && inter[3] >= 1.0 {
+            out.push((ri, [s.rect[1], s.vis[1], s.vis[3]]));
+        }
+    }
+}
+
+/// Two-pointer merge over strictly ascending `(track_idx, [rect_y, vis_y, vis_h])` cohorts
+/// (order guaranteed because `fold_rows` walks `rec.tracks.iter().enumerate()`). Returns `None`
+/// when no row survived, or the surviving row's `rect_y` delta with the largest `|dy|` (last
+/// match wins ties, matching `Iterator::max_by` with `f32::total_cmp`).
+fn merge_max_row_dy(
+    cohort_prev: &[(usize, [f32; 3])],
+    cohort_cur: &[(usize, [f32; 3])],
+) -> Option<f32> {
+    debug_assert!(cohort_prev.windows(2).all(|w| w[0].0 < w[1].0));
+    debug_assert!(cohort_cur.windows(2).all(|w| w[0].0 < w[1].0));
+    let (mut pi, mut qi) = (0usize, 0usize);
+    let mut max_row_dy: Option<f32> = None;
+    while pi < cohort_prev.len() && qi < cohort_cur.len() {
+        match cohort_prev[pi].0.cmp(&cohort_cur[qi].0) {
+            Ordering::Less => pi += 1,
+            Ordering::Greater => qi += 1,
+            Ordering::Equal => {
+                let dy = cohort_cur[qi].1[0] - cohort_prev[pi].1[0];
+                if max_row_dy
+                    .is_none_or(|best| best.abs().total_cmp(&dy.abs()) != Ordering::Greater)
+                {
+                    max_row_dy = Some(dy);
+                }
+                pi += 1;
+                qi += 1;
+            }
+        }
+    }
+    max_row_dy
+}
+
+fn check_fold_sweeps<'a>(
+    rec: &'a Recording,
+    user_inputs: &[usize],
+    sticky_reported: &mut HashSet<(&'a str, usize)>,
     out: &mut Vec<Finding>,
 ) {
-    let size = rec.size;
     let sweep_tol = rule("fold-sweep");
+    let mut containers: Vec<usize> = Vec::new();
+    let mut headers: Vec<usize> = Vec::new();
+    let mut fold_rows: Vec<usize> = Vec::new();
+    let mut cohort_prev: Vec<(usize, [f32; 3])> = Vec::new();
+    let mut cohort_cur: Vec<(usize, [f32; 3])> = Vec::new();
 
     for fold in &rec.witnesses.folds {
-        let containers: Vec<usize> = rec
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| matches_selector(&t.path, &t.semantic_id, &fold.container))
-            .map(|(i, _)| i)
-            .collect();
+        containers.clear();
+        containers.extend(
+            rec.tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches_selector(&t.path, &t.semantic_id, &fold.container))
+                .map(|(i, _)| i),
+        );
 
-        let headers: Vec<usize> = fold
-            .header
-            .as_deref()
-            .map(|hs| {
+        headers.clear();
+        if let Some(hs) = fold.header.as_deref() {
+            headers.extend(
                 rec.tracks
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| matches_selector(&t.path, &t.semantic_id, hs))
-                    .map(|(i, _)| i)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .map(|(i, _)| i),
+            );
+        }
 
         if fold.check_sticky_impact {
             for &hi in &headers {
@@ -127,84 +218,66 @@ fn check_fold_sweeps(
                     rec,
                     &rec.tracks[hi],
                     fold.frames,
+                    user_inputs,
                     sticky_reported,
                     out,
                 );
             }
         }
 
+        if containers.is_empty() {
+            continue;
+        }
+
+        fold_rows.clear();
+        let mut hi_cursor = 0usize;
+        for (ri, rt) in rec.tracks.iter().enumerate() {
+            while hi_cursor < headers.len() && headers[hi_cursor] < ri {
+                hi_cursor += 1;
+            }
+            if headers.get(hi_cursor) == Some(&ri) {
+                continue;
+            }
+            if matches_selector(&rt.path, &rt.semantic_id, &fold.row_selector) {
+                fold_rows.push(ri);
+            }
+        }
+
         for &ci in &containers {
             let ct = &rec.tracks[ci];
-            let rows: Vec<usize> = rec
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|&(ri, rt)| {
-                    ri != ci
-                        && !headers.contains(&ri)
-                        && matches_selector(&rt.path, &rt.semantic_id, &fold.row_selector)
-                })
-                .map(|(ri, _)| ri)
-                .collect();
+            let mut cached_cohort_k: Option<usize> = None;
 
-            let slice_at = |k: usize| -> Option<([f32; 4], f32, f32, f32)> {
-                let cs = ct.at(k)?;
-                let mut vis = on_window(&cs.vis, size);
-                for &hi in &headers {
-                    if let Some(hs) = rec.tracks[hi].at(k)
-                        && seen_eff(hs, size)
-                    {
-                        let hv = on_window(&hs.vis, size);
-                        let h_bot = hv[1] + hv[3];
-                        if hv[1] <= vis[1] + 2.0 && h_bot > vis[1] {
-                            let new_top = h_bot.min(vis[1] + vis[3]);
-                            vis[3] = (vis[1] + vis[3] - new_top).max(0.0);
-                            vis[1] = new_top;
-                        }
-                    }
-                }
-                let hidden_above = (vis[1] - cs.rect[1]).max(0.0);
-                let visible_h = vis[3].max(0.0);
-                let hidden_below = ((cs.rect[1] + cs.rect[3]) - (vis[1] + vis[3])).max(0.0);
-                Some((vis, hidden_above, visible_h, hidden_below))
-            };
-
-            let visible_cohort = |k: usize, slice: &[f32; 4]| -> Vec<(usize, Snap)> {
-                rows.iter()
-                    .filter_map(|&ri| {
-                        let s = rec.tracks[ri].at(k)?;
-                        if !seen_eff(s, size) {
-                            return None;
-                        }
-                        let inter = meet(&on_window(&s.vis, size), slice);
-                        (inter[2] >= 1.0 && inter[3] >= 1.0).then_some((ri, *s))
-                    })
-                    .collect()
-            };
-
-            for &(prev_k, c_prev) in &ct.frames {
-                let k = prev_k + 1;
+            for (fi, (prev_k, c_prev)) in ct.frames.iter().enumerate() {
+                let prev_k = *prev_k;
+                let Some(k) = prev_k.checked_add(1) else {
+                    continue;
+                };
                 if k >= rec.frames
                     || k <= rec.start
                     || !in_frame_range(k, fold.frames)
-                    || user_input_between(rec, k, k)
+                    || has_input_in(user_inputs, k, k)
                 {
                     continue;
                 }
-                let Some(c_cur) = ct.at(k) else { continue };
-                let (Some((s_prev, _, vis_h_prev, _)), Some((s_cur, hid_above, vis_h_cur, hid_below))) =
-                    (slice_at(prev_k), slice_at(k))
-                else {
+                let Some(c_cur) = ct.frames.get(fi + 1).filter(|f| f.0 == k).map(|f| &f.1) else {
                     continue;
                 };
+                let (s_prev, _, vis_h_prev, _) = slice_at(rec, c_prev, prev_k, &headers);
+                let (s_cur, hid_above, vis_h_cur, hid_below) = slice_at(rec, c_cur, k, &headers);
                 if vis_h_prev < fold.min_body_pt || vis_h_cur < fold.min_body_pt {
                     continue;
                 }
-                let cohort_prev = visible_cohort(prev_k, &s_prev);
+                if cached_cohort_k == Some(prev_k) {
+                    std::mem::swap(&mut cohort_prev, &mut cohort_cur);
+                    cached_cohort_k = None;
+                } else {
+                    fill_cohort(rec, &fold_rows, ci, prev_k, &s_prev, &mut cohort_prev);
+                }
                 if cohort_prev.is_empty() {
                     continue;
                 }
-                let cohort_cur = visible_cohort(k, &s_cur);
+                fill_cohort(rec, &fold_rows, ci, k, &s_cur, &mut cohort_cur);
+                cached_cohort_k = Some(k);
 
                 let clip_top_step = (s_cur[1] - s_prev[1]).abs();
                 let clip_bot_step = ((s_cur[1] + s_cur[3]) - (s_prev[1] + s_prev[3])).abs();
@@ -224,59 +297,47 @@ fn check_fold_sweeps(
                     continue;
                 }
 
-                // 2. Entire prior cohort vanished before the moving clip covered its span, replaced
-                // by distant rows teleported across the slice.
-                let surviving_pairs: Vec<(Snap, Snap)> = cohort_prev
-                    .iter()
-                    .filter_map(|&(ri, sp)| {
-                        cohort_cur.iter().find(|&&(rj, _)| rj == ri).map(|&(_, sc)| (sp, sc))
-                    })
-                    .collect();
-
-                let cohort_span_y = cohort_prev
-                    .iter()
-                    .map(|(_, s)| s.vis[1] + s.vis[3])
-                    .fold(f32::NEG_INFINITY, f32::max)
-                    - cohort_prev
-                        .iter()
-                        .map(|(_, s)| s.vis[1])
-                        .fold(f32::INFINITY, f32::min);
-
                 let folding = ((c_cur.flags | c_prev.flags) & (GROWING | EXITING) != 0)
                     || (c_cur.rect[3] - c_prev.rect[3]).abs() > sweep_tol
                     || (vis_h_cur - vis_h_prev).abs() > sweep_tol;
-
-                if folding && surviving_pairs.is_empty() && cohort_span_y > clip_sweep + 4.0 {
-                    out.push(Finding {
-                        kind: "fold-sweep",
-                        element: short(&ct.path),
-                        frame: k,
-                        detail: format!(
-                            "lost entire {}-row visible cohort ({cohort_span_y:.1} pt span) while clip swept only {clip_sweep:.2} pt (visible={vis_h_cur:.1}, hidden_above={hid_above:.1}, hidden_below={hid_below:.1})",
-                            cohort_prev.len(),
-                        ),
-                    });
+                if !folding {
                     continue;
                 }
 
-                // 3. Surviving cohort rows swept across the visible slice much faster than the clip.
-                if folding && !surviving_pairs.is_empty() {
-                    let max_row_dy = surviving_pairs
-                        .iter()
-                        .map(|(sp, sc)| sc.rect[1] - sp.rect[1])
-                        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-                        .unwrap_or(0.0);
-                    if max_row_dy.abs() > clip_sweep + 24.0 && max_row_dy.abs() > 40.0 {
+                // 2. Entire prior cohort vanished before the moving clip covered its span, replaced
+                // by distant rows teleported across the slice.
+                let Some(max_row_dy) = merge_max_row_dy(&cohort_prev, &cohort_cur) else {
+                    let (mut top, mut bot) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for &(_, [_, vis_y, vis_h]) in &cohort_prev {
+                        bot = bot.max(vis_y + vis_h);
+                        top = top.min(vis_y);
+                    }
+                    let cohort_span_y = bot - top;
+                    if cohort_span_y > clip_sweep + 4.0 {
                         out.push(Finding {
                             kind: "fold-sweep",
                             element: short(&ct.path),
                             frame: k,
                             detail: format!(
-                                "inner cohort swept {:+.2} pt while visible clip moved {clip_sweep:.2} pt (visible={vis_h_cur:.1}, hidden_above={hid_above:.1}, hidden_below={hid_below:.1})",
-                                max_row_dy,
+                                "lost entire {}-row visible cohort ({cohort_span_y:.1} pt span) while clip swept only {clip_sweep:.2} pt (visible={vis_h_cur:.1}, hidden_above={hid_above:.1}, hidden_below={hid_below:.1})",
+                                cohort_prev.len(),
                             ),
                         });
                     }
+                    continue;
+                };
+
+                // 3. Surviving cohort rows swept across the visible slice much faster than the clip.
+                if max_row_dy.abs() > clip_sweep + 24.0 && max_row_dy.abs() > 40.0 {
+                    out.push(Finding {
+                        kind: "fold-sweep",
+                        element: short(&ct.path),
+                        frame: k,
+                        detail: format!(
+                            "inner cohort swept {:+.2} pt while visible clip moved {clip_sweep:.2} pt (visible={vis_h_cur:.1}, hidden_above={hid_above:.1}, hidden_below={hid_below:.1})",
+                            max_row_dy,
+                        ),
+                    });
                 }
             }
         }
@@ -285,11 +346,13 @@ fn check_fold_sweeps(
 
 fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize> {
     if rec.witnesses.finish_snap_all {
-        return (0..rec.tracks.len()).filter(|i| !loops.contains(i)).collect();
+        return (0..rec.tracks.len())
+            .filter(|i| loops.is_empty() || !loops.contains(i))
+            .collect();
     }
-    let mut ids = HashSet::new();
+    let mut ids = Vec::new();
     for (i, t) in rec.tracks.iter().enumerate() {
-        if loops.contains(&i) {
+        if !loops.is_empty() && loops.contains(&i) {
             continue;
         }
         let watched = rec.witnesses.anchors.iter().any(|a| matches_selector(&t.path, &t.semantic_id, &a.selector))
@@ -299,12 +362,10 @@ fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize
                     || matches_selector(&t.path, &t.semantic_id, &f.row_selector)
             });
         if watched {
-            ids.insert(i);
+            ids.push(i);
         }
     }
-    let mut sorted: Vec<usize> = ids.into_iter().collect();
-    rune_core::sort::sort_usize(&mut sorted);
-    sorted
+    ids
 }
 
 #[doc(hidden)] pub fn check(
@@ -312,8 +373,19 @@ fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize
     loops: &HashSet<usize>,
     out: &mut Vec<Finding>,
 ) {
-    let mut sticky_reported: HashSet<(String, usize)> = HashSet::new();
-    check_fold_sweeps(rec, &mut sticky_reported, out);
+    let mut user_inputs: Vec<usize> = rec
+        .inputs
+        .iter()
+        .filter(|(_, what)| !what.starts_with("event"))
+        .map(|(k, _)| *k)
+        .collect();
+    if user_inputs.len() > 1 && !user_inputs.is_sorted() {
+        rune_core::sort::sort_usize(&mut user_inputs);
+    }
+    user_inputs.dedup();
+
+    let mut sticky_reported: HashSet<(&str, usize)> = HashSet::new();
+    check_fold_sweeps(rec, &user_inputs, &mut sticky_reported, out);
 
     // Sticky-impact on witnessed anchors carrying sticky offset (`stuck != 0`).
     for a in &rec.witnesses.anchors {
@@ -321,7 +393,7 @@ fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize
             if matches_selector(&t.path, &t.semantic_id, &a.selector)
                 && t.frames.iter().any(|(_, s)| s.stuck.abs() > 0.01)
             {
-                check_sticky_impact_track(rec, t, a.frames, &mut sticky_reported, out);
+                check_sticky_impact_track(rec, t, a.frames, &user_inputs, &mut sticky_reported, out);
             }
         }
     }
@@ -347,10 +419,10 @@ fn watched_for_finish_snap(rec: &Recording, loops: &HashSet<usize>) -> Vec<usize
                 {
                     continue;
                 }
-                if user_input_between(rec, k_prev, k + 1) {
+                if has_input_in(&user_inputs, k_prev, k + 1) {
                     continue;
                 }
-                if axis == 1 && sticky_reported.contains(&(t.path.clone(), k)) {
+                if axis == 1 && sticky_reported.contains(&(t.path.as_str(), k)) {
                     continue;
                 }
 

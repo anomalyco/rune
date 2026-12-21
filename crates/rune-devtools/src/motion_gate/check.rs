@@ -9,6 +9,8 @@
 //! Nothing here knows about the app: thresholds live in [`RULES`], one row per finding kind.
 //! [`super::Run`] drives a runtime and records it; [`super::gate`] runs and reports the cells.
 
+use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
@@ -197,26 +199,40 @@ pub fn short(path: &str) -> String {
 pub fn check(rec: &Recording) -> Vec<Finding> {
     let size = rec.size;
     let n = rec.frames;
+    let start_frame = rec.start;
     let tr = &rec.tracks;
     let mut out = Vec::new();
-    let input_frames: Vec<usize> = rec.inputs.iter().map(|i| i.0).collect();
-    let input_between = |a: usize, b: usize| input_frames.iter().any(|&k| k >= a && k <= b);
+    let mut input_frames: Vec<usize> = rec.inputs.iter().map(|i| i.0).collect();
+    if input_frames.len() > 1 && !input_frames.is_sorted() {
+        rune_core::sort::sort_usize(&mut input_frames);
+    }
+    input_frames.dedup();
+    let input_between = |a: usize, b: usize| {
+        let pos = input_frames.partition_point(|&k| k < a);
+        input_frames.get(pos).is_some_and(|&k| k <= b)
+    };
     let born = |t: &Track| t.frames.first().map(|f| f.0);
     // A label over its own glyphs (a rolling text) changes its words as they move.
     let parents: HashSet<usize> = tr.iter().filter_map(|t| t.parent).collect();
     let died = |t: &Track| t.frames.last().map(|f| f.0 + 1).filter(|&k| k < n);
-    let gaps = |t: &Track| t.frames.windows(2).filter(|w| w[1].0 != w[0].0 + 1).map(|w| (w[0].0 + 1, w[1].0)).collect::<Vec<_>>();
 
     // An ancestor changing opacity or scale over frames a..=b carries whatever mounts or
     // unmounts inside it (one that grows but doesn't clip it doesn't: see `grows`).
     let transitioning = |t: usize, a: usize, b: usize| -> bool {
         let mut p = tr[t].parent;
         while let Some(i) = p {
-            let s: Vec<&Snap> = (a.saturating_sub(1)..=b).filter_map(|k| tr[i].at(k)).collect();
-            if s.windows(2).any(|w| (w[0].op - w[1].op).abs() > 0.005 || (w[0].scale - w[1].scale).abs() > 0.001)
-                || s.iter().any(|s| s.flags & (GROWING | EXITING) != 0)
-            {
-                return true;
+            let mut prev: Option<&Snap> = None;
+            for k in a.saturating_sub(1)..=b {
+                let Some(s) = tr[i].at(k) else { continue };
+                if s.flags & (GROWING | EXITING) != 0 {
+                    return true;
+                }
+                if let Some(q) = prev
+                    && ((q.op - s.op).abs() > 0.005 || (q.scale - s.scale).abs() > 0.001)
+                {
+                    return true;
+                }
+                prev = Some(s);
             }
             p = tr[i].parent;
         }
@@ -226,40 +242,65 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     // Loops (a spinner's dots, a busy ring, a blinking caret) change on most frames they're
     // mounted, as one element or as siblings taking turns; their wraps are their design.
     let loops = loops::loops(rec);
+    let mut loop_mask = vec![0u64; if loops.is_empty() { 0 } else { tr.len().div_ceil(64) }];
+    for &i in &loops {
+        if let Some(word) = loop_mask.get_mut(i / 64) {
+            *word |= 1u64 << (i % 64);
+        }
+    }
+    let is_loop = |i: usize| loop_mask.get(i / 64).is_some_and(|&w| w & (1u64 << (i % 64)) != 0);
 
     // Pops: births and deaths after the settled start, reported at the outermost element.
-    let births: HashMap<usize, Vec<usize>> = tr.iter().enumerate().fold(HashMap::new(), |mut m, (i, t)| {
-        let mut ks: Vec<usize> = born(t).into_iter().collect();
-        ks.extend(gaps(t).iter().map(|g| g.1));
-        for k in ks.into_iter().filter(|&k| k > rec.start) { m.entry(k).or_default().push(i); }
-        m
-    });
-    let deaths: HashMap<usize, Vec<usize>> = tr.iter().enumerate().fold(HashMap::new(), |mut m, (i, t)| {
-        let mut ks: Vec<usize> = died(t).into_iter().collect();
-        ks.extend(gaps(t).iter().map(|g| g.0));
-        for k in ks.into_iter().filter(|&k| k > rec.start) { m.entry(k).or_default().push(i); }
-        m
-    });
-    let outermost = |ids: &[usize]| -> Vec<usize> {
-        let set: HashSet<usize> = ids.iter().copied().collect();
-        ids.iter().copied().filter(|&i| {
+    let mut births: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut deaths: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, t) in tr.iter().enumerate() {
+        if let Some(k) = born(t)
+            && k > start_frame
+        {
+            births.entry(k).or_default().push(i);
+        }
+        if let Some(k) = died(t)
+            && k > start_frame
+        {
+            deaths.entry(k).or_default().push(i);
+        }
+        for w in t.frames.windows(2) {
+            if w[1].0 != w[0].0 + 1 {
+                if w[1].0 > start_frame {
+                    births.entry(w[1].0).or_default().push(i);
+                }
+                let g0 = w[0].0 + 1;
+                if g0 > start_frame {
+                    deaths.entry(g0).or_default().push(i);
+                }
+            }
+        }
+    }
+    let mut outer_set: HashSet<usize> = HashSet::new();
+    let mut outer_ids: Vec<usize> = Vec::new();
+    let fill_outermost = |ids: &[usize], set: &mut HashSet<usize>, out_ids: &mut Vec<usize>| {
+        set.clear();
+        set.extend(ids.iter().copied());
+        out_ids.clear();
+        out_ids.extend(ids.iter().copied().filter(|&i| {
             let mut p = tr[i].parent;
             while let Some(j) = p {
                 if set.contains(&j) { return false; }
                 p = tr[j].parent;
             }
             true
-        }).collect()
+        }));
     };
     let paired = handovers::check(rec, &mut out);
     let mut left: HashMap<usize, Vec<(usize, Snap)>> = HashMap::new(); // frame → (track, last state) of pop-outs
     let mut ks: Vec<usize> = deaths.keys().copied().collect();
     rune_core::sort::sort_usize(&mut ks);
-    for k in ks {
-        for i in outermost(&deaths[&k]) {
+    for &k in &ks {
+        fill_outermost(&deaths[&k], &mut outer_set, &mut outer_ids);
+        for &i in &outer_ids {
             if paired.deaths.contains(&(k, i)) { continue; }
             let Some(last) = tr[i].at(k - 1).copied() else { continue };
-            if !seen(&last, size) || area(&last.vis) < 16.0 || loops.contains(&i) || last.flags & VIRTUAL != 0 {
+            if !seen(&last, size) || area(&last.vis) < 16.0 || is_loop(i) || last.flags & VIRTUAL != 0 {
                 continue;
             }
             // Back at the same place a few frames later: a blink, not a removal.
@@ -281,18 +322,20 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             }
         }
     }
-    let mut ks: Vec<usize> = births.keys().copied().collect();
+    ks.clear();
+    ks.extend(births.keys().copied());
     rune_core::sort::sort_usize(&mut ks);
-    for k in ks {
-        for i in outermost(&births[&k]) {
+    for &k in &ks {
+        fill_outermost(&births[&k], &mut outer_set, &mut outer_ids);
+        for &i in &outer_ids {
             if paired.births.contains(&(k, i)) { continue; }
             let t = &tr[i];
             let Some(first) = t.at(k).copied() else { continue };
-            if first.op < rule("pop-in") || !seen(&first, size) || area(&on_window(&first.vis, size)) < 16.0 || first.flags & (GROWING | VIRTUAL) != 0 || loops.contains(&i) {
+            if first.op < rule("pop-in") || !seen(&first, size) || area(&on_window(&first.vis, size)) < 16.0 || first.flags & (GROWING | VIRTUAL) != 0 || is_loop(i) {
                 continue;
             }
-            let next: Vec<Snap> = (k + 1..=k + 2).filter_map(|j| t.at(j).copied()).collect();
-            let grows = next.iter().any(|s| (s.op - first.op).abs() > 0.01 || (s.scale - first.scale).abs() > 0.002
+            let next = [t.at(k + 1).copied(), t.at(k + 2).copied()];
+            let grows = next.iter().flatten().any(|s| (s.op - first.op).abs() > 0.01 || (s.scale - first.scale).abs() > 0.002
                 || (s.rect[2] - first.rect[2]).abs() > 0.5 || (s.rect[3] - first.rect[3]).abs() > 0.5
                 || (s.vis[2] - first.vis[2]).abs() > 0.5 || (s.vis[3] - first.vis[3]).abs() > 0.5)
                 // A row mounting under a point tall that grows open, however gently it starts.
@@ -300,7 +343,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             if grows || transitioning(i, k, k + 2) {
                 continue;
             }
-            let moved = next.first().map(|s| (s.rect[0] - first.rect[0]).abs().max((s.rect[1] - first.rect[1]).abs())).unwrap_or(0.0);
+            let moved = next[0].or(next[1]).map_or(0.0, |s| (s.rect[0] - first.rect[0]).abs().max((s.rect[1] - first.rect[1]).abs()));
             let handoff = left.get(&k).and_then(|l| l.iter().find(|(j, _)| tr[*j].text.is_some() && tr[*j].text == t.text || last_seg(&tr[*j].path) == last_seg(&t.path)));
             let mut detail = format!("mounted at opacity {:.2}, {:.0}×{:.0} at ({:.0},{:.0}) with no transition", first.op, first.rect[2], first.rect[3], first.rect[0], first.rect[1]);
             if let Some((j, s)) = handoff {
@@ -327,30 +370,56 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     // An element pushed by exactly the height another changed by, the edge between them moving
     // with it, on an input's frame, is that toggle's; it's reported where the height changed.
     let inside = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/';
+    let jump_tol = rule("jump");
+    // `pushed` is only called when `|step| >= jump_tol`; any finite `|dh| <= min_push_dh` fails
+    // `||dh| - |step|| <= 0.25` with slack against `f32` rounding (non-finite/NaN stays indexed).
+    let min_push_dh = if jump_tol.is_finite() {
+        (jump_tol - 0.5).min(jump_tol * 0.75).max(0.0)
+    } else {
+        0.0
+    };
+    let height_changed_cell: OnceCell<HashMap<usize, Vec<(usize, [f32; 4])>>> = OnceCell::new();
     let pushed = |i: usize, k: usize, axis: usize, d: f32| -> bool {
         if axis != 1 || !input_between(k - 1, k) { return false; }
         let Some(a) = tr[i].at(k - 1) else { return false };
-        tr.iter().enumerate().any(|(j, o)| {
-            if j == i || inside(&tr[i].path, &o.path) || inside(&o.path, &tr[i].path) { return false; }
-            let (Some(oa), Some(ob)) = (o.at(k - 1), o.at(k)) else { return false };
-            if ((ob.rect[3] - oa.rect[3]).abs() - d.abs()).abs() > 0.25 { return false; }
-            let (top, bottom) = (ob.rect[1] - oa.rect[1], ob.rect[1] + ob.rect[3] - oa.rect[1] - oa.rect[3]);
-            let above = oa.rect[1] + oa.rect[3] <= a.rect[1] + 0.5 && (bottom - d).abs() < 0.25;
-            let below = oa.rect[1] >= a.rect[1] + a.rect[3] - 0.5 && (top - d).abs() < 0.25;
-            above || below
+        let by_frame = height_changed_cell.get_or_init(|| {
+            build_height_changed(tr, &input_frames, start_frame, min_push_dh)
+        });
+        let Some(entries) = by_frame.get(&k) else { return false };
+        let path_i = tr[i].path.as_str();
+        entries.iter().any(|&(j, [oa_y, oa_h, ob_y, ob_h])| {
+            if j == i || ((ob_h - oa_h).abs() - d.abs()).abs() > 0.25 { return false; }
+            let (top, bottom) = (ob_y - oa_y, ob_y + ob_h - oa_y - oa_h);
+            let above = oa_y + oa_h <= a.rect[1] + 0.5 && (bottom - d).abs() < 0.25;
+            let below = oa_y >= a.rect[1] + a.rect[3] - 0.5 && (top - d).abs() < 0.25;
+            if !above && !below { return false; }
+            let path_j = tr[j].path.as_str();
+            !inside(path_i, path_j) && !inside(path_j, path_i)
         })
     };
     // How many of what `i` holds show on frames k - 1 and k and move there by `d` with it, as a
     // scroll's rows do when its content jumps though the content's visible part stays put.
     // With `entering`, also those it brings into view from just off it with no input on the
     // way: content that teleports pops in a row that didn't show the frame before.
+    let by_path_cell: OnceCell<Vec<usize>> = OnceCell::new();
     let carried = |i: usize, k: usize, axis: usize, d: f32, entering: bool| -> usize {
         if axis >= 2 { return 0; }
         let entering = entering && !input_between(k - 1, k);
-        tr.iter().filter(|c| inside(&c.path, &tr[i].path)).filter(|c| {
+        let by_path = by_path_cell.get_or_init(|| {
+            let mut idx: Vec<usize> = (0..tr.len()).collect();
+            rune_core::sort::small_sort_unstable_by(&mut idx, |&a, &b| {
+                (tr[a].path.as_bytes(), a) < (tr[b].path.as_bytes(), b)
+            });
+            idx
+        });
+        let parent = tr[i].path.as_str();
+        let start = by_path.partition_point(|&idx| lt_slash_prefix(tr[idx].path.as_bytes(), parent.as_bytes()));
+        let rel_end = by_path[start..].partition_point(|&idx| inside(&tr[idx].path, parent));
+        by_path[start..start + rel_end].iter().filter(|&&idx| {
+            let c = &tr[idx];
             let (Some(a), Some(b)) = (c.at(k - 1), c.at(k)) else { return false };
             if !seen(b, size) || (edge(b, axis) - edge(a, axis) - d).abs() >= 0.25 { return false; }
-            if seen(a, size) { return (shown_edge(b, axis, size) - shown_edge(a, axis, size) - d).abs() < 0.25 }
+            if seen(a, size) { return (shown_edge(b, axis, size) - shown_edge(a, axis, size) - d).abs() < 0.25; }
             entering && b.op >= rule("faint") && b.flags & INK != 0 && b.flags & (GROWING | EXITING) == 0
         }).count()
     };
@@ -358,13 +427,18 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let mut witnessed: Vec<Finding> = Vec::new();
     anchors::check(rec, &mut witnessed);
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
+    let mut d: Vec<Option<f32>> = Vec::new();
+    let mut vals: Vec<f32> = Vec::new();
+    let mut signs: Vec<f32> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     for (i, t) in tr.iter().enumerate() {
-        if loops.contains(&i) || t.frames.len() < 3 { continue; }
+        if is_loop(i) || t.frames.len() < 3 { continue; }
         #[allow(clippy::needless_range_loop, reason = "axis is an edge index into AXES, not a per-item walk")]
         for axis in 0..4 {
             // Deltas between consecutive frames, None across a gap.
             let fs = &t.frames;
-            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| (fs[j].0 == fs[j - 1].0 + 1).then(|| edge(&fs[j].1, axis) - edge(&fs[j - 1].1, axis))).collect();
+            d.clear();
+            d.extend((1..fs.len()).map(|j| (fs[j].0 == fs[j - 1].0 + 1).then(|| edge(&fs[j].1, axis) - edge(&fs[j - 1].1, axis))));
             // A jump or jerk is judged on what shows: the visible part moves with it, or what it
             // holds that shows does. A fold dropping its rows above the window steps its top and
             // height with the scroll offset, and nothing that shows moves.
@@ -384,19 +458,18 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 let prev_step = if j >= 2 { d[j - 2] } else { None };
                 let before = prev_step.unwrap_or(0.0);
                 let after = d.get(j).copied().flatten().unwrap_or(0.0);
-                let name = short(&t.path);
                 let riders = |entering| if clipped(j) || clipped(j - 1) { carried(i, k, axis, step, entering) } else { 0 };
-                if !live && step.abs() >= rule("jump") && before.abs() < 0.5 && after.abs() < 0.5 {
+                if !live && step.abs() >= jump_tol && before.abs() < 0.5 && after.abs() < 0.5 {
                     // An input's scroll cut moves a row with the content it scrolls in. A virtual
                     // list's stack can move by less, as rows above it unmount into its space.
                     let cut = axis < 2 && input_between(k - 1, k) && (own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis)).abs() < 0.25;
                     if scrolling && input_between(k - 1, k) || cut || riding(i, k, axis, step) || pushed(i, k, axis, step) || grew(k) { continue; }
                     let riders = riders(true);
-                    if vd(j).abs() < rule("jump") && riders == 0 { continue; }
+                    if vd(j).abs() < jump_tol && riders == 0 { continue; }
                     let appeared = born(t) == Some(fs[j - 1].0) && fs[j - 1].0 > rec.start;
                     let scroll_content = axis == 1 && fs[j].1.rect[3] > fs[j].1.vis[3] + 1.0 && riders >= 3;
                     let kind = if appeared { "appear-then-jump" } else if scroll_content { "offset-jump" } else { "jump" };
-                    geo.push((i, Finding { kind, element: name, frame: k,
+                    geo.push((i, Finding { kind, element: short(&t.path), frame: k,
                         detail: format!("{} {:.1} → {:.1} ({:+.1} pt) in one frame{}", AXES[axis], edge(&fs[j - 1].1, axis), edge(&fs[j].1, axis), step,
                             if scroll_content { format!(", carrying {riders} elements") } else { String::new() }) }));
                 } else if step.abs() >= rule("step-snap")
@@ -409,12 +482,12 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 {
                     if riding(i, k, axis, step) || grew(k) { continue; }
                     if vd(j).abs() < rule("step-snap") && riders(true) == 0 { continue; }
-                    geo.push((i, Finding { kind: "step-snap", element: name, frame: k,
+                    geo.push((i, Finding { kind: "step-snap", element: short(&t.path), frame: k,
                         detail: format!("{} {:.1} → {:.1} ({:+.1} pt) from rest, then {:+.1} pt", AXES[axis], edge(&fs[j - 1].1, axis), edge(&fs[j].1, axis), step, after) }));
                 } else if !live && !scrolling && (step - before).abs() > rule("jerk") && before.abs() >= 0.5 && step.abs() >= 0.5 {
                     if riding(i, k, axis, step) { continue; }
                     if j >= 2 && (vd(j) - vd(j - 1)).abs() <= rule("jerk") && riders(false) == 0 { continue; }
-                    geo.push((i, Finding { kind: "jerk", element: name, frame: k,
+                    geo.push((i, Finding { kind: "jerk", element: short(&t.path), frame: k,
                         detail: format!("{} step {:+.1} → {:+.1} pt/frame ({:.0} → {:.0} pt/s)", AXES[axis], before, step, before as f64 * rec.hz, step as f64 * rec.hz) }));
                 }
             }
@@ -427,7 +500,8 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 if axis >= 2 || idx == 0 || fs[idx].0 != fs[idx - 1].0 + 1 { return 0.0; }
                 fs[idx].1.scrolled.get(axis).copied().unwrap_or(0.0) - fs[idx - 1].1.scrolled.get(axis).copied().unwrap_or(0.0)
             };
-            let d: Vec<Option<f32>> = (1..fs.len()).map(|j| {
+            d.clear();
+            d.extend((1..fs.len()).map(|j| {
                 if fs[j].0 != fs[j - 1].0 + 1 { return None; }
                 if axis < 2 {
                     let (ds, prev_ds) = (scroll_step(j), scroll_step(j - 1));
@@ -440,13 +514,13 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                     };
                     if (ds - prev_ds).abs() >= rule("offset-jump")
                         && (ds - next_ds).abs() >= rule("offset-jump")
-                        && (de - prev_de).abs() < rule("jump")
+                        && (de - prev_de).abs() < jump_tol
                     {
                         return None;
                     }
                 }
                 Some(own_edge(&fs[j].1, axis) - own_edge(&fs[j - 1].1, axis))
-            }).collect();
+            }));
             let moving = |j: usize| d[j - 1].is_some_and(|x| x.abs() > 0.01);
             let mut j = 1;
             while j < fs.len() {
@@ -463,10 +537,11 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 let (k0, k1) = (seg[0].0, seg[seg.len() - 1].0);
                 if k1 <= rec.start || seg.iter().all(|f| !seen(&f.1, size) || f.1.op < rule("faint")) || seg.iter().any(|f| f.1.flags & (LIVE | VIRTUAL) != 0) { continue; }
                 if input_between(k0 + 1, k1) { continue; } // retargeted mid-flight
-                let vals: Vec<f32> = seg.iter().map(|f| own_edge(&f.1, axis)).collect();
+                vals.clear();
+                vals.extend(seg.iter().map(|f| own_edge(&f.1, axis)));
                 let (start, rest) = (vals[0], vals[vals.len() - 1]);
                 let travel = rest - start;
-                let mut signs = Vec::new();
+                signs.clear();
                 let mut last = start;
                 for &v in &vals[1..] {
                     if (v - last).abs() > 0.05 {
@@ -481,7 +556,6 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 let past = vals.iter().map(|v| (v - rest) * dir).fold(0.0f32, f32::max);
                 let back = vals.iter().map(|v| (start - v) * dir).fold(0.0f32, f32::max);
                 let amp = vals.iter().cloned().fold(f32::MIN, f32::max) - vals.iter().cloned().fold(f32::MAX, f32::min);
-                let name = short(&t.path);
                 let (kind, detail) = if past >= rule("overshoot") && travel.abs() > 0.5 {
                     ("overshoot", format!("{} {start:.1} → {rest:.1} passes its rest by {past:.1} pt ({:.0}%)", AXES[axis], 100.0 * past / travel.abs()))
                 } else if reversals >= 2 && amp >= rule("jiggle") {
@@ -491,12 +565,12 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 } else if travel.abs() <= 0.5 && amp >= rule("reversal") {
                     ("reversal", format!("{} goes {amp:.1} pt out from {start:.1} and back", AXES[axis]))
                 } else { continue };
-                geo.push((i, Finding { kind, element: name, frame: k0 + 1, detail: format!("{detail} over frames {}–{k1}", k0 + 1) }));
+                geo.push((i, Finding { kind, element: short(&t.path), frame: k0 + 1, detail: format!("{detail} over frames {}–{k1}", k0 + 1) }));
             }
         }
         // Opacity dips that come back.
         let fs = &t.frames;
-        let mut spans = Vec::new();
+        spans.clear();
         let mut j = 0;
         while j < fs.len() {
             let s = fs[j].1;
@@ -604,6 +678,94 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         out = indexed.into_iter().map(|(_, f)| f).collect();
     }
     out
+}
+
+fn lt_slash_prefix(s: &[u8], prefix: &[u8]) -> bool {
+    let common = s.len().min(prefix.len());
+    match s[..common].cmp(&prefix[..common]) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => s.len() <= prefix.len() || s[prefix.len()] < b'/',
+    }
+}
+
+/// Indexes `(track_idx, [oa_y, oa_h, ob_y, ob_h])` per post-start frame `k` adjacent to an input
+/// where `|ob_h - oa_h| > min_dh` (or `NaN`, which survives `pushed`'s `> 0.25` rejection).
+/// Expects `input_frames` to be strictly ascending and `Track::frames` sorted with unique keys.
+fn build_height_changed(
+    tr: &[Track],
+    input_frames: &[usize],
+    start_frame: usize,
+    min_dh: f32,
+) -> HashMap<usize, Vec<(usize, [f32; 4])>> {
+    let mut by_frame: HashMap<usize, Vec<(usize, [f32; 4])>> = HashMap::new();
+    let mut active_k: Vec<usize> = Vec::with_capacity(input_frames.len().saturating_mul(2));
+    for &kf in input_frames {
+        if kf > start_frame {
+            active_k.push(kf);
+        }
+        if let Some(next) = kf.checked_add(1)
+            && next > start_frame
+        {
+            active_k.push(next);
+        }
+    }
+    active_k.dedup();
+    if active_k.is_empty() {
+        return by_frame;
+    }
+    for (j, o) in tr.iter().enumerate() {
+        let fs = &o.frames;
+        if fs.len() < 2 {
+            continue;
+        }
+        let first_k = fs[0].0;
+        let last_k = fs[fs.len() - 1].0;
+        let lo = active_k.partition_point(|&k| k <= first_k);
+        let hi = lo + active_k[lo..].partition_point(|&k| k <= last_k);
+        if lo == hi {
+            continue;
+        }
+        let candidates = &active_k[lo..hi];
+        let mut record = |k: usize, oa: &Snap, ob: &Snap| {
+            let dh = ob.rect[3] - oa.rect[3];
+            if dh.abs() > min_dh || dh.is_nan() {
+                by_frame
+                    .entry(k)
+                    .or_default()
+                    .push((j, [oa.rect[1], oa.rect[3], ob.rect[1], ob.rect[3]]));
+            }
+        };
+        if candidates.len() <= fs.len() / 8 {
+            for &k in candidates {
+                if let Ok(pos) = fs.binary_search_by_key(&k, |f| f.0)
+                    && pos > 0
+                    && fs[pos - 1].0 == k - 1
+                {
+                    record(k, &fs[pos - 1].1, &fs[pos].1);
+                }
+            }
+        } else {
+            let mut ci = 0;
+            for w in fs.windows(2) {
+                let k = w[1].0;
+                if w[0].0.checked_add(1) != Some(k) {
+                    continue;
+                }
+                while ci < candidates.len() && candidates[ci] < k {
+                    ci += 1;
+                }
+                if ci == candidates.len() {
+                    break;
+                }
+                if candidates[ci] == k {
+                    record(k, &w[0].1, &w[1].1);
+                    ci += 1;
+                }
+            }
+        }
+    }
+    by_frame
 }
 
 #[doc(hidden)] pub fn last_seg(path: &str) -> &str {
