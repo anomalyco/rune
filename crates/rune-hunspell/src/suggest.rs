@@ -8,6 +8,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Dictionary;
+use crate::aff::byte_mask_64;
+use crate::aff::has_byte_bit;
 use crate::check::CaseKind;
 use crate::check::CheckScratch;
 use crate::check::classify_case;
@@ -169,7 +171,7 @@ impl Dictionary {
         }
 
         // 2. Bounded `MAP` equivalence swaps (accents, ligatures, umlauts).
-        if !self.aff.map_groups.is_empty() && ctx.map_steps > 0 {
+        if ctx.map_steps > 0 && self.aff.map_groups.may_match(word) {
             buf.clear();
             self.map_dfs(word, 0, 0, &mut buf, ctx);
             if ctx.is_done() {
@@ -186,7 +188,7 @@ impl Dictionary {
         let chars = &chars_buf[..chars_len];
 
         // 3. Adjacent keyboard-neighbor substitutions from `KEY`.
-        if !self.aff.key_layout.is_empty() {
+        if !self.aff.key_neighbors.is_empty() {
             self.key_suggest(word, chars, &mut buf, ctx);
             if ctx.is_done() {
                 return;
@@ -236,15 +238,25 @@ impl Dictionary {
     }
 
     fn rep_suggest(&self, word: &str, buf: &mut String, ctx: &mut SuggestCtx<'_>) {
-        for rule in self.aff.rep.iter() {
-            if ctx.is_done() {
-                return;
+        if self.aff.rep.is_empty() || ctx.is_done() {
+            return;
+        }
+        let word_mask = byte_mask_64(word.as_bytes());
+        for (&mask, rule) in self.aff.rep.masks().iter().zip(self.aff.rep.rules().iter()) {
+            if (word_mask & mask) != mask {
+                continue;
             }
             let from = &*rule.from;
+            if from.len() > word.len()
+                || (rule.anchor_start && !word.starts_with(from))
+                || (rule.anchor_end && !word.ends_with(from))
+            {
+                continue;
+            }
             let to = &*rule.to;
             for (idx, _) in word.match_indices(from) {
                 if rule.anchor_start && idx != 0 {
-                    continue;
+                    break;
                 }
                 if rule.anchor_end && idx + from.len() != word.len() {
                     continue;
@@ -294,8 +306,18 @@ impl Dictionary {
                 return;
             }
             let tail = &word[pos..];
-            if ctx.map_steps > 0 {
-                for group in self.aff.map_groups.iter() {
+            let first = tail.as_bytes()[0];
+            if ctx.map_steps > 0 && self.aff.map_groups.has_first_byte(first) {
+                for (mask, group) in self
+                    .aff
+                    .map_groups
+                    .group_first_byte()
+                    .iter()
+                    .zip(self.aff.map_groups.groups().iter())
+                {
+                    if !has_byte_bit(mask, first) {
+                        continue;
+                    }
                     for (idx, member) in group.iter().enumerate() {
                         let m = &**member;
                         if !tail.starts_with(m) {
@@ -350,27 +372,19 @@ impl Dictionary {
         ctx: &mut SuggestCtx<'_>,
     ) {
         for &(byte_idx, ch) in chars {
+            let neighbors = self.aff.key_neighbors.neighbors(ch);
+            if neighbors.is_empty() {
+                continue;
+            }
             let end = byte_idx + ch.len_utf8();
-            for row in self.aff.key_layout.split('|') {
-                let mut prev: Option<char> = None;
-                let mut iter = row.chars().peekable();
-                while let Some(cur) = iter.next() {
-                    let next = iter.peek().copied();
-                    if cur == ch {
-                        for neighbor in [prev, next].into_iter().flatten() {
-                            if neighbor != ch {
-                                buf.clear();
-                                buf.push_str(&word[..byte_idx]);
-                                buf.push(neighbor);
-                                buf.push_str(&word[end..]);
-                                self.try_candidate(buf, ctx);
-                                if ctx.is_done() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    prev = Some(cur);
+            for &neighbor in neighbors {
+                buf.clear();
+                buf.push_str(&word[..byte_idx]);
+                buf.push(neighbor);
+                buf.push_str(&word[end..]);
+                self.try_candidate(buf, ctx);
+                if ctx.is_done() {
+                    return;
                 }
             }
         }
