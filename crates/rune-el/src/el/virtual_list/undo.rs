@@ -83,6 +83,7 @@ impl VirtualListUndo {
 #[doc(hidden)] pub struct VirtualListDelta {
     prev_len: usize,
     prev_rows: usize,
+    extents_gen: u64,
     had_known: bool,
     had_estimates: bool,
     had_no_anchor: bool,
@@ -176,6 +177,7 @@ impl VirtualListDelta {
         Self {
             prev_len: v.keys.len(),
             prev_rows: v.measured.len(),
+            extents_gen: v.extents.extents_gen(),
             had_known: !v.known.is_empty(),
             had_estimates: !v.estimates.is_empty(),
             had_no_anchor: !v.row_no_anchor.is_empty(),
@@ -341,6 +343,7 @@ impl VirtualListDelta {
                 }
             }
         }
+        v.extents.set_mutation_gen(self.extents_gen);
 
         v.heights_cache = self.heights_cache;
         v.keys_fresh = self.keys_fresh;

@@ -392,7 +392,7 @@ impl Measurement<'_> {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
-                self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                 self.abandon_build_staging();
                 let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
                 let report = self.panic.note_view_panic(
@@ -444,7 +444,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+            if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -549,15 +549,15 @@ impl Measurement<'_> {
             }
             self.recycle_shader_reads_scratch(); let cx = fresh_cx(self);
             let recover = self.panic.enabled();
-            let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
+            let emptied = (cfg!(feature = "hot") || recover).then(|| if self.committing { self.memo.emptied() } else { crate::memo::MemoCache::default() });
             let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
             let boundaries = self.enter_boundaries(true);
             let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
                 // Already in panic recovery: render the fallback UI instead of calling `view`.
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 let memo = self.enter_memo(cache, &cx);
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
@@ -582,7 +582,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                        if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();

@@ -21,6 +21,8 @@ struct VirtualSpliceCheckpointInner {
     saved_virtual_inputs: Vec<(String, Box<InputSpec>)>,
     saved_virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     saved_virtual_culled: HashSet<String>,
+    saved_key_diagnostics: Option<crate::input::key_diagnostics::KeyDiagnostics>,
+    saved_next_id: Option<u64>,
 }
 
 /// Pre-pass snapshot of virtual-list and scroll state mutated by interior virtual windowing
@@ -181,6 +183,8 @@ impl VirtualSpliceCheckpoint {
             saved_virtual_inputs,
             saved_virtual_focus,
             saved_virtual_culled: m.virtual_culled.clone(),
+            saved_key_diagnostics: (!m.committing).then(|| m.key_diagnostics.clone()),
+            saved_next_id: (!m.committing).then_some(*m.next_id),
         }))
     }
 
@@ -219,6 +223,20 @@ impl VirtualSpliceCheckpoint {
         if let Some(inner) = self.0.as_mut() {
             inner.record_no_anchor_cold(path, v, index, next);
         }
+    }
+
+    /// Takes saved pre-probe key diagnostics (present only for non-committing probe checkpoints).
+    #[inline]
+    #[doc(hidden)] pub fn take_probe_key_diagnostics(
+        &mut self,
+    ) -> Option<crate::input::key_diagnostics::KeyDiagnostics> {
+        self.0.as_mut().and_then(|inner| inner.saved_key_diagnostics.take())
+    }
+
+    /// Returns the saved pre-probe monotonic `next_id` (present only for non-committing probes).
+    #[inline]
+    #[doc(hidden)] pub fn saved_next_id(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|inner| inner.saved_next_id)
     }
 
     /// Restores pre-splice virtual and scroll state atomically across all dirty prefixes.

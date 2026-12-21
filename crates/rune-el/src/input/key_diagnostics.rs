@@ -131,7 +131,7 @@ fn panic_on_duplicates(duplicates: &[DuplicateKey]) -> ! {
 /// Per-runtime sibling key diagnostic state: records duplicate sibling keys for every commit,
 /// collects opt-in `--tree` key warnings, and enforces opt-in strict panic mode
 /// (`Runtime::strict_keys`, `App::strict_keys`, or `RUNE_STRICT_KEYS=1`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 #[doc(hidden)] pub struct KeyDiagnostics {
     /// Opt-in tooling checks (`--tree` / `Runtime::enable_key_warnings`). `None` keeps commits
     /// free of unkeyed-shift warning collection outside debug builds.

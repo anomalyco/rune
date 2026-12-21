@@ -252,6 +252,9 @@ impl Measurement<'_> {
     /// was superseded during that scope.
     #[inline]
     #[doc(hidden)] pub fn restore_memo(&mut self, mut memo: crate::memo::MemoCache) {
+        if !self.committing {
+            return;
+        }
         if !memo.dead_built_ids().is_empty() {
             self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout));
             memo.clear_dead_built_ids();
@@ -385,7 +388,10 @@ impl CommitState {
         measured.memo_reused.clear();
         self.memo_reuse.reused_scratch = measured.memo_reused;
         self.memo_reuse.sync_tables_gauge();
-        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+        if let Some(mut checkpoint) = measured.virtual_splice_rollback.take() {
+            if let Some(diag) = checkpoint.take_probe_key_diagnostics() {
+                self.key_diagnostics = diag;
+            }
             checkpoint.rollback(
                 &mut self.virtuals,
                 &mut self.recent_virtuals,
@@ -425,6 +431,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
         let owns_layout = measured.owns_layout;
+        let saved_next_id = measured.virtual_splice_rollback.as_deref().and_then(retained::VirtualSpliceCheckpoint::saved_next_id);
         self.advance_measure_nodes_gen();
         self.commit.discard_measured(
             &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
@@ -434,6 +441,10 @@ impl RuntimeCore {
             measured,
             reason,
         );
+        if let Some(saved_next_id) = saved_next_id && self.tree.next_id > saved_next_id {
+            self.tree.path_ids.retain(|_, id| id.0 < saved_next_id);
+            self.tree.next_id = saved_next_id;
+        }
         if was_retained || !owns_layout {
             if self.tree.nodes.is_empty() {
                 self.tree.node_index = NodeIndex::default();

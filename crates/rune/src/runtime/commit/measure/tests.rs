@@ -295,16 +295,18 @@ fn non_committing_probe_restores_node_index_after_same_length_node_id_replacemen
     rt.frame(0.0);
     let a_id = rt.core().tree.path_ids["root/a"];
     let len0 = rt.core().tree.nodes.len();
+    let next_id0 = rt.core().tree.next_id;
+    let path_ids_len0 = rt.core().tree.path_ids.len();
 
     rt.update(|s, _| *s = true);
     let _ = rt.content_height();
 
     assert_eq!(rt.core().tree.nodes.len(), len0);
+    assert_eq!(rt.core().tree.next_id, next_id0, "probe must not advance tree.next_id");
+    assert_eq!(rt.core().tree.path_ids.len(), path_ids_len0, "probe must not leave entries in tree.path_ids");
+    assert!(!rt.core().tree.path_ids.contains_key("root/b"), "uncommitted probe path leaked into path_ids");
     assert_node_index_matches_tree(rt.core());
     assert!(rt.core().tree.node_index.contains_key(&a_id));
-    if let Some(&b_id) = rt.core().tree.path_ids.get("root/b") {
-        assert!(!rt.core().tree.node_index.contains_key(&b_id), "uncommitted probe NodeId leaked into node_index");
-    }
 }
 
 #[test]
@@ -334,6 +336,7 @@ fn non_committing_probe_preserves_virtual_row_geometry_and_offsets() {
     let list_path = "scroll/rows";
     let h0 = rt.core().commit.virtuals[list_path].measured_height(0);
     let off1 = rt.core().commit.virtuals[list_path].item_offset(1);
+    let ext_gen0 = rt.core().commit.virtuals[list_path].extents_gen();
     assert_eq!(h0, Some(40.0));
     assert_eq!(off1, 40.0);
 
@@ -342,11 +345,118 @@ fn non_committing_probe_preserves_virtual_row_geometry_and_offsets() {
         tx.instant();
     });
     let _ = rt.content_height();
-
     assert_eq!(rt.core().commit.virtuals[list_path].measured_height(0), h0);
     assert_eq!(rt.core().commit.virtuals[list_path].item_offset(1), off1);
+    assert_eq!(rt.core().commit.virtuals[list_path].extents_gen(), ext_gen0, "content_height must preserve extents_gen");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = rt.measure_content();
+        assert_eq!(rt.core().commit.virtuals[list_path].measured_height(0), h0);
+        assert_eq!(rt.core().commit.virtuals[list_path].item_offset(1), off1);
+        assert_eq!(rt.core().commit.virtuals[list_path].extents_gen(), ext_gen0, "measure_content must preserve extents_gen");
+    }
 
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().commit.virtuals[list_path].measured_height(0), Some(64.0));
     assert_eq!(rt.core().commit.virtuals[list_path].item_offset(1), 64.0);
+    assert_ne!(rt.core().commit.virtuals[list_path].extents_gen(), ext_gen0);
+}
+
+#[test]
+fn non_committing_probe_preserves_memo_cache_and_memo_reuse() {
+    struct State {
+        ver: u32,
+        extra: bool,
+    }
+
+    fn memo_view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let ver = s.ver;
+        let mut root = crate::col().key("root").size(200.0, 160.0).child(
+            crate::memo("card", ver, move || {
+                crate::col()
+                    .key("card")
+                    .size(160.0, if ver == 0 { 40.0 } else { 80.0 })
+                    .child(crate::text("hello").key("label"))
+            }),
+        );
+        if s.extra {
+            root = root.child(crate::memo("extra", 0u32, || {
+                crate::col().key("extra").size(120.0, 24.0).child(crate::text("new").key("t"))
+            }));
+        }
+        root
+    }
+
+    let mut rt = crate::Runtime::new(State { ver: 0, extra: false }, memo_view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let card_ver0 = rt.core().commit.memo.entries["card"].version;
+    let card_id0 = rt.core().commit.memo.entries["card"].built.id;
+    let memo_len0 = rt.core().commit.memo_len();
+    let memo_builds0 = rt.core().commit.memo_builds();
+    let memo_counts0 = rt.core().commit.memo_counts();
+    let memo_pass0 = rt.core().commit.memo.pass;
+    let mut flat_ids0: Vec<u64> = rt.core().commit.memo_reuse.flattened.keys().copied().collect();
+    flat_ids0.sort_unstable();
+    let sib_len0 = rt.core().commit.memo_reuse.flattened_siblings.len();
+    let list_len0 = rt.core().commit.memo_reuse.flattened_lists.len();
+
+    rt.update(|s, _| {
+        s.ver = 1;
+        s.extra = true;
+    });
+    let _ = rt.content_height();
+
+    assert_eq!(rt.core().commit.memo_len(), memo_len0);
+    assert_eq!(rt.core().commit.memo_builds(), memo_builds0);
+    assert_eq!(rt.core().commit.memo_counts(), memo_counts0);
+    assert_eq!(rt.core().commit.memo.pass, memo_pass0);
+    assert!(!rt.core().commit.memo.entries.contains_key("extra"), "probe memo leaked into live MemoCache");
+    assert_eq!(rt.core().commit.memo.entries["card"].version, card_ver0);
+    assert_eq!(rt.core().commit.memo.entries["card"].built.id, card_id0);
+    assert!(rt.core().commit.memo.dead_built_ids().is_empty());
+    let mut flat_ids1: Vec<u64> = rt.core().commit.memo_reuse.flattened.keys().copied().collect();
+    flat_ids1.sort_unstable();
+    assert_eq!(flat_ids1, flat_ids0, "probe altered memo_reuse.flattened");
+    assert_eq!(rt.core().commit.memo_reuse.flattened_siblings.len(), sib_len0);
+    assert_eq!(rt.core().commit.memo_reuse.flattened_lists.len(), list_len0);
+
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.core().commit.memo.entries["card"].version, card_ver0);
+    assert_ne!(rt.core().commit.memo.entries["card"].built.id, card_id0);
+    assert!(rt.core().commit.memo.entries.contains_key("extra"));
+}
+
+#[test]
+fn non_committing_probe_preserves_key_diagnostics_and_warnings() {
+    fn dup_view(mode: &u8, _: &mut crate::Cx<u8>) -> crate::El {
+        let keys = match *mode {
+            0 => ["dup-a", "dup-a"],
+            1 => ["clean-a", "clean-b"],
+            _ => ["dup-b", "dup-b"],
+        };
+        crate::col()
+            .key("root")
+            .size(120.0, 60.0)
+            .children(keys.into_iter().map(|k| crate::el().key(k).size(20.0, 20.0)))
+    }
+
+    let mut rt = crate::Runtime::new(0u8, dup_view, (120.0, 60.0), Env::new(true, 1.0));
+    rt.enable_key_warnings();
+    rt.frame(0.0);
+    let dups0 = rt.duplicate_keys().to_vec();
+    let warns0 = rt.key_warnings().map(<[String]>::to_vec);
+    assert_eq!(dups0.len(), 1);
+    assert_eq!(dups0[0].key, "dup-a");
+
+    // Clean pending view and differently duplicated pending view must not alter committed diagnostics.
+    for mode in [1u8, 2u8] {
+        rt.update(|m, _| *m = mode);
+        let _ = rt.content_height();
+        assert_eq!(rt.duplicate_keys(), dups0.as_slice(), "mode {mode}: duplicate_keys leaked across probe");
+        assert_eq!(rt.key_warnings(), warns0.as_deref(), "mode {mode}: key_warnings leaked across probe");
+    }
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.duplicate_keys().len(), 1);
+    assert_eq!(rt.duplicate_keys()[0].key, "dup-b");
 }
