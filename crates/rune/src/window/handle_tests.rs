@@ -837,11 +837,84 @@ fn set_click_through_queues_before_creation_seeds_and_rejects_closed_handles() {
         );
     }
 
+    // Web/non-winit seeding (`seed_click_through` / `seed_click_through_flag`) must preserve
+    // pre-create overrides in both `true -> false` and `false -> true` directions.
+    let web_true_to_false = WindowHandle::new("web-t2f");
+    assert_eq!(web_true_to_false.set_click_through(false), Ok(()));
+    web_true_to_false.seed_click_through_flag(true);
+    assert!(!web_true_to_false.is_click_through_flag());
+    assert!(!web_true_to_false.seed_click_through(true));
+
+    let web_false_to_true = WindowHandle::new("web-f2t");
+    assert_eq!(web_false_to_true.set_click_through(true), Ok(()));
+    web_false_to_true.seed_click_through_flag(false);
+    assert!(web_false_to_true.is_click_through_flag());
+    assert!(web_false_to_true.seed_click_through(false));
+
+    let web_default = WindowHandle::new("web-default");
+    web_default.seed_click_through_flag(true);
+    assert!(web_default.is_click_through_flag());
+
     let closed = WindowHandle::new("closed");
     closed.mark_closed(None);
     assert_eq!(closed.set_click_through(true), Err("window is closed".into()));
     assert!(!closed.native.click_through.load(Ordering::Acquire));
     assert!(!closed.headless_pending());
+}
+
+#[test]
+fn set_click_through_publishes_before_apply_and_converges_across_generations() {
+    use std::cell::RefCell;
+
+    // A stale wake running concurrently with a synchronous `set_click_through(false)` retries
+    // when the generation advances and converges to `false`.
+    let handle = WindowHandle::new("race-wake");
+    assert_eq!(handle.set_click_through(true), Ok(()));
+    let log = RefCell::new(Vec::<bool>::new());
+    let applied = handle.sync_click_through_with(true, |target| {
+        log.borrow_mut().push(target);
+        if log.borrow().len() == 1 {
+            handle.apply_click_through_with(false, |inner| {
+                // Published before the native setter runs so concurrent readers see `false`.
+                assert!(!handle.resolve_click_through(true));
+                assert!(!handle.native.click_through.load(Ordering::Acquire));
+                log.borrow_mut().push(inner);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    });
+    assert_eq!(applied, Ok(false));
+    assert_eq!(log.borrow().last().copied(), Some(false));
+    assert!(!handle.resolve_click_through(true));
+
+    // A direct setter superseded while its native apply is in flight also converges to the newer state.
+    let mut direct_log = Vec::new();
+    let res = handle.apply_click_through_with(true, |target| {
+        direct_log.push(target);
+        if direct_log.len() == 1 {
+            assert_eq!(handle.set_click_through(false), Ok(()));
+        }
+        Ok(())
+    });
+    assert_eq!(res, Ok(()));
+    assert_eq!(direct_log, vec![true, false]);
+    assert!(!handle.native.click_through.load(Ordering::Acquire));
+
+    // Uncontended failure rolls back; superseded failure leaves the newer override intact.
+    let err_handle = WindowHandle::new("err");
+    assert!(!err_handle.seed_click_through(false));
+    assert_eq!(err_handle.apply_click_through_with(true, |_| Err("unsupported".into())), Err("unsupported".into()));
+    assert!(!err_handle.resolve_click_through(true));
+    assert!(!err_handle.native.click_through.load(Ordering::Acquire));
+
+    let superseded = err_handle.apply_click_through_with(false, |_| {
+        assert_eq!(err_handle.set_click_through(true), Ok(()));
+        Err("unsupported".into())
+    });
+    assert_eq!(superseded, Err("unsupported".into()));
+    assert!(err_handle.resolve_click_through(false));
+    assert!(err_handle.native.click_through.load(Ordering::Acquire));
 }
 
 #[test]

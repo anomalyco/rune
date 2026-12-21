@@ -107,8 +107,8 @@ pub enum Attention {
     #[doc(hidden)] pub system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     #[doc(hidden)] pub click_through: AtomicBool,
-    /// Explicit `set_click_through` override (`0` = unset, `1` = false, `2` = true).
-    #[doc(hidden)] pub click_through_override: std::sync::atomic::AtomicU8,
+    /// Packed `(generation << 2) | state` (`0` = unset, `1` = false, `2` = true) for `set_click_through`.
+    #[doc(hidden)] pub click_through_state: Mutex<u64>,
     /// Latest `set_collection_behavior` override (`None` = unset, `Some(None)` = restore default).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub collection_behavior: Mutex<Option<Option<usize>>>,

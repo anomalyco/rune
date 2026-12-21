@@ -184,7 +184,7 @@ impl WindowHandle {
 
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn seed_click_through_flag(&self, click_through: bool) {
-        self.native.click_through.store(click_through, Ordering::Release);
+        self.seed_click_through(click_through);
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]

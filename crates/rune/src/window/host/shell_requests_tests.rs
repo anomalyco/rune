@@ -498,3 +498,42 @@ fn on_rest_defers_wake_scheduling_only_when_drawable_frame_is_requested() {
     let unseen_clock = unseen.app.rt.with_state_ref(|s| s.last_clock);
     assert_eq!(unseen.app.rt().poll_wake_deadline(), Some(unseen_clock + 15.0));
 }
+
+#[test]
+fn minimize_uses_effective_click_through_after_synchronous_promotion() {
+    let handle = crate::WindowHandle::new("promoted-preview");
+    let stale_option = true;
+    assert!(handle.seed_click_through(stale_option));
+    assert_eq!(
+        can_minimize(true, false, handle.resolve_click_through(stale_option), false, true, true),
+        Err("an overlay"),
+    );
+
+    // Synchronous promotion clears click-through even while the creation-time option remains `true`.
+    assert_eq!(handle.apply_click_through_with(false, |_| Ok(())), Ok(()));
+    assert!(!handle.resolve_click_through(stale_option));
+    assert_eq!(
+        can_minimize(true, false, handle.resolve_click_through(stale_option), false, true, true),
+        Ok(()),
+    );
+    assert_eq!(
+        can_minimize(false, false, handle.resolve_click_through(stale_option), false, true, true),
+        Ok(()),
+    );
+
+    // Structural guard: `Host::minimize` must resolve the live handle flag instead of raw `options.click_through`.
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rune-host/src/window/host/shell_requests.rs"),
+    )
+    .expect("read shell_requests.rs");
+    let minimize_fn = src
+        .split("pub fn minimize(&mut self)")
+        .nth(1)
+        .and_then(|s| s.split("pub fn show_title(&mut self)").next())
+        .expect("locate Host::minimize");
+    assert!(
+        minimize_fn.contains("self.native_handle.resolve_click_through(self.options.click_through)"),
+        "Host::minimize must read effective click_through via native_handle.resolve_click_through",
+    );
+}

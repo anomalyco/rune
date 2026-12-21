@@ -324,7 +324,7 @@ impl WindowState {
 
     #[inline(never)]
     fn connect_shared(&mut self, shared_core: &SharedCore, wake: Waker) {
-        self.handle.seed_click_through_flag(self.initial_click_through);
+        self.handle.seed_click_through(self.initial_click_through);
         self.wake = Some(wake.clone());
         shared_core.connect(wake);
     }

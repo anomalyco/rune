@@ -456,12 +456,16 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn set_click_through(&mut self, click_through: bool) {
-        let target = self.native_handle.resolve_click_through(click_through);
-        self.options.click_through = target;
-        if let Some(w) = &self.win
-            && let Err(error) = self.native_handle.apply_click_through_to_window(&w.window, target)
-        {
-            self.report_click_through_unavailable(&error);
+        let Some(w) = &self.win else {
+            self.options.click_through = self.native_handle.resolve_click_through(click_through);
+            return;
+        };
+        match self.native_handle.sync_click_through_to_window(&w.window, click_through) {
+            Ok(applied) => self.options.click_through = applied,
+            Err(error) => {
+                self.options.click_through = self.native_handle.resolve_click_through(click_through);
+                self.report_click_through_unavailable(&error);
+            }
         }
     }
 

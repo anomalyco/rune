@@ -3,6 +3,22 @@
 
 use super::*;
 
+const CLICK_THROUGH_FALSE: u64 = 1;
+const CLICK_THROUGH_TRUE: u64 = 2;
+const CLICK_THROUGH_STATE_MASK: u64 = 0b11;
+
+const fn encode_click_through_state(generation: u64, click_through: bool) -> u64 {
+    (generation << 2) | if click_through { CLICK_THROUGH_TRUE } else { CLICK_THROUGH_FALSE }
+}
+
+const fn decode_click_through_state(raw: u64) -> Option<bool> {
+    match raw & CLICK_THROUGH_STATE_MASK {
+        CLICK_THROUGH_FALSE => Some(false),
+        CLICK_THROUGH_TRUE => Some(true),
+        _ => None,
+    }
+}
+
 /// Resolves an optional macOS `NSWindow.CollectionBehavior` mask for runtime application on an
 /// ordinary window (`None` restores `NSWindowCollectionBehavior::Default`, i.e. `0`).
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
@@ -94,40 +110,117 @@ impl WindowHandle {
     #[doc(hidden)] pub fn collection_behavior_override(&self) -> Option<Option<usize>> {
         *crate::sync::lock_unpoisoned(&self.native.collection_behavior)
     }
-    fn record_click_through(&self, click_through: bool) {
+    fn read_click_through_state(&self) -> u64 {
+        *crate::sync::lock_unpoisoned(&self.native.click_through_state)
+    }
+    fn begin_click_through(&self, click_through: bool) -> (u64, bool, u64) {
+        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        let prev = *guard;
+        let prev_flag = self.native.click_through.load(Ordering::Acquire);
+        let next = encode_click_through_state((prev >> 2).wrapping_add(1), click_through);
+        *guard = next;
         self.native.click_through.store(click_through, Ordering::Release);
-        self.native.click_through_override.store(if click_through { 2 } else { 1 }, Ordering::Release);
+        (prev, prev_flag, next)
+    }
+    fn rollback_click_through(&self, expected: u64, prev: u64, prev_flag: bool) {
+        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if *guard == expected {
+            *guard = prev;
+            self.native.click_through.store(prev_flag, Ordering::Release);
+        }
+    }
+    fn record_click_through(&self, click_through: bool) {
+        self.begin_click_through(click_through);
     }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub fn seed_click_through(&self, default: bool) -> bool {
-        let encoded = if default { 2 } else { 1 };
-        match self.native.click_through_override.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                self.native.click_through.store(default, Ordering::Release);
-                default
-            }
-            Err(existing) => existing == 2,
+        let mut guard = crate::sync::lock_unpoisoned(&self.native.click_through_state);
+        if let Some(existing) = decode_click_through_state(*guard) {
+            return existing;
         }
+        *guard = encode_click_through_state(1, default);
+        self.native.click_through.store(default, Ordering::Release);
+        default
     }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub fn resolve_click_through(&self, fallback: bool) -> bool {
-        match self.native.click_through_override.load(Ordering::Acquire) {
-            1 => false,
-            2 => true,
-            _ => fallback,
+        decode_click_through_state(self.read_click_through_state()).unwrap_or(fallback)
+    }
+    /// Publishes `click_through` before invoking `apply` (without holding a lock across `apply`),
+    /// rolls back only if no newer generation superseded it on failure, and converges onto any
+    /// newer generation written while `apply` was in flight.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn apply_click_through_with(
+        &self,
+        click_through: bool,
+        mut apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (prev, prev_flag, next) = self.begin_click_through(click_through);
+        if let Err(err) = apply(click_through) {
+            self.rollback_click_through(next, prev, prev_flag);
+            return Err(err);
+        }
+        let mut applied = next;
+        loop {
+            let latest = self.read_click_through_state();
+            if latest == applied {
+                return Ok(());
+            }
+            let Some(target) = decode_click_through_state(latest) else {
+                return Ok(());
+            };
+            let _ = apply(target).is_ok();
+            applied = latest;
+        }
+    }
+    /// Applies the latest recorded click-through state (or `fallback` when unset), retrying until
+    /// the generation stops advancing so a stale wake cannot overwrite a concurrent setter.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn sync_click_through_with(
+        &self,
+        fallback: bool,
+        mut apply: impl FnMut(bool) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let mut raw = self.read_click_through_state();
+        loop {
+            let target = decode_click_through_state(raw).unwrap_or(fallback);
+            match apply(target) {
+                Ok(()) => {
+                    let latest = self.read_click_through_state();
+                    if latest == raw {
+                        return Ok(target);
+                    }
+                    raw = latest;
+                }
+                Err(err) => {
+                    let latest = self.read_click_through_state();
+                    if latest == raw {
+                        return Err(err);
+                    }
+                    raw = latest;
+                }
+            }
         }
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    #[doc(hidden)] pub fn apply_click_through_to_window(&self, window: &Window, click_through: bool) -> Result<(), String> {
+    fn apply_cursor_hittest(&self, window: &Window, click_through: bool) -> Result<(), String> {
         let hittest = appearance::accepts_pointer_hittest_for(
             click_through,
             self.native.concealed.load(Ordering::Acquire),
             self.opacity(),
         );
         window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
-        self.record_click_through(click_through);
         self.reapply_win32_styles(window);
         Ok(())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn apply_click_through_to_window(&self, window: &Window, click_through: bool) -> Result<(), String> {
+        self.apply_click_through_with(click_through, |target| self.apply_cursor_hittest(window, target))
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn sync_click_through_to_window(&self, window: &Window, fallback: bool) -> Result<bool, String> {
+        self.sync_click_through_with(fallback, |target| self.apply_cursor_hittest(window, target))
     }
     /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
     /// native recreation.
