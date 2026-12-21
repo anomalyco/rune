@@ -1,7 +1,7 @@
 //! Rounded background fills and rings for text highlights across single, column, paragraph, and
 //! custom text flows.
 
-use crate::{BoundingBox, BrokenParagraph, LineView, PositionedItem};
+use crate::{BoundingBox, BrokenParagraph, LineView, ParagraphLayout, Piece, PositionedItem};
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
@@ -43,18 +43,37 @@ impl TextSystem {
         if highlights.is_empty() {
             return;
         }
-        let mut cache = (highlights.len() > 1).then(HighlightLineCache::default);
-        let mut box_cache = (highlights.len() > 1).then(super::super::cursor::RangeBoxCache::default);
-        let (mut boxes_scratch, mut intervals_scratch) = (Vec::new(), Vec::new());
+        let row_band = match flow {
+            TextFlow::Single(l) if l.is_empty() => return,
+            TextFlow::Paragraphs(pl) if pl.paragraphs.is_empty() => return,
+            TextFlow::Single(_) | TextFlow::Paragraphs(_) => expanded_row_band(&rows, highlights, scale),
+            TextFlow::Custom(_) | TextFlow::Columns(_) => None,
+        };
+        let (single_window, para_window) = match (flow, row_band) {
+            (TextFlow::Single(l), Some((vs, ve, _))) => {
+                let w = visible_line_window(l, vs, ve);
+                if matches!(w, LineWindow::Empty { .. }) { return; }
+                (w, ParaWindow::All { clamp_lines: false })
+            }
+            (TextFlow::Paragraphs(pl), Some((vs, ve, _))) => {
+                let w = visible_para_window(pl, vs, ve);
+                if matches!(w, ParaWindow::Empty) { return; }
+                (LineWindow::All, w)
+            }
+            _ => (LineWindow::All, ParaWindow::All { clamp_lines: false }),
+        };
+        let mut scratch = HighlightScratch {
+            lines: (highlights.len() > 1).then(HighlightLineCache::default),
+            boxes: (highlights.len() > 1).then(super::super::cursor::RangeBoxCache::default),
+            rects: Vec::new(),
+            intervals: Vec::new(),
+            para_lines: None,
+        };
         let mut col_boxes = Vec::new();
         for h in highlights {
             let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
-            if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) {
-                continue;
-            }
-            let pad = h.pad * scale;
-            let radius = h.radius * scale;
-            let vpad = h.vpad * scale;
+            if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) { continue; }
+            let (pad, radius, vpad) = (h.pad * scale, h.radius * scale, h.vpad * scale);
             let ring = h.ring.map(|(c, rw)| (c, rw * scale));
             let byte = (b as u32).saturating_sub(1);
             match flow {
@@ -71,82 +90,403 @@ impl TextSystem {
                     }
                 }
                 TextFlow::Single(l) => {
-                    let (a, b) = snap_range_to_clusters(l, a, b);
-                    match box_cache.as_mut() {
-                        Some(bc) => bc.range_boxes_into(l, 0, a, b, &mut boxes_scratch),
-                        None => super::super::cursor::range_boxes_into(l, a, b, false, &mut boxes_scratch, &mut intervals_scratch),
-                    }
-                    push_highlight_boxes(l, 0, 0, cache.as_mut(), &boxes_scratch, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+                    let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
+                    let tight = row_band.and_then(|(_, _, max_vp)| {
+                        if !h.vpad.is_finite() || !vpad.is_finite() { return None; }
+                        let vp = vpad.max(0.0);
+                        if vp < max_vp { Some((rows.start - vp, rows.end + vp)) } else { None }
+                    });
+                    emit_single_highlight(l, single_window, tight, &hs, &mut scratch, out);
                 }
                 TextFlow::Columns(cl) => {
                     let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
-                    match box_cache.as_mut() {
-                        Some(bc) => bc.range_boxes_into(&cl.layout, 0, a, b, &mut boxes_scratch),
-                        None => super::super::cursor::range_boxes_into(&cl.layout, a, b, false, &mut boxes_scratch, &mut intervals_scratch),
-                    }
+                    fill_range_boxes(&cl.layout, 0, (a, b), &mut scratch);
                     for (ci, col) in cl.columns.iter().enumerate() {
-                        if col.height < rows.start || 0.0 > rows.end {
-                            continue;
-                        }
+                        if col.height < rows.start || 0.0 > rows.end { continue; }
                         col_boxes.clear();
-                        col_boxes.extend(boxes_scratch.iter().copied().filter(|&(_, li)| col.lines.contains(&li)));
-                        if col_boxes.is_empty() {
-                            continue;
-                        }
+                        col_boxes.extend(scratch.rects.iter().copied().filter(|&(_, li)| col.lines.contains(&li)));
+                        if col_boxes.is_empty() { continue; }
                         push_highlight_boxes(
-                            &cl.layout, ci, 0, cache.as_mut(), &col_boxes, a..b,
+                            &cl.layout, ci, 0, scratch.lines.as_mut(), &col_boxes, a..b,
                             [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
                         );
                     }
                 }
                 TextFlow::Paragraphs(pl) => {
-                    for p in pl.paragraph_window(a, b) {
-                        if p.y + p.height < rows.start || p.y > rows.end {
-                            continue;
-                        }
-                        let clipped = p.clip(a, b).map(|(sa, sb)| snap_range_to_clusters(p.layout, sa, sb));
-                        match clipped {
-                            Some((sa, sb)) => match box_cache.as_mut() {
-                                Some(bc) => bc.range_boxes_into(p.layout, p.index, sa, sb, &mut boxes_scratch),
-                                None => super::super::cursor::range_boxes_into(p.layout, sa, sb, false, &mut boxes_scratch, &mut intervals_scratch),
-                            },
-                            None => boxes_scratch.clear(),
-                        }
-                        flow.push_newline_box(pl, &p, a, b, &mut boxes_scratch);
-                        let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
-                        let base_line = pl.paragraph_line_offset(p.index);
-                        let from = out.len();
-                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), &boxes_scratch, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
-                        let next_start = pl.paragraph_start_byte(p.index + 1);
-                        let includes_nl = next_start.is_some() && a <= p.end && p.end < b;
-                        let nl_end = next_start.map_or(p.end, |ns| ns.min(b));
-                        let last_line = base_line + p.layout.len().saturating_sub(1);
-                        let nl_slot = includes_nl.then(|| {
-                            let iter = out[from..].iter().enumerate().filter(|(_, d)| d.line_index as usize == last_line);
-                            if p.flow == Flow::Rtl {
-                                iter.min_by(|(_, x), (_, y)| x.rect[0].total_cmp(&y.rect[0])).map(|(k, _)| from + k)
-                            } else {
-                                iter.max_by(|(_, x), (_, y)| (x.rect[0] + x.rect[2]).total_cmp(&(y.rect[0] + y.rect[2]))).map(|(k, _)| from + k)
+                    let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
+                    let h_rows = highlight_row_band(&rows, h.vpad, vpad);
+                    match para_window {
+                        ParaWindow::Empty => {}
+                        ParaWindow::All { clamp_lines } => {
+                            for p in pl.paragraph_window(a, b) {
+                                emit_paragraph_highlight(pl, &p, &hs, h_rows, clamp_lines, &mut scratch, out);
                             }
-                        }).flatten();
-                        for (off, d) in out[from..].iter_mut().enumerate() {
-                            let mut cs = p.content(d.start_byte as usize);
-                            let mut ce = p.content(d.end_byte as usize);
-                            if nl_slot == Some(from + off) {
-                                if cs == ce {
-                                    cs = p.end;
-                                    ce = nl_end;
-                                } else {
-                                    ce = ce.max(nl_end);
-                                }
+                        }
+                        ParaWindow::Slice { paras: (vis_lo, vis_hi), byte_lo, byte_hi } => {
+                            if b <= byte_lo || a > byte_hi { continue; }
+                            let start_pi = if a <= byte_lo { vis_lo } else { para_slice_start(pl, vis_lo, vis_hi, a) };
+                            for pi in start_pi..vis_hi {
+                                if pl.paragraph_start_byte(pi).is_some_and(|s| s >= b) { break; }
+                                let p = pl.piece_of(pi);
+                                emit_paragraph_highlight(pl, &p, &hs, h_rows, true, &mut scratch, out);
                             }
-                            d.start_byte = cs as u32;
-                            d.end_byte = ce.max(cs) as u32;
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// Ceiling (`2^22`) below which `f32` ULP is at most `0.25`, matching `ParagraphLayout::has_waiting_in_rows`.
+const SAFE_F32_MONO_LIMIT: f32 = 4_194_304.0;
+
+#[derive(Clone, Copy)]
+enum LineWindow {
+    All,
+    Empty { includes_last_line: bool },
+    Slice { lines: (usize, usize), vis_bytes: (usize, usize), query_bytes: (usize, usize), overhang: (f32, f32) },
+}
+
+#[derive(Clone, Copy)]
+enum ParaWindow {
+    All { clamp_lines: bool },
+    Empty,
+    Slice { paras: (usize, usize), byte_lo: usize, byte_hi: usize },
+}
+
+#[derive(Clone, Copy)]
+struct HighlightStyle {
+    range: (usize, usize), origin: [f32; 2], pad: f32, vpad: f32, radius: f32,
+    bg: Color, ring: Option<(Color, f32)>, byte: u32,
+}
+
+struct HighlightScratch {
+    lines: Option<HighlightLineCache>,
+    boxes: Option<super::super::cursor::RangeBoxCache>,
+    rects: Vec<(BoundingBox, usize)>,
+    intervals: Vec<(f64, f64, f64, f64)>,
+    para_lines: Option<((usize, u32, u32), LineWindow)>,
+}
+
+#[inline]
+fn coords_exceed_mono(height: f32, vis_start: f32, vis_end: f32, last: f32) -> bool {
+    let over = |v: f32| v.is_finite() && v.abs() >= SAFE_F32_MONO_LIMIT;
+    vis_start.is_nan() || vis_end.is_nan() || height.is_nan() || height >= SAFE_F32_MONO_LIMIT
+        || last.is_nan() || over(vis_start) || over(vis_end) || over(last)
+}
+
+#[inline]
+fn expanded_row_band(rows: &std::ops::Range<f32>, highlights: &[TextHighlight], scale: f32) -> Option<(f32, f32, f32)> {
+    if rows.start.is_nan() || rows.end.is_nan() || (rows.start == f32::NEG_INFINITY && rows.end == f32::INFINITY) {
+        return None;
+    }
+    let max_vp = highlights.iter().try_fold(0.0_f32, |acc, h| {
+        if !h.vpad.is_finite() { return None; }
+        let vp = h.vpad * scale;
+        if !vp.is_finite() { return None; }
+        Some(acc.max(vp))
+    })?;
+    Some((rows.start - max_vp, rows.end + max_vp, max_vp))
+}
+
+#[inline]
+fn highlight_row_band(rows: &std::ops::Range<f32>, raw_vpad: f32, scaled_vpad: f32) -> (f32, f32) {
+    if raw_vpad.is_finite() && scaled_vpad.is_finite() {
+        let vp = scaled_vpad.max(0.0);
+        (rows.start - vp, rows.end + vp)
+    } else {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    }
+}
+
+#[inline]
+fn line_y_bounds(layout: &BrokenParagraph, idx: usize) -> Option<(f32, f32)> {
+    let m = layout.get(idx)?.metrics();
+    Some((m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)))
+}
+
+#[inline]
+fn line_in_rows(layout: &BrokenParagraph, idx: usize, start: f32, end: f32) -> bool {
+    let Some((top, bot)) = line_y_bounds(layout, idx) else { return false };
+    if bot < start || top > end { return false; }
+    true
+}
+
+#[inline]
+fn line_byte_span(layout: &BrokenParagraph, lo: usize, hi: usize) -> Option<(usize, usize)> {
+    let byte_lo = (lo..hi).find_map(|i| {
+        let lr = layout.get(i)?.text_range();
+        if lr.start < lr.end { Some(lr.start) } else { None }
+    })?;
+    let byte_hi = (lo..hi).rev().find_map(|i| {
+        let lr = layout.get(i)?.text_range();
+        if lr.start < lr.end { Some(lr.end) } else { None }
+    }).unwrap_or(byte_lo);
+    Some((byte_lo, byte_hi))
+}
+
+/// Conservative non-negative `(up, down)` overhang beyond `LineRecord::top..bottom`, covering
+/// negative half-leading (e.g. tall spans under `LineHeightMode::Absolute`), line-relative runs,
+/// fallback fonts taller than their owning span, and quantization rounding; `None` falls back to `All`.
+fn layout_overhang(layout: &BrokenParagraph) -> Option<(f32, f32)> {
+    let shaped = &layout.shaped;
+    let q_pad = if shaped.quantize { 1.0 } else { 0.5 };
+    if shaped.span_metrics.is_empty() {
+        return if shaped.runs.is_empty() && shaped.inline_boxes.is_empty() { Some((q_pad, q_pad)) } else { None };
+    }
+    // Seed raw overhang at 0.0 so positive-leading spans cannot mask rounding/quantization overhang
+    // from inline boxes or block-box fallback highlights (`span_y == None`).
+    let (mut raw_up, mut raw_down) = (0.0_f32, 0.0_f32);
+    let (mut min_over, mut min_under) = (f32::INFINITY, f32::INFINITY);
+    for m in &shaped.span_metrics {
+        if !m.ascent.is_finite() || !m.descent.is_finite() || !m.over.is_finite()
+            || !m.under.is_finite() || !m.baseline_offset.is_finite() || m.over + m.under < 0.0
+        {
+            return None;
+        }
+        raw_up = raw_up.max(m.ascent - m.over);
+        raw_down = raw_down.max(m.descent.abs() - m.under);
+        min_over = min_over.min(m.over);
+        min_under = min_under.min(m.under);
+    }
+    let (mut max_fm_asc, mut max_fm_desc) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for fm in &shaped.font_metrics {
+        if !fm.ascent.is_finite() || !fm.descent.is_finite() { return None; }
+        max_fm_asc = max_fm_asc.max(fm.ascent);
+        max_fm_desc = max_fm_desc.max(fm.descent.abs());
+    }
+    for sb in &shaped.inline_boxes {
+        if !sb.ascent.is_finite() || !sb.descent.is_finite()
+            || !sb.baseline_offset.is_finite() || !sb.inline_box.height.is_finite()
+        {
+            return None;
+        }
+        raw_down = raw_down.max(sb.inline_box.height - (sb.ascent + sb.descent));
+    }
+    let (loose_up, loose_down) = (max_fm_asc - min_over, max_fm_desc - min_under);
+    if loose_up > raw_up || loose_down > raw_down {
+        if shaped.font_metrics.len() == 1 || shaped.rare.is_some() || shaped.runs.len() > 256 {
+            raw_up = raw_up.max(loose_up);
+            raw_down = raw_down.max(loose_down);
+        } else {
+            for (ri, run) in shaped.runs.iter().enumerate() {
+                if is_hidden_size(run.font_size) { continue; }
+                let fm = shaped.font_metrics.get(run.metrics_index as usize)?;
+                let si = shaped.run_style_indices.get(ri).copied().unwrap_or(0) as usize;
+                let m = shaped.span_metrics.get(si)?;
+                raw_up = raw_up.max(fm.ascent - m.over);
+                raw_down = raw_down.max(fm.descent.abs() - m.under);
+            }
+        }
+    }
+    let (up, down) = (raw_up + q_pad, raw_down + q_pad);
+    if up.is_finite() && down.is_finite() { Some((up, down)) } else { None }
+}
+
+fn visible_line_window(layout: &BrokenParagraph, vis_start: f32, vis_end: f32) -> LineWindow {
+    let len = layout.len();
+    if len == 0 { return LineWindow::Empty { includes_last_line: false }; }
+    let Some((up, down)) = layout_overhang(layout) else { return LineWindow::All };
+    let (search_start, search_end) = (vis_start - down, vis_end + up);
+    let last_top = layout.get(len - 1).map_or(0.0, LineView::top);
+    if coords_exceed_mono(layout.height(), search_start, search_end, last_top) { return LineWindow::All; }
+    let mut lo = if search_start == f32::NEG_INFINITY { 0 } else {
+        let (mut a, mut b) = (0usize, len);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if layout.get(mid).is_some_and(|l| l.bottom() < search_start) { a = mid + 1; } else { b = mid; }
+        }
+        a
+    };
+    while let Some((_, bot)) = lo.checked_sub(1).and_then(|i| line_y_bounds(layout, i)) {
+        if bot < vis_start { break; }
+        lo -= 1;
+    }
+    let mut hi = if search_end == f32::INFINITY { len } else {
+        let (mut a, mut b) = (lo, len);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if layout.get(mid).is_some_and(|l| l.top() > search_end) { b = mid; } else { a = mid + 1; }
+        }
+        a
+    };
+    while let Some((top, _)) = line_y_bounds(layout, hi) {
+        if top > vis_end { break; }
+        hi += 1;
+    }
+    if lo >= hi { return LineWindow::Empty { includes_last_line: false }; }
+    if lo == 0 && hi == len { return LineWindow::All; }
+    let Some(vis_bytes) = line_byte_span(layout, lo, hi) else {
+        return LineWindow::Empty { includes_last_line: hi == len };
+    };
+    // Expand the range-box query by one neighboring text line on each side for bit-exact overlap clamping.
+    let q_lo = lo.checked_sub(1).and_then(|i| layout.get(i)).map(LineView::text_range)
+        .filter(|r| r.start < r.end).map_or(vis_bytes.0, |r| r.start.min(vis_bytes.0));
+    let q_hi = layout.get(hi).map(LineView::text_range)
+        .filter(|r| r.start < r.end).map_or(vis_bytes.1, |r| r.end.max(vis_bytes.1));
+    LineWindow::Slice { lines: (lo, hi), vis_bytes, query_bytes: (q_lo, q_hi), overhang: (up, down) }
+}
+
+fn visible_para_window(pl: &ParagraphLayout, vis_start: f32, vis_end: f32) -> ParaWindow {
+    let len = pl.paragraphs.len();
+    if len == 0 { return ParaWindow::Empty; }
+    let last_y = pl.paragraph(len - 1).map_or(0.0, |p| p.y);
+    if coords_exceed_mono(TextFlow::Paragraphs(pl).height(), vis_start, vis_end, last_y) {
+        return ParaWindow::All { clamp_lines: false };
+    }
+    let mut lo = if vis_start == f32::NEG_INFINITY { 0 } else { pl.partition_point_bottom_lt(vis_start) };
+    while let Some(prev) = lo.checked_sub(1).and_then(|i| pl.paragraph(i)) {
+        let bottom = prev.y + prev.height;
+        if bottom < vis_start && (prev.height >= 1.0 || bottom + 1.0 < vis_start) { break; }
+        lo -= 1;
+    }
+    let mut hi = if vis_end == f32::INFINITY { len } else { pl.partition_point_y_le(vis_end) };
+    while let Some(next) = pl.paragraph(hi) {
+        if next.y > vis_end { break; }
+        hi += 1;
+    }
+    if lo >= hi { return ParaWindow::Empty; }
+    if lo == 0 && hi == len { return ParaWindow::All { clamp_lines: true }; }
+    let (Some(first), Some(last)) = (pl.paragraph(lo), pl.paragraph(hi - 1)) else {
+        return ParaWindow::All { clamp_lines: false };
+    };
+    ParaWindow::Slice { paras: (lo, hi), byte_lo: first.start_byte(), byte_hi: last.end_byte() }
+}
+
+#[inline]
+fn para_slice_start(pl: &ParagraphLayout, mut lo: usize, mut hi: usize, a: usize) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pl.paragraph(mid).is_some_and(|p| p.end_byte() < a) { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+#[inline]
+fn fill_range_boxes(layout: &BrokenParagraph, para_idx: usize, range: (usize, usize), scratch: &mut HighlightScratch) {
+    match scratch.boxes.as_mut() {
+        Some(bc) => bc.range_boxes_into(layout, para_idx, range.0, range.1, &mut scratch.rects),
+        None => super::super::cursor::range_boxes_into(layout, range.0, range.1, false, &mut scratch.rects, &mut scratch.intervals),
+    }
+}
+
+fn fill_clamped_boxes(
+    layout: &BrokenParagraph, para_idx: usize, range: (usize, usize), window: LineWindow, scratch: &mut HighlightScratch,
+) -> Option<(usize, usize)> {
+    let (a, b) = range;
+    match window {
+        LineWindow::Empty { .. } => { scratch.rects.clear(); None }
+        LineWindow::All => {
+            let snapped = snap_range_to_clusters(layout, a, b);
+            fill_range_boxes(layout, para_idx, snapped, scratch);
+            Some(snapped)
+        }
+        LineWindow::Slice { lines: (lo, hi), vis_bytes, query_bytes, .. } => {
+            if b < vis_bytes.0 || a > vis_bytes.1 {
+                scratch.rects.clear();
+                return None;
+            }
+            let (sa, sb) = snap_range_to_clusters(layout, a, b);
+            if sb <= vis_bytes.0 || sa >= vis_bytes.1 {
+                scratch.rects.clear();
+                return None;
+            }
+            let qa = if sa < vis_bytes.0 { sa.max(query_bytes.0) } else { sa };
+            let qb = if sb > vis_bytes.1 { sb.min(query_bytes.1) } else { sb };
+            fill_range_boxes(layout, para_idx, (qa, qb), scratch);
+            if sa < vis_bytes.0 || sb > vis_bytes.1 {
+                scratch.rects.retain(|&(_, li)| li >= lo && li < hi);
+            }
+            Some((sa, sb))
+        }
+    }
+}
+
+fn emit_single_highlight(
+    layout: &BrokenParagraph, window: LineWindow, tight: Option<(f32, f32)>,
+    h: &HighlightStyle, scratch: &mut HighlightScratch, out: &mut Vec<PaintedDeco>,
+) {
+    let Some((sa, sb)) = fill_clamped_boxes(layout, 0, h.range, window, scratch) else { return };
+    if let (Some((hs, he)), LineWindow::Slice { overhang: (up, down), .. }) = (tight, window) {
+        scratch.rects.retain(|&(_, li)| line_in_rows(layout, li, hs - down, he + up));
+    }
+    if scratch.rects.is_empty() { return; }
+    push_highlight_boxes(
+        layout, 0, 0, scratch.lines.as_mut(), &scratch.rects, sa..sb,
+        h.origin, h.pad, h.vpad, h.radius, h.bg, h.ring, h.byte, None, out,
+    );
+}
+
+fn emit_paragraph_highlight(
+    pl: &ParagraphLayout, p: &Piece<'_>, h: &HighlightStyle,
+    h_rows: (f32, f32), clamp_lines: bool, scratch: &mut HighlightScratch, out: &mut Vec<PaintedDeco>,
+) {
+    let (h_start, h_end) = h_rows;
+    if p.y + p.height < h_start || p.y > h_end { return; }
+    let (a, b) = h.range;
+    let line_window = if clamp_lines && !p.is_blank() && p.layout.len() > 1 && p.y.is_finite()
+        && h_start <= h_end && (h_start != f32::NEG_INFINITY || h_end != f32::INFINITY)
+    {
+        let key = (p.index, h_start.to_bits(), h_end.to_bits());
+        match scratch.para_lines {
+            Some((k, w)) if k == key => w,
+            _ => {
+                let w = visible_line_window(p.layout, h_start - p.y, h_end - p.y);
+                scratch.para_lines = Some((key, w));
+                w
+            }
+        }
+    } else {
+        LineWindow::All
+    };
+    let last_li = p.layout.len().saturating_sub(1);
+    let keep_newline = match line_window {
+        LineWindow::All => true,
+        LineWindow::Empty { includes_last_line } => {
+            if !includes_last_line { return; }
+            true
+        }
+        LineWindow::Slice { lines: (lo, hi), .. } => last_li >= lo && last_li < hi,
+    };
+    let clipped = p.clip(a, b);
+    let mut snapped = match clipped {
+        Some(r) if !matches!(line_window, LineWindow::Empty { .. }) => {
+            fill_clamped_boxes(p.layout, p.index, r, line_window, scratch)
+        }
+        _ => { scratch.rects.clear(); None }
+    };
+    if keep_newline { TextFlow::Paragraphs(pl).push_newline_box(pl, p, a, b, &mut scratch.rects); }
+    if scratch.rects.is_empty() { return; }
+    if snapped.is_none() && let Some((sa, sb)) = clipped {
+        snapped = Some(snap_range_to_clusters(p.layout, sa, sb));
+    }
+    let (sa, sb) = snapped.unwrap_or_else(|| (p.shaped(p.end), p.shaped(p.end)));
+    let base_line = pl.paragraph_line_offset(p.index);
+    let from = out.len();
+    push_highlight_boxes(
+        p.layout, p.index, base_line, scratch.lines.as_mut(), &scratch.rects, sa..sb,
+        [h.origin[0] + p.x, h.origin[1] + p.y], h.pad, h.vpad, h.radius, h.bg, h.ring, h.byte, Some(pl.blank_box), out,
+    );
+    let next_start = pl.paragraph_start_byte(p.index + 1);
+    let includes_nl = next_start.is_some() && a <= p.end && p.end < b;
+    let nl_end = next_start.map_or(p.end, |ns| ns.min(b));
+    let last_line = base_line + last_li;
+    let nl_slot = includes_nl.then(|| {
+        let iter = out[from..].iter().enumerate().filter(|(_, d)| d.line_index as usize == last_line);
+        if p.flow == Flow::Rtl {
+            iter.min_by(|(_, x), (_, y)| x.rect[0].total_cmp(&y.rect[0])).map(|(k, _)| from + k)
+        } else {
+            iter.max_by(|(_, x), (_, y)| (x.rect[0] + x.rect[2]).total_cmp(&(y.rect[0] + y.rect[2]))).map(|(k, _)| from + k)
+        }
+    }).flatten();
+    for (off, d) in out[from..].iter_mut().enumerate() {
+        let (mut cs, mut ce) = (p.content(d.start_byte as usize), p.content(d.end_byte as usize));
+        if nl_slot == Some(from + off) {
+            if cs == ce { (cs, ce) = (p.end, nl_end); } else { ce = ce.max(nl_end); }
+        }
+        d.start_byte = cs as u32;
+        d.end_byte = ce.max(cs) as u32;
     }
 }
 
@@ -442,3 +782,414 @@ impl HighlightLineCache {
 #[cfg(test)]
 #[path = "highlight_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cull_tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::layout::cursor::take_range_box_line_visits;
+    use crate::{Alignment, BareIcon, LineHeightMode, PillChip, Replace, RichLayoutOptions, Span, TextDir, TextInput, TextLayout, TextStyle};
+
+    const BG: Color = Color { r: 0.2, g: 0.4, b: 0.8, a: 0.5 };
+    const BG2: Color = Color { r: 0.9, g: 0.7, b: 0.1, a: 0.6 };
+    const RING: Color = Color { r: 0.1, g: 0.2, b: 0.9, a: 1.0 };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecoSnap {
+        rect: [u32; 4],
+        color: [u32; 4],
+        radius: u32,
+        ring: Option<([u32; 4], u32)>,
+        byte: u32,
+        start_byte: u32,
+        end_byte: u32,
+        line_index: u32,
+    }
+
+    fn snap_iter<'a>(iter: impl IntoIterator<Item = &'a PaintedDeco>) -> Vec<DecoSnap> {
+        iter.into_iter().map(|d| DecoSnap {
+            rect: d.rect.map(f32::to_bits),
+            color: [d.color.r, d.color.g, d.color.b, d.color.a].map(f32::to_bits),
+            radius: d.radius.to_bits(),
+            ring: d.ring.map(|(c, w)| ([c.r, c.g, c.b, c.a].map(f32::to_bits), w.to_bits())),
+            byte: d.byte,
+            start_byte: d.start_byte,
+            end_byte: d.end_byte,
+            line_index: d.line_index,
+        }).collect()
+    }
+
+    fn make_paragraphs(ts: &mut TextSystem, src: &str, style: TextStyle, scale: f32, max_width: Option<f32>) -> Rc<ParagraphLayout> {
+        let mut spec = TextInput::plain(src, &[], style);
+        spec.by_paragraph = true;
+        spec.by_line = true;
+        spec.dir = TextDir::Fixed(Flow::Ltr);
+        let mut pl = match ts.layout_text(&spec, true, scale, max_width, Alignment::Start, None) {
+            TextLayout::Paragraphs(pl) => pl,
+            _ => panic!("expected ParagraphLayout"),
+        };
+        if pl.waiting() {
+            let done = ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+            assert!(done.is_some(), "fill_paragraphs_in_place should progress waiting layout");
+        }
+        assert!(!pl.waiting(), "test paragraph layout must be fully shaped");
+        pl
+    }
+
+    fn make_lines(count: usize) -> (String, Vec<(usize, usize)>) {
+        let mut src = String::new();
+        let mut spans = Vec::with_capacity(count);
+        for i in 0..count {
+            if i > 0 { src.push('\n'); }
+            let start = src.len();
+            src.push_str(&format!("line {i:02} alpha"));
+            spans.push((start, src.len()));
+        }
+        (src, spans)
+    }
+
+    #[test]
+    fn single_visible_parity_unsorted_overlapping_and_select_all_clamp() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let (scale, origin) = (1.5_f32, [7.5_f32, 13.0_f32]);
+        let (src, spans) = make_lines(60);
+        let layout = ts.layout_rich(&src, &[], style, scale, None);
+        assert_eq!(layout.len(), 60);
+
+        let mut hls: Vec<_> = spans.iter().rev()
+            .map(|&(s, e)| TextHighlight::new((s + 8)..e, BG).pad(1.5).vpad(1.0).radius(2.0))
+            .collect();
+        for i in [59, 32, 30, 31, 0, 29] {
+            let (s, e) = spans[i];
+            hls.push(TextHighlight::new((s + 5)..e, BG2).pad(2.0).vpad(1.0).ring(RING, 1.0));
+        }
+        hls.push(TextHighlight::new(0..src.len(), BG).pad(2.0).vpad(1.0).radius(3.0));
+
+        let rows = (layout.get(30).unwrap().top() + 4.0)..(layout.get(32).unwrap().bottom() - 4.0);
+        let (mut full, mut culled) = (Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), scale, origin, f32::NEG_INFINITY..f32::INFINITY, &mut full);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), scale, origin, rows.clone(), &mut culled);
+        assert_eq!(snap_iter(&culled), snap_iter(full.iter().filter(|d| d.line_index >= 30 && d.line_index <= 32)));
+        assert!(!culled.is_empty() && culled.len() < full.len());
+
+        let sel = [TextHighlight::new(0..src.len(), BG).vpad(0.0)];
+        let (mut sel_full, mut sel_culled) = (Vec::new(), Vec::new());
+        take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &sel, src.len(), scale, origin, f32::NEG_INFINITY..f32::INFINITY, &mut sel_full);
+        let full_visits = take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &sel, src.len(), scale, origin, rows.clone(), &mut sel_culled);
+        let culled_visits = take_range_box_line_visits();
+        assert_eq!(sel_culled.len(), 3);
+        assert_eq!(snap_iter(&sel_culled), snap_iter(sel_full.iter().filter(|d| d.line_index >= 30 && d.line_index <= 32)));
+        assert!(culled_visits * 2 < full_visits, "expected SelectAll clamping: {culled_visits} vs {full_visits}");
+
+        let offscreen: Vec<_> = (0..10).chain(50..60)
+            .map(|i| TextHighlight::new(spans[i].0..spans[i].1, BG).vpad(0.0))
+            .collect();
+        let mut off_out = Vec::new();
+        take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &offscreen, src.len(), scale, origin, rows, &mut off_out);
+        assert!(off_out.is_empty());
+        assert_eq!(take_range_box_line_visits(), 0);
+    }
+
+    #[test]
+    fn single_vpad_expansion_mixed_and_non_finite() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let scale = 2.0_f32;
+        let (src, spans) = make_lines(20);
+        let layout = ts.layout_rich(&src, &[], style, scale, None);
+        let l10 = layout.get(10).unwrap();
+        let rows = (l10.top() + 10.0)..(l10.bottom() - 10.0);
+
+        let h0 = TextHighlight::new(spans[9].0..spans[9].1, BG).vpad(0.0);
+        let h_big = TextHighlight::new(spans[9].0..spans[9].1, BG2).vpad(12.0);
+        let mut h_neg = TextHighlight::new(spans[9].0..spans[9].1, BG);
+        h_neg.vpad = -5.0;
+
+        let mut out = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h0.clone()], src.len(), scale, [0.0, 0.0], rows.clone(), &mut out);
+        assert!(out.is_empty());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_neg], src.len(), scale, [0.0, 0.0], rows.clone(), &mut out);
+        assert!(out.is_empty());
+
+        let (mut big_full, mut big_culled, mut mixed) = (Vec::new(), Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_big.clone()], src.len(), scale, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut big_full);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_big.clone()], src.len(), scale, [0.0, 0.0], rows.clone(), &mut big_culled);
+        assert_eq!(big_culled.len(), 1);
+        assert_eq!(snap_iter(&big_culled), snap_iter(&big_full));
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h0, h_big], src.len(), scale, [0.0, 0.0], rows.clone(), &mut mixed);
+        assert_eq!(snap_iter(&mixed), snap_iter(&big_full));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut h_bad = TextHighlight::new(spans[0].0..spans[0].1, BG);
+            h_bad.vpad = bad;
+            let (mut exp, mut got) = (Vec::new(), Vec::new());
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_bad.clone()], src.len(), scale, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut exp);
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_bad], src.len(), scale, [0.0, 0.0], rows.clone(), &mut got);
+            assert_eq!(snap_iter(&got), snap_iter(&exp), "non-finite vpad {bad:?} must fall back uncapped");
+        }
+    }
+
+    #[test]
+    fn single_rows_edge_cases_and_trailing_newline() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let (src, spans) = make_lines(10);
+        let layout = ts.layout_rich(&src, &[], style, 1.0, None);
+        let hls = [
+            TextHighlight::new(spans[0].0..spans[0].1, BG).vpad(0.0),
+            TextHighlight::new(spans[4].0..spans[4].1, BG2).vpad(0.0),
+            TextHighlight::new(spans[9].0..spans[9].1, BG).vpad(0.0),
+        ];
+        let mut full = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut full);
+        assert_eq!(full.len(), 3);
+
+        let l4 = layout.get(4).unwrap();
+        let mid = (l4.top() + l4.bottom()) * 0.5;
+        for nan_rows in [f32::NAN..f32::NAN, f32::NAN..mid, mid..f32::NAN] {
+            let mut got = Vec::new();
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], nan_rows, &mut got);
+            assert_eq!(snap_iter(&got), snap_iter(&full));
+        }
+
+        let (mut at_mid, mut top_half, mut bot_half) = (Vec::new(), Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], mid..mid, &mut at_mid);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..mid, &mut top_half);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], mid..f32::INFINITY, &mut bot_half);
+        assert_eq!(snap_iter(&at_mid), snap_iter(&full[1..2]));
+        assert_eq!(snap_iter(&top_half), snap_iter(&full[0..2]));
+        assert_eq!(snap_iter(&bot_half), snap_iter(&full[1..3]));
+
+        for empty_rows in [(l4.bottom() + 5.0)..(l4.top() - 5.0), -200.0..-100.0, 10_000.0..20_000.0, f32::INFINITY..f32::NEG_INFINITY] {
+            let mut got = Vec::new();
+            take_range_box_line_visits();
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &hls, src.len(), 1.0, [0.0, 0.0], empty_rows, &mut got);
+            assert!(got.is_empty());
+            assert_eq!(take_range_box_line_visits(), 0);
+        }
+
+        let nl_src = "aaa\nbbb\n\nccc\nddd";
+        let nl_layout = ts.layout_rich(nl_src, &[], style, 1.0, None);
+        let nl_rows = (nl_layout.get(1).unwrap().top() + 4.0)..(nl_layout.get(2).unwrap().bottom() - 4.0);
+        for range in [3..4, 3..5, 7..8, 8..9, 9..10, 0..nl_src.len()] {
+            let hl = [TextHighlight::new(range.clone(), BG).vpad(0.0)];
+            let (mut exp_all, mut got) = (Vec::new(), Vec::new());
+            ts.highlight_decorations_flow(TextFlow::Single(&nl_layout), &hl, nl_src.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut exp_all);
+            ts.highlight_decorations_flow(TextFlow::Single(&nl_layout), &hl, nl_src.len(), 1.0, [0.0, 0.0], nl_rows.clone(), &mut got);
+            assert_eq!(snap_iter(&got), snap_iter(exp_all.iter().filter(|d| d.line_index == 1 || d.line_index == 2)), "range {range:?}");
+        }
+    }
+
+    #[test]
+    fn paragraphs_visible_parity_trailing_newline_vpad_and_clamp() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let (scale, origin) = (1.5_f32, [5.0_f32, 9.0_f32]);
+        let mut lines: Vec<String> = (0..12).map(|i| format!("para {i:02} alpha")).collect();
+        lines[5].clear();
+        let src = lines.join("\n");
+        let pl = make_paragraphs(&mut ts, &src, style, scale, None);
+        assert_eq!(pl.paragraphs.len(), 12);
+
+        let (p3, p4, p5, p6) = (pl.paragraph(3).unwrap(), pl.paragraph(4).unwrap(), pl.paragraph(5).unwrap(), pl.paragraph(6).unwrap());
+        let rows = (p4.y + 4.0)..(p6.y + p6.height - 4.0);
+        let mut hls = Vec::new();
+        for i in (0..12).rev() {
+            let p = pl.paragraph(i).unwrap();
+            if p.start_byte() < p.end_byte() {
+                hls.push(TextHighlight::new((p.start_byte() + 8)..p.end_byte(), BG).vpad(0.0));
+            }
+        }
+        for at in [p3.end_byte(), p4.end_byte(), p5.start_byte(), p6.end_byte()] {
+            hls.push(TextHighlight::new(at..(at + 1), BG2).vpad(0.0));
+        }
+        hls.push(TextHighlight::new(0..src.len(), BG).pad(1.5).vpad(0.0));
+
+        let (mut full, mut culled) = (Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &hls, src.len(), scale, origin, f32::NEG_INFINITY..f32::INFINITY, &mut full);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &hls, src.len(), scale, origin, rows.clone(), &mut culled);
+        assert_eq!(snap_iter(&culled), snap_iter(full.iter().filter(|d| d.line_index >= 4 && d.line_index <= 6)));
+
+        let (mut only_p3_nl, mut only_p6_nl) = (Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(p3.end_byte()..(p3.end_byte() + 1), BG2).vpad(0.0)], src.len(), scale, origin, rows.clone(), &mut only_p3_nl);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(p6.end_byte()..(p6.end_byte() + 1), BG2).vpad(0.0)], src.len(), scale, origin, rows.clone(), &mut only_p6_nl);
+        assert!(only_p3_nl.is_empty());
+        assert_eq!(only_p6_nl.len(), 1);
+        assert_eq!(only_p6_nl[0].line_index, 6);
+
+        let sel = [TextHighlight::new(0..src.len(), BG).vpad(0.0)];
+        let (mut s_full, mut s_culled, mut off_out) = (Vec::new(), Vec::new(), Vec::new());
+        take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, f32::NEG_INFINITY..f32::INFINITY, &mut s_full);
+        let full_v = take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, rows.clone(), &mut s_culled);
+        let culled_v = take_range_box_line_visits();
+        assert!(culled_v * 2 < full_v, "expected paragraph SelectAll clamp: {culled_v} vs {full_v}");
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(0..4, BG).vpad(0.0)], src.len(), scale, origin, rows, &mut off_out);
+        assert!(off_out.is_empty());
+        assert_eq!(take_range_box_line_visits(), 0);
+
+        let tight = (p4.y + 10.0)..(p4.y + p4.height - 10.0);
+        let mut p3_pad = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(p3.start_byte()..p3.end_byte(), BG2).vpad(12.0)], src.len(), scale, origin, tight, &mut p3_pad);
+        assert_eq!(p3_pad.len(), 1);
+        assert_eq!(p3_pad[0].line_index, 3);
+
+        let mid = p4.y + p4.height * 0.5;
+        let (mut nan_out, mut half_nan, mut eq_out, mut inv_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, f32::NAN..f32::NAN, &mut nan_out);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, f32::NAN..mid, &mut half_nan);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, mid..mid, &mut eq_out);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &sel, src.len(), scale, origin, (p4.y + p4.height + 5.0)..(p4.y - 5.0), &mut inv_out);
+        assert_eq!(snap_iter(&nan_out), snap_iter(&s_full));
+        assert_eq!(snap_iter(&half_nan), snap_iter(s_full.iter().filter(|d| d.line_index <= 4)));
+        assert_eq!(eq_out.len(), 1);
+        assert_eq!(eq_out[0].line_index, 4);
+        assert!(inv_out.is_empty());
+
+        let wrapped = format!("{}\ntail", "word ".repeat(80));
+        let pl_w = make_paragraphs(&mut ts, &wrapped, style, 1.0, Some(100.0));
+        let wp0 = pl_w.paragraph(0).unwrap();
+        assert!(wp0.layout.len() >= 15);
+        let w_rows = (wp0.y + wp0.layout.get(8).unwrap().top() + 4.0)..(wp0.y + wp0.layout.get(10).unwrap().bottom() - 4.0);
+        let w_sel = [TextHighlight::new(0..wrapped.len(), BG).vpad(0.0)];
+        let (mut wf, mut wc) = (Vec::new(), Vec::new());
+        take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl_w), &w_sel, wrapped.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut wf);
+        let wf_v = take_range_box_line_visits();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl_w), &w_sel, wrapped.len(), 1.0, [0.0, 0.0], w_rows, &mut wc);
+        let wc_v = take_range_box_line_visits();
+        assert_eq!(snap_iter(&wc), snap_iter(wf.iter().filter(|d| d.line_index >= 8 && d.line_index <= 10)));
+        assert_eq!(wc.len(), 3);
+        assert!(wc_v < wf_v, "expected wrapped paragraph line clamp: {wc_v} vs {wf_v}");
+
+        let mut h_nan = TextHighlight::new(0..4, BG2);
+        h_nan.vpad = f32::NAN;
+        let mix_w = [h_nan, TextHighlight::new(0..wrapped.len(), BG).vpad(0.0)];
+        let (mut mf, mut mc) = (Vec::new(), Vec::new());
+        let w_rows2 = (wp0.y + wp0.layout.get(8).unwrap().top() + 4.0)..(wp0.y + wp0.layout.get(10).unwrap().bottom() - 4.0);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl_w), &mix_w, wrapped.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut mf);
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl_w), &mix_w, wrapped.len(), 1.0, [0.0, 0.0], w_rows2, &mut mc);
+        let wp0_lines = wp0.layout.len() as u32;
+        assert_eq!(snap_iter(mc.iter().filter(|d| d.line_index < wp0_lines)), snap_iter(mf.iter().filter(|d| d.line_index < wp0_lines)));
+    }
+
+    #[test]
+    fn single_overhanging_negative_half_leading_across_short_line() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(12.0, 400.0).lh(20.0);
+        let opts = RichLayoutOptions::new().line_height_mode(LineHeightMode::Absolute);
+
+        for tail_lines in [0usize, 50] {
+            let mut src = String::from("x\nx\nBIG");
+            for _ in 0..tail_lines { src.push_str("\nx"); }
+            let spans = [Span::new(4, 7).size(120.0)];
+            let layout = ts.layout_rich_with(&src, &spans, style, 1.0, None, opts);
+            assert_eq!(layout.len(), 3 + tail_lines);
+            let l0 = layout.get(0).unwrap();
+            let rows = l0.top()..(l0.bottom() - 2.0);
+            let h_big = TextHighlight::new(4..7, BG).vpad(0.0);
+            let (mut full, mut culled) = (Vec::new(), Vec::new());
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_big.clone()], src.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut full);
+            assert_eq!(full.len(), 1);
+            assert!(full[0].rect[1] < rows.end && full[0].rect[1] + full[0].rect[3] > rows.start, "BIG span must overhang line 1 into line 0: {:?}", full[0].rect);
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_big.clone()], src.len(), 1.0, [0.0, 0.0], rows.clone(), &mut culled);
+            assert_eq!(snap_iter(&culled), snap_iter(&full), "tail_lines={tail_lines}");
+
+            // Mixed vpad (`tight` filtering) must still keep the overhanging `vpad = 0` span.
+            let mixed = [h_big, TextHighlight::new(0..1, BG2).vpad(10.0)];
+            let (mut mf, mut mc) = (Vec::new(), Vec::new());
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &mixed, src.len(), 1.0, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut mf);
+            ts.highlight_decorations_flow(TextFlow::Single(&layout), &mixed, src.len(), 1.0, [0.0, 0.0], rows.clone(), &mut mc);
+            assert_eq!(snap_iter(&mc), snap_iter(&mf), "mixed vpad tail_lines={tail_lines}");
+
+            if tail_lines == 50 {
+                let far = [TextHighlight::new((src.len() - 1)..src.len(), BG).vpad(0.0)];
+                let mut far_out = Vec::new();
+                take_range_box_line_visits();
+                ts.highlight_decorations_flow(TextFlow::Single(&layout), &far, src.len(), 1.0, [0.0, 0.0], rows, &mut far_out);
+                assert!(far_out.is_empty());
+                assert_eq!(take_range_box_line_visits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn paragraph_u2028_empty_trailing_visual_line_keeps_newline_highlight() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let src = "alpha\u{2028}\nbeta";
+        let pl = make_paragraphs(&mut ts, src, style, 1.0, None);
+        assert_eq!(pl.paragraphs.len(), 2);
+        let p0 = pl.paragraph(0).unwrap();
+        assert_eq!(p0.layout.len(), 2);
+        let empty_last = p0.layout.get(1).unwrap();
+        let lr = empty_last.text_range();
+        assert!(lr.start >= lr.end, "expected empty trailing visual line after U+2028, got {lr:?}");
+        let rows = (p0.y + empty_last.top() + 4.0)..(p0.y + empty_last.bottom() - 4.0);
+        let origin = [3.0_f32, 7.0_f32];
+
+        for range in [p0.end_byte()..(p0.end_byte() + 1), 0..src.len()] {
+            let hl = [TextHighlight::new(range.clone(), BG).pad(2.0).vpad(0.0)];
+            let (mut full, mut culled) = (Vec::new(), Vec::new());
+            ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &hl, src.len(), 1.0, origin, f32::NEG_INFINITY..f32::INFINITY, &mut full);
+            ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &hl, src.len(), 1.0, origin, rows.clone(), &mut culled);
+            let exp = snap_iter(full.iter().filter(|d| d.line_index == 1));
+            assert_eq!(exp.len(), 1, "expected newline highlight on empty trailing line for {range:?}");
+            assert_eq!(snap_iter(&culled), exp, "U+2028 trailing newline parity for {range:?}");
+        }
+
+        let mut head_only = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Paragraphs(&pl), &[TextHighlight::new(0..5, BG).vpad(0.0)], src.len(), 1.0, origin, rows, &mut head_only);
+        assert!(head_only.is_empty());
+    }
+
+    #[test]
+    fn single_fractional_inline_box_overhang_survives_positive_leading() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(8.0, 400.0).lh(20.0);
+        let body = "a \u{FFFC} b\nx\nx";
+        let start = body.find('\u{FFFC}').unwrap();
+        let end = start + '\u{FFFC}'.len_utf8();
+        let pills = [PillChip {
+            start: start as u32, end: end as u32, icon: None, icon_anim_rate: None, icon_playback: None,
+            image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None,
+            bare: Some(Box::new(BareIcon {
+                size: 0.0, gap: 0.0, radius: 0.0, image: None,
+                replace: Some(Replace { width: 14.0, ascent: 10.0, descent: 10.25, rise: 0.0, bleed: 0.0 }),
+                label: None, help: None,
+            })),
+        }];
+        let mut spec = TextInput::plain(body, &[], style);
+        spec.pills = &pills;
+        spec.line_height_mode = LineHeightMode::Absolute;
+        let layout = ts.layout_for_spec(&spec, 1.0, None, Alignment::Start);
+        assert_eq!(layout.len(), 3);
+        assert!(layout.shaped.quantize && !layout.shaped.inline_boxes.is_empty());
+        let root = layout.shaped.span_metrics[0];
+        assert!(root.ascent - root.over <= -4.0 && root.descent.abs() - root.under <= -4.0, "expected positive leading: {root:?}");
+        let m0 = layout.get(0).unwrap().metrics();
+        assert!((m0.content_block_max_coord - m0.block_max_coord - 0.25).abs() < 1e-4, "expected 0.25 quantized overhang: {m0:?}");
+        let (_, down) = layout_overhang(&layout).expect("finite overhang");
+        assert!(down >= 0.25, "overhang must cover 0.25 inline-box quantization slack, got {down}");
+
+        let rows = (m0.block_max_coord + 0.1)..(m0.block_max_coord + 0.2);
+        let origin = [0.0_f32, 0.3_f32];
+        let h_img = TextHighlight::new(start..end, BG).vpad(0.0);
+        let (mut full, mut culled) = (Vec::new(), Vec::new());
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_img.clone()], body.len(), 1.0, origin, f32::NEG_INFINITY..f32::INFINITY, &mut full);
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &[h_img.clone()], body.len(), 1.0, origin, rows.clone(), &mut culled);
+        assert_eq!(full.len(), 1);
+        assert_eq!(snap_iter(&culled), snap_iter(&full));
+
+        let mixed = [h_img, TextHighlight::new((body.len() - 1)..body.len(), BG2).vpad(5.0)];
+        let mut mixed_out = Vec::new();
+        ts.highlight_decorations_flow(TextFlow::Single(&layout), &mixed, body.len(), 1.0, origin, rows, &mut mixed_out);
+        assert_eq!(snap_iter(&mixed_out), snap_iter(&full));
+    }
+}
