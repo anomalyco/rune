@@ -9,7 +9,7 @@ use super::super::supports_16bit_unorm;
 use super::*;
 
 impl SurfaceImporter {
-    /// Trims idle platform copy pools (shrinking Windows `CopyRing`s from `COPY_SLOTS` down to 1).
+    /// Trims idle platform copy pools (Windows `CopyRing` / Linux `CopyPool` down to 1 slot).
     pub fn trim_unused(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -28,16 +28,21 @@ impl SurfaceImporter {
         completion: Option<&CompletionSlot>,
         evicted_out: &mut Vec<rune_gpu::Texture>,
     ) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let current_gen = self.frame_gen.load(Ordering::Acquire);
         #[cfg(target_os = "windows")]
+        if let Some(shared) = &mut self.windows
+            && shared.trim_idle_copies_with(current_gen, is_shown, evicted_out)
         {
-            let current_gen = self.frame_gen.load(Ordering::Acquire);
-            if let Some(shared) = &mut self.windows
-                && shared.trim_idle_copies_with(current_gen, is_shown, evicted_out)
-            {
-                self.wake_completion(completion);
-            }
+            self.wake_completion(completion);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        if let Some(dmabuf) = &mut self.linux
+            && dmabuf.trim_idle_copies_with(current_gen, is_shown, evicted_out)
+        {
+            self.wake_completion(completion);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = (is_shown, completion, evicted_out);
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test))]
         {
@@ -488,7 +493,10 @@ impl SurfaceImporter {
             #[cfg(target_os = "linux")]
             Source::Dmabuf(d) => {
                 match linux::import(&mut self.linux, device, queue, surface, d, max_dim, batch)? {
-                    fence::ImportStep::Ready((textures, reusable)) => (textures, reusable, None),
+                    fence::ImportStep::Ready((textures, reusable)) => {
+                        if let Some(dmabuf) = &mut self.linux { dmabuf.note_import_gen(current_gen); }
+                        (textures, reusable, None)
+                    }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
             }
