@@ -235,3 +235,279 @@ fn apply_full_with_prints_drops_iterator_before_callbacks() {
     assert!(dropped.get());
     assert_eq!(handler.callbacks, 1);
 }
+
+fn stats_tuple(tree: &A11yTree) -> (usize, usize, usize) {
+    (tree.stats.heap_bytes, tree.stats.suppressed_text_runs, tree.stats.text_runs)
+}
+
+fn assert_stats_exact(tree: &A11yTree) {
+    let mut sum = crate::tree::NodeStats::default();
+    let mut cloned = Vec::with_capacity(tree.nodes.len());
+    for (&id, entry) in &tree.nodes {
+        sum.add(crate::tree::NodeStats::of(&entry.node));
+        cloned.push((id, entry.node.clone()));
+    }
+    assert_eq!(stats_tuple(tree), (sum.heap_bytes, sum.suppressed_text_runs, sum.text_runs));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+    let fresh = A11yTree::new(
+        crate::model::TreeUpdate {
+            nodes: cloned,
+            tree: Some(TreeInfo::new(tree.root_id)),
+            tree_id: TreeId::ROOT,
+            focus: tree.root_id,
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    assert_eq!(stats_tuple(tree), stats_tuple(&fresh));
+}
+
+#[test]
+fn patch_geometry_stats_match_fresh_tree_across_transform_transitions() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(10), NodeId(11), NodeId(12), NodeId(13), NodeId(14)]);
+    let mut plain = Node::new(Role::GenericContainer);
+    plain.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut described = Node::new(Role::GenericContainer);
+    described.set_description("meta");
+    let mut run = Node::new(Role::TextRun);
+    run.set_value("hi");
+    let mut suppressed = Node::new(Role::GenericContainer);
+    suppressed.set_text_runs_suppressed();
+    let mut empty_more = Node::new(Role::GenericContainer);
+    empty_more.set_description("tmp");
+    empty_more.clear_description();
+    let mut tree = A11yTree::new(
+        crate::model::TreeUpdate {
+            nodes: vec![
+                (NodeId(1), root),
+                (NodeId(10), plain),
+                (NodeId(11), described),
+                (NodeId(12), run),
+                (NodeId(13), suppressed),
+                (NodeId(14), empty_more),
+            ],
+            tree: Some(TreeInfo::new(NodeId(1))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    assert_stats_exact(&tree);
+    let r1 = Rect::new(4.0, 8.0, 50.0, 20.0);
+    let r2 = Rect::new(12.0, 16.0, 60.0, 24.0);
+    let tf1 = Affine::translate((3.0, 5.0));
+    let tf2 = Affine::scale(2.0);
+    let mut log = PatchLog::default();
+    let steps: &[(NodeId, Option<Rect>, Option<Affine>)] = &[
+        (NodeId(10), Some(r1), None),
+        (NodeId(10), None, None),
+        (NodeId(11), Some(r1), None),
+        (NodeId(12), Some(r2), None),
+        (NodeId(13), Some(r1), None),
+        (NodeId(14), Some(r1), None),
+        (NodeId(10), Some(r1), Some(tf1)),
+        (NodeId(10), Some(r2), Some(tf2)),
+        (NodeId(10), Some(r2), None),
+        (NodeId(11), Some(r2), Some(tf1)),
+        (NodeId(11), Some(r1), Some(tf2)),
+        (NodeId(11), None, None),
+    ];
+    for (step, &(id, bounds, tf)) in steps.iter().enumerate() {
+        tree.transact(
+            UpdateKind::Incremental,
+            DetachMode::Explicit,
+            NodeId(1),
+            |tx| assert_eq!(tx.patch_geometry(id, bounds, tf, step as u64 + 1, 2), Some(true)),
+            &mut log,
+        );
+        assert_stats_exact(&tree);
+    }
+    assert!(tree.entry(NodeId(10)).unwrap().node.more_ref().is_none());
+    assert!(tree.entry(NodeId(11)).unwrap().node.more_ref().is_some());
+    assert!(tree.entry(NodeId(14)).unwrap().node.more_ref().is_some());
+}
+
+#[test]
+fn updated_text_runs_partition_before_non_text_runs_without_duplicates() {
+    for len in 0usize..=6 {
+        for bits in 0u32..(1 << len) {
+            let orig: Vec<(NodeId, ChangeFlags)> =
+                (0..len).map(|i| (NodeId(i as u64), ChangeFlags(i as u32 + 1))).collect();
+            let mut items = orig.clone();
+            let expected_runs: Vec<(NodeId, ChangeFlags)> =
+                orig.iter().copied().filter(|&(id, _)| (bits >> id.0) & 1 == 1).collect();
+            let mut probes = 0usize;
+            super::partition_text_runs_first(&mut items, |id| {
+                probes += 1;
+                (bits >> id.0) & 1 == 1
+            });
+            assert_eq!(probes, len);
+            let split = expected_runs.len();
+            assert_eq!(&items[..split], expected_runs.as_slice());
+            assert!(items[split..].iter().all(|&(id, _)| (bits >> id.0) & 1 == 0));
+            items.sort_by_key(|&(id, _)| id);
+            assert_eq!(items, orig);
+        }
+    }
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(10), NodeId(11), NodeId(12), NodeId(22)]);
+    let mut box_node = Node::new(Role::GenericContainer);
+    box_node.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut input = Node::new(Role::TextInput);
+    input.set_children([NodeId(20), NodeId(21)]);
+    let mut tree = A11yTree::new(
+        crate::model::TreeUpdate {
+            nodes: vec![
+                (NodeId(1), root),
+                (NodeId(10), box_node),
+                (NodeId(11), input),
+                (NodeId(12), Node::new(Role::Button)),
+                (NodeId(20), Node::new(Role::TextRun)),
+                (NodeId(21), Node::new(Role::TextRun)),
+                (NodeId(22), Node::new(Role::TextRun)),
+            ],
+            tree: Some(TreeInfo::new(NodeId(1))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let r1 = Rect::new(1.0, 2.0, 30.0, 12.0);
+    let r2 = Rect::new(2.0, 3.0, 40.0, 14.0);
+
+    // No-TextRun update plus brand-new TextRun stays out of `updated`.
+    let mut log = PatchLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            assert_eq!(tx.patch_geometry(NodeId(10), Some(r1), None, 1, 2), Some(true));
+            assert_eq!(tx.patch_geometry(NodeId(10), Some(r2), None, 2, 2), Some(true));
+            assert_eq!(tx.patch_geometry(NodeId(12), Some(r1), None, 3, 2), Some(true));
+            assert!(tx.upsert(NodeId(30), Node::new(Role::TextRun), 4, 2, false).inserted);
+            assert_eq!(tx.patch_geometry(NodeId(30), Some(r1), None, 4, 2), Some(true));
+        },
+        &mut log,
+    );
+    assert_eq!(log.added, vec![NodeId(30)]);
+    let no_run_ids: Vec<NodeId> = log.updated.iter().map(|u| u.0).collect();
+    assert_eq!(no_run_ids, vec![NodeId(10), NodeId(12)]);
+    assert!(!tree.tx.updated_has_text_run);
+
+    // Mixed: non-TextRun first, duplicate TextRun update, role promotion, demotion, and reparent.
+    let mut log = PatchLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            let mut next_box = Node::new(Role::GenericContainer);
+            next_box.set_bounds(r2);
+            next_box.set_children([NodeId(21)]);
+            assert!(tx.upsert(NodeId(10), next_box, 5, 3, false).changed);
+            let mut next_run = Node::new(Role::TextRun);
+            next_run.set_label("abc");
+            assert!(tx.upsert(NodeId(20), next_run, 6, 3, false).changed);
+            assert_eq!(tx.patch_geometry(NodeId(20), Some(r1), None, 7, 3), Some(true));
+            let mut next_input = Node::new(Role::TextInput);
+            next_input.set_children([NodeId(20)]);
+            assert!(tx.upsert(NodeId(11), next_input, 8, 3, false).changed);
+            assert!(tx.upsert(NodeId(12), Node::new(Role::TextRun), 9, 3, false).changed);
+            assert_eq!(tx.patch_geometry(NodeId(12), Some(r1), None, 10, 3), Some(true));
+            assert_eq!(tx.patch_geometry(NodeId(22), Some(r1), None, 11, 3), Some(true));
+            assert!(tx.upsert(NodeId(22), Node::new(Role::Button), 12, 3, false).changed);
+        },
+        &mut log,
+    );
+    let ids: Vec<NodeId> = log.updated.iter().map(|u| u.0).collect();
+    assert_eq!(ids.len(), 6);
+    assert!(ids[..3].iter().all(|&id| tree.entry(id).unwrap().node.role() == Role::TextRun));
+    assert!(ids[3..].iter().all(|&id| tree.entry(id).unwrap().node.role() != Role::TextRun));
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, vec![NodeId(10), NodeId(11), NodeId(12), NodeId(20), NodeId(21), NodeId(22)]);
+    let run20 = log.updated.iter().find(|u| u.0 == NodeId(20)).unwrap();
+    let expected20 = ChangeFlags::TEXT_OR_VALUE
+        .union(ChangeFlags::BOUNDS_OR_TRANSFORM)
+        .union(ChangeFlags::ROLE_OR_FLAGS);
+    assert_eq!(run20.5, expected20);
+    let run21 = log.updated.iter().find(|u| u.0 == NodeId(21)).unwrap();
+    assert_eq!(run21.5, ChangeFlags::RELATIONS_OR_META);
+    assert!(!tree.tx.updated_has_text_run);
+
+    // All-TextRun update emits each once and clears `updated_has_text_run`.
+    let mut log = PatchLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            assert_eq!(tx.patch_geometry(NodeId(20), Some(r2), None, 13, 4), Some(true));
+            assert_eq!(tx.patch_geometry(NodeId(21), Some(r2), None, 14, 4), Some(true));
+        },
+        &mut log,
+    );
+    let all_ids: Vec<NodeId> = log.updated.iter().map(|u| u.0).collect();
+    assert_eq!(all_ids, vec![NodeId(20), NodeId(21)]);
+    assert!(!tree.tx.updated_has_text_run);
+
+    // Non-TextRun updated, removed, and reinserted as TextRun in the same tx must still partition.
+    let mut log = PatchLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            assert_eq!(tx.patch_geometry(NodeId(10), Some(r1), None, 15, 5), Some(true));
+            assert_eq!(tx.patch_geometry(NodeId(22), Some(r1), None, 16, 5), Some(true));
+            assert!(tx.remove_known(NodeId(22)));
+            assert!(tx.upsert(NodeId(22), Node::new(Role::TextRun), 17, 5, false).inserted);
+        },
+        &mut log,
+    );
+    let reinsert_ids: Vec<NodeId> = log.updated.iter().map(|u| u.0).collect();
+    assert_eq!(reinsert_ids, vec![NodeId(22), NodeId(10)]);
+    assert!(!tree.tx.updated_has_text_run);
+}
+
+#[test]
+fn record_removed_preserves_old_parent_and_skips_fresh_nodes() {
+    #[derive(Default)]
+    struct RemovedLog(Vec<(NodeId, Option<NodeId>)>);
+    impl BridgeChangeHandler for RemovedLog {
+        fn node_added(&mut self, _: &NodeRef<'_>) {}
+        fn node_updated(&mut self, _: &NodeRef<'_>, _: &NodeRef<'_>, _: ChangeFlags) {}
+        fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
+        fn node_removed(&mut self, node: &NodeRef<'_>) {
+            self.0.push((node.id(), node.parent_id()));
+        }
+    }
+
+    let mut tree = seed_tree();
+    let mut log = RemovedLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Auto,
+        NodeId(1),
+        |tx| {
+            let mut root = Node::new(Role::Window);
+            root.set_children([NodeId(11)]);
+            assert!(tx.upsert(NodeId(1), root, 1, 2, false).changed);
+            assert!(tx.upsert(NodeId(99), Node::new(Role::Button), 2, 2, false).inserted);
+            assert!(tx.remove_known(NodeId(99)));
+            assert_eq!(tx.patch_geometry(NodeId(11), None, None, 3, 2), Some(true));
+            assert!(tx.remove_known(NodeId(11)));
+        },
+        &mut log,
+    );
+    assert!(log.0.contains(&(NodeId(10), Some(NodeId(1)))));
+    assert!(log.0.contains(&(NodeId(11), Some(NodeId(1)))));
+    assert!(!log.0.iter().any(|&(id, _)| id == NodeId(99)));
+    assert_stats_exact(&tree);
+}

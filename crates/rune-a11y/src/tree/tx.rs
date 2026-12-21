@@ -64,6 +64,7 @@ pub(super) struct TxScratch {
     removed: Vec<NodeId>,
     updated: Vec<(NodeId, ChangeFlags)>,
     updated_idx: FxHashMap<NodeId, usize>,
+    pub(super) updated_has_text_run: bool,
     relink_parents: Vec<NodeId>,
     old_children_to_prune: Vec<(NodeId, usize, usize)>,
     child_ids: Vec<NodeId>,
@@ -78,6 +79,7 @@ impl TxScratch {
         self.old_overrides.clear();
         self.old_parent_overrides.clear();
         self.updated.clear();
+        self.updated_has_text_run = false;
         self.old_children_to_prune.clear();
         self.detach_queue.clear();
         for m in [&mut self.updated_idx, &mut self.cur_child_pos] { m.clear(); }
@@ -229,18 +231,15 @@ impl<'a> TreeTx<'a> {
             } else {
                 diff_node(&prev_node, &entry.node)
             };
-            self.tx.old_overrides.entry(id).or_insert_with(|| {
-                let mut prev_entry = NodeEntry::new(prev_node, prev_print, prev_pass);
-                prev_entry.set_parent(prev_parent);
-                Some(prev_entry)
-            });
-            if !flags.is_empty() {
-                if let Some(&idx) = self.tx.updated_idx.get(&id) {
-                    self.tx.updated[idx].1 = self.tx.updated[idx].1.union(flags);
-                } else if self.tx.old_overrides.get(&id).is_some_and(Option::is_some) {
-                    self.tx.updated_idx.insert(id, self.tx.updated.len());
-                    self.tx.updated.push((id, flags));
-                }
+            let was_in_old = self.tx.record_old_override(
+                id,
+                prev_print,
+                prev_pass,
+                prev_parent,
+                || prev_node,
+            );
+            if was_in_old && !flags.is_empty() {
+                self.tx.record_updated(id, flags, entry.node.role() == Role::TextRun);
             }
             UpsertOutcome {
                 inserted: false,
@@ -249,9 +248,12 @@ impl<'a> TreeTx<'a> {
                 moved,
             }
         } else {
+            let is_text_run = node.role() == Role::TextRun;
             self.stats.add(NodeStats::of(&node));
             self.nodes.insert(id, NodeEntry::new(node, print, pass));
-            self.tx.old_overrides.entry(id).or_insert(None);
+            if self.tx.old_overrides.entry(id).or_insert(None).is_some() && is_text_run {
+                self.tx.updated_has_text_run = true;
+            }
             self.tx.added.push(id);
             UpsertOutcome {
                 inserted: true,
@@ -265,24 +267,11 @@ impl<'a> TreeTx<'a> {
     /// Removes an explicitly known unmounted node in `O(1)` without cloning it, stashing its
     /// pre-transaction state for `BridgeChangeHandler::node_removed`.
     pub fn remove_known(&mut self, id: NodeId) -> bool {
-        let Some(mut rem_entry) = self.nodes.remove(&id) else {
+        let Some(rem_entry) = self.nodes.remove(&id) else {
             return false;
         };
         self.stats.sub(NodeStats::of(&rem_entry.node));
-        let was_in_old = match self.tx.old_overrides.get(&id) {
-            Some(Some(_)) => true,
-            Some(None) => false,
-            None => {
-                if let Some(orig_parent) = self.tx.old_parent_overrides.get(&id).copied() {
-                    rem_entry.set_parent(orig_parent);
-                }
-                self.tx.old_overrides.insert(id, Some(rem_entry));
-                true
-            }
-        };
-        if was_in_old {
-            self.tx.removed.push(id);
-        }
+        self.tx.record_removed(id, rem_entry);
         true
     }
 
@@ -416,17 +405,16 @@ impl A11yTree {
                 prune_detached(guard.nodes, old_root, guard.stats, guard.tx);
             }
 
-            // Emit TextRun updates before their parent TextInput with zero heap allocation
-            // (`small_sort_unstable_by`) so macOS EventGenerator records text_changed hints first.
-            let nodes_ref = &*guard.nodes;
-            let is_text_run = |id: NodeId| {
-                nodes_ref
-                    .get(&id)
-                    .is_some_and(|e| e.node.role() == Role::TextRun)
-            };
-            rune_core::sort::small_sort_unstable_by(&mut guard.tx.updated, |&(a, _), &(b, _)| {
-                is_text_run(a) && !is_text_run(b)
-            });
+            // Emit TextRun updates before their parent TextInput with zero heap allocation so
+            // macOS EventGenerator records text_changed hints first.
+            if guard.tx.updated_has_text_run && guard.tx.updated.len() > 1 {
+                let nodes_ref = &*guard.nodes;
+                patch::partition_text_runs_first(&mut guard.tx.updated, |id| {
+                    nodes_ref
+                        .get(&id)
+                        .is_some_and(|e| e.node.role() == Role::TextRun)
+                });
+            }
 
             // Disarm rollback while keeping `tx` populated for `TreeView::Delta` callback dispatch.
             guard.committed = true;
@@ -573,18 +561,18 @@ fn relink_parent(
         }
         if would_create_parent_cycle(nodes, root_id, parent_id, child_id) { continue }
         if let Some(child_entry) = nodes.get_mut(&child_id) {
-            let orig_id = orig_parent_id(&tx.old_overrides, &tx.old_parent_overrides, child_id, old_parent);
-            if !tx.old_overrides.contains_key(&child_id) {
-                tx.old_parent_overrides.entry(child_id).or_insert(old_parent);
-            }
+            let (orig_parent, was_in_old) = match tx.old_overrides.get(&child_id) {
+                Some(Some(entry)) => (entry.parent(), true),
+                Some(None) => (None, false),
+                None => (*tx.old_parent_overrides.entry(child_id).or_insert(old_parent), true),
+            };
             child_entry.set_parent(Some((parent_id, idx)));
-            if orig_id != Some(parent_id) && !matches!(tx.old_overrides.get(&child_id), Some(None)) {
-                if let Some(&u_idx) = tx.updated_idx.get(&child_id) {
-                    tx.updated[u_idx].1 = tx.updated[u_idx].1.union(ChangeFlags::RELATIONS_OR_META);
-                } else {
-                    tx.updated_idx.insert(child_id, tx.updated.len());
-                    tx.updated.push((child_id, ChangeFlags::RELATIONS_OR_META));
-                }
+            if was_in_old && orig_parent.map(|(p, _)| p) != Some(parent_id) {
+                tx.record_updated(
+                    child_id,
+                    ChangeFlags::RELATIONS_OR_META,
+                    child_entry.node.role() == Role::TextRun,
+                );
             }
         }
     }
@@ -609,7 +597,7 @@ fn prune_detached(
     }
 
     while let Some(rem_id) = tx.detach_queue.pop_front() {
-        if let Some(mut rem_entry) = nodes.remove(&rem_id) {
+        if let Some(rem_entry) = nodes.remove(&rem_id) {
             stats.sub(NodeStats::of(&rem_entry.node));
             for &child_id in rem_entry.node.children() {
                 if nodes
@@ -619,20 +607,7 @@ fn prune_detached(
                     tx.detach_queue.push_back(child_id);
                 }
             }
-            let was_in_old = match tx.old_overrides.get(&rem_id) {
-                Some(Some(_)) => true,
-                Some(None) => false,
-                None => {
-                    if let Some(orig_parent) = tx.old_parent_overrides.get(&rem_id).copied() {
-                        rem_entry.set_parent(orig_parent);
-                    }
-                    tx.old_overrides.insert(rem_id, Some(rem_entry));
-                    true
-                }
-            };
-            if was_in_old {
-                tx.removed.push(rem_id);
-            }
+            tx.record_removed(rem_id, rem_entry);
         }
     }
 }
