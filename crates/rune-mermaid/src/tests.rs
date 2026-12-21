@@ -458,3 +458,126 @@ fn parse_color_spec_rejects_non_finite_and_malformed_rgb_components() {
     assert_eq!(rgb4, rgba);
 }
 
+
+#[test]
+fn syntax_numeric_helpers_cover_bounds_and_formatting() {
+    for (src, want) in [
+        ("0", 0.0_f64),
+        ("-0", -0.0_f64),
+        ("+0", 0.0_f64),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("-.25", -0.25),
+        ("124.729", 124.729),
+        ("0.597", 0.597),
+        ("26.862", 26.862),
+        ("2e38", 2e38),
+        ("-3e38", -3e38),
+        ("1e308", 1e308),
+        ("1.7976931348623157e308", f64::MAX),
+        ("1.79769313486231570e308", f64::MAX),
+        ("1.797693134862315807937289714053e308", f64::MAX),
+        ("1e-9", 1e-9),
+        ("2.4703282292062328e-324", f64::from_bits(1)),
+        ("2.4703282292062327e-324", 0.0),
+        ("5e-324", f64::from_bits(1)),
+        ("1e-400", 0.0),
+        ("-1e-400", -0.0),
+        ("0.00000000000000000001e20", 1.0),
+    ] {
+        assert_eq!(syntax::parse_f64(src).map(f64::to_bits), Some(want.to_bits()), "{src}");
+    }
+    assert_eq!(syntax::parse_f32("26.862").map(f32::to_bits), Some(26.862_f32.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028234e38").map(f32::to_bits), Some(3.4028234e38_f32.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028235677973366e38").map(f32::to_bits), Some(f32::MAX.to_bits()));
+    assert_eq!(syntax::parse_f32("3.4028235677973367e38"), None);
+    assert_eq!(syntax::parse_f32("1.0000000596046448").map(f32::to_bits), Some(0x3f80_0001));
+    assert_eq!(syntax::parse_f32("1.000000059604644775390625").map(f32::to_bits), Some(1.0_f32.to_bits()));
+    assert_eq!(syntax::parse_f64("1.7976931348623158079372897140531e308"), None);
+    assert_eq!(syntax::parse_f32("1e308"), None);
+    for bad in ["", ".", "+", "-", "+.", "1e", "1e+", "1e-", "1.2.3", "1e309", "NaN", "inf", "-inf", "infinity", " 1", "1 ", "1_0"] {
+        assert_eq!(syntax::parse_f64(bad), None, "{bad:?}");
+        assert_eq!(syntax::parse_f32(bad), None, "{bad:?}");
+    }
+
+    let fmt = |v: f64, d: u8| {
+        let mut s = String::new();
+        syntax::push_trimmed_fixed(&mut s, v, d);
+        s
+    };
+    assert_eq!(fmt(0.0, 2), "0");
+    assert_eq!(fmt(-0.0, 2), "0");
+    assert_eq!(fmt(-0.001, 2), "0");
+    assert_eq!(fmt(-0.006, 2), "-0.01");
+    assert_eq!(fmt(0.005, 2), "0.01");
+    assert_eq!(fmt(0.015, 2), "0.01");
+    assert_eq!(fmt(0.025, 2), "0.03");
+    assert_eq!(fmt(0.05, 2), "0.05");
+    assert_eq!(fmt(0.25, 2), "0.25");
+    assert_eq!(fmt(0.5, 2), "0.5");
+    assert_eq!(fmt(1.999, 2), "2");
+    assert_eq!(fmt(1.0 / 3.0, 2), "0.33");
+    assert_eq!(fmt(386.0, 2), "386");
+    assert_eq!(fmt(0.005, 3), "0.005");
+    assert_eq!(fmt(0.05, 3), "0.05");
+    assert_eq!(fmt(0.5, 3), "0.5");
+    assert_eq!(fmt(0.9996, 3), "1");
+    assert_eq!(fmt(2.5, 0), "2");
+    assert_eq!(fmt(3.5, 0), "4");
+    assert_eq!(fmt(4_503_599_627_370_495.5, 2), "4503599627370495.5");
+    assert_eq!(fmt(4_503_599_627_370_496.0, 2), "4503599627370496");
+    assert_eq!(fmt(f64::from(2e38_f32), 2), format!("{:.0}", f64::from(2e38_f32)));
+    assert_eq!(fmt(1e308, 2), format!("{:.0}", 1e308_f64));
+    assert_eq!(fmt(f64::MAX, 2), format!("{:.0}", f64::MAX));
+    assert_eq!(fmt(f64::NAN, 2), "NaN");
+    assert_eq!(fmt(f64::INFINITY, 2), "inf");
+    assert_eq!(fmt(f64::NEG_INFINITY, 2), "-inf");
+
+    let pad = |v: i64, w: usize, c: char| {
+        let mut s = String::new();
+        syntax::push_i64_padded(&mut s, v, w, c);
+        s
+    };
+    assert_eq!(pad(7, 2, '0'), "07");
+    assert_eq!(pad(7, 2, '_'), " 7");
+    assert_eq!(pad(7, 2, '-'), "7");
+    assert_eq!(pad(-5, 4, '0'), "-005");
+    assert_eq!(pad(-5, 4, '_'), "  -5");
+    assert_eq!(pad(10_000, 4, '0'), "10000");
+    assert_eq!(pad(i64::MIN, 0, '-'), "-9223372036854775808");
+
+    let mut hex = String::new();
+    for b in [0x00, 0x0a, 0x5f, 0xff] {
+        syntax::push_hex_byte(&mut hex, b);
+    }
+    assert_eq!(hex, "000a5fff");
+
+    assert_eq!(syntax::floor_pow10(f64::NAN).to_bits(), 1e-323_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(-5.0).to_bits(), 1e-323_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e-308).to_bits(), 1e-308_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(0.001).to_bits(), 1e-3_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(0.0009).to_bits(), 1e-4_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1.0).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(9.99).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(10.0).to_bits(), 10.0_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e23).to_bits(), 1e23_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1.2e38).to_bits(), 1e38_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e45).to_bits(), 1e45_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(1e45_f64.next_down()).to_bits(), 1e44_f64.to_bits());
+    assert_eq!(syntax::floor_pow10(f64::INFINITY).to_bits(), 1e308_f64.to_bits());
+
+    let svg_n = |v: f32| {
+        let mut s = String::new();
+        canvas::svg::fmt_num(&mut s, v);
+        s
+    };
+    let svg_a = |a: f32| {
+        let mut s = String::new();
+        canvas::svg::fmt_alpha(&mut s, a);
+        s
+    };
+    assert_eq!(svg_n(0.125), "0.13");
+    assert_eq!(svg_n(-0.125), "-0.13");
+    assert_eq!(svg_n(-0.001), "0");
+    assert_eq!(svg_a(0.0625), "0.063");
+}

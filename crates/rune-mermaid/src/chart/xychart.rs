@@ -55,7 +55,7 @@ pub(crate) fn parse(header: &str, body: &[SourceLine<'_>], max_items: usize) -> 
                 skipped.record(line.line, l);
                 continue;
             };
-            let values: Option<Vec<f32>> = list(&rest[open..]).iter().map(|v| v.parse::<f32>().ok().filter(|f| f.is_finite())).collect();
+            let values: Option<Vec<f32>> = list(&rest[open..]).iter().map(|v| crate::syntax::parse_f32(v)).collect();
             let Some(values) = values.filter(|v| !v.is_empty()) else {
                 skipped.record(line.line, l);
                 continue;
@@ -83,9 +83,7 @@ fn axis(rest: &str) -> (String, Vec<String>, Option<[f32; 2]>) {
     if let Some((a, b)) = rest.split_once("-->") {
         let a = a.trim();
         let (title, lo) = a.rsplit_once(char::is_whitespace).unwrap_or(("", a));
-        if let (Ok(lo), Ok(hi)) = (lo.parse::<f32>(), b.trim().parse::<f32>())
-            && lo.is_finite()
-            && hi.is_finite()
+        if let (Some(lo), Some(hi)) = (crate::syntax::parse_f32(lo), crate::syntax::parse_f32(b.trim()))
             && lo != hi
         {
             return (clean_quoted(title), Vec::new(), Some([lo.min(hi), lo.max(hi)]));
@@ -120,7 +118,7 @@ fn list(s: &str) -> Vec<String> {
 
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
 fn nice(raw: f64) -> f64 {
-    let p = 10_f64.powf(raw.max(1e-9).log10().floor());
+    let p = crate::syntax::floor_pow10(raw.max(1e-9));
     let m = raw / p;
     // Allow tiny `f32` widening slack (e.g. `4.9_f32 - (-0.1_f32)` exceeds `5.0` in `f64`).
     p * if m <= 1.0 + 1e-6 {

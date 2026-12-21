@@ -193,7 +193,7 @@ pub(crate) fn parse_style_props(props: &str) -> NodeStyle {
 
 /// A CSS length in px (`2px`, `2`).
 pub(crate) fn parse_px(v: &str) -> Option<f32> {
-    v.trim_end_matches("px").trim().parse::<f32>().ok().filter(|w| w.is_finite())
+    crate::syntax::parse_f32(v.trim_end_matches("px").trim())
 }
 
 pub(crate) fn parse_edge_style_props(props: &str) -> EdgeStyle {
@@ -225,7 +225,7 @@ pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
     };
     if let Some(inner) = rgb_inner {
         let mut parts = inner.split(',');
-        let parse_ch = |raw: &str| raw.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+        let parse_ch = |raw: &str| crate::syntax::parse_f32(raw.trim());
         let r = parse_ch(parts.next()?)?;
         let g = parse_ch(parts.next()?)?;
         let b = parse_ch(parts.next()?)?;

@@ -2,8 +2,6 @@
 //! 1970-01-01 00:00. Dates read with a dayjs-style `dateFormat` and print with a d3-style
 //! `axisFormat`.
 
-use std::fmt::Write;
-
 const SEC: f64 = 1000.0;
 const MIN: f64 = 60.0 * SEC;
 const HOUR: f64 = 60.0 * MIN;
@@ -128,7 +126,7 @@ fn with_format(s: &str, format: &str) -> Option<f64> {
             let neg = rest.starts_with('-');
             let digits = rest.trim_start_matches('-');
             let n = digits.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-            let v: f64 = digits[..n].parse().ok()?;
+            let v = crate::syntax::parse_f64(&digits[..n])?;
             let v = if neg { -v } else { v } * if f[i] == b'X' { SEC } else { 1.0 };
             return (digits[n..].trim().is_empty() && v.abs() < 2.5e14).then_some(v);
         }
@@ -207,7 +205,7 @@ impl Span {
 pub(crate) fn span(s: &str) -> Option<Span> {
     let s = s.trim();
     let n = s.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
-    let v: f64 = s.get(..n).filter(|v| !v.is_empty())?.parse().ok()?;
+    let v = crate::syntax::parse_f64(&s[..n])?;
     if !v.is_finite() || v > 1e6 {
         return None;
     }
@@ -244,16 +242,8 @@ pub(crate) fn format(t: f64, fmt: &str) -> String {
             }
             _ => None,
         };
-        let num = |out: &mut String, v: i64, width: usize, default: char| match pad.unwrap_or(default) {
-            '-' => {
-                write!(out, "{v}").ok();
-            }
-            '_' => {
-                write!(out, "{v:>width$}").ok();
-            }
-            _ => {
-                write!(out, "{v:0width$}").ok();
-            }
+        let num = |out: &mut String, v: i64, width: usize, default: char| {
+            crate::syntax::push_i64_padded(out, v, width, pad.unwrap_or(default));
         };
         match code {
             'Y' => num(&mut out, f.y, 4, '0'),

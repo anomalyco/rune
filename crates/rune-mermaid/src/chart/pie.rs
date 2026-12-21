@@ -37,7 +37,7 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
                 skipped.record(line.line, stmt);
                 continue;
             };
-            let Ok(v) = value.trim().parse::<f64>() else {
+            let Some(v) = crate::syntax::parse_f64(value.trim()) else {
                 skipped.record(line.line, stmt);
                 continue;
             };
@@ -59,13 +59,8 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
 
 /// `386`, `12.5`, `0.33`.
 pub(crate) fn number(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        return format!("{v:.0}");
-    }
-    // Trimmed in place: one allocation, not a second copy of the trimmed prefix.
-    let mut s = format!("{v:.2}");
-    let keep = s.trim_end_matches('0').trim_end_matches('.').len();
-    s.truncate(keep);
+    let mut s = String::new();
+    crate::syntax::push_trimmed_fixed(&mut s, v, 2);
     s
 }
 
@@ -129,10 +124,14 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
         }
     }
     let mut a = -90.0f32;
+    let mut pct = String::with_capacity(4);
     for (i, s) in p.slices.iter().enumerate() {
         let frac = (s.1 / max_v) / norm_total;
         let sweep = frac as f32 * 360.0;
-        let m = measure(&format!("{:.0}%", frac * 100.0), pct_font);
+        pct.clear();
+        crate::syntax::push_trimmed_fixed(&mut pct, frac * 100.0, 0);
+        pct.push('%');
+        let m = measure(&pct, pct_font);
         // Only where the slice is wide enough at that radius to hold it.
         let room_across = 2.0 * R * 0.66 * (sweep / 2.0).min(90.0).to_radians().sin();
         if p.slices.len() == 1 || m.size[0] + 6.0 <= room_across {
