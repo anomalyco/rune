@@ -254,6 +254,12 @@ pub(super) fn blend_rgba(p: &mut [u8], c: [f32; 4], mode: rune_core::BlendMode) 
         over_rgba(p, c);
         return;
     }
+    blend_rgba_other(p, c, mode);
+}
+
+#[cold]
+#[inline(never)]
+fn blend_rgba_other(p: &mut [u8], c: [f32; 4], mode: rune_core::BlendMode) {
     if let Some((px, _)) = p.split_first_chunk_mut::<4>() {
         mode.blend_bgra_u8(px, c);
     }
@@ -280,6 +286,17 @@ pub(super) fn composite_row_mode(
         }
         return;
     }
+    composite_row_mode_other(row, src, opacity, mode);
+}
+
+#[cold]
+#[inline(never)]
+fn composite_row_mode_other(
+    row: &mut [u8],
+    src: &[[f32; 4]],
+    opacity: f32,
+    mode: rune_core::BlendMode,
+) {
     let skip_zero = mode.preserves_transparent_source();
     if opacity <= 0.0 && skip_zero {
         return;

@@ -513,6 +513,7 @@ impl Painter<'_, '_> {
 
     /// Rasterizes `Kind::Segment` with hoisted direction/length, conservative per-row X bounds,
     /// and constant-colour interior spans (`put_span`).
+    #[inline(never)]
     pub(super) fn segment(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let prep = match PreparedSegment::new(i) {
             Prep::Ready(p) => p,
@@ -558,6 +559,7 @@ impl Painter<'_, '_> {
 
     /// Rasterizes `Kind::Triangle` with hoisted edge normals/orientations, conservative per-row X
     /// bounds, and constant-colour interior spans (`put_span`).
+    #[inline(never)]
     pub(super) fn triangle(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let prep = match PreparedTriangle::new(i) {
             Prep::Ready(p) => p,

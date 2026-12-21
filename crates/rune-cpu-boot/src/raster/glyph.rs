@@ -108,6 +108,7 @@ impl Painter<'_, '_> {
     /// A `KIND_GLYPH` from its atlas mask: whole texels at rest, bilinear when its quad is
     /// scaled (`uv.z > 0`) or turned (`params.x`), a subpixel mask's three texels a pixel
     /// (`radii.x`).
+    #[inline(never)]
     pub(super) fn glyph(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         if i.radii[3] > 0.0 { return self.outline(i, r, clip); }
         let Some(mask) = self.scene.glyph_pages.get(i.params[2] as usize).map(std::borrow::Cow::as_ref) else { return };

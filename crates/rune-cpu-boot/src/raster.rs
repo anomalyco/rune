@@ -499,6 +499,7 @@ impl Painter<'_, '_> {
 
     /// A box kind pixel by pixel through `shade::boxes`, with `solid`'s interior in one colour per
     /// row where the clip is whole or vertically faded with constant row alpha.
+    #[inline(never)]
     fn shaded(&mut self, i: &Instance, kind: Kind, r: [u32; 4], clip: &Clip, solid: Option<Solid>) {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let (dither, srgb_blend) = (self.dither_on(), self.scene.srgb_blend);
@@ -554,6 +555,7 @@ impl Painter<'_, '_> {
     /// A `KIND_DASHED` border (`!(i.uv[3] > 0.5)`): skips the hollow interior strictly inside
     /// `soft + bw` where `ring == 0.0`, avoiding `sd_rounded` and `ring_arc` there. Text
     /// decorations (`i.uv[3] > 0.5`) never take this path.
+    #[inline(never)]
     fn dashed(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let bw = i.params[0];
         let soft = i.params[2].max(shader_consts::SOFT_MIN);
@@ -600,7 +602,6 @@ impl Painter<'_, '_> {
         self.segs = segs;
     }
 
-    #[inline]
     fn pixel(&mut self, i: &Instance, kind: Kind, clip: &Clip, whole: (f32, f32), row_alpha: f32, x: u32, y: u32) {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
         let c = shade::boxes_dithered(i, kind, p, self.dither_on(), self.scene.srgb_blend);
@@ -611,6 +612,7 @@ impl Painter<'_, '_> {
     }
 
     /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
+    #[inline(never)]
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(b) = self.blurred.valid_for(self.n) else { return };
         let opacity = unit_opacity(i.fill[3]);
@@ -665,7 +667,6 @@ impl Painter<'_, '_> {
         self.segs = segs;
     }
 
-    #[inline]
     fn backdrop_edge(
         &mut self,
         row: &mut backdrop::BlurredRow<'_>,
@@ -693,7 +694,6 @@ impl Painter<'_, '_> {
         }
     }
 
-    #[inline]
     fn backdrop_interior(
         &mut self,
         row: &mut backdrop::BlurredRow<'_>,
