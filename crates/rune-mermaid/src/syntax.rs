@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 /// Strips one pair of surrounding `"…"` quotes (unescaping `\"`), then runs [`clean`].
 pub(crate) fn clean_quoted(s: &str) -> String {
     let t = s.trim();
@@ -218,171 +220,422 @@ static POW10_EXACT: [f64; 23] = [
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
-static POW10_STEP: [f64; 15] = [
-    1e0, 1e22, 1e44, 1e66, 1e88, 1e110, 1e132, 1e154, 1e176, 1e198, 1e220, 1e242, 1e264, 1e286,
-    1e308,
-];
-
 const U64_DEC_SAFE: u64 = (u64::MAX - 9) / 10;
+const BIG_LIMBS: usize = 96;
+const MAX_SIG_DIGITS: usize = 768;
 
-fn scale_pow10(mut val: f64, exp: i32) -> f64 {
-    if exp == 0 {
-        return val;
-    }
-    const STEP: usize = 22;
-    let last = POW10_STEP.len() - 1;
-    if exp > 0 {
-        let e = exp as usize;
-        if e < POW10_EXACT.len() {
-            return val * POW10_EXACT[e];
-        }
-        let (mut q, r) = (e / STEP, e % STEP);
-        if r > 0 {
-            val *= POW10_EXACT[r];
-        }
-        while q > last {
-            val *= POW10_STEP[last];
-            q -= last;
-        }
-        return val * POW10_STEP[q];
-    }
-    let e = exp.unsigned_abs() as usize;
-    if e < POW10_EXACT.len() {
-        return val / POW10_EXACT[e];
-    }
-    let (mut q, r) = (e / STEP, e % STEP);
-    if r > 0 {
-        val /= POW10_EXACT[r];
-    }
-    while q > last {
-        val /= POW10_STEP[last];
-        q -= last;
-    }
-    val / POW10_STEP[q]
+#[derive(Clone, Copy)]
+struct FloatFmt {
+    prec: u32,
+    e_min: i32,
+    e_max: i32,
+    bias: i32,
+    exp_bits: u32,
 }
 
-/// Parses a finite ASCII decimal floating-point literal (optional sign, digits with optional
-/// fraction, optional `e`/`E` exponent), returning `None` on malformed input, `NaN`, or overflow.
-///
-/// Kept self-contained so `mermaid.wasm` does not link `core::num::dec2flt` or its
-/// `POWER_OF_FIVE_128` lookup table.
-pub(crate) fn parse_f64(s: &str) -> Option<f64> {
+const F64_FMT: FloatFmt = FloatFmt { prec: 53, e_min: -1022, e_max: 1023, bias: 1023, exp_bits: 11 };
+const F32_FMT: FloatFmt = FloatFmt { prec: 24, e_min: -126, e_max: 127, bias: 127, exp_bits: 8 };
+
+struct BigUint {
+    limbs: [u32; BIG_LIMBS],
+    len: usize,
+}
+
+impl BigUint {
+    fn from_u64(v: u64) -> Self {
+        let mut out = Self { limbs: [0; BIG_LIMBS], len: 0 };
+        if v != 0 {
+            out.limbs[0] = v as u32;
+            out.limbs[1] = (v >> 32) as u32;
+            out.len = if out.limbs[1] != 0 { 2 } else { 1 };
+        }
+        out
+    }
+
+    fn bit_len(&self) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        (self.len - 1) * 32 + (32 - self.limbs[self.len - 1].leading_zeros() as usize)
+    }
+
+    fn mul_add(&mut self, mul: u32, add: u32) {
+        let mut carry = u64::from(add);
+        let m = u64::from(mul);
+        for limb in &mut self.limbs[..self.len] {
+            let v = u64::from(*limb) * m + carry;
+            *limb = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 && self.len < BIG_LIMBS {
+            self.limbs[self.len] = carry as u32;
+            self.len += 1;
+        }
+    }
+
+    fn mul_pow5(&mut self, mut exp: usize) {
+        const FIVE_13: u32 = 1_220_703_125;
+        while exp >= 13 {
+            self.mul_add(FIVE_13, 0);
+            exp -= 13;
+        }
+        if exp > 0 {
+            self.mul_add(5u32.pow(exp as u32), 0);
+        }
+    }
+
+    fn shl(&mut self, shift: usize) {
+        if self.len == 0 || shift == 0 {
+            return;
+        }
+        let (words, bits) = (shift / 32, shift % 32);
+        if words >= BIG_LIMBS {
+            self.len = 0;
+            return;
+        }
+        if words > 0 {
+            let new_len = (self.len + words).min(BIG_LIMBS);
+            self.limbs.copy_within(..new_len - words, words);
+            self.limbs[..words].fill(0);
+            self.len = new_len;
+        }
+        if bits > 0 {
+            let mut carry = 0u32;
+            for limb in &mut self.limbs[words..self.len] {
+                let cur = *limb;
+                *limb = (cur << bits) | carry;
+                carry = cur >> (32 - bits);
+            }
+            if carry != 0 && self.len < BIG_LIMBS {
+                self.limbs[self.len] = carry;
+                self.len += 1;
+            }
+        }
+    }
+
+    fn shifted_limb(&self, idx: usize, words: usize, bits: usize) -> u32 {
+        if idx < words {
+            return 0;
+        }
+        let src = idx - words;
+        let lo = if src < self.len { self.limbs[src] << bits } else { 0 };
+        let hi = if bits > 0 && src > 0 && src - 1 < self.len { self.limbs[src - 1] >> (32 - bits) } else { 0 };
+        lo | hi
+    }
+
+    fn cmp_shifted(&self, other: &Self, shift: usize) -> Ordering {
+        if other.len == 0 {
+            return self.len.cmp(&0);
+        }
+        let (sb, ob) = (self.bit_len(), other.bit_len().saturating_add(shift));
+        if sb != ob {
+            return sb.cmp(&ob);
+        }
+        let (words, bits) = (shift / 32, shift % 32);
+        for i in (0..self.len).rev() {
+            let ord = self.limbs[i].cmp(&other.shifted_limb(i, words, bits));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn sub_shifted(&mut self, other: &Self, shift: usize) {
+        let (words, bits) = (shift / 32, shift % 32);
+        let mut borrow = 0u64;
+        for i in words..self.len {
+            let a = u64::from(self.limbs[i]);
+            let b = u64::from(other.shifted_limb(i, words, bits)) + borrow;
+            self.limbs[i] = a.wrapping_sub(b) as u32;
+            borrow = u64::from(a < b);
+        }
+        while self.len > 0 && self.limbs[self.len - 1] == 0 {
+            self.len -= 1;
+        }
+    }
+}
+
+/// Rounds `(-1)^neg * num * 10^dec_exp` directly to the IEEE-754 bit pattern described by `fmt`
+/// using round-to-nearest ties-to-even, returning `None` on overflow to infinity.
+fn round_dec_bigint(mut num: BigUint, dec_exp: i32, neg: bool, fmt: FloatFmt) -> Option<u64> {
+    let prec_m1 = fmt.prec - 1;
+    let sign_bit = u64::from(neg) << (prec_m1 + fmt.exp_bits);
+    if num.len == 0 {
+        return Some(sign_bit);
+    }
+    let mut den = BigUint::from_u64(1);
+    if dec_exp > 0 {
+        num.mul_pow5(dec_exp as usize);
+    } else if dec_exp < 0 {
+        den.mul_pow5(dec_exp.unsigned_abs() as usize);
+    }
+    let delta = num.bit_len() as i32 - den.bit_len() as i32;
+    let less = if delta >= 0 {
+        num.cmp_shifted(&den, delta as usize) == Ordering::Less
+    } else {
+        den.cmp_shifted(&num, delta.unsigned_abs() as usize) == Ordering::Greater
+    };
+    let b_exp = delta + dec_exp - i32::from(less);
+    let sub_exp = fmt.e_min - prec_m1 as i32;
+    if b_exp > fmt.e_max {
+        return None;
+    }
+    if b_exp < sub_exp - 1 {
+        return Some(sign_bit);
+    }
+    let mut shift_exp = (b_exp - prec_m1 as i32).max(sub_exp);
+    let s = dec_exp - shift_exp;
+    if s > 0 {
+        num.shl(s as usize);
+    } else if s < 0 {
+        den.shl(s.unsigned_abs() as usize);
+    }
+    let mut quot = 0u64;
+    if num.len > 0 && num.bit_len() >= den.bit_len() {
+        let mut bit = (num.bit_len() - den.bit_len()).min(prec_m1 as usize);
+        loop {
+            if num.cmp_shifted(&den, bit) != Ordering::Less {
+                num.sub_shifted(&den, bit);
+                quot |= 1u64 << bit;
+            }
+            if bit == 0 {
+                break;
+            }
+            bit -= 1;
+        }
+    }
+    num.shl(1);
+    let round_up = match num.cmp_shifted(&den, 0) {
+        Ordering::Greater => true,
+        Ordering::Equal => (quot & 1) != 0,
+        Ordering::Less => false,
+    };
+    quot += u64::from(round_up);
+    if quot == (1u64 << fmt.prec) {
+        quot >>= 1;
+        shift_exp += 1;
+    }
+    if quot < (1u64 << prec_m1) {
+        return Some(sign_bit | quot);
+    }
+    let biased = shift_exp + prec_m1 as i32 + fmt.bias;
+    if biased >= (1i32 << fmt.exp_bits) - 1 {
+        return None;
+    }
+    Some(sign_bit | ((biased as u64) << prec_m1) | (quot & ((1u64 << prec_m1) - 1)))
+}
+
+struct ScannedDec<'a> {
+    bytes: &'a [u8],
+    neg: bool,
+    mantissa: u64,
+    exp_adj: i32,
+    truncated: bool,
+    exp: i32,
+}
+
+fn take_sign(bytes: &[u8], i: &mut usize) -> bool {
+    if let Some(&b @ (b'+' | b'-')) = bytes.get(*i) {
+        *i += 1;
+        return b == b'-';
+    }
+    false
+}
+
+fn scan_decimal(s: &str) -> Option<ScannedDec<'_>> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut neg = false;
-    if let Some(&b @ (b'+' | b'-')) = bytes.get(i) {
-        neg = b == b'-';
-        i += 1;
-    }
-    let mut mantissa = 0u64;
-    let mut exp_adj = 0i32;
-    let mut digits = false;
+    let neg = take_sign(bytes, &mut i);
+    let (mut mantissa, mut exp_adj) = (0u64, 0i32);
+    let (mut digits, mut in_frac, mut truncated) = (false, false, false);
     while let Some(&b) = bytes.get(i) {
+        if b == b'.' && !in_frac {
+            in_frac = true;
+            i += 1;
+            continue;
+        }
         if !b.is_ascii_digit() {
             break;
         }
         digits = true;
+        let d = b - b'0';
         if mantissa <= U64_DEC_SAFE {
-            mantissa = mantissa * 10 + u64::from(b - b'0');
-        } else {
-            exp_adj = exp_adj.saturating_add(1);
-        }
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        while let Some(&b) = bytes.get(i) {
-            if !b.is_ascii_digit() {
-                break;
-            }
-            digits = true;
-            if mantissa <= U64_DEC_SAFE {
-                mantissa = mantissa * 10 + u64::from(b - b'0');
+            mantissa = mantissa * 10 + u64::from(d);
+            if in_frac {
                 exp_adj = exp_adj.saturating_sub(1);
             }
-            i += 1;
+        } else {
+            if !in_frac {
+                exp_adj = exp_adj.saturating_add(1);
+            }
+            truncated |= d != 0;
         }
+        i += 1;
     }
     if !digits {
         return None;
     }
-    let mut raw_exp = 0i32;
-    let mut exp_neg = false;
+    let mut exp = 0i32;
     if matches!(bytes.get(i), Some(b'e' | b'E')) {
         i += 1;
-        if let Some(&b @ (b'+' | b'-')) = bytes.get(i) {
-            exp_neg = b == b'-';
-            i += 1;
-        }
-        let mut exp_digits = false;
+        let exp_neg = take_sign(bytes, &mut i);
+        let (mut raw_exp, mut exp_digits) = (0i32, false);
         while let Some(&b) = bytes.get(i) {
             if !b.is_ascii_digit() {
                 break;
             }
             exp_digits = true;
-            raw_exp = raw_exp
-                .saturating_mul(10)
-                .saturating_add(i32::from(b - b'0'))
-                .min(1_000_000_000);
+            raw_exp = raw_exp.saturating_mul(10).saturating_add(i32::from(b - b'0')).min(1_000_000_000);
             i += 1;
         }
         if !exp_digits {
             return None;
         }
+        exp = if exp_neg { -raw_exp } else { raw_exp };
     }
     if i != bytes.len() {
         return None;
     }
-    let zero = if neg { -0.0 } else { 0.0 };
-    if mantissa == 0 {
-        return Some(zero);
+    Some(ScannedDec { bytes, neg, mantissa, exp_adj, truncated, exp })
+}
+
+#[cold]
+#[inline(never)]
+fn parse_decimal_slow(sc: &ScannedDec<'_>, fmt: FloatFmt) -> Option<u64> {
+    let sign_bit = u64::from(sc.neg) << (fmt.prec - 1 + fmt.exp_bits);
+    let mut num = BigUint::from_u64(0);
+    let (mut sig, mut exp_adj, mut sticky) = (0usize, 0i32, false);
+    let (mut chunk, mut chunk_mul) = (0u32, 1u32);
+    let mut i = usize::from(matches!(sc.bytes.first(), Some(b'+' | b'-')));
+    let mut in_frac = false;
+    while let Some(&c) = sc.bytes.get(i) {
+        if c == b'.' {
+            in_frac = true;
+            i += 1;
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            break;
+        }
+        let d = c - b'0';
+        if sig == 0 && d == 0 {
+            if in_frac {
+                exp_adj = exp_adj.saturating_sub(1);
+            }
+        } else if sig < MAX_SIG_DIGITS {
+            chunk = chunk * 10 + u32::from(d);
+            chunk_mul *= 10;
+            if chunk_mul == 1_000_000_000 {
+                num.mul_add(chunk_mul, chunk);
+                (chunk, chunk_mul) = (0, 1);
+            }
+            sig += 1;
+            if in_frac {
+                exp_adj = exp_adj.saturating_sub(1);
+            }
+        } else {
+            if !in_frac {
+                exp_adj = exp_adj.saturating_add(1);
+            }
+            sticky |= d != 0;
+        }
+        i += 1;
     }
-    let total = exp_adj.saturating_add(if exp_neg { -raw_exp } else { raw_exp });
-    if total > 309 {
+    if chunk_mul > 1 {
+        num.mul_add(chunk_mul, chunk);
+    }
+    if num.len == 0 {
+        return Some(sign_bit);
+    }
+    let mut dec_exp = exp_adj.saturating_add(sc.exp);
+    let sci_exp = (sig as i32).saturating_add(dec_exp);
+    if sci_exp > 310 {
         return None;
     }
-    if total < -344 {
-        return Some(zero);
+    if sci_exp < -325 {
+        return Some(sign_bit);
     }
-    let mut val = scale_pow10(mantissa as f64, total);
-    if neg {
-        val = -val;
+    if sticky {
+        num.mul_add(10, 1);
+        dec_exp -= 1;
     }
-    if val.is_finite() { Some(val) } else { None }
+    round_dec_bigint(num, dec_exp, sc.neg, fmt)
 }
 
-/// Parses a finite ASCII decimal floating-point literal into `f32` via [`parse_f64`].
+/// Parses a finite ASCII decimal floating-point literal into `f64` with exact IEEE-754
+/// round-to-nearest ties-to-even semantics, returning `None` on malformed input, `NaN`, or
+/// overflow. Kept self-contained so `mermaid.wasm` does not link `core::num::dec2flt` or its
+/// 10.4 KiB `POWER_OF_FIVE_128` table.
+pub(crate) fn parse_f64(s: &str) -> Option<f64> {
+    let sc = scan_decimal(s)?;
+    if sc.mantissa == 0 && !sc.truncated {
+        return Some(if sc.neg { -0.0 } else { 0.0 });
+    }
+    let total = sc.exp_adj.saturating_add(sc.exp);
+    if !sc.truncated && sc.mantissa < (1u64 << 53) && (-22..=22).contains(&total) {
+        let p = POW10_EXACT[total.unsigned_abs() as usize];
+        let v = if total >= 0 { sc.mantissa as f64 * p } else { sc.mantissa as f64 / p };
+        return Some(if sc.neg { -v } else { v });
+    }
+    parse_decimal_slow(&sc, F64_FMT).map(f64::from_bits)
+}
+
+/// Parses a finite ASCII decimal floating-point literal directly into `f32` with exact IEEE-754
+/// round-to-nearest ties-to-even semantics (no `f64` double rounding), returning `None` on
+/// malformed input, `NaN`, or overflow.
 pub(crate) fn parse_f32(s: &str) -> Option<f32> {
-    let val = parse_f64(s)? as f32;
-    if val.is_finite() { Some(val) } else { None }
+    let sc = scan_decimal(s)?;
+    if sc.mantissa == 0 && !sc.truncated {
+        return Some(if sc.neg { -0.0 } else { 0.0 });
+    }
+    let total = sc.exp_adj.saturating_add(sc.exp);
+    if !sc.truncated && sc.mantissa < (1u64 << 24) && (-10..=10).contains(&total) {
+        let p = POW10_EXACT[total.unsigned_abs() as usize] as f32;
+        let v = if total >= 0 { sc.mantissa as f32 * p } else { sc.mantissa as f32 / p };
+        return Some(if sc.neg { -v } else { v });
+    }
+    parse_decimal_slow(&sc, F32_FMT).map(|bits| f32::from_bits(bits as u32))
 }
 
-/// Returns the largest integer power of ten not exceeding `x.max(1e-9)` (capped at `1e308`),
+fn exact_pow10_f64(k: i32) -> f64 {
+    if (0..=22).contains(&k) {
+        return POW10_EXACT[k as usize];
+    }
+    if (-22..0).contains(&k) {
+        return 1.0 / POW10_EXACT[k.unsigned_abs() as usize];
+    }
+    f64::from_bits(round_dec_bigint(BigUint::from_u64(1), k, false, F64_FMT).unwrap_or(0))
+}
+
+/// Returns the largest IEEE-754 `f64` power of ten not exceeding `x` (clamped to `1e-323..=1e308`),
 /// avoiding `f64::log10` and `f64::powf` in `mermaid.wasm`.
 pub(crate) fn floor_pow10(x: f64) -> f64 {
-    if x.is_nan() || x <= 1e-9 {
-        return 1e-9;
+    if x.is_nan() || x <= 1e-323 {
+        return 1e-323;
     }
     if x >= 1e308 {
         return 1e308;
     }
-    if x < 1.0 {
-        let mut k = 1usize;
-        while k < 9 && 1.0 / POW10_EXACT[k] > x {
-            k += 1;
-        }
-        return 1.0 / POW10_EXACT[k];
+    let bits = x.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let e2 = if raw_exp == 0 {
+        -1074 + (63 - (bits & ((1u64 << 52) - 1)).leading_zeros() as i32)
+    } else {
+        raw_exp - 1023
+    };
+    let k = ((e2 * 1233) >> 12).clamp(-323, 308);
+    let p = exact_pow10_f64(k);
+    if p > x && k > -323 {
+        return exact_pow10_f64(k - 1);
     }
-    let (mut lo, mut hi) = (0usize, 308usize);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if scale_pow10(1.0, mid as i32) <= x {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    if k < 308 {
+        let next = exact_pow10_f64(k + 1);
+        if next <= x {
+            return next;
         }
     }
-    scale_pow10(1.0, lo as i32)
+    p
 }
 
 /// Appends `b` as two lowercase hexadecimal ASCII digits without pulling in `core::fmt::LowerHex`.
@@ -396,8 +649,7 @@ pub(crate) fn push_hex_byte(out: &mut String, b: u8) {
 /// leading `'-'`, `'_'` space-pads on the left, anything else disables padding).
 pub(crate) fn push_i64_padded(out: &mut String, v: i64, width: usize, pad: char) {
     let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    let mut n = v.unsigned_abs();
+    let (mut i, mut n) = (buf.len(), v.unsigned_abs());
     loop {
         i -= 1;
         buf[i] = b'0' + (n % 10) as u8;
@@ -407,23 +659,16 @@ pub(crate) fn push_i64_padded(out: &mut String, v: i64, width: usize, pad: char)
         }
     }
     let neg = v < 0;
-    let fill = width.saturating_sub((buf.len() - i) + usize::from(neg));
-    if pad == '0' {
-        if neg {
-            out.push('-');
-        }
-        for _ in 0..fill {
-            out.push('0');
-        }
-    } else {
-        if pad == '_' {
-            for _ in 0..fill {
-                out.push(' ');
-            }
-        }
-        if neg {
-            out.push('-');
-        }
+    let fill = if pad == '0' || pad == '_' { width.saturating_sub((buf.len() - i) + usize::from(neg)) } else { 0 };
+    if neg && pad == '0' {
+        out.push('-');
+    }
+    let ch = if pad == '0' { '0' } else { ' ' };
+    for _ in 0..fill {
+        out.push(ch);
+    }
+    if neg && pad != '0' {
+        out.push('-');
     }
     if let Ok(digits) = std::str::from_utf8(&buf[i..]) {
         out.push_str(digits);
@@ -434,21 +679,14 @@ pub(crate) fn push_i64_padded(out: &mut String, v: i64, width: usize, pad: char)
 fn push_f64_int(out: &mut String, abs: f64) {
     const BASE: u64 = 1_000_000_000;
     let bits = abs.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
     let mantissa = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
-    let mut shift = (exp - 52) as u32;
+    let mut shift = (((bits >> 52) & 0x7ff) as i32 - 1075) as u32;
     let mut limbs = [0u32; 35];
     limbs[0] = (mantissa % BASE) as u32;
-    let hi = mantissa / BASE;
-    let mut len = if hi > 0 {
-        limbs[1] = hi as u32;
-        2
-    } else {
-        1
-    };
+    limbs[1] = (mantissa / BASE) as u32;
+    let mut len = if limbs[1] > 0 { 2 } else { 1 };
     while shift > 0 {
-        let step = shift.min(29);
-        let mut carry = 0u64;
+        let (step, mut carry) = (shift.min(29), 0u64);
         for limb in &mut limbs[..len] {
             let v = (u64::from(*limb) << step) + carry;
             *limb = (v % BASE) as u32;
@@ -467,50 +705,45 @@ fn push_f64_int(out: &mut String, abs: f64) {
     }
 }
 
-/// Appends `v` as a fixed-point decimal with at most `decimals` fractional digits (`0`, `2`, or
-/// `3`), dropping trailing fractional zeros and any bare decimal point, without pulling in
-/// `core::fmt::float` (`flt2dec`).
+/// Appends the exact IEEE-754 value of `v` rounded with ties-to-even to at most `decimals`
+/// fractional digits (`0..=9`, clamped to `9`), dropping trailing fractional zeros and any bare
+/// decimal point, without pulling in `core::fmt::float` (`flt2dec`). Normalizes `-0.0` (and
+/// negative values rounding to zero) to `"0"`.
 pub(crate) fn push_trimmed_fixed(out: &mut String, v: f64, decimals: u8) {
     if v.is_nan() {
         out.push_str("NaN");
         return;
     }
-    let neg = v.is_sign_negative();
-    let abs = v.abs();
-    if abs.is_infinite() {
+    let (neg, abs) = (v.is_sign_negative(), v.abs());
+    if abs.is_infinite() || abs >= 4_503_599_627_370_496.0 {
         if neg {
             out.push('-');
         }
-        out.push_str("inf");
+        if abs.is_infinite() { out.push_str("inf") } else { push_f64_int(out, abs) }
         return;
     }
-    if abs >= 4_503_599_627_370_496.0 {
-        if neg {
-            out.push('-');
-        }
-        push_f64_int(out, abs);
+    if abs == 0.0 {
+        out.push('0');
         return;
     }
-    if decimals == 0 {
-        let whole = abs.round_ties_even() as i64;
-        if neg && whole > 0 {
-            out.push('-');
-        }
-        push_i64_padded(out, whole, 0, '-');
-        return;
-    }
-    let (scale, mut width) = if decimals == 3 {
-        (1_000u64, 3usize)
+    let (prec, bits) = (u32::from(decimals.min(9)), abs.to_bits());
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mant, exp) = if raw_exp == 0 { (frac_bits, -1074) } else { (frac_bits | (1u64 << 52), raw_exp - 1075) };
+    let num = u128::from(mant) * 5u128.pow(prec);
+    let e2 = exp + prec as i32;
+    let scaled = if e2 >= 0 {
+        num << (e2 as u32)
+    } else if e2.unsigned_abs() > 74 {
+        0
     } else {
-        (100u64, 2usize)
+        let shift = e2.unsigned_abs();
+        let (q, half) = (num >> shift, 1u128 << (shift - 1));
+        let rem = num & ((half << 1) - 1);
+        q + u128::from(rem > half || (rem == half && (q & 1) != 0))
     };
-    let trunc = abs.trunc();
-    let mut whole = trunc as i64;
-    let mut frac = ((abs - trunc) * scale as f64).round_ties_even() as u64;
-    if frac == scale {
-        whole += 1;
-        frac = 0;
-    }
+    let scale10 = 10u128.pow(prec);
+    let (whole, mut frac) = ((scaled / scale10) as i64, (scaled % scale10) as i64);
     if neg && (whole > 0 || frac > 0) {
         out.push('-');
     }
@@ -518,10 +751,11 @@ pub(crate) fn push_trimmed_fixed(out: &mut String, v: f64, decimals: u8) {
     if frac == 0 {
         return;
     }
+    let mut width = prec as usize;
     while frac % 10 == 0 {
         frac /= 10;
         width -= 1;
     }
     out.push('.');
-    push_i64_padded(out, frac as i64, width, '0');
+    push_i64_padded(out, frac, width, '0');
 }

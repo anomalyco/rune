@@ -118,7 +118,7 @@ fn list(s: &str) -> Vec<String> {
 
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
 fn nice(raw: f64) -> f64 {
-    let p = crate::syntax::floor_pow10(raw);
+    let p = crate::syntax::floor_pow10(raw.max(1e-9));
     let m = raw / p;
     // Allow tiny `f32` widening slack (e.g. `4.9_f32 - (-0.1_f32)` exceeds `5.0` in `f64`).
     p * if m <= 1.0 + 1e-6 {

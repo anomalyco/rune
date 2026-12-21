@@ -325,16 +325,23 @@ fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
     }
 }
 
-fn fmt_num(out: &mut String, v: f32) {
+pub(crate) fn fmt_num(out: &mut String, v: f32) {
     if !v.is_finite() {
         out.push('0');
         return;
     }
-    crate::syntax::push_trimmed_fixed(out, f64::from(v), 2);
+    let scaled = (v * 100.0).round();
+    if scaled.is_finite() {
+        let r = if scaled == 0.0 { 0.0 } else { scaled / 100.0 };
+        crate::syntax::push_trimmed_fixed(out, f64::from(r), 2);
+    } else {
+        crate::syntax::push_trimmed_fixed(out, f64::from(v), 0);
+    }
 }
 
-fn fmt_alpha(out: &mut String, a: f32) {
-    crate::syntax::push_trimmed_fixed(out, f64::from(a), 3);
+pub(crate) fn fmt_alpha(out: &mut String, a: f32) {
+    let r = (a * 1000.0).round() / 1000.0;
+    crate::syntax::push_trimmed_fixed(out, f64::from(r), 3);
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {
