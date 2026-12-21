@@ -27,7 +27,7 @@ use super::*;
 #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/gpu_sink.rs"]
 #[doc(hidden)] pub mod gpu_sink;
-#[cfg(any(feature = "tooling", feature = "hot", feature = "devtools", all(not(target_arch = "wasm32"), debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[path = "headless/hdr_encode.rs"]
 #[doc(hidden)] pub mod hdr_encode;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", test, feature = "test-hooks")))]
@@ -189,7 +189,7 @@ impl HostedWindow {
     Err(StartError::Window(WITHOUT_TOOLING.into()))
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     fn encode(
         &self,
@@ -202,7 +202,7 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn make_hdr_encoder(
     device: &rune_gpu::Device,
     queue: &rune_gpu::Queue,
@@ -210,6 +210,24 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     encode: CaptureEncode,
 ) -> Box<dyn crate::app::headless_stepper::HdrEncoder> {
     Box::new(hdr_encode::HdrEncodePass::new(device, queue, format, encode))
+}
+
+/// Zero-sized no-op `crate::app::headless_stepper::HdrEncoder` placeholder used on `wasm32`
+/// `devtools` builds without `tooling`, `hot`, `test`, or `test-hooks`, matching unregistered
+/// `ToolingHooks` behavior.
+#[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+pub(super) struct NoopHdrEncoder;
+
+#[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+impl crate::app::headless_stepper::HdrEncoder for NoopHdrEncoder {
+    fn encode(
+        &self,
+        _: &rune_gpu::Device,
+        _: &mut rune_gpu::CommandEncoder,
+        _: &rune_gpu::TextureView,
+        _: &rune_gpu::TextureView,
+    ) {
+    }
 }
 
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry

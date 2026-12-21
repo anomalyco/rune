@@ -319,12 +319,18 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
         connect_hot_session,
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         playground_offered_by_env: crate::playground::offered_by_env,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         make_hdr_encoder: headless::make_hdr_encoder,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+        make_hdr_encoder: |_, _, _, _| Box::new(headless::NoopHdrEncoder),
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         decode_readback_to_srgb_rgba8: record::decode_readback_to_srgb_rgba8,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+        decode_readback_to_srgb_rgba8: |raw, _, _| raw,
+        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
         encode_linear_rgb_to_u16: record::encode_linear_rgb_to_u16,
+        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+        encode_linear_rgb_to_u16: |_, _| [0; 3],
     });
 }
 
@@ -470,7 +476,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 #[doc(hidden)] pub mod inspect_socket;
 #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
 #[doc(hidden)] pub use crate::devtools::inspect_socket;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub mod interaction;
 #[doc(hidden)] pub mod perf_warn;
@@ -501,7 +507,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 ))]
 #[doc(hidden)] pub use runtime_hooks::ensure_mobile_inspect_hooks;
 #[cfg(all(feature = "devtools", any(not(target_arch = "wasm32"), feature = "tooling", feature = "hot", test, feature = "test-hooks")))] pub mod preview;
-#[cfg(any(feature = "tooling", feature = "hot", feature = "devtools", all(not(target_arch = "wasm32"), debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")), allow(dead_code, unused_imports))]
 #[doc(hidden)] pub mod record;
 #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
