@@ -172,7 +172,7 @@ pub const DEFAULT_RENDERER_FX_HOOKS: RendererFxHooks = RendererFxHooks {
     draw_layer_range,
     validate_layer_range,
     draw_culled_layer_runs,
-    drop_layer_pipelines: |r, _| r.layers.core_composites.clear(),
+    drop_layer_pipelines: |r, targets| { r.layers.core_composites.clear(); if targets { r.layers.scaled_pad = None; } },
     drop_layer_blur: |_| {},
     prepare_frame_layers,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -485,6 +485,7 @@ fn cache_budget(r: &Renderer) -> u64 {
 fn invalidate_layer_format(r: &mut Renderer, old_layer_fmt: rune_gpu::TextureFormat) {
     r.disarm_pose();
     r.layers.core_composites.clear();
+    r.layers.scaled_pad = None;
     r.layers.element_shaders = None;
     r.element_shader_worker.cancel_pending();
     if !r.layers.is_explicit_format(old_layer_fmt) {
@@ -660,6 +661,7 @@ fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &Im
         r.clear_damage_loop_units();
     }
     r.backdrops.clear();
+    r.layers.scaled_pad = None;
     r.backdrop_blur = None;
     crate::upload::drain_pending_head_drops();
     r.shrink_idle_text_textures();
@@ -701,6 +703,7 @@ fn trim_unused(r: &mut Renderer, _: &mut HashMap<u64, u64>, images: &ImageAtlas)
         r.backdrops
             .retain(|bd| bd.retention == pass::BackdropRetention::Active);
     }
+    r.trim_scaled_pad_scratch();
     r.backdrop_blur = None;
     r.shrink_idle_text_textures();
     r.disarm_pose();

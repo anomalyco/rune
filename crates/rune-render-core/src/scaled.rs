@@ -288,6 +288,13 @@ struct ScaledDrawTarget<'a> {
     load: rune_gpu::LoadOp<rune_gpu::Color>,
 }
 
+#[path = "scaled_pad.rs"]
+mod pad;
+
+#[doc(hidden)]
+pub use pad::ScaledPadScratch;
+use pad::{ScaledPadBindKey, ScaledPadKey, step_scaled_pad_trim};
+
 struct SavedLayerState {
     srgb_blend: bool, fade_stops: [f32; 2], shaders: Vec<ElementShaderDraw>, masks: Vec<LayerMaskDraw>,
     motion_blurs: Vec<LayerMotionBlurDraw>, scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
@@ -482,6 +489,14 @@ impl Renderer {
         (pw > 0 && ph > 0 && pw <= max_dim && ph <= max_dim).then_some((pw, ph))
     }
 
+    /// Drops the cached padded-scaled scratch texture and buffers if unused since the last trim.
+    #[doc(hidden)]
+    #[inline]
+    pub fn trim_scaled_pad_scratch(&mut self) {
+        let Some(scratch) = self.layers.scaled_pad.as_deref_mut() else { return };
+        if step_scaled_pad_trim(&mut scratch.used_since_trim) { self.layers.scaled_pad = None; }
+    }
+
     #[inline(never)]
     fn draw_scaled_padded_inner(
         &mut self, target: &mut ScaledDrawTarget<'_>, atlas: &mut dyn GlyphAtlas,
@@ -490,23 +505,19 @@ impl Renderer {
     ) {
         let [pl, pt, _, _] = slices.backdrop_pad;
         let (padded_w, padded_h) = padded.size;
-        let pad_tex = target.device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some("scaled backdrop pad"),
-            size: rune_gpu::Extent3d { width: padded_w, height: padded_h, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
-            format: target.format, view_formats: &[],
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
-                | rune_gpu::TextureUsages::COPY_SRC
-                | rune_gpu::TextureUsages::TEXTURE_BINDING,
-        });
-        let pad_view = pad_tex.create_view(&rune_gpu::TextureViewDescriptor::default());
+        let tex_key = ScaledPadKey { padded_w, padded_h, format: target.format };
+        // Take out before rendering so any re-entrant padded scaled draw cannot alias `pad_tex`.
+        let mut scratch = match self.layers.scaled_pad.take() {
+            Some(mut s) => { s.ensure_texture(target.device, tex_key); s }
+            None => Box::new(ScaledPadScratch::new(target.device, tex_key, self.globals.size())),
+        };
         let (pad_load, dst_load) = match target.load {
             rune_gpu::LoadOp::Clear(c) => (rune_gpu::LoadOp::Clear(c), rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)),
             other => (rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), other),
         };
         let mut pad_target = ScaledDrawTarget {
             device: target.device, queue: target.queue, encoder: &mut *target.encoder,
-            images: &mut *target.images, view: &pad_view, format: target.format, load: pad_load,
+            images: &mut *target.images, view: &scratch.pad_view, format: target.format, load: pad_load,
         };
         self.draw_scaled_unpadded_inner(
             &mut pad_target, atlas, padded, 0..padded.instances.len() as u32, hook, prepare_surfaces,
@@ -518,32 +529,25 @@ impl Renderer {
         // callers with non-zero `backdrop_pad`).
         crate::layers_core::fx_hooks::register_layer_isolation();
         self.add_layer_format(target.device, target.format);
-        // Match `Renderer::globals` sizing (`globals_target_offset + 16`) so
-        // `Self::bind_group(..., None)` binds the trailing 16-byte fallback slot at
-        // `blit_globals.size() - 16` with proper uniform-buffer offset alignment.
-        let blit_globals = target.device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scaled backdrop blit globals"), size: self.globals.size(),
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
         let globals = Globals {
             viewport: [slices.size.0 as f32, slices.size.1 as f32], pad: [0.0; 2],
             flags: [slices.srgb_blend as u8 as f32, 0.0, slices.fade_stops[0], slices.fade_stops[1]],
         };
-        target.queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
-        let fallback_offset = crate::upload::globals_fallback_offset(blit_globals.size());
-        target.queue.write_buffer(&blit_globals, fallback_offset, &crate::upload::ZERO_PROJECTION);
-        let quad_buf = target.device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scaled backdrop blit quad"), size: std::mem::size_of::<Instance>() as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
         let quad = Instance::begin_layer(
             [-(pl as f32), -(pt as f32), padded_w as f32, padded_h as f32], NO_CLIP, LayerSpec::default(),
         );
-        target.queue.write_buffer(&quad_buf, 0, bytemuck::bytes_of(&quad));
-        let bg = Self::bind_group(
-            target.device, &self.bind_layout, &blit_globals, &self.spatial_buf,
-            self.uber.outlines(), &self.atlas, &pad_tex, &self.image_sampler, None,
-        );
+        let host_state = self.host_hooks.as_ref().map_or((0, false), |h| (h.error_gen(), h.is_lost()));
+        scratch.sync_buffers(target.device, target.queue, self.globals.size(), bytemuck::bytes_of(&globals), bytemuck::bytes_of(&quad), host_state);
+        let bind_key = ScaledPadBindKey { bind_gen: self.uploads.block_images.bind_gen, layer_bindings: self.layers.bindings };
+        if scratch.bind_group.is_none() || scratch.bind_key != bind_key {
+            scratch.bind_key = bind_key;
+            scratch.bind_group = Some(Self::bind_group(
+                target.device, &self.bind_layout, &scratch.blit_globals, &self.spatial_buf,
+                self.uber.outlines(), &self.atlas, &scratch.pad_tex, &self.image_sampler, None,
+            ));
+        }
+        // Record the reader before opening the pass (Metal rejects callbacks while a pass is open).
+        self.layers.encode_tracker.record_reader(target.encoder, std::sync::Arc::clone(&scratch.buf_sync));
         let mut pass = target.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("scaled backdrop crop composite"),
             color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
@@ -553,10 +557,15 @@ impl Renderer {
             depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
         });
         let _ = crate::pass::apply_subrect_viewport(&mut pass, target.view, [slices.size.0, slices.size.1]);
-        pass.set_pipeline(self.layer_composite_pipeline(target.format));
-        pass.set_bind_group(0, &bg, &[]);
-        pass.set_vertex_buffer(0, quad_buf.slice(..));
-        pass.draw(0..4, 0..1);
+        if let Some(bg) = scratch.bind_group.as_ref() {
+            pass.set_pipeline(self.layer_composite_pipeline(target.format));
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_vertex_buffer(0, scratch.quad_buf.slice(..));
+            pass.draw(0..4, 0..1);
+        }
+        drop(pass);
+        scratch.used_since_trim = true;
+        self.layers.scaled_pad = Some(scratch);
     }
 
     #[inline(never)]
@@ -735,3 +744,7 @@ impl Renderer {
         Ok(pixels)
     }
 }
+
+#[cfg(test)]
+#[path = "scaled_tests.rs"]
+mod scaled_tests;

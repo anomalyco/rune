@@ -11,7 +11,7 @@ use rune_alloc::SmallBuf;
 use super::super::encode::TargetEncodeSync;
 use super::super::plan::Disposition;
 use super::super::{LayersFxSlotExt as _, Target};
-use super::gpu::{StripTarget, for_each_non_exempt_span, is_range_exempt, scissor_for_rect};
+use super::gpu::{StripTarget, scissor_for_rect};
 use super::{
     ChildCompositeSpec, ScrollFadeExemptRange, clamp_scissor_rect, intersect_scissor_rects,
     scissor_for_rect_bounded, validated_strip_extent,
@@ -218,10 +218,13 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
                 // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
                 // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
                 // `Owned`'s render pass is active).
+                let Some(quad_slice) = fx.scroll_fade_blur.quad_slice(st.quad_slot) else {
+                    continue;
+                };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);
-                pass.set_vertex_buffer(0, st.quad.slice(..));
+                pass.set_vertex_buffer(0, quad_slice);
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);
             }
@@ -497,4 +500,136 @@ fn active_pass_size(pass: &ActivePass<'_, '_>, size: [u32; 2]) -> [u32; 2] {
         }
         ActivePass::Borrowed { .. } | ActivePass::Parked => size,
     }
+}
+
+/// Exact GPU resource-identity key for a cached strip child-composite `BindGroup`.
+///
+/// Stores ref-counted GPU handles alongside monotonic layer, binding, and slab generations so
+/// recycled allocator slots or raw pointers cannot alias a replacement texture, uniform buffer,
+/// projection slab, sampler, or bind-group layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildCompositeKey {
+    pub target_identity: u64,
+    pub bindings: u64,
+    pub slab_gen: u64,
+    pub src_slab_slot: u32,
+    pub proj_offset: Option<u64>,
+    pub used_custom_globals: bool,
+    pub texture: rune_gpu::Texture,
+    pub globals: rune_gpu::Buffer,
+    pub proj_buffer: Option<rune_gpu::Buffer>,
+    pub sampler: rune_gpu::Sampler,
+    pub mip_sampler: Option<rune_gpu::Sampler>,
+    pub layout: rune_gpu::BindGroupLayout,
+}
+
+impl ChildCompositeKey {
+    #[inline]
+    pub(super) fn from_spec(spec: &ChildCompositeSpec<'_>) -> Self {
+        Self {
+            target_identity: spec.target_identity,
+            bindings: spec.bindings,
+            slab_gen: spec.slab_gen,
+            src_slab_slot: spec.src_slab_slot,
+            proj_offset: spec.proj_offset,
+            used_custom_globals: spec.used_custom_globals,
+            texture: spec.texture.clone(),
+            globals: spec.globals.clone(),
+            proj_buffer: spec.proj_buffer.cloned(),
+            sampler: spec.sampler.clone(),
+            mip_sampler: spec.mip_sampler.cloned(),
+            layout: spec.layout.clone(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches(&self, spec: &ChildCompositeSpec<'_>) -> bool {
+        self.target_identity == spec.target_identity
+            && self.bindings == spec.bindings
+            && self.slab_gen == spec.slab_gen
+            && self.src_slab_slot == spec.src_slab_slot
+            && self.proj_offset == spec.proj_offset
+            && self.used_custom_globals == spec.used_custom_globals
+            && self.texture == *spec.texture
+            && self.globals == *spec.globals
+            && self.proj_buffer.as_ref() == spec.proj_buffer
+            && self.sampler == *spec.sampler
+            && self.mip_sampler.as_ref() == spec.mip_sampler
+            && self.layout == *spec.layout
+    }
+}
+
+/// Cached projection-rebound composite `BindGroup`(s) for one direct isolated child layer
+/// overlapping a blurred strip's capture rect.
+pub struct ChildComposite {
+    pub child_idx: usize,
+    pub key: ChildCompositeKey,
+    pub bind_group: rune_gpu::BindGroup,
+    pub bind_group_mip0: Option<rune_gpu::BindGroup>,
+    pub(super) used: bool,
+}
+
+impl ChildComposite {
+    /// Returns the full-mip bind group when `target` has `mip_level_count > 1` and `mips_valid`,
+    /// otherwise the mip-0 bind group (matching `layers::filter::composite_bg`).
+    #[inline]
+    pub(crate) fn bind_group_for(&self, target: &Target) -> &rune_gpu::BindGroup {
+        super::super::filter::select_composite_bg(
+            &self.bind_group,
+            self.bind_group_mip0.as_ref(),
+            target.texture.mip_level_count(),
+            &target.mips_valid,
+        )
+    }
+}
+
+#[inline]
+pub(super) fn trim_child_composites(entries: &mut Vec<ChildComposite>) {
+    if entries.capacity() > 16 && entries.len().saturating_mul(4) <= entries.capacity() {
+        entries.shrink_to(entries.len().max(8));
+    }
+}
+
+/// Calls `f` on every sub-range of `range` not excluded by `exempt` (optionally filtered by
+/// `edge_bit`). Assumes `exempt` is sorted by `start` and non-overlapping.
+pub fn for_each_non_exempt_span(
+    range: Range<u32>,
+    exempt: &[ScrollFadeExemptRange],
+    edge_bit: Option<u8>,
+    mut f: impl FnMut(Range<u32>),
+) {
+    if range.is_empty() {
+        return;
+    }
+    if exempt.is_empty() {
+        f(range);
+        return;
+    }
+    let mut cursor = range.start;
+    for ex in exempt {
+        if let Some(bit) = edge_bit
+            && (ex.edge_mask & bit) == 0
+        {
+            continue;
+        }
+        if ex.end <= cursor {
+            continue;
+        }
+        if ex.start >= range.end {
+            break;
+        }
+        if ex.start > cursor {
+            f(cursor..ex.start);
+        }
+        cursor = cursor.max(ex.end);
+    }
+    if cursor < range.end {
+        f(cursor..range.end);
+    }
+}
+
+pub fn is_range_exempt(range: Range<u32>, exempt: &[ScrollFadeExemptRange], edge_bit: Option<u8>) -> bool {
+    exempt.iter().any(|ex| {
+        edge_bit.is_none_or(|b| (ex.edge_mask & b) != 0) && ex.start <= range.start && ex.end >= range.end
+    })
 }

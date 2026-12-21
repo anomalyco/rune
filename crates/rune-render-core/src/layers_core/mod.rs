@@ -107,6 +107,8 @@ pub struct LayersCore {
     pub descriptor_commit: DescriptorCommit,
     #[doc(hidden)]
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -145,6 +147,7 @@ impl Default for LayersCore {
             blur_cohort: Vec::new(),
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
+            scaled_pad: None,
             fx: None,
         }
     }
@@ -339,6 +342,7 @@ impl LayersCore {
         self.hazards.clear();
         self.top_scopes = Vec::new();
         self.core_composites.clear();
+        self.scaled_pad = None;
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }

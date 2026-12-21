@@ -8,7 +8,9 @@
 //! the orthogonal 1D progressive Gaussian with `clip_alpha_stops` in the main composite pass so
 //! zero-alpha stop zones stay clear and translucent viewport backgrounds are never smeared.
 
+use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
+use std::sync::Arc;
 
 pub mod encode;
 pub mod gpu;
@@ -444,92 +446,301 @@ impl<'a> ChildCompositeSpec<'a> {
     }
 }
 
-/// Exact GPU resource-identity key for a cached strip child-composite `BindGroup`.
-///
-/// Stores ref-counted GPU handles alongside monotonic layer, binding, and slab generations so
-/// recycled allocator slots or raw pointers cannot alias a replacement texture, uniform buffer,
-/// projection slab, sampler, or bind-group layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChildCompositeKey {
-    pub target_identity: u64,
-    pub bindings: u64,
-    pub slab_gen: u64,
-    pub src_slab_slot: u32,
-    pub proj_offset: Option<u64>,
-    pub used_custom_globals: bool,
-    pub texture: rune_gpu::Texture,
-    pub globals: rune_gpu::Buffer,
-    pub proj_buffer: Option<rune_gpu::Buffer>,
-    pub sampler: rune_gpu::Sampler,
-    pub mip_sampler: Option<rune_gpu::Sampler>,
-    pub layout: rune_gpu::BindGroupLayout,
+pub use encode::{ChildComposite, ChildCompositeKey};
+
+/// Number of packed pass-uniform slots per strip (`0` = Pass 1, `1` = Pass 2).
+pub(super) const STRIP_UNIFORM_SLOTS: usize = 2;
+
+/// Contiguous byte span covering Pass 1 (`0..64`) and Pass 2 (`256..320`) at the default
+/// `256`-byte uniform-offset alignment.
+pub(super) const PACKED_STRIP_UNIFORM_BYTES: usize =
+    crate::layer_blur::MIN_UNIFORM_ALIGN as usize + super::descriptor::SCROLL_FADE_BLUR_UNIFORM_BYTES;
+
+/// Initial slot capacity of the shared scroll-fade-blur composite quad vertex slab
+/// (`16 * 128 B = 2 KiB`, fitting inside one `64 KiB` placed-buffer allocation).
+pub(super) const INITIAL_QUAD_SLAB_CAP: usize = 16;
+
+/// Upper bound on shared quad-slab slots (`128 MiB` at `128 B/slot`), preventing `usize` or `u64`
+/// byte-size overflow on 32-bit targets as well as 64-bit targets.
+const MAX_QUAD_SLAB_CAP: usize = 1 << 20;
+
+/// Byte stride between Pass 1 and Pass 2 uniform slots inside one strip's packed uniform buffer.
+#[inline]
+pub(super) const fn strip_uniform_stride(min_uniform_align: u32) -> u64 {
+    crate::layer_blur::packed_uniform_stride(
+        size_of::<ScrollFadeBlurUniforms>() as u64,
+        min_uniform_align,
+    )
 }
 
-impl ChildCompositeKey {
+/// Packs Pass 1 and Pass 2 uniform blocks into one contiguous buffer for a single staging write
+/// at the default `256`-byte stride, leaving the unread padding gap zeroed.
+#[inline]
+pub(super) fn pack_strip_uniforms(
+    pass1: &ScrollFadeBlurUniforms,
+    pass2: &ScrollFadeBlurUniforms,
+) -> [u8; PACKED_STRIP_UNIFORM_BYTES] {
+    const ALIGN: usize = crate::layer_blur::MIN_UNIFORM_ALIGN as usize;
+    const U: usize = super::descriptor::SCROLL_FADE_BLUR_UNIFORM_BYTES;
+    let mut packed = [0u8; PACKED_STRIP_UNIFORM_BYTES];
+    packed[..U].copy_from_slice(bytemuck::bytes_of(pass1));
+    packed[ALIGN..ALIGN + U].copy_from_slice(bytemuck::bytes_of(pass2));
+    packed
+}
+
+/// Byte offset of `slot` inside the shared composite quad vertex slab.
+#[inline]
+pub(super) const fn quad_slot_offset(slot: usize) -> u64 {
+    (slot as u64) * (super::descriptor::QUAD_BYTES as u64)
+}
+
+/// Power-of-two slot allocator for `ScrollFadeBlurState`'s shared composite quad vertex slab.
+///
+/// Released slots whose strip still has an unsubmitted encoder write or reader stay parked until
+/// that encoder submits or drops, or until slab reallocation replaces the backing buffer.
+#[derive(Default)]
+pub(super) struct QuadSlotPool {
+    next: usize,
+    cap: usize,
+    pub(super) free: Vec<usize>,
+    pub(super) pending: Vec<(usize, Arc<super::encode::TargetEncodeSync>)>,
+}
+
+impl QuadSlotPool {
     #[inline]
-    pub(super) fn from_spec(spec: &ChildCompositeSpec<'_>) -> Self {
-        Self {
-            target_identity: spec.target_identity,
-            bindings: spec.bindings,
-            slab_gen: spec.slab_gen,
-            src_slab_slot: spec.src_slab_slot,
-            proj_offset: spec.proj_offset,
-            used_custom_globals: spec.used_custom_globals,
-            texture: spec.texture.clone(),
-            globals: spec.globals.clone(),
-            proj_buffer: spec.proj_buffer.cloned(),
-            sampler: spec.sampler.clone(),
-            mip_sampler: spec.mip_sampler.cloned(),
-            layout: spec.layout.clone(),
+    pub(super) const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub(super) fn alloc(&mut self) -> Option<usize> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next >= MAX_QUAD_SLAB_CAP {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        if self.next > self.cap {
+            self.cap = self.next.max(INITIAL_QUAD_SLAB_CAP).next_power_of_two().min(MAX_QUAD_SLAB_CAP);
+        }
+        Some(slot)
+    }
+
+    pub(super) fn release(
+        &mut self,
+        slot: usize,
+        sync: &Arc<super::encode::TargetEncodeSync>,
+        buffer_replaced: bool,
+    ) {
+        if buffer_replaced || (!sync.has_unsubmitted() && !sync.has_unsubmitted_readers()) {
+            self.free.push(slot);
+            return;
+        }
+        self.pending.push((slot, Arc::clone(sync)));
+    }
+
+    pub(super) fn reclaim(&mut self) {
+        let free = &mut self.free;
+        self.pending.retain(|(slot, sync)| {
+            if !sync.has_unsubmitted() && !sync.has_unsubmitted_readers() {
+                free.push(*slot);
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(super) fn on_buffer_replaced(&mut self) {
+        for (slot, _) in self.pending.drain(..) {
+            self.free.push(slot);
         }
     }
 
-    #[inline]
-    pub(super) fn matches(&self, spec: &ChildCompositeSpec<'_>) -> bool {
-        self.target_identity == spec.target_identity
-            && self.bindings == spec.bindings
-            && self.slab_gen == spec.slab_gen
-            && self.src_slab_slot == spec.src_slab_slot
-            && self.proj_offset == spec.proj_offset
-            && self.used_custom_globals == spec.used_custom_globals
-            && self.texture == *spec.texture
-            && self.globals == *spec.globals
-            && self.proj_buffer.as_ref() == spec.proj_buffer
-            && self.sampler == *spec.sampler
-            && self.mip_sampler.as_ref() == spec.mip_sampler
-            && self.layout == *spec.layout
+    pub(super) fn reset(&mut self) {
+        self.next = 0;
+        self.cap = 0;
+        self.free = Vec::new();
+        self.pending = Vec::new();
     }
+
 }
 
-/// Cached projection-rebound composite `BindGroup`(s) for one direct isolated child layer
-/// overlapping a blurred strip's capture rect.
-pub struct ChildComposite {
-    pub child_idx: usize,
-    pub key: ChildCompositeKey,
-    pub bind_group: rune_gpu::BindGroup,
-    pub bind_group_mip0: Option<rune_gpu::BindGroup>,
-    pub(super) used: bool,
+/// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StripRenderSig {
+    pub cap_rect: [u32; 4],
+    pub tmp_rect: [u32; 4],
+    pub edge_dir: [u32; 4],
+    pub valid_bounds: [u32; 4],
+    pub curve: [u32; 2],
+    pub format: rune_gpu::TextureFormat,
+    pub srgb_blend: bool,
+    pub fade_stops: [u32; 2],
+    pub bindings: u64,
+    pub atlas_gen: u64,
+    pub image_gen: u64,
+    pub exempt_hash: u64,
+    pub len: u32,
+    pub hash: (u64, u64),
 }
 
-impl ChildComposite {
-    /// Returns the full-mip bind group when `target` has `mip_level_count > 1` and `mips_valid`,
-    /// otherwise the mip-0 bind group (matching `layers::filter::composite_bg`).
-    #[inline]
-    pub(crate) fn bind_group_for(&self, target: &super::Target) -> &rune_gpu::BindGroup {
-        super::filter::select_composite_bg(
-            &self.bind_group,
-            self.bind_group_mip0.as_ref(),
-            target.texture.mip_level_count(),
-            &target.mips_valid,
-        )
-    }
+/// Builds the 128-byte composite quad instance for one active blurred strip.
+#[inline]
+pub(super) fn strip_composite_quad(vis_rect: [f32; 4], layer: &super::plan::Layer) -> crate::Instance {
+    let mut quad = crate::Instance::begin_layer(
+        [vis_rect[0], vis_rect[1], vis_rect[2] - vis_rect[0], vis_rect[3] - vis_rect[1]],
+        layer.clip,
+        crate::LayerSpec { opacity: layer.opacity, blend: layer.blend, ..Default::default() },
+    );
+    quad.fade = layer.fade;
+    quad
+}
+
+/// Stages `value` at byte `offset` in `buffer` via `staging` unless `slot` confirms identical
+/// bytes are already resident, preserving `DescriptorCommit` write/skip accounting.
+#[inline]
+pub(super) fn write_pod_at<const N: usize, T: bytemuck::Pod>(
+    commit: &mut super::descriptor::DescriptorCommit,
+    slot: &mut super::descriptor::DescriptorSlot<N>,
+    staging: &rune_staging::Staging,
+    buffer: &rune_gpu::Buffer,
+    offset: u64,
+    value: &T,
+    ctx: super::descriptor::DescriptorCtx,
+) {
+    let next = bytemuck::bytes_of(value);
+    let wrote = if slot.needs_upload(next, ctx, commit) {
+        staging.write_buffer(buffer, offset, next);
+        true
+    } else {
+        false
+    };
+    commit.note(wrote);
 }
 
 #[inline]
-pub(super) fn trim_child_composites(entries: &mut Vec<ChildComposite>) {
-    if entries.capacity() > 16 && entries.len().saturating_mul(4) <= entries.capacity() {
-        entries.shrink_to(entries.len().max(8));
+pub(super) fn rect_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[2] > b[0] && a[0] < b[2] && a[3] > b[1] && a[1] < b[3]
+}
+
+#[inline]
+pub(super) fn strip_bucket_fits(
+    tex: &rune_gpu::Texture,
+    want: [u32; 2],
+    format: rune_gpu::TextureFormat,
+) -> bool {
+    let (w, h) = (tex.width(), tex.height());
+    w > 0 && h > 0 && want[0] > 0 && want[1] > 0
+        && tex.format() == format
+        && w >= want[0]
+        && h >= want[1]
+        && u64::from(w) * u64::from(h)
+            <= u64::from(want[0]).saturating_mul(u64::from(want[1])).saturating_mul(2)
+}
+
+pub(super) fn compute_strip_render_sig(
+    renderer: &crate::Renderer,
+    layer_index: usize,
+    geom: &StripGeometry,
+    valid_bounds: [f32; 4],
+    exempt: &[ScrollFadeExemptRange],
+    instances: &[crate::Instance],
+) -> Option<StripRenderSig> {
+    use super::LayersFxSlotExt as _;
+    use super::plan::Disposition;
+
+    let fx = renderer.layers.fx.layers_ref()?;
+    let l = fx.plan[layer_index];
+    let start = (l.begin as usize).checked_add(1)?;
+    let end = l.end as usize;
+    if start > end || end > instances.len() {
+        return None;
     }
+    let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
+    if renderer.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
+        return None;
+    }
+    #[cfg(feature = "media")]
+    if let Some(s) = &renderer.surfaces
+        && (0..s.len()).any(|k| {
+            let before = s.before_instance(k);
+            before > l.begin && before <= l.end
+        })
+    {
+        return None;
+    }
+    let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+    for (child_idx, child) in fx.plan.iter().enumerate().skip(layer_index + 1) {
+        if child.begin >= l.end {
+            break;
+        }
+        if child.cache.is_some()
+            || child.shader.is_some()
+            || child.mask.is_some()
+            || child.motion_blur.is_some()
+            || child.drop_shadow.is_some()
+            || child.scroll_fade_blur.is_some()
+            || child.fade_stops.is_some()
+        {
+            return None;
+        }
+        let disp = fx.planner.dispositions.get(child_idx).copied()?;
+        let (tag, dr) = match disp {
+            Disposition::Skip => (0u32, [0.0; 4]),
+            Disposition::Inline => (1u32, [0.0; 4]),
+            Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
+            Disposition::Render { rect, cache: None } => (2u32, rect),
+            _ => return None,
+        };
+        let r = crate::hash_bits::f32x4_bits(dr);
+        crate::hash_bits::mix_words(
+            &mut child_h1,
+            &mut child_h2,
+            &[tag, r[0], r[1], r[2], r[3], crate::hash_bits::f32_bits(child.blur)],
+        );
+    }
+    let slice = &instances[start..end];
+    let has_images = slice.iter().any(|i| i.kind() == Some(crate::Kind::Image));
+    let (mut h1, mut h2) = crate::hash_bits::hash_instances(slice);
+    crate::hash_bits::mix_words(
+        &mut h1,
+        &mut h2,
+        &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32],
+    );
+    Some(StripRenderSig {
+        cap_rect: crate::hash_bits::f32x4_bits(geom.cap_rect),
+        tmp_rect: crate::hash_bits::f32x4_bits(geom.tmp_rect),
+        edge_dir: crate::hash_bits::f32x4_bits(geom.edge_dir),
+        valid_bounds: crate::hash_bits::f32x4_bits(valid_bounds),
+        curve: [
+            crate::hash_bits::f32_bits(geom.strip_width_px),
+            crate::hash_bits::f32_bits(geom.sigma_edge_px),
+        ],
+        format: renderer.layer_format(),
+        srgb_blend: renderer.srgb_blend,
+        fade_stops: [
+            crate::hash_bits::f32_bits(renderer.fade_stops[0]),
+            crate::hash_bits::f32_bits(renderer.fade_stops[1]),
+        ],
+        bindings: renderer.layers.bindings,
+        atlas_gen: renderer.layers.atlas_content_gen,
+        image_gen: if has_images { renderer.layers.image_content_gen } else { 0 },
+        exempt_hash: hash_exempt(exempt),
+        len: slice.len() as u32,
+        hash: (h1, h2),
+    })
+}
+
+pub(super) fn hash_exempt(exempt: &[ScrollFadeExemptRange]) -> u64 {
+    let mut h = rune_motion::Fx::default();
+    h.write_usize(exempt.len());
+    for ex in exempt {
+        h.write_u32(ex.start);
+        h.write_u32(ex.end);
+        h.write_u8(ex.edge_mask);
+    }
+    h.finish()
 }
 
 #[cfg(test)]
