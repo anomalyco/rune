@@ -254,7 +254,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn end_unseen_exits(&mut self) {
         if !self.tree.built || self.scene.exiting().is_empty() { return; }
         let mut hid: Option<Vec<bool>> = None;
-        let mut unmount: Vec<(usize, NodeId)> = Vec::new();
+        let index_flying = self.motion.flying.len() > 8 && self.scene.exiting().len() > 4;
+        let mut flying_set: Option<std::collections::HashSet<NodeId>> = None;
+        // Store raw `NodeId.0` (`u64`): `SmallVec` requires `Default + Copy`, and `NodeId` omits `Default`.
+        let mut unmount: rune_core::SmallVec<(usize, u64), 16> = rune_core::SmallVec::new();
         #[cfg(any(test, feature = "test-helpers"))]
         let mut checks = 0u64;
         for &id in self.scene.exiting() {
@@ -262,11 +265,21 @@ impl RuntimeCore {
             { checks += 1; }
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
             let faded = self.paint.inh_scratch.get(i).is_some_and(|h| h.opacity < 1.0 / 512.0);
-            if (!faded && self.paint.was_seen(i, true)) || self.motion.flying.iter().any(|f| f.0 == id) {
+            if !faded && self.paint.was_seen(i, true) {
+                continue;
+            }
+            let is_flying = if index_flying {
+                flying_set
+                    .get_or_insert_with(|| self.motion.flying.iter().map(|f| f.0).collect())
+                    .contains(&id)
+            } else {
+                self.motion.flying.iter().any(|f| f.0 == id)
+            };
+            if is_flying {
                 continue;
             }
             if hid.get_or_insert_with(|| self.drew_nothing()).get(i).copied().unwrap_or(false) {
-                unmount.push((i, id));
+                unmount.push((i, id.0));
             }
         }
         #[cfg(any(test, feature = "test-helpers"))]
@@ -275,7 +288,7 @@ impl RuntimeCore {
             rune_core::sort::small_sort_unstable_by(&mut unmount, |a, b| a.0 < b.0);
         }
         if self.tracing() && !unmount.is_empty() {
-            let ids: HashSet<NodeId> = unmount.iter().map(|&(_, id)| id).collect();
+            let ids: HashSet<NodeId> = unmount.iter().map(|&(_, id)| NodeId(id)).collect();
             let len = self.tree.nodes.len();
             for (j, n) in self.tree.nodes.iter().enumerate() {
                 let (mut cur, mut steps) = (Some(j), 0usize);
@@ -291,7 +304,7 @@ impl RuntimeCore {
             }
         }
         for (_, id) in unmount {
-            self.scene.unmount(id);
+            self.scene.unmount(NodeId(id));
         }
     }
 
@@ -316,10 +329,16 @@ impl RuntimeCore {
         if self.commit.virtuals.values().all(|v| v.entering.is_empty()) { return; }
         let s = self.env.scale;
         let (w, h) = self.viewport;
-        let mut land = Vec::new();
+        // Store raw `NodeId.0` (`u64`): `SmallVec` requires `Default + Copy`, and `NodeId` omits `Default`.
+        let mut land: rune_core::SmallVec<u64, 16> = rune_core::SmallVec::new();
+        let mut scratch_path = String::new();
         let mut drained_entering = false;
         for (path, v) in &mut self.commit.virtuals {
+            if v.entering.is_empty() { continue; }
             let before = v.entering.len();
+            scratch_path.clear();
+            scratch_path.push_str(path);
+            let prefix_len = scratch_path.len();
             let grows = &self.motion.grows;
             let path_ids = &self.tree.path_ids;
             let node_index = &self.tree.node_index;
@@ -332,7 +351,9 @@ impl RuntimeCore {
             let inh_cold = &paint.inh_cold;
             let turns = &paint.turn_scratch;
             v.entering.retain(|key| {
-                let Some(&id) = path_ids.get(node_path(path, Some(key), 0).as_str()) else { return false };
+                scratch_path.truncate(prefix_len);
+                crate::runtime::element_path::push_segment(&mut scratch_path, Some(key), 0);
+                let Some(&id) = path_ids.get(scratch_path.as_str()) else { return false };
                 let Some(&i) = node_index.get(&id) else { return false };
                 let Some(&raw) = drawn.get(i) else { return false };
                 let [x, y, rw, rh] = crate::runtime::elements::spatial_offset_xywh_from(paint, s, i, raw);
@@ -349,7 +370,7 @@ impl RuntimeCore {
                 );
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
-                if !shows { land.push(id); }
+                if !shows { land.push(id.0); }
                 false
             });
             drained_entering |= v.entering.len() != before;
@@ -360,7 +381,8 @@ impl RuntimeCore {
         if !land.is_empty() {
             crate::runtime::hooks::paint::set_last_build_landed_entrance(&mut self.paint);
             let tracing = self.tracing();
-            for id in land {
+            for raw in land {
+                let id = NodeId(raw);
                 if tracing {
                     self.motion.landed.note_next_build(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                 }
