@@ -673,20 +673,27 @@ impl EmbedDamage {
         }
         self.pending = true;
         let dirty_images = rt.images.dirty_images();
+        let had_non_identity_spatial = renderer.has_non_identity_spatial_nodes();
         host_step::prepare_gpu_resources(renderer, gpu, rt, target.size, true);
+        renderer.set_spatial_nodes(host_step::flat_fallback_spatial_nodes(rt));
         let prefix_proof = rt.upload_prefix_proof(false);
         rt.note_upload_prefix_submitted(rt.paint_count(), prefix_proof, rt.instances.len());
         renderer.next_instances_with_prefix(rt.paint_count(), None, prefix_proof, &rt.instances);
         renderer.arm_for_compositor(false);
-        let in_place = !target.has_alpha
+        let spatial_whole = host_step::spatial_forces_whole_frame(
+            had_non_identity_spatial, rt.has_non_identity_spatial_nodes(),
+            renderer.has_non_identity_spatial_nodes(), false,
+        );
+        let other_in_place = !target.has_alpha
             && !dirty_images.is_whole()
             && !target.has_compositor
             && !gpu.forces_whole_frames();
+        let in_place = other_in_place && !spatial_whole;
         let clear = rt.clear_color_for([target.size.0 as f32, target.size.1 as f32]);
         let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
         let copy_dst = crate::render::damage_restore_via_copy(target.usage, gpu.backend());
         let skip_prefix = renderer.damage_skip_prefix(prefix_proof, &rt.instances);
-        let allow_scroll = crate::render::damage_supports_scroll_blit(
+        let allow_scroll = in_place && crate::render::damage_supports_scroll_blit(
             target.usage,
             gpu.backend(),
             renderer.supports_first_instance(),
@@ -706,7 +713,11 @@ impl EmbedDamage {
             allow_scroll,
         );
         let (armed, planned_pct, planned_why) = match planned.plan {
-            crate::window::damage::InlinePlan::All(why) => (false, 100, Some(why)),
+            crate::window::damage::InlinePlan::All(why) => {
+                if spatial_whole && renderer.armed() { renderer.disarm_damage(); }
+                let why = if other_in_place && spatial_whole && why == "not in place" { "spatial" } else { why };
+                (false, 100, Some(why))
+            }
             crate::window::damage::InlinePlan::Part { draw, present } => {
                 renderer.arm_damage_culled(
                     &gpu.device,

@@ -167,6 +167,7 @@ impl AtlasPrepareBefore {
         let _upload = StageGuard::enter(FrameStage::Upload);
         renderer.set_fade_stops(rt.fade_stops());
         crate::frame::host_step::sync_effect_slices(renderer, rt);
+        renderer.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
         let before = AtlasPrepareBefore::capture(rt);
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);

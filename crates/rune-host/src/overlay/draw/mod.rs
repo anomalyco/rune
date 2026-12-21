@@ -11,6 +11,8 @@ mod work;
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use present::{CoveredCommitGate, covered_commit_gate};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub use work::overlay_requires_whole_frame;
 #[cfg(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 #[doc(hidden)] pub use present::present_mode_commits_without_frame_callback;
 

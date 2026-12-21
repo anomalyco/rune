@@ -197,7 +197,7 @@ impl LoopGate {
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
         f.ui.set_effect_backdrops(rt.effect_backdrops());
-        f.ui.set_spatial_nodes(rt.spatial_nodes());
+        f.ui.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false

@@ -430,6 +430,26 @@ fn run_step<H: FrameHost>(host: &mut H) -> Result<Outcome, Outcome> {
     renderer.set_spatial_nodes(rt.spatial_nodes());
 }
 
+/// Whether active or just-retired non-identity spatial nodes require a whole-frame redraw.
+#[inline]
+#[doc(hidden)] pub fn spatial_forces_whole_frame(
+    had_non_identity: bool,
+    cur_non_identity: bool,
+    renderer_non_identity: bool,
+    spatial_hints_usable: bool,
+) -> bool {
+    (had_non_identity || cur_non_identity || renderer_non_identity) && !spatial_hints_usable
+}
+
+/// Returns the spatial table to install on the flat `prepare_ui` fallback (`&[]` when all
+/// active spatial nodes are `IDENTITY`, clearing any prior non-identity slots).
+#[inline]
+#[doc(hidden)] pub fn flat_fallback_spatial_nodes(
+    rt: &RuntimeCore,
+) -> &[rune_paint::SpatialNode] {
+    if rt.has_non_identity_spatial_nodes() { rt.spatial_nodes() } else { &[] }
+}
+
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when
 /// `async_surfaces` is true).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
