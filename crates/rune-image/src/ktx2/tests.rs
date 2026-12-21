@@ -63,7 +63,7 @@ fn bc7_mode6_block(e0: [u8; 4], e1: [u8; 4], indices: [u8; 16]) -> [u8; 16] {
 }
 
 /// Wraps `payload` in a valid RFC 8878 Zstandard frame (using raw/RLE blocks + optional checksum).
-fn zstd_wrap_raw_or_rle(payload: &[u8], with_checksum: bool) -> Vec<u8> {
+pub(super) fn zstd_wrap_raw_or_rle(payload: &[u8], with_checksum: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
     // FHD: fcs_flag = 2 (4-byte FCS), single_segment = 1, checksum flag optional.

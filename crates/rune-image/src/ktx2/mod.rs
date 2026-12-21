@@ -294,6 +294,31 @@ fn validate_limits(
     Ok((first_level, end_level, [out_w, out_h]))
 }
 
+/// Allocates a zero-filled `Arc<[u8]>` directly via `TrustedLen` `RepeatN<u8>` without a staging `Vec`.
+fn alloc_zeroed_arc(len: usize) -> Arc<[u8]> {
+    std::iter::repeat_n(0u8, len).collect()
+}
+
+fn check_uncompressed_len(entry: LevelEntry, expected: usize, mw: u32, mh: u32) -> Result<(), ImageError> {
+    if entry.uncompressed_byte_length != expected as u64 {
+        return Err(ImageError(format!(
+            "KTX2 level uncompressedByteLength {} does not match expected {expected} for {mw}x{mh}",
+            entry.uncompressed_byte_length
+        )));
+    }
+    Ok(())
+}
+
+fn decode_zstd_level(raw: &[u8], expected: usize) -> Result<Arc<[u8]>, ImageError> {
+    let mut out = alloc_zeroed_arc(expected);
+    let Some(dst) = Arc::get_mut(&mut out) else { unreachable!() };
+    let written = zstd::decompress_into(raw, dst)?;
+    if written != expected {
+        return Err(ImageError(format!("KTX2 zstd level decoded {written} bytes, expected {expected}")));
+    }
+    Ok(out)
+}
+
 fn decompress_level(
     hdr: &Ktx2Header,
     entry: LevelEntry,
@@ -305,12 +330,7 @@ fn decompress_level(
         .format
         .level_byte_len(mw, mh)
         .ok_or_else(|| ImageError("KTX2 level byte length overflow".into()))?;
-    if entry.uncompressed_byte_length != expected as u64 {
-        return Err(ImageError(format!(
-            "KTX2 level uncompressedByteLength {} does not match expected {expected} for {mw}x{mh}",
-            entry.uncompressed_byte_length
-        )));
-    }
+    check_uncompressed_len(entry, expected, mw, mh)?;
     match hdr.supercompression {
         0 => {
             if raw.len() != expected {
@@ -321,16 +341,7 @@ fn decompress_level(
             }
             Ok(Arc::from(raw))
         }
-        2 => {
-            let decompressed = zstd::decompress(raw, expected)?;
-            if decompressed.len() != expected {
-                return Err(ImageError(format!(
-                    "KTX2 zstd level decoded {} bytes, expected {expected}",
-                    decompressed.len()
-                )));
-            }
-            Ok(Arc::from(decompressed))
-        }
+        2 => decode_zstd_level(raw, expected),
         _ => Err(ImageError("unsupported KTX2 supercompression scheme".into())),
     }
 }
@@ -638,38 +649,52 @@ pub(crate) fn read_file_or_ktx2_with_hook(
         Err(e) => return Some(Err(DecodeFailure::from(e))),
     };
     let file_len = handle_meta.len();
-    let mut read_range = |offset: u64, len: usize| -> Result<Vec<u8>, DecodeFailure> {
+    let check_range = |offset: u64, len: usize| -> Result<(), DecodeFailure> {
         let Some(end) = offset.checked_add(len as u64) else {
             return Err(DecodeFailure::from(ImageError("KTX2 range offset overflow".into())));
         };
         if end > file_len {
             return Err(DecodeFailure::from(ImageError("truncated KTX2 file".into())));
         }
+        Ok(())
+    };
+    let mut read_range_into = |offset: u64, dst: &mut [u8]| -> Result<(), DecodeFailure> {
+        check_range(offset, dst.len())?;
         file.seek(SeekFrom::Start(offset)).map_err(io_err)?;
-        let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).map_err(io_err)?;
-        Ok(buf)
+        file.read_exact(dst).map_err(io_err)
     };
-    let dfd_buf = if hdr.dfd_length > 0 {
-        match read_range(u64::from(hdr.dfd_offset), hdr.dfd_length as usize) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
+    let mut raw_buf = Vec::new();
+    let dfd = {
+        let len = hdr.dfd_length as usize;
+        if len > 0 {
+            if let Err(e) = check_range(u64::from(hdr.dfd_offset), len) {
+                return Some(Err(e));
+            }
+            raw_buf.resize(len, 0);
+            if let Err(e) = read_range_into(u64::from(hdr.dfd_offset), &mut raw_buf) {
+                return Some(Err(e));
+            }
         }
-    } else {
-        Vec::new()
-    };
-    let dfd = match parse_dfd(&dfd_buf, hdr.default_srgb) {
-        Ok(d) => d,
-        Err(e) => return Some(Err(DecodeFailure::from(e))),
+        match parse_dfd(&raw_buf[..len], hdr.default_srgb) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(DecodeFailure::from(e))),
+        }
     };
     if hdr.kvd_length > 0 {
-        let kvd_buf = match read_range(u64::from(hdr.kvd_offset), hdr.kvd_length as usize) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        if let Err(e) = validate_kvd(&kvd_buf) {
+        let len = hdr.kvd_length as usize;
+        if let Err(e) = check_range(u64::from(hdr.kvd_offset), len) {
+            return Some(Err(e));
+        }
+        raw_buf.resize(len, 0);
+        if let Err(e) = read_range_into(u64::from(hdr.kvd_offset), &mut raw_buf) {
+            return Some(Err(e));
+        }
+        if let Err(e) = validate_kvd(&raw_buf) {
             return Some(Err(DecodeFailure::from(e)));
         }
+    }
+    if hdr.supercompression == 0 {
+        raw_buf = Vec::new();
     }
 
     let max_alloc = limits.max_alloc().min(MAX_ALLOC);
@@ -690,15 +715,41 @@ pub(crate) fn read_file_or_ktx2_with_hook(
         let Ok(len) = usize::try_from(entry.byte_length) else {
             return Some(Err(DecodeFailure::from(ImageError("KTX2 level length overflow".into()))));
         };
-        let raw = match read_range(entry.byte_offset, len) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        match decompress_level(&hdr, entry, &raw, mw, mh) {
-            Ok(arc) => levels.push(arc),
-            Err(e) => return Some(Err(DecodeFailure::from(e))),
+        if let Err(e) = check_range(entry.byte_offset, len) {
+            return Some(Err(e));
         }
+        if let Err(e) = check_uncompressed_len(entry, expected, mw, mh) {
+            return Some(Err(DecodeFailure::from(e)));
+        }
+        let level = match hdr.supercompression {
+            0 => {
+                if len != expected {
+                    return Some(Err(DecodeFailure::from(ImageError(format!(
+                        "KTX2 level byteLength {len} does not match expected {expected}"
+                    )))));
+                }
+                let mut out = alloc_zeroed_arc(expected);
+                let Some(dst) = Arc::get_mut(&mut out) else { unreachable!() };
+                if let Err(e) = read_range_into(entry.byte_offset, dst) {
+                    return Some(Err(e));
+                }
+                out
+            }
+            2 => {
+                raw_buf.resize(len, 0);
+                if let Err(e) = read_range_into(entry.byte_offset, &mut raw_buf) {
+                    return Some(Err(e));
+                }
+                match decode_zstd_level(&raw_buf, expected) {
+                    Ok(arc) => arc,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                }
+            }
+            _ => return Some(Err(DecodeFailure::from(ImageError("unsupported KTX2 supercompression scheme".into())))),
+        };
+        levels.push(level);
     }
+    drop(raw_buf);
     let blocks = Blocks {
         format: hdr.format,
         size: out_size,
