@@ -101,7 +101,7 @@ fn partial_upload_and_load_pass_zero_dirty_recycled_atlas() {
     const H: u32 = 256;
     const ICON: u32 = 16;
     const PITCH: u32 = 256;
-    let (_instance, device, queue) = open_warp();
+    let _pool_guard = crate::dx12::sync::pool_tests::lock_warp_pool_tests(); let (_instance, device, queue) = open_warp();
 
     let readback = device
         .create_buffer(&BufferDescriptor {

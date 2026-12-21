@@ -434,6 +434,7 @@ impl Dx12Device {
             && published >= last_submitted
             && !self.sync.has_pending_or_active_callbacks_le(last_submitted)
         {
+            self.sync.finish_pending_trim();
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
             Ok(types::PollStatus::WaitSucceeded)

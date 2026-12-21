@@ -491,6 +491,9 @@ impl UploadRing {
     pub(crate) fn has_staged(&self) -> bool { self.has_staged.load(Ordering::Acquire) }
 
     #[inline]
+    pub(crate) fn has_active_or_in_flight(&self) -> bool { self.has_active_or_in_flight.load(Ordering::Acquire) }
+
+    #[inline]
     fn sync_active_or_in_flight(&self, inner: &UploadRingInner) {
         self.has_active_or_in_flight
             .store(!inner.active.is_empty() || !inner.in_flight.is_empty(), Ordering::Release);
@@ -980,12 +983,16 @@ impl UploadRing {
     }
 
     /// Drops excess completed recycled slabs beyond [`TRIM_RETAIN_SLABS`] outside `self.inner`.
-    pub(crate) fn trim(&self) {
+    pub(crate) fn trim(&self) { self.trim_to(TRIM_RETAIN_SLABS); }
+
+    /// Drops excess completed recycled slabs beyond `retain` strictly outside `self.inner`.
+    pub(crate) fn trim_to(&self, retain: usize) {
         let mut dropped: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = guard.recycled.len().saturating_sub(TRIM_RETAIN_SLABS);
+        let excess = guard.recycled.len().saturating_sub(retain);
         if excess > 4 { dropped.reserve(excess); }
         for slab in guard.recycled.drain(..excess) { dropped.push(slab); }
+        if guard.recycled.is_empty() { guard.recycled.shrink_to_fit(); }
         drop(guard); drop(dropped);
     }
 

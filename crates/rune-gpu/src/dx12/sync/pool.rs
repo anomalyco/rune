@@ -22,6 +22,7 @@ use crate::dx12::command::{
     AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12EncoderScratch,
     SubmissionStats,
 };
+use crate::dx12::upload::Dx12MemoryAllocator;
 
 /// Maximum idle `ID3D12CommandAllocator` instances retained per device (covers user encoders plus
 /// upload, lazy-init, and state preambles across up to ~3–4 frames in flight).
@@ -34,7 +35,7 @@ pub(crate) const LIST_POOL_CAP: usize = 16;
 /// including after Windows GPU handover creates a device on a temporary worker thread that exits.
 static GLOBAL_SYNC_POOLS: OnceLock<Mutex<Vec<Weak<super::Dx12SyncState>>>> = OnceLock::new();
 
-pub(crate) fn trim_all_pools() {
+fn run_all_pools(rest: bool) {
     let Some(mutex) = GLOBAL_SYNC_POOLS.get() else {
         return;
     };
@@ -54,16 +55,29 @@ pub(crate) fn trim_all_pools() {
         out
     };
     for sync in live {
-        sync.trim_unused();
+        sync.trim_idle(rest);
     }
 }
 
+pub(crate) fn trim_all_pools() {
+    run_all_pools(false);
+}
+
+fn rest_all_pools() {
+    run_all_pools(true);
+}
+
 /// Registers `sync` (weakly) in the process-global registry and installs global
-/// `rune_core::rest_hooks` trim and rest callbacks so idle pooled handles are evicted when
-/// `trim_unused`, `give_back`, or `memory_warning` fires on any thread (including after GPU
-/// handover from a worker thread). Dead `Weak` entries are pruned on register and trim.
-pub(crate) fn register_global_hooks(sync: &Arc<super::Dx12SyncState>) {
+/// `rune_core::rest_hooks` trim and rest callbacks so idle pooled handles, upload slabs, and
+/// empty placed heaps are evicted when `trim_unused`, `give_back`, or `memory_warning` fires on
+/// any thread (including after GPU handover from a worker thread). Dead `Weak` entries are pruned
+/// on register and trim.
+pub(crate) fn register_global_hooks(
+    sync: &Arc<super::Dx12SyncState>,
+    allocator: &Arc<Dx12MemoryAllocator>,
+) {
     static HOOKS_REGISTERED: Once = Once::new();
+    sync.cmd_pool.set_allocator(allocator);
     {
         let mut list = GLOBAL_SYNC_POOLS
             .get_or_init(|| Mutex::new(Vec::new()))
@@ -76,7 +90,7 @@ pub(crate) fn register_global_hooks(sync: &Arc<super::Dx12SyncState>) {
     }
     HOOKS_REGISTERED.call_once(|| {
         rune_core::rest_hooks::register_global_trim_hook(trim_all_pools);
-        rune_core::rest_hooks::register_global_rest_hook(trim_all_pools);
+        rune_core::rest_hooks::register_global_rest_hook(rest_all_pools);
     });
 }
 
@@ -144,6 +158,9 @@ const POOL_LISTS_NON_EMPTY: u8 = 1 << 1;
 const POOL_SCRATCHES_NON_EMPTY: u8 = 1 << 2;
 const POOL_ALL_NON_EMPTY: u8 =
     POOL_ALLOCATORS_NON_EMPTY | POOL_LISTS_NON_EMPTY | POOL_SCRATCHES_NON_EMPTY;
+pub(super) const TRIM_PENDING_NONE: u8 = 0;
+pub(super) const TRIM_PENDING_SOFT: u8 = 1;
+pub(super) const TRIM_PENDING_REST: u8 = 2;
 
 /// Shared pool of idle direct-queue command allocators, closed command lists, and cleared
 /// encoder scratch allocations.
@@ -157,6 +174,8 @@ pub(crate) struct CommandPool {
     /// updated strictly while holding that pool's mutex (`Release`) and read via `Acquire` in
     /// [`Self::needs_reap`].
     non_empty_mask: AtomicU8,
+    allocator: OnceLock<Weak<Dx12MemoryAllocator>>,
+    pending_trim: AtomicU8,
     #[cfg(test)]
     allocators_created: AtomicU64,
     #[cfg(test)]
@@ -174,6 +193,8 @@ impl CommandPool {
             lists: Mutex::new(BoundedPool::new(LIST_POOL_CAP)),
             scratches: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             non_empty_mask: AtomicU8::new(0),
+            allocator: OnceLock::new(),
+            pending_trim: AtomicU8::new(TRIM_PENDING_NONE),
             #[cfg(test)]
             allocators_created: AtomicU64::new(0),
             #[cfg(test)]
@@ -245,6 +266,36 @@ impl CommandPool {
         drop(lists);
         drop(allocs);
         drop(scratches);
+    }
+
+    pub(super) fn set_allocator(&self, allocator: &Arc<Dx12MemoryAllocator>) {
+        drop(self.allocator.set(Arc::downgrade(allocator)));
+    }
+
+    pub(super) fn trim_allocator(&self) {
+        if let Some(allocator) = self.allocator.get().and_then(Weak::upgrade) {
+            allocator.trim();
+        }
+    }
+
+    #[inline]
+    pub(super) fn arm_pending_trim(&self, mode: u8) {
+        self.pending_trim.fetch_max(mode, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn take_pending_trim(&self) -> u8 {
+        if self.pending_trim.load(Ordering::Relaxed) == TRIM_PENDING_NONE {
+            return TRIM_PENDING_NONE;
+        }
+        self.pending_trim.swap(TRIM_PENDING_NONE, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(super) fn cancel_pending_trim(&self) {
+        if self.pending_trim.load(Ordering::Relaxed) != TRIM_PENDING_NONE {
+            self.pending_trim.store(TRIM_PENDING_NONE, Ordering::Release);
+        }
     }
 
     /// Returns a pooled, cleared encoder scratch allocation or allocates a fresh one on miss.
