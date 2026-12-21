@@ -16,8 +16,8 @@ const _: () = {
 
 #[inline]
 fn alias_name(idx: usize) -> &'static str {
-    let start = usize::from(ALIAS_OFFS[idx]);
-    let end = usize::from(ALIAS_OFFS[idx + 1]);
+    let start = usize::from(ALIAS_OFFS_TABLE[idx]);
+    let end = usize::from(ALIAS_OFFS_TABLE[idx + 1]);
     &ALIAS_POOL[start..end]
 }
 
@@ -45,14 +45,14 @@ pub(crate) fn aliases() -> impl Iterator<Item = (&'static str, u8)> {
 /// Returns the canonical lexer name for `id` (`id < NAME_COUNT`).
 #[inline]
 pub(crate) fn name(id: usize) -> &'static str {
-    alias_name(usize::from(NAME_ALIAS_IDX[id]))
+    alias_name(usize::from(NAME_ALIAS_IDX_TABLE[id]))
 }
 
 /// Returns the Zed capture name for token `id` (`id < TOKEN_COUNT`).
 #[inline]
 pub(crate) fn token(id: usize) -> &'static str {
-    let start = usize::from(TOKEN_OFFS[id]);
-    let end = usize::from(TOKEN_OFFS[id + 1]);
+    let start = usize::from(TOKEN_OFFS_TABLE[id]);
+    let end = usize::from(TOKEN_OFFS_TABLE[id + 1]);
     &TOKEN_POOL[start..end]
 }
 
@@ -150,6 +150,10 @@ const ALIAS_OFFS: [u16; ALIAS_COUNT + 1] = [
     2187, 2189, 2196, 2199, 2202, 2205, 2209, 2213, 2216, 2225, 2228, 2231, 2233, 2236,
 ];
 
+// Keep the `ALIAS_OFFS` literal as `const` for `const fn name_bytes_eq` and `web.test.mjs`,
+// and emit a single `static` copy so inlined runtime lookups share one `.rodata` table.
+static ALIAS_OFFS_TABLE: [u16; ALIAS_COUNT + 1] = ALIAS_OFFS;
+
 static ALIAS_IDS: [u8; ALIAS_COUNT] = [
     20, 150, 1, 174, 174, 2, 2, 9, 2, 3, 3, 3, 4, 174, 5, 5, 6, 7, 8, 70, 174, 9, 10, 10, 11, 3,
     12, 13, 13, 152, 14, 14, 14, 16, 15, 16, 17, 17, 18, 111, 111, 19, 20, 21, 35, 34, 22, 23, 24,
@@ -189,6 +193,8 @@ const NAME_ALIAS_IDX: [u16; NAME_COUNT] = [
     421, 423, 428, 430, 432, 433, 435, 436, 440, 442, 443,
 ];
 
+static NAME_ALIAS_IDX_TABLE: [u16; NAME_COUNT] = NAME_ALIAS_IDX;
+
 /// Each token type's Zed capture name, by id, packed.
 const TOKEN_POOL: &str = concat!(
     "noneattributeattribute.jsxbooleancommentcomment.docconstantconstant.builtinconstructordif",
@@ -210,6 +216,8 @@ const TOKEN_OFFS: [u16; TOKEN_COUNT + 1] = [
     516, 535, 543, 557, 568, 574, 587, 599, 613, 634, 637, 648, 655, 663, 675, 680, 684, 696, 706,
     714, 732, 748, 770, 774, 778, 791, 800, 808, 828, 843, 860, 870, 884, 891, 901, 911,
 ];
+
+static TOKEN_OFFS_TABLE: [u16; TOKEN_COUNT + 1] = TOKEN_OFFS;
 
 #[cfg(test)]
 mod tests {

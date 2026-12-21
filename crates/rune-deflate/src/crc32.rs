@@ -2,7 +2,8 @@
 
 const POLY: u32 = 0xEDB8_8320;
 
-const CRC_TABLES: [[u32; 256]; 8] = {
+// Single shared 8 KiB slicing-by-8 table so inlined/cross-CGU callers do not duplicate it.
+static CRC_TABLES: [[u32; 256]; 8] = {
     let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
@@ -61,7 +62,6 @@ impl Crc32 {
     }
 
     /// Feeds `bytes` into the running CRC-32 checksum.
-    #[inline]
     pub fn update(&mut self, bytes: &[u8]) {
         let mut crc = self.state;
         let chunks = bytes.chunks_exact(8);
