@@ -13,6 +13,7 @@ use rune::{Color, LineCap, Shape};
 
 use super::parts::{Kind, Names, Part};
 use super::{Canvas, Op, dist, lerp, rounded_rect};
+use crate::layout::grid::Grid;
 use crate::layout::layered::Csr;
 
 pub(crate) use super::model::{Hover, Spot};
@@ -22,6 +23,10 @@ pub(crate) const EDGE_SLOP: f32 = 8.0;
 /// The most rectangles one edge's line is split into, and in a whole diagram.
 const EDGE_HITS: usize = 16;
 const ALL_EDGE_HITS: usize = 1200;
+/// Node-box count at or below which [`BoxIndex`] scans linearly without heap allocations.
+const BOX_SPATIAL_THRESHOLD: usize = 16;
+/// Minimum trace count with non-empty lines before building a [`Grid`] pays off over scanning.
+const MIN_INDEXED_TRACES: usize = 4;
 const EMPTY_BOUNDS: ([f32; 2], [f32; 2]) = ([f32::MAX; 2], [f32::MIN; 2]);
 
 #[derive(Clone, Copy)]
@@ -230,6 +235,15 @@ impl Canvas {
         let mut line: Vec<[f32; 2]> = Vec::new();
         let mut pts: Vec<[f32; 2]> = Vec::new();
         let mut hits: Vec<[f32; 4]> = Vec::new();
+        let index_boxes = boxes.len() > BOX_SPATIAL_THRESHOLD
+            && self
+                .traces
+                .iter()
+                .filter(|t| !t.line.is_empty())
+                .take(MIN_INDEXED_TRACES)
+                .count()
+                == MIN_INDEXED_TRACES;
+        let mut box_index = BoxIndex::new(&boxes, index_boxes);
         let mut near_boxes: Vec<[f32; 4]> = Vec::new();
         let mut budget = ALL_EDGE_HITS;
         for (k, t) in self.traces.iter().enumerate() {
@@ -253,7 +267,7 @@ impl Canvas {
                 if !hits.is_empty() && !boxes.is_empty() {
                     let candidates = match hits_bounds(&hits, boxes.len()) {
                         Some(aabb) => {
-                            collect_overlapping(&boxes, aabb, &mut near_boxes);
+                            box_index.collect(aabb, &mut near_boxes);
                             near_boxes.as_slice()
                         }
                         None => boxes.as_slice(),
@@ -473,6 +487,89 @@ fn hits_bounds(hits: &[[f32; 4]], node_count: usize) -> Option<[f32; 4]> {
         return None;
     }
     Some([x0, y0, hi_x, hi_y])
+}
+
+/// Spatial index over rendered node boxes (`[x, y, w, h]`), preserving exact ascending box order
+/// for sequential non-commutative cuts in [`cut_away`].
+struct BoxIndex<'a> {
+    boxes: &'a [[f32; 4]],
+    grid: Option<Grid>,
+    seen: Vec<u32>,
+    stamp: u32,
+    hits: Vec<usize>,
+}
+
+impl<'a> BoxIndex<'a> {
+    fn new(boxes: &'a [[f32; 4]], enable: bool) -> Self {
+        let grid = if enable && boxes.len() > BOX_SPATIAL_THRESHOLD {
+            Grid::try_new_indexed(boxes.len(), |idx| {
+                let n = boxes[idx];
+                [n[0], n[1], n[0] + n[2], n[1] + n[3]]
+            })
+        } else {
+            None
+        };
+        let seen = if grid.is_some() {
+            vec![0; boxes.len()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            boxes,
+            grid,
+            seen,
+            stamp: 0,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Fills `out` with the exact same boxes in the exact same order as [`collect_overlapping`].
+    fn collect(&mut self, aabb: [f32; 4], out: &mut Vec<[f32; 4]>) {
+        let valid = aabb[0].is_finite()
+            && aabb[1].is_finite()
+            && aabb[2].is_finite()
+            && aabb[3].is_finite()
+            && aabb[0] <= aabb[2]
+            && aabb[1] <= aabb[3];
+        if valid && let Some(grid) = &self.grid {
+            let span = grid.query_span(aabb);
+            if span.entries == 0 {
+                out.clear();
+                return;
+            }
+            if span.rows.saturating_add(span.entries) < self.boxes.len() {
+                self.hits.clear();
+                self.stamp = self.stamp.wrapping_add(1);
+                if self.stamp == 0 {
+                    self.seen.fill(0);
+                    self.stamp = 1;
+                }
+                let [x0, y0, x1, y1] = aabb;
+                let stamp = self.stamp;
+                let boxes = self.boxes;
+                let seen = &mut self.seen;
+                let hits = &mut self.hits;
+                grid.query(aabb, |idx| {
+                    if seen[idx] == stamp {
+                        return;
+                    }
+                    seen[idx] = stamp;
+                    let n = boxes[idx];
+                    let (nx0, ny0, nx1, ny1) = (n[0], n[1], n[0] + n[2], n[1] + n[3]);
+                    if nx0 < x1 && nx1 > x0 && ny0 < y1 && ny1 > y0 {
+                        hits.push(idx);
+                    }
+                });
+                if hits.len() > 1 {
+                    crate::sort::sort_usize(hits);
+                }
+                out.clear();
+                out.extend(self.hits.iter().map(|&idx| boxes[idx]));
+                return;
+            }
+        }
+        collect_overlapping(self.boxes, aabb, out);
+    }
 }
 
 /// Fills `out` with every box in `boxes` (preserving order) that is not guaranteed disjoint from

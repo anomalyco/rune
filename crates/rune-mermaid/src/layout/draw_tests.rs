@@ -503,3 +503,123 @@ fn lr_subgraph_contains_self_loops_below_title_band() {
     }
     assert_no_label_overlaps(&c, "lr_subgraph_self_loops");
 }
+
+#[test]
+fn crossings_index_matches_linear_across_sizes_and_edge_cases() {
+    use super::{CROSSING_SEG_THRESHOLD, CrossingsIndex, crossings};
+
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let mut next_f32 = |lo: f32, hi: f32| lo + (hi - lo) * (next_u32() as f32 / u32::MAX as f32);
+
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for n in [0usize, 1, 16, 32, 33, 64, 160] {
+        for across in [false, true] {
+            let mut paths = Vec::with_capacity(n);
+            let mut non_horiz = 0usize;
+            for i in 0..n {
+                let x = next_f32(-400.0, 2_800.0);
+                let y = next_f32(-200.0, 1_800.0);
+                let (ax, ay, bx, by) = if i % 11 == 0 {
+                    (x, y, x + 120.0, y)
+                } else if i % 17 == 0 {
+                    (x, y, x + 420.0, y + 360.0)
+                } else {
+                    (x, y, x + next_f32(-180.0, 180.0), y + next_f32(20.0, 240.0))
+                };
+                if (ay - by).abs() > 1e-3 {
+                    non_horiz += 1;
+                }
+                let p = if across { vec![[ay, ax], [by, bx]] } else { vec![[ax, ay], [bx, by]] };
+                paths.push(p);
+            }
+            let disabled = CrossingsIndex::new(&paths, across, false);
+            assert!(disabled.grid.is_none() && disabled.segs.is_empty() && disabled.seen.is_empty());
+
+            let mut index = CrossingsIndex::new(&paths, across, true);
+            if non_horiz <= CROSSING_SEG_THRESHOLD {
+                assert!(index.grid.is_none() && index.segs.is_empty() && index.seen.is_empty());
+            } else {
+                assert!(index.grid.is_some());
+            }
+
+            let mut queries = vec![
+                (-9_000.0, 0.0, 100.0),
+                (50.0, 200.0, 10.0),
+                (f32::NAN, 0.0, 100.0),
+                (50.0, f32::NEG_INFINITY, f32::INFINITY),
+                (400.0, -5_000.0, 5_000.0),
+            ];
+            for _ in 0..32 {
+                let qx = next_f32(-500.0, 3_000.0);
+                queries.push((next_f32(-300.0, 2_100.0), qx, qx + next_f32(0.0, 700.0)));
+            }
+            for &(y, x0, x1) in &queries {
+                index.query(y, x0, x1, &mut got);
+                crossings(&paths, across, y, x0, x1, &mut want);
+                let gb: Vec<u32> = got.iter().copied().map(f32::to_bits).collect();
+                let wb: Vec<u32> = want.iter().copied().map(f32::to_bits).collect();
+                assert_eq!(gb, wb, "n={n} across={across} q=({y},{x0},{x1})");
+            }
+            index.stamp = u32::MAX - 1;
+            for &(y, x0, x1) in queries.iter().take(4) {
+                index.query(y, x0, x1, &mut got);
+                crossings(&paths, across, y, x0, x1, &mut want);
+                let gb: Vec<u32> = got.iter().copied().map(f32::to_bits).collect();
+                let wb: Vec<u32> = want.iter().copied().map(f32::to_bits).collect();
+                assert_eq!(gb, wb, "wrap n={n} across={across}");
+            }
+        }
+    }
+
+    // Rounding overshoot near large `ax` and subnormal `(ay - y) * (by - y)` underflow to zero.
+    let mut edge_paths: Vec<Vec<[f32; 2]>> = (0..40)
+        .map(|i| vec![[i as f32 * 50.0, 100.0], [i as f32 * 50.0 + 10.0, 200.0]])
+        .collect();
+    edge_paths.push(vec![[1.0e7, 0.0], [0.3, 10.0]]);
+    edge_paths.push(vec![[5.0, 1.0e-43], [5.0, 2.0e-3]]);
+    let mut edge_idx = CrossingsIndex::new(&edge_paths, false, true);
+    assert!(edge_idx.grid.is_some());
+    for (y, x0, x1) in [(10.0, 0.0, 0.1), (0.0, 0.0, 10.0)] {
+        edge_idx.query(y, x0, x1, &mut got);
+        crossings(&edge_paths, false, y, x0, x1, &mut want);
+        assert_eq!(got.iter().copied().map(f32::to_bits).collect::<Vec<_>>(), want.iter().copied().map(f32::to_bits).collect::<Vec<_>>());
+    }
+
+    // Non-finite, overflowing span, and dense all-spanning segments fall back cleanly.
+    let mut bad_nan = edge_paths[..40].to_vec();
+    bad_nan[5] = vec![[f32::NAN, 0.0], [10.0, 20.0]];
+    let bad_span: Vec<Vec<[f32; 2]>> = (0..40)
+        .map(|i| vec![[if i % 2 == 0 { -3.0e38 } else { 3.0e38 }, 0.0], [0.0, 20.0]])
+        .collect();
+    let bad_dense = vec![vec![[0.0, 0.0], [10_000.0, 10_000.0]]; 40];
+    for case in [&bad_nan, &bad_span, &bad_dense] {
+        let mut ci = CrossingsIndex::new(case, false, true);
+        assert!(ci.grid.is_none());
+        ci.query(10.0, -100.0, 10_000.0, &mut got);
+        crossings(case, false, 10.0, -100.0, 10_000.0, &mut want);
+        assert_eq!(got.iter().copied().map(f32::to_bits).collect::<Vec<_>>(), want.iter().copied().map(f32::to_bits).collect::<Vec<_>>());
+    }
+
+    // End-to-end TD and LR diagrams with 12 titled subgraphs (> threshold) and 38 edges.
+    for dir in ["TD", "LR"] {
+        let mut src = format!("flowchart {dir}\n");
+        for g in 0..12 {
+            src.push_str(&format!("  subgraph G{g}[\"Group {g}\"]\n    A{g} --> B{g}\n  end\n"));
+        }
+        for g in 0..11 {
+            src.push_str(&format!("  B{g} --> A{}\n  A{g} --> B{}\n", g + 1, g + 1));
+        }
+        src.push_str("  A0 --> B11\n  B0 --> A11\n  A2 --> B9\n  A3 --> B8\n");
+        let c = canvas(&src, &paint_at(false, 4000.0));
+        for g in 0..12 {
+            assert!(c.labels.iter().any(|l| l.text == format!("Group {g}")), "{dir} missing Group {g}");
+        }
+    }
+}
