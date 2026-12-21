@@ -535,6 +535,7 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<BrokenParagraph> {
+        let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
         self.layout_input(
             &TextInput {
                 shape_key: None,
@@ -543,7 +544,7 @@ impl TextSystem {
             scale,
             max_width,
             align,
-            Keep::Owned,
+            keep,
         )
     }
 

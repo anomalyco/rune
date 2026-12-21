@@ -486,3 +486,49 @@ fn oversized_edit_past_cap_releases_owned_slot_and_gauge_for_other_borrower() {
     assert!(gauge_c >= 100 * KIB && gauge_c < gauge_bc);
     drop((prev_a, prev_b, prev_c));
 }
+
+#[test]
+fn unstamped_oversized_probe_preserves_matching_editor_slot() {
+    let mut ts = isolated_inter();
+    let style = TextStyle::new(14.0, 400.0);
+    let model = next_test_model_id();
+
+    let mut base = "amber lantern orchard quiet harbor ".repeat((32 * KIB) / 35 + 1);
+    base.truncate(32 * KIB);
+    note_test_hint(&base, model, 1);
+    let prev = ts.layout_rich(&base, &[], style, 1.0, Some(360.0));
+    assert_eq!(ts.incremental_edit.slot_lens(), vec![32 * KIB]);
+    let gauge_before = ts.incremental_edit.gauge_bytes();
+    assert!(gauge_before >= 32 * KIB);
+    ts.end_commit();
+
+    // An unstamped probe (`stamp_id = false`) exceeding `MAX_INCR_TEXT_BYTES` (512 KiB) with a
+    // matching edit hint must not release the active editor slot.
+    let mut oversized = base.clone();
+    oversized.push_str(&"x".repeat(MAX_INCR_TEXT_BYTES + 1 - oversized.len()));
+    assert!(oversized.len() > MAX_INCR_TEXT_BYTES);
+    note_test_hint(&oversized, model, 2);
+    let spec = crate::TextInput::plain(&oversized, &[], style);
+    let probe = ts.layout_cut_probe_rich(
+        &spec, &oversized, &[], &[], &[], &[], &[], &[], 1.0, Some(360.0), crate::Alignment::Start,
+    );
+    assert!(ts.layout_id(&probe).is_none());
+    assert_eq!(ts.incremental_edit.slot_lens(), vec![32 * KIB]);
+    assert_eq!(ts.incremental_edit.gauge_bytes(), gauge_before);
+
+    // Direct unstamped `try_layout_incremental` with a matching `prev_hint` also leaves it intact.
+    assert!(ts.try_layout_incremental(
+        &spec, 1.0, Some(360.0), crate::Alignment::Start, crate::Keep::Owned, false, false, true,
+        false, crate::engine::BaseDirection::Ltr, false, false, false, false, true, true,
+        0, 0, ts.generation, Some(&prev),
+    ).is_none());
+    assert_eq!(ts.incremental_edit.slot_lens(), vec![32 * KIB]);
+    assert_eq!(ts.incremental_edit.gauge_bytes(), gauge_before);
+
+    // A stamped `layout_rich` call (`stamp_id = true`) with the same oversized hint still releases it.
+    note_test_hint(&oversized, model, 3);
+    let next = ts.layout_rich(&oversized, &[], style, 1.0, Some(360.0));
+    assert_eq!(ts.incremental_edit.slot_count(), 0);
+    assert_eq!(ts.incremental_edit.gauge_bytes(), 0);
+    drop((prev, probe, next));
+}

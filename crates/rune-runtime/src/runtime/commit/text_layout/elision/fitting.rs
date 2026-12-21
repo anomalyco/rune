@@ -177,6 +177,7 @@ fn end_truncated(
             (l, e)
         }
     };
+    text.ensure_layout_id(&layout);
     if let Some((shape, key)) = keys {
         text.insert_elision(
             key,
@@ -656,6 +657,7 @@ fn clamp_middle_even(
             }
         }
     };
+    text.ensure_layout_id(&layout);
     if let Some((shape, key)) = keys {
         text.insert_elision(
             key,

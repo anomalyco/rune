@@ -215,6 +215,11 @@ impl Shaper {
         if self.seg_scratch.retained_bytes() != before { self.sync_retained_bytes(); }
     }
 
+    #[cfg(test)]
+    pub(crate) fn plan_cache_len(&self) -> usize {
+        self.plan_cache.entries.len()
+    }
+
     pub fn clear_caches(&mut self) {
         fn drop_vec<T>(v: &mut Vec<T>) { v.clear(); v.shrink_to(0); }
         self.data_cache.clear();
@@ -539,4 +544,19 @@ fn build_shaper_features(
         }
         out.push(FontFeature::new(Tag::new(f.tag), u32::from(f.value)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLAN_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn note_plan_compile() {
+    PLAN_COMPILES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_plan_compiles() -> usize {
+    PLAN_COMPILES.with(|c| c.replace(0))
 }

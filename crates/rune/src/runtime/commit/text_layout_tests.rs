@@ -710,4 +710,127 @@ mod placeholder {
             "secure multiline placeholders must not populate the shared layout cache",
         );
     }
+
+    #[test]
+    fn elision_caches_winners_with_layout_ids_without_caching_probes_or_secure_text() {
+        use crate::text::TextLayout;
+
+        const N_TRUNC: usize = 8;
+        const N_CLAMP: usize = 6;
+
+        fn assert_elided_with_id<S: 'static>(rt: &Runtime<S>, key: &str) {
+            let core = rt.core();
+            let node = core
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing node {key:?}"));
+            assert!(node.elided.is_some(), "expected {key:?} to elide");
+            let single = match node.text_layout() {
+                Some(TextLayout::Single(l)) => l,
+                other => panic!("expected Single layout for {key:?}, got {:?}", other.is_some()),
+            };
+            assert!(
+                core.text.layout_id(single).is_some(),
+                "winning elided layout for {key:?} must carry a stamped LayoutId",
+            );
+        }
+
+        fn trunc_view(&truncate: &bool, _: &mut Cx<bool>) -> El {
+            let font = TextStyle::new(13.0, 400.0).lh(18.0);
+            let mut root = col().key("root").w(90.0);
+            for i in 0..N_TRUNC {
+                let s = format!("Distinct label {i:02} with plenty of trailing words to force binary search");
+                let mut item = text(s).key(format!("t{i}")).font(font).min_w(0.0);
+                if truncate {
+                    item = item.truncate();
+                }
+                root = root.child(item);
+            }
+            root
+        }
+
+        let mut rt_plain = Runtime::new(false, trunc_view, (300.0, 400.0), Env::new(true, 1.0));
+        rt_plain.frame(0.0);
+        let plain_layouts = rt_plain.core().text.cached_layout_count();
+
+        let mut rt_trunc = Runtime::new(true, trunc_view, (300.0, 400.0), Env::new(true, 1.0));
+        rt_trunc.frame(0.0);
+        for i in 0..N_TRUNC {
+            assert_elided_with_id(&rt_trunc, &format!("t{i}"));
+        }
+        assert_eq!(rt_trunc.core().text.cached_elision_count(), N_TRUNC);
+        assert!(
+            rt_trunc.core().text.cached_layout_count() <= plain_layouts,
+            "discarded truncation probes must not grow cached_layout_count ({} > plain {})",
+            rt_trunc.core().text.cached_layout_count(),
+            plain_layouts,
+        );
+
+        fn clamp_view(_: &(), _: &mut Cx<()>) -> El {
+            let font = TextStyle::new(13.0, 400.0).lh(18.0);
+            let mut root = col().key("root").w(110.0);
+            for i in 0..N_CLAMP {
+                let s = format!(
+                    "Clamped paragraph {i:02} describing enough distinct words across multiple lines to exceed two lines and run a probe search cleanly"
+                );
+                root = root.child(text(s).key(format!("c{i}")).font(font).wrap().max_lines(2).min_w(0.0));
+            }
+            root
+        }
+
+        let mut rt_clamp = Runtime::new((), clamp_view, (300.0, 600.0), Env::new(true, 1.0));
+        rt_clamp.frame(0.0);
+        for i in 0..N_CLAMP {
+            assert_elided_with_id(&rt_clamp, &format!("c{i}"));
+        }
+        assert_eq!(rt_clamp.core().text.cached_elision_count(), N_CLAMP);
+        assert!(
+            rt_clamp.core().text.cached_layout_count() <= N_CLAMP,
+            "discarded line-clamp probes must not grow cached_layout_count ({} > {})",
+            rt_clamp.core().text.cached_layout_count(),
+            N_CLAMP,
+        );
+
+        fn secure_view(_: &(), _: &mut Cx<()>) -> El {
+            let font = TextStyle::new(13.0, 400.0).lh(18.0);
+            col()
+                .key("root")
+                .w(90.0)
+                .child(
+                    text("Direct concealed secret label that is masked by default")
+                        .key("sec_masked")
+                        .font(font)
+                        .secure()
+                        .truncate()
+                        .min_w(0.0),
+                )
+                .child(
+                    text("Direct secret label that is definitely too wide to fit cleanly")
+                        .key("sec_direct")
+                        .font(font)
+                        .secure()
+                        .revealed(true)
+                        .truncate()
+                        .min_w(0.0),
+                )
+                .child(
+                    col().secure().w(90.0).child(
+                        text("Inherited secret label that is definitely too wide to fit cleanly")
+                            .key("sec_inherited")
+                            .font(font)
+                            .truncate()
+                            .min_w(0.0),
+                    ),
+                )
+        }
+
+        let mut rt_sec = Runtime::new((), secure_view, (300.0, 200.0), Env::new(true, 1.0));
+        rt_sec.frame(0.0);
+        assert_elided_with_id(&rt_sec, "sec_direct");
+        assert_elided_with_id(&rt_sec, "sec_inherited");
+        assert_eq!(rt_sec.core().text.cached_elision_count(), 0);
+        assert_eq!(rt_sec.core().text.cached_layout_count(), 0);
+    }
 }

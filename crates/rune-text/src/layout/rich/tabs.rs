@@ -215,7 +215,7 @@ impl TextSystem {
                             scale,
                             None,
                             Alignment::Start,
-                            Keep::Secret,
+                            keep,
                             false,
                             false,
                             true,
