@@ -101,6 +101,10 @@ pub(super) fn is_textless_embedded(root: &NodeRef<'_>, node: &NodeRef<'_>) -> bo
     is_embedded_object(root, node) && child_text_run_span(root.id(), node).is_none()
 }
 
+fn is_opaque_leaf(root: &NodeRef<'_>, node: &NodeRef<'_>) -> bool {
+    is_text_boundary(node) || is_textless_embedded(root, node)
+}
+
 pub(super) fn resolve_root<'a>(
     tree: &'a A11yTree,
     root: NodeId,
@@ -286,27 +290,25 @@ pub(super) fn next_preorder<'a>(
     None
 }
 
-pub(super) fn prev_preorder<'a>(tree: &'a A11yTree, root_id: NodeId, cur: NodeRef<'a>) -> Option<NodeRef<'a>> {
-    if cur.id() == root_id {
-        return None;
-    }
+pub(super) fn prev_preorder<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'_>,
+    stop_id: NodeId,
+    cur: NodeRef<'a>,
+) -> Option<NodeRef<'a>> {
+    if cur.id() == stop_id { return None; }
     let (parent, idx) = cur.parent_and_index()?;
     for (i, &sid) in parent.data().children()[..idx].iter().enumerate().rev() {
-        let ok = |c: &NodeRef<'_>| {
-            c.parent_and_index()
-                .is_some_and(|(p, ci)| p.id() == parent.id() && ci == i)
-        };
+        let ok = |c: &NodeRef<'_>| c.parent_and_index().is_some_and(|(p, ci)| p.id() == parent.id() && ci == i);
         if let Some(mut sib) = tree.node_by_id(sid).filter(ok) {
-            while !is_text_boundary(&sib) {
-                let Some(last) = sib.children().next_back() else {
-                    break;
-                };
+            while !is_opaque_leaf(root, &sib) {
+                let Some(last) = sib.children().next_back() else { break; };
                 sib = last;
             }
             return Some(sib);
         }
     }
-    (parent.id() != root_id).then_some(parent)
+    (parent.id() != stop_id).then_some(parent)
 }
 
 /// Returns the first textless embedded control encountered before any non-empty `TextRun`.
@@ -336,41 +338,35 @@ pub(super) fn adjacent_same_anchor_embedded(
     let mut cur = if forward {
         next_preorder(tree, root_id, start_child, false)
     } else {
-        prev_preorder(tree, root_id, start_child)
+        prev_preorder(tree, root, root_id, start_child)
     };
     while let Some(node) = cur {
-        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() {
-            return None;
-        }
-        if is_textless_embedded(root, &node) {
-            return Some(node.id());
-        }
+        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return None; }
+        if is_textless_embedded(root, &node) { return Some(node.id()); }
         cur = if forward {
             next_preorder(tree, root_id, node, true)
         } else {
-            prev_preorder(tree, root_id, node)
+            prev_preorder(tree, root, root_id, node)
         };
     }
     None
 }
 
-pub(super) fn last_preorder<'a>(root: NodeRef<'a>) -> Option<NodeRef<'a>> {
-    let mut cur = root.children().next_back()?;
-    while !is_text_boundary(&cur) {
-        let Some(last) = cur.children().next_back() else {
-            break;
-        };
+pub(super) fn last_preorder<'a>(root: &NodeRef<'_>, container: NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = container.children().next_back()?;
+    while !is_opaque_leaf(root, &cur) {
+        let Some(last) = cur.children().next_back() else { break; };
         cur = last;
     }
     Some(cur)
 }
 
 fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
-    let (root_id, mut cur) = (root.id(), last_preorder(*root));
+    let (root_id, mut cur) = (root.id(), last_preorder(root, *root));
     while let Some(node) = cur {
         if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return false; }
         if is_textless_embedded(root, &node) { return true; }
-        cur = prev_preorder(tree, root_id, node);
+        cur = prev_preorder(tree, root, root_id, node);
     }
     false
 }
@@ -389,10 +385,10 @@ pub(super) fn child_embedded_span<'a>(
         cur = next_preorder(tree, cid, node, true);
     }
     let first = first?;
-    let mut cur = last_preorder(*child);
+    let mut cur = last_preorder(root, *child);
     while let Some(node) = cur {
         if is_textless_embedded(root, &node) { return Some((first, node)); }
-        cur = prev_preorder(tree, cid, node);
+        cur = prev_preorder(tree, root, cid, node);
     }
     Some((first, first))
 }
@@ -426,11 +422,11 @@ fn crosses_embedded_seam_back<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, e: Tex
     if node.id() == root.id() || node.role() != Role::TextRun || e.inner.character_index != 0 {
         return false;
     }
-    let mut cur = prev_preorder(tree, root.id(), node);
+    let mut cur = prev_preorder(tree, root, root.id(), node);
     while let Some(prev) = cur {
         if prev.role() == Role::TextRun && !prev.data().character_lengths().is_empty() { return false; }
         if is_textless_embedded(root, &prev) { return true; }
-        cur = prev_preorder(tree, root.id(), prev);
+        cur = prev_preorder(tree, root, root.id(), prev);
     }
     false
 }

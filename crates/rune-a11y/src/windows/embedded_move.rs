@@ -110,7 +110,7 @@ fn next_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>, desc
 }
 
 fn prev_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>) -> Option<Atom<'a>> {
-    let mut cur = prev_preorder(tree, root.id(), from);
+    let mut cur = prev_preorder(tree, root, root.id(), from);
     while let Some(node) = cur {
         if node.role() == Role::TextRun {
             let len = node.data().character_lengths().len();
@@ -118,7 +118,7 @@ fn prev_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>) -> O
         } else if is_textless_embedded(root, &node) {
             return Some(Atom::Emb(node));
         }
-        cur = prev_preorder(tree, root.id(), node);
+        cur = prev_preorder(tree, root, root.id(), node);
     }
     None
 }
@@ -135,7 +135,7 @@ fn cursor_from_resolved<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &Resolve
             None => None,
         },
         ResolvedEp::DocEnd(_) => {
-            let mut cur = last_preorder(*root);
+            let mut cur = last_preorder(root, *root);
             while let Some(node) = cur {
                 if node.role() == Role::TextRun {
                     let len = node.data().character_lengths().len();
@@ -143,7 +143,7 @@ fn cursor_from_resolved<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &Resolve
                 } else if is_textless_embedded(root, &node) {
                     return Some(Cursor::Emb(node, 1));
                 }
-                cur = prev_preorder(tree, root.id(), node);
+                cur = prev_preorder(tree, root, root.id(), node);
             }
             None
         }
@@ -171,45 +171,49 @@ fn cursor_to_state(root: NodeRef<'_>, cur: Cursor<'_>, degenerate: bool) -> Stat
     }
 }
 
+#[inline]
+pub(super) fn signed_moved(moved: u32, count: i32) -> i32 {
+    if count < 0 { 0i32.wrapping_sub(moved as i32) } else { moved as i32 }
+}
+
+/// Steps `cur` by up to `|count|` atomic character cells (single characters or opaque textless
+/// embedded controls). When `boundary` is true (endpoint move or collapsed caret), crossing an
+/// atom lands on its far boundary; otherwise it lands on the start of the target cell.
 fn step_char<'a>(
     tree: &'a A11yTree,
     root: NodeRef<'a>,
     mut cur: Cursor<'a>,
     count: i32,
-    is_endpoint: bool,
-    degenerate: bool,
+    boundary: bool,
 ) -> (Option<Cursor<'a>>, i32) {
-    let (mut rem, mut moved) = (count.unsigned_abs(), 0i32);
+    let (mut rem, mut moved) = (count.unsigned_abs(), 0u32);
     if count > 0 {
         while rem > 0 {
             match cur {
-                Cursor::Emb(c, 0) if is_endpoint => {
-                    cur = Cursor::Emb(c, 1); rem -= 1; moved = moved.saturating_add(1);
-                }
-                Cursor::Emb(c, off) => match next_atom(tree, &root, c, false) {
-                    Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, u8::from(is_endpoint)); rem -= 1; moved = moved.saturating_add(1); }
-                    Some(Atom::Run(nr, _)) => { cur = Cursor::Text(nr, usize::from(is_endpoint)); rem -= 1; moved = moved.saturating_add(1); }
-                    None if !is_endpoint && off == 0 && degenerate => { cur = Cursor::Emb(c, 1); moved = moved.saturating_add(1); break; }
+                Cursor::Emb(c, 0) if boundary => { cur = Cursor::Emb(c, 1); rem -= 1; moved += 1; }
+                Cursor::Emb(c, _) => match next_atom(tree, &root, c, false) {
+                    Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, u8::from(boundary)); rem -= 1; moved += 1; }
+                    Some(Atom::Run(nr, _)) => { cur = Cursor::Text(nr, usize::from(boundary)); rem -= 1; moved += 1; }
                     None => break,
                 },
                 Cursor::Text(n, idx) => {
                     let len = n.data().character_lengths().len();
-                    let limit = if is_endpoint { len } else { len.saturating_sub(1) };
+                    let limit = if boundary { len } else { len.saturating_sub(1) };
                     if idx < limit {
                         let take = (rem as usize).min(limit - idx);
                         cur = Cursor::Text(n, idx + take);
                         rem -= take as u32;
-                        moved = moved.saturating_add(take.min(i32::MAX as usize) as i32);
-                    } else if !is_endpoint && idx < len {
+                        moved += take as u32;
+                    } else if !boundary && idx < len {
                         match next_atom(tree, &root, n, false) {
-                            Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, 0); rem -= 1; moved = moved.saturating_add(1); }
-                            Some(Atom::Run(nr, _)) => { cur = Cursor::Text(nr, 0); rem -= 1; moved = moved.saturating_add(1); }
-                            None => { cur = Cursor::Text(n, len); moved = moved.saturating_add(1); break; }
+                            Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, 0); rem -= 1; moved += 1; }
+                            Some(Atom::Run(nr, _)) => { cur = Cursor::Text(nr, 0); rem -= 1; moved += 1; }
+                            None => { cur = Cursor::Text(n, len); moved += 1; break; }
                         }
                     } else {
                         match next_atom(tree, &root, n, false) {
-                            Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, u8::from(is_endpoint)); rem -= 1; moved = moved.saturating_add(1); }
-                            Some(Atom::Run(nr, _)) if is_endpoint => { cur = Cursor::Text(nr, 1); rem -= 1; moved = moved.saturating_add(1); }
+                            Some(Atom::Emb(nc)) => { cur = Cursor::Emb(nc, u8::from(boundary)); rem -= 1; moved += 1; }
+                            Some(Atom::Run(nr, _)) if boundary => { cur = Cursor::Text(nr, 1); rem -= 1; moved += 1; }
                             Some(Atom::Run(nr, _)) => { cur = Cursor::Text(nr, 0); }
                             None => break,
                         }
@@ -220,27 +224,27 @@ fn step_char<'a>(
     } else {
         while rem > 0 {
             match cur {
-                Cursor::Emb(c, 1) => { cur = Cursor::Emb(c, 0); rem -= 1; moved = moved.saturating_sub(1); }
+                Cursor::Emb(c, 1) => { cur = Cursor::Emb(c, 0); rem -= 1; moved += 1; }
                 Cursor::Emb(c, _) => match prev_atom(tree, &root, c) {
-                    Some(Atom::Emb(pc)) => { cur = Cursor::Emb(pc, 0); rem -= 1; moved = moved.saturating_sub(1); }
-                    Some(Atom::Run(pr, plen)) => { cur = Cursor::Text(pr, plen - 1); rem -= 1; moved = moved.saturating_sub(1); }
+                    Some(Atom::Emb(pc)) => { cur = Cursor::Emb(pc, 0); rem -= 1; moved += 1; }
+                    Some(Atom::Run(pr, plen)) => { cur = Cursor::Text(pr, plen - 1); rem -= 1; moved += 1; }
                     None => break,
                 },
                 Cursor::Text(n, idx) if idx > 0 => {
                     let take = (rem as usize).min(idx);
                     cur = Cursor::Text(n, idx - take);
                     rem -= take as u32;
-                    moved = moved.saturating_sub(take.min(i32::MAX as usize) as i32);
+                    moved += take as u32;
                 }
                 Cursor::Text(n, _) => match prev_atom(tree, &root, n) {
-                    Some(Atom::Emb(pc)) => { cur = Cursor::Emb(pc, 0); rem -= 1; moved = moved.saturating_sub(1); }
-                    Some(Atom::Run(pr, plen)) => { cur = Cursor::Text(pr, plen - 1); rem -= 1; moved = moved.saturating_sub(1); }
+                    Some(Atom::Emb(pc)) => { cur = Cursor::Emb(pc, 0); rem -= 1; moved += 1; }
+                    Some(Atom::Run(pr, plen)) => { cur = Cursor::Text(pr, plen - 1); rem -= 1; moved += 1; }
                     None => break,
                 },
             }
         }
     }
-    ((moved != 0).then_some(cur), moved)
+    ((moved != 0).then_some(cur), signed_moved(moved, count))
 }
 
 fn apply_moved_endpoint<'a>(
@@ -273,7 +277,7 @@ pub(super) fn move_runs_unit<'a>(
         let Some(cur) = cursor_from_resolved(tree, &root, &ResolvedEp::Text(range.start())) else {
             return Ok((None, 0));
         };
-        let (next, moved) = step_char(tree, root, cur, count, false, degenerate);
+        let (next, moved) = step_char(tree, root, cur, count, degenerate);
         return Ok((next.map(|c| cursor_to_state(root, c, degenerate)), moved));
     }
     let start = if degenerate { range.start() } else { back_to_unit_start(range.start(), unit)? };
@@ -299,7 +303,7 @@ pub(super) fn move_runs_endpoint<'a>(
         let Some(cur) = cursor_from_resolved(tree, &root, &ResolvedEp::Text(base)) else {
             return Ok((None, 0));
         };
-        let (next, moved) = step_char(tree, root, cur, count, true, false);
+        let (next, moved) = step_char(tree, root, cur, count, true);
         let Some(nc) = next else { return Ok((None, 0)); };
         let next_ep = match nc {
             Cursor::Emb(c, off) => DocEndpoint::Embedded { child: c.id(), offset: off },
@@ -353,7 +357,7 @@ fn embedded_before_ep<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedE
     let root_id = root.id();
     let mut cur = match ep {
         ResolvedEp::DocStart(_) => return None,
-        ResolvedEp::DocEnd(_) => last_preorder(*root),
+        ResolvedEp::DocEnd(_) => last_preorder(root, *root),
         ResolvedEp::Embedded { child, offset: 0, .. } => {
             return adjacent_same_anchor_embedded(tree, root, *child, false);
         }
@@ -363,13 +367,13 @@ fn embedded_before_ep<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, ep: &ResolvedE
             if n.id() == root_id || n.role() != Role::TextRun || p.inner.character_index != 0 {
                 return None;
             }
-            prev_preorder(tree, root_id, n)
+            prev_preorder(tree, root, root_id, n)
         }
     };
     while let Some(node) = cur {
         if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return None; }
         if is_textless_embedded(root, &node) { return Some(node.id()); }
-        cur = prev_preorder(tree, root_id, node);
+        cur = prev_preorder(tree, root, root_id, node);
     }
     None
 }
@@ -402,7 +406,7 @@ fn move_from_embedded<'a>(
         ));
     }
     if unit == TextUnit_Character {
-        let (next, moved) = step_char(tree, root_node, Cursor::Emb(child_node, s), count, false, degenerate);
+        let (next, moved) = step_char(tree, root_node, Cursor::Emb(child_node, s), count, degenerate);
         return Ok((next.map(|c| cursor_to_state(root_node, c, degenerate)), moved));
     }
     if count > 0 {
@@ -599,7 +603,7 @@ impl PlatformRange {
             }
             if unit == TextUnit_Character {
                 let Some(cur) = cursor_from_resolved(tree, &root_node, &rs) else { return Ok(0); };
-                let (next, moved) = step_char(tree, root_node, cur, count, false, degenerate);
+                let (next, moved) = step_char(tree, root_node, cur, count, degenerate);
                 if let Some(c) = next { *state = cursor_to_state(root_node, c, degenerate); }
                 return Ok(moved);
             }
@@ -648,7 +652,7 @@ impl PlatformRange {
             let cur_res = if to_end { &re } else { &rs };
             if unit == TextUnit_Character {
                 let Some(cur) = cursor_from_resolved(tree, &root_node, cur_res) else { return Ok(0); };
-                let (next, moved) = step_char(tree, root_node, cur, count, true, false);
+                let (next, moved) = step_char(tree, root_node, cur, count, true);
                 if let Some(nc) = next {
                     let next_ep = match nc {
                         Cursor::Emb(c, off) => DocEndpoint::Embedded { child: c.id(), offset: off },
