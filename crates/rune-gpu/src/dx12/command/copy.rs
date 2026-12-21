@@ -45,7 +45,7 @@ fn footprint_copy_location(
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: offset,
+                Offset: buf.base_offset + offset,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: format,
                     Width: width,
@@ -189,7 +189,9 @@ impl Dx12CommandEncoder {
         dst_offset: u64,
         size: u64,
     ) -> Result<(), Dx12Error> {
-        if src.identity() == dst.identity() || ptr::eq(src.resource.as_raw(), dst.resource.as_raw()) {
+        if src.identity() == dst.identity()
+            || (dst.heap_type != D3D12_HEAP_TYPE_UPLOAD && ptr::eq(src.resource.as_raw(), dst.resource.as_raw()))
+        {
             return Err(Dx12Error::InvalidArgument(
                 "copy_buffer_to_buffer source and destination must be distinct buffers".into(),
             ));
@@ -222,7 +224,7 @@ impl Dx12CommandEncoder {
         self.retained_mut().buffers.push(dst.clone());
         let list = self.ensure_list()?;
         // SAFETY: validated buffer copy region on open command list.
-        unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
+        unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src.base_offset + src_offset, size) };
         self.record_buffer_overwrite(dst, dst_offset, size);
         self.stats.commands += 1;
         Ok(())

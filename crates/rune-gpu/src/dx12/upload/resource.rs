@@ -5,7 +5,7 @@
 
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::win_com::d3d12::*;
@@ -22,11 +22,13 @@ use crate::types;
 #[doc(hidden)]
 pub struct Dx12BufferInner {
     pub resource: ID3D12Resource,
+    pub(crate) base_offset: u64,
     pub gpu_va: u64,
     size: u64,
     pub usage: types::BufferUsages,
     pub(crate) heap_type: D3D12_HEAP_TYPE,
     pub(crate) needs_zero_init: AtomicBool,
+    pub(crate) destroyed: AtomicBool,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
     pub(crate) creation_staging: Mutex<Option<super::UploadSlice>>,
     pub(crate) last_used_serial: AtomicU64,
@@ -39,11 +41,13 @@ pub struct Dx12BufferInner {
     /// Weak so `ErrorHub` callbacks capturing buffers or bind groups cannot form a cycle.
     pub(crate) hub: Weak<ErrorHub>,
     _placed: Option<PlacedAllocation>,
+    upload_slice: Option<super::UploadSlice>,
     _live: Option<Dx12Live>,
 }
 
 // SAFETY: `mapped_ptr` points into `resource`'s persistently mapped host memory (unmapped in
-// `Drop`); every other field is `Send + Sync` or synchronized via `Mutex` / atomics.
+// `Drop`, or owned by `upload_slice`'s `UploadSlabInner` when ring-backed); every other field is
+// `Send + Sync` or synchronized via `Mutex` / atomics.
 unsafe impl Send for Dx12BufferInner {}
 // SAFETY: access to `mapped_ptr` is synchronized via `BufferMapState`, `ActiveMapLeases`, and
 // `host_write_lock`; every other mutable field is wrapped in `Mutex` or an atomic.
@@ -51,18 +55,54 @@ unsafe impl Sync for Dx12BufferInner {}
 
 impl Drop for Dx12BufferInner {
     fn drop(&mut self) {
-        if self.mapped_ptr.is_some() {
-            // SAFETY: subresource 0 was persistently mapped once in `Dx12Buffer::new`.
+        if self.mapped_ptr.is_some() && self.upload_slice.is_none() {
+            // SAFETY: subresource 0 was persistently mapped once in `Dx12Buffer::new`; ring-backed
+            // slices delegate `Unmap` to `UploadSlabInner::drop`.
             unsafe { self.resource.Unmap(0, None) };
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferHeapPlan {
+    Readback,
+    UploadCommitted,
+    UploadRing,
+    Default,
+}
+
+/// Pure `COPY_SRC` buffers created with `mapped_at_creation: true` are single-upload staging
+/// buffers (never GPU-written or re-mapped), so placing them directly on `D3D12_HEAP_TYPE_UPLOAD`
+/// avoids a `DEFAULT` VRAM allocation and an extra `CopyBufferRegion` on `unmap()`. Sizes up to
+/// half a 2 MiB [`super::UploadRing`] slab suballocate from the ring to skip per-buffer
+/// `CreateCommittedResource`/`Map`/`Unmap` syscalls; larger ones use a committed `UPLOAD` resource
+/// without holding the ring lock across resource creation.
+fn select_buffer_heap_plan(
+    usage: types::BufferUsages,
+    mapped_at_creation: bool,
+    aligned_size: u64,
+) -> BufferHeapPlan {
+    if usage.contains(types::BufferUsages::MAP_READ) {
+        BufferHeapPlan::Readback
+    } else if usage.contains(types::BufferUsages::MAP_WRITE) {
+        BufferHeapPlan::UploadCommitted
+    } else if mapped_at_creation && usage == types::BufferUsages::COPY_SRC {
+        if aligned_size <= super::ring::UPLOAD_SLAB_SIZE / 2 {
+            BufferHeapPlan::UploadRing
+        } else {
+            BufferHeapPlan::UploadCommitted
+        }
+    } else {
+        BufferHeapPlan::Default
+    }
+}
+
 /// Concrete zero-vtable DX12 GPU buffer.
 ///
-/// Shares synchronization and COM state inside `Arc<Dx12BufferInner>` (1 `Arc` for `DEFAULT`
-/// buffers; host-visible buffers also allocate a decoupled `Arc` for map state so queued map
-/// callbacks never retain `ID3D12Resource`), keeping `aligned_size` inline (16 bytes total) so
+/// Shares synchronization and COM state inside `Arc<Dx12BufferInner>` (1 `Arc` for `DEFAULT` and
+/// staging-only buffers; `MAP_READ`/`MAP_WRITE` buffers also allocate a decoupled `Arc` for map
+/// state so queued map callbacks never retain `ID3D12Resource`), keeping `aligned_size` inline
+/// (16 bytes total) so
 /// cloned handles can override it independently in tests.
 #[derive(Clone)]
 pub struct Dx12Buffer {
@@ -91,62 +131,101 @@ impl Dx12Buffer {
         } else {
             desc.size.max(4)
         };
-        let is_readback = desc.usage.contains(types::BufferUsages::MAP_READ);
-        let is_upload = !is_readback && desc.usage.contains(types::BufferUsages::MAP_WRITE);
-        let (heap_type, initial_state) = if is_readback {
-            (D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)
-        } else if is_upload {
-            (D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)
-        } else {
-            (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)
-        };
-        let mut flags = D3D12_RESOURCE_FLAG_NONE;
-        if desc.usage.contains(types::BufferUsages::STORAGE) && heap_type == D3D12_HEAP_TYPE_DEFAULT
-        {
-            flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        }
-        let rdesc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: aligned_size,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: flags,
-        };
-        let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
-            allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None, true)?
-        } else {
-            let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
-            let mut raw: Option<ID3D12Resource> = None;
-            // SAFETY: valid committed host-visible buffer descriptor.
-            unsafe {
-                device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdesc, initial_state, None, &mut raw)
+        let plan = select_buffer_heap_plan(desc.usage, desc.mapped_at_creation, aligned_size);
+        let (heap_type, initial_state) = match plan {
+            BufferHeapPlan::Readback => (D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST),
+            BufferHeapPlan::UploadCommitted | BufferHeapPlan::UploadRing => {
+                (D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)
             }
-            .map_err(|e| Dx12Error::from_win("CreateCommittedResource(host buffer)", &e))?;
-            (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None)
+            BufferHeapPlan::Default => (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
         };
-        set_debug_name(&resource, desc.label);
-
-        let mapped_ptr = if heap_type != D3D12_HEAP_TYPE_DEFAULT {
-            let mut ptr_raw = ptr::null_mut();
-            let read_range = if heap_type == D3D12_HEAP_TYPE_UPLOAD {
-                Some(D3D12_RANGE { Begin: 0, End: 0 })
+        let (resource, base_offset, placed, upload_slice, mapped_ptr) =
+            if plan == BufferHeapPlan::UploadRing {
+                let mut slice = sync.upload_ring.alloc_upload_slice(
+                    device,
+                    aligned_size,
+                    u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
+                )?;
+                // Recycled upload slabs retain prior bytes; zero-fill to uphold
+                // `mapped_at_creation` zero-initialization across all callers.
+                slice.as_mut_slice().fill(0);
+                let resource = slice.upload_ref.resource.clone();
+                let base_offset = slice.upload_ref.offset;
+                let mapped_ptr = Some(slice.as_non_null());
+                (resource, base_offset, None, Some(slice), mapped_ptr)
             } else {
-                None
+                let mut flags = D3D12_RESOURCE_FLAG_NONE;
+                if desc.usage.contains(types::BufferUsages::STORAGE)
+                    && heap_type == D3D12_HEAP_TYPE_DEFAULT
+                {
+                    flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                }
+                let rdesc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Alignment: 0,
+                    Width: aligned_size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                };
+                let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
+                    allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None, true)?
+                } else {
+                    let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+                    let mut raw: Option<ID3D12Resource> = None;
+                    // SAFETY: valid committed host-visible buffer descriptor.
+                    unsafe {
+                        device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdesc, initial_state, None, &mut raw)
+                    }
+                    .map_err(|e| Dx12Error::from_win("CreateCommittedResource(host buffer)", &e))?;
+                    (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None)
+                };
+                set_debug_name(&resource, desc.label);
+
+                let mapped_ptr = if heap_type != D3D12_HEAP_TYPE_DEFAULT {
+                    let zero_len = if desc.mapped_at_creation
+                        && desc.usage == types::BufferUsages::COPY_SRC
+                    {
+                        usize::try_from(aligned_size)
+                            .ok()
+                            .filter(|&n| n <= isize::MAX as usize)
+                            .ok_or_else(|| {
+                                Dx12Error::OutOfMemory("staging buffer exceeds address space".into())
+                            })?
+                    } else {
+                        0
+                    };
+                    let mut ptr_raw = ptr::null_mut();
+                    let read_range = if heap_type == D3D12_HEAP_TYPE_UPLOAD {
+                        Some(D3D12_RANGE { Begin: 0, End: 0 })
+                    } else {
+                        None
+                    };
+                    // SAFETY: committed `UPLOAD`/`READBACK` buffer supports persistent CPU mapping.
+                    unsafe { resource.Map(0, read_range.as_ref().map(ptr::from_ref), Some(&mut ptr_raw)) }
+                        .map_err(|e| Dx12Error::from_win("Map(persistent buffer)", &e))?;
+                    let mapped = NonNull::new(ptr_raw.cast::<u8>());
+                    if zero_len > 0 {
+                        if let Some(base) = mapped {
+                            // SAFETY: `resource` was just mapped for `aligned_size` writable bytes
+                            // (`<= isize::MAX`) and is uniquely owned; omitting `CREATE_NOT_ZEROED`
+                            // is only "almost always" zeroed, so zero-fill explicitly to match the
+                            // prior `mapped_at_creation` staging guarantee.
+                            unsafe { ptr::write_bytes(base.as_ptr(), 0, zero_len) };
+                        }
+                    }
+                    mapped
+                } else {
+                    None
+                };
+                (resource, 0, placed, None, mapped_ptr)
             };
-            // SAFETY: committed `UPLOAD`/`READBACK` buffer supports persistent CPU mapping.
-            unsafe { resource.Map(0, read_range.as_ref().map(ptr::from_ref), Some(&mut ptr_raw)) }
-                .map_err(|e| Dx12Error::from_win("Map(persistent buffer)", &e))?;
-            NonNull::new(ptr_raw.cast::<u8>())
-        } else {
-            None
-        };
         // SAFETY: live D3D12 buffer has a constant GPU virtual address for its lifetime.
-        let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
+        let gpu_va = unsafe { resource.GetGPUVirtualAddress() } + base_offset;
         let is_recycled = placed.as_ref().is_some_and(|p| p.recycled);
         let staging_size = if is_recycled { aligned_size } else { desc.size.max(4) };
         let creation_staging = if desc.mapped_at_creation && heap_type == D3D12_HEAP_TYPE_DEFAULT {
@@ -163,8 +242,11 @@ impl Dx12Buffer {
         } else {
             BufferMapState::Unmapped
         };
+        let is_mappable =
+            desc.usage.intersects(types::BufferUsages::MAP_READ | types::BufferUsages::MAP_WRITE);
         let inner = Arc::new(Dx12BufferInner {
             resource,
+            base_offset,
             gpu_va,
             size: desc.size,
             usage: desc.usage,
@@ -172,17 +254,19 @@ impl Dx12Buffer {
             needs_zero_init: AtomicBool::new(
                 heap_type == D3D12_HEAP_TYPE_DEFAULT && !desc.mapped_at_creation && is_recycled,
             ),
+            destroyed: AtomicBool::new(false),
             mapped_ptr,
             creation_staging: Mutex::new(creation_staging),
             last_used_serial: AtomicU64::new(0),
             state: Mutex::new(initial_state),
-            map_state: BufferMapSlot::new(initial_map_state, mapped_ptr.is_some()),
+            map_state: BufferMapSlot::new(initial_map_state, is_mappable && mapped_ptr.is_some()),
             map_leases: Mutex::new(ActiveMapLeases::default()),
             map_gen: AtomicU64::new(0),
             host_write_lock: Mutex::new(()),
             sync: Arc::downgrade(sync),
             hub: Weak::new(),
             _placed: placed,
+            upload_slice,
             _live: None,
         });
         Ok(Self { aligned_size, inner })
@@ -199,6 +283,9 @@ impl Dx12Buffer {
     }
 
     pub fn destroy(&self) {
+        // Set `destroyed` before `destroy_buffer()` clears `mapped_or_pending` so a concurrent
+        // `ensure_buffer_submittable` observing `!is_mapped_or_pending()` cannot miss destruction.
+        self.destroyed.store(true, Ordering::Release);
         self.destroy_buffer();
     }
 

@@ -32,21 +32,44 @@ use super::{
     SubmittedBuffers,
 };
 
+/// Rejects submitting mapped, in-flight-mapping, or destroyed buffers (preventing CPU/GPU races
+/// when a caller calls `destroy()` while retaining a live mapped range view). Already-queued
+/// `upload_ring` destinations pass `allow_destroyed_unleased = true` so a buffer destroyed with no
+/// live views after `write_buffer`/`unmap` still drains instead of permanently wedging `submit`.
 #[cold] #[inline(never)]
-pub(super) fn ensure_buffer_submittable_slow(buf: &Dx12Buffer, upcoming_serial: u64) -> Result<(), Dx12Error> {
-    match *buf.map_state.lock().unwrap_or_else(|e| e.into_inner()) {
+pub(super) fn ensure_buffer_submittable_slow(
+    buf: &Dx12Buffer,
+    upcoming_serial: u64,
+    allow_destroyed_unleased: bool,
+) -> Result<(), Dx12Error> {
+    if !allow_destroyed_unleased && buf.destroyed.load(Ordering::Acquire) {
+        return Err(Dx12Error::InvalidArgument(
+            "cannot submit command buffer referencing a destroyed buffer".into(),
+        ));
+    }
+    let state = buf.map_state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
         BufferMapState::Mapped { .. } => Err(Dx12Error::InvalidArgument(
             "cannot submit command buffer referencing a mapped buffer".into(),
         )),
-        BufferMapState::PendingMap { submission, .. } if submission < upcoming_serial => {
+        BufferMapState::PendingMap { submission, .. } if *submission < upcoming_serial => {
             Err(Dx12Error::InvalidArgument(
                 "cannot submit command buffer referencing a buffer with an in-flight map_async"
                     .into(),
             ))
         }
-        BufferMapState::PendingMap { .. }
-        | BufferMapState::Unmapped
-        | BufferMapState::Destroyed => Ok(()),
+        BufferMapState::Destroyed => {
+            if allow_destroyed_unleased
+                && buf.map_leases.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            {
+                Ok(())
+            } else {
+                Err(Dx12Error::InvalidArgument(
+                    "cannot submit command buffer referencing a destroyed buffer".into(),
+                ))
+            }
+        }
+        BufferMapState::PendingMap { .. } | BufferMapState::Unmapped => Ok(()),
     }
 }
 
