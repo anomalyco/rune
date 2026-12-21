@@ -383,7 +383,15 @@ pub enum HangingIndent {
     /// Indent every wrapped continuation line of a paragraph by the shaped advance of that
     /// paragraph's first `n` Unicode scalar values (`> 0`).
     Chars(u32),
+    /// Indent every wrapped continuation line of a paragraph by the shaped advance of that
+    /// paragraph's leading spaces and tabs (tabs expanded to their tab stops) plus the next
+    /// `extra_cols` characters (one column each in a fixed-pitch face), clamped to half the
+    /// paragraph's first-line width. Suits wrapped source code.
+    LeadingWhitespace { extra_cols: u8 },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<HangingIndent>() == 8);
 
 impl HangingIndent {
     /// Converts a point width into a [`HangingIndent`]. Non-finite values return `None` (ignored);
@@ -414,6 +422,12 @@ impl HangingIndent {
         matches!(self, Self::None)
     }
 
+    /// Whether resolving this indent reads the paragraph's text.
+    #[inline]
+    pub const fn reads_text(self) -> bool {
+        matches!(self, Self::Chars(_) | Self::LeadingWhitespace { .. })
+    }
+
     /// Canonical `(tag, bits)` representation for layout cache hashing.
     #[inline]
     pub fn hash_bits(self) -> (u8, u32) {
@@ -423,6 +437,7 @@ impl HangingIndent {
             Self::Points(_) => (0, 0),
             Self::Chars(n) if n > 0 => (2, n),
             Self::Chars(_) => (0, 0),
+            Self::LeadingWhitespace { extra_cols } => (3, u32::from(extra_cols)),
         }
     }
 }

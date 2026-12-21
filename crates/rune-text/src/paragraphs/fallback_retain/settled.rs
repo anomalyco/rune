@@ -151,7 +151,7 @@ impl TextSystem {
         }
         let old_content = laid.keyed.as_ref().and_then(|k| k.content.clone());
         let hi = laid.hanging_indent;
-        if matches!(hi, HangingIndent::Chars(_)) && old_content.is_none() {
+        if hi.reads_text() && old_content.is_none() {
             return false;
         }
         let mut pl = (**laid).clone();

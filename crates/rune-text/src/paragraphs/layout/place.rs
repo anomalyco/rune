@@ -176,7 +176,7 @@ impl<'a, 'b> ParagraphPlacer<'a, 'b> {
                     source.old_slice()[kept_idx.expect("checked Some")].layout.clone()
                 } else { twin.expect("checked Some").layout.clone() };
                 if spec.redacted { l.redacted.set(true); }
-                let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
+                let text = if spec.hanging_indent.reads_text() { para_text(&isolates) } else { Cow::Borrowed("") };
                 defer_rebreak::note_shaped_rebreak();
                 line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, ctx.align, 0.0, &[]);
                 id::stamp(&l);
@@ -225,7 +225,7 @@ impl<'a, 'b> ParagraphPlacer<'a, 'b> {
         let want_frac = if layout.len() > 1 { (self.y - self.y.floor()) as f32 } else { 0.0 };
         if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
             let old_id = id::of(&layout);
-            let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
+            let text = if spec.hanging_indent.reads_text() { para_text(&isolates) } else { Cow::Borrowed("") };
             line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, ctx.align, f64::from(want_frac), &resolved_widgets.interior_gaps);
             let new_id = id::stamp(&layout);
             if resolved_widgets.interior_gaps.is_empty() && let Some(old_id) = old_id { ts.rebind_incremental_layout_id(old_id, new_id); }

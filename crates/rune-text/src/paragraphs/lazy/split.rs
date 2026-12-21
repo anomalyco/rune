@@ -45,6 +45,7 @@ pub(super) fn split_run(
     lazy: &Lazy,
     max_width: Option<f32>,
     align: Alignment,
+    hanging: HangingIndent,
     paragraphs: &[Paragraph],
     k: usize,
     sh: types::ShiftDelta,
@@ -53,7 +54,7 @@ pub(super) fn split_run(
     family_features_hash: u64,
     lazy_unique: bool,
 ) -> Vec<Paragraph> {
-    split_run_with(lazy, max_width, align, paragraphs, k, sh, SplitTarget::Rows(rows.0, rows.1), shaped_epoch, family_features_hash, lazy_unique)
+    split_run_with(lazy, max_width, align, hanging, paragraphs, k, sh, SplitTarget::Rows(rows.0, rows.1), shaped_epoch, family_features_hash, lazy_unique)
 }
 
 /// Returns a cloned [`ParagraphLayout`] (never mutating `laid`) with packed waiting run `k` split
@@ -79,6 +80,7 @@ pub(in crate::paragraphs) fn split_waiting_run_in_layout(
         lazy,
         laid.max_width,
         laid.align,
+        laid.hanging_indent,
         &laid.paragraphs,
         k,
         sh,
@@ -141,6 +143,7 @@ fn split_run_with(
     lazy: &Lazy,
     max_width: Option<f32>,
     align: Alignment,
+    hanging: HangingIndent,
     paragraphs: &[Paragraph],
     k: usize,
     sh: types::ShiftDelta,
@@ -151,7 +154,7 @@ fn split_run_with(
 ) -> Vec<Paragraph> {
     let r = &paragraphs[k];
     if r.is_fixed_wrap()
-        && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align)
+        && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align, hanging)
     {
         return split_fixed_wrap_run_with(lazy, cfg, r, sh, target, shaped_epoch, family_features_hash, lazy_unique);
     }

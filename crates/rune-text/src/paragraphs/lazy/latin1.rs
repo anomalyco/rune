@@ -560,6 +560,7 @@ fn for_each_visual_line_with_plan(
                 advance: bx,
                 hanging: sum_ws_rev(bws, bi),
                 soft_wrap_end: true,
+                indent: 0.0,
             }) {
                 return false;
             }
@@ -582,6 +583,7 @@ fn for_each_visual_line_with_plan(
             advance: cur_x,
             hanging,
             soft_wrap_end: false,
+            indent: 0.0,
         });
     }
     true

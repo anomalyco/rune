@@ -380,10 +380,11 @@ fn scan_overflow_slice(
     (None, false)
 }
 
-/// Lazily checks whether any unwrapped line of `code` exceeds the code card's inner width at
-/// device `scale`, matching `border_layout()`'s pixel-snapped 0.5 pt border (`device::border`).
+/// Lazily checks whether any unwrapped line of `code` exceeds the code card's inner width
+/// (`text_width` less `inset` and `pad_x` each side). The card's hairline border takes no layout
+/// width, so the answer is the same at every device scale.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::markdown) fn code_overflows_at(
+pub(in crate::markdown) fn code_overflows(
     code: &str,
     digest: Option<(u64, u64)>,
     stream: Option<VerifiedCodeStream>,
@@ -391,14 +392,10 @@ pub(in crate::markdown) fn code_overflows_at(
     text_width: Option<f32>,
     inset: f32,
     pad_x: f32,
-    scale: f32,
 ) -> bool {
     let Some(text_w) = text_width else { return false };
     if code.is_empty() { return false; }
-    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    // Match `rune::runtime::commit::device::border` + `pixel_snap::line_width` for `.border(0.5, ..)`.
-    let border_side = (0.5 * s + 1.0 / 64.0).floor().max(1.0) / s;
-    let avail = text_w - inset - 2.0 * pad_x - 2.0 * border_side;
+    let avail = text_w - inset - 2.0 * pad_x;
     if avail <= 0.0 { return code.bytes().any(|b| b != b'\n' && b != b'\r'); }
     let pre_epoch = rune::text::font_epoch();
     let Some(mk) = crate::metrics_key() else {
@@ -476,7 +473,7 @@ mod tests {
     fn verified_stream_append_skips_prefix_rehash_and_unverified_rechecks() {
         test_rest_code_caches();
         let font = TextStyle::new(13.0, 400.0).mono();
-        let (width, inset, pad_x, scale) = (Some(260.0), 0.0, 12.0, 1.0);
+        let (width, inset, pad_x) = (Some(260.0), 0.0, 12.0);
         let head = "let head_mark = 1;\n";
         let tail = "let tail_mark = 3;\n";
         let mid_short = "0123456789\n".repeat(10);
@@ -487,24 +484,24 @@ mod tests {
         let s1 = format!("{head}{mid_short}{tail}");
         let s2 = format!("{head}{mid_short}{tail}let d = 4;\n");
         let s3 = format!("{head}{mid_short}{tail}let d = 4;\nlet e = 5;");
-        assert!(!code_overflows_at(&s1, None, Some(k_e1), font, width, inset, pad_x, scale));
+        assert!(!code_overflows(&s1, None, Some(k_e1), font, width, inset, pad_x));
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(!code_overflows_at(&s2, None, Some(k_e1), font, width, inset, pad_x, scale));
-        assert!(!code_overflows_at(&s3, None, Some(k_e1), font, width, inset, pad_x, scale));
+        assert!(!code_overflows(&s2, None, Some(k_e1), font, width, inset, pad_x));
+        assert!(!code_overflows(&s3, None, Some(k_e1), font, width, inset, pad_x));
         assert_eq!(STREAM_PREFIX_HASH_CALLS.get(), 0, "verified appends must skip full-prefix rehash");
 
         // Different `src_start` on the same `(source_id, epoch)` must re-verify even when
         // sentinels and length match.
         let edited = format!("{head}{mid_wide}{tail}let d = 4;\nlet e = 5;\n");
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(code_overflows_at(&edited, None, Some(stream_key(10, 1, 200)), font, width, inset, pad_x, scale));
+        assert!(code_overflows(&edited, None, Some(stream_key(10, 1, 200)), font, width, inset, pad_x));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "shifted src_start must re-verify prefix hash");
 
         // Epoch bump after a same-length mid-prefix rewrite also re-verifies and detects overflow.
         test_rest_code_caches();
-        assert!(!code_overflows_at(&s2, None, Some(k_e1), font, width, inset, pad_x, scale));
+        assert!(!code_overflows(&s2, None, Some(k_e1), font, width, inset, pad_x));
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(code_overflows_at(&edited, None, Some(stream_key(10, 2, 8)), font, width, inset, pad_x, scale));
+        assert!(code_overflows(&edited, None, Some(stream_key(10, 2, 8)), font, width, inset, pad_x));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "epoch bump must re-verify prefix hash");
 
         // An unkeyed extension clears the slot's verified tag so a later call with the old stream
@@ -512,14 +509,14 @@ mod tests {
         test_rest_code_caches();
         let k2 = stream_key(20, 1, 8);
         let base = format!("{head}let b = 2;\n{tail}");
-        assert!(!code_overflows_at(&base, None, Some(k2), font, width, inset, pad_x, scale));
+        assert!(!code_overflows(&base, None, Some(k2), font, width, inset, pad_x));
         let unkeyed = format!("{base}{mid_short}{tail}");
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(!code_overflows_at(&unkeyed, None, None, font, width, inset, pad_x, scale));
+        assert!(!code_overflows(&unkeyed, None, None, font, width, inset, pad_x));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "unkeyed match must verify prefix hash");
         let mutated = format!("{base}{mid_wide}{tail}let z = 0;\n");
         STREAM_PREFIX_HASH_CALLS.set(0);
-        assert!(code_overflows_at(&mutated, None, Some(k2), font, width, inset, pad_x, scale));
+        assert!(code_overflows(&mutated, None, Some(k2), font, width, inset, pad_x));
         assert!(STREAM_PREFIX_HASH_CALLS.get() > 0, "old stream key must re-verify after unkeyed update");
         test_rest_code_caches();
     }

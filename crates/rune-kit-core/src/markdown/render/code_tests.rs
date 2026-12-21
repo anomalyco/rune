@@ -359,10 +359,10 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
 }
 
 #[test]
-fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit_shrink_and_rest() {
+fn code_overflows_streaming_prefix_memo_matches_fresh_scan_across_append_edit_shrink_and_rest() {
     let font = rune::TextStyle::new(13.0, 400.0).mono();
     let width = Some(260.0);
-    let (inset, pad_x, scale) = (0.0, 12.0, 1.0);
+    let (inset, pad_x) = (0.0, 12.0);
     let wide_line = "let wide = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
 
     let steps = vec![
@@ -385,7 +385,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
         .iter()
         .map(|s| {
             super::test_rest_code_caches();
-            super::code_overflows_at(s, None, None, font, width, inset, pad_x, scale)
+            super::code_overflows(s, None, None, font, width, inset, pad_x)
         })
         .collect();
     assert!(!expected[0] && !expected[3] && expected[4] && !expected[5] && expected[6] && expected[7] && !expected[8]);
@@ -394,7 +394,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
     super::test_rest_code_caches();
     let mut after_seed_overflow_entries = 0usize;
     for (i, (src, want)) in steps.iter().zip(expected.iter()).enumerate() {
-        let got = super::code_overflows_at(src, None, None, font, width, inset, pad_x, scale);
+        let got = super::code_overflows(src, None, None, font, width, inset, pad_x);
         assert_eq!(got, *want, "step {i} mismatch for {src:?}");
         if i == 0 {
             after_seed_overflow_entries = super::test_overflow_cache_counts().0;
@@ -405,7 +405,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
         } else if i == 7 {
             // Settled `digest: None` redraw after `prefix_overflows` skips OverflowCache::insert.
             let ov_before = super::test_overflow_cache_counts().0;
-            assert!(super::code_overflows_at(src, None, None, font, width, inset, pad_x, scale));
+            assert!(super::code_overflows(src, None, None, font, width, inset, pad_x));
             assert_eq!(super::test_overflow_cache_counts().0, ov_before);
         }
     }
@@ -413,7 +413,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
     // 5 distinct blocks stay bounded by the 4-slot LRU streaming memo, and rest() clears both.
     for k in 0..5 {
         let blk = format!("// block {k}\nlet v = {k};\n");
-        let _ = super::code_overflows_at(&blk, None, None, font, width, inset, pad_x, scale);
+        let _ = super::code_overflows(&blk, None, None, font, width, inset, pad_x);
     }
     assert!(super::test_overflow_cache_counts().1 <= 4);
     super::test_rest_code_caches();

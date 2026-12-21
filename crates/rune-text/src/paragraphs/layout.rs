@@ -388,7 +388,7 @@ impl TextSystem {
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
-        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere).filter(|c| input || !c.proportional)).flatten();
+        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere).and_then(|c| c.with_hanging(spec.hanging_indent)).filter(|c| input || !c.proportional)).flatten();
         let pair_cache = lazy::AsciiPairCache::default();
         let mut wrap_stage = lazy::WrapStage::for_existing(
             source.prev()
@@ -465,7 +465,7 @@ impl TextSystem {
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
         let sorted_widgets = defer_rebreak::sort_line_widgets(spec.line_widgets);
         let init_cap = if can_defer_shaped_rebreak { eager_s + eager_e + n.div_ceil(RUN_LINES) + 64 } else { n };
-        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.pills.is_empty() && spec.inline_boxes.is_empty();
+        let can_share_blank = !spec.is_byte_order() && matches!(spec.hanging_indent, HangingIndent::None | HangingIndent::LeadingWhitespace { .. }) && spec.pills.is_empty() && spec.inline_boxes.is_empty();
         let primary_face = fallback_retain::resolve_layout_primary_face(self, no_pills_or_blocks, style);
         let (epoch_start, family_features_hash) = (self.shaped_epoch, self.font_state.family_features_hash);
         let prev_primary_matches = prev_poisoned || source.prev().and_then(|p| p.keyed.as_ref()).and_then(|k| k.primary_face) == primary_face;

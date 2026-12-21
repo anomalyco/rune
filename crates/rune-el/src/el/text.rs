@@ -325,6 +325,26 @@ impl El {
         [fn(e)] hanging_indent_chars / set_hanging_indent_chars(chars: usize) => {
             apply_hanging_indent(&mut e.text, crate::text::HangingIndent::chars(chars));
         };
+        /// Indents every wrapped continuation line of each paragraph to that paragraph's own
+        /// leading whitespace (tabs expanded to their tab stops) plus `extra_cols` more columns,
+        /// clamped to half the line width, while keeping line 0 and every line after an explicit
+        /// `\n` flush at the inline-start edge. Suits wrapped source code: a continuation reads as
+        /// part of its line instead of a new statement at column 0.
+        ///
+        /// The indent is layout only: the text, selection, copy and span byte offsets are unchanged.
+        /// Replaces any [`El::hanging_indent`] or [`El::hanging_indent_chars`].
+        ///
+        /// ```no_run
+        /// # use rune::text;
+        /// let code = text("fn main() {\n    let x = compute(a, b, c);\n}")
+        ///     .w(320.0)
+        ///     .wrap_anywhere()
+        ///     .by_line()
+        ///     .hanging_indent_leading_whitespace(2);
+        /// ```
+        [fn(e)] hanging_indent_leading_whitespace / set_hanging_indent_leading_whitespace(extra_cols: u8) => {
+            apply_hanging_indent(&mut e.text, crate::text::HangingIndent::LeadingWhitespace { extra_cols });
+        };
         /// Attaches optional per-source-line horizontal layout overrides to a [`text`](crate::text()),
         /// [`rich`], or [`text_input`] element.
         ///

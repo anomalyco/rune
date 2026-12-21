@@ -94,7 +94,9 @@ impl ResolvedHanging {
 /// Unwrapped layouts (`max_width.is_none()`) cannot soft-wrap and therefore have no continuation
 /// lines. For [`HangingIndent::Chars`], performs one unwrapped line pass to measure the shaped
 /// advance of each wrapping paragraph's first `n` non-isolate Unicode scalar values (plus any
-/// in-flow inline boxes inside that prefix); when all wrapping paragraphs share the same width
+/// in-flow inline boxes inside that prefix); [`HangingIndent::LeadingWhitespace`] measures the
+/// paragraph's leading spaces and tabs plus `extra_cols` more scalar values the same way, clamped
+/// to half the first line's room; when all wrapping paragraphs share the same width
 /// (such as single-paragraph text or fixed-pitch logs), simplifies to [`ResolvedHanging::Uniform`]
 /// so Parley's native hanging-indent path applies directly.
 #[allow(clippy::too_many_arguments)]
@@ -124,57 +126,90 @@ pub(crate) fn resolve_hanging(
             }
         }
         HangingIndent::Chars(0) => ResolvedHanging::None,
-        HangingIndent::Chars(n) => {
-            let n = n as usize;
-            let has_boxes = !shaped.inline_boxes.is_empty();
-            let para_ranges = crate::paragraph_ranges(text);
-            let mut widths = Vec::with_capacity(para_ranges.len());
-            let mut uniform: Option<f32> = None;
-            let mut all_uniform = true;
-            for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
-                let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
-                let digits = if blk == crate::Block::Code && code_block.line_numbers {
-                    if code_block.digits_override > 0 {
-                        code_block.digits_override
-                    } else {
-                        crate::code_run_digits(blocks, para_idx)
-                    }
-                } else {
-                    0
-                };
-                let ll = line_layout_at(line_layouts, para_idx);
-                if ll.nowrap {
-                    widths.push(0.0);
-                    continue;
-                }
-                let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
-                let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
-                let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
-                let (para_adv, prefix_w) = shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n);
-                let might_wrap = has_boxes || para_adv > line0_room - 1.0;
-                if !might_wrap {
-                    widths.push(0.0);
-                    continue;
-                }
-                widths.push(prefix_w);
-                match uniform {
-                    None => uniform = Some(prefix_w),
-                    Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
-                    Some(_) => {}
-                }
+        HangingIndent::Chars(n) => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |_| n as usize,
+            false,
+        ),
+        HangingIndent::LeadingWhitespace { extra_cols } => resolve_prefix_hanging(
+            shaped, text, blocks, code_block, first_indent, line_layouts, font_size, scale, w,
+            |para| leading_whitespace_chars(para.as_bytes()) + usize::from(extra_cols),
+            true,
+        ),
+    }
+}
+
+/// Number of leading `' '` / `'\t'` bytes in a source line.
+#[inline]
+pub(crate) fn leading_whitespace_chars(line: &[u8]) -> usize {
+    line.iter().take_while(|&&b| b == b' ' || b == b'\t').count()
+}
+
+/// Per-paragraph prefix-advance hanging indent: `prefix_chars` picks each paragraph's prefix
+/// length from its text, and `half_clamp` caps it at half the paragraph's first-line room.
+#[allow(clippy::too_many_arguments)]
+fn resolve_prefix_hanging(
+    shaped: &crate::engine::ShapedParagraph,
+    text: &str,
+    blocks: &[crate::Block],
+    code_block: crate::CodeBlockLayout,
+    first_indent: f32,
+    line_layouts: &[LineLayout],
+    font_size: f32,
+    scale: f32,
+    w: f32,
+    prefix_chars: impl Fn(&str) -> usize,
+    half_clamp: bool,
+) -> ResolvedHanging {
+    let has_boxes = !shaped.inline_boxes.is_empty();
+    let para_ranges = crate::paragraph_ranges(text);
+    let mut widths = Vec::with_capacity(para_ranges.len());
+    let mut uniform: Option<f32> = None;
+    let mut all_uniform = true;
+    for (para_idx, &(p_start, p_end)) in para_ranges.iter().enumerate() {
+        let blk = blocks.get(para_idx).copied().unwrap_or(crate::Block::Paragraph);
+        let digits = if blk == crate::Block::Code && code_block.line_numbers {
+            if code_block.digits_override > 0 {
+                code_block.digits_override
+            } else {
+                crate::code_run_digits(blocks, para_idx)
             }
-            match uniform {
-                None => ResolvedHanging::None,
-                Some(u) if all_uniform => {
-                    if u > 0.0 {
-                        ResolvedHanging::Uniform(u)
-                    } else {
-                        ResolvedHanging::None
-                    }
-                }
-                Some(_) => ResolvedHanging::PerParagraph(widths),
+        } else {
+            0
+        };
+        let ll = line_layout_at(line_layouts, para_idx);
+        if ll.nowrap {
+            widths.push(0.0);
+            continue;
+        }
+        let [blk_indent, right_pad] = blk.pad_px_with(font_size, scale, code_block, digits);
+        let line0_indent = (if para_idx == 0 { first_indent } else { 0.0 }) + indent_px(ll.first_line_x, scale);
+        let line0_room = (w - blk_indent - right_pad - line0_indent).max(0.0);
+        let n = prefix_chars(text.get(p_start..p_end).unwrap_or(""));
+        let (para_adv, prefix_w) = shaped_paragraph_prefix_width(shaped, text, p_start, p_end, n);
+        let might_wrap = has_boxes || para_adv > line0_room - 1.0;
+        if !might_wrap {
+            widths.push(0.0);
+            continue;
+        }
+        let prefix_w = if half_clamp { prefix_w.min(line0_room * 0.5) } else { prefix_w };
+        widths.push(prefix_w);
+        match uniform {
+            None => uniform = Some(prefix_w),
+            Some(u) if (prefix_w - u).abs() > 1e-3 => all_uniform = false,
+            Some(_) => {}
+        }
+    }
+    match uniform {
+        None => ResolvedHanging::None,
+        Some(u) if all_uniform => {
+            if u > 0.0 {
+                ResolvedHanging::Uniform(u)
+            } else {
+                ResolvedHanging::None
             }
         }
+        Some(_) => ResolvedHanging::PerParagraph(widths),
     }
 }
 
