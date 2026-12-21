@@ -1,6 +1,6 @@
-//! Rune: GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs,
-//! Parley/Windfoil text, native Metal and wgpu backends, overlays, owned `rune-a11y` accessibility, media,
-//! and headless tooling.
+//! Rune: GPU-rendered Rust UI framework with keyed element trees, `rune-layout` Flexbox/Grid layout,
+//! analytic springs, `rune-text`/Windfoil text, direct GPU backends, overlays, owned `rune-a11y`
+//! accessibility, media, and headless tooling.
 
 #[cfg(all(
     target_arch = "wasm32",

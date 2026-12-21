@@ -3,7 +3,7 @@ name = "rune"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
+description = "GPU-rendered Rust UI framework with keyed element trees, rune-layout Flexbox/Grid layout, analytic springs, and headless tooling."
 autotests = false
 
 [features]

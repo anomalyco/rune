@@ -318,7 +318,7 @@ App::new(spec).canvas_id("chart").fit_content_height().try_run()?;
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?;
 ```
 
-Inline, the canvas is as wide as its parent and as tall as `AppSpec::size` unless CSS sets its
+Inline, the canvas is as wide as its parent and as tall as `AppSpec.size` unless CSS sets its
 height (or as tall as its content with `fit_content_height`, when vertical wheel and touch pans
 scroll the page); safe-area insets are zero and the title doesn't touch `document.title`. With
 `full_viewport` the canvas is fixed to the visual viewport like Rune's own, so an ancestor with a
@@ -641,11 +641,11 @@ it at its size in points on any display.
 
 Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature, which enables `embedded-sans` and `embedded-mono`). Build with `default-features = false` and `features = ["embedded-sans", "web-browser"]` (or its `embedded-inter` alias; keep `web-browser` enabled so browser `ui-monospace` resolves through the browser's platform face instead of falling back to proportional Inter) to keep bundled Inter while omitting `IBMPlexMono-Regular.ttf` (~152 KiB) when you supply your own monospace font or rely on the browser's `ui-monospace`, or enable `features = ["embedded-mono", "web-browser"]` to bundle IBM Plex Mono without Inter. There is
 no system-font discovery. `App::font_url("fonts/brand.ttf")` fetches a TrueType, OpenType, or
-WOFF2 font alongside GPU setup, before the first frame, and adds it to `AppSpec::fonts` (WOFF2 is
+WOFF2 font alongside GPU setup, before the first frame, and adds it to `AppSpec.fonts` (WOFF2 is
 decoded on web with bounded size limits);
 on native it reads the same path from disk. Point the page's `@font-face` at the same file so the
 browser downloads it once, and build with `default-features = false` to drop the embedded fonts.
-Set `AppSpec::fonts` to static font bytes and `AppSpec::families` to your sans/mono family
+Set `AppSpec.fonts` to static font bytes and `AppSpec.families` to your sans/mono family
 names for branding, additional weights, emoji and scripts outside the default fonts.
 For example, extend a static slice of `rune_theme_opencode::FONTS` with
 `include_bytes!("assets/NotoColorEmoji.ttf")` and the CJK fonts your app needs, then assign
@@ -985,7 +985,7 @@ Browser notifications (`rune-notify`) use the `Notification` API in secure `Wind
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).
-The document title follows `AppSpec::title`, hidden tabs report `is_visible() == false`,
+The document title follows `AppSpec.title`, hidden tabs report `is_visible() == false`,
 and `App::on_frame_drawn` runs on the browser's main thread after each drawn CPU or GPU frame
 (never on unchanged or skipped frames), matching desktop windows; `App::on_frame_encoded` reports
 each of those frames as `Drawn`.
