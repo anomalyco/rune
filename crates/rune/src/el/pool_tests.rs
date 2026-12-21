@@ -553,7 +553,7 @@ fn children_pool_8mib_active_cap_trims_and_drains_with_exact_gauge() {
     pool::clear_pool();
     assert_eq!(MAX_CHILDREN_POOL_BYTES, 8 << 20);
 
-    // Fill bucket 0 past the 8 MiB ceiling and verify excess child Vecs are dropped.
+    // Fill bucket 1 (cap <= 4) past the 8 MiB ceiling and verify excess child Vecs are dropped.
     let one_vec_bytes = 4 * std::mem::size_of::<El>();
     let fit_vecs = MAX_CHILDREN_POOL_BYTES / one_vec_bytes;
     for _ in 0..fit_vecs + 64 {
@@ -681,7 +681,7 @@ fn right_sized_caps_and_trim_pool_to_live_hint_behave_safely() {
 
     let trim_nodes = keep_nodes - 1;
     pool::trim_pool_to_live_hint(trim_nodes);
-    assert_eq!(pool::children_pool_len(), 65, "bucket 0 trims to 64, bucket 1 keeps its 1 entry");
+    assert_eq!(pool::children_pool_len(), 65, "bucket 1 trims to 64, bucket 2 keeps its 1 entry");
     assert_eq!(pool::large_children_pool_len(), 0);
     assert_eq!(pool::text_spec_pool_len(), 64);
     assert_eq!(pool::handlers_pool_len(), 64);
@@ -978,9 +978,23 @@ fn push_and_extend_children_grow_via_pool_and_preserve_on_miss() {
     assert!(miss.capacity() >= 5);
     assert_eq!(miss[0].vis.opacity, 0.0);
     assert_eq!(miss[4].vis.opacity, 0.8);
-    drop(buf);
-    drop(ext);
-    drop(check_old);
-    drop(miss);
+    drop((buf, ext, check_old, miss));
+
+    // Cold `push_child` gets `cap = 2`; warm `0 -> 2 -> 4` promotes with 0 allocs and reparks `cap = 2`.
     pool::clear_pool();
+    let mut cold = Vec::new();
+    pool::push_child(&mut cold, row());
+    assert_eq!(cold.capacity(), 2);
+    let (c2, c4) = (Vec::<El>::with_capacity(2), Vec::<El>::with_capacity(4));
+    let (p2, p4) = (c2.as_ptr().addr(), c4.as_ptr().addr());
+    pool::recycle_children(c2);
+    pool::recycle_children(c4);
+    let (before, mut g, mut b2) = (allocs(), Vec::new(), Vec::new());
+    for i in 0..3 { pool::push_child(&mut g, row().opacity(i as f32 * 0.25)); }
+    assert_eq!((allocs() - before, g.as_ptr().addr(), g.capacity(), g[2].vis.opacity), (0, p4, 4, 0.5));
+    pool::push_child(&mut b2, row());
+    assert_eq!((b2.as_ptr().addr(), b2.capacity()), (p2, 2));
+    drop((cold, g, b2));
+    pool::clear_pool();
+    assert_eq!(pool::pool_bytes(), 0);
 }
