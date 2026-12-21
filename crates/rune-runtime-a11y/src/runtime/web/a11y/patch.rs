@@ -177,7 +177,7 @@ impl SentItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
             live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir, lang,
-            custom_action, test_id, secure,
+            custom_action, test_id, secure, label_only, shaped_width,
         } = &self.0;
         *kind == raw.kind
             && *path == raw.path
@@ -212,6 +212,7 @@ impl SentItem {
             && *custom_action == raw.custom_action
             && *test_id == raw.test_id
             && *secure == raw.secure
+            && *label_only == raw.label_only && *shaped_width == raw.shaped_width
     }
 
     #[doc(hidden)] pub fn to_patch_json(&self) -> Value {
@@ -287,6 +288,8 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
     if let Some(ca) = it.custom_action.as_deref() { w.field_str("ca", ca)?; }
     if let Some(ti) = it.test_id.as_deref() { w.field_str("ti", ti)?; }
     if it.secure { w.field_bool("sec", true)?; }
+    if it.label_only { w.field_bool("lo", true)?; }
+    if let Some(tw) = it.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
     if !it.runs.is_empty() {
         w.key("u")?; w.begin_array()?;
         for r in &it.runs {
@@ -298,6 +301,8 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
             if let Some(d) = r.description.as_deref() { w.field_str("d", d)?; }
             if let Some(rect) = r.rect { write_rect(w, rect)?; }
             if let Some(lg) = r.lang { w.field_str("lg", lg.as_str())?; }
+            if let Some(tw) = r.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
+            if let Some(sw) = r.soft_wrap_slack { w.field_f64("sw", json_f32_1(sw))?; }
             w.end_object()?;
         }
         w.end_array()?;

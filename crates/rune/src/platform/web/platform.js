@@ -1563,6 +1563,7 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
 }
 
 const ownedFontFaces = typeof WeakSet === 'function' ? new WeakSet() : null;
+const FONT_LOAD_HOOKS = Symbol.for('rune.fontLoadHooks');
 
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
 export function addFontFace(family, bytes, weight, style) {
@@ -1570,7 +1571,13 @@ export function addFontFace(family, bytes, weight, style) {
     const face = new FontFace(family, bytes.slice(), { weight, style });
     ownedFontFaces?.add(face);
     globalThis.document.fonts.add(face);
-    face.load().catch(() => {});
+    face.load().then(() => {
+        const hooks = globalThis[FONT_LOAD_HOOKS];
+        if (!hooks) return;
+        for (const fn of hooks) {
+            try { fn(); } catch {}
+        }
+    }, () => {});
 }
 
 // Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces

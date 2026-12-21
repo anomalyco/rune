@@ -17594,3 +17594,228 @@ test('automation mode hides native ::placeholder and browser input chrome inside
         else globalThis.RUNE_AUTOMATION = prevAuto;
     }
 });
+
+test('syncA11y aligns button/combobox/switch text runs, label_only aria-label, and legacy button compatibility', () => {
+    const { h } = setup();
+    try {
+        // Root [data-rune-a11y] isolates alignment, kerning, synthesis, and box-sizing.
+        assert.match(h.a11y.style.cssText, /text-align:start;/);
+        assert.match(h.a11y.style.cssText, /font-kerning:normal;/);
+        assert.match(h.a11y.style.cssText, /font-synthesis:none;/);
+        assert.match(h.a11y.style.cssText, /box-sizing:border-box;/);
+
+        bridge.syncA11y(h, JSON.stringify([
+            // 1. Tab button with positioned visible text span matching accessible name.
+            {
+                k: 'button', p: '#0/tab', o: 'tab', r: [0, 0, 140, 28], t: 'Projects',
+                s: 13, f: ['sans', 500, 16, 0, false, 'center'],
+                u: [{ t: 'Projects', r: [30, 6, 48, 16] }],
+            },
+            // 2. Combobox trigger with distinct label_only accessible name and positioned visual value.
+            {
+                k: 'button', p: '#0/select', o: 'combobox', r: [0, 32, 180, 28],
+                t: 'New sessions start in', lo: true, v: 'Current project',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [{ t: 'Current project', r: [8, 4, 92, 16] }],
+            },
+            // 3. Switch with label_only and no visible child text (no phantom Ctrl+F hit).
+            {
+                k: 'button', p: '#0/sw', o: 'switch', r: [0, 64, 36, 20],
+                t: 'Auto-accept permissions', lo: true, c: 'true',
+            },
+            // 4. Icon-only link with label_only keeps href, sets aria-label, and empties textContent.
+            {
+                k: 'link', p: '#0/gh', r: [0, 88, 24, 24],
+                h: 'https://github.com/anomalyco/rune', t: 'GitHub', lo: true,
+            },
+            // 5. Legacy button without lo or u preserves existing textContent and omits aria-label.
+            {
+                k: 'button', p: '#0/apply', r: [0, 116, 80, 28], t: 'Apply',
+            },
+        ]));
+
+        const tab = h.a11yNodes.get('button:#0/tab');
+        assert.equal(tab.getAttribute('role'), 'tab');
+        assert.equal(tab.getAttribute('aria-label'), null);
+        assert.match(tab.style.cssText, /text-align:start;/);
+        assert.equal(tab.children.length, 1);
+        assert.equal(tab.children[0].tagName, 'SPAN');
+        assert.equal(tab.children[0].textContent, 'Projects');
+        assert.match(tab.children[0].style.cssText, /position:absolute;left:30px;top:6px;width:48px;height:16px;/);
+        assert.match(tab.children[0].style.cssText, /font-size:13px;line-height:16px;/);
+
+        const sel = h.a11yNodes.get('button:#0/select');
+        assert.equal(sel.getAttribute('role'), 'combobox');
+        assert.equal(sel.getAttribute('aria-label'), 'New sessions start in');
+        assert.equal(sel.children.length, 1);
+        assert.equal(sel.children[0].textContent, 'Current project');
+        assert.match(sel.children[0].style.cssText, /left:8px;top:4px;width:92px;height:16px;/);
+
+        const sw = h.a11yNodes.get('button:#0/sw');
+        assert.equal(sw.getAttribute('aria-label'), 'Auto-accept permissions');
+        assert.equal(sw.textContent, '');
+        assert.equal(sw.children.length, 0);
+
+        const gh = h.a11yNodes.get('a:#0/gh');
+        assert.equal(gh.getAttribute('aria-label'), 'GitHub');
+        assert.equal(gh.href, 'https://github.com/anomalyco/rune');
+        assert.equal(gh.textContent, '');
+
+        const apply = h.a11yNodes.get('button:#0/apply');
+        assert.equal(apply.getAttribute('aria-label'), null);
+        assert.equal(apply.textContent, 'Apply');
+        assert.match(apply.style.cssText, /text-align:start;/);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncFamilies preserves unquoted CSS generic keywords and quotes custom families', () => {
+    const { h } = setup();
+    try {
+        const props = new Map();
+        h.a11y.style.setProperty = (k, v) => props.set(k, v);
+        bridge.syncFamilies(
+            h,
+            'IBM Plex Sans, system-ui, -apple-system, BlinkMacSystemFont, sans-serif, Inter',
+            'ui-monospace, JetBrains Mono, monospace',
+        );
+        assert.equal(
+            props.get('--rune-sans'),
+            '"IBM Plex Sans",system-ui,-apple-system,BlinkMacSystemFont,sans-serif,"Inter"',
+        );
+        assert.equal(
+            props.get('--rune-mono'),
+            'ui-monospace,"JetBrains Mono",monospace',
+        );
+        assert.equal(h.sansCss, props.get('--rune-sans'));
+        assert.equal(h.monoCss, props.get('--rune-mono'));
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('calibrateLetterSpacing shrinks mismatch, skips sub-0.35px noise, clamps extremes, and recalibrates on font load', async () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    let charWidth = 10;
+    let measureCalls = 0;
+    const seenFonts = [];
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return {
+                font: '',
+                letterSpacing: '0px',
+                measureText(text) {
+                    measureCalls += 1;
+                    seenFonts.push(this.font);
+                    return { width: Array.from(text).length * charWidth };
+                },
+            };
+        }
+    } });
+    const { doc, h } = setup();
+    const fontListeners = new Set();
+    doc.fonts = {
+        status: 'loaded',
+        addEventListener(type, fn) { if (type === 'loadingdone') fontListeners.add(fn); },
+        removeEventListener(type, fn) { if (type === 'loadingdone') fontListeners.delete(fn); },
+    };
+    // Re-mount so doc.fonts listener attaches.
+    bridge.destroy(h);
+    const canvas = doc.createElement('canvas');
+    doc.body.append(canvas);
+    const h2 = bridge.mount(canvas, () => {}, false, false, false);
+    const fontLoadHookKey = Symbol.for('rune.fontLoadHooks');
+    try {
+        bridge.syncFamilies(h2, 'Inter, system-ui', 'ui-monospace');
+        // 11 chars ("hello world") => 10 gaps. rawW = 110. targetW = 90 => diff = -20 => -2px/gap.
+        // 6 chars ("abcdef") => 5 gaps. rawW = 60. targetW = 60.2 => diff = +0.2 (<= 0.35) => 0px.
+        // 3 chars ("abc") => 2 gaps. rawW = 30. targetW = 100 => diff = +70 => clamped to +4px/gap.
+        bridge.syncA11y(h2, JSON.stringify([
+            { k: 'text', p: '#0/shrink', r: [0, 0, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'hello world', tw: 90 },
+            { k: 'text', p: '#0/noise', r: [0, 24, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'abcdef', tw: 60.2 },
+            { k: 'text', p: '#0/clamp', r: [0, 48, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'abc', tw: 100 },
+            {
+                k: 'button', p: '#0/btn', r: [0, 72, 160, 28], t: 'Projects',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [{ t: 'Projects', r: [20, 6, 73, 16] }],
+            },
+        ]));
+        assert.ok(seenFonts.some(f => f.includes('"Inter",system-ui,sans-serif') && !f.includes('var(')), 'measureText receives resolved font stack without var()');
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:-2px;/);
+        assert.match(h2.a11yNodes.get('p:#0/noise').style.cssText, /letter-spacing:0px;/);
+        assert.match(h2.a11yNodes.get('p:#0/clamp').style.cssText, /letter-spacing:4px;/);
+        // "Projects" (8 chars, 7 gaps): rawW=80, targetW=73 => diff=-7 => -1px.
+        const btnSpan = h2.a11yNodes.get('button:#0/btn').children[0];
+        assert.match(btnSpan.style.cssText, /letter-spacing:-1px;/);
+
+        // Cache avoids redundant measureText calls on identical font/text; syncFamilies invalidates cache.
+        const callsAfterFirst = measureCalls;
+        bridge.syncFamilies(h2, 'Inter, system-ui', 'ui-monospace');
+        assert.equal(measureCalls, callsAfterFirst, 'unchanged syncFamilies keeps measureCache');
+
+        charWidth = 8; // Loaded webfont now matches slightly narrower metrics.
+        bridge.syncFamilies(h2, 'Geist, system-ui', 'ui-monospace');
+        await Promise.resolve();
+        assert.ok(measureCalls > callsAfterFirst, 'changed syncFamilies invalidates cache and recalibrates');
+        // "hello world": rawW=88, targetW=90 => diff=+2 => +0.2px.
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:0\.2px;/);
+        // "Projects": rawW=64, targetW=73 => diff=+9 => 9/7 = 1.286px.
+        assert.match(btnSpan.style.cssText, /letter-spacing:1\.286px;/);
+
+        // document.fonts loadingdone invalidates cache and recalibrates live nodes.
+        charWidth = 9;
+        for (const fn of fontListeners) fn({ fontfaces: [] });
+        await Promise.resolve();
+        // "hello world": rawW=99, targetW=90 => diff=-9 => -0.9px.
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:-0\.9px;/);
+        assert.ok(globalThis[fontLoadHookKey]?.size >= 1, 'addFontFace hook is registered while mounted');
+    } finally {
+        bridge.destroy(h2);
+        assert.equal(fontListeners.size, 0, 'destroy removes document.fonts loadingdone listener');
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('syncA11y renders multi-line inline runs with tw and sw without absolute positioning and preserves full text', () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return { font: '', measureText: text => ({ width: Array.from(text).length * 10 }) };
+        }
+    } });
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'text', p: '#0/para', r: [0, 0, 200, 36],
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                u: [
+                    // "Ask about " -> body "Ask about" (9 chars, 8 gaps, rawW=90, tw=82 => -1px), trail " " with sw=38.
+                    { t: 'Ask about ', tw: 82, sw: 38 },
+                    { t: 'projects', tw: 80 },
+                ],
+            },
+        ]));
+        const p = h.a11yNodes.get('p:#0/para');
+        assert.equal(p.children.length, 3);
+        assert.match(p.children[0].style.cssText, /display:inline;letter-spacing:-1px;/);
+        assert.equal(p.children[0].textContent, 'Ask about');
+        assert.match(p.children[1].style.cssText, /display:inline;padding-right:38px;/);
+        assert.equal(p.children[1].textContent, ' ');
+        assert.match(p.children[2].style.cssText, /display:inline;letter-spacing:0px;/);
+        assert.equal(p.children[2].textContent, 'projects');
+        for (const child of p.children) {
+            assert.doesNotMatch(child.style.cssText, /position:absolute/);
+            assert.equal(child.tagName, 'SPAN');
+        }
+        assert.equal(p.children.map(c => c.textContent).join(''), 'Ask about projects');
+    } finally {
+        bridge.destroy(h);
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
+    }
+});

@@ -1,10 +1,13 @@
 //! Scene walk and semantic DOM item construction for the web accessibility mirror.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use super::text::{Inline, inset_rect, join_inline, merge_flow, positioned_runs, text_runs};
+use super::text::{
+    Inline, a11y_font_for, apply_shaped_text_metrics, inset_rect, join_inline, merge_flow,
+    populate_control_text, populate_textbox_text, positioned_runs, text_runs,
+};
 use super::{
-    A11yFont, A11yItem, CheckedAttr, align_name, checked_attr, checked_str, clean_slice,
-    effective_live, family_name, finite_range, flow_name, patch, round1, text_transform_name,
+    A11yItem, CheckedAttr, checked_attr, checked_str, clean_slice, effective_live, finite_range,
+    flow_name, patch, round1, text_transform_name,
 };
 use crate::a11y::roles;
 use crate::el::{Align, Flow, ScrollAxes};
@@ -342,6 +345,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
                         item.expanded = n.a11y.expanded;
                     }
                     item.value = value;
+                    if !secure && !automation && self.focused_index() != Some(i) {
+                        populate_textbox_text(self, i, inp, &mut item, self.mirror_value(i).is_none(), zoom);
+                    }
                     self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria), state.id_counts);
                     sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 }
@@ -448,6 +454,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.href = Some(href);
                 item.id = self.mirror_node_id_with(i, state.id_counts);
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
+                populate_control_text(self, i, end, state.modal_mask, false, &mut item, zoom);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
@@ -538,6 +545,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     item.role = Some(role);
                     item.set = self.mirror_set_pos(i);
                 }
+                if !is_range { populate_control_text(self, i, end, state.modal_mask, control_role == Some("combobox"), &mut item, zoom); }
                 self.stamp_mirror_state(i, &mut item, true);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
@@ -550,7 +558,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
         if !in_control && let Some(spec) = n.text_spec().filter(|t| !t.redacted && (is_live_text || (rect[2] > 0.0 && rect[3] > 0.0))) {
             let positioned = spec.positioned();
             let nins = self.node_inset(n);
-            let (mut text_rect, runs) = if let Some(pt) = positioned {
+            let (mut text_rect, mut runs) = if let Some(pt) = positioned {
                 let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                 let tr = inset_rect(rect, nins.map(|v| v * z * zoom));
                 let scale = match pt.view_box_size() {
@@ -610,6 +618,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     sink.note_merged();
                     return i + 1;
                 }
+                let shaped_width = positioned.is_none()
+                    .then(|| apply_shaped_text_metrics(self, i, spec, &mut text_rect, &mut runs, node_flow, flow_group.is_some(), zoom))
+                    .flatten();
                 let (plain, rich_runs) = if runs.is_empty() {
                     (String::new(), Vec::new())
                 } else if runs.len() == 1 && runs[0].is_plain() && flow_group.is_none() {
@@ -617,7 +628,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 } else {
                     (String::new(), runs)
                 };
+                let inline_candidate = inline_candidate && rich_runs.iter().all(|r| r.shaped_width.is_none());
                 let mut item = A11yItem::new(if is_heading { "heading" } else { "text" }, &n.path, text_rect);
+                item.shaped_width = shaped_width;
                 item.font_size = round1(spec.style.size * zoom);
                 item.level = is_heading.then(|| n.a11y.level.unwrap_or(2).clamp(1, 6));
                 item.role = if is_heading { None } else { live_role.or(text_aria) };
@@ -632,16 +645,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.id = if is_heading || item.role.is_some() { self.mirror_node_id_with(i, state.id_counts) } else { None };
                 // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                 // page, its selection) lands on the glyphs.
-                let style = spec.style;
-                item.font = Some(A11yFont {
-                    family: family_name(style.family),
-                    weight: style.weight,
-                    line_height: round1((if style.line_height > 0.0 { style.line_height } else { style.size * 1.25 }) * zoom),
-                    tracking: style.tracking * zoom,
-                    italic: style.italic,
-                    align: align_name(spec.align),
-                    text_transform,
-                });
+                item.font = Some(a11y_font_for(self, spec, zoom));
                 if self.host.page.is_some() { item.selectable = selectable; }
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = if plain_text { flow_group } else { None };

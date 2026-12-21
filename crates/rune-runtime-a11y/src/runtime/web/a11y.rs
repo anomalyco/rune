@@ -180,6 +180,11 @@ struct FrameStamp {
     pub test_id: Option<String>,
     /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
     pub secure: bool,
+    /// When `true` on a `button` or `link`, `text` goes to `aria-label` rather than visible DOM
+    /// text (no visible canvas text, or accessible name differs from visible `runs`).
+    pub label_only: bool,
+    /// Single-line shaped glyph advance in zoomed CSS pixels for plain `text`/`heading` items.
+    pub shaped_width: Option<f32>,
 }
 
 /// Bit-packed WAI-ARIA boolean flags stored on [`MirrorAria`].
@@ -340,16 +345,21 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
     /// enclosing item's language.
     pub lang: Option<crate::text::Language>,
+    /// Shaped glyph advance in zoomed CSS pixels for an inline calibrated line run.
+    pub shaped_width: Option<f32>,
+    /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
+    pub soft_wrap_slack: Option<f32>,
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl A11yRun {
     #[doc(hidden)] pub fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None }
     }
 
     #[doc(hidden)] pub fn is_plain(&self) -> bool {
         self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
+            && self.shaped_width.is_none() && self.soft_wrap_slack.is_none()
     }
 }
 
@@ -358,7 +368,8 @@ impl A11yItem {
     #[doc(hidden)] pub fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false }
+            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, lang: None, custom_action: None, test_id: None, secure: false,
+            label_only: false, shaped_width: None }
     }
 
     #[doc(hidden)] pub fn to_json(&self) -> Value {

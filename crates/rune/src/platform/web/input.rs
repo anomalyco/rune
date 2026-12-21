@@ -163,8 +163,10 @@ pub(super) struct Bridge {
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
     a11y_seq: crate::machine::Seq,
     a11y_schedule: crate::runtime::web_a11y::schedule::ScheduleState,
-    /// The slot families the mirror's text was last set in.
+    /// The slot families and resolved lists the mirror's text was last set in.
     families: (String, String),
+    families_sent: (String, String),
+    families_epoch: u64,
     /// Whether `bridge.js` currently forwards and prevents default on media keys.
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
@@ -301,7 +303,7 @@ impl Bridge {
             device_scale,
             pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
             announced: 0,
-            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
+            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default(),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -488,10 +490,27 @@ impl Running {
             let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
             sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
         }
-        let (sans, mono) = rt.font_families();
-        if !self.input.document && (self.input.families.0 != sans || self.input.families.1 != mono) {
-            self.input.families = (sans.to_owned(), mono.to_owned());
-            sync_families(&self.input.handle, sans, mono);
+        if !self.input.document {
+            let (sans, mono) = rt.font_families();
+            let font_epoch = rt.text.text_epoch();
+            if self.input.families.0 != sans || self.input.families.1 != mono || self.input.families_epoch != font_epoch {
+                fn prepend(list: &str, resolved: Option<String>) -> std::borrow::Cow<'_, str> {
+                    let Some(name) = resolved else { return std::borrow::Cow::Borrowed(list); };
+                    let name = name.trim();
+                    let first = list.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+                    if name.is_empty() || first.eq_ignore_ascii_case(name) { std::borrow::Cow::Borrowed(list) }
+                    else if list.trim().is_empty() { std::borrow::Cow::Owned(name.to_owned()) }
+                    else { std::borrow::Cow::Owned(format!("{name}, {list}")) }
+                }
+                let eff_sans = prepend(sans, rt.text.resolved_family(crate::tok::Family::Sans));
+                let eff_mono = prepend(mono, rt.text.resolved_family(crate::tok::Family::Mono));
+                self.input.families = (sans.to_owned(), mono.to_owned());
+                self.input.families_epoch = font_epoch;
+                if self.input.families_sent.0 != eff_sans.as_ref() || self.input.families_sent.1 != eff_mono.as_ref() {
+                    self.input.families_sent = (eff_sans.into_owned(), eff_mono.into_owned());
+                    sync_families(&self.input.handle, &self.input.families_sent.0, &self.input.families_sent.1);
+                }
+            }
         }
         // Defer mirror builds while scrolling and flush off rAF in app mode; document mode keeps
         // synchronous first-frame and commit updates with incremental patches.
