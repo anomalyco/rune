@@ -29,7 +29,7 @@ use crate::event_loop::{
 use crate::monitor::MonitorHandle;
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
-use crate::unix::poll_loop::{WakePipe, poll_fds};
+use crate::unix::poll_loop::{TimerId, WakePipe, poll_fds};
 use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes, WindowId};
 
 use super::WaylandOwnedDisplay;
@@ -376,6 +376,8 @@ struct WaylandEventLoopCore {
     control_flow: Rc<Cell<ControlFlow>>,
     exiting: Rc<Cell<bool>>,
     owned_display: WaylandOwnedDisplay,
+    events_scratch: Vec<QueuedEvent>,
+    due_timers_scratch: Vec<TimerId>,
     redraws_scratch: Vec<WindowId>,
     dirty_wins_scratch: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)>,
 }
@@ -428,6 +430,8 @@ impl WaylandEventLoopCore {
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
+            events_scratch: Vec::new(),
+            due_timers_scratch: Vec::new(),
             redraws_scratch: Vec::new(),
             dirty_wins_scratch: Vec::new(),
         };
@@ -500,15 +504,19 @@ impl WaylandEventLoopCore {
             }
         }
 
-        // Fire due key-repeat timers.
-        let due_timers = state.borrow_mut().timer_queue.pop_due(rune_core::time::now());
-        if !due_timers.is_empty() {
-            let mut st = state.borrow_mut();
-            for tid in due_timers {
-                if let Some(seat_id) = st.repeat_timer_seats.remove(&tid) {
-                    fire_repeat_timer(&mut st, &seat_id, tid);
+        // Fire due key-repeat timers; skip sampling the monotonic clock when no timer is queued.
+        if !state.borrow().timer_queue.is_empty() {
+            let mut due_timers = core::mem::take(&mut self.due_timers_scratch);
+            state.borrow_mut().timer_queue.pop_due_into(rune_core::time::now(), &mut due_timers);
+            if !due_timers.is_empty() {
+                let mut st = state.borrow_mut();
+                for tid in due_timers.drain(..) {
+                    if let Some(seat_id) = st.repeat_timer_seats.remove(&tid) {
+                        fire_repeat_timer(&mut st, &seat_id, tid);
+                    }
                 }
             }
+            restore_scratch(&mut self.due_timers_scratch, due_timers);
         }
         Ok(())
     }
@@ -578,9 +586,11 @@ impl WaylandEventLoopCore {
 
             if let Some(cause) = cause { app.new_events(&active, cause); }
 
-            // Drain protocol window/device events outside RefCell borrows.
-            let events: Vec<QueuedEvent> = state.borrow_mut().events_sink.drain().collect();
-            for ev in events {
+            // Drain protocol window/device events into scratch outside RefCell borrows.
+            let mut events = core::mem::take(&mut self.events_scratch);
+            events.clear();
+            events.extend(state.borrow_mut().events_sink.drain());
+            for ev in events.drain(..) {
                 match ev {
                     QueuedEvent::Window { window_id, event } => app.window_event(&active, window_id, event),
                     #[cfg(any(feature = "wayland-full", feature = "x11"))]
@@ -621,6 +631,7 @@ impl WaylandEventLoopCore {
                     }
                 }
             }
+            restore_scratch(&mut self.events_scratch, events);
 
             // Drain user events into scratch outside the proxy mutex and `RefCell` borrows.
             app.drain_user_events(&active);

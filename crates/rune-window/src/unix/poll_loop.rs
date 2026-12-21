@@ -249,6 +249,12 @@ impl TimerQueue {
         id
     }
 
+    /// Returns `true` when the timer heap contains no pending (or lazily cancelled) entries.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
     /// Cancels a previously scheduled timer.
     pub(crate) fn cancel(&mut self, id: TimerId) {
         self.cancelled.insert(id);
@@ -269,9 +275,10 @@ impl TimerQueue {
         None
     }
 
-    /// Pops and returns all active timer IDs whose deadline is `<= now`.
-    pub(crate) fn pop_due(&mut self, now: Instant) -> Vec<TimerId> {
-        let mut due = Vec::new();
+    /// Clears `out` and pushes all active timer IDs whose deadline is `<= now` in earliest-first
+    /// order, reusing caller-owned capacity across poll turns.
+    pub(crate) fn pop_due_into(&mut self, now: Instant, out: &mut Vec<TimerId>) {
+        out.clear();
         while let Some(&Reverse(top)) = self.heap.peek() {
             if self.cancelled.remove(&top.id) {
                 self.heap.pop();
@@ -279,7 +286,7 @@ impl TimerQueue {
             }
             if top.deadline <= now {
                 self.heap.pop();
-                due.push(top.id);
+                out.push(top.id);
             } else {
                 break;
             }
@@ -287,6 +294,51 @@ impl TimerQueue {
         if self.heap.is_empty() {
             self.cancelled.clear();
         }
+    }
+
+    /// Pops and returns all active timer IDs whose deadline is `<= now`.
+    #[cfg(test)]
+    pub(crate) fn pop_due(&mut self, now: Instant) -> Vec<TimerId> {
+        let mut due = Vec::new();
+        self.pop_due_into(now, &mut due);
         due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TimerId, TimerQueue};
+    use std::time::Duration;
+
+    #[test]
+    fn timer_queue_is_empty_pop_due_into_reuses_buf_and_clears_cancelled() {
+        let base = rune_core::time::now();
+        let mut q = TimerQueue::default();
+        assert!(q.is_empty());
+
+        let t2 = q.insert(base + Duration::from_millis(20));
+        let t1 = q.insert(base + Duration::from_millis(10));
+        let t2b = q.insert(base + Duration::from_millis(20));
+        let t3 = q.insert(base + Duration::from_millis(15));
+        let t4 = q.insert(base + Duration::from_millis(30));
+        assert!(!q.is_empty());
+        q.cancel(t3);
+        q.cancel(TimerId(999));
+
+        let mut buf = Vec::with_capacity(8);
+        buf.push(TimerId(777));
+        let (cap, ptr) = (buf.capacity(), buf.as_ptr());
+
+        q.pop_due_into(base + Duration::from_millis(20), &mut buf);
+        assert_eq!(buf, [t1, t2, t2b]);
+        assert_eq!((buf.capacity(), buf.as_ptr()), (cap, ptr));
+        assert!(!q.is_empty());
+
+        q.cancel(t4);
+        q.pop_due_into(base + Duration::from_millis(25), &mut buf);
+        assert!(buf.is_empty());
+        assert_eq!((buf.capacity(), buf.as_ptr()), (cap, ptr));
+        assert!(q.is_empty());
+        assert!(q.cancelled.is_empty());
     }
 }
