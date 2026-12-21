@@ -120,6 +120,7 @@ pub(super) fn run_dyn(
     let mut pool = WindowPool::new(initial, &args, &desktop, scale, dark, wake.clone())?;
 
     let mut last_t = 0.0;
+    let mut started_at: Option<Instant> = None;
     let result = (|| -> Result<(), StartError> {
         let features = pool.compositor_features();
         let (init_format, _) = resolve_capture_format(
@@ -158,6 +159,7 @@ pub(super) fn run_dyn(
         let _sigterm = unix_sigterm::install(Arc::clone(&stop_flag), wake.waker());
 
         let wall_start = crate::time::now();
+        started_at = Some(wall_start);
         let tick_dur = sanitize_tick_dur(args.fps);
         let run_deadline = max_run_secs(&args)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
@@ -319,7 +321,6 @@ pub(super) fn run_dyn(
             }
         }
 
-        last_t = crate::time::now().saturating_duration_since(wall_start).as_secs_f64();
         bridge.shutdown_with_pool(&mut pool);
         for win in &mut pool.windows {
             win.app.rt_mut().interaction_flush();
@@ -327,7 +328,12 @@ pub(super) fn run_dyn(
         rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
         Ok(())
     })();
-    pool.shutdown_for_exit(&args, &desktop, last_t);
+    // Sample immediately before shutdown so time spent closing the inspector, joining recorders,
+    // polling the GPU, or dropping closure state counts against any active cleanup deadline.
+    let exit_t = started_at.map_or(last_t, |t0| {
+        last_t.max(crate::time::now().saturating_duration_since(t0).as_secs_f64())
+    });
+    pool.shutdown_for_exit(&args, &desktop, exit_t);
     result
 }
 

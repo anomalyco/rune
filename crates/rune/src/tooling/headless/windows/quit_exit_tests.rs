@@ -194,7 +194,29 @@ fn shutdown_for_exit_preserves_existing_deadline_and_handles_non_finite_time() {
     assert_eq!(take_log(&log), vec!["on_quit", "cleanup_start"]);
     drop(held.lock().unwrap().take());
 
-    // Non-finite now_t falls back cleanly without panicking.
+    // Non-finite now_t never revives an already-active finite WaitingCleanup deadline.
+    for bad_t in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY] {
+        let w = HeadlessWake::default();
+        let l = Arc::new(Mutex::new(Vec::new()));
+        let h = Arc::new(Mutex::new(None));
+        let (win, _) = make_order_window("active-nf", Arc::clone(&l), Arc::clone(&h), Arc::new(Mutex::new(None)), &args, w.clone(), |app| {
+            app.on_quit_cleanup(Duration::from_secs(5), |s, tok, _| {
+                s.log.lock().unwrap().push("cleanup_start");
+                *s.held.lock().unwrap() = Some(tok);
+            })
+        });
+        let mut p = WindowPool::new(vec![win], &args, &desktop, 1.0, true, w).unwrap();
+        p.begin_quit(QuitReason::User, 0.0);
+        assert!(p.cleanup_waiting());
+        let t0 = crate::time::now();
+        p.shutdown_for_exit(&args, &desktop, bad_t);
+        assert!(p.exited());
+        assert!(t0.elapsed() < Duration::from_secs(1), "non-finite now_t={bad_t} must not revive 5 s deadline");
+        assert_eq!(take_log(&l), vec!["on_quit", "cleanup_start"]);
+        drop(h.lock().unwrap().take());
+    }
+
+    // Non-finite now_t on a fresh shutdown falls back cleanly without panicking.
     for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let w = HeadlessWake::default();
         let l = Arc::new(Mutex::new(Vec::new()));
@@ -251,6 +273,73 @@ fn shutdown_for_exit_preserves_accepted_session_end_and_shutdown_hosted_windows(
     });
     quit::shutdown_hosted_windows(vec![win2], &args, 1.0, true, wake2);
     assert_eq!(take_log(&log2), vec!["on_quit", "cleanup_sync", "drop"]);
+
+    // Accepted SessionEnd followed by Tx::quit() (which passes QuitReason::User) keeps
+    // SessionEnd and skips on_quit_cleanup.
+    let wake3 = HeadlessWake::default();
+    let log3 = Arc::new(Mutex::new(Vec::new()));
+    let held3 = Arc::new(Mutex::new(None));
+    let (win3, _) = make_order_window("sess-tx", Arc::clone(&log3), Arc::clone(&held3), Arc::new(Mutex::new(None)), &args, wake3.clone(), |app| {
+        app.on_quit_request(|_, _| QuitResponse::Quit)
+            .on_quit_cleanup(Duration::from_secs(5), |s, _tok, _| {
+                s.log.lock().unwrap().push("unexpected_cleanup");
+            })
+    });
+    let mut pool3 = WindowPool::new(vec![win3], &args, &desktop, 1.0, true, wake3).unwrap();
+    assert!(pool3.handle_quit_request(QuitReason::SessionEnd, 0.1));
+    pool3.windows[0].app.rt_mut().shell_request = Some(Shell::Quit);
+    pool3.drain_all(&args, &desktop, 0.2, Some(1)).unwrap();
+    assert!(pool3.exited());
+    assert!(!pool3.cleanup_waiting());
+    assert_eq!(pool3.quit_reason(), Some(QuitReason::SessionEnd));
+    assert_eq!(take_log(&log3), vec!["on_quit"]);
+}
+
+#[test]
+fn shutdown_for_exit_counts_sync_hook_time_against_timeout() {
+    let _opened = OpenedGuard::new();
+    let args = default_args();
+    let desktop = crate::tooling::try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+
+    struct SyncHookState {
+        after_hook: Arc<Mutex<Option<crate::time::Instant>>>,
+        held: Arc<Mutex<Option<QuitCleanup>>>,
+    }
+    let after_hook = Arc::new(Mutex::new(None));
+    let held = Arc::new(Mutex::new(None));
+    let (ah, h) = (Arc::clone(&after_hook), Arc::clone(&held));
+    let spec = AppSpec::new("sync-budget", (120.0, 80.0), || unreachable!(), root_view);
+    let app = App::new(spec)
+        .init(move || SyncHookState { after_hook: ah, held: h })
+        .on_quit_cleanup(Duration::from_millis(250), |s, tok, _| {
+            std::thread::sleep(Duration::from_millis(270));
+            *s.held.lock().unwrap() = Some(tok);
+            *s.after_hook.lock().unwrap() = Some(crate::time::now());
+        });
+    let win = HostedWindow::from_app(
+        "sync-budget".into(),
+        app,
+        WindowOptions::default(),
+        None,
+        false,
+        &args,
+        true,
+        true,
+        1.0,
+        true,
+        wake.clone(),
+    )
+    .unwrap();
+    let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
+    pool.shutdown_for_exit(&args, &desktop, 0.0);
+    let post_hook = after_hook.lock().unwrap().expect("on_quit_cleanup ran").elapsed();
+    assert!(pool.exited());
+    assert!(
+        post_hook < Duration::from_millis(120),
+        "sync hook time must count against 250 ms timeout; waited {post_hook:?} after hook returned",
+    );
+    drop(held.lock().unwrap().take());
 }
 
 #[test]

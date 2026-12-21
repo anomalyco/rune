@@ -213,14 +213,12 @@ impl WindowPool {
         reason: QuitReason,
         now_t: f64,
     ) {
+        let reason = self.consent.quit_reason.map_or(reason, |prev| prev.merge(reason));
         if reason.is_session_end() {
             self.consent.on_os_session_end();
         }
         self.consent.quit_after = self.consent.quit_after.max(after);
-        self.consent.quit_reason = Some(match self.consent.quit_reason {
-            Some(prev) => prev.merge(reason),
-            None => reason,
-        });
+        self.consent.quit_reason = Some(reason);
         match &self.quit {
             PoolQuit::Exited => return,
             PoolQuit::WaitingCleanup { barrier, .. } => {
@@ -601,7 +599,8 @@ impl WindowPool {
 
     /// Runs any pending `on_quit` and `on_quit_cleanup` hooks across live windows and waits on the
     /// wall clock up to the active cleanup barrier's remaining deadline before a headless session
-    /// returns. Idempotent once `self.exited()`, and preserves any already-active deadline.
+    /// returns. Idempotent once `self.exited()`, preserves any already-active deadline, and counts
+    /// synchronous `on_quit` / `on_quit_cleanup` work against the timeout budget.
     #[doc(hidden)] pub fn shutdown_for_exit(
         &mut self,
         args: &Args,
@@ -611,8 +610,11 @@ impl WindowPool {
         if self.exited() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = crate::time::now();
+        let was_quitting = self.quitting();
         let base_t = if now_t.is_finite() { now_t } else { 0.0 };
-        if !self.quitting() {
+        if !was_quitting {
             let reason = self.consent.quit_reason.unwrap_or(QuitReason::User);
             self.begin_quit(reason, base_t);
         }
@@ -621,6 +623,12 @@ impl WindowPool {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Never revive or extend an already-active cleanup deadline when given a non-finite
+            // clock value (`+inf`, `NaN`, or `-inf`).
+            if was_quitting && !now_t.is_finite() {
+                self.force_finish_cleanup();
+                return;
+            }
             let Some(deadline) = self.cleanup_deadline() else {
                 return;
             };
@@ -629,13 +637,17 @@ impl WindowPool {
                 self.force_finish_cleanup();
                 return;
             }
-            let started = crate::time::now();
             let wake = self.wake.clone();
             let step_s = super::super::AWAIT_KEY_POLL_STEP.as_secs_f64();
             loop {
-                let cur_t = base_t + started.elapsed().as_secs_f64();
+                let elapsed = started.elapsed().as_secs_f64();
+                let cur_t = base_t + elapsed;
                 self.drain_all(args, desktop, cur_t, None).ok();
                 if self.exited() {
+                    return;
+                }
+                if budget_s - elapsed <= 0.0 {
+                    self.force_finish_cleanup();
                     return;
                 }
                 for w in &mut self.windows {
@@ -643,7 +655,7 @@ impl WindowPool {
                         w.app.frame(0.0);
                     }
                 }
-                self.poll_quit_cleanup(cur_t);
+                self.poll_quit_cleanup(base_t + started.elapsed().as_secs_f64());
                 if !self.cleanup_waiting() {
                     return;
                 }
@@ -663,6 +675,7 @@ impl WindowPool {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = was_quitting;
             self.drain_all(args, desktop, base_t, None).ok();
             self.poll_quit_cleanup(base_t);
             if self.cleanup_waiting() {
