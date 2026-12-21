@@ -268,7 +268,7 @@ fn canonical_path_of_file(file: &std::fs::File, _path: &Path, _meta: &std::fs::M
     let query = |buf: &mut [u16]| -> usize {
         let Ok(cap) = u32::try_from(buf.len()) else { return 0 };
         // SAFETY: `handle` stays live for this call; `buf` holds `cap` writable UTF-16 code units.
-        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap, 0) } as usize
+        (unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap, 0) }) as usize
     };
     let mut stack_buf = [0u16; STACK_UTF16_LEN];
     let len = query(&mut stack_buf);
@@ -330,11 +330,19 @@ fn canonical_path_of_file(_file: &std::fs::File, _path: &Path, _meta: &std::fs::
     None
 }
 
-/// Opens `path` read-only and copies it into a bounded owned [`FontBlob`], returning `None` if it
-/// cannot be opened, is not a regular file, is empty, or exceeds [`MAX_FONT_FILE_BYTES`].
+/// Opens `path` read-only (`O_NONBLOCK` on Unix so a symlink to a FIFO never blocks) and copies it
+/// into a bounded owned [`FontBlob`], returning `None` if unreadable, non-regular, empty, or over
+/// [`MAX_FONT_FILE_BYTES`].
 #[cfg(not(target_arch = "wasm32"))]
 fn read_file_bounded(path: &Path) -> Option<FontBlob> {
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() { return None; }
     read_bounded(&file, checked_font_file_len(meta.len())?)
@@ -735,6 +743,31 @@ mod single_open_tests {
         assert!(canonical_path_matching_inode(&b, &meta_a).is_none());
 
         drop(file_a);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fifo_and_symlink_to_fifo_return_none_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let dir = fresh_temp_dir("fifo");
+        let fifo = dir.join("pipe.ttf");
+        let link = dir.join("pipe-link.ttf");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path has no NUL");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for the duration of `mkfifo`.
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error(),
+        );
+        symlink(&fifo, &link).expect("symlink fifo");
+
+        assert!(load_file(&fifo).is_none());
+        assert!(load_file(&link).is_none());
+
         drop(std::fs::remove_dir_all(&dir));
     }
 }
