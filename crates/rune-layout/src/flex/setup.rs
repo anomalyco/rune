@@ -51,7 +51,7 @@ pub(super) struct FastContainerBox {
     pub(super) max_sz: Size<Option<f32>>,
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn cleanup_fast_slice(solver: &mut LayoutSolver<'_, '_>, fast_base: u32) {
     if fast_base != NO_FAST_SLICE {
         solver.store.scratch.note_fast_children_peak();
@@ -83,20 +83,28 @@ pub(super) fn size_opt_is_finite(s: Size<Option<f32>>) -> bool {
     opt_is_finite(s.width) && opt_is_finite(s.height)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn fast_child_margins_safe(fc: &FastChild, mh: f32, mv: f32) -> bool {
     fc.margin.left.abs() <= EXTREME_LAYOUT_COORD && fc.margin.right.abs() <= EXTREME_LAYOUT_COORD
         && fc.margin.top.abs() <= EXTREME_LAYOUT_COORD && fc.margin.bottom.abs() <= EXTREME_LAYOUT_COORD
         && mh.abs() <= EXTREME_LAYOUT_COORD && mv.abs() <= EXTREME_LAYOUT_COORD
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn fast_child_is_extreme(fc: &FastChild, mh: f32, mv: f32, total: f32) -> bool {
     fc.main.abs() > EXTREME_LAYOUT_COORD || fc.cross.abs() > EXTREME_LAYOUT_COORD
         || total.abs() > EXTREME_LAYOUT_COORD || !fast_child_margins_safe(fc, mh, mv)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cold]
+#[inline(never)]
+fn append_fast_oof(src: &mut OofCandidates, cx: f32, cy: f32, dst: &mut OofCandidates) {
+    let mut cands = src.take();
+    cands.translate(Point { x: cx, y: cy });
+    dst.append(&mut cands);
+}
+
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn record_fast_child(
     store: &mut LayoutStore, cs_idx: usize, order: u32, cx: f32, cy: f32, fc: &FastChild,
     lo: &mut LayoutOutput, border: Rect<f32>, is_scroll: bool,
@@ -115,10 +123,8 @@ pub(super) fn record_fast_child(
             border: fc.border, padding: fc.padding, margin: fc.margin,
         },
     );
-    let mut cands = lo.oof_candidates.take();
-    if !cands.is_empty() {
-        cands.translate(Point { x: cx, y: cy });
-        oof_candidates.append(&mut cands);
+    if !lo.oof_candidates.is_empty() {
+        append_fast_oof(&mut lo.oof_candidates, cx, cy, oof_candidates);
     }
     *overflow_rect = overflow_rect.union(compute_scrollable_overflow_contribution(
         Point { x: cx - border.left, y: cy - border.top }, size,
@@ -127,7 +133,7 @@ pub(super) fn record_fast_child(
     size
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn fast_cross_offset(eff_inner: f32, outer_cross: f32, aself: AlignItems) -> f32 {
     let free_c = eff_inner - outer_cross;
     match resolve_self_alignment_safety(aself, free_c < 0.0) {
@@ -137,7 +143,7 @@ pub(super) fn fast_cross_offset(eff_inner: f32, outer_cross: f32, aself: AlignIt
     }
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn finish_fast_output(
     outer_w: f32, outer_h: f32, is_scroll: bool, inset: Rect<f32>, border: Rect<f32>,
     scrollbar_gutter: Point<f32>, mut overflow_rect: Rect<f32>, first_baseline: Option<f32>,
@@ -159,7 +165,7 @@ pub(super) fn finish_fast_output(
     StepOutcome::Done(out)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn cross_pos_is_finite(
     inset_start: f32, eff_inner: f32, cross: f32, margin_start: f32, margin_end: f32, aself: AlignItems,
 ) -> bool {
@@ -174,7 +180,7 @@ pub(super) fn cross_pos_is_finite(
     (inset_start + off_c + margin_start).is_finite()
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn resolve_fast_box(
     st: &LayoutStyle, metrics: &FlexBoxMetrics, meta: SlotMeta, inputs: LayoutInput, is_col: bool,
 ) -> Option<FastContainerBox> {
@@ -364,6 +370,22 @@ fn resolve_relative_inset(inset: Rect<Option<f32>>, c: &AlgoConstants) -> Size<f
     Size::ZERO.with_main_axis(dir, main).with_cross_axis(dir, cross)
 }
 
+#[cold]
+#[inline(never)]
+fn sort_flex_items_by_order(store: &mut LayoutStore, base: usize) {
+    let sc = &mut store.scratch;
+    let items = &mut sc.flex_items[base..];
+    if !items.is_sorted_by_key(|it| it.css_order) {
+        sort_by_order_keys(
+            items,
+            &mut sc.order_keys,
+            &mut sc.peak_order_keys,
+            |it| u64::from((it.css_order as u32) ^ (1u32 << 31)),
+            super::sort_flex_items_by_keys,
+        );
+    }
+}
+
 pub(super) fn generate_anonymous_flex_items(
     solver: &mut LayoutSolver<'_, '_>,
     node: SlotId,
@@ -443,17 +465,7 @@ pub(super) fn generate_anonymous_flex_items(
         });
     }
     if any_order {
-        let sc = &mut solver.store.scratch;
-        let items = &mut sc.flex_items[base..];
-        if !items.is_sorted_by_key(|it| it.css_order) {
-            sort_by_order_keys(
-                items,
-                &mut sc.order_keys,
-                &mut sc.peak_order_keys,
-                |it| u64::from((it.css_order as u32) ^ (1u32 << 31)),
-                super::sort_flex_items_by_keys,
-            );
-        }
+        sort_flex_items_by_order(solver.store, base);
     }
 }
 
@@ -587,7 +599,7 @@ pub(super) fn auto_height_child_safe(
     true
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn raw_is_neg_or_non_finite(raw: CompactLength) -> bool {
     if raw.is_auto() {
         false
@@ -597,7 +609,7 @@ fn raw_is_neg_or_non_finite(raw: CompactLength) -> bool {
     }
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> bool {
     let fg = st.flex_grow();
     let fs = st.flex_shrink();

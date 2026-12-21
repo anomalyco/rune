@@ -70,7 +70,7 @@ fn cross_offset(eff_inner_w: f32, fc: &FastChild) -> f32 {
     fast_cross_offset(eff_inner_w, fc.cross + fc.margin.horizontal_axis_sum(), fc.aself)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn auto_compute_input(fc: &FastChild, inner_w: Option<f32>) -> LayoutInput {
     LayoutInput {
         run_mode: RunMode::ComputeSize, sizing_mode: SizingMode::ContentSize,
@@ -87,7 +87,7 @@ fn auto_outer_h(total_h: f32, inset_sum_h: f32, min_h: Option<f32>, max_h: Optio
     (total_h + inset_sum_h).maybe_clamp(min_h, max_h).max(inset_sum_h - gutter_y)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn child_auto_eligible(cs: &LayoutStyle, fc: &FastChild, inner_w: Option<f32>, inset_left: f32) -> bool {
     let (mh, mv) = (fc.margin.horizontal_axis_sum(), fc.margin.vertical_axis_sum());
     fc.flex_grow == 0.0 && !fc.cross_clamped_to_pb && cs.ignores_parent_height()
@@ -100,7 +100,7 @@ fn child_auto_eligible(cs: &LayoutStyle, fc: &FastChild, inner_w: Option<f32>, i
         && cross_pos_is_finite(inset_left, inner_w.unwrap_or(0.0), fc.cross, fc.margin.left, fc.margin.right, fc.aself)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn finish_single_col_child(
     store: &mut LayoutStore, bx: &FastContainerBox, cs_idx: usize,
     cx: f32, cy: f32, outer_w: f32, outer_h: f32, fc: &FastChild, mut lo: LayoutOutput,
@@ -112,7 +112,7 @@ fn finish_single_col_child(
     finish_fast_output(outer_w, outer_h, bx.is_scroll, bx.inset, bx.border, bx.scrollbar_gutter, overflow_rect, baseline, oof)
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn auto_main_term(child_h: f32, mv: f32, avail_main_definite: bool) -> f32 {
     if avail_main_definite || mv == 0.0 {
         child_h + mv
@@ -122,7 +122,7 @@ fn auto_main_term(child_h: f32, mv: f32, avail_main_definite: bool) -> f32 {
     }
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn commit_col_child(
     store: &mut LayoutStore, s: &mut FastColResumeState, cs_idx: usize, dom_k: u32,
     active_k: u32, cx: f32, cy: f32, fc: &FastChild, mut lo: LayoutOutput,
@@ -135,7 +135,7 @@ fn commit_col_child(
     size
 }
 
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn make_col_state(
     bx: &FastContainerBox, active_count: usize, fast_base: u32, pending: Option<PendingFastChild>,
     whole_rows: bool, auto_main: bool, inputs: LayoutInput, outer_w: f32, outer_h: f32,
@@ -349,6 +349,57 @@ pub(super) fn try_enter_fast_col(
     res
 }
 
+#[cold]
+#[inline(never)]
+fn verify_fast_col_extreme(store: &LayoutStore, s: &FastColResumeState) -> bool {
+    let active_count = s.active_count as usize;
+    let mut cursor_y = s.inset.top;
+    let mut active_k = 0usize;
+    let mut check_fc = |fc: FastChild| -> bool {
+        let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
+        let off_m = compute_alignment_offset(
+            s.free_main, active_count, s.gap, s.jmode, false, active_k == 0,
+        );
+        let cy = cursor_y + off_m + fc.margin.top;
+        cursor_y += off_m + fc.margin.vertical_axis_sum() + main;
+        active_k += 1;
+        off_m.is_finite()
+            && cy.is_finite()
+            && cursor_y.is_finite()
+            && cross_pos_is_finite(
+                s.inset.left, s.eff_inner_w, fc.cross, fc.margin.left, fc.margin.right, fc.aself,
+            )
+    };
+    if s.fast_base != NO_FAST_SLICE {
+        let base = s.fast_base as usize;
+        for &fc in &store.scratch.fast_children[base..base + active_count] {
+            if !check_fc(fc) {
+                return false;
+            }
+        }
+    } else {
+        let c_start = s.child_start as usize;
+        for k in 0..s.count as usize {
+            let cs_idx = store.curr_children[c_start + k] as usize;
+            let cs = &store.styles[cs_idx];
+            if cs.box_generation_mode() == BoxGenerationMode::None {
+                continue;
+            }
+            let Some(fc) = resolve_fast_child(
+                cs, store.meta[cs_idx], s.inner_w, s.main_pct, s.inner_w,
+                Some(s.eff_inner_w), s.align_items, true, s.whole_rows, false,
+                s.total_grow > 0.0, false, false,
+            ) else {
+                return false;
+            };
+            if !check_fc(fc) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn try_enter_fast_col_multi(
     solver: &mut LayoutSolver<'_, '_>,
     bx: &FastContainerBox,
@@ -494,57 +545,19 @@ fn try_enter_fast_col_multi(
         NO_FAST_SLICE
     };
     let jmode = apply_alignment_fallback(free_main, active_count, bx.justify);
-    if extreme
-        || eff_inner_w > EXTREME_LAYOUT_COORD
-        || eff_inner_h > EXTREME_LAYOUT_COORD
-        || total_h.abs() > EXTREME_LAYOUT_COORD
-        || free_main.abs() > EXTREME_LAYOUT_COORD
-    {
-        let mut cursor_y = bx.inset.top;
-        let mut active_k = 0usize;
-        let mut check_fc = |fc: FastChild| -> bool {
-            let main = resolved_fast_main(fc.main, fc.flex_grow, grow_free, total_grow);
-            let off_m = compute_alignment_offset(
-                free_main, active_count, bx.gap, jmode, false, active_k == 0,
-            );
-            let cy = cursor_y + off_m + fc.margin.top;
-            cursor_y += off_m + fc.margin.vertical_axis_sum() + main;
-            active_k += 1;
-            off_m.is_finite()
-                && cy.is_finite()
-                && cursor_y.is_finite()
-                && cross_pos_is_finite(
-                    bx.inset.left, eff_inner_w, fc.cross, fc.margin.left, fc.margin.right, fc.aself,
-                )
-        };
-        if slice_base != NO_FAST_SLICE {
-            for &fc in &solver.store.scratch.fast_children[fast_base..fast_base + active_count] {
-                if !check_fc(fc) {
-                    return None;
-                }
-            }
-        } else {
-            for k in 0..bx.count {
-                let cs_idx = solver.store.curr_children[bx.c_start + k] as usize;
-                let cs = &solver.store.styles[cs_idx];
-                if cs.box_generation_mode() == BoxGenerationMode::None {
-                    continue;
-                }
-                let fc = resolve_fast_child(
-                    cs, solver.store.meta[cs_idx], bx.inner_w, bx.main_pct, bx.inner_w,
-                    Some(eff_inner_w), bx.align_items, true, whole_rows, false, total_grow > 0.0,
-                    false, false,
-                )?;
-                if !check_fc(fc) {
-                    return None;
-                }
-            }
-        }
-    }
     let mut state = make_col_state(
         bx, active_count, slice_base, None, whole_rows, false, inputs, outer_w, outer_h,
         eff_inner_w, eff_inner_h, None, free_main, grow_free, total_grow, jmode,
     );
+    if (extreme
+        || eff_inner_w > EXTREME_LAYOUT_COORD
+        || eff_inner_h > EXTREME_LAYOUT_COORD
+        || total_h.abs() > EXTREME_LAYOUT_COORD
+        || free_main.abs() > EXTREME_LAYOUT_COORD)
+        && !verify_fast_col_extreme(solver.store, &state)
+    {
+        return None;
+    }
     match step_fast_col_fixed(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
         push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
