@@ -253,3 +253,85 @@ fn partial_eq_and_promotion_match_across_representations() {
         rc_payload_bytes() + size_of::<A11yMore>() + owned_cap,
     );
 }
+
+#[test]
+fn a11y_more_pool_recycles_pointer_skips_shared_and_discard_and_drains_on_hooks() {
+    use super::payload::{
+        MAX_A11Y_MORE_POOL_LEN, a11y_more_pool_stats, clear_a11y_more_pool,
+    };
+    use crate::el::visuals::slot::COLD_POOL_TRIM_KEEP;
+
+    clear_a11y_more_pool();
+
+    // Compact index-only payloads never touch `A11Y_MORE_POOL`.
+    drop(A11yMoreBox::from_set(1, 5));
+    assert_eq!(a11y_more_pool_stats(), (0, 0, 0));
+
+    let more_addr = {
+        let mut b = A11yMoreBox::new_full();
+        b.description = Some(Cow::Owned(String::from("desc")));
+        b.value = Some(String::from("val"));
+        b.set_invalid(true);
+        b.row_index = Some(4);
+        b.controls = Some(Box::from("ctrl"));
+        b.test_id = Some(Box::from("tid"));
+        std::ptr::from_ref(b.full().unwrap()).addr()
+    };
+    assert_eq!(a11y_more_pool_stats().0, 1);
+
+    // `new_full` reuses the exact `Box<A11yMore>` allocation and resets every field.
+    let reused = A11yMoreBox::new_full();
+    assert_eq!(std::ptr::from_ref(reused.full().unwrap()).addr(), more_addr);
+    assert_eq!(*reused.full().unwrap(), A11yMore::EMPTY);
+    drop(reused);
+    assert_eq!(a11y_more_pool_stats().0, 1);
+
+    // `promote_to_full` reuses the pooled box while preserving compact index fields.
+    let mut promoted = A11yMoreBox::from_set(2, 9);
+    promoted.set_invalid(true);
+    assert_eq!(std::ptr::from_ref(promoted.full().unwrap()).addr(), more_addr);
+    assert_eq!(promoted.set(), Some((2, 9)));
+    assert!(promoted.invalid());
+    drop(promoted);
+    clear_a11y_more_pool();
+
+    // `discard` drops uniquely-owned `Box<A11yMore>` without parking it.
+    let mut discarded = A11yMoreBox::new_full();
+    discarded.value = Some(String::from("secret"));
+    discarded.discard();
+    assert_eq!(a11y_more_pool_stats(), (0, 0, 0));
+
+    // Shared `A11yMoreBox` skips parking until the final owner drops.
+    let mut shared = A11yMoreBox::new_full();
+    shared.description = Some(Cow::Borrowed("keep"));
+    let clone = shared.clone();
+    drop(shared);
+    assert_eq!(a11y_more_pool_stats().0, 0);
+    assert_eq!(clone.description.as_deref(), Some("keep"));
+    drop(clone);
+    assert_eq!(a11y_more_pool_stats().0, 1);
+    clear_a11y_more_pool();
+
+    let mut burst = Vec::with_capacity(MAX_A11Y_MORE_POOL_LEN + 8);
+    for _ in 0..(MAX_A11Y_MORE_POOL_LEN + 8) {
+        burst.push(A11yMoreBox::new_full());
+    }
+    drop(burst);
+    let (len, retained, lease) = a11y_more_pool_stats();
+    assert_eq!(len, MAX_A11Y_MORE_POOL_LEN);
+    #[cfg(target_pointer_width = "64")]
+    assert!(retained <= 1024 * 1024);
+    if procwatch::gauges_enabled() {
+        assert_eq!(lease, retained);
+    }
+
+    rune_core::rest_hooks::run_thread_trim_hooks();
+    let (len, retained, lease) = a11y_more_pool_stats();
+    assert_eq!(len, COLD_POOL_TRIM_KEEP);
+    if procwatch::gauges_enabled() {
+        assert_eq!(lease, retained);
+    }
+
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    assert_eq!(a11y_more_pool_stats(), (0, 0, 0));
+}

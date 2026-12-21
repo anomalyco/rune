@@ -54,6 +54,11 @@ pub(crate) const COLD_POOL_TRIM_KEEP: usize = 64;
 /// header + `8 B` `Vec` slot = `104 B`, `<= 208 KiB` on 64-bit; drained to `0 B` on idle `rest()`).
 const MAX_VISUAL_EXTRA_POOL_LEN: usize = 2_048;
 
+/// Maximum recycled `Rc<VisualRare>` allocations retained in TLS (`<= 144 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot = `<= 168 B`, `<= 168 KiB` on 64-bit; drained to `0 B` on idle
+/// `rest()`).
+pub(crate) const MAX_VISUAL_RARE_POOL_LEN: usize = 1_024;
+
 /// Bounded thread-local pool of pre-cleared `Rc<T>` allocations whose retained heap bytes are
 /// leased on a shared [`procwatch::Gauge`].
 ///
@@ -205,6 +210,8 @@ pub(crate) fn cold_rc_pool_stats<T: 'static>(
 rune_core::tls::thread_local! {
     static VISUAL_EXTRA_POOL: RefCell<ColdRcPool<VisualExtra>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static VISUAL_RARE_POOL: RefCell<ColdRcPool<VisualRare>> =
+        const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
 }
 
 fn clear_visual_extra_pool() {
@@ -213,6 +220,39 @@ fn clear_visual_extra_pool() {
 
 fn trim_visual_extra_pool() {
     trim_cold_rc_pool(&VISUAL_EXTRA_POOL);
+}
+
+pub(crate) fn clear_visual_rare_pool() {
+    clear_cold_rc_pool(&VISUAL_RARE_POOL);
+}
+
+fn trim_visual_rare_pool() {
+    trim_cold_rc_pool(&VISUAL_RARE_POOL);
+}
+
+#[inline]
+pub(crate) fn alloc_visual_rare_rc() -> Rc<VisualRare> {
+    pop_cold_rc(&VISUAL_RARE_POOL).unwrap_or_else(|| Rc::new(VisualRare::EMPTY.clone()))
+}
+
+pub(crate) fn recycle_visual_rare_rc(mut rc: Rc<VisualRare>) {
+    let Some(slot) = Rc::get_mut(&mut rc) else {
+        return;
+    };
+    // Reset strictly outside any TLS borrow so nested `Drop`s (e.g. `extra`) never re-enter.
+    *slot = VisualRare::EMPTY.clone();
+    park_cold_rc(
+        &VISUAL_RARE_POOL,
+        rc,
+        MAX_VISUAL_RARE_POOL_LEN,
+        clear_visual_rare_pool,
+        trim_visual_rare_pool,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn visual_rare_pool_stats() -> (usize, usize, usize) {
+    cold_rc_pool_stats(&VISUAL_RARE_POOL)
 }
 impl Empty for VisualExtra {
     const EMPTY: &'static Self = &VisualExtra {

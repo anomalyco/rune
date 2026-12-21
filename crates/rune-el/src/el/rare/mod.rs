@@ -229,9 +229,13 @@ impl std::ops::DerefMut for ElCold {
 const MAX_EL_COLD_POOL_LEN: usize = 1_024;
 
 /// Maximum recycled `Rc<ElColdSlotInner>` allocations retained in TLS for `El::cold` (`~248 B`
-/// payload + `16 B` `Rc` header + `8 B` `Vec` slot, `<= 256 KiB` on 64-bit; drained to `0 B` on
+/// payload + `16 B` `Rc` header + `8 B` `Vec` slot, `<= 640 KiB` on 64-bit; drained to `0 B` on
 /// idle `rest()`).
-const MAX_EL_COLD_SLOT_POOL_LEN: usize = 512;
+const MAX_EL_COLD_SLOT_POOL_LEN: usize = 2_048;
+
+/// Maximum recycled `Rc<ElRare>` allocations retained in TLS (`~1,136 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot, `<= 640 KiB` on 64-bit; drained to `0 B` on idle `rest()`).
+const MAX_EL_RARE_POOL_LEN: usize = 512;
 
 const PRESET_TRANSITION_MASK: u8 = 0b0011;
 const PRESET_INSTANT_FRAME: u8 = 1 << 2;
@@ -254,6 +258,8 @@ rune_core::tls::thread_local! {
     static EL_COLD_POOL: RefCell<ColdRcPool<ElCold>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static EL_COLD_SLOT_POOL: RefCell<ColdRcPool<ElColdSlotInner>> =
+        const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
+    static EL_RARE_POOL: RefCell<ColdRcPool<ElRare>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
     static SHARED_TRANSITION_CACHE: RefCell<SharedTransitionCache> =
         const { RefCell::new(SharedTransitionCache::new()) };
@@ -316,7 +322,14 @@ fn clear_shared_transition_slots() {
         })
         .ok()
         .flatten();
-    drop(drained);
+    if let Some(slots) = drained {
+        // Discard `ElRare` directly so rest-hook registration order cannot re-populate `EL_RARE_POOL`.
+        for mut rc in slots.into_iter().flatten() {
+            if let Some(ElColdSlotInner::Cold(c)) = Rc::get_mut(&mut rc) {
+                c.rare.discard();
+            }
+        }
+    }
 }
 
 #[cold]
@@ -445,12 +458,37 @@ fn trim_el_cold_slot_pool() {
     trim_cold_rc_pool(&EL_COLD_SLOT_POOL);
 }
 
+fn clear_el_rare_pool() {
+    clear_cold_rc_pool(&EL_RARE_POOL);
+}
+
+fn trim_el_rare_pool() {
+    trim_cold_rc_pool(&EL_RARE_POOL);
+}
+
+impl ElRare {
+    #[inline]
+    fn is_secure(&self) -> bool {
+        self.portal.as_deref().and_then(|p| p.meta.as_ref()).is_some_and(crate::el::PortalMeta::owner_in_secure)
+    }
+}
+
 impl ElCold {
     #[inline]
     fn is_secure(&self) -> bool {
         self.a11y.secure
             || self.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
-            || self.rare.get().and_then(|r| r.portal.as_deref()).and_then(|p| p.meta.as_ref()).is_some_and(crate::el::PortalMeta::owner_in_secure)
+            || self.rare.get().is_some_and(ElRare::is_secure)
+    }
+
+    /// Drops uniquely-owned pooled child tiers directly without parking them into TLS pools.
+    #[inline]
+    pub(crate) fn discard_secure_tiers(&mut self) {
+        self.rare.discard();
+        self.focus.discard();
+        if let Some(more) = self.a11y.more.take() {
+            more.discard();
+        }
     }
 }
 
@@ -486,6 +524,7 @@ fn recycle_el_cold_slot_rc(mut rc: Rc<ElColdSlotInner>) {
         return;
     };
     if slot.is_secure() {
+        slot.discard_secure_tiers();
         return;
     }
     *slot = ElCold::EMPTY.clone();
@@ -525,6 +564,7 @@ impl Empty for ElCold {
             return;
         };
         if slot.is_secure() {
+            slot.discard_secure_tiers();
             return;
         }
         *slot = Self::EMPTY.clone();
@@ -591,10 +631,37 @@ impl Empty for ElRare {
         virtual_items_source: None,
     };
 
-    #[cold]
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> Rc<Self> {
+        pop_cold_rc(&EL_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+    }
+
+    fn recycle_cold_rc(mut rc: Rc<Self>) {
+        let Some(slot) = Rc::get_mut(&mut rc) else {
+            return;
+        };
+        if slot.is_secure() {
+            return;
+        }
+        // Reset strictly outside any TLS borrow so nested `Drop`s (portals, memos, `data`)
+        // cannot re-enter `EL_RARE_POOL`.
+        *slot = Self::EMPTY.clone();
+        park_cold_rc(
+            &EL_RARE_POOL,
+            rc,
+            MAX_EL_RARE_POOL_LEN,
+            clear_el_rare_pool,
+            trim_el_rare_pool,
+        );
+    }
+
     #[inline(never)]
     fn drop_cold_rc(rc: Rc<Self>) {
-        drop(rc);
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
     }
 
     #[cold]
@@ -1691,9 +1758,85 @@ mod pool_tests {
     }
 
     #[test]
+    fn el_rare_recycles_pointer_resets_fields_skips_secure_and_handles_reentrancy() {
+        use crate::el::{col, el};
+        clear_el_rare_pool();
+        clear_el_cold_pool();
+        clear_el_cold_slot_pool();
+        clear_shared_transition_slots();
+
+        let addr = {
+            let mut r: Cold<ElRare> = Cold::NONE;
+            r.motion = Some(Spring::SMOOTH);
+            r.role = "button";
+            r.animated_changes = true;
+            r.unmirrored = true;
+            r.help_anchor = Some(String::from("anchor"));
+            r.help_cut_rest = 7;
+            r.aspect_fit = 1.5;
+            r.data.push(Arc::new(42u32));
+            std::ptr::from_ref(r.get().unwrap()).addr()
+        };
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL).0, 1);
+
+        let mut reused: Cold<ElRare> = Cold::NONE;
+        let r = &mut *reused;
+        assert_eq!(std::ptr::from_ref(r).addr(), addr);
+        assert_eq!(r.motion, None);
+        assert_eq!(r.role, "group");
+        assert!(!r.animated_changes);
+        assert!(!r.unmirrored);
+        assert_eq!(r.help_anchor, None);
+        assert_eq!(r.help_cut_rest, 0);
+        assert_eq!(r.aspect_fit, 0.0);
+        assert!(r.data.is_empty());
+        drop(reused);
+        clear_el_rare_pool();
+
+        // Shared `Cold<ElRare>` stays out of the pool until the last owner drops.
+        let mut shared: Cold<ElRare> = Cold::NONE;
+        shared.animated_changes = true;
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL).0, 0);
+        assert!(clone.animated_changes);
+        drop(clone);
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL).0, 1);
+        clear_el_rare_pool();
+
+        // Nested `Cold<ElRare>` drop during reset runs strictly outside the TLS borrow.
+        let mut outer: Cold<ElRare> = Cold::NONE;
+        outer.data.push(Arc::new(OnDrop(|| {
+            let mut inner: Cold<ElRare> = Cold::NONE;
+            inner.animated_changes = true;
+            drop(inner);
+        })));
+        drop(outer);
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL).0, 2);
+        clear_el_rare_pool();
+
+        // Secure elements and secure subtrees never recycle `ElRare`.
+        drop(el().secure().motion(Spring::SMOOTH));
+        drop(col().secure().child(el().motion(Spring::SMOOTH)));
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL), (0, 0, 0));
+
+        // Clearing shared transition presets on `rest()` must not re-populate `EL_RARE_POOL`
+        // regardless of hook registration order.
+        let mut warm: Cold<ElRare> = Cold::NONE;
+        warm.animated_changes = true;
+        drop(warm);
+        let mut preset = ElColdSlot::NONE;
+        preset.set_transition(Transition::none());
+        drop(preset);
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL), (0, 0, 0));
+    }
+
+    #[test]
     fn el_cold_pools_enforce_cap_and_drain_on_hooks() {
         clear_el_cold_pool();
         clear_el_cold_slot_pool();
+        clear_el_rare_pool();
 
         let mut cold_burst: Vec<Cold<ElCold>> = Vec::with_capacity(MAX_EL_COLD_POOL_LEN + 8);
         for _ in 0..(MAX_EL_COLD_POOL_LEN + 8) {
@@ -1711,33 +1854,49 @@ mod pool_tests {
         }
         drop(slot_burst);
 
+        let mut rare_burst: Vec<Cold<ElRare>> = Vec::with_capacity(MAX_EL_RARE_POOL_LEN + 8);
+        for _ in 0..(MAX_EL_RARE_POOL_LEN + 8) {
+            let mut r: Cold<ElRare> = Cold::NONE;
+            r.animated_changes = true;
+            rare_burst.push(r);
+        }
+        drop(rare_burst);
+
         let (c_len, c_ret, c_lease) = cold_rc_pool_stats(&EL_COLD_POOL);
         let (s_len, s_ret, s_lease) = cold_rc_pool_stats(&EL_COLD_SLOT_POOL);
+        let (r_len, r_ret, r_lease) = cold_rc_pool_stats(&EL_RARE_POOL);
         assert_eq!(c_len, MAX_EL_COLD_POOL_LEN);
         assert_eq!(s_len, MAX_EL_COLD_SLOT_POOL_LEN);
+        assert_eq!(r_len, MAX_EL_RARE_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
         {
             assert!(c_ret <= 256 * 1024);
-            assert!(s_ret <= 256 * 1024);
+            assert!(s_ret <= 1024 * 1024);
+            assert!(r_ret <= 1024 * 1024);
         }
         if procwatch::gauges_enabled() {
             assert_eq!(c_lease, c_ret);
             assert_eq!(s_lease, s_ret);
+            assert_eq!(r_lease, r_ret);
         }
 
         rune_core::rest_hooks::run_thread_trim_hooks();
         let (c_len, c_ret, c_lease) = cold_rc_pool_stats(&EL_COLD_POOL);
         let (s_len, s_ret, s_lease) = cold_rc_pool_stats(&EL_COLD_SLOT_POOL);
+        let (r_len, r_ret, r_lease) = cold_rc_pool_stats(&EL_RARE_POOL);
         assert_eq!(c_len, COLD_POOL_TRIM_KEEP);
         assert_eq!(s_len, COLD_POOL_TRIM_KEEP);
+        assert_eq!(r_len, COLD_POOL_TRIM_KEEP);
         if procwatch::gauges_enabled() {
             assert_eq!(c_lease, c_ret);
             assert_eq!(s_lease, s_ret);
+            assert_eq!(r_lease, r_ret);
         }
 
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(cold_rc_pool_stats(&EL_COLD_POOL), (0, 0, 0));
         assert_eq!(cold_rc_pool_stats(&EL_COLD_SLOT_POOL), (0, 0, 0));
+        assert_eq!(cold_rc_pool_stats(&EL_RARE_POOL), (0, 0, 0));
     }
 
     #[test]

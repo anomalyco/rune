@@ -166,9 +166,9 @@ impl NodeCold {
 }
 
 /// Maximum recycled `Rc<NodeCold>` allocations retained in TLS (`<= 160 B` payload + `16 B` `Rc`
-/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 184 KiB` on 64-bit; drained to `0 B` on idle
+/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 736 KiB` on 64-bit; drained to `0 B` on idle
 /// `rest()`).
-const MAX_NODE_COLD_POOL_LEN: usize = 1_024;
+const MAX_NODE_COLD_POOL_LEN: usize = 4_096;
 
 /// Warm floor kept on active `trim_unused` (`register_thread_trim_hook`), matching `NodeExtraPool`.
 const TRIM_KEEP_NODE_COLD: usize = 64;
@@ -762,7 +762,7 @@ mod pool_tests {
         let (len, retained, lease) = node_cold_pool_stats();
         assert_eq!(len, MAX_NODE_COLD_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert!(retained <= 256 * 1024);
+        assert!(retained <= 1024 * 1024);
         if procwatch::gauges_enabled() {
             assert_eq!(lease, retained);
         }

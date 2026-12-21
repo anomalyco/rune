@@ -8,7 +8,8 @@ use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::motion::FlightFit;
 use crate::el::visuals::slot::{
-    COLD_POOL_GAUGE, ColdRcPool, clear_cold_rc_pool, park_cold_rc, pop_cold_rc, trim_cold_rc_pool,
+    COLD_POOL_GAUGE, ColdRcPool, alloc_visual_rare_rc, clear_cold_rc_pool, park_cold_rc,
+    pop_cold_rc, recycle_visual_rare_rc, trim_cold_rc_pool,
 };
 use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
@@ -90,7 +91,8 @@ pub struct VisualRare {
     pub hover_motion: Option<Rc<(Anim, Anim)>>,
     /// The press tracks' down and up curves (default: instant down, snappy/pop up).
     #[doc(hidden)] pub press_motion: Option<Rc<(Anim, Anim)>>,
-    pub offset_motion: Option<Box<Anim>>,
+    /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
+    pub gradient: Option<Box<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
     #[doc(hidden)] pub radial: Option<Box<RadialGradient>>,
     /// Per-side border widths `[top, right, bottom, left]` in points (`El::border_sides`).
@@ -177,8 +179,7 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub icon_anim_rate: crate::AnimRate,
     /// Per-element animated SVG icon playback control (`El::icon_playback`); default `AUTO`.
     #[doc(hidden)] pub icon_playback: crate::AnimPlayback,
-    /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
-    pub gradient: Option<Box<[Color; 2]>>,
+    pub offset_motion: Option<Box<Anim>>,
     pub outline: Option<Outline>,
     /// Vector strokes and fills in the element's own points, over the fill.
     pub shape: Option<Rc<Shape>>,
@@ -405,13 +406,13 @@ impl VisualRare {
     #[inline(never)]
     fn is_clip_only(&self) -> (bool, bool) {
         let Self {
-            extra, shadows, hover_motion, press_motion, offset_motion, radial, border_sides,
+            extra, shadows, hover_motion, press_motion, gradient, radial, border_sides,
             group_color, origin, offset, layer_opacity, icon_turn, alpha_cast, motion_intent,
             paint_order, hover_motion_default, border_layout: _, shadow_outside, hover_pointer_only,
             no_offset_snap, instant_motion,
         } = self;
         let ok = shadows.is_empty() && hover_motion.is_none() && press_motion.is_none()
-            && offset_motion.is_none() && radial.is_none() && border_sides.is_none()
+            && gradient.is_none() && radial.is_none() && border_sides.is_none()
             && group_color.is_none() && origin.is_none() && *offset == [0.0; 2]
             && *layer_opacity == 1.0 && *icon_turn == 0.0 && *alpha_cast == 0
             && *motion_intent == crate::el::motion::MotionIntent::NONE && *paint_order == 0
@@ -432,7 +433,7 @@ impl VisualRare {
         std::mem::size_of::<Self>()
             .saturating_add(vec_cap_bytes(&self.shadows))
             .saturating_add(radial_bytes)
-            .saturating_add(opt_box_bytes(&self.offset_motion))
+            .saturating_add(opt_box_bytes(&self.gradient))
     }
 
     /// Retained heap bytes owned by this `VisualRare` box and any populated `VisualRareExtra` tail
@@ -455,7 +456,7 @@ impl VisualRareExtra {
             #[cfg(feature = "media")] surface,
             surface_place, border_bottom, border_linear, border_dash, border_dash_phase,
             blur_motion, clip_corners, cutouts, icon_stroke_scale, icon_anim_rate, icon_playback,
-            gradient, outline, shape, shape_builder, grid, grid_caret_color, grid_color, dot_cycle,
+            offset_motion, outline, shape, shape_builder, grid, grid_caret_color, grid_color, dot_cycle,
             pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu,
             effect, shader, backdrop_blur, backdrop_color_matrix, hover_within, group_fill,
             group_border, hover_share, group_focus, group_motion, cache_key, scale_motion,
@@ -479,7 +480,7 @@ impl VisualRareExtra {
             && border_linear.is_none() && border_dash.is_none() && *border_dash_phase == 0.0
             && blur_motion.is_none() && cutouts.is_empty() && *icon_stroke_scale == 1.0
             && *icon_anim_rate == crate::AnimRate::ICON_DEFAULT
-            && *icon_playback == crate::AnimPlayback::AUTO && gradient.is_none()
+            && *icon_playback == crate::AnimPlayback::AUTO && offset_motion.is_none()
             && outline.is_none() && shape.is_none() && shape_builder.is_none() && grid.is_none()
             && grid_caret_color.is_none() && grid_color.is_none() && dot_cycle.is_none()
             && pixels.is_none() && pixels_fit.is_none() && pixels_wrap.is_none()
@@ -538,7 +539,7 @@ impl VisualRareExtra {
         std::mem::size_of::<Self>()
             .saturating_add(vec_cap_bytes(&self.cutouts))
             .saturating_add(opt_box_bytes(&self.blur_motion))
-            .saturating_add(opt_box_bytes(&self.gradient))
+            .saturating_add(opt_box_bytes(&self.offset_motion))
             .saturating_add(border_linear_bytes)
             .saturating_add(shape_bytes)
             .saturating_add(builder_bytes)
@@ -639,7 +640,7 @@ impl Empty for VisualRare {
         shadows: Vec::new(),
         hover_motion: None,
         press_motion: None,
-        offset_motion: None,
+        gradient: None,
         radial: None,
         border_sides: None,
         group_color: None,
@@ -658,10 +659,12 @@ impl Empty for VisualRare {
         instant_motion: false,
     };
 
-    #[cold]
+    const RECYCLES: bool = true;
+    #[inline] fn alloc_cold_rc() -> Rc<Self> { alloc_visual_rare_rc() }
+    #[inline] fn recycle_cold_rc(rc: Rc<Self>) { recycle_visual_rare_rc(rc); }
     #[inline(never)]
     fn drop_cold_rc(rc: Rc<Self>) {
-        drop(rc);
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); }
     }
 
     #[cold]
@@ -686,7 +689,7 @@ impl Empty for VisualRareExtra {
         icon_stroke_scale: 1.0,
         icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
         icon_playback: crate::AnimPlayback::AUTO,
-        gradient: None,
+        offset_motion: None,
         outline: None,
         shape: None,
         shape_builder: None,
@@ -874,6 +877,102 @@ mod pool_tests {
     }
 
     #[test]
+    fn visual_rare_recycles_pointer_resets_fields_and_drains_on_hooks() {
+        use crate::el::visuals::slot::{
+            MAX_VISUAL_RARE_POOL_LEN, clear_visual_rare_pool, visual_rare_pool_stats,
+        };
+        clear_visual_rare_pool();
+
+        let addr = {
+            let mut r: Cold<VisualRare> = Cold::NONE;
+            r.extra.cache_key = Some(9);
+            r.shadows.push(Shadow::default());
+            r.hover_motion = Some(Rc::new((Anim::INSTANT, Anim::INSTANT)));
+            r.press_motion = Some(Rc::new((Anim::INSTANT, Anim::INSTANT)));
+            r.gradient = Some(Box::new([Color::BLACK, Color::WHITE]));
+            r.border_sides = Some([1.0, 2.0, 3.0, 4.0]);
+            r.group_color = Some(Color::WHITE);
+            r.origin = Some([0.25, 0.75]);
+            r.offset = [3.0, 4.0];
+            r.layer_opacity = 0.5;
+            r.icon_turn = 1.0;
+            r.alpha_cast = 3;
+            r.motion_intent = crate::el::motion::MotionIntent::OVERSHOOT;
+            r.paint_order = -2;
+            r.hover_motion_default = true;
+            r.border_layout = true;
+            r.shadow_outside = true;
+            r.hover_pointer_only = true;
+            r.no_offset_snap = true;
+            r.instant_motion = true;
+            std::ptr::from_ref(r.get().unwrap()).addr()
+        };
+        assert_eq!(visual_rare_pool_stats().0, 1);
+
+        let mut reused: Cold<VisualRare> = Cold::NONE;
+        let r = &mut *reused;
+        assert_eq!(std::ptr::from_ref(r).addr(), addr);
+        assert!(r.extra.is_empty());
+        assert!(r.shadows.is_empty());
+        assert!(r.hover_motion.is_none());
+        assert!(r.press_motion.is_none());
+        assert!(r.gradient.is_none());
+        assert!(r.radial.is_none());
+        assert_eq!(r.border_sides, None);
+        assert_eq!(r.group_color, None);
+        assert_eq!(r.origin, None);
+        assert_eq!(r.offset, [0.0; 2]);
+        assert_eq!(r.layer_opacity, 1.0);
+        assert_eq!(r.icon_turn, 0.0);
+        assert_eq!(r.alpha_cast, 0);
+        assert_eq!(r.motion_intent, crate::el::motion::MotionIntent::NONE);
+        assert_eq!(r.paint_order, 0);
+        assert!(!r.hover_motion_default);
+        assert!(!r.border_layout);
+        assert!(!r.shadow_outside);
+        assert!(!r.hover_pointer_only);
+        assert!(!r.no_offset_snap);
+        assert!(!r.instant_motion);
+        drop(reused);
+        clear_visual_rare_pool();
+
+        let mut shared: Cold<VisualRare> = Cold::NONE;
+        shared.paint_order = 5;
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(visual_rare_pool_stats().0, 0);
+        assert_eq!(clone.paint_order, 5);
+        drop(clone);
+        assert_eq!(visual_rare_pool_stats().0, 1);
+        clear_visual_rare_pool();
+
+        let mut burst: Vec<Cold<VisualRare>> = Vec::with_capacity(MAX_VISUAL_RARE_POOL_LEN + 8);
+        for _ in 0..(MAX_VISUAL_RARE_POOL_LEN + 8) {
+            let mut r: Cold<VisualRare> = Cold::NONE;
+            r.paint_order = 1;
+            burst.push(r);
+        }
+        drop(burst);
+        let (len, retained, lease) = visual_rare_pool_stats();
+        assert_eq!(len, MAX_VISUAL_RARE_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(retained <= 256 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (len, retained, lease) = visual_rare_pool_stats();
+        assert_eq!(len, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(visual_rare_pool_stats(), (0, 0, 0));
+    }
+
+    #[test]
     fn visual_rare_split_keeps_hot_fields_compact_and_extra_unallocated() {
         const EMPTY_STOPS: &[(f32, Color)] = &[];
         #[cfg(target_pointer_width = "64")]
@@ -907,6 +1006,7 @@ mod pool_tests {
         let plain = crate::el::el();
         assert!(plain.vis.cold.outline.is_none());
         assert!(plain.vis.cold.gradient.is_none());
+        assert!(plain.vis.cold.offset_motion.is_none());
         assert_eq!(plain.vis.cold.backdrop_blur, 0.0);
         assert_eq!(plain.vis.cold.paint_alpha, 1.0);
         assert!(plain.vis.cold.is_empty());
@@ -923,7 +1023,7 @@ mod pool_tests {
             .group_color(Color::WHITE)
             .hover_group_pointer()
             .offset(1.0, 2.0)
-            .offset_motion(Anim::INSTANT)
+            .gradient(Color::BLACK, Color::WHITE)
             .origin(0.0, 0.0)
             .layer_opacity(0.5)
             .icon_rotation(0.25)
@@ -952,6 +1052,13 @@ mod pool_tests {
         assert!(hot.vis.cold.rare_extra_get().is_none());
         let rare_only_bytes = rare.retained_bytes();
         assert_eq!(rare_only_bytes, rare.own_retained_bytes());
+
+        // `gradient` alone stays in `VisualRare`; `offset_motion` allocates `VisualRareExtra`.
+        let grad_only = crate::el::el().gradient(Color::BLACK, Color::WHITE);
+        assert!(grad_only.vis.cold.rare_get().is_some());
+        assert!(grad_only.vis.cold.rare_extra_get().is_none());
+        let offset_anim = crate::el::el().offset_motion(Anim::INSTANT);
+        assert!(offset_anim.vis.cold.rare_extra_get().is_some());
 
         // Writing a tail field allocates `VisualRareExtra` and increases `retained_bytes`.
         let with_extra = hot.outline(1.0, 2.0, Color::WHITE);

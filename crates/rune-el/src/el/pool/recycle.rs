@@ -610,6 +610,7 @@ fn drain_cold_slot_inner(
                         memos.push(memo.0);
                     }
                 }
+                cold.discard_secure_tiers();
             }
             ElColdSlotInner::Memo(built) => {
                 singles.push(built.root);

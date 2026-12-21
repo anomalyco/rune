@@ -195,11 +195,11 @@ impl crate::cold::Empty for FocusSpec {
         caret_row_stops: false,
     };
 
-    #[cold]
+    const RECYCLES: bool = true;
+    #[inline] fn alloc_cold_rc() -> Rc<Self> { alloc_focus_spec_rc() }
+    #[inline] fn recycle_cold_rc(rc: Rc<Self>) { recycle_focus_spec_rc(rc); }
     #[inline(never)]
-    fn drop_cold_rc(rc: Rc<Self>) {
-        drop(rc);
-    }
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
 
     #[cold]
     #[inline(never)]
@@ -812,5 +812,167 @@ impl El {
     /// go to the ends with [`El::on_step_limit`].
     #[inline] pub fn on_step<S: 'static>(self, f: impl Fn(&mut S, i32, &mut Tx) + 'static) -> Self {
         self.on_step_handler(StepHandler::new(f))
+    }
+}
+
+/// Maximum recycled `Rc<FocusSpec>` allocations retained in TLS (`~368 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot, `<= 784 KiB` on 64-bit; drained to `0 B` on idle `rest()`).
+const MAX_FOCUS_SPEC_POOL_LEN: usize = 2_048;
+
+rune_core::tls::thread_local! {
+    static FOCUS_SPEC_POOL: std::cell::RefCell<crate::el::visuals::slot::ColdRcPool<FocusSpec>> =
+        const { std::cell::RefCell::new(crate::el::visuals::slot::ColdRcPool::new(&crate::el::visuals::slot::COLD_POOL_GAUGE)) };
+}
+
+fn clear_focus_spec_pool() {
+    crate::el::visuals::slot::clear_cold_rc_pool(&FOCUS_SPEC_POOL);
+}
+
+fn trim_focus_spec_pool() {
+    crate::el::visuals::slot::trim_cold_rc_pool(&FOCUS_SPEC_POOL);
+}
+
+#[inline]
+fn alloc_focus_spec_rc() -> Rc<FocusSpec> {
+    use crate::cold::Empty;
+    crate::el::visuals::slot::pop_cold_rc(&FOCUS_SPEC_POOL)
+        .unwrap_or_else(|| Rc::new(FocusSpec::EMPTY.clone()))
+}
+
+fn recycle_focus_spec_rc(mut rc: Rc<FocusSpec>) {
+    use crate::cold::Empty;
+    let Some(slot) = Rc::get_mut(&mut rc) else { return };
+    // Reset strictly outside any TLS borrow so dropped handler closures/strings never re-enter.
+    *slot = FocusSpec::EMPTY.clone();
+    crate::el::visuals::slot::park_cold_rc(
+        &FOCUS_SPEC_POOL,
+        rc,
+        MAX_FOCUS_SPEC_POOL_LEN,
+        clear_focus_spec_pool,
+        trim_focus_spec_pool,
+    );
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::cold::Cold;
+    use crate::el::visuals::slot::{COLD_POOL_TRIM_KEEP, cold_rc_pool_stats};
+
+    struct OnDrop(Option<Box<dyn FnOnce()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+
+    #[test]
+    fn focus_spec_recycles_pointer_resets_fields_and_drains_on_hooks() {
+        clear_focus_spec_pool();
+
+        let addr = {
+            let mut f: Cold<FocusSpec> = Cold::NONE;
+            f.enabled = true;
+            f.opt_out = true;
+            f.disabled = true;
+            f.press_focus = PressFocus::OnPress;
+            f.order = 3;
+            f.selected = true;
+            f.selected_row = Some(Some(Rc::from("row-1")));
+            f.ring_radius = Some(6.0);
+            f.within = true;
+            f.ring_for = Some(Rc::from("target"));
+            f.ring_except.push(Rc::from("skip"));
+            f.default = true;
+            f.highlight = Some(Color::WHITE);
+            f.fill = Some(Color::BLACK);
+            f.border = Some(Color::WHITE);
+            f.follows = FocusFollows::Always;
+            f.return_to = Some(String::from("back"));
+            f.caret_browsing = true;
+            let noop: StepFn = Rc::new(|_: crate::states::States<'_>, _: i32, _: &mut Tx| {});
+            f.step = Some(noop);
+            std::ptr::from_ref(f.get().unwrap()).addr()
+        };
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 1);
+
+        let mut reused: Cold<FocusSpec> = Cold::NONE;
+        let r = &mut *reused;
+        assert_eq!(std::ptr::from_ref(r).addr(), addr);
+        assert!(!r.enabled);
+        assert!(!r.opt_out);
+        assert!(!r.disabled);
+        assert!(matches!(r.press_focus, PressFocus::Default));
+        assert!(matches!(r.group_axis, FocusGroupAxis::Auto));
+        assert_eq!(r.order, 0);
+        assert!(!r.selected);
+        assert_eq!(r.selected_row, None);
+        assert_eq!(r.ring_radius, None);
+        assert!(!r.within);
+        assert_eq!(r.ring_for, None);
+        assert!(r.ring_except.is_empty());
+        assert!(!r.default);
+        assert_eq!(r.highlight, None);
+        assert_eq!(r.fill, None);
+        assert_eq!(r.border, None);
+        assert_eq!(r.follows, FocusFollows::Default);
+        assert_eq!(r.return_to, None);
+        assert!(!r.caret_browsing);
+        assert!(r.step.is_none());
+        drop(reused);
+        clear_focus_spec_pool();
+
+        // Shared `Cold<FocusSpec>` stays out of the pool until uniquely owned.
+        let mut shared: Cold<FocusSpec> = Cold::NONE;
+        shared.enabled = true;
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 0);
+        assert!(clone.enabled);
+        drop(clone);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 1);
+        clear_focus_spec_pool();
+
+        // Re-entrant drop from a captured closure runs strictly outside the TLS borrow.
+        let guard = OnDrop(Some(Box::new(|| {
+            let mut inner: Cold<FocusSpec> = Cold::NONE;
+            inner.enabled = true;
+            drop(inner);
+        })));
+        let mut outer: Cold<FocusSpec> = Cold::NONE;
+        let reenter: StepFn = Rc::new(move |_: crate::states::States<'_>, _: i32, _: &mut Tx| {
+            let _ = &guard;
+        });
+        outer.step = Some(reenter);
+        drop(outer);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 2);
+        clear_focus_spec_pool();
+
+        let mut burst: Vec<Cold<FocusSpec>> = Vec::with_capacity(MAX_FOCUS_SPEC_POOL_LEN + 8);
+        for _ in 0..(MAX_FOCUS_SPEC_POOL_LEN + 8) {
+            let mut f: Cold<FocusSpec> = Cold::NONE;
+            f.enabled = true;
+            burst.push(f);
+        }
+        drop(burst);
+        let (len, retained, lease) = cold_rc_pool_stats(&FOCUS_SPEC_POOL);
+        assert_eq!(len, MAX_FOCUS_SPEC_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(retained <= 1024 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (len, retained, lease) = cold_rc_pool_stats(&FOCUS_SPEC_POOL);
+        assert_eq!(len, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL), (0, 0, 0));
     }
 }
