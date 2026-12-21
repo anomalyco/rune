@@ -798,3 +798,32 @@ fn live_text_truncate_transitions_between_multiline_and_single_line() {
     rt.frame(2.0 / 60.0);
     check(&rt, "back again", "\nback\r\nagain\n", true);
 }
+
+#[test]
+fn truncate_fade_collapses_revealed_secure_text_without_retaining_source() {
+    use crate::text::TextLayout;
+    use crate::{Color, col};
+
+    let st = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mut rt = Runtime::new(
+        st,
+        |st, _| {
+            col()
+                .size(300.0, 120.0)
+                .child(text("a\nb").key("rev").font(*st).color(Color::WHITE).w(180.0).secure().revealed(true).truncate_fade())
+                .child(text("a\nb").key("hid").font(*st).color(Color::WHITE).w(180.0).secure().truncate_fade())
+                .child(col().secure().child(text("x\r\ny").key("inh").font(*st).color(Color::WHITE).w(180.0).truncate()))
+        },
+        (300.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    for (key, expected) in [("rev", "a b"), ("hid", crate::edit::MULTILINE_SECURE_MASK), ("inh", "x y")] {
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let spec = n.text().unwrap();
+        assert_eq!(spec.content_str(), expected, "{key} content");
+        assert!(spec.cold.source.is_none(), "{key} must not retain CaseSource");
+        let laid = n.text_layout().and_then(TextLayout::single).unwrap();
+        assert_eq!(laid.len(), 1, "{key} laid out {} lines", laid.len());
+    }
+}

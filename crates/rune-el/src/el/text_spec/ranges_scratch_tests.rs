@@ -482,3 +482,58 @@ fn truncate_and_nowrap_unseal_memo_isolated_text() {
     assert!(!nw.flags.has_sealed_isolates());
     assert!(nw.collapses_hard_breaks());
 }
+
+#[test]
+fn apply_case_preserves_authored_cuts_inside_interior_break_run() {
+    let mut spec = TextSpec::new(TextStr::from("a\n\nb"));
+    spec.truncate = true;
+    spec.cold.uncopied = vec![(1, 2)];
+    spec.cold.a11y_replacements = vec![(1, 2, "SEP".into())];
+    spec.apply_case();
+    assert_eq!(spec.content_str(), "a b");
+    assert!(!spec.cold.source.as_ref().unwrap().has_concealed());
+    assert_eq!(spec.cold.source_uncopied, vec![(1, 2)]);
+    assert_eq!(spec.cold.source_a11y_replacements, vec![(1, 2, "SEP".into())]);
+
+    let copied = spec
+        .extract_slice(0, 3, Extract { authored: true, drop_uncopied: true, labels: false, a11y_ranges: false })
+        .unwrap();
+    assert_eq!(copied, "a\nb", "uncopied(1..2) must drop only the first newline, not the whole collapsed run");
+
+    let spoken = spec
+        .extract_slice(0, 3, Extract { authored: true, drop_uncopied: false, labels: false, a11y_ranges: true })
+        .unwrap();
+    assert_eq!(spoken, "aSEP\nb", "a11y_replace(1..2) must replace only the first newline");
+}
+
+#[test]
+fn apply_case_is_idempotent_when_already_projected_and_collapses_revealed_secure() {
+    // Calling `apply_case` twice on uppercase-truncated text must not overwrite `source` with `"A B"`.
+    let mut spec = TextSpec::new(TextStr::from("a\nb"));
+    spec.truncate = true;
+    spec.set_case(Some(TextCase::Uppercase));
+    spec.apply_case();
+    assert_eq!(spec.content_str(), "A B");
+    assert_eq!(spec.source_text(), "a\nb");
+    spec.apply_case();
+    assert_eq!(spec.content_str(), "A B");
+    assert_eq!(spec.source_text(), "a\nb");
+
+    // Revealed secure text collapses hard breaks and remaps spans without retaining `source`.
+    let mut rev = TextSpec::new(TextStr::from("a\r\nb"));
+    rev.redacted = true;
+    rev.truncate_fade = true;
+    rev.cold.secure_revealed = true;
+    rev.spans = SharedSpans::from_vec(vec![Span::new(3, 4).bold()]);
+    rev.apply_case();
+    assert_eq!(rev.content_str(), "a b");
+    assert!(rev.content.capacity() > 0, "revealed secure content must remain heap-owned for wiping");
+    assert!(rev.cold.source.is_none(), "revealed secure text must never retain CaseSource");
+    let sr: Vec<(u32, u32)> = rev.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(sr, vec![(2, 3)]);
+
+    // Pre-existing `source` on a newly redacted spec is cleared and dropped.
+    spec.redacted = true;
+    spec.apply_case();
+    assert!(spec.cold.source.is_none());
+}
