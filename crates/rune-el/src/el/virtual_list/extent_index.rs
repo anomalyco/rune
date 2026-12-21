@@ -123,6 +123,13 @@ impl RowExtentIndex {
         self.mutation_gen = prev.wrapping_add(1);
     }
 
+    /// Restores [`Self::extents_gen`] after a delta rollback reverts every extent mutation back to
+    /// its pre-pass state, keeping retained paint generation checks valid.
+    #[inline]
+    pub(crate) fn set_mutation_gen(&mut self, mutation_gen: u64) {
+        self.mutation_gen = mutation_gen;
+    }
+
     /// Whether any row in the index belongs to an older generation than [`Self::generation`] (`O(1)`).
     #[inline]
     #[doc(hidden)] pub fn has_stale(&self) -> bool {

@@ -11,7 +11,7 @@ use super::eligibility::{el_splice_blocker, path_eq_or_under};
 use super::*;
 
 struct VirtualSpliceCheckpointInner {
-    dirty_prefixes: Vec<String>,
+    dirty_prefixes: Option<Vec<String>>,
     saved_virtuals: HashMap<String, VirtualListUndo>,
     saved_recent: Option<parked_virtuals::RecentVirtuals>,
     saved_items: Vec<(String, virtual_items::ItemContainer)>,
@@ -21,11 +21,13 @@ struct VirtualSpliceCheckpointInner {
     saved_virtual_inputs: Vec<(String, Box<InputSpec>)>,
     saved_virtual_focus: Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     saved_virtual_culled: HashSet<String>,
+    saved_key_diagnostics: Option<crate::input::key_diagnostics::KeyDiagnostics>,
+    saved_next_id: Option<u64>,
 }
 
-/// Pre-splice snapshot of virtual-list and scroll state mutated by interior virtual windowing
-/// and `measure_virtuals`, so both in-pass fallbacks and `CommitState::discard_measured`
-/// restore exact pre-splice state before full `Rebuild` runs.
+/// Pre-pass snapshot of virtual-list and scroll state mutated by interior virtual windowing
+/// and `measure_virtuals`, so in-pass `RetainedRegion` fallbacks and `CommitState::discard_measured`
+/// (including discarded non-committing probes) restore exact prior state.
 ///
 /// Dirty `VirtualList` entries start as `O(visible)` [`VirtualListUndo::Delta`] journals and
 /// only promote to a full clone lazily before an `O(total_rows)` destructive mutation.
@@ -34,11 +36,6 @@ struct VirtualSpliceCheckpointInner {
 impl Drop for VirtualSpliceCheckpoint {
     #[inline]
     fn drop(&mut self) {
-        if !retained_region_active() {
-            debug_assert!(self.0.is_none());
-            std::mem::forget(self.0.take());
-            return;
-        }
         if let Some(inner) = self.0.take() {
             drop_checkpoint_cold(inner);
         }
@@ -91,11 +88,10 @@ impl VirtualSpliceCheckpointInner {
         virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
-        let dirty_prefixes = &self.dirty_prefixes;
         let is_dirty = |path: &str| {
-            dirty_prefixes
-                .iter()
-                .any(|prefix| path_eq_or_under(path, prefix))
+            self.dirty_prefixes
+                .as_deref()
+                .is_none_or(|prefixes| prefixes.iter().any(|prefix| path_eq_or_under(path, prefix)))
         };
 
         virtuals.retain(|path, _| !is_dirty(path) || self.saved_virtuals.contains_key(path));
@@ -135,11 +131,20 @@ impl VirtualSpliceCheckpoint {
 
     /// Captures all pre-splice virtual and scroll state for dirty `plans` in `O(visible)`.
     #[doc(hidden)] pub fn capture(m: &Measurement<'_>, plans: &[SplicePlan]) -> Self {
-        let dirty_prefixes: Vec<String> = plans.iter().map(|p| p.path.clone()).collect();
+        Self::capture_inner(m, Some(plans.iter().map(|p| p.path.clone()).collect()))
+    }
+
+    /// Captures all virtual and scroll state for a full non-committing probe (`O(visible)`,
+    /// zero heap allocation when virtual and scroll maps are empty).
+    #[doc(hidden)] pub fn capture_all(m: &Measurement<'_>) -> Self {
+        Self::capture_inner(m, None)
+    }
+
+    fn capture_inner(m: &Measurement<'_>, dirty_prefixes: Option<Vec<String>>) -> Self {
         let is_dirty = |path: &str| {
             dirty_prefixes
-                .iter()
-                .any(|prefix| path_eq_or_under(path, prefix))
+                .as_deref()
+                .is_none_or(|prefixes| prefixes.iter().any(|prefix| path_eq_or_under(path, prefix)))
         };
 
         let mut saved_virtuals = HashMap::default();
@@ -148,7 +153,12 @@ impl VirtualSpliceCheckpoint {
                 saved_virtuals.insert(path.clone(), VirtualListUndo::capture(v));
             }
         }
-        let saved_recent = m.recent_virtuals.snapshot_if_any_under(is_dirty);
+        // Non-committing probes never pop `recent_virtuals` entries; they only append to
+        // `probe_paths`, which `CommitState::discard_measured` drains via `rollback_probes`.
+        let saved_recent = m
+            .committing
+            .then(|| m.recent_virtuals.snapshot_if_any_under(is_dirty))
+            .flatten();
         let saved_items = m.virtual_items.snapshot_under(is_dirty);
         let saved_virtual_inputs = m
             .virtual_inputs
@@ -173,6 +183,8 @@ impl VirtualSpliceCheckpoint {
             saved_virtual_inputs,
             saved_virtual_focus,
             saved_virtual_culled: m.virtual_culled.clone(),
+            saved_key_diagnostics: (!m.committing).then(|| m.key_diagnostics.clone()),
+            saved_next_id: (!m.committing).then_some(*m.next_id),
         }))
     }
 
@@ -180,9 +192,6 @@ impl VirtualSpliceCheckpoint {
     /// before an `O(total_rows)` destructive mutation runs on `v`.
     #[inline]
     #[doc(hidden)] pub fn promote_full(&mut self, path: &str, v: &VirtualList) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.promote_full_cold(path, v);
         }
@@ -197,9 +206,6 @@ impl VirtualSpliceCheckpoint {
         v: &VirtualList,
         row: usize,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.record_measured_row_cold(path, v, row);
         }
@@ -214,12 +220,23 @@ impl VirtualSpliceCheckpoint {
         index: usize,
         next: bool,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.as_mut() {
             inner.record_no_anchor_cold(path, v, index, next);
         }
+    }
+
+    /// Takes saved pre-probe key diagnostics (present only for non-committing probe checkpoints).
+    #[inline]
+    #[doc(hidden)] pub fn take_probe_key_diagnostics(
+        &mut self,
+    ) -> Option<crate::input::key_diagnostics::KeyDiagnostics> {
+        self.0.as_mut().and_then(|inner| inner.saved_key_diagnostics.take())
+    }
+
+    /// Returns the saved pre-probe monotonic `next_id` (present only for non-committing probes).
+    #[inline]
+    #[doc(hidden)] pub fn saved_next_id(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|inner| inner.saved_next_id)
     }
 
     /// Restores pre-splice virtual and scroll state atomically across all dirty prefixes.
@@ -237,9 +254,6 @@ impl VirtualSpliceCheckpoint {
         virtual_focus: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
         virtual_culled: &mut HashSet<String>,
     ) {
-        if !retained_region_active() {
-            return;
-        }
         if let Some(inner) = self.0.take() {
             inner.rollback_cold(
                 virtuals,
@@ -440,6 +454,12 @@ fn collect_windowed_virtual_paths(el: &El, parent: &str, index: usize, out: &mut
 }
 
 impl Measurement<'_> {
+    /// Captures pre-probe virtual-list and scroll state so `CommitState::discard_measured` rolls
+    /// back mutations performed by a non-committing measurement pass.
+    #[doc(hidden)] pub fn arm_probe_rollback(&mut self) {
+        self.splice_undo = Some(VirtualSpliceCheckpoint::capture_all(self));
+    }
+
     /// Windows every dirty `RetainedRegion` plan whose built child contains virtual containers,
     /// re-checking populated rows/items against splice eligibility before returning.
     #[doc(hidden)] pub fn window_retained_plans(

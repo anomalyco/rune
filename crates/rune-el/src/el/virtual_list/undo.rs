@@ -83,6 +83,7 @@ impl VirtualListUndo {
 #[doc(hidden)] pub struct VirtualListDelta {
     prev_len: usize,
     prev_rows: usize,
+    extents_gen: u64,
     had_known: bool,
     had_estimates: bool,
     had_no_anchor: bool,
@@ -132,6 +133,7 @@ impl VirtualListUndo {
     reveal_selected_enabled: bool,
     scroll_path: String,
     viewport: f32,
+    last_measured_viewport: f32,
     viewport_end_inset: f32,
     top: f64,
     nested: bool,
@@ -159,6 +161,7 @@ impl VirtualListUndo {
     mounted: Option<Mounted>,
     overscan_fill: OverscanFill,
     prefix_bootstrap: Option<PrefixBootstrap>,
+    instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
@@ -174,6 +177,7 @@ impl VirtualListDelta {
         Self {
             prev_len: v.keys.len(),
             prev_rows: v.measured.len(),
+            extents_gen: v.extents.extents_gen(),
             had_known: !v.known.is_empty(),
             had_estimates: !v.estimates.is_empty(),
             had_no_anchor: !v.row_no_anchor.is_empty(),
@@ -223,6 +227,7 @@ impl VirtualListDelta {
             reveal_selected_enabled: v.reveal_selected_enabled,
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
+            last_measured_viewport: v.last_measured_viewport,
             viewport_end_inset: v.viewport_end_inset,
             top: v.top,
             nested: v.nested,
@@ -250,6 +255,7 @@ impl VirtualListDelta {
             mounted: v.mounted.clone(),
             overscan_fill: v.overscan_fill,
             prefix_bootstrap: v.prefix_bootstrap.clone(),
+            instant_pose_fill: v.instant_pose_fill,
             keys_gen: v.keys_gen,
             layout_gen: v.layout_gen,
             last_committed_geom: v.last_committed_geom,
@@ -337,6 +343,7 @@ impl VirtualListDelta {
                 }
             }
         }
+        v.extents.set_mutation_gen(self.extents_gen);
 
         v.heights_cache = self.heights_cache;
         v.keys_fresh = self.keys_fresh;
@@ -382,6 +389,7 @@ impl VirtualListDelta {
         v.reveal_selected_enabled = self.reveal_selected_enabled;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
+        v.last_measured_viewport = self.last_measured_viewport;
         v.viewport_end_inset = self.viewport_end_inset;
         v.top = self.top;
         v.nested = self.nested;
@@ -409,6 +417,7 @@ impl VirtualListDelta {
         v.mounted = self.mounted;
         v.overscan_fill = self.overscan_fill;
         v.prefix_bootstrap = self.prefix_bootstrap;
+        v.instant_pose_fill = self.instant_pose_fill;
         v.keys_gen = self.keys_gen;
         v.layout_gen = self.layout_gen;
         v.last_committed_geom = self.last_committed_geom;

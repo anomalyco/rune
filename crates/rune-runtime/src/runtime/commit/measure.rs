@@ -126,16 +126,13 @@ impl RuntimeCore {
         ) = match mode {
             MeasureMode::Full { app, committing, hold_windows } => (
                 app, committing, hold_windows, true, self.host.content_sizing,
-                (
-                    self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                    self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
-                ),
+                (self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)), self.host.content_limits.1.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k))),
                 self.cx_viewport_metrics(),
                 self.edit.caret.clone(),
                 crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
                 self.commit.layout_seen.rects.clone(),
                 self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32"),
-                std::mem::take(&mut self.commit.state_unchanged),
+                if committing { std::mem::take(&mut self.commit.state_unchanged) } else { self.commit.state_unchanged },
             ),
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
@@ -177,6 +174,7 @@ impl RuntimeCore {
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
         }
+        if !committing { m.arm_probe_rollback(); }
         (m, &mut self.text)
     }
 }
@@ -387,22 +385,21 @@ impl Measurement<'_> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
             Ok((root, cx)) => {
                 drop(loc_guard);
-                self.panic.note_healthy_build(self.clock);
+                if self.committing { self.panic.note_healthy_build(self.clock); }
                 (root, cx, memo)
             }
             Err(payload) => {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
-                self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                 self.abandon_build_staging();
-                let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
-                let report = self.panic.note_view_panic(
-                    panic_recovery::panic_message(&*payload),
-                    location,
-                    context,
-                    self.clock,
-                );
+                let (msg, ctx) = (panic_recovery::panic_message(&*payload), panic_recovery::format_panic_context(self.window_key.as_deref(), None));
+                let report = if self.committing {
+                    self.panic.note_view_panic(msg, location, ctx, self.clock)
+                } else {
+                    panic_recovery::PanicReport::with_meta(panic_recovery::PanicPhase::View, msg, 1, false, self.clock, location, ctx)
+                };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
             }
         }
@@ -446,7 +443,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+            if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -488,14 +485,18 @@ impl Measurement<'_> {
 
     #[doc(hidden)] pub fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
         let had_memo_cull_overlap = flatten::plain_reuse::DeferTextPatchGuard::has_memo_cull_overlap(&self);
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
-            passes += 1; self.pass = Pass::of(passes);
-            self.abandon_build_staging();
-            // Degenerate zero-height runs fall back to a full measurement instead of
-            // an unbounded retry loop. Normal transcripts need one pass.
-            let vm = self.measure_view(text, tx, self.pass.forced(), had_memo_cull_overlap);
-            if !self.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
-            self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = {
+            let mut guard = measurement::ProbeRollbackGuard::new(&mut self);
+            let vm = loop {
+                passes += 1; guard.m.pass = Pass::of(passes); let forced = guard.m.pass.forced();
+                guard.m.abandon_build_staging();
+                // Degenerate zero-height runs fall back to a full measurement instead of
+                // an unbounded retry loop. Normal transcripts need one pass.
+                let vm = guard.m.measure_view(text, tx, forced, had_memo_cull_overlap);
+                if !guard.m.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || forced { break vm; }
+                guard.m.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+            };
+            guard.disarm(); vm
         };
         if self.committing {
             self.stats.layout_commit_kind = Some("rebuild");
@@ -533,7 +534,7 @@ impl Measurement<'_> {
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
-            virtual_splice_rollback: None, in_place_retained: None,
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new), in_place_retained: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -551,15 +552,15 @@ impl Measurement<'_> {
             }
             self.recycle_shader_reads_scratch(); let cx = fresh_cx(self);
             let recover = self.panic.enabled();
-            let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
+            let emptied = (cfg!(feature = "hot") || recover).then(|| if self.committing { self.memo.emptied() } else { crate::memo::MemoCache::default() });
             let view_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::View);
             let boundaries = self.enter_boundaries(true);
             let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
                 // Already in panic recovery: render the fallback UI instead of calling `view`.
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
             } else {
-                let cache = std::mem::take(self.memo);
+                let cache = if self.committing { std::mem::take(self.memo) } else { crate::memo::MemoCache::default() };
                 let memo = self.enter_memo(cache, &cx);
                 // The view and the rows it builds measure text with the window's own text system.
                 // Index-built rows run the app's closures in `build_tree`, so panics there recover
@@ -576,7 +577,7 @@ impl Measurement<'_> {
                 #[cfg(feature = "hot")]
                 let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_root(&mut *text, cx, tx, force_all, keep_windows))) {
                     Ok((root, cx)) => {
-                        if recover { self.panic.note_healthy_build(self.clock); }
+                        if recover && self.committing { self.panic.note_healthy_build(self.clock); }
                         (root, cx, memo)
                     }
                     Err(_) => {
@@ -584,7 +585,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+                        if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
