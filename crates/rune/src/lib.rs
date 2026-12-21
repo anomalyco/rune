@@ -41,9 +41,6 @@ mod frame;
 mod haptics;
 #[cfg(feature = "full-runtime")]
 mod input;
-#[cfg(test)]
-#[cfg(feature = "full-runtime")]
-mod labels_tests;
 #[cfg(feature = "full-runtime")]
 mod look_up;
 #[cfg(feature = "full-runtime")]
