@@ -68,11 +68,12 @@ impl CodeFrame<'_> {
         self.overflows()
     }
 
-    /// Like [`Self::overflows`], measuring against a card laid out in `width` points instead of
-    /// the style's text width (for example the column's measured width while a window narrows),
-    /// still less this block's list/quote indents and padding.
-    pub fn overflows_in(&self, width: f32) -> bool {
-        self.overflows_in_width(Some(width).filter(|w| w.is_finite()))
+    /// Points of a column's width this block keeps from its code: surrounding list/quote indents
+    /// plus the card's padding on both sides. A line overflows a card in a column `w` points wide
+    /// when it is wider than `w - inset_x()`, as [`Self::overflows`] measures for the style's
+    /// text width.
+    pub fn inset_x(&self) -> f32 {
+        self.inset + 2.0 * self.pad_x
     }
 
     fn overflows_in_width(&self, width: Option<f32>) -> bool {
