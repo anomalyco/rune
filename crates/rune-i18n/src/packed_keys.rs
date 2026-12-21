@@ -221,20 +221,12 @@ impl KeyTable {
         match *self {
             Self::Slice(keys) => crate::catalog::blob(keys, message, |_| None),
             Self::Packed(packed) => {
-                let mut text = String::new();
-                let mut spans: Vec<u8> = Vec::with_capacity(packed.max_entries().saturating_mul(8));
-                packed.for_each_key(|_, key| {
-                    let (start, len) = if let Some(msg) = message(key) {
-                        let start = text.len() as u32;
-                        text.push_str(msg);
-                        (start, msg.len() as u32)
-                    } else {
-                        (u32::MAX, 0)
-                    };
-                    spans.extend_from_slice(&start.to_le_bytes());
-                    spans.extend_from_slice(&len.to_le_bytes());
+                let mut builder = crate::catalog::BlobBuilder::with_capacity(packed.max_entries());
+                packed.for_each_key(|_, key| match message(key) {
+                    Some(msg) => builder.push(msg),
+                    None => builder.push_missing(),
                 });
-                (text, spans)
+                builder.finish()
             }
         }
     }

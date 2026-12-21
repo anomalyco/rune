@@ -13,6 +13,16 @@ use crate::format::PluralCategory;
 #[cfg(feature = "runtime")]
 use crate::packed_keys::{KeyTable, PackedKeys};
 
+mod spans;
+
+#[cfg(feature = "runtime")]
+pub use self::spans::Messages;
+#[cfg(feature = "runtime")]
+pub(crate) use self::spans::BlobBuilder;
+#[cfg(feature = "runtime")]
+use self::spans::validate_spans;
+pub(crate) use self::spans::blob;
+
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
 /// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
 #[cfg(feature = "runtime")]
@@ -52,195 +62,12 @@ impl LocaleInfo {
     }
 }
 
-/// One locale's messages: every present message concatenated into `text`, and `spans` holding
-/// a little-endian `(start, len)` pair of `u32`s per key, `start = u32::MAX` where the locale has
-/// no message for the key.
-///
-/// A locale's messages are in the program ([`Messages::new`]) or come at run time
-/// ([`Messages::later`], [`Catalog::load_json`]): a web build keeps only the source locale's in
-/// its module and fetches the one a page shows.
-#[cfg(feature = "runtime")]
-#[derive(Debug)]
-pub struct Messages {
-    embedded: Option<(&'static str, &'static [u8])>,
-    web_assets: Option<(&'static str, &'static str)>,
-    loaded: OnceLock<(&'static str, &'static [u8])>,
-    isolated: OnceLock<(&'static str, &'static [u8])>,
-}
-
-#[cfg(feature = "runtime")]
-impl Messages {
-    pub const fn new(text: &'static str, spans: &'static [u8]) -> Self {
-        Self {
-            embedded: Some((text, spans)),
-            web_assets: None,
-            loaded: OnceLock::new(),
-            isolated: OnceLock::new(),
-        }
-    }
-
-    /// A locale whose messages come at run time: until then it has none, so every lookup falls
-    /// back to the source locale.
-    pub const fn later() -> Self {
-        Self {
-            embedded: None,
-            web_assets: None,
-            loaded: OnceLock::new(),
-            isolated: OnceLock::new(),
-        }
-    }
-
-    /// A locale whose messages come at run time from hashed web asset paths (`i18n/<id>.<hash>.txt`
-    /// and `i18n/<id>.<hash>.spans`), emitted by `codegen` for browser builds.
-    pub const fn later_web(text_path: &'static str, spans_path: &'static str) -> Self {
-        Self {
-            embedded: None,
-            web_assets: Some((text_path, spans_path)),
-            loaded: OnceLock::new(),
-            isolated: OnceLock::new(),
-        }
-    }
-
-    /// The relative `(text_path, spans_path)` web assets registered for this locale, if any.
-    pub const fn web_assets(&self) -> Option<(&'static str, &'static str)> {
-        self.web_assets
-    }
-
-    /// Whether the messages are here: in the program, or loaded.
-    pub fn present(&self) -> bool {
-        self.embedded.is_some() || self.loaded.get().is_some()
-    }
-
-    fn slice_in((text, spans): (&'static str, &'static [u8]), key: usize) -> Option<&'static str> {
-        let at = key.checked_mul(8)?;
-        let end = at.checked_add(8)?;
-        let span = spans.get(at..end)?;
-
-        let start = u32::from_le_bytes([span[0], span[1], span[2], span[3]]);
-        if start == u32::MAX {
-            return None;
-        }
-        let len = u32::from_le_bytes([span[4], span[5], span[6], span[7]]);
-        let text_end = start.checked_add(len)?;
-        text.get(start as usize..text_end as usize)
-    }
-
-    /// The message for key index `key`, or `None` when this locale lacks it.
-    pub fn get(&self, key: usize) -> Option<&'static str> {
-        let raw = self.embedded.or_else(|| self.loaded.get().copied())?;
-        Self::slice_in(raw, key)
-    }
-
-    /// The message for key index `key`, wrapped in LRI/PDI (`\u{2066}...\u{2069}`) so an LTR
-    /// fallback renders in order inside an RTL locale, or `None` when this locale lacks it.
-    ///
-    /// Verifies `key` is present before initializing the isolated table so missing keys on
-    /// intermediate LTR locales never allocate unnecessarily.
-    pub(crate) fn get_isolated(&self, key: usize) -> Option<&'static str> {
-        let raw = self.embedded.or_else(|| self.loaded.get().copied())?;
-        Self::slice_in(raw, key)?;
-        let iso = self.isolated.get_or_init(|| {
-            let count = raw.1.len() / 8;
-            let mut text =
-                String::with_capacity(raw.0.len().saturating_add(count.saturating_mul(6)));
-            let mut spans = Vec::with_capacity(count * 8);
-            for idx in 0..count {
-                let (start, len) = if let Some(msg) = Self::slice_in(raw, idx) {
-                    let start = text.len() as u32;
-                    text.push('\u{2066}');
-                    text.push_str(msg);
-                    text.push('\u{2069}');
-                    (start, (text.len() - start as usize) as u32)
-                } else {
-                    (u32::MAX, 0)
-                };
-                spans.extend_from_slice(&start.to_le_bytes());
-                spans.extend_from_slice(&len.to_le_bytes());
-            }
-            let text: &'static str = Box::leak(text.into_boxed_str());
-            let spans: &'static [u8] = Box::leak(spans.into_boxed_slice());
-            (text, spans)
-        });
-        Self::slice_in(*iso, key)
-    }
-
-    /// Publishes an owned `(text, spans)` table at most once, giving the buffers `'static`
-    /// lifetime only for the single winning initializer and dropping them otherwise.
-    fn publish_owned(&self, text: Box<str>, spans: Box<[u8]>) -> bool {
-        self.publish_with(move || {
-            let text: &'static str = Box::leak(text);
-            let spans: &'static [u8] = Box::leak(spans);
-            (text, spans)
-        })
-    }
-
-    /// Initializes `self.loaded` at most once. Only the single winning caller invokes `init`; any
-    /// concurrent loser or already-embedded locale drops `init` without running it.
-    fn publish_with(&self, init: impl FnOnce() -> (&'static str, &'static [u8])) -> bool {
-        if self.embedded.is_some() {
-            return false;
-        }
-        let mut published = false;
-        self.loaded.get_or_init(|| {
-            published = true;
-            init()
-        });
-        published
-    }
-}
-
 /// The error for a locale index the catalog doesn't have (a cold path of the loaders).
 #[cfg(feature = "runtime")]
 #[cold]
 #[inline(never)]
 fn no_locale(locale: usize) -> String {
     format!("no locale {locale}")
-}
-
-/// The error for a run-time span table whose length doesn't match the catalog's key count.
-#[cfg(feature = "runtime")]
-#[cold]
-#[inline(never)]
-fn span_table_mismatch(bytes: usize, keys: usize) -> String {
-    format!("the span table has {bytes} bytes, the catalog has {keys} keys")
-}
-
-/// The error for a run-time span entry that points outside the text blob or off a UTF-8 boundary.
-#[cfg(feature = "runtime")]
-#[cold]
-#[inline(never)]
-fn invalid_span(key: usize, start: u32, len: u32, text_len: usize) -> String {
-    format!("invalid span for key {key}: start={start}, len={len}, text_len={text_len}")
-}
-
-/// Validates every `(start, len)` span entry against `text` and `key_count` before publishing or
-/// leaking heap buffers.
-#[cfg(feature = "runtime")]
-fn validate_spans(text: &str, spans: &[u8], key_count: usize) -> Result<(), String> {
-    let Some(expected) = key_count.checked_mul(8) else {
-        return Err(span_table_mismatch(spans.len(), key_count));
-    };
-    if spans.len() != expected {
-        return Err(span_table_mismatch(spans.len(), key_count));
-    }
-    for (idx, span) in spans.chunks_exact(8).enumerate() {
-        let start = u32::from_le_bytes([span[0], span[1], span[2], span[3]]);
-        if start == u32::MAX {
-            continue;
-        }
-        let len = u32::from_le_bytes([span[4], span[5], span[6], span[7]]);
-        let Some(end) = start.checked_add(len) else {
-            return Err(invalid_span(idx, start, len, text.len()));
-        };
-        let (start_usize, end_usize) = (start as usize, end as usize);
-        if end_usize > text.len()
-            || !text.is_char_boundary(start_usize)
-            || !text.is_char_boundary(end_usize)
-        {
-            return Err(invalid_span(idx, start, len, text.len()));
-        }
-    }
-    Ok(())
 }
 
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
@@ -349,38 +176,6 @@ impl Iterator for FallbackChain<'_> {
         self.next = self.parents.get(current).copied().flatten();
         Some(current)
     }
-}
-
-/// The messages for `keys` concatenated, and a `(start, len)` little-endian `u32` pair per key,
-/// `start = u32::MAX` for a key `message` has none for: a locale's blob, made the same way at
-/// build time (`codegen`) and at run time (`Catalog::load_json`). When `message` lacks a key and
-/// `isolate` returns an LTR fallback message for an RTL locale, the fallback is stored between LRI
-/// and PDI (`\u{2066}...\u{2069}`) so LTR text renders in order inside an RTL row.
-pub(crate) fn blob<'m, 's>(
-    keys: &[&str],
-    message: impl Fn(&str) -> Option<&'m str>,
-    isolate: impl Fn(&str) -> Option<&'s str>,
-) -> (String, Vec<u8>) {
-    let mut text = String::new();
-    let mut spans = Vec::with_capacity(keys.len() * 8);
-    for key in keys {
-        let (start, len) = if let Some(message) = message(key) {
-            let start = text.len() as u32;
-            text.push_str(message);
-            (start, message.len() as u32)
-        } else if let Some(fallback) = isolate(key) {
-            let start = text.len() as u32;
-            text.push('\u{2066}');
-            text.push_str(fallback);
-            text.push('\u{2069}');
-            (start, (text.len() - start as usize) as u32)
-        } else {
-            (u32::MAX, 0)
-        };
-        spans.extend_from_slice(&start.to_le_bytes());
-        spans.extend_from_slice(&len.to_le_bytes());
-    }
-    (text, spans)
 }
 
 /// Resolves the LTR fallback message to isolate with LRI/PDI (`\u{2066}...\u{2069}`) for a missing
