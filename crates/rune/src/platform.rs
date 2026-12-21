@@ -20,8 +20,9 @@ pub mod ios;
 pub(crate) mod ios;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[doc(hidden)]
 #[path = "platform/web_math/history.rs"]
-pub(crate) mod web_history;
+pub mod web_history;
 #[path = "platform/web_math/service_worker.rs"]
 pub mod web_sw;
 #[path = "platform/web_math/wasm_worker.rs"]

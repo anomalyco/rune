@@ -30,6 +30,6 @@ mod tests;
 #[path = "embed_frame_timeout_tests.rs"]
 mod timeout_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
 #[path = "embed_frame_prestep_tests.rs"]
 mod prestep_tests;

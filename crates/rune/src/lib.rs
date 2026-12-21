@@ -681,6 +681,9 @@ pub use platform::android;
 #[doc(hidden)]
 pub use platform::android as __android;
 #[cfg(feature = "full-runtime")]
+#[doc(hidden)]
+pub use platform::web_history as __web_history;
+#[cfg(feature = "full-runtime")]
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
 #[cfg(feature = "full-runtime")]

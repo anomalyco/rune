@@ -13,7 +13,7 @@ pub mod tooling {
         feature = "devtools",
         all(debug_assertions, feature = "json"),
         test,
-        ))]
+    ))]
     #[allow(unused_imports)]
     use std::path::PathBuf;
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
@@ -43,7 +43,231 @@ pub mod tooling {
     #[allow(unused_imports)]
     use trace::r2;
     include!("../src/tooling/parser_tests.rs");
-    include!("facade_shim/tooling_devtools_1.rs");
+    #[path = "test_alloc.rs"]
+    pub(crate) mod test_alloc;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "test_png.rs"]
+    pub(crate) mod test_png;
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
+    #[path = "args_tests.rs"]
+    mod args_tests;
+    #[path = "window_tests.rs"]
+    mod window_tests;
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
+    #[path = "tests.rs"]
+    mod tests;
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
+    #[path = "tree_at_drag_tests.rs"]
+    mod tree_at_drag_tests;
+    #[path = "strip_tests.rs"]
+    mod strip_tests;
+    #[path = "scene_setup_tests.rs"]
+    mod scene_setup_tests;
+    #[path = "prefer_tests.rs"]
+    mod prefer_tests;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "frame_sink_tests.rs"]
+    mod frame_sink_tests;
+    #[doc(hidden)]
+    #[path = "../../tests/facade_shim/tooling_headless.rs"]
+    pub mod headless;
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod html {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::html::*;
+        #[allow(unused_imports)]
+        use super::*;
+        #[allow(unused_imports)]
+        use crate::runtime::web_export::{ExportNode, page_with_count};
+        #[allow(unused_imports)]
+        use crate::runtime::web_export::{BODY_MARK, CSS_MARK};
+        #[path = "html_tests.rs"]
+        mod tests;
+    }
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod trace {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::trace::*;
+        #[allow(unused_imports)]
+        use std::io::Write;
+        #[allow(unused_imports)]
+        use rune_core::fx::FxHashMap;
+        #[allow(unused_imports)]
+        use crate::time::Instant;
+        #[allow(unused_imports)]
+        use super::*;
+        #[path = "trace_tests.rs"]
+        mod tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod frame {
+            #[allow(unused_imports, ambiguous_glob_reexports)]
+            pub use rune_devtools::tooling::trace::frame::*;
+            #[allow(unused_imports)]
+            use std::fmt::Write as _;
+            #[allow(unused_imports)]
+            use std::io::Write;
+            #[allow(unused_imports)]
+            use rune_core::fx::{FxHashMap, FxHashSet};
+            #[allow(unused_imports)]
+            use rune_json::{Value, json};
+            #[allow(unused_imports)]
+            use crate::runtime::Runtime;
+            #[allow(unused_imports)]
+            use super::{FrameTiming, Trace, r2, r2_f64};
+            #[path = "trace/frame_tests.rs"]
+            mod tests;
+        }
+    }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[doc(hidden)]
+    #[path = "../../tests/facade_shim/tooling_inspect_socket.rs"]
+    pub mod inspect_socket;
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod interaction {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::interaction::*;
+        #[allow(unused_imports)]
+        use std::cell::Cell;
+        #[allow(unused_imports)]
+        use std::sync::{Arc, OnceLock};
+        #[allow(unused_imports)]
+        use std::time::Duration;
+        #[allow(unused_imports)]
+        use crate::frame::profile::{PHASES, Phase};
+        #[allow(unused_imports)]
+        use crate::time::Instant;
+        #[allow(unused_imports)]
+        use crate::machine::Effects;
+        #[allow(unused_imports)]
+        use frame::{Built, Effect, Event, Frame, step};
+        #[allow(unused_imports)]
+        use rollup::Rollup;
+        #[path = "interaction/tests.rs"]
+        mod tests;
+        #[path = "interaction/sampler_tests.rs"]
+        mod sampler_tests;
+        #[path = "interaction/frame_tests.rs"]
+        mod frame_tests;
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod watchdog {
+            #[allow(unused_imports, ambiguous_glob_reexports)]
+            pub use rune_devtools::tooling::interaction::watchdog::*;
+            #[allow(unused_imports)]
+            use std::sync::Arc;
+            #[allow(unused_imports)]
+            use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+            #[allow(unused_imports)]
+            use std::time::Duration;
+            #[allow(unused_imports)]
+            use super::stack::{DEPTH, Frame, Raw};
+            #[allow(unused_imports)]
+            use crate::machine::Effects;
+            #[path = "interaction/watchdog_tests.rs"]
+            mod tests;
+        }
+    }
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod perf_warn {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::perf_warn::*;
+        #[cfg(debug_assertions)]
+        #[allow(unused_imports)]
+        use crate::time::Instant;
+        #[cfg(debug_assertions)]
+        #[allow(unused_imports)]
+        use std::sync::{Mutex, OnceLock};
+        #[cfg(all(test, debug_assertions))]
+        #[path = "perf_warn/align_tests.rs"]
+        mod align_tests;
+        #[cfg(all(test, debug_assertions))]
+        #[path = "perf_warn/commits_tests.rs"]
+        mod commits_tests;
+        #[cfg(all(test, debug_assertions))]
+        #[path = "perf_warn/launch_tests.rs"]
+        mod launch_tests;
+        #[cfg(all(test, debug_assertions))]
+        #[path = "perf_warn/tests.rs"]
+        mod tests;
+        #[cfg(debug_assertions)]
+        #[doc(hidden)]
+        #[path = "."]
+        pub mod idle {
+            #[allow(unused_imports, ambiguous_glob_reexports)]
+            pub use rune_devtools::tooling::perf_warn::idle::*;
+            #[cfg(all(test, debug_assertions))]
+            #[path = "perf_warn/idle_tests.rs"]
+            mod tests;
+        }
+    }
+    #[cfg(feature = "devtools")]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod preview {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::preview::*;
+        #[allow(unused_imports)]
+        use std::collections::BTreeMap;
+        #[allow(unused_imports)]
+        use std::path::Path;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        #[path = "preview_tests.rs"]
+        mod tests;
+    }
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod record {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::record::*;
+        #[allow(unused_imports)]
+        use std::collections::VecDeque;
+        #[allow(unused_imports)]
+        use std::io::Write;
+        #[allow(unused_imports)]
+        use std::path::{Path, PathBuf};
+        #[allow(unused_imports)]
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[allow(unused_imports)]
+        use std::sync::{Arc, Mutex, mpsc};
+        #[allow(unused_imports)]
+        use crate::render::Offscreen;
+        #[path = "record/tests.rs"]
+        mod tests;
+    }
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod virtual_desktop {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_devtools::tooling::virtual_desktop::*;
+        #[allow(unused_imports)]
+        use crate::desktop::displays::VirtualDesktop;
+        #[allow(unused_imports)]
+        use crate::render::Gpu;
+        #[allow(unused_imports)]
+        use crate::tooling::headless_run::WindowFrame;
+        #[allow(unused_imports)]
+        use crate::tooling::{Args, Kind, StartError};
+        #[allow(unused_imports)]
+        use crate::tooling::Trace;
+        #[allow(unused_imports)]
+        use composite::Slot;
+        #[path = "virtual_desktop/fit_anchor_tests.rs"]
+        mod fit_anchor_tests;
+        #[path = "virtual_desktop/frame_spring_tests.rs"]
+        mod frame_spring_tests;
+        #[path = "virtual_desktop/tests.rs"]
+        mod tests;
+    }
 }
 
 #[doc(hidden)]

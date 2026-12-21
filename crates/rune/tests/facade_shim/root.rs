@@ -54,8 +54,3 @@ mod _facade_prelude {
 
 #[allow(unused_imports, ambiguous_glob_reexports, hidden_glob_reexports)]
 pub(crate) use _facade_prelude::*;
-
-#[cfg(target_os = "macos")]
-#[allow(dead_code, unused_macros, unused_imports)]
-#[path = "../src/testing.rs"]
-pub(crate) mod testing;

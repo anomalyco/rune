@@ -1,4 +1,5 @@
-//! Split facade integration test harness: desktop `platform::{ios, android}` and cross-module tests referencing them.
+//! Split facade integration test harness: desktop `platform::{ios, android}`,
+//! `embed_frame::prestep_tests`, and cross-module tests referencing `ios`/`android`.
 //! On `ios`, `android`, and `wasm32`, these stay mounted inside `rune --lib`.
 
 #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
@@ -14,9 +15,27 @@ pub mod platform {
     #[cfg(all(not(target_arch = "wasm32"), any(target_vendor = "apple", unix, target_os = "windows")))]
     #[allow(unused_imports)]
     pub(crate) use rune::embed;
-    #[allow(dead_code, unused_imports)]
-    #[path = "embed_frame/inner.rs"]
-    pub(crate) mod embed_frame;
+    #[doc(hidden)]
+    #[path = "."]
+    pub(crate) mod embed_frame {
+        #[allow(dead_code, unused_imports)]
+        #[path = "embed_frame/inner.rs"]
+        mod inner;
+        #[allow(dead_code, unused_imports)]
+        pub(crate) use self::inner::*;
+        #[allow(unused_imports)]
+        use crate::frame::clock::FrameClock;
+        #[allow(unused_imports)]
+        use crate::frame::host_step::{self, Acquire, Gate, StepInfo};
+        #[allow(unused_imports)]
+        use crate::runtime::{AppDriver, RuntimeCore};
+        #[allow(unused_imports)]
+        use crate::time::Instant;
+        #[allow(unused_imports)]
+        use crate::window::Missed;
+        #[path = "embed_frame_prestep_tests.rs"]
+        mod prestep_tests;
+    }
     #[allow(dead_code, unused_imports)]
     pub(crate) mod android;
     #[allow(dead_code, unused_imports)]

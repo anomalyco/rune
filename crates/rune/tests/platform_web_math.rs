@@ -1,5 +1,5 @@
-//! Split facade integration test harness: desktop `platform::web_math` and cross-module tests referencing it.
-//! On `wasm32`, these stay mounted inside `rune --lib`.
+//! Split facade integration test harness: desktop `platform::web_math`, `web_history`, `web_sw`,
+//! and cross-module tests referencing `web_math`. On `wasm32`, these stay mounted inside `rune --lib`.
 
 #[cfg(not(target_arch = "wasm32"))]
 include!("facade_shim/root.rs");
@@ -144,6 +144,22 @@ pub mod platform {
     pub use rune_host::platform::*;
     #[allow(dead_code, unused_imports)]
     pub(crate) mod web_math;
+    #[doc(hidden)]
+    #[path = "web_math"]
+    pub mod web_history {
+        #[allow(unused_imports)]
+        pub use rune::__web_history::*;
+        #[path = "history_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "../../tests/facade_shim"]
+    pub mod web_sw {
+        #[allow(unused_imports)]
+        pub use rune::web::service_worker::*;
+        #[path = "web_sw_tests.rs"]
+        mod tests;
+    }
     #[doc(hidden)]
     #[path = "."]
     pub mod shortcuts_inhibit {

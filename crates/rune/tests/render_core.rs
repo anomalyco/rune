@@ -305,7 +305,10 @@ pub mod render {
     }
 }
 
-include!("facade_shim/overlay.rs");
+#[doc(hidden)]
+#[allow(hidden_glob_reexports)]
+#[path = "facade_shim/overlay.rs"]
+pub mod overlay;
 
 #[doc(hidden)]
 #[allow(hidden_glob_reexports)]
