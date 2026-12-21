@@ -86,7 +86,7 @@ enum AsciiTableState { Cold(u8), Ready(Arc<AsciiShapeTable>, Option<Box<PunctSee
 pub struct Shaper {
     data_cache: SmallLru<DataKey, ShaperData>,
     instance_cache: SmallLru<InstanceKey, ShaperInstance>,
-    plan_cache: SmallLru<PlanKey, ShapePlan>,
+    plan_cache: SmallLru<run::ShapePlanKey, ShapePlan>,
     metrics_cache: SmallLru<MetricsKey, (FontMetrics, f32)>,
     ascii_cache: SmallLru<PlanKey, AsciiTableState>,
     ascii_hot: AsciiHotCache,
@@ -407,7 +407,7 @@ impl Shaper {
         let run_ascii_mask = (ltr_fast && hb_non_latn.is_none_or(|hs| hs == tags::LATN))
             .then(|| known_ascii_mask.or_else(|| scan_run_ascii(run_text.as_bytes(), byte_range.len() == char_range.len(), !require_ascii_table))).flatten();
         let whole_text = byte_range.start == 0 && byte_range.end == text.len();
-        let hot_key = (run_ascii_mask.is_some() && !self.capture_last_ascii_table && is_latn && style.locale.is_none())
+        let hot_key = (run_ascii_mask.is_some() && is_latn && style.locale.is_none())
             .then(|| AsciiHotKeyRef::try_new(blob_id, face_index, style.font_size.to_bits(), style.letter_spacing.abs() > 1e-6, synth, style.variations, style.features)).flatten();
         let rejected_slot = match hot_probe {
             HotProbe::Rejected(slot) => Some(slot),
@@ -443,6 +443,7 @@ impl Shaper {
         let mut seg_plan = None;
         if let Some(used_mask) = run_ascii_mask {
             let large = run_text.len() >= ASCII_WARMUP_BYTES;
+            let mut check_warm_face = false;
             let lookup = match rejected_slot {
                 Some(slot) => self.ascii_cache.entries.get_mut(slot).map(|(_, st, _)| (slot, st, true)),
                 None => self.ascii_cache.get_mut_with_slot(plan_key).map(|(slot, st)| (slot, st, false)),
@@ -486,14 +487,19 @@ impl Shaper {
                 }
                 Some((_, AsciiTableState::Cold(runs), _)) => {
                     *runs = runs.saturating_add(1);
-                    if *runs >= ASCII_WARMUP_RUNS || large { build_ascii = true; }
+                    build_ascii = *runs >= ASCII_WARMUP_RUNS || large;
+                    check_warm_face = !build_ascii;
                 }
                 Some((_, AsciiTableState::Ineligible, _)) => {}
                 None => {
                     if self.ascii_cache.insert(plan_key, AsciiTableState::Cold(1)) { self.ascii_hot.clear(); }
                     *grew = true;
-                    if large { build_ascii = true; }
+                    build_ascii = large;
+                    check_warm_face = !large;
                 }
+            }
+            if check_warm_face && self.has_ready_ascii_face(blob_id, face_index) {
+                build_ascii = true;
             }
         }
 
@@ -507,6 +513,27 @@ impl Shaper {
         self.shape_single_run_cold(&ctx, seg_plan, builder, grew)
     }
 
+    #[inline]
+    fn has_ready_ascii_face(&self, blob_id: u64, face_index: u32) -> bool {
+        self.ascii_cache.entries.iter().any(|(k, st, _)| {
+            matches!(st, AsciiTableState::Ready(..))
+                && k.instance.blob_id == blob_id
+                && k.instance.index == face_index
+        })
+    }
+}
+
+#[inline]
+fn capture_ascii_hit(
+    last_table: &mut Option<(Arc<AsciiShapeTable>, f32)>,
+    features_scratch: &mut Vec<FontFeature>,
+    table: &Arc<AsciiShapeTable>,
+    px_scale: f32,
+    features: &[([u8; 4], u32)],
+) {
+    *last_table = Some((Arc::clone(table), px_scale));
+    features_scratch.clear();
+    features_scratch.extend(features.iter().map(|&(t, v)| FontFeature::new(Tag::new(t), v)));
 }
 
 

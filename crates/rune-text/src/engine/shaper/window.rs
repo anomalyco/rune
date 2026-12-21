@@ -400,7 +400,7 @@ impl Shaper {
             ShaperInstance::from_coords(&font_ref, inst_key.coords)
         });
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+        let Ok((plan, _)) = self.plan_cache.try_get_or_insert_with(super::run::ShapePlanKeyRef::from_plan(plan_key, instance), || {
             ShapePlan::for_shaper(
                 &harf_shaper,
                 Direction::LeftToRight,

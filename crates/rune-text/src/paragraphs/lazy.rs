@@ -296,10 +296,10 @@ impl TextSystem {
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
-        let sample: String = (0x21u8..0x7f).flat_map(|b| [b as char, ' ']).collect();
+        const SAMPLE_ASCII: &str = "! \" # $ % & ' ( ) * + , - . / 0 1 2 3 4 5 6 7 8 9 : ; < = > ? @ A B C D E F G H I J K L M N O P Q R S T U V W X Y Z [ \\ ] ^ _ ` a b c d e f g h i j k l m n o p q r s t u v w x y z { | } ~ ";
         let base_in = TextInput { wrap_anywhere, element_features, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
         self.engine_scratch.shaper.clear_last_ascii_table();
-        let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
+        let l = self.layout_input(&TextInput { content: SAMPLE_ASCII, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
             .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
         let sample_features: Option<Box<[rune_font::Feature]>> = raw_table
@@ -336,7 +336,7 @@ impl TextSystem {
                     let sm = l.shaped.span_metrics.first()?;
                     AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing, face)
                 });
-            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
+            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, SAMPLE_ASCII.as_bytes());
             for cluster in run.clusters() {
                 let r = cluster.text_range();
                 let b = *sb.get(r.start)?;
