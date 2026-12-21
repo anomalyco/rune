@@ -101,11 +101,8 @@ impl XConnection {
         let atoms = atoms_cookie
             .reply()
             .map_err(|e| OsError::new(format!("X11 intern atoms reply failed: {e}")))?;
-        let rm_reply = match rm_cookie {
-            Ok(Some(cookie)) => cookie.reply().map(Some).ok(),
-            Ok(None) => Some(None),
-            Err(_) => None,
-        };
+        let rm_reply =
+            rm_cookie.ok().and_then(|cookie| cookie.map(|c| c.reply()).transpose().ok());
         let xsettings_atom = xsettings_atom_cookie.and_then(|c| c.reply().ok()).map(|r| r.atom);
 
         // Wave 2: enqueue all dependent extension handshakes (cached opcodes, zero extra RTTs),
@@ -178,6 +175,7 @@ impl XConnection {
                         .event_mask(xproto::EventMask::PROPERTY_CHANGE),
                 )
                 .ok();
+                xcb.flush().ok();
             }
             Some(atom)
         });
