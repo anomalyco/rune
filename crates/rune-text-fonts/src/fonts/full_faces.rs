@@ -454,10 +454,12 @@ impl FontState {
     /// Whether runtime-added faces (or browser `document.fonts` updates on `wasm32`) arrived
     /// since this text system last followed them.
     #[doc(hidden)]
+    #[inline]
     pub fn full_faces_behind(&self) -> bool {
         self.registry_behind(&COUNT)
     }
 
+    #[inline]
     fn registry_behind(&self, count: &AtomicUsize) -> bool {
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if super::platform_face::generation() != self.platform_font_gen {
@@ -468,10 +470,16 @@ impl FontState {
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
+    #[inline]
     pub fn follow_full_faces(&mut self, slot: (&str, &str)) -> bool {
+        if !self.registry_behind(&COUNT) {
+            return false;
+        }
         self.follow_from_registry(slot, &ARRIVED, &COUNT)
     }
 
+    #[cold]
+    #[inline(never)]
     fn follow_from_registry(&mut self, slot: (&str, &str), registry: &Mutex<Registry>, count: &AtomicUsize) -> bool {
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         let platform_changed = {
