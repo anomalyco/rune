@@ -562,6 +562,13 @@ impl BackdropFilterGpu {
         self.capacity > MAX_BACKDROP_BLURS
     }
 
+    #[inline]
+    pub(super) fn mark_shrink_pending(&mut self) {
+        if self.capacity > MAX_BACKDROP_BLURS {
+            self.shrink_pending = true;
+        }
+    }
+
     fn replace_uniforms(&mut self, device: &rune_gpu::Device, target: usize) {
         self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
@@ -657,9 +664,6 @@ impl BackdropFilterGpu {
     pub fn drop_result(&mut self) {
         self.result = None;
         self.result_pyramid_gen = 0;
-        if self.capacity > MAX_BACKDROP_BLURS {
-            self.shrink_pending = true;
-        }
         self.scratch = Vec::new();
         self.pending_records = Vec::new();
     }

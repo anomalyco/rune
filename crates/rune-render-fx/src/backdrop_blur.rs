@@ -282,7 +282,7 @@ impl BackdropBlur {
     /// bindings intact.
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
-        if let Some(f) = &mut self.filter { f.drop_result(); }
+        if let Some(f) = &mut self.filter { f.drop_result(); f.mark_shrink_pending(); }
         if self.capacity > MAX_BACKDROP_BLURS { self.shrink_pending = true; }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
@@ -418,15 +418,17 @@ impl BackdropBlur {
         self.first.clear();
     }
 
+    fn resolve_target_capacity(&self, device: &rune_gpu::Device, count: usize) -> usize {
+        let base = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
+        if self.shrink_pending && count <= self.capacity {
+            plan::pending_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS).min(base)
+        } else { base }
+    }
+
     #[cold]
     #[inline(never)]
     fn resize_capacity_cold(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
-        let base = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
-        let target = if self.shrink_pending && count <= self.capacity {
-            plan::pending_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS).min(base)
-        } else {
-            base
-        };
+        let target = self.resolve_target_capacity(device, count);
         if target == self.capacity || target == 0 {
             self.shrink_pending = false;
             return self.capacity;

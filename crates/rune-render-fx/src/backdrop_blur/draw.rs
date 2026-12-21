@@ -624,36 +624,19 @@ fn blur_pyramid_in_flight(blur: &BackdropBlur) -> bool {
 
 #[cold]
 #[inline(never)]
-fn recreate_uniforms_cold(
+pub(super) fn recreate_uniforms_cold(
     blur: &mut BackdropBlur,
     device: &rune_gpu::Device,
     count: usize,
     backdrops: &[pass::Backdrop],
 ) -> usize {
-    let target = plan::target_capacity(blur.capacity, count, device.limits().max_buffer_size);
+    let target = blur.resolve_target_capacity(device, count);
     if target == 0 {
         blur.pyramid = None;
         return 0;
     }
-    let stride = SLOTS as u64 * SLOT;
-    blur.uniforms = device
-        .create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("backdrop blur levels"),
-            size: target as u64 * stride,
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-        .into();
-    blur.capacity = target;
-    blur.pyramid = None;
-    if let Some(f) = &mut blur.filter {
-        f.result = None;
-        f.result_pyramid_gen = 0;
-    }
-    blur.first.clear();
-    for bd in backdrops {
-        blur.bind_backdrop(device, bd.format, &bd.view);
-    }
+    blur.replace_uniforms(device, target);
+    for bd in backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
     blur.capacity
 }
 
