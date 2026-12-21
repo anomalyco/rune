@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use crate::app::QuitDecisionCallback;
 use crate::app::HandleQuitConsent;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::desktop::displays::VirtualDesktop;
 use crate::quit::QuitConsentTx;
 use crate::el::Shell;
@@ -18,11 +17,10 @@ use crate::quit::request::{
     step as consent_step,
 };
 use crate::quit::{After, ScopedQuit, with_scoped_quit};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::tooling::Args;
 use crate::{CloseResponse, QuitReason, QuitResponse};
 
-use super::{HostedWindow, WindowPool};
+use super::{HeadlessWake, HostedWindow, WindowPool};
 
 /// Explicit quit and cleanup phase for a headless [`WindowPool`].
 #[derive(Default)]
@@ -215,14 +213,12 @@ impl WindowPool {
         reason: QuitReason,
         now_t: f64,
     ) {
+        let reason = self.consent.quit_reason.map_or(reason, |prev| prev.merge(reason));
         if reason.is_session_end() {
             self.consent.on_os_session_end();
         }
         self.consent.quit_after = self.consent.quit_after.max(after);
-        self.consent.quit_reason = Some(match self.consent.quit_reason {
-            Some(prev) => prev.merge(reason),
-            None => reason,
-        });
+        self.consent.quit_reason = Some(reason);
         match &self.quit {
             PoolQuit::Exited => return,
             PoolQuit::WaitingCleanup { barrier, .. } => {
@@ -584,7 +580,108 @@ impl WindowPool {
             self.begin_quit(reason, now_t);
             return true;
         }
-        !deferred
+        if !deferred {
+            self.consent.quit_reason = Some(match self.consent.quit_reason {
+                Some(prev) => prev.merge(reason),
+                None => reason,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn force_finish_cleanup(&mut self) {
+        if let PoolQuit::WaitingCleanup { barrier, .. } = &self.quit {
+            barrier.close();
+        }
+        self.finish_quit();
+    }
+
+    /// Runs any pending `on_quit` and `on_quit_cleanup` hooks across live windows and waits on the
+    /// wall clock up to the active cleanup barrier's remaining deadline before a headless session
+    /// returns. Idempotent once `self.exited()`, preserves any already-active deadline, and counts
+    /// synchronous `on_quit` / `on_quit_cleanup` work against the timeout budget.
+    #[doc(hidden)] pub fn shutdown_for_exit(
+        &mut self,
+        args: &Args,
+        desktop: &VirtualDesktop,
+        now_t: f64,
+    ) {
+        if self.exited() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = crate::time::now();
+        let was_quitting = self.quitting();
+        let base_t = if now_t.is_finite() { now_t } else { 0.0 };
+        if !was_quitting {
+            let reason = self.consent.quit_reason.unwrap_or(QuitReason::User);
+            self.begin_quit(reason, base_t);
+        }
+        if !self.cleanup_waiting() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Never revive or extend an already-active cleanup deadline when given a non-finite
+            // clock value (`+inf`, `NaN`, or `-inf`).
+            if was_quitting && !now_t.is_finite() {
+                self.force_finish_cleanup();
+                return;
+            }
+            let Some(deadline) = self.cleanup_deadline() else {
+                return;
+            };
+            let budget_s = deadline - base_t;
+            if !budget_s.is_finite() || budget_s <= 0.0 {
+                self.force_finish_cleanup();
+                return;
+            }
+            let wake = self.wake.clone();
+            let step_s = super::super::AWAIT_KEY_POLL_STEP.as_secs_f64();
+            loop {
+                let elapsed = started.elapsed().as_secs_f64();
+                let cur_t = base_t + elapsed;
+                self.drain_all(args, desktop, cur_t, None).ok();
+                if self.exited() {
+                    return;
+                }
+                if budget_s - elapsed <= 0.0 {
+                    self.force_finish_cleanup();
+                    return;
+                }
+                for w in &mut self.windows {
+                    if !w.finished() {
+                        w.app.frame(0.0);
+                    }
+                }
+                self.poll_quit_cleanup(base_t + started.elapsed().as_secs_f64());
+                if !self.cleanup_waiting() {
+                    return;
+                }
+                let remaining_s = budget_s - started.elapsed().as_secs_f64();
+                if !remaining_s.is_finite() || remaining_s <= 0.0 {
+                    self.force_finish_cleanup();
+                    return;
+                }
+                let wait = Duration::try_from_secs_f64(remaining_s.min(step_s))
+                    .unwrap_or(Duration::ZERO);
+                if wait.is_zero() {
+                    self.force_finish_cleanup();
+                    return;
+                }
+                wake.wait_timeout(wait);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = was_quitting;
+            self.drain_all(args, desktop, base_t, None).ok();
+            self.poll_quit_cleanup(base_t);
+            if self.cleanup_waiting() {
+                self.force_finish_cleanup();
+            }
+        }
     }
 
     /// Waits on the wall clock for `--realtime` frame `k`, waking early to drain updates/requests
@@ -635,4 +732,37 @@ impl WindowPool {
             }
         }
     }
+}
+
+/// Runs `on_quit` and bounded `on_quit_cleanup` for standalone [`HostedWindow`]s exiting outside
+/// a [`WindowPool`] (such as `--plan` or a mid-batch `into_headless` failure). Returns
+/// immediately when `windows` is empty.
+#[doc(hidden)] pub fn shutdown_hosted_windows(
+    windows: Vec<HostedWindow>,
+    args: &Args,
+    scale: f32,
+    dark: bool,
+    wake: HeadlessWake,
+) {
+    if windows.is_empty() {
+        return;
+    }
+    let z = (0..windows.len()).collect();
+    let desktop = VirtualDesktop::single(f64::from(scale));
+    let mut pool = WindowPool {
+        windows,
+        z,
+        active: None,
+        pointer_captured: None,
+        capture: None,
+        target_key: None,
+        scale,
+        dark,
+        wake,
+        clipboard: rune_transfer::clipboard::memory(),
+        script_prefs: Default::default(),
+        quit: PoolQuit::default(),
+        consent: PoolConsent::default(),
+    };
+    pool.shutdown_for_exit(args, &desktop, 0.0);
 }

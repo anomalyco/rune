@@ -357,6 +357,9 @@ pub mod windows {
     #[path = "headless/windows/focus_tests.rs"]
     mod focus_tests;
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "headless/windows/quit_exit_tests.rs"]
+    mod quit_exit_tests;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[path = "headless/windows/quit_tests.rs"]
     mod quit_tests;
     #[cfg(all(test, not(target_arch = "wasm32")))]
