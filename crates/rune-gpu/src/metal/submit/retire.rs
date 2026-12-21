@@ -475,16 +475,18 @@ impl Shared {
         } else {
             self.event.signaled_value()
         };
-        // Declare `reap_guard` before `emptied` so `emptied` drops before `reap_in_flight`
-        // decrements on unwind or contended exit.
+        // Declare `reap_guard` before `emptied` so an unwind drops `emptied` before
+        // `reap_in_flight` decrements (without running `finish_pending_trim` while unwinding).
         let mut reap_guard = None;
         let mut emptied: Option<Keep> = None;
-        loop {
+        let result = loop {
             let pending = {
                 let mut st = if blocking {
                     self.lock()
+                } else if let Some(st) = self.state.try_lock() {
+                    st
                 } else {
-                    self.state.try_lock()?
+                    break None;
                 };
                 if let Some(keep) = emptied.take()
                     && st.spare.len() < SPARE_KEEPS
@@ -498,7 +500,7 @@ impl Shared {
                         }
                         p
                     }
-                    None => return Some((st.retired, st.last)),
+                    None => break Some((st.retired, st.last)),
                 }
             };
             let Pending {
@@ -514,13 +516,21 @@ impl Shared {
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
+        };
+        drop(emptied);
+        if let Some(guard) = reap_guard {
+            self.finish_reap(guard);
         }
+        result
     }
 
     /// Checks queue emptiness under `state.try_lock()` and consumes any armed deferred trim whose
     /// target serial has retired. Returns `(mode, last, dropped_keeps)` so the caller drops
     /// `dropped_keeps` outside `state` inside an autoreleasepool.
     pub(in super::super) fn take_idle_pending_trim(&self) -> Option<(u8, u64, Vec<Keep>)> {
+        if !self.trim.pending.is_armed_seq_cst() {
+            return None;
+        }
         let mut st = self.state.try_lock()?;
         if self.trim.active_reaps() != 0
             || self.recording.load(Ordering::Acquire) != 0
@@ -582,7 +592,7 @@ impl Shared {
     }
 
     fn finish_wait(&self, force_idle: bool) -> crate::types::PollStatus {
-        self.trim_spares(force_idle);
+        self.trim_spares_guarded(force_idle, force_idle);
         if force_idle {
             self.trim_submit_pool();
         }
@@ -607,7 +617,7 @@ impl Shared {
             // Empty only as of the value retire ran callbacks up to: work finishing after it
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
-            self.trim_spares(false);
+            self.trim_spares_guarded(false, false);
             let idle = {
                 let st = self.lock();
                 done >= st.last && st.queue_empty()
@@ -635,7 +645,7 @@ impl Shared {
             if t.is_zero() {
                 let done = self.retire();
                 if done < target || !self.wait_callbacks_through(target, deadline) {
-                    self.trim_spares(false);
+                    self.trim_spares_guarded(false, false);
                     return Err(crate::types::PollError::Timeout);
                 }
                 return Ok(self.finish_wait(submission_index.is_none()));
@@ -651,12 +661,12 @@ impl Shared {
         // signals on the GPU before Metal finishes completing the command buffer, so retiring or
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         if !self.wait_cbs_through_until(target, deadline) {
-            self.trim_spares(false);
+            self.trim_spares_guarded(false, false);
             return Err(crate::types::PollError::Timeout);
         }
         self.retire_inner(true, true);
         if !self.wait_callbacks_through(target, deadline) {
-            self.trim_spares(false);
+            self.trim_spares_guarded(false, false);
             return Err(crate::types::PollError::Timeout);
         }
         Ok(self.finish_wait(submission_index.is_none()))

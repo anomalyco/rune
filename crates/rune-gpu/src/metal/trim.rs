@@ -7,10 +7,13 @@
 //! spare submit-slot cells while keeping `State::spare` vectors and `MTLLibrary` caches warm. Full
 //! rest additionally force-drops idle spares immediately, releases pooled `State::spare` vectors,
 //! and drops cached precompiled `MTLLibrary` handles (`Loaded -> Cold`). Objective-C releases run
-//! outside mutexes inside `rune_objc::autoreleasepool`. A packed `AtomicU64`
-//! `(target_serial << 2) | mode` deferred trim is consumed on the next genuinely empty `Shared::poll`.
+//! outside mutexes inside `rune_objc::autoreleasepool`. `TrimState::scan_lock` + `scan_flags`
+//! serialize `trim_spares` (avoiding races across `store.rs`'s `mem::take`) using `SeqCst` Dekker
+//! fences so a concurrent soft scan never defeats an escalated full rest. A packed `AtomicU64`
+//! `(target_serial << 2) | mode` deferred trim is consumed on the next genuinely empty `Shared::poll`
+//! or handed off by the last finishing reaper (`ReapGuard::finish`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Once, OnceLock, Weak};
 
 use rune_core::sync::Mutex;
@@ -23,6 +26,8 @@ pub(super) const TRIM_PENDING_SOFT: u8 = 1;
 pub(super) const TRIM_PENDING_REST: u8 = 2;
 const TRIM_MODE_MASK: u64 = 0b11;
 const TRIM_MAX_SERIAL: u64 = u64::MAX >> 2;
+const SCAN_MODE_MASK: u8 = 0b11;
+const SCAN_DEFERRED: u8 = 0b100;
 pub(super) const IDLE_QUEUE_SHRINK_CAP: usize = 8;
 
 /// Process-global weak registry of live native Metal logical devices (strict leaf lock).
@@ -36,25 +41,31 @@ pub(super) struct PendingTrim { raw: AtomicU64 }
 impl PendingTrim {
     pub(super) const fn new() -> Self { Self { raw: AtomicU64::new(0) } }
     #[inline] pub(super) fn is_armed(&self) -> bool { self.raw.load(Ordering::Relaxed) != 0 }
+    #[inline] pub(super) fn is_armed_seq_cst(&self) -> bool { self.raw.load(Ordering::SeqCst) != 0 }
     #[inline] pub(super) fn clear(&self) { self.raw.store(0, Ordering::Release); }
 
     /// Monotonically takes `max(target_serial)` and `max(mode)` so `REST` never downgrades.
     #[inline] pub(super) fn arm(&self, mode: u8, target_serial: u64) {
         debug_assert!(mode != TRIM_PENDING_NONE && u64::from(mode) <= TRIM_MODE_MASK);
-        let mut cur = self.raw.load(Ordering::Relaxed);
+        let mut cur = self.raw.load(Ordering::SeqCst);
         loop {
             let next = pack_pending_trim((cur >> 2).max(target_serial), ((cur & TRIM_MODE_MASK) as u8).max(mode));
             if next == cur { return; }
-            match self.raw.compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed) { Ok(_) => return, Err(actual) => cur = actual }
+            match self.raw.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => return, Err(actual) => cur = actual }
         }
     }
 
     /// Consumes the armed mode once `completed >= target` and `last_submitted <= completed`;
     /// leaves it armed on stale snapshots or remaining submitted work.
     #[inline] pub(super) fn take(&self, completed: u64, last_submitted: u64) -> u8 {
-        let raw = self.raw.load(Ordering::Acquire);
-        if raw == 0 || completed < (raw >> 2) || last_submitted > completed { return TRIM_PENDING_NONE; }
-        if self.raw.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() { (raw & TRIM_MODE_MASK) as u8 } else { TRIM_PENDING_NONE }
+        let mut raw = self.raw.load(Ordering::SeqCst);
+        loop {
+            if raw == 0 || completed < (raw >> 2) || last_submitted > completed { return TRIM_PENDING_NONE; }
+            match self.raw.compare_exchange_weak(raw, 0, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return (raw & TRIM_MODE_MASK) as u8,
+                Err(actual) => raw = actual,
+            }
+        }
     }
 
     /// Cancels any armed trim targeting strictly `< serial`. Single `Relaxed` load when unarmed.
@@ -95,12 +106,29 @@ impl<T> WeakRegistry<T> {
 }
 
 /// RAII guard keeping `TrimState::reap_in_flight` elevated while a caller drops popped `Keep`s.
-pub(super) struct ReapGuard<'a>(&'a AtomicUsize);
-impl Drop for ReapGuard<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); } }
+pub(super) struct ReapGuard<'a> {
+    counter: &'a AtomicUsize,
+    active: bool,
+}
 
-/// Per-device deferred-trim coordination, active reap counter, and global-registry ownership slot.
+impl ReapGuard<'_> {
+    /// Releases the guard with `SeqCst` ordering and returns `true` if this was the last active
+    /// reaper (`1 -> 0`), disarming `Drop` so the counter is never decremented twice.
+    #[inline] pub(super) fn finish(mut self) -> bool {
+        self.active = false;
+        self.counter.fetch_sub(1, Ordering::SeqCst) == 1
+    }
+}
+
+impl Drop for ReapGuard<'_> {
+    fn drop(&mut self) { if self.active { self.counter.fetch_sub(1, Ordering::SeqCst); } }
+}
+
+/// Per-device deferred-trim coordination, scan serialization, active reap counter, and registry slot.
 pub(super) struct TrimState {
     pub(super) pending: PendingTrim,
+    pub(super) scan_lock: Mutex<()>,
+    scan_flags: AtomicU8,
     last_submitted: AtomicU64,
     reap_in_flight: AtomicUsize,
     registered: AtomicBool,
@@ -108,10 +136,18 @@ pub(super) struct TrimState {
 }
 
 impl TrimState {
-    pub(super) const fn new() -> Self { Self { pending: PendingTrim::new(), last_submitted: AtomicU64::new(0), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new() } }
+    pub(super) const fn new() -> Self {
+        Self { pending: PendingTrim::new(), scan_lock: Mutex::new(()), scan_flags: AtomicU8::new(0), last_submitted: AtomicU64::new(0), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new() }
+    }
+
     #[inline] pub(super) fn last_submitted(&self) -> u64 { self.last_submitted.load(Ordering::Acquire) }
-    #[inline] pub(super) fn active_reaps(&self) -> usize { self.reap_in_flight.load(Ordering::Acquire) }
-    #[inline] pub(super) fn begin_reap(&self) -> ReapGuard<'_> { self.reap_in_flight.fetch_add(1, Ordering::Release); ReapGuard(&self.reap_in_flight) }
+    #[inline] pub(super) fn active_reaps(&self) -> usize { self.reap_in_flight.load(Ordering::SeqCst) }
+    #[inline] pub(super) fn has_pending_scan(&self) -> bool { self.scan_flags.load(Ordering::SeqCst) != 0 }
+
+    #[inline] pub(super) fn begin_reap(&self) -> ReapGuard<'_> {
+        self.reap_in_flight.fetch_add(1, Ordering::SeqCst);
+        ReapGuard { counter: &self.reap_in_flight, active: true }
+    }
 
     /// Publishes `serial` and cancels strictly older armed trims (`< serial`). Callers must hold
     /// `Shared::state` so `rearm_if_unchanged` cannot race ahead without a `SeqCst` fence.
@@ -130,8 +166,40 @@ impl TrimState {
         true
     }
 
+    /// Records an immediate scan mode (`NONE`/`SOFT`/`REST`) and/or a deferred-drain request with
+    /// `SeqCst` ordering so `drain_scans` cannot miss it across `scan_lock` release.
+    pub(super) fn request_scan(&self, mode: u8, deferred: bool) {
+        let defer_bit = if deferred { SCAN_DEFERRED } else { 0 };
+        let mut cur = self.scan_flags.load(Ordering::SeqCst);
+        loop {
+            let next = (cur & SCAN_MODE_MASK).max(mode & SCAN_MODE_MASK) | (cur & SCAN_DEFERRED) | defer_bit;
+            if next == cur { return; }
+            match self.scan_flags.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) { Ok(_) => return, Err(actual) => cur = actual }
+        }
+    }
+
+    /// Drains pending immediate and deferred scans under `scan_lock` (`try_lock`), pairing `SeqCst`
+    /// fences before `try_lock` and after `drop(scan)` so no concurrent `request_scan` is lost.
+    pub(super) fn drain_scans(&self, mut run_immediate: impl FnMut(u8), mut run_deferred: impl FnMut()) {
+        loop {
+            fence(Ordering::SeqCst);
+            let Some(scan) = self.scan_lock.try_lock() else { return; };
+            loop {
+                let flags = self.scan_flags.swap(0, Ordering::SeqCst);
+                if flags == 0 { break; }
+                let imm = flags & SCAN_MODE_MASK;
+                if imm != TRIM_PENDING_NONE { run_immediate(imm); }
+                if (flags & SCAN_DEFERRED) != 0 { run_deferred(); }
+            }
+            drop(scan);
+            fence(Ordering::SeqCst);
+            if !self.has_pending_scan() { return; }
+        }
+    }
+
     pub(super) fn unregister(&self) {
         self.pending.clear();
+        self.scan_flags.store(0, Ordering::Release);
         if let Some(owner) = self.owner.get() { GLOBAL_DEVICES.unregister(owner); }
         self.registered.store(false, Ordering::Release);
     }
@@ -174,6 +242,7 @@ fn try_drop_builtin(shared: &Shared) -> bool {
     true
 }
 
+/// Caller must hold `shared.trim.scan_lock`.
 fn trim_idle_pools(shared: &Shared, rest: bool) -> bool {
     shared.trim_spares(rest);
     let pool_ok = shared.try_trim_submit_pool(rest);
@@ -191,26 +260,69 @@ impl Shared {
         true
     }
 
-    #[cold] #[inline(never)] pub(super) fn trim_idle(&self, rest: bool) {
-        let mut had_reap = self.trim.active_reaps() != 0;
-        let snapshot = self.try_reap();
-        had_reap |= self.trim.active_reaps() != 0;
-        trim_idle_pools(self, rest);
-        if self.is_lost() { self.trim.pending.clear(); return; }
-        let mode = if rest { TRIM_PENDING_REST } else { TRIM_PENDING_SOFT };
-        let target = snapshot.map_or_else(|| self.trim.last_submitted(), |last| last.max(self.trim.last_submitted()));
-        self.trim.pending.arm(mode, target);
-        if had_reap && self.trim.active_reaps() == 0 { trim_idle_pools(self, rest); }
-    }
-
-    #[inline] pub(super) fn finish_pending_trim(&self) { if self.trim.pending.is_armed() { self.finish_pending_trim_slow(); } }
-
-    #[cold] #[inline(never)] fn finish_pending_trim_slow(&self) {
+    fn run_deferred_trim(&self) {
         if self.is_lost() { self.trim.pending.clear(); return; }
         let Some((mode, published, dropped_keeps)) = self.take_idle_pending_trim() else { return; };
         if !dropped_keeps.is_empty() { autoreleasepool(|| drop(dropped_keeps)); }
         if trim_idle_pools(self, mode >= TRIM_PENDING_REST) && !self.is_lost() {
             self.trim.rearm_if_unchanged(&self.state, |st| st.last, mode, published);
         }
+    }
+
+    fn drain_scans(&self) {
+        self.trim.drain_scans(
+            |mode| { trim_idle_pools(self, mode >= TRIM_PENDING_REST); },
+            || self.run_deferred_trim(),
+        );
+    }
+
+    /// Serializes `Shared::trim_spares(force_idle)` under `scan_lock` (strictly outermost device
+    /// lock) so a cooldown scan cannot overlap a full-rest scan across `store.rs`'s `mem::take`.
+    #[inline] pub(super) fn trim_spares_guarded(&self, force_idle: bool, blocking: bool) {
+        if !force_idle && !self.has_spares.load(Ordering::Acquire) { return; }
+        self.trim_spares_guarded_slow(force_idle, blocking);
+    }
+
+    #[cold] #[inline(never)] fn trim_spares_guarded_slow(&self, force_idle: bool, blocking: bool) {
+        let scan = if blocking {
+            self.trim.scan_lock.lock()
+        } else if let Some(scan) = self.trim.scan_lock.try_lock() {
+            scan
+        } else {
+            return;
+        };
+        self.trim_spares(force_idle);
+        drop(scan);
+        fence(Ordering::SeqCst);
+        if self.trim.has_pending_scan() { self.drain_scans(); }
+    }
+
+    /// Releases `guard` once popped `Keep`s have dropped and hands off any armed deferred trim when
+    /// this was the last active reaper (`1 -> 0`), wrapping the drain in `autoreleasepool`.
+    #[inline] pub(super) fn finish_reap(&self, guard: ReapGuard<'_>) {
+        if guard.finish() && self.trim.pending.is_armed_seq_cst() {
+            autoreleasepool(|| self.finish_pending_trim_slow());
+        }
+    }
+
+    #[cold] #[inline(never)] pub(super) fn trim_idle(&self, rest: bool) {
+        let snapshot = self.try_reap();
+        let mode = if rest { TRIM_PENDING_REST } else { TRIM_PENDING_SOFT };
+        if self.is_lost() {
+            self.trim.pending.clear();
+        } else {
+            let target = snapshot.map_or_else(|| self.trim.last_submitted(), |last| last.max(self.trim.last_submitted()));
+            self.trim.pending.arm(mode, target);
+        }
+        self.trim.request_scan(mode, false);
+        self.drain_scans();
+    }
+
+    #[inline] pub(super) fn finish_pending_trim(&self) { if self.trim.pending.is_armed() { self.finish_pending_trim_slow(); } }
+
+    #[cold] #[inline(never)] fn finish_pending_trim_slow(&self) {
+        if self.is_lost() { self.trim.pending.clear(); return; }
+        self.trim.request_scan(TRIM_PENDING_NONE, true);
+        self.drain_scans();
     }
 }

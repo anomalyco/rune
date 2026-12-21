@@ -273,7 +273,7 @@ impl MetalQueue {
     /// Retires completed command buffers, dispatches pending callbacks, and trims idle spares.
     pub(crate) fn drain_callbacks(&self) {
         self.0.retire();
-        self.0.trim_spares(false);
+        self.0.trim_spares_guarded(false, false);
     }
 
     pub(super) fn submit_direct(&self, cb: MetalCommandBuffer) -> u64 {
