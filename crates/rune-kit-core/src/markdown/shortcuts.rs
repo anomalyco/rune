@@ -198,32 +198,72 @@ fn build_cap_el(
     cap_el.child(label)
 }
 
+struct CodePadIndex {
+    by_end: Vec<(u32, u32, usize)>,
+    by_start: Vec<(u32, u32, usize)>,
+}
+
+impl CodePadIndex {
+    fn build(spans: &[(u32, u32, Style)]) -> Self {
+        let (mut by_end, mut by_start) = (Vec::<(u32, u32, usize)>::new(), Vec::<(u32, u32, usize)>::new());
+        let (mut end_sorted, mut start_sorted) = (true, true);
+        for (i, &(a, b, st)) in spans.iter().enumerate() {
+            if st != Style::CodePad { continue; }
+            if end_sorted && by_end.last().is_some_and(|&(pb, _, _)| b < pb) { end_sorted = false; }
+            if start_sorted && by_start.last().is_some_and(|&(pa, _, _)| a < pa) { start_sorted = false; }
+            by_end.push((b, a, i));
+            by_start.push((a, b, i));
+        }
+        if !end_sorted { rune_core::sort::small_sort_unstable_by(&mut by_end, |a, b| (a.0, a.2) < (b.0, b.2)); }
+        if !start_sorted { rune_core::sort::small_sort_unstable_by(&mut by_start, |a, b| (a.0, a.2) < (b.0, b.2)); }
+        Self { by_end, by_start }
+    }
+}
+
+fn first_pad_match(entries: &[(u32, u32, usize)], key: u32) -> Option<u32> {
+    let i = entries.partition_point(|&(k, _, _)| k < key);
+    entries.get(i).filter(|&&(k, _, _)| k == key).map(|&(_, other, _)| other)
+}
+
 impl Renderer<'_> {
     /// Unlinked, closed shortcut-only `Style::Code` spans in `resolved` when
     /// [`MarkdownStyle::shortcut_keycaps`] is enabled.
     pub(in crate::markdown) fn shortcut_hits(&self, resolved: &Inline) -> Vec<ShortcutHit> {
-        if !self.s.shortcut_keycaps || !resolved.spans.iter().any(|s| s.2 == Style::Code) {
-            return Vec::new();
+        let spans = resolved.spans.as_slice();
+        if !self.s.shortcut_keycaps { return Vec::new(); }
+        let (mut has_code, mut has_pad, mut pads_unique, mut max_pad_end) = (false, false, true, 0u32);
+        for &(sa, sb, st) in spans {
+            if st == Style::Code && sa < sb {
+                has_code = true;
+            } else if st == Style::CodePad {
+                if sa >= sb || (has_pad && sa < max_pad_end) { pads_unique = false; }
+                has_pad = true;
+                max_pad_end = max_pad_end.max(sb);
+            }
         }
+        if !has_code { return Vec::new(); }
+        let mut pad_index: Option<CodePadIndex> = None;
         let mut out = Vec::new();
-        for &(a32, b32, st) in &resolved.spans {
-            if st != Style::Code || a32 >= b32 {
-                continue;
-            }
+        for (idx, &(a32, b32, st)) in spans.iter().enumerate() {
+            if st != Style::Code || a32 >= b32 { continue; }
             let (a, b) = (a32 as usize, b32 as usize);
-            if links::links_overlap(&resolved.links, a, b) {
-                continue;
-            }
-            let lead_pad = resolved
-                .spans
-                .iter()
-                .find(|s| s.2 == Style::CodePad && s.1 == a32)
-                .map(|s| s.0 as usize..s.1 as usize);
-            let trail_pad = resolved
-                .spans
-                .iter()
-                .find(|s| s.2 == Style::CodePad && s.0 == b32)
-                .map(|s| s.0 as usize..s.1 as usize);
+            if links::links_overlap(&resolved.links, a, b) { continue; }
+            let lead_pad = if !has_pad || (pads_unique && (a32 == 0 || a32 > max_pad_end)) {
+                None
+            } else if pads_unique && let Some(&(pa, pb, Style::CodePad)) = idx.checked_sub(1).and_then(|p| spans.get(p)) && pb == a32 {
+                Some(pa as usize..pb as usize)
+            } else {
+                let table = pad_index.get_or_insert_with(|| CodePadIndex::build(spans));
+                first_pad_match(&table.by_end, a32).map(|start| start as usize..a)
+            };
+            let trail_pad = if !has_pad || (pads_unique && b32 >= max_pad_end) {
+                None
+            } else if pads_unique && let Some(&(pa, pb, Style::CodePad)) = spans.get(idx + 1) && pa == b32 {
+                Some(pa as usize..pb as usize)
+            } else {
+                let table = pad_index.get_or_insert_with(|| CodePadIndex::build(spans));
+                first_pad_match(&table.by_start, b32).map(|end| b..end as usize)
+            };
             // While streaming, an unclosed trailing code span has its closing pad stripped by
             // `stream::drop_closing_pad`; wait for the closing backtick so a span like
             // `` `⌘⇧K › Composer chrome` `` never flashes as keycaps mid-token.

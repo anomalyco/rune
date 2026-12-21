@@ -41,30 +41,66 @@ impl Markdown {
     }
 }
 
+#[inline]
+fn is_excluded_span(st: Style) -> bool {
+    matches!(st, Style::Code | Style::CodePad | Style::Math)
+}
+
+/// Merged, sorted excluded intervals (`start <= end`, preserving empty spans strictly inside a
+/// `:name:` range); returns `None` when a hand-built [`Inline`] holds an inverted `start > end`.
+fn excluded_ranges(inl: &Inline) -> Option<Vec<(usize, usize)>> {
+    let (mut out, mut sorted) = (Vec::<(usize, usize)>::new(), true);
+    for &(a32, b32, st) in &inl.spans {
+        if !is_excluded_span(st) { continue; }
+        let (a, b) = (a32 as usize, b32 as usize);
+        if a > b { return None; }
+        if sorted && out.last().is_some_and(|&(pa, _)| a < pa) { sorted = false; }
+        out.push((a, b));
+    }
+    for (a, b, url) in &inl.links {
+        let (a, b) = (*a, *b);
+        if !bidi::shows_address(inl, a, b, url) { continue; }
+        if a > b { return None; }
+        if sorted && out.last().is_some_and(|&(pa, _)| a < pa) { sorted = false; }
+        out.push((a, b));
+    }
+    if !sorted { rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.0 < b.0); }
+    let mut write = 0usize;
+    for read in 0..out.len() {
+        let (a, b) = out[read];
+        if write > 0 && a <= out[write - 1].1 { out[write - 1].1 = out[write - 1].1.max(b); }
+        else { out[write] = (a, b); write += 1; }
+    }
+    out.truncate(write);
+    Some(out)
+}
+
 /// The `:name:` shortcodes in `inl`'s text that don't touch inline code, math or a link that
 /// shows its own address (`https://example.com/a:b:c`): each one's byte range (colons included)
 /// and its name. Neighbours may share a colon (`:b:smile:` gives
 /// `b` and `smile`); [`Renderer::emoji_hits`] keeps the first the app has a picture for.
 pub(super) fn shortcodes(inl: &Inline) -> Vec<(Range<usize>, &str)> {
     let s = inl.text.as_bytes();
+    let Some(first) = s.iter().position(|&b| b == b':') else { return Vec::new() };
+    if s.get(first + 2..).is_none_or(|rest| !rest.contains(&b':')) { return Vec::new(); }
     let name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-');
-    let skip = |a: usize, b: usize| {
-        inl.spans.iter().any(|&(x, y, st)| matches!(st, Style::Code | Style::CodePad | Style::Math) && (x as usize) < b && a < (y as usize))
-            || inl.links.iter().any(|(x, y, url)| *x < b && a < *y && bidi::shows_address(inl, *x, *y, url))
-    };
-    let mut out = Vec::new();
-    let mut i = 0;
+    let mut excluded: Option<Option<Vec<(usize, usize)>>> = None;
+    let (mut ex_idx, mut out, mut i) = (0usize, Vec::new(), first);
     while let Some(off) = s.get(i..).and_then(|rest| rest.iter().position(|&b| b == b':')) {
         let open = i + off;
         let len = s[open + 1..].iter().take_while(|&&b| name_byte(b)).count();
         let close = open + 1 + len;
-        if len == 0 || s.get(close) != Some(&b':') {
-            i = open + 1;
-            continue;
-        }
-        if !skip(open, close + 1) {
-            out.push((open..close + 1, &inl.text[open + 1..close]));
-        }
+        if len == 0 || s.get(close) != Some(&b':') { i = close; continue; }
+        let end = close + 1;
+        let skipped = match excluded.get_or_insert_with(|| excluded_ranges(inl)).as_deref() {
+            Some(ex) => {
+                while ex_idx < ex.len() && ex[ex_idx].1 <= open { ex_idx += 1; }
+                ex_idx < ex.len() && ex[ex_idx].0 < end
+            }
+            None => inl.spans.iter().any(|&(x, y, st)| is_excluded_span(st) && (x as usize) < end && open < (y as usize))
+                || inl.links.iter().any(|(x, y, url)| *x < end && open < *y && bidi::shows_address(inl, *x, *y, url)),
+        };
+        if !skipped { out.push((open..end, &inl.text[open + 1..close])); }
         i = close;
     }
     out
