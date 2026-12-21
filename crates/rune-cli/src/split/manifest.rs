@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rune_core::blake3;
 use rune_json::{Node, Value};
@@ -257,14 +257,86 @@ pub fn compute_build_id_with_tag(
     }
 }
 
+const SKIP_BROTLI_ENV: &str = "RUNE_SPLIT_SKIP_BROTLI";
+
+fn is_skip_brotli_value(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+fn skip_brotli_env() -> bool {
+    std::env::var_os(SKIP_BROTLI_ENV)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(is_skip_brotli_value)
+}
+
 /// Optionally measures brotli-11 compressed byte length via the `brotli` CLI when on `PATH`.
 ///
-/// Writes stdin on a scoped background thread while draining stdout on the current thread so
-/// large `.wasm` payloads never deadlock on OS pipe buffers.
+/// Returns `None` when `skip` is `true`, when `RUNE_SPLIT_SKIP_BROTLI` is set to `1` or `true`
+/// (ASCII case-insensitive), or when `brotli` is unavailable or fails.
 pub fn measure_brotli_bytes(data: &[u8], skip: bool) -> Option<u64> {
-    if skip {
+    if skip || skip_brotli_env() {
         return None;
     }
+    measure_brotli_bytes_inner(data)
+}
+
+/// Measures brotli-11 compressed byte lengths for `items` in parallel, returning results in the
+/// exact input order so manifests remain byte-identical.
+///
+/// Dispatches payloads largest-first (LPT) across a bounded scoped thread pool so large modules
+/// such as `main.wasm` start first instead of creating a serial tail.
+pub(crate) fn measure_brotli_bytes_batch(items: &[&[u8]], skip: bool) -> Vec<Option<u64>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if skip || skip_brotli_env() {
+        return vec![None; items.len()];
+    }
+    if items.len() == 1 {
+        return vec![measure_brotli_bytes_inner(items[0])];
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().copied().map(measure_brotli_bytes_inner).collect();
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_unstable_by(|&a, &b| items[b].len().cmp(&items[a].len()).then_with(|| a.cmp(&b)));
+    let order_ref = order.as_slice();
+    let next = AtomicUsize::new(0);
+    let next_ref = &next;
+    let mut out = vec![None; items.len()];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&idx) = order_ref.get(pos) else {
+                        break;
+                    };
+                    local.push((idx, measure_brotli_bytes_inner(items[idx])));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(pairs) = handle.join() {
+                for (idx, size) in pairs {
+                    out[idx] = size;
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Spawns `brotli -q 11 -c`, writing stdin on a scoped background thread while draining stdout on
+/// the current thread so large `.wasm` payloads never deadlock on OS pipe buffers.
+fn measure_brotli_bytes_inner(data: &[u8]) -> Option<u64> {
     let mut child = Command::new("brotli")
         .args(["-q", "11", "-c"])
         .stdin(Stdio::piped())
@@ -374,41 +446,57 @@ pub fn finalize_manifest_dir_with_tag(
     }
     let build_id = compute_build_id_with_tag(&hash_entries, chunk_tag);
 
-    // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed.
+    // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed
+    // before running brotli sizing so a rename failure returns early.
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
     write_wasm_file(&main_path, &main_stamped)?;
+    if let Some((old_meta, _, _, new_file)) = &shared_loaded {
+        rename_if_changed(dir, &old_meta.file, new_file)?;
+    }
+    for (old_meta, _, _, new_file) in &chunks_loaded {
+        rename_if_changed(dir, &old_meta.file, new_file)?;
+    }
+
+    let brotli_sizes = {
+        let mut payloads = Vec::with_capacity(
+            1 + usize::from(shared_loaded.is_some()) + chunks_loaded.len(),
+        );
+        payloads.push(main_stamped.as_slice());
+        if let Some((_, bytes, _, _)) = &shared_loaded {
+            payloads.push(bytes.as_slice());
+        }
+        for (_, bytes, _, _) in &chunks_loaded {
+            payloads.push(bytes.as_slice());
+        }
+        measure_brotli_bytes_batch(&payloads, false)
+    };
+    let mut brotli_iter = brotli_sizes.into_iter();
+
     let main_artifact = MainArtifact {
         file: prev.main.file.clone(),
         hash: main_hash,
         raw_bytes: main_stamped.len() as u64,
-        brotli_bytes: measure_brotli_bytes(&main_stamped, false),
+        brotli_bytes: brotli_iter.next().flatten(),
     };
 
-    let shared_artifact = match shared_loaded {
-        Some((old_meta, bytes, hash, new_file)) => {
-            rename_if_changed(dir, &old_meta.file, &new_file)?;
-            Some(ChunkArtifact {
-                name: SHARED_CHUNK_NAME.to_string(),
-                file: new_file,
-                hash,
-                raw_bytes: bytes.len() as u64,
-                brotli_bytes: measure_brotli_bytes(&bytes, false),
-                imports: old_meta.imports,
-                split_points: old_meta.split_points,
-            })
-        }
-        None => None,
-    };
+    let shared_artifact = shared_loaded.map(|(old_meta, bytes, hash, new_file)| ChunkArtifact {
+        name: SHARED_CHUNK_NAME.to_string(),
+        file: new_file,
+        hash,
+        raw_bytes: bytes.len() as u64,
+        brotli_bytes: brotli_iter.next().flatten(),
+        imports: old_meta.imports,
+        split_points: old_meta.split_points,
+    });
 
     let mut chunk_artifacts = Vec::with_capacity(chunks_loaded.len());
     for (old_meta, bytes, hash, new_file) in chunks_loaded {
-        rename_if_changed(dir, &old_meta.file, &new_file)?;
         chunk_artifacts.push(ChunkArtifact {
             name: old_meta.name,
             file: new_file,
             hash,
             raw_bytes: bytes.len() as u64,
-            brotli_bytes: measure_brotli_bytes(&bytes, false),
+            brotli_bytes: brotli_iter.next().flatten(),
             imports: old_meta.imports,
             split_points: old_meta.split_points,
         });
@@ -623,4 +711,45 @@ fn validate_relative_filename(name: &str) -> Result<String, CliError> {
         )));
     }
     Ok(name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_skip_brotli_value, measure_brotli_bytes, measure_brotli_bytes_batch};
+
+    #[test]
+    fn skip_brotli_env_value_parsing() {
+        for truthy in ["1", "true", "TRUE", "True"] {
+            assert!(is_skip_brotli_value(truthy), "{truthy}");
+        }
+        for falsy in ["", "0", "false", "FALSE", "yes", "2"] {
+            assert!(!is_skip_brotli_value(falsy), "{falsy}");
+        }
+    }
+
+    #[test]
+    fn measure_brotli_bytes_batch_handles_empty_skip_and_matches_single() {
+        assert!(measure_brotli_bytes_batch(&[], false).is_empty());
+        assert!(measure_brotli_bytes_batch(&[], true).is_empty());
+        assert_eq!(
+            measure_brotli_bytes_batch(&[b"a".as_slice(), b"bb".as_slice()], true),
+            vec![None, None]
+        );
+
+        let repeated = vec![b'r'; 4096];
+        let medium: Vec<u8> = (0..1024usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let large: Vec<u8> = (0..8192usize).map(|i| ((i * 17) ^ (i >> 3)) as u8).collect();
+        let payloads: [&[u8]; 6] = [
+            b"".as_slice(),
+            &repeated,
+            b"tiny".as_slice(),
+            &large,
+            &medium,
+            b"word".as_slice(),
+        ];
+        let expected: Vec<Option<u64>> =
+            payloads.iter().copied().map(|data| measure_brotli_bytes(data, false)).collect();
+        assert_eq!(measure_brotli_bytes_batch(&payloads, false), expected);
+        assert_eq!(measure_brotli_bytes_batch(&[payloads[2]], false), vec![expected[2]]);
+    }
 }

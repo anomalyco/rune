@@ -49,7 +49,7 @@ use crate::split::emit::{emit_module_with_names, stamp_build_id};
 use crate::split::graph::build_split_plan;
 use crate::split::manifest::{
     ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id_with_tag,
-    finalize_manifest_dir_with_tag, format_chunk_filename, measure_brotli_bytes,
+    finalize_manifest_dir_with_tag, format_chunk_filename, measure_brotli_bytes_batch,
     resolve_manifest_path, validate_chunk_tag,
 };
 use crate::split::reloc::parse_wasm_module;
@@ -242,11 +242,25 @@ pub fn split_wasm_bytes_with_tag(
     let mut files = BTreeMap::new();
     let main_file = "main.wasm".to_string();
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
+    let brotli_sizes = {
+        let mut payloads = Vec::with_capacity(
+            1 + usize::from(shared_emitted.is_some()) + chunks_emitted.len(),
+        );
+        payloads.push(main_stamped.as_slice());
+        if let Some((_, bytes, _, _)) = &shared_emitted {
+            payloads.push(bytes.as_slice());
+        }
+        for (_, bytes, _, _) in &chunks_emitted {
+            payloads.push(bytes.as_slice());
+        }
+        measure_brotli_bytes_batch(&payloads, pre_opt)
+    };
+    let mut brotli_iter = brotli_sizes.into_iter();
     let main_artifact = MainArtifact {
         file: main_file.clone(),
         hash: main_hash,
         raw_bytes: main_stamped.len() as u64,
-        brotli_bytes: measure_brotli_bytes(&main_stamped, pre_opt),
+        brotli_bytes: brotli_iter.next().flatten(),
     };
     files.insert(main_file, main_stamped);
 
@@ -257,7 +271,7 @@ pub fn split_wasm_bytes_with_tag(
                 file: file.clone(),
                 hash,
                 raw_bytes: bytes.len() as u64,
-                brotli_bytes: measure_brotli_bytes(&bytes, pre_opt),
+                brotli_bytes: brotli_iter.next().flatten(),
                 imports: shared_plan.manifest_imports.clone(),
                 split_points: shared_plan.split_point_symbols.clone(),
             };
@@ -274,7 +288,7 @@ pub fn split_wasm_bytes_with_tag(
             file: file.clone(),
             hash,
             raw_bytes: bytes.len() as u64,
-            brotli_bytes: measure_brotli_bytes(&bytes, pre_opt),
+            brotli_bytes: brotli_iter.next().flatten(),
             imports: chunk_plan.manifest_imports.clone(),
             split_points: chunk_plan.split_point_symbols.clone(),
         };
