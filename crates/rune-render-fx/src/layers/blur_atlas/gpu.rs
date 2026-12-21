@@ -8,7 +8,10 @@ use super::capture::LayersBlurAtlasCaptureSuperFxExt as _;
 use super::super::plan::{Disposition, rect_of};
 use super::super::*;
 use super::capture::{find_matching_occupied, tiles_overlap};
-use super::rebind::{INITIAL_QUAD_CAP, resize_vertex_buffer, scratch_size_fits, trim_vec_cap};
+use super::rebind::{
+    INITIAL_QUAD_CAP, resize_opt_vertex_buffer, resize_vertex_buffer, scratch_size_fits,
+    trim_vec_cap,
+};
 use super::{
     ActiveAtlasTile, BlurAtlasPlan, BlurAtlasQuad, BlurCompositeSource, BlurPassUniform, BlurTier,
     COMPOSITE_MODE_REDUCED, COMPOSITE_MODE_SMALL_2D, CapturedTileRecord, PageCaptureMode,
@@ -50,6 +53,34 @@ pub(super) fn quads_bytes_eq_3(
     let (c0, rest) = cached.split_at(a.len());
     let (c1, c2) = rest.split_at(b.len());
     quads_bytes_eq(c0, a) && quads_bytes_eq(c1, b) && quads_bytes_eq(c2, c)
+}
+
+/// Writes slots 1..=3 (`Pre`, `H`, `V`) of `pass_uniforms`, coalescing them into one staging
+/// write at the default 256-byte stride without touching slot 0 (`Direct H`).
+#[inline]
+fn write_reduced_pass_uniforms(
+    staging: &rune_staging::Staging,
+    buffer: &rune_gpu::Buffer,
+    stride: u64,
+    uniforms: [BlurPassUniform; 3],
+) {
+    const S: usize = crate::layer_blur::MIN_UNIFORM_ALIGN as usize;
+    const U: usize = std::mem::size_of::<BlurPassUniform>();
+    if stride == S as u64 {
+        let mut packed = [0u8; 2 * S + U];
+        for (i, u) in uniforms.iter().enumerate() {
+            packed[i * S..i * S + U].copy_from_slice(bytemuck::bytes_of(u));
+        }
+        staging.write_buffer(buffer, S as u64, &packed);
+    } else {
+        for (i, u) in uniforms.iter().enumerate() {
+            staging.write_buffer(
+                buffer,
+                crate::layer_blur::uniform_slot_offset(i + 1, stride),
+                bytemuck::bytes_of(u),
+            );
+        }
+    }
 }
 
 impl LayersBlurAtlasGpuFxExt for crate::Renderer {
@@ -497,11 +528,12 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         .as_ref()
                         .expect("breaker-validated blur atlas pipelines");
                     let page = &mut fx.blur_atlas.pages[page_idx];
-                    let bind = pipelines.bind_blur_input(
+                    let bind = pipelines.bind_blur_input_at(
                         device,
                         "blur atlas red h dedicated",
                         &tex.1,
-                        &page.pass_uniforms[2],
+                        &page.pass_uniforms,
+                        crate::layer_blur::uniform_slot_offset(2, page.pass_uniform_stride),
                     );
                     page.reduced_scratch = Some(tex);
                     page.reduced_scratch_bind = Some(bind);
@@ -608,16 +640,11 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         bytemuck::cast_slice(&scratch.capture_inst_scratch),
                     );
                 }
-                resize_vertex_buffer::<Instance>(
+                if let Some(buf) = resize_opt_vertex_buffer::<Instance>(
                     device, &mut page.nested_quads, &mut page.nested_quads_cap,
                     scratch.nested_quad_scratch.len(), INITIAL_QUAD_CAP, "blur atlas nested quads",
-                );
-                if !scratch.nested_quad_scratch.is_empty() {
-                    staging.write_buffer(
-                        &page.nested_quads,
-                        0,
-                        bytemuck::cast_slice(&scratch.nested_quad_scratch),
-                    );
+                ) {
+                    staging.write_buffer(buf, 0, bytemuck::cast_slice(&scratch.nested_quad_scratch));
                 }
             }
 
@@ -649,7 +676,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                     let dh = BlurPassUniform {
                         config: [page.direct_extent[0] as f32, page.direct_extent[1] as f32, 0.0, 0.0],
                     };
-                    staging.write_buffer(&page.pass_uniforms[0], 0, bytemuck::bytes_of(&dh));
+                    staging.write_buffer(&page.pass_uniforms, 0, bytemuck::bytes_of(&dh));
                     added_writes += 1;
                 }
                 page.last_direct_quads.clear();
@@ -668,24 +695,17 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 page.last_reduced_quads.extend_from_slice(&scratch.red_v);
                 trim_vec_cap(&mut page.last_reduced_quads, INITIAL_QUAD_CAP * 3);
                 page.last_reduced_extent = new_reduced_extent;
-                resize_vertex_buffer::<BlurAtlasQuad>(
+                if let Some(buf) = resize_opt_vertex_buffer::<BlurAtlasQuad>(
                     device, &mut page.reduced_quads, &mut page.reduced_quads_cap,
                     total_red, INITIAL_QUAD_CAP * 3, "blur atlas reduced quads",
-                );
-                if !scratch.red_pre.is_empty() {
-                    staging.write_buffer(
-                        &page.reduced_quads,
-                        0,
-                        bytemuck::cast_slice(&page.last_reduced_quads),
-                    );
+                ) {
+                    staging.write_buffer(buf, 0, bytemuck::cast_slice(&page.last_reduced_quads));
                     let rw = page.reduced_extent[0] as f32;
                     let rh = page.reduced_extent[1] as f32;
                     let u_pre = BlurPassUniform { config: [rw, rh, 2.0, 0.0] };
                     let u_rh = BlurPassUniform { config: [rw, rh, 0.0, 0.0] };
                     let u_rv = BlurPassUniform { config: [rw, rh, 1.0, 0.0] };
-                    staging.write_buffer(&page.pass_uniforms[1], 0, bytemuck::bytes_of(&u_pre));
-                    staging.write_buffer(&page.pass_uniforms[2], 0, bytemuck::bytes_of(&u_rh));
-                    staging.write_buffer(&page.pass_uniforms[3], 0, bytemuck::bytes_of(&u_rv));
+                    write_reduced_pass_uniforms(staging, &page.pass_uniforms, page.pass_uniform_stride, [u_pre, u_rh, u_rv]);
                     added_writes += 3;
                 }
             }
@@ -709,11 +729,12 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                     let pv = fx.blur_pool
                         .primary_view()
                         .expect("blur scratch pool primary prepared for blur atlas");
-                    page.primary_v_bind = Some(pipelines.bind_blur_input(
+                    page.primary_v_bind = Some(pipelines.bind_blur_input_at(
                         device,
                         "blur atlas red v",
                         pv,
-                        &page.pass_uniforms[3],
+                        &page.pass_uniforms,
+                        crate::layer_blur::uniform_slot_offset(3, page.pass_uniform_stride),
                     ));
                     page.primary_gen = pool_primary_gen;
                 }
@@ -726,11 +747,12 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                     let wv = fx.blur_pool
                         .work_view()
                         .expect("blur scratch pool work prepared for blur atlas");
-                    page.work_h_bind = Some(pipelines.bind_blur_input(
+                    page.work_h_bind = Some(pipelines.bind_blur_input_at(
                         device,
                         "blur atlas red h",
                         wv,
-                        &page.pass_uniforms[2],
+                        &page.pass_uniforms,
+                        crate::layer_blur::uniform_slot_offset(2, page.pass_uniform_stride),
                     ));
                     page.work_gen = pool_work_gen;
                 }

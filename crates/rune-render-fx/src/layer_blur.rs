@@ -243,8 +243,30 @@ impl ScratchPool {
     }
 }
 
+/// Number of packed pass-uniform slots (`Direct` uses `0..2`; `Reduced` uses `0..4`).
+pub(crate) const UNIFORM_SLOTS: usize = 4;
+
+/// Minimum uniform-offset alignment (bytes) matching DX12 CBV and WebGPU baseline limits.
+pub(crate) const MIN_UNIFORM_ALIGN: u32 = 256;
+
+/// Rounds `size` up to a power-of-two uniform-offset alignment of at least [`MIN_UNIFORM_ALIGN`],
+/// guarding against zero `min_uniform_align`.
+#[inline]
+pub(crate) const fn packed_uniform_stride(size: u64, min_uniform_align: u32) -> u64 {
+    let min = (if min_uniform_align < MIN_UNIFORM_ALIGN { MIN_UNIFORM_ALIGN } else { min_uniform_align }) as u64;
+    size.next_multiple_of(min.next_power_of_two())
+}
+
+/// Byte offset of `slot` inside a packed uniform buffer with `stride`.
+#[inline]
+pub(crate) const fn uniform_slot_offset(slot: usize, stride: u64) -> u64 {
+    (slot as u64) * stride
+}
+
 pub struct Scratch {
-    pub uniforms: [rune_staging::OwnedBuffer; 4],
+    /// Single packed uniform buffer holding [`UNIFORM_SLOTS`] aligned [`Uniforms`] slices.
+    pub uniforms: rune_staging::OwnedBuffer,
+    uniform_stride: u64,
     /// Pass-0 input bind group reading the owning layer `source`.
     source_bind: rune_gpu::BindGroup,
     /// Pass-1 and pass-3 input bind groups reading `ScratchPool::primary`. Cleared when the
@@ -385,14 +407,28 @@ impl Pipeline {
         (texture, view)
     }
 
-    fn bind_input(&self, device: &rune_gpu::Device, label: &'static str, view: &rune_gpu::TextureView, uniform: &rune_gpu::Buffer) -> rune_gpu::BindGroup {
+    fn bind_input(
+        &self,
+        device: &rune_gpu::Device,
+        label: &'static str,
+        view: &rune_gpu::TextureView,
+        uniform: &rune_gpu::Buffer,
+        offset: u64,
+    ) -> rune_gpu::BindGroup {
         device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.layout,
             entries: &[
                 rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(view) },
                 rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.sampler) },
-                rune_gpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                rune_gpu::BindGroupEntry {
+                    binding: 2,
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                        buffer: uniform,
+                        offset,
+                        size: std::num::NonZeroU64::new(std::mem::size_of::<Uniforms>() as u64),
+                    }),
+                },
             ],
         })
     }
@@ -400,17 +436,22 @@ impl Pipeline {
     pub fn scratch(&self, device: &rune_gpu::Device, source: &rune_gpu::Texture, pool: &ScratchPool) -> Scratch {
         let primary_view = pool.primary_view().expect("blur scratch pool prepared before Scratch::new");
         let input = source.create_view(&Default::default());
-        let uniforms = std::array::from_fn(|_| rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("gaussian taps"), size: std::mem::size_of::<Uniforms>() as u64,
+        let uniform_stride = packed_uniform_stride(
+            std::mem::size_of::<Uniforms>() as u64,
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("gaussian taps"), size: (UNIFORM_SLOTS as u64) * uniform_stride,
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        })));
-        let source_bind = self.bind_input(device, "gaussian input", &input, &uniforms[0]);
+        }));
+        let source_bind = self.bind_input(device, "gaussian input", &input, &uniforms, 0);
         let primary_binds = Some([
-            self.bind_input(device, "gaussian input", primary_view, &uniforms[1]),
-            self.bind_input(device, "gaussian input", primary_view, &uniforms[3]),
+            self.bind_input(device, "gaussian input", primary_view, &uniforms, uniform_slot_offset(1, uniform_stride)),
+            self.bind_input(device, "gaussian input", primary_view, &uniforms, uniform_slot_offset(3, uniform_stride)),
         ]);
         Scratch {
             uniforms,
+            uniform_stride,
             source_bind,
             primary_binds,
             primary_gen: pool.primary_gen,
@@ -481,10 +522,8 @@ impl Pipeline {
 }
 
 impl Scratch {
-    pub fn uniform_bytes(&self) -> u64 {
-        self.uniforms.iter().fold(0u64, |acc, b| acc.saturating_add(b.size()))
-    }
-    pub fn uniform_allocations(&self) -> u32 { self.uniforms.len() as u32 }
+    pub fn uniform_bytes(&self) -> u64 { self.uniforms.size() }
+    pub fn uniform_allocations(&self) -> u32 { 1 }
     pub fn passes(&self) -> usize { self.mode.passes() }
 
     /// Makes the next `prepare` write the uniforms again.
@@ -564,15 +603,15 @@ impl Scratch {
         if self.primary_binds.is_none() || self.primary_gen != pool.primary_gen {
             let view = pool.primary_view().expect("blur scratch pool primary texture prepared");
             self.primary_binds = Some([
-                pipeline.bind_input(device, "gaussian input", view, &self.uniforms[1]),
-                pipeline.bind_input(device, "gaussian input", view, &self.uniforms[3]),
+                pipeline.bind_input(device, "gaussian input", view, &self.uniforms, uniform_slot_offset(1, self.uniform_stride)),
+                pipeline.bind_input(device, "gaussian input", view, &self.uniforms, uniform_slot_offset(3, self.uniform_stride)),
             ]);
             self.primary_gen = pool.primary_gen;
         }
         if want_work {
             if self.work_bind.is_none() || self.work_gen != pool.work_gen {
                 let view = pool.work_view().expect("blur scratch pool work texture prepared");
-                self.work_bind = Some(pipeline.bind_input(device, "gaussian reduced input", view, &self.uniforms[2]));
+                self.work_bind = Some(pipeline.bind_input(device, "gaussian reduced input", view, &self.uniforms, uniform_slot_offset(2, self.uniform_stride)));
                 self.work_gen = pool.work_gen;
             }
         } else {
@@ -620,7 +659,7 @@ impl Scratch {
                 shader_consts::LAYER_BLUR_MODE_RECONSTRUCT => [1.0 / scale[0], 1.0 / scale[1], 0.0, 0.0],
                 _ => [1.0, 1.0, 0.0, 0.0],
             };
-            staging.write_buffer(&self.uniforms[pass], 0, bytemuck::bytes_of(&u));
+            staging.write_buffer(&self.uniforms, uniform_slot_offset(pass, self.uniform_stride), bytemuck::bytes_of(&u));
             #[cfg(any(test, feature = "test-hooks"))] { self.uniform_writes += 1; }
         }
     }
