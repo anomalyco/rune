@@ -26,7 +26,7 @@ use super::state::{
 use super::state::{LAYER_STARVED, SOUND_BURST};
 use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
-use self::format::PendingAction;
+use self::format::{PendingAction, earlier_deadline};
 use std::collections::VecDeque;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
@@ -390,11 +390,7 @@ impl Decoder {
                         {
                             audio_skip.advance_to(clock.position(rune_core::time::now()));
                         }
-                        let device_changed = self.output_device != want_device;
-                        self.set_output(want, &want_device, &job.clock);
-                        if (want.is_none() || device_changed) && !self.pending_audio.is_empty() {
-                            self.drop_pending_outputs();
-                        }
+                        self.apply_output_change(want, &want_device, &job.clock);
                         if wake { (job.notify)(); }
                         s = pipe.lock();
                     }
@@ -545,7 +541,7 @@ impl Decoder {
                         // in the driver with the device's lock, and the next copy here never got it.
                         drop(sample);
                         let decoded = Decoded { generation, pts, picture };
-                        match blitted.and_then(|clock| self.wait_until_due(pipe, job, clock, pts)) {
+                        match blitted.and_then(|clock| self.wait_until_due(pipe, job, clock, pts, &mut audio_end)) {
                             // The window takes no pictures while its layer shows them: only this
                             // one stays, and the others' textures are freed before the next
                             // picture (`reclaim`). It is queued, and noted as the one the layer
@@ -704,7 +700,7 @@ impl Decoder {
     /// locked inbox when the layer should present it now; None leaves it to the window. Follows
     /// audio-clock nudges at the same rate, and ends early for pause, rate change, seek, stop or
     /// the window taking the pictures back.
-    fn wait_until_due<'a>(&self, pipe: &'a Pipe, job: &Job, clock: Anchor, pts: f64) -> Option<MutexGuard<'a, Inbox>> {
+    fn wait_until_due<'a>(&mut self, pipe: &'a Pipe, job: &Job, clock: Anchor, pts: f64, audio_end: &mut Option<f64>) -> Option<MutexGuard<'a, Inbox>> {
         self.layer.as_ref()?;
         let mut s = pipe.lock();
         loop {
@@ -712,12 +708,21 @@ impl Decoder {
                 return None;
             }
             // Paused, or the rate changed, while it waited: the window decides again.
-            let at = layer_due(clock, job.clock.get(), pts)?;
+            let cur = job.clock.get();
+            let at = layer_due(clock, cur, pts)?;
             let now = rune_core::time::now();
+            if self.peek_pending_action(cur, now) != PendingAction::Wait {
+                let (want, want_device) = (s.sound, s.output_device.clone());
+                drop(s);
+                self.step_pending_or_output(cur, now, want, &want_device, &job.clock, audio_end);
+                s = pipe.lock();
+                continue;
+            }
             if now >= at {
                 break;
             }
-            s = pipe.wait(s, at - now);
+            let wake = earlier_deadline(at, self.pending_audio_wake_at(cur));
+            s = pipe.wait(s, wake.saturating_duration_since(now) + Duration::from_millis(u64::from(wake < at)));
         }
         Some(s)
     }

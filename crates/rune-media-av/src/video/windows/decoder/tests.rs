@@ -692,8 +692,9 @@ fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
 #[test]
 fn midstream_format_change_drains_prewarms_survives_mute_and_reconciles_seek() {
     use super::format::{
-        FormatSwap, PREWARM_LEAD, PendingAction, next_pending_action, pending_wake_at,
-        plan_format_swap, resolve_seek_format,
+        FormatSwap, MAX_PENDING_AUDIO, PREWARM_LEAD, PendingAction, earlier_deadline,
+        next_pending_action, pending_wake_at, plan_format_swap, resolve_seek_format,
+        should_prefetch_pending, should_restore_active_wake,
     };
     use crate::video::playout::{Feed, Playout};
 
@@ -761,6 +762,31 @@ fn midstream_format_change_drains_prewarms_survives_mute_and_reconciles_seek() {
     // Normal seek with no pending swap preserves resolved facts.sound (avoids tentative-format churn).
     assert_eq!(resolve_seek_format(Some(fmt_b), false, Some(fmt_a)), None);
     assert_eq!(resolve_seek_format(Some(fmt_a), true, None), None);
+
+    // Failed pre-warm (or dropped pre-warmed output) must restore Clock::wake while active output exists.
+    assert!(should_restore_active_wake(true, true));
+    assert!(!should_restore_active_wake(true, false));
+    assert!(!should_restore_active_wake(false, true));
+    assert!(!should_restore_active_wake(false, false));
+
+    // Video wait deadline picks pending_wake_at whenever it precedes the next video frame.
+    let video_at = t0 + Duration::from_millis(1_000);
+    let early = t0 + Duration::from_millis(720);
+    let late = t0 + Duration::from_millis(1_200);
+    assert_eq!(earlier_deadline(video_at, None), video_at);
+    assert_eq!(earlier_deadline(video_at, Some(early)), early);
+    assert_eq!(earlier_deadline(video_at, Some(late)), video_at);
+
+    // Aggregate staged prefetch stops once total duration >= PREWARM_BUFFER_SECS or count >= MAX_PENDING_AUDIO.
+    assert!(!should_prefetch_pending([]));
+    assert!(should_prefetch_pending([(5.8, None)]));
+    assert!(should_prefetch_pending([(5.8, Some(5.85)), (5.85, Some(5.90))]));
+    assert!(!should_prefetch_pending([(5.8, Some(5.88)), (5.88, Some(5.96))]));
+    let many: Vec<(f64, Option<f64>)> = (0..MAX_PENDING_AUDIO).map(|i| {
+        let s = 5.8 + i as f64 * 0.01;
+        (s, Some(s + 0.01))
+    }).collect();
+    assert!(!should_prefetch_pending(many));
 }
 
 

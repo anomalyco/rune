@@ -15,9 +15,11 @@ use std::time::Duration;
 /// How far before `drain_until` (wall-clock) to open the next-format WASAPI stream so its
 /// initialization completes before the boundary and playback starts without skipping.
 pub(super) const PREWARM_LEAD: Duration = Duration::from_millis(80);
-/// Minimum duration (seconds) of next-format PCM to prefetch into a staged queue so a pre-warmed
-/// WASAPI stream's 100 ms ring buffer starts filled with real audio rather than silence.
+/// Minimum aggregate duration (seconds) of next-format PCM to prefetch across all staged queues
+/// so a pre-warmed WASAPI stream's 100 ms ring buffer starts filled with real audio.
 pub(super) const PREWARM_BUFFER_SECS: f64 = 0.15;
+/// Maximum number of distinct staged format queues held concurrently in `pending_audio`.
+pub(super) const MAX_PENDING_AUDIO: usize = 8;
 
 /// A decoded audio format change waiting for previously queued audio to finish playing out
 /// before its [`Queue`] and optional pre-warmed WASAPI [`Output`] replace the active ones.
@@ -132,6 +134,40 @@ pub(super) fn pending_wake_at(
     }
 }
 
+/// True when a pre-warm attempt (failed `Output::open` or dropped pre-warmed `Output`) cleared
+/// `Clock`'s single wake slot while an active output must remain registered on it.
+pub(super) const fn should_restore_active_wake(
+    has_active_output: bool,
+    prewarm_cleared_slot: bool,
+) -> bool {
+    has_active_output && prewarm_cleared_slot
+}
+
+/// Returns the earlier of a video-frame deadline and an optional pending-audio deadline.
+pub(super) fn earlier_deadline(video_at: Instant, pending_at: Option<Instant>) -> Instant {
+    pending_at.map_or(video_at, |p| video_at.min(p))
+}
+
+/// Returns whether another audio packet should be prefetched across all staged format queues.
+///
+/// Sums each entry's buffered duration (`queued_end - drain_until`, clamped to `>= 0`) and caps
+/// the queue count at [`MAX_PENDING_AUDIO`] so rapid consecutive format changes cannot accumulate
+/// unbounded queues (including while paused).
+pub(super) fn should_prefetch_pending<I>(staged: I) -> bool
+where
+    I: IntoIterator<Item = (f64, Option<f64>)>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let iter = staged.into_iter();
+    if iter.len() == 0 || iter.len() >= MAX_PENDING_AUDIO {
+        return false;
+    }
+    let total: f64 = iter
+        .filter_map(|(drain_until, queued_end)| Some((queued_end? - drain_until).max(0.0)))
+        .sum();
+    total.is_finite() && total < PREWARM_BUFFER_SECS
+}
+
 impl PendingAudio {
     fn new(next: Sound, drain_until: f64, gain: Option<f32>) -> Self {
         let queue = Queue::new(next);
@@ -149,12 +185,10 @@ impl PendingAudio {
 }
 
 impl Decoder {
-    /// True while a staged queue needs more PCM so its pre-warmed WASAPI buffer starts filled.
+    /// True while aggregate staged PCM is below [`PREWARM_BUFFER_SECS`] and queue count is bounded.
     pub(super) fn wants_pending_prefetch(&self) -> bool {
         self.output.is_some()
-            && self.pending_audio.back().is_some_and(|back| {
-                back.queued_end.is_none_or(|end| end < back.drain_until + PREWARM_BUFFER_SECS)
-            })
+            && should_prefetch_pending(self.pending_audio.iter().map(|p| (p.drain_until, p.queued_end)))
     }
 
     /// Pushes a decoded audio sample into the newest staged queue (if any) or the active queue.
@@ -211,17 +245,70 @@ impl Decoder {
         )
     }
 
-    /// Remaining sleep duration until the front-most staged format change needs pre-warming or commit.
-    pub(super) fn pending_audio_patience(&self, clock: Option<Anchor>, now: Instant) -> Option<Duration> {
+    /// Next instant at which the front-most staged format change needs pre-warming or commit.
+    pub(super) fn pending_audio_wake_at(&self, clock: Option<Anchor>) -> Option<Instant> {
         let front = self.pending_audio.front()?;
-        let at = pending_wake_at(
+        pending_wake_at(
             front.drain_until,
             front.output.is_some(),
             front.prewarm_tried,
             self.output.is_some(),
             clock,
-        )?;
+        )
+    }
+
+    /// Remaining sleep duration until the front-most staged format change needs pre-warming or commit.
+    pub(super) fn pending_audio_patience(&self, clock: Option<Anchor>, now: Instant) -> Option<Duration> {
+        let at = self.pending_audio_wake_at(clock)?;
         Some(at.saturating_duration_since(now) + Duration::from_millis(1))
+    }
+
+    /// Reopens the active output so `Clock`'s single wake slot points back to it after a pre-warm
+    /// dropped or failed `Output::open` cleared the slot.
+    fn restore_active_output_wake(
+        &mut self,
+        cleared_slot: bool,
+        want: Option<f32>,
+        want_device: &Option<String>,
+        clock: &Arc<audio::Clock>,
+    ) {
+        if should_restore_active_wake(self.output.is_some(), cleared_slot) {
+            self.output = None;
+            self.set_output(want, want_device, clock);
+        }
+    }
+
+    /// Applies an output mute/unmute or device change and drops staged pre-warmed outputs when needed.
+    pub(super) fn apply_output_change(
+        &mut self,
+        want: Option<f32>,
+        want_device: &Option<String>,
+        clock: &Arc<audio::Clock>,
+    ) {
+        let device_changed = self.output_device != *want_device;
+        self.set_output(want, want_device, clock);
+        if (want.is_none() || device_changed) && !self.pending_audio.is_empty() {
+            self.drop_pending_outputs();
+        }
+    }
+
+    /// Applies a pending mute/device change or runs the ready pending-audio transition (used from
+    /// `wait_until_due` so `Prewarm` never spins against an un-applied mute in the inbox).
+    pub(super) fn step_pending_or_output(
+        &mut self,
+        cur_clock: Option<Anchor>,
+        now: Instant,
+        want: Option<f32>,
+        want_device: &Option<String>,
+        clock: &Arc<audio::Clock>,
+        audio_end: &mut Option<f64>,
+    ) {
+        if self.output_on != want.is_some() || self.output_device != *want_device {
+            self.apply_output_change(want, want_device, clock);
+            return;
+        }
+        let action = self.peek_pending_action(cur_clock, now);
+        self.run_pending_action(action, want, want_device, clock, audio_end);
     }
 
     /// Executes a non-`Wait` [`PendingAction`] with the inbox mutex unlocked.
@@ -236,13 +323,11 @@ impl Decoder {
         match action {
             PendingAction::Wait => {}
             PendingAction::DropPrewarm => {
-                if self.drop_pending_outputs() && self.output.is_some() {
-                    self.output = None;
-                    self.set_output(want, want_device, clock);
-                }
+                let dropped = self.drop_pending_outputs();
+                self.restore_active_output_wake(dropped, want, want_device, clock);
             }
             PendingAction::Prewarm => {
-                if let Some(front) = self.pending_audio.front_mut()
+                let failed = if let Some(front) = self.pending_audio.front_mut()
                     && front.output.is_none()
                     && !front.prewarm_tried
                     && let Some(gain) = want
@@ -250,10 +335,20 @@ impl Decoder {
                     front.prewarm_tried = true;
                     front.queue.set_gain(gain);
                     match Output::open(&front.queue, clock.clone(), want_device.clone()) {
-                        Ok(output) => front.output = Some(output),
-                        Err(e) => eprintln!("rune: no sound for the clip: {e}"),
+                        Ok(output) => {
+                            front.output = Some(output);
+                            false
+                        }
+                        Err(e) => {
+                            eprintln!("rune: no sound for the clip: {e}");
+                            true
+                        }
                     }
-                }
+                } else {
+                    false
+                };
+                // `Output::open` overwrote and cleared `Clock::wake` before returning `Err`.
+                self.restore_active_output_wake(failed, want, want_device, clock);
             }
             PendingAction::Commit => {
                 let Some(front) = self.pending_audio.pop_front() else { return };
@@ -357,10 +452,8 @@ impl Decoder {
         };
         if let Some(cur) = resolve_seek_format(self.facts.sound, had_pending, reader_sound) {
             self.apply_audio_format(cur, want, &want_device, &job.clock, audio_end);
-        } else if had_prewarmed && self.output.is_some() {
-            // Dropping the pre-warmed output cleared `clock.wake`; reopen to re-register it.
-            self.output = None;
-            self.set_output(want, &want_device, &job.clock);
+        } else {
+            self.restore_active_output_wake(had_prewarmed, want, &want_device, &job.clock);
         }
         Ok(())
     }
@@ -404,10 +497,7 @@ impl Decoder {
         }
         let active = self.pending_audio.back().map_or(self.facts.sound, |b| Some(b.next));
         if active == Some(next) {
-            if dropped_prewarm && self.output.is_some() {
-                self.output = None;
-                self.set_output(want, &want_device, &job.clock);
-            }
+            self.restore_active_output_wake(dropped_prewarm, want, &want_device, &job.clock);
             return Ok(());
         }
         let queued_end = self.pending_audio.back().map_or(self.audio_queued_end, |b| b.queued_end);
@@ -418,10 +508,7 @@ impl Decoder {
             self.apply_audio_format(next, want, &want_device, &job.clock, audio_end);
             return Ok(());
         }
-        if dropped_prewarm && self.output.is_some() {
-            self.output = None;
-            self.set_output(want, &want_device, &job.clock);
-        }
+        self.restore_active_output_wake(dropped_prewarm, want, &want_device, &job.clock);
         let drain_until = queued_end.unwrap_or(pts);
         let mut pending = PendingAudio::new(next, drain_until, want);
         if let Some(s) = sample.take() {
