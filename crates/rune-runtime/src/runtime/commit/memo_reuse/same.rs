@@ -77,7 +77,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         shadows,
         hover_motion,
         press_motion,
-        offset_motion,
+        gradient,
         radial,
         border_sides,
         group_color,
@@ -109,7 +109,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
             _ => false,
         }
-        && opt_box_eq(&a.offset_motion, offset_motion)
+        && opt_box_eq(&a.gradient, gradient)
         && opt_box_eq(&a.radial, radial)
         && a.border_sides == *border_sides
         && a.border_layout == *border_layout
@@ -144,7 +144,7 @@ fn same_visual_rare_extra(
         icon_stroke_scale,
         icon_anim_rate,
         icon_playback,
-        gradient,
+        offset_motion,
         outline,
         shape,
         shape_builder,
@@ -237,7 +237,7 @@ fn same_visual_rare_extra(
         && a.border_dash_phase == *border_dash_phase
         && opt_box_eq(&a.blur_motion, blur_motion) && a.clip_corners == *clip_corners && a.cutouts == *cutouts
         && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
-        && opt_box_eq(&a.gradient, gradient)
+        && opt_box_eq(&a.offset_motion, offset_motion)
         && a.outline == *outline && opt_rc_eq(&a.shape, shape)
         && match (&a.shape_builder, shape_builder) {
             (None, None) => true,

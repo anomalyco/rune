@@ -8,12 +8,14 @@
 //! with copy-on-write detachment on mutation.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 
 use super::{A11y, A11yMore, A11yMoreFlags, A11yProxy};
 use crate::a11y::A11yTextActions;
 use crate::cold::SharedBox;
+use crate::el::visuals::slot::{COLD_POOL_GAUGE, COLD_POOL_TRIM_KEEP};
 
 /// Overflow storage for set/table counts, indices, and spans when an element combines more than
 /// one compact shape, carries `row_span`/`column_span`, or passes 64-bit `position_in_set` values
@@ -142,6 +144,140 @@ impl A11yPayload {
     }
 }
 
+/// Maximum recycled `Box<A11yMore>` allocations retained in TLS (`<= 464 B` payload + `8 B` `Vec`
+/// slot = `<= 472 B`, `<= 472 KiB` on 64-bit; trimmed to [`COLD_POOL_TRIM_KEEP`] on active trim
+/// and drained to `0 B` on idle `rest()`).
+pub(super) const MAX_A11Y_MORE_POOL_LEN: usize = 1_024;
+
+struct A11yMorePool {
+    items: Vec<Box<A11yMore>>,
+    hooks_registered: bool,
+    lease: procwatch::Lease,
+}
+
+impl A11yMorePool {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            hooks_registered: false,
+            lease: procwatch::Lease::empty(&COLD_POOL_GAUGE),
+        }
+    }
+
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        self.items
+            .len()
+            .saturating_mul(std::mem::size_of::<A11yMore>())
+            .saturating_add(
+                self.items.capacity().saturating_mul(std::mem::size_of::<Box<A11yMore>>()),
+            )
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.retained_bytes());
+        }
+    }
+}
+
+rune_core::tls::thread_local! {
+    static A11Y_MORE_POOL: RefCell<A11yMorePool> = const { RefCell::new(A11yMorePool::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn register_a11y_more_hooks_cold() {
+    rune_core::rest_hooks::register_thread_rest_hook(clear_a11y_more_pool);
+    rune_core::rest_hooks::register_thread_trim_hook(trim_a11y_more_pool);
+}
+
+pub(super) fn clear_a11y_more_pool() {
+    let drained = A11Y_MORE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let items = std::mem::take(&mut pool.items);
+            pool.sync_gauge();
+            Some(items)
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+fn trim_a11y_more_pool() {
+    let drained = A11Y_MORE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let excess = if pool.items.len() > COLD_POOL_TRIM_KEEP {
+                pool.items.split_off(COLD_POOL_TRIM_KEEP)
+            } else {
+                Vec::new()
+            };
+            if pool.items.capacity() > COLD_POOL_TRIM_KEEP.saturating_mul(2) {
+                pool.items.shrink_to(COLD_POOL_TRIM_KEEP);
+            }
+            pool.sync_gauge();
+            Some(excess)
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+#[inline]
+fn alloc_a11y_more_box() -> Box<A11yMore> {
+    A11Y_MORE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            let item = pool.items.pop()?;
+            pool.sync_gauge();
+            Some(item)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Box::new(A11yMore::EMPTY))
+}
+
+#[inline(never)]
+fn recycle_a11y_more_box(mut more: Box<A11yMore>) {
+    // Reset strictly outside any TLS borrow so dropped owned strings/boxes never re-enter.
+    *more = A11yMore::EMPTY;
+    let mut need_hooks = false;
+    let mut item = Some(more);
+    A11Y_MORE_POOL
+        .try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                if !pool.hooks_registered {
+                    pool.hooks_registered = true;
+                    need_hooks = true;
+                }
+                if pool.items.len() < MAX_A11Y_MORE_POOL_LEN
+                    && let Some(boxed) = item.take()
+                {
+                    pool.items.push(boxed);
+                    pool.sync_gauge();
+                }
+            }
+        })
+        .ok();
+    drop(item);
+    if need_hooks {
+        register_a11y_more_hooks_cold();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn a11y_more_pool_stats() -> (usize, usize, usize) {
+    A11Y_MORE_POOL
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map_or((0, 0, 0), |p| (p.items.len(), p.retained_bytes(), p.lease.bytes()))
+        })
+        .unwrap_or((0, 0, 0))
+}
+
 /// Shared, pointer-sized handle behind [`A11y::more`].
 ///
 /// Dereferences to `A11yMore::EMPTY` while holding only compact set/table indices; read those
@@ -165,7 +301,18 @@ impl A11yMoreBox {
 
     #[inline]
     pub(super) fn new_full() -> Self {
-        Self(SharedBox::new(A11yPayload::Full(Box::default())))
+        Self(SharedBox::new(A11yPayload::Full(alloc_a11y_more_box())))
+    }
+
+    /// Drops any uniquely-owned `Box<A11yMore>` directly without returning it to `A11Y_MORE_POOL`.
+    #[inline]
+    pub(crate) fn discard(mut self) {
+        if self.0.strong_count() == 1
+            && self.0.weak_count() == 0
+            && matches!(&*self.0, A11yPayload::Full(_))
+        {
+            drop(std::mem::replace(&mut *self.0, A11yPayload::RowCount(0)));
+        }
     }
 
     /// Number of strong `Rc` owners sharing this payload allocation.
@@ -411,8 +558,24 @@ impl A11yMoreBox {
     #[cold]
     #[inline(never)]
     fn promote_to_full(&mut self) {
-        let more = Box::new(self.0.to_index().into_more());
+        let mut more = alloc_a11y_more_box();
+        *more = self.0.to_index().into_more();
         self.replace_payload(A11yPayload::Full(more));
+    }
+}
+
+impl Drop for A11yMoreBox {
+    #[inline]
+    fn drop(&mut self) {
+        let unique_full = self.0.strong_count() == 1
+            && self.0.weak_count() == 0
+            && matches!(&*self.0, A11yPayload::Full(_));
+        if unique_full
+            && let A11yPayload::Full(more) =
+                std::mem::replace(&mut *self.0, A11yPayload::RowCount(0))
+        {
+            recycle_a11y_more_box(more);
+        }
     }
 }
 

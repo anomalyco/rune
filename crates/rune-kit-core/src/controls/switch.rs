@@ -1,7 +1,7 @@
 //! Switch (`@opencode/ui` forms/switch): compact (default, drawn as an NSSwitch), the compact
 //! look as the web draws it ([`Switch::web`]), and the standard appearance.
 
-use rune::{Color, El, TextStyle, Tx, el, row, text};
+use rune::{Color, El, Spring, TextStyle, Tx, el, row, text};
 
 use crate::{Acts, ControlSize, Kit, State, headless, nonblank};
 
@@ -205,7 +205,10 @@ impl Switch {
         if !self.flat && look.knob_depth {
             thumb = thumb.gradient(k.on(c.depth_top, knob), k.on(c.depth_bottom, knob)).border(0.5, k.on(c.depth_top, knob));
         }
-        let thumb = if self.flat { thumb } else { k.elevate(thumb, &k.elevation.elements) }.motion(k.motion.control);
+        let mut thumb = if self.flat { thumb } else { k.elevate(thumb, &k.elevation.elements) };
+        if k.motion.control == Spring::NONE {
+            thumb = thumb.motion(k.motion.control);
+        }
         let mut track = el().size(tw, th).radius(tr);
         if !self.flat && look.sheen {
             track = track.gradient(k.light(0.0), sheen_bottom);
@@ -256,7 +259,10 @@ impl Switch {
                 .radius(off_size * 0.5)
                 .border(1.0, c.std_border)
         };
-        thumb = k.elevate(thumb, &k.elevation.knob).motion(k.motion.control);
+        thumb = k.elevate(thumb, &k.elevation.knob);
+        if k.motion.control == Spring::NONE {
+            thumb = thumb.motion(k.motion.control);
+        }
         el().size(tw, th).radius(th * 0.5).fill(fill).border(1.0, border).motion(k.motion.control).child(thumb)
     }
 }
