@@ -794,3 +794,122 @@ fn overlay_whole_window_modal_preserves_native_input_regions_while_normal_overla
         "normal click-through overlay computes exact per-widget rects",
     );
 }
+
+#[test]
+fn win32_queued_left_clicks_map_through_zoom_and_identity() {
+    use std::collections::VecDeque;
+    #[cfg(target_os = "windows")]
+    use crate::platform::win32::clicks::take_click;
+    #[cfg(not(target_os = "windows"))]
+    use crate::platform::win32_clicks::take_click;
+
+    // Queue holds logical window points; at zoom 1.5, (90, 150) maps to view (60, 100) for both
+    // press and release (regression test for #11156).
+    let mut overlay = make_panel_overlay(1.5, OverlayInput::All, panel_drag_view);
+    let mut clicks = VecDeque::from([(true, (90.0, 150.0)), (false, (90.0, 150.0))]);
+    let down = take_click(&mut clicks, true);
+    assert_eq!(down, Some((90.0, 150.0)), "click queue stays in window points");
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.left_button_window(&mut app, true, down);
+    }
+    assert_point_near(overlay.rt.pointer(), (60.0, 100.0), "press pointer at zoom 1.5");
+    let up = take_click(&mut clicks, false);
+    assert_eq!(up, Some((90.0, 150.0)), "release stays in window points");
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.left_button_window(&mut app, false, up);
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.drags.len(), 2);
+    assert_eq!(overlay.rt.state.drags[0].0, crate::Phase::Down);
+    assert_point_near(
+        Some((overlay.rt.state.drags[0].2, overlay.rt.state.drags[0].3)),
+        (60.0, 100.0),
+        "zoom 1.5 press view point",
+    );
+    assert_eq!(overlay.rt.state.drags[1].0, crate::Phase::Up);
+    assert!(!overlay.rt.state.drags[1].1);
+    assert_point_near(
+        Some((overlay.rt.state.drags[1].2, overlay.rt.state.drags[1].3)),
+        (60.0, 100.0),
+        "zoom 1.5 release view point",
+    );
+
+    // At zoom 1.0, queued window points pass through unchanged.
+    let mut identity = make_panel_overlay(1.0, OverlayInput::All, panel_drag_view);
+    let mut id_clicks = VecDeque::from([(true, (90.0, 150.0)), (false, (90.0, 150.0))]);
+    {
+        let mut app = TestOverlayApp(&mut identity.rt);
+        identity.core.left_button_window(&mut app, true, take_click(&mut id_clicks, true));
+        identity.core.left_button_window(&mut app, false, take_click(&mut id_clicks, false));
+    }
+    identity.rt.frame(0.0);
+    assert_eq!(identity.rt.state.drags.len(), 2);
+    assert_point_near(
+        Some((identity.rt.state.drags[0].2, identity.rt.state.drags[0].3)),
+        (90.0, 150.0),
+        "zoom 1.0 press identity",
+    );
+    assert_point_near(
+        Some((identity.rt.state.drags[1].2, identity.rt.state.drags[1].3)),
+        (90.0, 150.0),
+        "zoom 1.0 release identity",
+    );
+
+    // Empty queue (None -> None) synthesizes no pointer position or press, and when a view-space
+    // pointer is already hovered it is reused without dividing by zoom a second time.
+    let mut empty = make_panel_overlay(1.5, OverlayInput::All, panel_drag_view);
+    let mut no_clicks = VecDeque::new();
+    let none_pt = take_click(&mut no_clicks, true);
+    assert_eq!(none_pt, None);
+    {
+        let mut app = TestOverlayApp(&mut empty.rt);
+        empty.core.left_button_window(&mut app, true, none_pt);
+    }
+    empty.rt.frame(0.0);
+    assert_eq!(empty.rt.pointer(), None);
+    assert!(empty.rt.state.drags.is_empty());
+    {
+        let mut app = TestOverlayApp(&mut empty.rt);
+        empty.core.left_button_window(&mut app, false, None);
+        empty.core.cursor_moved(&mut app, 20.0, 30.0);
+        empty.core.left_button_window(&mut app, true, None);
+        empty.core.left_button_window(&mut app, false, None);
+    }
+    empty.rt.frame(0.0);
+    assert_eq!(empty.rt.state.drags.len(), 2);
+    assert_point_near(
+        Some((empty.rt.state.drags[0].2, empty.rt.state.drags[0].3)),
+        (20.0, 30.0),
+        "None preserves hovered view point",
+    );
+}
+
+#[test]
+fn left_button_window_respects_map_pointer_and_off_plane_release() {
+    let mut overlay = make_panel_overlay(1.5, OverlayInput::All, panel_click_view);
+    overlay.rt.set_pointer_map(|_, (wx, wy)| (wx <= 200.0).then_some((wx + 50.0, wy + 25.0)));
+
+    // Off-plane press clears hover instead of clicking a stale pointer position.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.observe_pointer(&mut app, 105.0, 55.0);
+        overlay.core.left_button_window(&mut app, true, Some((250.0, 30.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.pointer(), None);
+    assert!(!overlay.rt.pointer_captured());
+    assert_eq!(overlay.rt.state.target_clicks, 0);
+
+    // On-plane press followed by off-plane release clears capture without firing a click.
+    {
+        let mut app = TestOverlayApp(&mut overlay.rt);
+        overlay.core.left_button_window(&mut app, true, Some((55.0, 30.0)));
+        assert!(app.rt().pointer_captured());
+        overlay.core.left_button_window(&mut app, false, Some((250.0, 30.0)));
+    }
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.pointer_captured());
+    assert_eq!(overlay.rt.state.target_clicks, 0);
+}

@@ -30,10 +30,10 @@ use crate::window::DriverBridge;
     (mapped.0.is_finite() && mapped.1.is_finite()).then_some(mapped)
 }
 
-/// Maps a macOS overlay panel window point into logical view points, respecting any opt-in
+/// Maps a native overlay panel or window point into logical view points, respecting any opt-in
 /// [`OverlaySpec::map_pointer`](crate::OverlaySpec::map_pointer) callback and
 /// otherwise dividing by `rt.zoom()` via [`to_view`].
-#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test, feature = "test-hooks"))]
 fn panel_point_to_view(app: &mut dyn OverlayApp, point: Option<(f32, f32)>) -> Option<(f32, f32)> {
     let (x, y) = point?;
     if app.has_pointer_map() {
@@ -339,18 +339,16 @@ impl OverlayCore {
         }
     }
 
-    /// Maps a panel's `take_edge` `(lost, point)` window points into view points and dispatches
-    /// the left press or release, without firing stale-position clicks or sticking capture when a
-    /// custom pointer map returns `None` (off-plane).
-    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn native_left_window(
+    /// Maps a native overlay's queued left press or release window point into logical view points
+    /// and dispatches it, without firing stale-position clicks or sticking capture when a custom
+    /// pointer map returns `None` (off-plane) or mapping fails.
+    #[cfg(any(target_os = "macos", target_os = "windows", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn left_button_window(
         &mut self,
         app: &mut dyn OverlayApp,
-        lost: Option<(f32, f32)>,
         pressed: bool,
         point: Option<(f32, f32)>,
     ) {
-        self.before_window_position(app, lost);
         if self.options.input.resolved(self.interactive) == OverlayInput::None {
             return;
         }
@@ -374,6 +372,21 @@ impl OverlayCore {
             return;
         }
         self.left_button(app, pressed, mapped);
+    }
+
+    /// Maps a panel's `take_edge` `(lost, point)` window points into view points and dispatches
+    /// the left press or release, without firing stale-position clicks or sticking capture when a
+    /// custom pointer map returns `None` (off-plane).
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn native_left_window(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        lost: Option<(f32, f32)>,
+        pressed: bool,
+        point: Option<(f32, f32)>,
+    ) {
+        self.before_window_position(app, lost);
+        self.left_button_window(app, pressed, point);
     }
 
     /// Ends any pending lost release and maps a panel's sampled window position into view points.
