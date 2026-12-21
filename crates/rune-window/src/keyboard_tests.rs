@@ -337,3 +337,45 @@ fn named_key_packed_names_round_trip_and_reject_unknown() {
         assert_eq!(NamedKey::from_name(unknown), None, "unexpected hit for {unknown:?}");
     }
 }
+
+#[test]
+fn scancode_lut_primary_aliases_ime_and_bounds() {
+    // Primary codes win over trailing aliases on reverse lookup, while aliases still decode forward.
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::PrintScreen)), Some(0xe037));
+    assert_eq!(from_win32_scancode(0xe037), PhysicalKey::Code(KeyCode::PrintScreen));
+    assert_eq!(from_win32_scancode(0x0054), PhysicalKey::Code(KeyCode::PrintScreen));
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::Pause)), Some(0x0045));
+    assert_eq!(from_win32_scancode(0x0045), PhysicalKey::Code(KeyCode::Pause));
+    assert_eq!(from_win32_scancode(0xe046), PhysicalKey::Code(KeyCode::Pause));
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::Backquote)), Some(0x32));
+    assert_eq!(from_macos_scancode(0x32), PhysicalKey::Code(KeyCode::Backquote));
+    assert_eq!(from_macos_scancode(0x0a), PhysicalKey::Code(KeyCode::Backquote));
+
+    // Ambiguous Win32 IME keys stay None in the reverse LUT; unmapped trailing variants stay None.
+    for key in [KeyCode::Lang1, KeyCode::Lang2, KeyCode::F25, KeyCode::F35] {
+        assert_eq!(to_win32_scancode(PhysicalKey::Code(key)), None);
+    }
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::F21)), None);
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::F35)), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Code(KeyCode::F25)), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Code(KeyCode::F35)), None);
+    assert_eq!(to_win32_scancode(PhysicalKey::Unidentified(NativeKeyCode::MacOS(0x00))), None);
+    assert_eq!(to_macos_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1e))), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1e))), None);
+
+    // Table edge hits and out-of-bounds or high-bit-set scancodes stay unidentified.
+    assert_eq!(from_win32_scancode(0x007e), PhysicalKey::Code(KeyCode::NumpadComma));
+    assert_eq!(from_win32_scancode(0xe0f2), PhysicalKey::Code(KeyCode::Lang1));
+    assert_eq!(from_macos_scancode(0x00), PhysicalKey::Code(KeyCode::KeyA));
+    assert_eq!(from_macos_scancode(0x7e), PhysicalKey::Code(KeyCode::ArrowUp));
+    assert_eq!(from_evdev_scancode(194), PhysicalKey::Code(KeyCode::F24));
+    for sc in [0x0000, 0x007f, 0x0080, 0xdfff, 0xe000, 0xe0ff, 0xe100, 0x1_001e, u32::MAX] {
+        assert_eq!(from_win32_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::Windows(sc as u16)));
+    }
+    for sc in [0x7f, 0x80, 0x0100, 0x1_0000, u32::MAX] {
+        assert_eq!(from_macos_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::MacOS(sc as u16)));
+    }
+    for sc in [195, 196, 239, 241, 0x1_0001, u32::MAX] {
+        assert_eq!(from_evdev_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::Xkb(sc)));
+    }
+}

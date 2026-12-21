@@ -2,9 +2,13 @@
 use super::{Shortcut, ShortcutError, parse::{ALT, CTRL, SHIFT, SUPER}};
 pub use rune_core::key_code::KeyCode as PhysicalKeyCode;
 
-const KEYS: &[(PhysicalKeyCode, &str)] = {
+const KEY_COUNT: usize = 87;
+const CODE_COUNT: usize = PhysicalKeyCode::F35 as usize + 1;
+const UNMAPPED: u8 = u8::MAX;
+
+const RAW_KEYS: [(PhysicalKeyCode, &str); KEY_COUNT] = {
     use PhysicalKeyCode::*;
-    &[
+    [
         (KeyA,"a"),(KeyB,"b"),(KeyC,"c"),(KeyD,"d"),(KeyE,"e"),(KeyF,"f"),(KeyG,"g"),(KeyH,"h"),
         (KeyI,"i"),(KeyJ,"j"),(KeyK,"k"),(KeyL,"l"),(KeyM,"m"),(KeyN,"n"),(KeyO,"o"),(KeyP,"p"),
         (KeyQ,"q"),(KeyR,"r"),(KeyS,"s"),(KeyT,"t"),(KeyU,"u"),(KeyV,"v"),(KeyW,"w"),(KeyX,"x"),(KeyY,"y"),(KeyZ,"z"),
@@ -20,8 +24,186 @@ const KEYS: &[(PhysicalKeyCode, &str)] = {
     ]
 };
 
-#[doc(hidden)] pub fn named(name: &str) -> Option<PhysicalKeyCode> { KEYS.iter().find(|(_, n)| *n == name).map(|(key, _)| *key) }
-pub fn name(key: PhysicalKeyCode) -> Option<&'static str> { KEYS.iter().find(|(k, _)| *k == key).map(|(_, name)| *name) }
+const fn total_len(items: &[(PhysicalKeyCode, &str)]) -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < items.len() {
+        sum += items[i].1.len();
+        i += 1;
+    }
+    sum
+}
+
+const fn len_bounds(items: &[(PhysicalKeyCode, &str)]) -> (usize, usize) {
+    assert!(!items.is_empty(), "shortcut key table must be non-empty");
+    let (mut min, mut max, mut i) = (items[0].1.len(), items[0].1.len(), 1);
+    while i < items.len() {
+        let len = items[i].1.len();
+        if len < min {
+            min = len;
+        }
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    (min, max)
+}
+
+const fn pack_pool<const B: usize>(items: &[(PhysicalKeyCode, &str)]) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < items.len() {
+        let (bytes, mut j) = (items[i].1.as_bytes(), 0);
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == B, "shortcut key pool length mismatch");
+    out
+}
+
+const fn pack_offsets<const N: usize>(items: &[(PhysicalKeyCode, &str)]) -> [u16; N] {
+    assert!(items.len() + 1 == N, "shortcut key offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < items.len() {
+        let cur = items[i].1.as_bytes();
+        assert!(!cur.is_empty(), "shortcut key name must be non-empty");
+        let mut j = 0;
+        while j < cur.len() {
+            assert!(cur[j].is_ascii(), "shortcut key name must be ASCII");
+            j += 1;
+        }
+        assert!(pos <= u16::MAX as usize, "shortcut key pool exceeds u16::MAX");
+        out[i] = pos as u16;
+        pos += cur.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "shortcut key pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+const fn pack_codes<const N: usize>(items: &[(PhysicalKeyCode, &str)]) -> [PhysicalKeyCode; N] {
+    assert!(N > 0 && items.len() == N, "shortcut key code count mismatch");
+    let (mut out, mut i) = ([items[0].0; N], 0);
+    while i < N {
+        out[i] = items[i].0;
+        i += 1;
+    }
+    out
+}
+
+const fn build_by_code(items: &[(PhysicalKeyCode, &str)]) -> [u8; CODE_COUNT] {
+    assert!(items.len() < UNMAPPED as usize, "shortcut key count exceeds u8 sentinel");
+    let (mut out, mut i) = ([UNMAPPED; CODE_COUNT], 0);
+    while i < items.len() {
+        let code = items[i].0 as usize;
+        assert!(code < CODE_COUNT, "PhysicalKeyCode discriminant exceeds CODE_COUNT");
+        assert!(out[code] == UNMAPPED, "duplicate PhysicalKeyCode in shortcut key table");
+        out[code] = i as u8;
+        i += 1;
+    }
+    out
+}
+
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const fn sort_by_name<const N: usize>(items: &[(PhysicalKeyCode, &str)]) -> [u8; N] {
+    assert!(items.len() == N && N <= u8::MAX as usize, "shortcut key sort count mismatch");
+    let (mut order, mut i) = ([0u8; N], 0);
+    while i < N {
+        order[i] = i as u8;
+        i += 1;
+    }
+    let gaps = [57usize, 23, 10, 4, 1];
+    let mut g = 0;
+    while g < gaps.len() {
+        let gap = gaps[g];
+        let mut idx = gap;
+        while idx < N {
+            let cur = order[idx];
+            let cur_bytes = items[cur as usize].1.as_bytes();
+            let mut j = idx;
+            while j >= gap {
+                let prev = order[j - gap];
+                if !bytes_lt(cur_bytes, items[prev as usize].1.as_bytes()) {
+                    break;
+                }
+                order[j] = prev;
+                j -= gap;
+            }
+            order[j] = cur;
+            idx += 1;
+        }
+        g += 1;
+    }
+    let mut k = 1;
+    while k < N {
+        assert!(
+            bytes_lt(
+                items[order[k - 1] as usize].1.as_bytes(),
+                items[order[k] as usize].1.as_bytes(),
+            ),
+            "shortcut key names must be strictly sorted and unique",
+        );
+        k += 1;
+    }
+    order
+}
+
+const POOL_LEN: usize = total_len(&RAW_KEYS);
+const LEN_BOUNDS: (usize, usize) = len_bounds(&RAW_KEYS);
+static KEY_POOL: [u8; POOL_LEN] = pack_pool(&RAW_KEYS);
+static KEY_OFFSETS: [u16; KEY_COUNT + 1] = pack_offsets(&RAW_KEYS);
+static KEY_CODES: [PhysicalKeyCode; KEY_COUNT] = pack_codes(&RAW_KEYS);
+static KEY_BY_CODE: [u8; CODE_COUNT] = build_by_code(&RAW_KEYS);
+static KEY_SORTED_BY_NAME: [u8; KEY_COUNT] = sort_by_name(&RAW_KEYS);
+
+#[doc(hidden)]
+pub fn named(name: &str) -> Option<PhysicalKeyCode> {
+    let bytes = name.as_bytes();
+    if bytes.len() < LEN_BOUNDS.0 || bytes.len() > LEN_BOUNDS.1 {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, KEY_COUNT);
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        let idx = usize::from(KEY_SORTED_BY_NAME[mid]);
+        let start = usize::from(KEY_OFFSETS[idx]);
+        let end = usize::from(KEY_OFFSETS[idx + 1]);
+        match KEY_POOL[start..end].cmp(bytes) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Some(KEY_CODES[idx]),
+        }
+    }
+    None
+}
+
+pub fn name(key: PhysicalKeyCode) -> Option<&'static str> {
+    let idx = *KEY_BY_CODE.get(key as usize)?;
+    if idx == UNMAPPED {
+        return None;
+    }
+    let slot = usize::from(idx);
+    let start = usize::from(KEY_OFFSETS[slot]);
+    let end = usize::from(KEY_OFFSETS[slot + 1]);
+    let Ok(s) = core::str::from_utf8(&KEY_POOL[start..end]) else {
+        unreachable!("ASCII");
+    };
+    Some(s)
+}
 
 impl Shortcut {
     /// Build from the hardware key reported by the window, never its typed/logical character.
@@ -182,7 +364,7 @@ mod tests {
     use super::*;
     #[test]
     fn physical_storage_roundtrips_every_supported_key() {
-        for &(key, _) in KEYS {
+        for &(key, _) in &RAW_KEYS {
             let shortcut = Shortcut::from_physical_key(key, crate::Mods { ctrl: true, shift: true, ..Default::default() }).unwrap();
             assert_eq!(shortcut.to_string().parse::<Shortcut>().unwrap().physical_key(), key);
             assert_eq!(shortcut.physical_key(), key);
@@ -236,7 +418,7 @@ mod tests {
                 alt: false,
             },
         }));
-        for &(key, _) in KEYS {
+        for &(key, _) in &RAW_KEYS {
             let sc = Shortcut::from_physical_key(key, crate::Mods { ctrl: true, ..Default::default() }).unwrap();
             let chord = sc.to_chord();
             assert!(!sc.menu_display().is_empty());
