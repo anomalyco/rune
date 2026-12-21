@@ -1,8 +1,16 @@
 //! Text slicing, inline link runs, and inline/flowed run merging for the web DOM mirror.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use super::{A11yItem, A11yRun, round1};
-use crate::text::Language;
+use super::{
+    A11yFont, A11yItem, A11yRun, align_name, family_name, patch::clean_zero, round1,
+    sanitize_font_family, text_transform_name,
+};
+use crate::a11y::roles;
+use crate::el::{Align, Flow, InputSpec, TextSpec};
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
+use crate::runtime::{RuntimeCore, text_origin};
+use crate::text::{BreakReason, Language};
 
 fn for_each_lang_subrange(
     a: usize,
@@ -142,6 +150,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                 out.push(A11yRun {
                     text, href: None, path: None, link: None, description: None,
                     rect: Some(scale_positioned_rect(r, scale)), lang,
+                    shaped_width: None, soft_wrap_slack: None, sep_before: false,
                 });
             }
         });
@@ -176,10 +185,12 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                             out.push(A11yRun {
                                 text: label, href: real_href, path: Some(path.to_owned()),
                                 link: Some(idx), description, rect: scaled, lang,
+                                shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         } else {
                             out.push(A11yRun {
                                 text: label, href: None, path: None, link: None, description: None, rect: scaled, lang,
+                                shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         }
                     }
@@ -216,7 +227,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         if lang.is_none() && let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
             last.text.push_str(&text);
         } else {
-            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang });
+            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang, shaped_width: None, soft_wrap_slack: None, sep_before: false });
         }
     };
     let push_plain_range = |out: &mut Vec<A11yRun>, a: usize, b: usize| {
@@ -242,6 +253,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                         out.push(A11yRun {
                             text: label, href: real_href, path: Some(path.to_owned()),
                             link: Some(idx), description, rect: None, lang,
+                            shaped_width: None, soft_wrap_slack: None, sep_before: false,
                         });
                     } else {
                         push_plain(&mut out, label, lang);
@@ -260,6 +272,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 /// Joins one more flowed word run into the paragraph item before it.
 #[doc(hidden)] pub fn merge_flow(prev: &mut A11yItem, rect: [f32; 4], runs: Vec<A11yRun>) {
     prev.rect = union(prev.rect, rect);
+    prev.shaped_width = None;
     let needs_space = prev.runs.last().is_some_and(|r| !r.text.ends_with(char::is_whitespace))
         && runs.first().is_some_and(|r| !r.text.starts_with(char::is_whitespace) && !r.text.starts_with([')', ']', '.', ',', ';', ':']));
     if needs_space {
@@ -332,6 +345,7 @@ impl Inline {
 /// for one.
 #[doc(hidden)] pub fn join_inline(prev: &mut A11yItem, rect: [f32; 4], runs: Vec<A11yRun>, gap: bool) {
     prev.rect = union(prev.rect, rect);
+    prev.shaped_width = None;
     let ends_blank = if prev.runs.is_empty() {
         prev.text.ends_with(char::is_whitespace)
     } else {
@@ -366,5 +380,344 @@ impl Inline {
             Some(last) if last.is_plain() && r.is_plain() => last.text.push_str(&r.text),
             _ => prev.runs.push(r),
         }
+    }
+}
+
+
+/// Resolves the primary font family for `family`, matching comma-separated `Family::Named` stacks
+/// against Rune's active font collection so the browser picks the face Rune actually shaped with.
+#[doc(hidden)] pub fn resolved_family_name(core: &RuntimeCore, family: crate::tok::Family) -> String {
+    if let crate::tok::Family::Named(list) = family
+        && list.contains(',')
+        && let Some(resolved) = core.text.resolved_family(family)
+    {
+        let clean = sanitize_font_family(&resolved);
+        if !clean.is_empty() { return clean; }
+    }
+    family_name(family)
+}
+
+/// Builds the web mirror's [`A11yFont`] snapshot for `spec` at `zoom`.
+#[doc(hidden)] pub fn a11y_font_for(core: &RuntimeCore, spec: &TextSpec, zoom: f32) -> A11yFont {
+    let style = spec.style;
+    let lh = if style.line_height > 0.0 { style.line_height } else { style.size * 1.25 };
+    A11yFont {
+        family: resolved_family_name(core, style.family),
+        weight: style.weight,
+        line_height: clean_zero(round1(lh * zoom)),
+        tracking: style.tracking * zoom,
+        italic: style.italic,
+        align: align_name(spec.align),
+        text_transform: text_transform_name(spec.case()),
+    }
+}
+
+fn has_spoken_rewrite(spec: &TextSpec) -> bool {
+    !spec.cold.uncopied.is_empty()
+        || !spec.cold.source_uncopied.is_empty()
+        || !spec.cold.a11y_replacements.is_empty()
+        || !spec.cold.source_a11y_replacements.is_empty()
+        || spec.labelled_images().next().is_some()
+}
+
+fn positioned_run(text: String, rect: [f32; 4]) -> A11yRun {
+    A11yRun { rect: Some(rect), ..A11yRun::plain(text) }
+}
+
+fn line_rect_css(ox: f32, oy: f32, m: crate::text::LineMetrics, min_h: f32, to_pt: f32, scale: f32) -> Option<[f32; 4]> {
+    let adv_pt = (m.advance - m.hanging_advance).max(0.0) * to_pt;
+    if adv_pt <= 0.0 || !adv_pt.is_finite() { return None; }
+    let lh_pt = ((m.block_max_coord - m.block_min_coord) * to_pt).max(min_h);
+    Some([
+        clean_zero(round1((ox + m.min_coord * to_pt) * scale)),
+        clean_zero(round1((oy + m.block_min_coord * to_pt) * scale)),
+        clean_zero(round1(adv_pt * scale)),
+        clean_zero(round1(lh_pt * scale)),
+    ])
+}
+
+fn rel_box_pts(core: &RuntimeCore, root_idx: usize, j: usize) -> Option<[f32; 4]> {
+    let geom = core.geom();
+    let nodes = &core.tree.nodes;
+    let nj = nodes.get(j)?;
+    if nj.geom_flags.is_zero_target() { return None; }
+    let lr = geom.local_of(nodes, nj);
+    if lr.w <= 0.0 || lr.h <= 0.0 { return None; }
+    let (mut x, mut y, mut cur, mut steps) = (0.0f64, 0.0f64, j, 0usize);
+    while cur != root_idx {
+        steps += 1;
+        if steps > nodes.len() { return None; }
+        let nc = nodes.get(cur)?;
+        if nc.scroll.is_some() || nc.above.is_some() { return None; }
+        let r = geom.local_of(nodes, nc);
+        x += f64::from(r.x);
+        y += f64::from(r.y);
+        cur = nc.parent()?;
+    }
+    Some([x as f32, y as f32, lr.w, lr.h])
+}
+
+fn push_leaf_control_runs(
+    core: &RuntimeCore, j: usize, spec: &TextSpec, rel: [f32; 4], scale: f32, out: &mut Vec<A11yRun>,
+) -> Option<String> {
+    let raw = clean_slice(spec, 0, spec.content_str().len());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return None; }
+    let nj = core.tree.node(j);
+    let nins = core.node_inset(nj);
+    let s = core.env.scale.max(1e-4);
+    let to_pt = 1.0 / s;
+    if let Some(laid) = nj.text_layout() && let Some(bp) = laid.single() && !bp.lines.is_empty() {
+        let [ox, oy] = text_origin(nins, spec, laid.view(), [0.0, 0.0, rel[2], rel[3]], s, 1.0);
+        if bp.lines.len() == 1 {
+            if let Some(rect) = line_rect_css(rel[0] + ox, rel[1] + oy, bp.line(0)?.metrics(), spec.style.size, to_pt, scale) {
+                out.push(positioned_run(trimmed.to_owned(), rect));
+                return Some(trimmed.to_owned());
+            }
+        } else if bp.lines.len() <= 32 && nj.elided.is_none() && spec.case().is_none() && !has_spoken_rewrite(spec) {
+            let content = spec.content_str();
+            let mut tmp = Vec::with_capacity(bp.lines.len());
+            let mut ok = true;
+            for k in 0..bp.lines.len() {
+                let rec = bp.lines[k];
+                let (a, b) = (rec.byte_start as usize, rec.byte_end as usize);
+                if b < a || b > content.len() || !content.is_char_boundary(a) || !content.is_char_boundary(b) { ok = false; break; }
+                let slice = content[a..b].trim_end_matches(['\r', '\n']);
+                if slice.trim().is_empty() { continue; }
+                let Some(rect) = bp.line(k).and_then(|l| line_rect_css(rel[0] + ox, rel[1] + oy, l.metrics(), spec.style.size, to_pt, scale)) else { ok = false; break; };
+                tmp.push(positioned_run(slice.to_owned(), rect));
+            }
+            if ok && !tmp.is_empty() { out.extend(tmp); return Some(trimmed.to_owned()); }
+        }
+    }
+    let rect = [
+        clean_zero(round1((rel[0] + nins[0]) * scale)),
+        clean_zero(round1((rel[1] + nins[1]) * scale)),
+        clean_zero(round1((rel[2] - nins[0] - nins[2]).max(0.0) * scale)),
+        clean_zero(round1((rel[3] - nins[1] - nins[3]).max(0.0) * scale)),
+    ];
+    out.push(positioned_run(trimmed.to_owned(), rect));
+    Some(trimmed.to_owned())
+}
+
+/// Populates a `button` or `link` item's primary font, positioned visible text runs, and
+/// `label_only` flag. Allows `.a11y_hidden()` visual label leaves (such as a combobox trigger's
+/// displayed value) while skipping nested interactive controls and secure/redacted nodes.
+#[doc(hidden)] pub fn populate_control_text(
+    core: &RuntimeCore, root_idx: usize, end_idx: usize,
+    mask: Option<&crate::a11y::node::A11yModalMask>, is_combobox: bool, item: &mut A11yItem, zoom: f32,
+) {
+    let root_scale = zoom * core.paint.drawn_scale.get(root_idx).copied().unwrap_or(1.0).max(1e-4);
+    let (mut runs, mut visible, mut primary) = (Vec::new(), String::new(), None::<(f32, A11yFont)>);
+    let mut visit = |j: usize| -> bool {
+        let nj = core.tree.node(j);
+        if nj.is_secure() || nj.in_secure() { return false; }
+        let modal_ok = mask.map_or_else(|| core.allowed(j), |m| !nj.inert() && m.visible(j));
+        if !modal_ok || nj.hidden() || core.subtree_exiting(j) || nj.vis.opacity <= 0.01 { return j == root_idx; }
+        let nested_ctrl = !matches!(nj.role(), "none" | "presentation")
+            && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some());
+        if j != root_idx && (nj.input.is_some() || nj.role() == "list-marker"
+            || nj.a11y.more.as_deref().and_then(|m| m.href.as_deref()).is_some() || nested_ctrl)
+        {
+            return false;
+        }
+        if nj.role() != "list-marker"
+            && let Some(spec) = nj.text_spec().filter(|t| !t.redacted && nj.input.is_none())
+            && let Some(rel) = rel_box_pts(core, root_idx, j)
+        {
+            let start_len = runs.len();
+            if let Some(leaf) = push_leaf_control_runs(core, j, spec, rel, root_scale, &mut runs) {
+                if start_len > 0 && runs.len() > start_len
+                    && runs[start_len - 1].text.chars().last().is_some_and(|c| !c.is_whitespace())
+                    && !runs[start_len].text.starts_with(char::is_whitespace)
+                {
+                    runs[start_len].sep_before = true;
+                }
+                if !visible.is_empty() { visible.push(' '); }
+                visible.push_str(&leaf);
+                primary.get_or_insert_with(|| (clean_zero(round1(spec.style.size * root_scale)), a11y_font_for(core, spec, root_scale)));
+            }
+        }
+        true
+    };
+    if core.tree.topo_is_synced() {
+        if root_idx < end_idx && core.tree.get_node(root_idx).is_some() {
+            let rp = core.tree.is_present(root_idx);
+            let mut cur = core.tree.walk_preorder_skip(root_idx);
+            while let Some(j) = cur.next() {
+                if j >= end_idx { break; }
+                let skip = (rp && core.tree.is_exiting(j))
+                    || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene.contains(id) });
+                if skip || !visit(j) { cur.skip_subtree(j); }
+            }
+        }
+    } else {
+        let mut j = root_idx;
+        while j < end_idx { j = if visit(j) { j + 1 } else { core.subtree_end(j).min(end_idx) }; }
+    }
+    if let Some((fs, font)) = primary {
+        item.font_size = fs;
+        item.font = Some(font);
+        item.runs = runs;
+        let name = item.text.trim();
+        item.label_only = !name.is_empty() && visible != name;
+    } else if !item.text.trim().is_empty() {
+        item.label_only = !(is_combobox && !item.value.is_empty());
+    }
+}
+
+/// Populates an unfocused, non-secure, non-automation `textbox` (or editable `combobox`) with its
+/// font and, for single-line fields displaying their own edit text, a positioned inner text run.
+#[doc(hidden)] pub fn populate_textbox_text(
+    core: &RuntimeCore, i: usize, inp: &InputSpec, item: &mut A11yItem, uses_edit_value: bool, zoom: f32,
+) {
+    let n = core.tree.node(i);
+    if n.is_secure() || n.in_secure() { return; }
+    let Some(spec) = n.text_spec().filter(|t| !t.redacted) else { return; };
+    let scale = zoom * core.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+    item.font_size = clean_zero(round1(spec.style.size * scale));
+    item.font = Some(a11y_font_for(core, spec, scale));
+    if !uses_edit_value || item.value.is_empty() || !inp.single_line { return; }
+    let (w, h) = core.node_size(n);
+    if w <= 0.0 || h <= 0.0 { return; }
+    let Some(laid) = n.text_layout() else { return; };
+    let Some(bp) = laid.single().filter(|bp| bp.lines.len() == 1) else { return; };
+    let s = core.env.scale.max(1e-4);
+    let nins = core.node_inset(n);
+    let [ox, oy] = text_origin(nins, spec, laid.view(), [0.0, 0.0, w, h], s, 1.0);
+    let scroll_x = core.edit.single_line_scroll(&n.path);
+    if let Some(m) = bp.line(0).map(crate::text::LineView::metrics)
+        && let Some(rect) = line_rect_css(ox - scroll_x, oy, m, spec.style.size, 1.0 / s, scale)
+    {
+        if nins[0] > 0.0 || nins[2] > 0.0 {
+            // Match paint/content/text/mod.rs: horizontal-only inset clipping (0..h vertical).
+            let cw = (w - nins[0] - nins[2]).max(0.0);
+            item.clip_box = Some([clean_zero(round1(nins[0] * scale)), 0.0, clean_zero(round1(cw * scale)), clean_zero(round1(h * scale))]);
+        }
+        item.runs.push(positioned_run(item.value.clone(), rect));
+    }
+}
+
+/// Reads existing `TextLayout` metrics (zero re-shaping) for a plain `text`/`heading` node.
+/// Returns `Some(shaped_width_css)` for single-line text (adjusting `text_rect` x/w for non-start
+/// alignment or RTL), or splits `2..=128` wrapped visual lines into inline calibrated runs while
+/// preserving exact byte/UTF-16 offsets and leaving `runs` as inline flow for cross-line search.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_shaped_text_metrics(
+    core: &RuntimeCore, i: usize, spec: &TextSpec, text_rect: &mut [f32; 4],
+    runs: &mut Vec<A11yRun>, node_flow: Flow, in_flow_group: bool, zoom: f32,
+) -> Option<f32> {
+    if in_flow_group || has_spoken_rewrite(spec) || runs.len() != 1 || !runs[0].is_plain() { return None; }
+    let n = core.tree.node(i);
+    if n.elided.is_some() { return None; }
+    let laid = n.text_layout()?;
+    let bp = laid.single()?;
+    let line_count = bp.lines.len();
+    if line_count == 0 { return None; }
+    let s = core.env.scale.max(1e-4);
+    let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+    let (to_pt, to_css) = (z / s, z / s * zoom);
+    if line_count == 1 {
+        let m = bp.line(0)?.metrics();
+        let adv_css = clean_zero(round1((m.advance - m.hanging_advance).max(0.0) * to_css));
+        if adv_css <= 0.0 || !adv_css.is_finite() { return None; }
+        if (spec.align != Align::Start || node_flow == Flow::Rtl || m.min_coord.abs() > 0.01) && zoom > 0.0 {
+            let [ox, _] = text_origin([0.0; 4], spec, laid.view(), [0.0, 0.0, text_rect[2] / zoom, text_rect[3] / zoom], s, z);
+            let line_x = text_rect[0] + (ox + m.min_coord * to_pt) * zoom;
+            if line_x.is_finite() { text_rect[0] = clean_zero(round1(line_x)); text_rect[2] = adv_css; }
+        }
+        return Some(adv_css);
+    }
+    if line_count > 128 || !spec.wrap || spec.case().is_some() || !spec.cold.span_styles.is_empty()
+        || !spec.cold.inline_boxes.is_empty() || !spec.cold.line_widgets.is_empty()
+    {
+        return None;
+    }
+    let content = spec.content_str();
+    if runs[0].text != content || bp.shaped.text_len as usize != content.len() { return None; }
+    let wrap_w_css = bp.max_width.map_or(text_rect[2], |mw| (mw * to_css).max(0.0));
+    let allow_slack = spec.align == Align::Start && node_flow == Flow::Ltr && wrap_w_css > 0.0;
+    let (mut line_runs, mut prev_end) = (Vec::with_capacity(line_count), 0usize);
+    for k in 0..line_count {
+        let lv = bp.line(k)?;
+        let rec = bp.lines[k];
+        let (a, b) = (rec.byte_start as usize, rec.byte_end as usize);
+        if a != prev_end || b < a || b > content.len() || !content.is_char_boundary(a) || !content.is_char_boundary(b) { return None; }
+        prev_end = b;
+        let slice = &content[a..b];
+        if slice.is_empty() { continue; }
+        // `rec.advance` includes trailing hanging whitespace (`breaker/step.rs`); calibrate visible
+        // glyphs strictly against `rec.advance - hanging_advance` and subtract full advance for
+        // `soft_wrap_slack` so the trailing whitespace span accounts for it exactly once.
+        let hang = lv.hanging_advance();
+        let full_w_css = clean_zero(round1(rec.advance.max(0.0) * to_css));
+        let vis_w_css = clean_zero(round1((rec.advance - hang).max(0.0) * to_css));
+        let shaped_width = (vis_w_css > 0.0 && vis_w_css.is_finite()).then_some(vis_w_css);
+        let soft_wrap_slack = (allow_slack && k + 1 < line_count && lv.break_reason() == BreakReason::Regular && slice.ends_with([' ', '\t']))
+            .then(|| clean_zero(round1((wrap_w_css - full_w_css).max(0.0))))
+            .filter(|&sl| sl > 0.5 && sl.is_finite());
+        line_runs.push(A11yRun { shaped_width, soft_wrap_slack, ..A11yRun::plain(slice.to_owned()) });
+    }
+    if prev_end != content.len() || line_runs.len() < 2 { return None; }
+    *runs = line_runs;
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a11y_run_is_plain_rejects_calibration_fields_and_json_omits_defaults() {
+        let plain = A11yRun::plain("hi".into());
+        assert!(plain.is_plain());
+        let mut with_tw = plain.clone();
+        with_tw.shaped_width = Some(12.3);
+        assert!(!with_tw.is_plain());
+        let mut with_sw = plain.clone();
+        with_sw.soft_wrap_slack = Some(4.5);
+        assert!(!with_sw.is_plain());
+        let mut with_sb = plain;
+        with_sb.sep_before = true;
+        assert!(!with_sb.is_plain());
+
+        let base = A11yItem::new("button", "#0/b", [0.0, 0.0, 40.0, 20.0]).to_json();
+        assert_eq!(base.get("lo"), None);
+        assert_eq!(base.get("tw"), None);
+        assert_eq!(base.get("cb"), None);
+
+        let mut item = A11yItem::new("text", "#0/t", [0.0, 0.0, 100.0, 20.0]);
+        item.label_only = true;
+        item.shaped_width = Some(48.4);
+        item.clip_box = Some([8.0, 0.0, 84.0, 20.0]);
+        item.runs = vec![with_tw, with_sw, with_sb];
+        let v = item.to_json();
+        assert_eq!(v["lo"], true);
+        assert_eq!(v["tw"], 48.4);
+        assert_eq!(v["cb"], rune_json::json!([8.0, 0.0, 84.0, 20.0]));
+        assert_eq!(v["u"][0]["tw"], 12.3);
+        assert_eq!(v["u"][0].get("sw"), None);
+        assert_eq!(v["u"][0].get("sb"), None);
+        assert_eq!(v["u"][1].get("tw"), None);
+        assert_eq!(v["u"][1]["sw"], 4.5);
+        assert_eq!(v["u"][2]["sb"], 1);
+    }
+
+    #[test]
+    fn join_inline_and_merge_flow_clear_shaped_width() {
+        let mut item = A11yItem::new("text", "#0/a", [0.0, 0.0, 30.0, 16.0]);
+        item.text = "alpha".into();
+        item.shaped_width = Some(30.0);
+        join_inline(&mut item, [30.0, 0.0, 28.0, 16.0], vec![A11yRun::plain("beta".into())], false);
+        assert_eq!(item.text, "alphabeta");
+        assert_eq!(item.shaped_width, None);
+
+        let mut flow = A11yItem::new("text", "#0/f", [0.0, 0.0, 20.0, 16.0]);
+        flow.runs.push(A11yRun::plain("one".into()));
+        flow.shaped_width = Some(20.0);
+        merge_flow(&mut flow, [24.0, 0.0, 20.0, 16.0], vec![A11yRun::plain("two".into())]);
+        assert_eq!(flow.runs[0].text, "one two");
+        assert_eq!(flow.shaped_width, None);
     }
 }

@@ -285,7 +285,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             let mut j_flags = if gone { F_SUBTREE_GONE } else { 0 };
             if fold_desc {
                 let ts = nj.text_spec();
-                if nj.input.is_some() || nj.has_help_cut_target() || nj.has_live_range()
+                if nj.input.is_some() || nj.has_help_cut_target() || nj.has_live_range() || nj.has_live_geometry()
                     || ts.is_some_and(|t| t.cold.live.is_some())
                 {
                     j_flags |= F_DYNAMIC;

@@ -787,7 +787,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         band.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow:hidden;overflow:clip;pointer-events:none;';
         canvas.replaceWith(band);
         band.append(canvas);
-        a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;';
+        a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         const style = document.createElement('style');
         style.textContent = auto ? `${PAGE_CSS}\n${AUTO_TEXTBOX_CSS}` : PAGE_CSS;
         a11y.append(style);
@@ -796,15 +796,15 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const container = canvasParentContainer(canvas);
         const styleHost = canvas.parentElement ?? (canvasShadowRoot(canvas)?.host || null);
         if (styleHost && getComputedStyle(styleHost).position === 'static') styleHost.style.position = 'relative';
-        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         if (canvas.parentElement && typeof canvas.after === 'function') canvas.after(a11y);
         else if (typeof container.insertBefore === 'function') container.insertBefore(a11y, canvas.nextSibling ?? null);
         else if (typeof container.append === 'function') container.append(a11y);
     } else {
-        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
@@ -829,6 +829,24 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         polite: createLiveRegion('polite', h.a11y),
         assertive: createLiveRegion('assertive', h.a11y),
     };
+    const onFontsDone = () => onA11yFontsChanged(h);
+    let fontHooks = globalThis[FONT_LOAD_HOOKS];
+    if (!fontHooks) { fontHooks = new Set(); globalThis[FONT_LOAD_HOOKS] = fontHooks; }
+    fontHooks.add(onFontsDone);
+    h.listeners.push(() => {
+        fontHooks.delete(onFontsDone);
+        if (fontHooks.size === 0 && globalThis[FONT_LOAD_HOOKS] === fontHooks) delete globalThis[FONT_LOAD_HOOKS];
+    });
+    const docFonts = globalThis.document?.fonts;
+    if (docFonts) {
+        if (typeof docFonts.addEventListener === 'function') {
+            docFonts.addEventListener('loadingdone', onFontsDone);
+            h.listeners.push(() => docFonts.removeEventListener?.('loadingdone', onFontsDone));
+        }
+        if (docFonts.status === 'loading' && docFonts.ready && typeof docFonts.ready.then === 'function') {
+            docFonts.ready.then(() => { if (!h.disposed) onFontsDone(); }).catch(() => {});
+        }
+    }
     if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
         const existingLang = document.documentElement.getAttribute('lang');
         if (!existingLang || !existingLang.trim()) {
@@ -3934,11 +3952,169 @@ export function toggleFullScreen(h) {
     setFullScreen(h, !isHandleFullScreen(h));
 }
 
+const FONT_LOAD_HOOKS = Symbol.for('rune.fontLoadHooks');
+const MAX_MEASURE_CACHE = 2048;
+const CSS_GENERIC_FAMILIES = new Set([
+    'system-ui', 'sans-serif', 'serif', 'monospace',
+    'ui-sans-serif', 'ui-monospace', 'ui-serif', 'ui-rounded',
+    'emoji', 'math', 'fangsong', '-apple-system', 'blinkmacsystemfont',
+]);
+
+function cleanFontName(raw) {
+    return String(raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
+}
+
+function formatFontFamilyToken(raw) {
+    const clean = cleanFontName(raw);
+    if (!clean) return '';
+    return CSS_GENERIC_FAMILIES.has(clean.toLowerCase()) ? clean : `"${clean}"`;
+}
+
+function formatFontFamilyList(list, generic) {
+    const seen = new Set();
+    const tokens = [];
+    for (const part of String(list ?? '').split(',')) {
+        const tok = formatFontFamilyToken(part);
+        if (!tok) continue;
+        const key = tok.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        tokens.push(tok);
+    }
+    if (!seen.has(generic)) tokens.push(generic);
+    return tokens.join(',');
+}
+
+function resolvedFamilyCss(h, name) {
+    const sans = h.sansCss || 'sans-serif';
+    const mono = h.monoCss || 'monospace';
+    if (name === 'sans') return sans;
+    if (name === 'mono') return mono;
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},${sans}` : sans;
+}
+
+function getMeasureCtx(h) {
+    if (h.measureCtx !== undefined) return h.measureCtx;
+    let ctx = null;
+    try {
+        if (typeof OffscreenCanvas === 'function') {
+            ctx = new OffscreenCanvas(1, 1).getContext('2d');
+        } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const c = document.createElement('canvas');
+            if (c && typeof c.getContext === 'function') {
+                c.width = 1;
+                c.height = 1;
+                ctx = c.getContext('2d');
+            }
+        }
+    } catch {
+        ctx = null;
+    }
+    h.measureCtx = (ctx && typeof ctx.measureText === 'function') ? ctx : null;
+    return h.measureCtx;
+}
+
+function round3(v) {
+    const r = Math.round(v * 1000) / 1000;
+    return r === 0 ? 0 : r;
+}
+
+function calibrateLetterSpacing(h, text, fs, fontArr, targetW) {
+    const baseTracking = fontArr ? (fontArr[3] || 0) : 0;
+    if (!(targetW > 0) || !(fs > 0) || !text) return baseTracking;
+    let measuredText = String(text).replace(/[\r\n]+$/, '').replace(/[ \t]+$/, '');
+    if (!measuredText) return baseTracking;
+    const textTransform = fontArr ? fontArr[6] : undefined;
+    if (textTransform === 'uppercase') measuredText = measuredText.toUpperCase();
+    else if (textTransform === 'lowercase') measuredText = measuredText.toLowerCase();
+    else if (textTransform === 'capitalize') measuredText = measuredText.replace(/\b\w/g, ch => ch.toUpperCase());
+    const len = Array.from(measuredText).length;
+    if (len <= 1) return baseTracking;
+    const ctx = getMeasureCtx(h);
+    if (!ctx) return baseTracking;
+    const fam = resolvedFamilyCss(h, fontArr ? fontArr[0] : 'sans');
+    const weight = fontArr ? fontArr[1] : 400;
+    const italic = fontArr ? !!fontArr[4] : false;
+    const fontSpec = `${italic ? 'italic ' : ''}${weight} ${fs}px ${fam}`;
+    let cache = h.measureCache;
+    const cacheKey = `${fontSpec}\0${measuredText}`;
+    let rawW = cache ? cache.get(cacheKey) : undefined;
+    if (rawW === undefined) {
+        ctx.font = fontSpec;
+        if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+        const w = ctx.measureText(measuredText)?.width;
+        if (!(typeof w === 'number' && Number.isFinite(w) && w > 0)) return baseTracking;
+        rawW = w;
+        if (!cache) { cache = new Map(); h.measureCache = cache; }
+        if (cache.size >= MAX_MEASURE_CACHE) {
+            cache.delete(cache.keys().next().value);
+        }
+        cache.set(cacheKey, rawW);
+    } else {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, rawW);
+    }
+    const gaps = len - 1;
+    const diff = targetW - (rawW + gaps * baseTracking);
+    if (Math.abs(diff) <= 0.35) return baseTracking;
+    const delta = Math.max(-2, Math.min(4, diff / gaps));
+    return round3(baseTracking + delta);
+}
+
+function updateCalibratedRuns(h, el) {
+    const entries = el._calRuns;
+    if (!entries) return;
+    for (const entry of entries) {
+        const ls = calibrateLetterSpacing(h, entry.text, entry.fs, entry.font, entry.targetW);
+        if (entry.ls !== ls) {
+            entry.ls = ls;
+            entry.node.style.cssText = `${entry.before}${ls}${entry.after}`;
+        }
+    }
+}
+
+function recalibrateA11yNodes(h) {
+    if (!h.a11yCalibrated?.size) return;
+    for (const el of h.a11yCalibrated) {
+        const cal = el._calItem;
+        if (!cal || (el._a11yKey !== undefined && h.a11yNodes.get(el._a11yKey) !== el)) {
+            h.a11yCalibrated.delete(el);
+            delete el._calItem;
+            continue;
+        }
+        const { item, origin } = cal;
+        const css = itemStyle(h, item, origin);
+        if (el._css !== css) { el._css = css; el.style.cssText = css; }
+        if (item.u?.length && !el._autoTextbox && el._calRuns) {
+            updateCalibratedRuns(h, el);
+        }
+    }
+}
+
+function onA11yFontsChanged(h) {
+    if (!h || h.disposed) return;
+    h.a11yFontGen = (h.a11yFontGen || 0) + 1;
+    if (h.measureCache) h.measureCache.clear();
+    if (!h.a11yCalibrated?.size || h.a11yRecalPending) return;
+    h.a11yRecalPending = true;
+    queueMicrotask(() => {
+        h.a11yRecalPending = false;
+        if (!h.disposed) recalibrateA11yNodes(h);
+    });
+}
+
 // The sans and mono slots' families (CSS lists): the mirror's text sets in them (`family`).
 export function syncFamilies(h, sans, mono) {
-    const css = (list, generic) => list.split(',').map(n => n.trim()).filter(Boolean).map(n => `"${n.replace(/["\\]/g, '')}"`).concat(generic).join(',');
-    h.a11y.style.setProperty('--rune-sans', css(sans, 'sans-serif'));
-    h.a11y.style.setProperty('--rune-mono', css(mono, 'monospace'));
+    const nextSans = formatFontFamilyList(sans, 'sans-serif');
+    const nextMono = formatFontFamilyList(mono, 'monospace');
+    h.a11y.style.setProperty('--rune-sans', nextSans);
+    h.a11y.style.setProperty('--rune-mono', nextMono);
+    if (h.sansCss !== nextSans || h.monoCss !== nextMono) {
+        h.sansCss = nextSans;
+        h.monoCss = nextMono;
+        onA11yFontsChanged(h);
+    }
 }
 
 // A pop-up menu (`Tx::popup_menu`, a field's menu with its spelling suggestions, selected
@@ -4935,8 +5111,18 @@ const RANGE_ROLES = new Set(['slider', 'spinbutton', 'progressbar', 'meter', 'sc
 function family(name) {
     if (name === 'sans') return 'var(--rune-sans,sans-serif)';
     if (name === 'mono') return 'var(--rune-mono,monospace)';
-    const clean = String(name).replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
-    return clean ? `"${clean}",var(--rune-sans,sans-serif)` : 'var(--rune-sans,sans-serif)';
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},var(--rune-sans,sans-serif)` : 'var(--rune-sans,sans-serif)';
+}
+
+function fontCss(h, item, forceStart = false) {
+    const fs = item.s || 14;
+    const [fam, weight, lh, tracking, italic, align, textTransform] = item.f;
+    const tt = (textTransform === 'uppercase' || textTransform === 'lowercase') ? `text-transform:${textTransform};` : '';
+    const ls = (!item.u?.length && item.tw > 0 && (item.k === 'text' || item.k === 'heading'))
+        ? calibrateLetterSpacing(h, item.t, fs, item.f, item.tw)
+        : tracking;
+    return `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${ls}px;font-variation-settings:'opsz' ${round1(fs)};text-align:${forceStart ? 'start' : (align || 'start')};${tt}`;
 }
 
 // The mirror's first item element, after its stylesheet.
@@ -4947,26 +5133,90 @@ function firstItem(el) {
 }
 
 function runs(h, el, item) {
+    const calRuns = [];
+    const isCtrl = item.k === 'button' || item.k === 'link' || item.k === 'textbox';
+    const baseFs = item.s > 0 ? item.s : 14;
+    const cb = Array.isArray(item.cb) && item.cb.length === 4 ? item.cb : null;
+    let target = el;
+    let offX = 0;
+    let offY = 0;
+    if (cb) {
+        offX = round1(cb[0]);
+        offY = round1(cb[1]);
+        const clip = document.createElement('span');
+        clip.style.cssText = `position:absolute;left:${offX}px;top:${offY}px;width:${round1(cb[2])}px;height:${round1(cb[3])}px;overflow:hidden;pointer-events:none;`;
+        el.append(clip);
+        target = clip;
+    }
     for (const run of item.u) {
         const href = run.h ? safeHref(run.h) : null;
         const pos = Array.isArray(run.r) && run.r.length === 4 ? run.r : null;
-        const posCss = pos
-            ? `position:absolute;left:${round1(pos[0])}px;top:${round1(pos[1])}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${Math.max(1, round1(pos[3] * 0.85))}px;line-height:${round1(pos[3])}px;white-space:pre;overflow:visible;`
-            : '';
+        if (pos && isCtrl && run.sb) target.append(document.createTextNode(' '));
+        let posBefore = '';
+        let posAfter = '';
+        let posLs = null;
+        let posFs = 0;
+        if (pos) {
+            posFs = isCtrl && item.s > 0 ? item.s : Math.max(1, round1(pos[3] * 0.85));
+            const posLh = isCtrl && item.f ? item.f[2] : round1(pos[3]);
+            posBefore = `position:absolute;left:${round1(pos[0] - offX)}px;top:${round1(pos[1] - offY)}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${posFs}px;line-height:${posLh}px;text-align:start;white-space:pre;overflow:visible;`;
+            if (pos[2] > 0) {
+                posLs = calibrateLetterSpacing(h, run.t, posFs, item.f, pos[2]);
+                posBefore += 'letter-spacing:';
+                posAfter = `px;font-variation-settings:'opsz' ${round1(posFs)};`;
+            }
+        }
+        const posCss = pos ? (posLs !== null ? `${posBefore}${posLs}${posAfter}` : posBefore) : '';
         const appendPlain = () => {
             if (pos) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 span.style.cssText = `${posCss}color:transparent;`;
-                el.append(span);
+                if (posLs !== null) {
+                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}color:transparent;`, ls: posLs });
+                }
+                target.append(span);
+            } else if (run.tw > 0 || run.sw > 0) {
+                const raw = String(run.t ?? '');
+                const sw = run.sw > 0 ? round1(run.sw) : 0;
+                let body = raw;
+                let trail = '';
+                if (sw > 0) {
+                    const m = raw.match(/([ \t]+)$/);
+                    if (m) {
+                        body = raw.slice(0, raw.length - m[1].length);
+                        trail = m[1];
+                    }
+                }
+                if (body || !trail) {
+                    const span = document.createElement('span');
+                    span.textContent = body;
+                    if (run.lg !== undefined) span.setAttribute('lang', run.lg);
+                    if (run.tw > 0) {
+                        const ls = calibrateLetterSpacing(h, body, baseFs, item.f, run.tw);
+                        const before = 'display:inline;letter-spacing:';
+                        const after = sw > 0 && !trail ? `px;padding-right:${sw}px;` : 'px;';
+                        span.style.cssText = `${before}${ls}${after}`;
+                        calRuns.push({ node: span, text: body, fs: baseFs, font: item.f, targetW: run.tw, before, after, ls });
+                    } else {
+                        span.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    }
+                    target.append(span);
+                }
+                if (trail) {
+                    const pad = document.createElement('span');
+                    pad.textContent = trail;
+                    pad.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    target.append(pad);
+                }
             } else if (run.lg !== undefined) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
                 span.setAttribute('lang', run.lg);
-                el.append(span);
+                target.append(span);
             } else {
-                el.append(document.createTextNode(run.t));
+                target.append(document.createTextNode(run.t));
             }
         };
         if (run.h && !href) { appendPlain(); continue; }
@@ -4977,7 +5227,11 @@ function runs(h, el, item) {
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
         if (run.lg !== undefined) a.setAttribute('lang', run.lg);
-        a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
+        const linkTail = `color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
+        a.style.cssText = `${posCss}${linkTail}`;
+        if (pos && posLs !== null) {
+            calRuns.push({ node: a, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}${linkTail}`, ls: posLs });
+        }
         if (item.dis) {
             a.setAttribute('role', 'link');
             a.setAttribute('aria-disabled', 'true');
@@ -5002,8 +5256,9 @@ function runs(h, el, item) {
                 h.send({ kind: 'a11y_link', path: run.p, link: run.i });
             });
         }
-        el.append(a);
+        target.append(a);
     }
+    el._calRuns = calRuns.length ? calRuns : null;
 }
 
 function round1(v) {
@@ -5041,27 +5296,26 @@ function itemStyle(h, item, origin) {
     // block scrolls the block at the compositor's rate while a vertical drag still scrolls the
     // page.
     if (item.k === 'scroll_x') return css + 'overflow-x:auto;overflow-y:hidden;pointer-events:auto;touch-action:pan-x pan-y pinch-zoom;scrollbar-width:none;';
-    if (item.k === 'link') return css + (item.dis
-        ? `display:block;overflow:hidden;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};font:14px/1.25 sans-serif;`
-        : 'display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;font:14px/1.25 sans-serif;');
-    if (item.k === 'textbox') {
-        return css + (auto
-            ? 'overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;font:14px/1.25 sans-serif;-webkit-text-fill-color:transparent;'
-            : 'overflow:hidden;pointer-events:none;font:14px/1.25 sans-serif;');
-    }
-    if (item.k === 'button') {
+    if (item.k === 'link' || item.k === 'textbox' || item.k === 'button') {
+        const fc = item.f ? fontCss(h, item, !!item.u?.length) : 'font:14px/1.25 var(--rune-sans,sans-serif);text-align:start;';
+        if (item.k === 'link') return css + (item.dis
+            ? `display:block;overflow:hidden;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};${fc}`
+            : `display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;${fc}`);
+        if (item.k === 'textbox') {
+            return css + (auto
+                ? `overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;${fc}-webkit-text-fill-color:transparent;`
+                : `overflow:hidden;pointer-events:none;${fc}`);
+        }
         const pe = auto && !item.ca ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;`;
+        return css + `overflow:hidden;${pe}${fc}`;
     }
     if (item.k === 'image' || item.k === 'progressbar') {
         const pe = auto ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;`;
+        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;text-align:start;`;
     }
     const fs = item.s || 14;
-    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;overflow:hidden;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
-    const [fam, weight, lh, tracking, italic, align, textTransform] = item.f;
-    const tt = (textTransform === 'uppercase' || textTransform === 'lowercase') ? `text-transform:${textTransform};` : '';
-    css += `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${tracking}px;text-align:${align};${tt}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
+    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;text-align:start;overflow:hidden;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
+    css += `${fontCss(h, item)}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
     if (item.e) return css + 'pointer-events:auto;user-select:text;-webkit-user-select:text;cursor:text;';
     return css + (auto ? 'pointer-events:auto;user-select:none;-webkit-user-select:none;' : 'pointer-events:none;user-select:none;-webkit-user-select:none;');
 }
@@ -5192,6 +5446,13 @@ function focusMirrorNode(h, el) {
     finally { h.syncing = prevSync; }
 }
 
+function dropA11yCalibrated(h, el) {
+    if (!el) return;
+    h.a11yCalibrated.delete(el);
+    delete el._calItem;
+    delete el._calRuns;
+}
+
 function ensureA11yNode(h, item, tag, key, opts = null) {
     const cursors = opts?.cursors ?? null;
     const pendingReplace = opts?.pendingReplace ?? null;
@@ -5256,6 +5517,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         }
         h.a11yNodes.set(key, el);
         if (replaced) {
+            dropA11yCalibrated(h, replaced);
             const prevSync = h.syncing;
             h.syncing = true;
             try {
@@ -5422,6 +5684,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
     if (noContent && el._sig !== undefined) {
         delete el._sig;
+        delete el._calRuns;
         el.replaceChildren();
         el.textContent = '';
     }
@@ -5566,7 +5829,8 @@ function applyA11yItem(h, el, item, tag, origin) {
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
     const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
-    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl) {
+    const labelOnly = !!item.lo && (item.k === 'button' || item.k === 'link');
+    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || (labelOnly && item.k === 'button')) {
         if (item.t) {
             if (semEl.getAttribute('aria-label') !== item.t) semEl.setAttribute('aria-label', item.t);
         } else if (semEl.getAttribute('aria-label') !== null) {
@@ -5575,6 +5839,11 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (item.k === 'button') {
         if (el.getAttribute('aria-label') !== null) el.removeAttribute('aria-label');
     } else if (item.k === 'link') {
+        if (labelOnly && item.t) {
+            if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
+        } else if (el.getAttribute('aria-label') !== null) {
+            el.removeAttribute('aria-label');
+        }
         const href = item.dis ? null : safeHref(item.h);
         if (href) {
             el.href = href;
@@ -5630,17 +5899,26 @@ function applyA11yItem(h, el, item, tag, origin) {
             finally { h.syncing = prevSync; }
         }
     }
-    const content = (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
-    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${JSON.stringify(item.u)}` : content;
+    const content = labelOnly ? '' : (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
+    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${item.cb ? item.cb.join(',') : ''}:${JSON.stringify(item.u)}` : content;
     if (!noContent && el._sig !== sig) {
         el._sig = sig;
         if (item.u?.length) {
             el.replaceChildren();
             runs(h, el, item);
         } else {
+            delete el._calRuns;
             if (el.firstElementChild) el.replaceChildren();
             el.textContent = content;
         }
+    }
+    const hasCal = !noContent && ((!item.u?.length && item.tw > 0 && (item.k === 'text' || item.k === 'heading')) || !!el._calRuns?.length);
+    if (hasCal) {
+        el._calItem = { item, origin };
+        h.a11yCalibrated.add(el);
+    } else if (el._calItem) {
+        delete el._calItem;
+        h.a11yCalibrated.delete(el);
     }
     return container;
 }
@@ -5754,6 +6032,7 @@ function syncA11yPatch(h, patch) {
             if (path && h.a11yByPath.get(path) === el) h.a11yByPath.delete(path);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
+            dropA11yCalibrated(h, el);
             if (isReplaced) {
                 if (!pendingReplace) pendingReplace = new Map();
                 pendingReplace.set(path, el);
@@ -5867,6 +6146,7 @@ export function syncA11y(h, json) {
             removeA11yNode(el);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
+            dropA11yCalibrated(h, el);
         }
     }
     if (h.a11yMasked.size) syncA11yMasked(h, []);
@@ -8397,6 +8677,10 @@ export function destroy(h) {
     h.a11yNodes.clear();
     h.a11yMasked.clear();
     h.a11yByPath.clear();
+    h.a11yCalibrated.clear();
+    h.measureCache?.clear();
+    h.measureCache = null;
+    h.measureCtx = undefined;
     h.mirrorSel = false;
     h.scrollEls.clear();
     if (h.keyboardShiftY) {

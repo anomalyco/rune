@@ -730,6 +730,8 @@ pub mod runtime {
             mod role_none_tests;
             #[path = "web/a11y_tests.rs"]
             mod tests;
+            #[path = "web/a11y/ctrl_f_tests.rs"]
+            mod ctrl_f_tests;
             #[path = "web/a11y/text_transform_tests.rs"]
             mod text_transform_tests;
             #[doc(hidden)]
