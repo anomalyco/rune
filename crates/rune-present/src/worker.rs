@@ -15,14 +15,17 @@ use super::machine::PresentState;
 use super::threaded::{Command, FrameObserver, Inbox, Published, ThreadedPacing};
 use super::types::ResourceFence;
 
-/// Maximum single `Condvar::wait_timeout` duration (one year, matching `MAX_WAKE_SECS` in
-/// `rune-el`) so finite far-future deadlines stay within [`Duration`]'s range while sleeping
-/// straight to `due_s` instead of waking every second.
-const MAX_WAKE_SECS: f64 = 31_536_000.0;
+/// Maximum single `Condvar::wait_timeout` duration (`4_294_967_294` ms ≈ `49.71` days): 1 ms below
+/// `u32::MAX` ms so Windows `dur2timeout` (which maps `>= u32::MAX` ms to `INFINITE` and rounds
+/// sub-millisecond nanoseconds up) always waits finitely. `run_worker` recomputes the remaining
+/// duration on wake for deadlines farther than `49.71` days away.
+const MAX_WAKE_WAIT: Duration = Duration::from_millis((u32::MAX - 1) as u64);
 
 #[inline]
 fn clamp_wait_duration(remaining_s: f64) -> Duration {
-    Duration::try_from_secs_f64(remaining_s.clamp(0.0, MAX_WAKE_SECS)).unwrap_or(Duration::ZERO)
+    Duration::try_from_secs_f64(remaining_s.clamp(0.0, MAX_WAKE_WAIT.as_secs_f64()))
+        .unwrap_or(Duration::ZERO)
+        .min(MAX_WAKE_WAIT)
 }
 
 /// RAII guard ensuring any worker-thread exit (including a panic inside `FrameObserver`) marks
@@ -299,19 +302,35 @@ fn publish_state(
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_WAKE_SECS, clamp_wait_duration};
+    use super::{MAX_WAKE_WAIT, clamp_wait_duration};
 
     #[test]
     fn clamp_wait_duration_handles_bounds_and_non_finite() {
-        let max = Duration::from_secs(31_536_000);
+        assert_eq!(MAX_WAKE_WAIT.as_millis(), u128::from(u32::MAX - 1));
+        assert_eq!(MAX_WAKE_WAIT.subsec_nanos() % 1_000_000, 0);
         assert_eq!(clamp_wait_duration(-5.0), Duration::ZERO);
         assert_eq!(clamp_wait_duration(-0.0), Duration::ZERO);
         assert_eq!(clamp_wait_duration(0.0), Duration::ZERO);
         assert_eq!(clamp_wait_duration(0.5), Duration::from_millis(500));
         assert_eq!(clamp_wait_duration(30.0), Duration::from_secs(30));
-        assert_eq!(clamp_wait_duration(MAX_WAKE_SECS), max);
-        assert_eq!(clamp_wait_duration(1e12), max);
-        assert_eq!(clamp_wait_duration(f64::INFINITY), max);
+        for input in [
+            MAX_WAKE_WAIT.as_secs_f64(),
+            4_294_967.293_9,
+            4_294_967.294,
+            4_294_967.295,
+            31_536_000.0,
+            1e12,
+            f64::INFINITY,
+        ] {
+            let d = clamp_wait_duration(input);
+            assert!(d <= MAX_WAKE_WAIT);
+            assert!(d >= Duration::from_secs(4_294_967));
+            if d.as_millis() == u128::from(u32::MAX - 1) {
+                assert_eq!(d.subsec_nanos() % 1_000_000, 0);
+            }
+            let rounded_ms = d.as_millis() + u128::from(d.subsec_nanos() % 1_000_000 != 0);
+            assert!(rounded_ms < u128::from(u32::MAX));
+        }
         assert_eq!(clamp_wait_duration(f64::NEG_INFINITY), Duration::ZERO);
         assert_eq!(clamp_wait_duration(f64::NAN), Duration::ZERO);
     }
