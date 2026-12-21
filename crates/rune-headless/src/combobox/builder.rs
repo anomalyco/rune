@@ -1,6 +1,7 @@
 //! Non-generic [`ErasedCombobox`] builder; the generic [`Combobox<S>`] façade lives in `facade`.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::{
@@ -11,12 +12,12 @@ use rune::{
 use super::{
     ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxFilter, ComboboxLabels,
     ComboboxOption, ComboboxOptionState, ComboboxSearchKeyConfig, ComboboxSearchKeyOutcome,
-    ComboboxState, combobox_chip_key, combobox_dir_probe, combobox_option_key,
-    combobox_search_label, handle_combobox_chip_key_with, handle_combobox_search_key_with,
-    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key_with,
-    on_combobox_option_hover,
-    on_combobox_search_change, resolve_combobox_multi_trigger_value,
-    resolve_combobox_selected_labels, resolve_combobox_trigger_label, toggle_combobox,
+    ComboboxState, LINEAR_LOOKUP_LIMIT, OptionIndex, combobox_chip_key, combobox_dir_probe,
+    combobox_option_key, combobox_search_label, explicit_label, handle_combobox_chip_key_with,
+    handle_combobox_search_key_with, handle_combobox_search_preview_key,
+    handle_combobox_trigger_chip_key_with, join_selected_labels, on_combobox_option_hover,
+    on_combobox_search_change, resolve_combobox_trigger_label, resolve_selected_labels_with,
+    toggle_combobox,
 };
 use crate::popover::{apply_opt, builder_setters, floating_builder_setters};
 use crate::{
@@ -203,7 +204,17 @@ impl ErasedCombobox {
         self
     }
 
-    fn set_selected_inner(&mut self, ids: Vec<String>) {
+    fn set_selected_inner(&mut self, mut ids: Vec<String>) {
+        if ids.len() > LINEAR_LOOKUP_LIMIT {
+            let keep: Vec<bool> = {
+                let mut seen = HashSet::with_capacity(ids.len());
+                ids.iter().map(|id| seen.insert(id.as_str())).collect()
+            };
+            let mut keep = keep.into_iter();
+            ids.retain(|_| keep.next().unwrap_or(false));
+            self.selected = ids;
+            return;
+        }
         self.selected.clear();
         for id in ids {
             if !self.selected.contains(&id) {
@@ -253,13 +264,23 @@ impl ErasedCombobox {
         let read_only = self.read_only && !self.disabled;
         let open = self.state.is_open() && !self.disabled && !self.read_only;
         let name = self.name();
-        let trigger_label = if self.multiple {
-            resolve_combobox_multi_trigger_value(
-                &self.options,
+        let mut option_index = OptionIndex::new(&self.options, self.selected.len());
+        let resolved_selected = if self.multiple
+            && !self.selected.is_empty()
+            && (self.current_label.is_none() || self.trigger.is_none())
+        {
+            resolve_selected_labels_with(
                 &self.selected,
                 self.selected_labels.as_deref(),
-                self.current_label.as_deref(),
+                &mut option_index,
             )
+        } else {
+            Vec::new()
+        };
+        let trigger_label = if self.multiple {
+            self.current_label.clone().or_else(|| {
+                (!resolved_selected.is_empty()).then(|| join_selected_labels(&resolved_selected))
+            })
         } else {
             resolve_combobox_trigger_label(
                 &self.options,
@@ -286,15 +307,8 @@ impl ErasedCombobox {
                     }
                     let remove_handler = self.remove.clone().or_else(|| self.choose.clone());
                     let selected_rc: Rc<[String]> = Rc::from(self.selected.as_slice());
-                    for (index, (id, label)) in resolve_combobox_selected_labels(
-                        &self.options,
-                        &self.selected,
-                        self.selected_labels.as_deref(),
-                    )
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let option = self.options.iter().find(|o| o.id == id);
+                    for (index, (id, label)) in resolved_selected.into_iter().enumerate() {
+                        let option = option_index.get(id);
                         let focused = !self.disabled && self.state.focused_chip() == Some(id);
                         let chip_state = ComboboxChipState {
                             index,
@@ -495,14 +509,11 @@ impl ErasedCombobox {
         let backspace_focuses_chip = self.backspace_focuses_chip && !has_custom_trigger;
         let backspace_remove =
             (multiple && !backspace_focuses_chip).then(|| self.selected.last().cloned()).flatten();
-        let last_remove_announcement = backspace_remove.as_deref().and_then(|_| {
-            resolve_combobox_selected_labels(
-                &self.options,
-                &self.selected,
-                self.selected_labels.as_deref(),
-            )
-            .last()
-            .and_then(|&(_, label)| self.labels.removed_announcement(label))
+        let last_remove_announcement = backspace_remove.as_deref().and_then(|last_id| {
+            let explicit = explicit_label(self.selected_labels.as_deref(), self.selected.len() - 1);
+            let label = resolve_combobox_trigger_label(&self.options, Some(last_id), explicit)
+                .unwrap_or(last_id);
+            self.labels.removed_announcement(label)
         });
         let current = self.current;
         let selected = self.selected;
@@ -624,11 +635,18 @@ impl ErasedCombobox {
             apply_opt!(list; self.empty_content => child);
         } else {
             let count = choices.len();
+            let selected_set: Option<HashSet<&str>> = (multiple
+                && count > LINEAR_LOOKUP_LIMIT
+                && selected.len() > LINEAR_LOOKUP_LIMIT)
+                .then(|| selected.iter().map(String::as_str).collect());
             for (visible_idx, &orig_idx) in choices.iter().enumerate() {
                 let opt = &self.options[orig_idx];
                 let is_active = active == Some(orig_idx);
                 let is_selected = if multiple {
-                    selected.iter().any(|s| s == &opt.id)
+                    match &selected_set {
+                        Some(set) => set.contains(opt.id.as_str()),
+                        None => selected.iter().any(|s| s == &opt.id),
+                    }
                 } else {
                     current.as_deref() == Some(opt.id.as_str())
                 };

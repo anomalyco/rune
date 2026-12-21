@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::machine::Effects;
@@ -559,6 +560,77 @@ pub fn resolve_combobox_trigger_label<'a>(
     })
 }
 
+const LINEAR_LOOKUP_LIMIT: usize = 8;
+
+/// Lazy first-match index from option ID to slice position, using SipHash because option IDs may
+/// come from caller or user data and skipping allocation while either side is small.
+struct OptionIndex<'a> {
+    options: &'a [ComboboxOption],
+    map: Option<HashMap<&'a str, usize>>,
+    should_index: bool,
+}
+
+impl<'a> OptionIndex<'a> {
+    fn new(options: &'a [ComboboxOption], lookups: usize) -> Self {
+        Self {
+            options,
+            map: None,
+            should_index: lookups > LINEAR_LOOKUP_LIMIT && options.len() > LINEAR_LOOKUP_LIMIT,
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Option<&'a ComboboxOption> {
+        let options = self.options;
+        if self.should_index {
+            let map = self.map.get_or_insert_with(|| {
+                let mut map = HashMap::with_capacity(options.len());
+                for (i, opt) in options.iter().enumerate() {
+                    map.entry(opt.id.as_str()).or_insert(i);
+                }
+                map
+            });
+            map.get(id).map(|&i| &options[i])
+        } else {
+            options.iter().find(|o| o.id == id)
+        }
+    }
+}
+
+fn explicit_label(explicit_labels: Option<&[String]>, index: usize) -> Option<&str> {
+    explicit_labels
+        .and_then(|labels| labels.get(index))
+        .map(String::as_str)
+        .filter(|l| !l.is_empty())
+}
+
+fn resolve_selected_labels_with<'a>(
+    selected: &'a [String],
+    explicit_labels: Option<&'a [String]>,
+    options: &mut OptionIndex<'a>,
+) -> Vec<(&'a str, &'a str)> {
+    selected
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let label = explicit_label(explicit_labels, i)
+                .or_else(|| options.get(id).map(|o| o.label.as_str()))
+                .unwrap_or(id.as_str());
+            (id.as_str(), label)
+        })
+        .collect()
+}
+
+fn join_selected_labels(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (_, label)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(label);
+    }
+    out
+}
+
 /// Resolves `(id, label)` pairs for ordered `selected` IDs against `options`, honouring
 /// optional per-index `explicit_labels` overrides and falling back to each raw `id` when absent
 /// from `options`.
@@ -567,19 +639,8 @@ pub fn resolve_combobox_selected_labels<'a>(
     selected: &'a [String],
     explicit_labels: Option<&'a [String]>,
 ) -> Vec<(&'a str, &'a str)> {
-    selected
-        .iter()
-        .enumerate()
-        .map(|(i, id)| {
-            let label = explicit_labels
-                .and_then(|labels| labels.get(i))
-                .map(String::as_str)
-                .filter(|l| !l.is_empty())
-                .or_else(|| options.iter().find(|o| o.id == *id).map(|o| o.label.as_str()))
-                .unwrap_or(id.as_str());
-            (id.as_str(), label)
-        })
-        .collect()
+    let mut index = OptionIndex::new(options, selected.len());
+    resolve_selected_labels_with(selected, explicit_labels, &mut index)
 }
 
 /// Joins resolved multi-select labels with `", "` for a trigger's accessible value, or returns
@@ -597,14 +658,7 @@ pub fn resolve_combobox_multi_trigger_value(
         return None;
     }
     let pairs = resolve_combobox_selected_labels(options, selected, explicit_labels);
-    let mut out = String::new();
-    for (i, (_, label)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(label);
-    }
-    Some(out)
+    Some(join_selected_labels(&pairs))
 }
 
 /// State passed to a [`Combobox::render_option`] render callback.
