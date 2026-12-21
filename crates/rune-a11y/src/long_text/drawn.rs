@@ -69,7 +69,8 @@ pub fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<'a> {
         .and_then(|s| s.split_once(':'))
         .map_or((0, false), |(k, u)| (u64::from_str_radix(k, 16).unwrap_or(0), u == "1"));
 
-    let mut raw = Vec::new();
+    let mut raw: Vec<DrawnLine<'a>> = Vec::new();
+    let mut sorted = true;
     for child in box_node.children() {
         if child.role() != Role::GenericContainer || child.data().class_name() != Some(LINE_CLASS) {
             continue;
@@ -82,22 +83,31 @@ pub fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<'a> {
         };
         let start = text.clamp(a);
         let end = text.clamp(b).max(start);
+        if sorted
+            && let Some(prev) = raw.last()
+            && (start, end) < (prev.start, prev.end)
+        {
+            sorted = false;
+        }
         raw.push(DrawnLine { start, end, node: child });
     }
-    // Stable two-pass LSD sort keeps exact `(start, end)` tie order without truncating `usize`.
-    rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.end as u64);
-    rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.start as u64);
-    let mut lines: Vec<DrawnLine<'a>> = Vec::new();
-    for d in raw {
-        if let Some(prev) = lines.last()
-            && (d.start < prev.end || (d.start == prev.start && d.end == prev.end))
-        {
-            continue;
-        }
-        lines.push(d);
+    if !sorted {
+        // Stable two-pass LSD sort keeps exact `(start, end)` tie order without truncating `usize`.
+        rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.end as u64);
+        rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.start as u64);
     }
+    let mut prev: Option<(usize, usize)> = None;
+    raw.retain(|d| {
+        if let Some((ps, pe)) = prev
+            && (d.start < pe || (d.start == ps && d.end == pe))
+        {
+            return false;
+        }
+        prev = Some((d.start, d.end));
+        true
+    });
     DrawnState {
-        lines,
+        lines: raw,
         content_key,
         upstream_caret,
         caret_byte,
@@ -151,35 +161,97 @@ pub fn spelling_spans(drawn: &[DrawnLine<'_>]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at`.
-pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (usize, usize, bool) {
-    let at = at.min(text_len);
-    let spans = spelling_spans(drawn);
-    if spans.is_empty() {
-        return (0, text_len, false);
+/// Leftmost byte of the contiguous marked run anchored at `drawn[hit]` (sorted, non-overlapping,
+/// non-empty).
+fn marked_run_start<'a>(
+    drawn: &[DrawnLine<'a>],
+    hit: usize,
+    matches_hit: &impl Fn(&DrawnLine<'a>, &DrawnLine<'a>) -> bool,
+) -> usize {
+    let anchor = &drawn[hit];
+    let mut start = anchor.start;
+    for prev in drawn[..hit].iter().rev() {
+        if prev.start >= prev.end {
+            continue;
+        }
+        if prev.end != start || !matches_hit(anchor, prev) {
+            break;
+        }
+        start = prev.start;
     }
+    start
+}
+
+/// Zero-allocation lookup of the contiguous `(start, end, is_marked)` UTF-8 byte span containing
+/// `at` over sorted, non-overlapping `drawn` lines (`drawn[k].end <= drawn[k + 1].start`).
+/// Empty (`start >= end`) lines are skipped; unmarked lines and gaps merge into default runs.
+fn marked_run_at<'a>(
+    drawn: &[DrawnLine<'a>],
+    text_len: usize,
+    at: usize,
+    is_marked: impl Fn(&DrawnLine<'a>) -> bool,
+    matches_hit: impl Fn(&DrawnLine<'a>, &DrawnLine<'a>) -> bool,
+) -> (usize, usize, bool) {
+    let at = at.min(text_len);
     if at == text_len {
-        if let Some(&(ea, eb)) = spans.last() {
-            if eb == text_len {
-                return (ea, eb, true);
+        for (i, d) in drawn.iter().enumerate().rev() {
+            if d.start >= d.end || !is_marked(d) {
+                continue;
             }
-            return (eb, text_len, false);
+            if d.end == text_len {
+                return (marked_run_start(drawn, i, &matches_hit), text_len, true);
+            }
+            return (d.end, text_len, false);
         }
         return (0, text_len, false);
     }
-    let idx = spans.partition_point(|&(_, eb)| eb <= at);
-    if let Some(&(ea, eb)) = spans.get(idx)
-        && ea <= at
+    let idx = drawn.partition_point(|d| d.end <= at);
+    let mut right_start = idx;
+    if let Some(anchor) = drawn.get(idx)
+        && anchor.start <= at
     {
-        return (ea, eb, true);
+        if is_marked(anchor) {
+            let start = marked_run_start(drawn, idx, &matches_hit);
+            let mut end = anchor.end;
+            for next in &drawn[idx + 1..] {
+                if next.start >= next.end {
+                    continue;
+                }
+                if next.start != end || !matches_hit(anchor, next) {
+                    break;
+                }
+                end = next.end;
+            }
+            return (start, end, true);
+        }
+        right_start = idx + 1;
     }
-    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
-    let end = spans.get(idx).map_or(text_len, |&(ea, _)| ea);
+    let start = drawn[..idx]
+        .iter()
+        .rfind(|d| d.start < d.end && is_marked(d))
+        .map_or(0, |d| d.end);
+    let end = drawn[right_start..]
+        .iter()
+        .find(|d| d.start < d.end && is_marked(d))
+        .map_or(text_len, |d| d.start);
     (start, end, false)
 }
 
+/// Contiguous `(start, end, is_spelling_error)` UTF-8 byte span containing byte offset `at` over
+/// sorted, non-overlapping `drawn` lines (as returned by [`drawn_state`]).
+pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (usize, usize, bool) {
+    marked_run_at(
+        drawn,
+        text_len,
+        at,
+        |d| d.node.data().is_spelling_error(),
+        |_, d| d.node.data().is_spelling_error(),
+    )
+}
+
 /// Contiguous `(start, end)` UTF-8 byte span containing `at` with uniform formatting attributes
-/// per [`NodeRef::text_attributes_differ`]; bytes outside `drawn` inherit `default_node`.
+/// per [`NodeRef::text_attributes_differ`] over sorted, non-overlapping `drawn` lines; bytes
+/// outside `drawn` inherit `default_node`.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn format_run_at(
     drawn: &[DrawnLine<'_>],
@@ -187,37 +259,15 @@ pub(crate) fn format_run_at(
     at: usize,
     default_node: &NodeRef<'_>,
 ) -> (usize, usize) {
-    let mut spans: Vec<(usize, usize, NodeRef<'_>)> = Vec::new();
-    for d in drawn {
-        if d.start >= d.end || !d.node.text_attributes_differ(default_node) {
-            continue;
-        }
-        if let Some(last) = spans.last_mut()
-            && last.1 == d.start
-            && !last.2.text_attributes_differ(&d.node)
-        {
-            last.1 = d.end;
-        } else {
-            spans.push((d.start, d.end, d.node));
-        }
-    }
-    if spans.is_empty() {
-        return (0, text_len);
-    }
-    let at = at.min(text_len);
-    if at == text_len {
-        return spans.last().map_or((0, text_len), |&(s, e, _)| {
-            if e == text_len { (s, e) } else { (e, text_len) }
-        });
-    }
-    let idx = spans.partition_point(|&(_, e, _)| e <= at);
-    if let Some(&(s, e, _)) = spans.get(idx)
-        && s <= at
-    {
-        return (s, e);
-    }
-    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
-    let end = spans.get(idx).map_or(text_len, |&(s, _, _)| s);
+    let (start, end, _) = marked_run_at(
+        drawn,
+        text_len,
+        at,
+        |d| d.node.text_attributes_differ(default_node),
+        // `text_attributes_differ` compares a total `Eq` key, so matching a non-default anchor
+        // also implies differing from `default_node`.
+        |anchor, other| !anchor.node.text_attributes_differ(&other.node),
+    );
     (start, end)
 }
 
@@ -309,8 +359,8 @@ pub(crate) fn move_page_range(
     if forward { moved } else { -moved }
 }
 
-/// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
-/// clean, `None` = mixed.
+/// Spelling state across byte range `a..b` over sorted, non-overlapping `drawn` lines:
+/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
 pub fn spelling_in_range(
     drawn: &[DrawnLine<'_>],
     text_len: usize,
@@ -321,33 +371,24 @@ pub fn spelling_in_range(
     if a == b {
         return Some(spelling_run_at(drawn, text_len, a).2);
     }
-    let spans = spelling_spans(drawn);
-    let mut has_err = false;
-    let mut has_clean = false;
+    let idx = drawn.partition_point(|d| d.end <= a);
     let mut cursor = a;
-    for (ea, eb) in spans {
-        let ov_start = cursor.max(a.max(ea));
-        let ov_end = b.min(eb);
-        if ov_start >= ov_end {
+    for d in &drawn[idx..] {
+        if d.start >= b {
+            break;
+        }
+        if d.start >= d.end || !d.node.data().is_spelling_error() {
             continue;
         }
-        if ov_start > cursor {
-            has_clean = true;
-        }
-        has_err = true;
-        cursor = ov_end;
-        if has_err && has_clean {
+        if d.start > cursor {
             return None;
         }
+        cursor = b.min(d.end);
+        if cursor >= b {
+            return Some(true);
+        }
     }
-    if cursor < b {
-        has_clean = true;
-    }
-    if has_err && has_clean {
-        None
-    } else {
-        Some(has_err)
-    }
+    if cursor > a { None } else { Some(false) }
 }
 
 /// Whether byte `at` sits at the end of a non-empty drawn visual line.
@@ -492,14 +533,15 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
         return Vec::new();
     }
     if a == b {
+        let idx = drawn.partition_point(|d| d.end < a);
+        // Only `drawn[idx]` can satisfy `start < end == a` on a sorted, non-overlapping slice.
         if state.upstream_caret
             && a == state.caret_byte
-            && let Some((_, d)) = drawn.iter().enumerate().find(|&(k, d)| {
-                a == d.end
-                    && d.start < d.end
-                    && !continues_next(drawn, k)
-                    && !line_is_hard_end(text, d.end)
-            })
+            && let Some(d) = drawn.get(idx)
+            && a == d.end
+            && d.start < d.end
+            && !continues_next(drawn, idx)
+            && !line_is_hard_end(text, d.end)
             && let Some(mut rect) = d.node.data().bounds().filter(|&r| rect_is_finite(r))
         {
             let x = caret_x_in_line(&d.node, a - d.start, true);
@@ -508,13 +550,18 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
             rect.x1 = left;
             return transform_finite_rect(&d.node, rect).into_iter().collect();
         }
-        let hit = drawn.iter().enumerate().find(|&(k, d)| {
-            (d.start <= a && a < d.end)
-                || (d.start == a && d.end == a)
-                || (a == d.end
-                    && !line_is_hard_end(text, d.end)
-                    && drawn.get(k + 1).is_none_or(|nx| nx.start != a))
-        });
+        let hit = drawn[idx..]
+            .iter()
+            .enumerate()
+            .take_while(|&(_, d)| d.start <= a)
+            .find(|&(off, d)| {
+                let k = idx + off;
+                (d.start <= a && a < d.end)
+                    || (d.start == a && d.end == a)
+                    || (a == d.end
+                        && !line_is_hard_end(text, d.end)
+                        && drawn.get(k + 1).is_none_or(|nx| nx.start != a))
+            });
         let Some((_, d)) = hit else {
             return Vec::new();
         };
@@ -528,7 +575,11 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
         return transform_finite_rect(&d.node, rect).into_iter().collect();
     }
     let mut out = Vec::new();
-    for d in drawn {
+    let start_idx = drawn.partition_point(|d| d.end <= a);
+    for d in &drawn[start_idx..] {
+        if d.start >= b {
+            break;
+        }
         let ov_start = a.max(d.start);
         let ov_end = b.min(d.end);
         if ov_start >= ov_end {
