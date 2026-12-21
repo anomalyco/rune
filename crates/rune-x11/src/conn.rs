@@ -17,7 +17,9 @@ use super::ffi::{
     XCB_REQUEST_CHECKED, XCB_REQUEST_REPLY_FDS, XcbGenericError, XcbLib, XcbMallocBuf,
     XcbVoidCookie, libxcb, send_slices, xcb_connection_t,
 };
+use super::props::{local_hostname, resource_manager};
 use super::setup::Setup;
+use super::xproto::{AtomEnum, GetPropertyReply, QueryExtensionReply};
 
 /// Cached metadata for one queried X11 extension (`QueryExtension`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,17 +252,112 @@ impl XcbConn {
         let reply = self
             .query_extension(name.as_bytes())?
             .reply()
-            .map_err(|e| match e {
-                ReplyError::ConnectionError(c) => c,
-                ReplyError::X11Error(_) => ConnectionError::UnknownError,
-            })?;
-        let info = reply.present.then_some(ExtensionInformation {
-            major_opcode: reply.major_opcode,
-            first_event: reply.first_event,
-            first_error: reply.first_error,
-        });
+            .map_err(reply_err_to_connection)?;
+        let info = extension_info_from_reply(reply);
         self.exts.lock().unwrap_or_else(|e| e.into_inner()).insert(name, info);
         Ok(info)
+    }
+
+    /// Pipelined `QueryExtension` prefetch for every uncached entry in `names`.
+    ///
+    /// Deduplicates `names`, sends all uncached `QueryExtension` requests and calls
+    /// [`Self::flush`] before awaiting any reply, and never holds the extension-cache mutex across
+    /// socket I/O. Missing extensions are cached as `None` identically to
+    /// [`Self::extension_information`]. Earlier unawaited cookies stay buffered in `libxcb` by
+    /// sequence number, and any unawaited cookies dropped on early return are discarded via
+    /// [`ReplyCookie`]'s `Drop` implementation.
+    pub fn prefetch_extensions(&self, names: &[&'static str]) -> Result<(), ConnectionError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut pending = Vec::new();
+        {
+            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
+            for &name in names {
+                if cache.get(name).is_none() && !pending.contains(&name) {
+                    pending.push(name);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut cookies = Vec::with_capacity(pending.len());
+        for name in pending {
+            cookies.push((name, self.query_extension(name.as_bytes())?));
+        }
+        self.flush()?;
+        let mut resolved = Vec::with_capacity(cookies.len());
+        let mut first_err = None;
+        for (name, cookie) in cookies {
+            match cookie.reply() {
+                Ok(reply) => resolved.push((name, extension_info_from_reply(reply))),
+                Err(err) => {
+                    let conn_err = reply_err_to_connection(err);
+                    let closed = matches!(conn_err, ConnectionError::ConnectionClosed);
+                    if first_err.is_none() {
+                        first_err = Some(conn_err);
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+            }
+        }
+        if !resolved.is_empty() {
+            let mut cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
+            for (name, info) in resolved {
+                cache.insert(name, info);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Enqueues the root `RESOURCE_MANAGER` property fetch used by
+    /// [`resource_manager::new_from_default`] so callers can pipeline it with other startup
+    /// requests. Returns `Ok(None)` when the connection setup exposes no root screens.
+    pub fn query_resource_manager(
+        &self,
+    ) -> Result<Option<ReplyCookie<'_, GetPropertyReply>>, ConnectionError> {
+        let Some(screen) = self.setup.roots.first() else {
+            return Ok(None);
+        };
+        self.get_property(
+            false,
+            screen.root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            1 << 20,
+        )
+        .map(Some)
+    }
+
+    /// Builds the default `RESOURCE_MANAGER` / `.Xresources` [`resource_manager::Database`] from a
+    /// completed [`Self::query_resource_manager`] reply, preserving the Xlib fallback order of
+    /// [`resource_manager::new_from_default`].
+    pub fn resource_database_from_reply(
+        reply: Option<&GetPropertyReply>,
+    ) -> resource_manager::Database {
+        let rm_bytes = match reply {
+            Some(r) if r.format == 8 && r.type_ == u32::from(AtomEnum::STRING) => {
+                r.value.as_slice()
+            }
+            _ => &[],
+        };
+        let home = std::env::var_os("HOME");
+        let xenv = std::env::var_os("XENVIRONMENT");
+        let host = if xenv.is_none() { local_hostname() } else { None };
+        resource_manager::load_default_sources(
+            rm_bytes,
+            home.as_deref(),
+            xenv.as_deref(),
+            host.as_deref(),
+            |p| std::fs::read(p).ok(),
+        )
     }
 
     pub(crate) fn ext_opcode(&self, name: &'static str) -> Result<u8, ConnectionError> {
@@ -602,6 +699,25 @@ impl<R> Drop for FdReplyCookie<'_, R> {
             // SAFETY: Reclaims unawaited reply buffer in `libxcb`.
             unsafe { (self.conn.lib.xcb_discard_reply64)(self.conn.ptr.as_ptr(), self.seq) };
         }
+    }
+}
+
+fn reply_err_to_connection(err: ReplyError) -> ConnectionError {
+    match err {
+        ReplyError::ConnectionError(c) => c,
+        ReplyError::X11Error(_) => ConnectionError::UnknownError,
+    }
+}
+
+fn extension_info_from_reply(reply: QueryExtensionReply) -> Option<ExtensionInformation> {
+    if reply.present {
+        Some(ExtensionInformation {
+            major_opcode: reply.major_opcode,
+            first_event: reply.first_event,
+            first_error: reply.first_error,
+        })
+    } else {
+        None
     }
 }
 
