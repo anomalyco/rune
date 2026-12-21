@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
-use rune_core::time::now;
+use rune_core::time::{Instant, now};
 use rune_win32::Win32::Foundation::{
     HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0,
 };
@@ -50,6 +50,9 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
 const READY_WAIT_CAP_MS: u32 = 50;
 const READY_WAIT_FALLBACK_MS: u32 = 15;
+/// Bounded grace window for `write_atomic_with` to rename a pending receipt `.tmp` file before
+/// falling back to `visible_window` (prevents a stale `.tmp` from hanging readiness).
+const READY_TMP_GRACE: Duration = Duration::from_millis(100);
 
 #[allow(unsafe_code)]
 #[link(name = "kernel32")]
@@ -364,18 +367,72 @@ pub(crate) fn reopen_and_record_failure(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitWake {
+    DirChanged,
+    ChildOrTimeout,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyDirScan {
+    Ready(String),
+    PendingTmp,
+    Empty,
+}
+
+/// Returns the remaining grace duration when `visible_window` should be deferred so an in-flight
+/// `write_atomic_with` rename can finish instead of racing `remove_dir_all` on return.
+///
+/// Legacy `v1` apps never touch `ready_dir` (`!pending_tmp && wake != WaitWake::DirChanged`), so
+/// they receive `None` immediately (zero extra delay). Once started, `grace_began` never resets,
+/// so a stale or flapping `.tmp` file cannot extend readiness indefinitely.
+fn should_defer_visible_window(
+    pending_tmp: bool,
+    wake: WaitWake,
+    now_instant: Instant,
+    grace_began: &mut Option<Instant>,
+    grace_limit: Duration,
+) -> Option<Duration> {
+    if !pending_tmp && wake != WaitWake::DirChanged {
+        return None;
+    }
+    let began = *grace_began.get_or_insert(now_instant);
+    let remaining = grace_limit.saturating_sub(now_instant.saturating_duration_since(began));
+    (!remaining.is_zero()).then_some(remaining)
+}
+
 pub(super) fn wait_new_ready(
     child: &mut Child,
     ready_dir: &Path,
     expected_exe: &Path,
     timeout: Duration,
 ) -> Result<ReadyOutcome, String> {
+    wait_new_ready_with(
+        child,
+        ready_dir,
+        expected_exe,
+        timeout,
+        READY_TMP_GRACE,
+        has_visible_top_level_window,
+    )
+}
+
+fn wait_new_ready_with(
+    child: &mut Child,
+    ready_dir: &Path,
+    expected_exe: &Path,
+    timeout: Duration,
+    tmp_grace: Duration,
+    mut has_visible_window: impl FnMut(u32) -> bool,
+) -> Result<ReadyOutcome, String> {
     let pid = child.id();
     let pid_suffix = format!(".{pid}");
     let began = now();
     // Arm the directory watch before the first scan so a receipt written concurrently cannot be
-    // missed between `read_ready_receipt_source` and `WaitForMultipleObjects`.
+    // missed between `scan_ready_dir` and `WaitForMultipleObjects`.
     let mut dir_watch = DirChangeGuard::open(ready_dir);
+    let mut last_wake = WaitWake::ChildOrTimeout;
+    let mut tmp_grace_began = None;
     let receipt_ok = |source| ReadyOutcome {
         launched_via: "ready_receipt",
         source,
@@ -385,12 +442,25 @@ pub(super) fn wait_new_ready(
         source: "unknown".to_owned(),
     };
     loop {
-        if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+        let scan = scan_ready_dir(ready_dir, &pid_suffix);
+        if let ReadyDirScan::Ready(source) = scan {
             return Ok(receipt_ok(source));
         }
-        if has_visible_top_level_window(pid) {
-            return Ok(window_ok());
-        }
+        let pending_tmp = scan == ReadyDirScan::PendingTmp;
+        let grace_remaining = if has_visible_window(pid) {
+            let Some(rem) = should_defer_visible_window(
+                pending_tmp,
+                last_wake,
+                now(),
+                &mut tmp_grace_began,
+                tmp_grace,
+            ) else {
+                return Ok(window_ok());
+            };
+            Some(rem)
+        } else {
+            None
+        };
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Re-check once after exit in case the receipt landed right before termination.
@@ -417,7 +487,7 @@ pub(super) fn wait_new_ready(
             if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
                 return Ok(receipt_ok(source));
             }
-            if has_visible_top_level_window(pid) {
+            if has_visible_window(pid) {
                 return Ok(window_ok());
             }
             return Err(format!(
@@ -425,15 +495,21 @@ pub(super) fn wait_new_ready(
                 timeout.as_millis()
             ));
         }
-        let cap_ms = if dir_watch.is_some() {
-            READY_WAIT_CAP_MS
-        } else {
-            READY_WAIT_FALLBACK_MS
+        let (wait_budget, cap_ms) = match grace_remaining {
+            Some(grace_rem) => (remaining.min(grace_rem), READY_WAIT_FALLBACK_MS),
+            None => (
+                remaining,
+                if dir_watch.is_some() {
+                    READY_WAIT_CAP_MS
+                } else {
+                    READY_WAIT_FALLBACK_MS
+                },
+            ),
         };
-        let wait_ms = u32::try_from(remaining.as_millis().min(u128::from(cap_ms)))
+        let wait_ms = u32::try_from(wait_budget.as_millis().min(u128::from(cap_ms)))
             .unwrap_or(cap_ms)
             .max(1);
-        wait_for_child_or_dir(child.as_raw_handle(), &mut dir_watch, wait_ms);
+        last_wake = wait_for_child_or_dir(child.as_raw_handle(), &mut dir_watch, wait_ms);
     }
 }
 
@@ -442,7 +518,7 @@ fn wait_for_child_or_dir(
     child_handle: HANDLE,
     dir_watch: &mut Option<DirChangeGuard>,
     wait_ms: u32,
-) {
+) -> WaitWake {
     let (handles, count) = match dir_watch.as_ref() {
         Some(watch) => ([child_handle, watch.0], 2u32),
         None => ([child_handle, core::ptr::null_mut()], 1u32),
@@ -450,17 +526,22 @@ fn wait_for_child_or_dir(
     // SAFETY: `child_handle` belongs to the live `Child`, and `watch.0` (when `count == 2`)
     // belongs to the live `DirChangeGuard`.
     let res = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms) };
-    if count == 2
-        && res == WAIT_OBJECT_0 + 1
-        && let Some(watch) = dir_watch.as_mut()
-        && !watch.arm_next()
-    {
-        *dir_watch = None;
-    } else if res == WAIT_FAILED {
+    if count == 2 && res == WAIT_OBJECT_0 + 1 {
+        // Re-arm before the caller re-scans `ready_dir` so a rename between scan and the next
+        // `WaitForMultipleObjects` cannot be missed.
+        if let Some(watch) = dir_watch.as_mut()
+            && !watch.arm_next()
+        {
+            *dir_watch = None;
+        }
+        return WaitWake::DirChanged;
+    }
+    if res == WAIT_FAILED {
         std::thread::sleep(Duration::from_millis(u64::from(
             wait_ms.min(READY_WAIT_FALLBACK_MS),
         )));
     }
+    WaitWake::ChildOrTimeout
 }
 
 fn has_running_exe(expected_exe: &Path) -> bool {
@@ -543,24 +624,65 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
     walk.found
 }
 
-pub(crate) fn read_ready_receipt_source(dir: &Path, pid_suffix: &str) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
+fn is_pending_receipt_tmp(name: &str, pid_suffix: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    // Matches `write_atomic_with`'s `<bundle>.<pid>.<writer_pid>.<seq>.tmp` (and
+    // `<bundle>.<pid>.tmp`) without matching longer PIDs sharing a prefix (e.g. `.42` vs `.420`).
+    stem.ends_with(pid_suffix)
+        || stem
+            .match_indices(pid_suffix)
+            .any(|(idx, _)| stem.as_bytes().get(idx + pid_suffix.len()) == Some(&b'.'))
+}
+
+fn scan_ready_dir(dir: &Path, pid_suffix: &str) -> ReadyDirScan {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return ReadyDirScan::Empty;
+    };
+    let mut pending_tmp = false;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if !name.starts_with('.') && name.ends_with(pid_suffix) && path.is_file() {
-            let source = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| {
-                    let doc = rune_json::parse(text.trim()).ok()?;
-                    let src = doc.root().get("source")?.as_str()?;
-                    (!src.is_empty()).then(|| src.to_owned())
-                })
-                .unwrap_or_else(|| "unknown".to_owned());
-            return Some(source);
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.ends_with(pid_suffix) {
+            let path = entry.path();
+            if path.is_file() {
+                let source = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| {
+                        let doc = rune_json::parse(text.trim()).ok()?;
+                        let src = doc.root().get("source")?.as_str()?;
+                        (!src.is_empty()).then(|| src.to_owned())
+                    })
+                    .unwrap_or_else(|| "unknown".to_owned());
+                return ReadyDirScan::Ready(source);
+            }
+        }
+        if !pending_tmp
+            && is_pending_receipt_tmp(&name, pid_suffix)
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            pending_tmp = true;
         }
     }
-    None
+    if pending_tmp {
+        ReadyDirScan::PendingTmp
+    } else {
+        ReadyDirScan::Empty
+    }
+}
+
+pub(crate) fn read_ready_receipt_source(dir: &Path, pid_suffix: &str) -> Option<String> {
+    match scan_ready_dir(dir, pid_suffix) {
+        ReadyDirScan::Ready(source) => Some(source),
+        ReadyDirScan::PendingTmp | ReadyDirScan::Empty => None,
+    }
 }
 
 #[cfg(test)]
@@ -668,6 +790,289 @@ mod tests {
         assert_eq!(outcome.source, "presented");
         assert!(elapsed < Duration::from_secs(2), "slow wake: {elapsed:?}");
         // Removing `ready_dir` immediately fails on Windows if `FindCloseChangeNotification` leaked.
+        std::fs::remove_dir_all(&ready_dir).expect("watch handle must be closed on return");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn spawn_waiting_child() -> std::process::Child {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        Command::new("findstr")
+            .arg("^$")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn waiting child")
+    }
+
+    #[test]
+    fn pending_receipt_tmp_matching_scan_and_grace_policy() {
+        use std::time::Duration;
+
+        use super::{
+            ReadyDirScan, WaitWake, is_pending_receipt_tmp, scan_ready_dir,
+            should_defer_visible_window,
+        };
+
+        assert!(is_pending_receipt_tmp("com.example.ready.42.42.0.tmp", ".42"));
+        assert!(is_pending_receipt_tmp("com.example.ready.42.999.7.tmp", ".42"));
+        assert!(is_pending_receipt_tmp("com.example.ready.42.tmp", ".42"));
+        assert!(is_pending_receipt_tmp("com.example.420.42.42.0.tmp", ".42"));
+        assert!(!is_pending_receipt_tmp("com.example.ready.420.420.0.tmp", ".42"));
+        assert!(!is_pending_receipt_tmp("com.example.ready.42", ".42"));
+        assert!(!is_pending_receipt_tmp("unrelated.tmp", ".42"));
+        assert!(!is_pending_receipt_tmp(".42.tmp", ".42"));
+
+        let t0 = rune_core::time::now();
+        let grace = Duration::from_millis(100);
+        let mut grace_began = None;
+        // Legacy `v1` (no `.tmp`, no directory change) must not defer or arm the grace timer.
+        assert_eq!(
+            should_defer_visible_window(
+                false,
+                WaitWake::ChildOrTimeout,
+                t0,
+                &mut grace_began,
+                grace,
+            ),
+            None
+        );
+        assert_eq!(grace_began, None);
+        assert_eq!(
+            should_defer_visible_window(
+                true,
+                WaitWake::ChildOrTimeout,
+                t0,
+                &mut grace_began,
+                grace,
+            ),
+            Some(grace)
+        );
+        assert_eq!(grace_began, Some(t0));
+        assert_eq!(
+            should_defer_visible_window(
+                true,
+                WaitWake::ChildOrTimeout,
+                t0 + Duration::from_millis(40),
+                &mut grace_began,
+                grace,
+            ),
+            Some(Duration::from_millis(60))
+        );
+        // A `DirChanged` wakeup also defers briefly so a mid-enumeration NTFS rename is re-scanned.
+        assert_eq!(
+            should_defer_visible_window(
+                false,
+                WaitWake::DirChanged,
+                t0 + Duration::from_millis(50),
+                &mut grace_began,
+                grace,
+            ),
+            Some(Duration::from_millis(50))
+        );
+        // Once expired, neither `.tmp` nor `DirChanged` resets or extends the deadline.
+        assert_eq!(
+            should_defer_visible_window(
+                true,
+                WaitWake::DirChanged,
+                t0 + Duration::from_millis(100),
+                &mut grace_began,
+                grace,
+            ),
+            None
+        );
+        assert_eq!(
+            should_defer_visible_window(
+                true,
+                WaitWake::DirChanged,
+                t0 + Duration::from_millis(150),
+                &mut grace_began,
+                grace,
+            ),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "rune-update-scan-ready-unit-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(scan_ready_dir(&dir, ".42"), ReadyDirScan::Empty);
+        std::fs::write(dir.join(".42.tmp"), b"hidden").unwrap();
+        std::fs::write(dir.join("com.example.ready.99.99.0.tmp"), b"other").unwrap();
+        assert_eq!(scan_ready_dir(&dir, ".42"), ReadyDirScan::Empty);
+        std::fs::write(dir.join("com.example.ready.42.42.0.tmp"), b"partial").unwrap();
+        assert_eq!(scan_ready_dir(&dir, ".42"), ReadyDirScan::PendingTmp);
+        // A finalized receipt wins over a coexisting leftover `.tmp` in the same scan.
+        std::fs::write(dir.join("com.example.ready.42"), br#"{"source":"presented"}"#).unwrap();
+        assert_eq!(
+            scan_ready_dir(&dir, ".42"),
+            ReadyDirScan::Ready("presented".to_owned())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wait_new_ready_defers_visible_window_until_tmp_renames() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "rune-update-wait-ready-tmp-rename-unit-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        let ready_dir = root.join("ready");
+        std::fs::create_dir_all(&ready_dir).unwrap();
+
+        let mut child = spawn_waiting_child();
+        let pid = child.id();
+        let tmp_path = ready_dir.join(format!("com.example.ready.{pid}.{pid}.0.tmp"));
+        let final_path = ready_dir.join(format!("com.example.ready.{pid}"));
+        let receipt = rune_core::handoff::ReadyReceipt::new(pid, "com.example.ready", 12, "2.0.0");
+        let mut payload = Vec::new();
+        receipt
+            .write_json_with_source(&mut payload, Some("presented"))
+            .unwrap();
+        payload.push(b'\n');
+        std::fs::write(&tmp_path, payload).unwrap();
+
+        let (notify_tx, notify_rx) = mpsc::channel();
+        let mut notify_tx = Some(notify_tx);
+        let writer = std::thread::spawn(move || {
+            if notify_rx.recv().is_ok() {
+                std::thread::sleep(Duration::from_millis(2));
+                std::fs::rename(&tmp_path, &final_path).unwrap();
+            }
+        });
+
+        let mut visible_checks = 0u32;
+        let began = rune_core::time::now();
+        let outcome = super::wait_new_ready_with(
+            &mut child,
+            &ready_dir,
+            &root.join("missing.exe"),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            |_| {
+                visible_checks += 1;
+                if let Some(tx) = notify_tx.take() {
+                    tx.send(()).ok();
+                }
+                true
+            },
+        )
+        .expect("renamed receipt must resolve wait_new_ready_with");
+        let elapsed = rune_core::time::now().saturating_duration_since(began);
+
+        drop(notify_tx);
+        writer.join().unwrap();
+        child.kill().ok();
+        child.wait().ok();
+
+        assert_eq!(outcome.launched_via, "ready_receipt");
+        assert_eq!(outcome.source, "presented");
+        assert!(visible_checks >= 1);
+        assert!(elapsed < Duration::from_secs(2), "slow wake: {elapsed:?}");
+        std::fs::remove_dir_all(&ready_dir).expect("watch handle must be closed on return");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn wait_new_ready_v1_immediate_stale_tmp_and_child_exit_mid_tmp() {
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "rune-update-wait-ready-edge-unit-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        let ready_dir = root.join("ready");
+        std::fs::create_dir_all(&ready_dir).unwrap();
+        let missing = root.join("missing.exe");
+
+        let mut child = spawn_waiting_child();
+        let pid = child.id();
+
+        // Legacy `v1`: no receipt or `.tmp` returns `visible_window` on the first scan with zero
+        // deferral wait.
+        let mut v1_checks = 0u32;
+        let v1_began = rune_core::time::now();
+        let v1 = super::wait_new_ready_with(
+            &mut child,
+            &ready_dir,
+            &missing,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            |_| {
+                v1_checks += 1;
+                true
+            },
+        )
+        .expect("legacy v1 visible window must succeed");
+        let v1_elapsed = rune_core::time::now().saturating_duration_since(v1_began);
+        assert_eq!(v1.launched_via, "visible_window");
+        assert_eq!(v1.source, "unknown");
+        assert_eq!(v1_checks, 1);
+        assert!(
+            v1_elapsed < Duration::from_secs(1),
+            "v1 delayed: {v1_elapsed:?}"
+        );
+
+        // Stale `.tmp` that never renames defers only up to `tmp_grace`, then falls through cleanly
+        // to `visible_window` without waiting for the outer timeout.
+        let tmp_path = ready_dir.join(format!("com.example.ready.{pid}.{pid}.0.tmp"));
+        std::fs::write(&tmp_path, b"partial").unwrap();
+        let mut stale_checks = 0u32;
+        let stale_began = rune_core::time::now();
+        let stale = super::wait_new_ready_with(
+            &mut child,
+            &ready_dir,
+            &missing,
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            |_| {
+                stale_checks += 1;
+                true
+            },
+        )
+        .expect("stale tmp must fall back to visible_window after grace");
+        let stale_elapsed = rune_core::time::now().saturating_duration_since(stale_began);
+        assert_eq!(stale.launched_via, "visible_window");
+        assert_eq!(stale.source, "unknown");
+        assert!(stale_checks >= 2, "expected grace deferral before fallback");
+        assert!(
+            stale_elapsed < Duration::from_secs(2),
+            "stale tmp waited past grace: {stale_elapsed:?}"
+        );
+
+        // Child exiting while a `.tmp` is pending must surface the exit error immediately instead
+        // of waiting out the grace window.
+        child.kill().ok();
+        child.wait().ok();
+        let exit_began = rune_core::time::now();
+        let exit_res = super::wait_new_ready_with(
+            &mut child,
+            &ready_dir,
+            &missing,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            |_| true,
+        );
+        let exit_elapsed = rune_core::time::now().saturating_duration_since(exit_began);
+        let err = exit_res
+            .err()
+            .expect("child exit mid-tmp must return an error");
+        assert!(err.contains("exited"), "unexpected error: {err}");
+        assert!(
+            exit_elapsed < Duration::from_secs(2),
+            "child exit waited for grace: {exit_elapsed:?}"
+        );
+
         std::fs::remove_dir_all(&ready_dir).expect("watch handle must be closed on return");
         std::fs::remove_dir_all(&root).ok();
     }
