@@ -9,8 +9,8 @@ use rune::{
 };
 
 use super::palette::{AnsiPalette, AnsiResolved, f32_hash_bits};
-use super::{AnsiLine, AnsiLog, find_in_line};
-use crate::search::Fold;
+use super::{AnsiLine, AnsiLog};
+use crate::search::{Fold, FoldScratch, FoldSearcher};
 use crate::syntax::hash_of;
 use crate::{FindHighlightColors, GUTTER_PAD_X, Kit, ScrollBar, ScrollBarStyle, gutter_width_for_digits};
 
@@ -49,6 +49,7 @@ pub(super) struct RowLook {
     pub(super) pad_x: f32,
     pub(super) search_query: Option<String>,
     pub(super) search_case_sensitive: bool,
+    searcher: Option<FoldSearcher>,
     pub(super) active_match_at: Option<(usize, usize)>,
     pub(super) highlight_colors: FindHighlightColors,
     pub(super) hash: u64,
@@ -106,6 +107,10 @@ impl RowLook {
                 highlight_colors,
             ),
         ));
+        let searcher = search_query
+            .as_deref()
+            .filter(|q| !search_case_sensitive && !q.is_empty())
+            .map(|q| FoldSearcher::new(Fold::default(), q));
         Self {
             style,
             line_px,
@@ -126,6 +131,7 @@ impl RowLook {
             pad_x,
             search_query,
             search_case_sensitive,
+            searcher,
             active_match_at,
             highlight_colors,
             hash,
@@ -149,15 +155,28 @@ impl RowLook {
             *rem = rem.saturating_sub(resolved.entry_count());
         }
         let highlights = if let Some(query) = self.search_query.as_deref().filter(|q| !q.is_empty()) {
-            let fold = Fold::default();
-            let ranges = find_in_line(line.text(), query, self.search_case_sensitive, fold);
-            let mut out = Vec::with_capacity(ranges.len() + extra_highlights.len());
-            for range in ranges {
-                let is_active = self.active_match_at == Some((index, range.start));
-                out.push(self.highlight_colors.highlight(range, is_active));
+            let text = line.text();
+            let mut out = Vec::new();
+            if !text.is_empty() {
+                if self.search_case_sensitive {
+                    for (at, m) in text.match_indices(query) {
+                        let is_active = self.active_match_at == Some((index, at));
+                        out.push(self.highlight_colors.highlight(at..at + m.len(), is_active));
+                    }
+                } else if let Some(searcher) = &self.searcher {
+                    let mut scratch = FoldScratch::new();
+                    searcher.for_each_match(text, &mut scratch, |range| {
+                        let is_active = self.active_match_at == Some((index, range.start));
+                        out.push(self.highlight_colors.highlight(range, is_active));
+                    });
+                }
             }
-            out.extend(extra_highlights);
-            out
+            if out.is_empty() {
+                extra_highlights
+            } else {
+                out.extend(extra_highlights);
+                out
+            }
         } else {
             extra_highlights
         };
