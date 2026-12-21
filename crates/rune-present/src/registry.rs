@@ -128,9 +128,28 @@ impl TargetRegistry {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.clear_with_capacity(0, 0, 0);
+    }
+
+    pub(crate) fn clear_with_capacity(&mut self, layers: usize, targets: usize, stationary: usize) {
         self.live_layers.clear();
+        if self.live_layers.capacity() > 64 && layers <= 16 {
+            self.live_layers.shrink_to(16);
+        } else {
+            self.live_layers.reserve(layers);
+        }
         self.live_targets.clear();
+        if self.live_targets.capacity() > 64 && targets <= 16 {
+            self.live_targets.shrink_to(16);
+        } else {
+            self.live_targets.reserve(targets);
+        }
         self.stationary_targets.clear();
+        if self.stationary_targets.capacity() > 64 && stationary <= 16 {
+            self.stationary_targets.shrink_to(16);
+        } else {
+            self.stationary_targets.reserve(stationary);
+        }
     }
 
     pub(crate) fn register_layer(
