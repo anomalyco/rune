@@ -19,89 +19,103 @@ use crate::WgslError;
 use crate::ast::*;
 use crate::check::{Scalar, Type, ValidatedModule};
 
-/// Strictly sorted table of C++14/17/20 keywords and alternative tokens, MSL address spaces,
-/// stage qualifiers, scalar/vector/packed/matrix/atomic/texture/sampler types, `<metal_types>`
-/// macros, and unqualified `metal::` intrinsic names emitted by this backend.
-pub(super) const MSL_RESERVED_IDENTS: &[&str] = &[
-    "CHAR_BIT", "CHAR_MAX", "CHAR_MIN", "DBL_DIG", "DBL_EPSILON", "DBL_MANT_DIG", "DBL_MAX",
-    "DBL_MAX_10_EXP", "DBL_MAX_EXP", "DBL_MIN", "DBL_MIN_10_EXP", "DBL_MIN_EXP", "FLT_DIG",
-    "FLT_EPSILON", "FLT_MANT_DIG", "FLT_MAX", "FLT_MAX_10_EXP", "FLT_MAX_EXP", "FLT_MIN",
-    "FLT_MIN_10_EXP", "FLT_MIN_EXP", "FLT_RADIX", "HALF_DIG", "HALF_EPSILON", "HALF_MANT_DIG",
-    "HALF_MAX", "HALF_MAX_10_EXP", "HALF_MAX_EXP", "HALF_MIN", "HALF_MIN_10_EXP", "HALF_MIN_EXP",
-    "HUGE_VAL", "HUGE_VALF", "HUGE_VALH", "INFINITY", "INT_MAX", "INT_MIN", "LLONG_MAX",
-    "LLONG_MIN", "LONG_MAX", "LONG_MIN", "MAXFLOAT", "MAXHALF", "M_1_PI", "M_1_PI_F", "M_1_PI_H",
-    "M_2_PI", "M_2_PI_F", "M_2_PI_H", "M_2_SQRTPI", "M_2_SQRTPI_F", "M_2_SQRTPI_H", "M_E", "M_E_F",
-    "M_E_H", "M_LN10", "M_LN10_F", "M_LN10_H", "M_LN2", "M_LN2_F", "M_LN2_H", "M_LOG10E",
-    "M_LOG10E_F", "M_LOG10E_H", "M_LOG2E", "M_LOG2E_F", "M_LOG2E_H", "M_PI", "M_PI_2", "M_PI_2_F",
-    "M_PI_2_H", "M_PI_4", "M_PI_4_F", "M_PI_4_H", "M_PI_F", "M_PI_H", "M_SQRT1_2", "M_SQRT1_2_F",
-    "M_SQRT1_2_H", "M_SQRT2", "M_SQRT2_F", "M_SQRT2_H", "NAN", "NULL", "SCHAR_MAX", "SCHAR_MIN",
-    "SHRT_MAX", "SHRT_MIN", "UCHAR_MAX", "UINT_MAX", "ULLONG_MAX", "ULONG_MAX", "USHRT_MAX",
-    "access", "alignas", "alignof", "and", "and_eq", "as_type", "asm", "assert", "atomic",
-    "atomic_bool", "atomic_exchange_explicit", "atomic_fetch_add_explicit",
-    "atomic_fetch_and_explicit", "atomic_fetch_max_explicit", "atomic_fetch_min_explicit",
-    "atomic_fetch_or_explicit", "atomic_fetch_sub_explicit", "atomic_fetch_xor_explicit",
-    "atomic_float", "atomic_int", "atomic_load_explicit", "atomic_store_explicit", "atomic_uint",
-    "auto", "bfloat", "bfloat2", "bfloat3", "bfloat4", "bias", "bitand", "bitor", "bool", "bool2",
-    "bool3", "bool4", "break", "case", "catch", "char", "char16_t", "char2", "char3", "char32_t",
-    "char4", "char8_t", "class", "co_await", "co_return", "co_yield", "compl", "component",
-    "concept", "const", "const_cast", "constant", "consteval", "constexpr", "constinit", "continue",
-    "decltype", "default", "delete", "depth2d", "depth2d_array", "depth2d_ms", "depth2d_ms_array",
-    "depthcube", "depthcube_array", "device", "dfdx", "dfdy", "discard_fragment", "do", "double",
-    "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "final", "float",
-    "float2", "float2x2", "float2x3", "float2x4", "float3", "float3x2", "float3x3", "float3x4",
-    "float4", "float4x2", "float4x3", "float4x4", "fmod", "for", "fragment", "friend", "goto",
-    "gradient2d", "gradient3d", "gradientcube", "half", "half2", "half2x2", "half2x3", "half2x4",
-    "half3", "half3x2", "half3x3", "half3x4", "half4", "half4x2", "half4x3", "half4x4", "if",
-    "imageblock", "inline", "instance_acceleration_structure", "int", "int16_t", "int2", "int3",
-    "int32_t", "int4", "int64_t", "int8_t", "intersection_function_table", "intptr_t", "kernel",
-    "level", "llong", "long", "long2", "long3", "long4", "matrix", "mem_flags",
-    "memory_order_relaxed", "mesh", "metal", "mutable", "namespace", "new", "noexcept", "not",
-    "not_eq", "nullptr", "object", "object_data", "operator", "or", "or_eq", "override",
-    "packed_bfloat2", "packed_bfloat3", "packed_bfloat4", "packed_bool2", "packed_bool3",
-    "packed_bool4", "packed_char2", "packed_char3", "packed_char4", "packed_float2",
-    "packed_float3", "packed_float4", "packed_half2", "packed_half3", "packed_half4", "packed_int2",
-    "packed_int3", "packed_int4", "packed_long2", "packed_long3", "packed_long4", "packed_short2",
-    "packed_short3", "packed_short4", "packed_uchar2", "packed_uchar3", "packed_uchar4",
-    "packed_uint2", "packed_uint3", "packed_uint4", "packed_ulong2", "packed_ulong3",
-    "packed_ulong4", "packed_ushort2", "packed_ushort3", "packed_ushort4", "packed_vec",
-    "primitive_acceleration_structure", "private", "protected", "ptrdiff_t", "public", "ray_data",
-    "register", "reinterpret_cast", "requires", "return", "rsqrt", "sampler", "short", "short2",
-    "short3", "short4", "signed", "size_t", "sizeof", "static", "static_assert", "static_cast",
-    "stitchable", "struct", "switch", "template", "texture", "texture1d", "texture1d_array",
-    "texture2d", "texture2d_array", "texture2d_ms", "texture2d_ms_array", "texture3d",
-    "texture_buffer", "texturecube", "texturecube_array", "this", "thread", "thread_local",
-    "threadgroup", "threadgroup_barrier", "threadgroup_imageblock", "throw", "true", "try",
-    "typedef", "typeid", "typename", "uchar", "uchar2", "uchar3", "uchar4", "uint", "uint16_t",
-    "uint2", "uint3", "uint32_t", "uint4", "uint64_t", "uint8_t", "uintptr_t", "ullong", "ulong",
-    "ulong2", "ulong3", "ulong4", "union", "unsigned", "ushort", "ushort2", "ushort3", "ushort4",
-    "using", "vec", "vertex", "virtual", "visible", "visible_function_table", "void", "volatile",
-    "wchar_t", "while", "xor", "xor_eq",
-];
-
-pub(super) fn msl_ident(name: &str) -> String {
-    if MSL_RESERVED_IDENTS.binary_search(&name).is_ok() {
-        format!("_r_{name}")
-    } else {
-        name.to_owned()
-    }
+/// Count of strictly sorted C++/MSL reserved identifiers packed into a reloc-free `.rodata` pool.
+pub(super) const MSL_RESERVED_COUNT: usize = 370;
+macro_rules! msl_idents { ($($t:tt)*) => { [$(stringify!($t)),*] }; }
+const RAW: [&str; MSL_RESERVED_COUNT] = msl_idents!(
+    CHAR_BIT CHAR_MAX CHAR_MIN DBL_DIG DBL_EPSILON DBL_MANT_DIG DBL_MAX DBL_MAX_10_EXP DBL_MAX_EXP
+    DBL_MIN DBL_MIN_10_EXP DBL_MIN_EXP FLT_DIG FLT_EPSILON FLT_MANT_DIG FLT_MAX FLT_MAX_10_EXP
+    FLT_MAX_EXP FLT_MIN FLT_MIN_10_EXP FLT_MIN_EXP FLT_RADIX HALF_DIG HALF_EPSILON HALF_MANT_DIG
+    HALF_MAX HALF_MAX_10_EXP HALF_MAX_EXP HALF_MIN HALF_MIN_10_EXP HALF_MIN_EXP HUGE_VAL HUGE_VALF
+    HUGE_VALH INFINITY INT_MAX INT_MIN LLONG_MAX LLONG_MIN LONG_MAX LONG_MIN MAXFLOAT MAXHALF M_1_PI
+    M_1_PI_F M_1_PI_H M_2_PI M_2_PI_F M_2_PI_H M_2_SQRTPI M_2_SQRTPI_F M_2_SQRTPI_H M_E M_E_F M_E_H
+    M_LN10 M_LN10_F M_LN10_H M_LN2 M_LN2_F M_LN2_H M_LOG10E M_LOG10E_F M_LOG10E_H M_LOG2E M_LOG2E_F
+    M_LOG2E_H M_PI M_PI_2 M_PI_2_F M_PI_2_H M_PI_4 M_PI_4_F M_PI_4_H M_PI_F M_PI_H M_SQRT1_2
+    M_SQRT1_2_F M_SQRT1_2_H M_SQRT2 M_SQRT2_F M_SQRT2_H NAN NULL SCHAR_MAX SCHAR_MIN SHRT_MAX
+    SHRT_MIN UCHAR_MAX UINT_MAX ULLONG_MAX ULONG_MAX USHRT_MAX access alignas alignof and and_eq
+    as_type asm assert atomic atomic_bool atomic_exchange_explicit atomic_fetch_add_explicit
+    atomic_fetch_and_explicit atomic_fetch_max_explicit atomic_fetch_min_explicit
+    atomic_fetch_or_explicit atomic_fetch_sub_explicit atomic_fetch_xor_explicit atomic_float
+    atomic_int atomic_load_explicit atomic_store_explicit atomic_uint auto bfloat bfloat2 bfloat3
+    bfloat4 bias bitand bitor bool bool2 bool3 bool4 break case catch char char16_t char2 char3
+    char32_t char4 char8_t class co_await co_return co_yield compl component concept const
+    const_cast constant consteval constexpr constinit continue decltype default delete depth2d
+    depth2d_array depth2d_ms depth2d_ms_array depthcube depthcube_array device dfdx dfdy
+    discard_fragment do double dynamic_cast else enum explicit export extern false final float
+    float2 float2x2 float2x3 float2x4 float3 float3x2 float3x3 float3x4 float4 float4x2 float4x3
+    float4x4 fmod for fragment friend goto gradient2d gradient3d gradientcube half half2 half2x2
+    half2x3 half2x4 half3 half3x2 half3x3 half3x4 half4 half4x2 half4x3 half4x4 if imageblock inline
+    instance_acceleration_structure int int16_t int2 int3 int32_t int4 int64_t int8_t
+    intersection_function_table intptr_t kernel level llong long long2 long3 long4 matrix mem_flags
+    memory_order_relaxed mesh metal mutable namespace new noexcept not not_eq nullptr object
+    object_data operator or or_eq override packed_bfloat2 packed_bfloat3 packed_bfloat4 packed_bool2
+    packed_bool3 packed_bool4 packed_char2 packed_char3 packed_char4 packed_float2 packed_float3
+    packed_float4 packed_half2 packed_half3 packed_half4 packed_int2 packed_int3 packed_int4
+    packed_long2 packed_long3 packed_long4 packed_short2 packed_short3 packed_short4 packed_uchar2
+    packed_uchar3 packed_uchar4 packed_uint2 packed_uint3 packed_uint4 packed_ulong2 packed_ulong3
+    packed_ulong4 packed_ushort2 packed_ushort3 packed_ushort4 packed_vec
+    primitive_acceleration_structure private protected ptrdiff_t public ray_data register
+    reinterpret_cast requires return rsqrt sampler short short2 short3 short4 signed size_t sizeof
+    static static_assert static_cast stitchable struct switch template texture texture1d
+    texture1d_array texture2d texture2d_array texture2d_ms texture2d_ms_array texture3d
+    texture_buffer texturecube texturecube_array this thread thread_local threadgroup
+    threadgroup_barrier threadgroup_imageblock throw true try typedef typeid typename uchar uchar2
+    uchar3 uchar4 uint uint16_t uint2 uint3 uint32_t uint4 uint64_t uint8_t uintptr_t ullong ulong
+    ulong2 ulong3 ulong4 union unsigned ushort ushort2 ushort3 ushort4 using vec vertex virtual
+    visible visible_function_table void volatile wchar_t while xor xor_eq
+);
+const fn total_len(items: &[&str]) -> usize {
+    let (mut i, mut n) = (0, 0); while i < items.len() { n += items[i].len(); i += 1; } n
 }
-
+const fn pack_idents<const B: usize, const N: usize>(items: &[&str]) -> ([u8; B], [u16; N]) {
+    let (mut pool, mut offs, mut i, mut off) = ([0u8; B], [0u16; N], 0, 0usize);
+    while i < items.len() {
+        let (b, mut j) = (items[i].as_bytes(), 0); assert!(!b.is_empty());
+        while j < b.len() { assert!(b[j].is_ascii()); pool[off] = b[j]; off += 1; j += 1; }
+        if i > 0 {
+            let (p, mut k) = (items[i - 1].as_bytes(), 0);
+            while k < p.len() && k < b.len() && p[k] == b[k] { k += 1; }
+            assert!(k < b.len() && (k == p.len() || p[k] < b[k]));
+        }
+        assert!(off <= u16::MAX as usize); offs[i + 1] = off as u16; i += 1;
+    }
+    assert!(i + 1 == N && off == B); (pool, offs)
+}
+const PACKED: ([u8; total_len(&RAW)], [u16; MSL_RESERVED_COUNT + 1]) = pack_idents(&RAW);
+static MSL_RESERVED_POOL: [u8; total_len(&RAW)] = PACKED.0;
+static MSL_RESERVED_OFFSETS: [u16; MSL_RESERVED_COUNT + 1] = PACKED.1;
+pub(super) fn is_msl_reserved_ident(name: &str) -> bool {
+    let (needle, mut lo, mut hi) = (name.as_bytes(), 0, MSL_RESERVED_COUNT);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        let (s, e) = (MSL_RESERVED_OFFSETS[mid], MSL_RESERVED_OFFSETS[mid + 1]);
+        match MSL_RESERVED_POOL[usize::from(s)..usize::from(e)].cmp(needle) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    false
+}
+#[cfg(test)]
+pub(super) fn msl_reserved_ident(i: usize) -> &'static str {
+    let (s, e) = (MSL_RESERVED_OFFSETS[i], MSL_RESERVED_OFFSETS[i + 1]);
+    let bytes = &MSL_RESERVED_POOL[usize::from(s)..usize::from(e)];
+    let Ok(ident) = core::str::from_utf8(bytes) else { unreachable!("ASCII") };
+    ident
+}
+pub(super) fn msl_ident(name: &str) -> String {
+    if is_msl_reserved_ident(name) { format!("_r_{name}") } else { name.to_owned() }
+}
 pub(super) fn msl_fn_name(name: &str, _is_entry: bool) -> String {
     if name == "main" { "main_".to_owned() } else { msl_ident(name) }
 }
-
 fn alloc_mod_ident(claimed: &mut HashSet<String>, raw: &HashSet<String>, preferred: String) -> String {
-    if claimed.insert(preferred.clone()) {
-        return preferred;
-    }
+    if claimed.insert(preferred.clone()) { return preferred; }
     let mut id = 0usize;
     loop {
-        let cand = format!("{preferred}_{id}");
-        id += 1;
-        if !raw.contains(&cand)
-            && MSL_RESERVED_IDENTS.binary_search(&cand.as_str()).is_err()
-            && claimed.insert(cand.clone())
-        {
+        let cand = format!("{preferred}_{id}"); id += 1;
+        if !raw.contains(&cand) && !is_msl_reserved_ident(&cand) && claimed.insert(cand.clone()) {
             return cand;
         }
     }

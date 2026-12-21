@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::ptr_ident::{MSL_RESERVED_IDENTS, msl_fn_name, msl_ident};
+use super::ptr_ident::{
+    MSL_RESERVED_COUNT, is_msl_reserved_ident, msl_fn_name, msl_ident, msl_reserved_ident,
+};
 use crate::tests::verify_msl_with_xcrun;
 use crate::{MslBindTarget, MslOptions, WgslStage, compile_to_msl};
 
@@ -340,10 +342,12 @@ fn relay(u: f32) -> vec4<f32> {
 
 #[test]
 fn issue_8517_reserved_table_is_sorted_and_identifiers_escape() {
-    assert!(
-        MSL_RESERVED_IDENTS.windows(2).all(|w| w[0] < w[1]),
-        "MSL_RESERVED_IDENTS must be strictly sorted and duplicate-free"
-    );
+    let idents: Vec<&str> = (0..MSL_RESERVED_COUNT).map(msl_reserved_ident).collect();
+    assert!(idents.windows(2).all(|w| w[0] < w[1]), "reserved table must stay strictly sorted");
+    assert!(idents.iter().copied().all(is_msl_reserved_ident));
+    assert!(["", "CHAR_BIS", "if_", "xor_er"].into_iter().all(|s| !is_msl_reserved_ident(s)));
+    assert_eq!((idents.len(), idents[0], idents[369]), (370, "CHAR_BIT", "xor_eq"));
+    assert_eq!(idents.iter().copied().map(str::len).sum::<usize>(), 3_235);
     for kw in [
         "and", "as_type", "assert", "atomic_uint", "auto", "bfloat", "class", "constant",
         "delete", "device", "double", "FLT_MAX", "float4", "float4x4", "fragment", "friend",
