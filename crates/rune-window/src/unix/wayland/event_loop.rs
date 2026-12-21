@@ -131,6 +131,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             .xdg_wm_base
             .clone()
             .ok_or_else(|| OsError::new("Wayland xdg_wm_base global unavailable"))?;
+        state.activate_seats(&self.qh);
 
         let wl_surface = compositor.create_surface(&self.qh, ());
         let window_id = make_window_id(&wl_surface);

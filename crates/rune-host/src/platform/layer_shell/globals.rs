@@ -22,7 +22,7 @@ use rune_wayland::globals::registry_queue_init;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_surface::WlSurface;
-use rune_wayland::{Connection, Dispatch, Proxy};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 use rune_wayland::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use rune_wayland::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use rune_wayland::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
@@ -34,10 +34,12 @@ use winit::raw_window_handle::WaylandDisplayHandle;
 use super::super::layer_shell_machine::connection;
 use super::super::layer_shell_machine::globals_pool::{DisplayPool, DrainTracker};
 use super::dead::{classify_turn_error, format_wayland_error};
+use super::seat::{self as seat_router, SeatRouter, SeatRouterState};
 use crate::platform::wayland::backdrop::policy::{CompositorProtocol, choose_protocol};
 use crate::platform::wayland::drop::watch::destroy_globals;
 
 mod protocols;
+mod seat;
 #[doc(hidden)] pub mod state;
 
 #[doc(hidden)] pub use state::{OutsidePixelSource, OutputGlobal, ReleasedOutputs};
@@ -74,10 +76,16 @@ fn mark_display_dead_pool(display: usize) {
     #[doc(hidden)] pub compositor: WlCompositor,
     #[doc(hidden)] pub drain_tracker: DrainTracker,
     #[doc(hidden)] pub globals_dirty: AtomicBool,
+    #[doc(hidden)] pub seat_dirty: AtomicBool,
+    #[doc(hidden)] pub seat_registry_dirty: AtomicBool,
     #[doc(hidden)] pub fatal: AtomicBool,
     #[doc(hidden)] pub released_outputs: Arc<ReleasedOutputs>,
     #[doc(hidden)] pub session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
+    #[doc(hidden)] pub seat_qh: QueueHandle<SeatRouterState>,
+    /// Shared globals queue and registry. Lock order: `inner` -> `seats` (never `seats` -> `inner`).
     #[doc(hidden)] pub inner: Mutex<GlobalsInner>,
+    /// Shared per-display `wl_seat` router (leaf lock).
+    #[doc(hidden)] pub seats: Mutex<SeatRouter>,
 }
 
 /// Keeps a display connection's shared globals (layer-shell and backdrop blur) alive across
@@ -170,11 +178,14 @@ impl SharedGlobals {
             queue.flush().ok();
             return None;
         };
+        let seat_queue = conn.new_event_queue::<SeatRouterState>();
+        let seat_qh = seat_queue.handle();
         let released_outputs = Arc::new(ReleasedOutputs::default());
         let session_lock = Arc::new(crate::platform::session_lock::SharedSessionLock::default());
         let state = GlobalsState {
             released_outputs: released_outputs.clone(),
             session_lock: session_lock.clone(),
+            seat_qh: Some(seat_qh.clone()),
             ..GlobalsState::default()
         };
         let display_ptr = display.display.as_ptr() as usize;
@@ -186,14 +197,18 @@ impl SharedGlobals {
             compositor,
             drain_tracker: DrainTracker::new(),
             globals_dirty: AtomicBool::new(true),
+            seat_dirty: AtomicBool::new(false),
+            seat_registry_dirty: AtomicBool::new(false),
             fatal: AtomicBool::new(false),
             released_outputs,
             session_lock,
+            seat_qh,
             inner: Mutex::new(GlobalsInner {
                 globals: Some(globals),
                 queue,
                 state,
             }),
+            seats: Mutex::new(SeatRouter::new(seat_queue)),
         })
     }
 
@@ -300,18 +315,26 @@ impl SharedGlobals {
     /// `EventQueue`s and bumps the drain generation without running `GlobalsState` destructors
     /// yet, so a surface's own `wl_surface.enter` / `wl_surface.leave` events from the same read
     /// dispatch while bound `WlOutput` `ObjectData` is still live.
-    #[doc(hidden)] pub fn move_inner_queue(&self) -> Result<usize, WaylandError> {
-        let moved = self.conn.backend().dispatch_inner_queue()?;
+    fn note_inner_moved(&self, moved: usize) {
         if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
+            self.seat_dirty.store(true, Ordering::Release);
+            self.drain_tracker.note_inner_drain(moved);
         }
-        self.drain_tracker.note_inner_drain(moved);
+    }
+
+    #[doc(hidden)] pub fn move_inner_queue(&self) -> Result<usize, WaylandError> {
+        let moved = self.conn.backend().dispatch_inner_queue()?;
+        self.note_inner_moved(moved);
         Ok(moved)
     }
 
     fn finish_globals_drain(&self, inner: &mut GlobalsInner) {
         self.globals_dirty.store(false, Ordering::Release);
         let res = drain_queue(&mut inner.queue, &mut inner.state);
+        if !inner.state.pending_seat_events.is_empty() {
+            self.seat_registry_dirty.store(true, Ordering::Release);
+        }
         if res.any {
             inner.queue.flush().ok();
         }
@@ -320,15 +343,38 @@ impl SharedGlobals {
         }
     }
 
+    /// Drains any pending `wl_seat` / seat-manager registry events into `SeatRouter` in FIFO order.
+    #[doc(hidden)] pub fn sync_seat_registry(&self) {
+        if !self.seat_registry_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut serials = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending = std::mem::take(&mut inner.state.pending_seat_events);
+            self.seat_registry_dirty.store(false, Ordering::Release);
+            if pending.is_empty() {
+                return;
+            }
+            if self.is_dead() {
+                seat_router::forget_dead_registry_events(pending);
+                return;
+            }
+            let mut router = self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            router.apply_registry_events(&self.conn, pending, &mut serials);
+        }
+        seat_router::flush_serial_events(self.display, serials);
+    }
+
     /// Drains any pending registry, `wl_output`, or blur-capability events on the shared globals
     /// queue and flushes any binds or releases they queued. Fast-paths with one atomic load when
     /// no inner-queue events have moved since the last globals drain.
     #[doc(hidden)] pub fn flush_globals_queue(&self) {
-        if !self.globals_dirty.load(Ordering::Acquire) {
-            return;
+        if self.globals_dirty.load(Ordering::Acquire) {
+            let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.finish_globals_drain(&mut guard);
         }
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.finish_globals_drain(&mut guard);
+        self.sync_seat_registry();
     }
 
     /// Moves any events waiting in the shared libwayland queue into their target Rust
@@ -341,12 +387,13 @@ impl SharedGlobals {
         {
             self.finish_globals_drain(&mut guard);
         }
+        self.sync_seat_registry();
         Ok(moved)
     }
 
     fn drain_globals_queue(&self, inner: &mut GlobalsInner) {
         match self.conn.backend().dispatch_inner_queue() {
-            Ok(moved) => self.drain_tracker.note_inner_drain(moved),
+            Ok(moved) => self.note_inner_moved(moved),
             Err(_) => self.mark_blur_dead(&mut inner.state),
         }
         self.finish_globals_drain(inner);
@@ -426,6 +473,10 @@ impl SharedGlobals {
             // Rust queues too, so bump the drain tracker so sibling queues still report pending.
             let ok = inner.queue.roundtrip(&mut inner.state).is_ok();
             self.drain_tracker.note_inner_drain(1);
+            self.seat_dirty.store(true, Ordering::Release);
+            if !inner.state.pending_seat_events.is_empty() {
+                self.seat_registry_dirty.store(true, Ordering::Release);
+            }
             self.globals_dirty.store(false, Ordering::Release);
             if !ok || self.is_dead() {
                 self.mark_blur_dead(&mut inner.state);
@@ -554,7 +605,10 @@ impl Drop for SharedGlobals {
         pool().release(self.display, self);
         let dead = self.is_dead();
         let inner = self.inner.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seats = self.seats.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if dead {
+            seat_router::forget_dead_registry_events(std::mem::take(&mut inner.state.pending_seat_events));
+            seats.forget_dead();
             forget_dead_proxies(&self.conn, inner);
             return;
         }
@@ -563,9 +617,16 @@ impl Drop for SharedGlobals {
             || is_connection_dead(&self.fatal, &self.conn)
         {
             self.fatal.store(true, Ordering::Release);
+            seat_router::forget_dead_registry_events(std::mem::take(&mut inner.state.pending_seat_events));
+            seats.forget_dead();
             forget_dead_proxies(&self.conn, inner);
             return;
         }
+        let pending = std::mem::take(&mut inner.state.pending_seat_events);
+        let mut serials = Vec::new();
+        seats.apply_registry_events(&self.conn, pending, &mut serials);
+        seats.release_all(&self.conn);
+        seat_router::flush_serial_events(self.display, serials);
         let backend = self.conn.backend();
         if let Some((_, ext)) = inner.state.ext_blur.take() {
             ext.destroy();

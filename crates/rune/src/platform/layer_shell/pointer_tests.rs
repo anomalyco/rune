@@ -222,9 +222,9 @@ impl WireHarness {
         let mut layer = LayerSurface::new(display, namespace, placement, true, &options, None, false)
             .expect("layer surface");
         while (!layer.is_configured()
-            || layer.state.pointer.is_none()
-            || layer.state.keyboard.is_none()
-            || layer.state.touch.is_none())
+            || layer.pointer_id().is_none()
+            || layer.keyboard_id().is_none()
+            || layer.touch_id().is_none())
             && layer.is_live()
         {
             host_read_once(&host);
@@ -233,9 +233,9 @@ impl WireHarness {
         assert!(layer.is_configured());
 
         let surface_id = layer.surface.id().protocol_id();
-        let pointer_id = layer.state.pointer.as_ref().expect("bound wl_pointer").id().protocol_id();
-        let keyboard_id = layer.state.keyboard.as_ref().expect("bound wl_keyboard").id().protocol_id();
-        let touch_id = layer.state.touch.as_ref().expect("bound wl_touch").id().protocol_id();
+        let pointer_id = layer.pointer_id().expect("bound wl_pointer");
+        let keyboard_id = layer.keyboard_id().expect("bound wl_keyboard");
+        let touch_id = layer.touch_id().expect("bound wl_touch");
 
         Ok(Some(Self {
             layer,

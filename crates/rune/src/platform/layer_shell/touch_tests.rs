@@ -152,13 +152,13 @@ fn wl_touch_cancel_emits_input_cancel_never_release_and_idle_cancel_is_ignored()
     let options = OverlayOptions::default();
     let mut layer = LayerSurface::new(display, "test-touch-cancel", placement, true, &options, None, false)
         .expect("layer surface");
-    while !layer.is_configured() && layer.is_live() {
+    while (!layer.is_configured() || layer.touch_id().is_none()) && layer.is_live() {
         host_read_once(&host);
         let _ = layer.dispatch();
     }
     assert!(layer.is_configured());
 
-    let touch_id = layer.state.touch.as_ref().expect("bound wl_touch").id().protocol_id();
+    let touch_id = layer.touch_id().expect("bound wl_touch");
     let surface_id = layer.surface.id().protocol_id();
 
     // 1. Cancel with no active finger emits nothing (does not disrupt pointer drags).

@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use rune_wayland::protocol::wl_data_device_manager::WlDataDeviceManager;
 use rune_wayland::protocol::wl_output::WlOutput;
-use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_shm::WlShm;
 use rune_wayland::protocol::wl_subcompositor::WlSubcompositor;
 use rune_wayland::protocol::wl_subsurface::WlSubsurface;
 use rune_wayland::protocol::wl_surface::WlSurface;
-use rune_wayland::{Proxy, QueueHandle};
+use rune_wayland::Proxy;
 use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
@@ -24,7 +23,6 @@ use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV
 use rune_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
 use rune_wayland::plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 
-use super::super::State;
 use super::state::release_output;
 use super::{OutsidePixelSource, OutputGlobal, SharedGlobals};
 
@@ -473,29 +471,6 @@ impl SharedGlobals {
         }
     }
 
-    /// Binds a per-surface `wl_seat` on the caller's `EventQueue` (released on surface drop).
-    #[doc(hidden)] pub fn bind_seat(&self, qh: &QueueHandle<State>) -> Option<WlSeat> {
-        self.bind_seat_on(qh)
-    }
-
-    /// Binds a `wl_seat` on any caller-owned `EventQueue` (released when the caller drops it).
-    #[doc(hidden)] pub fn bind_seat_on<D>(&self, qh: &QueueHandle<D>) -> Option<WlSeat>
-    where
-        D: rune_wayland::Dispatch<WlSeat, ()> + 'static,
-    {
-        if self.is_dead() {
-            return None;
-        }
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.drain_globals_queue(&mut inner);
-        let globals = inner.globals.as_ref()?;
-        globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.interface == "wl_seat")
-                .map(|g| globals.registry().bind::<WlSeat, _, _>(g.name, g.version.min(8), qh, ()))
-        })
-    }
-
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn registry_id(&self) -> rune_wayland::backend::ObjectId {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -565,6 +540,8 @@ impl SharedGlobals {
                 out.push(("wl_output", Arc::downgrade(d)));
             }
         }
+        drop(inner);
+        self.seats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).append_object_data(&mut out);
         out
     }
 }

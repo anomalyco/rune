@@ -62,17 +62,14 @@ impl LayerSurface {
             None => { globals.bind_all_outputs(); None }
         };
         let want_overlay_pointer = options.input.resolved(interactive) != OverlayInput::None;
-        let seat = if want_overlay_pointer || want_keys { globals.bind_seat(&qh) } else { None };
         let surface = globals.compositor().create_surface(&qh, ());
+        let (seat_token, seat_pending) =
+            globals.register_seat_surface(surface.clone(), want_overlay_pointer, want_keys);
         let region = globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&region));
         region.destroy();
         let layer = shell.get_layer_surface(&surface, output.as_ref(), wayland_layer(layer_config.layer), namespace.to_owned(), &qh, ());
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
-        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
-        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
-        let text_input = want_keys.then(|| globals.text_input_manager()).flatten().zip(seat.as_ref())
-            .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
         let mut idle_inhibit = idle_inhibit_machine::State::Idle;
         let mut idle_inhibitor = None;
         if options.inhibit_idle && let Some(manager) = globals.idle_inhibit_manager() {
@@ -81,6 +78,7 @@ impl LayerSurface {
             }
         }
         let shortcuts_inhibit = Arc::new(std::sync::Mutex::new(shortcuts_inhibit::ShortcutsInhibitorSlot::default()));
+        let seat = (want_overlay_pointer || want_keys).then(|| globals.bound_primary_seat()).flatten();
         if options.inhibit_shortcuts
             && keyboard::supports_keys(options.keys, layer.version(), seat.is_some())
             && let Some(seat_ref) = seat.as_ref()
@@ -104,9 +102,6 @@ impl LayerSurface {
             want_overlay_pointer,
             want_catcher_pointer: false,
             want_keys,
-            shapes,
-            pointer_gestures,
-            text_input,
             idle_inhibit,
             idle_inhibitor,
             shortcuts_inhibit,
@@ -120,7 +115,8 @@ impl LayerSurface {
         let mut this = LayerSurface {
             namespace: namespace.to_owned(),
             regions: std::cell::RefCell::new(Some(Vec::new())),
-            seat,
+            seat_token,
+            seat_pending,
             options: options.clone(),
             pointer_edge,
             layer_config,
@@ -219,6 +215,21 @@ impl LayerSurface {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn layer(&self) -> &ZwlrLayerSurfaceV1 { self.role.layer().expect("layer-shell surface role") }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn seat(&self) -> Option<WlSeat> { self.globals.bound_primary_seat() }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn pointer_id(&self) -> Option<u32> { self.globals.primary_seat_device_ids()?.pointer }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn keyboard_id(&self) -> Option<u32> { self.globals.primary_seat_device_ids()?.keyboard }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn touch_id(&self) -> Option<u32> { self.globals.primary_seat_device_ids()?.touch }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn pinch_gesture_id(&self) -> Option<u32> { self.globals.primary_seat_device_ids()?.pinch_gesture }
+
     /// True when this surface holds an `ext_session_lock_surface_v1` role.
     pub fn is_session_lock(&self) -> bool { self.role.is_session_lock() }
 
@@ -258,12 +269,20 @@ impl LayerSurface {
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
         self.state.want_overlay_pointer = input != OverlayInput::None;
-        if self.state.want_overlay_pointer {
-            if self.state.shapes.is_none() { self.state.shapes = self.globals.cursor_shape_manager(); }
-            if self.state.pointer_gestures.is_none() { self.state.pointer_gestures = self.globals.pointer_gestures(); }
+        if !self.state.want_overlay_pointer && self.state.over.inside_overlay() {
+            self.state.over = Over::Outside;
+            self.state.pointer_seat = None;
+            self.state.last_pointer_local = None;
+            self.state.step_pointer(pointer::Event::Reset);
+            self.state.step_pinch(pinch::Event::Reset);
         }
-        if self.seat.is_none() && self.state.need_pointer() { self.seat = self.globals.bind_seat(&self.queue.handle()); }
-        if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
+        self.globals.update_seat_surface(
+            self.seat_token,
+            self.state.want_overlay_pointer,
+            self.state.want_catcher_pointer,
+            self.state.want_keys,
+            None,
+        );
         self.sync_data_device();
     }
 
@@ -333,13 +352,29 @@ impl LayerSurface {
     /// and returns immediately without waiting in a compositor roundtrip; see `activation`.
     pub fn start_activation_token(&self) -> Option<PendingActivationToken> {
         if self.is_ending() { return None; }
-        PendingActivationToken::start(&self.globals, &self.surface, self.seat.as_ref().zip(self.state.input_serial.get()), self.state.readiness.closed())
+        let seat_serial = self.state.input_serial.get().and_then(|serial| {
+            let seat = self.globals.seat_by_name(self.state.input_serial_seat?)?;
+            Some((seat, serial))
+        });
+        PendingActivationToken::start(
+            &self.globals,
+            &self.surface,
+            seat_serial.as_ref().map(|(seat, serial)| (seat, *serial)),
+            self.state.readiness.closed(),
+        )
     }
 
     pub fn supports_keys(&self) -> bool {
         match &self.role {
-            role::SurfaceRole::Layer(layer) => keyboard::supports_keys(self.options.keys, layer.version(), self.seat.is_some()),
-            role::SurfaceRole::SessionLock(_) => self.seat.is_some(),
+            role::SurfaceRole::Layer(layer) => {
+                self.options.keys.takes_keys()
+                    && keyboard::supports_keys(
+                        self.options.keys,
+                        layer.version(),
+                        self.globals.bound_primary_seat().is_some(),
+                    )
+            }
+            role::SurfaceRole::SessionLock(_) => self.globals.bound_primary_seat().is_some(),
         }
     }
 
@@ -398,7 +433,7 @@ impl LayerSurface {
     /// Synchronizes `zwp_text_input_v3` enablement and cursor rectangle with `step`.
     pub fn sync_ime(&mut self, step: crate::input::host_events::ImeStep) -> Option<crate::Ime> {
         if self.is_ending() { return None; }
-        let (sent, ime) = self.state.sync_text_input(step);
+        let (sent, ime) = self.state.sync_text_input(&self.globals, self.seat_token, step);
         if sent { self.flush_checked(); }
         ime
     }
@@ -407,13 +442,10 @@ impl LayerSurface {
     /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
     /// arrived with, such as a terminal's I-beam.
     pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Overlay { serial, cursor, pos }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
+        let Over::Overlay { serial, cursor, pos } = self.state.over else { return };
         if cursor == Some(want) { return; }
-        match (want, &self.state.shape) {
-            (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
-            (want, Some(device)) => device.set_shape(serial, shape(want)),
-            (_, None) => return,
-        }
+        let Some(seat_name) = self.state.pointer_seat else { return };
+        if !self.globals.set_pointer_cursor(self.seat_token, seat_name, serial, want) { return; }
         self.state.over = Over::Overlay { serial, cursor: Some(want), pos };
         self.flush_checked();
     }
@@ -527,7 +559,8 @@ impl LayerSurface {
     /// dropping any prepared-read guard.
     pub fn has_pending_events(&self) -> bool {
         !self.state.readiness.closed()
-            && (self.state.dnd.has_pending_replies()
+            && (self.seat_pending.load(Ordering::Acquire)
+                || self.state.dnd.has_pending_replies()
                 || self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none()))
     }
 
@@ -561,7 +594,7 @@ impl LayerSurface {
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
         self.state.step_pinch(pinch::Event::Reset);
-        if !self.is_ending() && self.state.drain_text_input() { self.flush_checked(); }
+        if !self.is_ending() && self.state.drain_text_input(&self.globals, self.seat_token) { self.flush_checked(); }
         self.state.input.clear();
         self.state.frame_done.clear();
         self.state.readiness.close_kind()
@@ -590,6 +623,11 @@ impl LayerSurface {
         // output unplug in the same read still resolves as `OutputGone` rather than `Closed`.
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
         self.globals.flush_globals_queue();
+        let (seat_events, seat_err) = self.globals.pump_seat_events(self.seat_token, &self.seat_pending);
+        for event in seat_events {
+            self.state.apply_seat_event(&self.globals, self.seat_token, event);
+        }
+        let dispatch_err = dispatch_err.or(seat_err);
         self.state.reconcile_output(&self.globals, &qh);
         if matches!(self.state.close_sync, CloseSyncState::Answered) {
             self.state.close_sync = CloseSyncState::Idle;
@@ -646,6 +684,7 @@ impl LayerSurface {
 
     #[doc(hidden)] pub fn fail_connection(&mut self, reason: Option<String>) {
         self.globals.mark_dead();
+        self.seat_pending.store(false, Ordering::Release);
         self.key_watchdog = None;
         let was_closed = self.state.readiness.closed();
         readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
@@ -683,17 +722,12 @@ impl LayerSurface {
     }
 }
 
-fn release_or_destroy<P: Proxy>(conn: &Connection, proxy: Option<P>, min_ver: u32, release: fn(&P)) {
-    if let Some(p) = proxy {
-        if p.version() >= min_ver { release(&p); } else { conn.backend().destroy_object(&p.id()).ok(); }
-    }
-}
-
 impl Drop for LayerSurface {
     fn drop(&mut self) {
         // Stop and join the exclusive-key watchdog first so it cannot send on proxies we are
         // about to destroy and releases its cloned proxy handles beforehand.
         self.key_watchdog = None;
+        let surface_proto_id = self.surface.id().protocol_id();
         self.state.want_overlay_pointer = false;
         self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
@@ -702,8 +736,11 @@ impl Drop for LayerSurface {
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
+        self.state.input_serial_seat = None;
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
+            self.globals.unregister_seat_surface(self.seat_token);
+            winit::platform::wayland::note_surface_destroyed(self.globals.display, surface_proto_id);
             self.state.dnd.abandon_dead_display();
             std::mem::forget(self.state.frame_callback.take());
             std::mem::forget(std::mem::take(&mut self.state.close_sync));
@@ -713,26 +750,21 @@ impl Drop for LayerSurface {
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
         self.globals.dispatch_inner_queue().ok();
         drain_event_queue(&mut self.queue, &mut self.state);
+        self.globals.drain_seat_queue();
+        // Destroy shortcuts inhibitor strictly before unregistering from the shared seat so
+        // `DestroyInhibitor` precedes any `ReleaseKeyboard` when the last key consumer drops.
         self.destroy_callbacks_and_aux(true);
+        self.globals.unregister_seat_surface(self.seat_token);
+        winit::platform::wayland::note_surface_destroyed(self.globals.display, surface_proto_id);
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
-        if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
-        if let Some(pg) = self.state.pinch_gesture.take() { pg.destroy(); }
-        // `pointer_gestures` and `shapes` are owned by `SharedGlobals`: drop handles without destroying globals.
-        self.state.pointer_gestures = None;
-        if let Some(shape) = self.state.shape.take() { shape.destroy(); }
-        self.state.shapes = None;
-        let conn = self.globals.conn();
-        release_or_destroy(conn, self.state.pointer.take(), 3, WlPointer::release);
-        release_or_destroy(conn, self.state.touch.take(), 3, WlTouch::release);
-        release_or_destroy(conn, self.state.keyboard.take(), 3, WlKeyboard::release);
-        release_or_destroy(conn, self.seat.take(), 5, WlSeat::release);
         self.role.destroy(&self.globals, self.state.lock_configured);
         self.surface.destroy();
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
         self.globals.dispatch_inner_queue().ok();
         drain_event_queue(&mut self.queue, &mut self.state);
+        self.globals.drain_seat_queue();
         self.queue.flush().ok();
     }
 }

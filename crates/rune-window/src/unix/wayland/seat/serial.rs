@@ -46,6 +46,7 @@ struct SeatSerials {
 pub(crate) struct WaylandSerialTracker {
     seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
+    pub(crate) primary_active: bool,
 }
 
 impl WaylandSerialTracker {
@@ -463,6 +464,17 @@ pub(crate) fn latest_popup_grab_serial(
 
 pub(crate) fn latest_input_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
     with_serials(display_ptr, |t| t.latest_input()).flatten()
+}
+
+pub(crate) fn record_live_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
+    if display_ptr == 0 {
+        return;
+    }
+    let _ = with_serials(display_ptr, |t| {
+        if !t.primary_active {
+            t.apply_event(event);
+        }
+    });
 }
 
 pub(crate) fn note_surface_destroyed(display_ptr: usize, surface_protocol_id: u32) {

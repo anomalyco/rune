@@ -46,6 +46,25 @@ impl<T: Clone> KeymapCache<T> {
         Some(compiled)
     }
 
+    /// Borrowed counterpart to [`Self::get_or_compile`] so cache hits avoid copying shared
+    /// keymap text.
+    #[cfg_attr(not(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn get_or_compile_ref(
+        &mut self,
+        text: &str,
+        compile: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        let key = KeymapKey::of(text);
+        if let Some((cached_key, cached_value)) = &self.entry
+            && *cached_key == key
+        {
+            return Some(cached_value.clone());
+        }
+        let compiled = compile(text)?;
+        self.entry = Some((key, compiled.clone()));
+        Some(compiled)
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn clear(&mut self) {
         self.entry = None;

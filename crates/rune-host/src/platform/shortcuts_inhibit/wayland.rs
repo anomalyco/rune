@@ -29,17 +29,6 @@ use super::{AcquireError, ShortcutsInhibitStatus};
     active: bool,
 }
 
-impl Dispatch<WlSeat, ()> for InhibitState {
-    fn event(
-        _: &mut Self,
-        _: &WlSeat,
-        _: <WlSeat as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
 
 impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for InhibitState {
     fn event(
@@ -99,7 +88,7 @@ impl WaylandGuard {
         let mut queue = globals.conn().new_event_queue::<InhibitState>();
         let qh = queue.handle();
         let seat = globals
-            .bind_seat_on(&qh)
+            .primary_seat()
             .ok_or(AcquireError::Unsupported)?;
         // SAFETY: `handle.surface` is a live `wl_surface` owned by `window`, and `Host`
         // releases/drops `ShortcutsInhibit` strictly before `self.win` (and `window`) drops.
@@ -168,13 +157,8 @@ impl Drop for WaylandGuard {
         if let Some(inhibitor) = inhibitor {
             inhibitor.destroy();
         }
-        if let Some(seat) = seat {
-            if seat.version() >= 5 {
-                seat.release();
-            } else {
-                self.globals.conn().backend().destroy_object(&seat.id()).ok();
-            }
-        }
+        // `WlSeat` is owned and released by `SharedGlobals`; drop only our proxy clone.
+        drop(seat);
         self.queue.flush().ok();
         self.globals.conn().flush().ok();
     }

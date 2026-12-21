@@ -133,15 +133,10 @@ fn area_ref(area: Option<&OutsideArea>) -> outside_machine::AreaRef<'_> {
     slots: Vec<CatcherSlot>,
     closed_outputs: Vec<u32>,
     pending_events: Vec<CatcherWireEvent>,
+    pub(super) seat_dirty: bool,
 }
 
 impl CatcherState {
-    #[doc(hidden)] pub fn output_for_surface(&self, surface: &WlSurface) -> Option<u32> {
-        self.slots
-            .iter()
-            .find_map(|s| (s.surface.as_ref() == Some(surface)).then_some(s.output))
-    }
-
     #[doc(hidden)] pub fn touch_owner(&self, id: i32) -> Option<u32> {
         self.slots.iter().find_map(|s| s.gesture.owns_touch(id).then_some(s.output))
     }
@@ -150,6 +145,13 @@ impl CatcherState {
         for slot in &mut self.slots {
             slot.surface = None;
         }
+    }
+
+    pub(super) fn live_surfaces(&self) -> Vec<(WlSurface, u32)> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.surface.as_ref().map(|surf| (surf.clone(), s.output)))
+            .collect()
     }
 
     fn output_for_id(&self, id: u64) -> Option<u32> {
