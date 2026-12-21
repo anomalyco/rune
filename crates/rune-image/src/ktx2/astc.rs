@@ -754,38 +754,39 @@ pub(crate) fn decode_image(
     max_alloc: u64,
 ) -> Result<Vec<u8>, crate::ImageError> {
     let out_len = crate::blocks::checked_rgba_bytes(width, height, max_alloc)?;
-    let bw = bw as usize;
-    let bh = bh as usize;
+    let (bw, bh) = (bw as usize, bh as usize);
     if bw == 0 || bh == 0 || bw * bh > 144 {
         return Err(crate::ImageError("invalid ASTC block footprint".into()));
     }
-    let bx = (width as usize).div_ceil(bw);
-    let by = (height as usize).div_ceil(bh);
-    let w = width as usize;
-    let h = height as usize;
-    let mut out = vec![0u8; out_len];
+    let (w, h) = (width as usize, height as usize);
+    let (bx, by) = (w.div_ceil(bw), h.div_ceil(bh));
+    let oom = |_| crate::ImageError("image exceeds pixel budget".into());
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(oom)?;
+    let strip_len = h.min(bh) * w * 4;
+    let mut strip = Vec::new();
+    strip.try_reserve_exact(strip_len).map_err(oom)?;
+    strip.resize(strip_len, 0);
     let mut scratch = [[0u8; 4]; 144]; // max ASTC block is 12x12 = 144 texels
     for ty in 0..by {
+        let rows_here = (h - ty * bh).min(bh);
         for tx in 0..bx {
             let off = (ty * bx + tx) * 16;
-            let Some(chunk) = blocks.get(off..off + 16) else { continue };
-            let blk: [u8; 16] = chunk.try_into().unwrap();
-            decode_block(&blk, bw, bh, srgb, &mut scratch[..bw * bh]);
-            for py in 0..bh {
-                let y = ty * bh + py;
-                if y >= h {
-                    break;
-                }
-                for px in 0..bw {
-                    let x = tx * bw + px;
-                    if x >= w {
-                        break;
-                    }
-                    let dst = (y * w + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&scratch[py * bw + px]);
+            if let Some(blk) = blocks.get(off..off + 16).and_then(|c| <&[u8; 16]>::try_from(c).ok()) {
+                decode_block(blk, bw, bh, srgb, &mut scratch[..bw * bh]);
+            } else {
+                scratch[..bw * bh].fill([0; 4]);
+            }
+            let cols_here = (w - tx * bw).min(bw);
+            for py in 0..rows_here {
+                let dst = (py * w + tx * bw) * 4;
+                for px in 0..cols_here {
+                    strip[dst + px * 4..dst + px * 4 + 4].copy_from_slice(&scratch[py * bw + px]);
                 }
             }
         }
+        out.extend_from_slice(&strip[..rows_here * w * 4]);
     }
+    debug_assert_eq!(out.len(), out_len);
     Ok(out)
 }

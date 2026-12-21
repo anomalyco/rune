@@ -279,33 +279,34 @@ pub(crate) fn decode_image(
     max_alloc: u64,
 ) -> Result<Vec<u8>, crate::ImageError> {
     let out_len = crate::blocks::checked_rgba_bytes(width, height, max_alloc)?;
-    let bx = (width as usize).div_ceil(4);
-    let by = (height as usize).div_ceil(4);
-    let w = width as usize;
-    let h = height as usize;
-    let mut out = vec![0u8; out_len];
+    let (w, h) = (width as usize, height as usize);
+    let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
+    let oom = |_| crate::ImageError("image exceeds pixel budget".into());
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(oom)?;
+    let strip_len = h.min(4) * w * 4;
+    let mut strip = Vec::new();
+    strip.try_reserve_exact(strip_len).map_err(oom)?;
+    strip.resize(strip_len, 0);
     for ty in 0..by {
+        let rows_here = (h - ty * 4).min(4);
         for tx in 0..bx {
             let off = (ty * bx + tx) * 16;
-            let Some(chunk) = blocks.get(off..off + 16) else { continue };
-            let blk: [u8; 16] = chunk.try_into().unwrap();
-            let decoded = decode_block(&blk);
-            for py in 0..4 {
-                let y = ty * 4 + py;
-                if y >= h {
-                    break;
-                }
-                for px in 0..4 {
-                    let x = tx * 4 + px;
-                    if x >= w {
-                        break;
-                    }
-                    let dst = (y * w + x) * 4;
-                    out[dst..dst + 4].copy_from_slice(&decoded[py * 4 + px]);
+            let decoded = blocks
+                .get(off..off + 16)
+                .and_then(|c| <&[u8; 16]>::try_from(c).ok())
+                .map_or([[0; 4]; 16], decode_block);
+            let cols_here = (w - tx * 4).min(4);
+            for py in 0..rows_here {
+                let dst = (py * w + tx * 4) * 4;
+                for px in 0..cols_here {
+                    strip[dst + px * 4..dst + px * 4 + 4].copy_from_slice(&decoded[py * 4 + px]);
                 }
             }
         }
+        out.extend_from_slice(&strip[..rows_here * w * 4]);
     }
+    debug_assert_eq!(out.len(), out_len);
     Ok(out)
 }
 

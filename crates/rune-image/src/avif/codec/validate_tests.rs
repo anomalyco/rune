@@ -359,3 +359,83 @@ fn accepts_valid_av01_with_alpha_and_exif() {
     assert!(!parsed.has_derived_items);
     assert_eq!(parsed.exif.as_deref(), Some(&b"II*\x00\x08\x00\x00\x00"[..]));
 }
+
+#[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
+#[test]
+fn convert_appends_multi_batch_odd_dimensions_and_reuses_buffers() {
+    use super::convert::Range;
+    use super::convert::tests::{convert_color_u8_into, convert_mono_u8_into};
+    use super::picture::Chroma;
+
+    for (w, h) in [(1usize, 1usize), (64, 1), (65, 1), (67, 3)] {
+        let y: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 13) & 255) as u8).collect();
+        let mut out = vec![0xA5u8; w * h * 4];
+        let cap = out.capacity();
+        assert_eq!(convert_mono_u8_into(&y, w, h, Range::Full, false, &mut out), Ok(()));
+        assert_eq!((out.len(), out.capacity()), (w * h * 4, cap));
+        for (i, &v) in y.iter().enumerate() {
+            assert_eq!(&out[i * 4..i * 4 + 4], &[v, v, v, 255], "mono {w}x{h} px {i}");
+        }
+        assert!(convert_mono_u8_into(&y, w, h, Range::Full, false, &mut Vec::with_capacity(w * h * 4 - 1)).is_err());
+    }
+    let mut tmp = Vec::with_capacity(16);
+    assert!(convert_mono_u8_into(&[0; 4], 0, 1, Range::Full, false, &mut tmp).is_err());
+    assert!(convert_mono_u8_into(&[0; 4], 1, 0, Range::Full, false, &mut tmp).is_err());
+
+    // Identity GBR across 67 pixels (one 256-byte batch + 12-byte tail) reusing a poisoned buffer.
+    let g: Vec<u8> = (0..67u8).map(|i| i.wrapping_mul(3)).collect();
+    let b: Vec<u8> = (0..67u8).map(|i| i.wrapping_mul(5).wrapping_add(7)).collect();
+    let r: Vec<u8> = (0..67u8).map(|i| i.wrapping_mul(11).wrapping_add(2)).collect();
+    let mut gbr_out = vec![0x5Au8; 67 * 4];
+    let gbr_cap = gbr_out.capacity();
+    assert_eq!(convert_color_u8_into(&g, &b, &r, (67, 1), Chroma::Cs444, 0, &mut gbr_out), Ok(()));
+    assert_eq!((gbr_out.len(), gbr_out.capacity()), (67 * 4, gbr_cap));
+    for x in 0..67usize {
+        assert_eq!(&gbr_out[x * 4..x * 4 + 4], &[r[x], g[x], b[x], 255], "gbr px {x}");
+    }
+
+    // Odd 67x3 subsampled color paths (BT.709 4:2:0/4:2:2/4:4:4 and YCgCo 4:2:0) and HDR mono/color.
+    let (w, h) = (67usize, 3usize);
+    let lumas = [60u8, 200u8];
+    let uvs = [(40u8, 220u8), (200u8, 60u8)];
+    let mut one = Vec::with_capacity(4);
+    for (mode, chroma) in [(1u8, Chroma::Cs420), (1, Chroma::Cs422), (1, Chroma::Cs444), (2, Chroma::Cs420)] {
+        let mut lut = [[0u8; 4]; 4];
+        for (yi, &yv) in lumas.iter().enumerate() {
+            for (ci, &(uv, vv)) in uvs.iter().enumerate() {
+                assert_eq!(convert_color_u8_into(&[yv], &[uv], &[vv], (1, 1), Chroma::Cs444, mode, &mut one), Ok(()));
+                lut[yi * 2 + ci].copy_from_slice(&one);
+            }
+        }
+        assert_ne!(lut[0], lut[1]);
+        assert_ne!(lut[0], lut[2]);
+        let sx = usize::from(chroma != Chroma::Cs444);
+        let sy = usize::from(chroma == Chroma::Cs420);
+        let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+        let y_plane: Vec<u8> = (0..h).flat_map(move |row| (0..w).map(move |x| lumas[(x * 3 + row * 5) & 1])).collect();
+        let u_plane: Vec<u8> = (0..ch).flat_map(move |cy| (0..cw).map(move |cx| uvs[(cx + cy) & 1].0)).collect();
+        let v_plane: Vec<u8> = (0..ch).flat_map(move |cy| (0..cw).map(move |cx| uvs[(cx + cy) & 1].1)).collect();
+        let mut out = vec![0x5Au8; w * h * 4];
+        let cap = out.capacity();
+        assert_eq!(convert_color_u8_into(&y_plane, &u_plane, &v_plane, (w, h), chroma, mode, &mut out), Ok(()));
+        assert_eq!((out.len(), out.capacity()), (w * h * 4, cap));
+        for row in 0..h {
+            for x in 0..w {
+                let want = lut[((x * 3 + row * 5) & 1) * 2 + (((x >> sx) + (row >> sy)) & 1)];
+                assert_eq!(&out[(row * w + x) * 4..(row * w + x) * 4 + 4], &want, "m={mode} ({x},{row})");
+            }
+        }
+    }
+
+    let hdr_y: Vec<u8> = (0..w * h).map(|i| if i % 2 == 0 { 0 } else { 255 }).collect();
+    let neutral = vec![128u8; w.div_ceil(2) * h.div_ceil(2)];
+    let mut hdr_out = vec![0x3Cu8; w * h * 4];
+    assert_eq!(convert_mono_u8_into(&hdr_y, w, h, Range::Full, true, &mut hdr_out), Ok(()));
+    for (i, &v) in hdr_y.iter().enumerate() {
+        assert_eq!(&hdr_out[i * 4..i * 4 + 4], &[v, v, v, 255], "hdr mono px {i}");
+    }
+    assert_eq!(convert_color_u8_into(&hdr_y, &neutral, &neutral, (w, h), Chroma::Cs420, 3, &mut hdr_out), Ok(()));
+    for (i, &v) in hdr_y.iter().enumerate() {
+        assert_eq!(&hdr_out[i * 4..i * 4 + 4], &[v, v, v, 255], "hdr color px {i}");
+    }
+}
