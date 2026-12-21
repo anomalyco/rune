@@ -753,88 +753,74 @@ fn synchronized_horizontal_scroll_offsets_do_not_hash_collide() {
     assert_eq!(rt.core().commit.layout_seen.last_scroll_offsets.capacity(), 0);
 }
 
-#[test]
-fn deferred_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
+fn run_shrink_clamp_with_click(cascade: bool) {
     const STEP: f32 = 100.0;
-    struct S {
-        band: Cell<usize>,
-        clicks: usize,
-    }
+    struct S { band: Cell<usize>, clicks: usize, cascade: bool }
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         let band = cx
             .window_layout_with("content", |r| ((-r[1]).max(0.0) / STEP).floor() as usize)
             .unwrap_or(0);
         s.band.set(band);
-        let content_h = if band >= 2 { 250.0 } else { 1000.0 };
+        // 1-stage: band 2 -> max 50 (band 0). 2-stage: band 3 -> max 150 (band 1) -> max 50 (band 0).
+        let content_h = match (s.cascade, band) {
+            (false, b) if b >= 2 => 250.0,
+            (true, b) if b >= 3 => 350.0,
+            (true, 1) => 250.0,
+            _ => 1000.0,
+        };
+        let btn = el().key("btn").size(100.0, 40.0).fill(NEUTRAL_COLOR).on_press(|st: &mut S| st.clicks += 1);
+        let badge = el()
+            .key(format!("band-{band}"))
+            .size(100.0, 20.0)
+            .fill(badge_color(band))
+            .transition(Transition::opacity())
+            .enter_in_instant();
         row()
             .key("root")
             .size(300.0, 200.0)
-            .child(
-                col()
-                    .key("scroll")
-                    .size(200.0, 200.0)
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .child(el().key("content").w_full().h(content_h)),
-            )
-            .child(
-                col()
-                    .size(100.0, 200.0)
-                    .child(
-                        el().key("btn")
-                            .size(100.0, 40.0)
-                            .fill(NEUTRAL_COLOR)
-                            .on_press(|st: &mut S| st.clicks += 1),
-                    )
-                    .child(
-                        el().key(format!("band-{band}"))
-                            .size(100.0, 20.0)
-                            .fill(badge_color(band))
-                            .transition(Transition::opacity())
-                            .enter_in_instant(),
-                    ),
-            )
+            .child(col().key("scroll").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(el().key("content").w_full().h(content_h)))
+            .child(col().size(100.0, 200.0).child(btn).child(badge))
     }
 
-    let mut rt =
-        Runtime::new(S { band: Cell::new(0), clicks: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    let (start, target, init_band, trigger_band) = if cascade { (294.0, 300.0, 2, 3) } else { (194.0, 200.0, 1, 2) };
+    let mut rt = Runtime::new(S { band: Cell::new(0), clicks: 0, cascade }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle(&mut rt);
-
-    rt.update_if(|_, tx| {
-        tx.scroll_to_instant("scroll", 0.0, 194.0);
-        false
-    });
+    rt.update_if(move |_, tx| { tx.scroll_to_instant("scroll", 0.0, start); false });
     settle(&mut rt);
-    assert_eq!(rt.state.band.get(), 1);
+    assert_eq!(rt.state.band.get(), init_band);
 
-    rt.update_if(|_, tx| {
-        tx.animated();
-        tx.scroll_to_with("scroll", 0.0, 200.0, Spring::new(0.18, 0.0));
-        false
-    });
+    rt.update_if(move |_, tx| { tx.animated(); tx.scroll_to_with("scroll", 0.0, target, Spring::new(0.18, 0.0)); false });
     for _ in 0..60 {
         let animating = rt.frame(DT);
-        if rt.state.band.get() == 2 {
-            assert!(animating);
-            assert!(rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+        if rt.state.band.get() == trigger_band {
+            assert!(animating && rt.core().commit.layout_seen.pending_unprompted_scroll_read);
             break;
         }
     }
-    assert_eq!(rt.state.band.get(), 2);
+    assert_eq!(rt.state.band.get(), trigger_band);
 
-    // Coincident user click on the follow-up frame must still swap band 2 -> 0 unprompted.
     rt.pointer_move(250.0, 20.0);
     rt.pointer_down(250.0, 20.0);
     rt.pointer_up(250.0, 20.0);
-    let animating_next = rt.frame(DT);
-    assert!(!animating_next && !rt.core().animating);
-    assert_eq!(rt.state.band.get(), 0);
-    assert_eq!(rt.state.clicks, 1);
+    assert!(!rt.frame(DT) && !rt.core().animating);
+    assert_eq!((rt.state.band.get(), rt.state.clicks), (0, 1));
+    assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 50.0).abs() < 0.5);
     assert!(!rt.core().commit.layout_seen.pending_unprompted_scroll_read);
     assert!(!rt.core().scene.store().running(), "deferred band swap must not animate enter_in_instant");
     assert!(rt.core().scene.exiting().is_empty());
     assert!(has_rect_fill(&rt, BAND_0_COLOR) && !has_rect_fill(&rt, BAND_2_COLOR));
     assert!(!rt.core_mut().layout_reads_moved());
+}
+
+#[test]
+fn deferred_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
+    run_shrink_clamp_with_click(false);
+}
+
+#[test]
+fn cascading_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
+    run_shrink_clamp_with_click(true);
 }
 
 #[cfg(feature = "retained-paint")]

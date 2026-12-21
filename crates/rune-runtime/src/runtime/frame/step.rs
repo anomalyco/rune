@@ -168,11 +168,9 @@ impl RuntimeCore {
         self.frame.visible_rows_followups = 0;
         self.commit.layout_seen.scroll_read_recommitted = false;
         let mut frame_had_input = self.frame.queue.has_input();
-        if self.commit.layout_seen.pending_unprompted_scroll_read
+        let flush_read_deferred = self.commit.layout_seen.pending_unprompted_scroll_read
             && (frame_had_input || !self.frame.queue.is_empty() || app.has_poll())
-        {
-            self.flush_pending_unprompted_scroll_read_cold(app);
-        }
+            && self.flush_pending_unprompted_scroll_read_cold(app);
         if !polled && app.has_poll() {
             self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
         }
@@ -313,9 +311,11 @@ impl RuntimeCore {
         if hooks::paint::app_drag_view_dirty(self) {
             self.commit.dirty = true;
         }
-        let pending_unprompted_read =
-            std::mem::take(&mut self.commit.layout_seen.pending_unprompted_scroll_read);
-        let read_moved = self.layout_reads_moved();
+        let (pending_unprompted_read, read_moved) = if flush_read_deferred {
+            (false, false)
+        } else {
+            (std::mem::take(&mut self.commit.layout_seen.pending_unprompted_scroll_read), self.layout_reads_moved())
+        };
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() {
             self.commit.relayout = true;
@@ -672,11 +672,14 @@ impl RuntimeCore {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
             self.motion.or_non_text_fill_animating(true);
         }
-        if scroll_tell_pending {
+        if scroll_tell_pending || flush_read_deferred {
             self.motion.or_non_text_fill_animating(true);
         }
-        self.animating =
-            (animating && self.time_scale > 0.0) || filling || retiring_text || scroll_tell_pending;
+        self.animating = (animating && self.time_scale > 0.0)
+            || filling
+            || retiring_text
+            || scroll_tell_pending
+            || flush_read_deferred;
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,
