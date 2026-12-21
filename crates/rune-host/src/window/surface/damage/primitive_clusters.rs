@@ -152,6 +152,17 @@ impl ClipStack {
     }
 
     #[inline]
+    fn from_prefix(clips: &[[u32; 4]]) -> Option<Self> {
+        if clips.len() > MAX_LAYER_DEPTH {
+            return None;
+        }
+        let mut stack = Self::new(None);
+        stack.clips[..clips.len()].copy_from_slice(clips);
+        stack.depth = clips.len();
+        Some(stack)
+    }
+
+    #[inline]
     fn active(&self) -> Option<[u32; 4]> {
         if self.depth > 0 {
             Some(self.clips[self.depth - 1])
@@ -313,29 +324,33 @@ fn apply_step(
 }
 
 #[inline]
-fn step_synced_skip(
-    inst: &Instance,
-    size: (u32, u32),
-    old_stack: &mut ClipStack,
-    new_stack: &mut ClipStack,
-    synced_depth: &mut usize,
-) -> Option<ClusterOutcome> {
-    match step_instance(inst, size, old_stack) {
+fn step_synced_skip(inst: &Instance, size: (u32, u32), w: &mut WalkState) -> Option<ClusterOutcome> {
+    match step_instance(inst, size, &mut w.old_stack) {
         Step::Layer(_) => {
-            new_stack.clips[new_stack.depth] = old_stack.clips[old_stack.depth - 1];
-            new_stack.depth += 1;
-            *synced_depth += 1;
+            w.new_stack.clips[w.new_stack.depth] = w.old_stack.clips[w.old_stack.depth - 1];
+            w.new_stack.depth += 1;
+            w.synced_depth += 1;
             None
         }
         Step::LayerEnd => {
-            new_stack.pop();
-            *synced_depth -= 1;
+            w.new_stack.pop();
+            w.synced_depth -= 1;
+            w.prefix_floor = w.prefix_floor.min(w.synced_depth);
             None
         }
         Step::Plain { .. } => None,
         Step::Fallback => Some(ClusterOutcome::Fallback),
         Step::Unsafe => Some(ClusterOutcome::Unsafe),
     }
+}
+
+#[inline]
+fn step_side(inst: &Instance, size: (u32, u32), bin: BinCtx, w: &mut WalkState, old: bool) -> Option<ClusterOutcome> {
+    let stack = if old { &mut w.old_stack } else { &mut w.new_stack };
+    let step = step_instance(inst, size, stack);
+    w.synced_depth = w.synced_depth.min(stack.depth);
+    w.prefix_floor = w.prefix_floor.min(w.synced_depth);
+    apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
 }
 
 #[inline]
@@ -367,10 +382,9 @@ fn collapse_overlaps(rects: &mut Vec<[u32; 4]>) {
 
 /// Validated target geometry and open prefix layer state passed into [`try_cluster_middle`].
 #[derive(Clone, Copy)]
-#[doc(hidden)] pub struct ClusterCtx {
+#[doc(hidden)] pub struct ClusterCtx<'a> {
     pub size: (u32, u32),
-    pub prefix_clip: Option<[u32; 4]>,
-    pub prefix_depth: usize,
+    pub prefix_clips: &'a [[u32; 4]],
     pub max_area: u64,
     pub is_reordered: bool,
 }
@@ -380,6 +394,7 @@ fn collapse_overlaps(rects: &mut Vec<[u32; 4]>) {
     old_stack: ClipStack,
     new_stack: ClipStack,
     synced_depth: usize,
+    prefix_floor: usize,
     geom_count: usize,
     other_count: usize,
     skipped_unchanged: usize,
@@ -399,22 +414,16 @@ fn walk_cluster_segment(
                 && w.new_stack.depth == w.synced_depth
                 && fast_same_inst(o, n)
             {
-                if let Some(stop) =
-                    step_synced_skip(o, size, &mut w.old_stack, &mut w.new_stack, &mut w.synced_depth)
-                {
+                if let Some(stop) = step_synced_skip(o, size, w) {
                     return Some(stop);
                 }
                 w.skipped_unchanged += 1;
                 continue;
             }
-            let o_step = step_instance(o, size, &mut w.old_stack);
-            w.synced_depth = w.synced_depth.min(w.old_stack.depth);
-            if let Some(stop) = apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            if let Some(stop) = step_side(o, size, bin, w, true) {
                 return Some(stop);
             }
-            let n_step = step_instance(n, size, &mut w.new_stack);
-            w.synced_depth = w.synced_depth.min(w.new_stack.depth);
-            if let Some(stop) = apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+            if let Some(stop) = step_side(n, size, bin, w, false) {
                 return Some(stop);
             }
         }
@@ -424,13 +433,7 @@ fn walk_cluster_segment(
     while oi < old_seg.len() && ni < new_seg.len() {
         let synced = w.old_stack.depth == w.synced_depth && w.new_stack.depth == w.synced_depth;
         if synced && fast_same_inst(&old_seg[oi], &new_seg[ni]) {
-            if let Some(stop) = step_synced_skip(
-                &old_seg[oi],
-                size,
-                &mut w.old_stack,
-                &mut w.new_stack,
-                &mut w.synced_depth,
-            ) {
+            if let Some(stop) = step_synced_skip(&old_seg[oi], size, w) {
                 return Some(stop);
             }
             w.skipped_unchanged += 1;
@@ -444,11 +447,7 @@ fn walk_cluster_segment(
             match shift {
                 SyncShift::AdvanceNew(d) => {
                     for inst in &new_seg[ni..ni + d] {
-                        let step = step_instance(inst, size, &mut w.new_stack);
-                        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
-                        if let Some(stop) =
-                            apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
-                        {
+                        if let Some(stop) = step_side(inst, size, bin, w, false) {
                             return Some(stop);
                         }
                     }
@@ -457,11 +456,7 @@ fn walk_cluster_segment(
                 }
                 SyncShift::AdvanceOld(d) => {
                     for inst in &old_seg[oi..oi + d] {
-                        let step = step_instance(inst, size, &mut w.old_stack);
-                        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
-                        if let Some(stop) =
-                            apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
-                        {
+                        if let Some(stop) = step_side(inst, size, bin, w, true) {
                             return Some(stop);
                         }
                     }
@@ -470,30 +465,34 @@ fn walk_cluster_segment(
                 }
             }
         }
-        let o_step = step_instance(&old_seg[oi], size, &mut w.old_stack);
-        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
-        if let Some(stop) = apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+        if let Some(stop) = step_side(&old_seg[oi], size, bin, w, true) {
             return Some(stop);
         }
-        let n_step = step_instance(&new_seg[ni], size, &mut w.new_stack);
-        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
-        if let Some(stop) = apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+        if let Some(stop) = step_side(&new_seg[ni], size, bin, w, false) {
             return Some(stop);
         }
         oi += 1;
         ni += 1;
+        while oi < old_seg.len() && w.old_stack.depth > w.synced_depth {
+            if let Some(stop) = step_side(&old_seg[oi], size, bin, w, true) {
+                return Some(stop);
+            }
+            oi += 1;
+        }
+        while ni < new_seg.len() && w.new_stack.depth > w.synced_depth {
+            if let Some(stop) = step_side(&new_seg[ni], size, bin, w, false) {
+                return Some(stop);
+            }
+            ni += 1;
+        }
     }
     for inst in &old_seg[oi..] {
-        let step = step_instance(inst, size, &mut w.old_stack);
-        w.synced_depth = w.synced_depth.min(w.old_stack.depth);
-        if let Some(stop) = apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+        if let Some(stop) = step_side(inst, size, bin, w, true) {
             return Some(stop);
         }
     }
     for inst in &new_seg[ni..] {
-        let step = step_instance(inst, size, &mut w.new_stack);
-        w.synced_depth = w.synced_depth.min(w.new_stack.depth);
-        if let Some(stop) = apply_step(step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin) {
+        if let Some(stop) = step_side(inst, size, bin, w, false) {
             return Some(stop);
         }
     }
@@ -505,24 +504,35 @@ fn walk_cluster_segment(
 /// `ctx.max_area`.
 ///
 /// Caller must have validated any open enclosing prefix `Kind::Layer` scopes via
-/// `prefix_layer_clip`, passing their intersected `ctx.prefix_clip` and nesting count
-/// `ctx.prefix_depth`.
+/// `prefix_layer_clip`, passing their cumulative intersected clip stack `ctx.prefix_clips`.
 #[doc(hidden)] pub fn try_cluster_middle(
     prefix: &[Instance],
     old_mid: &[Instance],
     new_mid: &[Instance],
     suffix: &[Instance],
-    ctx: ClusterCtx,
+    ctx: ClusterCtx<'_>,
     suffix_occluders: &[[u32; 4]],
     sub_scratch: &mut Vec<[u32; 4]>,
 ) -> ClusterOutcome {
-    if ctx.size.0 == 0 || ctx.size.1 == 0 {
+    if ctx.size.0 == 0 || ctx.size.1 == 0 || ctx.prefix_clips.len() > MAX_LAYER_DEPTH {
         return ClusterOutcome::Fallback;
     }
     let mut scanned = old_mid.len().saturating_add(new_mid.len());
     if scanned > MAX_CLUSTER_INSTANCES {
         return ClusterOutcome::Fallback;
     }
+    let same_len = old_mid.len() == new_mid.len();
+    // Seed the full prefix clip stack only on unequal-length slices (matching
+    // `accumulate_unequal_union`) so stationary `El::cache` scopes whose opening `Kind::Layer`
+    // trimmed into `prefix` close cleanly; equal-length slices keep `accumulate_slice_union`'s
+    // contract that closing a prefix layer inside the middle fails closed.
+    let Some(seed_stack) = (if same_len {
+        Some(ClipStack::new(ctx.prefix_clips.last().copied()))
+    } else {
+        ClipStack::from_prefix(ctx.prefix_clips)
+    }) else {
+        return ClusterOutcome::Fallback;
+    };
 
     let check_max = suffix_occluders.is_empty();
     let bin = BinCtx {
@@ -537,15 +547,15 @@ fn walk_cluster_segment(
     let mut sym_strips: Vec<[u32; 4]> = Vec::new();
     let mut w = WalkState {
         buckets: [None; GRID * GRID],
-        old_stack: ClipStack::new(ctx.prefix_clip),
-        new_stack: ClipStack::new(ctx.prefix_clip),
-        synced_depth: 0,
+        old_stack: seed_stack,
+        new_stack: seed_stack,
+        synced_depth: seed_stack.depth,
+        prefix_floor: seed_stack.depth,
         geom_count: 0,
         other_count: 0,
         skipped_unchanged: 0,
         probe_budget: SYNC_PROBE_BUDGET,
     };
-    let same_len = old_mid.len() == new_mid.len();
 
     let (mut seg_o, mut seg_n) = (0usize, 0usize);
     for pair in sym_pairs[..sym_count].iter().flatten() {
@@ -599,7 +609,7 @@ fn walk_cluster_segment(
     // (for example a panel whose `Kind::Layer` sits in `old_mid`/`new_mid` while its matching
     // `Kind::LayerEnd` was trimmed into the common suffix).
     let mut suffix_idx = 0usize;
-    while w.old_stack.depth > 0 {
+    while w.old_stack.depth > w.prefix_floor {
         let Some(inst) = suffix.get(suffix_idx) else {
             return ClusterOutcome::Unsafe;
         };
@@ -608,38 +618,26 @@ fn walk_cluster_segment(
             return ClusterOutcome::Fallback;
         }
         if w.old_stack.depth == w.synced_depth && w.new_stack.depth == w.synced_depth {
-            if let Some(stop) = step_synced_skip(
-                inst,
-                ctx.size,
-                &mut w.old_stack,
-                &mut w.new_stack,
-                &mut w.synced_depth,
-            ) {
+            if let Some(stop) = step_synced_skip(inst, ctx.size, &mut w) {
                 return stop;
             }
         } else {
-            let o_step = step_instance(inst, ctx.size, &mut w.old_stack);
-            w.synced_depth = w.synced_depth.min(w.old_stack.depth);
-            if let Some(stop) =
-                apply_step(o_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
-            {
+            if let Some(stop) = step_side(inst, ctx.size, bin, &mut w, true) {
                 return stop;
             }
-            let n_step = step_instance(inst, ctx.size, &mut w.new_stack);
-            w.synced_depth = w.synced_depth.min(w.new_stack.depth);
-            if let Some(stop) =
-                apply_step(n_step, &mut w.buckets, &mut w.geom_count, &mut w.other_count, bin)
-            {
+            if let Some(stop) = step_side(inst, ctx.size, bin, &mut w, false) {
                 return stop;
             }
         }
         suffix_idx += 1;
     }
 
-    // Phase 2: verify every layer still open from the common prefix closes cleanly in the remaining
-    // suffix so an unbalanced opening prefix layer always fails closed.
-    if ctx.prefix_depth > 0 {
-        let mut open = ctx.prefix_depth;
+    // Phase 2: whenever the common prefix had an open layer, verify the remaining suffix balances
+    // from `open_prefix` (even when `open_prefix == 0` after all prefix layers closed inside `mid`,
+    // so an unmatched trailing `Kind::LayerEnd` still fails closed).
+    let open_prefix = ctx.prefix_clips.len() - seed_stack.depth + w.prefix_floor;
+    if !ctx.prefix_clips.is_empty() {
+        let mut open = open_prefix;
         for inst in &suffix[suffix_idx..] {
             match inst.kind() {
                 Some(Kind::Layer) => {
