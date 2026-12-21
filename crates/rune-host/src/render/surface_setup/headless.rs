@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
+use super::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
 use super::apple_unavailable_backend_error;
-use super::{Gpu, SurfaceSetupError};
+use crate::render::Gpu;
 
 #[cfg(target_arch = "wasm32")]
 #[cold]
