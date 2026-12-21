@@ -5,7 +5,11 @@ use super::*;
 
 #[doc(hidden)] pub struct VisualChannelCtx<'a> {
     #[doc(hidden)] pub nodes: &'a [Node],
-    #[doc(hidden)] pub unseen: &'a [bool],
+    #[doc(hidden)] pub unseen: &'a mut crate::runtime::motion::unseen_presence::UnseenState,
+    #[doc(hidden)] pub taffy: &'a LayoutEngine,
+    #[doc(hidden)] pub overrides: &'a HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub origins: &'a [[f32; 2]],
+    #[doc(hidden)] pub last: &'a mut paint_tracks::Finder,
     #[doc(hidden)] pub i: usize,
     #[doc(hidden)] pub old: Option<usize>,
     #[doc(hidden)] pub id: NodeId,
@@ -34,6 +38,10 @@ impl RuntimeCore {
         let VisualChannelCtx {
             nodes,
             unseen,
+            taffy,
+            overrides,
+            origins,
+            last,
             i,
             old,
             id,
@@ -57,7 +65,17 @@ impl RuntimeCore {
 
         // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
         let (instant, vis) = (
-            (instant && !riding) || hidden_snap || self.enters_unseen(nodes, unseen, i),
+            (instant && !riding)
+                || hidden_snap
+                || self.enters_unseen_at(
+                    unseen,
+                    nodes,
+                    self.tree.prev_geom(taffy),
+                    types::NodeGeom::curr(taffy, overrides, &self.tree.exiting_boxes, &[], origins),
+                    last,
+                    i,
+                    old,
+                ),
             &nodes[i].vis,
         );
         if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Blur)
@@ -128,8 +146,34 @@ impl RuntimeCore {
         {
             paint_tracks::commit_paint(&mut self.scene, id, P_PRESS_C, prev_press, vis.press(), spring_c, instant);
         }
-        if (!vis.cold.is_empty() || prev_cold || self.motion.has_retreating_shadows(id))
-            && paint_tracks::commit_cold_paint(
+        let mut reveal_enters_unseen = None;
+        if !vis.cold.is_empty() || prev_cold || self.motion.has_retreating_shadows(id) {
+            if unseen.is_lazy()
+                && !first
+                && !concealing
+                && !hidden_snap
+                && !mount_whole_enter
+                && nodes[i].matched.is_none()
+                && (!vis.shadows.is_empty() || prev_cold || self.motion.has_retreating_shadows(id))
+                && nodes[i].text().is_some_and(|spec| spec.reveal >= 0.0)
+                && !(tx_commit.snaps()
+                    && !matches!(tx_commit, Commit::Unprompted)
+                    && !(keeps_flights
+                        && was_present
+                        && self.motion.reveal_fading(id)
+                        && (reflow || old.is_some_and(|o| self.tree.nodes[o].vis.reflow_motion))))
+            {
+                reveal_enters_unseen = Some(self.enters_unseen_at(
+                    unseen,
+                    nodes,
+                    self.tree.prev_geom(taffy),
+                    types::NodeGeom::curr(taffy, overrides, &self.tree.exiting_boxes, &[], origins),
+                    last,
+                    i,
+                    old,
+                ));
+            }
+            if paint_tracks::commit_cold_paint(
                 &mut self.scene,
                 &mut self.motion.retreating_shadows,
                 &self.tree.nodes,
@@ -141,9 +185,9 @@ impl RuntimeCore {
                 spring_l,
                 instant,
                 self.reduced_motion,
-            )
-        {
-            self.paint.record_moved([id]);
+            ) {
+                self.paint.record_moved([id]);
+            }
         }
 
         // Streaming word reveal.
@@ -164,7 +208,17 @@ impl RuntimeCore {
                 || concealing
                 || hidden_snap
                 || mount_whole_enter
-                || self.enters_unseen(nodes, unseen, i);
+                || reveal_enters_unseen.unwrap_or_else(|| {
+                    self.enters_unseen_at(
+                        unseen,
+                        nodes,
+                        self.tree.prev_geom(taffy),
+                        types::NodeGeom::curr(taffy, overrides, &self.tree.exiting_boxes, &[], origins),
+                        last,
+                        i,
+                        old,
+                    )
+                });
             self.motion.commit_reveal(
                 id,
                 content,

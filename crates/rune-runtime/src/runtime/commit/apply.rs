@@ -210,13 +210,47 @@ impl RuntimeCore {
         }
         #[cfg(any(test, feature = "test-helpers"))]
         { self.commit.memo_reuse.last_skip_spans_len = skip_spans.len(); }
+        let pure_static_relayout = tx.relayout
+            && kind == relayout::CommitKind::Relayout
+            && !tracing
+            && !first
+            && !concealing
+            && !any_replaced
+            && assume_old_present
+            && old_present_len == self.tree.nodes.len()
+            && nodes.len() == old_present_len
+            && self.scene.exiting().is_empty()
+            && self.scene.store().active_len() == 0
+            && live_by_id.is_empty()
+            && next_summary.instant_animated.is_empty()
+            && next_summary.reveal_text.is_empty()
+            && next_summary.growth.is_empty()
+            && self.motion.reveals_is_empty()
+            && self.motion.grows.is_empty()
+            && self.motion.flying.is_empty()
+            && self.motion.retreating_shadows.is_empty();
         let unseen_needed = in_place_info.is_none()
+            && !pure_static_relayout
             && (tracing || !instant || !live_by_id.is_empty() || !next_summary.instant_animated.is_empty()
                 || (!next_summary.reveal_text.is_empty() && !first && !concealing && (matches!(tx.commit, Commit::Unprompted) || (keeps_flights && !self.motion.reveals_is_empty())))
                 || (matches!(tx.commit, Commit::Unprompted) && !first && !concealing && !next_summary.growth.is_empty() && !self.motion.grows.is_empty()));
         let old_preorder = prev_summary_valid && !scratch.prev_summary.flags.has_non_preorder();
         let has_above = (next_summary.flags.flag_bits & prune::flags::F_ABOVE) != 0;
-        let unseen = self.unseen_before_and_after(&nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &skip_spans, unseen_needed, next_summary.flags.has_non_preorder(), has_above, old_preorder, &mut scratch.unseen, &mut scratch.old_finder);
+        let mut unseen = self.unseen_state(
+            &nodes,
+            self.tree.prev_geom(&taffy),
+            types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins),
+            &skip_spans,
+            unseen_needed,
+            next_summary.flags.has_non_preorder(),
+            has_above,
+            old_preorder,
+            !next_summary.flags.portal_roots.is_empty(),
+            old_present_len == self.tree.nodes.len(),
+            any_gone,
+            std::mem::take(&mut scratch.unseen),
+            &mut scratch.old_finder,
+        );
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && in_place_info.is_none() && !matches!(kind, relayout::CommitKind::Relayout) {
             unkeyed::check_unkeyed_shifts_with_summary(
@@ -378,7 +412,9 @@ impl RuntimeCore {
                     && nodes[i].transition().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting && !self.reduced_motion;
                 let already_initial = enters_at_once || nodes[i].instant_entrances() || mount_whole_now || nodes[i].virtual_mount() || quiet_row;
-                let enters_unseen = if !already_initial || (tracing && !first) { self.mounts_unseen(&nodes, &unseen, i) } else { false };
+                let enters_unseen = if !already_initial || (tracing && !first) {
+                    self.mounts_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), last, i, old)
+                } else { false };
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter || mount_whole_now) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 // An instant entrance can still need a frame spring to follow a moving sibling.
@@ -426,8 +462,9 @@ impl RuntimeCore {
                 let follows_window = tx.window_step && !is_flying
                     && !self.scene.store().is_animating(id, prop::FRAME);
                 // Out of sight before and after: nobody would see it move.
-                let out_of_sight = unseen.get(i).copied().unwrap_or(false) && nodes[i].matched.is_none()
-                    && !is_flying;
+                let out_of_sight = nodes[i].matched.is_none()
+                    && !is_flying
+                    && self.is_unseen_at(&mut unseen, &nodes, self.tree.prev_geom(&taffy), types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), last, i, old);
                 if !out_of_sight && !nodes[i].instant_changes() && live_row.is_some_and(|(root, _)| root == i) {
                     reorder_jump = shift.unwrap_or(0.0);
                 }
@@ -628,7 +665,7 @@ impl RuntimeCore {
                 self.apply_rotations_cold(&nodes[i], rot, sequence_playing, was_present, rest_base_quiet, spring_l);
             }
             self.apply_visual_channels(channels::VisualChannelCtx {
-                nodes: &nodes, unseen: &unseen, i, old, id, was_present, instant, riding, hidden_snap,
+                nodes: &nodes, unseen: &mut unseen, taffy: &taffy, overrides: &next_overrides, origins: &next_origins, last, i, old, id, was_present, instant, riding, hidden_snap,
                 mount_whole_enter: mount_whole_now && (!was_present || was_exiting),
                 first, concealing, keeps_flights, reflow, time_scaled, now,
                 spring_l, spring_c, spring_tc, tx_commit: tx.commit, tx_unprompted: tx.unprompted,
@@ -656,7 +693,8 @@ impl RuntimeCore {
         whole_mounted.clear();
         (scratch.concealed, scratch.arrivals, scratch.mounted, scratch.unseen_ids, scratch.parent_slots) = (concealed, arrivals, mounted, unseen_ids, parent_slots);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh, scratch.whole_mounted) = (slid, top_moved, rides_y, parent_dh, whole_mounted);
-        (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id);
+        scratch.unseen = unseen.into_scratch();
+        (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.live_by_id) = (held, unkeyed_snap, next_has_revealed, live_by_id);
         self.finalize_apply(
             app,
             tx,
