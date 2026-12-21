@@ -2093,6 +2093,134 @@ for chunk in manifest.get("chunks") or []:
 PY
 }
 
+optimize_split_chunk() {
+    local chunk_path=$1 keep_names=$2 run_wasm_opt=$3
+    if ! $keep_names; then
+        strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; return 1; }
+        mv "${chunk_path}.stripped" "$chunk_path" || { rm -f "${chunk_path}.stripped"; return 1; }
+    fi
+    if $run_wasm_opt; then
+        optimize_wasm_file "$chunk_path" "$keep_names" false true || return 1
+    fi
+}
+
+# Optimizes split chunks (shared + feature chunks) across a Bash 3.2-compatible bounded worker pool.
+# Strips each chunk's name section before transfer-size measurement when --names is off so
+# unoptimized and wasm-opt candidates are compared on exact delivered bytes. Each worker writes
+# only to per-chunk scratch paths (<chunk>.stripped, <chunk>.opt.wasm, <chunk>.trial-*.wasm),
+# buffers output for deterministic replay in chunk order, and sets BINARYEN_CORES=1 when running
+# concurrently to avoid N x N thread oversubscription while leaving main.wasm with full cores.
+optimize_split_chunks() {
+    local split_stage=$1 keep_names=$2 run_wasm_opt=$3
+    shift 3
+    local max_jobs=""
+    if [[ -n ${RUNE_WEB_OPT_JOBS+x} ]]; then
+        max_jobs=$RUNE_WEB_OPT_JOBS
+        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]] || (( ${#max_jobs} > 6 )); then
+            echo "invalid RUNE_WEB_OPT_JOBS: $max_jobs (expected positive integer <= 999999)" >&2
+            return 1
+        fi
+    else
+        local detected=""
+        if command -v nproc >/dev/null 2>&1; then
+            detected=$(nproc 2>/dev/null || true)
+        fi
+        if [[ -z $detected ]] && command -v sysctl >/dev/null 2>&1; then
+            detected=$(sysctl -n hw.ncpu 2>/dev/null || true)
+        fi
+        detected=${detected%$'\r'}
+        if [[ -z $detected ]]; then
+            detected=${NUMBER_OF_PROCESSORS:-}
+            detected=${detected%$'\r'}
+        fi
+        if [[ ! $detected =~ ^[1-9][0-9]*$ ]] || (( ${#detected} > 6 )); then
+            detected=4
+        fi
+        max_jobs=$detected
+    fi
+    local -a chunk_files=()
+    if (($#)); then
+        chunk_files=("$@")
+    fi
+    local chunk_count=${#chunk_files[@]}
+    if (( chunk_count == 0 )); then
+        return 0
+    fi
+    local cf chunk_path
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        chunk_path="$split_stage/$cf"
+        if [[ ! -f $chunk_path ]]; then
+            echo "split chunk missing from stage: $chunk_path" >&2
+            return 1
+        fi
+    done
+    if $keep_names && ! $run_wasm_opt; then
+        return 0
+    fi
+    if (( max_jobs < 1 )); then
+        max_jobs=1
+    elif (( max_jobs > chunk_count )); then
+        max_jobs=$chunk_count
+    fi
+    if (( max_jobs == 1 )); then
+        for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+            optimize_split_chunk "$split_stage/$cf" "$keep_names" "$run_wasm_opt" || return 1
+        done
+        return 0
+    fi
+    local log_dir
+    log_dir=$(mktemp -d "$split_stage/.opt-logs-XXXXXX") || return 1
+    local -a active_pids=() remaining_pids=()
+    local failed=0 idx=0 pid
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        while (( ${#active_pids[@]} >= max_jobs )); do
+            remaining_pids=()
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    remaining_pids+=("$pid")
+                elif ! wait "$pid"; then
+                    failed=1
+                fi
+            done
+            active_pids=(${remaining_pids[@]+"${remaining_pids[@]}"})
+            if (( ${#active_pids[@]} >= max_jobs )); then
+                sleep 0.05 2>/dev/null || sleep 1
+            fi
+        done
+        if (( failed )); then
+            break
+        fi
+        chunk_path="$split_stage/$cf"
+        (
+            export BINARYEN_CORES=1
+            optimize_split_chunk "$chunk_path" "$keep_names" "$run_wasm_opt"
+        ) >"$log_dir/$idx.out" 2>"$log_dir/$idx.err" &
+        active_pids+=("$!")
+        idx=$((idx + 1))
+    done
+    for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+        if ! wait "$pid"; then
+            failed=1
+        fi
+    done
+    local log_idx=0
+    while (( log_idx < idx )); do
+        if [[ -s "$log_dir/$log_idx.out" ]]; then
+            cat "$log_dir/$log_idx.out"
+        fi
+        if [[ -s "$log_dir/$log_idx.err" ]]; then
+            cat "$log_dir/$log_idx.err" >&2
+        fi
+        log_idx=$((log_idx + 1))
+    done
+    if ! rm -rf "$log_dir"; then
+        failed=1
+    fi
+    if (( failed )); then
+        return 1
+    fi
+}
+
 build_split_wasm() {
     local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
     shift 5
@@ -2221,25 +2349,8 @@ PY
         strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
     fi
 
-    # Optimize every split chunk (shared + feature chunks) independently.
-    # Strip any name section before brotli measurement when --names is off so unoptimized
-    # and wasm-opt candidates are compared on exact delivered bytes.
-    local cf chunk_path
-    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
-        chunk_path="$split_stage/$cf"
-        if [[ ! -f $chunk_path ]]; then
-            echo "split chunk missing from stage: $chunk_path" >&2
-            rm -rf "$split_stage"
-            return 1
-        fi
-        if ! $keep_names; then
-            strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; rm -rf "$split_stage"; return 1; }
-            mv "${chunk_path}.stripped" "$chunk_path" || { rm -rf "$split_stage"; return 1; }
-        fi
-        if $run_wasm_opt; then
-            optimize_wasm_file "$chunk_path" "$keep_names" false true || { rm -rf "$split_stage"; return 1; }
-        fi
-    done
+    # Optimize every split chunk (shared + feature chunks) in parallel with bounded concurrency.
+    optimize_split_chunks "$split_stage" "$keep_names" "$run_wasm_opt" ${chunk_files[@]+"${chunk_files[@]}"} || { rm -rf "$split_stage"; return 1; }
 
     # Synchronize post-opt main wasm into $split_stage, finalize content hashes + build_id,
     # then pull the stamped main wasm and finalized chunks into $next_dir.
