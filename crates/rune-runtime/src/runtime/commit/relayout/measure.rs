@@ -567,7 +567,7 @@ impl Measurement<'_> {
                         text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.prev_geom(&taffy), w, epoch_stale, reflow)
                     } else {
                         orig_para.is_none_or(|old_id| matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) == old_id))
-                            && text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.prev_geom(&taffy), self.curr_geom(&taffy), w, scale, epoch_stale, reflow)
+                            && text_layout::can_keep_reused_text_layout_with_text(&nodes[i], spec, old, self.prev_geom(&taffy), self.curr_geom(&taffy), w, scale, epoch_stale, reflow, text)
                     }
                 } else {
                     let carried = text_layout::can_keep_carried_single_line_layout(&nodes[i], spec, w, scale, epoch_stale);

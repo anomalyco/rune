@@ -568,6 +568,21 @@ fn can_carry_single_line_across_rebuild(
 #[doc(hidden)] pub fn can_keep_reused_text_layout(
     node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
 ) -> bool {
+    can_keep_reused_text_layout_inner(node, spec, old, old_geom, new_geom, w, scale, epoch_stale, reflow, None)
+}
+
+/// Like [`can_keep_reused_text_layout`], also keeping plain wrapped `Start`-aligned LTR `Single`
+/// layouts that fit `w` on one line or inside their cached `LayoutHints` break-width interval.
+#[inline]
+pub(crate) fn can_keep_reused_text_layout_with_text(
+    node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>, text: &TextSystem,
+) -> bool {
+    can_keep_reused_text_layout_inner(node, spec, old, old_geom, new_geom, w, scale, epoch_stale, reflow, Some(text))
+}
+#[inline]
+fn can_keep_reused_text_layout_inner(
+    node: &Node, spec: &TextSpec, old: &Node, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>, text: Option<&TextSystem>,
+) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if node.input.is_some() {
         // Cloned same-path inputs share `NodeCold` (`InputSpec`) and `TextSpec`. `release_kept_layouts`
@@ -625,11 +640,9 @@ fn can_carry_single_line_across_rebuild(
     if !text_width_sensitive(spec) {
         return spec.align == Align::Start;
     }
-    !spec.wrap
-        && node.elided.is_none()
-        && spec.align == Align::Start
-        && reflow.is_none()
-        && single_line_fits_without_elision(layout, spec, w, scale)
+    if node.elided.is_some() || spec.align != Align::Start || reflow.is_some() { return false; }
+    if !spec.wrap { return single_line_fits_without_elision(layout, spec, w, scale); }
+    text.is_some_and(|text| scratch::can_keep_wrapped_single(layout, spec, w, scale, text))
 }
 
 /// Whether a non-memo-reused text node that already carries an un-elided layout (a `!spec.wrap`

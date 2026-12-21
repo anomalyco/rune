@@ -194,11 +194,16 @@ impl NodesRef<'_> {
         let Some(spec) = n.text_spec() else { return false };
         if spec.redacted || scratch::has_non_plain_text_extra(spec) { return false; }
         let wrap = spec.wrap;
-        if !wrap
-            && n.elided.is_none()
+        if n.elided.is_none()
             && n.text_epoch() == text.text_epoch()
             && n.input.is_none()
             && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+            && (!wrap
+                || matches!(
+                    avail_w,
+                    AvailableSpace::Definite(w)
+                        if n.text_layout().is_some_and(|l| scratch::can_keep_wrapped_single(l, spec, w, scale, text))
+                ))
         {
             return false;
         }
@@ -383,27 +388,39 @@ fn compute_layout_inner(
             let epoch_before = text.text_epoch();
             let existing_layout = if !is_masked_secure
                 && live_ph.is_none()
-                && !spec.wrap
                 && nodes[i].elided.is_none()
                 && nodes[i].text_epoch() == epoch_before
             {
-                let can_reuse = if spec.cold.live.is_some() {
-                    !spec.cold.live_reflow
-                } else {
-                    !is_input
-                        && !node_secure
-                        && !spec.redacted
-                        && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-                };
-                if can_reuse {
-                    nodes[i].text_layout().filter(|l| {
-                        spec.cold.live.is_some()
-                            || match l {
-                                TextLayout::Single(_) => true,
-                                TextLayout::Custom(_) => text.has_measurer() && spec.spans.is_empty(),
-                                TextLayout::Paragraphs(_) | TextLayout::Columns(_) => false,
-                            }
-                    })
+                if !spec.wrap {
+                    let can_reuse = if spec.cold.live.is_some() {
+                        !spec.cold.live_reflow
+                    } else {
+                        !is_input
+                            && !node_secure
+                            && !spec.redacted
+                            && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+                    };
+                    if can_reuse {
+                        nodes[i].text_layout().filter(|l| {
+                            spec.cold.live.is_some()
+                                || match l {
+                                    TextLayout::Single(_) => true,
+                                    TextLayout::Custom(_) => text.has_measurer() && spec.spans.is_empty(),
+                                    TextLayout::Paragraphs(_) | TextLayout::Columns(_) => false,
+                                }
+                        })
+                    } else {
+                        None
+                    }
+                } else if !min_content
+                    && !is_input
+                    && !node_secure
+                    && !spec.redacted
+                    && spec.cold.live.is_none()
+                    && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+                {
+                    let ts: &TextSystem = text;
+                    w.and_then(|w| nodes[i].text_layout().filter(|l| scratch::can_keep_wrapped_single(l, spec, w, scale, ts)))
                 } else {
                     None
                 }
@@ -977,5 +994,234 @@ mod tests {
         assert!(scratch.wrapped_size.is_empty());
         scratch.rest();
         assert!(scratch.wrapped_size.is_empty());
+    }
+
+    #[test]
+    fn wrapped_interval_and_single_line_reuse_skips_lay_out_text_and_rejects_invalid() {
+        use std::rc::Rc;
+
+        use super::super::{FIT_SLACK, can_keep_reused_text_layout, can_keep_reused_text_layout_with_text, scratch};
+        use crate::runtime::commit::relayout::take_lay_out_text_calls;
+        use crate::runtime::motion::tracks::ReflowState;
+        use crate::text::{BrokenParagraph, TextLayout, pretty_wrap, set_pretty_wrap};
+        use crate::{Align, col};
+
+        struct PrettyGuard(bool);
+        impl Drop for PrettyGuard {
+            fn drop(&mut self) {
+                set_pretty_wrap(self.0);
+            }
+        }
+
+        const PARA: &str = "Wrapped paragraph prose spanning multiple lines inside a column so greedy breaking keeps a non-empty width validity interval across small viewport resizes.";
+        const SHORT: &str = "Short label";
+
+        let style = TextStyle::new(14.0, 400.0);
+        let mut probe_ts = make_ts();
+        let mut cmp_ts = make_ts();
+        let (w_base, w_in, w_out) = (220..=380)
+            .step_by(4)
+            .find_map(|wb| {
+                let wb = wb as f32;
+                let bp = probe_ts.layout_rich(PARA, &[], style, 1.0, Some(wb + FIT_SLACK));
+                let wi = wb - 1.0;
+                if bp.len() < 2 || !probe_ts.fits_cached_width(&bp, wi + FIT_SLACK) {
+                    return None;
+                }
+                let wo = (120..wb as i32)
+                    .rev()
+                    .step_by(12)
+                    .map(|w| w as f32)
+                    .find(|&w| {
+                        !probe_ts.fits_cached_width(&bp, w + FIT_SLACK)
+                            && cmp_ts.layout_rich(PARA, &[], style, 1.0, Some(w + FIT_SLACK)).len() != bp.len()
+                    })?;
+                Some((wb, wi, wo))
+            })
+            .expect("expected a wrapped base width with both in-interval and out-of-interval widths");
+
+        fn plain_view(_: &(), _: &mut Cx<()>) -> El {
+            let style = TextStyle::new(14.0, 400.0);
+            col()
+                .w_full()
+                .child(text(PARA).key("multi").font(style).w_full().wrap().wrap_greedy())
+                .child(text(SHORT).key("short").font(style).w_full().wrap().wrap_greedy())
+        }
+        fn single_of(rt: &Runtime<()>, key: &str) -> Rc<BrokenParagraph> {
+            Rc::clone(
+                rt.core()
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|n| n.key.as_deref() == Some(key))
+                    .expect("node")
+                    .text_layout()
+                    .and_then(TextLayout::single)
+                    .expect("single layout"),
+            )
+        }
+        fn epoch_of(rt: &Runtime<()>, key: &str) -> u32 {
+            rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node").epoch
+        }
+        fn rect_of(rt: &Runtime<()>, key: &str) -> [f32; 4] {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("element").rect
+        }
+
+        let mut rt = Runtime::with_text((), plain_view, (w_base, 600.0), Env::new(true, 1.0), make_ts());
+        rt.frame(0.0);
+        let multi0 = single_of(&rt, "multi");
+        let short0 = single_of(&rt, "short");
+        let (multi_ep0, short_ep0) = (epoch_of(&rt, "multi"), epoch_of(&rt, "short"));
+        assert!(multi0.len() >= 2 && short0.len() == 1);
+        assert!(rt.core().text.fits_cached_width(&multi0, w_in + FIT_SLACK));
+
+        // 1. In-interval and single-line resizes stay on Relayout, keep exact Rc & epoch, skip lay_out_text.
+        let rebuilds0 = rt.core().stats.rebuilds;
+        let (shaped0, rebroken0) = (rt.core().text.shaped, rt.core().text.rebroken);
+        for (step, &w) in [w_in, w_base, w_in].iter().enumerate() {
+            let _ = take_lay_out_text_calls();
+            rt.set_viewport((w, 600.0), 1.0);
+            rt.frame((step + 1) as f64 / 60.0);
+            assert_eq!(rt.core().stats.rebuilds, rebuilds0, "w={w}: must stay on Relayout");
+            assert_eq!(take_lay_out_text_calls(), 0, "w={w}: in-interval and single-line must skip lay_out_text");
+            assert_eq!((rt.core().text.shaped, rt.core().text.rebroken), (shaped0, rebroken0));
+            assert!(Rc::ptr_eq(&single_of(&rt, "multi"), &multi0));
+            assert!(Rc::ptr_eq(&single_of(&rt, "short"), &short0));
+            assert_eq!((epoch_of(&rt, "multi"), epoch_of(&rt, "short")), (multi_ep0, short_ep0));
+        }
+
+        // Exact geometry and first-baseline parity at `w_in` against a fresh runtime.
+        let mut fresh = Runtime::with_text((), plain_view, (w_in, 600.0), Env::new(true, 1.0), make_ts());
+        fresh.frame(0.0);
+        let fresh_multi = single_of(&fresh, "multi");
+        assert_eq!(rect_of(&rt, "multi"), rect_of(&fresh, "multi"));
+        assert_eq!(multi0.len(), fresh_multi.len());
+        assert_eq!(multi0.width().to_bits(), fresh_multi.width().to_bits());
+        assert_eq!(multi0.height().to_bits(), fresh_multi.height().to_bits());
+        let first_bl = |r: &Runtime<()>| {
+            r.core()
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some("multi"))
+                .unwrap()
+                .text_layout()
+                .unwrap()
+                .view()
+                .first_baseline()
+        };
+        assert_eq!(first_bl(&rt), first_bl(&fresh));
+
+        // 2. Direct predicate & reuse-gate checks (alignment, max_lines, ellipsis, indent, pretty).
+        {
+            let core = rt.core();
+            let geom = core.geom();
+            let ts = &core.text;
+            let m_node = core.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap();
+            let m_spec = m_node.text_spec().unwrap();
+            let s_node = core.tree.nodes.iter().find(|n| n.key.as_deref() == Some("short")).unwrap();
+            let s_spec = s_node.text_spec().unwrap();
+            let wp = w_in + FIT_SLACK;
+            assert!(scratch::can_keep_wrapped_single_for_width(&multi0, m_spec, wp, ts));
+            assert!(!scratch::can_keep_wrapped_single_for_width(&multi0, m_spec, w_out + FIT_SLACK, ts));
+            assert!(scratch::can_keep_wrapped_single_for_width(&short0, s_spec, short0.full_width() + 1.0, ts));
+            assert!(!scratch::can_keep_wrapped_single_for_width(&short0, s_spec, short0.full_width(), ts), "1/64 px margin");
+
+            for (label, mutate) in [
+                ("center", (|s: &mut crate::el::TextSpec| s.align = Align::Center) as fn(&mut crate::el::TextSpec)),
+                ("end", |s| s.align = Align::End),
+                ("justify", |s| s.justify = true),
+                ("max_lines", |s| s.max_lines = 2),
+                ("truncate", |s| s.truncate = true),
+                ("truncate_fade", |s| s.truncate_fade = true),
+                ("text_indent", |s| s.cold.text_indent = 8.0),
+                ("no_wrap_ranges", |s| s.cold.no_wrap_ranges.push((0, 4))),
+            ] {
+                let mut bad = m_spec.clone();
+                mutate(&mut bad);
+                assert!(!scratch::can_keep_wrapped_single_for_width(&multi0, &bad, wp, ts), "{label} must reject");
+            }
+            let mut nl_spec = s_spec.clone();
+            nl_spec.content = "Short\nlabel".into();
+            assert!(!scratch::can_keep_wrapped_single_for_width(&short0, &nl_spec, wp, ts), "newline must reject");
+
+            {
+                let _guard = PrettyGuard(pretty_wrap());
+                set_pretty_wrap(true);
+                let mut pretty_spec = m_spec.clone();
+                pretty_spec.flags.set(crate::el::TextFlags::GREEDY, false);
+                assert!(pretty_spec.pretty());
+                assert!(!scratch::can_keep_wrapped_single_for_width(&multi0, &pretty_spec, wp, ts), "pretty must reject");
+                assert!(scratch::can_keep_wrapped_single_for_width(&multi0, m_spec, wp, ts), "greedy stays eligible");
+            }
+
+            assert!(!can_keep_reused_text_layout(m_node, m_spec, m_node, geom, geom, w_base, 1.0, false, None));
+            assert!(can_keep_reused_text_layout_with_text(m_node, m_spec, m_node, geom, geom, w_base, 1.0, false, None, ts));
+            assert!(!can_keep_reused_text_layout_with_text(m_node, m_spec, m_node, geom, geom, w_base, 1.0, true, None, ts));
+            assert!(!can_keep_reused_text_layout_with_text(m_node, m_spec, m_node, geom, geom, w_base, 2.0, false, None, ts));
+            assert!(!can_keep_reused_text_layout_with_text(m_node, m_spec, m_node, geom, geom, w_out, 1.0, false, None, ts));
+            assert!(!can_keep_reused_text_layout_with_text(
+                m_node,
+                m_spec,
+                m_node,
+                geom,
+                geom,
+                w_base,
+                1.0,
+                false,
+                Some(ReflowState { width: w_in, live: false }),
+                ts,
+            ));
+        }
+
+        // 3. Out-of-interval resize re-breaks `multi` while keeping `short`.
+        let _ = take_lay_out_text_calls();
+        rt.set_viewport((w_out, 600.0), 1.0);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(take_lay_out_text_calls(), 1, "only out-of-interval multi-line leaf should run lay_out_text");
+        let multi_out = single_of(&rt, "multi");
+        assert!(!Rc::ptr_eq(&multi_out, &multi0) && multi_out.len() != multi0.len());
+        assert!(Rc::ptr_eq(&single_of(&rt, "short"), &short0));
+
+        // 4. `rest()` drains `LayoutHints` and `invalidate_measurements()` clears cache + bumps epoch.
+        rt.set_viewport((w_base, 600.0), 1.0);
+        rt.frame(5.0 / 60.0);
+        let multi_b = single_of(&rt, "multi");
+        assert!(rt.core().text.fits_cached_width(&multi_b, w_in + FIT_SLACK));
+        let _ = rt.core_mut().text.rest();
+        assert!(!rt.core().text.fits_cached_width(&multi_b, w_in + FIT_SLACK), "rest() must drain LayoutHints");
+        let _ = take_lay_out_text_calls();
+        rt.set_viewport((w_in, 600.0), 1.0);
+        rt.frame(6.0 / 60.0);
+        assert_eq!(take_lay_out_text_calls(), 1, "drained hints must force multi-line lay_out_text");
+        let multi_c = single_of(&rt, "multi");
+        assert!(!Rc::ptr_eq(&multi_c, &multi_b));
+
+        let shaped_before_inv = rt.core().text.shaped;
+        rt.core_mut().text.invalidate_measurements();
+        assert!(!rt.core().text.fits_cached_width(&multi_c, w_base + FIT_SLACK));
+        let _ = take_lay_out_text_calls();
+        rt.set_viewport((w_base, 600.0), 1.0);
+        rt.frame(7.0 / 60.0);
+        assert_eq!(rt.core().stats.rebuilds, rebuilds0, "epoch-bumped resize stays on Relayout");
+        assert_eq!(take_lay_out_text_calls(), 2, "font-epoch bump / cache clear must re-lay out both leaves");
+        assert!(rt.core().text.shaped > shaped_before_inv);
+        assert!(!Rc::ptr_eq(&single_of(&rt, "multi"), &multi_c));
+        assert!(!Rc::ptr_eq(&single_of(&rt, "short"), &short0));
+
+        // 5. Centered and `max_lines`-clamped wrapped leaves still run `lay_out_text` on in-interval resize.
+        fn rejected_view(_: &(), _: &mut Cx<()>) -> El {
+            let style = TextStyle::new(14.0, 400.0);
+            col()
+                .w_full()
+                .child(text(PARA).key("center").font(style).w_full().wrap().wrap_greedy().align(Align::Center))
+                .child(text(PARA).key("clamped").font(style).w_full().wrap().wrap_greedy().max_lines(2))
+        }
+        let mut rt_rej = Runtime::with_text((), rejected_view, (w_base, 600.0), Env::new(true, 1.0), make_ts());
+        rt_rej.frame(0.0);
+        let _ = take_lay_out_text_calls();
+        rt_rej.set_viewport((w_in, 600.0), 1.0);
+        rt_rej.frame(1.0 / 60.0);
+        assert_eq!(take_lay_out_text_calls(), 2, "centered and clamped wrapped leaves must not skip lay_out_text");
     }
 }

@@ -318,6 +318,103 @@ pub(super) fn is_matching_wrapped_single(laid: &TextLayout, wrap_px: Option<f32>
     )
 }
 
+/// Safety margin (device px) matching `rune_text`'s `SINGLE_LINE_MARGIN` (`1/64 px`) so single-line
+/// boundary widths within `1/64 px` always take the full `TextSystem` breaker path.
+const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
+
+/// Whether a preserved wrapped `TextLayout::Single` (`bp`) for a plain, non-input, non-secure,
+/// un-elided `spec` remains bit-identical at device-pixel wrap width `wrap_px` without dropping,
+/// re-hashing, or re-entering `TextSystem` — either as a single unwrapped start-aligned LTR line
+/// with no hanging whitespace, or as a cached greedy multi-line layout whose `LayoutHints`
+/// break-width validity interval contains `wrap_px`.
+#[inline]
+pub(super) fn can_keep_wrapped_single_for_width(
+    bp: &crate::text::BrokenParagraph,
+    spec: &TextSpec,
+    wrap_px: f32,
+    text: &TextSystem,
+) -> bool {
+    if !wrap_px.is_finite()
+        || wrap_px <= 0.0
+        || text.has_measurer()
+        || spec.align != Align::Start
+        || spec.justify
+        || spec.is_input_plain_content()
+        || bp.alignment != crate::text::Alignment::Start
+        || bp.is_rtl()
+        || !wrapped_plain_eligible(spec)
+    {
+        return false;
+    }
+    if let Some(cold) = spec.cold.get() {
+        if cold.text_indent != 0.0 {
+            return false;
+        }
+        if let Some(rare) = cold.rare.get() {
+            if !rare.no_wrap_ranges.is_empty() {
+                return false;
+            }
+            if let Some(extra) = rare.extra.get()
+                && (extra.positioned.is_some()
+                    || extra.text_path.is_some()
+                    || extra.advance_in.is_some()
+                    || !extra.pills.is_empty()
+                    || !extra.span_boxes.is_empty()
+                    || !extra.inline_boxes.is_empty()
+                    || !extra.line_layouts.is_empty()
+                    || !extra.blocks.is_empty()
+                    || extra.hanging_indent != crate::text::HangingIndent::None
+                    || extra.code_block_style.layout() != crate::text::CodeBlockLayout::DEFAULT)
+            {
+                return false;
+            }
+        }
+    }
+    let len = bp.len();
+    if len == 1 {
+        let bytes = spec.content.as_bytes();
+        if bytes.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return false;
+        }
+        let Some(line) = bp.get(0) else {
+            return false;
+        };
+        let m = line.metrics();
+        if line.text_range() != (0..bytes.len())
+            || m.offset != 0.0
+            || m.indent != 0.0
+            || m.hanging_advance != 0.0
+            || m.inline_min_coord != 0.0
+        {
+            return false;
+        }
+        let adv = bp.full_width().max(bp.width()).max(m.advance);
+        return adv.is_finite() && adv >= 0.0 && wrap_px >= adv + SINGLE_LINE_MARGIN;
+    }
+    len >= 2 && !spec.pretty() && !spec.total_fit() && text.fits_cached_width(bp, wrap_px)
+}
+
+/// Checks [`can_keep_wrapped_single_for_width`] for a borrowed [`TextLayout`] at logical content
+/// width `w` and display `scale`.
+#[inline]
+pub(super) fn can_keep_wrapped_single(
+    layout: &TextLayout,
+    spec: &TextSpec,
+    w: f32,
+    scale: f32,
+    text: &TextSystem,
+) -> bool {
+    scale.is_finite()
+        && scale > 0.0
+        && w.is_finite()
+        && w > 0.0
+        && matches!(
+            layout,
+            TextLayout::Single(bp)
+                if can_keep_wrapped_single_for_width(bp, spec, w * scale + FIT_SLACK, text)
+        )
+}
+
 /// Shared implementation of [`super::can_keep_carried_single_line_layout`], admitting both
 /// un-elided `!spec.wrap` layouts and wrapped `PerformLayout` `Single` layouts whose `max_width`
 /// matches `(w * scale + FIT_SLACK)` bit-for-bit.
