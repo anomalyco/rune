@@ -262,17 +262,21 @@ fn seg_matches(seg: &str, key: &str) -> bool {
 }
 
 /// Matches `path` ending in `[..., list_key, (#n...), "t-{id}", "pill"]` so nested strips and
-/// unrelated ancestors keyed `t-{id}` cannot trigger another strip's keyboard reorder.
-fn focused_tab_in_list(path: &str, list_key: &str, ids: &[String]) -> Option<usize> {
+/// unrelated ancestors keyed `t-{id}` cannot trigger another strip's keyboard reorder. Returns
+/// `(index, scope_path, direct)` where `scope_path` is the canonical wrapper path when `t-{id}`
+/// sits directly under `list_key` (`direct == true`), or `list_key`'s canonical path otherwise
+/// (since an intervening `#n` sibling index can change after reorder).
+fn focused_tab_in_list<'a>(path: &'a str, list_key: &str, ids: &[String]) -> Option<(usize, &'a str, bool)> {
     let rest = path.strip_suffix("/pill")?;
     let (mut above, slot_seg) = rest.rsplit_once('/').unwrap_or(("", rest));
     let mut buf = String::new();
     let idx = ids.iter().position(|id| { buf.clear(); buf.push_str("t-"); buf.push_str(id); seg_matches(slot_seg, &buf) })?;
+    let mut direct = true;
     while !above.is_empty() {
         let (head, seg) = above.rsplit_once('/').unwrap_or(("", above));
-        if seg_matches(seg, list_key) { return Some(idx); }
+        if seg_matches(seg, list_key) { return Some((idx, if direct { rest } else { above }, direct)); }
         let b = seg.as_bytes();
-        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; continue; }
+        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; direct = false; continue; }
         break;
     }
     None
@@ -384,7 +388,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             });
         }
         if ctx.window_drag {
-            let pill = if tab::needs_client_messages(&slot) { pill.window_drag_thresholded() } else { pill.window_drag() };
+            let pill = if ctx.decorated || tab::needs_client_messages(&slot) { pill.window_drag_thresholded() } else { pill.window_drag() };
             return (pill, slot.window_drag());
         }
         if let Some(slop) = ctx.click_slop { (pill, slot) = (pill.click_slop(slop), slot.click_slop(slop)); }
@@ -532,9 +536,10 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 _ => return false,
             };
             if tx.focused() != Some("pill") { return false; }
-            let Some(idx) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
+            let Some((idx, scope, direct)) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
                 return false;
             };
+            let scope = scope.to_owned();
             let (lo, hi) = ctx.partitions[idx];
             if hi <= lo {
                 return false;
@@ -544,7 +549,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 let id = ctx.ids[idx].clone();
                 let tab_key = ["t-", id.as_str()].concat();
                 reorder(s, TabReorder { id, from: idx, to: dst }, tx);
-                tx.focus_in(ctx.list_key.clone(), tab_key.clone(), true);
+                if direct { tx.focus_in_path(scope, "pill", true); } else { tx.focus_in_path(scope, tab_key.clone(), true); }
                 tx.scroll_into_view_in(ctx.scroll_key.clone(), tab_key);
             }
             true

@@ -297,7 +297,7 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
         (pill, slot) = bind.bind_tab(pill, slot, TabBindCtx {
             id, lane: at.lane, vertical, row_h: h, lock, ratio_lock, click_slop: st.drag_threshold, closable,
             select_early: st.select_on_drag_start, active: at.active, window_drag: item.window_drag,
-            drag_out: item.drag_out, press_on_down: item.press_on_down, scroll_key: &st.scroll_key, auto: &st.auto,
+            drag_out: item.drag_out, press_on_down: item.press_on_down, decorated: item.wrap.is_some(), scroll_key: &st.scroll_key, auto: &st.auto,
         });
     }
     // After the handlers, which would make `pill` a button.
@@ -360,8 +360,8 @@ pub(super) fn needs_client_messages(slot: &El) -> bool {
 }
 
 /// Forwards non-memo `decorate` overrides attached on `t-{id}` onto its `pill` child so clicks,
-/// OS `drag_out`, touch long-press secondary menus, Windows `HTCLIENT` gating, and ARIA relations
-/// stay on the `role="tab"` node. Skips memoized roots so `same_root_el` stays intact.
+/// OS `drag_out`, touch long-press secondary menus, and ARIA relations stay on the `role="tab"` node.
+/// Skips memoized roots so `same_root_el` stays intact.
 #[inline(never)]
 fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f32>) {
     if slot.cold.memo_ref().is_some() { return; }
@@ -376,7 +376,6 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
         }
         None => (None, None, None, None, None, false),
     };
-    let threshold_drag = needs_client_messages(slot) && slot.children[pi].flags.window_drag_raw() == 1;
     let (controls, desc) = match slot.cold.get().and_then(|c| c.a11y.more.as_deref()) {
         Some(m) if m.controls.is_some() || m.description.is_some() => {
             let mm = slot.cold.get_mut().a11y.more();
@@ -384,7 +383,7 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
         }
         _ => (None, None),
     };
-    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && !threshold_drag && controls.is_none() && desc.is_none() { return; }
+    if sec.is_none() && drag_out.is_none() && start.is_none() && end.is_none() && thresh.is_none() && !down && controls.is_none() && desc.is_none() { return; }
     let pill = &mut slot.children[pi];
     if let Some(f) = sec { pill.handlers.on_secondary_press = Some(f); }
     if let Some(f) = drag_out { pill.handlers.drag_out = Some(f); }
@@ -392,7 +391,6 @@ fn forward_decorated_props(slot: &mut El, had_down: bool, base_thresh: Option<f3
     if let Some(f) = end { pill.handlers.on_drag_end = Some(f); }
     if let Some(t) = thresh { pill.handlers.drag_threshold = Some(t); }
     if down { pill.handlers.press_on_down = true; }
-    if threshold_drag { let p = std::mem::replace(pill, el()); *pill = p.window_drag_thresholded(); }
     if controls.is_some() || desc.is_some() {
         let pm = pill.cold.get_mut().a11y.more();
         if let Some(c) = controls { pm.controls = Some(c); }

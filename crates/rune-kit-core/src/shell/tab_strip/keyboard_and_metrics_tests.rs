@@ -611,6 +611,7 @@ fn touch_long_press_and_right_click_fire_once_on_decorated_and_memo_tabs() {
 fn nonclosable_window_drag_pill_thresholds_only_when_slot_handles_client_events() {
     fn pill_wd_raw(root: &El) -> Option<u16> {
         if root.key_ref() == Some("pill") { return Some(root.flags.window_drag_raw()); }
+        if let Some(b) = root.cold.memo_ref() && let Some(v) = pill_wd_raw(&b.root) { return Some(v); }
         root.children.iter().find_map(pill_wd_raw)
     }
     let k = Kit::neutral(true);
@@ -646,6 +647,14 @@ fn nonclosable_window_drag_pill_thresholds_only_when_slot_handles_client_events(
         .viewport_width(Some(200.0))
         .build(&k);
     assert_eq!(pill_wd_raw(&dec), Some(3), "decorated on_hover upgrades pill to Thresholded");
+
+    let memo_dec = TabStrip::<()>::new("s5", TabOrientation::Horizontal)
+        .tabs([TabItem::new("a", "A").closable(false).window_drag(true).decorate(|s, _| {
+            rune::memo::cached((0x74474, 3), move || s.on_hover(|_: &mut ()| {}))
+        })])
+        .viewport_width(Some(200.0))
+        .build(&k);
+    assert_eq!(pill_wd_raw(&memo_dec), Some(3), "memoized decorated window_drag upgrades pill to Thresholded");
 }
 
 #[test]
@@ -700,4 +709,46 @@ fn keyboard_reorder_ignores_nested_tab_strip_and_ancestor_t_key() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.inner, ["b", "a"]);
     assert_eq!(rt.state.outer, ["a", "b"]);
+}
+
+#[test]
+fn keyboard_reorder_moving_outer_tab_past_nested_same_id_keeps_focus_on_outer_pill() {
+    struct App { outer: Vec<&'static str> }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let inner = TabStrip::<App>::new("inner", TabOrientation::Horizontal)
+            .tabs([TabItem::new("a", "Inner A")])
+            .viewport_width(Some(120.0))
+            .build(&k);
+        let mut inner_opt = Some(inner);
+        let outer = TabStrip::new("outer", TabOrientation::Horizontal)
+            .tabs(s.outer.iter().map(|&id| {
+                let item = TabItem::new(id, id);
+                if id == "b" {
+                    let nested = inner_opt.take().unwrap();
+                    item.decorate(move |slot, _| slot.child(nested))
+                } else {
+                    item
+                }
+            }))
+            .viewport_width(Some(400.0))
+            .keyboard_reorder(true)
+            .on_reorder(|a: &mut App, r, _| { let x = a.outer.remove(r.from); a.outer.insert(r.to, x); })
+            .build(&k);
+        col().size(400.0, 100.0).child(outer)
+    }
+    let mut rt = Runtime::new(App { outer: vec!["a", "b"] }, view, (400.0, 100.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let outer_pill_path = rt.elements().into_iter()
+        .find(|e| e.path.ends_with("/outer-list/t-a/pill"))
+        .expect("outer t-a/pill")
+        .path;
+    let wrapper_path = outer_pill_path.strip_suffix("/pill").unwrap().to_owned();
+    rt.update(move |_, tx| tx.focus_in_path(wrapper_path, "pill", true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.outer, ["b", "a"]);
+    let focused = rt.elements().into_iter().find(|e| e.focused).expect("focused after reorder");
+    assert_eq!(focused.path, outer_pill_path, "focus must stay on outer t-a/pill, not inner t-a/pill");
 }

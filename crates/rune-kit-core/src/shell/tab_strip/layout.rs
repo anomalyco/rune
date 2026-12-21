@@ -35,6 +35,7 @@ pub(super) struct TabBindCtx<'a> {
     pub window_drag: bool,
     pub drag_out: bool,
     pub press_on_down: bool,
+    pub decorated: bool,
     pub scroll_key: &'a str,
     pub auto: &'a Rc<auto_scroll::View>,
 }
