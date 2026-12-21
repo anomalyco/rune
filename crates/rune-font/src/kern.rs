@@ -64,18 +64,28 @@ impl<'a> Kern<'a> {
 
     fn fill_row(&self, left: GlyphId, rights: &[u16], unique: [u64; 4], out: &mut [i16]) -> bool {
         let mut touched = false;
+        let left_hi = (left.0 as u32) << 16;
         self.for_each_format_0(|pairs, is_override| {
-            let entries = pairs.as_chunks::<6>().0;
-            let lo = entries.partition_point(|e| be_u16(e[0], e[1]) < left.0);
-            if lo == entries.len() || be_u16(entries[lo][0], entries[lo][1]) != left.0 {
+            // Advance the shared binary-search prefix while `mid_left != left.0` so unsorted and
+            // duplicate-key tables stay bit-identical to `search_kern_pairs`.
+            let (mut lo, mut hi) = (0usize, pairs.len() / 6);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(mid_left) = u16_at(pairs, mid * 6) else { return; };
+                match mid_left.cmp(&left.0) {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Equal => break,
+                }
+            }
+            if lo == hi {
                 return;
             }
-            let hi = lo + 1 + entries[lo + 1..].partition_point(|e| be_u16(e[0], e[1]) <= left.0);
-            let band = &entries[lo..hi];
             let mut mask = unique;
             for_each_set_bit(&mut mask, |r| {
-                if let Ok(i) = band.binary_search_by_key(&rights[r], |e| be_u16(e[2], e[3])) {
-                    let val = be_u16(band[i][4], band[i][5]) as i16;
+                if let Some(val) =
+                    search_kern_pairs_range(pairs, lo, hi, left_hi | rights[r] as u32)
+                {
                     out[r] = if is_override { val } else { out[r].saturating_add(val) };
                     touched |= out[r] != 0;
                 }
@@ -160,11 +170,16 @@ impl<'a> Kern<'a> {
 }
 
 pub(crate) fn search_kern_pairs(pairs: &[u8], n_pairs: usize, needle: u32) -> Option<i16> {
-    if n_pairs == 0 {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = n_pairs;
+    search_kern_pairs_range(pairs, 0, n_pairs, needle)
+}
+
+#[inline]
+fn search_kern_pairs_range(
+    pairs: &[u8],
+    mut lo: usize,
+    mut hi: usize,
+    needle: u32,
+) -> Option<i16> {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let key = u32_at(pairs, mid * 6)?;
@@ -175,11 +190,6 @@ pub(crate) fn search_kern_pairs(pairs: &[u8], n_pairs: usize, needle: u32) -> Op
         }
     }
     None
-}
-
-#[inline]
-const fn be_u16(hi: u8, lo: u8) -> u16 {
-    u16::from_be_bytes([hi, lo])
 }
 
 /// Zero-copy `GPOS` `kern` feature reader supporting `PairPos` Format 1 & 2 and `ExtensionPos`.
