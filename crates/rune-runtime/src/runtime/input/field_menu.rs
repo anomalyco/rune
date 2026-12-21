@@ -151,6 +151,8 @@ impl RuntimeCore {
             return None;
         }
         let access = input.access.clone()?;
+        let pill_copy_text = input.pill_copy_text.clone();
+        let has_custom_copy = input.copy.is_some();
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
@@ -159,8 +161,9 @@ impl RuntimeCore {
             .find_map(|j| self.tree.node(j).handlers.on_spellcheck.clone());
         let keep = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
             .find_map(|j| self.tree.node(j).handlers.on_spellcheck_languages.clone());
-        let (a, b, caret, word, suggestions, has_selection) = {
+        let (a, b, caret, word, suggestions, has_selection, copy_text) = {
             let e = access(app.states())?;
+            let is_secure = secure || e.is_secure();
             let (a, b) = e.range();
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
@@ -174,7 +177,18 @@ impl RuntimeCore {
                 .as_ref()
                 .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
                 .unwrap_or_default();
-            (a, b, e.focus, word, suggestions, e.has_any_selection())
+            let copy_text = (!is_secure && !has_custom_copy && e.has_any_selection())
+                .then(|| {
+                    if e.has_extra_carets() {
+                        e.selected_all()
+                    } else if let Some(f) = &pill_copy_text {
+                        e.selected_with_pills(|id| f(id))
+                    } else {
+                        e.selected().to_owned()
+                    }
+                })
+                .filter(|t| !t.is_empty());
+            (a, b, e.focus, word, suggestions, e.has_any_selection(), copy_text)
         };
         let mut menu = PopupMenu::new();
         if word.is_some() {
@@ -235,7 +249,7 @@ impl RuntimeCore {
         if menu.entries().is_empty() {
             return None;
         }
-        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick }))
+        Some((menu, FieldMenu { path: path.into_boxed_str(), word, suggestions, toggle, languages, custom_pick, copy_text }))
     }
 
     #[doc(hidden)] pub fn field_menu_impl(&mut self, app: &mut dyn AppDriver, path: String, at: (f32, f32), hit_at: Option<(f32, f32)>, from_touch: bool, one: &mut Tx) -> bool {
@@ -416,8 +430,20 @@ impl RuntimeCore {
     ) {
         let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
-        if pending.token != token || self.live(&pending.field.path).is_none() {
+        if pending.token != token {
             return;
+        }
+        if self.live(&pending.field.path).is_none() {
+            if self.active_modal().is_some() {
+                return;
+            }
+            let can_copy_snapshot = id == "copy"
+                && pending.field.copy_text.as_deref().is_some_and(|t| !t.is_empty());
+            if !can_copy_snapshot {
+                self.host.field_menu_fallback = None;
+                self.trace_event("field-menu:cancel");
+                return;
+            }
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
@@ -481,18 +507,25 @@ impl RuntimeCore {
     /// Does what `picked` in field menu `menu` asks, on its field.
     #[doc(hidden)] pub fn field_menu_pick_impl(&mut self, app: &mut dyn AppDriver, menu: FieldMenu, picked: &str, one: &mut Tx) {
         let menu_path = menu.path;
-        if self.kbd.focus.path() != Some(&*menu_path) && self.live(&menu_path).is_some() {
+        let is_live = self.live(&menu_path).is_some();
+        if self.kbd.focus.path() != Some(&*menu_path) && is_live {
             self.set_focus(app, Some(menu_path.as_ref().to_owned()), false);
         }
         let key_platform = self.kbd.key_platform;
         match picked {
             "cut" => {
-                self.copy_or_cut_focused(app, true, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, true, one);
+                }
             }
             "copy" => {
-                self.copy_or_cut_focused(app, false, one);
+                if is_live {
+                    self.copy_or_cut_focused(app, false, one);
+                } else if let Some(text) = menu.copy_text.filter(|t| !t.is_empty()) {
+                    one.copy_text_or_html(text, None);
+                }
             }
-            "select-all" => {
+            "select-all" if is_live => {
                 let ev = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } };
                 let layout = self.focused_layout();
                 let ro = self.focused_input_read_only();
@@ -507,11 +540,12 @@ impl RuntimeCore {
                     one,
                 );
             }
-            "paste" => {
+            "paste" if is_live => {
                 if !self.focused_input_read_only() {
                     one.request_paste();
                 }
             }
+            "select-all" | "paste" => {}
             "learn-spelling" => {
                 if let Some((a, b, word)) = &menu.word
                     && self.can_apply_spelling_action(app, &menu_path, *a, *b, word)

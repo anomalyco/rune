@@ -380,10 +380,13 @@ pub fn latest_popup_grab_serial(
 /// Returns the latest input serial (pointer, touch, or keyboard) across all seats on the live
 /// `WaylandEventLoop` owning `display_ptr`.
 pub fn latest_input_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
-    if_wayland!(wl_serial::latest_input_serial(display_ptr), else {
-        let _ = display_ptr;
-        None
-    })
+    if_wayland!(wl_serial::latest_input_serial(display_ptr), else { let _ = display_ptr; None })
+}
+
+/// Returns the latest press/down serial across all seats (falling back to the latest input serial).
+#[doc(hidden)]
+pub fn latest_selection_serial(display_ptr: usize) -> Option<WaylandCapturedSerial> {
+    if_wayland!(wl_serial::latest_selection_serial(display_ptr), else { let _ = display_ptr; None })
 }
 
 /// Injects a protocol-ordered event directly into `rune-window`'s primary Wayland serial tracker

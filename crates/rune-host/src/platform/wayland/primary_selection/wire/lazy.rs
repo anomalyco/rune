@@ -3,7 +3,7 @@
 //! nothing until pasted.
 
 use super::machine::{self, Effect, Event, SourceId};
-use super::{Availability, CONTROLLERS, DisplaySlot, latest_input};
+use super::{Availability, CONTROLLERS, DisplaySlot, latest_selection};
 
 /// Result of claiming the primary selection without its text (`try_claim`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -32,7 +32,7 @@ use super::{Availability, CONTROLLERS, DisplaySlot, latest_input};
         if controller.is_dead() || controller.state.machine.availability() == Availability::Dead {
             return ClaimDispatch::Skipped;
         }
-        let serial = latest_input(controller.display_ptr).map(|c| (c.seat, c.serial));
+        let serial = latest_selection(controller.display_ptr).map(|c| (c.seat, c.serial));
         let qh = controller.queue.handle();
         let effects = machine::step(&mut controller.state.machine, Event::RequestClaim { serial });
         let claimed = effects.iter().find_map(|e| match e {

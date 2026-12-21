@@ -61,6 +61,8 @@ use crate::platform::wayland::drop::machine::SurfaceId;
     pointer_press: Option<PressEntry>,
     last_touch_press: Option<PressEntry>,
     keyboard_press: Option<PressEntry>,
+    /// Latest press/down serial of any kind (pointer press, keyboard press, or touch down).
+    last_press: Option<InputEntry>,
     /// Latest input serial of any kind (pointer press/release, keyboard press/release, touch down).
     last_input: Option<InputEntry>,
 }
@@ -175,13 +177,11 @@ impl SerialState {
         best.map(|(_, cap)| cap)
     }
 
-    /// Returns the most recent input serial across all seats (pointer press/release, keyboard
-    /// press/release, or touch down), for selection requests such as `set_selection`.
     #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    #[doc(hidden)] pub fn latest_input(&self) -> Option<CapturedSerial> {
+    fn latest_entry(&self, pick: impl Fn(&SeatSerials) -> Option<InputEntry>) -> Option<CapturedSerial> {
         let mut best: Option<(u64, CapturedSerial)> = None;
         for (&seat, info) in &self.seats {
-            if let Some(entry) = info.last_input {
+            if let Some(entry) = pick(info) {
                 let cap = CapturedSerial { seat, serial: entry.serial, kind: entry.kind };
                 if best.is_none_or(|(b, _)| entry.order > b) {
                     best = Some((entry.order, cap));
@@ -189,6 +189,20 @@ impl SerialState {
             }
         }
         best.map(|(_, cap)| cap)
+    }
+
+    /// Returns the most recent press/down serial across all seats (falling back to
+    /// [`Self::latest_input`] when no press is recorded), for selection requests such as `set_selection`.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn latest_selection(&self) -> Option<CapturedSerial> {
+        self.latest_entry(|info| info.last_press).or_else(|| self.latest_input())
+    }
+
+    /// Returns the most recent input serial across all seats (pointer press/release, keyboard
+    /// press/release, or touch down).
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn latest_input(&self) -> Option<CapturedSerial> {
+        self.latest_entry(|info| info.last_input)
     }
 
     /// Returns the most recent input serial across all seats together with the source `wl_surface`
@@ -225,6 +239,16 @@ impl SerialState {
     }
 }
 
+#[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+fn clear_entries(info: &mut SeatSerials, pred: impl Fn(InputEntry) -> bool) {
+    if info.last_press.is_some_and(&pred) {
+        info.last_press = None;
+    }
+    if info.last_input.is_some_and(pred) {
+        info.last_input = None;
+    }
+}
+
 /// Advances `state` by `event` and returns proxy creation/release effects.
 #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEffect> {
@@ -255,9 +279,7 @@ impl SerialState {
                 info.has_pointer = false;
                 info.pointer_focus = None;
                 info.pointer_press = None;
-                if info.last_input.is_some_and(|e| e.kind == InputKind::Pointer) {
-                    info.last_input = None;
-                }
+                clear_entries(info, |e| e.kind == InputKind::Pointer);
                 effects.push(SerialEffect::ReleasePointer { seat });
             }
             if touch && !info.has_touch {
@@ -266,9 +288,7 @@ impl SerialState {
             } else if !touch && info.has_touch {
                 info.has_touch = false;
                 info.last_touch_press = None;
-                if info.last_input.is_some_and(|e| e.kind == InputKind::Touch) {
-                    info.last_input = None;
-                }
+                clear_entries(info, |e| e.kind == InputKind::Touch);
                 effects.push(SerialEffect::ReleaseTouch { seat });
             }
             if keyboard && !info.has_keyboard {
@@ -278,14 +298,13 @@ impl SerialState {
                 info.has_keyboard = false;
                 info.keyboard_focus = None;
                 info.keyboard_press = None;
-                if info.last_input.is_some_and(|e| e.kind == InputKind::Keyboard) {
-                    info.last_input = None;
-                }
+                clear_entries(info, |e| e.kind == InputKind::Keyboard);
                 effects.push(SerialEffect::ReleaseKeyboard { seat });
             }
         }
         SerialEvent::PointerEnter { seat, surface } => {
             let info = state.seats.entry(seat).or_default();
+            clear_entries(info, |e| e.kind == InputKind::Pointer && e.surface != Some(surface));
             info.pointer_focus = Some(surface);
         }
         SerialEvent::PointerLeave { seat, surface } => {
@@ -293,23 +312,23 @@ impl SerialState {
                 if info.pointer_focus == Some(surface) {
                     info.pointer_focus = None;
                 }
-                if info.last_input.is_some_and(|e| {
+                clear_entries(info, |e| {
                     e.kind == InputKind::Pointer && (e.surface == Some(surface) || e.surface.is_none())
-                }) {
-                    info.last_input = None;
-                }
+                });
             }
         }
         SerialEvent::PointerButton { seat, serial, pressed } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.last_input = Some(InputEntry {
+            let entry = InputEntry {
                 surface: info.pointer_focus,
                 serial,
                 kind: InputKind::Pointer,
                 order,
-            });
+            };
+            info.last_input = Some(entry);
             if pressed {
+                info.last_press = Some(entry);
                 info.pointer_press = Some(PressEntry {
                     surface: info.pointer_focus,
                     serial,
@@ -320,13 +339,15 @@ impl SerialState {
         SerialEvent::TouchDown { seat, surface, id: _, serial } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.last_touch_press = Some(PressEntry { surface: Some(surface), serial, order });
-            info.last_input = Some(InputEntry {
+            let entry = InputEntry {
                 surface: Some(surface),
                 serial,
                 kind: InputKind::Touch,
                 order,
-            });
+            };
+            info.last_touch_press = Some(PressEntry { surface: Some(surface), serial, order });
+            info.last_press = Some(entry);
+            info.last_input = Some(entry);
         }
         // Only the latest touch-down serial is kept (for `wl_data_device.start_drag`), so a
         // lifted or cancelled finger has nothing to clear: tracking every live touch `id` would
@@ -334,6 +355,7 @@ impl SerialState {
         SerialEvent::TouchUp { .. } | SerialEvent::TouchCancel { .. } => {}
         SerialEvent::KeyboardEnter { seat, surface } => {
             let info = state.seats.entry(seat).or_default();
+            clear_entries(info, |e| e.kind == InputKind::Keyboard && e.surface != Some(surface));
             info.keyboard_focus = Some(surface);
         }
         SerialEvent::KeyboardLeave { seat, surface } => {
@@ -344,23 +366,23 @@ impl SerialState {
                 if info.keyboard_press.is_some_and(|k| k.surface == Some(surface) || k.surface.is_none()) {
                     info.keyboard_press = None;
                 }
-                if info.last_input.is_some_and(|e| {
+                clear_entries(info, |e| {
                     e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
-                }) {
-                    info.last_input = None;
-                }
+                });
             }
         }
         SerialEvent::KeyboardKey { seat, serial, pressed } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.last_input = Some(InputEntry {
+            let entry = InputEntry {
                 surface: info.keyboard_focus,
                 serial,
                 kind: InputKind::Keyboard,
                 order,
-            });
+            };
+            info.last_input = Some(entry);
             if pressed {
+                info.last_press = Some(entry);
                 info.keyboard_press = Some(PressEntry {
                     surface: info.keyboard_focus,
                     serial,
@@ -376,11 +398,9 @@ impl SerialState {
                 if info.keyboard_press.is_some_and(|k| k.surface == Some(surface) || k.surface.is_none()) {
                     info.keyboard_press = None;
                 }
-                if info.last_input.is_some_and(|e| {
+                clear_entries(info, |e| {
                     e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
-                }) {
-                    info.last_input = None;
-                }
+                });
             }
         }
         SerialEvent::SurfaceDestroyed { surface } => {
@@ -400,9 +420,7 @@ impl SerialState {
                 if info.keyboard_press.is_some_and(|k| k.surface == Some(surface)) {
                     info.keyboard_press = None;
                 }
-                if info.last_input.is_some_and(|e| e.surface == Some(surface)) {
-                    info.last_input = None;
-                }
+                clear_entries(info, |e| e.surface == Some(surface));
             }
         }
     }

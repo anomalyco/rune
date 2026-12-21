@@ -281,12 +281,38 @@ impl KeyboardContext {
     }
 
     #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    fn replace_wayland_keymap(&mut self, keymap: XkbKeymap) -> bool {
+        let Some(mut state) = XkbState::new_wayland(&keymap) else {
+            return false;
+        };
+        if let Some(prev) = self.state.as_ref() {
+            let num_layouts = keymap.num_layouts();
+            let clamp = |g: u32| {
+                if num_layouts == 0 || g == xkb::XKB_LAYOUT_INVALID {
+                    0
+                } else {
+                    g.min(num_layouts - 1)
+                }
+            };
+            state.update_modifiers(
+                prev.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED),
+                prev.serialize_mods(xkb_state_component::XKB_STATE_MODS_LATCHED),
+                prev.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED),
+                clamp(prev.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_DEPRESSED)),
+                clamp(prev.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LATCHED)),
+                clamp(prev.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED)),
+            );
+        }
+        self.state = Some(state);
+        self.keymap = Some(keymap);
+        true
+    }
+
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn set_default_keymap(&mut self) -> bool {
-        let keymap = XkbKeymap::new_default(&self.context);
-        let state = keymap.as_ref().and_then(XkbState::new_wayland);
-        if let (Some(keymap), Some(state)) = (keymap, state) {
-            self.state = Some(state);
-            self.keymap = Some(keymap);
+        if let Some(keymap) = XkbKeymap::new_default(&self.context)
+            && self.replace_wayland_keymap(keymap)
+        {
             true
         } else {
             crate::diag_log!(warn, "failed to compile default Wayland XKB keymap");
@@ -295,25 +321,23 @@ impl KeyboardContext {
     }
 
     #[cfg(any(feature = "wayland", feature = "wayland-core"))]
-    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
+    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) -> bool {
         let err = match XkbKeymap::from_fd_result(&self.context, fd, size) {
             Ok(keymap) => {
-                if let Some(state) = XkbState::new_wayland(&keymap) {
-                    self.state = Some(state);
-                    self.keymap = Some(keymap);
-                    return;
+                if self.replace_wayland_keymap(keymap) {
+                    return true;
                 }
                 keymap::KeymapLoadError::State
             }
             Err(err) => err,
         };
         let had_keymap = self.keymap.is_some() && self.state.is_some();
-        let action = if had_keymap {
-            "keeping previous keymap"
+        let (replaced, action) = if had_keymap {
+            (false, "keeping previous keymap")
         } else if self.set_default_keymap() {
-            "fell back to default XKB keymap"
+            (true, "fell back to default XKB keymap")
         } else {
-            "keyboard input may be unavailable"
+            (false, "keyboard input may be unavailable")
         };
         crate::diag_log!(
             warn,
@@ -325,6 +349,7 @@ impl KeyboardContext {
                 "[rune-window warn] failed to load Wayland XKB keymap (size={size}): {err}; {action}"
             );
         });
+        replaced
     }
 
     #[cfg(all(test, feature = "x11"))]

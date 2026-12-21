@@ -9,6 +9,9 @@
     #[doc(hidden)] pub languages: Option<(Box<[Box<str>]>, crate::el::LanguagesFn)>,
     /// App customization hook (`El::field_menu`) for non-built-in item picks.
     #[doc(hidden)] pub custom_pick: Option<(crate::el::FieldMenuPickFn, crate::FieldMenuContext)>,
+    /// Selected plain text snapshotted for eligible fields (non-secure and without
+    /// `El::on_input_copy`) when the menu opened, used if the field unmounts before picking Copy.
+    #[doc(hidden)] pub copy_text: Option<String>,
 }
 
 impl FieldMenu {
@@ -22,6 +25,7 @@ impl FieldMenu {
             toggle: None,
             languages: None,
             custom_pick: None,
+            copy_text: None,
         }
     }
 }

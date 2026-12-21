@@ -285,6 +285,13 @@ impl Drop for SerialGuard {
     rw_wayland::latest_input_serial(display_ptr).map(convert_serial)
 }
 
+/// Returns the latest pointer, touch, or keyboard press/down serial across all seats (falling back
+/// to the latest input serial when no press is recorded) for selection requests.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[doc(hidden)] pub fn latest_selection(display_ptr: usize) -> Option<CapturedSerial> {
+    rw_wayland::latest_selection_serial(display_ptr).map(convert_serial)
+}
+
 /// Returns the latest input serial together with a live requesting `wl_surface` `ObjectId` for
 /// `xdg_activation_v1`.
 #[doc(hidden)] pub fn latest_activation_input(

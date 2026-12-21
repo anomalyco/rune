@@ -293,6 +293,13 @@ impl XkbKeymap {
         unsafe { std::slice::from_raw_parts(syms_out.cast::<Keysym>(), len as usize) }
     }
 
+    /// Returns the number of layouts (groups) defined in this keymap.
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn num_layouts(&self) -> u32 {
+        // SAFETY: `self.keymap` is a valid live `xkb_keymap`.
+        unsafe { (xkbh().xkb_keymap_num_layouts)(self.keymap.as_ptr()) }
+    }
+
     /// Returns whether `key` should repeat when held.
     pub fn key_repeats(&self, key: Keycode) -> bool {
         // SAFETY: `self.keymap` is a valid live `xkb_keymap`.
