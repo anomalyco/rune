@@ -444,3 +444,128 @@ fn resting_root_negative_zero_normalizes_to_positive_zero_bit_identically() {
     assert_eq!(lp.rect.x.to_bits(), ep.rect.x.to_bits());
     assert_eq!(lp.rect.y.to_bits(), ep.rect.y.to_bits());
 }
+
+#[test]
+fn sparse_sort_helpers_preserve_order_duplicates_and_key_ties() {
+    let mut empty: [u32; 0] = [];
+    sparse::sort_u32(&mut empty);
+    let mut one = [7u32];
+    sparse::sort_u32(&mut one);
+    assert_eq!(one, [7]);
+    let mut sorted_u32 = [1u32, 2, 2, 5];
+    sparse::sort_u32(&mut sorted_u32);
+    assert_eq!(sorted_u32, [1, 2, 2, 5]);
+    let mut unsorted_u32 = [5u32, 1, 2, 1];
+    sparse::sort_u32(&mut unsorted_u32);
+    assert_eq!(unsorted_u32, [1, 1, 2, 5]);
+
+    // Identity bijection: both sorted fast path and unsorted identity-skip path.
+    let id_order = [0u32, 1, 2, 3, 4];
+    let mut id_sorted = [0u32, 2, 2, 4];
+    sparse::sort_slots_by_order(&mut id_sorted, &id_order, &id_order);
+    assert_eq!(id_sorted, [0, 2, 2, 4]);
+    let mut id_unsorted = [4u32, 1, 3, 1, 0];
+    sparse::sort_slots_by_order(&mut id_unsorted, &id_order, &id_order);
+    assert_eq!(id_unsorted, [0, 1, 1, 3, 4]);
+
+    // Non-identity bijection: order = [3, 0, 4, 1, 2].
+    let order = [3u32, 0, 4, 1, 2];
+    let order_pos = [1u32, 3, 4, 0, 2];
+    sparse::sort_slots_by_order(&mut empty, &order_pos, &order);
+    let mut single_slot = [2u32];
+    sparse::sort_slots_by_order(&mut single_slot, &order_pos, &order);
+    assert_eq!(single_slot, [2]);
+    let mut perm_sorted = [3u32, 0, 0, 4, 2];
+    sparse::sort_slots_by_order(&mut perm_sorted, &order_pos, &order);
+    assert_eq!(perm_sorted, [3, 0, 0, 4, 2]);
+    let mut perm_unsorted = [2u32, 4, 1, 3, 0, 4];
+    sparse::sort_slots_by_order(&mut perm_unsorted, &order_pos, &order);
+    assert_eq!(perm_unsorted, [3, 0, 4, 4, 1, 2]);
+
+    // `sort_slots_by_u64_keys` breaks equal-key ties by ascending slot index (inline and heap).
+    let keys_small = [10u64, 5, 10, 5, 20];
+    let mut tie_inline = [3u32, 1, 2, 0, 0, 4];
+    sparse::sort_slots_by_u64_keys(&mut tie_inline, &keys_small);
+    assert_eq!(tie_inline, [1, 3, 0, 0, 2, 4]);
+    let mut sorted_inline = [1u32, 3, 0, 0, 2, 4];
+    sparse::sort_slots_by_u64_keys(&mut sorted_inline, &keys_small);
+    assert_eq!(sorted_inline, [1, 3, 0, 0, 2, 4]);
+
+    let keys_heap: Vec<u64> = (0..48u64).map(|i| i / 4).collect();
+    let mut heap_slots: Vec<u32> = (0..48u32).rev().collect();
+    sparse::sort_slots_by_u64_keys(&mut heap_slots, &keys_heap);
+    let expected_heap: Vec<u32> = (0..48u32).collect();
+    assert_eq!(heap_slots, expected_heap);
+    sparse::sort_slots_by_u64_keys(&mut heap_slots, &keys_heap);
+    assert_eq!(heap_slots, expected_heap);
+}
+
+#[test]
+fn intern_tables_preserve_ids_across_lookup_promotion_and_compaction() {
+    let mut visuals = VisualTable::new();
+    let mut transitions = TransitionTable::new();
+    assert_eq!(visuals.intern_fresh(NodeId(0), Corners::ZERO, Color::TRANSPARENT), VisualId::DEFAULT);
+    let neg_zero = visuals.intern_fresh(NodeId(1), Corners([-0.0, 0.0, 0.0, 0.0]), Color::TRANSPARENT);
+    assert_ne!(neg_zero, VisualId::DEFAULT);
+
+    // Cross both `LINEAR_SCAN_LIMIT` (32) and the first hash-table capacity boundary (56).
+    let mut vids = Vec::with_capacity(64);
+    let mut tids = Vec::with_capacity(64);
+    for i in 1..=64u32 {
+        let r = Corners::all(i as f32);
+        let c = Color::rgba(i as f32 / 64.0, 0.25, 0.5, 1.0);
+        let t = Transition::offset(i as f32, 0.0);
+        vids.push(visuals.intern(NodeId(u64::from(i)), r, c));
+        tids.push(transitions.intern(NodeId(u64::from(i)), t));
+    }
+    assert_eq!(visuals.len(), 66);
+    assert_eq!(transitions.len(), 64);
+    for i in 1..=64u32 {
+        let r = Corners::all(i as f32);
+        let c = Color::rgba(i as f32 / 64.0, 0.25, 0.5, 1.0);
+        let t = Transition::offset(i as f32, 0.0);
+        assert_eq!(visuals.intern(NodeId(1000 + u64::from(i)), r, c), vids[(i - 1) as usize]);
+        assert_eq!(transitions.intern(NodeId(1000 + u64::from(i)), t), tids[(i - 1) as usize]);
+    }
+    assert_eq!(visuals.intern_fresh(NodeId(2000), Corners::ZERO, Color::TRANSPARENT), VisualId::DEFAULT);
+
+    // Compact shared entries across active and resting nodes (exercising inline and heap remap).
+    let mut scene = Scene::new();
+    let frame = Rect::new(0.0, 0.0, 16.0, 16.0);
+    for i in 0..80u64 {
+        let r = Corners::all((i % 70 + 1) as f32);
+        let c = Color::rgba(0.1, 0.2, (i % 70 + 1) as f32 / 70.0, 1.0);
+        let t = Transition::offset((i % 70 + 1) as f32, 0.0);
+        scene.insert(NodeId(i), NodeSpec::new(frame).radius(r).fill(c).transition(t), Mount::Initial);
+        scene.insert_lazy_resting(NodeId(1000 + i), None, None, frame, 1.0, r, c, Some(t), false, 0.0);
+    }
+    for i in 0..20u64 {
+        scene.unmount(NodeId(i));
+        scene.unmount(NodeId(1000 + i));
+    }
+    // 70 custom entries > `REMAP_INLINE` (64) with 120 live nodes exercises heap remap.
+    scene.shrink_to_live();
+    assert_eq!((scene.visuals.len(), scene.transitions.len()), (61, 60));
+    for i in 20..25u64 {
+        scene.unmount(NodeId(i));
+        scene.unmount(NodeId(1000 + i));
+    }
+    // <= 64 entries now exercises the stack-backed inline remap path and idempotency.
+    scene.shrink_to_live();
+    assert_eq!((scene.visuals.len(), scene.transitions.len()), (56, 55));
+    let bytes = scene.estimated_bytes();
+    scene.shrink_to_live();
+    assert_eq!((scene.visuals.len(), scene.transitions.len(), scene.estimated_bytes()), (56, 55, bytes));
+    scene.frame_at(0.0);
+    for i in 25..80u64 {
+        let expected_r = Corners::all((i % 70 + 1) as f32);
+        let expected_c = Color::rgba(0.1, 0.2, (i % 70 + 1) as f32 / 70.0, 1.0);
+        let expected_t = Transition::offset((i % 70 + 1) as f32, 0.0);
+        let slot = scene.slot(NodeId(i)).expect("active node slot");
+        assert_eq!(scene.node_transition(slot), expected_t);
+        let active = scene.presented(NodeId(i)).expect("active node presented");
+        assert_eq!((active.radius, active.fill), (expected_r, expected_c));
+        let resting = scene.presented(NodeId(1000 + i)).expect("resting node presented");
+        assert_eq!((resting.radius, resting.fill), (expected_r, expected_c));
+    }
+}
