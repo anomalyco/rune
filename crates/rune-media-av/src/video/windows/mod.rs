@@ -237,11 +237,9 @@ impl Native {
                 }
                 Effect::Clock(anchor) => {
                     self.clock.set(anchor);
-                    if anchor.is_some()
-                        && let Some(pipe) = &self.pipe
-                    {
+                    if let Some(pipe) = &self.pipe {
                         // Synchronize with `pipe.lock()` so a concurrent `pipe.wait()` cannot
-                        // miss the clock starting or resuming while a format drain is staged.
+                        // miss start/resume/pause/rate transitions while a format drain is staged.
                         drop(pipe.lock());
                         pipe.poke();
                     }

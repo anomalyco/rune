@@ -492,6 +492,15 @@ unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<S
     }
 }
 
+/// Reads and validates the reader's active audio stream's current decoded float format, if any.
+pub(super) fn current_sound_opt(reader: &Reader) -> Result<Option<Sound>, String> {
+    let (Some(raw), Some(index)) = (reader.reader.as_ref(), reader.audio) else {
+        return Ok(None);
+    };
+    // SAFETY: `raw` is live and owned by this thread; `index` is the active audio stream.
+    unsafe { current_sound(raw, index) }.map(Some)
+}
+
 /// Re-queries stream `index`'s decoded float audio format when `flags` signals a media-type change.
 pub(super) fn refresh_sound(reader: &Reader, index: u32, flags: i32) -> Result<Option<Sound>, String> {
     let native = flags & MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 != 0;
