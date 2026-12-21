@@ -877,6 +877,31 @@ fn delta_select_zstdmt_params_scales_and_clamps() {
     }
 }
 
+#[test]
+fn delta_effective_sort_partitions_scales_and_preserves_overrides() {
+    const MIB_U64: u64 = 1024 * 1024;
+    // (requested, max_workers, batch_len, old_bytes, expected)
+    let cases = [
+        (1, 8, 1, 194 * MIB_U64, 8), (1, 5, 1, 194 * MIB_U64, 5), (1, 8, 1, MIB_U64, 8),
+        (1, 8, 2, 64 * MIB_U64, 4), (1, 5, 2, 64 * MIB_U64, 2), (1, 8, 3, 64 * MIB_U64, 2),
+        (1, 8, 8, 16 * MIB_U64, 1), (1, 8, 12, 16 * MIB_U64, 1), (1, 8, 0, 16 * MIB_U64, 8),
+        (1, 1, 1, 194 * MIB_U64, 1), (1, 0, 1, 194 * MIB_U64, 1), (1, 8, 1, 0, 1),
+        (1, 8, 1, MIB_U64 - 1, 1), (1, 8, 1, 64 * 1024, 1), (2, 8, 1, 194 * MIB_U64, 2),
+        (2, 1, 1, 194 * MIB_U64, 2), (4, 8, 8, 16 * MIB_U64, 4), (2, 2, 1, 256 * 1024, 2),
+    ];
+    for (req, workers, batch, old_bytes, expected) in cases {
+        assert_eq!(
+            delta::diff::effective_sort_partitions(req, workers, batch, old_bytes),
+            expected,
+            "req={req}, workers={workers}, batch={batch}, old_bytes={old_bytes}"
+        );
+    }
+    let bad = DiffOptions { sort_partitions: 0, ..DiffOptions::default() };
+    let unused = Path::new("unused");
+    let err = create_patch(unused, unused, unused, &bad).unwrap_err();
+    assert!(err.contains("invalid bidiff params"), "unexpected error: {err}");
+}
+
 #[cfg(feature = "fast-diff")]
 #[test]
 fn fast_diff_multi_job_zstdmt_roundtrip_and_single_thread_determinism() {
