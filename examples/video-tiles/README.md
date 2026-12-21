@@ -22,7 +22,7 @@ readback is timed. No window, physical display, decoder, or network is measured.
 
 ```rust,ignore
 let surface = rune::NativeSurface::new(); // keep in app state; clones share a bounded slot
-surface.set_waker(waker);                 // from AppSpec::setup
+surface.set_waker(waker);                 // from AppSpec.setup
 surface.set_observer(Arc::new(|timing| {
     // First notification: frame_id + submitted_at (std::time::Instant).
     // Second: completed_at plus optional GPU render-pass timestamp seconds.

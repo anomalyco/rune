@@ -23,7 +23,7 @@ rune::run_windows(|displays| {
 `WindowSpec::state(state)` supplies distinct initial state while sharing services
 or Live handles. The factory runs once after monitor enumeration. Display origins
 and `WindowOptions::position/physical_size` are physical pixels, including negative
-origins; `AppSpec::size` and view layout use logical points.
+origins; `AppSpec.size` and view layout use logical points.
 
 Use `WindowSpec::from_app(key, App::new(spec).keep_running())` when a window must
 retain its state after closing. The App's handle opens/activates/updates that window;
