@@ -446,13 +446,11 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
-        host_hooks::ensure_el_hooks();
-        let mut text = TextSystem::default();
-        // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
-        // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
-        // `CFPreferences` / `CFBundleGetMainBundle` executable-directory scan in test binaries).
-        text.set_respect_user_font_smoothing(false);
-        Self::with_text(state, view, viewport, env, text)
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, None),
+            state,
+            view,
+        )
     }
 
     /// Creates a standalone runtime with a caller-supplied [`TextSystem`].
@@ -460,12 +458,18 @@ impl<S: 'static> Runtime<S> {
     /// Blends in sRGB-encoded space by default (`srgb_blend() == true`), matching `App` windows
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
-    pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        host_hooks::ensure_el_hooks();
-        rune_core::render_used::mark_layer_effects();
-        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
-        rt.core_mut().host.foreground_lease.arm();
-        rt
+    pub fn with_text(
+        state: S,
+        view: fn(&S, &mut Cx<S>) -> El,
+        viewport: (f32, f32),
+        env: Env,
+        text: TextSystem,
+    ) -> Self {
+        Self::from_core(
+            RuntimeCore::new_standalone(viewport, env, Some(text)),
+            state,
+            view,
+        )
     }
 
     /// Creates a runtime owned by a native window, overlay, popup, or web host without arming
