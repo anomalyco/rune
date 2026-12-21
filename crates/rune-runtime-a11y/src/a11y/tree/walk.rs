@@ -123,7 +123,16 @@ fn repeats_control(
     if n.is_secure()
         || n.input.is_some()
         || view.can_focus(i)
-        || n.handlers.get().is_some_and(|h| h.has_primary())
+        || n.handlers.get().is_some_and(|h| {
+            h.has_primary()
+                || h.custom_a11y_actions
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty())
+        })
+        || matches!(
+            n.a11y.live,
+            Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
+        )
         || n.a11y.more.as_deref().is_some_and(|m| {
             m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true))
         })

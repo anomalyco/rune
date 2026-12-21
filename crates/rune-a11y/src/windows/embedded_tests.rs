@@ -7,8 +7,15 @@ use core::mem::ManuallyDrop;
 use core::ptr;
 use std::sync::Arc;
 
-use rune_core::com::{BStr, ComPtr, Variant};
-use rune_win32::Win32::{System::Variant::VT_BSTR, UI::Accessibility::*};
+use rune_core::com::{BStr, ComPtr, HResult, Variant};
+use rune_win32::Win32::{
+    System::{
+        Com::SAFEARRAY,
+        Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
+        Variant::VT_BSTR,
+    },
+    UI::Accessibility::*,
+};
 
 use crate::{
     A11yTree, Action, ActionRequest, HasPopup, Node, NodeId, Rect, Role, TreeId, TreeInfo,
@@ -613,5 +620,169 @@ fn expandable_buttons_keep_invoke_pattern_while_composite_roles_stay_non_invocab
     ] {
         assert_eq!(has_pat(id, UIA_InvokePatternId), want_invoke, "{label} InvokePattern");
         assert!(has_pat(id, UIA_ExpandCollapsePatternId), "{label} ExpandCollapsePattern");
+    }
+}
+
+fn child_aids(r: &ComPtr<ITextRangeProvider>) -> Vec<String> {
+    let mut sa: *mut SAFEARRAY = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().GetChildren)(r.as_raw(), &mut sa) }.ok().unwrap();
+    assert!(!sa.is_null());
+    let (mut lb, mut ub) = (0i32, -1i32);
+    let mut out = Vec::new();
+    // SAFETY: owned SAFEARRAY of `IRawElementProviderSimple` pointers.
+    unsafe {
+        HResult(SafeArrayGetLBound(sa, 1, &mut lb)).ok().unwrap();
+        HResult(SafeArrayGetUBound(sa, 1, &mut ub)).ok().unwrap();
+        for idx in lb..=ub {
+            let mut raw: *mut core::ffi::c_void = ptr::null_mut();
+            HResult(SafeArrayGetElement(sa, &idx, ptr::from_mut(&mut raw).cast())).ok().unwrap();
+            let el = ComPtr::<IRawElementProviderSimple>::from_raw(raw).unwrap();
+            let val: Variant = test_client::get_property_value(&el, UIA_AutomationIdPropertyId).unwrap();
+            assert_eq!(val.vt(), VT_BSTR);
+            out.push(
+                ManuallyDrop::new(BStr::from_raw(val.as_raw().Anonymous.Anonymous.Anonymous.bstrVal))
+                    .to_string_lossy(),
+            );
+        }
+        HResult(SafeArrayDestroy(sa)).ok().unwrap();
+    }
+    out
+}
+
+#[test]
+fn move_endpoint_by_range_round_trips_across_intervening_embedded_button() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(5), NodeId(7)]),
+        ),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "btn", vec![])),
+        (NodeId(5), box_n(Role::Paragraph, "p2", vec![NodeId(6)])),
+        (NodeId(6), run_n("World")),
+        (NodeId(7), box_n(Role::Paragraph, "p3", vec![NodeId(8)])),
+        (NodeId(8), run_n("Tail")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let r_a = rfc(&ctx, &tp, 2);
+    let r_btn = rfc(&ctx, &tp, 4);
+    let r_b = rfc(&ctx, &tp, 5);
+    let r_c = rfc(&ctx, &tp, 7);
+
+    // Move B.Start to A.End across `btn`: Start must stay at A.End (not snap forward to B.Start).
+    let b_ext = clone_r(&r_b);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &b_ext, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End,
+        ).unwrap();
+    }
+    assert_eq!(cmp(&b_ext, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(cmp(&b_ext, TextPatternRangeEndpoint_Start, &r_btn, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&b_ext, TextPatternRangeEndpoint_Start, &r_b, TextPatternRangeEndpoint_Start), -1);
+    assert_eq!(cmp(&b_ext, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(text_of(&b_ext), "World");
+    assert_eq!(enclosing_aid(&b_ext), "doc");
+    assert_eq!(child_aids(&b_ext), vec!["btn", "p2"]);
+
+    // Move A.End to B.Start across `btn`: End stays at B.Start and covers `btn`.
+    let a_ext = clone_r(&r_a);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &a_ext, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_Start,
+        ).unwrap();
+    }
+    assert_eq!(cmp(&a_ext, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_Start), 0);
+    assert_eq!(cmp(&a_ext, TextPatternRangeEndpoint_End, &r_btn, TextPatternRangeEndpoint_End), 1);
+    assert_eq!(text_of(&a_ext), "Hello");
+    assert_eq!(enclosing_aid(&a_ext), "doc");
+    assert_eq!(child_aids(&a_ext), vec!["p1", "btn"]);
+
+    // Degenerate seam across `btn` stays non-collapsed A.End..B.Start enclosing `btn`.
+    let seam = clone_r(&r_b);
+    // SAFETY: in-process COM calls in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &seam, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_Start,
+        ).unwrap();
+        test_client::range_move_endpoint_by_range(
+            &seam, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End,
+        ).unwrap();
+    }
+    assert_eq!(cmp(&seam, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(cmp(&seam, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_Start), 0);
+    assert_eq!(cmp(&seam, TextPatternRangeEndpoint_Start, &seam, TextPatternRangeEndpoint_End), -1);
+    assert_eq!(enclosing_aid(&seam), "btn");
+
+    // Empty seam with NO intervening embedded control (p2..p3) still biases cleanly to C.Start.
+    let c_ext = clone_r(&r_c);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &c_ext, TextPatternRangeEndpoint_Start, &r_b, TextPatternRangeEndpoint_End,
+        ).unwrap();
+    }
+    assert_eq!(cmp(&c_ext, TextPatternRangeEndpoint_Start, &r_b, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(cmp(&c_ext, TextPatternRangeEndpoint_Start, &r_c, TextPatternRangeEndpoint_Start), 0);
+    assert_eq!(enclosing_aid(&c_ext), "p3");
+}
+
+#[test]
+fn control_only_and_edge_embedded_documents_report_children_and_enclosing_element() {
+    // 1. Control-only document with single and multiple buttons (plus degenerate DocumentRange).
+    let ctx_only = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(3)])),
+        (NodeId(2), box_n(Role::Button, "b1", vec![])),
+        (NodeId(3), box_n(Role::Button, "b2", vec![])),
+    ]);
+    let tp_only = tp_of(&ctx_only, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc_only = unsafe { test_client::document_range(&tp_only) }.unwrap();
+    assert_eq!(enclosing_aid(&doc_only), "doc");
+    assert_eq!(child_aids(&doc_only), vec!["b1", "b2"]);
+    let deg = clone_r(&doc_only);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &deg, TextPatternRangeEndpoint_End, &doc_only, TextPatternRangeEndpoint_Start,
+        ).unwrap();
+    }
+    assert_eq!(enclosing_aid(&deg), "doc");
+    assert!(child_aids(&deg).is_empty());
+
+    // 2. Single-button control-only document.
+    let ctx_one = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2)])),
+        (NodeId(2), box_n(Role::Button, "only", vec![])),
+    ]);
+    let tp_one = tp_of(&ctx_one, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc_one = unsafe { test_client::document_range(&tp_one) }.unwrap();
+    assert_eq!(enclosing_aid(&doc_one), "doc");
+    assert_eq!(child_aids(&doc_one), vec!["only"]);
+
+    // 3. [paragraph, trailing button] and [leading button, paragraph].
+    for (kids, want_children) in [
+        (vec![NodeId(2), NodeId(4)], vec!["p1", "btn"]),
+        (vec![NodeId(4), NodeId(2)], vec!["btn", "p1"]),
+    ] {
+        let ctx = make_ctx(vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::Document, "doc", kids)),
+            (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+            (NodeId(3), run_n("Body")),
+            (NodeId(4), box_n(Role::Button, "btn", vec![])),
+        ]);
+        let tp = tp_of(&ctx, 1);
+        // SAFETY: in-process COM call in unit test.
+        let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+        assert_eq!(enclosing_aid(&doc), "doc");
+        assert_eq!(child_aids(&doc), want_children);
     }
 }

@@ -228,19 +228,6 @@ pub(crate) fn position_from_endpoint<'a>(
     }
 }
 
-pub(crate) fn set_endpoint_position<'a>(
-    range: &mut Range<'a>,
-    endpoint: TextPatternRangeEndpoint,
-    pos: Position<'a>,
-) -> ComResult<()> {
-    match endpoint {
-        TextPatternRangeEndpoint_Start => range.set_start(pos),
-        TextPatternRangeEndpoint_End => range.set_end(pos),
-        _ => return Err(invalid_arg()),
-    }
-    Ok(())
-}
-
 pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => {
@@ -779,11 +766,12 @@ impl PlatformRange {
                 Ok(moved)
             });
         }
-        self.write(|range| {
-            let pos = position_from_endpoint(range, endpoint)?;
-            let (pos, moved) =
-                move_position(pos, unit, endpoint == TextPatternRangeEndpoint_End, count)?;
-            set_endpoint_position(range, endpoint, pos)?;
+        self.with_tree(|tree| {
+            let mut state = self.write_state();
+            let range = upgrade_range(runs(&state)?, tree)?;
+            let pos = position_from_endpoint(&range, endpoint)?;
+            let (pos, moved) = move_position(pos, unit, endpoint == TextPatternRangeEndpoint_End, count)?;
+            *state = super::embedded::set_run_endpoint_state(tree, range, endpoint, pos)?;
             Ok(moved)
         })
     }

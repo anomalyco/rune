@@ -35,7 +35,7 @@ use super::context::Context;
 use super::document_search::{style_id_for_node, style_id_for_range};
 use super::node::com_out_ptr;
 use super::text_move::{
-    State, long_endpoint, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint,
+    State, long_endpoint, position_from_endpoint, runs, set_long_endpoint,
     uia_catch, upgrade_range,
 };
 use super::util::{
@@ -501,13 +501,12 @@ impl PlatformRange {
         self.with_tree(|tree| {
             let other_range = other.upgrade_for_read(tree)?;
             let mut state = self.write_state();
-            let mut range = upgrade_range(runs(&state)?, tree)?;
+            let range = upgrade_range(runs(&state)?, tree)?;
             if range.node().id() != other_range.node().id() {
                 return Err(invalid_arg());
             }
             let pos = position_from_endpoint(&other_range, other_endpoint)?;
-            set_endpoint_position(&mut range, endpoint, pos)?;
-            *state = State::Runs(range.downgrade());
+            *state = super::embedded::set_run_endpoint_state(tree, range, endpoint, pos)?;
             Ok(())
         })
     }

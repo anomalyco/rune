@@ -21,7 +21,10 @@ use super::com::{
 use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE, com_out_ptr};
 use super::table_scroll::providers_safe_array;
 use super::text::PlatformRange;
-use super::embedded::DocEndpoint;
+use super::embedded::{
+    DocEndpoint, EpKey, ResolvedEp, child_embedded_span, is_embedded_object, is_textless_embedded,
+    next_preorder,
+};
 use super::text_move::{State, uia_catch};
 use super::util::{element_not_available, invalid_arg, safe_array_from_com_slice};
 
@@ -520,6 +523,139 @@ pub(super) fn get_children_for_range(
         } else {
             let c_path = child.relative_index_path(root_id);
             (at_start || start_key.0 <= c_path) && (at_end || c_path <= end_key.0)
+        };
+        if included {
+            ids.push(cid);
+        }
+    }
+    providers_safe_array(context, ids)
+}
+
+fn resolved_ancestors(root_id: NodeId, ep: &ResolvedEp<'_>, is_end: bool, deg: bool) -> Vec<NodeId> {
+    match ep {
+        ResolvedEp::DocStart(_) | ResolvedEp::DocEnd(_) => vec![root_id],
+        ResolvedEp::Embedded { child, .. } => {
+            let mut v = Vec::new();
+            if filter(child) == FilterResult::Include { v.push(child.id()); }
+            v.extend(included_ancestors_to_root(child, root_id));
+            v
+        }
+        ResolvedEp::Text(p) => {
+            let run = if deg { *p.inner_node() }
+                else if is_end { *p.biased_to_end().inner_node() }
+                else { *p.biased_to_start().inner_node() };
+            included_ancestors_to_root(&run, root_id)
+        }
+    }
+}
+
+fn merge_lca(lca: &mut Option<Vec<NodeId>>, chain: Vec<NodeId>) {
+    match lca {
+        None => *lca = Some(chain),
+        Some(prev) => prev.retain(|id| chain.contains(id)),
+    }
+}
+
+/// Lowest common included ancestor of every text run and textless embedded control covered by
+/// `[rs, re)` (returning `root` whenever either bound is `DocStart` / `DocEnd`).
+pub(super) fn mixed_enclosing_id<'a>(
+    tree: &'a crate::A11yTree,
+    root: NodeRef<'a>,
+    rs: &ResolvedEp<'a>,
+    re: &ResolvedEp<'a>,
+    sk: &EpKey,
+    ek: &EpKey,
+) -> NodeId {
+    let root_id = root.id();
+    if matches!(rs, ResolvedEp::DocStart(_) | ResolvedEp::DocEnd(_))
+        || matches!(re, ResolvedEp::DocStart(_) | ResolvedEp::DocEnd(_))
+    {
+        return root_id;
+    }
+    if sk >= ek {
+        return resolved_ancestors(root_id, rs, false, true).first().copied().unwrap_or(root_id);
+    }
+    let pos_of = |ep: &ResolvedEp<'a>| match ep {
+        ResolvedEp::DocStart(p) | ResolvedEp::DocEnd(p) | ResolvedEp::Text(p)
+        | ResolvedEp::Embedded { anchor: p, .. } => *p,
+    };
+    let mut lca: Option<Vec<NodeId>> = None;
+    let (sp, ep) = (pos_of(rs), pos_of(re));
+    if sp.partial_cmp(&ep) == Some(core::cmp::Ordering::Less) {
+        let (first, last) = (*sp.biased_to_start().inner_node(), *ep.biased_to_end().inner_node());
+        merge_lca(&mut lca, included_ancestors_to_root(&first, root_id));
+        if first.id() != last.id() {
+            merge_lca(&mut lca, included_ancestors_to_root(&last, root_id));
+        }
+    }
+    if matches!(root.role(), Role::Document | Role::RootWebArea)
+        && lca.as_ref().is_none_or(|v| v.len() > 1)
+    {
+        let mut cur = match rs {
+            ResolvedEp::Embedded { child, .. } => Some(*child),
+            ResolvedEp::Text(p) => {
+                let n = *p.inner_node();
+                next_preorder(tree, root_id, n, n.id() == root_id)
+            }
+            _ => None,
+        };
+        while let Some(node) = cur {
+            if lca.as_ref().is_some_and(|v| v.len() <= 1) { break; }
+            let np = node.relative_index_path(root_id);
+            if np > ek.1 { break; }
+            if is_textless_embedded(&root, &node) {
+                let cs = (0i8, np.clone(), 0usize, 0u8);
+                let ce = (0i8, np.clone(), 0usize, 1u8);
+                if &cs < ek && &ce > sk {
+                    let mut ch = vec![node.id()];
+                    ch.extend(included_ancestors_to_root(&node, root_id));
+                    merge_lca(&mut lca, ch);
+                }
+            }
+            if np == ek.1 && ek.2 == 0 && ek.3 == 0 { break; }
+            cur = next_preorder(tree, root_id, node, true);
+        }
+    }
+    if lca.is_none() {
+        merge_lca(&mut lca, resolved_ancestors(root_id, rs, false, false));
+        merge_lca(&mut lca, resolved_ancestors(root_id, re, true, false));
+    }
+    lca.and_then(|v| v.into_iter().next()).unwrap_or(root_id)
+}
+
+/// Direct included children of `enclosing_id` overlapping the mixed range `[start_key, end_key)`,
+/// including control-only documents and embedded controls adjacent to or after text runs.
+pub(super) fn get_children_for_keys<'a>(
+    tree: &'a crate::A11yTree,
+    root: NodeRef<'a>,
+    enclosing_id: NodeId,
+    start_key: &EpKey,
+    end_key: &EpKey,
+    context: &Arc<super::context::Context>,
+) -> ComResult<*mut SAFEARRAY> {
+    let root_id = root.id();
+    let enclosing = tree.node_by_id(enclosing_id).unwrap_or(root);
+    let mut ids = Vec::new();
+    for child in enclosing.filtered_children(&filter) {
+        let cid = child.id();
+        if cid == root_id || cid == enclosing_id || child.role() == Role::TextRun {
+            continue;
+        }
+        let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
+            let cs = (0i8, first.relative_index_path(root_id), 0usize, 0u8);
+            let ce = (0i8, last.relative_index_path(root_id), last.data().character_lengths().len(), 0u8);
+            if cs < ce { &cs < end_key && &ce > start_key } else { start_key <= &cs && &cs <= end_key }
+        } else if is_embedded_object(&root, &child) {
+            let p = child.relative_index_path(root_id);
+            let (cs, ce) = ((0i8, p.clone(), 0usize, 0u8), (0i8, p, 0usize, 1u8));
+            &cs < end_key && &ce > start_key
+        } else if let Some((fe, le)) = child_embedded_span(tree, &root, &child) {
+            let cs = (0i8, fe.relative_index_path(root_id), 0usize, 0u8);
+            let ce = (0i8, le.relative_index_path(root_id), 0usize, 1u8);
+            &cs < end_key && &ce > start_key
+        } else {
+            let cp = (0i8, child.relative_index_path(root_id), 0usize, 0u8);
+            start_key < &cp && &cp < end_key
         };
         if included {
             ids.push(cid);

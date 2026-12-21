@@ -739,8 +739,8 @@ fn modal_container_on_key_fires_on_initial_open_and_after_focus_lost() {
         }
         root
     }
-    let check_escape = |rt: &mut Runtime<S>, expected: &str, label: &str| {
-        assert_eq!(focused_key(rt).as_deref(), Some(expected), "{label}");
+    let check_escape = |rt: &mut Runtime<S>, label: &str| {
+        assert_eq!(focused_key(rt).as_deref(), Some("dlg"), "{label}");
         rt.update(|s, _| {
             s.take_escape = true;
             s.log.clear();
@@ -765,22 +765,22 @@ fn modal_container_on_key_fires_on_initial_open_and_after_focus_lost() {
 
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
     reopen(&mut rt);
-    check_escape(&mut rt, "act", "initial button-only open");
+    check_escape(&mut rt, "initial button-only open");
 
     reopen(&mut rt);
     click(&mut rt, "act");
-    check_escape(&mut rt, "dlg", "after disabling focused button");
+    check_escape(&mut rt, "after disabling focused button");
 
     reopen(&mut rt);
     click(&mut rt, "rm");
-    check_escape(&mut rt, "dlg", "after unmounting focused button");
+    check_escape(&mut rt, "after unmounting focused button");
 
     reopen(&mut rt);
     rt.update(|_, tx| tx.focus("ok", true));
     rt.frame(0.016);
     rt.update(|_, tx| tx.blur());
     rt.frame(0.016);
-    check_escape(&mut rt, "dlg", "after Tx::blur");
+    check_escape(&mut rt, "after Tx::blur");
 }
 
 #[test]
@@ -880,7 +880,8 @@ fn nested_modal_container_stops_element_keys_and_focus_local_keymap_at_boundary(
                     if ev.key == Key::Escape { s.log.push("m2-esc"); }
                     false
                 })
-                .on_action_id("m2.act", |s: &mut S, _| { s.log.push("m2-act"); true });
+                .on_action_id("m2.act", |s: &mut S, _| { s.log.push("m2-act"); true })
+                .child(button("m2-btn"));
             let mut m1 = col()
                 .key("m1")
                 .size(260.0, 220.0)
