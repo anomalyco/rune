@@ -753,20 +753,27 @@ fn synchronized_horizontal_scroll_offsets_do_not_hash_collide() {
     assert_eq!(rt.core().commit.layout_seen.last_scroll_offsets.capacity(), 0);
 }
 
-fn run_shrink_clamp_with_click(cascade: bool) {
+fn run_shrink_clamp_with_click(stages: u8) {
     const STEP: f32 = 100.0;
-    struct S { band: Cell<usize>, clicks: usize, cascade: bool }
+    struct S { band: Cell<usize>, triggered: Cell<bool>, clicks: usize, stages: u8 }
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         let band = cx
             .window_layout_with("content", |r| ((-r[1]).max(0.0) / STEP).floor() as usize)
             .unwrap_or(0);
         s.band.set(band);
-        // 1-stage: band 2 -> max 50 (band 0). 2-stage: band 3 -> max 150 (band 1) -> max 50 (band 0).
-        let content_h = match (s.cascade, band) {
-            (false, b) if b >= 2 => 250.0,
-            (true, b) if b >= 3 => 350.0,
-            (true, 1) => 250.0,
-            _ => 1000.0,
+        // 1: 2->0. 2: 3->1->0. 5: 5->4->3->2->1->0 (exhausts MAX_CLAMP_FLUSH = 3 on frame K+1).
+        let trigger = match s.stages { 1 => 2, 2 => 3, _ => 5 };
+        if band >= trigger { s.triggered.set(true); }
+        let content_h = if !s.triggered.get() {
+            1000.0
+        } else {
+            match (s.stages, band) {
+                (1, b) if b >= 2 => 250.0,
+                (2, b) if b >= 3 => 350.0,
+                (2, 1) => 250.0,
+                (5, b) if b >= 1 => 150.0 + (b.min(5) as f32) * STEP,
+                _ => 1000.0,
+            }
         };
         let btn = el().key("btn").size(100.0, 40.0).fill(NEUTRAL_COLOR).on_press(|st: &mut S| st.clicks += 1);
         let badge = el()
@@ -782,8 +789,12 @@ fn run_shrink_clamp_with_click(cascade: bool) {
             .child(col().size(100.0, 200.0).child(btn).child(badge))
     }
 
-    let (start, target, init_band, trigger_band) = if cascade { (294.0, 300.0, 2, 3) } else { (194.0, 200.0, 1, 2) };
-    let mut rt = Runtime::new(S { band: Cell::new(0), clicks: 0, cascade }, view, (300.0, 200.0), Env::new(true, 1.0));
+    let (start, target, init_band, trigger_band) = match stages {
+        1 => (194.0, 200.0, 1, 2),
+        2 => (294.0, 300.0, 2, 3),
+        _ => (494.0, 500.0, 4, 5),
+    };
+    let mut rt = Runtime::new(S { band: Cell::new(0), triggered: Cell::new(false), clicks: 0, stages }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle(&mut rt);
     rt.update_if(move |_, tx| { tx.scroll_to_instant("scroll", 0.0, start); false });
@@ -803,24 +814,38 @@ fn run_shrink_clamp_with_click(cascade: bool) {
     rt.pointer_move(250.0, 20.0);
     rt.pointer_down(250.0, 20.0);
     rt.pointer_up(250.0, 20.0);
-    assert!(!rt.frame(DT) && !rt.core().animating);
-    assert_eq!((rt.state.band.get(), rt.state.clicks), (0, 1));
+    let anim_k1 = rt.frame(DT);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(!rt.core().scene.store().running(), "click frame must not animate enter_in_instant");
+    assert!(rt.core().scene.exiting().is_empty());
+    if stages == 5 {
+        // Flush ran 3 stages (4, 3, 2); click frame committed band 1 unprompted and deferred band 0.
+        assert!(anim_k1 && rt.state.band.get() == 1 && rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+        assert!(!rt.frame(DT) && !rt.core().animating);
+        assert!(!rt.core().scene.store().running() && rt.core().scene.exiting().is_empty());
+    } else {
+        assert!(!anim_k1 && !rt.core().animating);
+    }
+    assert_eq!(rt.state.band.get(), 0);
     assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 50.0).abs() < 0.5);
     assert!(!rt.core().commit.layout_seen.pending_unprompted_scroll_read);
-    assert!(!rt.core().scene.store().running(), "deferred band swap must not animate enter_in_instant");
-    assert!(rt.core().scene.exiting().is_empty());
     assert!(has_rect_fill(&rt, BAND_0_COLOR) && !has_rect_fill(&rt, BAND_2_COLOR));
     assert!(!rt.core_mut().layout_reads_moved());
 }
 
 #[test]
 fn deferred_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
-    run_shrink_clamp_with_click(false);
+    run_shrink_clamp_with_click(1);
 }
 
 #[test]
 fn cascading_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
-    run_shrink_clamp_with_click(true);
+    run_shrink_clamp_with_click(2);
+}
+
+#[test]
+fn exhausting_shrink_clamp_flush_with_coincident_click_stays_unprompted() {
+    run_shrink_clamp_with_click(5);
 }
 
 #[cfg(feature = "retained-paint")]

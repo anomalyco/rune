@@ -354,7 +354,8 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
     ) -> bool {
-        const MAX_CLAMP_FLUSH: usize = 4;
+        // Strictly below `layout_read::ECHOES` (4) so a fresh flush defers before tripping `Quiet`.
+        const MAX_CLAMP_FLUSH: usize = 3;
         self.commit.layout_seen.pending_unprompted_scroll_read = false;
         let frame_id = self.frame.last_outer_frame_id();
         let can_reopen = if frame_id != 0 {
@@ -414,7 +415,6 @@ impl RuntimeCore {
             hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
             self.commit.sync_scene_gauge(&self.scene);
             still_pending = (clamped || self.scroll_offset_changed_for_reads())
-                && self.layout_feedback_open()
                 && self.layout_reads_moved_peek();
             if !still_pending {
                 break;
