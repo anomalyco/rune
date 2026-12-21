@@ -340,6 +340,9 @@ impl LoopGate {
                     if want_present_feedback {
                         after_presented_wait = crate::frame::after_presented::wayland_layer_wait(wp_seq, wl_frame);
                     }
+                    if layer.flush_staged() {
+                        layer.flush_checked();
+                    }
                 }
                 Backing::Window(window) => {
                     if want_present_feedback {

@@ -15,6 +15,29 @@ use crate::PresentedOutcome;
 use crate::frame::after_presented::WaitKind;
 use crate::window::DriverBridge;
 
+/// Maximum time a dirty live Wayland layer surface holds staged updates behind an unreturned
+/// `wl_surface.frame` callback before bypassing it so a covered overlay cannot hang indefinitely.
+/// Absorbs normal 1–3 frame (`16–51 ms`) waits so visible updates still commit atomically.
+#[doc(hidden)] pub const STAGED_FRAME_CALLBACK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Decision for a dirty live Wayland layer surface holding staged updates while awaiting a
+/// `wl_surface.frame` callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum StagedFrameWait {
+    Inactive,
+    Wait(Instant),
+    DrawPastFrame,
+    CommitBufferless,
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[derive(Clone, Copy)]
+enum LayerCommitMode {
+    All,
+    GeometryOnly,
+    WithoutStaged,
+}
+
 impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub fn has_live_wayland_present(&self) -> bool {
@@ -105,11 +128,36 @@ impl OverlayCore {
         }
     }
 
-    /// Commits pending bufferless state (hit regions, placement, interactivity) on a live Wayland
-    /// layer surface, re-arming `wp_presentation_feedback` first whenever `after_presented`
-    /// callbacks are waiting on an earlier commit.
+    /// True when a live Wayland layer surface holds staged layer, placement, or scale/viewport
+    /// updates awaiting the next commit or buffer presentation.
+    #[doc(hidden)] pub fn has_staged_live_layer(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live() {
+            return layer.has_staged();
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.test_layer_staged || self.test_layer_staged_scale_only {
+            return true;
+        }
+        false
+    }
+
+    /// True when a live Wayland layer surface holds staged `layer` or `placement` updates
+    /// (excluding `scale_and_size`, which waits for a compatible buffer, and `SessionLock` roles).
+    #[doc(hidden)] pub fn has_staged_live_layer_geometry(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live() {
+            return layer.has_staged_geometry();
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.test_layer_staged {
+            return true;
+        }
+        false
+    }
+
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    #[doc(hidden)] pub fn commit_live_layer(&mut self) {
+    fn commit_live_layer_inner(&mut self, mode: LayerCommitMode) {
         let can_commit = matches!(
             self.surface.live(),
             Some(Live { backing: Backing::Layer(layer), .. }) if layer.can_commit_bufferless()
@@ -117,9 +165,100 @@ impl OverlayCore {
         if !can_commit {
             return;
         }
+        if !matches!(mode, LayerCommitMode::WithoutStaged) {
+            self.staged_layer_deadline = None;
+        }
         self.rearm_wayland_presentation_before_layer_commit();
         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() {
-            layer.commit();
+            match mode {
+                LayerCommitMode::All => layer.commit(),
+                LayerCommitMode::GeometryOnly => layer.commit_staged_geometry_only(),
+                LayerCommitMode::WithoutStaged => layer.commit_without_staged(),
+            }
+        }
+    }
+
+    /// Commits pending bufferless state (hit regions, placement, interactivity) on a live Wayland
+    /// layer surface, re-arming `wp_presentation_feedback` first whenever `after_presented`
+    /// callbacks are waiting on an earlier commit.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn commit_live_layer(&mut self) {
+        self.commit_live_layer_inner(LayerCommitMode::All);
+    }
+
+    /// Commits pending bufferless state plus staged layer/placement only, leaving `scale_and_size`
+    /// staged until a compatible buffer is presented.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn commit_live_layer_geometry_only(&mut self) {
+        self.commit_live_layer_inner(LayerCommitMode::GeometryOnly);
+    }
+
+    /// Commits pending non-staged bufferless state (such as input regions or a size-configure
+    /// request) on a live Wayland layer surface without flushing staged geometry or scale state.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn commit_live_layer_without_staged(&mut self) {
+        self.commit_live_layer_inner(LayerCommitMode::WithoutStaged);
+    }
+
+    /// Flushes and commits only staged layer/placement state (leaving `scale_and_size` staged for
+    /// the next buffer present) when no `configure` is pending.
+    #[doc(hidden)] pub fn commit_staged_live_layer_geometry_only(&mut self) {
+        if self.wayland_resize.is_pending() || !self.has_staged_live_layer_geometry() {
+            return;
+        }
+        self.staged_layer_deadline = None;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.surface.live().is_none() {
+            self.test_layer_staged = false;
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.commit_live_layer_geometry_only();
+    }
+
+    /// Flushes and commits staged live Wayland layer geometry while resting when no compositor
+    /// `configure` is pending.
+    #[doc(hidden)] pub fn commit_staged_live_layer_on_rest(&mut self) {
+        self.commit_staged_live_layer_geometry_only();
+    }
+
+    /// Clears any armed `wl_surface.frame` bypass deadline after staged geometry has been flushed.
+    #[doc(hidden)] pub fn clear_staged_frame_wait(&mut self) {
+        self.staged_layer_deadline = None;
+    }
+
+    /// Arms or evaluates the bounded timeout for staged geometry blocked behind an unreturned
+    /// `wl_surface.frame` callback on a dirty or animating live Wayland layer surface.
+    #[doc(hidden)] pub fn poll_staged_frame_wait(
+        &mut self,
+        prewarm: bool,
+        wants_draw: bool,
+        now: Instant,
+    ) -> StagedFrameWait {
+        if prewarm
+            || self.closed
+            || !self.presence.drawing()
+            || !wants_draw
+            || self.frame_hold.is_holding()
+            || !self.has_staged_live_layer_geometry()
+            || self.has_pending_layer()
+            || self.wayland_resize.is_pending()
+            || !self.awaiting_layer_frame()
+        {
+            self.staged_layer_deadline = None;
+            return StagedFrameWait::Inactive;
+        }
+        let deadline = *self
+            .staged_layer_deadline
+            .get_or_insert(now + STAGED_FRAME_CALLBACK_TIMEOUT);
+        if now < deadline {
+            return StagedFrameWait::Wait(deadline);
+        }
+        self.staged_layer_deadline = None;
+        if self.can_commit_past_layer_frame() {
+            StagedFrameWait::DrawPastFrame
+        } else {
+            StagedFrameWait::CommitBufferless
         }
     }
 

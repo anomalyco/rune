@@ -165,6 +165,7 @@ impl OverlayCore {
             last_work_area: None,
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
+            staged_layer_deadline: None,
             sizing: sizing::SizingConfig::default(),
             wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
@@ -187,6 +188,10 @@ impl OverlayCore {
             test_present_mode: None,
             #[cfg(any(test, feature = "test-hooks"))]
             test_layer_can_present: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_layer_staged_scale_only: false,
             #[cfg(any(test, feature = "test-hooks"))]
             test_window_backing: false,
             #[cfg(any(test, feature = "test-hooks"))]

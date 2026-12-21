@@ -585,6 +585,8 @@ impl Backing {
         allow(dead_code)
     )]
     #[doc(hidden)] pub wayland_resize: sizing::WaylandResize,
+    /// Deadline after which staged layer updates bypass an unreturned `wl_surface.frame` callback.
+    #[doc(hidden)] pub staged_layer_deadline: Option<Instant>,
     /// Declarative content-sizing mode and optional `(min_size, max_size)` bounds.
     #[doc(hidden)] pub sizing: sizing::SizingConfig,
     /// Wayland layer-shell layer choice, exclusive zone, and full-edge spanning.
@@ -663,6 +665,10 @@ impl Backing {
     #[doc(hidden)] pub test_present_mode: Option<rune_gpu::PresentMode>,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_layer_can_present: Option<bool>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub test_layer_staged: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub test_layer_staged_scale_only: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub test_window_backing: bool,
     #[cfg(any(test, feature = "test-hooks"))]

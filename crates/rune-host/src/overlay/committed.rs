@@ -278,6 +278,7 @@ impl OverlayCore {
             || rt.text.async_fallbacks_ready()
             || self.has_pending_layer()
             || self.wayland_resize.is_pending()
+            || self.has_staged_live_layer()
     }
 
     fn state_needs_commit(&self, app: &dyn OverlayApp) -> bool {

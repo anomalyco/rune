@@ -592,6 +592,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     #[doc(hidden)] pub role: role::SurfaceRole,
     #[doc(hidden)] pub surface: WlSurface,
     #[doc(hidden)] pub current_scale: scale_machine::SurfaceScale,
+    /// Staged layer, placement, and scale/viewport updates held until commit or buffer present.
+    #[doc(hidden)] pub staged: placement::StagedSurfaceState,
     #[doc(hidden)] pub display: NonNull<std::ffi::c_void>,
     #[doc(hidden)] pub seen_drain_gen: u64,
     /// Why the surface closed when a fatal display error ended it; `None` for compositor `closed`.
