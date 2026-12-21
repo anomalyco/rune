@@ -344,6 +344,22 @@ impl<'a> OggPacketReader<'a> {
         Ok(None)
     }
 
+    /// Releases idle and completed assembly-buffer capacity while keeping in-progress multi-page
+    /// packets intact.
+    pub(crate) fn release_idle_buffers(&mut self) {
+        self.cleanup_pending();
+        for stream in &mut self.streams {
+            if !stream.in_progress {
+                stream.buf.shrink_to_fit();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_capacity(&self) -> usize {
+        self.streams.iter().map(|s| s.buf.capacity()).sum()
+    }
+
     #[inline]
     fn borrow_packet(&self, pkt: PacketRef<'a>) -> BorrowedOggPacket<'_> {
         let data = match pkt.payload {
@@ -659,5 +675,36 @@ mod tests {
         assert!(r.streams[0].buf.capacity() > MAX_RETAINED_PACKET_CAP);
         assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data, [7u8].as_slice());
         assert_eq!(r.streams[0].buf.capacity(), 0);
+    }
+
+    #[test]
+    fn next_packet_matching_skips_multipage_eos_and_releases_mid_page() {
+        let lim = DecodeLimits { max_bytes: 265, ..DecodeLimits::default() };
+        let chained = [
+            page(FLAG_BOS, u64::MAX, 7, 0, &[255], &[1; 255]),
+            page(FLAG_CONTINUED | FLAG_EOS, 100, 7, 1, &[10], &[2; 10]),
+            page(FLAG_BOS, u64::MAX, 7, 0, &[255], &[3; 255]),
+            page(FLAG_CONTINUED | FLAG_EOS, 200, 7, 1, &[10], &[4; 10]),
+        ]
+        .concat();
+        let mut r = OggPacketReader::with_limits(&chained, lim);
+        let second = r.next_packet_matching(|p| p.granule_position == Some(200)).unwrap().unwrap();
+        assert_eq!((second.serial, second.data.len(), second.is_bos, second.is_eos), (7, 265, true, true));
+        assert_eq!((&second.data[..255], &second.data[255..]), ([3u8; 255].as_slice(), [4u8; 10].as_slice()));
+        assert_eq!((r.buffered_bytes, r.retained_capacity(), r.streams.len()), (0, 0, 0));
+        assert_eq!(r.next_packet_borrowed(), Ok(None));
+
+        let mid = [
+            page(FLAG_BOS, u64::MAX, 5, 0, &[255], &[9; 255]),
+            page(FLAG_CONTINUED | FLAG_EOS, 10, 5, 1, &[5, 2], &[8, 8, 8, 8, 8, 7, 6]),
+        ]
+        .concat();
+        let mut mr = OggPacketReader::new(&mid);
+        assert_eq!(mr.next_packet_borrowed().unwrap().unwrap().data.len(), 260);
+        assert!(mr.retained_capacity() >= 260);
+        mr.release_idle_buffers();
+        assert_eq!(mr.retained_capacity(), 0);
+        assert_eq!(mr.next_packet_borrowed().unwrap().unwrap().data, [7u8, 6].as_slice());
+        assert_eq!(mr.next_packet_borrowed(), Ok(None));
     }
 }

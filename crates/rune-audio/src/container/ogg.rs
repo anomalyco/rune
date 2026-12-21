@@ -96,71 +96,72 @@ fn decode_ogg_opus(
         return Err(AudioError::MissingData);
     }
     let max_samples = max_samples_for(limits, ch_u16);
-    let mut saw_tags = false;
+    let tags_eos = loop {
+        let Some(pkt) = reader.next_packet_borrowed()? else {
+            return Err(AudioError::MissingData);
+        };
+        if pkt.serial != serial {
+            continue;
+        }
+        if !pkt.data.starts_with(b"OpusTags") {
+            return Err(AudioError::InvalidHeader);
+        }
+        break pkt.is_eos;
+    };
+    reader.release_idle_buffers();
     let mut decoded_frames = 0u64;
     let mut leading_trimmed = 0u64;
     let mut initial_offset: Option<u64> = None;
     let mut last_granule: Option<u64> = None;
 
-    while let Some(pkt) = reader.next_packet_borrowed()? {
-        if pkt.serial != serial {
-            continue;
-        }
-        if !saw_tags {
-            if !pkt.data.starts_with(b"OpusTags") {
-                return Err(AudioError::InvalidHeader);
+    if !tags_eos {
+        while let Some(pkt) = reader.next_packet_borrowed()? {
+            if pkt.serial != serial {
+                continue;
             }
-            saw_tags = true;
+            let mut decoded_ok = false;
+            match opus_packet_frames(pkt.data, dec.last_frame_size()) {
+                Ok(pkt_frames) => {
+                    let next_decoded = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
+                    let write_frames = if apply_trim {
+                        pkt_frames.saturating_sub(dec.skip_remaining())
+                    } else {
+                        pkt_frames
+                    };
+                    let add_samples = write_frames
+                        .checked_mul(ch)
+                        .ok_or_else(|| overflow_err(limits))?;
+                    reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
+                    let res = if apply_trim {
+                        dec.decode_packet_with_skip(pkt.data, out)
+                            .map(|(_written, skipped)| skipped)
+                    } else {
+                        dec.decode_packet(pkt.data, out).map(|_written| 0)
+                    };
+                    match res {
+                        Ok(skipped) => {
+                            decoded_ok = true;
+                            decoded_frames = next_decoded;
+                            leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
+                        }
+                        Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
+                Err(e) => return Err(e),
+            }
+            if let Some(granule) = pkt.granule_position {
+                if decoded_ok && initial_offset.is_none() {
+                    // RFC 7845 §4.5: account for streams starting at a nonzero granule offset.
+                    initial_offset = Some(granule.saturating_sub(decoded_frames));
+                }
+                last_granule = Some(granule);
+            }
             if pkt.is_eos {
                 break;
             }
-            continue;
         }
-        let mut decoded_ok = false;
-        match opus_packet_frames(pkt.data, dec.last_frame_size()) {
-            Ok(pkt_frames) => {
-                let next_decoded = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
-                let write_frames = if apply_trim {
-                    pkt_frames.saturating_sub(dec.skip_remaining())
-                } else {
-                    pkt_frames
-                };
-                let add_samples = write_frames
-                    .checked_mul(ch)
-                    .ok_or_else(|| overflow_err(limits))?;
-                reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
-                let res = if apply_trim {
-                    dec.decode_packet_with_skip(pkt.data, out)
-                        .map(|(_written, skipped)| skipped)
-                } else {
-                    dec.decode_packet(pkt.data, out).map(|_written| 0)
-                };
-                match res {
-                    Ok(skipped) => {
-                        decoded_ok = true;
-                        decoded_frames = next_decoded;
-                        leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
-                    }
-                    Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
-            Err(e) => return Err(e),
-        }
-        if let Some(granule) = pkt.granule_position {
-            if decoded_ok && initial_offset.is_none() {
-                // RFC 7845 §4.5: account for streams starting at a nonzero granule offset.
-                initial_offset = Some(granule.saturating_sub(decoded_frames));
-            }
-            last_granule = Some(granule);
-        }
-        if pkt.is_eos {
-            break;
-        }
-    }
-    if !saw_tags {
-        return Err(AudioError::MissingData);
     }
     let mut trailing_trimmed = 0u64;
     if apply_trim && let Some(end_granule) = last_granule {
@@ -216,16 +217,15 @@ fn decode_ogg_vorbis(
     }
 
     // Verify cumulative header and buffered Ogg bytes without allocating before reading comment
-    // and setup; ident is on the stack and comment/setup are borrowed so single-page headers do
-    // not allocate against bytes still retained on the heap.
+    // and setup; ident is on the stack and comment is borrowed then released so no idle assembly
+    // buffer stays live while allocating setup and initializing `VorbisDecoder`.
     let trailing_buffered = check_vorbis_header_budget(bytes, serial, limits)?;
-    let mut saw_comment = false;
-    let mut comment_err: Option<AudioError> = None;
-    let mut dec: Option<VorbisDecoder> = None;
-    let mut headers_ended = false;
     let mut header_bytes = ident_len;
     limits.check_bytes(header_bytes)?;
-    while let Some(pkt) = reader.next_packet_borrowed()? {
+    let comment_err = loop {
+        let Some(pkt) = reader.next_packet_borrowed()? else {
+            return Err(AudioError::MissingData);
+        };
         if pkt.serial != serial {
             continue;
         }
@@ -233,31 +233,33 @@ fn decode_ogg_vorbis(
             .checked_add(pkt.data.len())
             .ok_or_else(|| overflow_err(limits))?;
         limits.check_bytes(header_bytes)?;
-        if !saw_comment {
-            saw_comment = true;
-            if pkt.is_eos {
-                return Err(AudioError::MissingData);
-            }
-            comment_err = validate_vorbis_comment(pkt.data).err();
-        } else {
-            if let Some(err) = comment_err {
-                return Err(err);
-            }
-            headers_ended = pkt.is_eos;
-            let held_setup = pkt.data.len().saturating_add(trailing_buffered);
-            let dec_budget = limits.max_bytes.saturating_sub(held_setup);
-            dec = Some(VorbisDecoder::from_headers_with_limit(
-                &ident_buf,
-                EMPTY_VORBIS_COMMENT,
-                pkt.data,
-                dec_budget,
-            )?);
-            break;
+        if pkt.is_eos {
+            return Err(AudioError::MissingData);
         }
-    }
-    let Some(mut dec) = dec else {
+        break validate_vorbis_comment(pkt.data).err();
+    };
+    reader.release_idle_buffers();
+    let Some(setup) = reader.next_packet_matching(|pkt| pkt.serial == serial)? else {
         return Err(AudioError::MissingData);
     };
+    header_bytes = header_bytes
+        .checked_add(setup.data.len())
+        .ok_or_else(|| overflow_err(limits))?;
+    limits.check_bytes(header_bytes)?;
+    if let Some(err) = comment_err {
+        return Err(err);
+    }
+    reader.release_idle_buffers();
+    let headers_ended = setup.is_eos;
+    let held_setup = setup.data.capacity().saturating_add(trailing_buffered);
+    let dec_budget = limits.max_bytes.saturating_sub(held_setup);
+    let mut dec = VorbisDecoder::from_headers_with_limit(
+        &ident_buf,
+        EMPTY_VORBIS_COMMENT,
+        &setup.data,
+        dec_budget,
+    )?;
+    drop(setup);
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
     let mut decoded_frames = 0u64;
@@ -342,35 +344,43 @@ fn decode_ogg_flac(
     let mut scratch = Vec::new();
     let mut last_granule: Option<u64> = None;
 
-    if !bos_is_eos {
+    let mut stream_ended = bos_is_eos;
+    while !stream_ended && (skip_headers > 0 || scan_until_last) {
+        let Some(pkt) = reader.next_packet_borrowed()? else {
+            return Err(AudioError::MissingData);
+        };
+        if pkt.serial != serial {
+            continue;
+        }
+        let is_last = validate_ogg_flac_meta(pkt.data)?;
+        if skip_headers > 0 {
+            skip_headers -= 1;
+        } else if is_last {
+            scan_until_last = false;
+        }
+        stream_ended = pkt.is_eos;
+    }
+    if skip_headers > 0 || scan_until_last {
+        return Err(AudioError::MissingData);
+    }
+    reader.release_idle_buffers();
+    if !stream_ended {
         while let Some(pkt) = reader.next_packet_borrowed()? {
             if pkt.serial != serial {
                 continue;
             }
-            if skip_headers > 0 {
-                let _is_last = validate_ogg_flac_meta(pkt.data)?;
-                skip_headers -= 1;
-            } else if scan_until_last {
-                if validate_ogg_flac_meta(pkt.data)? {
-                    scan_until_last = false;
-                }
-            } else {
-                match flac::decode_flac_frame(pkt.data, &flac_info, limits, &mut scratch, out) {
-                    Ok(_frames) => {}
-                    Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
-                    Err(e) => return Err(e),
-                }
-                if pkt.granule_position.is_some() {
-                    last_granule = pkt.granule_position;
-                }
+            match flac::decode_flac_frame(pkt.data, &flac_info, limits, &mut scratch, out) {
+                Ok(_frames) => {}
+                Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
+                Err(e) => return Err(e),
+            }
+            if pkt.granule_position.is_some() {
+                last_granule = pkt.granule_position;
             }
             if pkt.is_eos {
                 break;
             }
         }
-    }
-    if skip_headers > 0 || scan_until_last {
-        return Err(AudioError::MissingData);
     }
     let trailing_trimmed = truncate_end_granule(out, ch, apply_trim, last_granule);
     let info = AudioInfo {
@@ -547,4 +557,105 @@ fn validate_vorbis_comment(comment: &[u8]) -> Result<(), AudioError> {
         return Err(AudioError::InvalidHeader);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SINE_VORBIS_OGG: &[u8] = include_bytes!("../../../rune/tests/fixtures/sine-vorbis.ogg");
+
+    fn push_pkt(
+        out: &mut Vec<u8>,
+        seq: &mut u32,
+        bos: bool,
+        eos: bool,
+        payload: &[u8],
+        page_segs: usize,
+    ) {
+        let mut off = 0usize;
+        let mut first = true;
+        loop {
+            let rem = payload.len() - off;
+            let full = rem / 255;
+            let tail = rem % 255;
+            let (take, done) = if full + 1 <= page_segs { (rem, true) } else { (page_segs * 255, false) };
+            let n_segs = if done { full + 1 } else { page_segs };
+            let mut flags = 0u8;
+            if !first { flags |= 0x01; }
+            if bos && first { flags |= 0x02; }
+            if eos && done { flags |= 0x04; }
+            let granule = if done { 0u64 } else { u64::MAX };
+            let mut page = Vec::with_capacity(27 + n_segs + take);
+            page.extend_from_slice(&[b'O', b'g', b'g', b'S', 0, flags]);
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&1u32.to_le_bytes());
+            page.extend_from_slice(&seq.to_le_bytes());
+            page.extend_from_slice(&[0, 0, 0, 0, n_segs as u8]);
+            if done {
+                page.resize(27 + full, 255);
+                page.push(tail as u8);
+            } else {
+                page.resize(27 + page_segs, 255);
+            }
+            page.extend_from_slice(&payload[off..off + take]);
+            let crc = ogg::crc32(&page);
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&page);
+            *seq += 1;
+            off += take;
+            first = false;
+            if done { break; }
+        }
+    }
+
+    #[test]
+    fn vorbis_releases_multipage_comment_and_shrinks_setup_within_max_bytes() {
+        let mut pkts = Vec::new();
+        let mut src = OggPacketReader::new(SINE_VORBIS_OGG);
+        while let Some(p) = src.next_packet().unwrap() {
+            pkts.push(p.data);
+        }
+        let (ident, setup) = (&pkts[0], &pkts[2]);
+        let vendor_len = 16_384u32;
+        let mut comment = Vec::with_capacity(16 + vendor_len as usize);
+        comment.extend_from_slice(b"\x03vorbis");
+        comment.extend_from_slice(&vendor_len.to_le_bytes());
+        comment.resize(11 + vendor_len as usize, b'x');
+        comment.extend_from_slice(&[0, 0, 0, 0, 1]);
+
+        let build = |setup_segs: usize| {
+            let (mut s, mut seq) = (Vec::new(), 0u32);
+            push_pkt(&mut s, &mut seq, true, false, ident, 255);
+            push_pkt(&mut s, &mut seq, false, false, &comment, 32);
+            push_pkt(&mut s, &mut seq, false, true, setup, setup_segs);
+            s
+        };
+        let stream_single = build(255);
+        let stream_multi = build(4);
+
+        let mut r = OggPacketReader::new(&stream_single);
+        assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data.len(), 30);
+        assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data.len(), comment.len());
+        assert!(r.retained_capacity() >= comment.len());
+        r.release_idle_buffers();
+        assert_eq!(r.retained_capacity(), 0);
+        assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data, setup.as_slice());
+        assert_eq!(r.retained_capacity(), 0);
+
+        let sb = VorbisDecoder::from_headers(ident, EMPTY_VORBIS_COMMENT, setup)
+            .unwrap()
+            .scratch_bytes();
+        let exact = (setup.len() + sb).max(ident.len() + comment.len() + setup.len());
+        let lim = |max_bytes| DecodeLimits { max_bytes, ..DecodeLimits::default() };
+        let mut out = Vec::new();
+        for stream in [&stream_single, &stream_multi] {
+            assert!(matches!(
+                decode_ogg(stream, &lim(exact - 1), false, false, &mut out),
+                Err(AudioError::MemoryLimitExceeded { .. })
+            ));
+            let (info, lead, trail) = decode_ogg(stream, &lim(exact), false, false, &mut out).unwrap();
+            assert_eq!((info.sample_rate, info.channels, info.total_frames, lead, trail), (22_050, 2, Some(0), 0, 0));
+        }
+    }
 }
