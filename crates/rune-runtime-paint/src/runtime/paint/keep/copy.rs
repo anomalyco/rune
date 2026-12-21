@@ -5,6 +5,7 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::frame::stage::PaintKeepMissReason;
 
+mod cold;
 mod inh_remap;
 mod spatial_empty;
 use inh_remap::{copy_and_remap_siblings_inh, copy_and_remap_subtree_inh, remap_kept_inh_range_in_place};
@@ -19,34 +20,8 @@ impl PaintKeep {
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.
-    #[cfg(debug_assertions)]
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)] pub fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) {
-        if shifted {
-            self.verify_mismatches += 1;
-        } else {
-            self.check_mismatches += 1;
-        }
-        let kind = if shifted { " (scroll)" } else { "" };
-        let joined = differ.join(", ");
-        eprintln!(
-            "rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)"
-        );
-        #[cfg(any(test, feature = "test-helpers"))]
-        let allowed = self.allow_check_mismatch;
-        #[cfg(not(any(test, feature = "test-helpers")))]
-        let allowed = false;
-        if !allowed {
-            static STRICT_ENV: std::sync::OnceLock<Option<Box<str>>> = std::sync::OnceLock::new();
-            let env = STRICT_ENV
-                .get_or_init(|| rune_core::env::var("RUNE_PAINT_KEEP_STRICT").map(String::into_boxed_str))
-                .as_deref();
-            if should_panic_on_mismatch(self.strict_check, cfg!(any(test, feature = "test-helpers")), env) {
-                panic!("rune: paint keep{kind}: {path} would have copied what differs: {joined} (set RUNE_PAINT_KEEP_STRICT=1 to panic)");
-            }
-        }
-    }
+    #[cfg(debug_assertions)] #[cold] #[inline(never)]
+    #[doc(hidden)] pub fn record_mismatch(&mut self, shifted: bool, path: &str, differ: &[&str]) { cold::record_mismatch(self, shifted, path, differ); }
 
     /// Resets per-frame paint-keep telemetry state and latches whether `FrameObservation` is active.
     #[inline]
@@ -75,17 +50,7 @@ impl PaintKeep {
             .frame_unshifted_hits
             .saturating_add(self.pass_unshifted_hits);
         self.pass_unshifted_hits = 0;
-        if self.track_reasons {
-            for (dst, src) in self
-                .stats
-                .miss_reasons
-                .iter_mut()
-                .zip(self.pass_miss_reasons.iter_mut())
-            {
-                *dst = dst.saturating_add(*src);
-                *src = 0;
-            }
-        }
+        if self.track_reasons { cold::commit_miss_reasons(self); }
     }
 
     /// Always increments `shape_spliced_frames`; only writes `ShapeSplice` when no built/diagnostic path claimed the frame (post-step `repaint_dirty_versioned_shapes` runs after `finish_frame_telemetry`).
@@ -94,21 +59,9 @@ impl PaintKeep {
     #[inline] #[doc(hidden)] pub fn record_retained_retry(&mut self) { self.stats.retained_retry_frames = self.stats.retained_retry_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::RetainedRetry; }
     #[inline] #[doc(hidden)] pub fn record_idle_skip(&mut self) { self.stats.idle_skipped_frames = self.stats.idle_skipped_frames.saturating_add(1); self.frame_exec_path = crate::frame::stage::FrameExecPath::IdlePaintSkip; }
 
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[cold] #[inline(never)] #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn record_begin_off(&mut self, n: usize, has_flights: bool, prev_key: Option<u64>, key: Option<u64>, retry_stamp_ok: bool, was_off_once: bool, recording: bool) {
-        let reason = if self.prev.is_empty() { PaintKeepMissReason::FirstPaint }
-            else if has_flights { PaintKeepMissReason::MotionActive }
-            else if !retry_stamp_ok { PaintKeepMissReason::CacheEvicted }
-            else if was_off_once { PaintKeepMissReason::KeepDisabled }
-            else if prev_key.is_none() { PaintKeepMissReason::NoPrevKey }
-            else if key != prev_key { PaintKeepMissReason::StyleChanged }
-            else { PaintKeepMissReason::Other };
-        self.global_miss_reason = Some(reason);
-        if !recording {
-            self.bump_pass_miss_reason_n(reason, n);
-        }
+        cold::record_begin_off(self, cold::BeginOffArgs { n, has_flights, prev_key, key, retry_stamp_ok, was_off_once, recording });
     }
 
     #[cold]
@@ -117,138 +70,18 @@ impl PaintKeep {
         let idx = reason as usize;
         self.pass_miss_reasons[idx] = self.pass_miss_reasons[idx].saturating_add(1);
     }
-
-    #[cold]
-    #[inline(never)]
-    fn bump_pass_miss_reason_n(&mut self, reason: PaintKeepMissReason, count: usize) {
-        let idx = reason as usize;
-        self.pass_miss_reasons[idx] = self.pass_miss_reasons[idx].saturating_add(count as u64);
-    }
 }
 
 
 impl PaintKeepCopyCoreExt for RuntimeCore {
     /// Zero-allocation O(1) cold-path classifier for a node whose `SCAN_CLEAN` bit is clear.
-    #[cold]
-    #[inline(never)]
-    fn classify_unclean_node(&self, i: usize) -> PaintKeepMissReason {
-        let k = self.paint.keep.or_init();
-        let flags = k.scan_flags.get(i).copied().unwrap_or(0);
-        let node = self.tree.node(i);
-        let o = if k.last_same_topo {
-            i as u32
-        } else {
-            k.old.get(i).copied().unwrap_or(NONE)
-        };
-        if o == NONE {
-            return PaintKeepMissReason::FirstPaint;
-        }
-        if (flags & SCAN_MOVED) != 0 {
-            return PaintKeepMissReason::MotionActive;
-        }
-        if (flags & SCAN_LIFTED_EXCL) != 0 {
-            return PaintKeepMissReason::LiftedAncestor;
-        }
-        if (flags & SCAN_RANGED) != 0 {
-            return PaintKeepMissReason::TextOrSelection;
-        }
-        if (flags & SCAN_KEEP) == 0 {
-            return scan::classify_unfit_node(node);
-        }
-        let Some(r) = k.prev.get(o as usize) else {
-            return PaintKeepMissReason::FirstPaint;
-        };
-        let parent = node.parent();
-        let up = parent.map_or(0, |p| (i - p) as u32);
-        let end_i = k.end.get(i).copied().unwrap_or(i as u32);
-        let topo_ok = if k.last_same_topo {
-            r.up == up && r.end - o == end_i - i as u32
-        } else {
-            r.end - o == end_i - i as u32
-                && parent.map_or(r.up == 0, |p| {
-                    let po = k.old.get(p).copied().unwrap_or(NONE);
-                    po != NONE && r.up > 0 && o >= r.up && o - r.up == po
-                })
-        };
-        if !topo_ok || r.epoch != node.epoch {
-            return PaintKeepMissReason::TreeChanged;
-        }
-        if pages::rec_touches_mask(
-            r,
-            &k.prev_rec_extras,
-            &k.prev_pages,
-            k.last_evicted_pages,
-        ) {
-            return PaintKeepMissReason::CacheEvicted;
-        }
-        if k.own_at.get(i).is_some_and(|&own| r.own != own) {
-            let layout_moved = k
-                .drawn
-                .get(o as usize)
-                .zip(self.scene.presented(node.id))
-                .is_some_and(|(&prev_r, p)| {
-                    (prev_r[2] - p.rect.w).abs() > 1e-3
-                        || (prev_r[3] - p.rect.h).abs() > 1e-3
-                        || (prev_r[0] - p.rect.x).abs() > 1e-3
-                        || (prev_r[1] - p.rect.y).abs() > 1e-3
-                });
-            return if layout_moved {
-                PaintKeepMissReason::LayoutChanged
-            } else if node.text().is_some() || node.input.is_some() {
-                PaintKeepMissReason::TextOrSelection
-            } else if node.vis.pixels.is_some() || node.vis.has_surface() {
-                PaintKeepMissReason::ImageOrMedia
-            } else {
-                PaintKeepMissReason::StyleChanged
-            };
-        }
-        if !r.keep() { PaintKeepMissReason::KeepDisabled } else { PaintKeepMissReason::ParentDirty }
-    }
+    #[cold] #[inline(never)] fn classify_unclean_node(&self, i: usize) -> PaintKeepMissReason { cold::classify_unclean_node(self, i) }
 
-    #[cold]
-    #[inline(never)]
-    fn classify_shift_plan_miss(
-        &self,
-        o: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        inh_base: u64,
-    ) -> PaintKeepMissReason {
-        let k = self.paint.keep.or_init();
-        let prev_sr = &k.prev_shift[o];
-        if prev_sr.inh_base != inh_base {
-            return PaintKeepMissReason::OpacityOrTransform;
-        }
-        let prev_clips = k.prev_inh_clips_of(&k.inh[o]);
-        if prev_clips != pinh_clips {
-            return PaintKeepMissReason::ClipChanged;
-        }
-        let s = self.env.scale;
-        let prev_origin = k.prev_origin_of(*prev_sr);
-        let ddx_px = (pinh.dx - prev_origin[0]) * s;
-        let ddy_px = (pinh.dy - prev_origin[1]) * s;
-        if (ddx_px - ddx_px.round()).abs() > 1e-3 || (ddy_px - ddy_px.round()).abs() > 1e-3 {
-            return PaintKeepMissReason::SubpixelShift;
-        }
-        PaintKeepMissReason::ScrollShiftBlocked
-    }
+    #[cold] #[inline(never)] fn classify_shift_plan_miss(&self, o: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), inh_base: u64) -> PaintKeepMissReason { cold::classify_shift_plan_miss(self, o, pinh, pinh_clips, inh_base) }
 
-    #[cold]
-    #[inline(never)]
-    fn record_unfit_miss_cold(&mut self, i: usize) {
-        let k = self.paint.keep.or_init();
-        let reason = if k.in_lifted || (k.on && k.scan_flag(i, SCAN_KEEP)) { PaintKeepMissReason::EffectOrLayer }
-            else if k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL) { PaintKeepMissReason::LiftedAncestor }
-            else { scan::classify_unfit_node(self.tree.node(i)) };
-        self.paint.keep.or_insert().bump_pass_miss_reason(reason);
-    }
+    #[cold] #[inline(never)] fn record_unfit_miss_cold(&mut self, i: usize) { cold::record_unfit_miss(self, i); }
 
-    #[cold]
-    #[inline(never)]
-    fn record_unclean_miss_cold(&mut self, i: usize) {
-        let reason = if !self.paint.keep.or_init().on { self.paint.keep.or_init().global_miss_reason.unwrap_or(PaintKeepMissReason::Other) } else { self.classify_unclean_node(i) };
-        self.paint.keep.or_insert().bump_pass_miss_reason(reason);
-    }
+    #[cold] #[inline(never)] fn record_unclean_miss_cold(&mut self, i: usize) { cold::record_unclean_miss(self, i); }
 
     #[cold]
     #[inline(never)]
@@ -281,16 +114,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 k.atlas_stamp,
             )
         };
-        let on = if on && prev_atlas_stamp != self.keep_atlas_stamp() {
-            let k = self.paint.keep.or_insert();
-            k.on = false;
-            if track_reasons {
-                k.global_miss_reason = Some(PaintKeepMissReason::CacheEvicted);
-            }
-            false
-        } else {
-            on
-        };
+        let on = if on && prev_atlas_stamp != self.keep_atlas_stamp() { cold::invalidate_atlas_stamp(self.paint.keep.or_insert(), track_reasons); false } else { on };
         let clean = (scan_flags_i & SCAN_CLEAN) != 0;
         let layout_cand = !swapped_from_bank && (scan_flags_i & SCAN_LAYOUT_CAND) != 0;
         // Ancestors with a `!SCAN_FITS` descendant always lose `keep` in `keep_close` and cannot
@@ -341,21 +165,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
             return None;
         }
-        #[cfg(debug_assertions)]
-        let force_copy = k.force_copy;
         // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-        if !self.paint.spatial.can_reuse_keep_node(i, o) {
-            let mut cull_miss = false;
-            let ok = self.paint.spatial.has_open() && self.paint.spatial.keep_cull_shifted_rects(i, o).is_some_and(|(pc, cc)| {
-                cull_miss = true;
-                r.inh == inh && pcold.rounded.is_none() && self.paint.spatial.active_rigid_sid().is_none() && !k.has_prev_dot_cycle_in(o, r.end as usize) && spatial_empty::offscreen_empty_across_cull_shift(&self.tree.nodes, i, end, r, k.prev_shift[o], pc, cc)
-            });
-            if !ok {
-                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(if cull_miss { PaintKeepMissReason::ClipChanged } else { PaintKeepMissReason::KeepDisabled }); }
-                return None;
-            }
+        if !self.paint.spatial.can_reuse_keep_node(i, o) && let Some(reason) = cold::check_cull_shift_empty(self, (i, o, end), r, inh, pcold.rounded.is_none()) {
+            if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(reason); }
+            return None;
         }
         let layer = pcold.snap_layer;
         let vp_changed = r.capture_slot() == 0 && (self.paint.spatial.cur_sid() == 0 || self.paint.spatial.current_is_leaf()) && k.vp_changed();
@@ -367,80 +182,28 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::MotionActive); }
                 return None;
             }
-            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 && !(self.paint.spatial.cur_outline_glide() && self.text.draws_outline_glides()) {
-                let s = self.env.scale;
-                let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
-                let ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
-                let [ex, ey] = pixel_snap::rigid_shift_px([rx, ry], pcold.rigid_corr, pcold.rigid_gliding);
-                let subpx = (pcold.rigid_gliding[0] && (ex - ex.round()).abs() >= 1.0 / 256.0)
-                    || (pcold.rigid_gliding[1] && (ey - ey.round()).abs() >= 1.0 / 256.0);
-                if !self.text.draws_outline_glides() || !subpx || !shift::rigid_corr_shift_safe(pcold, pcold, pcold) {
-                    if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift); }
-                    return None;
-                }
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
+                && !(self.paint.spatial.cur_outline_glide() && self.text.draws_outline_glides())
+                && !cold::outline_glyph_unshifted_ok(self, pinh, pcold)
+            {
+                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::SubpixelShift); }
+                return None;
             }
             if vp_changed && !shift::vp_change_unshifted_ok(self, i, o, pinh_clips, pcold) {
                 if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
                 return None;
             }
             None
-        } else if k.swapped_from_bank || self.paint.spatial.active_rigid_sid().is_some() {
-            if k.track_reasons {
-                let reason = if k.swapped_from_bank { PaintKeepMissReason::ParentDirty } else { self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base) };
-                self.paint.keep.or_insert().bump_pass_miss_reason(reason);
-            }
-            return None;
         } else {
-            match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
-                Some(p) => Some(p),
-                None => {
-                    if k.track_reasons {
-                        let reason = self.classify_shift_plan_miss(o, pinh, pinh_clips, inh_base);
-                        self.paint.keep.or_insert().bump_pass_miss_reason(reason);
-                    }
-                    return None;
-                }
+            match cold::plan_shifted_replay(self, (i, o), pinh, pinh_clips, pcold, (inh, inh_base)) {
+                Ok(p) => Some(p),
+                Err(r) => { if let Some(r) = r { self.paint.keep.or_insert().bump_pass_miss_reason(r); } return None; }
             }
         };
-        if r.capture_slot() != 0 {
-            if k.vp_changed() && !k.prev_dot_cycles.is_empty() && k.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i)) {
-                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
-                return None;
-            }
-            let sr = k.prev_shift[o];
-            let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
-            if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
-                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer); }
-                return None;
-            }
-        }
         let r_imgs = r.images(&k.prev_rec_extras);
-        if r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible) {
-            let imgs = &k.prev_images[r_imgs[0] as usize..r_imgs[1] as usize];
-            #[cfg(debug_assertions)]
-            let ok = if !force_copy { imgs.iter().all(|h| self.images.can_hold(h)) } else { self.images.hold_all(imgs) };
-            #[cfg(not(debug_assertions))]
-            let ok = self.images.hold_all(imgs);
-            if !ok {
-                if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
-                return None;
-            }
-        }
-        let has_unboxed = (k.prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0;
-        #[cfg(debug_assertions)]
-        if !force_copy {
-            // Checked as one: what it holds paints as it does, inside it.
-            let k = self.paint.keep.or_insert();
-            if !(k.verify_span.0..k.verify_span.1).contains(&i) {
-                (k.verify[i], k.verify_shift[i], k.verify_span) = (o as u32, plan, (i, end));
-                k.kept += end - i;
-                if plan.is_none() {
-                    k.unshifted_kept += end - i;
-                    k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add((end - i) as u64);
-                }
-            }
-            return None;
-        }
+        if (r.capture_slot() != 0 || (r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible))) && !cold::check_slot_and_images(self, (i, o, end), r, r_imgs, plan) { return None; }
+        let has_unboxed = (self.paint.keep.or_init().prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0;
+        #[cfg(debug_assertions)] if !self.paint.keep.or_init().force_copy { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); return None; }
         if has_unboxed && self.paint.has_open_retained_capture() {
             self.paint.fast.or_insert().retained_unshiftable_shape = true;
         }
@@ -541,9 +304,6 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 if r0_own { first_end } else { 0 },
             )
         };
-        let cap_budget_rem = (slot != 0).then(|| self.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).and_then(|c| {
-            c.spec.scroll.map(|_| rune_present::POSE_MAX_RETAINED_INSTANCES.saturating_sub(self.instances.len().saturating_sub(c.inst_start)))
-        })).flatten();
         let (order_pos, has_prev_dot_cycles) = {
             let k = self.paint.keep.or_init();
             (k.cur_paint_index, !k.prev_dot_cycles.is_empty())
@@ -573,32 +333,11 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 any_range_mask |= r_next.range_mask;
             }
         } else {
-            while end < n {
-                let next = end;
-                let (r_next, sr_next, next_end, r_next_hi, cand, next_glyphs) = {
-                    let k = self.paint.keep.or_init();
-                    let Some((r_next, sr_next, next_end, r_next_hi, cand)) = try_extend_keep_sibling(
-                        &self.tree.nodes, k, &self.paint.spatial, &self.scroll.sticky_frame, &self.scene,
-                        &self.paint.layer_paint_order,
-                        (&self.paint.row_dy[..], &self.paint.row_dy_exact[..], &self.paint.row_phase_pt[..]),
-                        (i, next, parent, slot, first_sticky, inh, inst_hi, order_pos),
-                        flags, cull_shift, merged_ranges,
-                    ) else { break };
-                    (r_next, sr_next, next_end, r_next_hi, cand, r_next.glyphs(&k.prev_rec_extras) as usize)
-                };
-                if cap_budget_rem.is_some_and(|rem| r_next_hi.saturating_sub(inst_lo) as usize > rem) { break; }
-                self.paint.keep.or_insert().recs[next].inh = inh;
-                if !self.retained_keep_can_copy(r_next, (next, next, next_end), ((sr_next.flags & shift::ANY_SEEN) != 0, sr_next.bounds, sr_next.cull, [0.0, 0.0])) { break; }
-                has_unboxed |= (sr_next.flags & shift::HAS_UNBOXED_SHAPE) != 0;
-                if (sr_next.extra_flags & shift::HAS_OWN_INH_HANDLE) != 0 {
-                    if own_inh_lo == usize::MAX { own_inh_lo = next; }
-                    own_inh_hi = next_end;
-                }
-                (merged_ranges, inst_hi, total_glyphs, end, sib_count) = (cand, r_next_hi, total_glyphs + next_glyphs, next_end, sib_count + 1);
-                has_marker |= r_next.has_marker();
-                all_kept_copy &= r_next.kept_copy();
-                any_range_mask |= r_next.range_mask;
-            }
+            let scan_cfg = cold::SibScan { i, parent, slot, first_sticky, inh, order_pos, flags, cull_shift: cull_shift_buf };
+            let mut run = cold::SibRun { inst_lo, inst_hi, total_glyphs, merged_ranges, end, sib_count, has_marker, has_unboxed, all_kept_copy, any_range_mask, own_inh_lo, own_inh_hi };
+            cold::extend_retained_siblings(self, &scan_cfg, &mut run);
+            (inst_hi, total_glyphs, merged_ranges, end, sib_count, has_marker, has_unboxed, all_kept_copy, any_range_mask, own_inh_lo, own_inh_hi) =
+                (run.inst_hi, run.total_glyphs, run.merged_ranges, run.end, run.sib_count, run.has_marker, run.has_unboxed, run.all_kept_copy, run.any_range_mask, run.own_inh_lo, run.own_inh_hi);
         }
         if sib_count == 1 { self.keep_copy(i, i, first_end, glyph_count); return first_end; }
         let (len, (_, bases)) = (end - i, self.begin_kept_copy(i));
@@ -607,15 +346,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         if slot == 0 {
             let k = self.paint.keep.or_init();
             self.instances.extend_from_slice(&k.instances[ilo..ihi]);
-            if self.track_marks {
-                self.marks.resize(bases[0], 0);
-                let mhi = ihi.min(k.marks.len());
-                if ilo < mhi {
-                    let copied = &k.marks[ilo..mhi];
-                    found_marker = k.has_marks && !self.paint.has_compositor_markers && copied.iter().any(|&m| m != 0);
-                    self.marks.extend_from_slice(copied);
-                }
-            }
+            if self.track_marks { found_marker = cold::copy_kept_marks(k, &mut self.marks, bases[0], ilo, ihi, self.paint.has_compositor_markers); }
             let [hlo, hhi] = merged_ranges[0];
             if hhi > hlo {
                 let range = hlo as usize..hhi as usize;
@@ -625,29 +356,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             let ([wlo, whi], [olo, ohi]) = (merged_ranges[1], merged_ranges[2]);
             if whi > wlo { self.hit.wheel_hits.extend_from_slice(&k.wheel[wlo as usize..whi as usize]); }
             if ohi > olo { self.hit.overlay_hits.extend_from_slice(&k.overlay[olo as usize..ohi as usize]); }
-        } else {
-            let mut sib = i;
-            while sib < end {
-                let (ib, hb, r_sib) = (self.instances.len(), self.hit.hits.len(), self.paint.keep.or_init().prev[sib]);
-                crate::runtime::paint::retained::keep::copy_prev_slices(self, r_sib, ib, hb, None);
-                sib = self.paint.keep.or_init().end[sib] as usize;
-            }
-            if has_unboxed { self.paint.fast.or_insert().retained_unshiftable_shape = true; }
-        }
+        } else { cold::copy_retained_siblings_slices(self, i, end, has_unboxed); }
         self.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], self.paint.spatial.cur_sid());
         if found_marker || has_marker { self.paint.has_compositor_markers = true; }
-        let [plo, phi] = merged_ranges[5];
-        if phi > plo {
-            let pages = plo as usize..phi as usize;
-            let k = self.paint.keep.or_insert();
-            k.pages.extend_from_slice(&k.prev_pages[pages.clone()]);
-            for &(page, texels) in &k.prev_pages[pages] { self.text.touch_quad(page, texels); }
-        }
-        let [img_lo, img_hi] = merged_ranges[6];
-        if img_hi > img_lo {
-            let k = self.paint.keep.or_insert();
-            k.images.extend_from_slice(&k.prev_images[img_lo as usize..img_hi as usize]);
-        }
+        if merged_ranges[5][1] > merged_ranges[5][0] || merged_ranges[6][1] > merged_ranges[6][0] { cold::copy_kept_pages_and_images(self.paint.keep.or_insert(), &mut self.text, merged_ranges[5], merged_ranges[6]); }
         *glyph_count += total_glyphs;
         {
             let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
@@ -667,21 +379,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         }
         k.remap_shift_origins_range(i, len);
         let root_starts = merged_ranges.map(|r| r[0]);
-        let prev_recs = &k.prev[i..end];
-        let dst_recs = &mut k.recs[i..end];
-        debug_assert_eq!(dst_recs.len(), len);
-        let prev_extras = &k.prev_rec_extras;
-        let cur_extras = &mut k.rec_extras;
+        debug_assert_eq!(k.recs[i..end].len(), len);
         let fast_ok = slot == 0
             && bases[0] as u32 == inst_lo
             && active_extras_zero(any_range_mask, root_starts, bases)
-            && copy_zero_delta_recs(prev_recs, dst_recs, prev_extras, cur_extras, any_range_mask, all_kept_copy, extras_contig.then_some(extras_span).flatten(), None);
-        if !fast_ok {
-            let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, i, i);
-            for (dst, &p) in dst_recs.iter_mut().zip(prev_recs) {
-                *dst = p.rebase_with_deltas(&deltas, prev_extras, cur_extras, p.up, p.inh, true);
-            }
-        }
+            && copy_zero_delta_recs(&k.prev[i..end], &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, any_range_mask, all_kept_copy, extras_contig.then_some(extras_span).flatten(), None);
+        if !fast_ok { cold::rebase_recs_fallback(k, (i, i, len), inst_lo, root_starts, bases, None); }
         let parent_node = &self.tree.nodes[parent];
         let p_clips = shift::node_clips_hits(parent_node);
         let mut parent_rec = k.recs[parent];
@@ -717,14 +420,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         {
             let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;
             let k = keep.or_insert();
-            if (k.prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 {
-                for j in i..end {
-                    if self.tree.node(j).text().is_some() {
-                        self.text.keep_outline_moving(self.tree.node(j).id.0);
-                    }
-                }
-                k.has_outlines = true;
-            }
+            if (k.prev_shift[o].extra_flags & shift::HAS_TRUE_OUTLINE) != 0 { cold::keep_true_outlines(&self.tree.nodes, &mut self.text, k, i, end); }
             copy_kept_node_meta(drawn, drawn_scale, seen, spatial, k, (i, o, len));
         }
         let need_sync_own_inh = copy_and_remap_subtree_inh(&self.tree.nodes, &mut self.paint, i, o, len);
@@ -740,40 +436,17 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         }
         k.remap_shift_origins_range(i, len);
         let root_up = self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32);
-        let prev_recs = &k.prev[o..o + len];
-        let dst_recs = &mut k.recs[i..end];
-        let prev_extras = &k.prev_rec_extras;
-        let cur_extras = &mut k.rec_extras;
-        let root_starts = if (r.range_mask & RANGE_STD_MASK) != 0 { r.extra_starts(prev_extras) } else { [0; 7] };
+        let root_starts = if (r.range_mask & RANGE_STD_MASK) != 0 { r.extra_starts(&k.prev_rec_extras) } else { [0; 7] };
         let fast_ok = o == i
             && r.capture_slot() == 0
             && bases[0] as u32 == r.inst_start
             && active_extras_zero(r.range_mask, root_starts, bases)
-            && copy_zero_delta_recs(
-                prev_recs,
-                dst_recs,
-                prev_extras,
-                cur_extras,
-                r.range_mask,
-                r.kept_copy(),
-                (r.kept_copy() && r.range_mask != 0)
-                    .then(|| kept_subtree_extras_span(prev_recs, r, prev_extras.len()))
-                    .flatten(),
-                (r.up != root_up).then_some(root_up),
-            );
-        if !fast_ok {
-            let deltas = reclip::RebaseDeltas::new(r.inst_start, root_starts, bases, o, i);
-            for (d, (dst, &p)) in dst_recs.iter_mut().zip(prev_recs).enumerate() {
-                *dst = p.rebase_with_deltas(
-                    &deltas,
-                    prev_extras,
-                    cur_extras,
-                    if d == 0 { root_up } else { p.up },
-                    p.inh,
-                    true,
-                );
-            }
-        }
+            && {
+                let prev_recs = &k.prev[o..o + len];
+                let span = (r.kept_copy() && r.range_mask != 0).then(|| kept_subtree_extras_span(prev_recs, r, k.prev_rec_extras.len())).flatten();
+                copy_zero_delta_recs(prev_recs, &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, r.range_mask, r.kept_copy(), span, (r.up != root_up).then_some(root_up))
+            };
+        if !fast_ok { cold::rebase_recs_fallback(k, (i, o, len), r.inst_start, root_starts, bases, Some(root_up)); }
         if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
             k.bank.record_kept_span(i as u32, end as u32, o as u32, &self.tree.nodes);
         }
@@ -872,15 +545,7 @@ fn copy_kept_node_meta(
     if len == 0 { return; }
     drawn[i..i + len].copy_from_slice(&k.drawn[o..o + len]);
     spatial.copy_kept_node_sids(i, o, len);
-    if k.drawn_scale.is_empty() {
-        if !drawn_scale.is_empty() { drawn_scale[i..i + len].fill(1.0); }
-    } else {
-        let src = &k.drawn_scale[o..o + len];
-        if !drawn_scale.is_empty() || src.iter().any(|&v| v.to_bits() != 1.0_f32.to_bits()) {
-            if drawn_scale.is_empty() { drawn_scale.resize(drawn.len(), 1.0); }
-            drawn_scale[i..i + len].copy_from_slice(src);
-        }
-    }
+    if !k.drawn_scale.is_empty() || !drawn_scale.is_empty() { cold::copy_kept_drawn_scale(drawn_scale, drawn.len(), &k.drawn_scale, (i, o, len)); }
     seen.copy_range_from(i, &k.seen, o, len);
     k.copy_scene_stamps(i, o, len);
 }
@@ -947,11 +612,7 @@ fn copy_zero_delta_recs(
 ) -> bool {
     if any_range_mask == 0 {
         #[cfg(debug_assertions)]
-        for p in prev_recs {
-            debug_assert_eq!(p.range_mask, 0, "zero-mask subtree has non-empty descendant range_mask");
-            debug_assert_eq!(p.capture_slot(), 0, "base-stream kept subtree has retained descendant");
-            debug_assert!(!all_kept_copy || p.kept_copy(), "kept_copy root has non-kept_copy descendant");
-        }
+        cold::debug_check_zero_delta(prev_recs, all_kept_copy, None);
         dst_recs.copy_from_slice(prev_recs);
         if !all_kept_copy {
             for dst in dst_recs.iter_mut() {
@@ -976,19 +637,7 @@ fn copy_zero_delta_recs(
         return false;
     }
     #[cfg(debug_assertions)]
-    {
-        let mut cursor = src_lo;
-        for p in prev_recs {
-            debug_assert!(p.kept_copy(), "kept_copy root has non-kept_copy descendant");
-            debug_assert_eq!(p.capture_slot(), 0, "base-stream kept subtree has retained descendant");
-            debug_assert_eq!(p.range_mask & !any_range_mask, 0, "descendant range_mask outside root mask");
-            if p.range_mask != 0 {
-                debug_assert_eq!(p.extra_base() as usize, cursor, "kept_copy extras must be contiguous");
-                cursor += p.range_mask.count_ones() as usize;
-            }
-        }
-        debug_assert_eq!(cursor, src_hi, "kept_copy extras span end mismatch");
-    }
+    cold::debug_check_zero_delta(prev_recs, all_kept_copy, Some((any_range_mask, src_lo, src_hi)));
     let extra_delta = (cur_extras.len() as u32).wrapping_sub(src_lo as u32);
     cur_extras.extend_from_slice(&prev_extras[src_lo..src_hi]);
     dst_recs.copy_from_slice(prev_recs);
