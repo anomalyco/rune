@@ -165,15 +165,136 @@ fn build_u8_trc_lut(curve: &ToneCurve) -> [f32; 256] {
     std::array::from_fn(|i| curve.eval(i as f64 / 255.0) as f32)
 }
 
-/// Builds a 4096-entry inverse tone curve LUT by binary searching a forward monotonic `ToneCurve`.
-fn build_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
+/// Returns `true` when `curve` is a `Lut` or `Parametric` curve that is provably finite and
+/// monotonically non-decreasing on `[0.0, 1.0]`.
+fn is_monotonic_ascending(curve: &ToneCurve) -> bool {
+    match curve {
+        ToneCurve::Identity | ToneCurve::Gamma(_) => false,
+        ToneCurve::Lut(table) => {
+            table.windows(2).all(|w| w[0] <= w[1])
+                && table.first().is_none_or(|&v| v >= 0.0)
+                && table.last().is_none_or(|&v| v <= 1.0)
+        }
+        ToneCurve::Parametric { kind, params } => {
+            if !params.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            let [g, a, b, c, d, e, f] = *params;
+            match *kind {
+                0 => g >= 0.0,
+                1 => g >= 0.0 && a >= 0.0 && (a + b).max(0.0).powf(g).is_finite(),
+                2 => g >= 0.0 && a >= 0.0 && ((a + b).max(0.0).powf(g) + c).is_finite(),
+                3 | 4 => {
+                    let (e_off, f_off) = if *kind == 3 { (0.0, 0.0) } else { (e, f) };
+                    if g < 0.0 || a < 0.0 || c < 0.0 {
+                        return false;
+                    }
+                    if d <= 0.0 {
+                        return ((a + b).max(0.0).powf(g) + e_off).is_finite()
+                            && (b.max(0.0).powf(g) + e_off).is_finite();
+                    }
+                    if d > 1.0 {
+                        return (c + f_off).is_finite();
+                    }
+                    let left = c * d + f_off;
+                    let right = (a * d + b).max(0.0).powf(g) + e_off;
+                    let end = (a + b).max(0.0).powf(g) + e_off;
+                    left.is_finite()
+                        && right.is_finite()
+                        && end.is_finite()
+                        && left.clamp(0.0, 1.0) <= right.clamp(0.0, 1.0)
+                }
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Builds a 4096-entry inverse tone curve LUT for a forward `ToneCurve`.
+///
+/// Uses closed-form evaluation for `Identity` and well-conditioned positive `Gamma`, warm-started
+/// bracketed bisection (`<= 2^-24` interval width) for provably monotonic ascending `Lut` and
+/// `Parametric` curves, and full-range 24-step bisection otherwise (flat, descending,
+/// non-monotonic, or `NaN` curves, plus under-resolved `Gamma`).
+pub(crate) fn build_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
     const N: usize = 4096;
+    const DENOM: f64 = (N - 1) as f64;
+    const STEP_EPS: f64 = 1.0 / 16_777_216.0;
+
+    if matches!(curve, ToneCurve::Identity) || matches!(curve, ToneCurve::Gamma(g) if *g == 1.0) {
+        return (0..N).map(|i| (i as f64 / DENOM) as f32).collect();
+    }
+    if let ToneCurve::Gamma(g) = curve {
+        let inv_g = 1.0 / *g;
+        if g.is_finite()
+            && *g > 0.0
+            && inv_g.is_finite()
+            && (1.0 - STEP_EPS).powf(*g) < 1.0
+        {
+            let mut inv = Vec::with_capacity(N);
+            inv.push(0.0);
+            for i in 1..N - 1 {
+                inv.push((i as f64 / DENOM).powf(inv_g).clamp(0.0, 1.0) as f32);
+            }
+            inv.push(1.0);
+            return inv;
+        }
+    }
+
     let mut inv = Vec::with_capacity(N);
     let y0 = curve.eval(0.0);
     let y1 = curve.eval(1.0);
+    if matches!(curve, ToneCurve::Lut(_) | ToneCurve::Parametric { .. })
+        && y0.is_finite()
+        && y1.is_finite()
+        && y1 > y0
+        && is_monotonic_ascending(curve)
+    {
+        let mut prev_lo = 0.0f64;
+        let mut prev_x = 0.0f64;
+        let mut prev_dx = 4.0 / DENOM;
+        for i in 0..N {
+            let target = i as f64 / DENOM;
+            let mut lo = prev_lo;
+            let mut hi = 1.0f64;
+            let mut step = (prev_dx * 1.25).max(STEP_EPS * 4.0);
+            for _ in 0..16 {
+                let cand = lo + step;
+                if cand >= 1.0 {
+                    break;
+                }
+                if curve.eval(cand) >= target {
+                    hi = cand;
+                    break;
+                }
+                lo = cand;
+                step *= 4.0;
+            }
+            for _ in 0..24 {
+                if hi - lo <= STEP_EPS {
+                    break;
+                }
+                let mid = 0.5 * (lo + hi);
+                if curve.eval(mid) < target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let x = 0.5 * (lo + hi);
+            if i > 0 {
+                prev_dx = (x - prev_x).max(STEP_EPS);
+            }
+            prev_x = x;
+            prev_lo = lo;
+            inv.push(x as f32);
+        }
+        return inv;
+    }
+
     let ascending = y1 >= y0;
     for i in 0..N {
-        let target = i as f64 / (N - 1) as f64;
+        let target = i as f64 / DENOM;
         let mut lo = 0.0f64;
         let mut hi = 1.0f64;
         for _ in 0..24 {
@@ -519,12 +640,17 @@ impl F32Transform {
             DataColorSpace::Rgb => {
                 let (dst_to_xyz, [r_trc, g_trc, b_trc]) = profile_rgb_matrix_trc(dst)?;
                 let from_xyz = mat3_to_f32(mat3_inv(dst_to_xyz)?);
-                let inv_trc = [
-                    build_inverse_trc_lut(&r_trc),
-                    build_inverse_trc_lut(&g_trc),
-                    build_inverse_trc_lut(&b_trc),
-                ];
-                (3, F32Dest::RgbMatrix { from_xyz, inv_trc })
+                let r_inv = build_inverse_trc_lut(&r_trc);
+                let g_same = g_trc.same_curve(&r_trc);
+                let g_inv = if g_same { r_inv.clone() } else { build_inverse_trc_lut(&g_trc) };
+                let b_inv = if b_trc.same_curve(&r_trc) {
+                    r_inv.clone()
+                } else if !g_same && b_trc.same_curve(&g_trc) {
+                    g_inv.clone()
+                } else {
+                    build_inverse_trc_lut(&b_trc)
+                };
+                (3, F32Dest::RgbMatrix { from_xyz, inv_trc: [r_inv, g_inv, b_inv] })
             }
             DataColorSpace::Gray => {
                 let k_trc = dst.gray_trc.as_ref()?;

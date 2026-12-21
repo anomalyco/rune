@@ -103,6 +103,27 @@ impl ToneCurve {
             _ => self.eval(f64::from(x)) as f32,
         }
     }
+
+    /// Returns `true` when `self` and `other` have the same variant and bitwise-identical
+    /// parameters (`f32::to_bits` / `f64::to_bits`).
+    pub(crate) fn same_curve(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Identity, Self::Identity) => true,
+            (Self::Gamma(a), Self::Gamma(b)) => a.to_bits() == b.to_bits(),
+            (Self::Lut(a), Self::Lut(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (
+                Self::Parametric { kind: ka, params: pa },
+                Self::Parametric { kind: kb, params: pb },
+            ) => ka == kb && pa.iter().zip(pb.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+            (Self::Identity, Self::Gamma(_) | Self::Lut(_) | Self::Parametric { .. })
+            | (Self::Gamma(_), Self::Identity | Self::Lut(_) | Self::Parametric { .. })
+            | (Self::Lut(_), Self::Identity | Self::Gamma(_) | Self::Parametric { .. })
+            | (Self::Parametric { .. }, Self::Identity | Self::Gamma(_) | Self::Lut(_)) => false,
+        }
+    }
 }
 
 /// Evaluates a 1D lookup table with linear interpolation.
@@ -350,27 +371,19 @@ fn parse_mft1(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
     let mut pos = 48usize;
     let mut a_curves = Vec::with_capacity(in_ch);
     for _ in 0..in_ch {
-        let mut lut = Vec::with_capacity(256);
-        for &b in &tag[pos..pos + 256] {
-            lut.push(f32::from(b) * (1.0 / 255.0));
-        }
+        let lut = tag[pos..pos + 256].iter().map(|&b| f32::from(b) * (1.0 / 255.0)).collect();
         a_curves.push(ToneCurve::Lut(lut));
         pos += 256;
     }
 
     let mut clut_data = Vec::new();
     clut_data.try_reserve_exact(clut_samples).ok()?;
-    for &b in &tag[pos..pos + clut_samples] {
-        clut_data.push(f32::from(b) * (1.0 / 255.0));
-    }
+    clut_data.extend(tag[pos..pos + clut_samples].iter().map(|&b| f32::from(b) * (1.0 / 255.0)));
     pos += clut_samples;
 
     let mut b_curves = Vec::with_capacity(out_ch);
     for _ in 0..out_ch {
-        let mut lut = Vec::with_capacity(256);
-        for &b in &tag[pos..pos + 256] {
-            lut.push(f32::from(b) * (1.0 / 255.0));
-        }
+        let lut = tag[pos..pos + 256].iter().map(|&b| f32::from(b) * (1.0 / 255.0)).collect();
         b_curves.push(ToneCurve::Lut(lut));
         pos += 256;
     }
@@ -410,14 +423,16 @@ fn parse_mft2(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
         return None;
     }
 
-    let in_bytes = in_ch.checked_mul(in_entries)?.checked_mul(2)?;
+    let in_curve_bytes = in_entries.checked_mul(2)?;
+    let in_bytes = in_ch.checked_mul(in_curve_bytes)?;
     let clut_nodes = checked_pow(grid, in_ch)?;
     let clut_samples = clut_nodes.checked_mul(out_ch)?;
     if clut_samples > MAX_CLUT_SAMPLES {
         return None;
     }
     let clut_bytes = clut_samples.checked_mul(2)?;
-    let out_bytes = out_ch.checked_mul(out_entries)?.checked_mul(2)?;
+    let out_curve_bytes = out_entries.checked_mul(2)?;
+    let out_bytes = out_ch.checked_mul(out_curve_bytes)?;
     let total = 52usize.checked_add(in_bytes)?.checked_add(clut_bytes)?.checked_add(out_bytes)?;
     if total > tag.len() {
         return None;
@@ -426,29 +441,31 @@ fn parse_mft2(tag: &[u8], expected_in: usize) -> Option<LutAToB> {
     let mut pos = 52usize;
     let mut a_curves = Vec::with_capacity(in_ch);
     for _ in 0..in_ch {
-        let mut lut = Vec::with_capacity(in_entries);
-        for _ in 0..in_entries {
-            lut.push(f32::from(be_u16(tag, pos)?) * (1.0 / 65535.0));
-            pos += 2;
-        }
+        let lut = tag[pos..pos + in_curve_bytes]
+            .chunks_exact(2)
+            .map(|b| f32::from(u16::from_be_bytes([b[0], b[1]])) * (1.0 / 65535.0))
+            .collect();
         a_curves.push(ToneCurve::Lut(lut));
+        pos += in_curve_bytes;
     }
 
     let mut clut_data = Vec::new();
     clut_data.try_reserve_exact(clut_samples).ok()?;
-    for _ in 0..clut_samples {
-        clut_data.push(f32::from(be_u16(tag, pos)?) * (1.0 / 65535.0));
-        pos += 2;
-    }
+    clut_data.extend(
+        tag[pos..pos + clut_bytes]
+            .chunks_exact(2)
+            .map(|b| f32::from(u16::from_be_bytes([b[0], b[1]])) * (1.0 / 65535.0)),
+    );
+    pos += clut_bytes;
 
     let mut b_curves = Vec::with_capacity(out_ch);
     for _ in 0..out_ch {
-        let mut lut = Vec::with_capacity(out_entries);
-        for _ in 0..out_entries {
-            lut.push(f32::from(be_u16(tag, pos)?) * (1.0 / 65535.0));
-            pos += 2;
-        }
+        let lut = tag[pos..pos + out_curve_bytes]
+            .chunks_exact(2)
+            .map(|b| f32::from(u16::from_be_bytes([b[0], b[1]])) * (1.0 / 65535.0))
+            .collect();
         b_curves.push(ToneCurve::Lut(lut));
+        pos += out_curve_bytes;
     }
 
     let grid_arr = match in_ch {
