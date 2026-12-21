@@ -716,24 +716,11 @@ impl PlatformRange {
                 }
             });
         }
-        self.write(|range| {
-            let degenerate = range.is_degenerate();
-            let start = range.start();
-            let start = if degenerate {
-                start
-            } else {
-                back_to_unit_start(start, unit)?
-            };
-            let (start, moved) = move_position(start, unit, false, count)?;
-            if moved != 0 {
-                range.set_start(start);
-                let end = if degenerate || start.is_document_end() {
-                    start
-                } else {
-                    move_forward_to_end(start, unit)?
-                };
-                range.set_end(end);
-            }
+        self.with_tree(|tree| {
+            let mut state = self.write_state();
+            let range = upgrade_range(runs(&state)?, tree)?;
+            let (next, moved) = super::embedded_move::move_runs_unit(tree, range, unit, count)?;
+            if let Some(st) = next { *state = st; }
             Ok(moved)
         })
     }
@@ -769,9 +756,8 @@ impl PlatformRange {
         self.with_tree(|tree| {
             let mut state = self.write_state();
             let range = upgrade_range(runs(&state)?, tree)?;
-            let pos = position_from_endpoint(&range, endpoint)?;
-            let (pos, moved) = move_position(pos, unit, endpoint == TextPatternRangeEndpoint_End, count)?;
-            *state = super::embedded::set_run_endpoint_state(tree, range, endpoint, pos)?;
+            let (next, moved) = super::embedded_move::move_runs_endpoint(tree, range, endpoint, unit, count)?;
+            if let Some(st) = next { *state = st; }
             Ok(moved)
         })
     }

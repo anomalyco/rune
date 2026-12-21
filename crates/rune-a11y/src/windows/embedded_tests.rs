@@ -877,3 +877,119 @@ fn get_children_includes_paragraph_when_range_covers_its_trailing_embedded_butto
     assert_eq!(enclosing_aid(&span), "doc");
     assert_eq!(child_aids(&span), vec!["p1", "p2"]);
 }
+
+#[test]
+fn character_steps_match_repeated_single_steps_across_embedded_runs_and_boundaries() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(5), NodeId(6)])),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "btn1", vec![])),
+        (NodeId(5), box_n(Role::Button, "btn2", vec![])),
+        (NodeId(6), box_n(Role::Paragraph, "p2", vec![NodeId(7)])),
+        (NodeId(7), run_n("World")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let (r_a, r_b1, r_b2, r_b) = (rfc(&ctx, &tp, 2), rfc(&ctx, &tp, 4), rfc(&ctx, &tp, 5), rfc(&ctx, &tp, 6));
+    let same = |x: &ComPtr<ITextRangeProvider>, y: &ComPtr<ITextRangeProvider>| {
+        // SAFETY: in-process COM call in unit test.
+        unsafe { test_client::range_compare(x, y) }.unwrap()
+    };
+
+    // Move(Character, +2) from btn1 matches two +1 calls; -2 from B.Start matches two -1 calls.
+    let (m2, m1) = (clone_r(&r_b1), clone_r(&r_b1));
+    assert_eq!(move_r(&m2, TextUnit_Character, 2), 2);
+    assert_eq!((move_r(&m1, TextUnit_Character, 1), move_r(&m1, TextUnit_Character, 1)), (1, 1));
+    assert!(same(&m2, &m1));
+    assert_eq!(text_of(&m2), "W");
+    let (b2_a, b2_b) = (clone_r(&r_b), clone_r(&r_b));
+    assert_eq!(move_r(&b2_a, TextUnit_Character, -2), -2);
+    assert_eq!((move_r(&b2_b, TextUnit_Character, -1), move_r(&b2_b, TextUnit_Character, -1)), (-1, -1));
+    assert!(same(&b2_a, &b2_b));
+    assert_eq!(enclosing_aid(&b2_a), "btn1");
+
+    // MoveEndpointByUnit(Character, ±2) matches two ±1 steps (including single_embedded btn1/btn2).
+    let (e2, e1) = (clone_r(&r_b1), clone_r(&r_b1));
+    assert_eq!(move_ep_unit(&e2, TextPatternRangeEndpoint_Start, TextUnit_Character, 2), 2);
+    assert_eq!(move_ep_unit(&e1, TextPatternRangeEndpoint_Start, TextUnit_Character, 1), 1);
+    assert_eq!(move_ep_unit(&e1, TextPatternRangeEndpoint_Start, TextUnit_Character, 1), 1);
+    assert!(same(&e2, &e1));
+    assert_eq!(enclosing_aid(&e2), "btn2");
+    let (r2, r1) = (clone_r(&r_b2), clone_r(&r_b2));
+    assert_eq!(move_ep_unit(&r2, TextPatternRangeEndpoint_End, TextUnit_Character, -2), -2);
+    assert_eq!(move_ep_unit(&r1, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert_eq!(move_ep_unit(&r1, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert!(same(&r2, &r1));
+    assert_eq!(enclosing_aid(&r2), "btn1");
+
+    // Same-range State::Runs <-> State::Mixed round-trip: o -> btn1 -> btn2 -> W -> btn2 -> btn1 -> o.
+    let cur = clone_r(&r_a);
+    assert_eq!(move_r(&cur, TextUnit_Character, 4), 4);
+    assert_eq!(text_of(&cur), "o");
+    assert_eq!(move_r(&cur, TextUnit_Character, 1), 1);
+    assert_eq!(enclosing_aid(&cur), "btn1");
+    assert_eq!(move_r(&cur, TextUnit_Character, 1), 1);
+    assert_eq!(enclosing_aid(&cur), "btn2");
+    assert_eq!(move_r(&cur, TextUnit_Character, 1), 1);
+    assert_eq!(text_of(&cur), "W");
+    assert_eq!(move_r(&cur, TextUnit_Character, -1), -1);
+    assert_eq!(enclosing_aid(&cur), "btn2");
+    assert_eq!(move_r(&cur, TextUnit_Character, -1), -1);
+    assert_eq!(enclosing_aid(&cur), "btn1");
+    assert_eq!(move_r(&cur, TextUnit_Character, -1), -1);
+    assert_eq!(text_of(&cur), "o");
+
+    // MoveEndpointByUnit chained forward and back across btn1/btn2 on the same range.
+    let ep_r = clone_r(&cur);
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, 1), 1);
+    assert_eq!(cmp(&ep_r, TextPatternRangeEndpoint_End, &r_b1, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, 1), 1);
+    assert_eq!(cmp(&ep_r, TextPatternRangeEndpoint_End, &r_b2, TextPatternRangeEndpoint_End), 0);
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, 1), 1);
+    assert_eq!(text_of(&ep_r), "o\nW");
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert_eq!(cmp(&ep_r, TextPatternRangeEndpoint_End, &r_b2, TextPatternRangeEndpoint_Start), 0);
+    assert_eq!(move_ep_unit(&ep_r, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert_eq!(cmp(&ep_r, TextPatternRangeEndpoint_End, &r_b1, TextPatternRangeEndpoint_Start), 0);
+}
+
+#[test]
+fn mixed_expand_rejects_stale_end_endpoint_with_element_not_available() {
+    use super::changes::AdapterChangeHandler;
+    use super::util::element_not_available;
+
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(4)])),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Keep")),
+        (NodeId(4), box_n(Role::Button, "gone", vec![])),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let r = rfc(&ctx, &tp, 2);
+    let r_btn = rfc(&ctx, &tp, 4);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &r, TextPatternRangeEndpoint_End, &r_btn, TextPatternRangeEndpoint_End,
+        ).unwrap();
+    }
+    let mut handler = AdapterChangeHandler::new(&ctx);
+    ctx.write_tree().apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2)]))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut handler,
+    );
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(
+        unsafe { (r.vtbl().ExpandToEnclosingUnit)(r.as_raw(), TextUnit_Character) },
+        element_not_available()
+    );
+}
