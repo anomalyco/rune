@@ -7,10 +7,11 @@ use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, HCBT_ACTIVATE, HCBT_SETFOCUS,
-    HHOOK, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetWindowLongW,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT, WS_EX_NOACTIVATE,
+    CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetParent, GetWindowLongW,
+    HCBT_ACTIVATE, HCBT_SETFOCUS, HHOOK, IsIconic, IsWindow, IsWindowVisible, SHOW_WINDOW_CMD,
+    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SetWindowLongW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT,
+    WS_CHILD, WS_EX_NOACTIVATE,
 };
 
 use super::state::WindowFlags;
@@ -177,16 +178,38 @@ pub(crate) unsafe fn show_window_maximized_no_activate(window: HWND) {
     crate::win32::ignore(unsafe { ShowWindow(window, SW_SHOWMAXIMIZED) });
 }
 
-/// Applies the maximize/restore portion of an [`ApplyDiffShowPlan`].
-pub(crate) unsafe fn execute_maximize_action(window: HWND, action: MaximizeAction) {
+/// Applies the maximize/restore portion of an [`ApplyDiffShowPlan`]. When `showing` is `true`
+/// (transitioning from hidden to visible), runs one-shot `STARTUPINFOW` first-show recovery so
+/// hidden-to-maximized shows cannot stay minimized or hidden.
+pub(crate) unsafe fn execute_maximize_action(
+    window: HWND,
+    new: WindowFlags,
+    action: MaximizeAction,
+    showing: bool,
+) {
     // SAFETY: `window` is a valid HWND owned by the calling UI thread.
     unsafe {
-        match action {
-            MaximizeAction::None => {}
-            MaximizeAction::ShowMaximized => crate::win32::ignore(ShowWindow(window, SW_MAXIMIZE)),
-            MaximizeAction::ShowMaximizedNoActivate => show_window_maximized_no_activate(window),
-            MaximizeAction::Restore => crate::win32::ignore(ShowWindow(window, SW_RESTORE)),
-            MaximizeAction::RestoreNoActivate => crate::win32::ignore(ShowWindow(window, SW_SHOWNOACTIVATE)),
+        let (retry_cmd, activate) = match action {
+            MaximizeAction::None => return,
+            MaximizeAction::ShowMaximized => {
+                crate::win32::ignore(ShowWindow(window, SW_MAXIMIZE));
+                (SW_SHOWMAXIMIZED, true)
+            }
+            MaximizeAction::ShowMaximizedNoActivate => {
+                show_window_maximized_no_activate(window);
+                (SW_SHOWMAXIMIZED, false)
+            }
+            MaximizeAction::Restore => {
+                crate::win32::ignore(ShowWindow(window, SW_RESTORE));
+                (SW_RESTORE, true)
+            }
+            MaximizeAction::RestoreNoActivate => {
+                crate::win32::ignore(ShowWindow(window, SW_SHOWNOACTIVATE));
+                (SW_SHOWNOACTIVATE, false)
+            }
+        };
+        if showing {
+            recover_post_show(window, new, retry_cmd, activate);
         }
     }
 }
@@ -199,6 +222,8 @@ pub(crate) enum PostShowRecovery {
     None,
     Restore,
     RestoreNoActivate,
+    ShowMaximized,
+    ShowMaximizedNoActivate,
     RetryShow,
 }
 
@@ -214,6 +239,16 @@ pub(crate) fn plan_post_show_recovery(
     if !new.contains(WindowFlags::VISIBLE) || new.contains(WindowFlags::MINIMIZED) {
         return PostShowRecovery::None;
     }
+    if new.contains(WindowFlags::MAXIMIZED) {
+        if iconic || !visible {
+            return if activate {
+                PostShowRecovery::ShowMaximized
+            } else {
+                PostShowRecovery::ShowMaximizedNoActivate
+            };
+        }
+        return PostShowRecovery::None;
+    }
     if iconic {
         if activate {
             PostShowRecovery::Restore
@@ -227,20 +262,29 @@ pub(crate) fn plan_post_show_recovery(
     }
 }
 
-/// Calls `ShowWindow(window, cmd)` and, when `new` requests a visible, unminimized window,
-/// recovers once if the process's first `ShowWindow` was overridden by `STARTUPINFOW.wShowWindow`.
-/// Restores under [`NoActivateShowGuard`] when `!activate` and never loops.
-pub(crate) unsafe fn show_window_with_startup_recovery(
+/// Revalidates `IsWindow` (in case synchronous messages destroyed `window`) and skips `WS_CHILD`
+/// windows whose parent/ancestor chain is hidden, then applies one-shot `STARTUPINFOW` recovery
+/// without ever looping.
+unsafe fn recover_post_show(
     window: HWND,
     new: WindowFlags,
-    cmd: SHOW_WINDOW_CMD,
+    retry_cmd: SHOW_WINDOW_CMD,
     activate: bool,
 ) {
-    // SAFETY: `window` is a valid HWND owned by the calling UI thread.
+    if !new.contains(WindowFlags::VISIBLE) || new.contains(WindowFlags::MINIMIZED) {
+        return;
+    }
+    // SAFETY: `window` is owned by the calling UI thread; `IsWindow` confirms it survived any
+    // synchronous messages dispatched by the initial `ShowWindow`.
     unsafe {
-        crate::win32::ignore(ShowWindow(window, cmd));
-        if !new.contains(WindowFlags::VISIBLE) || new.contains(WindowFlags::MINIMIZED) {
+        if IsWindow(window) == 0 {
             return;
+        }
+        if (GetWindowLongW(window, GWL_STYLE) as u32 & WS_CHILD) != 0 {
+            let parent = GetParent(window);
+            if !parent.is_null() && IsWindowVisible(parent) == 0 {
+                return;
+            }
         }
         match plan_post_show_recovery(
             new,
@@ -256,10 +300,32 @@ pub(crate) unsafe fn show_window_with_startup_recovery(
                 let _guard = NoActivateShowGuard::enter(window);
                 crate::win32::ignore(ShowWindow(window, SW_RESTORE));
             }
+            PostShowRecovery::ShowMaximized => {
+                crate::win32::ignore(ShowWindow(window, SW_SHOWMAXIMIZED));
+            }
+            PostShowRecovery::ShowMaximizedNoActivate => {
+                show_window_maximized_no_activate(window);
+            }
             PostShowRecovery::RetryShow => {
-                crate::win32::ignore(ShowWindow(window, cmd));
+                crate::win32::ignore(ShowWindow(window, retry_cmd));
             }
         }
+    }
+}
+
+/// Calls `ShowWindow(window, cmd)` and, when `new` requests a visible, unminimized window,
+/// recovers once if the process's first `ShowWindow` was overridden by `STARTUPINFOW.wShowWindow`.
+/// Restores or maximizes under [`NoActivateShowGuard`] when `!activate` and never loops.
+pub(crate) unsafe fn show_window_with_startup_recovery(
+    window: HWND,
+    new: WindowFlags,
+    cmd: SHOW_WINDOW_CMD,
+    activate: bool,
+) {
+    // SAFETY: `window` is a valid HWND owned by the calling UI thread.
+    unsafe {
+        crate::win32::ignore(ShowWindow(window, cmd));
+        recover_post_show(window, new, cmd, activate);
     }
 }
 
@@ -289,9 +355,21 @@ mod tests {
         assert_eq!(plan_post_show_recovery(vis, false, true, false), PostShowRecovery::None);
         assert_eq!(plan_post_show_recovery(vis, false, true, true), PostShowRecovery::None);
 
+        // Maximized shows recover via SW_SHOWMAXIMIZED (preserving non-activation) instead of unmaximizing.
+        let vis_max = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
+        let vis_max_min = vis_max | WindowFlags::MINIMIZED;
+        assert_eq!(plan_post_show_recovery(vis_max, true, true, false), PostShowRecovery::ShowMaximizedNoActivate);
+        assert_eq!(plan_post_show_recovery(vis_max, true, false, false), PostShowRecovery::ShowMaximizedNoActivate);
+        assert_eq!(plan_post_show_recovery(vis_max, true, true, true), PostShowRecovery::ShowMaximized);
+        assert_eq!(plan_post_show_recovery(vis_max, false, false, false), PostShowRecovery::ShowMaximizedNoActivate);
+        assert_eq!(plan_post_show_recovery(vis_max, false, false, true), PostShowRecovery::ShowMaximized);
+        assert_eq!(plan_post_show_recovery(vis_max, false, true, false), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(vis_max, false, true, true), PostShowRecovery::None);
+
         // Explicit minimized or hidden requests never trigger recovery.
         assert_eq!(plan_post_show_recovery(vis_min, true, true, false), PostShowRecovery::None);
         assert_eq!(plan_post_show_recovery(vis_min, false, false, true), PostShowRecovery::None);
+        assert_eq!(plan_post_show_recovery(vis_max_min, true, true, true), PostShowRecovery::None);
         assert_eq!(plan_post_show_recovery(hidden, true, false, true), PostShowRecovery::None);
         assert_eq!(plan_post_show_recovery(hidden, false, false, false), PostShowRecovery::None);
     }

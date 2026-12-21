@@ -485,6 +485,7 @@ impl Host {
     pub launcher: bool,
     pub terminal_policy: bool,
     pub transparent: bool,
+    pub hwnd_flip_presented: bool,
     pub policy: crate::gpu::fallback::Policy,
     pub cpu_first: crate::CpuFirst,
 }
@@ -495,7 +496,9 @@ impl Host {
 /// Reuses `CpuFirst::opens_on_cpu` for transparency and `CpuFirst::Off` while also excluding
 /// builds without `cpu-boot`, finished/torn-down hosts, windows already drawing on CPU (avoiding
 /// loops when CPU frame 1 hits a `NeedsGpu` blocker), launchers (`WS_EX_NOREDIRECTIONBITMAP`),
-/// `GpuLossPolicy::Terminal`, and pinned adapters (`Policy::Pinned`).
+/// `HWND`s that have already presented a plain DXGI flip-model swap chain (where GDI rendering
+/// remains forbidden even after swap-chain destruction), `GpuLossPolicy::Terminal`, and pinned
+/// adapters (`Policy::Pinned`).
 #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
 #[doc(hidden)] pub const fn can_demote_surface_to_cpu(input: DemoteCpuInput) -> bool {
     input.cpu_boot_enabled
@@ -504,6 +507,7 @@ impl Host {
         && !input.cpu_draws
         && !input.launcher
         && !input.terminal_policy
+        && !input.hwnd_flip_presented
         && matches!(input.policy, crate::gpu::fallback::Policy::Automatic)
         && input.cpu_first.opens_on_cpu(input.transparent, false, false)
 }
@@ -549,6 +553,7 @@ impl Host {
             launcher: self.launcher(),
             terminal_policy: self.is_terminal_gpu_policy(),
             transparent: self.options.transparent,
+            hwnd_flip_presented: self.win.as_ref().is_some_and(|w| w.native.hwnd_flip_presented),
             policy: crate::render::Gpu::env_fallback_policy(),
             cpu_first: self.effective_cpu_first(),
         }) {
@@ -643,10 +648,12 @@ mod tests {
             launcher: false,
             terminal_policy: false,
             transparent: false,
+            hwnd_flip_presented: false,
             policy: Policy::Automatic,
             cpu_first: CpuFirst::Auto,
         };
         assert!(can_demote_surface_to_cpu(base));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { hwnd_flip_presented: true, ..base }));
         assert!(can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Gpu, ..base }));
         assert!(can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Only, ..base }));
         assert!(!can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Off, ..base }));

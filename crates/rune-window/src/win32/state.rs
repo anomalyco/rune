@@ -589,7 +589,7 @@ impl WindowFlags {
         }
 
         // SAFETY: executes planned maximize/restore transitions on the UI thread.
-        unsafe { execute_maximize_action(window, plan.maximize) };
+        unsafe { execute_maximize_action(window, new, plan.maximize, !self.contains(Self::VISIBLE)) };
 
         if diff.contains(Self::MINIMIZED) {
             if new.contains(Self::VISIBLE) {

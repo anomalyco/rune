@@ -278,6 +278,11 @@ impl Prime {
     /// Remembered DirectComposition target slot (`topmost`) while an old-generation `Handover`
     /// awaits reconstruction across bounded retries or `0x0` suspension.
     #[doc(hidden)] pub lost_handover_topmost: Option<bool>,
+    /// Whether a plain `HWND` GPU swap chain (`SurfaceMode::Gpu`, outside DirectComposition
+    /// `Handover`) has presented on this live `HWND`. DXGI forbids subsequent GDI rendering on an
+    /// `HWND` after its first plain flip-model present even after swap-chain destruction, so once
+    /// latched `Host::give_up_surface` must tear down instead of demoting to `CpuPainter`.
+    #[doc(hidden)] pub hwnd_flip_presented: bool,
     /// Whether its accessibility adapter waits for the first frame (`Host::a11y_after_frame`).
     #[doc(hidden)] pub a11y_start: A11yStart,
     /// Opt-in synchronized drag resize state and D3D11 copy-model resources (`resize_sync`).
@@ -296,6 +301,25 @@ impl Prime {
     /// Windows: latest validated resize extent waiting to configure the swap chain inside
     /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
     #[doc(hidden)] pub win32_pending_resize: super::configure::PendingSurfaceResize,
+}
+
+#[cfg(target_os = "windows")]
+impl Native {
+    /// Updates the waitable swap-chain slot, compositor pacer, and (when `presented_ok` on a
+    /// plain `HWND` `SurfaceMode::Gpu` swap chain) latches `hwnd_flip_presented`.
+    #[doc(hidden)] pub fn note_gpu_presented(
+        &mut self,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        presented_ok: bool,
+    ) {
+        self.slot.presented_surface(surface);
+        self.compositor_pace.note_presented(crate::time::now());
+        if presented_ok
+            && matches!(self.mode, crate::window::win32::handover::SurfaceMode::Gpu)
+        {
+            self.hwnd_flip_presented = true;
+        }
+    }
 }
 
 /// When a window's accessibility adapter is made: with the window (Windows / macOS when an

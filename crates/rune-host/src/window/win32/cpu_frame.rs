@@ -649,12 +649,20 @@ impl Host {
         if self.closing_at_creation() {
             return Ok(());
         }
+        // Clear any stale prior-attempt error before the synchronous first frame so only a
+        // fresh failure recorded during `draw_cpu` (e.g. `give_up_surface`) returns `Err`.
+        if !self.gpu_loss_failed() {
+            self.shared.set_window_error(None);
+        }
         // The first frame, into the hidden window, then the window with it.
         crate::marks::mark("frame.first.begin");
         self.draw_cpu(false);
         crate::marks::mark("frame.first.done");
         let Some(w) = self.win.as_mut() else {
-            return Ok(());
+            return match self.shared.window_error() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         };
         if !w.first_frame.ready() {
             // Only the GPU draws this frame (`start_gpu` began it): shown cloaked until it has.

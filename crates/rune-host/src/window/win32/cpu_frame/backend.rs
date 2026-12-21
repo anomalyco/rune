@@ -185,7 +185,14 @@ impl CpuFrameBackend for Win32CpuFrame {
             return RenderPrep::Abort;
         };
         let (width, height) = (l.config.width, l.config.height);
-        let first_frame_ready = l.first_frame.ready();
+        let cpu_shown = match &l.native.mode {
+            SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } => cpu.shown,
+            SurfaceMode::Gpu | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {
+                return RenderPrep::Abort;
+            }
+        };
+        let first_frame_ready =
+            super::demote::has_previous_cpu_frame(l.first_frame.ready(), cpu_shown);
         let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
         let gpu_state = match &l.native.mode {
             SurfaceMode::Cpu {
