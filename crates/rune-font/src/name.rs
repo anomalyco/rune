@@ -419,8 +419,8 @@ impl Language {
             })
         } else {
             let tag = match rec.platform_id {
-                PLATFORM_MACINTOSH => lookup_lang_tag(MAC_LANG_TAGS, rec.language_id)?,
-                PLATFORM_WINDOWS => lookup_lang_tag(WIN_LANG_TAGS, rec.language_id)?,
+                PLATFORM_MACINTOSH => lookup_lang_tag(&MAC_LANG_TAGS, rec.language_id)?,
+                PLATFORM_WINDOWS => lookup_lang_tag(&WIN_LANG_TAGS, rec.language_id)?,
                 _ => return None,
             };
             Some(Self::Static(tag))
@@ -550,83 +550,140 @@ impl<'a> Iterator for LocalizedStrings<'a> {
     }
 }
 
-fn lookup_lang_tag(table: &[(u16, &'static str)], id: u16) -> Option<&'static str> {
-    table
-        .binary_search_by_key(&id, |&(key, _)| key)
-        .ok()
-        .map(|idx| table[idx].1)
+fn lookup_lang_tag(table: &[(u16, u16)], id: u16) -> Option<&'static str> {
+    let idx = table.binary_search_by_key(&id, |&(key, _)| key).ok()?;
+    let span = table[idx].1;
+    let off = usize::from(span >> 4);
+    let len = usize::from(span & 0xF);
+    LANG_TAG_POOL.get(off..off + len)
 }
 
+// Substring-deduplicated ASCII BCP-47 pool (1255 B); spans pack `(offset << 4) | len`.
+const LANG_TAG_POOL: &str = concat!(
+    "es-ES_tradnltzm-Latn-DZaz-Cyrl-AZaz-Latn-AZbs-Cyrl-BAbs-Latn-BAha-Latn-NGiu-Cans-CAiu-Latn-C",
+    "Amn-Mong-CNsr-Cyrl-BAsr-Cyrl-CSsr-Cyrl-MEsr-Cyrl-RSsr-Latn-BAsr-Latn-CSsr-Latn-MEsr-Latn-RSt",
+    "g-Cyrl-TJuz-Cyrl-UZuz-Latn-UZaz-Arabjv-Latnmn-Cyrlms-Arabms-Latnsu-Latnzh-Hanszh-Hantarn-CLd",
+    "sb-DEen-029fil-PHgsw-FRhsb-DEkok-INmoh-CAnso-ZAprs-AFqut-GTquz-BOquz-ECquz-PEsah-RUsma-NOsma",
+    "-SEsmj-NOsmj-SEsmn-FIsms-FIsyr-SYaf-ZAam-ETar-AEar-BHar-DZar-EGar-IQar-JOar-KWar-LBar-LYar-M",
+    "Aar-OMar-QAar-SAar-SYar-TNar-YEas-INba-RUbe-BYbg-BGbn-BDbn-INbo-CNbr-FRca-ESco-FRcs-CZcy-GBd",
+    "a-DKde-ATde-CHde-DEde-LIde-LUdv-MVel-GRen-AUen-BZen-CAen-GBen-IEen-INen-JMen-MYen-NZen-PHen-",
+    "SGen-TTen-USen-ZAen-ZWes-ARes-BOes-CLes-COes-CRes-DOes-ECes-GTes-HNes-MXes-NIes-PAes-PEes-PR",
+    "es-PYes-SVes-USes-UYes-VEet-EEeu-ESfa-IRfi-FIfo-FOfr-BEfr-CAfr-CHfr-FRfr-LUfr-MCfy-NLga-IEgd",
+    "-GBgl-ESgu-INhe-ILhi-INhr-BAhr-HRhu-HUhy-AMid-IDig-NGii-CNis-ISit-CHit-ITja-JPka-GEkk-KZkl-G",
+    "Lkm-KHkn-INko-KRky-KGlb-LUlo-LAlt-LTlv-LVmi-NZmk-MKml-INmr-INms-BNms-MYmt-MTnb-NOne-NPnl-BEn",
+    "l-NLnn-NOoc-FRor-INpa-INpl-PLps-AFpt-BRpt-PTrm-CHro-ROru-RUrw-RWsa-INse-FIse-NOse-SEsi-LKsk-",
+    "SKsl-SIsq-ALsv-FIsv-SEsw-KEta-INte-INth-THtk-TMtn-ZAtr-TRtt-RUug-CNuk-UAur-PKvi-VNwo-SNxh-ZA",
+    "yo-NGzh-MOzh-SGzh-TWzu-ZAaydzeogngvkskulamgmynyomsdtitltoyi",
+);
+
 #[rustfmt::skip]
-const MAC_LANG_TAGS: &[(u16, &str)] = &[
-    (0, "en"), (1, "fr"), (2, "de"), (3, "it"), (4, "nl"), (5, "sv"), (6, "es"), (7, "da"),
-    (8, "pt"), (9, "nb"), (10, "he"), (11, "ja"), (12, "ar"), (13, "fi"), (14, "el"), (15, "is"),
-    (16, "mt"), (17, "tr"), (18, "hr"), (19, "zh-Hant"), (20, "ur"), (21, "hi"), (22, "th"),
-    (23, "ko"), (24, "lt"), (25, "pl"), (26, "hu"), (27, "et"), (28, "lv"), (29, "se"), (30, "fo"),
-    (31, "fa"), (32, "ru"), (33, "zh-Hans"), (34, "nl"), (35, "ga"), (36, "sq"), (37, "ro"),
-    (38, "cs"), (39, "sk"), (40, "sl"), (41, "yi"), (42, "sr"), (43, "mk"), (44, "bg"), (45, "uk"),
-    (46, "be"), (47, "uz"), (48, "kk"), (49, "az-Cyrl"), (50, "az-Arab"), (51, "hy"), (52, "ka"),
-    (53, "mo"), (54, "ky"), (55, "tg"), (56, "tk"), (57, "mn-Mong"), (58, "mn-Cyrl"), (59, "ps"),
-    (60, "ku"), (61, "ks"), (62, "sd"), (63, "bo"), (64, "ne"), (65, "sa"), (66, "mr"), (67, "bn"),
-    (68, "as"), (69, "gu"), (70, "pa"), (71, "or"), (72, "ml"), (73, "kn"), (74, "ta"), (75, "te"),
-    (76, "si"), (77, "my"), (78, "km"), (79, "lo"), (80, "vi"), (81, "id"), (82, "tl"),
-    (83, "ms-Latn"), (84, "ms-Arab"), (85, "am"), (86, "ti"), (87, "om"), (88, "so"), (89, "sw"),
-    (90, "rw"), (91, "rn"), (92, "ny"), (93, "mg"), (94, "eo"), (128, "cy"), (129, "eu"),
-    (130, "ca"), (131, "la"), (132, "qu"), (133, "gn"), (134, "ay"), (135, "tt"), (136, "ug"),
-    (137, "dz"), (138, "jv-Latn"), (139, "su-Latn"), (140, "gl"), (141, "af"), (142, "br"),
-    (143, "iu"), (144, "gd"), (145, "gv"), (146, "ga"), (147, "to"), (148, "el"), (149, "kl"),
-    (150, "az-Latn"), (151, "nn"),
+const MAC_LANG_TAGS: [(u16, u16); 119] = [
+    (0, 4498), (1, 12578), (2, 8898), (3, 14258), (4, 162), (5, 17858), (6, 2), (7, 8818),
+    (8, 16738), (9, 15938), (10, 13458), (11, 14418), (12, 4306), (13, 4594), (14, 9378),
+    (15, 14178), (16, 15858), (17, 98), (18, 13618), (19, 4199), (20, 18818), (21, 13538),
+    (22, 18258), (23, 4882), (24, 178), (25, 16578), (26, 13778), (27, 12178), (28, 15298),
+    (29, 17298), (30, 12498), (31, 12338), (32, 17058), (33, 4087), (34, 162), (35, 13138),
+    (36, 17778), (37, 16978), (38, 8658), (39, 17618), (40, 17698), (41, 20050), (42, 1650),
+    (43, 15458), (44, 8098), (45, 18738), (46, 8018), (47, 3090), (48, 14578), (49, 375),
+    (50, 3415), (51, 13858), (52, 14498), (53, 4978), (54, 14978), (55, 2930), (56, 18338),
+    (57, 1495), (58, 3639), (59, 16658), (60, 19730), (61, 19698), (62, 19922), (63, 8338),
+    (64, 16018), (65, 5650), (66, 15618), (67, 8178), (68, 7858), (69, 13378), (70, 16498),
+    (71, 16418), (72, 15538), (73, 14818), (74, 4290), (75, 18178), (76, 17538), (77, 19826),
+    (78, 14738), (79, 15138), (80, 18898), (81, 13938), (82, 19986), (83, 3863), (84, 3751),
+    (85, 6498), (86, 19954), (87, 19890), (88, 5090), (89, 4706), (90, 17138), (91, 4322),
+    (92, 19858), (93, 19794), (94, 19602), (128, 8738), (129, 12258), (130, 8498), (131, 19762),
+    (132, 5266), (133, 19634), (134, 19538), (135, 18578), (136, 18658), (137, 19570), (138, 3527),
+    (139, 3975), (140, 13298), (141, 6418), (142, 8418), (143, 1170), (144, 13218), (145, 19666),
+    (146, 13138), (147, 20018), (148, 9378), (149, 14658), (150, 535), (151, 16258),
 ];
 
 #[rustfmt::skip]
-const WIN_LANG_TAGS: &[(u16, &str)] = &[
-    (0x0401, "ar-SA"), (0x0402, "bg-BG"), (0x0403, "ca-ES"), (0x0404, "zh-TW"), (0x0405, "cs-CZ"),
-    (0x0406, "da-DK"), (0x0407, "de-DE"), (0x0408, "el-GR"), (0x0409, "en-US"),
-    (0x040A, "es-ES_tradnl"), (0x040B, "fi-FI"), (0x040C, "fr-FR"), (0x040D, "he-IL"),
-    (0x040E, "hu-HU"), (0x040F, "is-IS"), (0x0410, "it-IT"), (0x0411, "ja-JP"), (0x0412, "ko-KR"),
-    (0x0413, "nl-NL"), (0x0414, "nb-NO"), (0x0415, "pl-PL"), (0x0416, "pt-BR"), (0x0417, "rm-CH"),
-    (0x0418, "ro-RO"), (0x0419, "ru-RU"), (0x041A, "hr-HR"), (0x041B, "sk-SK"), (0x041C, "sq-AL"),
-    (0x041D, "sv-SE"), (0x041E, "th-TH"), (0x041F, "tr-TR"), (0x0420, "ur-PK"), (0x0421, "id-ID"),
-    (0x0422, "uk-UA"), (0x0423, "be-BY"), (0x0424, "sl-SI"), (0x0425, "et-EE"), (0x0426, "lv-LV"),
-    (0x0427, "lt-LT"), (0x0428, "tg-Cyrl-TJ"), (0x0429, "fa-IR"), (0x042A, "vi-VN"),
-    (0x042B, "hy-AM"), (0x042C, "az-Latn-AZ"), (0x042D, "eu-ES"), (0x042E, "hsb-DE"),
-    (0x042F, "mk-MK"), (0x0432, "tn-ZA"), (0x0434, "xh-ZA"), (0x0435, "zu-ZA"), (0x0436, "af-ZA"),
-    (0x0437, "ka-GE"), (0x0438, "fo-FO"), (0x0439, "hi-IN"), (0x043A, "mt-MT"), (0x043B, "se-NO"),
-    (0x043E, "ms-MY"), (0x043F, "kk-KZ"), (0x0440, "ky-KG"), (0x0441, "sw-KE"), (0x0442, "tk-TM"),
-    (0x0443, "uz-Latn-UZ"), (0x0444, "tt-RU"), (0x0445, "bn-IN"), (0x0446, "pa-IN"),
-    (0x0447, "gu-IN"), (0x0448, "or-IN"), (0x0449, "ta-IN"), (0x044A, "te-IN"), (0x044B, "kn-IN"),
-    (0x044C, "ml-IN"), (0x044D, "as-IN"), (0x044E, "mr-IN"), (0x044F, "sa-IN"),
-    (0x0450, "mn-Cyrl"), (0x0451, "bo-CN"), (0x0452, "cy-GB"), (0x0453, "km-KH"),
-    (0x0454, "lo-LA"), (0x0456, "gl-ES"), (0x0457, "kok-IN"), (0x045A, "syr-SY"),
-    (0x045B, "si-LK"), (0x045D, "iu-Cans-CA"), (0x045E, "am-ET"), (0x0461, "ne-NP"),
-    (0x0462, "fy-NL"), (0x0463, "ps-AF"), (0x0464, "fil-PH"), (0x0465, "dv-MV"),
-    (0x0468, "ha-Latn-NG"), (0x046A, "yo-NG"), (0x046B, "quz-BO"), (0x046C, "nso-ZA"),
-    (0x046D, "ba-RU"), (0x046E, "lb-LU"), (0x046F, "kl-GL"), (0x0470, "ig-NG"), (0x0478, "ii-CN"),
-    (0x047A, "arn-CL"), (0x047C, "moh-CA"), (0x047E, "br-FR"), (0x0480, "ug-CN"),
-    (0x0481, "mi-NZ"), (0x0482, "oc-FR"), (0x0483, "co-FR"), (0x0484, "gsw-FR"),
-    (0x0485, "sah-RU"), (0x0486, "qut-GT"), (0x0487, "rw-RW"), (0x0488, "wo-SN"),
-    (0x048C, "prs-AF"), (0x0491, "gd-GB"), (0x0801, "ar-IQ"), (0x0804, "zh-Hans"),
-    (0x0807, "de-CH"), (0x0809, "en-GB"), (0x080A, "es-MX"), (0x080C, "fr-BE"), (0x0810, "it-CH"),
-    (0x0813, "nl-BE"), (0x0814, "nn-NO"), (0x0816, "pt-PT"), (0x081A, "sr-Latn-CS"),
-    (0x081D, "sv-FI"), (0x082C, "az-Cyrl-AZ"), (0x082E, "dsb-DE"), (0x083B, "se-SE"),
-    (0x083C, "ga-IE"), (0x083E, "ms-BN"), (0x0843, "uz-Cyrl-UZ"), (0x0845, "bn-BD"),
-    (0x0850, "mn-Mong-CN"), (0x085D, "iu-Latn-CA"), (0x085F, "tzm-Latn-DZ"), (0x086B, "quz-EC"),
-    (0x0C01, "ar-EG"), (0x0C04, "zh-Hant"), (0x0C07, "de-AT"), (0x0C09, "en-AU"),
-    (0x0C0A, "es-ES"), (0x0C0C, "fr-CA"), (0x0C1A, "sr-Cyrl-CS"), (0x0C3B, "se-FI"),
-    (0x0C6B, "quz-PE"), (0x1001, "ar-LY"), (0x1004, "zh-SG"), (0x1007, "de-LU"), (0x1009, "en-CA"),
-    (0x100A, "es-GT"), (0x100C, "fr-CH"), (0x101A, "hr-BA"), (0x103B, "smj-NO"), (0x1401, "ar-DZ"),
-    (0x1404, "zh-MO"), (0x1407, "de-LI"), (0x1409, "en-NZ"), (0x140A, "es-CR"), (0x140C, "fr-LU"),
-    (0x141A, "bs-Latn-BA"), (0x143B, "smj-SE"), (0x1801, "ar-MA"), (0x1809, "en-IE"),
-    (0x180A, "es-PA"), (0x180C, "fr-MC"), (0x181A, "sr-Latn-BA"), (0x183B, "sma-NO"),
-    (0x1C01, "ar-TN"), (0x1C09, "en-ZA"), (0x1C0A, "es-DO"), (0x1C1A, "sr-Cyrl-BA"),
-    (0x1C3B, "sma-SE"), (0x2001, "ar-OM"), (0x2009, "en-JM"), (0x200A, "es-VE"),
-    (0x201A, "bs-Cyrl-BA"), (0x203B, "sms-FI"), (0x2401, "ar-YE"), (0x2409, "en-029"),
-    (0x240A, "es-CO"), (0x241A, "sr-Latn-RS"), (0x243B, "smn-FI"), (0x2801, "ar-SY"),
-    (0x2809, "en-BZ"), (0x280A, "es-PE"), (0x281A, "sr-Cyrl-RS"), (0x2C01, "ar-JO"),
-    (0x2C09, "en-TT"), (0x2C0A, "es-AR"), (0x2C1A, "sr-Latn-ME"), (0x3001, "ar-LB"),
-    (0x3009, "en-ZW"), (0x300A, "es-EC"), (0x301A, "sr-Cyrl-ME"), (0x3401, "ar-KW"),
-    (0x3409, "en-PH"), (0x340A, "es-CL"), (0x3801, "ar-AE"), (0x380A, "es-UY"), (0x3C01, "ar-BH"),
-    (0x3C0A, "es-PY"), (0x4001, "ar-QA"), (0x4009, "en-IN"), (0x400A, "es-BO"), (0x4409, "en-MY"),
-    (0x440A, "es-SV"), (0x4809, "en-SG"), (0x480A, "es-HN"), (0x4C0A, "es-NI"), (0x500A, "es-PR"),
-    (0x540A, "es-US"),
+const WIN_LANG_TAGS: [(u16, u16); 211] = [
+    (0x0401, 7541), (0x0402, 8101), (0x0403, 8501), (0x0404, 19381), (0x0405, 8661), (0x0406, 8821),
+    (0x0407, 9061), (0x0408, 9381), (0x0409, 10421), (0x040A, 12), (0x040B, 12421), (0x040C, 12821),
+    (0x040D, 13461), (0x040E, 13781), (0x040F, 14181), (0x0410, 14341), (0x0411, 14421),
+    (0x0412, 14901), (0x0413, 16181), (0x0414, 15941), (0x0415, 16581), (0x0416, 16741),
+    (0x0417, 16901), (0x0418, 16981), (0x0419, 17061), (0x041A, 13701), (0x041B, 17621),
+    (0x041C, 17781), (0x041D, 17941), (0x041E, 18261), (0x041F, 18501), (0x0420, 18821),
+    (0x0421, 13941), (0x0422, 18741), (0x0423, 8021), (0x0424, 17701), (0x0425, 12181),
+    (0x0426, 15301), (0x0427, 15221), (0x0428, 2938), (0x0429, 12341), (0x042A, 18901),
+    (0x042B, 13861), (0x042C, 538), (0x042D, 12261), (0x042E, 4790), (0x042F, 15461),
+    (0x0432, 18421), (0x0434, 19061), (0x0435, 19461), (0x0436, 6421), (0x0437, 14501),
+    (0x0438, 12501), (0x0439, 13541), (0x043A, 15861), (0x043B, 17381), (0x043E, 15781),
+    (0x043F, 14581), (0x0440, 14981), (0x0441, 18021), (0x0442, 18341), (0x0443, 3258),
+    (0x0444, 18581), (0x0445, 8261), (0x0446, 16501), (0x0447, 13381), (0x0448, 16421),
+    (0x0449, 18101), (0x044A, 18181), (0x044B, 14821), (0x044C, 15541), (0x044D, 7861),
+    (0x044E, 15621), (0x044F, 17221), (0x0450, 3639), (0x0451, 8341), (0x0452, 8741),
+    (0x0453, 14741), (0x0454, 15141), (0x0456, 13301), (0x0457, 4886), (0x045A, 6326),
+    (0x045B, 17541), (0x045D, 1178), (0x045E, 6501), (0x0461, 16021), (0x0462, 13061),
+    (0x0463, 16661), (0x0464, 4598), (0x0465, 9301), (0x0468, 1018), (0x046A, 19141),
+    (0x046B, 5366), (0x046C, 5078), (0x046D, 7941), (0x046E, 15061), (0x046F, 14661),
+    (0x0470, 14021), (0x0478, 14101), (0x047A, 4310), (0x047C, 4982), (0x047E, 8421),
+    (0x0480, 18661), (0x0481, 15381), (0x0482, 16341), (0x0483, 8581), (0x0484, 4694),
+    (0x0485, 5654), (0x0486, 5270), (0x0487, 17141), (0x0488, 18981), (0x048C, 5174),
+    (0x0491, 13221), (0x0801, 6901), (0x0804, 4087), (0x0807, 8981), (0x0809, 9701),
+    (0x080A, 11381), (0x080C, 12581), (0x0810, 14261), (0x0813, 16101), (0x0814, 16261),
+    (0x0816, 16821), (0x081A, 2458), (0x081D, 17861), (0x082C, 378), (0x082E, 4406),
+    (0x083B, 17461), (0x083C, 13141), (0x083E, 15701), (0x0843, 3098), (0x0845, 8181),
+    (0x0850, 1498), (0x085D, 1338), (0x085F, 203), (0x086B, 5462), (0x0C01, 6821), (0x0C04, 4199),
+    (0x0C07, 8901), (0x0C09, 9461), (0x0C0A, 5), (0x0C0C, 12661), (0x0C1A, 1818), (0x0C3B, 17301),
+    (0x0C6B, 5558), (0x1001, 7221), (0x1004, 19301), (0x1007, 9221), (0x1009, 9621),
+    (0x100A, 11221), (0x100C, 12741), (0x101A, 13621), (0x103B, 5942), (0x1401, 6741),
+    (0x1404, 19221), (0x1407, 9141), (0x1409, 10101), (0x140A, 10981), (0x140C, 12901),
+    (0x141A, 858), (0x143B, 6038), (0x1801, 7301), (0x1809, 9781), (0x180A, 11541), (0x180C, 12981),
+    (0x181A, 2298), (0x183B, 5750), (0x1C01, 7701), (0x1C09, 10501), (0x1C0A, 11061),
+    (0x1C1A, 1658), (0x1C3B, 5846), (0x2001, 7381), (0x2009, 9941), (0x200A, 12101), (0x201A, 698),
+    (0x203B, 6230), (0x2401, 7781), (0x2409, 4502), (0x240A, 10901), (0x241A, 2778), (0x243B, 6134),
+    (0x2801, 7621), (0x2809, 9541), (0x280A, 11621), (0x281A, 2138), (0x2C01, 6981),
+    (0x2C09, 10341), (0x2C0A, 10661), (0x2C1A, 2618), (0x3001, 7141), (0x3009, 10581),
+    (0x300A, 11141), (0x301A, 1978), (0x3401, 7061), (0x3409, 10181), (0x340A, 10821),
+    (0x3801, 6581), (0x380A, 12021), (0x3C01, 6661), (0x3C0A, 11781), (0x4001, 7461),
+    (0x4009, 9861), (0x400A, 10741), (0x4409, 10021), (0x440A, 11861), (0x4809, 10261),
+    (0x480A, 11301), (0x4C0A, 11461), (0x500A, 11701), (0x540A, 11941),
 ];
+
+const _: () = {
+    const fn check_lang_table(table: &[(u16, u16)]) {
+        let mut i = 0;
+        while i < table.len() {
+            let (id, span) = table[i];
+            assert!(i == 0 || table[i - 1].0 < id);
+            assert!((span >> 4) as usize + (span & 0xF) as usize <= LANG_TAG_POOL.len());
+            i += 1;
+        }
+    }
+    assert!(LANG_TAG_POOL.is_ascii());
+    check_lang_table(&MAC_LANG_TAGS);
+    check_lang_table(&WIN_LANG_TAGS);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::{MAC_LANG_TAGS, WIN_LANG_TAGS, lookup_lang_tag};
+
+    #[test]
+    fn packed_lang_tag_lookups() {
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 0), Some("en"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 4), Some("nl"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 19), Some("zh-Hant"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 33), Some("zh-Hans"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 34), Some("nl"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 95), None);
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 128), Some("cy"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 146), Some("ga"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 148), Some("el"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 151), Some("nn"));
+        assert_eq!(lookup_lang_tag(&MAC_LANG_TAGS, 152), None);
+
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0000), None);
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0401), Some("ar-SA"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0409), Some("en-US"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x040A), Some("es-ES_tradnl"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0450), Some("mn-Cyrl"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0804), Some("zh-Hans"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x085F), Some("tzm-Latn-DZ"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x0C04), Some("zh-Hant"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0x540A), Some("es-US"));
+        assert_eq!(lookup_lang_tag(&WIN_LANG_TAGS, 0xFFFF), None);
+    }
+}
