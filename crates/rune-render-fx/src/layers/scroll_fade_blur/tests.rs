@@ -898,3 +898,89 @@ fn fractional_clip_edge_shift_changes_valid_bounds_and_misses_strip_cache() {
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances_b, vp);
     assert!(!top_strip(&renderer).skip_render);
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn borrowed_draw_range_blocks_strip_reuse_and_rotates_quad_slab() {
+    use std::sync::atomic::Ordering;
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (128u32, 128u32);
+    let (draw, begin) = make_top_sfb([0.0, 0.0, 128.0, 128.0], 24.0);
+    let mut instances = vec![begin, make_rect([4.0, 4.0, 120.0, 120.0], [1.0, 0.0, 0.0, 1.0]), crate::Instance::end_layer()];
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("borrowed sfb target"),
+        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2,
+        format: crate::OFFSCREEN_FORMAT, view_formats: &[],
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::TEXTURE_BINDING,
+    });
+    let view = target.create_view(&Default::default());
+    let poll = || { if device.poll(rune_gpu::PollType::wait_indefinitely()).is_err() { panic!("poll failed"); } };
+    let slab_handle = |r: &crate::Renderer| {
+        let Some(s) = r.layers_fx().scroll_fade_blur.quad_slab.as_ref() else { panic!("quad_slab allocated"); };
+        s.clone_handle()
+    };
+
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    let mut enc_a = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_a);
+    renderer.submit(&queue, enc_a);
+    poll();
+
+    renderer.next_instances(2, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert!(top_strip(&renderer).skip_render);
+    let (cached_id, cached_slot, cached_slab) = (top_strip(&renderer).src.identity, top_strip(&renderer).quad_slot, slab_handle(&renderer));
+
+    // Tracked encode_layers + draw leaves `borrowed_read` clear and keeps `quad_slab` intact.
+    let mut enc_tracked = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_tracked);
+    renderer.draw(&mut enc_tracked, &view, [0.0; 4]);
+    assert!(!top_strip(&renderer).borrowed_read.load(Ordering::Acquire));
+    assert!(!renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+    renderer.submit(&queue, enc_tracked);
+    poll();
+    renderer.prepare_layers(&device, &queue, &instances, vp);
+    assert_eq!(slab_handle(&renderer), cached_slab);
+    assert_eq!(top_strip(&renderer).quad_slot, cached_slot);
+
+    // Caller-owned `draw_range` on held encoder B (no `encode_layers`) latches `borrowed_read`.
+    let mut enc_b = device.create_command_encoder(&Default::default());
+    {
+        let mut rpass = enc_b.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("borrowed sfb composite"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &view, depth_slice: None, resolve_target: None,
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw_range(&mut rpass, crate::OFFSCREEN_FORMAT, 0..instances.len() as u32);
+    }
+    assert!(top_strip(&renderer).borrowed_read.load(Ordering::Acquire));
+    assert!(renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+
+    // Subsequent prepares while B is unsubmitted rotate away from B's strip, slot, and quad slab.
+    instances[1].fill = [0.0, 1.0, 0.0, 1.0];
+    renderer.next_instances(3, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(top_strip(&renderer).src.identity, cached_id);
+    assert_ne!(top_strip(&renderer).quad_slot, cached_slot);
+    assert_ne!(slab_handle(&renderer), cached_slab);
+    assert!(!renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+
+    instances[1].fill = [0.0, 0.0, 1.0, 1.0];
+    renderer.next_instances(4, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(slab_handle(&renderer), cached_slab);
+
+    renderer.submit(&queue, enc_b);
+    poll();
+}

@@ -250,6 +250,12 @@ crate::pod::impl_pod_zeroable!(ScrollFadeBlurUniforms {
     edge_dir: [f32; 4], curve_origin: [f32; 4], valid_bounds: [f32; 4], pass_axis: [f32; 4],
 });
 
+/// Returns `true` when `sync` still has an unsubmitted encoder write or reader.
+#[inline]
+pub(super) fn strip_sync_busy(sync: &super::encode::TargetEncodeSync) -> bool {
+    sync.has_unsubmitted() || sync.has_unsubmitted_readers()
+}
+
 /// Returns `true` when `sync` records a confirmed submitted encode for `ctx` with no pending
 /// unsubmitted upload flush, device loss, or intervening upload-loss / device-error generation.
 #[inline]
@@ -533,7 +539,7 @@ impl QuadSlotPool {
         sync: &Arc<super::encode::TargetEncodeSync>,
         buffer_replaced: bool,
     ) {
-        if buffer_replaced || (!sync.has_unsubmitted() && !sync.has_unsubmitted_readers()) {
+        if buffer_replaced || !strip_sync_busy(sync) {
             self.free.push(slot);
             return;
         }
@@ -543,7 +549,7 @@ impl QuadSlotPool {
     pub(super) fn reclaim(&mut self) {
         let free = &mut self.free;
         self.pending.retain(|(slot, sync)| {
-            if !sync.has_unsubmitted() && !sync.has_unsubmitted_readers() {
+            if !strip_sync_busy(sync) {
                 free.push(*slot);
                 return false;
             }

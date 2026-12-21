@@ -5,6 +5,7 @@ use crate::layers::drop_shadow::encode::LayersDropShadowEncodeLayerFxExt as _;
 use crate::layers::fx_ext::LayersCutoutFxExt as _;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune_alloc::SmallBuf;
 
@@ -14,7 +15,7 @@ use super::super::{LayersFxSlotExt as _, Target};
 use super::gpu::{StripTarget, scissor_for_rect};
 use super::{
     ChildCompositeSpec, ScrollFadeExemptRange, clamp_scissor_rect, intersect_scissor_rects,
-    scissor_for_rect_bounded, validated_strip_extent,
+    scissor_for_rect_bounded, strip_sync_busy, validated_strip_extent,
 };
 use crate::{ActivePass, BatchBind, BlendMode, EffectBackdropHook, NO_CLIP};
 
@@ -201,6 +202,8 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         if let Some(pipelines) = fx.scroll_fade_blur.pipelines.as_ref()
             && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
         {
+            let pass_tracked = pass.has_tracked_encoder();
+            let mut any_borrowed = false;
             for st in active.strips.iter().flatten() {
                 if st.tmp.width() == 0
                     || st.tmp.height() == 0
@@ -215,18 +218,27 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
                 {
                     continue;
                 }
-                // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
-                // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
-                // `Owned`'s render pass is active).
                 let Some(quad_slice) = fx.scroll_fade_blur.quad_slice(st.quad_slot) else {
                     continue;
                 };
+                // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
+                // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
+                // `Owned`'s render pass is active). External `draw_range` passes carry
+                // `tracked_encoder = false` (and draws on an encoder that did not encode the strip
+                // have an idle `encode_sync`), so latch `borrowed_read` to rotate on next prepare.
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);
                 pass.set_vertex_buffer(0, quad_slice);
                 self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);
+                if !pass_tracked || !strip_sync_busy(&st.src.encode_sync) {
+                    st.borrowed_read.store(true, Ordering::Release);
+                    any_borrowed = true;
+                }
+            }
+            if any_borrowed {
+                fx.scroll_fade_blur.borrowed_read_pending.store(true, Ordering::Release);
             }
         } else {
             debug_assert!(false, "prepared scroll fade blur composite pipeline");

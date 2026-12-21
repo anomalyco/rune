@@ -1,8 +1,9 @@
 use rune_gpu::TextureFormat;
 
 use super::pad::{
-    ScaledPadBindKey, ScaledPadBufferPlan, ScaledPadKey, ScaledPadScratch, plan_scaled_pad_buffers,
-    step_scaled_pad_trim,
+    ScaledPadBindKey, ScaledPadBufferPlan, ScaledPadHealth, ScaledPadKey, ScaledPadScratch,
+    plan_scaled_pad_buffers, scaled_pad_health, scaled_pad_reusable, step_scaled_pad_trim,
+    take_reusable_slot,
 };
 
 const _: () = {
@@ -66,11 +67,36 @@ fn scaled_pad_buffer_plan_skips_clean_and_rotates_on_busy_or_resize() {
 }
 
 #[test]
+fn scaled_pad_health_fails_closed_on_missing_hooks_loss_and_error_gen() {
+    assert_eq!(scaled_pad_health(4, false), Some(ScaledPadHealth { error_gen: 4 }));
+    assert_eq!(scaled_pad_health(4, true), None);
+
+    let healthy = Some(ScaledPadHealth { error_gen: 7 });
+    assert!(scaled_pad_reusable(7, healthy));
+    assert!(!scaled_pad_reusable(6, healthy));
+    assert!(!scaled_pad_reusable(7, None));
+    assert!(!scaled_pad_reusable(0, None));
+
+    // Rejecting an unhealthy cached entry clears the slot immediately (drops invalid handles).
+    let mut slot: Option<u64> = Some(7);
+    assert_eq!(take_reusable_slot(&mut slot, |&g| scaled_pad_reusable(g, None)), None);
+    assert_eq!(slot, None);
+
+    slot = Some(7);
+    assert_eq!(take_reusable_slot(&mut slot, |&g| scaled_pad_reusable(g, scaled_pad_health(8, false))), None);
+    assert_eq!(slot, None);
+
+    slot = Some(7);
+    assert_eq!(take_reusable_slot(&mut slot, |&g| scaled_pad_reusable(g, healthy)), Some(7));
+    assert_eq!(slot, None);
+}
+
+#[test]
 fn scaled_pad_take_restore_and_trim_lifecycle() {
     let mut slot: Option<u32> = Some(10);
-    let outer = slot.take();
+    let outer = take_reusable_slot(&mut slot, |_| true);
     assert_eq!(outer, Some(10));
-    assert_eq!(slot.take(), None);
+    assert_eq!(take_reusable_slot(&mut slot, |_| true), None);
     slot = Some(20);
     slot = outer;
     assert_eq!(slot, Some(10));

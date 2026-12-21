@@ -293,7 +293,7 @@ mod pad;
 
 #[doc(hidden)]
 pub use pad::ScaledPadScratch;
-use pad::{ScaledPadBindKey, ScaledPadKey, step_scaled_pad_trim};
+use pad::{ScaledPadBindKey, ScaledPadHealth, ScaledPadKey, scaled_pad_health, step_scaled_pad_trim, take_reusable_slot};
 
 struct SavedLayerState {
     srgb_blend: bool, fade_stops: [f32; 2], shaders: Vec<ElementShaderDraw>, masks: Vec<LayerMaskDraw>,
@@ -489,6 +489,11 @@ impl Renderer {
         (pw > 0 && ph > 0 && pw <= max_dim && ph <= max_dim).then_some((pw, ph))
     }
 
+    #[inline]
+    fn scaled_pad_health_now(&self) -> Option<ScaledPadHealth> {
+        self.host_hooks.as_ref().and_then(|h| scaled_pad_health(h.error_gen(), h.is_lost()))
+    }
+
     /// Drops the cached padded-scaled scratch texture and buffers if unused since the last trim.
     #[doc(hidden)]
     #[inline]
@@ -505,11 +510,13 @@ impl Renderer {
     ) {
         let [pl, pt, _, _] = slices.backdrop_pad;
         let (padded_w, padded_h) = padded.size;
+        let health = self.scaled_pad_health_now();
         let tex_key = ScaledPadKey { padded_w, padded_h, format: target.format };
-        // Take out before rendering so any re-entrant padded scaled draw cannot alias `pad_tex`.
-        let mut scratch = match self.layers.scaled_pad.take() {
-            Some(mut s) => { s.ensure_texture(target.device, tex_key); s }
-            None => Box::new(ScaledPadScratch::new(target.device, tex_key, self.globals.size())),
+        // Take out before rendering so re-entrant draws cannot alias `pad_tex`; drop the full
+        // scratch when host hooks are absent, the device is lost, or `error_gen` changed.
+        let (mut scratch, reused) = match take_reusable_slot(&mut self.layers.scaled_pad, |s| s.is_healthy_for(health)) {
+            Some(mut s) => { s.ensure_texture(target.device, tex_key); (s, true) }
+            None => (Box::new(ScaledPadScratch::new(target.device, tex_key, self.globals.size(), health.map_or(0, |h| h.error_gen))), false),
         };
         let (pad_load, dst_load) = match target.load {
             rune_gpu::LoadOp::Clear(c) => (rune_gpu::LoadOp::Clear(c), rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)),
@@ -536,8 +543,9 @@ impl Renderer {
         let quad = Instance::begin_layer(
             [-(pl as f32), -(pt as f32), padded_w as f32, padded_h as f32], NO_CLIP, LayerSpec::default(),
         );
-        let host_state = self.host_hooks.as_ref().map_or((0, false), |h| (h.error_gen(), h.is_lost()));
-        scratch.sync_buffers(target.device, target.queue, self.globals.size(), bytemuck::bytes_of(&globals), bytemuck::bytes_of(&quad), host_state);
+        let post_health = self.scaled_pad_health_now();
+        let force_recreate = reused && !scratch.is_healthy_for(post_health);
+        scratch.sync_buffers(target.device, target.queue, self.globals.size(), bytemuck::bytes_of(&globals), bytemuck::bytes_of(&quad), force_recreate);
         let bind_key = ScaledPadBindKey { bind_gen: self.uploads.block_images.bind_gen, layer_bindings: self.layers.bindings };
         if scratch.bind_group.is_none() || scratch.bind_key != bind_key {
             scratch.bind_key = bind_key;
@@ -564,8 +572,10 @@ impl Renderer {
             pass.draw(0..4, 0..1);
         }
         drop(pass);
-        scratch.used_since_trim = true;
-        self.layers.scaled_pad = Some(scratch);
+        if health.is_some() && scratch.is_healthy_for(post_health) {
+            scratch.used_since_trim = true;
+            self.layers.scaled_pad = Some(scratch);
+        }
     }
 
     #[inline(never)]

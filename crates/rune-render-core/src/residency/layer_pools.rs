@@ -384,6 +384,12 @@ impl Renderer {
                 }
             }
         }
+        if let Some(sp) = self.layers.scaled_pad.as_deref() {
+            let (tex_bytes, uni_bytes, vb_bytes) = sp.residency_bytes();
+            let total = tex_bytes.saturating_add(uni_bytes).saturating_add(vb_bytes);
+            let used = if sp.is_used_since_trim() { total } else { 0 };
+            blur.add_evictable(total, used, 3);
+        }
         *snap.owner_mut(ResourceOwner::LayerSurfaces) = layers;
         *snap.owner_mut(ResourceOwner::BlurSurfaces) = blur;
     }

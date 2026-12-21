@@ -2,7 +2,7 @@
 //! `ScrollFade::blur`.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::descriptor::{
     DescriptorCommit, DescriptorCtx, DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES,
@@ -15,7 +15,8 @@ use super::{
     ChildCompositeSpec, QuadSlotPool, STRIP_UNIFORM_SLOTS, ScrollFadeBlurPipelines,
     ScrollFadeBlurUniforms, ScrollFadeExemptRange, StripGeometry, StripLayout, StripRenderSig,
     compute_strip_render_sig, pack_strip_uniforms, quad_slot_offset, rect_overlaps, strip_bucket,
-    strip_bucket_fits, strip_composite_quad, strip_sync_confirmed, strip_uniform_stride,
+    strip_bucket_fits, strip_composite_quad, strip_sync_busy, strip_sync_confirmed,
+    strip_uniform_stride,
     write_pod_at,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
@@ -49,6 +50,7 @@ pub struct StripTarget {
     pub child_composites: Vec<ChildComposite>,
     rendered_sig: Option<StripRenderSig>,
     pub skip_render: bool,
+    pub(super) borrowed_read: AtomicBool,
 }
 
 impl StripTarget {
@@ -155,9 +157,10 @@ pub struct ActiveScrollFadeBlur {
 pub struct ScrollFadeBlurState {
     pub pipelines: Option<ScrollFadeBlurPipelines>,
     pub active: Vec<ActiveScrollFadeBlur>,
-    quad_slab: Option<rune_staging::OwnedBuffer>,
+    pub(super) quad_slab: Option<rune_staging::OwnedBuffer>,
     quad_slab_cap: usize,
     quad_slots: QuadSlotPool,
+    pub(super) borrowed_read_pending: AtomicBool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub child_bind_creates: u64,
 }
@@ -180,9 +183,11 @@ impl ScrollFadeBlurState {
         Some(slab.slice(start..end))
     }
 
-    fn ensure_quad_slab(&mut self, device: &rune_gpu::Device) -> Option<bool> {
+    fn ensure_quad_slab(&mut self, device: &rune_gpu::Device, force_recreate: bool) -> Option<bool> {
         let need_cap = self.quad_slots.capacity();
-        if need_cap == 0 || (self.quad_slab.is_some() && need_cap <= self.quad_slab_cap) {
+        if need_cap == 0
+            || (!force_recreate && self.quad_slab.is_some() && need_cap <= self.quad_slab_cap)
+        {
             return Some(false);
         }
         let byte_len = (need_cap as u64).checked_mul(QUAD_BYTES as u64)?;
@@ -205,6 +210,7 @@ impl ScrollFadeBlurState {
         self.quad_slab = None;
         self.quad_slab_cap = 0;
         self.quad_slots.reset();
+        self.borrowed_read_pending.store(false, Ordering::Release);
     }
 
     /// Drops compiled pipelines, active strip targets, and the shared quad slab.
@@ -358,6 +364,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             return;
         };
         fx.scroll_fade_blur.quad_slots.reclaim();
+        let rotate_quad_slab = fx.scroll_fade_blur.borrowed_read_pending.swap(false, Ordering::AcqRel);
         let mut old_strips: Vec<StripTarget> = std::mem::take(&mut fx.scroll_fade_blur.active)
             .into_iter()
             .flat_map(|a| a.strips.into_iter().flatten())
@@ -416,8 +423,8 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                 let p1 = geom.pass1_uniforms(draw.clip_rect);
                 let sig = compute_strip_render_sig(self, index, &geom, p1.valid_bounds, &draw.exempt_ranges, instances);
                 let fits = |st: &StripTarget| {
-                    !st.src.encode_sync.has_unsubmitted()
-                        && !st.src.encode_sync.has_unsubmitted_readers()
+                    !strip_sync_busy(&st.src.encode_sync)
+                        && !st.borrowed_read.load(Ordering::Acquire)
                         && strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
                         && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
                 };
@@ -551,7 +558,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             fx.scroll_fade_blur.release_targets();
             return;
         }
-        let Some(reallocated) = fx.scroll_fade_blur.ensure_quad_slab(device) else {
+        let Some(reallocated) = fx.scroll_fade_blur.ensure_quad_slab(device, rotate_quad_slab) else {
             fx.scroll_fade_blur.release_targets();
             for a in next_active {
                 fx.planner.dispositions[a.layer_index] = Disposition::Inline;
@@ -755,6 +762,7 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
             child_composites: Vec::new(),
             rendered_sig: None,
             skip_render: false,
+            borrowed_read: AtomicBool::new(false),
         })
     }
 

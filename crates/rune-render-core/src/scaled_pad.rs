@@ -22,6 +22,37 @@ pub(super) struct ScaledPadBindKey {
     pub layer_bindings: u64,
 }
 
+/// Host-hook health snapshot matching `DescriptorCtx::from_renderer`: absent hooks or a lost
+/// device yield `None` so cached GPU handles are neither reused nor retained without observability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScaledPadHealth {
+    pub error_gen: u64,
+}
+
+#[inline]
+pub(super) fn scaled_pad_health(error_gen: u64, device_lost: bool) -> Option<ScaledPadHealth> {
+    if device_lost {
+        return None;
+    }
+    Some(ScaledPadHealth { error_gen })
+}
+
+#[inline]
+pub(super) fn scaled_pad_reusable(cached_error_gen: u64, health: Option<ScaledPadHealth>) -> bool {
+    health.is_some_and(|h| h.error_gen == cached_error_gen)
+}
+
+/// Removes the cached entry from `slot` (preventing re-entrant aliasing) and returns it only when
+/// `keep` approves; rejected entries drop immediately so invalid GPU handles are not retained.
+#[inline]
+pub(super) fn take_reusable_slot<T>(slot: &mut Option<T>, keep: impl FnOnce(&T) -> bool) -> Option<T> {
+    let item = slot.take()?;
+    if keep(&item) {
+        return Some(item);
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ScaledPadBufferPlan {
     pub recreate_buffers: bool,
@@ -126,7 +157,12 @@ fn alloc_buffers(
 }
 
 impl ScaledPadScratch {
-    pub(super) fn new(device: &rune_gpu::Device, tex_key: ScaledPadKey, globals_size: u64) -> Self {
+    pub(super) fn new(
+        device: &rune_gpu::Device,
+        tex_key: ScaledPadKey,
+        globals_size: u64,
+        error_gen: u64,
+    ) -> Self {
         let (pad_tex, pad_view) = alloc_texture(device, tex_key);
         let (blit_globals, quad_buf) = alloc_buffers(device, globals_size);
         Self {
@@ -139,11 +175,31 @@ impl ScaledPadScratch {
             last_globals: None,
             last_quad: None,
             fallback_zeroed: false,
-            error_gen: 0,
+            error_gen,
             bind_group: None,
             bind_key: ScaledPadBindKey { bind_gen: 0, layer_bindings: 0 },
             used_since_trim: true,
         }
+    }
+
+    #[inline]
+    pub(super) fn is_healthy_for(&self, health: Option<ScaledPadHealth>) -> bool {
+        scaled_pad_reusable(self.error_gen, health)
+    }
+
+    /// Logical GPU `(texture_bytes, uniform_bytes, vertex_bytes)` owned by this cached scratch.
+    #[inline]
+    pub(crate) fn residency_bytes(&self) -> (u64, u64, u64) {
+        (
+            crate::residency::texture_logical_bytes(&self.pad_tex),
+            self.blit_globals.size(),
+            self.quad_buf.size(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn is_used_since_trim(&self) -> bool {
+        self.used_since_trim
     }
 
     pub(super) fn ensure_texture(&mut self, device: &rune_gpu::Device, tex_key: ScaledPadKey) {
@@ -162,16 +218,10 @@ impl ScaledPadScratch {
         globals_size: u64,
         globals_bytes: &[u8],
         quad_bytes: &[u8],
-        host_state: (u64, bool),
+        force_recreate: bool,
     ) {
-        if host_state.1 || self.error_gen != host_state.0 {
-            self.last_globals = None;
-            self.last_quad = None;
-            self.fallback_zeroed = false;
-            self.error_gen = host_state.0;
-        }
         let plan = plan_scaled_pad_buffers(
-            self.blit_globals.size() != globals_size,
+            force_recreate || self.blit_globals.size() != globals_size,
             self.buf_sync.has_unsubmitted_readers(),
             self.last_globals.as_ref().is_none_or(|b| b.as_slice() != globals_bytes),
             !self.fallback_zeroed,
