@@ -134,25 +134,41 @@ fn blocks(removed: &[Line], added: &[Line], scratch: &mut WordDiffScratch) -> [(
     let (removed_spans, added_spans) = scratch.stripped_spans.split_at(d);
     let buf = scratch.stripped_buf.as_slice();
     let longer_added = a > d;
-    let mut best = (0, -1.0);
-    for offset in 0..=surplus {
+    let max_score = pairs as f64;
+    let base_score: f64 = (0..pairs)
+        .map(|k| similarity(&buf[removed_spans[k].clone()], &buf[added_spans[k].clone()]))
+        .sum();
+    let mut best = (0, base_score + max_score * MIN_GAIN);
+    // `similarity` always lies in `0.0..=1.0` and `pairs <= MAX_COMPARISONS / 2` is exact in
+    // `f64`, so monotonic IEEE-754 rounding keeps every shifted left-fold sum `<= max_score`.
+    // Under strict `>`, no shifted offset can beat `best.1 >= max_score`.
+    if best.1 >= max_score {
+        return [(d, a), (0, 0), (0, 0)];
+    }
+    'offsets: for offset in 1..=surplus {
         let (shift_removed, shift_added) = if longer_added {
             (0, offset)
         } else {
             (offset, 0)
         };
-        let score: f64 = (0..pairs)
-            .map(|k| {
-                similarity(
-                    &buf[removed_spans[k + shift_removed].clone()],
-                    &buf[added_spans[k + shift_added].clone()],
-                )
-            })
-            .sum();
-        if offset == 0 {
-            best = (0, score + pairs as f64 * MIN_GAIN);
-        } else if score > best.1 {
+        let mut score = 0.0;
+        for k in 0..pairs {
+            score += similarity(
+                &buf[removed_spans[k + shift_removed].clone()],
+                &buf[added_spans[k + shift_added].clone()],
+            );
+            let remaining = pairs - 1 - k;
+            // Sequential `f64` additions of `<= 1.0` can exceed a single `score + remaining` by a
+            // few ULPs; `1e-12` per remaining term exceeds worst-case rounding at `pairs <= 2048`.
+            if remaining > 0 && score + remaining as f64 * (1.0 + 1e-12) <= best.1 {
+                continue 'offsets;
+            }
+        }
+        if score > best.1 {
             best = (offset, score);
+            if best.1 >= max_score {
+                break;
+            }
         }
     }
     let offset = best.0;
@@ -284,5 +300,120 @@ mod tests {
         pair_lines(&mut hunks);
         assert_eq!(hunks[0].lines[1].changes, vec![4..9]);
         assert_eq!(hunks[0].lines[1].changes.capacity(), old_cap);
+    }
+
+    fn blocks_unpruned(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
+        let (d, a) = (removed.len(), added.len());
+        let (pairs, surplus) = (d.min(a), d.abs_diff(a));
+        if pairs == 0
+            || surplus == 0
+            || pairs.saturating_mul(surplus.saturating_add(1)) > MAX_COMPARISONS
+        {
+            return [(d, a), (0, 0), (0, 0)];
+        }
+        let strip = |ls: &[Line]| -> Vec<Vec<u16>> {
+            ls.iter()
+                .map(|l| {
+                    let mut out = Vec::new();
+                    push_stripped(l, &mut out);
+                    out
+                })
+                .collect()
+        };
+        let (rem, add) = (strip(removed), strip(added));
+        let longer_added = a > d;
+        let mut best = (0, -1.0);
+        for offset in 0..=surplus {
+            let (sr, sa) = if longer_added { (0, offset) } else { (offset, 0) };
+            let score: f64 = (0..pairs)
+                .map(|k| similarity(&rem[k + sr], &add[k + sa]))
+                .sum();
+            if offset == 0 {
+                best = (0, score + pairs as f64 * MIN_GAIN);
+            } else if score > best.1 {
+                best = (offset, score);
+            }
+        }
+        let offset = best.0;
+        if offset == 0 {
+            return [(d, a), (0, 0), (0, 0)];
+        }
+        if longer_added {
+            [(0, offset), (pairs, pairs), (0, a - pairs - offset)]
+        } else {
+            [(offset, 0), (pairs, pairs), (d - pairs - offset, 0)]
+        }
+    }
+
+    #[test]
+    fn blocks_pruning_matches_unpruned_scan_and_similarity_bounds() {
+        let mut scratch = WordDiffScratch::default();
+        let make = |kind, items: &[&str]| -> Vec<Line> {
+            items.iter().map(|s| line(kind, s)).collect()
+        };
+        let boundary: &[(&[&str], &[&str])] = &[
+            (&["ab", "cd"], &["ax", "cy", "ab", "cd"]),
+            (&["abc", "def"], &["axx", "dxx", "abc", "def"]),
+            (&["ab"], &["zz", "ab", "zz", "ab"]),
+            (&["zz", "ab", "zz", "ab"], &["ab"]),
+            (&["ax", "cy", "ab", "cd"], &["ab", "cd"]),
+            (&["", "ab"], &["", "ab", "zz", "", "ab"]),
+            (
+                &["k0", "k1", "k2", "k3"],
+                &["z0", "z1", "z2", "z3", "k0", "k1", "k2", "k3"],
+            ),
+        ];
+        for &(r, a) in boundary {
+            let rem = make(LineKind::Removed, r);
+            let add = make(LineKind::Added, a);
+            assert_eq!(blocks(&rem, &add, &mut scratch), blocks_unpruned(&rem, &add));
+        }
+        let pool = [
+            "",
+            "a",
+            "b",
+            "ab",
+            "ax",
+            "xb",
+            "abc",
+            "abd",
+            "xbc",
+            "ab c",
+            "  ",
+            "\u{1f600}a",
+            "\u{1f600}b",
+        ];
+        let stripped_pool: Vec<Vec<u16>> = pool
+            .iter()
+            .map(|s| {
+                let mut out = Vec::new();
+                push_stripped(&line(LineKind::Added, s), &mut out);
+                out
+            })
+            .collect();
+        for x in &stripped_pool {
+            for y in &stripped_pool {
+                let s = similarity(x, y);
+                assert!((0.0..=1.0).contains(&s), "out-of-range similarity {s}");
+            }
+        }
+        let mut state = 0xD301_u64;
+        let mut next_usize = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 32) as usize
+        };
+        for _ in 0..300 {
+            let d = next_usize() % 13;
+            let a = next_usize() % 13;
+            let rem: Vec<Line> = (0..d)
+                .map(|_| line(LineKind::Removed, pool[next_usize() % pool.len()]))
+                .collect();
+            let add: Vec<Line> = (0..a)
+                .map(|_| line(LineKind::Added, pool[next_usize() % pool.len()]))
+                .collect();
+            assert_eq!(blocks(&rem, &add, &mut scratch), blocks_unpruned(&rem, &add));
+        }
     }
 }
