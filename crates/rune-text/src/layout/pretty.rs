@@ -76,9 +76,9 @@ impl<'a> NoWrapCursor<'a> {
 }
 
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
-/// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), Android (`libicu.so`),
-/// and Linux/BSD (`libicuuc.so`). Expects normalized `no_wrap_ranges`. ASCII and non-SEA spans
-/// return immediately with zero allocations.
+/// into `breaks` on Windows (`icu.dll`), Apple, Android (`libicu.so`), and Linux/BSD
+/// (`libicuuc.so`). Expects normalized `no_wrap_ranges`. Mirrors `segmenter::complex_script_runs`
+/// inline and reuses `sea` across runs and paragraphs; ASCII and non-SEA spans never allocate.
 #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 fn merge_os_sea_line_breaks(
     slice: &str,
@@ -86,43 +86,40 @@ fn merge_os_sea_line_breaks(
     span_end: usize,
     no_wrap_ranges: &[(usize, usize)],
     breaks: &mut Vec<usize>,
+    sea: &mut Option<(crate::engine::Analyzer, crate::engine::Analysis)>,
 ) {
+    use crate::engine::{AnalysisMode, BaseDirection, LineBreakConfig, analyze::dict_language};
+    use rune_unicode::{Script, WordBreak};
     if slice.is_ascii() {
         return;
     }
-    let sea_runs: Vec<(usize, usize)> = crate::segmenter::complex_script_runs(slice)
-        .into_iter()
-        .filter_map(|(s, e, lang)| {
-            (matches!(lang, "th" | "lo" | "km" | "my") && slice[s..e].chars().nth(1).is_some())
-                .then_some((s, e))
-        })
-        .collect();
-    if sea_runs.is_empty() {
-        return;
-    }
     let before = breaks.len();
-    let mut analyzer = crate::engine::Analyzer::new();
-    let mut analysis = crate::engine::Analysis::default();
     let mut cursor = NoWrapCursor::new(no_wrap_ranges);
-    for (rs, re) in sea_runs {
+    let mut analyze_run = |rs: usize, re: usize| {
         let run = &slice[rs..re];
-        analyzer.analyze(
-            run,
-            crate::engine::BaseDirection::Auto,
-            crate::engine::AnalysisMode::default(),
-            crate::engine::LineBreakConfig::default(),
-            &[],
-            &mut analysis,
-        );
+        if run.chars().nth(1).is_none() { return; }
+        let (analyzer, analysis) = sea.get_or_insert_default();
+        analyzer.analyze(run, BaseDirection::Auto, AnalysisMode::default(), LineBreakConfig::default(), &[], analysis);
         for ((rel, _), info) in run.char_indices().zip(analysis.char_info()) {
             if rel > 0 && info.is_soft_wrap_before() {
                 let b = span_start + rs + rel;
-                if b > span_start && b < span_end && !cursor.contains(b) {
-                    breaks.push(b);
-                }
+                if b > span_start && b < span_end && !cursor.contains(b) { breaks.push(b); }
             }
         }
+    };
+    let mut open: Option<(usize, &'static str, bool)> = None;
+    for (at, ch) in slice.char_indices() {
+        let props = rune_unicode::lookup(ch);
+        let (script, wb) = (props.script(), props.word_break());
+        let starts = if matches!(wb, WordBreak::Numeric | WordBreak::Extend | WordBreak::Format | WordBreak::ZWJ) { None } else { dict_language(script) };
+        if let Some((start, lang, is_sa)) = open {
+            let cont = script == Script::Inherited || props.general_category().is_mark() || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{30FC}');
+            if cont || starts.is_some_and(|(l, _)| l == lang) { continue; }
+            if is_sa { analyze_run(start, at); }
+        }
+        open = starts.map(|(lang, is_sa)| (at, lang, is_sa));
     }
+    if let Some((start, _, true)) = open { analyze_run(start, slice.len()); }
     if breaks.len() > before {
         rune_core::sort::sort_usize(breaks);
         breaks.dedup();
@@ -140,6 +137,8 @@ fn line_breaks_into(
     span: Range<usize>,
     no_wrap_ranges: &[(usize, usize)],
     breaks: &mut Vec<usize>,
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    sea: &mut Option<(crate::engine::Analyzer, crate::engine::Analysis)>,
 ) {
     breaks.clear();
     let slice = &text[span.clone()];
@@ -152,7 +151,7 @@ fn line_breaks_into(
             .filter(|&b| b > span.start && b < span.end && !cursor.contains(b)),
     );
     #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap, breaks);
+    merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap, breaks, sea);
 }
 
 #[cfg(test)]
@@ -165,7 +164,14 @@ fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]
         normalize_no_wrap_into(no_wrap_ranges, &mut norm);
         norm.as_slice()
     };
-    line_breaks_into(text, span, normalized, &mut breaks);
+    line_breaks_into(
+        text,
+        span,
+        normalized,
+        &mut breaks,
+        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        &mut None,
+    );
     breaks
 }
 
@@ -228,6 +234,8 @@ struct PrettyScratch {
     scores: Vec<(f32, usize, usize)>,
     boxes: FxHashMap<u64, BoxInfo>,
     out: Vec<((usize, usize), f32)>,
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    sea: Option<(crate::engine::Analyzer, crate::engine::Analysis)>,
 }
 
 impl PrettyScratch {
@@ -241,6 +249,8 @@ impl PrettyScratch {
             scores: Vec::new(),
             boxes: FxHashMap::with_hasher(FxBuildHasher),
             out: Vec::new(),
+            #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+            sea: None,
         }
     }
 
@@ -253,6 +263,8 @@ impl PrettyScratch {
         self.scores.clear();
         self.boxes.clear();
         self.out.clear();
+        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        if let Some((_, analysis)) = &mut self.sea { analysis.clear(); }
     }
 
     fn trim_to(&mut self, max_cap: usize) {
@@ -264,6 +276,10 @@ impl PrettyScratch {
         trim_vec(&mut self.scores, max_cap);
         trim_map(&mut self.boxes, max_cap);
         trim_vec(&mut self.out, max_cap);
+        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        if self.sea.as_mut().is_some_and(|(_, a)| { a.clear(); a.info.capacity() > max_cap || a.levels.capacity() > max_cap }) {
+            self.sea = None;
+        }
     }
 
     fn clear_all(&mut self) {
@@ -581,7 +597,11 @@ fn paragraph(
     } else {
         ctx.no_wrap_ranges
     };
-    line_breaks_into(ctx.text, span.clone(), no_wrap, &mut scratch.breaks);
+    line_breaks_into(
+        ctx.text, span.clone(), no_wrap, &mut scratch.breaks,
+        #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+        &mut scratch.sea,
+    );
     if !state.boxes_loaded {
         load_boxes(ctx.layout, &mut scratch.boxes);
         state.boxes_loaded = true;
@@ -961,5 +981,74 @@ mod scratch_tests {
         let chosen = optimal(&cands, 100.0, 0.0, 0.0, 0.0, 2, &mut scores).expect("2-line path");
         assert_eq!(&chosen[..2], &[2, 4]);
         assert_eq!((scores[3].1, scores[3].2), (2, 2));
+    }
+
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    #[test]
+    fn sea_scratch_skips_non_sea_reuses_and_releases_on_trim_and_rest() {
+        use super::merge_os_sea_line_breaks;
+        let (mut breaks, mut sea) = (Vec::new(), None);
+        for skip in ["plain ascii", "café 😀", "日本語と中文テスト", "ก ๑๒๓"] {
+            merge_os_sea_line_breaks(skip, 0, skip.len(), &[], &mut breaks, &mut sea);
+            assert!(sea.is_none(), "non-SEA or single-scalar {skip:?} must not init sea scratch");
+        }
+        let thai = "ภาษาไทยเป็นภาษาประจำชาติ";
+        let short = "สวัสดี";
+        let mixed = "日本語ภาษาไทยสวัสดี";
+        let mut fresh = Vec::new();
+        merge_os_sea_line_breaks(thai, 0, thai.len(), &[], &mut breaks, &mut sea);
+        merge_os_sea_line_breaks(thai, 0, thai.len(), &[], &mut fresh, &mut None);
+        assert_eq!(breaks, fresh);
+        let (calls_1, cap_1) = {
+            let (az, an) = sea.as_ref().expect("sea initialized");
+            (az.analyze_calls(), an.info.capacity())
+        };
+        assert_eq!(calls_1, 1);
+        assert!(cap_1 >= thai.chars().count() && cap_1 <= ACTIVE_TRIM_CAP);
+        for sample in [short, mixed] {
+            breaks.clear();
+            fresh.clear();
+            merge_os_sea_line_breaks(sample, 0, sample.len(), &[], &mut breaks, &mut sea);
+            merge_os_sea_line_breaks(sample, 0, sample.len(), &[], &mut fresh, &mut None);
+            assert_eq!(breaks, fresh);
+        }
+        let (calls_3, cap_3, len_3) = {
+            let (az, an) = sea.as_ref().expect("sea reused");
+            (az.analyze_calls(), an.info.capacity(), an.char_info().len())
+        };
+        assert_eq!(calls_3, 3);
+        assert_eq!(cap_3, cap_1);
+        assert_eq!(len_3, "ภาษาไทยสวัสดี".chars().count());
+
+        run_thread_rest_hooks();
+        with_pretty_scratch(|s| {
+            assert!(s.sea.is_none());
+            merge_os_sea_line_breaks(thai, 0, thai.len(), &[], &mut s.breaks, &mut s.sea);
+            with_pretty_scratch(|nested| assert!(nested.sea.is_none()));
+        });
+        PRETTY_SCRATCH.with(|cell| {
+            let s = cell.borrow();
+            let (_, an) = s.sea.as_ref().expect("retained below MAX_RETAINED_CAP");
+            assert!(an.char_info().is_empty());
+        });
+        run_thread_trim_hooks();
+        PRETTY_SCRATCH.with(|cell| assert!(cell.borrow().sea.is_some()));
+        with_pretty_scratch(|s| {
+            let (_, an) = s.sea.as_mut().expect("still warm");
+            an.info.reserve(ACTIVE_TRIM_CAP + 64);
+        });
+        PRETTY_SCRATCH.with(|cell| assert!(cell.borrow().sea.is_some()));
+        run_thread_trim_hooks();
+        PRETTY_SCRATCH.with(|cell| assert!(cell.borrow().sea.is_none()));
+        with_pretty_scratch(|s| {
+            let (_, an) = s.sea.get_or_insert_default();
+            an.levels.reserve(MAX_RETAINED_CAP + 64);
+        });
+        PRETTY_SCRATCH.with(|cell| assert!(cell.borrow().sea.is_none()));
+        with_pretty_scratch(|s| {
+            merge_os_sea_line_breaks(short, 0, short.len(), &[], &mut s.breaks, &mut s.sea);
+        });
+        run_thread_rest_hooks();
+        PRETTY_SCRATCH.with(|cell| assert!(cell.borrow().sea.is_none()));
     }
 }
