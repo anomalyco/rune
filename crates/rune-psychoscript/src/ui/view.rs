@@ -446,7 +446,7 @@ pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: O
 }
 
 /// Inline stack capacity for formatted memo keys before spilling to a heap `String`.
-const INLINE_KEY_BYTES: usize = 128;
+pub(super) const INLINE_KEY_BYTES: usize = 128;
 /// Inline stack capacity for `ui.each` field-name pickers before spilling to a heap `String`.
 const INLINE_FIELD_BYTES: usize = 64;
 /// Maximum formatted byte length of a `u32` (`4294967295`).
@@ -510,6 +510,36 @@ impl MemoKeyBuf {
             buf: [0; INLINE_KEY_BYTES],
             len: 0,
         }
+    }
+
+    /// Builds `<prefix>/<suffix>` inline on the stack, spilling losslessly to a single-allocation
+    /// `String` only when the combined byte length exceeds [`INLINE_KEY_BYTES`].
+    #[inline]
+    pub(super) fn from_row_key(prefix: &str, suffix: &str) -> Self {
+        let p = prefix.len();
+        let s = suffix.len();
+        if let Some(total) = p.checked_add(1).and_then(|n| n.checked_add(s))
+            && total <= INLINE_KEY_BYTES
+        {
+            let mut buf = [0u8; INLINE_KEY_BYTES];
+            buf[..p].copy_from_slice(prefix.as_bytes());
+            buf[p] = b'/';
+            buf[p + 1..total].copy_from_slice(suffix.as_bytes());
+            Self::Inline { buf, len: total }
+        } else {
+            Self::row_key_heap(prefix, suffix)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn row_key_heap(prefix: &str, suffix: &str) -> Self {
+        let mut owned =
+            String::with_capacity(prefix.len().saturating_add(1).saturating_add(suffix.len()));
+        owned.push_str(prefix);
+        owned.push('/');
+        owned.push_str(suffix);
+        Self::Heap(owned)
     }
 
     #[inline]

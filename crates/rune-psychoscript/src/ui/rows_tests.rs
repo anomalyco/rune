@@ -299,31 +299,38 @@ fn virtual_list_rejects_invalid_count_estimated_row_height_and_gap() {
     }
 }
 
-/// Unkeyed `ui.virtualList` rows borrow static decimal keys for indices `0..1024` (zero per-key
-/// heap allocations) and fall back to owned decimal strings for `>= 1024`.
+/// Unkeyed `ui.virtualList` rows borrow static decimal keys for indices `0..1024` and format
+/// larger indices into the caller's stack buffer with zero heap allocations.
 #[test]
 fn unkeyed_virtual_list_borrows_static_small_index_keys() {
-    use std::borrow::Cow;
-
     for i in 0..super::SMALL_INDEX_KEYS_LEN {
-        let key = super::unkeyed_row_key(i);
+        let mut buf = [0u8; super::MAX_USIZE_BYTES];
+        let key = super::format_index_key(&mut buf, i);
+        let ptr = key.as_ptr();
+        assert_eq!(key, i.to_string());
         assert!(
-            matches!(key, Cow::Borrowed(_)),
-            "index {i} must return Cow::Borrowed, got {key:?}"
+            super::SMALL_INDEX_STR
+                .as_bytes()
+                .as_ptr_range()
+                .contains(&ptr),
+            "index {i} must borrow from the static decimal table"
         );
-        assert_eq!(key.as_ref(), i.to_string());
     }
     for i in [
         super::SMALL_INDEX_KEYS_LEN,
         super::SMALL_INDEX_KEYS_LEN + 1,
+        9_999,
         50_000,
+        usize::MAX,
     ] {
-        let key = super::unkeyed_row_key(i);
+        let mut buf = [0u8; super::MAX_USIZE_BYTES];
+        let key = super::format_index_key(&mut buf, i);
+        let ptr = key.as_ptr();
+        assert_eq!(key, i.to_string());
         assert!(
-            matches!(key, Cow::Owned(_)),
-            "index {i} must return Cow::Owned, got {key:?}"
+            buf.as_ptr_range().contains(&ptr),
+            "index {i} must format into the stack buffer"
         );
-        assert_eq!(key.as_ref(), i.to_string());
     }
 
     let src = r#"
@@ -359,4 +366,200 @@ module.exports = {
     );
     assert!(rt.find("0").is_some(), "row 0 mounted under borrowed key \"0\"");
     assert!(rt.find("3").is_some(), "row 3 mounted under borrowed key \"3\"");
+}
+
+/// `KeyBatch` caches one aligned `ROW_KEY_BATCH` window, reuses its arena buffer across refills,
+/// preserves empty and multi-byte UTF-8 keys, and falls back to decimal indices on short, empty,
+/// missing, or out-of-range fetches.
+#[test]
+fn key_batch_window_refill_edges_and_fallbacks() {
+    use std::cell::RefCell;
+
+    let cache = RefCell::new(super::KeyBatch::new());
+    let mut fetches = Vec::new();
+    let probe = |count: usize, i: usize, fetches: &mut Vec<(usize, usize)>| {
+        super::with_row_key(
+            &cache,
+            count,
+            i,
+            |start, end| {
+                assert!(
+                    cache.try_borrow_mut().is_ok(),
+                    "cache must not stay borrowed during batch fetch"
+                );
+                fetches.push((start, end));
+                Some((start..end).map(|idx| format!("k{idx:04}")).collect())
+            },
+            str::to_owned,
+        )
+    };
+
+    assert_eq!(probe(130, 0, &mut fetches), "k0000");
+    assert_eq!(probe(130, 63, &mut fetches), "k0063");
+    assert_eq!(fetches, [(0, 64)]);
+
+    let (cap_before, ptr_before) = {
+        let batch = cache.borrow();
+        (batch.arena.capacity(), batch.arena.as_ptr())
+    };
+    assert_eq!(probe(130, 64, &mut fetches), "k0064");
+    assert_eq!(probe(130, 127, &mut fetches), "k0127");
+    assert_eq!(fetches, [(0, 64), (64, 128)]);
+    {
+        let batch = cache.borrow();
+        assert_eq!(batch.arena.capacity(), cap_before);
+        assert_eq!(batch.arena.as_ptr(), ptr_before);
+    }
+
+    assert_eq!(probe(130, 129, &mut fetches), "k0129");
+    assert_eq!(probe(130, 128, &mut fetches), "k0128");
+    assert_eq!(probe(130, 5, &mut fetches), "k0005");
+    assert_eq!(probe(130, 0, &mut fetches), "k0000");
+    assert_eq!(fetches, [(0, 64), (64, 128), (128, 130), (0, 64)]);
+
+    // Out-of-range indices never fetch and reuse decimal fallback (including >= 1024).
+    fetches.clear();
+    assert_eq!(probe(0, 0, &mut fetches), "0");
+    assert_eq!(probe(10, 10, &mut fetches), "10");
+    assert_eq!(probe(10, 1024, &mut fetches), "1024");
+    assert_eq!(probe(10, usize::MAX, &mut fetches), usize::MAX.to_string());
+    assert!(fetches.is_empty());
+
+    // Empty keys and multi-byte UTF-8 round-trip verbatim without extra fetches.
+    let utf8_cache = RefCell::new(super::KeyBatch::new());
+    let mut calls = 0usize;
+    let expected = ["", "\u{03b1}\u{03b2}", "", "\u{1f680}"];
+    for (idx, want) in expected.iter().enumerate() {
+        let got = super::with_row_key(
+            &utf8_cache,
+            expected.len(),
+            idx,
+            |start, end| {
+                assert_eq!((start, end), (0, 4));
+                calls += 1;
+                Some(expected.iter().map(|s| (*s).to_owned()).collect())
+            },
+            str::to_owned,
+        );
+        assert_eq!(got, *want);
+    }
+    assert_eq!(calls, 1);
+
+    // Short batch, empty batch, `None` (detached), and over-long batch handling.
+    let short_cache = RefCell::new(super::KeyBatch::new());
+    let got = super::with_row_key(
+        &short_cache,
+        70,
+        10,
+        |_, _| Some(vec!["only0".to_owned(), "only1".to_owned()]),
+        str::to_owned,
+    );
+    assert_eq!(got, "10");
+    let hit = super::with_row_key(&short_cache, 70, 1, |_, _| None, str::to_owned);
+    assert_eq!(hit, "only1");
+    let detached = super::with_row_key(&short_cache, 70, 66, |_, _| None, str::to_owned);
+    assert_eq!(detached, "66");
+    let still_cached = super::with_row_key(&short_cache, 70, 0, |_, _| None, str::to_owned);
+    assert_eq!(still_cached, "only0");
+    let empty = super::with_row_key(&short_cache, 70, 65, |_, _| Some(Vec::new()), str::to_owned);
+    assert_eq!(empty, "65");
+
+    // Near `usize::MAX`, `end` saturates instead of overflowing.
+    let edge_i = usize::MAX - 1;
+    let edge_start = (edge_i / super::ROW_KEY_BATCH) * super::ROW_KEY_BATCH;
+    let mut edge_range = None;
+    let edge = super::with_row_key(
+        &short_cache,
+        usize::MAX,
+        edge_i,
+        |start, end| {
+            edge_range = Some((start, end));
+            None
+        },
+        str::to_owned,
+    );
+    assert_eq!(edge_range, Some((edge_start, usize::MAX)));
+    assert_eq!(edge, edge_i.to_string());
+
+    // Excess entries beyond `ROW_KEY_BATCH` are ignored cleanly without out-of-bounds writes.
+    let overlong: Vec<String> = (0..super::ROW_KEY_BATCH + 6).map(|n| n.to_string()).collect();
+    short_cache.borrow_mut().populate(0, &overlong);
+    assert_eq!(short_cache.borrow().get(super::ROW_KEY_BATCH - 1), Some("63"));
+    assert_eq!(short_cache.borrow().get(super::ROW_KEY_BATCH), None);
+}
+
+/// `MemoKeyBuf::from_row_key` keeps `<= INLINE_KEY_BYTES` keys on the stack and spills losslessly
+/// to the heap past that threshold, matching `<id>/<key>` and `<id>/<i>` verbatim.
+#[test]
+fn row_memo_key_buf_inline_and_overflow_parity() {
+    use super::super::view::{INLINE_KEY_BYTES, MemoKeyBuf};
+
+    for total in [
+        INLINE_KEY_BYTES - 1,
+        INLINE_KEY_BYTES,
+        INLINE_KEY_BYTES + 1,
+        INLINE_KEY_BYTES * 2,
+    ] {
+        let suffix = "x".repeat(total - 5);
+        let key = MemoKeyBuf::from_row_key("list", &suffix);
+        assert_eq!(key.as_str(), format!("list/{suffix}"));
+        assert_eq!(
+            matches!(key, MemoKeyBuf::Inline { .. }),
+            total <= INLINE_KEY_BYTES,
+            "total={total}"
+        );
+    }
+
+    let empty = MemoKeyBuf::from_row_key("", "");
+    assert!(matches!(empty, MemoKeyBuf::Inline { .. }));
+    assert_eq!(empty.as_str(), "/");
+
+    let full_prefix = "p".repeat(INLINE_KEY_BYTES);
+    let prefix_spill = MemoKeyBuf::from_row_key(&full_prefix, "");
+    assert!(matches!(prefix_spill, MemoKeyBuf::Heap(_)));
+    assert_eq!(prefix_spill.as_str(), format!("{full_prefix}/"));
+
+    let fit_suffix = "s".repeat(INLINE_KEY_BYTES - 1);
+    assert!(matches!(
+        MemoKeyBuf::from_row_key("", &fit_suffix),
+        MemoKeyBuf::Inline { .. }
+    ));
+    let spill_suffix = "s".repeat(INLINE_KEY_BYTES);
+    let s_key = MemoKeyBuf::from_row_key("", &spill_suffix);
+    assert!(matches!(s_key, MemoKeyBuf::Heap(_)));
+    assert_eq!(s_key.as_str(), format!("/{spill_suffix}"));
+
+    // Multi-byte UTF-8 boundary (125 + '/' + 2 = 128 inline; + 'a' = 129 heap, no truncation).
+    let utf8_prefix = "a".repeat(INLINE_KEY_BYTES - 3);
+    let utf8_fit = MemoKeyBuf::from_row_key(&utf8_prefix, "\u{00e9}");
+    assert!(matches!(utf8_fit, MemoKeyBuf::Inline { .. }));
+    assert_eq!(utf8_fit.as_str(), format!("{utf8_prefix}/\u{00e9}"));
+    let utf8_spill = MemoKeyBuf::from_row_key(&utf8_prefix, "\u{00e9}a");
+    assert!(matches!(utf8_spill, MemoKeyBuf::Heap(_)));
+    assert_eq!(utf8_spill.as_str(), format!("{utf8_prefix}/\u{00e9}a"));
+
+    // Index formatting parity across inline and heap boundaries.
+    let near_limit = "p".repeat(INLINE_KEY_BYTES - 2);
+    for (prefix, i) in [
+        ("list@1", 0usize),
+        ("list@1", 7),
+        ("list@1", 1023),
+        ("list@1", 1024),
+        ("list@1", 50_000),
+        ("list@1", usize::MAX),
+        (near_limit.as_str(), 0),
+        (near_limit.as_str(), 10),
+        (near_limit.as_str(), usize::MAX),
+    ] {
+        let mut digits = [0u8; super::MAX_USIZE_BYTES];
+        let key = MemoKeyBuf::from_row_key(prefix, super::format_index_key(&mut digits, i));
+        let want = format!("{prefix}/{i}");
+        assert_eq!(key.as_str(), want);
+        assert_eq!(
+            matches!(key, MemoKeyBuf::Inline { .. }),
+            want.len() <= INLINE_KEY_BYTES,
+            "prefix_len={} i={i}",
+            prefix.len()
+        );
+    }
 }
