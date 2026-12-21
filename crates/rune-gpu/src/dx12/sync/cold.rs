@@ -24,7 +24,7 @@ use crate::win_com::d3d12::{
     ID3D12Resource,
 };
 
-use super::pool::CommandPool;
+use super::pool::{CommandPool, TRIM_PENDING_NONE, TRIM_PENDING_REST, TRIM_PENDING_SOFT};
 use super::{
     DrainTracker, Dx12Fence, Dx12SyncState, INLINE_CALLBACKS, INLINE_PREAMBLE_BARRIERS,
     InFlightSubmission, InlineWorkDone, OpenPreamble, PendingMapCallback, PendingMapKind,
@@ -366,6 +366,73 @@ impl Dx12SyncState {
                 reaped.run();
                 Err(err)
             }
+        }
+    }
+
+    fn peek_in_flight_serial(&self) -> Option<u64> {
+        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() && q.capacity() > 8 {
+            q.shrink_to_fit();
+        }
+        q.front().map(|s| s.serial)
+    }
+
+    fn reap_for_trim(&self, front: Option<u64>, done: u64) -> bool {
+        if front.is_some_and(|s| done >= s) {
+            let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.reap_completed_buffers_locked(&reap_guard, done);
+        } else {
+            self.upload_ring.retire_up_to(done);
+        }
+        self.peek_in_flight_serial().is_some() || self.upload_ring.has_active_or_in_flight()
+    }
+
+    #[cold] #[inline(never)]
+    fn trim_idle_pools(&self, rest: bool) {
+        self.cmd_pool.trim();
+        if rest {
+            self.upload_ring.trim_to(0);
+        } else {
+            self.upload_ring.trim();
+        }
+        self.cmd_pool.trim_allocator();
+    }
+
+    #[cold] #[inline(never)]
+    pub(super) fn trim_idle_inner(&self, rest: bool, arm_always: bool) {
+        let mut still_pending = false;
+        if !self.removed.load(Ordering::Acquire) {
+            let front = self.peek_in_flight_serial();
+            if (front.is_some() || self.upload_ring.has_active_or_in_flight())
+                && let Some(done) = self.fence.reached(&self.device)
+            {
+                still_pending = self.reap_for_trim(front, done);
+            }
+        }
+        self.trim_idle_pools(rest);
+        if !self.removed.load(Ordering::Acquire) && (arm_always || still_pending) {
+            let mode = if rest { TRIM_PENDING_REST } else { TRIM_PENDING_SOFT };
+            self.cmd_pool.arm_pending_trim(mode, self.fence.last_submitted());
+        }
+    }
+
+    #[cold] #[inline(never)]
+    pub(super) fn finish_pending_trim_slow(&self) {
+        let Some(done) = self.fence.reached(&self.device) else {
+            return;
+        };
+        if self.fence.last_submitted() > done {
+            return;
+        }
+        let front = self.peek_in_flight_serial();
+        if (front.is_some() || self.upload_ring.has_active_or_in_flight())
+            && self.reap_for_trim(front, done)
+        {
+            return;
+        }
+        let mode = self.cmd_pool.take_pending_trim(done, self.fence.last_submitted());
+        if mode != TRIM_PENDING_NONE {
+            self.trim_idle_pools(mode >= TRIM_PENDING_REST);
         }
     }
 }

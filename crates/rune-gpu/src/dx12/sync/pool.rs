@@ -9,9 +9,7 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 
 use crate::win_com::d3d12::*;
@@ -161,6 +159,13 @@ const POOL_ALL_NON_EMPTY: u8 =
 pub(super) const TRIM_PENDING_NONE: u8 = 0;
 pub(super) const TRIM_PENDING_SOFT: u8 = 1;
 pub(super) const TRIM_PENDING_REST: u8 = 2;
+const TRIM_MODE_MASK: u64 = 0b11;
+const TRIM_MAX_SERIAL: u64 = u64::MAX >> 2;
+
+#[inline]
+fn pack_pending_trim(serial: u64, mode: u8) -> u64 {
+    (serial.min(TRIM_MAX_SERIAL) << 2) | (u64::from(mode) & TRIM_MODE_MASK)
+}
 
 /// Shared pool of idle direct-queue command allocators, closed command lists, and cleared
 /// encoder scratch allocations.
@@ -175,7 +180,8 @@ pub(crate) struct CommandPool {
     /// [`Self::needs_reap`].
     non_empty_mask: AtomicU8,
     allocator: OnceLock<Weak<Dx12MemoryAllocator>>,
-    pending_trim: AtomicU8,
+    /// Packed `(target_serial << 2) | mode` (`0` when unarmed; `mode` in `TRIM_PENDING_*`).
+    pending_trim: AtomicU64,
     #[cfg(test)]
     allocators_created: AtomicU64,
     #[cfg(test)]
@@ -194,7 +200,7 @@ impl CommandPool {
             scratches: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             non_empty_mask: AtomicU8::new(0),
             allocator: OnceLock::new(),
-            pending_trim: AtomicU8::new(TRIM_PENDING_NONE),
+            pending_trim: AtomicU64::new(0),
             #[cfg(test)]
             allocators_created: AtomicU64::new(0),
             #[cfg(test)]
@@ -279,22 +285,71 @@ impl CommandPool {
     }
 
     #[inline]
-    pub(super) fn arm_pending_trim(&self, mode: u8) {
-        self.pending_trim.fetch_max(mode, Ordering::Release);
+    pub(super) fn has_pending_trim(&self) -> bool {
+        self.pending_trim.load(Ordering::Relaxed) != 0
     }
 
+    /// Arms a deferred post-poll trim, monotonically taking the max of both `target_serial` and
+    /// `mode` so an armed `TRIM_PENDING_REST` is never downgraded to `TRIM_PENDING_SOFT`.
     #[inline]
-    pub(super) fn take_pending_trim(&self) -> u8 {
-        if self.pending_trim.load(Ordering::Relaxed) == TRIM_PENDING_NONE {
+    pub(super) fn arm_pending_trim(&self, mode: u8, target_serial: u64) {
+        debug_assert!(mode != TRIM_PENDING_NONE && u64::from(mode) <= TRIM_MODE_MASK);
+        let mut cur = self.pending_trim.load(Ordering::Relaxed);
+        loop {
+            let next = pack_pending_trim(
+                (cur >> 2).max(target_serial),
+                ((cur & TRIM_MODE_MASK) as u8).max(mode),
+            );
+            if next == cur {
+                return;
+            }
+            match self.pending_trim.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Consumes the armed trim mode only when `completed` reaches the armed target serial and no
+    /// newer submission is outstanding (`last_submitted <= completed`), leaving it armed on stale
+    /// snapshots or concurrent upgrades.
+    #[inline]
+    pub(super) fn take_pending_trim(&self, completed: u64, last_submitted: u64) -> u8 {
+        let raw = self.pending_trim.load(Ordering::Acquire);
+        if raw == 0 || completed < (raw >> 2) || last_submitted > completed {
             return TRIM_PENDING_NONE;
         }
-        self.pending_trim.swap(TRIM_PENDING_NONE, Ordering::AcqRel)
+        if self
+            .pending_trim
+            .compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            (raw & TRIM_MODE_MASK) as u8
+        } else {
+            TRIM_PENDING_NONE
+        }
     }
 
+    /// Cancels any armed trim targeting a serial strictly older than `serial`, keeping trims armed
+    /// concurrently after `serial` was allocated. Single `Relaxed` load when unarmed.
     #[inline]
-    pub(super) fn cancel_pending_trim(&self) {
-        if self.pending_trim.load(Ordering::Relaxed) != TRIM_PENDING_NONE {
-            self.pending_trim.store(TRIM_PENDING_NONE, Ordering::Release);
+    pub(super) fn cancel_pending_trim(&self, serial: u64) {
+        let mut cur = self.pending_trim.load(Ordering::Relaxed);
+        while cur != 0 && (cur >> 2) < serial {
+            match self.pending_trim.compare_exchange_weak(
+                cur,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
 

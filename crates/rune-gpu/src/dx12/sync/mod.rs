@@ -27,7 +27,7 @@ use crate::win_com::SendCom;
 use crate::win_com::d3d12::*;
 
 use self::cold::build_state_preamble;
-use self::pool::{CommandPool, TRIM_PENDING_NONE, TRIM_PENDING_REST, TRIM_PENDING_SOFT};
+use self::pool::CommandPool;
 use crate::dx12::command::{
     AllocatorTrimState, Dx12CommandBuffer, Dx12EncoderScratch, LazyInitShadow, SubmissionStats,
     build_lazy_init_preamble,
@@ -233,42 +233,10 @@ impl Dx12SyncState {
     /// post-poll trim so resources dropped right after the hook are reclaimed on the next empty poll.
     pub(super) fn trim_idle(&self, rest: bool) { self.trim_idle_inner(rest, true); }
 
-    #[cold] #[inline(never)]
-    fn trim_idle_inner(&self, rest: bool, arm_always: bool) {
-        let mut still_pending = false;
-        if !self.removed.load(Ordering::Acquire) {
-            let peek = || {
-                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                if q.is_empty() && q.capacity() > 8 { q.shrink_to_fit(); }
-                q.front().map(|s| s.serial)
-            };
-            let (front, has_upload) = (peek(), self.upload_ring.has_active_or_in_flight());
-            if (front.is_some() || has_upload) && let Some(done) = self.fence.reached(&self.device) {
-                if front.is_some_and(|s| done >= s) {
-                    let g = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    self.reap_completed_buffers_locked(&g, done);
-                } else { self.upload_ring.retire_up_to(done); }
-                still_pending = peek().is_some() || self.upload_ring.has_active_or_in_flight();
-            }
-        }
-        self.trim_idle_pools(rest);
-        if !self.removed.load(Ordering::Acquire) && (arm_always || still_pending) {
-            self.cmd_pool.arm_pending_trim(if rest { TRIM_PENDING_REST } else { TRIM_PENDING_SOFT });
-        }
-    }
-
-    #[cold] #[inline(never)]
-    fn trim_idle_pools(&self, rest: bool) {
-        self.cmd_pool.trim();
-        if rest { self.upload_ring.trim_to(0); } else { self.upload_ring.trim(); }
-        self.cmd_pool.trim_allocator();
-    }
-
-    /// Runs a deferred trim once a poll observes an empty queue; zero locks or RMWs when unarmed.
+    /// Runs a deferred trim once the queue is genuinely empty; zero locks or RMWs when unarmed.
     #[inline]
     pub(crate) fn finish_pending_trim(&self) {
-        let mode = self.cmd_pool.take_pending_trim();
-        if mode != TRIM_PENDING_NONE { self.trim_idle_pools(mode >= TRIM_PENDING_REST); }
+        if self.cmd_pool.has_pending_trim() { self.finish_pending_trim_slow(); }
     }
 
     pub(crate) fn acquire_allocator(
@@ -663,7 +631,6 @@ impl Dx12Queue {
         // Declared before `submit_guard` so command buffers and captured user callbacks drop
         // strictly outside `submit_lock` on early `Err` (lock order: `submit_lock` -> `surface.inner`).
         let mut submitted_buffers: SubmittedBuffers = SmallBuf::with_capacity(user_buffers.len());
-        self.sync.cmd_pool.cancel_pending_trim();
         self.sync.try_reap_idle_buffers();
         let result = (|| -> Result<types::SubmissionIndex, Dx12Error> {
             let mut submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -789,6 +756,7 @@ impl Dx12Queue {
             }
 
             let serial = self.sync.fence.next_serial();
+            self.sync.cmd_pool.cancel_pending_trim(serial);
             for cb in &submitted_buffers {
                 cb.scratch.retained.commit_query_writes();
                 for buf in &cb.scratch.retained.buffers {
