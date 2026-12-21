@@ -22,11 +22,13 @@ use crate::window::handle::WindowHandle;
 use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 use crate::windows::WindowOptions;
 
+/// Ordered so non-`Copy` fields drop `gpu_pool` -> `native_handle` -> `prepared`, matching the
+/// reverse binding order of `HostWaker::prepare`'s tuple destructuring.
 pub(in crate::window::host) struct PreparedHostBase {
-    pub(in crate::window::host) prepared: HostWaker,
-    pub(in crate::window::host) native_handle: WindowHandle,
-    pub(in crate::window::host) slot: usize,
     pub(in crate::window::host) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
+    pub(in crate::window::host) native_handle: WindowHandle,
+    pub(in crate::window::host) prepared: HostWaker,
+    pub(in crate::window::host) slot: usize,
     pub(in crate::window::host) wayland: bool,
     pub(in crate::window::host) dynamic: bool,
     #[cfg(any(
@@ -75,10 +77,10 @@ pub(in crate::window::host) fn prepare_host_base(
         extract_startup_token,
     );
     PreparedHostBase {
-        prepared,
-        native_handle,
-        slot,
         gpu_pool,
+        native_handle,
+        prepared,
+        slot,
         wayland,
         dynamic,
         #[cfg(any(

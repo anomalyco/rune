@@ -292,12 +292,10 @@ impl Host {
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_state = app.shared_state.take();
-        #[cfg(all(debug_assertions, not(target_os = "android")))]
-        let restored_dev_state = prep.restored_dev_state.take();
         let startup_stages = observability.scope_stages(None);
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let (spec, state, shared, runtime, dev_state) =
-            crate::window::dev_state::init_state_with_dev_state(app, prep.args.scene.as_deref(), restored_dev_state);
+            crate::window::dev_state::init_state_with_dev_state(app, prep.args.scene.as_deref(), prep.restored_dev_state.take());
         #[cfg(not(all(debug_assertions, not(target_os = "android"))))]
         let (spec, state, shared, runtime) = app.into_parts(prep.args.scene.as_deref());
         let (size, env, setup_wake) = core::runtime_boot_inputs(&prep.args, spec.size, &shared.core);
