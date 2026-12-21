@@ -461,3 +461,89 @@ fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
         }
     }
 }
+
+#[test]
+fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
+    use super::phase::TextSel;
+    use super::virtual_selection::EndRef;
+
+    // `TextSel` remains constructible with struct-update syntax outside `rune-runtime`.
+    let sel = TextSel { shift: true, ..Default::default() };
+    assert!(sel.shift);
+
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+            crate::col()
+                .key("grp")
+                .size(200.0, 100.0)
+                .gap(8.0)
+                .selection_group(true)
+                .child(crate::text("top line").key("a").font(style).selectable(true))
+                .child(crate::text("bottom line").key("b").font(style).selectable(true))
+        },
+        (200.0, 100.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let core = rt.core_mut();
+    assert!(core.tree.built);
+    let g = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("grp")).unwrap();
+    let a = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+    let b = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let b_id = core.tree.node(b).id;
+    let a_box = core.shown_box(a).expect("a visible");
+    let b_box = core.shown_box(b).expect("b visible");
+    assert!(b_box[1] > a_box[3], "expected gap between a={a_box:?} and b={b_box:?}");
+    let (x, y) = ((b_box[0] + b_box[2]) * 0.5, (b_box[1] + b_box[3]) * 0.5);
+    let anchor = EndRef::Mounted(a);
+    let fresh = |core: &mut crate::runtime::RuntimeCore| {
+        core.edit.rest();
+        core.group_point(g, anchor, x, y)
+    };
+
+    // Warm cache: pointer on bottom line picks `b`.
+    let initial = core.group_point(g, anchor, x, y);
+    assert_eq!(initial.map(|(j, _)| j), Some(b));
+
+    // Snap opacity to 0.0 and drain via `scene.frame()` without spatial touch or `build()`.
+    let touch_before = core.scene.store().touch_seq();
+    let any_before = core.scene.store().any_touch_seq();
+    core.scene.snap(b_id, rune_motion::prop::OPACITY, 0.0);
+    core.scene.frame();
+    assert_eq!(core.scene.store().active_len(), 0);
+    assert!(!core.scene.has_pending_present());
+    assert_eq!(core.scene.store().touch_seq(), touch_before);
+    assert_ne!(core.scene.store().any_touch_seq(), any_before);
+    let hidden_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(hidden_cached, fresh(core));
+    assert_eq!(hidden_cached, Some((a, "top line".len())));
+
+    // Restore opacity to 1.0 and drain via `scene.frame()`; cache must see `b` again.
+    core.scene.snap(b_id, rune_motion::prop::OPACITY, 1.0);
+    core.scene.frame();
+    assert!(!core.scene.has_pending_present());
+    let restored_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(restored_cached, fresh(core));
+    assert_eq!(restored_cached.map(|(j, _)| j), Some(b));
+
+    // Installing a `ModalScope` without bumping tree/commit gens must bypass the cache.
+    let mut members = vec![false; core.tree.nodes.len()].into_boxed_slice();
+    members[a] = true;
+    core.kbd.set_modal_scope(Some(crate::runtime::input::focus::ModalScope {
+        layers: Vec::new(),
+        members,
+        outer_non_menu_blocked: None,
+        has_window_modal: false,
+        exempt: None,
+        exempt_surface_nodes: Vec::new(),
+        nodes_gen: core.tree.nodes_gen(),
+    }));
+    let modal_cached = core.group_point(g, anchor, x, y);
+    assert_eq!(modal_cached, fresh(core));
+    assert_eq!(modal_cached, Some((a, "top line".len())));
+
+    core.kbd.set_modal_scope(None);
+    assert_eq!(core.group_point(g, anchor, x, y).map(|(j, _)| j), Some(b));
+}

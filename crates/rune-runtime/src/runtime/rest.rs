@@ -283,6 +283,8 @@ impl RuntimeCore {
         hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
+        #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+        self.edit.group_bands.rest();
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
         self.commit.rest();

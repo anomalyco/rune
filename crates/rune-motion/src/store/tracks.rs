@@ -85,6 +85,15 @@ impl AnimationStore {
         self.touch_seq
     }
 
+    /// Monotonic count of all deactivated/settled and ticked-`set` touches, including properties
+    /// excluded from [`Self::touch_seq`] by [`Self::set_touch_log_filter`] (such as opacity,
+    /// hover-group opacity tracks, and masks).
+    #[inline]
+    #[doc(hidden)]
+    pub fn any_touch_seq(&self) -> u64 {
+        self.any_touch_seq
+    }
+
     /// Returns `Some((head, tail))` covering every `(NodeId, PropId)` that settled, deactivated,
     /// or was directly `set` and ticked since `since`, or `None` if more than the ring capacity
     /// elapsed (callers should treat all tracked state as dirty). Allocation-free.
