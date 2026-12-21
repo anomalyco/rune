@@ -526,13 +526,15 @@ impl StepScope<'_> {
         }
         if let Some((i, r)) = fallback { return Some(self.step_match(i, r, cur_idx, step)); }
         let gi = first_idx?;
-        match (step, self.range(gi)) {
-            (KeyboardStep::Down, Some((first, _, hdr))) if cur_idx < first => Some((gi, first, hdr)),
-            (KeyboardStep::Down, _) => self.first_in((gi + 1)..len),
-            (KeyboardStep::Up, Some((_, last, hdr))) if cur_idx > last => Some((gi, last, hdr)),
-            (KeyboardStep::Up, _) => self.last_in(0..gi),
-            (KeyboardStep::Start | KeyboardStep::End, _) => unreachable!(),
-        }
+        let (groups, cur_key, down) = (&self.layout.groups, (gi, cur_idx, cur_hdr), step == KeyboardStep::Down);
+        let order = |i: usize| if i <= gi { i } else { groups[..i].iter().position(|g| g.id == groups[i].id).unwrap_or(i) };
+        let pick = |i: usize| {
+            let (first, last, hdr) = self.range(i)?;
+            let idx = if down { first } else { last };
+            let key = (order(i), idx, hdr);
+            if (down && key > cur_key) || (!down && key < cur_key) { Some((i, idx, hdr)) } else { None }
+        };
+        if down { (gi..len).find_map(pick) } else { (0..len).rev().find_map(pick) }
     }
 }
 
@@ -915,6 +917,55 @@ mod tests {
                     on_header: (next_u64(&mut seed) & 1) == 1,
                 };
                 assert_parity(&layout, fg, fi, allowed, &cur);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_group_ids_match_first_occurrence_order() {
+        let cur_b = SortableTarget { group: Some("b".into()), index: 0, gap: 0, on_header: false };
+        let aba = SortableLayout {
+            groups: vec![mk_group(Some("a"), false, 1), mk_group(Some("b"), false, 1), mk_group(Some("a"), false, 1)],
+            ..SortableLayout::default()
+        };
+        assert_eq!(step_keyboard_target_allowed(&aba, Some("b"), 0, &cur_b, KeyboardStep::Down, Some(&[true, false, true])), None);
+        assert!(!can_step_from(&aba, Some("b"), 0, KeyboardStep::Down, Some(&[true, false, true])));
+
+        let aba2 = SortableLayout {
+            groups: vec![mk_group(Some("a"), false, 1), mk_group(Some("b"), false, 1), mk_group(Some("a"), false, 2)],
+            ..SortableLayout::default()
+        };
+        let up = step_keyboard_target_allowed(&aba2, Some("b"), 0, &cur_b, KeyboardStep::Up, Some(&[true, false, true])).unwrap();
+        assert_eq!((up.group.as_deref(), up.index, up.gap, up.on_header), (Some("a"), 2, 2, false));
+
+        let patterns: [&[Option<&str>]; 3] = [&[Some("a"), Some("b"), Some("a")], &[Some("a"), Some("a")], &[None, Some("a"), None]];
+        let mut seed = 0x1117_9abc_def0_1234_u64;
+        for ids in patterns {
+            let ng = ids.len();
+            for _ in 0..48 {
+                let groups = ids
+                    .iter()
+                    .map(|&id| mk_group(id, (next_u64(&mut seed) & 1) == 1, (next_u64(&mut seed) % 4) as usize))
+                    .collect();
+                let layout = SortableLayout { groups, ..SortableLayout::default() };
+                let mask: Option<Vec<bool>> = if (next_u64(&mut seed) & 3) == 0 {
+                    None
+                } else {
+                    let mlen = (next_u64(&mut seed) % ((ng + 2) as u64)) as usize;
+                    Some((0..mlen).map(|_| (next_u64(&mut seed) & 1) == 1).collect())
+                };
+                for fg in [None, Some("a"), Some("b"), Some("missing")] {
+                    let fi = [0, 1, 2, 5, usize::MAX][(next_u64(&mut seed) % 5) as usize];
+                    for cg in [None, Some("a"), Some("b"), Some("missing")] {
+                        let cur = SortableTarget {
+                            group: cg.map(str::to_owned),
+                            index: [0, 1, 2, 4, usize::MAX][(next_u64(&mut seed) % 5) as usize],
+                            gap: 0,
+                            on_header: (next_u64(&mut seed) & 1) == 1,
+                        };
+                        assert_parity(&layout, fg, fi, mask.as_deref(), &cur);
+                    }
+                }
             }
         }
     }
