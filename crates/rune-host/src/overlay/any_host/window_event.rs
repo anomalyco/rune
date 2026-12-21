@@ -338,10 +338,12 @@ impl OverlayCore {
                 #[cfg(not(target_os = "macos"))]
                 if input_enabled {
                     #[cfg(target_os = "windows")]
-                    let point = core.native.as_ref().and_then(|p| p.take_click(pressed));
+                    {
+                        let point = core.native.as_ref().and_then(|p| p.take_click(pressed));
+                        core.left_button_window(app, pressed, point);
+                    }
                     #[cfg(not(target_os = "windows"))]
-                    let point: Option<(f32, f32)> = None;
-                    core.left_button(app, pressed, point);
+                    core.left_button(app, pressed, None);
                 }
                 if input_enabled && !core.dispatch_immediate_pointer(app) {
                     core.release_frame_hold();
