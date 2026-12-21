@@ -201,7 +201,7 @@ fn lin_to_srgb_f32(c: f32) -> f32 {
     }
 }
 
-const IDENTITY_COLOR_MATRIX: [f32; 20] = [
+static IDENTITY_COLOR_MATRIX: [f32; 20] = [
     1.0, 0.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0, 0.0,
     0.0, 0.0, 1.0, 0.0, 0.0,
@@ -237,7 +237,7 @@ pub(crate) fn fe_flood(w: u32, h: u32, color: [u8; 4]) -> Result<Pixmap, SvgErro
 }
 
 /// Precomputed `1.0 / (255.0 * (a / 255.0))` in IEEE-754 `f32` (entry `0` is unused).
-const INV_255_A: [f32; 256] = {
+static INV_255_A: [f32; 256] = {
     let mut table = [0.0f32; 256];
     let mut i = 1usize;
     while i < 256 {
