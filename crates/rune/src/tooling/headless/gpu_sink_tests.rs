@@ -423,7 +423,8 @@ fn headless_gpu_sink_early_quit_renders_snap_without_duplicate_sink_frame() {
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("quit.json");
     let snap = dir.join("snap.png");
-    std::fs::write(&script, r#"[{"t": 0.2, "type": "tap", "key": "quit-btn"}]"#).unwrap();
+    // Explicit zero hold releases on frame 2 (t = 0.2 s) instead of waiting the default 80 ms hold.
+    std::fs::write(&script, r#"[{"t": 0.2, "type": "tap", "key": "quit-btn", "hold": 0.0}]"#).unwrap();
     let log = Arc::new(Mutex::new(PoolLog::default()));
 
     let spec = AppSpec::new(
