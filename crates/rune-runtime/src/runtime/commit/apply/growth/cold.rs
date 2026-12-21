@@ -180,7 +180,8 @@ pub(super) fn measure_reorder_cold(stack: &mut Stack, order: &[NodeId], grows: &
 
 impl RuntimeCore {
     #[cold] #[inline(never)]
-    pub(super) fn finish_fold_cuts_cold(&mut self, stack: &Stack, order: &[NodeId], nodes: &[Node], new_geom: types::NodeGeom<'_>, c: usize, cuts: (f32, &[(NodeId, f32)], &mut Vec<(usize, bool, bool)>)) {
+    pub(super) fn finish_fold_cuts_cold(&mut self, stack: (&Stack, &[NodeId]), nodes: &[Node], new_geom: types::NodeGeom<'_>, c: usize, cuts: (f32, &[(NodeId, f32)], &mut Vec<(usize, bool, bool)>), old_finder: &mut paint_tracks::Finder) {
+        let (stack, order) = stack;
         let (hidden_cut, held_folds, reopened) = cuts;
         let below: f32 = held_folds.iter().map(|&(_, cut)| cut).sum();
         self.cut_enclosing_shutting_folds(nodes, new_geom, c, hidden_cut + below);
@@ -190,7 +191,7 @@ impl RuntimeCore {
             let stack_h = tracks::MotionState::stack_presented_h(stack, order, &self.motion.grows) as f32;
             let mut remaining_spare = self.viewport_spare(nodes, new_geom, c, stack_h);
             for (j, giving, lifted) in reopened.drain(..) {
-                remaining_spare = (remaining_spare - self.ride_from_end(nodes, new_geom, c, j, giving, lifted, remaining_spare)).max(0.0);
+                remaining_spare = (remaining_spare - self.ride_from_end(nodes, new_geom, c, j, (giving, lifted, remaining_spare), old_finder)).max(0.0);
             }
         }
     }

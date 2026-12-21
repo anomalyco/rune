@@ -352,7 +352,7 @@ impl RuntimeCore {
                 }
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
-            let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, new_geom, j, h));
+            let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, new_geom, j, h, &mut scratch.old_finder));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
@@ -560,7 +560,7 @@ impl RuntimeCore {
         // change. Propagate both to containing folds before computing the end slack.
         let had_reopened = !reopened.is_empty();
         if hidden_cut > 0.0 || !held_folds.is_empty() || had_reopened {
-            self.finish_fold_cuts_cold(&stack, &order, nodes, new_geom, c, (hidden_cut, &held_folds, &mut reopened));
+            self.finish_fold_cuts_cold((&stack, &order), nodes, new_geom, c, (hidden_cut, &held_folds, &mut reopened), &mut scratch.old_finder);
         }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
