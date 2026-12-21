@@ -8,7 +8,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// found, say whether it can be copied.
     fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
-        let node_unshiftable_shape = self.paint.fast.get_mut().is_some_and(|fast| std::mem::take(&mut fast.node_unshiftable_shape));
+        let (node_unshiftable_shape, node_clip_culled_shape) = self.paint.fast.get_mut().map_or((false, false), |fast| {
+            (std::mem::take(&mut fast.node_unshiftable_shape), std::mem::take(&mut fast.node_clip_culled_shape))
+        });
         let (node_unquantized_tri, open_start, inst_start, capture_slot) = {
             let k = self.paint.keep.or_insert();
             let node_unquantized_tri = std::mem::take(&mut k.node_unquantized_tri);
@@ -26,6 +28,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 crate::runtime::paint::shape::ShapeEmitFlags {
                     unquantized_tri: node_unquantized_tri,
                     unshiftable: node_unshiftable_shape,
+                    clip_culled: node_clip_culled_shape,
                 },
                 open_start.pages as usize,
                 inst_start,

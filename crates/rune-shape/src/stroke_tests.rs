@@ -382,3 +382,141 @@ fn shape_styled_builders_overlaps_rotate_and_trim() {
     assert!(svg.drawn(0.0).is_empty());
     assert_eq!(svg.drawn(1.0), svg);
 }
+
+#[test]
+fn clipped_dashed_strokes_preserve_phase_and_cull_offscreen() {
+    use crate::{
+        expand_opaque_dashed_stroke_clipped_into, expand_opaque_dashed_stroke_into,
+        expand_stroke_clipped_into,
+    };
+
+    let style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 4.0]);
+    let clip = Some([0.0, 0.0, 1500.0, 200.0]);
+    for line in [
+        [[-6_000.0f32, 100.0], [7_000.0, 100.0]],
+        [[-100_000.0, 100.0], [100_000.0, 100.0]],
+    ] {
+        let mut segs = Vec::new();
+        let (mut v, mut t) = (Vec::new(), Vec::new());
+        let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+            &line, false, 1.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 4.0], 0.0,
+            |a, b| segs.push((a, b)), &mut v, &mut t, clip,
+        );
+        assert!(ok && culled && t.is_empty(), "expected clipped dashed segments: ok={ok} culled={culled}");
+        assert!((248..=258).contains(&segs.len()), "got {} segments", segs.len());
+        assert!((segs[0].0[0] - (-6.0)).abs() <= 6.0 && (segs[0].1[0] - segs[0].0[0] - 2.0).abs() < 1e-4);
+
+        let culled_exp = expand_stroke_clipped_into(&line, false, 1.0, &style, &mut v, &mut t, clip);
+        assert!(culled_exp);
+        let area = mesh_area(&v, &t);
+        assert!(area > 450.0 && area < 560.0, "expected dashed area ~504, got {area}");
+    }
+
+    // Zero phase drift vs unclipped reference across pan offsets, diagonal, and fractional dashes.
+    for (line, dash, offset) in [
+        ([[0.0f32, 10.0], [600.0, 10.0]], [2.0f32, 4.0], 0.0f32),
+        ([[-120.0, -40.0], [480.0, 260.0]], [3.5, 1.5], 0.75),
+        ([[0.0, 20.0], [400.0, 20.0]], [1.3, 2.7], 0.35),
+    ] {
+        let mut ref_segs = Vec::new();
+        let (mut rv, mut rt) = (Vec::new(), Vec::new());
+        assert!(expand_opaque_dashed_stroke_into(
+            &line, false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &dash, offset,
+            |a, b| ref_segs.push((a, b)), &mut rv, &mut rt,
+        ));
+        for x0 in [40.0f32, 103.25, 217.5] {
+            let win = Some([x0, -200.0, x0 + 90.0, 400.0]);
+            let mut got = Vec::new();
+            let (mut v, mut t) = (Vec::new(), Vec::new());
+            let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+                &line, false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &dash, offset,
+                |a, b| got.push((a, b)), &mut v, &mut t, win,
+            );
+            assert!(ok && culled && !got.is_empty());
+            for &(ga, gb) in &got {
+                assert!(
+                    ref_segs.iter().any(|&(ra, rb)| {
+                        (ga[0] - ra[0]).abs() < 1e-3 && (ga[1] - ra[1]).abs() < 1e-3
+                            && (gb[0] - rb[0]).abs() < 1e-3 && (gb[1] - rb[1]).abs() < 1e-3
+                    }),
+                    "clipped dash ({ga:?}..{gb:?}) not in unclipped reference at x0={x0}"
+                );
+            }
+        }
+    }
+
+    // Multi-edge enter/exit/re-enter and acute miter tip just outside clip reaching inward.
+    let reenter = [[-50.0f32, 10.0], [50.0, 10.0], [50.0, 30.0], [-50.0, 30.0], [-50.0, 50.0], [50.0, 50.0]];
+    let s4 = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([4.0, 4.0]);
+    let (mut cv, mut ct, mut uv, mut ut) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let culled = expand_stroke_clipped_into(&reenter, false, 2.0, &s4, &mut cv, &mut ct, Some([-10.0, 0.0, 10.0, 60.0]));
+    expand_stroke_clipped_into(&reenter, false, 2.0, &s4, &mut uv, &mut ut, None);
+    assert!(culled && ct.len() < ut.len());
+    for y in [10.0f32, 30.0, 50.0] {
+        for x in [-9.0, -5.0, -1.0, 3.0, 7.0] {
+            assert_eq!(hits_at(&cv, &ct, [x, y]), hits_at(&uv, &ut, [x, y]), "mismatch at ({x},{y})");
+        }
+    }
+    let miter_poly = [[0.0f32, 0.0], [20.0, 2.0], [0.0, 4.0]];
+    let miter_style = StrokeStyle::new()
+        .with_cap(LineCap::Butt).with_join(LineJoin::Miter).with_miter_limit(12.0).with_dash_array([50.0, 2.0]);
+    expand_stroke_clipped_into(&miter_poly, false, 4.0, &miter_style, &mut cv, &mut ct, Some([21.0, -10.0, 50.0, 14.0]));
+    expand_stroke_clipped_into(&miter_poly, false, 4.0, &miter_style, &mut uv, &mut ut, None);
+    assert_eq!(hits_at(&uv, &ut, [25.0, 2.0]), 1);
+    assert_eq!(hits_at(&cv, &ct, [25.0, 2.0]), 1, "miter tip reaching into clip must survive");
+
+    // Closed polyline: points[0] inside keeps wrap-around join; points[0] outside adds no false chord.
+    let sq = [[0.0f32, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let wrap_style = StrokeStyle::new()
+        .with_cap(LineCap::Butt).with_join(LineJoin::Miter).with_dash_array([12.0, 8.0]).with_dash_offset(6.0);
+    assert!(expand_stroke_clipped_into(&sq, true, 4.0, &wrap_style, &mut cv, &mut ct, Some([-10.0, -10.0, 20.0, 20.0])));
+    assert_eq!(hits_at(&cv, &ct, [-1.5, -1.5]), 1, "wrap-around miter at points[0] preserved");
+    assert!(expand_stroke_clipped_into(&sq, true, 4.0, &wrap_style, &mut cv, &mut ct, Some([80.0, 80.0, 110.0, 110.0])));
+    assert_eq!(hits_at(&cv, &ct, [50.0, 50.0]), 0, "no false cross-screen chord when points[0] culled");
+    assert_eq!(hits_at(&cv, &ct, [0.0, 0.0]), 0);
+
+    // Fully off-screen & empty/inverted clips emit 0 pieces with clip_culled = true (not solid).
+    for bad_clip in [Some([500.0f32, 500.0, 600.0, 600.0]), Some([10.0, 10.0, 10.0, 10.0]), Some([20.0, 0.0, 10.0, 10.0])] {
+        let mut segs = Vec::new();
+        let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+            &[[0.0, 0.0], [100.0, 0.0]], false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 4.0], 0.0,
+            |a, b| segs.push((a, b)), &mut cv, &mut ct, bad_clip,
+        );
+        assert!(ok && culled && segs.is_empty() && ct.is_empty());
+        assert!(expand_stroke_clipped_into(&[[0.0, 0.0], [100.0, 0.0]], false, 2.0, &style, &mut cv, &mut ct, bad_clip));
+        assert!(ct.is_empty());
+    }
+
+    // Fully enclosed line stays unclipped (`clip_culled == false`).
+    let mut segs = Vec::new();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &[[10.0, 10.0], [30.0, 10.0]], false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 4.0], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, Some([0.0, 0.0, 100.0, 100.0]),
+    );
+    assert!(ok && !culled && segs.len() == 4);
+
+    // Trailing round dot is suppressed when the end is clipped; zero-length gaps merge cleanly.
+    segs.clear();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &[[0.0, 0.0], [100.0, 0.0]], false, 2.0, LineCap::Round, LineJoin::Round, 4.0, &[0.0, 4.0], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, Some([0.0, -5.0, 10.0, 5.0]),
+    );
+    assert!(ok && culled && segs.iter().all(|&(a, _)| a[0] <= 16.0));
+    segs.clear();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &[[0.0, 0.0], [100.0, 0.0]], false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 0.0, 2.0, 4.0], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, Some([10.0, -5.0, 20.0, 5.0]),
+    );
+    assert!(ok && culled && segs.iter().all(|&(a, b)| (b[0] - a[0] - 4.0).abs() < 1e-4));
+
+    // Microscopic dash inside clip still falls back to solid (`clip_culled == false`).
+    let micro = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([1e-3, 1e-3]);
+    segs.clear();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &[[-1000.0, 0.0], [1000.0, 0.0]], false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[1e-3, 1e-3], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, Some([0.0, -5.0, 50.0, 5.0]),
+    );
+    assert!(!ok && !culled);
+    assert!(!expand_stroke_clipped_into(&[[-1000.0, 0.0], [1000.0, 0.0]], false, 2.0, &micro, &mut cv, &mut ct, Some([0.0, -5.0, 50.0, 5.0])));
+    assert!((mesh_area(&cv, &ct) - 4000.0).abs() < 1.0);
+}

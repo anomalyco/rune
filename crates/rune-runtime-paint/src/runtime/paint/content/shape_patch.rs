@@ -33,6 +33,7 @@ use super::*;
     #[doc(hidden)] pub o: f32,
     #[doc(hidden)] pub draw: f32,
     #[doc(hidden)] pub clip: [f32; 4],
+    #[doc(hidden)] pub cull_clip: [f32; 4],
     #[doc(hidden)] pub fade: [f32; 4],
     #[doc(hidden)] pub cover_is_none: bool,
     #[doc(hidden)] pub scale_motion: ScaleMotion,
@@ -99,6 +100,7 @@ use super::*;
     #[doc(hidden)] pub staged_shape_spares: HashMap<NodeId, std::rc::Rc<crate::Shape>>,
     #[doc(hidden)] pub pending_shape_slot: Option<PendingShapeSlot>,
     #[doc(hidden)] pub node_unshiftable_shape: bool,
+    #[doc(hidden)] pub node_clip_culled_shape: bool,
     #[doc(hidden)] pub retained_unshiftable_shape: bool,
     #[doc(hidden)] pub retained_unquantized_tri: bool,
     #[doc(hidden)] pub retained_parent_rigid: [f32; 2],
@@ -187,6 +189,7 @@ impl PaintFastState {
     #[doc(hidden)] pub fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
         self.node_unshiftable_shape = false;
+        self.node_clip_culled_shape = false;
         self.retained_unshiftable_shape = false;
         self.retained_unquantized_tri = false;
         self.retained_parent_rigid = [0.0; 2];
@@ -392,11 +395,11 @@ fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T)
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        paint::shape::push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape_culled(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        paint::shape::push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape_culled(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
     } else {
-        paint::shape::push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape_culled(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
     }
 }
 
@@ -412,7 +415,7 @@ impl Default for ShapeEmitArgs {
         Self {
             r: [0.0; 4], r_exact: [0.0; 4], origin_pt: [0.0; 2], shape_size: [0.0; 2],
             direct_turn: None, rigid: [0.0; 2], rigid_shift: [0.0; 2], snaps: false,
-            sc: 1.0, stroke_sc: 1.0, o: 1.0, draw: 1.0, clip: [0.0; 4], fade: [0.0; 4],
+            sc: 1.0, stroke_sc: 1.0, o: 1.0, draw: 1.0, clip: [0.0; 4], cull_clip: crate::render::NO_CLIP, fade: [0.0; 4],
             cover_is_none: true, scale_motion: ScaleMotion::Still, still_exact: None,
             moving_to_one: false, gliding: false, pos_gliding: false, trim: None,
         }

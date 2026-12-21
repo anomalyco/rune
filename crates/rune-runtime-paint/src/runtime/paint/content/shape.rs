@@ -526,7 +526,10 @@ impl PaintContentShapeCoreExt for RuntimeCore {
 
     #[inline]
     fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
-        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.node_unshiftable_shape = false;
+            fast.node_clip_culled_shape = false;
+        }
         let n = self.tree.node(i);
         if !n.vis.has_shape() && n.vis.pixels.is_none() {
             return;
@@ -574,28 +577,15 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 .is_some_and(|sb| sb.is_versioned());
         let resolved = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode);
         if resolved.is_some() || is_versioned {
+            let cull_clip = if self.paint.has_open_retained_capture()
+                || self.paint.keep.or_init().cycles.open.is_some()
+                || (self.paint.spatial.cur_sid() != 0 && self.paint.spatial.active_cull_local_rect().is_none())
+            { clip } else { [b.shown_x[0], b.shown[0], b.shown_x[1], b.shown[1]] };
             let emit = shape_patch::ShapeEmitArgs {
-                r,
-                r_exact,
-                origin_pt,
-                shape_size,
-                direct_turn,
-                rigid,
-                rigid_shift,
-                snaps,
-                sc,
-                stroke_sc: b.stroke_sc,
-                o,
-                draw,
-                clip,
-                fade,
-                cover_is_none: cover.is_none(),
-                scale_motion,
-                still_exact,
-                moving_to_one,
-                gliding,
-                pos_gliding,
-                trim: self.scene.get(node_id, P_TRIM),
+                r, r_exact, origin_pt, shape_size, direct_turn, rigid, rigid_shift, snaps, sc,
+                stroke_sc: b.stroke_sc, o, draw, clip, cull_clip, fade,
+                cover_is_none: cover.is_none(), scale_motion, still_exact, moving_to_one,
+                gliding, pos_gliding, trim: self.scene.get(node_id, P_TRIM),
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
@@ -613,6 +603,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         self.paint.fast.or_insert().retained_unshiftable_shape = true;
                     }
                 }
+                if flags.clip_culled { self.paint.fast.or_insert().node_clip_culled_shape = true; }
             }
             if is_versioned {
                 self.paint.fast.or_insert().pending_shape_slot = Some(shape_patch::PendingShapeSlot {

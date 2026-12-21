@@ -15,6 +15,58 @@ use super::stroke::with_paint_stroke_scratch;
     #[doc(hidden)] pub emitted_triangles: bool,
     /// Every emitted `KIND_SEGMENT` landed on the exact 1/64 px shiftable grid.
     #[doc(hidden)] pub all_on_grid: bool,
+    /// At least one dashed edge was trimmed or culled against `cull_clip`.
+    #[doc(hidden)] pub clip_culled: bool,
+}
+
+/// Maps a window-space cull rectangle into `origin`-relative device pixels, returning `None`
+/// when culling is unbounded (`NO_CLIP`) or any input coordinate is non-finite. Preserves
+/// empty/inverted clips as an empty rectangle; falls back to `None` if `f32` rounding collapses a
+/// non-empty clip into an empty one.
+pub(super) fn local_cull_clip(
+    cull_clip: [f32; 4],
+    origin: [f32; 2],
+    turn_sc: Option<(f32, f32, [f32; 2])>,
+) -> Option<[f32; 4]> {
+    if cull_clip == crate::render::NO_CLIP
+        || !cull_clip.iter().all(|v| v.is_finite())
+        || !origin[0].is_finite()
+        || !origin[1].is_finite()
+    {
+        return None;
+    }
+    let (cx0, cy0, cx1, cy1) = (
+        f64::from(cull_clip[0]),
+        f64::from(cull_clip[1]),
+        f64::from(cull_clip[2]),
+        f64::from(cull_clip[3]),
+    );
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return Some([0.0, 0.0, 0.0, 0.0]);
+    }
+    let (ox, oy) = (f64::from(origin[0]), f64::from(origin[1]));
+    let out = match turn_sc {
+        None => [(cx0 - ox) as f32, (cy0 - oy) as f32, (cx1 - ox) as f32, (cy1 - oy) as f32],
+        Some((sin, cos, pivot)) => {
+            if !sin.is_finite() || !cos.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite() {
+                return None;
+            }
+            let (s, c, px, py) = (f64::from(sin), f64::from(cos), f64::from(pivot[0]), f64::from(pivot[1]));
+            let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+            let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for (wx, wy) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
+                let (dx, dy) = (wx - px, wy - py);
+                let lx = px + c * dx + s * dy - ox;
+                let ly = py - s * dx + c * dy - oy;
+                min_x = min_x.min(lx);
+                min_y = min_y.min(ly);
+                max_x = max_x.max(lx);
+                max_y = max_y.max(ly);
+            }
+            [min_x as f32, min_y as f32, max_x as f32, max_y as f32]
+        }
+    };
+    (out.iter().all(|v| v.is_finite()) && out[0] < out[2] && out[1] < out[3]).then_some(out)
 }
 
 /// Scales a normalized dash pattern into `buf` without heap allocation, matching
@@ -102,6 +154,7 @@ fn dash_gaps_non_overlapping(
     turn_sc: Option<(f32, f32, [f32; 2])>,
     fill: [f32; 4],
     clip: [f32; 4],
+    cull_clip: [f32; 4],
     fade: [f32; 4],
 ) -> Option<DashedEmitFlags> {
     let raw_width_px = width * stroke_k_px;
@@ -112,13 +165,13 @@ fn dash_gaps_non_overlapping(
         || !k[0].is_finite()
         || !k[1].is_finite()
     {
-        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true });
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true, clip_culled: false });
     }
     let width_px = raw_width_px.max(1.0);
     let weight = raw_width_px.min(1.0);
     let eff_fill = [fill[0] * weight, fill[1] * weight, fill[2] * weight, fill[3] * weight];
     if eff_fill[3] <= 0.0005 {
-        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true });
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid: true, clip_culled: false });
     }
 
     let single_open = !closed && points.len() == 2;
@@ -204,13 +257,14 @@ fn dash_gaps_non_overlapping(
             });
         };
 
+    let local_clip = if dash_slice.is_empty() { None } else { local_cull_clip(cull_clip, origin, turn_sc) };
     let mut all_on_grid = pad_on_grid;
     if single_open {
         let local = [to_local(points[0]), to_local(points[1])];
         let before = out.len();
         let mut empty_v = Vec::new();
         let mut empty_t = Vec::new();
-        let ok = crate::shape::expand_opaque_dashed_stroke_into(
+        let (ok, mut clip_culled) = crate::shape::expand_opaque_dashed_stroke_clipped_into(
             &local,
             false,
             width_px,
@@ -222,25 +276,28 @@ fn dash_gaps_non_overlapping(
             |a, b| emit_seg(out, &mut all_on_grid, a, b),
             &mut empty_v,
             &mut empty_t,
+            local_clip,
         );
         if !ok {
             out.truncate(before);
             all_on_grid = pad_on_grid;
+            clip_culled = false;
             if round || local[0] != local[1] {
                 emit_seg(out, &mut all_on_grid, local[0], local[1]);
             }
         }
-        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid });
+        return Some(DashedEmitFlags { emitted_triangles: false, all_on_grid, clip_culled });
     }
 
     let mut emitted_triangles = false;
+    let mut clip_culled = false;
     with_paint_stroke_scratch(|scratch| {
         scratch.local_px.clear();
         scratch.local_px.reserve(points.len());
         for &pt in points {
             scratch.local_px.push(to_local(pt));
         }
-        let _ = crate::shape::expand_opaque_dashed_stroke_into(
+        let (_, culled) = crate::shape::expand_opaque_dashed_stroke_clipped_into(
             &scratch.local_px,
             closed,
             width_px,
@@ -252,7 +309,9 @@ fn dash_gaps_non_overlapping(
             |a, b| emit_seg(out, &mut all_on_grid, a, b),
             &mut scratch.verts,
             &mut scratch.tris,
+            local_clip,
         );
+        clip_culled = culled;
         if !scratch.tris.is_empty() {
             emitted_triangles = true;
             super::push_triangles(
@@ -267,5 +326,5 @@ fn dash_gaps_non_overlapping(
             );
         }
     });
-    Some(DashedEmitFlags { emitted_triangles, all_on_grid })
+    Some(DashedEmitFlags { emitted_triangles, all_on_grid, clip_culled })
 }

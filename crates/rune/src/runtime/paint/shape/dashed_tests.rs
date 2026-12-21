@@ -794,3 +794,164 @@ fn opaque_dashed_strokes_preserve_paint_keep_strict_scroll_shift_equivalence() {
         }
     }
 }
+
+#[test]
+fn long_clipped_dashed_strokes_stay_dashed_and_bypass_stroke_cache() {
+    clear_stroke_cache();
+    let line = [[-6_000.0f32, 100.0], [7_000.0, 100.0]];
+
+    // Exact #11067 repro on opaque KIND_SEGMENT path.
+    let opaque_style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 4.0]);
+    let (rt, px) = render_shape(
+        Shape::new().stroke_styled(line, false, 1.0, opaque_style, Color::WHITE),
+        1500.0,
+        200.0,
+        1.0,
+    );
+    let seg_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count();
+    let tri_count = rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count();
+    assert!((248..=260).contains(&seg_count), "expected ~252 visible dashes, got {seg_count}");
+    assert_eq!(tri_count, 0);
+    assert!(rgba_at(&px, 1500, 12, 100)[0] > 80 && rgba_at(&px, 1500, 15, 100)[0] < 10);
+    assert_eq!(stroke_cache_stats(), (0, 0));
+
+    // Translucent and Square-cap paths (KIND_TRIANGLE) stay dashed and never pollute STROKE_CACHE.
+    for (cap, color) in [
+        (LineCap::Butt, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 }),
+        (LineCap::Square, Color::WHITE),
+    ] {
+        clear_stroke_cache();
+        let st = StrokeStyle::new().with_cap(cap).with_dash_array([2.0, 4.0]);
+        let (rt_t, px_t) = render_shape(Shape::new().stroke_styled(line, false, 1.0, st, color), 1500.0, 200.0, 1.0);
+        assert!(rt_t.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count() > 200);
+        assert!(rgba_at(&px_t, 1500, 12, 100)[0] > 30 && rgba_at(&px_t, 1500, 15, 100)[0] < 10);
+        assert_eq!(stroke_cache_stats(), (0, 0), "clipped dashed mesh must bypass STROKE_CACHE");
+    }
+
+    // Rotated long dashed stroke (`turn_sc.is_some()`): culls via inverse-rotated clip AABB.
+    let rot_shape = Shape::new().stroke_styled(
+        [[-10_000.0, 0.0], [10_000.0, 0.0]],
+        false,
+        2.0,
+        StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([4.0, 4.0]),
+        Color::WHITE,
+    );
+    let mut insts = Vec::new();
+    let flags = super::super::push_shape_culled(
+        &mut insts, &rot_shape, [100.0, 100.0], [1.0, 1.0], 1.0, 1.0,
+        RectSnap::Exact { origin: [100.0, 100.0] },
+        Some((0.5, [100.0, 100.0])),
+        1.0, false, crate::render::NO_CLIP, [0.0, 0.0, 200.0, 200.0], [0.0; 4], None,
+    );
+    assert!(flags.clip_culled);
+    assert!((25..=60).contains(&insts.len()), "expected rotated culled dash count, got {}", insts.len());
+}
+
+#[test]
+fn paint_keep_scroll_and_resize_repaint_clip_culled_dashed_strokes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let long_dashed = Shape::new().stroke_styled(
+            [[40.0, -5_000.0], [40.0, 15_000.0]],
+            false,
+            4.0,
+            StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([10.0, 50.0]).with_dash_offset(10.0),
+            Color::WHITE,
+        );
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(160.0, 600.0)
+                    .child(canvas(long_dashed).key("long").absolute(0.0, 0.0).size(160.0, 600.0)),
+            )
+    }
+
+    let vp = (160.0, 120.0);
+    let mut rts = [(); 3].map(|_| Runtime::new((), view, vp, Env::new(true, 1.0)));
+    for r in &mut rts {
+        r.set_system_reduced_motion(false);
+        r.frame(0.0);
+    }
+    let [mut strict, mut copy, mut fresh] = rts;
+    strict.set_paint_keep_strict(true);
+    copy.paint.keep.or_insert().force_copy = true;
+    assert!(copy.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count() < 100);
+
+    for step in 0..8 {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel(80.0, 60.0, -1.5);
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        assert_eq!(instance_bytes(&copy.instances), instance_bytes(&fresh.instances), "step={step}: copy diverged");
+        assert_eq!(cpu_render(&copy, vp.0, vp.1, 1.0), cpu_render(&fresh, vp.0, vp.1, 1.0), "step={step}: raster diverged");
+    }
+
+    // Viewport expansion reveals newly exposed dashes with zero stale reuse.
+    let vp2 = (160.0, 260.0);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_viewport(vp2, 1.0);
+    }
+    strict.frame(1.0 / 60.0);
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.or_insert().off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_eq!(strict.paint_keep_mismatches(), 0, "resize: strict mismatch");
+    assert_eq!(instance_bytes(&copy.instances), instance_bytes(&fresh.instances), "resize: copy diverged");
+    assert_eq!(cpu_render(&copy, vp2.0, vp2.1, 1.0), cpu_render(&fresh, vp2.0, vp2.1, 1.0), "resize: raster diverged");
+
+    // Unclipped dashed stroke stays eligible for PaintKeep scroll-shift reuse.
+    let short_shape = Shape::new().stroke_styled(
+        [[10.0, 40.0], [110.0, 40.0]],
+        false,
+        2.0,
+        StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([6.0, 4.0]),
+        Color::WHITE,
+    );
+    let mut unclipped_insts = Vec::new();
+    let uf = push_shape(
+        &mut unclipped_insts,
+        &short_shape,
+        [0.0, 0.0], [1.0, 1.0], 1.0, 1.0, RectSnap::Exact { origin: [0.0, 0.0] }, None, 1.0, false,
+        [0.0, 0.0, 200.0, 200.0], [0.0; 4], None,
+    );
+    assert!(!uf.clip_culled, "fully enclosed dashed stroke must not be marked clip_culled");
+    let mut short_rt = Runtime::new(
+        short_shape,
+        |s, _| {
+            col().key("sc").size(160.0, 120.0).scroll(ScrollSpec { stick_bottom: false })
+                .child(el().size(160.0, 400.0).child(canvas(s.clone()).key("short").absolute(8.0, 20.0).size(120.0, 60.0)))
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    use crate::runtime::paint::keep::shift::{SHIFT_OFF, SHIFT_VIS};
+    let long_i = copy.tree.nodes.iter().position(|n| n.vis.has_shape()).unwrap();
+    let lk = copy.paint.keep.or_init();
+    assert_eq!(lk.shift[long_i].flags & (SHIFT_VIS | SHIFT_OFF), 0, "clip-culled dashed stroke must clear SHIFT_VIS/SHIFT_OFF");
+    assert!(!lk.recs[long_i].layout_vis(), "clip-culled dashed stroke must clear layout_vis");
+
+    short_rt.set_system_reduced_motion(false);
+    short_rt.paint.keep.or_insert().force_copy = true;
+    short_rt.frame(0.0);
+    let short_i = short_rt.tree.nodes.iter().position(|n| n.vis.has_shape()).unwrap();
+    let sk = short_rt.paint.keep.or_init();
+    assert_eq!(sk.shift[short_i].flags & (SHIFT_VIS | SHIFT_OFF), SHIFT_VIS | SHIFT_OFF, "unclipped dashed stroke must keep SHIFT_VIS|SHIFT_OFF");
+    assert!(sk.recs[short_i].layout_vis(), "unclipped dashed stroke must keep layout_vis");
+    let mut max_kept = 0usize;
+    let mut exec_paths = Vec::new();
+    for _ in 0..4 {
+        short_rt.wheel(80.0, 60.0, -1.0);
+        short_rt.frame(1.0 / 60.0);
+        let k = short_rt.paint.keep.or_init();
+        max_kept = max_kept.max(k.last_kept);
+        exec_paths.push((k.last_kept, k.keep_begin_count, k.frame_exec_path, short_rt.paint.spatial.has_scroll_entry()));
+    }
+    assert!(max_kept > 0 || short_rt.paint.spatial.has_scroll_entry(), "unclipped dashed stroke must remain PaintKeep-reusable: {exec_paths:?}");
+}

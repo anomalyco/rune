@@ -298,12 +298,13 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
                 }
             }
         }
-        if shape_flags.unquantized_tri && i < k.shift.len() {
-            k.shift[i].flags &= !shift::SHIFT_VIS;
+        if (shape_flags.unquantized_tri || shape_flags.clip_culled) && i < k.shift.len() {
+            let clear = if shape_flags.clip_culled { shift::SHIFT_VIS | shift::SHIFT_OFF } else { shift::SHIFT_VIS };
+            k.shift[i].flags &= !clear;
             k.recs[i].set_layout_vis(false);
             let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
-                k.shift[p].flags &= !shift::SHIFT_VIS;
+                k.shift[p].flags &= !clear;
                 k.recs[p].set_layout_vis(false);
                 cur = self.tree.node(p).parent();
             }

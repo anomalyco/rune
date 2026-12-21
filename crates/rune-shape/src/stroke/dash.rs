@@ -141,16 +141,25 @@ pub(super) fn normalize_dash_array(raw: &[f32]) -> Vec<f32> {
 
 /// Applies SVG 2 / Canvas 2D dashing along a local `f64` polyline with strict segment bounds,
 /// storing all dash vertices contiguously inside `out`.
+///
+/// When `padded_clip` is `Some([x0, y0, x1, y1])` (in the same recentered coordinate space as
+/// `points`), off-screen edge spans are skipped in `O(1)` while preserving exact unclipped `f64`
+/// phase and straddling-dash endpoints, and `*clipped_any` records whether any edge was trimmed or
+/// culled (reset to `false` on `DashOutcome::Solid` fallback or unconditional empty patterns).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dash_polyline_into(
     points: &[[f64; 2]],
     closed: bool,
     dash: &[f32],
     offset: f32,
     cap: LineCap,
+    padded_clip: Option<[f64; 4]>,
+    clipped_any: &mut bool,
     out: &mut DashScratch,
 ) -> DashOutcome {
     out.pts.clear();
     out.pieces.clear();
+    *clipped_any = false;
     if dash.len() < 2 || !dash.len().is_multiple_of(2) || !offset.is_finite() {
         return DashOutcome::Solid;
     }
@@ -162,35 +171,62 @@ pub(super) fn dash_polyline_into(
     if all_on_zero && cap == LineCap::Butt {
         return DashOutcome::Empty;
     }
+    let pos_gaps = dash.iter().skip(1).step_by(2).filter(|&&g| f64::from(g) > DASH_EPS).count();
 
     let n = points.len();
     let edge_count = if closed { n } else { n.saturating_sub(1) };
     let mut total_len = 0.0f64;
+    let mut visible_len = 0.0f64;
+    let mut any_hit = padded_clip.is_none();
     for i in 0..edge_count {
         let a = points[i];
         let b = points[(i + 1) % n];
         let d = (b[0] - a[0]).hypot(b[1] - a[1]);
         if !d.is_finite() {
+            *clipped_any = false;
             return DashOutcome::Solid;
         }
         total_len += d;
         if !total_len.is_finite() {
+            *clipped_any = false;
             return DashOutcome::Solid;
+        }
+        if let Some(rect) = padded_clip {
+            if let Some((t0, t1)) = clip_segment_t_range(a, b, rect) {
+                any_hit = true;
+                visible_len += (t1 - t0) * d;
+                *clipped_any |= t0 > 0.0 || t1 < 1.0;
+            } else {
+                *clipped_any = true;
+            }
         }
     }
 
     let (mut dash_idx, mut rem) = initial_dash_state(dash, period, f64::from(offset));
     if total_len <= DASH_EPS {
         let is_on = dash_idx.is_multiple_of(2);
-        return if is_on && cap != LineCap::Butt {
-            DashOutcome::Solid
-        } else {
-            DashOutcome::Empty
-        };
+        if is_on && cap != LineCap::Butt {
+            if any_hit {
+                *clipped_any = false;
+                return DashOutcome::Solid;
+            }
+            *clipped_any = true;
+            return DashOutcome::Empty;
+        }
+        *clipped_any = false;
+        return DashOutcome::Empty;
+    }
+    if !any_hit {
+        return DashOutcome::Empty;
+    }
+    if pos_gaps == 0 {
+        *clipped_any = false;
+        return DashOutcome::Solid;
     }
 
-    let est_segments = (total_len / period) * (dash.len() / 2) as f64;
-    if !est_segments.is_finite() || est_segments > MAX_STROKE_DASH_SEGMENTS as f64 {
+    let budget_len = if padded_clip.is_some() { visible_len } else { total_len };
+    if dash_budget_exceeded(budget_len, period, dash, pos_gaps, cap, padded_clip.is_some()) {
+        *clipped_any = false;
         return if all_on_zero && cap == LineCap::Butt {
             DashOutcome::Empty
         } else {
@@ -200,8 +236,10 @@ pub(super) fn dash_polyline_into(
 
     let started_on = dash_idx.is_multiple_of(2) && rem > DASH_EPS;
     let mut cur_start: Option<u32> = None;
+    let mut cur_visible = false;
     let mut last_dir = [1.0f64, 0.0f64];
     let mut last_pt = points[0];
+    let mut last_edge_clipped_end = false;
 
     for i in 0..edge_count {
         let a = points[i];
@@ -211,17 +249,56 @@ pub(super) fn dash_polyline_into(
             continue;
         }
         let dir = [(b[0] - a[0]) / edge_len, (b[1] - a[1]) / edge_len];
+        let mut walked = 0.0f64;
+        let (s0, s1, clipped_end) = if let Some(rect) = padded_clip {
+            let Some((t0, t1)) = clip_segment_t_range(a, b, rect) else {
+                *clipped_any = true;
+                last_edge_clipped_end = true;
+                if !flush_dash_piece(&mut cur_start, &mut cur_visible, last_dir, out) {
+                    *clipped_any = false;
+                    return DashOutcome::Solid;
+                }
+                advance_dash_offscreen(dash, period, &mut dash_idx, &mut rem, edge_len);
+                last_dir = dir;
+                last_pt = b;
+                continue;
+            };
+            *clipped_any |= t0 > 0.0 || t1 < 1.0;
+            let (s0, s1) = (t0 * edge_len, t1 * edge_len);
+            if t0 > 0.0 {
+                let jump = prefix_period_jump(s0, period);
+                if jump > 0.0 && jump < edge_len - DASH_EPS {
+                    if !flush_dash_piece(&mut cur_start, &mut cur_visible, last_dir, out) {
+                        *clipped_any = false;
+                        return DashOutcome::Solid;
+                    }
+                    walked = jump;
+                }
+            }
+            (s0, s1, t1 < 1.0)
+        } else {
+            (0.0, edge_len, false)
+        };
         last_dir = dir;
         last_pt = b;
-        let mut walked = 0.0f64;
+        last_edge_clipped_end = clipped_end;
 
         while walked < edge_len - DASH_EPS {
+            if clipped_end && walked > s1 + DASH_EPS && cur_start.is_none() {
+                advance_dash_offscreen(dash, period, &mut dash_idx, &mut rem, edge_len - walked);
+                break;
+            }
             let is_on = dash_idx.is_multiple_of(2);
             if rem <= DASH_EPS {
                 let mut zero_guard = 0usize;
                 while rem <= DASH_EPS && zero_guard < dash.len() {
-                    if dash_idx.is_multiple_of(2) && cur_start.is_none() && cap != LineCap::Butt {
+                    if dash_idx.is_multiple_of(2)
+                        && cur_start.is_none()
+                        && cap != LineCap::Butt
+                        && (padded_clip.is_none() || (walked >= s0 - DASH_EPS && walked <= s1 + DASH_EPS))
+                    {
                         if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS || out.pts.len() >= (1 << 28) {
+                            *clipped_any = false;
                             return DashOutcome::Solid;
                         }
                         let start = out.pts.len() as u32;
@@ -233,20 +310,14 @@ pub(super) fn dash_polyline_into(
                     zero_guard += 1;
                 }
                 if rem <= DASH_EPS {
+                    *clipped_any = false;
                     return DashOutcome::Solid;
                 }
                 if !dash_idx.is_multiple_of(2)
-                    && let Some(start) = cur_start.take()
+                    && !flush_dash_piece(&mut cur_start, &mut cur_visible, dir, out)
                 {
-                    if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                        return DashOutcome::Solid;
-                    }
-                    let len = (out.pts.len() as u32) - start;
-                    if len >= 2 {
-                        out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: dir });
-                    } else {
-                        out.pts.truncate(start as usize);
-                    }
+                    *clipped_any = false;
+                    return DashOutcome::Solid;
                 }
                 continue;
             }
@@ -257,13 +328,19 @@ pub(super) fn dash_polyline_into(
             if is_on {
                 if cur_start.is_none() {
                     if out.pts.len() >= (1 << 28) {
+                        *clipped_any = false;
                         return DashOutcome::Solid;
                     }
                     cur_start = Some(out.pts.len() as u32);
+                    cur_visible = false;
                     out.pts.push(p0);
+                }
+                if padded_clip.is_none() || (walked + step >= s0 && walked <= s1) {
+                    cur_visible = true;
                 }
                 if out.pts.last().is_none_or(|&prev| dist2_sq(prev, p1) > DASH_EPS * DASH_EPS) {
                     if out.pts.len() >= (1 << 28) {
+                        *clipped_any = false;
                         return DashOutcome::Solid;
                     }
                     out.pts.push(p1);
@@ -278,34 +355,23 @@ pub(super) fn dash_polyline_into(
                 rem = f64::from(dash[dash_idx]);
                 if finished_on
                     && rem > DASH_EPS
-                    && let Some(start) = cur_start.take()
+                    && !flush_dash_piece(&mut cur_start, &mut cur_visible, dir, out)
                 {
-                    if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                        return DashOutcome::Solid;
-                    }
-                    let len = (out.pts.len() as u32) - start;
-                    if len >= 2 {
-                        out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: dir });
-                    } else {
-                        out.pts.truncate(start as usize);
-                    }
+                    *clipped_any = false;
+                    return DashOutcome::Solid;
                 }
             }
         }
     }
 
-    let ended_on = cur_start.is_some_and(|start| out.pts.len() - (start as usize) >= 2);
-    if let Some(start) = cur_start.take() {
-        let len = (out.pts.len() as u32) - start;
-        if len >= 2 {
-            if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
-                return DashOutcome::Solid;
-            }
-            out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: last_dir });
-        } else {
-            out.pts.truncate(start as usize);
+    let ended_on = cur_visible && cur_start.is_some_and(|start| out.pts.len() - (start as usize) >= 2);
+    if cur_start.is_some() {
+        if !flush_dash_piece(&mut cur_start, &mut cur_visible, last_dir, out) {
+            *clipped_any = false;
+            return DashOutcome::Solid;
         }
     } else if !closed
+        && !last_edge_clipped_end
         && dash_idx.is_multiple_of(2)
         && rem <= DASH_EPS
         && f64::from(dash[dash_idx]) <= DASH_EPS
@@ -337,13 +403,14 @@ pub(super) fn dash_polyline_into(
                 let f_en = f_st + first.len as usize;
                 let l_en = (last.start + last.len) as usize;
                 debug_assert_eq!(l_en, out.pts.len());
-                let skip = usize::from(
-                    dist2_sq(out.pts[l_en - 1], out.pts[f_st]) <= GEOM_EPS * GEOM_EPS,
-                );
-                let added = (f_en - (f_st + skip)) as u32;
-                out.pts.extend_from_within(f_st + skip..f_en);
-                out.pieces[last_idx].len += added;
-                out.pieces.remove(0);
+                if dist2_sq(out.pts[l_en - 1], out.pts[f_st]) <= GEOM_EPS * GEOM_EPS
+                    && (!*clipped_any || dist2_sq(out.pts[f_st], points[0]) <= GEOM_EPS * GEOM_EPS)
+                {
+                    let added = (f_en - (f_st + 1)) as u32;
+                    out.pts.extend_from_within(f_st + 1..f_en);
+                    out.pieces[last_idx].len += added;
+                    out.pieces.remove(0);
+                }
             }
         }
     }
@@ -356,16 +423,21 @@ pub(super) fn dash_polyline_into(
 ///
 /// Mirrors [`dash_polyline_into`] on every edge case (modulo-wrapped `offset`, zero-length
 /// `Round` dots including trailing dots at `p1`, zero-length gaps merging adjacent dashes, and
-/// `MAX_STROKE_DASH_SEGMENTS` solid fallback). Caller must ensure `p0` and `p1` are finite and
-/// `cap != LineCap::Square`.
+/// `MAX_STROKE_DASH_SEGMENTS` solid fallback). When `padded_clip` is `Some`, it must already be
+/// recentered around the midpoint `anchor` of `p0` and `p1`. Caller must ensure `p0` and `p1` are
+/// finite and `cap != LineCap::Square`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dash_straight_segment(
     p0: [f32; 2],
     p1: [f32; 2],
     dash: &[f32],
     offset: f32,
     cap: LineCap,
+    padded_clip: Option<[f64; 4]>,
+    clipped_any: &mut bool,
     on_segment: &mut impl FnMut([f32; 2], [f32; 2]),
 ) -> DashStraightOutcome {
+    *clipped_any = false;
     if dash.len() < 2 || !dash.len().is_multiple_of(2) || !offset.is_finite() {
         return DashStraightOutcome::Solid;
     }
@@ -377,6 +449,7 @@ pub(super) fn dash_straight_segment(
     if all_on_zero && cap == LineCap::Butt {
         return DashStraightOutcome::Done;
     }
+    let pos_gaps = dash.iter().skip(1).step_by(2).filter(|&&g| f64::from(g) > DASH_EPS).count();
 
     let (x0, y0) = (f64::from(p0[0]), f64::from(p0[1]));
     let (x1, y1) = (f64::from(p1[0]), f64::from(p1[1]));
@@ -391,13 +464,39 @@ pub(super) fn dash_straight_segment(
     let (mut dash_idx, mut rem) = initial_dash_state(dash, period, f64::from(offset));
     if edge_len <= DASH_EPS {
         if dash_idx.is_multiple_of(2) && cap != LineCap::Butt {
+            if let Some(rect) = padded_clip && clip_segment_t_range(a, a, rect).is_none() {
+                *clipped_any = true;
+                return DashStraightOutcome::Done;
+            }
             on_segment(p0, p0);
         }
         return DashStraightOutcome::Done;
     }
+    if pos_gaps == 0 {
+        return DashStraightOutcome::Solid;
+    }
 
-    let est_segments = (edge_len / period) * (dash.len() / 2) as f64;
-    if !est_segments.is_finite() || est_segments > MAX_STROKE_DASH_SEGMENTS as f64 {
+    let mut walked = 0.0f64;
+    let (s0, s1, clipped_end, budget_len) = if let Some(rect) = padded_clip {
+        let Some((t0, t1)) = clip_segment_t_range(a, b, rect) else {
+            *clipped_any = true;
+            return DashStraightOutcome::Done;
+        };
+        *clipped_any = t0 > 0.0 || t1 < 1.0;
+        let (s0, s1) = (t0 * edge_len, t1 * edge_len);
+        if t0 > 0.0 {
+            let jump = prefix_period_jump(s0, period);
+            if jump > 0.0 && jump < edge_len - DASH_EPS {
+                walked = jump;
+            }
+        }
+        (s0, s1, t1 < 1.0, (t1 - t0) * edge_len)
+    } else {
+        (0.0, edge_len, false, edge_len)
+    };
+
+    if dash_budget_exceeded(budget_len, period, dash, pos_gaps, cap, padded_clip.is_some()) {
+        *clipped_any = false;
         return if all_on_zero && cap == LineCap::Butt {
             DashStraightOutcome::Done
         } else {
@@ -405,18 +504,26 @@ pub(super) fn dash_straight_segment(
         };
     }
 
-    let mut walked = 0.0f64;
     let mut cur_start: Option<[f64; 2]> = None;
     let mut cur_end = a;
+    let mut cur_visible = false;
     let mut pieces = 0usize;
 
     while walked < edge_len - DASH_EPS {
+        if clipped_end && walked > s1 + DASH_EPS && cur_start.is_none() {
+            break;
+        }
         let is_on = dash_idx.is_multiple_of(2);
         if rem <= DASH_EPS {
             let mut zero_guard = 0usize;
             while rem <= DASH_EPS && zero_guard < dash.len() {
-                if dash_idx.is_multiple_of(2) && cur_start.is_none() && cap != LineCap::Butt {
+                if dash_idx.is_multiple_of(2)
+                    && cur_start.is_none()
+                    && cap != LineCap::Butt
+                    && (padded_clip.is_none() || (walked >= s0 - DASH_EPS && walked <= s1 + DASH_EPS))
+                {
                     if pieces >= MAX_STROKE_DASH_SEGMENTS {
+                        *clipped_any = false;
                         return DashStraightOutcome::Solid;
                     }
                     let pt = lerp2(a, b, walked / edge_len);
@@ -429,20 +536,14 @@ pub(super) fn dash_straight_segment(
                 zero_guard += 1;
             }
             if rem <= DASH_EPS {
+                *clipped_any = false;
                 return DashStraightOutcome::Solid;
             }
             if !dash_idx.is_multiple_of(2)
-                && let Some(s) = cur_start.take()
+                && !flush_straight_piece(&mut cur_start, cur_end, &mut cur_visible, anchor, &mut pieces, on_segment)
             {
-                if pieces >= MAX_STROKE_DASH_SEGMENTS {
-                    return DashStraightOutcome::Solid;
-                }
-                if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
-                    let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
-                    let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
-                    on_segment(wa, wb);
-                    pieces += 1;
-                }
+                *clipped_any = false;
+                return DashStraightOutcome::Solid;
             }
             continue;
         }
@@ -454,6 +555,10 @@ pub(super) fn dash_straight_segment(
             if cur_start.is_none() {
                 cur_start = Some(p0_step);
                 cur_end = p0_step;
+                cur_visible = false;
+            }
+            if padded_clip.is_none() || (walked + step >= s0 && walked <= s1) {
+                cur_visible = true;
             }
             if dist2_sq(cur_end, p1_step) > DASH_EPS * DASH_EPS {
                 cur_end = p1_step;
@@ -468,31 +573,21 @@ pub(super) fn dash_straight_segment(
             rem = f64::from(dash[dash_idx]);
             if finished_on
                 && rem > DASH_EPS
-                && let Some(s) = cur_start.take()
+                && !flush_straight_piece(&mut cur_start, cur_end, &mut cur_visible, anchor, &mut pieces, on_segment)
             {
-                if pieces >= MAX_STROKE_DASH_SEGMENTS {
-                    return DashStraightOutcome::Solid;
-                }
-                if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
-                    let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
-                    let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
-                    on_segment(wa, wb);
-                    pieces += 1;
-                }
+                *clipped_any = false;
+                return DashStraightOutcome::Solid;
             }
         }
     }
 
-    if let Some(s) = cur_start.take() {
-        if dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
-            if pieces >= MAX_STROKE_DASH_SEGMENTS {
-                return DashStraightOutcome::Solid;
-            }
-            let wa = [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32];
-            let wb = [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32];
-            on_segment(wa, wb);
+    if cur_start.is_some() {
+        if !flush_straight_piece(&mut cur_start, cur_end, &mut cur_visible, anchor, &mut pieces, on_segment) {
+            *clipped_any = false;
+            return DashStraightOutcome::Solid;
         }
-    } else if dash_idx.is_multiple_of(2)
+    } else if !clipped_end
+        && dash_idx.is_multiple_of(2)
         && rem <= DASH_EPS
         && f64::from(dash[dash_idx]) <= DASH_EPS
         && cap != LineCap::Butt
@@ -504,6 +599,162 @@ pub(super) fn dash_straight_segment(
     }
 
     DashStraightOutcome::Done
+}
+
+/// Overflow- and NaN-safe `f64` Liang-Barsky clip returning the overlapping `[t0, t1]` parameter
+/// range along segment `a..=b`, or `None` when `rect` is empty/non-finite or disjoint.
+fn clip_segment_t_range(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> {
+    let [rx0, ry0, rx1, ry1] = rect;
+    if !(rx0 < rx1 && ry0 < ry1)
+        || !rx0.is_finite()
+        || !ry0.is_finite()
+        || !rx1.is_finite()
+        || !ry1.is_finite()
+    {
+        return None;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for (p, q) in [(-dx, a[0] - rx0), (dx, rx1 - a[0]), (-dy, a[1] - ry0), (dy, ry1 - a[1])] {
+        if !q.is_finite() {
+            return None;
+        }
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let r = q / p;
+        if r.is_nan() {
+            return None;
+        }
+        if p < 0.0 {
+            if r > t1 {
+                return None;
+            }
+            t0 = t0.max(r);
+        } else {
+            if r < t0 {
+                return None;
+            }
+            t1 = t1.min(r);
+        }
+    }
+    Some((t0.clamp(0.0, 1.0), t1.clamp(0.0, 1.0)))
+}
+
+/// Whole-period prefix jump before `s0`, leaving at least two full periods of run-in so any
+/// mid-dash landing finishes across a positive gap before `s0` while any straddling dash starts
+/// from its exact unclipped endpoint without changing `(dash_idx, rem)`.
+#[inline]
+fn prefix_period_jump(s0: f64, period: f64) -> f64 {
+    let lead = 2.0 * period;
+    if !lead.is_finite() || s0 <= lead {
+        return 0.0;
+    }
+    let periods = ((s0 - lead) / period).floor();
+    if periods >= 1.0 {
+        let jump = periods * period;
+        if jump.is_finite() { jump } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+/// Advances `(dash_idx, rem)` forward by `dist` in `O(dash.len())` time using exact `rem_euclid`.
+fn advance_dash_offscreen(dash: &[f32], period: f64, dash_idx: &mut usize, rem: &mut f64, dist: f64) {
+    if !dist.is_finite() || dist <= DASH_EPS || !period.is_finite() || period <= 0.0 {
+        return;
+    }
+    let mut left = dist.rem_euclid(period);
+    if !left.is_finite() || left <= DASH_EPS || left >= period - DASH_EPS {
+        return;
+    }
+    for _ in 0..=dash.len() {
+        if left < *rem - DASH_EPS {
+            *rem -= left;
+            return;
+        }
+        left -= *rem;
+        *dash_idx = (*dash_idx + 1) % dash.len();
+        *rem = f64::from(dash[*dash_idx]);
+        if left <= DASH_EPS {
+            return;
+        }
+    }
+}
+
+#[inline]
+fn dash_budget_exceeded(
+    budget_len: f64,
+    period: f64,
+    dash: &[f32],
+    pos_gaps: usize,
+    cap: LineCap,
+    clipped: bool,
+) -> bool {
+    let pieces_per_period = if clipped {
+        let zero_on = if cap != LineCap::Butt {
+            dash.iter().step_by(2).filter(|&&v| f64::from(v) <= DASH_EPS).count()
+        } else {
+            0
+        };
+        pos_gaps.max(zero_on).max(1)
+    } else {
+        dash.len() / 2
+    };
+    let est = (budget_len / period) * pieces_per_period as f64;
+    !est.is_finite() || est > MAX_STROKE_DASH_SEGMENTS as f64
+}
+
+#[inline]
+fn flush_dash_piece(
+    cur_start: &mut Option<u32>,
+    cur_visible: &mut bool,
+    dir: [f64; 2],
+    out: &mut DashScratch,
+) -> bool {
+    let Some(start) = cur_start.take() else { return true; };
+    let visible = std::mem::take(cur_visible);
+    let len = (out.pts.len() as u32) - start;
+    if visible && len >= 2 {
+        if out.pieces.len() >= MAX_STROKE_DASH_SEGMENTS {
+            return false;
+        }
+        out.pieces.push(DashPieceRange { start, len, closed: false, dot_dir: dir });
+    } else {
+        out.pts.truncate(start as usize);
+    }
+    true
+}
+
+#[inline]
+fn flush_straight_piece(
+    cur_start: &mut Option<[f64; 2]>,
+    cur_end: [f64; 2],
+    cur_visible: &mut bool,
+    anchor: [f64; 2],
+    pieces: &mut usize,
+    on_segment: &mut impl FnMut([f32; 2], [f32; 2]),
+) -> bool {
+    let Some(s) = cur_start.take() else { return true; };
+    if std::mem::take(cur_visible) && dist2_sq(s, cur_end) > DASH_EPS * DASH_EPS {
+        if *pieces >= MAX_STROKE_DASH_SEGMENTS {
+            return false;
+        }
+        on_segment(
+            [(s[0] + anchor[0]) as f32, (s[1] + anchor[1]) as f32],
+            [(cur_end[0] + anchor[0]) as f32, (cur_end[1] + anchor[1]) as f32],
+        );
+        *pieces += 1;
+    }
+    true
 }
 
 /// Resolves `(dash_index, remaining_in_interval)` for `offset` wrapped modulo `period`.
