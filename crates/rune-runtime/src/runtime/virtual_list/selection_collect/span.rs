@@ -1,5 +1,6 @@
 //! Resolves the first and last selectable ends under a mounted node across all sibling and nested
 //! virtual lists (including unbuilt rows).
+use super::pinned::{MountedRowIndex, PinnedTextIndex};
 use super::super::EndRef;
 use crate::runtime::{RuntimeCore, ViewDriver};
 
@@ -141,20 +142,21 @@ impl RuntimeCore {
                 && self.selection_allowed(j)
                 && !v.selection.scope.inert
             {
+                let mut mounted_rows = MountedRowIndex::for_span(v.keys.len(), v, 0, v.keys.len());
+                let mut pinned_texts = PinnedTextIndex::new(v.selection.pins.texts(), v.keys.len());
                 for r in 0..v.keys.len() {
                     if v.is_mounted(r) {
-                        let row_path = crate::runtime::flatten::node_path(path, Some(&v.keys[r]), 0);
-                        if let Some(row_node) = self.tree.children(j).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))
+                        if let Some(row_node) = mounted_rows.find(self, j, path, v.keys[r].as_str())
                             && let Some(hit) = self.find_first_under(app, row_node, g_path)
                         {
                             return Some(hit);
                         }
                     } else {
                         let row_key = &v.keys[r];
-                        if v.selection.pins.has_text_row(row_key) {
-                            if let Some(t) = v.selection.pins.texts().iter().find(|t| {
-                                &t.row_key == row_key && g_path.is_none_or(|gp| t.group_path.as_deref() == Some(gp))
-                            }) {
+                        if let Some(mut row_texts) = pinned_texts.get(row_key.as_str()) {
+                            if let Some(t) = row_texts
+                                .find(|t| g_path.is_none_or(|gp| t.group_path.as_deref() == Some(gp)))
+                            {
                                 return Some(FoundEnd::Unmounted {
                                     list_path: path.to_owned(),
                                     row_index: r,
@@ -202,24 +204,21 @@ impl RuntimeCore {
             && self.selection_allowed(node)
             && !v.selection.scope.inert
         {
+            let mut mounted_rows = MountedRowIndex::for_span(v.keys.len(), v, 0, v.keys.len());
+            let mut pinned_texts = PinnedTextIndex::new(v.selection.pins.texts(), v.keys.len());
             for r in (0..v.keys.len()).rev() {
                 if v.is_mounted(r) {
-                    let row_path = crate::runtime::flatten::node_path(path, Some(&v.keys[r]), 0);
-                    if let Some(row_node) = self.tree.children(node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))
+                    if let Some(row_node) = mounted_rows.find(self, node, path, v.keys[r].as_str())
                         && let Some(hit) = self.find_last_in_subtree(app, row_node, gp)
                     {
                         return Some(hit);
                     }
                 } else {
                     let row_key = &v.keys[r];
-                    if v.selection.pins.has_text_row(row_key) {
-                        if let Some(t) = v
-                            .selection
-                            .pins
-                            .texts()
-                            .iter()
+                    if let Some(row_texts) = pinned_texts.get(row_key.as_str()) {
+                        if let Some(t) = row_texts
                             .rev()
-                            .find(|t| &t.row_key == row_key && t.group_path.as_deref() == Some(gp))
+                            .find(|t| t.group_path.as_deref() == Some(gp))
                         {
                             return Some(FoundEnd::Unmounted {
                                 list_path: path.to_owned(),
