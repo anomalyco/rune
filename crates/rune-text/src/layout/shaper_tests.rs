@@ -412,7 +412,9 @@ fn arabic_end_of_ayah_two_glyph_rlig_ligatures_and_prepend_fallback() {
         assert_eq!(families_of(&mut fb, "1", dir), [Some(latin_id)], "{dir:?}");
         assert_eq!(families_of(&mut fb, "\u{06DD}", dir), [Some(arab_id)], "{dir:?}");
         assert_eq!(glyph_ids(&mut fb, "\u{06DD}", dir), [247], "{dir:?}");
-        assert_eq!(families_of(&mut fb, "\u{06DD}1", dir), [Some(arab_id)], "{dir:?}");
+        // In LTR, UAX #9 W7 promotes `'1'` from `EN` to `L` (`[2, 0]`), splitting it onto `latin_id`.
+        let exp_06dd_1: &[_] = if dir == Direction::Ltr { &[Some(arab_id), Some(latin_id)] } else { &[Some(arab_id)] };
+        assert_eq!(families_of(&mut fb, "\u{06DD}1", dir), exp_06dd_1, "{dir:?}");
         assert_eq!(glyph_ids(&mut fb, "\u{06DD}1", dir), [247, 20], "{dir:?}");
         assert_eq!(glyph_ids(&mut fb, "\u{06DD}\u{0661}", dir), [623], "{dir:?}");
     }
