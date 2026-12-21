@@ -996,3 +996,302 @@ fn clean_apply_span_skips_under_hidden_empty_clip_and_visible_parent() {
     let walked = rt.commit.unseen_visited_nodes() - v1;
     assert!(walked >= 200, "empty-clip span must be walked when tree has above overlay: visited {walked}");
 }
+#[test]
+fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
+    struct State {
+        show_extra: bool,
+        hits: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner = col()
+            .key("inner-content")
+            .w_full()
+            .on_press(|st: &mut State| st.hits = st.hits.wrapping_add(1));
+        for i in 0..24usize {
+            let tag = i + 10;
+            inner = inner.child(
+                col()
+                    .key(format!("ir{i}"))
+                    .w_full()
+                    .h(30.0)
+                    .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag))
+                    .child(
+                        el().key(format!("id{i}"))
+                            .size(12.0, 12.0)
+                            .fill(Color::WHITE)
+                            .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag + 100)),
+                    ),
+            );
+        }
+        if s.show_extra {
+            inner = inner.child(
+                el().key("off-new")
+                    .w_full()
+                    .h(30.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        let mut outer = col()
+            .key("outer-content")
+            .w_full()
+            .child(
+                col()
+                    .key("inner-scroll")
+                    .w_full()
+                    .h(80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(inner),
+            )
+            .child(
+                el().key("hover-group")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.0, 1.0),
+            )
+            .child(
+                el().key("dead-group")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.0, 0.0),
+            )
+            .child(
+                col()
+                    .key("hidden-box")
+                    .size(20.0, 20.0)
+                    .opacity(0.0)
+                    .child(el().key("hidden-leaf").size(10.0, 10.0).fill(Color::WHITE)),
+            )
+            .child(
+                col()
+                    .key("zero-clip")
+                    .absolute(0.0, 400.0)
+                    .w(40.0)
+                    .h(40.0)
+                    .clip_soft(0.0)
+                    .child(el().key("zero-clip-leaf").size(10.0, 10.0).fill(Color::WHITE)),
+            );
+        for i in 0..16usize {
+            let tag = i + 500;
+            outer = outer.child(
+                el().key(format!("or{i}"))
+                    .w_full()
+                    .h(35.0)
+                    .fill(Color::WHITE)
+                    .on_press(move |st: &mut State| st.hits = st.hits.wrapping_add(tag)),
+            );
+        }
+        let mut root = col().w_full().h_full().child(
+            col()
+                .key("outer-scroll")
+                .w_full()
+                .h(140.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(outer),
+        );
+        if s.show_extra {
+            root = root.child(
+                el().key("on-new")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    // 1. `stack-same`-style 0-query commit (skip.is_empty(), all nodes resting) and pure Relayout.
+    let mut idle = Runtime::new(
+        State { show_extra: false, hits: 0 },
+        |_, _| {
+            let tap = |k: usize| move |st: &mut State| st.hits = st.hits.wrapping_add(k);
+            let mut content = col().key("content").w_full().on_press(tap(2));
+            for i in 0..32usize {
+                content = content.child(
+                    el().key(format!("r{i}"))
+                        .w_full()
+                        .h(30.0)
+                        .fill(Color::WHITE)
+                        .on_press(tap(i + 10)),
+                );
+            }
+            col().w_full().h_full().on_press(tap(1)).child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(100.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .on_press(tap(3))
+                    .child(content),
+            )
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    idle.frame(0.0);
+    idle.frame(1.0 / 60.0);
+    let (c0, s0, v0) = (
+        idle.stats.commits,
+        idle.commit.unseen_sweep_runs(),
+        idle.commit.unseen_visited_nodes(),
+    );
+    idle.update(|_, tx| tx.animated());
+    idle.frame(1.0 / 60.0);
+    assert_eq!(idle.stats.commits, c0 + 1);
+    assert_eq!(idle.core().commit.memo_reuse.last_skip_spans_len, 0);
+    assert_eq!(
+        (idle.commit.unseen_sweep_runs(), idle.commit.unseen_visited_nodes()),
+        (s0, v0),
+        "all-resting animated commit with empty skip spans must do zero lazy unseen work",
+    );
+
+    let r0 = idle.stats.relayouts;
+    idle.set_viewport((320.0, 200.0), 1.0);
+    idle.frame(1.0 / 60.0);
+    assert_eq!(idle.stats.relayouts, r0 + 1);
+    assert_eq!(
+        (idle.commit.unseen_sweep_runs(), idle.commit.unseen_visited_nodes()),
+        (s0, v0),
+        "pure static Relayout must skip unseen evaluation entirely",
+    );
+
+    // 2. Direct Lazy vs Eager bit-identical parity at offset 0 and after scrolling.
+    let assert_parity = |rt: &Runtime<State>| {
+        let core = rt.core();
+        let nodes = &core.tree.nodes;
+        let geom = core.tree.geom(&core.commit.layout);
+        let mut eager_sc = UnseenScratch::default();
+        let mut eager_f = paint_tracks::Finder::default();
+        let eager = core.unseen_before_and_after(
+            nodes, geom, geom, &[], true, false, false, true, &mut eager_sc, &mut eager_f,
+        );
+        assert_eq!(eager.len(), nodes.len());
+        let mut zf = paint_tracks::Finder::default();
+        let zero = core.unseen_state(
+            nodes, geom, geom, &[], true, false, false, true, false, true, false,
+            UnseenScratch::default(), &mut zf,
+        );
+        assert!(zero.is_lazy());
+        let zsc = zero.into_scratch();
+        assert_eq!((zsc.sweep_runs, zsc.visited_nodes), (0, 0));
+        for i in 0..nodes.len() {
+            let mut f = paint_tracks::Finder::default();
+            let mut st = core.unseen_state(
+                nodes, geom, geom, &[], true, false, false, true, false, true, false,
+                UnseenScratch::default(), &mut f,
+            );
+            let got = core.is_unseen_at(&mut st, nodes, geom, geom, &[], &mut f, i, Some(i));
+            assert!(st.is_lazy(), "single query at {i} must stay lazy");
+            assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", nodes[i].key);
+        }
+        let mut sf = paint_tracks::Finder::default();
+        let mut shared = core.unseen_state(
+            nodes, geom, geom, &[], true, false, false, true, false, true, false,
+            UnseenScratch::default(), &mut sf,
+        );
+        for i in 0..nodes.len() {
+            let got = core.is_unseen_at(&mut shared, nodes, geom, geom, &[], &mut sf, i, Some(i));
+            assert_eq!(got, eager[i], "shared lazy/eager mismatch at {i}");
+        }
+        assert!(!shared.is_lazy(), "full-tree lazy queries must promote to Eager");
+        assert_eq!(shared.into_scratch().sweep_runs, 1);
+    };
+
+    let mut rt = Runtime::new(
+        State { show_extra: false, hits: 0 },
+        view,
+        (300.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_parity(&rt);
+
+    rt.wheel(40.0, 40.0, -60.0);
+    rt.frame(1.0 / 60.0);
+    assert_parity(&rt);
+
+    // 3. End-to-end animated mount: visible enters, offscreen inside nested scroll lands Present.
+    let sweeps_before = rt.commit.unseen_sweep_runs();
+    rt.update(|s, tx| {
+        s.show_extra = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.commit.unseen_sweep_runs(), sweeps_before + 1);
+    let on_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-new")).unwrap().id;
+    let off_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-new")).unwrap().id;
+    assert_eq!(rt.scene.phase(on_id), Some(PresencePhase::Entering));
+    assert_eq!(rt.scene.phase(off_id), Some(PresencePhase::Present));
+
+    // 4. Coalesced `span_closed` prefix jump skips clean sibling subtrees before a dirty sibling.
+    let mut coal = Runtime::new(
+        (),
+        |_, _| {
+            let bulk = |tag: &'static str| {
+                col().key(tag).children(
+                    (0..200).map(|i| el().key(format!("k{i}")).size(4.0, 4.0).fill(Color::WHITE)),
+                )
+            };
+            col()
+                .w_full()
+                .h_full()
+                .child(bulk("s1"))
+                .child(bulk("s2"))
+                .child(
+                    col()
+                        .key("s3")
+                        .absolute(0.0, 0.0)
+                        .child(el().key("s3p").size(4.0, 4.0).fill(Color::WHITE))
+                        .child(el().key("dirty").size(4.0, 4.0).fill(Color::WHITE)),
+                )
+                .child(el().key("off").absolute(0.0, 400.0).size(10.0, 10.0).fill(Color::WHITE))
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    coal.frame(0.0);
+    coal.frame(1.0 / 60.0);
+    let ccore = coal.core();
+    let cnodes = &ccore.tree.nodes;
+    let cgeom = ccore.tree.geom(&ccore.commit.layout);
+    let s1_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("s1")).unwrap();
+    let dirty_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("dirty")).unwrap();
+    let off_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("off")).unwrap();
+    let coalesced = [crate::runtime::commit::memo_reuse::CleanApplySpan {
+        new_start: s1_idx,
+        old_start: s1_idx,
+        len: dirty_idx - s1_idx,
+    }];
+    let (mut csc, mut cf) = (UnseenScratch::default(), paint_tracks::Finder::default());
+    let jumped = ccore.unseen_before_and_after(
+        cnodes, cgeom, cgeom, &coalesced, true, false, false, true, &mut csc, &mut cf,
+    );
+    let (mut esc, mut ef) = (UnseenScratch::default(), paint_tracks::Finder::default());
+    let full = ccore.unseen_before_and_after(
+        cnodes, cgeom, cgeom, &[], true, false, false, true, &mut esc, &mut ef,
+    );
+    assert_eq!(csc.sweep_runs, 1);
+    assert_eq!(jumped[dirty_idx], full[dirty_idx]);
+    assert_eq!(jumped[off_idx], full[off_idx]);
+    assert!(!jumped[dirty_idx] && jumped[off_idx]);
+    assert!(
+        csc.visited_nodes <= 128,
+        "coalesced clean sibling subtrees before dirty sibling must be jumped: visited {}",
+        csc.visited_nodes,
+    );
+    // Lazy mode also activates when `skip` is non-empty, stays lazy on sparse queries, and matches Eager.
+    let mut lf = paint_tracks::Finder::default();
+    let mut lst = ccore.unseen_state(
+        cnodes, cgeom, cgeom, &coalesced, true, false, false, true, false, true, false,
+        UnseenScratch::default(), &mut lf,
+    );
+    assert!(lst.is_lazy());
+    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
+    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, off_idx, Some(off_idx)), full[off_idx]);
+    assert!(lst.is_lazy());
+    let lsc = lst.into_scratch();
+    assert_eq!(lsc.sweep_runs, 1);
+    assert!(lsc.visited_nodes <= 64, "lazy queries with non-empty skip must stay O(depth): {}", lsc.visited_nodes);
+}

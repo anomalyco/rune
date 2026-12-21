@@ -7,8 +7,11 @@
 //! a change mounted with its entrance but that landed out of view lands its entrance at once,
 //! and one nobody saw that a filter brings into view enters like the rows new to it.
 use super::*;
-use crate::el::Flow;
 use crate::runtime::input::focus::set::fallback::find_node_at_path_indexed;
+
+mod lazy;
+#[doc(hidden)] pub use lazy::{LazyUnseen, UnseenState};
+use lazy::EvalFlags;
 
 /// What `unseen_before_and_after` works in, kept between commits (`ApplyScratch`): a tree of a
 /// few thousand nodes otherwise allocates each of these on every commit.
@@ -529,11 +532,15 @@ impl RuntimeCore {
         if anc_seen_before.len() < n_len { anc_seen_before.resize(n_len, false); }
         if unseen.len() < n_len { unseen.resize(n_len, false); }
         else if unseen.len() > n_len { unseen.truncate(n_len); }
-        let has_retreating = !self.motion.retreating_shadows.is_empty();
         let has_retained = self.paint.has_active_retained_layers();
-        let has_presented_offset = self.paint.spatial.is_active()
-            || self.paint.present.as_deref().is_some_and(|b| b.has_active_layers());
-        let (has_sticky, has_virtuals) = (self.tree.has_sticky, !self.commit.virtuals.is_empty());
+        let eval_flags = EvalFlags {
+            has_retained,
+            has_presented_offset: self.paint.spatial.is_active()
+                || self.paint.present.as_deref().is_some_and(|b| b.has_active_layers()),
+            has_sticky: self.tree.has_sticky,
+            has_virtuals: !self.commit.virtuals.is_empty(),
+            has_non_preorder,
+        };
         let old_present_len = self.commit.memo.present_len.min(old_len);
         let track_unseen_sub = lazy_seen && old_preorder;
         let (mut unseen_lo, mut unseen_hi) = (0usize, 0usize);
@@ -552,7 +559,15 @@ impl RuntimeCore {
                     .filter(|&p| p < i && stamp[p] == cur_gen)
                     .and_then(|p| {
                         let span_closed = span_end == n_len || nodes[span_end].parent().is_none_or(|q| q < i);
-                        if anc_seen_before[p] || after[p] { return span_closed.then_some(span_end); }
+                        if anc_seen_before[p] || after[p] {
+                            if span_closed { return Some(span_end); }
+                            let mut stop = span_end;
+                            while let Some(q) = nodes[stop].parent() {
+                                if q < i || q >= stop { break; }
+                                stop = q;
+                            }
+                            return (stop > i && nodes[stop].parent().is_none_or(|r| r <= p)).then_some(stop);
+                        }
                         let clip_empty = inner[p].0[2] <= inner[p].0[0] || inner[p].0[3] <= inner[p].0[1];
                         if alpha[p] >= 1.0 / 512.0 && (has_above || !clip_empty) { return None; }
                         if span_closed && is_descendant_of(nodes, span_end - 1, p) { return Some(span_end); }
@@ -615,143 +630,19 @@ impl RuntimeCore {
             seen_before[i] = self_seen;
             anc_seen_before[i] = self_seen
                 && n.parent().is_none_or(|p| p < i && stamp[p] == cur_gen && anc_seen_before[p]);
-            // A hover group's actions (`El::group_opacity`) show at their hovered level once the
-            // pointer or focus arrives, which may happen while their layout is still moving:
-            // landing them unseen would place them at their destination apart from a moving
-            // parent. Hit testing counts that level too (`Inh::hit_opacity`).
-            let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) {
-                1.0
-            } else {
-                n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(g[1]).max(0.0))
-            };
-            alpha[i] = own * n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
-            let (clip, shift_min, shift_max) = match n.parent() {
+            let parent_alpha = n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
+            let parent_inner = match n.parent() {
                 Some(p) if n.above.is_none() && p < i => inner[p],
                 Some(_) if n.above.is_none() => { after[i] = true; (window, [0.0; 2], [0.0; 2]) }
                 _ => (window, [0.0; 2], [0.0; 2]),
             };
-            // A stuck element draws where it's held, not where scrolling puts it: its shift last
-            // frame brings it, and everything it holds, back into its viewport (a header's
-            // ticking number mounts in sight there).
-            let (shift_min, shift_max) = match old_i.filter(|_| has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
-                Some([sx, sy]) => (
-                    [shift_min[0] - f64::from(sx), shift_min[1] - f64::from(sy)],
-                    [shift_max[0] - f64::from(sx), shift_max[1] - f64::from(sy)],
-                ),
-                None => (shift_min, shift_max),
-            };
-            let (virtual_origin, virtual_extra) = if has_virtuals && n.virtual_list() {
-                self.commit.virtuals
-                    .get(n.path.as_str())
-                    .filter(|v| !v.horizontal)
-                    .map_or((0.0, 0.0), |v| (v.layout_origin, v.layout_extent_correction()))
-            } else {
-                (0.0, 0.0)
-            };
-            let t = new_geom.target(nodes, i);
-            let r = [
-                (f64::from(t[0]) - shift_max[0]) as f32,
-                (f64::from(t[1]) - shift_max[1]) as f32,
-                (f64::from(t[2]) - shift_min[0]) as f32,
-                (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
-            ];
-            let drew = old_i.filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
-            let swept = match drew.map(|o| self.paint.drawn.get(o).map_or_else(
-                || {
-                    let t = old_geom.target(&self.tree.nodes, o);
-                    let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.root_slot().map_or(0.0, |r| self.fit_anchor_offset_for(old_geom.h(self.tree.node(r)), self.host.resize_anchor)) };
-                    let fb = [t[0], t[1] + dy, t[2], t[3] + dy];
-                    if has_retained { self.offset_rect_for_presented(o, fb) } else { fb }
-                },
-                |d| { let b = [d[0], d[1], d[0] + d[2], d[1] + d[3]]; if has_presented_offset { self.offset_rect_for_presented(o, b) } else { b } },
-            )) {
-                Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
-                None => r,
-            };
-            // Under a clip with no area nothing draws, shadows included.
-            // Room for its shadows, blur and a focus ring, which draw past its rect.
-            let bleed = if !n.vis.shadows.is_empty() || has_retreating { self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, 1.0) } else { 0.0 };
-            let margin = bleed + n.vis.blur * 3.0 + if n.focus.enabled { 4.0 } else { 0.0 };
-            // A rect that only touches the clip's edge draws nothing inside it.
-            after[i] |= alpha[i] >= 1.0 / 512.0 && clip[2] > clip[0] && clip[3] > clip[1]
-                && swept[2] > clip[0] - margin && swept[0] < clip[2] + margin
-                && swept[3] > clip[1] - margin && swept[1] < clip[3] + margin;
-            let clip = match n.clip_axes() {
-                Some(axes) => axes.intersect(clip, swept),
-                None => clip,
-            };
-            let (shift_min, shift_max) = if let Some(sp) = n.scroll && let Some(st) = self.scroll.scrolls.get(&n.id) {
-                    let ins = new_geom.inset(n);
-                    let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
-                    let (want_x, want_y) = (n.scroll_axes.x(), n.scroll_axes.y());
-                    let mut max_x = 0.0_f64;
-                    let mut max_y = 0.0_f64;
-                    if want_x || want_y {
-                        let end_x = f64::from(if st.x.flow == Flow::Ltr { ins[2] } else { ins[0] }.max(0.0));
-                        let end_y = f64::from(ins[3].max(0.0));
-                        let mut cur_child: Option<usize> = None;
-                        let mut c_skip = skip_idx;
-                        let mut j = i + 1;
-                        while j < n_len && nodes[j].parent() >= Some(i) {
-                            if !has_non_preorder && let Some(cc) = cur_child {
-                                while c_skip < skip.len() && skip[c_skip].new_start + skip[c_skip].len <= j {
-                                    c_skip += 1;
-                                }
-                                if let Some(sp) = skip.get(c_skip)
-                                    && sp.new_start == j
-                                    && sp.len > 0
-                                    && is_descendant_of(nodes, sp.new_start + sp.len - 1, cc)
-                                {
-                                    j = sp.new_start + sp.len;
-                                    c_skip += 1;
-                                    continue;
-                                }
-                            }
-                            #[cfg(any(test, feature = "test-helpers"))]
-                            { *visited_nodes += 1; }
-                            if nodes[j].parent() == Some(i) {
-                                cur_child = Some(j);
-                                if want_x {
-                                    let span_x = match st.x.flow {
-                                        Flow::Ltr => f64::from(new_geom.target(nodes, j)[2] - t[2]) + end_x,
-                                        Flow::Rtl => f64::from(t[0] - new_geom.target(nodes, j)[0]) + end_x,
-                                    };
-                                    max_x = max_x.max(span_x);
-                                }
-                                if want_y {
-                                    let extra = if any_corr {
-                                        virtual_omitted_under_in(nodes, &self.commit.virtuals, j, &n.path)
-                                    } else {
-                                        0.0
-                                    };
-                                    max_y = max_y.max(f64::from(new_geom.target(nodes, j)[3] - t[3]) + extra + end_y);
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    let ox0 = st.x.shift();
-                    let ox1 = match st.x.flow { Flow::Ltr => ox0.clamp(0.0, max_x), Flow::Rtl => ox0.clamp(-max_x, 0.0) };
-                    let slack = f64::from(st.slack.height());
-                    let oy0 = (st.offset + slack).max(0.0);
-                    let hi = (max_y + slack).max(0.0);
-                    let oy1 = if st.pinned() && sp.stick_bottom { hi } else { oy0.clamp(0.0, hi) };
-                    (
-                        [shift_min[0] + ox0.min(ox1), shift_min[1] + oy0.min(oy1)],
-                        [shift_max[0] + ox0.max(ox1), shift_max[1] + oy0.max(oy1)],
-                    )
-            } else {
-                (shift_min, shift_max)
-            };
-            let (shift_min, shift_max) = if virtual_origin != 0.0 {
-                (
-                    [shift_min[0], shift_min[1] - virtual_origin],
-                    [shift_max[0], shift_max[1] - virtual_origin],
-                )
-            } else {
-                (shift_min, shift_max)
-            };
-            inner[i] = (clip, shift_min, shift_max);
+            let (self_after, alpha_i, inner_i) = self.eval_unseen_node(
+                nodes, i, old_i, parent_alpha, parent_inner, old_geom, new_geom, skip, skip_idx,
+                &eval_flags, #[cfg(any(test, feature = "test-helpers"))] visited_nodes,
+            );
+            alpha[i] = alpha_i;
+            after[i] |= self_after;
+            inner[i] = inner_i;
             visited.push(i);
             i += 1;
         }
