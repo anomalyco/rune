@@ -7,7 +7,9 @@
 use crate::ColorGamut;
 use crate::icc::math::{D50_XYZ, D65_XY, bradford_adapt, mat3_mul, mat3_vec, rgb_to_xyz_d50, xy_to_xyz, xyz_d50_to_lab};
 use crate::icc::parse::{Intent, ToneCurve, parse_profile};
-use crate::icc::transform::{CompiledTransform, F32Transform, GrayTransform, TargetSpace};
+use crate::icc::transform::{
+    CompiledTransform, F32Transform, GrayTransform, TargetSpace, build_inverse_trc_lut,
+};
 use crate::icc::{RgbaColorAction, Transform, classify_rgba};
 use crate::test_fixtures::{
     assemble_icc, assemble_icc_v2, encode_chad_tag, encode_curv_gamma_tag,
@@ -529,4 +531,181 @@ fn standard_65_cubed_rgb_clut_parses_and_transforms_cleanly() {
         px[0].abs_diff(213) <= 1 && px[1].abs_diff(115) <= 1 && px[2].abs_diff(42) <= 1 && px[3] == 255,
         "65^3 CLUT Display P3 [200,120,60] -> {px:?}",
     );
+}
+
+fn ref_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
+    const N: usize = 4096;
+    let mut inv = Vec::with_capacity(N);
+    let ascending = curve.eval(1.0) >= curve.eval(0.0);
+    for i in 0..N {
+        let target = i as f64 / (N - 1) as f64;
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            if (curve.eval(mid) < target) == ascending {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        inv.push((0.5 * (lo + hi)) as f32);
+    }
+    inv
+}
+
+#[test]
+fn inverse_trc_lut_matches_bisection_and_deduplicates_rgb_channels() {
+    let srgb_lut: Vec<f32> = (0..256)
+        .map(|i| rune_core::color::srgb_decode(i as f32 / 255.0))
+        .collect();
+    let curves = [
+        ToneCurve::Identity,
+        ToneCurve::Gamma(1.0),
+        ToneCurve::Gamma(1.8),
+        ToneCurve::Gamma(2.2),
+        ToneCurve::Gamma(0.5),
+        ToneCurve::Gamma(1.0 / 256.0),
+        ToneCurve::Gamma(65535.0 / 256.0),
+        ToneCurve::Gamma(1e-9),
+        ToneCurve::Gamma(1e9),
+        ToneCurve::Gamma(1e-12),
+        ToneCurve::Gamma(1e-18),
+        ToneCurve::Gamma(f64::MIN_POSITIVE),
+        ToneCurve::Gamma(f64::from_bits(1)),
+        ToneCurve::Gamma(1e308),
+        ToneCurve::Gamma(0.0),
+        ToneCurve::Gamma(-0.0),
+        ToneCurve::Gamma(-2.2),
+        ToneCurve::Gamma(f64::INFINITY),
+        ToneCurve::Gamma(f64::NAN),
+        ToneCurve::Lut(vec![]),
+        ToneCurve::Lut(vec![0.35]),
+        ToneCurve::Lut(srgb_lut),
+        ToneCurve::Lut(vec![0.0, 0.0, 0.4, 0.4, 0.4, 1.0]),
+        ToneCurve::Lut(vec![1.0, 0.6, 0.2, 0.0]),
+        ToneCurve::Lut(vec![0.5, 0.5, 0.5, 0.5]),
+        ToneCurve::Lut(vec![0.0, 0.8, 0.2, 1.0]),
+        ToneCurve::Lut(vec![0.0, f32::NAN, 1.0]),
+        ToneCurve::Lut(vec![-0.5, 0.5, 1.5]),
+        ToneCurve::Parametric { kind: 0, params: [2.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 1, params: [2.0, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 2, params: [2.0, 0.8, 0.1, 0.05, 0.0, 0.0, 0.0] },
+        ToneCurve::Parametric {
+            kind: 3,
+            params: [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0],
+        },
+        ToneCurve::Parametric {
+            kind: 3,
+            params: [1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081, 0.0, 0.0],
+        },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 0.9, 0.05, 0.2, 0.1, 0.02, 0.01] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 0.9, 0.05, 0.2, 0.1, 0.0, 0.2] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 1.0, 0.0, 1.0, -0.1, 0.0, 0.0] },
+        ToneCurve::Parametric { kind: 4, params: [2.0, 1.0, 0.0, 0.8, 1.2, 0.0, 0.05] },
+        ToneCurve::Parametric { kind: 99, params: [1.0; 7] },
+    ];
+    for (idx, curve) in curves.iter().enumerate() {
+        let got = build_inverse_trc_lut(curve);
+        let expected = ref_inverse_trc_lut(curve);
+        assert_eq!(got.len(), 4096);
+        for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-6, "curve[{idx}]={curve:?} i={i} got={g} expected={e}");
+        }
+    }
+    let id_inv = build_inverse_trc_lut(&ToneCurve::Identity);
+    assert_eq!((id_inv[0], id_inv[4095]), (0.0, 1.0));
+    let g22_inv = build_inverse_trc_lut(&ToneCurve::Gamma(2.2));
+    assert_eq!((g22_inv[0], g22_inv[4095]), (0.0, 1.0));
+
+    // Bitwise `same_curve` distinguishes `-0.0` vs `+0.0`, distinct NaN payloads, and variants.
+    assert!(ToneCurve::Identity.same_curve(&ToneCurve::Identity));
+    assert!(!ToneCurve::Identity.same_curve(&ToneCurve::Gamma(1.0)));
+    assert!(!ToneCurve::Gamma(-0.0).same_curve(&ToneCurve::Gamma(0.0)));
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002);
+    assert!(ToneCurve::Gamma(nan_a).same_curve(&ToneCurve::Gamma(nan_a)));
+    assert!(!ToneCurve::Gamma(nan_a).same_curve(&ToneCurve::Gamma(nan_b)));
+    assert!(!ToneCurve::Lut(vec![-0.0]).same_curve(&ToneCurve::Lut(vec![0.0])));
+    let nan32 = f32::from_bits(0x7fc0_0001);
+    assert!(ToneCurve::Lut(vec![nan32]).same_curve(&ToneCurve::Lut(vec![nan32])));
+    assert!(!ToneCurve::Lut(vec![0.0]).same_curve(&ToneCurve::Lut(vec![0.0, 0.0])));
+    let p_pos = ToneCurve::Parametric { kind: 0, params: [2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    let p_neg = ToneCurve::Parametric { kind: 0, params: [2.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    assert!(!p_pos.same_curve(&p_neg));
+    let p_nan = ToneCurve::Parametric { kind: 0, params: [2.0, nan_a, 0.0, 0.0, 0.0, 0.0, 0.0] };
+    assert!(p_nan.same_curve(&p_nan));
+
+    // Exercise all RGB TRC dedup partitions (`r==g==b`, `r!=g==b`, `r==g!=b`, `r==b!=g`, distinct).
+    let m = rgb_to_xyz_d50((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XY).unwrap();
+    let r_xyz = encode_xyz_tag([m[0][0], m[1][0], m[2][0]]);
+    let g_xyz = encode_xyz_tag([m[0][1], m[1][1], m[2][1]]);
+    let b_xyz = encode_xyz_tag([m[0][2], m[1][2], m[2][2]]);
+    let wp = encode_xyz_tag(D50_XYZ);
+    let id = encode_curv_identity_tag();
+    let g2 = encode_curv_gamma_tag(2.0);
+    let g4 = encode_curv_gamma_tag(4.0);
+    let build = |tr: &[u8], tg: &[u8], tb: &[u8]| {
+        assemble_icc(
+            b"RGB ",
+            b"XYZ ",
+            &[
+                (b"wtpt", &wp),
+                (b"rXYZ", &r_xyz),
+                (b"gXYZ", &g_xyz),
+                (b"bXYZ", &b_xyz),
+                (b"rTRC", tr),
+                (b"gTRC", tg),
+                (b"bTRC", tb),
+            ],
+        )
+    };
+    let src = parse_profile(&build(&id, &id, &id)).unwrap();
+    let partitions: [(&[u8], &[u8], &[u8], [f32; 3]); 5] = [
+        (&g2, &g2, &g2, [0.5, 0.5, 0.5]),
+        (&id, &g2, &g2, [0.25, 0.5, 0.5]),
+        (&g2, &g2, &id, [0.5, 0.5, 0.25]),
+        (&g2, &id, &g2, [0.5, 0.25, 0.5]),
+        (&id, &g2, &g4, [0.25, 0.5, std::f32::consts::FRAC_1_SQRT_2]),
+    ];
+    for (tr, tg, tb, expected) in partitions {
+        let dst = parse_profile(&build(tr, tg, tb)).unwrap();
+        let tf = F32Transform::compile(&src, &dst, Intent::RelativeColorimetric).unwrap();
+        let mut out = [0.0f32; 3];
+        tf.eval_pixel(&[0.25, 0.25, 0.25], &mut out);
+        for ch in 0..3 {
+            assert!((out[ch] - expected[ch]).abs() < 1e-3, "ch={ch} out={out:?} expected={expected:?}");
+        }
+    }
+
+    // Batched `mft1` and `mft2` decoding keeps exact `f32` bits and rejects truncated tags.
+    let mut mft1 = vec![0u8; 48];
+    mft1[0..4].copy_from_slice(b"mft1");
+    mft1[8..11].copy_from_slice(&[3, 3, 2]);
+    for i in 0..(3 * 256 + 24 + 3 * 256) {
+        mft1.push((i % 256) as u8);
+    }
+    let p1 = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft1)])).unwrap();
+    let c1 = p1.a2b0.unwrap().clut.unwrap().data;
+    assert_eq!(c1.len(), 24);
+    assert_eq!(c1[13].to_bits(), (13.0f32 * (1.0 / 255.0)).to_bits());
+    let p1_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft1[..mft1.len() - 1])])).unwrap();
+    assert!(p1_trunc.a2b0.is_none());
+
+    let mut mft2 = vec![0u8; 52];
+    mft2[0..4].copy_from_slice(b"mft2");
+    mft2[8..11].copy_from_slice(&[3, 3, 2]);
+    mft2[48..50].copy_from_slice(&3u16.to_be_bytes());
+    mft2[50..52].copy_from_slice(&4u16.to_be_bytes());
+    for i in 0u16..(3 * 3 + 24 + 3 * 4) {
+        mft2.extend_from_slice(&(i.wrapping_mul(1031)).to_be_bytes());
+    }
+    let p2 = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2)])).unwrap();
+    let a2b2 = p2.a2b0.unwrap();
+    let c2 = a2b2.clut.as_ref().unwrap().data.as_slice();
+    assert_eq!(c2.len(), 24);
+    assert_eq!(c2[5].to_bits(), (f32::from(14u16.wrapping_mul(1031)) * (1.0 / 65535.0)).to_bits());
+    assert!(matches!(&a2b2.b_curves.as_ref().unwrap()[0], ToneCurve::Lut(v) if v.len() == 4));
+    let p2_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2[..mft2.len() - 1])])).unwrap();
+    assert!(p2_trunc.a2b0.is_none());
 }
