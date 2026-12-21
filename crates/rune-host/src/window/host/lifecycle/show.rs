@@ -99,7 +99,7 @@ impl Host {
         if self.life.finished() || self.poll_gpu_loss() { return; }
         let mut built = false;
         #[cfg(target_os = "macos")]
-        let mut restored_hidden = false;
+        let (mut ordered_in, mut restored_hidden) = (false, false);
         #[cfg(target_os = "windows")]
         let mut restore_maximized = false;
         #[cfg(not(target_os = "windows"))]
@@ -149,7 +149,10 @@ impl Host {
                     #[cfg(target_os = "macos")]
                     {
                         self.sync_metal_surface_host_occluded(false);
-                        restored_hidden |= self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
+                        if let Some(w) = &self.win {
+                            ordered_in |= !self.life.shown() || !w.is_visible_native();
+                            restored_hidden |= w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk;
+                        }
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -233,14 +236,18 @@ impl Host {
                 RevealEffect::Redraw => {
                     if let Some(w) = &self.win { w.request_redraw(); }
                     #[cfg(target_os = "macos")]
-                    if restored_hidden { self.trigger_macos_launch_redraw(event_loop); }
+                    if crate::window::state::macos_reveal_draws_synchronously(false, ordered_in, restored_hidden) {
+                        self.trigger_macos_launch_redraw(event_loop);
+                    }
                 }
                 // No settle, frame, surface configure or acquisition on a cached reveal, unless
                 // the refreshed frame left motion running.
                 RevealEffect::RedrawIfMoving => {
                     if !self.idle && let Some(w) = &self.win { w.request_redraw(); }
                     #[cfg(target_os = "macos")]
-                    if restored_hidden { self.trigger_macos_launch_redraw(event_loop); }
+                    if crate::window::state::macos_reveal_draws_synchronously(true, ordered_in, restored_hidden) {
+                        self.trigger_macos_launch_redraw(event_loop);
+                    }
                 }
             }
         }

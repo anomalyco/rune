@@ -29,7 +29,10 @@
 #[doc(hidden)] pub use reopen::{ReopenState, apply_create_plan};
 #[doc(hidden)] pub use rest::{Rest, RestEffect, RestEvent};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use reveal::{Found, ResumeAction, Reveal, RevealEffect, create_visible, resume_action};
+#[doc(hidden)] pub use reveal::{
+    Found, ResumeAction, Reveal, RevealEffect, create_visible, macos_reveal_draws_synchronously,
+    resume_action,
+};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub use reveal::found_for_window;
 #[cfg(not(target_arch = "wasm32"))]

@@ -278,10 +278,17 @@ impl Host {
         {
             return;
         }
+        let presents = self.meter.totals().presents;
         if let Some(w) = self.win.as_mut() {
             w.admit_urgent_frame();
         }
         self.redraw();
+        // Commit the order-in and presented reveal frame to WindowServer before returning (and
+        // before `shell`), so a deferred transactional resize 2–8 ms later on a two-drawable layer
+        // cannot block inside `nextDrawable` waiting for an uncommitted reveal transaction.
+        if self.meter.totals().presents > presents {
+            crate::platform::macos::flush_present_transaction();
+        }
         self.shell(event_loop);
     }
 

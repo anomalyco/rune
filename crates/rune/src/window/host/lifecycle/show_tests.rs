@@ -4,6 +4,7 @@ use super::{
 };
 use crate::app::{SharedCore, WindowRequest};
 use crate::window::WindowHandle;
+use crate::window::state::macos_reveal_draws_synchronously;
 
 #[test]
 fn resolve_open_token_prefers_explicit_then_env_then_handed() {
@@ -160,4 +161,109 @@ fn show_and_focus_route_all_unminimize_paths_through_unminimize_window() {
     assert_eq!(call_sites, 1);
     assert!(show.contains("unminimize_window(w, true, restore_maximized);"));
     assert!(show.contains("unminimize_window(w, w.is_minimized_native(), false);"));
+}
+
+#[test]
+fn macos_reveal_draws_synchronously_truth_table_keeps_cached_launchers_zero_redraw() {
+    let cases = [
+        // (cached, ordered_in, restored_hidden, expected)
+        (false, false, false, false),
+        (false, false, true, true),
+        // Ordered in after a resize while hidden moved HiddenDrawable Shrunk -> Full.
+        (false, true, false, true),
+        (false, true, true, true),
+        (true, false, false, false),
+        (true, false, true, true),
+        // Reveal::Cached launcher panels must stay zero-redraw unless a shrunk drawable was restored.
+        (true, true, false, false),
+        (true, true, true, true),
+    ];
+    for (cached, ordered_in, restored_hidden, expected) in cases {
+        assert_eq!(
+            macos_reveal_draws_synchronously(cached, ordered_in, restored_hidden),
+            expected,
+            "cached={cached}, ordered_in={ordered_in}, restored_hidden={restored_hidden}",
+        );
+    }
+}
+
+#[test]
+fn macos_reveal_flushes_presented_transaction_and_land_frame_syncs_surface() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let show = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle/show.rs"))
+        .expect("read show.rs");
+    let reveal_body = show
+        .split("pub fn reveal(")
+        .nth(1)
+        .and_then(|s| s.split("fn startup_token(").next())
+        .expect("Host::reveal body");
+    assert!(
+        reveal_body.contains("ordered_in |= !self.life.shown() || !w.is_visible_native();"),
+        "RevealEffect::OrderIn must set ordered_in only when ordering in a hidden/non-visible window",
+    );
+    let redraw_arm = reveal_body
+        .split("RevealEffect::Redraw =>")
+        .nth(1)
+        .and_then(|s| s.split("RevealEffect::RedrawIfMoving =>").next())
+        .expect("RevealEffect::Redraw arm");
+    assert!(
+        redraw_arm.contains("macos_reveal_draws_synchronously(false, ordered_in, restored_hidden)"),
+        "RevealEffect::Redraw must gate trigger_macos_launch_redraw on macos_reveal_draws_synchronously(false, ...)",
+    );
+    let cached_arm = reveal_body
+        .split("RevealEffect::RedrawIfMoving =>")
+        .nth(1)
+        .expect("RevealEffect::RedrawIfMoving arm");
+    assert!(
+        cached_arm.contains("macos_reveal_draws_synchronously(true, ordered_in, restored_hidden)"),
+        "RevealEffect::RedrawIfMoving must keep cached launcher reveals gated on macos_reveal_draws_synchronously(true, ...)",
+    );
+
+    let first_frame = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/create/first_frame.rs"))
+        .expect("read first_frame.rs");
+    let trigger_body = first_frame
+        .split("fn trigger_macos_launch_redraw(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn maybe_detach_macos_launch_hook(").next())
+        .expect("Host::trigger_macos_launch_redraw body");
+    let snapshot_pos = trigger_body
+        .find("let presents = self.meter.totals().presents;")
+        .expect("presents snapshot before redraw");
+    let redraw_pos = trigger_body.find("self.redraw();").expect("self.redraw() call");
+    let gate_pos = trigger_body
+        .find("self.meter.totals().presents > presents")
+        .expect("presents delta gate before flush");
+    let flush_pos = trigger_body
+        .find("crate::platform::macos::flush_present_transaction();")
+        .expect("flush_present_transaction() call");
+    let shell_pos = trigger_body.find("self.shell(event_loop);").expect("self.shell(event_loop) call");
+    assert!(
+        snapshot_pos < redraw_pos && redraw_pos < gate_pos && gate_pos < flush_pos && flush_pos < shell_pos,
+        "trigger_macos_launch_redraw must snapshot presents, redraw, flush_present_transaction when presents grew, then call shell",
+    );
+    assert!(
+        !trigger_body.contains("flush_launch_transaction("),
+        "trigger_macos_launch_redraw must use flush_present_transaction rather than emitting a first-frame launch mark",
+    );
+
+    let stepping = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/stepping.rs"))
+        .expect("read stepping.rs");
+    let land_body = stepping
+        .split("pub fn land_frame(")
+        .nth(1)
+        .and_then(|s| s.split("const fn should_hold_wayland_clipboard(").next())
+        .expect("Host::land_frame body");
+    let did_land_pos = land_body
+        .find("let did_land = moving.is_some();")
+        .expect("did_land captured before consuming moving");
+    let sync_origin_pos = land_body.find("self.sync_origin();").expect("self.sync_origin() call");
+    let sync_guard_pos = land_body.find("if did_land").expect("if did_land guard");
+    let sync_surface_pos = land_body
+        .find("self.sync_surface_size();")
+        .expect("self.sync_surface_size() call");
+    assert!(
+        did_land_pos < sync_origin_pos && sync_origin_pos < sync_guard_pos && sync_guard_pos < sync_surface_pos,
+        "Host::land_frame must record did_land, call sync_origin, then call sync_surface_size when did_land is true",
+    );
 }

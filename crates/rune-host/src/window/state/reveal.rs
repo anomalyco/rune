@@ -178,3 +178,19 @@ impl Reveal {
 ) -> bool {
     !launcher && (started || option_visible)
 }
+
+/// Whether a macOS `Host::reveal` should run a synchronous redraw and flush the resulting Core
+/// Animation transaction.
+///
+/// Non-cached reveals (`Reveal::Show`, `Reveal::Open`) redraw synchronously whenever the reveal
+/// ordered a hidden window in (including when a resize while hidden already transitioned
+/// `HiddenDrawable` from `Shrunk` back to `Full` via `Configured`) or restored a shrunk hidden
+/// drawable (such as on unminimize). Cached launcher reveals (`Reveal::Cached`) stay gated
+/// strictly on `restored_hidden` so steady-state launcher reveals remain zero-redraw.
+#[doc(hidden)] pub const fn macos_reveal_draws_synchronously(
+    cached: bool,
+    ordered_in: bool,
+    restored_hidden: bool,
+) -> bool {
+    if cached { restored_hidden } else { ordered_in || restored_hidden }
+}
