@@ -151,6 +151,7 @@ fn predict_stack_dw_face(
 }
 
 /// `sys_ids` must be sorted in ascending `FamilyId` order.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fonts: &Collection,
@@ -166,12 +167,13 @@ fn predict_windows_weights_and_bold(
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
     cuts: &mut Vec<usize>,
-) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
+    pre_bold_ranges: &mut Vec<Range<usize>>,
+) -> Vec<(Range<usize>, f32)> {
+    pre_bold_ranges.clear();
     if text.is_empty() || sys_ids.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut pre_weights: Vec<(Range<usize>, f32)> = Vec::new();
-    let mut pre_bold_ranges: Vec<Range<usize>> = Vec::new();
     let simple = spans
         .iter()
         .all(|s| !(s.start < s.end && (s.mono || s.italic || s.weight.is_some())))
@@ -236,7 +238,7 @@ fn predict_windows_weights_and_bold(
             }
         }
     }
-    (pre_weights, pre_bold_ranges)
+    pre_weights
 }
 
 impl TextSystem {
@@ -472,6 +474,7 @@ impl TextSystem {
         l
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_rebreak_cached(
         &mut self,
