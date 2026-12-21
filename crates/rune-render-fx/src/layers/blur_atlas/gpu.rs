@@ -4,12 +4,11 @@
 
 use super::rebind::LayersBlurAtlasRebindSuperFxExt as _;
 use super::capture::LayersBlurAtlasCaptureSuperFxExt as _;
-use std::mem::size_of;
 
 use super::super::plan::{Disposition, rect_of};
 use super::super::*;
 use super::capture::{find_matching_occupied, tiles_overlap};
-use super::rebind::scratch_size_fits;
+use super::rebind::{INITIAL_QUAD_CAP, resize_vertex_buffer, scratch_size_fits, trim_vec_cap};
 use super::{
     ActiveAtlasTile, BlurAtlasPlan, BlurAtlasQuad, BlurCompositeSource, BlurPassUniform, BlurTier,
     COMPOSITE_MODE_REDUCED, COMPOSITE_MODE_SMALL_2D, CapturedTileRecord, PageCaptureMode,
@@ -205,7 +204,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 let mut need_full = false;
                 for (si, tile) in packed.tiles.iter().enumerate() {
                     let (csig, _, _) = scratch.tile_sigs[si];
-                    if find_matching_occupied(occupied, tile.atlas_pos, tile.size, tile.capture_rect, csig) {
+                    if find_matching_occupied(occupied, si, tile.atlas_pos, tile.size, tile.capture_rect, csig) {
                         scratch.tile_dirty[si] = false;
                     } else {
                         any_dirty = true;
@@ -554,8 +553,10 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             page.skip_blur = can_skip_blur;
             page.tiles.clear();
             page.tiles.extend_from_slice(&scratch.active_tiles);
+            trim_vec_cap(&mut page.tiles, INITIAL_QUAD_CAP);
             page.capture_cmds.clear();
             page.capture_cmds.extend_from_slice(&scratch.capture_cmd_scratch);
+            trim_vec_cap(&mut page.capture_cmds, INITIAL_QUAD_CAP);
             page.cohort_layout.clone_from(&packed.cohort_slots);
             page.direct_extent = new_direct_extent;
             page.direct_count = scratch.direct_scratch.len() as u32;
@@ -563,16 +564,10 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             page.reduced_count = scratch.red_pre.len() as u32;
 
             if !instances_bytes_eq(&page.last_composite_quads, &scratch.comp_scratch) {
-                if scratch.comp_scratch.len() > page.composite_quads_cap {
-                    let next_cap = scratch.comp_scratch.len().next_power_of_two();
-                    page.composite_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
-                        label: Some("blur atlas composite quads"),
-                        size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }).into();
-                    page.composite_quads_cap = next_cap;
-                }
+                resize_vertex_buffer::<Instance>(
+                    device, &mut page.composite_quads, &mut page.composite_quads_cap,
+                    scratch.comp_scratch.len(), INITIAL_QUAD_CAP, "blur atlas composite quads",
+                );
                 if !scratch.comp_scratch.is_empty() {
                     staging.write_buffer(
                         &page.composite_quads,
@@ -582,6 +577,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 }
                 page.last_composite_quads.clear();
                 page.last_composite_quads.extend_from_slice(&scratch.comp_scratch);
+                trim_vec_cap(&mut page.last_composite_quads, INITIAL_QUAD_CAP);
             }
 
             if capture_mode != PageCaptureMode::Skip {
@@ -600,16 +596,11 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         });
                     }
                 }
-                if scratch.capture_inst_scratch.len() > page.capture_instances_cap {
-                    let next_cap = scratch.capture_inst_scratch.len().next_power_of_two();
-                    page.capture_instances = device.create_buffer(&rune_gpu::BufferDescriptor {
-                        label: Some("blur atlas capture instances"),
-                        size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }).into();
-                    page.capture_instances_cap = next_cap;
-                }
+                trim_vec_cap(&mut page.occupied_tiles, INITIAL_QUAD_CAP);
+                resize_vertex_buffer::<Instance>(
+                    device, &mut page.capture_instances, &mut page.capture_instances_cap,
+                    scratch.capture_inst_scratch.len(), INITIAL_QUAD_CAP, "blur atlas capture instances",
+                );
                 if !scratch.capture_inst_scratch.is_empty() {
                     staging.write_buffer(
                         &page.capture_instances,
@@ -617,16 +608,10 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         bytemuck::cast_slice(&scratch.capture_inst_scratch),
                     );
                 }
-                if scratch.nested_quad_scratch.len() > page.nested_quads_cap {
-                    let next_cap = scratch.nested_quad_scratch.len().next_power_of_two();
-                    page.nested_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
-                        label: Some("blur atlas nested quads"),
-                        size: (next_cap * size_of::<Instance>()) as u64,
-                        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }).into();
-                    page.nested_quads_cap = next_cap;
-                }
+                resize_vertex_buffer::<Instance>(
+                    device, &mut page.nested_quads, &mut page.nested_quads_cap,
+                    scratch.nested_quad_scratch.len(), INITIAL_QUAD_CAP, "blur atlas nested quads",
+                );
                 if !scratch.nested_quad_scratch.is_empty() {
                     staging.write_buffer(
                         &page.nested_quads,
@@ -651,17 +636,11 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             // Upload Direct-H quad + uniform only when changed (always 1 pass!).
             let mut added_writes = 0usize;
             if !direct_same {
+                resize_vertex_buffer::<BlurAtlasQuad>(
+                    device, &mut page.direct_quads, &mut page.direct_quads_cap,
+                    scratch.direct_scratch.len(), INITIAL_QUAD_CAP, "blur atlas direct quads",
+                );
                 if !scratch.direct_scratch.is_empty() {
-                    if scratch.direct_scratch.len() > page.direct_quads_cap {
-                        let next_cap = scratch.direct_scratch.len().next_power_of_two();
-                        page.direct_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
-                            label: Some("blur atlas direct quads"),
-                            size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }).into();
-                        page.direct_quads_cap = next_cap;
-                    }
                     staging.write_buffer(
                         &page.direct_quads,
                         0,
@@ -675,6 +654,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 }
                 page.last_direct_quads.clear();
                 page.last_direct_quads.extend_from_slice(&scratch.direct_scratch);
+                trim_vec_cap(&mut page.last_direct_quads, INITIAL_QUAD_CAP);
                 page.last_direct_extent = new_direct_extent;
             }
 
@@ -686,18 +666,13 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 page.last_reduced_quads.extend_from_slice(&scratch.red_pre);
                 page.last_reduced_quads.extend_from_slice(&scratch.red_h);
                 page.last_reduced_quads.extend_from_slice(&scratch.red_v);
+                trim_vec_cap(&mut page.last_reduced_quads, INITIAL_QUAD_CAP * 3);
                 page.last_reduced_extent = new_reduced_extent;
+                resize_vertex_buffer::<BlurAtlasQuad>(
+                    device, &mut page.reduced_quads, &mut page.reduced_quads_cap,
+                    total_red, INITIAL_QUAD_CAP * 3, "blur atlas reduced quads",
+                );
                 if !scratch.red_pre.is_empty() {
-                    if total_red > page.reduced_quads_cap {
-                        let next_cap = total_red.next_power_of_two();
-                        page.reduced_quads = device.create_buffer(&rune_gpu::BufferDescriptor {
-                            label: Some("blur atlas reduced quads"),
-                            size: (next_cap * size_of::<BlurAtlasQuad>()) as u64,
-                            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        }).into();
-                        page.reduced_quads_cap = next_cap;
-                    }
                     staging.write_buffer(
                         &page.reduced_quads,
                         0,

@@ -13,7 +13,7 @@ use super::{
     TileCaptureSlot,
 };
 
-const INITIAL_QUAD_CAP: usize = 64;
+pub(super) const INITIAL_QUAD_CAP: usize = 64;
 /// Threshold above which parent-composite membership switches from linear scan to `FxHashSet`.
 const PARENT_HASH_THRESHOLD: usize = 16;
 
@@ -99,6 +99,51 @@ pub(super) fn scratch_size_fits(have: [u32; 2], need: [u32; 2]) -> bool {
     let have_area = u64::from(have[0]).saturating_mul(u64::from(have[1]));
     let need_area = u64::from(need[0]).saturating_mul(u64::from(need[1]));
     have[0] >= need[0] && have[1] >= need[1] && have_area <= need_area.saturating_mul(2)
+}
+
+/// Returns the next power-of-two capacity when `need` exceeds `cap` or `cap` is at least 4× the
+/// rounded floor (`need.max(min_cap).next_power_of_two()`), keeping a hysteresis band.
+#[inline]
+fn target_buffer_cap(cap: usize, need: usize, min_cap: usize) -> Option<usize> {
+    let base = need.max(min_cap).checked_next_power_of_two()?;
+    if need > cap || base.checked_mul(4).is_some_and(|lim| cap >= lim) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Grows or shrinks (4× hysteresis) a vertex buffer only when the caller is about to overwrite it.
+#[inline]
+pub(super) fn resize_vertex_buffer<T>(
+    device: &rune_gpu::Device,
+    buf: &mut rune_staging::OwnedBuffer,
+    cap: &mut usize,
+    need: usize,
+    min_cap: usize,
+    label: &'static str,
+) {
+    let Some(next_cap) = target_buffer_cap(*cap, need, min_cap) else {
+        return;
+    };
+    *buf = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: Some(label),
+        size: next_cap.saturating_mul(size_of::<T>()) as u64,
+        usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }));
+    *cap = next_cap;
+}
+
+/// Shrinks `v` with 4× hysteresis once its capacity reaches 4× its rounded floor.
+#[inline]
+pub(super) fn trim_vec_cap<T>(v: &mut Vec<T>, min_cap: usize) {
+    let Some(target) = v.len().max(min_cap).checked_next_power_of_two() else {
+        return;
+    };
+    if target.checked_mul(4).is_some_and(|lim| v.capacity() >= lim) {
+        v.shrink_to(target);
+    }
 }
 
 impl LayersBlurAtlasRebindFxExt for crate::Renderer {
@@ -527,4 +572,40 @@ pub(crate) trait LayersBlurAtlasRebindSuperFxExt {
     fn make_blur_scratch_tex(p0: &rune_gpu::Device, p1: &'static str, p2: [u32; 2], p3: rune_gpu::TextureFormat) -> (rune_staging::OwnedTexture, rune_gpu::TextureView);
     fn make_tile_capture_slot(&mut self, p0: &rune_gpu::Device) -> TileCaptureSlot;
     fn make_atlas_page(&mut self, p0: &rune_gpu::Device, p1: u16, p2: [u32; 2], p3: [u32; 2], p4: rune_gpu::TextureFormat, p5: usize) -> AtlasPage;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{target_buffer_cap, trim_vec_cap};
+
+    #[test]
+    fn target_buffer_cap_hysteresis_and_bounds() {
+        assert_eq!(target_buffer_cap(64, 64, 64), None);
+        assert_eq!(target_buffer_cap(64, 65, 64), Some(128));
+        assert_eq!(target_buffer_cap(16, 20, 64), Some(64));
+        assert_eq!(target_buffer_cap(64, 0, 64), None);
+        assert_eq!(target_buffer_cap(255, 64, 64), None);
+        assert_eq!(target_buffer_cap(256, 64, 64), Some(64));
+        assert_eq!(target_buffer_cap(256, 65, 64), None);
+        assert_eq!(target_buffer_cap(256, 0, 64), Some(64));
+        assert_eq!(target_buffer_cap(192, 0, 192), None);
+        assert_eq!(target_buffer_cap(1024, 3, 192), Some(256));
+        assert_eq!(target_buffer_cap(64, usize::MAX, 64), None);
+        assert_eq!(target_buffer_cap(usize::MAX, (usize::MAX >> 1) + 1, 64), None);
+        for need in [64, 128, 64, 128] {
+            assert_eq!(target_buffer_cap(128, need, 64), None);
+        }
+    }
+
+    #[test]
+    fn trim_vec_cap_hysteresis() {
+        let mut v: Vec<u64> = Vec::with_capacity(1024);
+        v.extend(0..10);
+        trim_vec_cap(&mut v, 64);
+        assert!((64..256).contains(&v.capacity()) && v.len() == 10);
+        let mut mid: Vec<u64> = Vec::with_capacity(128);
+        let kept = mid.capacity();
+        trim_vec_cap(&mut mid, 64);
+        assert_eq!(mid.capacity(), kept);
+    }
 }

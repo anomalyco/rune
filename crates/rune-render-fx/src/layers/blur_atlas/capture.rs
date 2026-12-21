@@ -22,17 +22,24 @@ pub(super) fn tiles_overlap(a_pos: [u32; 2], a_size: [u32; 2], b_pos: [u32; 2], 
 #[inline]
 pub(super) fn find_matching_occupied(
     occupied: &[CapturedTileRecord],
+    hint_idx: usize,
     atlas_pos: [u32; 2],
     size: [u32; 2],
     captured_rect: [i32; 4],
     capture_sig: (u64, u64),
 ) -> bool {
-    occupied.iter().any(|rec| {
+    let matches = |rec: &CapturedTileRecord| {
         rec.atlas_pos == atlas_pos
             && rec.size == size
             && rec.captured_rect == captured_rect
             && rec.capture_sig == capture_sig
-    })
+    };
+    if occupied.get(hint_idx).is_some_and(matches) {
+        return true;
+    }
+    let split = hint_idx.min(occupied.len());
+    let after = hint_idx.saturating_add(1).min(occupied.len());
+    occupied[..split].iter().any(matches) || occupied[after..].iter().any(matches)
 }
 
 #[inline]
@@ -498,4 +505,29 @@ impl LayersBlurAtlasCapturePrivFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersBlurAtlasCapturePrivFxExt {
     fn emit_plain_capture_span(&self, p0: &[Instance], p1: Range<u32>, p2: u32, p3: f32, p4: f32, p5: [u32; 2], p6: [u32; 4], p7: [u32; 4], p8: bool, p9: &mut BatchBind, p10: &mut Vec<Instance>, p11: &mut Vec<CaptureCmd>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CapturedTileRecord, find_matching_occupied};
+
+    fn rec(id: u32) -> CapturedTileRecord {
+        CapturedTileRecord {
+            atlas_pos: [id * 16, 0], size: [16, 16],
+            captured_rect: [id as i32, 0, 16, 16], capture_sig: (u64::from(id), 1), image_mask: 0,
+        }
+    }
+
+    #[test]
+    fn find_matching_occupied_hint_and_fallback() {
+        let r = [rec(1), rec(2), rec(3)];
+        assert!(find_matching_occupied(&r, 1, r[1].atlas_pos, r[1].size, r[1].captured_rect, r[1].capture_sig));
+        assert!(find_matching_occupied(&r, 1, r[0].atlas_pos, r[0].size, r[0].captured_rect, r[0].capture_sig));
+        assert!(find_matching_occupied(&r, 1, r[2].atlas_pos, r[2].size, r[2].captured_rect, r[2].capture_sig));
+        assert!(find_matching_occupied(&r, 3, r[2].atlas_pos, r[2].size, r[2].captured_rect, r[2].capture_sig));
+        assert!(find_matching_occupied(&r, usize::MAX, r[0].atlas_pos, r[0].size, r[0].captured_rect, r[0].capture_sig));
+        assert!(!find_matching_occupied(&r, 1, r[1].atlas_pos, r[1].size, r[1].captured_rect, (2, 9)));
+        assert!(!find_matching_occupied(&[], 0, r[0].atlas_pos, r[0].size, r[0].captured_rect, r[0].capture_sig));
+        assert!(!find_matching_occupied(&[], usize::MAX, r[0].atlas_pos, r[0].size, r[0].captured_rect, r[0].capture_sig));
+    }
 }
