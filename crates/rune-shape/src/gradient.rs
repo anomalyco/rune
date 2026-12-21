@@ -1,5 +1,7 @@
 //! Linear and radial colour gradients and 2D rotation helpers for [`Shape`](super::Shape).
 
+use std::sync::Arc;
+
 use rune_core::color::Color;
 
 /// Maximum colour stops stored on a [`Gradient`].
@@ -46,11 +48,11 @@ pub enum GradientKind {
 
 /// Compact stop storage: `0` or `2` normalized `(position, color)` stops live inline with zero
 /// heap allocation (single-stop inputs always expand to `[(0.0, c), (1.0, c)]`); ramps of `3..`
-/// stops spill to a boxed slice.
+/// stops spill to a reference-counted slice so clones and geometry transforms share them.
 enum Stops {
     Empty,
     Pair([(f32, Color); 2]),
-    Heap(Box<[(f32, Color)]>),
+    Heap(Arc<[(f32, Color)]>),
 }
 
 impl Stops {
@@ -69,6 +71,9 @@ impl Stops {
     }
 
     fn map_alpha(&self, a: f32) -> Self {
+        if a == 1.0 {
+            return self.clone();
+        }
         let scale = |(t, c): (f32, Color)| (t, Color { a: c.a * a, ..c });
         match self {
             Self::Empty => Self::Empty,
@@ -89,7 +94,7 @@ impl Clone for Stops {
         match self {
             Self::Empty => Self::Empty,
             Self::Pair(pair) => Self::Pair(*pair),
-            Self::Heap(v) => Self::Heap(v.clone()),
+            Self::Heap(v) => Self::Heap(Arc::clone(v)),
         }
     }
 }
@@ -97,6 +102,12 @@ impl Clone for Stops {
 impl PartialEq for Stops {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        // Stop positions `t` are filtered to finite `0.0..=1.0`; `Color` channels are kept as
+        // passed, so a shared `Heap` ramp containing a `NaN` channel equals its own clones
+        // (matching `Area` and `DiagramPathSpec` and keeping `LiveShape::set` diffing `O(1)`).
+        if let (Self::Heap(a), Self::Heap(b)) = (self, other) && Arc::ptr_eq(a, b) {
+            return true;
+        }
         self.as_slice() == other.as_slice()
     }
 }
@@ -169,7 +180,7 @@ fn normalize_stops(raw: &[(f32, Color)]) -> Stops {
             u64::from(rune_core::sort::f32_sort_key(s.0))
         });
         vec.truncate(MAX_STOPS);
-        Stops::Heap(vec.into_boxed_slice())
+        Stops::Heap(Arc::from(vec))
     } else {
         match count {
             0 => Stops::Empty,
