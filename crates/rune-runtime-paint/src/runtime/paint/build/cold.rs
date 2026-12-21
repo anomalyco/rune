@@ -662,7 +662,7 @@ pub(super) fn record_presence_blur_cold(paint: &mut paint_state::PaintState, tre
     let scale = paint.inh_mod_of(pinh).scale;
     let pc = pcold_buf.unwrap_or_else(|| paint.inh_cold_of(pinh));
     let (anchor, anchor_to) = (pc.anchor, pc.anchor_to);
-    layers::presence_blur::record_presence_blur_cohort_tree(&mut paint.presence_blur_cohort, tree, scene, present_len, true, i, raw_edges, scale, anchor, anchor_to, clip, vp, s, blur);
+    layers::record_presence_blur_cohort_tree(&mut paint.presence_blur_cohort, tree, scene, present_len, true, i, raw_edges, scale, anchor, anchor_to, clip, vp, s, blur);
 }
 
 #[cold] #[inline(never)]
@@ -680,9 +680,11 @@ pub(super) fn resolve_animating_rest_cold(rt: &RuntimeCore, id: NodeId, s: f32, 
 #[cold] #[inline(never)]
 pub(super) fn try_self_origin_contain_cold(rt: &RuntimeCore, i: usize, (s, animating, steps, pc_snap_layer, pc_anchor_eq): (f32, bool, bool, u32, bool), (rest, raw_edges, press_off_by): (Option<MRect>, [f32; 4], [f32; 2]), pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, self_origin_state: &mut ([f32; 2], [f32; 2])) -> bool {
     let n = rt.tree.node(i);
-    if n.above.is_some() || pc_snap_layer != 0 || (rt.paint.inh_mod_of(pinh).scale - 1.0).abs() > 1e-5 || !pc_anchor_eq { return false; }
-    let pc = pcold_buf.get_or_insert_with(|| *rt.paint.inh_cold_of(pinh));
-    apply_self_origin_contain_cold(&rt.scene, n.id, s, animating, steps, rest, raw_edges, press_off_by, pinh, pc, self_origin_state)
+    if n.above.is_none() && pc_snap_layer == 0 && (rt.paint.inh_mod_of(pinh).scale - 1.0).abs() <= 1e-5 && pc_anchor_eq {
+        let pc = pcold_buf.get_or_insert_with(|| *rt.paint.inh_cold_of(pinh));
+        return apply_self_origin_contain_cold(&rt.scene, n.id, s, animating, steps, rest, raw_edges, press_off_by, pinh, pc, self_origin_state);
+    }
+    false
 }
 
 #[cold] #[inline(never)]

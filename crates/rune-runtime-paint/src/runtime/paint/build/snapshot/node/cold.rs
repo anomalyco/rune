@@ -19,7 +19,7 @@ use crate::runtime::motion::props::{
 use crate::runtime::paint::blend::premul;
 use crate::runtime::paint::build::cold::material_box_in_view;
 use crate::runtime::paint::paint_ext::{
-    PaintBuildSnapshotGridCoreExt, PaintStateBuildSnapshotExt, PaintWebImageCoreExt,
+    PaintBuildSnapshotGridCoreExt, PaintSlotExt, PaintStateBuildSnapshotExt, PaintWebImageCoreExt,
 };
 use crate::runtime::paint::{pixel_snap, tracks as paint_tracks};
 
