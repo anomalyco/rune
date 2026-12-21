@@ -114,9 +114,27 @@ fn accumulate_slice_union(
     MiddleStep::Done(k - slice_end)
 }
 
+#[inline]
+fn step_unequal(
+    inst: &Instance,
+    ctx: UnionCtx,
+    stack: &mut Vec<[u32; 4]>,
+    acc: &mut Option<[u32; 4]>,
+    synced_depth: &mut usize,
+    prefix_floor: &mut usize,
+) -> Option<MiddleStep> {
+    if let Some(stop) = step_union_inst(inst, ctx, stack, acc, true) {
+        return Some(stop);
+    }
+    *synced_depth = (*synced_depth).min(stack.len());
+    *prefix_floor = (*prefix_floor).min(*synced_depth);
+    None
+}
+
 /// Monotonic two-pointer union over unequal-length middle slices (`old_mid.len() != new_mid.len()`)
-/// that skips byte-identical interior runs under synced layer stacks while still validating every
-/// skipped instance for non-pointwise layers, effects, and `NaN` geometry.
+/// seeded with `old_stack` from `prefix_layer_clip`. Skips byte-identical interior runs under
+/// synced layer stacks and drains deeper unbalanced layer subtrees back to `synced_depth` while
+/// still validating every visited instance for non-pointwise layers, effects, and `NaN` geometry.
 fn accumulate_unequal_union(
     old_mid: &[Instance],
     new_mid: &[Instance],
@@ -125,9 +143,12 @@ fn accumulate_unequal_union(
     old_stack: &mut Vec<[u32; 4]>,
     acc: &mut Option<[u32; 4]>,
 ) -> MiddleStep {
-    old_stack.clear();
-    let mut new_stack = Vec::new();
-    let mut synced_depth = 0usize;
+    // Clear `prefix_clip` because open prefix clips live in `old_stack`/`new_stack` and must stop
+    // applying once popped by a matching `Kind::LayerEnd` inside the middle slice.
+    let ctx = UnionCtx { prefix_clip: None, ..ctx };
+    let mut new_stack = old_stack.clone();
+    let mut synced_depth = old_stack.len();
+    let mut prefix_floor = synced_depth;
     let mut probe_budget = primitive_clusters::SYNC_PROBE_BUDGET;
     let (mut oi, mut ni) = (0usize, 0usize);
 
@@ -144,6 +165,7 @@ fn accumulate_unequal_union(
             } else if old_stack.len() < prev_len {
                 new_stack.pop();
                 synced_depth -= 1;
+                prefix_floor = prefix_floor.min(synced_depth);
             }
             oi += 1;
             ni += 1;
@@ -156,55 +178,61 @@ fn accumulate_unequal_union(
             match shift {
                 primitive_clusters::SyncShift::AdvanceNew(d) => {
                     for inst in &new_mid[ni..ni + d] {
-                        if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+                        if let Some(stop) = step_unequal(inst, ctx, &mut new_stack, acc, &mut synced_depth, &mut prefix_floor) {
                             return stop;
                         }
-                        synced_depth = synced_depth.min(new_stack.len());
                     }
                     ni += d;
                     continue;
                 }
                 primitive_clusters::SyncShift::AdvanceOld(d) => {
                     for inst in &old_mid[oi..oi + d] {
-                        if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+                        if let Some(stop) = step_unequal(inst, ctx, old_stack, acc, &mut synced_depth, &mut prefix_floor) {
                             return stop;
                         }
-                        synced_depth = synced_depth.min(old_stack.len());
                     }
                     oi += d;
                     continue;
                 }
             }
         }
-        if let Some(stop) = step_union_inst(&old_mid[oi], ctx, old_stack, acc, true) {
+        if let Some(stop) = step_unequal(&old_mid[oi], ctx, old_stack, acc, &mut synced_depth, &mut prefix_floor) {
             return stop;
         }
-        synced_depth = synced_depth.min(old_stack.len());
-        if let Some(stop) = step_union_inst(&new_mid[ni], ctx, &mut new_stack, acc, true) {
+        if let Some(stop) = step_unequal(&new_mid[ni], ctx, &mut new_stack, acc, &mut synced_depth, &mut prefix_floor) {
             return stop;
         }
-        synced_depth = synced_depth.min(new_stack.len());
         oi += 1;
         ni += 1;
+        while oi < old_mid.len() && old_stack.len() > synced_depth {
+            if let Some(stop) = step_unequal(&old_mid[oi], ctx, old_stack, acc, &mut synced_depth, &mut prefix_floor) {
+                return stop;
+            }
+            oi += 1;
+        }
+        while ni < new_mid.len() && new_stack.len() > synced_depth {
+            if let Some(stop) = step_unequal(&new_mid[ni], ctx, &mut new_stack, acc, &mut synced_depth, &mut prefix_floor) {
+                return stop;
+            }
+            ni += 1;
+        }
     }
 
     for inst in &old_mid[oi..] {
-        if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+        if let Some(stop) = step_unequal(inst, ctx, old_stack, acc, &mut synced_depth, &mut prefix_floor) {
             return stop;
         }
-        synced_depth = synced_depth.min(old_stack.len());
     }
     for inst in &new_mid[ni..] {
-        if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+        if let Some(stop) = step_unequal(inst, ctx, &mut new_stack, acc, &mut synced_depth, &mut prefix_floor) {
             return stop;
         }
-        synced_depth = synced_depth.min(new_stack.len());
     }
     if old_stack.len() != new_stack.len() {
         return MiddleStep::Unsafe;
     }
     let mut tail = 0usize;
-    while !old_stack.is_empty() {
+    while old_stack.len() > prefix_floor {
         let Some(inst) = suffix.get(tail) else { return MiddleStep::Unsafe; };
         if old_stack.len() == synced_depth && new_stack.len() == synced_depth {
             let prev_len = old_stack.len();
@@ -217,18 +245,37 @@ fn accumulate_unequal_union(
             } else if old_stack.len() < prev_len {
                 new_stack.pop();
                 synced_depth -= 1;
+                prefix_floor = prefix_floor.min(synced_depth);
             }
         } else {
-            if let Some(stop) = step_union_inst(inst, ctx, old_stack, acc, true) {
+            if let Some(stop) = step_unequal(inst, ctx, old_stack, acc, &mut synced_depth, &mut prefix_floor) {
                 return stop;
             }
-            synced_depth = synced_depth.min(old_stack.len());
-            if let Some(stop) = step_union_inst(inst, ctx, &mut new_stack, acc, true) {
+            if let Some(stop) = step_unequal(inst, ctx, &mut new_stack, acc, &mut synced_depth, &mut prefix_floor) {
                 return stop;
             }
-            synced_depth = synced_depth.min(new_stack.len());
         }
         tail += 1;
+    }
+    if prefix_floor > 0 {
+        let mut open = prefix_floor;
+        for inst in &suffix[tail..] {
+            match inst.kind() {
+                Some(Kind::Layer) => {
+                    let Some(next) = open.checked_add(1) else { return MiddleStep::Unsafe; };
+                    open = next;
+                }
+                Some(Kind::LayerEnd) => {
+                    let Some(next) = open.checked_sub(1) else { return MiddleStep::Unsafe; };
+                    open = next;
+                }
+                None => return MiddleStep::Unsafe,
+                Some(_) => {}
+            }
+        }
+        if open != 0 {
+            return MiddleStep::Unsafe;
+        }
     }
     MiddleStep::Done(tail)
 }
@@ -244,7 +291,6 @@ fn accumulate_unequal_union(
 ) -> Area {
     s.diff_escalated = true;
     let Some(prefix_clip) = prefix_layer_clip(&old_full[..start], size, &mut s.clip_stack) else { return Area::All; };
-    let prefix_depth = s.clip_stack.len();
     if allow_suffix_occlude && end > 0 {
         occlude::collect_suffix_occluders(old_full, new_full, start, end, size, &mut s.suffix_occluders);
     } else {
@@ -261,8 +307,7 @@ fn accumulate_unequal_union(
     if matches!(fallback, Area::Many | Area::All) {
         let cluster_ctx = primitive_clusters::ClusterCtx {
             size,
-            prefix_clip,
-            prefix_depth,
+            prefix_clips: &s.clip_stack,
             max_area: ctx.max_area,
             is_reordered: fallback == Area::All,
         };
