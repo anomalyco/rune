@@ -187,16 +187,19 @@ impl Host {
                 on_window: app.on_window.take(),
                 on_window_released: app.on_window_released.take(),
                 on_ready: app.on_ready.take(),
-                observability: app.observability.take(),
                 standard_menus: app.standard_menus,
                 open,
             },
             cx,
         );
+        // Keep declaration order `hooks` (in `prep`), `on_frame_encoded`, `on_frame_drawn`,
+        // `observability`, `on_frame_presented` so unwind drops them in exact reverse order.
         let (on_frame_encoded, on_frame_drawn) = (
             app.on_frame_encoded.take(),
             app.on_frame_drawn.take(),
         );
+        let observability =
+            core::prepare_observability(app.observability.take(), &prep.base.native_handle);
         let on_frame_presented = app.on_frame_presented.take();
         // Take before `SharedWindowDefaults::from_app(&app)` so inherited defaults stay identical.
         let gpu_loss_latch = app.gpu_loss_latch.take();
@@ -245,8 +248,6 @@ impl Host {
             vsync: app.vsync,
             present_mode: app.present_mode,
             retain_large_damage: app.retain_large_damage,
-            on_frame_encoded,
-            on_frame_presented,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
             ambient_period: app.ambient_period,
             #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
@@ -293,7 +294,7 @@ impl Host {
         let shared_state = app.shared_state.take();
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let restored_dev_state = prep.restored_dev_state.take();
-        let startup_stages = prep.observability.scope_stages(None);
+        let startup_stages = observability.scope_stages(None);
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let (spec, state, shared, runtime, dev_state) =
             crate::window::dev_state::init_state_with_dev_state(app, prep.args.scene.as_deref(), restored_dev_state);
@@ -361,6 +362,9 @@ impl Host {
             core::WindowHostFinish {
                 shared_core,
                 overlay_defaults,
+                on_frame_encoded,
+                observability,
+                on_frame_presented,
                 geometry,
                 shortcuts,
                 menus,

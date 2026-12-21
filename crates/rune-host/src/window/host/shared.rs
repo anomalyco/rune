@@ -309,7 +309,7 @@ fn take_shared_frame_config_parts<S: 'static>(
     spec: &mut SharedWindowSpec<S>,
     defaults: &SharedWindowDefaults,
     window_key: &str,
-) -> (SharedFrameConfigCore, Option<crate::frame::encoded::OnFrameDrawn<S>>) {
+) -> (Option<crate::frame::encoded::OnFrameDrawn<S>>, SharedFrameConfigCore) {
     let core = build_shared_frame_config_core(
         SharedFrameConfigInput {
             vsync: spec.vsync,
@@ -331,7 +331,7 @@ fn take_shared_frame_config_parts<S: 'static>(
         .on_frame_drawn
         .take()
         .map(|mut f| Box::new(move |rt: &crate::Runtime<S>| f(rt)) as crate::frame::encoded::OnFrameDrawn<S>);
-    (core, on_frame_drawn)
+    (on_frame_drawn, core)
 }
 
 #[doc(hidden)] pub fn take_shared_frame_config<S: 'static>(
@@ -339,7 +339,7 @@ fn take_shared_frame_config_parts<S: 'static>(
     defaults: &SharedWindowDefaults,
     window_key: &str,
 ) -> SharedFrameConfig<S> {
-    let (core, on_frame_drawn) = take_shared_frame_config_parts(spec, defaults, window_key);
+    let (on_frame_drawn, core) = take_shared_frame_config_parts(spec, defaults, window_key);
     SharedFrameConfig {
         vsync: core.vsync,
         present_mode: core.present_mode,
@@ -371,7 +371,8 @@ impl Host {
         let shortcuts =
             ShortcutsGuard::attach(&shared, prep.base.prepared.waker.clone(), false, prep.base.wayland);
         let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
-        let (frame, on_frame_drawn) =
+        // Bind `on_frame_drawn` before `frame` so unwind drops `frame` first.
+        let (on_frame_drawn, frame) =
             take_shared_frame_config_parts(&mut spec, &defaults, prep.base.native_handle.key());
         let mut shared_rt = {
             let _startup_stages = frame.observability.scope_stages(None);

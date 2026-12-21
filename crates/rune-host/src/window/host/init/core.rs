@@ -161,15 +161,13 @@ pub(super) struct WindowPrepare<'a> {
     pub(super) on_window: Option<OnWindow>,
     pub(super) on_window_released: Option<OnWindow>,
     pub(super) on_ready: Option<OnWindow>,
-    pub(super) observability: WindowObservability,
     pub(super) standard_menus: bool,
     pub(super) open: bool,
 }
 
 /// Fields are ordered to match the reverse-declaration drop order of `Host::new` locals on unwind
-/// (`observability` -> `hooks` -> `(prepared, native_handle, ...)` -> `args` -> `options`).
+/// (`hooks` -> `base` -> `restored_dev_state` -> `args` -> `options`).
 pub(super) struct PreparedWindow {
-    pub(super) observability: HostObservability,
     pub(super) hooks: WindowHooks,
     pub(super) base: PreparedHostBase,
     #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -204,8 +202,6 @@ pub(super) struct WindowHostConfig {
     pub(super) vsync: bool,
     pub(super) present_mode: Option<rune_gpu::PresentMode>,
     pub(super) retain_large_damage: bool,
-    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
-    pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     #[cfg(any(
         target_os = "macos",
         target_os = "windows",
@@ -246,6 +242,9 @@ pub(super) struct WindowHostConfig {
 pub(super) struct WindowHostFinish {
     pub(super) shared_core: Arc<SharedCore>,
     pub(super) overlay_defaults: OverlayDefaults,
+    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(super) observability: HostObservability,
+    pub(super) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     pub(super) geometry: SpecGeometry,
     pub(super) shortcuts: ShortcutsGuard,
     pub(super) menus: crate::overlay::runtime_hooks::shell_presenters::MenuGuard,
@@ -305,16 +304,11 @@ pub(super) fn prepare_window(
         input.on_window_released,
         input.on_ready,
     );
-    let observability = crate::frame::stage::new_host_observability(
-        input.observability,
-        Some(base.native_handle.key()),
-    );
     let interactive = args.script.is_none()
         && args.window_script.is_none()
         && args.trace.is_none()
         && args.frames.is_none();
     PreparedWindow {
-        observability,
         hooks,
         base,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -323,6 +317,14 @@ pub(super) fn prepare_window(
         options: input.options,
         interactive,
     }
+}
+
+#[inline(never)]
+pub(super) fn prepare_observability(
+    observability: WindowObservability,
+    native_handle: &WindowHandle,
+) -> HostObservability {
+    crate::frame::stage::new_host_observability(observability, Some(native_handle.key()))
 }
 
 #[inline(never)]
@@ -447,9 +449,9 @@ pub(super) fn finish_window_host(
             retain_large_damage: cfg.retain_large_damage,
             native_handle: prep.base.native_handle,
             hooks: prep.hooks,
-            on_frame_encoded: cfg.on_frame_encoded,
-            observability: prep.observability,
-            on_frame_presented: cfg.on_frame_presented,
+            on_frame_encoded: finish.on_frame_encoded,
+            observability: finish.observability,
+            on_frame_presented: finish.on_frame_presented,
             #[cfg(any(
                 target_os = "macos",
                 target_os = "windows",
