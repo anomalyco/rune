@@ -465,7 +465,9 @@ impl ErasedFrame<'_, '_, '_> {
         s.run_gpu_before_submit(&mut prepared.encoder, prepared.gpu_frame.as_ref());
         #[cfg(any(test, feature = "test-hooks"))]
         super::super::run_pool::note_headless_raster_frame();
-        s.target_rendered_frame = Some(self.k);
+        if prepared.gpu_frame.is_none() || hdr_encode || prepared.copy_for_implicit_snap {
+            s.target_rendered_frame = Some(self.k);
+        }
         comp_animating
     }
 

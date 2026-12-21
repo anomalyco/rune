@@ -135,7 +135,9 @@ use super::HdrEncoder;
     resolve_capture_plan(requested, encode, rt_srgb_blend)
 }
 
-/// Allocates the initial headless offscreen target for `plan` and CLI `args`.
+/// Allocates the initial headless offscreen target for `plan` and CLI `args`, skipping the
+/// single-frame staging readback buffer unless `--shutter` or an implicit `--until-idle`
+/// early-stop `--snap` needs it upfront.
 #[doc(hidden)] pub fn make_initial_target(
     device: &rune_gpu::Device,
     width: u32,
@@ -145,11 +147,11 @@ use super::HdrEncoder;
 ) -> Offscreen {
     let wants_snap = args.snap.is_some();
     let shutter_active = args.shutter.is_some_and(crate::app::args::Shutter::is_active);
-    let copy_dst = (wants_snap
-        && !plan.needs_hdr_pass
+    let implicit_early_snap = wants_snap
         && args.until_idle.is_some()
         && args.at.is_none()
-        && args.at_mark.is_none())
+        && args.at_mark.is_none();
+    let copy_dst = (implicit_early_snap && !plan.needs_hdr_pass)
         || (shutter_active && plan.needs_hdr_pass);
     make_headless_target_with_binding(
         device,
@@ -157,7 +159,7 @@ use super::HdrEncoder;
         height,
         plan.render_format,
         copy_dst,
-        wants_snap || shutter_active,
+        shutter_active || implicit_early_snap,
         plan.needs_hdr_pass,
     )
 }
