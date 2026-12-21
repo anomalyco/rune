@@ -5,7 +5,7 @@ use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{Color, El, Link, Span};
 
 use super::Env;
-use super::nodes::{Layers, build_rich, is_props_obj};
+use super::nodes::{ChildSource, Layers, build_rich, is_props_obj};
 use super::props::{self, Atom, Value};
 use super::values::{name, positive, weight as parse_weight};
 
@@ -48,14 +48,19 @@ pub(crate) fn ui_rich(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
 
 const MAX_PREALLOC_SEGMENTS: usize = 256;
 
-/// Reads the segment array `arr` into a [`Rich`] payload.
+/// Reads the segment source `items` into a [`Rich`] payload.
 pub(crate) fn read_segments(
     ctx: &HostCtx<'_>,
-    arr: Val,
+    items: ChildSource<'_>,
     env: &Env,
 ) -> Result<(String, Rich), String> {
     const MAX_SEGMENTS: usize = 100_000;
-    let len = ctx.array_len(arr).unwrap_or(0);
+    let len = match items {
+        ChildSource::None => 0,
+        ChildSource::JsArray(arr) => ctx.array_len(arr).unwrap_or(0),
+        ChildSource::Slice(slice) => slice.len(),
+        ChildSource::Args(args) => args.len(),
+    };
     if len > MAX_SEGMENTS {
         return Err(too_many_segments_err(len, MAX_SEGMENTS));
     }
@@ -68,7 +73,12 @@ pub(crate) fn read_segments(
     let mut strikes = Vec::new();
     let mut links = Vec::new();
     for i in 0..len {
-        let item = ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED);
+        let item = match items {
+            ChildSource::None => Val::UNDEFINED,
+            ChildSource::JsArray(arr) => ctx.array_get(arr, i).unwrap_or(Val::UNDEFINED),
+            ChildSource::Slice(slice) => slice[i],
+            ChildSource::Args(args) => args.get(i),
+        };
         if item.is_nullish() || item.as_bool() == Some(false) {
             continue;
         }
