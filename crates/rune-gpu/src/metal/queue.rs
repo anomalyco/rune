@@ -262,6 +262,7 @@ impl MetalQueue {
             }
             if drawable {
                 st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
+                self.0.trim.record_submit(value);
             } else {
                 self.0.commit_pending(&mut st, Pending { value, cb: raw_cb, keep, drawable: None, has_external_wait });
             }
