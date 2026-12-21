@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    METAL_DIRECT_MAGIC, METAL_SIDECAR_LEN, parse_metal_direct_sidecar, verify_direct_metalar,
+    AcquireMode, DeviceDiskCache, DiskReleaseAction, METAL_DIRECT_MAGIC, METAL_SIDECAR_LEN,
+    parse_metal_direct_sidecar, verify_direct_metalar,
 };
 use crate::pipelines::vulkan_cache::{
     MAX_CACHE_BYTES, METAL_FILE_PREFIX, PrunePolicy, cache_file_path_in_dir_with_prefix,
@@ -165,4 +166,22 @@ fn sidecar_envelope_key_mismatch_and_end_to_end_validation() {
     assert!(verify_direct_metalar(&archive, parsed_key, parsed_len));
 
     drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn released_disk_cache_starts_closed_and_requests_reopen() {
+    let key = [0xAB; 32];
+    let mut dc = DeviceDiskCache::new_released(key);
+    assert!(!dc.is_handle_open());
+    assert!(!dc.has_loaded_blob());
+    assert!(!dc.has_pending());
+    assert!(dc.snapshot_if_open().is_none());
+    assert_eq!(dc.save_handle().0, key);
+    assert!(matches!(dc.request_release(), DiskReleaseAction::None));
+    assert!(dc.release_for_ticket(0).is_none());
+    assert!(!dc.sync_metal_epoch());
+    assert_eq!(dc.try_acquire(AcquireMode::InternalBorrow).err(), Some((key, 0)));
+    assert_eq!(dc.try_acquire(AcquireMode::ExternalPin).err(), Some((key, 0)));
+    assert!(!dc.has_pending());
+    assert!(!dc.coordinator().is_shutdown());
 }

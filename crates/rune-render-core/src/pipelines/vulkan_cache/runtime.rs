@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -47,20 +47,20 @@ use super::{
 const METAL_BYTES_MAGIC: &[u8; 8] = b"RUNEMPC1";
 #[cfg(any(target_os = "macos", all(test, unix)))]
 const METAL_DIRECT_MAGIC: &[u8; 8] = b"RUNEMPF1";
-#[cfg(target_os = "macos")]
-const METAL_EPOCH_PROBE_MAGIC: &[u8; 8] = b"RUNEMPE1";
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const EPOCH_PROBE_MAGIC: &[u8; 8] = if cfg!(target_os = "macos") { b"RUNEMPE1" } else { b"RUNEDXE1" };
 #[cfg(any(target_os = "macos", all(test, unix)))]
 const METAL_SIDECAR_LEN: usize = 8 + 32 + 8 + 32;
-#[cfg(target_os = "macos")]
-static NEXT_METAL_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "macos")]
 static NEXT_METAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[allow(unsafe_code)]
 fn create_wgpu_pipeline_cache(
     device: &rune_gpu::Device,
+    label: Option<&str>,
     data: Option<&[u8]>,
-    tier: VulkanCacheTier,
 ) -> rune_gpu::PipelineCache {
     // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open_tier`. On Vulkan
     // `data` passed `RUNEVPC1` regular-file/`O_NOFOLLOW`/magic/key/length/BLAKE3 checks; on macOS
@@ -69,11 +69,7 @@ fn create_wgpu_pipeline_cache(
     // `MTLB`/`MTLA` header checks and `MTLBinaryArchive` validates full binary integrity on open.
     // `fallback: true` recovers cleanly to an empty cache on any driver/archive rejection.
     unsafe {
-        device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor {
-            label: Some(tier.cache_label()),
-            data,
-            fallback: true,
-        })
+        device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label, data, fallback: true })
     }
 }
 
@@ -120,6 +116,7 @@ pub struct ReopenedHandle {
     pub metal_epoch_probe: Option<rune_gpu::PipelineCache>,
     #[cfg(target_os = "macos")]
     pub metal_legacy_migrate: bool,
+    #[cfg(target_os = "windows")] dx12_epoch_probe: Option<rune_gpu::PipelineCache>,
 }
 
 #[cfg(target_os = "macos")]
@@ -200,24 +197,22 @@ fn encode_metal_direct_desc(cache_id: u64, target: Option<(&[u8; 32], &Path)>) -
     out
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[allow(unsafe_code)]
-fn create_metal_epoch_probe(device: &rune_gpu::Device, cache_id: u64) -> Option<rune_gpu::PipelineCache> {
-    if cache_id == 0 {
-        return None;
-    }
+fn create_epoch_probe(device: &rune_gpu::Device, cache_id: u64) -> Option<rune_gpu::PipelineCache> {
+    if cache_id == 0 { return None; }
     let mut probe = [0u8; 16];
-    probe[..8].copy_from_slice(METAL_EPOCH_PROBE_MAGIC);
+    probe[..8].copy_from_slice(EPOCH_PROBE_MAGIC);
     probe[8..16].copy_from_slice(&cache_id.to_le_bytes());
-    // SAFETY: `RUNEMPE1` returns a lightweight handle holding only `Arc<AtomicU64>` (zero Metal resources).
+    // SAFETY: `RUNEMPE1`/`RUNEDXE1` returns a lightweight handle holding only `Arc<AtomicU64>` (zero GPU resources).
     let handle = unsafe {
         device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: None, data: Some(&probe), fallback: true })
     };
     handle.get_data().filter(|b| b.len() == 8).map(|_| handle)
 }
 
-#[cfg(target_os = "macos")]
-fn read_metal_epoch(probe: &rune_gpu::PipelineCache) -> Option<u64> {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_epoch(probe: &rune_gpu::PipelineCache) -> Option<u64> {
     Some(u64::from_le_bytes(probe.get_data()?.try_into().ok()?))
 }
 
@@ -383,7 +378,7 @@ impl VulkanDiskCaches {
             if uber.is_none() {
                 return Self::default();
             }
-            let aux = DeviceDiskCache::open_tier(adapter, device, VulkanCacheTier::Auxiliary);
+            let aux = DeviceDiskCache::open_tier_mode(adapter, device, VulkanCacheTier::Auxiliary, false);
             Self { uber, aux }
         }
     }
@@ -421,10 +416,10 @@ pub struct DeviceDiskCache {
     key: [u8; 32],
     coordinator: Arc<SaveCoordinator>,
     loaded_from_disk: bool,
-    #[cfg(target_os = "macos")]
-    metal_epoch_probe: Option<rune_gpu::PipelineCache>,
-    #[cfg(target_os = "macos")]
-    metal_observed_epoch: AtomicU64,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    epoch_probe: Option<rune_gpu::PipelineCache>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    observed_epoch: AtomicU64,
 }
 
 struct FlushGuard {
@@ -448,11 +443,19 @@ impl DeviceDiskCache {
     }
 
     /// Opens or initializes the persistent `wgpu::PipelineCache` for `(adapter, device, tier)`.
-    pub fn open_tier(
-        adapter: &rune_gpu::Adapter,
-        device: &rune_gpu::Device,
-        tier: VulkanCacheTier,
-    ) -> Option<Self> {
+    pub fn open_tier(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device, tier: VulkanCacheTier) -> Option<Self> {
+        Self::open_tier_mode(adapter, device, tier, true)
+    }
+
+    fn new_released(key: [u8; 32]) -> Self {
+        Self {
+            handle: CacheHandleState::Released, key, coordinator: Arc::new(SaveCoordinator::new(None)), loaded_from_disk: false,
+            #[cfg(any(target_os = "macos", target_os = "windows"))] epoch_probe: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))] observed_epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn open_tier_mode(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device, tier: VulkanCacheTier, eager: bool) -> Option<Self> {
         let env_override = pipeline_cache_env_override();
         let api_enabled = super::pipeline_cache_enabled();
         if matches!(env_override, EnvOverride::ForceOff)
@@ -476,21 +479,16 @@ impl DeviceDiskCache {
             ptr_width: std::mem::size_of::<usize>() as u8,
             shader_fingerprint: current_shader_fingerprint_for_tier(tier), app_id: current_app_identity(),
         });
+        if !eager { return Some(Self::new_released(key)); }
         let reopened = Self::reopen_handle(device, &key, tier);
         let coordinator = Arc::new(SaveCoordinator::new(reopened.loaded_hash));
         #[cfg(target_os = "macos")]
-        if reopened.metal_legacy_migrate {
-            coordinator.mark_dirty();
-        }
+        if reopened.metal_legacy_migrate { coordinator.mark_dirty(); }
         Some(Self {
-            handle: CacheHandleState::Open(reopened.cache),
-            key,
-            coordinator,
-            loaded_from_disk: reopened.loaded_from_disk,
-            #[cfg(target_os = "macos")]
-            metal_epoch_probe: reopened.metal_epoch_probe,
-            #[cfg(target_os = "macos")]
-            metal_observed_epoch: AtomicU64::new(0),
+            handle: CacheHandleState::Open(reopened.cache), key, coordinator, loaded_from_disk: reopened.loaded_from_disk,
+            #[cfg(target_os = "macos")] epoch_probe: reopened.metal_epoch_probe,
+            #[cfg(target_os = "windows")] epoch_probe: reopened.dx12_epoch_probe,
+            #[cfg(any(target_os = "macos", target_os = "windows"))] observed_epoch: AtomicU64::new(0),
         })
     }
 
@@ -503,7 +501,7 @@ impl DeviceDiskCache {
     ) -> ReopenedHandle {
         #[cfg(target_os = "macos")]
         {
-            let cache_id = NEXT_METAL_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+            let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
             if let Some(dir) = platform_cache_dir()
                 && let Some((payload, _)) = read_cache_file(
                     &cache_file_path_in_dir_with_prefix(&dir, super::METAL_FILE_PREFIX, key),
@@ -519,17 +517,17 @@ impl DeviceDiskCache {
                         .map(|(metal_key, _)| (metal_key, archive_path.as_path()));
                     let loaded_from_disk = target.is_some();
                     let desc = encode_metal_direct_desc(cache_id, target);
-                    let cache = create_wgpu_pipeline_cache(device, Some(&desc), tier);
-                    let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
+                    let cache = create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&desc));
+                    let metal_epoch_probe = create_epoch_probe(device, cache_id);
                     return ReopenedHandle { cache, loaded_hash: None, loaded_from_disk, metal_epoch_probe, metal_legacy_migrate: false };
                 }
                 // Legacy `RUNEMPC1` `.bin`: leave `loaded_hash: None` and trigger one-time migration
                 // to the direct `.metalar` + 160 B sidecar format so later launches avoid `/tmp`.
-                return ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(&payload), tier), loaded_hash: None, loaded_from_disk: !payload.is_empty(), metal_epoch_probe: None, metal_legacy_migrate: true };
+                return ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&payload)), loaded_hash: None, loaded_from_disk: !payload.is_empty(), metal_epoch_probe: None, metal_legacy_migrate: true };
             }
             let desc = encode_metal_direct_desc(cache_id, None);
-            let cache = create_wgpu_pipeline_cache(device, Some(&desc), tier);
-            let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
+            let cache = create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&desc));
+            let metal_epoch_probe = create_epoch_probe(device, cache_id);
             ReopenedHandle { cache, loaded_hash: None, loaded_from_disk: false, metal_epoch_probe, metal_legacy_migrate: false }
         }
         #[cfg(not(target_os = "macos"))]
@@ -543,7 +541,15 @@ impl DeviceDiskCache {
                 None => (None, None),
             };
             let loaded_from_disk = initial_data.as_ref().is_some_and(|b| !b.is_empty());
-            ReopenedHandle { cache: create_wgpu_pipeline_cache(device, initial_data.as_deref(), tier), loaded_hash: initial_hash, loaded_from_disk }
+            #[cfg(target_os = "windows")]
+            {
+                let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+                let label = format!("{}#rune-epoch={cache_id}", tier.cache_label());
+                let cache = create_wgpu_pipeline_cache(device, Some(&label), initial_data.as_deref());
+                ReopenedHandle { cache, loaded_hash: initial_hash, loaded_from_disk, dx12_epoch_probe: create_epoch_probe(device, cache_id) }
+            }
+            #[cfg(not(target_os = "windows"))]
+            ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), initial_data.as_deref()), loaded_hash: initial_hash, loaded_from_disk }
         }
     }
 
@@ -583,11 +589,9 @@ impl DeviceDiskCache {
             CacheHandleEffect::Use { handle, discard } => {
                 if discard.is_none() {
                     self.loaded_from_disk = reopened.loaded_from_disk;
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.metal_epoch_probe = reopened.metal_epoch_probe;
-                        self.metal_observed_epoch.store(0, Ordering::Release);
-                    }
+                    #[cfg(target_os = "macos")] { self.epoch_probe = reopened.metal_epoch_probe; }
+                    #[cfg(target_os = "windows")] { self.epoch_probe = reopened.dx12_epoch_probe; }
+                    #[cfg(any(target_os = "macos", target_os = "windows"))] self.observed_epoch.store(0, Ordering::Release);
                     self.coordinator.note_reopened(
                         reopened.loaded_hash,
                         observed_reopen_gen,
@@ -632,14 +636,12 @@ impl DeviceDiskCache {
     /// `XrSpecializer` specializations compiled at draw time) without needing `&wgpu::Device`.
     /// Returns `true` if a live Metal probe answered (so callers know dirtying is exact).
     pub fn sync_metal_epoch(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        if let Some(probe) = &self.metal_epoch_probe
-            && let Some(epoch) = read_metal_epoch(probe)
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(probe) = &self.epoch_probe
+            && let Some(epoch) = read_epoch(probe)
         {
-            let prev = self.metal_observed_epoch.fetch_max(epoch, Ordering::AcqRel);
-            if epoch > prev {
-                self.mark_dirty();
-            }
+            let prev = self.observed_epoch.fetch_max(epoch, Ordering::AcqRel);
+            if epoch > prev { self.mark_dirty(); }
             return true;
         }
         false
@@ -663,7 +665,7 @@ impl DeviceDiskCache {
         match self.coordinator.request_release() {
             ReleaseDecision::ReleaseNow => match step_cache_handle(&mut self.handle, CacheHandleEvent::Release { can_release_now: true }) {
                 CacheHandleEffect::DropOutsideLock(pc) => {
-                    #[cfg(target_os = "macos")] { self.metal_epoch_probe = None; }
+                    #[cfg(any(target_os = "macos", target_os = "windows"))] { self.epoch_probe = None; }
                     DiskReleaseAction::DropOutsideLock(pc)
                 }
                 _ => DiskReleaseAction::None,
@@ -685,7 +687,7 @@ impl DeviceDiskCache {
         if !self.coordinator.can_release_for_ticket(ticket) { return None; }
         match step_cache_handle(&mut self.handle, CacheHandleEvent::SaveDrained) {
             CacheHandleEffect::DropOutsideLock(pc) => {
-                #[cfg(target_os = "macos")] { self.metal_epoch_probe = None; }
+                #[cfg(any(target_os = "macos", target_os = "windows"))] { self.epoch_probe = None; }
                 Some(pc)
             }
             _ => None,

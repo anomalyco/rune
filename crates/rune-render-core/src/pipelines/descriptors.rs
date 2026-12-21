@@ -197,9 +197,9 @@ impl Renderer {
         Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, true)
     }
 
-    /// Like [`Self::pipeline_with_blend`], routing to the auxiliary Vulkan disk cache (`vk-*.bin`)
-    /// so background pinned-kind shaders never bloat or desynchronize the uber cache (`vku-*.bin`).
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    /// Like [`Self::pipeline_with_blend`], routing to the auxiliary disk cache (`vk-*.bin` /
+    /// `dx-*.bin`) so background pinned-kind shaders never bloat or desynchronize the uber cache.
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
     pub(crate) fn pipeline_with_aux_blend(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,
