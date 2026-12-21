@@ -559,3 +559,153 @@ fn avif_rgba_and_probe_apply_irot_and_imir_in_ipma_order_on_real_avif() {
         "ipma order of irot and imir must produce distinct decoded pixels",
     );
 }
+
+fn d4_pairs() -> [(crate::decode::orient::Orientation, AvifOrientation); 8] {
+    use crate::decode::orient::Orientation;
+    let make = |cw_turns: u8, flip_h: bool| {
+        let mut o = AvifOrientation::IDENTITY;
+        o.apply_irot((4 - (cw_turns & 3)) & 3);
+        if flip_h {
+            o.apply_imir(1);
+        }
+        o
+    };
+    [
+        (Orientation::NoTransforms, make(0, false)),
+        (Orientation::Rotate90, make(1, false)),
+        (Orientation::Rotate180, make(2, false)),
+        (Orientation::Rotate270, make(3, false)),
+        (Orientation::FlipHorizontal, make(0, true)),
+        (Orientation::Rotate90FlipH, make(1, true)),
+        (Orientation::FlipVertical, make(2, true)),
+        (Orientation::Rotate270FlipH, make(3, true)),
+    ]
+}
+
+fn reference_orient(
+    w: u32,
+    h: u32,
+    src: &[u8],
+    orient: crate::decode::orient::Orientation,
+) -> (u32, u32, Vec<u8>) {
+    use crate::decode::orient::Orientation;
+    let (wu, hu) = (w as usize, h as usize);
+    let (dw, dh) = match orient {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => (w, h),
+    };
+    let dwu = dw as usize;
+    let mut out = vec![0u8; src.len()];
+    for y in 0..hu {
+        for x in 0..wu {
+            let (dx, dy) = match orient {
+                Orientation::NoTransforms => (x, y),
+                Orientation::Rotate90 => (hu - 1 - y, x),
+                Orientation::Rotate180 => (wu - 1 - x, hu - 1 - y),
+                Orientation::Rotate270 => (y, wu - 1 - x),
+                Orientation::FlipHorizontal => (wu - 1 - x, y),
+                Orientation::FlipVertical => (x, hu - 1 - y),
+                Orientation::Rotate90FlipH => (y, x),
+                Orientation::Rotate270FlipH => (hu - 1 - y, wu - 1 - x),
+            };
+            let s = (y * wu + x) * 4;
+            let d = (dy * dwu + dx) * 4;
+            out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    (dw, dh, out)
+}
+
+#[test]
+fn all_d4_orientations_match_reference_and_reuse_buffer_in_place() {
+    use crate::decode::orient::Orientation;
+    let dims: &[(u32, u32)] = &[
+        (0, 0), (0, 5), (5, 0),
+        (1, 1), (1, 7), (7, 1),
+        (2, 3), (3, 2),
+        (31, 31), (32, 32), (33, 33),
+        (33, 65), (65, 33),
+    ];
+    for &(w, h) in dims {
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                src.extend_from_slice(&[
+                    (idx & 0xff) as u8,
+                    ((idx >> 8) & 0xff) as u8,
+                    ((x * 37 + y * 91) & 0xff) as u8,
+                    (((x ^ y) * 13 + 7) & 0xff) as u8,
+                ]);
+            }
+        }
+        for (orient, avif) in d4_pairs() {
+            assert_eq!(avif.to_image_orientation(), orient);
+            let expected = reference_orient(w, h, &src, orient);
+            let in_place = matches!(
+                orient,
+                Orientation::NoTransforms
+                    | Orientation::Rotate180
+                    | Orientation::FlipHorizontal
+                    | Orientation::FlipVertical
+            ) || w == h || w == 0 || h == 0;
+
+            let buf = src.clone();
+            let ptr = buf.as_ptr();
+            let (gw, gh, got) = orient.apply_rgba(w, h, buf).unwrap();
+            assert_eq!((gw, gh, got.as_slice()), (expected.0, expected.1, expected.2.as_slice()), "{orient:?} {w}x{h}");
+            if in_place {
+                assert_eq!(got.as_ptr(), ptr, "expected in-place buffer reuse for {orient:?} {w}x{h}");
+            }
+
+            let abuf = src.clone();
+            let aptr = abuf.as_ptr();
+            let (aw, ah, agot) = avif.apply_rgba(w, h, abuf).unwrap();
+            assert_eq!((aw, ah, agot.as_slice()), (expected.0, expected.1, expected.2.as_slice()), "avif {orient:?} {w}x{h}");
+            if in_place {
+                assert_eq!(agot.as_ptr(), aptr, "expected in-place AVIF reuse for {orient:?} {w}x{h}");
+            }
+        }
+    }
+}
+
+#[test]
+fn orient_apply_rgba_preserves_identity_passthrough_and_rejects_bad_lengths() {
+    use crate::decode::orient::Orientation;
+    let odd = vec![1u8, 2, 3];
+    let odd_ptr = odd.as_ptr();
+    let (iw, ih, ibuf) = Orientation::NoTransforms.apply_rgba(2, 2, odd).unwrap();
+    assert_eq!((iw, ih, ibuf.as_slice()), (2, 2, &[1u8, 2, 3][..]));
+    assert_eq!(ibuf.as_ptr(), odd_ptr);
+
+    let aodd = vec![4u8, 5, 6];
+    let aodd_ptr = aodd.as_ptr();
+    let (aw, ah, abuf) = AvifOrientation::IDENTITY.apply_rgba(2, 2, aodd).unwrap();
+    assert_eq!((aw, ah, abuf.as_slice()), (2, 2, &[4u8, 5, 6][..]));
+    assert_eq!(abuf.as_ptr(), aodd_ptr);
+
+    let bad_cases: &[(u32, u32, usize)] = &[
+        (2, 2, 15),
+        (2, 2, 17),
+        (0, 4, 4),
+        (4, 0, 4),
+        (u32::MAX, u32::MAX, 0),
+    ];
+    for (orient, avif) in d4_pairs() {
+        if orient == Orientation::NoTransforms {
+            continue;
+        }
+        for &(w, h, len) in bad_cases {
+            let err = orient.apply_rgba(w, h, vec![0u8; len]).unwrap_err();
+            assert_eq!(err.0, "RGBA image dimensions or byte length are invalid");
+            let aerr = avif.apply_rgba(w, h, vec![0u8; len]).unwrap_err();
+            assert_eq!(aerr.0, "RGBA image dimensions or byte length are invalid");
+        }
+    }
+}
