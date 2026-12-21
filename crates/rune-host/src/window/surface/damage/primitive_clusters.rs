@@ -632,10 +632,11 @@ fn walk_cluster_segment(
         suffix_idx += 1;
     }
 
-    // Phase 2: verify every layer still open from the common prefix closes cleanly in the remaining
-    // suffix so an unbalanced opening prefix layer always fails closed.
+    // Phase 2: whenever the common prefix had an open layer, verify the remaining suffix balances
+    // from `open_prefix` (even when `open_prefix == 0` after all prefix layers closed inside `mid`,
+    // so an unmatched trailing `Kind::LayerEnd` still fails closed).
     let open_prefix = ctx.prefix_clips.len() - seed_stack.depth + w.prefix_floor;
-    if open_prefix > 0 {
+    if !ctx.prefix_clips.is_empty() {
         let mut open = open_prefix;
         for inst in &suffix[suffix_idx..] {
             match inst.kind() {

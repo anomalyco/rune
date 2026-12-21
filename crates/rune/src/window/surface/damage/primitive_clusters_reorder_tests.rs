@@ -575,26 +575,44 @@ fn prefix_clips_overflow_fallback_union_and_suffix_trimmed_outer_layer() {
     let size = (1600u32, 1000u32);
     let win_area = u64::from(size.0) * u64::from(size.1);
 
-    // 1. Direct `try_cluster_middle` returns `Fallback` when `prefix_clips.len() > MAX_LAYER_DEPTH`.
+    // 1. Direct `try_cluster_middle` on the exact same non-empty unequal slices with finite
+    //    geometry succeeds at `prefix_clips.len() == 8` (`MAX_LAYER_DEPTH`) and returns `Fallback`
+    //    at `9`, proving the depth cap (not empty slices) triggers `Fallback`.
+    let outer = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec::default());
     let deep_clips = [[0, 0, 1600, 1000]; 9];
+    let dir_prefix: Vec<Instance> = std::iter::repeat_n(outer, 8).collect();
+    let dir_old = [mk_rect(20.0, 20.0, 20.0, 20.0, 1.0)];
+    let dir_new = [mk_rect(20.0, 20.0, 20.0, 20.0, 2.0), mk_rect(50.0, 20.0, 20.0, 20.0, 3.0)];
+    let dir_suffix: Vec<Instance> = std::iter::repeat_n(Instance::end_layer(), 8).collect();
     let mut scratch = Vec::new();
-    let ctx = super::ClusterCtx { size, prefix_clips: &deep_clips, max_area: win_area / 2, is_reordered: false };
+    let ctx_ok = super::ClusterCtx { size, prefix_clips: &deep_clips[..8], max_area: win_area / 2, is_reordered: false };
     assert!(matches!(
-        super::try_cluster_middle(&[], &[], &[], &[], ctx, &[], &mut scratch),
+        super::try_cluster_middle(&dir_prefix, &dir_old, &dir_new, &dir_suffix, ctx_ok, &[], &mut scratch),
+        super::ClusterOutcome::Clustered(_)
+    ));
+    let ctx_over = super::ClusterCtx { size, prefix_clips: &deep_clips, max_area: win_area / 2, is_reordered: false };
+    assert!(matches!(
+        super::try_cluster_middle(&dir_prefix, &dir_old, &dir_new, &dir_suffix, ctx_over, &[], &mut scratch),
         super::ClusterOutcome::Fallback
     ));
 
-    // 2. 9-deep prefix triggers `accumulate_unequal_union` fallback: closing the 9th layer inside
-    //    `mid` must drop its tight clip (not clip a following sibling) and still skip distant chrome.
-    let outer = Instance::begin_layer([0.0, 0.0, 1600.0, 1000.0], NO_CLIP, LayerSpec::default());
+    // 2. 9-deep prefix triggers `accumulate_unequal_union` fallback: closing ALL 9 prefix layers
+    //    inside `mid` leaves both stacks empty before the trailing sibling at [300..340, 260..300]
+    //    (outside `inner_clip`), proving `UnionCtx::prefix_clip` is not left stale after the final
+    //    pop and distant chrome stays untouched. Also verifies `±INFINITY` geometry and unmatched
+    //    trailing `LayerEnd` in `suffix` (when `prefix_floor == 0`) fail closed to `Area::All`.
     let inner_clip = [20.0, 20.0, 240.0, 220.0];
     let inner_cache = mk_cache_layer([20.0, 20.0, 220.0, 200.0], inner_clip);
     let inner_cache2 = mk_cache_layer([20.0, 240.0, 200.0, 120.0], [20.0, 240.0, 220.0, 360.0]);
-    let build_deep = |expanded: bool, close_all: bool, sib_tag: f32| -> Vec<Instance> {
+    let build_deep = |expanded: bool, outer_closes: usize, trailing_end: bool, inject: Option<Instance>, sib_tag: f32| -> Vec<Instance> {
         let mut out: Vec<Instance> = std::iter::repeat_n(outer, 8).collect();
         out.push(inner_cache);
         if expanded {
-            push_cache_children(&mut out, [20.0, 20.0, 220.0, 200.0], 1100, 1_000.0);
+            push_cache_children(&mut out, [20.0, 20.0, 220.0, 200.0], 500, 1_000.0);
+            if let Some(inst) = inject {
+                out.push(inst);
+            }
+            push_cache_children(&mut out, [20.0, 20.0, 220.0, 200.0], 600, 2_000.0);
         }
         out.push(Instance::end_layer());
         push_chrome_grid(&mut out, 200, 50_000.0);
@@ -603,28 +621,65 @@ fn prefix_clips_overflow_fallback_union_and_suffix_trimmed_outer_layer() {
             push_cache_children(&mut out, [20.0, 240.0, 200.0, 120.0], 100, 5_000.0);
         }
         out.push(Instance::end_layer());
+        out.extend(std::iter::repeat_n(Instance::end_layer(), outer_closes));
         out.push(mk_rect(300.0, 260.0, 40.0, 40.0, sib_tag));
-        if close_all {
-            out.extend(std::iter::repeat_n(Instance::end_layer(), 8));
+        if trailing_end {
+            out.push(Instance::end_layer());
         }
         out
     };
     let mut s = Scratch::default();
-    let Area::Rects(fb_rects) = changed(&build_deep(false, true, 1.0), &build_deep(true, true, 2.0), size, &mut s) else {
-        panic!("9-deep fallback union with tight union must stay Area::Rects");
+    let deep_elided = build_deep(false, 8, false, None, 1.0);
+    let deep_full = build_deep(true, 8, false, None, 2.0);
+    let Area::Rects(fb_rects) = changed(&deep_elided, &deep_full, size, &mut s) else {
+        panic!("9-deep fallback union with all 9 prefix layers closed must stay Area::Rects");
     };
-    assert_disjoint_and_covers(&fb_rects, &[[300, 260, 340, 300]], "sibling after closed prefix layer");
+    assert_disjoint_and_covers(&fb_rects, &[[300, 260, 340, 300]], "sibling after all 9 prefix layers closed");
     assert!(
         fb_rects.iter().all(|&r| r[2] < 500 && r[3] < 400),
         "fallback union must not drag into distant chrome: {fb_rects:?}"
     );
     assert_eq!(
-        changed(&build_deep(false, false, 1.0), &build_deep(true, false, 2.0), size, &mut s),
+        changed(&build_deep(false, 7, false, None, 1.0), &build_deep(true, 7, false, None, 2.0), size, &mut s),
         Area::All,
-        "unclosed 9-deep prefix layers must fail closed to Area::All"
+        "unclosed 9-deep prefix layer must fail closed to Area::All"
+    );
+    assert_eq!(
+        changed(&build_deep(false, 8, true, None, 1.0), &build_deep(true, 8, true, None, 2.0), size, &mut s),
+        Area::All,
+        "unmatched trailing LayerEnd in suffix after closing 9-deep prefix must fail closed to Area::All"
+    );
+    for (label, bad) in [
+        ("pos_inf_rect", mk_rect(f32::INFINITY, 40.0, 10.0, 10.0, 9.0)),
+        ("neg_inf_rect", mk_rect(f32::NEG_INFINITY, 40.0, 10.0, 10.0, 9.0)),
+        ("inf_clip", Instance { clip: [0.0, 0.0, f32::INFINITY, 100.0], ..mk_rect(40.0, 40.0, 10.0, 10.0, 9.0) }),
+    ] {
+        let bad_full = build_deep(true, 8, false, Some(bad), 2.0);
+        assert_eq!(changed(&deep_elided, &bad_full, size, &mut s), Area::All, "9-deep {label} unelide must fail closed");
+        assert_eq!(changed(&bad_full, &deep_elided, size, &mut s), Area::All, "9-deep {label} re-elide must fail closed");
+    }
+
+    // 3. Unmatched trailing `LayerEnd` in `suffix` when the sole prefix layer closed in `mid`
+    //    (`[L, End, A, End]` vs `[L, 1400 children, End, B, End]`) must fail closed in clustering.
+    let c0 = [20.0, 20.0, 460.0, 390.0];
+    let l0 = mk_cache_layer(c0, [20.0, 20.0, 480.0, 410.0]);
+    let mut trail_old = vec![l0, Instance::end_layer(), mk_rect(520.0, 40.0, 20.0, 20.0, 1.0)];
+    let mut trail_new = vec![l0];
+    push_cache_children(&mut trail_new, c0, 1400, 30_000.0);
+    trail_new.extend([Instance::end_layer(), mk_rect(520.0, 40.0, 20.0, 20.0, 2.0)]);
+    assert!(
+        matches!(changed(&trail_old, &trail_new, size, &mut s), Area::Rects(_)),
+        "balanced prefix-closed transition without extra trailing LayerEnd must stay Area::Rects"
+    );
+    trail_old.push(Instance::end_layer());
+    trail_new.push(Instance::end_layer());
+    assert_eq!(
+        changed(&trail_old, &trail_new, size, &mut s),
+        Area::All,
+        "unmatched trailing LayerEnd in suffix after prefix closed must fail closed to Area::All"
     );
 
-    // 3. Outer enclosing prefix layer (depth 2 -> prefix_floor 1) + suffix-trimmed trailing LayerEnd.
+    // 4. Outer enclosing prefix layer (depth 2 -> prefix_floor 1) + suffix-trimmed trailing LayerEnd.
     let s0 = [20.0, 20.0, 400.0, 300.0];
     let s1 = [1100.0, 620.0, 400.0, 300.0];
     let build_wrapped = |expanded: bool, close_outer: bool| -> Vec<Instance> {

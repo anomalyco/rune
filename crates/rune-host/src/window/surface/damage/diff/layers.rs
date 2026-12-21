@@ -5,7 +5,7 @@ use crate::render::{
 
 use super::super::occlude;
 use super::{
-    Area, Counts, Scratch, area_u64, bounds, checked_bounds, clip_bounds, intersect_rect, join,
+    Area, Counts, Scratch, area_u64, bounds, bounds_from_quad, clip_bounds, intersect_rect, join,
     max_area_px, primitive_clusters,
 };
 
@@ -38,7 +38,7 @@ fn prefix_layer_clip(prefix: &[Instance], size: (u32, u32), clip_stack: &mut Vec
     for inst in prefix {
         match inst.kind() {
             Some(Kind::Layer) => {
-                if unsafe_depth.is_none() && (!layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan())) {
+                if unsafe_depth.is_none() && (!layer_is_in_place(inst) || !inst.clip.iter().all(|v| v.is_finite())) {
                     unsafe_depth = Some(clip_stack.len());
                 }
                 let clip = clip_bounds(inst.clip, size);
@@ -62,10 +62,16 @@ fn step_union_inst(
     acc: &mut Option<[u32; 4]>,
     accumulate: bool,
 ) -> Option<MiddleStep> {
+    let Some(kind) = inst.kind() else {
+        return Some(MiddleStep::Unsafe);
+    };
     let active_clip = clip_stack.last().copied().or(ctx.prefix_clip);
-    let clip_for_inst = match inst.kind() {
-        Some(Kind::Layer) => {
-            if !layer_is_in_place(inst) || inst.clip.iter().any(|v| v.is_nan()) {
+    let clip_for_inst = match kind {
+        Kind::Layer => {
+            if !layer_is_in_place(inst)
+                || !inst.rect.iter().all(|v| v.is_finite())
+                || !inst.clip.iter().all(|v| v.is_finite())
+            {
                 return Some(MiddleStep::Unsafe);
             }
             let layer_clip = clip_bounds(inst.clip, ctx.size);
@@ -73,20 +79,34 @@ fn step_union_inst(
             clip_stack.push(next);
             Some(next)
         }
-        Some(Kind::LayerEnd) => {
+        Kind::LayerEnd => {
             if clip_stack.pop().is_none() {
                 return Some(MiddleStep::Unsafe);
             }
             return None;
         }
-        Some(Kind::Effect | Kind::BackdropBlur) | None => return Some(MiddleStep::Unsafe),
-        Some(_) => active_clip,
+        Kind::Effect | Kind::BackdropBlur => return Some(MiddleStep::Unsafe),
+        _ => {
+            if !inst.rect.iter().all(|v| v.is_finite())
+                || !inst.clip.iter().all(|v| v.is_finite())
+                || (matches!(kind, Kind::Rect | Kind::Shadow)
+                    && inst.uv[2] < 0.0
+                    && !inst.uv.iter().all(|v| v.is_finite()))
+            {
+                return Some(MiddleStep::Unsafe);
+            }
+            active_clip
+        }
     };
-    let Some(maybe_r) = checked_bounds(inst, ctx.size) else {
+    let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
         return Some(MiddleStep::Unsafe);
     };
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return Some(MiddleStep::Unsafe);
+    }
     if accumulate
-        && let Some(r) = maybe_r.and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c)))
+        && let Some(r) = bounds_from_quad(x0, y0, x1, y1, inst.clip, ctx.size)
+            .and_then(|r| clip_for_inst.map_or(Some(r), |c| intersect_rect(r, c)))
     {
         let u = acc.map_or(r, |a| join(a, r));
         if ctx.check_max && area_u64(u) > ctx.max_area {
@@ -134,7 +154,7 @@ fn step_unequal(
 /// Monotonic two-pointer union over unequal-length middle slices (`old_mid.len() != new_mid.len()`)
 /// seeded with `old_stack` from `prefix_layer_clip`. Skips byte-identical interior runs under
 /// synced layer stacks and drains deeper unbalanced layer subtrees back to `synced_depth` while
-/// still validating every visited instance for non-pointwise layers, effects, and `NaN` geometry.
+/// still validating every visited instance for non-pointwise layers, effects, and non-finite geometry.
 fn accumulate_unequal_union(
     old_mid: &[Instance],
     new_mid: &[Instance],
@@ -147,8 +167,9 @@ fn accumulate_unequal_union(
     // applying once popped by a matching `Kind::LayerEnd` inside the middle slice.
     let ctx = UnionCtx { prefix_clip: None, ..ctx };
     let mut new_stack = old_stack.clone();
-    let mut synced_depth = old_stack.len();
-    let mut prefix_floor = synced_depth;
+    let prefix_len = old_stack.len();
+    let mut synced_depth = prefix_len;
+    let mut prefix_floor = prefix_len;
     let mut probe_budget = primitive_clusters::SYNC_PROBE_BUDGET;
     let (mut oi, mut ni) = (0usize, 0usize);
 
@@ -257,7 +278,7 @@ fn accumulate_unequal_union(
         }
         tail += 1;
     }
-    if prefix_floor > 0 {
+    if prefix_len > 0 {
         let mut open = prefix_floor;
         for inst in &suffix[tail..] {
             match inst.kind() {
