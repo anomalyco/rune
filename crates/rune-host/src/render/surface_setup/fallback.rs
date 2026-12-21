@@ -98,6 +98,20 @@ where
 
 fn surface_some<'a>(s: &'a rune_gpu::Surface<'_>) -> Option<&'a rune_gpu::Surface<'a>> { Some(s) }
 
+/// Classifies an exhausted `run_fallback_chain`: returns `NoHardwareAdapter` only when software
+/// candidates were skipped and no genuine hardware setup error occurred (so hardware failures like
+/// `ShaderRejected` or `SurfaceRefused` are never swallowed as `SoftwareDeferred`).
+#[doc(hidden)] pub fn exhausted_fallback_failure(
+    saw_software: bool, last_stopped: bool, had_hardware_error: bool,
+    kind: crate::gpu::fallback::Failure, message: String,
+) -> SurfaceSetupFailure {
+    if saw_software && !last_stopped && !had_hardware_error {
+        SurfaceSetupFailure::NoHardwareAdapter(message)
+    } else {
+        SurfaceSetupError { kind, message }.into()
+    }
+}
+
 impl Gpu {
     /// Enters the fallback chain directly after an already-open or pooled GPU failed `setup` with
     /// `Decision::MoveOn`, excluding `excluded` so the failed adapter is not tried again.
@@ -472,6 +486,7 @@ impl Gpu {
         let mut event = Event::Candidates(ordered);
         let mut last_kind = chain.first_kind;
         let mut last_stopped = false;
+        let mut had_hardware_error = !crate::gpu::pick::is_auto_deferred_info(&chain.first_info);
         let mut widened = false;
         let mut switched_backend = false;
         #[cfg(target_vendor = "apple")]
@@ -513,6 +528,7 @@ impl Gpu {
                                     Err(err) => {
                                         last_kind = err.kind;
                                         last_stopped = fallback::decide(Policy::Automatic, err.kind) == Decision::Stop;
+                                        had_hardware_error |= !crate::gpu::pick::is_auto_deferred_info(&candidate.get_info());
                                         chain.tried.push(candidates[index].clone());
                                         ops.drop_surface();
                                         drop(gpu);
@@ -523,6 +539,7 @@ impl Gpu {
                             Err(error) => {
                                 last_kind = Failure::DeviceCreate;
                                 last_stopped = false;
+                                had_hardware_error |= !crate::gpu::pick::is_auto_deferred_info(&candidate.get_info());
                                 chain.tried.push(candidates[index].clone());
                                 next_event = Some(Event::Failed { kind: Failure::DeviceCreate, error });
                             }
@@ -568,10 +585,7 @@ impl Gpu {
                         ) {
                             crate::gpu::backend::mark_metal_unavailable(message.as_str());
                         }
-                        if saw_software && !last_stopped {
-                            return Err(SurfaceSetupFailure::NoHardwareAdapter(message));
-                        }
-                        return Err(SurfaceSetupError { kind, message }.into());
+                        return Err(exhausted_fallback_failure(saw_software, last_stopped, had_hardware_error, kind, message));
                     }
                     Effect::EnumerateFallbacks | Effect::FinishOk { .. } => {
                         unreachable!("unexpected fallback effect in run_fallback_chain")

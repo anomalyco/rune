@@ -270,6 +270,24 @@ use waiting::{WaitingTurn, waiting_turn};
     }
 }
 
+/// Reuses a cached `win32_needs_gpu_decision` only when it was computed for `reason`,
+/// re-evaluating `CpuFirst::needs_gpu_policy` when degraded painting failed on a different blocker.
+#[doc(hidden)] pub fn resolve_win32_needs_gpu_escalation(
+    cached: Option<(NeedsGpu, Win32NeedsGpuDecision)>,
+    mode: CpuFirst,
+    policy: Policy,
+    gpu_state: CpuGpuState,
+    first_frame_ready: bool,
+    reason: NeedsGpu,
+) -> NeedsGpuEscalation {
+    let effective_state = match cached {
+        Some((prev, d)) if prev == reason => return d.policy.escalation,
+        Some((_, d)) if d.defer_software_now => CpuGpuState::SoftwareDeferred,
+        _ => gpu_state,
+    };
+    mode.needs_gpu_policy(policy, effective_state, first_frame_ready, reason).escalation
+}
+
 /// Formats a caught panic payload from the background GPU preparation worker.
 #[cold]
 #[inline(never)]

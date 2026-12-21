@@ -37,20 +37,20 @@
 ///   transparent window or overlay. On a confirmed software-only opaque window or explicit
 ///   [`CpuFirst::Only`], purely cosmetic modifiers (`El::blur`, non-90° `TurnedLayer`,
 ///   `ScrollFade::blur`, `LayerMotionBlur`, nested `El::backdrop_blur`) paint degraded live on
-///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. When a frame
-///   requires hard GPU content (`NativeSurface`, semantic `LayerMask`, `ElementShader`,
-///   compositor `Effect`, `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
-///   WARP builds off the UI thread without waiting for an idle frame, while mid-session degradable
-///   elements paint live instead of freezing the window and frame 1 stays cloaked until drawn.
-///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` for instant first paint,
-///   then always hand over to the GPU once ready in the background—including WARP—and reuse a live
-///   pooled software GPU, staying gracefully on `CpuPainter` if no GPU device can be created at all.
-///   Hardware GPU machines, transparent windows, overlays, pinned `WGPU_ADAPTER_NAME` adapters, and
-///   [`CpuFirst::Off`] are unchanged.
+///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. Under
+///   [`CpuFirst::Auto`] + `Policy::Automatic` once `SoftwareDeferred`, degradable
+///   non-`NativeSurface` blockers (`LayerMask`, `ElementShader`, `Effect`, `LinearBlend`) also stay
+///   on degraded `CpuPainter` to avoid WARP; [`CpuFirst::Only`] + `Policy::Automatic` never
+///   escalates (painting degradable non-`NativeSurface` blockers degraded and returning
+///   `GpuUnavailable` for hard blockers). Non-degradable blockers (`SlugText`, `OutlineGlyph`,
+///   `UnknownKind`, `Target`), `NativeSurface`, [`CpuFirst::Gpu`], [`CpuFirst::Off`], and
+///   pinned `WGPU_ADAPTER_NAME` adapters still allow WARP (with [`CpuFirst::Gpu`] deferring WARP
+///   at idle under `Policy::Automatic`).
 /// - **Linux**: applies to visible opaque windows that do not already hold a GPU device. Under
-///   [`CpuFirst::Only`], background GPU handover does not start on idle and cosmetic modifiers
-///   paint degraded on `CpuPainter` on both frame 1 and mid-session without starting a GPU; hard
-///   GPU content still triggers GPU handover. Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
+///   [`CpuFirst::Only`] with `Policy::Automatic`, background GPU handover does not start on idle
+///   and `NeedsGpu` frames never escalate (degradable non-`NativeSurface` blockers paint degraded;
+///   hard blockers return `GpuUnavailable`); `Policy::Pinned` still escalates on hard blockers.
+///   Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
 ///   unset, the background GPU starts on idle, and when its adapter is a software one
 ///   (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe) the window stays on `CpuPainter` for plain and
 ///   cosmetic-only frames instead of handing over to it; a frame that requires hard GPU content

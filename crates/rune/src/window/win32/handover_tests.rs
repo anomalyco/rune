@@ -813,4 +813,62 @@ fn hardware_only_prepare_policy_defers_no_hardware_adapter() {
 
     let real = SurfaceSetupFailure::Error(SurfaceSetupError { kind: Failure::DeviceCreate, message: "boom".into() });
     assert_eq!(prepare_setup_error::<()>(true, real, |e| format!("wrapped: {}", e.message)), PrepareResult::Failed("wrapped: boom".into()));
+
+    // Exhausted fallback preserves genuine hardware errors instead of collapsing them to NoHardwareAdapter.
+    use crate::render::surface_setup::fallback::exhausted_fallback_failure;
+    for kind in [Failure::ShaderRejected, Failure::SurfaceRefused, Failure::DeviceLost] {
+        let err = exhausted_fallback_failure(true, false, true, kind, "hw failed".into());
+        assert_eq!(err, SurfaceSetupFailure::Error(SurfaceSetupError { kind, message: "hw failed".into() }), "{kind:?}");
+        assert_eq!(prepare_setup_error::<()>(true, err, |e| e.message), PrepareResult::Failed("hw failed".into()), "{kind:?}");
+    }
+    assert_eq!(
+        exhausted_fallback_failure(true, false, false, Failure::DeviceCreate, "only warp".into()),
+        SurfaceSetupFailure::NoHardwareAdapter("only warp".into()),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn degraded_paint_failure_reevaluates_escalation_for_actual_blocker() {
+    use super::{
+        CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, resolve_win32_needs_gpu_escalation,
+        win32_needs_gpu_decision,
+    };
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::CpuFirst;
+
+    // LayerMask (degradable) followed by OutlineGlyph (non-degradable) under Auto + SoftwareDeferred:
+    // cached LayerMask decision is StayOnCpu on Windows, so failing degraded paint on OutlineGlyph
+    // must re-evaluate to EscalateAllowSoftware rather than reusing StayOnCpu.
+    for ready in [false, true] {
+        let cached = win32_needs_gpu_decision(
+            CpuFirst::Auto, Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, NeedsGpu::LayerMask, || Some(false),
+        );
+        if cfg!(target_os = "windows") {
+            assert_eq!(cached.policy.paint, NeedsGpuPaint::PaintDegraded);
+            assert_eq!(cached.policy.escalation, NeedsGpuEscalation::StayOnCpu);
+        }
+        assert_eq!(
+            resolve_win32_needs_gpu_escalation(
+                Some((NeedsGpu::LayerMask, cached)),
+                CpuFirst::Auto, Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, NeedsGpu::OutlineGlyph,
+            ),
+            NeedsGpuEscalation::EscalateAllowSoftware,
+            "Auto ready={ready}",
+        );
+        // Under CpuFirst::Only + Automatic, re-evaluating OutlineGlyph stays GpuUnavailable (never escalates).
+        let only_cached = win32_needs_gpu_decision(
+            CpuFirst::Only, Policy::Automatic, CpuGpuState::Waiting, ready, NeedsGpu::LayerMask, || Some(false),
+        );
+        assert_eq!(only_cached.policy.paint, NeedsGpuPaint::PaintDegraded);
+        assert_eq!(
+            resolve_win32_needs_gpu_escalation(
+                Some((NeedsGpu::LayerMask, only_cached)),
+                CpuFirst::Only, Policy::Automatic, CpuGpuState::Waiting, ready, NeedsGpu::OutlineGlyph,
+            ),
+            NeedsGpuEscalation::GpuUnavailable,
+            "Only ready={ready}",
+        );
+    }
 }

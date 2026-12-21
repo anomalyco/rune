@@ -147,6 +147,57 @@ pub(super) fn pick(
     Ok(Some((Pick { adapter, reason, compositor: None }, count)))
 }
 
+/// Evaluates an app adapter selector against zero-device enumerated DXGI adapters and, when the
+/// selector returns `None`, an out-of-bounds/unusable index, or a software/deferred adapter under
+/// `hardware_only`, delegates straight back to [`pick`] with `app_choice = Some(None)` so fallback
+/// selection never enters `request_adapter`'s `request_warp_adapter()` `D3D12CreateDevice` path.
+pub(super) fn pick_with_selector(
+    instance: &crate::Instance,
+    surface: Option<&crate::Surface<'_>>,
+    presented: bool,
+    hardware_only: bool,
+    app_selector: &super::AppSelector<'_>,
+    compositor: Option<&str>,
+) -> Result<Option<(Pick, Option<usize>)>, PickError> {
+    if instance.raw_factory().is_none()
+        || matches!(app_selector, super::AppSelector::None | super::AppSelector::Preselected(None))
+    {
+        return Ok(None);
+    }
+    let mut adapters = rune_core::task::block_on(
+        instance.enumerate_adapters(crate::backend::default_wgpu_backends()),
+    );
+    let infos: Vec<_> = adapters
+        .iter()
+        .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))
+        .collect();
+    let count = Some(infos.iter().filter(|(info, _)| !super::is_software_info(info)).count());
+    let chosen = match app_selector {
+        super::AppSelector::Callback(selector) => super::by_selector((*selector).as_ref(), compositor, &infos),
+        super::AppSelector::Preselected(index) => super::by_selected_index(*index, compositor, &infos),
+        super::AppSelector::None => None,
+    };
+    if let Some(index) = chosen
+        && (!hardware_only || !super::is_auto_deferred_info(&infos[index].0))
+    {
+        return Ok(Some((
+            Pick { adapter: adapters.swap_remove(index), reason: Reason::AppAdapter, compositor: compositor.map(str::to_owned) },
+            count,
+        )));
+    }
+    let Some((picked, n)) = pick(instance, surface, presented, hardware_only, Some(None))? else {
+        return Ok(None);
+    };
+    if hardware_only && picked.reason != Reason::EnvName {
+        let info = picked.adapter.get_info();
+        if super::is_software_info(&info) {
+            let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
+            return Err(PickError::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
+        }
+    }
+    Ok(Some((picked, Some(n))))
+}
+
 fn luid_key(desc: &DXGI_ADAPTER_DESC1) -> (u32, i32) {
     (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart)
 }
