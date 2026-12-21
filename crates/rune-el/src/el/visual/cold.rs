@@ -8,10 +8,10 @@ use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::motion::FlightFit;
 use crate::el::visuals::slot::{
-    COLD_POOL_GAUGE, ColdRcPool, alloc_visual_rare_rc, clear_cold_rc_pool, park_cold_rc,
+    COLD_POOL_GAUGE, ColdRcPool, ShadowList, alloc_visual_rare_rc, clear_cold_rc_pool, park_cold_rc,
     pop_cold_rc, recycle_visual_rare_rc, trim_cold_rc_pool,
 };
-use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
+use crate::el::{LinearMask, Outline, RadialGradient};
 use crate::shape::Shape;
 use crate::text::IconSource;
 
@@ -86,13 +86,13 @@ impl DerefMut for VisualCold {
 #[derive(Clone, Debug)]
 pub struct VisualRare {
     #[doc(hidden)] pub extra: Cold<VisualRareExtra>,
-    pub shadows: Vec<Shadow>,
+    pub shadows: ShadowList,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
     pub hover_motion: Option<Rc<(Anim, Anim)>>,
     /// The press tracks' down and up curves (default: instant down, snappy/pop up).
     #[doc(hidden)] pub press_motion: Option<Rc<(Anim, Anim)>>,
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
-    pub gradient: Option<Box<[Color; 2]>>,
+    pub gradient: Option<Rc<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
     #[doc(hidden)] pub radial: Option<Box<RadialGradient>>,
     /// Per-side border widths `[top, right, bottom, left]` in points (`El::border_sides`).
@@ -431,9 +431,8 @@ impl VisualRare {
                 .saturating_add(r.stops.len().saturating_mul(std::mem::size_of::<(f32, Color)>()))
         });
         std::mem::size_of::<Self>()
-            .saturating_add(vec_cap_bytes(&self.shadows))
+            .saturating_add(self.shadows.retained_bytes())
             .saturating_add(radial_bytes)
-            .saturating_add(opt_box_bytes(&self.gradient))
     }
 
     /// Retained heap bytes owned by this `VisualRare` box and any populated `VisualRareExtra` tail
@@ -564,9 +563,9 @@ impl VisualRareExtra {
 }
 
 /// Maximum recycled `Rc<VisualCold>` allocations retained in TLS (`<= 128 B` payload + `16 B` `Rc`
-/// header + `8 B` `Vec` slot = `<= 152 B`, `<= 152 KiB` on 64-bit; drained to `0 B` on idle
-/// `rest()`).
-const MAX_VISUAL_COLD_POOL_LEN: usize = 1_024;
+/// header + `8 B` `Vec` slot = `<= 152 B`, `<= 304 KiB` on 64-bit; trimmed to `64` on
+/// `trim_unused` and drained to `0 B` on idle `rest()`).
+const MAX_VISUAL_COLD_POOL_LEN: usize = 2_048;
 
 rune_core::tls::thread_local! {
     static VISUAL_COLD_POOL: RefCell<ColdRcPool<VisualCold>> =
@@ -637,7 +636,7 @@ impl Empty for VisualCold {
 impl Empty for VisualRare {
     const EMPTY: &'static Self = &VisualRare {
         extra: Cold::NONE,
-        shadows: Vec::new(),
+        shadows: ShadowList::EMPTY,
         hover_motion: None,
         press_motion: None,
         gradient: None,
@@ -860,7 +859,7 @@ mod pool_tests {
         let (len, retained, lease) = cold_rc_pool_stats(&VISUAL_COLD_POOL);
         assert_eq!(len, MAX_VISUAL_COLD_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert!(retained <= 256 * 1024);
+        assert!(retained <= 512 * 1024);
         if procwatch::gauges_enabled() {
             assert_eq!(lease, retained);
         }
@@ -886,10 +885,10 @@ mod pool_tests {
         let addr = {
             let mut r: Cold<VisualRare> = Cold::NONE;
             r.extra.cache_key = Some(9);
-            r.shadows.push(Shadow::default());
+            r.shadows.push(crate::el::Shadow::default());
             r.hover_motion = Some(Rc::new((Anim::INSTANT, Anim::INSTANT)));
             r.press_motion = Some(Rc::new((Anim::INSTANT, Anim::INSTANT)));
-            r.gradient = Some(Box::new([Color::BLACK, Color::WHITE]));
+            r.gradient = Some(Rc::new([Color::BLACK, Color::WHITE]));
             r.border_sides = Some([1.0, 2.0, 3.0, 4.0]);
             r.group_color = Some(Color::WHITE);
             r.origin = Some([0.25, 0.75]);
@@ -956,7 +955,7 @@ mod pool_tests {
         let (len, retained, lease) = visual_rare_pool_stats();
         assert_eq!(len, MAX_VISUAL_RARE_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert!(retained <= 256 * 1024);
+        assert!(retained <= 512 * 1024);
         if procwatch::gauges_enabled() {
             assert_eq!(lease, retained);
         }

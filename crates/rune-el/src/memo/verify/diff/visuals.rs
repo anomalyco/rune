@@ -107,7 +107,7 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_rc_eq!(a.press_motion, press_motion, "press_motion");
     cmp_opt_eq!(a.group_color, group_color, "group_color");
     cmp_eq!(a.hover_pointer_only, hover_pointer_only, "hover_pointer_only");
-    cmp_opt_box!(a.gradient, gradient, "gradient");
+    cmp_opt_rc_eq!(a.gradient, gradient, "gradient");
     cmp_opt_eq!(a.origin, origin, "origin");
     cmp_eq!(a.motion_intent, motion_intent, "motion_intent");
     cmp_eq!(a.instant_motion, instant_motion, "instant_motion");

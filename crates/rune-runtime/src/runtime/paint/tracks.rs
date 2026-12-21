@@ -309,12 +309,12 @@ impl LiveColors {
         if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
         {
-            new.vis.cold_mut().shadows[0].color = c;
+            new.vis.cold_mut().shadows.make_mut()[0].color = c;
         }
         for k in 0..2 {
             if self.gradient[k] && let Some(c) = old.vis.gradient.as_deref().map(|g| g[k])
                 && new.vis.gradient.as_deref().is_some_and(|g| g[k] != c)
-                && let Some(g) = new.vis.cold_mut().gradient.as_deref_mut()
+                && let Some(g) = new.vis.cold_mut().gradient.as_mut().map(std::rc::Rc::make_mut)
             {
                 g[k] = c;
             }

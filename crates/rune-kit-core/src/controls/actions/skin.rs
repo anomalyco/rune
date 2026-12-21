@@ -145,12 +145,20 @@ fn paint_skin(
         fr.offset,
         state == State::Focus && interactive,
     );
-    let mut e = k.elevate(k.surface_state(e, state, fill, hover, pressed, interactive), shadows);
+    let ring_shadow = ring.map(|(w, c)| rune::Shadow {
+        spread: w,
+        color: c,
+        inset: true,
+        ..rune::Shadow::default()
+    });
+    let mut e = crate::shadows_with_extra(
+        k,
+        k.surface_state(e, state, fill, hover, pressed, interactive),
+        shadows,
+        ring_shadow,
+    );
     if let Some([top, bottom]) = sheen {
         e = e.gradient(top, bottom);
-    }
-    if let Some((w, c)) = ring {
-        e = e.box_shadow(rune::Shadow { spread: w, color: c, inset: true, ..rune::Shadow::default() });
     }
     e
 }
@@ -197,5 +205,46 @@ impl ButtonSkin {
     /// overlays to the runtime when `interactive` is true.
     pub fn paint(&self, k: &Kit, e: El, state: State, interactive: bool) -> El {
         paint_skin(k, e, state, interactive, self.fill, self.sheen, &self.shadows, self.ring, self.hover, self.pressed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_skin_shares_interned_shadows_with_ring_and_sheen_and_handles_overflow() {
+        let k = Kit::neutral(true);
+        let s0 = rune::Shadow { y: 1.0, blur: 2.0, color: Color::BLACK, ..rune::Shadow::default() };
+        let s1 = rune::Shadow { y: 3.0, blur: 6.0, color: Color::WHITE, ..rune::Shadow::default() };
+        let sheen = Some([Color::WHITE, Color::BLACK]);
+        let ring = Some((0.5, Color::BLACK));
+
+        let a = paint_skin(&k, rune::el(), State::Rest, true, Color::WHITE, sheen, &[s0, s1], ring, Color::TRANSPARENT, Color::TRANSPARENT);
+        let b = paint_skin(&k, rune::el(), State::Rest, true, Color::WHITE, sheen, &[s0, s1], ring, Color::TRANSPARENT, Color::TRANSPARENT);
+        assert_eq!(a.vis.shadows.len(), 3);
+        assert_eq!(a.vis.shadows[0], s1);
+        assert_eq!(a.vis.shadows[1], s0);
+        assert!(a.vis.shadows[2].inset && a.vis.shadows[2].spread == 0.5);
+        assert_eq!(a.vis.shadows.as_ptr(), b.vis.shadows.as_ptr());
+        assert!(std::rc::Rc::ptr_eq(a.vis.gradient.as_ref().unwrap(), b.vis.gradient.as_ref().unwrap()));
+
+        assert!(crate::shadows_with_extra(&k, rune::el(), &[], None).vis.cold.is_empty());
+
+        let eight: [rune::Shadow; 8] = std::array::from_fn(|i| rune::Shadow {
+            y: i as f32 + 1.0,
+            blur: 2.0,
+            color: Color::BLACK,
+            ..rune::Shadow::default()
+        });
+        let extra = rune::Shadow { spread: 1.0, inset: true, color: Color::WHITE, ..rune::Shadow::default() };
+        let o1 = crate::shadows_with_extra(&k, rune::el(), &eight, Some(extra));
+        let o2 = crate::shadows_with_extra(&k, rune::el(), &eight, Some(extra));
+        assert_eq!(o1.vis.shadows.len(), 9);
+        assert_eq!(o1.vis.shadows[0], eight[7]);
+        assert_eq!(o1.vis.shadows[7], eight[0]);
+        assert_eq!(o1.vis.shadows[8], extra);
+        assert_ne!(o1.vis.shadows.as_ptr(), o2.vis.shadows.as_ptr());
+        rune_core::rest_hooks::run_thread_rest_hooks();
     }
 }

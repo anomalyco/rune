@@ -141,7 +141,7 @@ impl El {
         /// ([`Self::slant`]) do not cut an interior hole.
         [vis_cold(shadow_outside)] shadow_outside() => true;
         /// A vertical gradient from `top` to `bottom` painted over the fill (CSS `linear-gradient(180deg, ..)`).
-        [vis_cold(gradient)] gradient(top: Color, bottom: Color) => Some(Box::new([top, bottom]));
+        [vis_cold(gradient)] gradient(top: Color, bottom: Color) => Some(slot::intern_gradient([top, bottom]));
         /// A radial gradient painted over the fill and clipped to the element's rounded corners.
         ///
         /// `center` is in normalized element coordinates (`[0.5, 0.5]` is the centre, `[0.0, 0.0]` top-left).
@@ -701,6 +701,21 @@ impl El {
             self.vis.cold_mut().no_occlude = true;
         } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|ex| ex.no_occlude) {
             extra.no_occlude = false;
+        }
+        self
+    }
+
+    /// Appends `layers` as box shadows, sharing a thread-local interned `Rc<[Shadow]>` slice when
+    /// `self` currently has no shadows and `1 <= layers.len() <= 8`.
+    #[inline]
+    #[doc(hidden)] pub fn box_shadows_slice(mut self, layers: &[Shadow]) -> Self {
+        if layers.is_empty() {
+            return self;
+        }
+        if self.vis.shadows.is_empty() && layers.len() <= slot::MAX_INTERNED_SHADOWS {
+            self.vis.cold_mut().shadows = slot::ShadowList::from_shared(slot::intern_shadows(layers));
+        } else {
+            self.vis.cold_mut().shadows.make_mut().extend_from_slice(layers);
         }
         self
     }
