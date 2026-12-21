@@ -172,8 +172,22 @@ impl Clone for NodePath {
 
 impl Drop for NodePath {
     #[inline]
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
+        if self.0.is_some() {
+            self.drop_heap();
+        }
+    }
+}
+
+impl NodePath {
+    /// Outlined slow path for dropping a non-empty heap-allocated [`NodePath`].
+    ///
+    /// Kept out of line so container `drop_in_place` glue only emits the `Option` tag check
+    /// instead of duplicating refcount updates, deallocation, and retired-path tracking.
+    #[cold]
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    fn drop_heap(&mut self) {
         let Some(ptr) = self.0.take() else {
             return;
         };
