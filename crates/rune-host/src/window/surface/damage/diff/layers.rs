@@ -31,14 +31,15 @@ enum MiddleStep { Done(usize), Most, Unsafe }
 }
 
 /// Validates open `Kind::Layer` scopes in `prefix` and returns their intersected clip, or `None`
-/// if an unclosed prefix layer is non-pointwise, has a `NaN` clip, or pops past depth zero.
+/// if an unclosed prefix layer is non-pointwise, has non-finite geometry/clip, or pops past zero.
 fn prefix_layer_clip(prefix: &[Instance], size: (u32, u32), clip_stack: &mut Vec<[u32; 4]>) -> Option<Option<[u32; 4]>> {
     clip_stack.clear();
     let mut unsafe_depth: Option<usize> = None;
     for inst in prefix {
         match inst.kind() {
             Some(Kind::Layer) => {
-                if unsafe_depth.is_none() && (!layer_is_in_place(inst) || !inst.clip.iter().all(|v| v.is_finite())) {
+                let finite_quad = inst.damage_quad_bounds().is_some_and(|(x0, y0, x1, y1)| [x0, y0, x1, y1].iter().all(|v| v.is_finite()));
+                if unsafe_depth.is_none() && (!layer_is_in_place(inst) || !inst.rect.iter().all(|v| v.is_finite()) || !inst.clip.iter().all(|v| v.is_finite()) || !finite_quad) {
                     unsafe_depth = Some(clip_stack.len());
                 }
                 let clip = clip_bounds(inst.clip, size);
