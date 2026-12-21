@@ -111,3 +111,79 @@ fn draws_finite_scene_for_infinite_narrow_and_year_9999() {
         super::super::tests::assert_finite_scene(&s, &format!("gantt max_width={max_width}"));
     }
 }
+
+#[test]
+fn resolve_preserves_order_links_duplicates_and_cycles() {
+    let raw = |name: &str, id: Option<&str>, from: From, to: To| Raw {
+        name: name.to_owned(),
+        section: None,
+        tags: Tags::default(),
+        id: id.map(str::to_owned),
+        from,
+        to,
+    };
+    let names = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+    let raws = [
+        raw("first_prev", Some("p0"), From::Prev, To::At(DAY)),
+        raw("after_dropped_prev", None, From::Prev, To::At(2.0 * DAY)),
+        raw("rev_end", Some("b"), From::After(names(&["a", "a", "ghost"])), To::At(5.0 * DAY)),
+        raw("fwd_until", None, From::At(0.0), To::Until(names(&["b", "ghost"]))),
+        raw("root", Some("a"), From::At(DAY), To::At(2.0 * DAY)),
+        raw("follows_root", None, From::Prev, To::At(4.0 * DAY)),
+        raw("dup_old", Some("d"), From::At(DAY), To::At(2.0 * DAY)),
+        raw("dup_new", Some("d"), From::At(3.0 * DAY), To::At(4.0 * DAY)),
+        raw("after_dup", None, From::After(names(&["d"])), To::At(6.0 * DAY)),
+        raw("self_loop", Some("s"), From::After(names(&["s"])), To::At(2.0 * DAY)),
+        raw("cyc1", Some("x"), From::After(names(&["y"])), To::At(2.0 * DAY)),
+        raw("cyc2", Some("y"), From::After(names(&["x"])), To::At(2.0 * DAY)),
+        raw("after_cyc", None, From::After(names(&["a", "x"])), To::At(9.0 * DAY)),
+        raw("bad_until", None, From::After(names(&["a"])), To::Until(names(&["nope"]))),
+        raw("empty_after", None, From::After(Vec::new()), To::At(DAY)),
+        raw("clamped_end", None, From::After(names(&["b"])), To::Until(names(&["a"]))),
+    ];
+    let tasks = resolve(&raws, &Excludes::default());
+    let got: Vec<(&str, f64, f64)> = tasks.iter().map(|t| (t.name.as_str(), t.start, t.end)).collect();
+    assert_eq!(
+        got,
+        [
+            ("rev_end", 2.0 * DAY, 5.0 * DAY),
+            ("fwd_until", 0.0, 2.0 * DAY),
+            ("root", DAY, 2.0 * DAY),
+            ("follows_root", 2.0 * DAY, 4.0 * DAY),
+            ("dup_old", DAY, 2.0 * DAY),
+            ("dup_new", 3.0 * DAY, 4.0 * DAY),
+            ("after_dup", 4.0 * DAY, 6.0 * DAY),
+            ("clamped_end", 5.0 * DAY, 5.0 * DAY),
+        ]
+    );
+}
+
+#[test]
+fn skip_excluded_matches_cap_and_week_boundaries() {
+    let all = Excludes { weekdays: [true; 7], days: HashSet::new() };
+    assert_eq!(skip_excluded(0.0, 0.0, &all), 0.0);
+    assert_eq!(skip_excluded(0.5 * DAY, 0.5 * DAY, &all), 3660.5 * DAY);
+    assert_eq!(skip_excluded(0.0, 10.0 * DAY, &all), 3670.0 * DAY);
+
+    // Crossing a power-of-two boundary with a 1-ULP sub-day tail rounds `end + DAY` onto the next
+    // midnight and must stop after one day instead of jumping all 3,660 days (2^39 and 2^53).
+    let g = gantt(
+        "gantt\n\
+         excludes Sunday Monday Tuesday Wednesday Thursday Friday Saturday\n\
+         Task :1987-06-03, 0.00006103515625ms",
+    );
+    assert_eq!(span_of(&g, "Task").1, day(1987, 6, 4));
+    let d53 = 104_249_991.0 * DAY;
+    assert_eq!(skip_excluded(d53, d53 + 1.0, &all), d53 + DAY);
+    assert_eq!(skip_excluded(d53, d53 + DAY, &all), d53 + 3661.0 * DAY);
+
+    let mut weekdays = [false; 7];
+    weekdays[0] = true;
+    let sun = Excludes { weekdays, days: HashSet::new() };
+    // Day 4 is Monday (1970-01-05); day 3 and day -4 are Sunday.
+    assert_eq!(skip_excluded(4.0 * DAY, 10.0 * DAY, &sun), 10.0 * DAY);
+    assert_eq!(skip_excluded(4.0 * DAY, 11.0 * DAY, &sun), 12.0 * DAY);
+    assert_eq!(skip_excluded(4.0 * DAY, 10_000.0 * DAY, &sun), 10_522.0 * DAY);
+    assert_eq!(skip_excluded(3.0 * DAY, 10_000.0 * DAY, &sun), 10_523.0 * DAY);
+    assert_eq!(skip_excluded(-4.0 * DAY, 10_000.0 * DAY, &sun), 10_523.0 * DAY);
+}

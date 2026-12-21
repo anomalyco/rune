@@ -303,21 +303,28 @@ fn skip_excluded(start: f64, mut end: f64, excludes: &Excludes) -> f64 {
     // an integer ms value or `|end| >= MAX_DAYS * DAY` avoids multi-exponent double rounding.
     let exact_jump = end.fract() == 0.0 || end.abs() >= MAX_DAYS as f64 * DAY;
     if excludes.days.is_empty() && start.abs() < FAST_BOUND && end.abs() < FAST_BOUND && exact_jump {
-        if day as f64 * DAY >= end {
+        let day_ms = day as f64 * DAY;
+        if day_ms >= end {
             return end;
         }
         let excluded = excludes.weekdays.iter().filter(|&&b| b).count();
         if excluded == 7 {
-            return end + MAX_DAYS as f64 * DAY;
-        }
-        let kept = 7 - excluded;
-        let whole_days = ((end - day as f64 * DAY) / DAY).floor().clamp(0.0, MAX_DAYS as f64) as usize;
-        // Leave at least one non-excluded day so the tail loop stops on the exact boundary day.
-        let weeks = (whole_days.saturating_sub(1) / kept).min(MAX_DAYS / 7);
-        if weeks > 0 {
-            day += (weeks * 7) as i64;
-            end += (weeks * excluded) as f64 * DAY;
-            limit -= weeks * 7;
+            // Only jump when `end` is at least one full day past `day_ms`: otherwise crossing a
+            // power-of-two boundary (such as 2^39 or 2^53) can round `end + DAY` down onto
+            // `(day + 1) * DAY` and stop the loop early instead of stepping all `MAX_DAYS` days.
+            if end >= (day + 1) as f64 * DAY {
+                return end + MAX_DAYS as f64 * DAY;
+            }
+        } else {
+            let kept = 7 - excluded;
+            let whole_days = ((end - day_ms) / DAY).floor().clamp(0.0, MAX_DAYS as f64) as usize;
+            // Leave at least one non-excluded day so the tail loop stops on the exact boundary day.
+            let weeks = (whole_days.saturating_sub(1) / kept).min(MAX_DAYS / 7);
+            if weeks > 0 {
+                day += (weeks * 7) as i64;
+                end += (weeks * excluded) as f64 * DAY;
+                limit -= weeks * 7;
+            }
         }
     }
     for d in (day..).take(limit) {
@@ -441,73 +448,3 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
 #[cfg(test)]
 #[path = "gantt_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod resolve_tests {
-    use std::collections::HashSet;
-
-    use super::{DAY, Excludes, From, Raw, Tags, To, resolve, skip_excluded};
-
-    fn raw(name: &str, id: Option<&str>, from: From, to: To) -> Raw {
-        Raw { name: name.to_owned(), section: None, tags: Tags::default(), id: id.map(str::to_owned), from, to }
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn resolve_preserves_order_links_duplicates_and_cycles() {
-        let raws = [
-            raw("first_prev", Some("p0"), From::Prev, To::At(DAY)),
-            raw("after_dropped_prev", None, From::Prev, To::At(2.0 * DAY)),
-            raw("rev_end", Some("b"), From::After(names(&["a", "a", "ghost"])), To::At(5.0 * DAY)),
-            raw("fwd_until", None, From::At(0.0), To::Until(names(&["b", "ghost"]))),
-            raw("root", Some("a"), From::At(DAY), To::At(2.0 * DAY)),
-            raw("follows_root", None, From::Prev, To::At(4.0 * DAY)),
-            raw("dup_old", Some("d"), From::At(DAY), To::At(2.0 * DAY)),
-            raw("dup_new", Some("d"), From::At(3.0 * DAY), To::At(4.0 * DAY)),
-            raw("after_dup", None, From::After(names(&["d"])), To::At(6.0 * DAY)),
-            raw("self_loop", Some("s"), From::After(names(&["s"])), To::At(2.0 * DAY)),
-            raw("cyc1", Some("x"), From::After(names(&["y"])), To::At(2.0 * DAY)),
-            raw("cyc2", Some("y"), From::After(names(&["x"])), To::At(2.0 * DAY)),
-            raw("after_cyc", None, From::After(names(&["a", "x"])), To::At(9.0 * DAY)),
-            raw("bad_until", None, From::After(names(&["a"])), To::Until(names(&["nope"]))),
-            raw("empty_after", None, From::After(Vec::new()), To::At(DAY)),
-            raw("clamped_end", None, From::After(names(&["b"])), To::Until(names(&["a"]))),
-        ];
-        let tasks = resolve(&raws, &Excludes::default());
-        let got: Vec<(&str, f64, f64)> = tasks.iter().map(|t| (t.name.as_str(), t.start, t.end)).collect();
-        assert_eq!(
-            got,
-            [
-                ("rev_end", 2.0 * DAY, 5.0 * DAY),
-                ("fwd_until", 0.0, 2.0 * DAY),
-                ("root", DAY, 2.0 * DAY),
-                ("follows_root", 2.0 * DAY, 4.0 * DAY),
-                ("dup_old", DAY, 2.0 * DAY),
-                ("dup_new", 3.0 * DAY, 4.0 * DAY),
-                ("after_dup", 4.0 * DAY, 6.0 * DAY),
-                ("clamped_end", 5.0 * DAY, 5.0 * DAY),
-            ]
-        );
-    }
-
-    #[test]
-    fn skip_excluded_matches_cap_and_week_boundaries() {
-        let all = Excludes { weekdays: [true; 7], days: HashSet::new() };
-        assert_eq!(skip_excluded(0.0, 0.0, &all), 0.0);
-        assert_eq!(skip_excluded(0.5 * DAY, 0.5 * DAY, &all), 3660.5 * DAY);
-        assert_eq!(skip_excluded(0.0, 10.0 * DAY, &all), 3670.0 * DAY);
-
-        let mut weekdays = [false; 7];
-        weekdays[0] = true;
-        let sun = Excludes { weekdays, days: HashSet::new() };
-        // Day 4 is Monday (1970-01-05); day 3 and day -4 are Sunday.
-        assert_eq!(skip_excluded(4.0 * DAY, 10.0 * DAY, &sun), 10.0 * DAY);
-        assert_eq!(skip_excluded(4.0 * DAY, 11.0 * DAY, &sun), 12.0 * DAY);
-        assert_eq!(skip_excluded(4.0 * DAY, 10_000.0 * DAY, &sun), 10_522.0 * DAY);
-        assert_eq!(skip_excluded(3.0 * DAY, 10_000.0 * DAY, &sun), 10_523.0 * DAY);
-        assert_eq!(skip_excluded(-4.0 * DAY, 10_000.0 * DAY, &sun), 10_523.0 * DAY);
-    }
-}
