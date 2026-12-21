@@ -268,7 +268,8 @@ fn canonical_path_of_file(file: &std::fs::File, _path: &Path, _meta: &std::fs::M
     let query = |buf: &mut [u16]| -> usize {
         let Ok(cap) = u32::try_from(buf.len()) else { return 0 };
         // SAFETY: `handle` stays live for this call; `buf` holds `cap` writable UTF-16 code units.
-        (unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap, 0) }) as usize
+        let len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap, 0) };
+        len as usize
     };
     let mut stack_buf = [0u16; STACK_UTF16_LEN];
     let len = query(&mut stack_buf);
@@ -395,8 +396,9 @@ fn load_via_canonical_fallback(path: &Path) -> Option<FontBlob> {
 /// on Windows, `F_GETPATH` on Apple, `/proc/self/fd` with `(st_dev, st_ino)` fallback on
 /// Linux/Android, and `(st_dev, st_ino)`-verified canonicalization on other Unix) and map read-only
 /// only inside immutable OS system font directories. Final-component symlinks and Windows reparse
-/// points retry via [`load_via_canonical_fallback`]; mutable, unlinked, or unmappable files copy
-/// into bounded owned memory to avoid SIGBUS or UB from external truncation.
+/// points retry via [`load_via_canonical_fallback`] (relying on the OS-owned-directory invariant
+/// without re-checking `nlink()`); direct opens already unlinked in their metadata snapshot, as
+/// well as mutable or unmappable files, copy into bounded owned memory to avoid concurrent-truncation SIGBUS.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_file(path: &Path) -> Option<FontBlob> {
     match open_readonly_no_follow(path) {
@@ -757,12 +759,8 @@ mod single_open_tests {
         let link = dir.join("pipe-link.ttf");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path has no NUL");
         // SAFETY: `c_fifo` is a valid NUL-terminated path for the duration of `mkfifo`.
-        assert_eq!(
-            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) },
-            0,
-            "mkfifo failed: {}",
-            std::io::Error::last_os_error(),
-        );
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
         symlink(&fifo, &link).expect("symlink fifo");
 
         assert!(load_file(&fifo).is_none());
