@@ -92,10 +92,9 @@ impl Renderer {
             mapped_at_creation: true,
         });
         if let Ok(mut range) = spatial_raw.slice(..).get_mapped_range_mut() {
-            let id_bytes = bytemuck::bytes_of(&SpatialNode::IDENTITY);
-            let stride = std::mem::size_of::<SpatialNode>();
-            for off in (0..SPATIAL_TABLE_BYTES).step_by(stride) {
-                range.slice(off..off + stride).copy_from_slice(id_bytes);
+            let row = bytemuck::bytes_of(&SpatialNode::IDENTITY);
+            for chunk in range.chunks_exact_mut(row.len()) {
+                chunk.copy_from_slice(row);
             }
         }
         spatial_raw.unmap();
@@ -282,10 +281,12 @@ impl Renderer {
         let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
         // Linux/glibc trims arena fragmentation once after startup Vulkan shader compilation;
-        // macOS skips this pre-Frame-1 hook so startup never spawns a relief pass before Frame 1 /
-        // Frame 2 pipelines and archive release complete (idle rest at `REST_AFTER` runs relief).
+        // macOS and precompiled Windfoil (no runtime WGSL compile) skip this pre-Frame-1 hook so
+        // startup never triggers a no-op call or relief pass before Frame 1 / Frame 2 complete.
         #[cfg(not(target_arch = "wasm32"))]
-        if !cfg!(target_os = "macos") {
+        if !cfg!(target_os = "macos")
+            && !matches!(uber, variant::Uber::Windfoil { source: variant::Source::Precompiled, .. })
+        {
             crate::host::maybe_trim_heap_post_compile();
         }
         let adapter_info = device.adapter_info();
