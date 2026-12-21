@@ -528,7 +528,7 @@ fn measure_one_virtual(
     let nodes = ctx.nodes;
     let mut retry = false;
     let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
-        nested_anchor::unsettled_nested_rows(nodes, ctx.geom, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+        nested_anchor::unsettled_nested_rows(nodes, ctx.geom, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom, ctx.motion, virtual_list::enclosing_growth::TreeGrowthMode::PreApply { tx: ctx.tx, first: ctx.commits == 0, reduced_motion: ctx.reduced_motion, viewport: ctx.viewport, geom: ctx.geom })
     } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };

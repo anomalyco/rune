@@ -315,7 +315,7 @@ impl RuntimeCore {
                         );
                         if proj.unsettled {
                             let top = v_ref.top;
-                            let eff_top = (top + proj.dy).max(0.0);
+                            let eff_top = top + proj.dy;
                             (s.offset - (eff_top - top), false)
                         } else if s.pinned() {
                             (s.max, true)
