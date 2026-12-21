@@ -1,8 +1,10 @@
 //! Markdown tables on a card: `MarkdownStyle::table_frame`, `table_body`, `table_header_pad`,
 //! `table_full_width`, `table_margin` and the `table_card` preset.
 
+use rune::render::Kind;
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::runtime::paint::spatial::spatial_nodes_enabled;
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, col};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 const SRC: &str = "Before.\n\n| | West | Centre |\n|---|---|---|\n| North | Lettuce ×2 | Tomato ×2 |\n| Middle | Wheat ×1 | Feed box |\n| South | Ranch | Kitchen |\n\nAfter.\n";
@@ -336,11 +338,116 @@ fn an_outlined_table_header_rounds_inside_the_outline() {
     fn styled(src: &String, _: &mut Cx<String>) -> El {
         col().w_full().child(Markdown::new(src.clone()).render(&MarkdownStyle::neutral(true).table_header_fill(HEAD)))
     }
-    for (src, bottom) in [("| A | B |\n|---|---|\n| a | b |\n", 0.0), ("| A | B |\n|---|---|\n", 5.5)] {
+    for (src, header_only) in [("| A | B |\n|---|---|\n| a | b |\n", false), ("| A | B |\n|---|---|\n", true)] {
         let mut rt = Runtime::new(src.to_owned(), styled, (480.0, 400.0), Env::new(true, 1.0));
         rt.set_srgb_blend(false);
         rt.frame(0.0);
+        assert_eq!(
+            rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count(),
+            0,
+            "{src:?}: outlined table header must not open a Kind::Layer"
+        );
         let fill = rt.instances.iter().find(|i| i.fill == [HEAD.r, HEAD.g, HEAD.b, HEAD.a]).expect("the header's fill");
-        assert_eq!(rune::render::unpack_clip_radii(fill.fade[3]), [5.5, 5.5, bottom, bottom], "{src:?}");
+        // Outlined frames draw `border(0.5, ring)` (snapped to 1.0 device px at 1x) with
+        // `clip_rounded(6.0)`, so `th` inherits an inset padding-box mask of radius `5.0`.
+        assert_eq!(rune::render::unpack_clip_radii(fill.fade[3]), [5.0; 4], "{src:?}");
+        assert!(fill.rect[1] <= fill.clip[1], "{src:?}: header top meets the frame's rounded top edge");
+        let bottom = fill.rect[1] + fill.rect[3];
+        if header_only {
+            assert!(bottom >= fill.clip[3], "{src:?}: header-only bottom meets the frame's rounded bottom edge");
+        } else {
+            assert!(bottom + 5.0 <= fill.clip[3], "{src:?}: header bottom stays clear of the frame's bottom corners");
+        }
     }
+}
+
+#[test]
+fn outlined_table_in_scroll_emits_no_layer_and_does_not_spill_spatial_node() {
+    let mut src = String::from("Intro paragraph.\n\n| Name | Value | Notes |\n|---|---|---|\n");
+    for i in 0..16 {
+        src.push_str(&format!("| row-{i} | {i} | entry {i} |\n"));
+    }
+    fn scroll_view(doc: &String, _: &mut Cx<String>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .key("viewer")
+            .size(900.0, 240.0)
+            .scroll(ScrollSpec::default())
+            .child(Markdown::new(doc.as_str()).selectable(true).build(&k))
+    }
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(src.clone(), scroll_view, (900.0, 240.0), Env::new(true, scale));
+        rt.core_mut().reduced_motion = true;
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count(),
+            0,
+            "scale={scale}: outlined table must not open a Kind::Layer"
+        );
+        if spatial_nodes_enabled() {
+            assert!(
+                rt.core().paint.spatial.spilled_nodes.is_empty(),
+                "scale={scale}: outlined table spilled spatial scrollport: {:?}",
+                rt.core().paint.spatial.spilled_nodes,
+            );
+            assert_eq!(rt.spatial_nodes().len(), 2, "scale={scale}: expected root + scroll spatial node");
+        }
+        rt.update(|_, tx| tx.scroll_to_instant("viewer", 0.0, 48.0));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count(),
+            0,
+            "scale={scale}: scrolled outlined table must not open a Kind::Layer"
+        );
+        if spatial_nodes_enabled() {
+            assert!(
+                rt.core().paint.spatial.spilled_nodes.is_empty(),
+                "scale={scale}: scrolled outlined table spilled spatial scrollport: {:?}",
+                rt.core().paint.spatial.spilled_nodes,
+            );
+            assert_eq!(rt.spatial_nodes().len(), 2, "scale={scale}: expected root + scroll spatial node after scroll");
+        }
+    }
+
+    // Hovered last body row in a scrolled outlined table must also avoid layers and spatial spills.
+    fn hover_view(doc: &String, _: &mut Cx<String>) -> El {
+        let k = Kit::neutral(true);
+        let style = MarkdownStyle::from_kit(&k).table_row_hover(Some(rune::Color { r: 0.2, g: 0.4, b: 0.8, a: 0.5 }));
+        col()
+            .key("viewer")
+            .size(480.0, 240.0)
+            .scroll(ScrollSpec::default())
+            .child(Markdown::new(doc.as_str()).render(&style))
+    }
+    let short = "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n".to_owned();
+    let mut rt_hover = Runtime::new(short.clone(), hover_view, (480.0, 240.0), Env::new(true, 1.0));
+    rt_hover.core_mut().reduced_motion = true;
+    rt_hover.frame(0.0);
+    let r1 = rt_hover.elements().into_iter().find(|e| e.key.as_deref() == Some("r1")).expect("r1").rect;
+    rt_hover.pointer_move(r1[0] + 10.0, r1[1] + r1[3] * 0.5);
+    rt_hover.frame(1.0 / 60.0);
+    assert_eq!(
+        rt_hover.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count(),
+        0,
+        "hovered outlined last row must not open a Kind::Layer"
+    );
+    if spatial_nodes_enabled() {
+        assert!(rt_hover.core().paint.spatial.spilled_nodes.is_empty(), "hovered outlined last row must not spill");
+    }
+
+    // Outlined TablePlan (!scroll_wide) skips the redundant nested row clip too.
+    fn plan_view(doc: &String, _: &mut Cx<String>) -> El {
+        let plan = Markdown::new(doc.as_str()).table_plan(0, &MarkdownStyle::neutral(true)).expect("table plan");
+        let rows = col().child(plan.render_header()).child(plan.render_body_row(0)).child(plan.render_body_row(1));
+        col().w(480.0).child(plan.wrap_rows(rows))
+    }
+    let mut rt_plan = Runtime::new(short, plan_view, (480.0, 240.0), Env::new(true, 1.0));
+    rt_plan.frame(0.0);
+    assert_eq!(
+        rt_plan.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).count(),
+        0,
+        "outlined TablePlan must not open a Kind::Layer"
+    );
 }

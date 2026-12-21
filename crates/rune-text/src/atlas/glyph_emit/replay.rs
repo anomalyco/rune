@@ -1,7 +1,7 @@
 //! Inline `BrokenParagraph` glyph-mask replay (`SIMP-3`), replacing the out-of-band `GlyphCache`.
 //!
 //! Each `BrokenParagraph` with `<= 32,768` visible glyphs carries its `16 B` [`BrokenGlyph`] pen
-//! geometry, `8 B` `Cell<PackedMask>` atlas-mask slots, and `104 B` `Cell<MaskEpochStamp>` inline.
+//! geometry, `8 B` `Cell<PackedMask>` atlas-mask slots, and `104 B` `Cell<MaskEpochStamp>` in a lazily boxed cache.
 //! Warm frames replay directly out of `BrokenParagraph` with zero `HashMap` lookups, zero `Weak`
 //! handles, and 0-ULP parity with [`TextSystem::glyphs_in_lines`].
 
@@ -90,7 +90,7 @@ impl TextSystem {
         let k_bits = k.to_bits();
         let frame = self.frame_counter;
 
-        let mut stamp = layout.mask_stamp.get();
+        let mut stamp = inline.mask_stamp.get();
         // A raster factor in motion changes every frame: stream directly until zoom rests,
         // preserving existing resting masks without churn.
         if stamp.owner_id == owner_id
@@ -99,6 +99,7 @@ impl TextSystem {
             && stamp.apple == apple
             && frame.wrapping_sub(stamp.last_k_frame) <= 1
         {
+            drop(inline);
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
 
@@ -297,7 +298,7 @@ impl TextSystem {
                 inks = active_inks(&self.raster, skia);
             }
         }
-        layout.mask_stamp.set(stamp);
+        inline.mask_stamp.set(stamp);
     }
 }
 

@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, Span, TextStyle, Tx};
+use rune::{El, Span, StateAccess, TextStyle, Tx};
 
+use super::render::HeaderCellFn;
 use super::tree::{NestingFn, TREE_CHROME_BASE, resolve_tree_column_index};
-use super::view::{CellFn, GetFn, GetMutFn, LenFn, RowActFn, RowIdFn, Table, TableHandlers};
-use super::{CellContent, TableColumn, TableStyle};
+use super::view::{CellFn, GetFn, GetMutFn, LenFn, RowActFn, RowIdFn, Table, TableCore, TableHandlers};
+use super::{Cell, CellContent, TableColumn, TableRowNesting, TableState, TableStyle};
 use crate::Kit;
 
 /// Callback invoked once when a header-divider resize drag (or built-in double-click fit) commits
@@ -128,147 +129,258 @@ impl<S: 'static> FitDoubleClick<S> {
         (self.get_mut)(s).is_some() && (self.get)(s).is_some()
     }
 
+    #[inline]
     pub(super) fn run(self, s: &mut S, left: TableColumn, target: FitTarget, tx: &mut Tx) {
-        if !self.is_live(s) {
-            return;
-        }
-        let count = (self.len)(s);
-        if !self.is_live(s) {
-            return;
-        }
-        if count > FULL_SCAN_LIMIT
-            && let Some(rows_path) = target.rows_path.clone()
-        {
-            let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
-            let sy_write = scroll_y.clone();
-            let scroll_get_mut = self.get_mut.clone();
-            let scroll_get = self.get.clone();
-            tx.live_only();
-            tx.read_scroll_offset(rows_path.as_ref(), move |s: &mut S, pos, tx: &mut Tx| {
-                if scroll_get_mut(s).is_none() || scroll_get(s).is_none() {
-                    return;
-                }
-                sy_write.set(pos.map(|p| p.offset[1]));
-                tx.live_only();
-            });
-            tx.read_anchor(rows_path.as_ref(), move |s: &mut S, anchor, tx: &mut Tx| {
-                if (self.get_mut)(s).is_none() || (self.get)(s).is_none() {
-                    return;
-                }
-                self.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
-            });
-        } else {
-            self.apply(s, &left, &target, None, None, tx);
+        let rows_path = start_fit_double_click(&mut DirectFitApply { dc: &self, s }, &left, &target, tx);
+        if let Some(rows_path) = rows_path {
+            schedule_deferred_fit(Rc::new(self), rows_path.as_ref(), left, target, tx);
         }
     }
+}
 
+trait DeferredFitOps: 'static {
+    fn is_live(&self, s: StateAccess<'_>) -> bool;
     fn apply(
         &self,
-        s: &mut S,
+        s: StateAccess<'_>,
+        left: &TableColumn,
+        target: &FitTarget,
+        anchor_id: Option<&str>,
+        scroll_y: Option<f32>,
+        tx: &mut Tx,
+    );
+}
+
+const _: Option<&dyn DeferredFitOps> = None;
+
+impl<S: 'static> DeferredFitOps for FitDoubleClick<S> {
+    fn is_live(&self, s: StateAccess<'_>) -> bool {
+        s.cast::<S>().is_some_and(|st| FitDoubleClick::is_live(self, st))
+    }
+    fn apply(
+        &self,
+        s: StateAccess<'_>,
         left: &TableColumn,
         target: &FitTarget,
         anchor_id: Option<&str>,
         scroll_y: Option<f32>,
         tx: &mut Tx,
     ) {
-        if !self.is_live(s) {
+        if let Some(st) = s.cast::<S>()
+            && FitDoubleClick::is_live(self, st)
+        {
+            apply_fit_double_click(&mut DirectFitApply { dc: self, s: st }, left, target, anchor_id, scroll_y, tx);
+        }
+    }
+}
+
+#[inline(never)]
+fn start_fit_double_click(
+    ops: &mut dyn FitApplyOps,
+    left: &TableColumn,
+    target: &FitTarget,
+    tx: &mut Tx,
+) -> Option<Rc<str>> {
+    if !ops.is_live() {
+        return None;
+    }
+    let count = ops.len();
+    if !ops.is_live() {
+        return None;
+    }
+    if count > FULL_SCAN_LIMIT
+        && let Some(rows_path) = target.rows_path.clone()
+    {
+        return Some(rows_path);
+    }
+    apply_fit_double_click(ops, left, target, None, None, tx);
+    None
+}
+
+#[inline(never)]
+fn schedule_deferred_fit(
+    ops: Rc<dyn DeferredFitOps>,
+    rows_path: &str,
+    left: TableColumn,
+    target: FitTarget,
+    tx: &mut Tx,
+) {
+    let scroll_y = Rc::new(std::cell::Cell::new(None::<f32>));
+    let sy_write = Rc::clone(&scroll_y);
+    let scroll_ops = Rc::clone(&ops);
+    tx.live_only();
+    tx.read_scroll_offset_erased(rows_path, move |s, pos, tx| {
+        if !scroll_ops.is_live(s) {
             return;
         }
-        let count = (self.len)(s);
-        let (is_sorted, built_window, viewport, row_h) = {
-            let Some(st) = (self.get)(s) else {
-                return;
-            };
-            let rh = if st.row_height > 0.0 { st.row_height } else { target.style.row_height };
-            (
-                st.sort().is_some_and(|(id, _)| id == left.id),
-                st.built_row_window(count),
-                st.viewport,
-                rh,
-            )
+        sy_write.set(pos.map(|p| p.offset[1]));
+        tx.live_only();
+    });
+    tx.read_anchor_erased(rows_path, move |s, anchor, tx| {
+        ops.apply(s, &left, &target, anchor.as_ref().map(|(id, _)| id.as_str()), scroll_y.get(), tx);
+    });
+}
+
+trait TableFitOps {
+    fn has_get(&self) -> bool;
+    fn get(&self) -> Option<&TableState>;
+    fn len(&self) -> usize;
+    fn header_cell_some(&self, col_id: &str, k: &Kit) -> bool;
+    fn has_measure_source(&self) -> bool;
+    fn has_row_nesting(&self) -> bool;
+    fn row_nesting(&self, row: usize) -> Option<TableRowNesting>;
+    fn fit_measure(&self, row: usize, col_id: &str) -> Option<f32>;
+    fn cell(&self, row: usize, col_id: &str) -> Option<Cell>;
+}
+
+const _: Option<&dyn TableFitOps> = None;
+
+struct DirectFitRead<'a, S> {
+    s: &'a S,
+    get: Option<&'a GetFn<S>>,
+    len: &'a LenFn<S>,
+    header_cell: Option<&'a HeaderCellFn<S>>,
+    cell: Option<&'a CellFn<S>>,
+    fit_measure: Option<&'a FitMeasureFn<S>>,
+    row_nesting: Option<&'a NestingFn<S>>,
+}
+
+impl<S> TableFitOps for DirectFitRead<'_, S> {
+    fn has_get(&self) -> bool { self.get.is_some() }
+    fn get(&self) -> Option<&TableState> { self.get.and_then(|g| g(self.s)) }
+    fn len(&self) -> usize { (self.len)(self.s) }
+    fn header_cell_some(&self, col_id: &str, k: &Kit) -> bool {
+        self.header_cell.is_some_and(|f| f(self.s, col_id, k).is_some())
+    }
+    fn has_measure_source(&self) -> bool { self.cell.is_some() || self.fit_measure.is_some() }
+    fn has_row_nesting(&self) -> bool { self.row_nesting.is_some() }
+    fn row_nesting(&self, row: usize) -> Option<TableRowNesting> { self.row_nesting.map(|f| f(self.s, row)) }
+    fn fit_measure(&self, row: usize, col_id: &str) -> Option<f32> { self.fit_measure.and_then(|f| f(self.s, row, col_id)) }
+    fn cell(&self, row: usize, col_id: &str) -> Option<Cell> { self.cell.map(|f| f(self.s, row, col_id)) }
+}
+
+trait FitApplyOps {
+    fn is_live(&mut self) -> bool;
+    fn get(&self) -> Option<&TableState>;
+    fn get_mut(&mut self) -> Option<&mut TableState>;
+    fn len(&self) -> usize;
+    fn row_id(&self, row: usize) -> Cow<'_, str>;
+    fn measure_with_range(&self, col: &TableColumn, target: &FitTarget, is_sorted: bool, range: Range<usize>) -> ColumnFit;
+    fn fit_on_double_click(&self) -> bool;
+    fn has_fit_callbacks(&self) -> bool;
+    fn on_column_fit(&mut self, col_id: &str, tx: &mut Tx) -> bool;
+    fn on_column_fit_with(&mut self, col_id: &str, fit: ColumnFit, tx: &mut Tx) -> bool;
+    fn on_column_resize_end(&mut self, col_id: &str, width: f32, tx: &mut Tx);
+}
+
+const _: Option<&dyn FitApplyOps> = None;
+
+struct DirectFitApply<'a, S> {
+    dc: &'a FitDoubleClick<S>,
+    s: &'a mut S,
+}
+
+impl<S: 'static> FitApplyOps for DirectFitApply<'_, S> {
+    fn is_live(&mut self) -> bool { self.dc.is_live(self.s) }
+    fn get(&self) -> Option<&TableState> { (self.dc.get)(self.s) }
+    fn get_mut(&mut self) -> Option<&mut TableState> { (self.dc.get_mut)(self.s) }
+    fn len(&self) -> usize { (self.dc.len)(self.s) }
+    fn row_id(&self, row: usize) -> Cow<'_, str> { (self.dc.row_id)(self.s, row) }
+    fn measure_with_range(&self, col: &TableColumn, target: &FitTarget, is_sorted: bool, range: Range<usize>) -> ColumnFit {
+        let read = DirectFitRead {
+            s: self.s,
+            get: Some(&self.dc.get),
+            len: &self.dc.len,
+            header_cell: None,
+            cell: self.dc.cell.as_ref(),
+            fit_measure: self.dc.fit_measure.as_ref(),
+            row_nesting: self.dc.row_nesting.as_ref(),
         };
-        let scroll_row = scroll_row_from_offset(scroll_y, row_h, count);
-        let s_ref: &S = &*s;
-        let anchor_idx = anchor_id.and_then(|id| {
-            resolve_anchor_index(
-                id,
-                built_window,
-                count,
-                scroll_row,
-                viewport,
-                row_h,
-                target.overscan,
-                &|i| (self.row_id)(s_ref, i),
-            )
-        });
-        let range = sample_row_range(
-            count,
-            anchor_idx,
-            scroll_row,
-            built_window,
-            viewport,
-            row_h,
-            target.overscan,
-        );
-        let fit = measure_column_with_range(
-            s,
-            left,
-            target,
-            is_sorted,
-            range,
-            self.cell.as_ref(),
-            self.fit_measure.as_ref(),
-            self.row_nesting.as_ref(),
-        );
-        if self.fit_on_double_click {
-            if !self.is_live(s) {
-                return;
-            }
-            let Some(prev) = (self.get)(s).map(|st| st.column_width(&left.id)) else {
-                return;
-            };
-            if prev != Some(fit.suggested) {
-                let Some(st) = (self.get_mut)(s) else {
-                    return;
-                };
-                st.set_column_width(left.id.clone(), fit.suggested);
-            }
-            if let Some(f) = &self.on_column_fit {
-                f(s, &left.id, tx);
-                if !self.is_live(s) {
-                    return;
-                }
-            }
-            if let Some(f) = &self.on_column_fit_with {
-                f(s, &left.id, fit, tx);
-                if !self.is_live(s) {
-                    return;
-                }
-            }
-            let Some(final_w) = (self.get)(s).map(|st| st.column_width(&left.id)) else {
-                return;
-            };
-            if final_w != prev {
-                if let (Some(f), Some(w)) = (&self.on_column_resize_end, final_w) {
-                    f(s, &[(left.id.as_str(), w)], tx);
-                }
-            } else if self.on_column_fit.is_none() && self.on_column_fit_with.is_none() {
-                tx.live_only();
-            }
-        } else {
-            if !self.is_live(s) {
-                return;
-            }
-            if let Some(f) = &self.on_column_fit {
-                f(s, &left.id, tx);
-                if !self.is_live(s) {
-                    return;
-                }
-            }
-            if let Some(f) = &self.on_column_fit_with {
-                f(s, &left.id, fit, tx);
-            }
+        measure_column_with_range(col, target, is_sorted, range, &read)
+    }
+    fn fit_on_double_click(&self) -> bool { self.dc.fit_on_double_click }
+    fn has_fit_callbacks(&self) -> bool { self.dc.on_column_fit.is_some() || self.dc.on_column_fit_with.is_some() }
+    fn on_column_fit(&mut self, col_id: &str, tx: &mut Tx) -> bool {
+        let Some(f) = &self.dc.on_column_fit else { return false };
+        f(self.s, col_id, tx);
+        true
+    }
+    fn on_column_fit_with(&mut self, col_id: &str, fit: ColumnFit, tx: &mut Tx) -> bool {
+        let Some(f) = &self.dc.on_column_fit_with else { return false };
+        f(self.s, col_id, fit, tx);
+        true
+    }
+    fn on_column_resize_end(&mut self, col_id: &str, width: f32, tx: &mut Tx) {
+        if let Some(f) = &self.dc.on_column_resize_end { f(self.s, &[(col_id, width)], tx); }
+    }
+}
+
+#[inline(never)]
+fn apply_fit_double_click(
+    ops: &mut dyn FitApplyOps,
+    left: &TableColumn,
+    target: &FitTarget,
+    anchor_id: Option<&str>,
+    scroll_y: Option<f32>,
+    tx: &mut Tx,
+) {
+    if !ops.is_live() {
+        return;
+    }
+    let count = ops.len();
+    let (is_sorted, built_window, viewport, row_h) = {
+        let Some(st) = ops.get() else {
+            return;
+        };
+        let rh = if st.row_height > 0.0 { st.row_height } else { target.style.row_height };
+        (st.sort().is_some_and(|(id, _)| id == left.id), st.built_row_window(count), st.viewport, rh)
+    };
+    let scroll_row = scroll_row_from_offset(scroll_y, row_h, count);
+    let ops_ref: &dyn FitApplyOps = &*ops;
+    let anchor_idx = anchor_id.and_then(|id| {
+        resolve_anchor_index(id, built_window, count, scroll_row, viewport, row_h, target.overscan, &|i| {
+            ops_ref.row_id(i)
+        })
+    });
+    let range = sample_row_range(count, anchor_idx, scroll_row, built_window, viewport, row_h, target.overscan);
+    let fit = ops.measure_with_range(left, target, is_sorted, range);
+    if ops.fit_on_double_click() {
+        if !ops.is_live() {
+            return;
         }
+        let Some(prev) = ops.get().map(|st| st.column_width(&left.id)) else {
+            return;
+        };
+        if prev != Some(fit.suggested) {
+            let Some(st) = ops.get_mut() else {
+                return;
+            };
+            st.set_column_width(left.id.clone(), fit.suggested);
+        }
+        if ops.on_column_fit(&left.id, tx) && !ops.is_live() {
+            return;
+        }
+        if ops.on_column_fit_with(&left.id, fit, tx) && !ops.is_live() {
+            return;
+        }
+        let Some(final_w) = ops.get().map(|st| st.column_width(&left.id)) else {
+            return;
+        };
+        if final_w != prev {
+            if let Some(w) = final_w {
+                ops.on_column_resize_end(&left.id, w, tx);
+            }
+        } else if !ops.has_fit_callbacks() {
+            tx.live_only();
+        }
+    } else {
+        if !ops.is_live() {
+            return;
+        }
+        if ops.on_column_fit(&left.id, tx) && !ops.is_live() {
+            return;
+        }
+        ops.on_column_fit_with(&left.id, fit, tx);
     }
 }
 
@@ -345,13 +457,16 @@ fn estimate_viewport_top(
     raw.clamp(first, last)
 }
 
-fn probe_radial_from<'a>(
+pub(super) type RowIdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
+
+#[inline(never)]
+fn probe_radial_from(
     anchor_id: &str,
     center: usize,
     lo_bound: usize,
     hi_bound: usize,
     budget: usize,
-    row_id: &impl Fn(usize) -> Cow<'a, str>,
+    row_id: &RowIdAt<'_>,
 ) -> Option<usize> {
     if budget == 0 || lo_bound > hi_bound {
         return None;
@@ -404,7 +519,8 @@ fn scroll_row_from_offset(scroll_y: Option<f32>, row_h: f32, count: usize) -> Op
     Some(idx)
 }
 
-pub(super) fn resolve_anchor_index<'a>(
+#[inline(never)]
+pub(super) fn resolve_anchor_index(
     anchor_id: &str,
     built_window: Option<(usize, usize)>,
     count: usize,
@@ -412,7 +528,7 @@ pub(super) fn resolve_anchor_index<'a>(
     viewport_h: f32,
     row_h: f32,
     overscan: f32,
-    row_id: &impl Fn(usize) -> Cow<'a, str>,
+    row_id: &RowIdAt<'_>,
 ) -> Option<usize> {
     if count == 0 {
         return None;
@@ -482,22 +598,17 @@ pub(super) fn direct_sample_row_range(
     sample_row_range(count, None, None, built_window, viewport_h, row_h, overscan)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn measure_column_with_range<S>(
-    s: &S,
+#[inline(never)]
+fn measure_column_with_range(
     col: &TableColumn,
     target: &FitTarget,
     is_sorted: bool,
     range: Range<usize>,
-    cell: Option<&CellFn<S>>,
-    fit_measure: Option<&FitMeasureFn<S>>,
-    row_nesting: Option<&NestingFn<S>>,
+    ops: &dyn TableFitOps,
 ) -> ColumnFit {
     let style = &target.style;
     let pad = 2.0 * style.cell_pad.max(0.0);
-    let header_inner = col
-        .header_fit_width
-        .unwrap_or_else(|| measure_unwrapped(&col.title, style.header_font));
+    let header_inner = col.header_fit_width.unwrap_or_else(|| measure_unwrapped(&col.title, style.header_font));
     let sort_extra = if is_sorted && (!target.has_custom_header || col.sortable) {
         2.0 + target.sort_chevron_w
     } else {
@@ -507,11 +618,10 @@ fn measure_column_with_range<S>(
 
     let mut content = 0.0f32;
     let mut sampled_rows = 0usize;
-    if cell.is_some() || fit_measure.is_some() {
+    if ops.has_measure_source() {
         for i in range {
             let mut tree_extra = 0.0f32;
-            if let Some(nf) = row_nesting {
-                let nest = nf(s, i);
+            if let Some(nest) = ops.row_nesting(i) {
                 if nest.is_spanned() {
                     continue;
                 }
@@ -520,18 +630,13 @@ fn measure_column_with_range<S>(
                 }
             }
             sampled_rows += 1;
-            let override_w = fit_measure
-                .and_then(|fm| fm(s, i, &col.id))
-                .filter(|w| w.is_finite())
-                .map(|w| w.max(0.0));
+            let override_w = ops.fit_measure(i, &col.id).filter(|w| w.is_finite()).map(|w| w.max(0.0));
             let inner = override_w.or_else(|| {
-                let c = cell?(s, i, &col.id);
+                let c = ops.cell(i, &col.id)?;
                 match c.fit_width {
                     Some(w) => Some(w),
                     None => match &c.content {
-                        CellContent::Text(t) => {
-                            Some(measure_unwrapped(t, if c.mono { style.mono } else { style.font }))
-                        }
+                        CellContent::Text(t) => Some(measure_unwrapped(t, if c.mono { style.mono } else { style.font })),
                         CellContent::El(e) => measure_el_width(e),
                     },
                 }
@@ -544,6 +649,44 @@ fn measure_column_with_range<S>(
     let natural = header.max(content);
     let suggested = col.clamp(natural);
     ColumnFit { header, content, natural, suggested, sampled_rows }
+}
+
+#[inline(never)]
+fn measure_column_fit_inner(core: &TableCore, k: &Kit, column: &str, ops: &dyn TableFitOps) -> Option<ColumnFit> {
+    let resolved = ops.get();
+    let missing = ops.has_get() && resolved.is_none();
+    let state = resolved.unwrap_or(&core.fallback_state);
+    let declared = core.columns();
+    let visible = state.visible_columns(declared);
+    let vis_pos = visible.iter().position(|c| c.id == column);
+    let col = vis_pos.map(|i| &visible[i]).or_else(|| declared.iter().find(|c| c.id == column))?;
+    let style = core.resolved_style(k);
+    let is_sorted = state.sort().is_some_and(|(id, _)| id == col.id);
+    let has_custom_header = if missing || !is_sorted || col.sortable {
+        false
+    } else {
+        core.header_els.contains_key(&col.id) || ops.header_cell_some(&col.id, k)
+    };
+    let tree_indent = if ops.has_row_nesting() {
+        vis_pos.and_then(|idx| {
+            (resolve_tree_column_index(&visible, core.tree_column.as_deref()) == idx).then_some(core.tree_indent)
+        })
+    } else {
+        None
+    };
+    let overscan = core.resolved_overscan();
+    let target = FitTarget {
+        style,
+        sort_chevron_w: k.text_size(14.0).ceil(),
+        has_custom_header,
+        tree_indent,
+        rows_path: None,
+        overscan,
+    };
+    let count = if missing { 0 } else { ops.len() };
+    let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
+    let range = direct_sample_row_range(count, state.built_row_window(count), state.viewport, row_h, overscan);
+    Some(measure_column_with_range(col, &target, is_sorted, range, ops))
 }
 
 impl<S: 'static> Table<S> {
@@ -615,50 +758,15 @@ impl<S: 'static> Table<S> {
     ///
     /// Returns `None` if `column` is not among the table's declared columns.
     pub fn measure_column_fit(&self, s: &S, k: &Kit, column: &str) -> Option<ColumnFit> {
-        let resolved = self.handlers.get.as_ref().and_then(|g| g(s));
-        let missing = self.handlers.get.is_some() && resolved.is_none();
-        let state = resolved.unwrap_or(&self.core.fallback_state);
-        let declared = self.core.columns();
-        let visible = state.visible_columns(declared);
-        let vis_pos = visible.iter().position(|c| c.id == column);
-        let col = vis_pos
-            .map(|i| &visible[i])
-            .or_else(|| declared.iter().find(|c| c.id == column))?;
-        let style = self.core.resolved_style(k);
-        let is_sorted = state.sort().is_some_and(|(id, _)| id == col.id);
-        let has_custom_header = if missing || !is_sorted || col.sortable {
-            false
-        } else {
-            self.core.header_els.contains_key(&col.id)
-                || self.handlers.header_cell.as_ref().is_some_and(|f| f(s, &col.id, k).is_some())
-        };
-        let tree_indent = self.handlers.row_nesting.as_ref().and_then(|_| {
-            let idx = vis_pos?;
-            (resolve_tree_column_index(&visible, self.core.tree_column.as_deref()) == idx)
-                .then_some(self.core.tree_indent)
-        });
-        let overscan = self.core.resolved_overscan();
-        let target = FitTarget {
-            style,
-            sort_chevron_w: k.text_size(14.0).ceil(),
-            has_custom_header,
-            tree_indent,
-            rows_path: None,
-            overscan,
-        };
-        let count = if missing { 0 } else { (self.handlers.len)(s) };
-        let row_h = if state.row_height > 0.0 { state.row_height } else { style.row_height };
-        let range =
-            direct_sample_row_range(count, state.built_row_window(count), state.viewport, row_h, overscan);
-        Some(measure_column_with_range(
+        let ops = DirectFitRead {
             s,
-            col,
-            &target,
-            is_sorted,
-            range,
-            self.handlers.cell.as_ref(),
-            self.handlers.fit_measure.as_ref(),
-            self.handlers.row_nesting.as_ref(),
-        ))
+            get: self.handlers.get.as_ref(),
+            len: &self.handlers.len,
+            header_cell: self.handlers.header_cell.as_ref(),
+            cell: self.handlers.cell.as_ref(),
+            fit_measure: self.handlers.fit_measure.as_ref(),
+            row_nesting: self.handlers.row_nesting.as_ref(),
+        };
+        measure_column_fit_inner(&self.core, k, column, &ops)
     }
 }

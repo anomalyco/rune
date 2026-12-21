@@ -798,3 +798,102 @@ fn dialog_and_alert_dialog_omit_blank_description() {
     let a_node = find_a11y(&rt_a.accessibility_json(), "a-blank-dialog").unwrap().clone();
     assert!(a_node["description"].is_null());
 }
+
+#[test]
+fn dialog_and_alert_on_key_fire_under_web_focus_on_open_and_button_disable() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+        alert: bool,
+        disabled: bool,
+        take_escape: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.web_focus();
+        let mut layer = Vec::new();
+        let panel = col()
+            .size(220.0, 120.0)
+            .child(
+                Button::new(text("Action").size(80.0, 28.0))
+                    .label("Action")
+                    .disabled(s.disabled)
+                    .build()
+                    .key("action"),
+            )
+            .child(Button::new(text("Keep").size(80.0, 28.0)).label("Keep").build().key("keep"));
+        let on_key = |s: &mut App, ev: &KeyEvent, _: &mut Tx| match ev.key {
+            Key::Enter => {
+                s.log.push("enter");
+                true
+            }
+            Key::Escape => {
+                s.log.push("escape");
+                s.take_escape
+            }
+            _ => false,
+        };
+        let on_close = |s: &mut App| {
+            s.log.push("closed");
+            s.open = false;
+        };
+        if s.alert {
+            AlertDialog::new("wf")
+                .open(s.open)
+                .label("Web focus")
+                .content(panel)
+                .on_close(on_close)
+                .on_key(on_key)
+                .build(&mut layer);
+        } else {
+            Dialog::new("wf")
+                .open(s.open)
+                .label("Web focus")
+                .content(panel)
+                .on_close(on_close)
+                .on_key(on_key)
+                .build(&mut layer);
+        }
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    for alert in [false, true] {
+        let mut rt = Runtime::new(
+            App { open: true, alert, take_escape: true, ..App::default() },
+            view,
+            (500.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        assert_eq!(focused_key(&rt).as_deref(), Some("wf-dialog"), "alert={alert}");
+
+        press_key(&mut rt, Key::Enter);
+        press_key(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.state.open, "alert={alert}: consumed Escape must not dismiss");
+        assert_eq!(rt.state.log, ["enter", "escape"], "alert={alert}");
+
+        press_key(&mut rt, Key::Tab);
+        assert_eq!(focused_key(&rt).as_deref(), Some("action"), "alert={alert}");
+        rt.update(|s, _| {
+            s.disabled = true;
+            s.log.clear();
+        });
+        settle(&mut rt);
+        assert_eq!(focused_key(&rt).as_deref(), Some("wf-dialog"), "alert={alert}");
+
+        press_key(&mut rt, Key::Enter);
+        press_key(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(rt.state.open, "alert={alert}: consumed Escape after disable must not dismiss");
+        assert_eq!(rt.state.log, ["enter", "escape"], "alert={alert}");
+
+        rt.update(|s, _| s.take_escape = false);
+        settle(&mut rt);
+        press_key(&mut rt, Key::Escape);
+        settle(&mut rt);
+        assert!(!rt.state.open, "alert={alert}: declined Escape must dismiss");
+        assert_eq!(rt.state.log, ["enter", "escape", "escape", "closed"], "alert={alert}");
+    }
+}

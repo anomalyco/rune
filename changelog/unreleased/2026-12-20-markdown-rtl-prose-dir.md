@@ -1,0 +1,1 @@
+- Resolved mixed Latin-first Arabic/RTL Markdown prose blocks and tables as RTL while keeping strict UAX #9 `Direction::of` untouched, exported `block_dir`, `inline_dir`, `prose_dir`, and `table_dir` from `rune_kit_core::markdown`, and pinned `code_frame`, `diff_frame`, and Mermaid diagram holders to LTR inside RTL Markdown roots (Refs anomalyco/opencode#73854)

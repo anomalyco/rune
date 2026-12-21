@@ -9,8 +9,10 @@ use alloc::vec::Vec;
 
 use crate::Dictionary;
 use crate::check::CaseKind;
+use crate::check::CheckScratch;
 use crate::check::classify_case;
 use crate::check::to_title_case;
+use crate::check::to_title_case_into;
 use crate::check::to_upper_key;
 use crate::error::MAX_WORD_BYTES;
 
@@ -38,6 +40,9 @@ struct SuggestCtx<'a> {
     probes: usize,
     map_steps: usize,
     has_single_word: bool,
+    scratch: CheckScratch,
+    adapt_a: String,
+    adapt_b: String,
     out: &'a mut Vec<String>,
 }
 
@@ -71,12 +76,15 @@ impl Dictionary {
             probes: MAX_SUGGEST_PROBES,
             map_steps: MAX_MAP_STEPS,
             has_single_word: false,
+            scratch: CheckScratch::default(),
+            adapt_a: String::new(),
+            adapt_b: String::new(),
             out,
         };
 
         // Direct case-only fix first (e.g. "paris" -> "Paris", "usa" -> "USA", or KEEPCASE
         // entries such as "Hello" -> "hello") when the input itself is not already accepted.
-        if !self.check_for_suggest(&conv) {
+        if !self.check_for_suggest(&conv, &mut ctx.scratch) {
             if kind != CaseKind::InitCap {
                 let title = to_title_case(&conv);
                 if title.as_str() != conv.as_ref() {
@@ -169,55 +177,61 @@ impl Dictionary {
             }
         }
 
-        let chars: Vec<(usize, char)> = word.char_indices().collect();
+        let mut chars_buf = [(0usize, '\0'); MAX_SUGGEST_CHARS];
+        let mut chars_len = 0usize;
+        for (slot, item) in chars_buf.iter_mut().zip(word.char_indices()) {
+            *slot = item;
+            chars_len += 1;
+        }
+        let chars = &chars_buf[..chars_len];
 
         // 3. Adjacent keyboard-neighbor substitutions from `KEY`.
         if !self.aff.key_layout.is_empty() {
-            self.key_suggest(word, &chars, &mut buf, ctx);
+            self.key_suggest(word, chars, &mut buf, ctx);
             if ctx.is_done() {
                 return;
             }
         }
 
         // 4. Single-character deletions and adjacent transpositions (independent of `TRY`).
-        self.delete_suggest(word, &chars, &mut buf, ctx);
+        self.delete_suggest(word, chars, &mut buf, ctx);
         if ctx.is_done() {
             return;
         }
-        self.transpose_suggest(word, &chars, &mut buf, ctx);
+        self.transpose_suggest(word, chars, &mut buf, ctx);
         if ctx.is_done() {
             return;
         }
 
         // 5. `TRY` single-character replacements and insertions.
         if !self.aff.try_chars.is_empty() {
-            self.replace_suggest(word, &chars, &mut buf, ctx);
+            self.replace_suggest(word, chars, &mut buf, ctx);
             if ctx.is_done() {
                 return;
             }
-            self.insert_suggest(word, &chars, &mut buf, ctx);
+            self.insert_suggest(word, chars, &mut buf, ctx);
             if ctx.is_done() {
                 return;
             }
         }
 
         // 6. Bounded non-adjacent transpositions, character moves, and doubled-pair collapses.
-        self.long_transpose_suggest(word, &chars, &mut buf, ctx);
+        self.long_transpose_suggest(word, chars, &mut buf, ctx);
         if ctx.is_done() {
             return;
         }
-        self.move_char_suggest(word, &chars, &mut buf, ctx);
+        self.move_char_suggest(word, chars, &mut buf, ctx);
         if ctx.is_done() {
             return;
         }
-        self.double_two_chars_suggest(word, &chars, &mut buf, ctx);
+        self.double_two_chars_suggest(word, chars, &mut buf, ctx);
         if ctx.is_done() {
             return;
         }
 
         // 7. Two-word space splits (when allowed).
         if !self.aff.no_split_sugs {
-            self.split_suggest(word, &chars, &mut buf, ctx);
+            self.split_suggest(word, chars, &mut buf, ctx);
         }
     }
 
@@ -594,39 +608,54 @@ impl Dictionary {
         ctx.probes -= 1;
         match ctx.adapt {
             CaseAdapt::None => {
-                if self.is_valid_suggestion(raw) {
+                if self.is_valid_suggestion_with(raw, &mut ctx.scratch) {
                     self.emit_suggestion(raw, ctx);
                 }
             }
             CaseAdapt::InitCap => {
-                let titled = to_title_case(raw);
-                if self.is_valid_suggestion(&titled) {
+                let mut titled = core::mem::take(&mut ctx.adapt_a);
+                to_title_case_into(raw, &mut titled);
+                if self.is_valid_suggestion_with(&titled, &mut ctx.scratch) {
                     self.emit_suggestion(&titled, ctx);
-                } else if titled != raw && self.is_valid_suggestion(raw) {
+                } else if titled.as_str() != raw
+                    && self.is_valid_suggestion_with(raw, &mut ctx.scratch)
+                {
                     self.emit_suggestion(raw, ctx);
                 }
+                ctx.adapt_a = titled;
             }
             CaseAdapt::AllCap => {
-                let upper = raw.to_uppercase();
-                if self.is_valid_suggestion(&upper) {
+                let mut upper = core::mem::take(&mut ctx.adapt_a);
+                let mut titled = core::mem::take(&mut ctx.adapt_b);
+                to_uppercase_into(raw, &mut upper);
+                if self.is_valid_suggestion_with(&upper, &mut ctx.scratch) {
                     self.emit_suggestion(&upper, ctx);
                 } else {
-                    let titled = to_title_case(raw);
-                    if titled != upper && self.is_valid_suggestion(&titled) {
+                    to_title_case_into(raw, &mut titled);
+                    if titled != upper && self.is_valid_suggestion_with(&titled, &mut ctx.scratch) {
                         self.emit_suggestion(&titled, ctx);
-                    } else if raw != upper && raw != titled && self.is_valid_suggestion(raw) {
+                    } else if raw != upper.as_str()
+                        && raw != titled.as_str()
+                        && self.is_valid_suggestion_with(raw, &mut ctx.scratch)
+                    {
                         self.emit_suggestion(raw, ctx);
                     }
                 }
+                ctx.adapt_a = upper;
+                ctx.adapt_b = titled;
             }
         }
     }
 
     fn is_valid_suggestion(&self, cand: &str) -> bool {
+        self.is_valid_suggestion_with(cand, &mut CheckScratch::default())
+    }
+
+    fn is_valid_suggestion_with(&self, cand: &str, scratch: &mut CheckScratch) -> bool {
         if !cand.contains(' ') {
-            return self.check_for_suggest(cand);
+            return self.check_for_suggest(cand, scratch);
         }
-        if let Some(valid) = self.check_phrase_for_suggest(cand) {
+        if let Some(valid) = self.check_phrase_for_suggest(cand, scratch) {
             return valid;
         }
         let mut any = false;
@@ -635,7 +664,7 @@ impl Dictionary {
                 return false;
             }
             any = true;
-            if !self.check_for_suggest(part) {
+            if !self.check_for_suggest(part, scratch) {
                 return false;
             }
         }
@@ -658,4 +687,15 @@ impl Dictionary {
         }
         false
     }
+}
+
+/// Writes `word` in uppercase into `out`, matching `str::to_uppercase`.
+fn to_uppercase_into(word: &str, out: &mut String) {
+    out.clear();
+    if word.is_ascii() {
+        out.push_str(word);
+        out.make_ascii_uppercase();
+        return;
+    }
+    out.extend(word.chars().flat_map(char::to_uppercase));
 }

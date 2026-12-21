@@ -65,6 +65,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub keep_subtree_end_for_gen: fn(&PaintState, usize, usize, u64) -> Option<usize>,
     #[doc(hidden)] pub on_animated_images_paused_changed: fn(&mut PaintState, bool),
     #[doc(hidden)] pub keep_built_srgb_blend: fn(&PaintState) -> Option<bool>,
+    #[doc(hidden)] pub keep_rec_has_instances: fn(&PaintState, usize, usize) -> bool,
     #[doc(hidden)] pub keep_retained_bytes: fn(&PaintState) -> usize,
     #[doc(hidden)] pub snap_rigid: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub snap_rigid_x: fn(&mut PaintState, NodeId),
@@ -120,6 +121,7 @@ pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     keep_subtree_end_for_gen: |_, _, _, _| None,
     on_animated_images_paused_changed: |_, _| {},
     keep_built_srgb_blend: |_| None,
+    keep_rec_has_instances: |_, _, _| false,
     keep_retained_bytes: |_| 0,
     snap_rigid: |_, _| {},
     snap_rigid_x: |_, _| {},
@@ -201,6 +203,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn keep_subtree_end_for_gen(ps: &PaintState, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_subtree_end_for_gen)(ps, o, nodes_len, nodes_gen) }
 #[inline] #[doc(hidden)] pub fn on_animated_images_paused_changed(ps: &mut PaintState, paused: bool) { if !paused || ps.fast.as_slot().is_some() || ps.keep.as_slot().is_some() { (slot_ops().on_animated_images_paused_changed)(ps, paused); } }
 #[inline] #[doc(hidden)] pub fn keep_built_srgb_blend(ps: &PaintState) -> Option<bool> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_built_srgb_blend)(ps) }
+#[inline] #[doc(hidden)] pub fn keep_rec_has_instances(ps: &PaintState, i: usize, nodes_len: usize) -> bool { if ps.keep.as_slot().is_none() { return false; } (slot_ops().keep_rec_has_instances)(ps, i, nodes_len) }
 #[inline] #[doc(hidden)] pub fn keep_retained_bytes(ps: &PaintState) -> usize { if ps.keep.as_slot().is_none() { return 0; } (slot_ops().keep_retained_bytes)(ps) }
 #[inline] #[doc(hidden)] pub fn snap_rigid(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn snap_rigid_x(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid_x)(ps, id); } }

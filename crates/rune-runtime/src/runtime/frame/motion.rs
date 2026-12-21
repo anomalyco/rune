@@ -537,7 +537,7 @@ impl RuntimeCore {
         post_anim |= self.report_scroll_snap();
         post_anim |= self.report_scroll_offset_tx(app);
         post_anim |= self.report_visible_rows();
-        self.report_layout();
+        post_anim |= self.report_layout();
         let lock_changed = self.sync_pointer_lock();
         // A report waits for the next frame: draw one to deliver it.
         post_anim |= self.report_drawn() | self.report_visible() | lock_changed;
@@ -576,7 +576,7 @@ impl RuntimeCore {
         let caret_pulsing = source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         animating |= shader_clocks | caret_pulsing;
         other_anim |= shader_clocks | caret_pulsing;
-        let had_flights = !self.motion.flights().is_empty();
+        let had_flights = self.ensure_released_text_for_flights();
         let before_flights_len = self.instances.len();
         let flights_active = hooks::paint::draw_text_flights(
             &mut self.paint,
@@ -711,17 +711,7 @@ impl RuntimeCore {
             };
             self.commit
                 .set_state_unchanged(!self.commit.dirty && !self.scroll_tell_pending() && self.commit.commits > 0);
-            let tracing = self.tracing();
-            self.motion.capture_flights(
-                &self.tree, self.tree.geom(&self.commit.layout),
-                &mut self.paint,
-                &mut self.text,
-                self.env.scale,
-                self.viewport,
-                self.t,
-                tracing,
-                &mut tx,
-            );
+            self.capture_flights_from_tx(&mut tx);
             self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             tx.unprompted = self.motion.motion_needs_cause();

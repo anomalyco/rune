@@ -316,7 +316,11 @@ impl Progress {
         track = track.child(match value {
             Some(v) => fill.w_frac(v),
             // A quarter-width segment crosses the whole track, then wraps from the left.
-            None => fill.w_frac(0.25).looping(rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(self.essential)),
+            None => fill.w_frac(0.25).looping(
+                rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0])
+                    .fps(rune_motion::AnimRate::DEFAULT_ICON_FPS)
+                    .essential(self.essential),
+            ),
         });
         root.child(track.key("track").a11y_hidden())
     }

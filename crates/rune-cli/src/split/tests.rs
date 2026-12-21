@@ -14,6 +14,7 @@ use crate::split::abi::{
     is_valid_build_id, parse_split_point_sections, parse_split_points,
 };
 use crate::split::emit::{read_build_id, strip_build_id_section};
+use crate::split::bridge::encode_ranked_export_name;
 use crate::split::manifest::{SplitManifest, chunk_filename, chunk_hash_hex, finalize_manifest_dir};
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
@@ -796,7 +797,8 @@ fn splits_with_padded_relocs_addends_type_index_leb_data_relocs_and_table_reacha
     // Inspect shared.<hash12>.wasm: extracted ONCE, zero duplication.
     let shared = inspect_module(&output.files[&shared_meta.file]);
     assert_eq!(shared.defined_func_count, 2);
-    assert_eq!(shared.exports.get("__rune_shared_shared_util"), Some(&ExternalKind::Func));
+    let shared_util = encode_ranked_export_name("_s", 0);
+    assert_eq!(shared.exports.get(&shared_util), Some(&ExternalKind::Func));
     assert_eq!(shared.data_payloads, vec![b"SHARED_BOTH_".to_vec()]);
     assert!(shared.imports.contains(&(MAIN_IMPORT_MODULE.into(), "memory".into())));
 
@@ -806,7 +808,7 @@ fn splits_with_padded_relocs_addends_type_index_leb_data_relocs_and_table_reacha
     assert_eq!(alpha.defined_func_count, 2);
     assert_eq!(alpha.data_payloads, vec![b"ALPHA_ONLY__".to_vec()]);
     assert_eq!(alpha.active_elem_slots.len(), 1);
-    assert!(alpha.imports.contains(&(SHARED_IMPORT_MODULE.into(), "__rune_shared_shared_util".into())));
+    assert!(alpha.imports.contains(&(SHARED_IMPORT_MODULE.into(), shared_util)));
     assert!(
         alpha.i32_consts.contains(&(2052, 6)),
         "MemoryAddrSleb with +4 addend must patch to 2052 preserving 5-byte padded width: {:?}",
@@ -966,11 +968,9 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         Some(b"WBG_UNSTABLE_METADATA_V1".as_slice()),
         "__wasm_bindgen_unstable must survive verbatim on main.wasm"
     );
-    assert_eq!(
-        main.exports.get("__rune_host_0"),
-        Some(&ExternalKind::Func),
-        "main.wasm must re-export host import 0 under __rune_host_0 for chunk callers"
-    );
+    let host_log = encode_ranked_export_name("_h", 0);
+    assert_eq!(main.exports.get(&host_log), Some(&ExternalKind::Func));
+    assert!(!main.exports.keys().any(|k| k.starts_with("__rune_host_")));
 
     let beta_meta = &output.manifest.chunks[1];
     assert_eq!(beta_meta.imports, vec!["main"]);
@@ -979,12 +979,12 @@ fn preserves_wasm_bindgen_metadata_on_main_and_routes_chunk_host_imports_through
         !beta.custom_sections.contains_key("__wasm_bindgen_unstable"),
         "__wasm_bindgen_unstable must be omitted from split chunks"
     );
-    assert!(beta.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__rune_host_0".into())));
+    assert!(beta.imports.contains(&(MAIN_IMPORT_MODULE.into(), host_log)));
     assert!(
         beta.imports
             .iter()
             .all(|(m, _)| m == MAIN_IMPORT_MODULE || m == SHARED_IMPORT_MODULE),
-        "split chunks must only import from __rune_main/__rune_shared, got {:?}",
+        "split chunks must only import from {MAIN_IMPORT_MODULE}/{SHARED_IMPORT_MODULE}, got {:?}",
         beta.imports
     );
 }

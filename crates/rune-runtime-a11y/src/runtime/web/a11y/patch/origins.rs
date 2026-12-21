@@ -220,9 +220,16 @@ pub(super) fn validate_reused_span(
     false
 }
 
+struct ScrollerInput<'a> {
+    key: &'a str,
+    parent_rect: [f32; 2],
+    next_sc: Option<[f32; 2]>,
+}
+
 /// Updates `scroll_origins[key]` for a single scroller with zero heap allocations on non-rebasing
 /// calls. Returns `true` iff its emitted `base` changed (including reset when any inspected child
 /// or scroll offset leaves the exact `f32` tenth-rounding range, or when `item.scroll` clears).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_scroller<'a, I, F>(
     key: &str,
@@ -230,7 +237,7 @@ pub(super) fn evaluate_scroller<'a, I, F>(
     next_sc: Option<[f32; 2]>,
     sent: &HashMap<String, SentEntry>,
     scroll_origins: &mut HashMap<String, ScrollOrigin>,
-    direct_children: I,
+    mut direct_children: I,
     reused_same_fn: F,
     #[cfg(any(test, feature = "test-helpers"))] probed: &mut usize,
 ) -> bool
@@ -238,6 +245,29 @@ where
     I: Iterator<Item = (&'a str, [f32; 4])>,
     F: FnOnce() -> usize,
 {
+    let mut reused_same_fn = Some(reused_same_fn);
+    let mut reused_same = || reused_same_fn.take().map_or(0, |f| f());
+    evaluate_scroller_inner(
+        ScrollerInput { key, parent_rect, next_sc },
+        sent,
+        scroll_origins,
+        &mut direct_children,
+        &mut reused_same,
+        #[cfg(any(test, feature = "test-helpers"))]
+        probed,
+    )
+}
+
+#[inline(never)]
+fn evaluate_scroller_inner(
+    input: ScrollerInput<'_>,
+    sent: &HashMap<String, SentEntry>,
+    scroll_origins: &mut HashMap<String, ScrollOrigin>,
+    direct_children: &mut dyn Iterator<Item = (&str, [f32; 4])>,
+    reused_same_fn: &mut dyn FnMut() -> usize,
+    #[cfg(any(test, feature = "test-helpers"))] probed: &mut usize,
+) -> bool {
+    let ScrollerInput { key, parent_rect, next_sc } = input;
     let Some(next_sc_f32) = next_sc else {
         return scroll_origins.remove(key).is_some_and(|o| o.base != [0.0, 0.0]);
     };

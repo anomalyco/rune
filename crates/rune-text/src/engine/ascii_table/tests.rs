@@ -241,12 +241,13 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let mut ts = local_text_system();
     let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("Inter AsciiLine");
-    let table = &ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan").table;
+    let sp = ascii.shape_plan.as_ref().expect("Inter AsciiShapePlan");
+    let table = &sp.table;
     let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
     assert!(ctx.rule_count() > 0 && ctx.rule_count() <= MAX_CONTEXT_RULES);
     assert!(ctx.ignore_count() > 0 && ctx.ignore_count() <= MAX_IGNORE_RULES);
     assert!(table.heap_bytes() >= std::mem::size_of::<AsciiShapeTable>() + ctx.heap_bytes());
-    let max_adv = table.max_x_advance().expect("Inter must expose static max_x_advance bounds");
+    let max_adv = sp.max_x_advance().expect("Inter must expose static max_x_advance bounds");
     assert!(max_adv[usize::from(b'*' - ASCII_START)] >= 1321, "asterisk bound must cover asterisk.case");
     let long_arrow: i64 = b"--->".iter().map(|&b| i64::from(max_adv[usize::from(b - ASCII_START)])).sum();
     assert!(long_arrow >= 5492, "long-arrow bound must cover rightLongArrow2, got {long_arrow}");
@@ -735,6 +736,7 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
     let table = AsciiShapeTable {
         id: None,
         eligible_mask: PRINTABLE_MASK,
+        outer_ctx_eligible_mask: PRINTABLE_MASK,
         non_ascii_context_unsafe_mask: 0,
         edge_context_unsafe_mask: 0,
         fallback_first_mask: anchor_mask | bit(b'-'),
@@ -742,15 +744,17 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
         pair_first_mask: bit(b'-'),
         pair_second_mask: bit(b'>'),
         fallback_next_mask,
-        context_rules: Some(context_rules),
+        context_rules: Some(context_rules), closed_anchor_unsafe_mask: u128::MAX, closed_neighbor_unsafe_mask: u128::MAX,
         kern_first_mask: 0,
         kern_second_mask: 0,
         glyph_id: [1; ASCII_COUNT],
+        notdef_mask: 0,
         base_x_advance: [1; ASCII_COUNT],
-        advance_bounds: None,
+        advance_bounds: std::sync::OnceLock::from(None), bounds_seed: std::sync::Mutex::new(None),
         kern_offsets: [0; ASCII_COUNT + 1],
         kern_right: Box::default(),
         kern_delta: Box::default(),
+        kern_dense: None,
         punct: std::sync::OnceLock::new(),
         normalized_coords: Box::default(),
         segment_guard: 0,
@@ -826,6 +830,7 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
         AsciiShapeTable {
             id: None,
             eligible_mask: PRINTABLE_MASK,
+            outer_ctx_eligible_mask: PRINTABLE_MASK,
             non_ascii_context_unsafe_mask: 0,
             edge_context_unsafe_mask: 0,
             fallback_first_mask: bit(b'-'),
@@ -833,15 +838,17 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
             pair_first_mask: bit(b'-'),
             pair_second_mask: bit(b'>'),
             fallback_next_mask,
-            context_rules: None,
+            context_rules: None, closed_anchor_unsafe_mask: u128::MAX, closed_neighbor_unsafe_mask: u128::MAX,
             kern_first_mask: 0,
             kern_second_mask: 0,
             glyph_id: [1; ASCII_COUNT],
+            notdef_mask: 0,
             base_x_advance: [1; ASCII_COUNT],
-            advance_bounds: None,
+            advance_bounds: std::sync::OnceLock::from(None), bounds_seed: std::sync::Mutex::new(None),
             kern_offsets: [0; ASCII_COUNT + 1],
             kern_right: Box::default(),
             kern_delta: Box::default(),
+            kern_dense: None,
             punct: std::sync::OnceLock::new(),
             normalized_coords: Box::default(),
             segment_guard: 1,

@@ -192,14 +192,15 @@ impl TextSystem {
             STALE_BYTES,
             None,
             true,
+            &mut self.slru_scratch,
         );
         // Individual streaming evictions remove their own `shapes` entry in O(1); amortise the
         // full `retain_shapes` repointing sweep behind `SHAPES_RETAIN_DEBT`.
         if self.shape_index.evict_debt() >= SHAPES_RETAIN_DEBT {
             retain_shapes(&mut self.shape_index, &self.layouts);
         }
-        evict_to(&mut self.elisions, g, STALE_ELISION_BYTES);
-        evict_to(&mut self.runs, g, STALE_RUN_BYTES);
+        evict_to(&mut self.elisions, g, STALE_ELISION_BYTES, &mut self.slru_scratch);
+        evict_to(&mut self.runs, g, STALE_RUN_BYTES, &mut self.slru_scratch);
         if self.engine_scratch.end_commit() {
             #[cfg(test)]
             LAYOUT_CX_RESETS.with(|c| c.set(c.get() + 1));
@@ -366,17 +367,24 @@ impl TextSystem {
                         shared_budget,
                         Some(TRIM_MAX_AGE_COMMITS),
                         recycle,
+                        &mut self.slru_scratch,
                     );
                     evict_stale_to(
                         &mut self.elisions,
                         g,
                         elision_budget,
                         TRIM_MAX_AGE_COMMITS,
+                        &mut self.slru_scratch,
                         |e| e.used == g || Rc::strong_count(&e.value.layout) > 1,
                     );
-                    evict_stale_to(&mut self.runs, g, run_budget, TRIM_MAX_AGE_COMMITS, |e| {
-                        e.used == g || Rc::strong_count(&e.value) > 1
-                    });
+                    evict_stale_to(
+                        &mut self.runs,
+                        g,
+                        run_budget,
+                        TRIM_MAX_AGE_COMMITS,
+                        &mut self.slru_scratch,
+                        |e| e.used == g || Rc::strong_count(&e.value) > 1,
+                    );
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
@@ -454,6 +462,13 @@ impl TextSystem {
             self.paragraphs.drop_prob_ring();
             self.elisions.drop_prob_ring();
             self.runs.drop_prob_ring();
+            self.layouts.trim_evict_scratch(0);
+            self.paragraphs.trim_evict_scratch(0);
+            self.slru_scratch.trim(0);
+        } else {
+            self.layouts.trim_evict_scratch(64);
+            self.paragraphs.trim_evict_scratch(64);
+            self.slru_scratch.trim(64);
         }
         shrink_cache(&mut self.layouts, 64);
         shrink_cache(&mut self.paragraphs, 32);
@@ -472,6 +487,10 @@ impl TextSystem {
             self.font_state.primary_axes.clear();
         }
         shrink_map(&mut self.font_state.primary_axes, 32);
+        if self.font_state.primary_extents.len() > 64 {
+            self.font_state.primary_extents.clear();
+        }
+        shrink_map(&mut self.font_state.primary_extents, 32);
         if self.font_state.primary_family_features.len() > 64 {
             self.font_state.primary_family_features.clear();
         }
@@ -543,6 +562,9 @@ impl TextSystem {
         self.shape_index.reset_kept_touch();
         if trim_measurer {
             crate::measure::rest();
+        }
+        if clear_probe_and_pool {
+            crate::engine::breaker::glyph_pool::clear();
         }
         reclaimed_atlas_pages
     }

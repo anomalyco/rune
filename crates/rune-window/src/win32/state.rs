@@ -11,7 +11,8 @@ use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+    IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
@@ -37,6 +38,7 @@ use super::fullscreen::apply_fullscreen_diff;
 use super::icon::{SelectedCursor, WinIcon};
 use super::show_plan::{
     execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
+    show_window_with_startup_recovery,
 };
 
 /// Saved pre-fullscreen window geometry for atomic restoration.
@@ -436,6 +438,26 @@ impl WindowState {
         self.finish_window_flags_update(old_flags);
     }
 
+    /// Updates cached `WindowFlags::VISIBLE` and `atomics.visible` from a Win32 visibility message,
+    /// then reconciles the OS cursor without holding `state`.
+    pub(crate) fn sync_external_visibility(state: &Mutex<Self>, window: HWND, visible: bool) {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, visible));
+        }
+        MouseProperties::sync_os_cursor_for_window(state, window, !visible);
+    }
+
+    /// Reconciles cached visibility with live `WS_VISIBLE` before applying `ShowWindow` on delta,
+    /// dropping `state` inside `set_window_flags` before Win32 dispatches synchronous messages.
+    pub(crate) fn apply_set_visible(state: &Mutex<Self>, window: HWND, visible: bool) {
+        // SAFETY: queries live `WS_VISIBLE` on `window` without holding `state`.
+        let live_visible = unsafe { IsWindowVisible(window) } != 0;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, live_visible));
+        Self::set_window_flags(guard, window, |f| f.set(WindowFlags::VISIBLE, visible));
+    }
+
     #[inline]
     pub(crate) fn has_active_focus(&self) -> bool {
         self.is_active && self.is_focused
@@ -538,7 +560,7 @@ impl WindowFlags {
         let plan = plan_apply_diff_show(self, new, diff);
         if let Some(cmd) = plan.show_before_z_order {
             // SAFETY: `window` is a valid HWND owned by this UI thread.
-            crate::win32::ignore(unsafe { ShowWindow(window, cmd) });
+            unsafe { show_window_with_startup_recovery(window, new, cmd, activate) };
         }
 
         if diff.intersects(Self::ALWAYS_ON_TOP | Self::ALWAYS_ON_BOTTOM) {
@@ -567,7 +589,7 @@ impl WindowFlags {
         }
 
         // SAFETY: executes planned maximize/restore transitions on the UI thread.
-        unsafe { execute_maximize_action(window, plan.maximize) };
+        unsafe { execute_maximize_action(window, new, plan.maximize, !self.contains(Self::VISIBLE)) };
 
         if diff.contains(Self::MINIMIZED) {
             if new.contains(Self::VISIBLE) {

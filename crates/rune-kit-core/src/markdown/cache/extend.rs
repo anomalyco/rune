@@ -3,12 +3,12 @@
 use std::rc::Rc;
 
 use super::super::memo::{self, PreBlock, PreItem};
-use super::super::parser::{self, BlockMap, Cut, ParsedDoc};
+use super::super::parser::{self, BlockMap, Cut, ParsedDoc, Source};
 use super::super::transform;
-use super::super::{Block, Dialect, InputTransform};
+use super::super::{Block, Dialect, InputTransform, TaskState};
 #[cfg(test)]
 use super::{PARSES, REPARSED_BLOCKS};
-use super::{Meta, Parsed, bytes, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
+use super::{Chunks, Meta, Parsed, bytes, deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def, table_tail};
 
 #[cfg(test)]
 thread_local! {
@@ -24,6 +24,16 @@ pub(in crate::markdown) fn reset_block_extend_clones() {
 pub(in crate::markdown) fn block_extend_clones() -> usize {
     BLOCK_EXTEND_CLONES.with(std::cell::Cell::get)
 }
+
+#[cfg(test)]
+fn note_block_extend_clone(cloned: bool) {
+    if cloned {
+        BLOCK_EXTEND_CLONES.with(|n| n.set(n.get() + 1));
+    }
+}
+
+#[cfg(not(test))]
+fn note_block_extend_clone(_cloned: bool) {}
 
 pub(super) enum ExtendPlan {
     DeepTail {
@@ -59,6 +69,7 @@ pub(super) fn plan_extend(
 /// whose leaf `DeepTail` block was replaced by `extend_eof_deep_tail_owned`, keeping settled
 /// earlier top-level `Rc<PreBlock>`s (`0..last`) and settled sibling `PreItem`s (`0..k-1`)
 /// untouched.
+#[inline(never)]
 fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[BlockMap]) -> Option<Rc<PreBlock>> {
     enum Spine<'a> { Quote(&'a PreBlock), List(Option<u64>, &'a PreBlock, &'a PreItem) }
     if blocks.is_empty() || base_meta.len() != blocks.len() || maps.len() != blocks.len() { return None; }
@@ -141,6 +152,26 @@ fn can_extend_eof_deep_tail(base: &Parsed, base_len: usize, src: &str) -> Option
     }
 }
 
+#[cold]
+#[inline(never)]
+fn recompute_cloned_ast_bytes(blocks: &[Block], maps: &[BlockMap], sources: &[Source]) -> usize {
+    bytes::doc_ast_bytes(blocks, maps, sources)
+}
+
+#[inline(never)]
+fn precompute_tail_meta(blocks: &[Block], maps: &[BlockMap]) -> (Vec<Rc<PreBlock>>, usize) {
+    let meta: Vec<Rc<PreBlock>> =
+        blocks.iter().enumerate().map(|(k, b)| memo::precompute_block(b, maps.get(k))).collect();
+    let total: usize = meta.iter().map(|p| p.heap_bytes()).sum();
+    (meta, total)
+}
+
+#[cold]
+#[inline(never)]
+fn rebuild_deep_tail_meta_full(blocks: &[Block], maps: &[BlockMap]) -> (Vec<Rc<PreBlock>>, usize) {
+    precompute_tail_meta(blocks, maps)
+}
+
 pub(super) fn extend_eof_deep_tail_owned(
     base: Parsed,
     base_len: usize,
@@ -159,7 +190,7 @@ pub(super) fn extend_eof_deep_tail_owned(
     let delta = deep_tail::replace_eof_deep_tail(&mut new_blocks, &mut new_maps, nb, nm);
     debug_assert!(delta.is_some(), "can_extend_eof_deep_tail validated trailing DeepTail");
     if blocks_cloned || maps_cloned {
-        ast_bytes = bytes::doc_ast_bytes(&new_blocks, &new_maps, &sources);
+        ast_bytes = recompute_cloned_ast_bytes(&new_blocks, &new_maps, &sources);
     } else if let Some((old_b, new_b)) = delta {
         ast_bytes = ast_bytes.saturating_sub(old_b) + new_b;
     }
@@ -174,8 +205,8 @@ pub(super) fn extend_eof_deep_tail_owned(
             m
         }
         None => {
-            let m: Vec<_> = new_blocks.iter().enumerate().map(|(i, b)| memo::precompute_block(b, new_maps.get(i))).collect();
-            meta_bytes = m.iter().map(|p| p.heap_bytes()).sum();
+            let (m, total) = rebuild_deep_tail_meta_full(&new_blocks, &new_maps);
+            meta_bytes = total;
             m
         }
     };
@@ -219,19 +250,178 @@ fn find_extend_cut(base: &Parsed, base_len: usize, src: &str) -> Option<(usize, 
     Some((i, cut, next_scan))
 }
 
-fn splice_vec<T: Clone>(rc: Rc<Vec<T>>, at: usize, tail: impl IntoIterator<Item = T>) -> Vec<T> {
-    let (mut v, _) = rc_into_vec(rc);
+#[inline(never)]
+fn splice_vec<T: Clone>(rc: Rc<Vec<T>>, at: usize, tail: impl IntoIterator<Item = T>) -> (Vec<T>, bool) {
+    let (mut v, cloned) = rc_into_vec(rc);
     v.truncate(at);
     v.extend(tail);
-    v
+    (v, cloned)
 }
 
-fn splice_counted<T: Clone>(rc: Rc<Vec<T>>, at: usize, tail: impl IntoIterator<Item = T>, size: fn(&T) -> usize) -> (Vec<T>, bool, usize) {
+#[inline(never)]
+fn splice_counted<T: Clone>(rc: Rc<Vec<T>>, at: usize, tail: Vec<T>, size: fn(&T) -> usize) -> (Vec<T>, bool, usize) {
     let (mut v, cloned) = rc_into_vec(rc);
     let dropped = if cloned { 0 } else { v[at..].iter().map(size).sum() };
     v.truncate(at);
     v.extend(tail);
     (v, cloned, dropped)
+}
+
+#[inline(never)]
+fn splice_meta(
+    meta_rc: Meta,
+    at: usize,
+    first: Option<Rc<PreBlock>>,
+    tail: Vec<Rc<PreBlock>>,
+    meta_bytes: usize,
+    added_meta_bytes: usize,
+) -> (Vec<Rc<PreBlock>>, bool, usize) {
+    let (mut meta, cloned) = rc_into_vec(meta_rc);
+    let dropped: usize = meta[at..].iter().map(|p| p.heap_bytes()).sum();
+    meta.truncate(at);
+    if let Some(head) = first {
+        meta.push(head);
+    }
+    meta.extend(tail);
+    (meta, cloned, meta_bytes.saturating_sub(dropped) + added_meta_bytes)
+}
+
+#[inline(never)]
+fn splice_cuts(
+    cuts_rc: Rc<Vec<Cut>>,
+    cut_idx: usize,
+    cut: Cut,
+    settled_items: Option<usize>,
+    tail_cuts: Vec<Cut>,
+) -> (Vec<Cut>, usize) {
+    let prev_last_cut_at = cuts_rc.last().map_or(0, |c| c.at);
+    let (mut cuts, _) = rc_into_vec(cuts_rc);
+    cuts.truncate(cut_idx);
+    cuts.extend(tail_cuts.into_iter().map(|c| {
+        let list_items = match settled_items {
+            Some(settled) if c.blocks == 0 => Some(settled + c.list_items.unwrap_or(0)),
+            _ => c.list_items,
+        };
+        Cut {
+            at: c.at,
+            blocks: c.blocks + cut.blocks,
+            sources: c.sources + cut.sources,
+            tasks: c.tasks + cut.tasks,
+            list_items,
+            list_tight: c.list_tight,
+        }
+    }));
+    (cuts, prev_last_cut_at)
+}
+
+struct CutTarget {
+    base_len: usize,
+    cut_idx: usize,
+    cut: Cut,
+    eof_scan: ref_def::ScanState,
+}
+
+struct ExtendConfig<'a> {
+    src: &'a str,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
+    streaming: bool,
+    dialect: Dialect,
+    transform: Option<&'a InputTransform>,
+    bail_on_edit: bool,
+}
+
+struct ExtendTailParts {
+    blocks: Vec<Block>,
+    sources: Vec<Source>,
+    tasks: Vec<Option<(TaskState, usize)>>,
+    starts: Vec<usize>,
+    maps: Vec<BlockMap>,
+    cuts: Vec<Cut>,
+    meta: Vec<Rc<PreBlock>>,
+    chunks_rc: Chunks,
+}
+
+struct ExtendFinishMeta {
+    base_len: usize,
+    cut_at: usize,
+    cut_blocks: usize,
+    prev_last_cut_at: usize,
+    ast_bytes: usize,
+    meta_bytes: usize,
+    base_edited: bool,
+    edited: bool,
+    base_last_nl: Option<usize>,
+    patch_start: Option<usize>,
+    eof_scan: ref_def::ScanState,
+    streaming: bool,
+    dialect: Dialect,
+}
+
+#[cold]
+#[inline(never)]
+fn resync_eof_scan(
+    src: &str,
+    table_tail: table_tail::TableTail,
+    min_cut_at: usize,
+    cuts: &[Cut],
+    sources: &[Source],
+    maps: &[BlockMap],
+    eof_scan: ref_def::ScanState,
+) -> ref_def::ScanState {
+    match table_tail {
+        table_tail::TableTail::Open(open) => {
+            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[open.tail_start.min(src.len())..]).0
+        }
+        table_tail::TableTail::None
+            if eof_scan.in_fence()
+                && let Some(last_cut) = cuts.last()
+                && last_cut.at > min_cut_at
+                && !deep_tail::tail_ends_in_open_code(sources, maps) =>
+        {
+            let scan_from = last_cut.at.min(src.len());
+            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
+        }
+        table_tail::TableTail::None => eof_scan,
+    }
+}
+
+#[inline(never)]
+fn finish_extended(src: &str, parts: ExtendTailParts, info: ExtendFinishMeta) -> Parsed {
+    let mut chunks = rc_into_inner(parts.chunks_rc);
+    if info.streaming {
+        chunks.sync(info.cut_blocks, &parts.blocks, &parts.meta, &parts.sources, &parts.tasks, &parts.maps);
+    }
+    let eof_deep_tail = if !info.edited {
+        deep_tail::detect_eof_deep_tail(src, &parts.blocks, &parts.maps)
+    } else {
+        None
+    };
+    let table_tail = table_tail::detect_table_tail(
+        src, &parts.blocks, &parts.cuts, &parts.starts, &parts.maps,
+        false, info.edited, info.patch_start, info.streaming, info.dialect,
+    );
+    let eof_scan = if matches!(table_tail, table_tail::TableTail::Open(_)) || info.eof_scan.in_fence() {
+        resync_eof_scan(
+            src, table_tail, info.prev_last_cut_at.max(info.cut_at),
+            &parts.cuts, &parts.sources, &parts.maps, info.eof_scan,
+        )
+    } else {
+        info.eof_scan
+    };
+    Parsed {
+        doc: (Rc::new(parts.blocks), Rc::new(parts.sources), Rc::new(parts.tasks), Rc::new(parts.starts), Rc::new(parts.maps)),
+        cuts: Rc::new(parts.cuts),
+        meta: Rc::new(parts.meta),
+        chunks: Rc::new(chunks),
+        ast_bytes: info.ast_bytes,
+        meta_bytes: info.meta_bytes,
+        has_ref_def: false,
+        edited: info.base_edited || info.edited,
+        eof_scan,
+        last_nl: last_newline_after(src.as_bytes(), info.base_len, info.base_last_nl),
+        eof_deep_tail,
+        table_tail,
+    }
 }
 
 /// Extends `base` in place (when uniquely owned) from `cut`, reusing every settled top-level
@@ -257,17 +447,9 @@ pub(super) fn extend_owned(
     if let Some(settled_items) = cut.list_items {
         return extend_list_cut_owned(
             base,
-            base_len,
-            cut_idx,
-            cut,
+            CutTarget { base_len, cut_idx, cut, eof_scan },
             settled_items,
-            eof_scan,
-            src,
-            parse,
-            streaming,
-            dialect,
-            transform,
-            bail_on_edit,
+            ExtendConfig { src, parse, streaming, dialect, transform, bail_on_edit },
         );
     }
     let tail_src = &src[cut.at..];
@@ -278,101 +460,55 @@ pub(super) fn extend_owned(
     PARSES.with(|p| p.set((p.get().0, p.get().1 + 1)));
     #[cfg(test)]
     REPARSED_BLOCKS.with(|n| n.set(n.get() + tail.len()));
-    let tail_meta: Vec<Rc<PreBlock>> =
-        tail.iter().enumerate().map(|(k, b)| memo::precompute_block(b, shifted_maps.get(k))).collect();
-    let added_ast_bytes: usize = tail.iter().map(bytes::block_heap_bytes).sum::<usize>()
-        + shifted_maps.iter().map(bytes::block_map_heap_bytes).sum::<usize>()
-        + tail_sources.iter().map(bytes::source_heap_bytes).sum::<usize>();
-    let added_meta_bytes: usize = tail_meta.iter().map(|p| p.heap_bytes()).sum();
+    let (tail_meta, added_meta_bytes) = precompute_tail_meta(&tail, &shifted_maps);
+    let added_ast_bytes = bytes::doc_ast_bytes(&tail, &shifted_maps, &tail_sources);
 
     let Parsed {
         doc: (blocks_rc, sources_rc, tasks_rc, starts_rc, maps_rc),
-        cuts: cuts_rc, meta: meta_rc, chunks: chunks_rc, mut ast_bytes, mut meta_bytes,
+        cuts: cuts_rc, meta: meta_rc, chunks: chunks_rc, ast_bytes, meta_bytes,
         edited: base_edited, last_nl: base_last_nl, ..
     } = base;
 
     let (blocks, blocks_cloned, dropped_blocks_bytes) = splice_counted(blocks_rc, cut.blocks, tail, bytes::block_heap_bytes);
-    let (mut meta, meta_cloned) = rc_into_vec(meta_rc);
-    let dropped_meta_bytes: usize = meta[cut.blocks..].iter().map(|p| p.heap_bytes()).sum();
-    meta.truncate(cut.blocks);
-    meta.extend(tail_meta);
-    meta_bytes = meta_bytes.saturating_sub(dropped_meta_bytes) + added_meta_bytes;
+    let (meta, meta_cloned, meta_bytes) = splice_meta(meta_rc, cut.blocks, None, tail_meta, meta_bytes, added_meta_bytes);
     let (sources, sources_cloned, dropped_sources_bytes) = splice_counted(sources_rc, cut.sources, tail_sources, bytes::source_heap_bytes);
-    let (mut tasks, tasks_cloned) = rc_into_vec(tasks_rc);
-    tasks.truncate(cut.tasks);
-    tasks.extend(tail_tasks);
-    let (mut starts, starts_cloned) = rc_into_vec(starts_rc);
-    starts.truncate(cut.blocks);
-    starts.extend(tail_starts);
+    let (tasks, tasks_cloned) = splice_vec(tasks_rc, cut.tasks, tail_tasks);
+    let (starts, starts_cloned) = splice_vec(starts_rc, cut.blocks, tail_starts);
     let (maps, maps_cloned, dropped_maps_bytes) = splice_counted(maps_rc, cut.blocks, shifted_maps, bytes::block_map_heap_bytes);
-    #[cfg(test)]
-    if blocks_cloned || meta_cloned || sources_cloned || tasks_cloned || starts_cloned || maps_cloned {
-        BLOCK_EXTEND_CLONES.with(|n| n.set(n.get() + 1));
-    }
-    #[cfg(not(test))]
-    let _ = (meta_cloned, tasks_cloned, starts_cloned);
-    if blocks_cloned || sources_cloned || maps_cloned {
-        ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
+    note_block_extend_clone(
+        blocks_cloned || meta_cloned || sources_cloned || tasks_cloned || starts_cloned || maps_cloned,
+    );
+    let ast_bytes = if blocks_cloned || sources_cloned || maps_cloned {
+        recompute_cloned_ast_bytes(&blocks, &maps, &sources)
     } else {
-        ast_bytes = ast_bytes.saturating_sub(dropped_blocks_bytes + dropped_maps_bytes + dropped_sources_bytes) + added_ast_bytes;
-    }
-
-    let prev_last_cut_at = cuts_rc.last().map_or(0, |c| c.at);
-    let cuts = splice_vec(cuts_rc, cut_idx, tail_cuts.into_iter().map(|c| Cut {
-        at: c.at,
-        blocks: c.blocks + cut.blocks,
-        sources: c.sources + cut.sources,
-        tasks: c.tasks + cut.tasks,
-        list_items: c.list_items,
-        list_tight: c.list_tight,
-    }));
-
-    let mut chunks = rc_into_inner(chunks_rc);
-    if streaming { chunks.sync(cut.blocks, &blocks, &meta, &sources, &tasks, &maps); }
-    let eof_deep_tail = if !edited { deep_tail::detect_eof_deep_tail(src, &blocks, &maps) } else { None };
-    let table_tail = table_tail::detect_table_tail(src, &blocks, &cuts, &starts, &maps, false, edited, patch_start, streaming, dialect);
-    let eof_scan = match table_tail {
-        table_tail::TableTail::Open(open) => {
-            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[open.tail_start.min(src.len())..]).0
-        }
-        table_tail::TableTail::None
-            if eof_scan.in_fence()
-                && let Some(last_cut) = cuts.last()
-                && last_cut.at > prev_last_cut_at.max(cut.at)
-                && !deep_tail::tail_ends_in_open_code(&sources, &maps) =>
-        {
-            let scan_from = last_cut.at.min(src.len());
-            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
-        }
-        table_tail::TableTail::None => eof_scan,
+        ast_bytes.saturating_sub(dropped_blocks_bytes + dropped_maps_bytes + dropped_sources_bytes) + added_ast_bytes
     };
-    Some(Parsed {
-        doc: (Rc::new(blocks), Rc::new(sources), Rc::new(tasks), Rc::new(starts), Rc::new(maps)),
-        cuts: Rc::new(cuts), meta: Rc::new(meta), chunks: Rc::new(chunks), ast_bytes, meta_bytes,
-        has_ref_def: false, edited: base_edited || edited, eof_scan,
-        last_nl: last_newline_after(src.as_bytes(), base_len, base_last_nl),
-        eof_deep_tail, table_tail,
-    })
+    let (cuts, prev_last_cut_at) = splice_cuts(cuts_rc, cut_idx, cut, None, tail_cuts);
+
+    Some(finish_extended(
+        src,
+        ExtendTailParts { blocks, sources, tasks, starts, maps, cuts, meta, chunks_rc },
+        ExtendFinishMeta {
+            base_len, cut_at: cut.at, cut_blocks: cut.blocks, prev_last_cut_at,
+            ast_bytes, meta_bytes, base_edited, edited, base_last_nl, patch_start,
+            eof_scan, streaming, dialect,
+        },
+    ))
 }
 
 /// Extends `base` in place from an in-list sibling item sub-cut (`cut.list_items == Some(settled)`),
 /// keeping items `0..settled` and their precomputed `PreItem` digests untouched while re-parsing
 /// only `src[cut.at..]` in `O(tail_item)`.
-#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
 fn extend_list_cut_owned(
     base: Parsed,
-    base_len: usize,
-    cut_idx: usize,
-    cut: Cut,
+    target: CutTarget,
     settled_items: usize,
-    eof_scan: ref_def::ScanState,
-    src: &str,
-    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
-    streaming: bool,
-    dialect: Dialect,
-    transform: Option<&InputTransform>,
-    bail_on_edit: bool,
+    cfg: ExtendConfig<'_>,
 ) -> Option<Parsed> {
+    let CutTarget { base_len, cut_idx, cut, eof_scan } = target;
+    let ExtendConfig { src, parse, streaming, dialect, transform, bail_on_edit } = cfg;
     let tail_src = &src[cut.at..];
     let ((tail, tail_sources, tail_tasks, tail_cuts, tail_starts, shifted_maps), _, edited, patch_start) =
         transform::parse_slice(tail_src, cut.at, dialect, parse, transform, true)?;
@@ -452,27 +588,14 @@ fn extend_list_cut_owned(
         combined_pre_items.push(memo::rebuild_item_meta(children));
     }
     let merged_list_meta = memo::rebuild_list_meta(base_start, combined_pre_items.into_boxed_slice());
-    let extra_meta: Vec<Rc<PreBlock>> = extra_blocks
-        .iter()
-        .enumerate()
-        .map(|(k, b)| memo::precompute_block(b, extra_maps.get(k)))
-        .collect();
-    let added_meta_bytes = merged_list_meta.heap_bytes()
-        + extra_meta.iter().map(|p| p.heap_bytes()).sum::<usize>();
-    let added_extra_blocks_bytes: usize = extra_blocks.iter().map(bytes::block_heap_bytes).sum();
-    let added_extra_maps_bytes: usize = extra_maps.iter().map(bytes::block_map_heap_bytes).sum();
-    let added_sources_bytes: usize = tail_sources.iter().map(bytes::source_heap_bytes).sum();
+    let (extra_meta, extra_meta_bytes) = precompute_tail_meta(&extra_blocks, &extra_maps);
+    let added_meta_bytes = merged_list_meta.heap_bytes() + extra_meta_bytes;
+    let added_extra_ast_bytes = bytes::doc_ast_bytes(&extra_blocks, &extra_maps, &tail_sources);
 
     let Parsed {
         doc: (blocks_rc, sources_rc, tasks_rc, starts_rc, maps_rc),
-        cuts: cuts_rc,
-        meta: meta_rc,
-        chunks: chunks_rc,
-        mut ast_bytes,
-        mut meta_bytes,
-        edited: base_edited,
-        last_nl: base_last_nl,
-        ..
+        cuts: cuts_rc, meta: meta_rc, chunks: chunks_rc, ast_bytes, meta_bytes,
+        edited: base_edited, last_nl: base_last_nl, ..
     } = base;
 
     let (mut blocks, blocks_cloned) = rc_into_vec(blocks_rc);
@@ -517,19 +640,17 @@ fn extend_list_cut_owned(
 
     let (sources, sources_cloned, dropped_sources_bytes) =
         splice_counted(sources_rc, cut.sources, tail_sources, bytes::source_heap_bytes);
-    let tasks = splice_vec(tasks_rc, cut.tasks, tail_tasks);
-    let (mut starts, _) = rc_into_vec(starts_rc);
-    starts.truncate(cut.blocks + 1);
-    starts.extend(tail_starts.into_iter().skip(1));
+    let (tasks, _) = splice_vec(tasks_rc, cut.tasks, tail_tasks);
+    let (starts, _) = splice_vec(starts_rc, cut.blocks + 1, tail_starts.into_iter().skip(1));
 
-    if blocks_cloned || maps_cloned || sources_cloned {
-        ast_bytes = bytes::doc_ast_bytes(&blocks, &maps, &sources);
+    let ast_bytes = if blocks_cloned || maps_cloned || sources_cloned {
+        recompute_cloned_ast_bytes(&blocks, &maps, &sources)
     } else {
         let cap_removed = old_items_cap * std::mem::size_of::<Vec<Block>>()
             + old_imaps_cap * std::mem::size_of::<Vec<BlockMap>>();
         let cap_added = new_items_cap * std::mem::size_of::<Vec<Block>>()
             + new_imaps_cap * std::mem::size_of::<Vec<BlockMap>>();
-        ast_bytes = ast_bytes
+        ast_bytes
             .saturating_sub(
                 cap_removed
                     + dropped_items_bytes
@@ -540,81 +661,30 @@ fn extend_list_cut_owned(
             )
             + cap_added
             + added_items_bytes
-            + added_extra_blocks_bytes
             + added_imaps_bytes
-            + added_extra_maps_bytes
-            + added_sources_bytes;
-    }
-
-    let (mut meta, _) = rc_into_vec(meta_rc);
-    let dropped_meta_bytes: usize = meta[cut.blocks..].iter().map(|p| p.heap_bytes()).sum();
-    meta.truncate(cut.blocks);
-    meta.push(merged_list_meta);
-    meta.extend(extra_meta);
-    meta_bytes = meta_bytes.saturating_sub(dropped_meta_bytes) + added_meta_bytes;
-
-    let prev_last_cut_at = cuts_rc.last().map_or(0, |c| c.at);
-    let cuts = splice_vec(
-        cuts_rc,
-        cut_idx,
-        tail_cuts.into_iter().map(|c| {
-            let list_items = if c.blocks == 0 {
-                Some(settled_items + c.list_items.unwrap_or(0))
-            } else {
-                c.list_items
-            };
-            Cut {
-                at: c.at,
-                blocks: c.blocks + cut.blocks,
-                sources: c.sources + cut.sources,
-                tasks: c.tasks + cut.tasks,
-                list_items,
-                list_tight: c.list_tight,
-            }
-        }),
-    );
-
-    let mut chunks = rc_into_inner(chunks_rc);
-    if streaming {
-        chunks.sync(cut.blocks, &blocks, &meta, &sources, &tasks, &maps);
-    }
-    let eof_deep_tail = if !edited { deep_tail::detect_eof_deep_tail(src, &blocks, &maps) } else { None };
-    let table_tail =
-        table_tail::detect_table_tail(src, &blocks, &cuts, &starts, &maps, false, edited, patch_start, streaming, dialect);
-    let eof_scan = match table_tail {
-        table_tail::TableTail::Open(open) => {
-            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[open.tail_start.min(src.len())..]).0
-        }
-        table_tail::TableTail::None
-            if eof_scan.in_fence()
-                && let Some(last_cut) = cuts.last()
-                && last_cut.at > prev_last_cut_at.max(cut.at)
-                && !deep_tail::tail_ends_in_open_code(&sources, &maps) =>
-        {
-            let scan_from = last_cut.at.min(src.len());
-            ref_def::scan_from(ref_def::ScanState::default(), &src.as_bytes()[scan_from..]).0
-        }
-        table_tail::TableTail::None => eof_scan,
+            + added_extra_ast_bytes
     };
-    Some(Parsed {
-        doc: (Rc::new(blocks), Rc::new(sources), Rc::new(tasks), Rc::new(starts), Rc::new(maps)),
-        cuts: Rc::new(cuts),
-        meta: Rc::new(meta),
-        chunks: Rc::new(chunks),
-        ast_bytes,
-        meta_bytes,
-        has_ref_def: false,
-        edited: base_edited || edited,
-        eof_scan,
-        last_nl: last_newline_after(src.as_bytes(), base_len, base_last_nl),
-        eof_deep_tail,
-        table_tail,
-    })
+
+    let (meta, _, meta_bytes) =
+        splice_meta(meta_rc, cut.blocks, Some(merged_list_meta), extra_meta, meta_bytes, added_meta_bytes);
+    let (cuts, prev_last_cut_at) = splice_cuts(cuts_rc, cut_idx, cut, Some(settled_items), tail_cuts);
+
+    Some(finish_extended(
+        src,
+        ExtendTailParts { blocks, sources, tasks, starts, maps, cuts, meta, chunks_rc },
+        ExtendFinishMeta {
+            base_len, cut_at: cut.at, cut_blocks: cut.blocks, prev_last_cut_at,
+            ast_bytes, meta_bytes, base_edited, edited, base_last_nl, patch_start,
+            eof_scan, streaming, dialect,
+        },
+    ))
 }
 
 /// True when `slice` contains a blank line (spaces/tabs/CR only) followed by any non-blank line.
 /// A tight list that gains an internal blank line transitions to loose across its entire enclosing
 /// list, which can change how earlier items parse (e.g. `list_interrupts` or display math).
+#[cold]
+#[inline(never)]
 fn has_blank_line_before_content(slice: &str) -> bool {
     let mut saw_blank = false;
     for line in slice.split('\n') {

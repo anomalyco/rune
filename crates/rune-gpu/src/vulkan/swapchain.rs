@@ -798,3 +798,6 @@ impl VulkanSwapchain {
 #[cfg(test)]
 #[path = "swapchain_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "swapchain_preserving_tests.rs"]
+mod preserving_tests;

@@ -22,6 +22,7 @@ use rune_font::{
     tags,
 };
 
+use super::index::SlotReach;
 use super::latin1_ctx::{
     Latin1CondRule, Latin1CondRuleSet, SlotMask, audit_chain_contextual, audit_contextual,
 };
@@ -66,7 +67,7 @@ pub(crate) struct Latin1Table {
 
 const MAX_REACH_PER_SLOT: usize = 32;
 
-fn push_reach(slot: &mut Vec<GlyphId>, g: GlyphId) -> bool {
+fn push_reach(slot: &mut SlotReach, g: GlyphId) -> bool {
     if slot.contains(&g) {
         return true;
     }
@@ -78,7 +79,7 @@ fn push_reach(slot: &mut Vec<GlyphId>, g: GlyphId) -> bool {
 }
 
 fn expand_single_reach(
-    reach: &mut Vec<GlyphId>,
+    reach: &mut SlotReach,
     apply: &impl Fn(GlyphId) -> Option<Option<GlyphId>>,
     is_mark: &impl Fn(GlyphId) -> bool,
 ) -> Option<bool> {
@@ -101,8 +102,8 @@ pub(super) struct GlyphSets {
     lat: [GlyphId; LATIN1_COUNT],
     /// Reachable glyphs across `GSUB` (seeded with nominal `cmap` + shaped singleton when
     /// distinct, expanded through global `Single` lookups).
-    asc_reach: Box<[Vec<GlyphId>]>,
-    lat_reach: Box<[Vec<GlyphId>]>,
+    asc_reach: Box<[SlotReach]>,
+    lat_reach: Box<[SlotReach]>,
     safe_asc: u128,
     safe_lat: u64,
 }
@@ -216,7 +217,7 @@ impl Latin1Table {
     ) -> Option<Self> {
         // `advance_bounds()` guarantees `!has_language`, `!has_nonzero_coords`, `!has_legacy_kern_active`,
         // `!any_skip_non_marks`, and `!nested_unsafe`.
-        ascii.advance_bounds().filter(|b| !b.has_pair_value2)?;
+        ascii.advance_bounds_with(font_ref).filter(|b| !b.has_pair_value2)?;
         if features.iter().any(|f| !f.is_global()) {
             return None;
         }
@@ -272,7 +273,7 @@ impl Latin1Table {
 
         let mut asc_gids = [GlyphId::NOTDEF; ASCII_COUNT];
         let mut asc_mask = ascii.eligible_mask & super::PRINTABLE_MASK;
-        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
+        let mut asc_reach = vec![SlotReach::new(); ASCII_COUNT].into_boxed_slice();
         for s in 0..ASCII_COUNT {
             let b = ASCII_START + s as u8;
             if !has_byte(asc_mask, b) {
@@ -294,7 +295,7 @@ impl Latin1Table {
                 asc_reach[s].push(shaped_gid);
             }
         }
-        let mut lat_reach = vec![Vec::new(); LATIN1_COUNT].into_boxed_slice();
+        let mut lat_reach = vec![SlotReach::new(); LATIN1_COUNT].into_boxed_slice();
         for (s, reach) in lat_reach.iter_mut().enumerate() {
             if (lat_mask & (1_u64 << s)) != 0 {
                 reach.push(lat_gids[s]);
@@ -743,14 +744,14 @@ mod tests {
         let mut asc = [GlyphId::NOTDEF; ASCII_COUNT];
         asc[eq] = eq_tf;
         asc[zero] = z_tf;
-        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
-        asc_reach[eq] = vec![eq_cmap, eq_tf];
-        asc_reach[zero] = vec![z_cmap, z_tf];
+        let mut asc_reach = vec![SlotReach::new(); ASCII_COUNT].into_boxed_slice();
+        asc_reach[eq] = SlotReach::from([eq_cmap, eq_tf].as_slice());
+        asc_reach[zero] = SlotReach::from([z_cmap, z_tf].as_slice());
         let mut gs = GlyphSets {
             asc,
             lat: [GlyphId::NOTDEF; LATIN1_COUNT],
             asc_reach,
-            lat_reach: vec![Vec::new(); LATIN1_COUNT].into_boxed_slice(),
+            lat_reach: vec![SlotReach::new(); LATIN1_COUNT].into_boxed_slice(),
             safe_asc: (1_u128 << b'=') | (1_u128 << b'0'),
             safe_lat: 0,
         };
@@ -781,13 +782,13 @@ mod tests {
         let b_slot = usize::from(b'a' - ASCII_START);
         let d_slot = usize::from(b'0' - ASCII_START);
         let e_slot = ('é' as usize) - 0xC0;
-        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
-        asc_reach[a_slot] = vec![GlyphId::new(10)];
-        asc_reach[b_slot] = vec![GlyphId::new(30)];
+        let mut asc_reach = vec![SlotReach::new(); ASCII_COUNT].into_boxed_slice();
+        asc_reach[a_slot] = SlotReach::from([GlyphId::new(10)].as_slice());
+        asc_reach[b_slot] = SlotReach::from([GlyphId::new(30)].as_slice());
         // Digit reaches both class-1 nominal glyph 10 and class-0 alternate glyph 110.
-        asc_reach[d_slot] = vec![GlyphId::new(10), GlyphId::new(110)];
-        let mut lat_reach = vec![Vec::new(); LATIN1_COUNT].into_boxed_slice();
-        lat_reach[e_slot] = vec![GlyphId::new(40)];
+        asc_reach[d_slot] = SlotReach::from([GlyphId::new(10), GlyphId::new(110)].as_slice());
+        let mut lat_reach = vec![SlotReach::new(); LATIN1_COUNT].into_boxed_slice();
+        lat_reach[e_slot] = SlotReach::from([GlyphId::new(40)].as_slice());
         let gs = GlyphSets {
             asc: [GlyphId::NOTDEF; ASCII_COUNT],
             lat: [GlyphId::NOTDEF; LATIN1_COUNT],

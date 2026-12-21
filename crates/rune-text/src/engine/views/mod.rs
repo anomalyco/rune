@@ -125,7 +125,6 @@ pub(super) fn cluster_justify_extra(shaped: &ShapedParagraph, ci: usize, j_amt: 
     if (atom_end as u32) <= j_end { j_amt } else { 0.0 }
 }
 
-#[inline]
 fn range_advance(shaped: &ShapedParagraph, start: usize, end: usize, j_amt: f32, j_end: u32) -> f32 {
     let mut total = 0.0_f32;
     let mut ci = start;
@@ -182,11 +181,11 @@ impl BrokenParagraph {
         Some(LineView { broken: self, line_index: idx.min(self.lines.len() - 1) })
     }
 
-    /// True `O(log L)` line lookup for UTF-8 `byte_offset` via `line_byte_ranges` (zero item scans).
+    /// True `O(log L)` line lookup for UTF-8 `byte_offset` via `lines` (zero item scans).
     pub fn line_at_byte(&self, byte_offset: usize) -> Option<LineView<'_>> {
         if self.lines.is_empty() { return None; }
         let target = byte_offset as u32;
-        let idx = self.line_byte_ranges.partition_point(|&(_, end)| end <= target);
+        let idx = self.lines.partition_point(|l| l.byte_end <= target);
         Some(LineView { broken: self, line_index: idx.min(self.lines.len() - 1) })
     }
 
@@ -230,7 +229,6 @@ impl<'a> LineView<'a> {
     #[inline] pub fn line_height(self) -> f32 { self.extra().map_or(self.bottom() - self.top(), |e| e.line_height) }
     #[inline] pub fn break_reason(self) -> BreakReason { self.record().break_reason() }
 
-    #[inline]
     pub fn metrics(self) -> LineMetrics {
         let rec = self.record();
         let ex = self.extra();
@@ -270,8 +268,8 @@ impl<'a> LineView<'a> {
 
     #[inline]
     pub fn text_range(self) -> Range<usize> {
-        let (s, e) = self.broken.line_byte_ranges[self.line_index];
-        s as usize..e as usize
+        let rec = self.broken.lines[self.line_index];
+        rec.byte_start as usize..rec.byte_end as usize
     }
 
     pub fn items(self) -> impl Iterator<Item = PositionedItem<'a>> + 'a {
@@ -369,7 +367,6 @@ impl<'a> LineView<'a> {
 impl<'a> GlyphRunView<'a> {
     /// Returns the line-local [`RunView`] owning this glyph slice (merging adjacent style slices
     /// of the same [`ShapedRun`] on this line, matching `parley::GlyphRun::run`).
-    #[inline]
     pub fn run(self) -> RunView<'a> {
         let range = self.broken.line_item_range(self.line_index);
         let extra = self.line_extra();
@@ -655,7 +652,6 @@ impl<'a> ClusterView<'a> {
     #[inline] pub fn style_index(self) -> u32 { self.shaped.cluster_style_index(self.run_index, self.cluster_index) }
     #[inline] pub fn span_id(self) -> u32 { self.shaped.caller_span_id(self.style_index()) }
 
-    #[inline]
     pub fn glyphs(self) -> ClusterGlyphs<'a> {
         let c = self.raw();
         if c.is_ligature_cont() {

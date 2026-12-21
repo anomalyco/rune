@@ -340,6 +340,7 @@ impl OwnedDefaultSpan {
         let fam_bytes = match &self.families {
             FamilyStack::Inline { .. } => 0,
             FamilyStack::Heap { items, .. } => items.capacity() * std::mem::size_of::<crate::FamilyId>(),
+            FamilyStack::Shared { items, .. } => items.len() * std::mem::size_of::<crate::FamilyId>(),
         };
         fam_bytes + std::mem::size_of_val(&*self.features) + std::mem::size_of_val(&*self.variations)
     }

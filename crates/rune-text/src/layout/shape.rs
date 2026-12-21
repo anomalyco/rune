@@ -33,6 +33,10 @@ const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
 
+/// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
+const ROUTE_EMOJI_SANS_STACK: usize = 2;
+const ROUTE_EMOJI_MONO_STACK: usize = ROUTE_EMOJI_SANS_STACK + 1;
+
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 pub(super) fn is_zero_width_format_control(c: char) -> bool {
@@ -51,8 +55,37 @@ pub(super) fn is_zero_width_format_control(c: char) -> bool {
 }
 
 /// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
-fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
+///
+/// When `is_ascii_or_ext_punct` is `true`, only the three 3-byte `PUNCT_CHARS` controls
+/// (`U+200B`, `U+2066`, `U+2069`) can match, so scan bytes directly without `char_indices()`.
+fn zero_spacing_ranges_into(
+    text: &str,
+    is_ascii_or_ext_punct: bool,
+    ranges: &mut Vec<Range<usize>>,
+) {
     ranges.clear();
+    if is_ascii_or_ext_punct {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            if bytes[i] == 0xE2 && i + 2 < len {
+                if matches!((bytes[i + 1], bytes[i + 2]), (0x80, 0x8B) | (0x81, 0xA6 | 0xA9)) {
+                    let end = i + 3;
+                    match ranges.last_mut() {
+                        Some(last) if last.end == i => last.end = end,
+                        _ => ranges.push(i..end),
+                    }
+                    i = end;
+                } else {
+                    i += 3;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
     if text.is_ascii() {
         return;
     }
@@ -65,89 +98,6 @@ fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<Range<usize>>) {
             }
         }
     }
-}
-
-#[inline]
-fn inline_quantized(ascent: f32, descent: f32, line: f32) -> (f32, f32) {
-    let (a, d) = (ascent.round(), descent.round());
-    let over = a + ((line - a - d) / 2.0).floor();
-    (over, line - over)
-}
-
-fn inline_fit_height(a: f32, d: f32, own: f32, over: f32, under: f32) -> Option<f32> {
-    let (o, u) = inline_quantized(a, d, own);
-    if o <= over && u <= under {
-        return None;
-    }
-    let mut k = ((own - a - d) / 2.0).floor();
-    for _ in 0..64 {
-        let low = a + d + 2.0 * k;
-        let h = own.min(under + a + k).min(low + 2.0 - 1.0 / 64.0);
-        if a + k <= over && h >= low + 1e-3 && h > 0.0 {
-            return Some(h);
-        }
-        k -= 1.0;
-    }
-    Some(0.0)
-}
-
-fn predict_mono_fits(
-    text: &str,
-    spans: &[Span],
-    flat_styles: &[crate::SpanStyle],
-    pills: &[super::shape_styles::ShapedPill],
-    style: TextStyle,
-    scale: f32,
-    strut: (f32, f32),
-) -> Vec<(Range<usize>, f32)> {
-    if !spans.iter().any(|s| s.mono) || style.size <= 0.0 || scale <= 0.0 {
-        return Vec::new();
-    }
-    let is_pad_char = |c: char| c.is_whitespace() || is_zero_width_format_control(c);
-    let room = |s: &Span| {
-        !s.mono
-            && s.size.is_some_and(|z| z < style.size)
-            && text
-                .get(s.start as usize..s.end as usize)
-                .is_some_and(|t| !t.is_empty() && t.chars().all(is_pad_char))
-    };
-    let rooms = SpanMap::new(spans.iter().filter(|s| room(s)).map(|s| {
-        ((s.start as usize).min(text.len())..(s.end as usize).min(text.len()), s.size.unwrap())
-    }));
-    if rooms.is_empty() {
-        return Vec::new();
-    }
-    let (ascent, descent) = (strut.0 * style.size * scale, strut.1 * style.size * scale);
-    let line = style.line_px() * scale;
-    let (over, under) = inline_quantized(ascent, descent, line);
-    let mut out: Vec<(Range<usize>, f32)> = Vec::new();
-    rooms.for_each_in(0..text.len(), |r, sz_opt| {
-        let Some(sz_pt) = sz_opt else { return };
-        if pills.iter().any(|p| p.stands.is_some() && p.range.start < r.end && r.start < p.range.end) {
-            return;
-        }
-        let size = sz_pt * scale;
-        if size > style.size * scale + 1e-3 {
-            return;
-        }
-        let own = line / (style.size * scale) * size;
-        let Some(fit_px) = inline_fit_height((strut.0 * size).round(), (strut.1 * size).round(), own, over, under) else {
-            return;
-        };
-        let lh = fit_px / scale;
-        match out.last_mut() {
-            Some((last, v)) if last.end == r.start && *v == lh => last.end = r.end,
-            _ => out.push((r, lh)),
-        }
-    });
-    out.retain(|(r, _)| {
-        !flat_styles.iter().any(|s| {
-            s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative)
-                && (s.start() as usize) < r.end
-                && r.start < (s.end() as usize)
-        })
-    });
-    out
 }
 
 fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<f32> {
@@ -205,6 +155,7 @@ fn predict_stack_dw_face(
 }
 
 /// `sys_ids` must be sorted in ascending `FamilyId` order.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fonts: &Collection,
@@ -215,23 +166,26 @@ fn predict_windows_weights_and_bold(
     resolved_families: &[(Range<usize>, super::shape_styles::FamilyStack)],
     resolved_scripts: &[(Range<usize>, super::shape_styles::FamilyStack)],
     routed: &[(Range<usize>, usize)],
+    extra_emoji_routed: &[(Range<usize>, usize)],
     pua_routed: &[(Range<usize>, usize)],
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
     cuts: &mut Vec<usize>,
-) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
+    pre_bold_ranges: &mut Vec<Range<usize>>,
+) -> Vec<(Range<usize>, f32)> {
+    pre_bold_ranges.clear();
     if text.is_empty() || sys_ids.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut pre_weights: Vec<(Range<usize>, f32)> = Vec::new();
-    let mut pre_bold_ranges: Vec<Range<usize>> = Vec::new();
     let simple = spans
         .iter()
         .all(|s| !(s.start < s.end && (s.mono || s.italic || s.weight.is_some())))
         && resolved_families.is_empty()
         && resolved_scripts.is_empty()
         && routed.is_empty()
+        && extra_emoji_routed.is_empty()
         && pua_routed.is_empty();
     if simple {
         let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, sans, style.weight, style.italic);
@@ -240,7 +194,11 @@ fn predict_windows_weights_and_bold(
     } else {
         let len = text.len();
         let routed_map = SpanMap::new(
-            routed.iter().chain(pua_routed.iter()).map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
+            routed
+                .iter()
+                .chain(extra_emoji_routed.iter())
+                .chain(pua_routed.iter())
+                .map(|(r, _)| (r.start.min(len)..r.end.min(len), ())),
         );
         let script_map = SpanMap::new(resolved_scripts.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
         let family_map = SpanMap::new(resolved_families.iter().enumerate().map(|(i, (r, _))| (r.start.min(len)..r.end.min(len), i)));
@@ -262,7 +220,10 @@ fn predict_windows_weights_and_bold(
         }
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
+        for (r, _) in routed.iter().chain(extra_emoji_routed.iter()).chain(pua_routed.iter()) {
+            cuts.push(r.start.min(len));
+            cuts.push(r.end.min(len));
+        }
         rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
@@ -290,7 +251,7 @@ fn predict_windows_weights_and_bold(
             }
         }
     }
-    (pre_weights, pre_bold_ranges)
+    pre_weights
 }
 
 impl TextSystem {
@@ -526,6 +487,7 @@ impl TextSystem {
         l
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_rebreak_cached(
         &mut self,
@@ -657,6 +619,12 @@ impl TextSystem {
         if spec.redacted {
             target.redacted.set(true);
         }
+        // `split_moved_stage1` checked `old.cost >= l_base + s_cost` against pre-drop `l_base`;
+        // in-place re-break drops `Box<InlineGlyphStorage>` via `invalidate_inline_glyphs`, so
+        // exclude its bytes from `stage2_floor` to prevent a `+k * I` ratchet across resize+paint.
+        if let Source::Moved(_, _, stage2_floor, _, _) = &mut source {
+            *stage2_floor = stage2_floor.saturating_sub(target.inline_glyphs_heap_bytes());
+        }
         let eligible_for_rebreak = !fit
             && !pretty
             && !indented
@@ -730,7 +698,7 @@ impl TextSystem {
 mod cold;
 pub(crate) mod compose;
 pub(crate) mod incremental;
-mod min_content;
+pub(super) mod min_content;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
 #[cfg(test)]
 pub(crate) use cold::take_plain_ascii_fast_hits;

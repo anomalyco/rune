@@ -32,7 +32,7 @@ fn linux_vm_rss_kib() -> Option<u64> {
     None
 }
 
-#[path = "../examples/markdown_large_bench/fixture.rs"]
+#[path = "../../../examples/kit-bench/src/markdown_large/fixture.rs"]
 mod fixture;
 use fixture::{generate_guide_scaled, generate_large_guide};
 
@@ -403,6 +403,43 @@ fn rest_while_document_is_shown_keeps_current_layouts_warm() {
         s.doc = None;
     });
     rt.frame(1.0 / 60.0);
+    rt.rest();
+}
+
+#[test]
+fn rest_releases_offscreen_layouts_on_large_markdown_and_is_zero_alloc_on_repeat() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = generate_medium_guide();
+    let mut rt = Runtime::new(AppState { doc: Some(doc) }, view, (900.0, 700.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let cached_before = rt.text.cached_layout_count();
+    assert!(cached_before > 100, "expected >100 cached layouts before rest, got {cached_before}");
+
+    rt.rest();
+    let cached_after = rt.text.cached_layout_count();
+    assert!(
+        cached_after < cached_before / 2,
+        "rest() must drop offscreen markdown layouts (before={cached_before}, after={cached_after})",
+    );
+    assert!(
+        rt.tree.nodes.iter().any(|n| n.layout_released() && n.text_layout().is_none()),
+        "expected offscreen markdown nodes marked layout_released",
+    );
+
+    let live_after_first = heap().live;
+    let allocs_before = procwatch::alloc::thread_allocations();
+    rt.rest();
+    let allocs_after = procwatch::alloc::thread_allocations();
+    let live_after_second = heap().live;
+    assert_eq!(allocs_after, allocs_before, "repeated rest() after layout release must allocate nothing");
+    assert_eq!(live_after_second, live_after_first, "repeated rest() must keep live heap unchanged");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.doc = None;
+    });
+    rt.frame(1.0 / 60.0);
+    settle_exits(&mut rt);
     rt.rest();
 }
 

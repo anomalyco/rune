@@ -471,7 +471,7 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "r
 wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render-core?/wgsl-compiler", "rune-render-fx?/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
-metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-media-surface?/metal-wgsl-compiler", "rune-media-av?/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
 # background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
 # and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and
@@ -911,6 +911,70 @@ required-features = ["desktop-shell"]
 name = "gui_harness"
 harness = false
 required-features = ["full-runtime"]
+
+[[test]]
+name = "runtime_paint"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_input"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_tests"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_commit"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_scroll_sel_web"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "runtime_misc"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "render_core"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "render_suites"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "window_core"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "window_host_surface"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "host_app_input"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "tooling_devtools"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "shell_desktop"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "platform_desktop"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "platform_web_math"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
+
+[[test]]
+name = "platform_mobile"
+required-features = ["a11y-tree", "accessibility", "animated", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "gif", "icons", "json", "layer-effects", "media", "partial-damage", "png", "retained-paint", "spellcheck", "svg", "text-edit", "text-full", "text-selection", "virtual-list"]
 
 [lints]
 workspace = true

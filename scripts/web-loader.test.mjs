@@ -763,7 +763,7 @@ test('bootRune composes with chunk-loader.js for split WebGPU and WebGL2, expose
     const makeChunk = (retVal) => new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
-        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(2, [1, ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('answer'), 0x00, 0]),
         ...encodeSec(10, [1, 4, 0, 0x41, retVal, 0x0b]),
@@ -1853,7 +1853,7 @@ test('bootRune uses splitLoaderOptions.fetch for speculative and subsequent spli
     const routeBytes = new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
-        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(2, [1, ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
         ...encodeSec(10, [1, 5, 0, 0x41, 0xcd, 0x00, 0x0b]),
@@ -1957,7 +1957,7 @@ test('bootRune forwards top-level prefetchChunks to createSplitLoader unless spl
     const routeBytes = new Uint8Array([
         0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
         ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
-        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(2, [1, ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
         ...encodeSec(10, [1, 4, 0, 0x41, 9, 0x0b]),

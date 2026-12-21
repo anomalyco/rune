@@ -82,6 +82,14 @@ pub(super) struct DragGeometry {
     pub(super) fallback_value: f32,
 }
 
+struct DragCallbacks<'a> {
+    frac_of: &'a dyn Fn(f32) -> f32,
+    to_value: &'a dyn Fn(f32) -> f32,
+    emit_change: &'a dyn Fn(StateAccess<'_>, f32, bool, &mut Tx),
+    on_cancel: Option<&'a TxHandler>,
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_slider_drag(
     g: DragGeometry,
@@ -94,6 +102,25 @@ pub(super) fn step_slider_drag(
     emit_change: impl Fn(StateAccess<'_>, f32, bool, &mut Tx),
     on_cancel: Option<&TxHandler>,
 ) {
+    let cb = DragCallbacks {
+        frac_of: &frac_of,
+        to_value: &to_value,
+        emit_change: &emit_change,
+        on_cancel,
+    };
+    step_slider_drag_inner(g, live, s, d, tx, cb);
+}
+
+#[inline(never)]
+fn step_slider_drag_inner(
+    g: DragGeometry,
+    live: &Cell<f32>,
+    s: StateAccess<'_>,
+    d: &mut Drag,
+    tx: &mut Tx,
+    cb: DragCallbacks<'_>,
+) {
+    let frac_of = cb.frac_of;
     let grab_offset = |pre_value: f32| {
         if g.knobless || pre_value.is_nan() {
             return 0.0;
@@ -114,11 +141,11 @@ pub(super) fn step_slider_drag(
                 g.knobless || knob_grab_offset(g.start_lx, frac_of(pre), g.knob, g.travel).is_none()
             };
             if jump && g.cur_lx.is_finite() {
-                let next = to_value(g.cur_lx);
+                let next = (cb.to_value)(g.cur_lx);
                 if g.mixed || next != live.get() {
                     live.set(next);
                     d.set_data_xy([1.0, 0.0]);
-                    emit_change(s, next, false, tx);
+                    (cb.emit_change)(s, next, false, tx);
                 }
             }
         }
@@ -126,12 +153,12 @@ pub(super) fn step_slider_drag(
             if !g.cur_lx.is_finite() {
                 return;
             }
-            let next = to_value(g.cur_lx - grab_offset(d.data));
+            let next = (cb.to_value)(g.cur_lx - grab_offset(d.data));
             if next != live.get() {
                 live.set(next);
                 d.set_data_xy([1.0, 0.0]);
                 tx.instant();
-                emit_change(s, next, false, tx);
+                (cb.emit_change)(s, next, false, tx);
             }
         }
         Phase::Up => {
@@ -143,16 +170,16 @@ pub(super) fn step_slider_drag(
                 } else {
                     d.data
                 });
-                if let Some(cancel) = on_cancel {
+                if let Some(cancel) = cb.on_cancel {
                     cancel.call(s, tx);
                 } else if !started_mixed && moved {
-                    emit_change(s, d.data, true, tx);
+                    (cb.emit_change)(s, d.data, true, tx);
                 }
             } else if g.cur_lx.is_finite() {
-                let next = to_value(g.cur_lx - grab_offset(d.data));
+                let next = (cb.to_value)(g.cur_lx - grab_offset(d.data));
                 if started_mixed || moved || next != d.data {
                     live.set(next);
-                    emit_change(s, next, true, tx);
+                    (cb.emit_change)(s, next, true, tx);
                 }
             }
         }

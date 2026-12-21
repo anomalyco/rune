@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -247,7 +248,7 @@ pub fn enabled() -> bool {
 /// removed) is reported, not a panic: the app keeps running and the next request retries.
 #[doc(hidden)] pub fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32)) -> Result<(), String> {
     let temp = png.with_extension("tmp.png");
-    if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
+    if let Some(parent) = temp.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
     #[cfg(feature = "png")]
     {
         let opts = rune_codecs::png::EncodeOptions {
@@ -316,11 +317,98 @@ pub fn enabled() -> bool {
     if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
     let size = args.size.unwrap_or(spec.size);
     let scale = args.scale.unwrap_or(2.0);
-    let (wake, sleep) = std::sync::mpsc::channel();
-    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.send(()).ok(); }), Some(runtime));
+    let (wake, sleep) = std::sync::mpsc::sync_channel(1);
+    let mut rt = runtime_for_configured(spec, state, size, Env { system_dark: args.theme.as_deref() != Some("light"), scale }, Arc::new(move || { wake.try_send(()).ok(); }), Some(runtime));
     let state_addr = format!("{:p}", crate::runtime::handler_state_ref(&rt.state) as *const dyn Any as *const ());
     let (core, mut app) = rt.split_mut();
     headless_core(core, &mut app, state_addr, size, scale, args, sleep);
+}
+
+/// Active animation cadence (~62.5 Hz) while `--snap-on-patch` is animating.
+const HOT_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Bounded poll cadence for `--hot-control` (no safe filesystem watcher dependency in
+/// `rune-devtools`).
+const HOT_CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+enum HotWake {
+    Woken,
+    TimedOut,
+    Disconnected,
+}
+
+/// Bound on queued wake tokens drained per iteration so a sustained producer cannot starve the
+/// hot-reload loop (including when a caller passes an unbounded `Receiver<()>` to `headless_core`).
+const MAX_DRAIN_WAKES: usize = 64;
+
+fn drain_wakes(sleep: &Receiver<()>) -> bool {
+    let mut woken = false;
+    for _ in 0..MAX_DRAIN_WAKES {
+        if sleep.try_recv().is_err() {
+            break;
+        }
+        woken = true;
+    }
+    woken
+}
+
+fn next_timer_wait(core: &RuntimeCore, elapsed_s: f64) -> Option<Duration> {
+    let rem = core.wake_deadline()? - (core.clock + elapsed_s);
+    if rem.is_nan() {
+        return None;
+    }
+    if rem <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(rem).ok()
+}
+
+fn hot_wait_timeout(
+    core: &RuntimeCore,
+    paused: bool,
+    has_control: bool,
+    elapsed_s: f64,
+    floor: Duration,
+) -> Option<Duration> {
+    let wait = if paused {
+        None
+    } else if core.animating {
+        Some(HOT_FRAME_INTERVAL)
+    } else {
+        next_timer_wait(core, elapsed_s).map(|d| d.max(floor))
+    };
+    if has_control {
+        Some(wait.map_or(HOT_CONTROL_POLL_INTERVAL, |d| d.min(HOT_CONTROL_POLL_INTERVAL)))
+    } else {
+        wait
+    }
+}
+
+fn wait_for_hot_wake(sleep: &Receiver<()>, timeout: Option<Duration>) -> HotWake {
+    if drain_wakes(sleep) {
+        return HotWake::Woken;
+    }
+    match timeout {
+        Some(dur) => match sleep.recv_timeout(dur) {
+            Ok(()) => {
+                drain_wakes(sleep);
+                HotWake::Woken
+            }
+            Err(RecvTimeoutError::Timeout) => HotWake::TimedOut,
+            Err(RecvTimeoutError::Disconnected) => {
+                if !dur.is_zero() {
+                    std::thread::sleep(dur);
+                }
+                HotWake::TimedOut
+            }
+        },
+        None => match sleep.recv() {
+            Ok(()) => {
+                drain_wakes(sleep);
+                HotWake::Woken
+            }
+            Err(RecvError) => HotWake::Disconnected,
+        },
+    }
 }
 
 #[doc(hidden)] pub fn headless_core(
@@ -330,7 +418,20 @@ pub fn enabled() -> bool {
     size: (f32, f32),
     scale: f32,
     args: Args,
-    sleep: std::sync::mpsc::Receiver<()>,
+    sleep: Receiver<()>,
+) {
+    headless_core_ref(core, app, &state_addr, size, scale, &args, &sleep);
+}
+
+#[inline(never)]
+pub(crate) fn headless_core_ref(
+    core: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    state_addr: &str,
+    size: (f32, f32),
+    scale: f32,
+    args: &Args,
+    sleep: &Receiver<()>,
 ) {
     if let Some(bars) = args.scroll_bars { core.set_system_scroll_bars(bars); }
     args.apply_accessibility_preferences(core);
@@ -349,6 +450,7 @@ pub fn enabled() -> bool {
     let mut paused = false;
     let mut command = Value::Null;
     let mut previous = crate::time::now();
+    let has_control = args.hot_control.is_some();
     let mut woken = true;
     loop {
         let now = crate::time::now();
@@ -374,7 +476,12 @@ pub fn enabled() -> bool {
         if !first && !requested && !core.frame.hot().unwrap().pending() && (paused || (!woken && !core.animating && !timer_due)) {
             // Paused/idle sessions must not compete with their own patch compiler.
             if !paused { core.clock += elapsed; }
-            woken = sleep.recv_timeout(Duration::from_millis(16)).is_ok();
+            let timeout = hot_wait_timeout(core, paused, has_control, 0.0, Duration::ZERO);
+            match wait_for_hot_wake(sleep, timeout) {
+                HotWake::Woken => woken = true,
+                HotWake::TimedOut => woken = false,
+                HotWake::Disconnected => break,
+            }
             continue;
         }
         let before = core.frame.hot().unwrap().seen;
@@ -411,7 +518,7 @@ pub fn enabled() -> bool {
             let mut tree = tree_json_core(core, core.clock);
             let scrolls: Vec<Value> = core.hot_scrolls().into_iter().map(|(k, v)| json!([k, v])).collect();
             let motion: Vec<Value> = core.hot_motion().into_iter().map(|(k, a, b)| json!([k, a, b])).collect();
-            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": &state_addr, "request": &command["id"], "pixels_ns": pixels_ns, "scrolls": scrolls, "motion": motion});
+            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": &command["id"], "pixels_ns": pixels_ns, "scrolls": scrolls, "motion": motion});
             crate::tooling::apply_tree_hook(&mut tree);
             crate::tooling::sanitize_non_finite(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
@@ -424,7 +531,23 @@ pub fn enabled() -> bool {
             }
             first = false;
         }
-        // The patch callback wakes immediately; control files are checked at a bounded cadence.
-        woken = sleep.recv_timeout(Duration::from_millis(16)).is_ok();
+        if core.frame.hot().unwrap().pending() {
+            woken = drain_wakes(sleep);
+            continue;
+        }
+        // Without `--hot-control`, wait directly on the wake channel (or the next timer deadline)
+        // so paused/idle sessions emit 0 Hz wakeups; `rune-devtools` has no filesystem watcher
+        // dependency, so `--hot-control` keeps a bounded 16 ms poll cadence.
+        let step_elapsed = if paused || core.animating {
+            0.0
+        } else {
+            (crate::time::now() - previous).as_secs_f64()
+        };
+        let timeout = hot_wait_timeout(core, paused, has_control, step_elapsed, HOT_FRAME_INTERVAL);
+        match wait_for_hot_wake(sleep, timeout) {
+            HotWake::Woken => woken = true,
+            HotWake::TimedOut => woken = false,
+            HotWake::Disconnected => break,
+        }
     }
 }

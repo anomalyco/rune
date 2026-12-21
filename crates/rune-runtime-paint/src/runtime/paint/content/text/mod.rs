@@ -61,6 +61,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
         let has_path = self.tree.node(i).text_spec().is_some_and(TextSpec::has_text_path);
         let mut opening = None;
         let mut rtl_opening = false;
+        self.ensure_text_layout(i);
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
@@ -326,7 +327,13 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
     if spec.is_input_plain_content() || spec.case().is_some() {
         return false;
     }
-    let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) else {
+    let Some(cold) = spec.cold.get() else {
+        return true;
+    };
+    if !cold.isolates_slice().is_empty() {
+        return false;
+    }
+    let Some(rare) = cold.rare.get() else {
         return true;
     };
     rare.source.is_none()
@@ -342,7 +349,6 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
         && rare.case_ranges.is_empty()
         && rare.concealed.is_empty()
         && rare.replacements.is_empty()
-        && rare.isolates.is_empty()
         && rare.soft_breaks.is_empty()
         && !has_applied_isolate_marks(spec.content.as_str(), &rare.uncopied)
 }

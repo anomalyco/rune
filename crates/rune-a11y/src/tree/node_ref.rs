@@ -184,10 +184,20 @@ impl<'a> NodeRef<'a> {
             .filter(Rect::is_finite)
     }
 
+    #[inline]
     pub(crate) fn hit_test(
         &self,
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
+    ) -> Option<(NodeRef<'a>, Point)> {
+        self.hit_test_inner(point, filter)
+    }
+
+    #[inline(never)]
+    fn hit_test_inner(
+        &self,
+        point: Point,
+        filter: &dyn Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<(NodeRef<'a>, Point)> {
         if !point.is_finite() {
             return None;
@@ -234,12 +244,13 @@ impl<'a> NodeRef<'a> {
         None
     }
 
+    #[inline]
     pub fn node_at_point(
         &self,
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<NodeRef<'a>> {
-        self.hit_test(point, filter).map(|(n, _)| n)
+        self.hit_test_inner(point, filter).map(|(n, _)| n)
     }
 
     pub(crate) fn fetch_inherited_property<T>(&self, getter: fn(&'a Node) -> Option<T>) -> Option<T> {
@@ -549,6 +560,11 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }
 
+    #[inline]
+    pub fn keyboard_shortcut(&self) -> Option<&'a str> {
+        self.node.keyboard_shortcut().map(str::trim).filter(|s| !s.is_empty())
+    }
+
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
     #[inline]
@@ -639,7 +655,13 @@ impl<'a> NodeRef<'a> {
         self.write_value(&mut out).ok()?.then_some(out)
     }
 
+    #[inline]
     pub fn write_value<W: fmt::Write>(&self, mut writer: W) -> Result<bool, fmt::Error> {
+        self.write_value_inner(&mut writer)
+    }
+
+    #[inline(never)]
+    fn write_value_inner(&self, writer: &mut dyn fmt::Write) -> Result<bool, fmt::Error> {
         if let Some(value) = self.node.value() {
             if self.is_password_input() {
                 self.write_password_value(value, writer)?;
@@ -655,7 +677,8 @@ impl<'a> NodeRef<'a> {
         }
     }
 
-    fn write_password_value<W: fmt::Write>(&self, value: &str, mut writer: W) -> fmt::Result {
+    #[inline(never)]
+    fn write_password_value(&self, value: &str, writer: &mut dyn fmt::Write) -> fmt::Result {
         let count = if self.supports_text_ranges() {
             if !self.text_runs_need_masking() {
                 return writer.write_str(value);

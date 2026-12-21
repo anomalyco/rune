@@ -289,7 +289,7 @@ fn inhibit_shortcuts_binds_manager_once_uses_surface_seat_and_destroys_before_ke
         .expect("layer surface");
     assert!(layer.supports_shortcuts_inhibit());
     let surface_id = layer.surface.id().protocol_id();
-    let seat_id = layer.seat.as_ref().expect("bound wl_seat").id().protocol_id();
+    let seat_id = layer.seat().expect("bound wl_seat").id().protocol_id();
     let layer_id = layer.layer().id().protocol_id();
     let inhibitor_id = inhibitor_proto_id(&layer);
 
@@ -364,9 +364,9 @@ fn inhibit_shortcuts_binds_manager_once_uses_surface_seat_and_destroys_before_ke
     assert!(create_idx < first_commit_idx, "inhibitor created before initial commit");
     assert!(destroy_inhibitor_idx < release_kbd_idx, "inhibitor destroyed before wl_keyboard.release");
     assert!(release_kbd_idx < release_seat_idx, "wl_keyboard released before wl_seat.release");
-    assert!(release_seat_idx < destroy_layer_idx, "seat released before role destroy");
     assert!(destroy_layer_idx < destroy_surface_idx, "role destroyed before wl_surface.destroy");
-    assert!(destroy_surface_idx < destroy_manager_idx, "shared manager destroyed when last holder drops");
+    assert!(destroy_surface_idx < release_seat_idx, "shared wl_seat released with SharedGlobals after wl_surface.destroy");
+    assert!(release_seat_idx < destroy_manager_idx, "shared wl_seat released before shared manager destroy");
     assert_eq!(events.iter().filter(|e| matches!(e, WireEvent::BindManager { .. })).count(), 1);
     assert_eq!(events.iter().filter(|e| matches!(e, WireEvent::DestroyManager { .. })).count(), 1);
     Ok(())
@@ -385,7 +385,7 @@ fn set_inhibit_shortcuts_toggles_without_commit_and_re_inhibits_across_hide_and_
     let mut first = LayerSurface::new(display, "toggle-1", placement(), false, &on_demand, None, false)
         .expect("first surface");
     let first_surface_id = first.surface.id().protocol_id();
-    let first_seat_id = first.seat.as_ref().expect("seat 1").id().protocol_id();
+    let first_seat_id = first.seat().expect("seat 1").id().protocol_id();
     log.wait_for(|ev| ev.contains(&WireEvent::SurfaceCommit { surface_id: first_surface_id }));
 
     // Reading support must not bind the manager.
@@ -442,7 +442,8 @@ fn set_inhibit_shortcuts_toggles_without_commit_and_re_inhibits_across_hide_and_
     let second = LayerSurface::new(display, "toggle-2", placement(), false, &opts2, None, false)
         .expect("second surface");
     let second_surface_id = second.surface.id().protocol_id();
-    let second_seat_id = second.seat.as_ref().expect("seat 2").id().protocol_id();
+    let second_seat_id = second.seat().expect("seat 2").id().protocol_id();
+    assert_eq!(first_seat_id, second_seat_id, "second surface reuses shared wl_seat");
     log.wait_for(|ev| {
         ev.iter().any(|e| {
             matches!(
@@ -538,7 +539,7 @@ fn never_asked_absent_manager_and_no_keys_bind_and_send_nothing() -> std::io::Re
         };
         let mut layer = LayerSurface::new(display, "no-keys", placement(), true, &opts, None, false)
             .expect("layer surface");
-        assert!(layer.seat.is_some(), "pointer input still binds wl_seat");
+        assert!(layer.seat().is_some(), "pointer input still binds wl_seat");
         assert!(!layer.supports_shortcuts_inhibit(), "KeyPolicy::None must report Unsupported");
         assert!(!layer.set_inhibit_shortcuts(true));
         assert!(!layer.set_inhibit_shortcuts(false));

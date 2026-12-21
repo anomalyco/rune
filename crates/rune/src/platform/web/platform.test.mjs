@@ -3683,3 +3683,58 @@ test('scheduleIdleTask cancels pre-install handles on the original clock after a
         else delete globalThis.cancelIdleCallback;
     }
 });
+
+test('addFontFace deduplicates identical faces per FontFaceSet while allowing distinct bytes and retries after load failure', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        let shouldFail = false;
+        const added = new Set();
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() {
+                return shouldFail ? Promise.reject(new Error('decode error')) : Promise.resolve(this);
+            }
+        }
+        const mockFonts = {
+            add(face) { added.add(face); },
+            has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
+        };
+        Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
+
+        const bytesA = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]);
+        const bytesB = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 9, 8, 7, 6]);
+
+        platform.addFontFace('Inter', bytesA, '400', 'normal');
+        platform.addFontFace('Inter', new Uint8Array(bytesA), '400', 'normal');
+        assert.equal(added.size, 1, 'identical face bytes must not be registered twice');
+
+        platform.addFontFace('Inter', bytesB, '400', 'normal');
+        assert.equal(added.size, 2, 'distinct bytes (e.g. subset upgrade) still register');
+
+        platform.addFontFace('Inter', bytesA, '700', 'normal');
+        assert.equal(added.size, 3, 'distinct weight descriptor still registers');
+
+        shouldFail = true;
+        const bytesC = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 5, 5, 5, 5]);
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(added.size, 3, 'failed FontFace is removed from document.fonts on rejection');
+        shouldFail = false;
+        platform.addFontFace('RetryFont', bytesC, '400', 'normal');
+        assert.equal(added.size, 4, 'failed load clears dedup entry and allows clean retry');
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});

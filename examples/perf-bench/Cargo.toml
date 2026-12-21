@@ -5,9 +5,24 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+frame-profile = ["rune/frame-profile"]
+
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true, default-features = true }
+rune = { workspace = true, default-features = false, features = [
+    "aat",
+    "autohint",
+    "css-grid",
+    "embedded-fonts",
+    "full-runtime",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "virtual-list",
+] }
 rune-json = { workspace = true }
 
 [lints]

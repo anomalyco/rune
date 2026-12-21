@@ -24,16 +24,35 @@ done
 measure() {
   git ls-files -z 'crates/*.rs' 'examples/*.rs' | xargs -0 awk '
     function reset() { prod = 0; test = 0; st = 0; depth = 0; maxtest = 0; cur = 0 }
-    function braces(s,   t, o, c) {
+    function clean(s) {
       gsub(/\\./, "", s); gsub(/"[^"]*"/, "", s); gsub(/\047.\047/, "", s)
       sub(/\/\/.*/, "", s)
+      return s
+    }
+    function braces(s,   t, o, c) {
       t = s; o = gsub(/\{/, "", t); t = s; c = gsub(/\}/, "", t)
       return o - c
+    }
+    function strip_attrs(s,   i, n, ch, bd) {
+      while (1) {
+        sub(/^[ \t]+/, "", s)
+        n = length(s)
+        if (n < 2 || substr(s, 1, 2) != "#[") break
+        bd = 1
+        for (i = 3; i <= n && bd > 0; i++) {
+          ch = substr(s, i, 1)
+          if (ch == "[") bd++
+          else if (ch == "]") bd--
+        }
+        if (bd > 0 || i > n) return ""
+        s = substr(s, i)
+      }
+      return s
     }
     function flush() {
       if (name != "") {
         if (cur > maxtest) maxtest = cur
-        printf "%s %d %d %d\n", name, prod, test, maxtest
+        printf "%d\t%d\t%d\t%s\n", prod, test, maxtest, name
       }
     }
     FNR == 1 { flush(); reset(); name = FILENAME
@@ -41,32 +60,53 @@ measure() {
     {
       if (testfile) { test++; cur++; next }
       if (st == 0) {
-        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) { st = 1; cur = 1; test++; next }
-        prod++; next
+        if ($0 ~ /^[ \t]*#\[cfg\(test\)\]/) { st = 1; cur = 0 }
+        else { prod++; next }
       }
       test++; cur++
       if (st == 1) {                      # attribute seen, find the item head
-        if ($0 ~ /^[ \t]*#\[/) next
-        d = braces($0)
-        if (d > 0 || $0 ~ /\{/) { depth = d; st = (depth > 0) ? 2 : 0 }
-        else if ($0 ~ /;[ \t]*$/) st = 0
+        rest = strip_attrs(clean($0))
+        if (rest == "") next
+        d = braces(rest)
+        if (d > 0 || rest ~ /\{/) { depth = d; st = (depth > 0) ? 2 : 0 }
+        else if (rest ~ /;[ \t]*$/) st = 0
         if (st == 0) { if (cur > maxtest) maxtest = cur; cur = 0 }
         next
       }
-      depth += braces($0)
+      depth += braces(clean($0))
       if (depth <= 0) { st = 0; if (cur > maxtest) maxtest = cur; cur = 0 }
     }
     END { flush() }'
 }
 
 rows=$(measure)
-ceil_of() { [ -f "$EXC" ] && awk -v p="$1" '$1 == p { print $2; exit }' "$EXC" || true; }
+ceil_of() {
+  [ -f "$EXC" ] || return 0
+  EXC_KEY="$1" awk '
+    { sub(/\r$/, "") }
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      line = $0
+      sub(/[ \t]+$/, "", line)
+      if (!match(line, /[ \t]+[0-9]+$/)) next
+      ceil = substr(line, RSTART, RLENGTH)
+      sub(/^[ \t]+/, "", ceil)
+      path = substr(line, 1, RSTART - 1)
+      if (path == ENVIRON["EXC_KEY"]) {
+        print ceil
+        exit
+      }
+    }
+  ' "$EXC"
+}
 
 errors=0 warns=0 oversoft=0 overhard=0
-out=$(mktemp); trap 'rm -f "$out"' EXIT
+out=$(mktemp); tmp=""; trap 'rm -f "$out" "${tmp:-}"' EXIT
 ann() { [ "${GITHUB_ACTIONS:-}" = true ] && echo "::$1 file=$2::$3" || true; }
 
-while read -r p prod test maxtest; do
+if [ -n "$rows" ]; then
+while IFS=$'\t' read -r prod test maxtest p; do
+  p=${p%$'\r'}
   if [ "$prod" -eq 0 ] && [ "$test" -gt 0 ] && [ "$maxtest" -eq "$test" ] && [ "$test" -gt "$TESTCAP" ]; then
     # test-only file
     warns=$((warns + 1))
@@ -99,6 +139,7 @@ while read -r p prod test maxtest; do
     ann warning "$p" "$prod non-test lines (soft limit $SOFT)"
   fi
 done <<< "$rows"
+fi
 
 sort -rn "$out"
 shape_args=()
@@ -120,20 +161,25 @@ if [ "$update" -eq 1 ]; then
   {
     echo "# <path> <ceiling>: non-test line ceilings for files above $HARD. Ceilings only go down."
     echo "# Refresh with scripts/file-size.sh --update-exceptions."
-    while read -r p prod _ _; do
-      [ "$prod" -gt "$HARD" ] || continue
-      old=$(ceil_of "$p")
-      if [ -z "$old" ]; then
-        if [ "$raise" -eq 1 ]; then echo "$p $prod"; else echo "not listing new oversized file $p ($prod); use --allow-raise" >&2; fi
-      elif [ "$prod" -gt "$old" ] && [ "$raise" -eq 0 ]; then
-        echo "$p $old"
-      else
-        echo "$p $prod"
-      fi
-    done <<< "$rows" | sort
+    if [ -n "$rows" ]; then
+      while IFS=$'\t' read -r prod _ _ p; do
+        p=${p%$'\r'}
+        [ "$prod" -gt "$HARD" ] || continue
+        old=$(ceil_of "$p")
+        if [ -z "$old" ]; then
+          if [ "$raise" -eq 1 ]; then printf '%s %d\n' "$p" "$prod"; else echo "not listing new oversized file $p ($prod); use --allow-raise" >&2; fi
+        elif [ "$prod" -gt "$old" ] && [ "$raise" -eq 0 ]; then
+          printf '%s %d\n' "$p" "$old"
+        else
+          printf '%s %d\n' "$p" "$prod"
+        fi
+      done <<< "$rows" | LC_ALL=C sort
+    fi
   } > "$tmp"
   mv "$tmp" "$EXC"
-  echo "wrote $EXC ($(grep -vc '^#' "$EXC") entries)"
+  tmp=""
+  entries=$(awk '/^[ \t]*#/ || /^[ \t]*$/ { next } { c++ } END { print c + 0 }' "$EXC")
+  echo "wrote $EXC ($entries entries)"
   exit 0
 fi
 

@@ -44,7 +44,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "$builtin_only" -eq 0 ]; then
-if ! cargo test --locked -p rune --features metal-backend,metal-wgsl-compiler --lib render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
+if ! cargo test --locked -p rune --features metal-backend,metal-wgsl-compiler --test render_suites render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
     cat "$tmp/dump.txt" >&2
     exit 1
 fi

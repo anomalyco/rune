@@ -9,192 +9,241 @@ use super::HlslWriter;
 use super::helpers::{HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal};
 use super::ptr::PtrTarget;
 use super::storage::{raw_load_expr, unwrap_addr_of};
-use crate::ast::{
-    AssignOp, BinOp, Expr, Literal, Module, Stmt, TemplateArg, TypeExpr, UnOp, module_calls_builtin,
-};
+use crate::ast::{Expr, Literal, Module, TemplateArg, TypeExpr, UnOp, visit_module_calls};
 use crate::check::{Scalar, Type};
 
-const HLSL_PACK_UNPACK_HELPERS: &[(&str, &str)] = &[
+/// Bitmask of WGSL builtins referenced anywhere in a module (including type, template, and
+/// attribute arguments) plus whether any function body uses `/` or `/=` or `%` or `%=`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HlslBuiltinMask(u64);
+
+impl HlslBuiltinMask {
+    const SIGN: Self = Self(1u64 << 0);
+    const UNPACK_2X16_FLOAT: Self = Self(1u64 << 1);
+    const UNPACK_2X16_UNORM: Self = Self(1u64 << 2);
+    const UNPACK_2X16_SNORM: Self = Self(1u64 << 3);
+    const UNPACK_4X8_UNORM: Self = Self(1u64 << 4);
+    const UNPACK_4X8_SNORM: Self = Self(1u64 << 5);
+    const PACK_2X16_FLOAT: Self = Self(1u64 << 6);
+    const PACK_2X16_UNORM: Self = Self(1u64 << 7);
+    const PACK_2X16_SNORM: Self = Self(1u64 << 8);
+    const PACK_4X8_UNORM: Self = Self(1u64 << 9);
+    const PACK_4X8_SNORM: Self = Self(1u64 << 10);
+    const ARRAY_LENGTH: Self = Self(1u64 << 11);
+    const ATOMIC_COMPARE_EXCHANGE_WEAK: Self = Self(1u64 << 12);
+    const COUNT_LEADING_ZEROS: Self = Self(1u64 << 13);
+    const COUNT_TRAILING_ZEROS: Self = Self(1u64 << 14);
+    const FIRST_LEADING_BIT: Self = Self(1u64 << 15);
+    const FIRST_TRAILING_BIT: Self = Self(1u64 << 16);
+    const EXTRACT_BITS: Self = Self(1u64 << 17);
+    const INSERT_BITS: Self = Self(1u64 << 18);
+    const ACOSH: Self = Self(1u64 << 19);
+    const ASINH: Self = Self(1u64 << 20);
+    const ATANH: Self = Self(1u64 << 21);
+    const FWIDTH_COARSE: Self = Self(1u64 << 22);
+    const FWIDTH_FINE: Self = Self(1u64 << 23);
+    const ATOMIC_LOAD: Self = Self(1u64 << 24);
+    const ATOMIC_STORE: Self = Self(1u64 << 25);
+    const ATOMIC_ADD: Self = Self(1u64 << 26);
+    const ATOMIC_SUB: Self = Self(1u64 << 27);
+    const ATOMIC_AND: Self = Self(1u64 << 28);
+    const ATOMIC_OR: Self = Self(1u64 << 29);
+    const ATOMIC_XOR: Self = Self(1u64 << 30);
+    const ATOMIC_EXCHANGE: Self = Self(1u64 << 31);
+    const ATOMIC_MIN: Self = Self(1u64 << 32);
+    const ATOMIC_MAX: Self = Self(1u64 << 33);
+    pub(super) const TEXTURE_DIMENSIONS: Self = Self(1u64 << 34);
+    pub(super) const TEXTURE_NUM_LAYERS: Self = Self(1u64 << 35);
+    pub(super) const TEXTURE_NUM_LEVELS: Self = Self(1u64 << 36);
+    pub(super) const TEXTURE_NUM_SAMPLES: Self = Self(1u64 << 37);
+    const HAS_FN_DIV: Self = Self(1u64 << 38);
+    const HAS_FN_MOD: Self = Self(1u64 << 39);
+
+    const BASE_BUILTIN_CALLS: Self = Self(
+        Self::SIGN.0 | Self::UNPACK_2X16_FLOAT.0 | Self::UNPACK_2X16_UNORM.0 | Self::UNPACK_2X16_SNORM.0
+            | Self::UNPACK_4X8_UNORM.0 | Self::UNPACK_4X8_SNORM.0 | Self::PACK_2X16_FLOAT.0
+            | Self::PACK_2X16_UNORM.0 | Self::PACK_2X16_SNORM.0 | Self::PACK_4X8_UNORM.0
+            | Self::PACK_4X8_SNORM.0 | Self::ARRAY_LENGTH.0 | Self::ATOMIC_COMPARE_EXCHANGE_WEAK.0
+            | Self::COUNT_LEADING_ZEROS.0 | Self::COUNT_TRAILING_ZEROS.0 | Self::FIRST_LEADING_BIT.0
+            | Self::FIRST_TRAILING_BIT.0 | Self::EXTRACT_BITS.0 | Self::INSERT_BITS.0
+            | Self::ACOSH.0 | Self::ASINH.0 | Self::ATANH.0 | Self::FWIDTH_COARSE.0 | Self::FWIDTH_FINE.0,
+    );
+
+    const RW_ATOMIC_CALLS: Self = Self(
+        Self::ATOMIC_LOAD.0 | Self::ATOMIC_STORE.0 | Self::ATOMIC_ADD.0 | Self::ATOMIC_SUB.0
+            | Self::ATOMIC_AND.0 | Self::ATOMIC_OR.0 | Self::ATOMIC_XOR.0 | Self::ATOMIC_EXCHANGE.0
+            | Self::ATOMIC_MIN.0 | Self::ATOMIC_MAX.0,
+    );
+
+    pub(super) const TEXTURE_DIM_CALLS: Self = Self(
+        Self::TEXTURE_DIMENSIONS.0 | Self::TEXTURE_NUM_LAYERS.0 | Self::TEXTURE_NUM_LEVELS.0
+            | Self::TEXTURE_NUM_SAMPLES.0,
+    );
+
+    #[inline]
+    pub(super) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+fn hlsl_builtin_bit(name: &str) -> u64 {
+    match name {
+        "sign" => HlslBuiltinMask::SIGN.0,
+        "unpack2x16float" => HlslBuiltinMask::UNPACK_2X16_FLOAT.0,
+        "unpack2x16unorm" => HlslBuiltinMask::UNPACK_2X16_UNORM.0,
+        "unpack2x16snorm" => HlslBuiltinMask::UNPACK_2X16_SNORM.0,
+        "unpack4x8unorm" => HlslBuiltinMask::UNPACK_4X8_UNORM.0,
+        "unpack4x8snorm" => HlslBuiltinMask::UNPACK_4X8_SNORM.0,
+        "pack2x16float" => HlslBuiltinMask::PACK_2X16_FLOAT.0,
+        "pack2x16unorm" => HlslBuiltinMask::PACK_2X16_UNORM.0,
+        "pack2x16snorm" => HlslBuiltinMask::PACK_2X16_SNORM.0,
+        "pack4x8unorm" => HlslBuiltinMask::PACK_4X8_UNORM.0,
+        "pack4x8snorm" => HlslBuiltinMask::PACK_4X8_SNORM.0,
+        "arrayLength" => HlslBuiltinMask::ARRAY_LENGTH.0,
+        "atomicCompareExchangeWeak" => HlslBuiltinMask::ATOMIC_COMPARE_EXCHANGE_WEAK.0,
+        "countLeadingZeros" => HlslBuiltinMask::COUNT_LEADING_ZEROS.0,
+        "countTrailingZeros" => HlslBuiltinMask::COUNT_TRAILING_ZEROS.0,
+        "firstLeadingBit" => HlslBuiltinMask::FIRST_LEADING_BIT.0,
+        "firstTrailingBit" => HlslBuiltinMask::FIRST_TRAILING_BIT.0,
+        "extractBits" => HlslBuiltinMask::EXTRACT_BITS.0,
+        "insertBits" => HlslBuiltinMask::INSERT_BITS.0,
+        "acosh" => HlslBuiltinMask::ACOSH.0,
+        "asinh" => HlslBuiltinMask::ASINH.0,
+        "atanh" => HlslBuiltinMask::ATANH.0,
+        "fwidthCoarse" => HlslBuiltinMask::FWIDTH_COARSE.0,
+        "fwidthFine" => HlslBuiltinMask::FWIDTH_FINE.0,
+        "atomicLoad" => HlslBuiltinMask::ATOMIC_LOAD.0,
+        "atomicStore" => HlslBuiltinMask::ATOMIC_STORE.0,
+        "atomicAdd" => HlslBuiltinMask::ATOMIC_ADD.0,
+        "atomicSub" => HlslBuiltinMask::ATOMIC_SUB.0,
+        "atomicAnd" => HlslBuiltinMask::ATOMIC_AND.0,
+        "atomicOr" => HlslBuiltinMask::ATOMIC_OR.0,
+        "atomicXor" => HlslBuiltinMask::ATOMIC_XOR.0,
+        "atomicExchange" => HlslBuiltinMask::ATOMIC_EXCHANGE.0,
+        "atomicMin" => HlslBuiltinMask::ATOMIC_MIN.0,
+        "atomicMax" => HlslBuiltinMask::ATOMIC_MAX.0,
+        "textureDimensions" => HlslBuiltinMask::TEXTURE_DIMENSIONS.0,
+        "textureNumLayers" => HlslBuiltinMask::TEXTURE_NUM_LAYERS.0,
+        "textureNumLevels" => HlslBuiltinMask::TEXTURE_NUM_LEVELS.0,
+        "textureNumSamples" => HlslBuiltinMask::TEXTURE_NUM_SAMPLES.0,
+        _ => 0,
+    }
+}
+
+/// Scans `module` once for all flags set in `target`, returning early once all requested call bits
+/// (and both `div`/`mod` flags when either is requested) have been observed.
+pub(super) fn scan_hlsl_builtins(module: &Module, target: HlslBuiltinMask) -> HlslBuiltinMask {
+    if target.0 == 0 {
+        return HlslBuiltinMask::default();
+    }
+    let div_mod_bits = HlslBuiltinMask::HAS_FN_DIV.0 | HlslBuiltinMask::HAS_FN_MOD.0;
+    let call_target = target.0 & !div_mod_bits;
+    let want_div_mod = (target.0 & div_mod_bits) != 0;
+    let mut found = 0u64;
+    let mut div_mod = (false, false);
+    visit_module_calls(
+        module,
+        &mut |name| {
+            found |= hlsl_builtin_bit(name);
+            (found & call_target) == call_target
+        },
+        want_div_mod.then_some(&mut div_mod),
+    );
+    if div_mod.0 {
+        found |= HlslBuiltinMask::HAS_FN_DIV.0;
+    }
+    if div_mod.1 {
+        found |= HlslBuiltinMask::HAS_FN_MOD.0;
+    }
+    HlslBuiltinMask(found & target.0)
+}
+
+const HLSL_PACK_UNPACK_HELPERS: &[(HlslBuiltinMask, &str)] = &[
     (
-        "unpack2x16float",
+        HlslBuiltinMask::UNPACK_2X16_FLOAT,
         "float2 _rune_unpack2x16float(uint x) { return float2(f16tof32(x & 0xffffu), f16tof32(x >> 16u)); }\n",
     ),
     (
-        "unpack2x16unorm",
+        HlslBuiltinMask::UNPACK_2X16_UNORM,
         "float2 _rune_unpack2x16unorm(uint x) { return float2(x & 0xffffu, x >> 16u) / 65535.0; }\n",
     ),
     (
-        "unpack2x16snorm",
+        HlslBuiltinMask::UNPACK_2X16_SNORM,
         "float2 _rune_unpack2x16snorm(uint x) { return clamp(float2(asint(x << 16u) >> 16, asint(x) >> 16) / 32767.0, -1.0, 1.0); }\n",
     ),
     (
-        "unpack4x8unorm",
+        HlslBuiltinMask::UNPACK_4X8_UNORM,
         "float4 _rune_unpack4x8unorm(uint x) { return float4(x & 0xffu, (x >> 8u) & 0xffu, (x >> 16u) & 0xffu, (x >> 24u) & 0xffu) / 255.0; }\n",
     ),
     (
-        "unpack4x8snorm",
+        HlslBuiltinMask::UNPACK_4X8_SNORM,
         "float4 _rune_unpack4x8snorm(uint x) { return clamp(float4(asint(x << 24u) >> 24, asint(x << 16u) >> 24, asint(x << 8u) >> 24, asint(x) >> 24) / 127.0, -1.0, 1.0); }\n",
     ),
     (
-        "pack2x16float",
+        HlslBuiltinMask::PACK_2X16_FLOAT,
         "uint _rune_pack2x16float(float2 v) { uint2 p = f32tof16(v); return (p.x & 0xffffu) | (p.y << 16u); }\n",
     ),
     (
-        "pack2x16unorm",
+        HlslBuiltinMask::PACK_2X16_UNORM,
         "uint _rune_pack2x16unorm(float2 v) { uint2 p = (uint2)round(saturate(v) * 65535.0); return (p.x & 0xffffu) | (p.y << 16u); }\n",
     ),
     (
-        "pack2x16snorm",
+        HlslBuiltinMask::PACK_2X16_SNORM,
         "uint _rune_pack2x16snorm(float2 v) { uint2 p = asuint((int2)round(clamp(v, -1.0, 1.0) * 32767.0)); return (p.x & 0xffffu) | ((p.y & 0xffffu) << 16u); }\n",
     ),
     (
-        "pack4x8unorm",
+        HlslBuiltinMask::PACK_4X8_UNORM,
         "uint _rune_pack4x8unorm(float4 v) { uint4 p = (uint4)round(saturate(v) * 255.0); return p.x | (p.y << 8u) | (p.z << 16u) | (p.w << 24u); }\n",
     ),
     (
-        "pack4x8snorm",
+        HlslBuiltinMask::PACK_4X8_SNORM,
         "uint _rune_pack4x8snorm(float4 v) { uint4 p = asuint((int4)round(clamp(v, -1.0, 1.0) * 127.0)) & 0xffu; return p.x | (p.y << 8u) | (p.z << 16u) | (p.w << 24u); }\n",
     ),
 ];
 
-fn scan_expr_div_mod(expr: &Expr, has_div: &mut bool, has_mod: &mut bool) {
-    if *has_div && *has_mod {
-        return;
-    }
-    match expr {
-        Expr::Lit(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-            scan_expr_div_mod(expr, has_div, has_mod);
-        }
-        Expr::Binary { op, left, right } => {
-            if *op == BinOp::Div {
-                *has_div = true;
-            } else if *op == BinOp::Mod {
-                *has_mod = true;
-            }
-            scan_expr_div_mod(left, has_div, has_mod);
-            scan_expr_div_mod(right, has_div, has_mod);
-        }
-        Expr::Index { base, index } => {
-            scan_expr_div_mod(base, has_div, has_mod);
-            scan_expr_div_mod(index, has_div, has_mod);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                scan_expr_div_mod(a, has_div, has_mod);
-            }
-        }
-    }
-}
-
-fn scan_stmts_div_mod(stmts: &[Stmt], has_div: &mut bool, has_mod: &mut bool) {
-    for stmt in stmts {
-        if *has_div && *has_mod {
-            return;
-        }
-        match stmt {
-            Stmt::Block(b) => scan_stmts_div_mod(b, has_div, has_mod),
-            Stmt::Let { init, .. } | Stmt::Const { init, .. } => {
-                scan_expr_div_mod(init, has_div, has_mod);
-            }
-            Stmt::Var { init: Some(e), .. } | Stmt::Return { value: Some(e), .. } => {
-                scan_expr_div_mod(e, has_div, has_mod);
-            }
-            Stmt::Assign { lhs, op, rhs, .. } => {
-                if *op == AssignOp::Div {
-                    *has_div = true;
-                } else if *op == AssignOp::Mod {
-                    *has_mod = true;
-                }
-                scan_expr_div_mod(lhs, has_div, has_mod);
-                scan_expr_div_mod(rhs, has_div, has_mod);
-            }
-            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => {
-                scan_expr_div_mod(rhs, has_div, has_mod);
-            }
-            Stmt::IncrDecr { lhs, .. } => scan_expr_div_mod(lhs, has_div, has_mod),
-            Stmt::If { cond, then_body, else_body, .. } => {
-                scan_expr_div_mod(cond, has_div, has_mod);
-                scan_stmts_div_mod(then_body, has_div, has_mod);
-                if let Some(eb) = else_body {
-                    scan_stmts_div_mod(eb, has_div, has_mod);
-                }
-            }
-            Stmt::For { init, cond, update, body, .. } => {
-                if let Some(i) = init {
-                    scan_stmts_div_mod(std::slice::from_ref(i.as_ref()), has_div, has_mod);
-                }
-                if let Some(c) = cond {
-                    scan_expr_div_mod(c, has_div, has_mod);
-                }
-                if let Some(u) = update {
-                    scan_stmts_div_mod(std::slice::from_ref(u.as_ref()), has_div, has_mod);
-                }
-                scan_stmts_div_mod(body, has_div, has_mod);
-            }
-            Stmt::While { cond, body, .. } => {
-                scan_expr_div_mod(cond, has_div, has_mod);
-                scan_stmts_div_mod(body, has_div, has_mod);
-            }
-            Stmt::Loop { body, continuing, .. } => {
-                scan_stmts_div_mod(body, has_div, has_mod);
-                if let Some(c) = continuing {
-                    scan_stmts_div_mod(c, has_div, has_mod);
-                }
-            }
-            Stmt::Switch { selector, cases, .. } => {
-                scan_expr_div_mod(selector, has_div, has_mod);
-                for c in cases {
-                    scan_stmts_div_mod(&c.body, has_div, has_mod);
-                }
-            }
-            Stmt::Var { init: None, .. }
-            | Stmt::Return { value: None, .. }
-            | Stmt::Break(_)
-            | Stmt::Continue(_)
-            | Stmt::Discard(_) => {}
-        }
-    }
-}
-
-fn module_has_fn_div_mod(module: &Module) -> (bool, bool) {
-    let (mut has_div, mut has_mod) = (false, false);
-    for f in &module.functions {
-        scan_stmts_div_mod(&f.body, &mut has_div, &mut has_mod);
-    }
-    (has_div, has_mod)
-}
-
 impl<'a> HlslWriter<'a> {
     pub(super) fn write_builtin_helpers(&mut self) {
-        let ast = &self.module.ast;
-        if module_calls_builtin(ast, "sign") {
+        let has_rw = self.has_rw_storage();
+        let mut target = HlslBuiltinMask::BASE_BUILTIN_CALLS
+            .union(HlslBuiltinMask::HAS_FN_DIV)
+            .union(HlslBuiltinMask::HAS_FN_MOD);
+        if has_rw {
+            target = target.union(HlslBuiltinMask::RW_ATOMIC_CALLS);
+        }
+        let mask = scan_hlsl_builtins(&self.module.ast, target);
+        if mask.contains(HlslBuiltinMask::SIGN) {
             self.out.push_str(HLSL_SIGN_HELPERS);
         }
         let start_len = self.out.len();
-        for &(name, def) in HLSL_PACK_UNPACK_HELPERS {
-            if module_calls_builtin(ast, name) {
+        for &(flag, def) in HLSL_PACK_UNPACK_HELPERS {
+            if mask.contains(flag) {
                 self.out.push_str(def);
             }
         }
-        self.write_bit_helpers();
-        self.write_float_builtin_helpers();
-        if module_calls_builtin(ast, "arrayLength") {
+        self.write_bit_helpers(mask);
+        self.write_float_builtin_helpers(mask);
+        if mask.contains(HlslBuiltinMask::ARRAY_LENGTH) {
             self.out.push_str(
                 "uint _rune_array_len_ro(ByteAddressBuffer _b, uint _off, uint _stride) { uint _s; _b.GetDimensions(_s); return (_s > _off) ? ((_s - _off) / _stride) : 0u; }\n\
                  uint _rune_array_len_rw(RWByteAddressBuffer _b, uint _off, uint _stride) { uint _s; _b.GetDimensions(_s); return (_s > _off) ? ((_s - _off) / _stride) : 0u; }\n",
             );
         }
-        if module_calls_builtin(ast, "atomicCompareExchangeWeak") {
+        if mask.contains(HlslBuiltinMask::ATOMIC_COMPARE_EXCHANGE_WEAK) {
             self.out.push_str(
                 "struct _rune_atomic_cmp_exch_u32 { uint old_value; bool exchanged; };\n\
                  struct _rune_atomic_cmp_exch_i32 { int old_value; bool exchanged; };\n",
             );
         }
-        if self.has_rw_storage() {
-            self.write_rw_atomic_helpers();
+        if has_rw {
+            self.write_rw_atomic_helpers(mask);
         }
-        let (has_div, has_mod) = module_has_fn_div_mod(ast);
+        let has_div = mask.contains(HlslBuiltinMask::HAS_FN_DIV);
+        let has_mod = mask.contains(HlslBuiltinMask::HAS_FN_MOD);
         if has_div || has_mod {
             self.write_int_div_mod_helpers(has_div, has_mod);
         }
@@ -203,14 +252,13 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn write_bit_helpers(&mut self) {
-        let ast = &self.module.ast;
-        let clz = module_calls_builtin(ast, "countLeadingZeros");
-        let ctz = module_calls_builtin(ast, "countTrailingZeros");
-        let flb = module_calls_builtin(ast, "firstLeadingBit");
-        let ftb = module_calls_builtin(ast, "firstTrailingBit");
-        let ext = module_calls_builtin(ast, "extractBits");
-        let ins = module_calls_builtin(ast, "insertBits");
+    fn write_bit_helpers(&mut self, mask: HlslBuiltinMask) {
+        let clz = mask.contains(HlslBuiltinMask::COUNT_LEADING_ZEROS);
+        let ctz = mask.contains(HlslBuiltinMask::COUNT_TRAILING_ZEROS);
+        let flb = mask.contains(HlslBuiltinMask::FIRST_LEADING_BIT);
+        let ftb = mask.contains(HlslBuiltinMask::FIRST_TRAILING_BIT);
+        let ext = mask.contains(HlslBuiltinMask::EXTRACT_BITS);
+        let ins = mask.contains(HlslBuiltinMask::INSERT_BITS);
         if !(clz || ctz || flb || ftb || ext || ins) {
             return;
         }
@@ -243,17 +291,16 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn write_float_builtin_helpers(&mut self) {
-        let ast = &self.module.ast;
+    fn write_float_builtin_helpers(&mut self, mask: HlslBuiltinMask) {
         let defs = [
-            ("acosh", "_rune_acosh", "log(x + sqrt(x * x - 1.0))"),
-            ("asinh", "_rune_asinh", "log(x + sqrt(x * x + 1.0))"),
-            ("atanh", "_rune_atanh", "0.5 * log((1.0 + x) / (1.0 - x))"),
-            ("fwidthCoarse", "_rune_fwidth_coarse", "abs(ddx_coarse(x)) + abs(ddy_coarse(x))"),
-            ("fwidthFine", "_rune_fwidth_fine", "abs(ddx_fine(x)) + abs(ddy_fine(x))"),
+            (HlslBuiltinMask::ACOSH, "_rune_acosh", "log(x + sqrt(x * x - 1.0))"),
+            (HlslBuiltinMask::ASINH, "_rune_asinh", "log(x + sqrt(x * x + 1.0))"),
+            (HlslBuiltinMask::ATANH, "_rune_atanh", "0.5 * log((1.0 + x) / (1.0 - x))"),
+            (HlslBuiltinMask::FWIDTH_COARSE, "_rune_fwidth_coarse", "abs(ddx_coarse(x)) + abs(ddy_coarse(x))"),
+            (HlslBuiltinMask::FWIDTH_FINE, "_rune_fwidth_fine", "abs(ddx_fine(x)) + abs(ddy_fine(x))"),
         ];
-        for (wgsl, hlsl, body) in defs {
-            if !module_calls_builtin(ast, wgsl) {
+        for (flag, hlsl, body) in defs {
+            if !mask.contains(flag) {
                 continue;
             }
             for w in ["", "2", "3", "4"] {
@@ -262,44 +309,43 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    fn write_rw_atomic_helpers(&mut self) {
-        let ast = &self.module.ast;
-        if module_calls_builtin(ast, "atomicLoad") {
+    fn write_rw_atomic_helpers(&mut self, mask: HlslBuiltinMask) {
+        if mask.contains(HlslBuiltinMask::ATOMIC_LOAD) {
             self.out.push_str(
                 "uint _rune_rw_atomic_load_u(RWByteAddressBuffer _b, uint _o) { uint _p; _b.InterlockedOr(_o, 0u, _p); return _p; }\n\
                  int _rune_rw_atomic_load_i(RWByteAddressBuffer _b, uint _o) { uint _p; _b.InterlockedOr(_o, 0u, _p); return asint(_p); }\n",
             );
         }
-        if module_calls_builtin(ast, "atomicStore") {
+        if mask.contains(HlslBuiltinMask::ATOMIC_STORE) {
             self.out.push_str(
                 "void _rune_rw_atomic_store_u(RWByteAddressBuffer _b, uint _o, uint _v) { uint _p; _b.InterlockedExchange(_o, _v, _p); }\n\
                  void _rune_rw_atomic_store_i(RWByteAddressBuffer _b, uint _o, int _v) { uint _p; _b.InterlockedExchange(_o, asuint(_v), _p); }\n",
             );
         }
         let simple = [
-            ("atomicAdd", "add", "InterlockedAdd", "_v", "asuint(_v)"),
-            ("atomicSub", "sub", "InterlockedAdd", "0u - _v", "0u - asuint(_v)"),
-            ("atomicAnd", "and", "InterlockedAnd", "_v", "asuint(_v)"),
-            ("atomicOr", "or", "InterlockedOr", "_v", "asuint(_v)"),
-            ("atomicXor", "xor", "InterlockedXor", "_v", "asuint(_v)"),
-            ("atomicExchange", "exchange", "InterlockedExchange", "_v", "asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_ADD, "add", "InterlockedAdd", "_v", "asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_SUB, "sub", "InterlockedAdd", "0u - _v", "0u - asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_AND, "and", "InterlockedAnd", "_v", "asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_OR, "or", "InterlockedOr", "_v", "asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_XOR, "xor", "InterlockedXor", "_v", "asuint(_v)"),
+            (HlslBuiltinMask::ATOMIC_EXCHANGE, "exchange", "InterlockedExchange", "_v", "asuint(_v)"),
         ];
-        for (wgsl, tag, intr, vu, vi) in simple {
-            if module_calls_builtin(ast, wgsl) {
+        for (flag, tag, intr, vu, vi) in simple {
+            if mask.contains(flag) {
                 writeln!(self.out, "uint _rune_rw_atomic_{tag}_u(RWByteAddressBuffer _b, uint _o, uint _v) {{ uint _p; _b.{intr}(_o, {vu}, _p); return _p; }}").ok();
                 writeln!(self.out, "int _rune_rw_atomic_{tag}_i(RWByteAddressBuffer _b, uint _o, int _v) {{ uint _p; _b.{intr}(_o, {vi}, _p); return asint(_p); }}").ok();
             }
         }
-        for (wgsl, tag, intr, cmp) in [
-            ("atomicMin", "min", "InterlockedMin", "min"),
-            ("atomicMax", "max", "InterlockedMax", "max"),
+        for (flag, tag, intr, cmp) in [
+            (HlslBuiltinMask::ATOMIC_MIN, "min", "InterlockedMin", "min"),
+            (HlslBuiltinMask::ATOMIC_MAX, "max", "InterlockedMax", "max"),
         ] {
-            if module_calls_builtin(ast, wgsl) {
+            if mask.contains(flag) {
                 writeln!(self.out, "uint _rune_rw_atomic_{tag}_u(RWByteAddressBuffer _b, uint _o, uint _v) {{ uint _p; _b.{intr}(_o, _v, _p); return _p; }}").ok();
                 writeln!(self.out, "int _rune_rw_atomic_{tag}_i(RWByteAddressBuffer _b, uint _o, int _v) {{ uint _c = _b.Load(_o); [allow_uav_condition] while (true) {{ uint _p; _b.InterlockedCompareExchange(_o, _c, asuint({cmp}(asint(_c), _v)), _p); if (_p == _c) return asint(_p); _c = _p; }} return 0; }}").ok();
             }
         }
-        if module_calls_builtin(ast, "atomicCompareExchangeWeak") {
+        if mask.contains(HlslBuiltinMask::ATOMIC_COMPARE_EXCHANGE_WEAK) {
             self.out.push_str(
                 "_rune_atomic_cmp_exch_u32 _rune_rw_atomic_cmpxchg_u32(RWByteAddressBuffer _b, uint _o, uint _c, uint _v) { uint _p; _b.InterlockedCompareExchange(_o, _c, _v, _p); _rune_atomic_cmp_exch_u32 _r; _r.old_value = _p; _r.exchanged = (_p == _c); return _r; }\n\
                  _rune_atomic_cmp_exch_i32 _rune_rw_atomic_cmpxchg_i32(RWByteAddressBuffer _b, uint _o, int _c, int _v) { uint _p; _b.InterlockedCompareExchange(_o, asuint(_c), asuint(_v), _p); _rune_atomic_cmp_exch_i32 _r; _r.old_value = asint(_p); _r.exchanged = (_r.old_value == _c); return _r; }\n",
@@ -720,5 +766,122 @@ impl<'a> HlslWriter<'a> {
             return format!("{hlsl_ty}({})", a.join(", "));
         }
         format!("{}({})", hlsl_ident(callee), a.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{BinOp, ConstDecl, FnDecl, Stmt};
+    use crate::lexer::Span;
+
+    #[test]
+    fn hlsl_builtin_mask_bits_are_unique_and_scoped() {
+        let mut combined = 0u64;
+        for bit in [
+            HlslBuiltinMask::SIGN,
+            HlslBuiltinMask::UNPACK_2X16_FLOAT,
+            HlslBuiltinMask::UNPACK_2X16_UNORM,
+            HlslBuiltinMask::UNPACK_2X16_SNORM,
+            HlslBuiltinMask::UNPACK_4X8_UNORM,
+            HlslBuiltinMask::UNPACK_4X8_SNORM,
+            HlslBuiltinMask::PACK_2X16_FLOAT,
+            HlslBuiltinMask::PACK_2X16_UNORM,
+            HlslBuiltinMask::PACK_2X16_SNORM,
+            HlslBuiltinMask::PACK_4X8_UNORM,
+            HlslBuiltinMask::PACK_4X8_SNORM,
+            HlslBuiltinMask::ARRAY_LENGTH,
+            HlslBuiltinMask::ATOMIC_COMPARE_EXCHANGE_WEAK,
+            HlslBuiltinMask::COUNT_LEADING_ZEROS,
+            HlslBuiltinMask::COUNT_TRAILING_ZEROS,
+            HlslBuiltinMask::FIRST_LEADING_BIT,
+            HlslBuiltinMask::FIRST_TRAILING_BIT,
+            HlslBuiltinMask::EXTRACT_BITS,
+            HlslBuiltinMask::INSERT_BITS,
+            HlslBuiltinMask::ACOSH,
+            HlslBuiltinMask::ASINH,
+            HlslBuiltinMask::ATANH,
+            HlslBuiltinMask::FWIDTH_COARSE,
+            HlslBuiltinMask::FWIDTH_FINE,
+            HlslBuiltinMask::ATOMIC_LOAD,
+            HlslBuiltinMask::ATOMIC_STORE,
+            HlslBuiltinMask::ATOMIC_ADD,
+            HlslBuiltinMask::ATOMIC_SUB,
+            HlslBuiltinMask::ATOMIC_AND,
+            HlslBuiltinMask::ATOMIC_OR,
+            HlslBuiltinMask::ATOMIC_XOR,
+            HlslBuiltinMask::ATOMIC_EXCHANGE,
+            HlslBuiltinMask::ATOMIC_MIN,
+            HlslBuiltinMask::ATOMIC_MAX,
+            HlslBuiltinMask::TEXTURE_DIMENSIONS,
+            HlslBuiltinMask::TEXTURE_NUM_LAYERS,
+            HlslBuiltinMask::TEXTURE_NUM_LEVELS,
+            HlslBuiltinMask::TEXTURE_NUM_SAMPLES,
+            HlslBuiltinMask::HAS_FN_DIV,
+            HlslBuiltinMask::HAS_FN_MOD,
+        ] {
+            assert_eq!(bit.0.count_ones(), 1);
+            assert_eq!(combined & bit.0, 0);
+            combined |= bit.0;
+        }
+        assert_eq!(combined.count_ones(), 40);
+        assert_eq!(
+            combined,
+            HlslBuiltinMask::BASE_BUILTIN_CALLS.0
+                | HlslBuiltinMask::RW_ATOMIC_CALLS.0
+                | HlslBuiltinMask::TEXTURE_DIM_CALLS.0
+                | HlslBuiltinMask::HAS_FN_DIV.0
+                | HlslBuiltinMask::HAS_FN_MOD.0,
+        );
+        assert_eq!(hlsl_builtin_bit("unknown"), 0);
+
+        let span = Span::default();
+        let call = |name: &str| Expr::Call {
+            callee: name.to_owned(),
+            template_args: Vec::new(),
+            args: Vec::new(),
+        };
+        let module = Module {
+            consts: vec![ConstDecl {
+                name: "C".to_owned(),
+                ty: None,
+                init: Expr::Binary {
+                    op: BinOp::Div,
+                    left: Box::new(call("sign")),
+                    right: Box::new(call("textureDimensions")),
+                },
+                span,
+            }],
+            functions: vec![FnDecl {
+                attrs: Vec::new(),
+                name: "f".to_owned(),
+                params: Vec::new(),
+                return_attrs: Vec::new(),
+                return_ty: None,
+                body: vec![
+                    Stmt::Expr(call("atomicLoad")),
+                    Stmt::Expr(call("atomicCompareExchangeWeak")),
+                ],
+                span,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(scan_hlsl_builtins(&module, HlslBuiltinMask::default()), HlslBuiltinMask::default());
+        let base_target = HlslBuiltinMask::BASE_BUILTIN_CALLS
+            .union(HlslBuiltinMask::HAS_FN_DIV)
+            .union(HlslBuiltinMask::HAS_FN_MOD);
+        let base = scan_hlsl_builtins(&module, base_target);
+        assert!(base.contains(HlslBuiltinMask::SIGN));
+        assert!(base.contains(HlslBuiltinMask::ATOMIC_COMPARE_EXCHANGE_WEAK));
+        assert!(!base.contains(HlslBuiltinMask::ATOMIC_LOAD));
+        assert!(!base.contains(HlslBuiltinMask::TEXTURE_DIMENSIONS));
+        assert!(!base.contains(HlslBuiltinMask::HAS_FN_DIV));
+
+        let with_rw = scan_hlsl_builtins(&module, base_target.union(HlslBuiltinMask::RW_ATOMIC_CALLS));
+        assert!(with_rw.contains(HlslBuiltinMask::ATOMIC_LOAD));
+
+        let tex = scan_hlsl_builtins(&module, HlslBuiltinMask::TEXTURE_DIM_CALLS);
+        assert!(tex.contains(HlslBuiltinMask::TEXTURE_DIMENSIONS));
+        assert!(!tex.contains(HlslBuiltinMask::SIGN));
     }
 }

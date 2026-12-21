@@ -38,67 +38,113 @@ impl RuntimeCore {
             })
     }
 
+    #[cold] #[inline(never)]
+    fn collect_overflow_nodes(&self, nodes: &[usize], root_exact: Option<[f32; 4]>, out: &mut Vec<usize>) -> [f32; 4] {
+        out.clear();
+        let mut bbox: Option<[f32; 4]> = None;
+        for &j in nodes {
+            if !self.authored_opaque(j) { continue; }
+            let Some((rj, _)) = self.node_conservative_screen_rect(j) else { continue };
+            if root_exact.is_some_and(|rm| rect_inside(rj, rm)) { continue; }
+            union_rect(&mut bbox, rj);
+            out.push(j);
+        }
+        bbox.unwrap_or([0.0; 4])
+    }
+
+    #[cold] #[inline(never)]
+    fn rebuild_surface_overflow(
+        &self,
+        layer: &crate::runtime::focus::ActiveModal,
+        root_ok: bool,
+        stamp: crate::runtime::focus::ModalGeomStamp,
+    ) {
+        let root_exact = root_ok
+            .then(|| self.node_conservative_screen_rect(layer.index))
+            .flatten()
+            .and_then(|(r, exact)| exact.then_some(r));
+        let mut cache = layer.geom_cache.borrow_mut();
+        let bbox = self.collect_overflow_nodes(&layer.surface_nodes, root_exact, &mut cache.surface_overflow);
+        cache.surface_overflow_bbox = bbox;
+        cache.surface_root_covered = root_exact.is_some();
+        cache.surface_stamp = Some(stamp);
+        #[cfg(any(test, feature = "test-helpers"))]
+        { cache.surface_rebuilds += 1; }
+    }
+
+    #[cold] #[inline(never)]
+    fn rebuild_host_overflow(
+        &self,
+        layer: &crate::runtime::focus::ActiveModal,
+        host: usize,
+        host_opaque: bool,
+        stamp: crate::runtime::focus::ModalGeomStamp,
+    ) {
+        let host_exact = host_opaque
+            .then(|| self.node_conservative_screen_rect(host))
+            .flatten()
+            .and_then(|(r, exact)| exact.then_some(r));
+        let mut cache = layer.geom_cache.borrow_mut();
+        let bbox = self.collect_overflow_nodes(&layer.host_surface_nodes, host_exact, &mut cache.host_overflow);
+        cache.host_overflow_bbox = bbox;
+        cache.host_stamp = Some(stamp);
+        #[cfg(any(test, feature = "test-helpers"))]
+        { cache.host_rebuilds += 1; }
+    }
+
+    #[cold] #[inline(never)]
+    fn point_in_modal_layer_stale(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        (0..self.tree.nodes.len()).any(|j| {
+            layer.own.get(j).copied().unwrap_or(false)
+                && self.allowed(j)
+                && !self.subtree_exiting(j)
+                && (j == layer.index || self.tree.node(j).above.is_some()
+                    || self.tree.node(j).is_portal_surface()
+                    || self.tree.node(j).handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                    || self.tree.node(j).focus.get().is_some_and(|f| f.enabled))
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    #[cold] #[inline(never)]
+    fn point_in_host_stale(&self, host_nodes: &[bool], x: f32, y: f32) -> bool {
+        (0..self.tree.nodes.len()).any(|j| {
+            host_nodes.get(j).copied().unwrap_or(false)
+                && !self.subtree_exiting(j) && !self.tree.node(j).above.as_ref().is_some_and(|a| a.backdrop)
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    #[cold] #[inline(never)]
+    fn top_allowed_hit(&self, x: f32, y: f32) -> Option<usize> {
+        self.top_hit_where(x, y, |_| true)
+    }
+
     /// Whether `(x, y)` lies inside modal layer `layer`'s own live surface (either a live hit
     /// target in `layer.own`, or the geometry of a live, authored-opaque member covering frame 0
     /// of a default opacity entrance fade).
+    #[inline(never)]
     fn point_in_modal_layer(&self, layer: &crate::runtime::focus::ActiveModal, fresh_scope: bool, x: f32, y: f32) -> bool {
         let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
-        if self.top_hit_where(x, y, in_own).is_some() {
-            return true;
-        }
-        if !fresh_scope {
-            return (0..self.tree.nodes.len()).any(|j| {
-                in_own(j)
-                    && !self.subtree_exiting(j)
-                    && (j == layer.index || self.tree.node(j).above.is_some()
-                        || self.tree.node(j).is_portal_surface()
-                        || self.tree.node(j).handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                        || self.tree.node(j).focus.get().is_some_and(|f| f.enabled))
-                    && self.authored_opaque(j)
-                    && self.node_contains(j, x, y)
-            });
-        }
+        if self.top_hit_where(x, y, in_own).is_some() { return true; }
+        if !fresh_scope { return self.point_in_modal_layer_stale(layer, x, y); }
         let root_ok = layer.index < self.tree.nodes.len()
             && in_own(layer.index)
             && !self.subtree_exiting(layer.index)
             && self.authored_opaque(layer.index);
-        if root_ok && self.node_contains(layer.index, x, y) {
-            return true;
-        }
-        if layer.surface_nodes.is_empty() {
-            return false;
-        }
+        if root_ok && self.node_contains(layer.index, x, y) { return true; }
+        if layer.surface_nodes.is_empty() { return false; }
         let check = |j: usize| {
             in_own(j) && !self.subtree_exiting(j) && self.authored_opaque(j) && self.node_contains(j, x, y)
         };
         if let Some(stamp) = self.modal_geom_stamp() {
             let needs_rebuild = layer.geom_cache.borrow().surface_stamp != Some(stamp);
-            if needs_rebuild {
-                let root_exact = root_ok
-                    .then(|| self.node_conservative_screen_rect(layer.index))
-                    .flatten()
-                    .and_then(|(r, exact)| exact.then_some(r));
-                let mut cache = layer.geom_cache.borrow_mut();
-                cache.surface_overflow.clear();
-                let mut bbox: Option<[f32; 4]> = None;
-                for &j in &layer.surface_nodes {
-                    if !self.authored_opaque(j) { continue; }
-                    let Some((rj, _)) = self.node_conservative_screen_rect(j) else { continue };
-                    if root_exact.is_some_and(|rm| rect_inside(rj, rm)) { continue; }
-                    union_rect(&mut bbox, rj);
-                    cache.surface_overflow.push(j);
-                }
-                cache.surface_overflow_bbox = bbox.unwrap_or([0.0; 4]);
-                cache.surface_root_covered = root_exact.is_some();
-                cache.surface_stamp = Some(stamp);
-                #[cfg(any(test, feature = "test-helpers"))]
-                { cache.surface_rebuilds += 1; }
-            }
+            if needs_rebuild { self.rebuild_surface_overflow(layer, root_ok, stamp); }
             let cache = layer.geom_cache.borrow();
             if !cache.surface_root_covered || root_ok {
-                if cache.surface_overflow.is_empty() || !contains(cache.surface_overflow_bbox, x, y) {
-                    return false;
-                }
+                if cache.surface_overflow.is_empty() || !contains(cache.surface_overflow_bbox, x, y) { return false; }
                 return cache.surface_overflow.iter().copied().any(check);
             }
         }
@@ -107,51 +153,20 @@ impl RuntimeCore {
 
     /// Whether `(x, y)` falls inside `layer`'s isolated host container (or an overflowing child or
     /// popover belonging to that host outside the modal).
+    #[inline(never)]
     fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, fresh_scope: bool, x: f32, y: f32) -> bool {
         let Some(host_nodes) = &layer.host_nodes else { return true; };
         let Some(h) = layer.host else { return true; };
         let host_opaque = h < self.tree.nodes.len() && self.authored_opaque(h);
-        if host_opaque && self.node_contains(h, x, y) {
-            return true;
-        }
-        if !fresh_scope {
-            return (0..self.tree.nodes.len()).any(|j| {
-                host_nodes.get(j).copied().unwrap_or(false)
-                    && !self.subtree_exiting(j) && !self.tree.node(j).above.as_ref().is_some_and(|a| a.backdrop)
-                    && self.authored_opaque(j)
-                    && self.node_contains(j, x, y)
-            });
-        }
-        if layer.host_surface_nodes.is_empty() {
-            return false;
-        }
+        if host_opaque && self.node_contains(h, x, y) { return true; }
+        if !fresh_scope { return self.point_in_host_stale(host_nodes, x, y); }
+        if layer.host_surface_nodes.is_empty() { return false; }
         let check = |j: usize| !self.subtree_exiting(j) && self.authored_opaque(j) && self.node_contains(j, x, y);
         if let Some(stamp) = self.modal_geom_stamp() {
             let needs_rebuild = layer.geom_cache.borrow().host_stamp != Some(stamp);
-            if needs_rebuild {
-                let host_exact = host_opaque
-                    .then(|| self.node_conservative_screen_rect(h))
-                    .flatten()
-                    .and_then(|(r, exact)| exact.then_some(r));
-                let mut cache = layer.geom_cache.borrow_mut();
-                cache.host_overflow.clear();
-                let mut bbox: Option<[f32; 4]> = None;
-                for &j in &layer.host_surface_nodes {
-                    if !self.authored_opaque(j) { continue; }
-                    let Some((rj, _)) = self.node_conservative_screen_rect(j) else { continue };
-                    if host_exact.is_some_and(|rh| rect_inside(rj, rh)) { continue; }
-                    union_rect(&mut bbox, rj);
-                    cache.host_overflow.push(j);
-                }
-                cache.host_overflow_bbox = bbox.unwrap_or([0.0; 4]);
-                cache.host_stamp = Some(stamp);
-                #[cfg(any(test, feature = "test-helpers"))]
-                { cache.host_rebuilds += 1; }
-            }
+            if needs_rebuild { self.rebuild_host_overflow(layer, h, host_opaque, stamp); }
             let cache = layer.geom_cache.borrow();
-            if cache.host_overflow.is_empty() || !contains(cache.host_overflow_bbox, x, y) {
-                return false;
-            }
+            if cache.host_overflow.is_empty() || !contains(cache.host_overflow_bbox, x, y) { return false; }
             return cache.host_overflow.iter().copied().any(check);
         }
         layer.host_surface_nodes.iter().copied().any(check)
@@ -159,6 +174,7 @@ impl RuntimeCore {
 
     /// Whether `(x, y)` lies on a live hit target or authored-opaque interactive/drag surface
     /// inside any modal-exempt chrome subtree (built-in frame chrome or `El::modal_exempt`).
+    #[cold] #[inline(never)]
     fn point_in_modal_exempt(
         &self,
         scope: &crate::runtime::focus::ModalScope,
@@ -185,11 +201,12 @@ impl RuntimeCore {
 
     /// The innermost active modal whose isolation blocks `(x, y)`, if any: outside a whole-window
     /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
+    #[cold] #[inline(never)]
     #[doc(hidden)] pub fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
         let len = self.tree.nodes.len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
-        if self.point_in_modal_exempt(scope, fresh, x, y) {
+        if scope.exempt.is_some() && self.point_in_modal_exempt(scope, fresh, x, y) {
             return None;
         }
         let mut top_allowed: Option<Option<usize>> = None;
@@ -208,7 +225,7 @@ impl RuntimeCore {
             };
             // A live element painted above `host` (neither inside `host` nor an ancestor behind
             // `host`, e.g. a global overlay overlapping the pane) is not blocked by `host`'s modal.
-            let top = *top_allowed.get_or_insert_with(|| self.top_hit_where(x, y, |_| true));
+            let top = *top_allowed.get_or_insert_with(|| self.top_allowed_hit(x, y));
             if let Some(t) = top
                 && !layer.host_nodes.as_ref().is_some_and(|hn| hn.get(t).copied().unwrap_or(false))
                 && !self.node_holds(t, host)

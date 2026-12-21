@@ -118,24 +118,20 @@ pub(super) fn collect_struct_usage(
 ) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let mut uniform_structs = HashSet::new();
     let mut storage_structs = HashSet::new();
-    let mut buffer_structs = HashSet::new();
     for g in module.globals() {
-        match g.space {
-            AddressSpace::Uniform => {
-                collect_buffer_structs_for(&g.ty, module, true, &mut uniform_structs);
-                collect_buffer_structs_for(&g.ty, module, true, &mut buffer_structs);
-            }
-            AddressSpace::Storage | AddressSpace::Immediate => {
-                collect_buffer_structs_for(&g.ty, module, false, &mut storage_structs);
-                collect_buffer_structs_for(&g.ty, module, false, &mut buffer_structs);
-            }
-            _ => {}
-        }
+        let (is_uniform, out) = match g.space {
+            AddressSpace::Uniform => (true, &mut uniform_structs),
+            AddressSpace::Storage | AddressSpace::Immediate => (false, &mut storage_structs),
+            _ => continue,
+        };
+        collect_buffer_structs_for(&g.ty, module, is_uniform, out);
     }
     let mut uniform_only = HashSet::new();
     let mut shared_uniform = HashSet::new();
+    let mut visited = HashSet::new();
     for sn in &uniform_structs {
-        if msl_struct_needs_uniform_variant(sn, module, &mut HashSet::new()) {
+        visited.clear();
+        if msl_struct_needs_uniform_variant(sn, module, &mut visited) {
             if storage_structs.contains(sn) || io_structs.contains_key(sn) {
                 shared_uniform.insert(sn.clone());
             } else {
@@ -143,7 +139,11 @@ pub(super) fn collect_struct_usage(
             }
         }
     }
-    (buffer_structs, uniform_only, shared_uniform)
+    if uniform_structs.len() > storage_structs.len() {
+        std::mem::swap(&mut storage_structs, &mut uniform_structs);
+    }
+    storage_structs.extend(uniform_structs);
+    (storage_structs, uniform_only, shared_uniform)
 }
 
 fn type_expr_is_f16(ty: &TypeExpr, aliases: &HashMap<String, Type>) -> bool {
@@ -423,7 +423,7 @@ impl<'a> MslWriter<'a> {
         let role = if is_frag_out { MslIoRole::FsOut } else { MslIoRole::VsOut };
         let prefix = if is_frag_out { "_RuneFsOut" } else { "_RuneVsOut" };
         let wrap_name = format!("{prefix}_{}", f.name);
-        let decl = module.ast.structs.iter().find(|s| s.name == sn);
+        let decl = self.struct_by_name.get(sn.as_str()).copied();
         let sl = module.struct_layout(&sn)?;
         let mut field_defs = Vec::with_capacity(sl.fields.len());
         let mut fields = Vec::with_capacity(sl.fields.len());
@@ -496,7 +496,7 @@ impl<'a> MslWriter<'a> {
                 fields.push((msl_ty.clone(), fname.clone(), attr));
                 unpacks.push(format!("const {msl_ty} {pname} = {param_name}.{fname};"));
             } else if let Some(sn) = resolve_struct_name(module, &p.ty) {
-                let decl = module.ast.structs.iter().find(|s| s.name == sn);
+                let decl = self.struct_by_name.get(sn.as_str()).copied();
                 let mut inits = Vec::new();
                 if let Some(sl) = module.struct_layout(&sn) {
                     for (fidx, fl) in sl.fields.iter().enumerate() {
@@ -611,27 +611,13 @@ impl<'a> MslWriter<'a> {
                 if self.locals.contains_key(name) {
                     return None;
                 }
-                if let Some(g) = self.module.globals().iter().find(|g| g.name == *name) {
+                if let Some(g) = self.global_by_name.get(name.as_str()) {
                     return Some(g.ty.clone());
                 }
                 if let Some((ty, _)) = self.module.overrides.get(name) {
                     return Some(ty.clone());
                 }
-                self.module.ast.consts.iter().find(|c| c.name == *name).and_then(|c| {
-                    let ty = c
-                        .ty
-                        .as_ref()
-                        .and_then(|t| self.resolve_type_expr(t))
-                        .or_else(|| self.resolve_expr_type(&c.init))?;
-                    if self.f16_consts.contains(name.as_str()) {
-                        return Some(match ty {
-                            Type::Scalar(Scalar::F32) => Type::Scalar(Scalar::F16),
-                            Type::Vec(n, Scalar::F32) => Type::Vec(n, Scalar::F16),
-                            other => other,
-                        });
-                    }
-                    Some(ty)
-                })
+                self.const_tys.get(name.as_str()).cloned().flatten()
             }
             Expr::Unary { op, expr } => match op {
                 UnOp::Deref => match self.resolve_expr_type(expr)? {
@@ -762,11 +748,8 @@ impl<'a> MslWriter<'a> {
                     } else if let Some(t) = self.module.aliases.get(other) {
                         Some(t.clone())
                     } else {
-                        self.module
-                            .ast
-                            .functions
-                            .iter()
-                            .find(|f| f.name == other)
+                        self.fn_by_name
+                            .get(other)
                             .and_then(|f| f.return_ty.as_ref())
                             .and_then(|rt| self.resolve_type_expr(rt))
                     }

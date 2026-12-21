@@ -309,7 +309,7 @@ impl OverlayCore {
         }
         self.show_window(app, &window, fade);
         self.sync_window_backdrop(app.rt_mut(), true);
-        frame::record_presented(false);
+        frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
         let after_ids = app.rt_mut().take_after_presented();
         self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
         self.note_overlay_committed(app, false, true);
@@ -501,7 +501,7 @@ impl OverlayCore {
                 if degraded != prev_degraded {
                     *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
-                frame::record_presented(false);
+                frame::record_presented(false, app.rt().text.async_fallbacks_unresolved());
             }
             CpuPaintOutcome::Unchanged { degraded } => {
                 committed = true;

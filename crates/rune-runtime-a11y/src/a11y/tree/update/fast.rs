@@ -22,6 +22,7 @@ use super::super::{
     A11yTree, ANNOUNCER, Changes, ROOT, Slot, TOOLTIP, WalkFlags, WalkView, element_id, focus_now,
     is_transform_container, lines_box_id, link_id, mix, rect, round, walk,
 };
+use super::emit::is_sticky_elem;
 use super::{BoundsMode, SentSlotMeta};
 use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
@@ -418,7 +419,7 @@ pub(super) fn try_prepare_range_value_only(
                 || more.proxy.clip
                 || more.proxy.focused
                 || more.proxy.modal
-                || more.set.is_some()
+                || n.a11y.set().is_some()
                 || more.list_start.is_some()
             {
                 return RangeOutcome::Fallback;
@@ -643,10 +644,7 @@ pub(super) fn collect_geom_patch_slots(
             patches = std::mem::take(recycled_patches);
             patches.clear();
         }
-        if !found.sticky_nodes.is_empty()
-            && s.element
-                .is_some_and(|i| found.sticky_nodes.iter().any(|&(si, _)| si == i))
-        {
+        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, i)) {
             sticky_indices.push(patches.len() as u32);
         }
         patches.push(BatchGeomPatch {

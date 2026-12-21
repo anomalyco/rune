@@ -1,7 +1,11 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{DragItem, DragPayload, El, GrowthSpec, Key, KeyEvent, PointerPress, ScrollSpec, Tx, col, el};
+use rune::{
+    DragItem, DragPayload, DragPayloadHandler, El, GrowthSpec, Key, KeyEvent, KeyHandler, PointerHandler,
+    PointerPress, ScrollSpec, StateAccess, StateRef, TextEdit, Tx, TxHandler, col, el,
+};
+use rune_headless::tree::TreeState;
 
 use crate::containers::{ViewportScrollBar, scroll_bar_setters};
 use crate::list_nav::allows_list_mods;
@@ -86,138 +90,21 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
         checkbox_tokens: crate::controls::checkbox::CheckboxTokens,
         edit_kit: Option<Rc<Kit>>,
     ) -> El {
-        let (get_key, get, get_mut, label) = (self.get.clone(), self.get.clone(), self.get_mut.clone(), self.label.clone());
-        let (row_fn, row_el, sel, sel_with, open, toggle, menu) = (
-            self.row.clone(),
-            self.row_el.clone(),
-            self.on_select.clone(),
-            self.on_select_with.clone(),
-            self.on_open.clone(),
-            self.on_toggle.clone(),
-            self.on_menu.clone(),
-        );
-        let (drag_payload, drag_out, checkboxes) = (
-            self.on_drag_payload.clone(),
-            self.drag_out.clone(),
-            self.checkboxes.clone(),
-        );
-        let open_on_click = self.open_on_click;
-        let has_bg_menu = self.on_background_menu.is_some();
         let edit_hooks = EditHooks {
             tree_key: tree_key.to_owned(),
             get_mut: self.get_mut.clone(),
             on_rename: self.on_rename.clone(),
             on_rename_cancel: self.on_rename_cancel.clone(),
         };
-        let build_row = move |s: &S, i: usize| -> El {
-            let m = get(s);
-            let Some((data, r)) = m.row(i) else { return el() };
-            let mut item = match &row_fn {
-                Some(f) => f(data, &r),
-                None => TreeItem::new(label(data)),
-            };
-            let id = r.id.to_owned();
-            let openable = r.expanded.is_some();
-            let is_branch = m.is_branch(&id);
-            let is_disabled = r.is_disabled();
-            let check_state = if let Some((get_chk, set_chk)) = &checkboxes {
-                let state = get_chk(s, &id);
-                let mut cb_builder = Checkbox::new(state == Some(true))
-                    .indeterminate(state.is_none())
-                    .disabled(is_disabled);
-                if !is_disabled {
-                    let (pick, get_chk, set_chk) = (id.clone(), get_chk.clone(), set_chk.clone());
-                    cb_builder = cb_builder.on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        let next = get_chk(s, &pick) != Some(true);
-                        set_chk(s, &pick, next, tx);
-                    });
-                }
-                let checkbox = cb_builder
-                    .build_with_tokens(checkbox_tokens)
-                    .key("checkbox")
-                    .focusable(false)
-                    .preserve_focus_on_press(true)
-                    .a11y_hidden();
-                item = item.prepend_leading(checkbox, style.gap);
-                Some(state)
-            } else {
-                None
-            };
-            let editing_editor = if r.is_editing() { m.editor() } else { None };
-            let mut e = if let (Some(edit_snapshot), Some(kit)) = (editing_editor, edit_kit.as_deref()) {
-                let editor_el = build_inline_editor(&id, edit_snapshot, item.label_str(), &style, kit, edit_hooks.clone());
-                item.build_editing_with_tokens(row_tokens, &r, &style, editor_el).key(r.id)
-            } else {
-                item.build_with_tokens(row_tokens, &r, &style).key(r.id)
-            };
-            if let Some(state) = check_state {
-                e = match state {
-                    Some(on) => e.checked(on),
-                    None => e.checked_mixed(),
-                };
-            }
-            if is_disabled {
-                e = e.disabled(true);
-            } else if editing_editor.is_some() {
-                // Outer editing row skips click/double-press/drag/row-menu, preserves editor focus
-                // if the user clicks the row's own indent/icon margin, and swallows secondary
-                // presses so they never leak through to `on_background_menu`.
-                e = e.preserve_focus_on_press(true);
-                if has_bg_menu {
-                    e = e.on_secondary_press(|_: &mut S, _, tx: &mut Tx| tx.live_only());
-                }
-            } else {
-                // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
-                // on a folder it also opens or closes it, and with `open_on_click` a plain leaf
-                // click invokes `on_open` once.
-                let (pick, sel, sel_with, toggle, open_cb, get_mut) = (
-                    id.clone(),
-                    sel.clone(),
-                    sel_with.clone(),
-                    toggle.clone(),
-                    open.clone(),
-                    get_mut.clone(),
-                );
-                e = e.on_press(move |s: &mut S, tx: &mut Tx| {
-                    let (plain, toggled) = get_mut(s).meta.click_row_outcome(&pick, openable, tx.mods());
-                    if let Some(f) = &sel { f(s, &pick, tx); }
-                    if let Some(f) = &sel_with { f(s, &pick, TreeSelectCause::Pointer, tx); }
-                    if let (Some(f), Some(open)) = (&toggle, toggled) { f(s, &pick, open, tx); }
-                    if open_on_click && plain && !is_branch
-                        && let Some(f) = &open_cb
-                    {
-                        f(s, &pick, tx);
-                    }
-                });
-                if !is_branch && !open_on_click && let Some(f) = open.clone() {
-                    let target = id.clone();
-                    e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
-                }
-                if let Some(f) = drag_payload.clone() {
-                    let drag_id = id.clone();
-                    e = e.on_drag_payload(move |s: &S| f(s, &drag_id));
-                }
-                if let Some(f) = drag_out.clone() {
-                    let drag_id = id.clone();
-                    e = e.drag_out(move |s: &S| f(s, &drag_id));
-                }
-                if let Some(f) = menu.clone() {
-                    e = e.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| f(s, &id, p, tx));
-                } else if has_bg_menu {
-                    e = e.on_secondary_press(|_: &mut S, _, tx: &mut Tx| tx.live_only());
-                }
-            }
-            if let Some(decorate) = &row_el {
-                e = decorate(s, data, &r, e);
-            }
-            e
-        };
-        rows.virtual_rows(
-            count,
-            style.row_height,
-            move |s: &S, i| Cow::Borrowed(get_key(s).visible_id(i).unwrap_or_default()),
-            build_row,
-        )
+        let ops: Rc<dyn TreeRowOps> = Rc::new(TypedTreeRows {
+            get: self.get.clone(), get_mut: self.get_mut.clone(), label: self.label.clone(),
+            row: self.row.clone(), row_el: self.row_el.clone(), on_select: self.on_select.clone(),
+            on_select_with: self.on_select_with.clone(), on_open: self.on_open.clone(),
+            open_on_click: self.open_on_click, on_toggle: self.on_toggle.clone(), on_menu: self.on_menu.clone(),
+            has_bg_menu: self.on_background_menu.is_some(), on_drag_payload: self.on_drag_payload.clone(),
+            drag_out: self.drag_out.clone(), checkboxes: self.checkboxes.clone(), edit_hooks,
+        });
+        bind_virtual_rows_inner(rows, count, TreeRowConfig { style, row_tokens, checkbox_tokens, edit_kit }, ops)
     }
 
     fn bind_viewport_layout(&self, viewport: El, row_height: f32) -> El {
@@ -237,76 +124,13 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
     }
 
     fn bind_root_key(&self, root: El, rtl: bool) -> El {
-        let (get, get_mut, label) = (self.get.clone(), self.get_mut.clone(), self.label.clone());
-        let (on_select, on_select_with, on_open, on_toggle, on_rename_cancel, checkboxes) = (
-            self.on_select.clone(),
-            self.on_select_with.clone(),
-            self.on_open.clone(),
-            self.on_toggle.clone(),
-            self.on_rename_cancel.clone(),
-            self.checkboxes.clone(),
-        );
-        root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let editing_visible = {
-                let m = get(s);
-                m.editing().is_some_and(|id| m.visible_row(id).is_some())
-            };
-            if editing_visible {
-                if !tx.text_focused()
-                    && ev.key == Key::Escape
-                    && ev.mods == rune::Mods::NONE
-                    && let Some(id) = get_mut(s).cancel_edit()
-                {
-                    if let Some(f) = &on_rename_cancel {
-                        f(s, &id, tx);
-                    }
-                    return true;
-                }
-                return false;
-            }
-            if let Some((get_chk, set_chk)) = &checkboxes
-                && matches!(&ev.key, Key::Text(t) if t == " ")
-                && allows_list_mods(ev.mods)
-                && !ev.mods.cmd
-            {
-                let cursor = {
-                    let m = get_mut(s);
-                    m.cursor().filter(|id| m.visible_row(id).is_some()).map(str::to_owned)
-                };
-                let Some(id) = cursor else { return false };
-                if get(s).is_disabled(&id) || tx.key_repeat() {
-                    return true;
-                }
-                let next = get_chk(s, &id) != Some(true);
-                set_chk(s, &id, next, tx);
-                return true;
-            }
-            let m = get_mut(s);
-            m.set_right_to_left(rtl);
-            let before = m.meta.cursor_index();
-            let before_open = before.map(|c| m.meta.open(c));
-            let out = m.handle_key(ev, |t| label(t), tx);
-            let moved = (before != m.meta.cursor_index()).then(|| m.cursor().map(str::to_owned)).flatten();
-            let toggled = before.and_then(|c| {
-                let now = m.meta.open(c);
-                (before_open != Some(now)).then(|| (m.meta.id_of(c).to_owned(), now))
-            });
-            match out {
-                TreeKey::Ignored => false,
-                TreeKey::Handled => {
-                    if let Some(id) = moved.as_deref() {
-                        if let Some(f) = &on_select { f(s, id, tx); }
-                        if let Some(f) = &on_select_with { f(s, id, TreeSelectCause::Keyboard, tx); }
-                    }
-                    if let (Some(f), Some((id, open))) = (&on_toggle, toggled) { f(s, &id, open, tx); }
-                    true
-                }
-                TreeKey::Open(id) => {
-                    if let Some(f) = &on_open { f(s, &id, tx); }
-                    true
-                }
-            }
-        })
+        let ops: Rc<dyn TreeKeyOps> = Rc::new(TypedTreeKey {
+            get: self.get.clone(), get_mut: self.get_mut.clone(), label: self.label.clone(),
+            on_select: self.on_select.clone(), on_select_with: self.on_select_with.clone(),
+            on_open: self.on_open.clone(), on_toggle: self.on_toggle.clone(),
+            on_rename_cancel: self.on_rename_cancel.clone(), checkboxes: self.checkboxes.clone(),
+        });
+        bind_root_key_inner(root, rtl, ops)
     }
 
     fn bind_edit_focus(&self, sentinel: El, tree_key: String, id: String) -> El {
@@ -322,6 +146,350 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             }
         })
     }
+}
+
+struct TreeRowConfig {
+    style: TreeStyle,
+    row_tokens: TreeRowTokens,
+    checkbox_tokens: crate::controls::checkbox::CheckboxTokens,
+    edit_kit: Option<Rc<Kit>>,
+}
+
+trait TreeRowOps: 'static {
+    fn assert_state(&self, s: StateAccess<'_>);
+    fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState;
+    fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
+    fn with_row(&self, s: StateRef<'_>, i: usize, finish: &dyn Fn(&TreeState, &TreeRow<'_>, TreeItem) -> El) -> El;
+    fn has_checkboxes(&self) -> bool;
+    fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool>;
+    fn bind_checkbox_toggle(&self, cb: Checkbox, id: String) -> Checkbox;
+    fn build_editor(&self, row_id: &str, edit_snapshot: &TextEdit, item_label: &str, style: &TreeStyle, kit: &Kit) -> El;
+    fn open_on_click(&self) -> bool;
+    fn has_bg_menu(&self) -> bool;
+    fn has_on_open(&self) -> bool;
+    fn has_drag_payload(&self) -> bool;
+    fn has_drag_out(&self) -> bool;
+    fn has_menu(&self) -> bool;
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_select_with(&self, s: StateAccess<'_>, id: &str, cause: TreeSelectCause, tx: &mut Tx);
+    fn on_toggle(&self, s: StateAccess<'_>, id: &str, open: bool, tx: &mut Tx);
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn drag_payload(&self, s: StateRef<'_>, id: &str) -> Option<DragPayload>;
+    fn drag_out(&self, s: StateRef<'_>, id: &str) -> Option<DragItem>;
+    fn on_menu(&self, s: StateAccess<'_>, id: &str, press: PointerPress, tx: &mut Tx);
+}
+
+const _: Option<&dyn TreeRowOps> = None;
+
+struct TypedTreeRows<S, T> {
+    get: GetFn<S, T>, get_mut: GetMutFn<S, T>, label: LabelFn<T>, row: Option<RowFn<T>>, row_el: Option<RowElFn<S, T>>,
+    on_select: Option<IdFn<S>>, on_select_with: Option<SelectWithFn<S>>, on_open: Option<IdFn<S>>, open_on_click: bool,
+    on_toggle: Option<ToggleFn<S>>, on_menu: Option<MenuFn<S>>, has_bg_menu: bool,
+    on_drag_payload: Option<DragPayloadFn<S>>, drag_out: Option<DragOutFn<S>>,
+    checkboxes: Option<(CheckGetFn<S>, CheckSetFn<S>)>, edit_hooks: EditHooks<S, T>,
+}
+
+impl<S: 'static, T: 'static> TreeRowOps for TypedTreeRows<S, T> {
+    fn assert_state(&self, s: StateAccess<'_>) { s.downcast::<S>(); }
+    fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState { &mut (self.get_mut)(s.downcast::<S>()).meta }
+    fn row_key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> {
+        Cow::Borrowed((self.get)(s.downcast::<S>()).meta.visible_id(i).unwrap_or_default())
+    }
+    fn with_row(&self, s: StateRef<'_>, i: usize, finish: &dyn Fn(&TreeState, &TreeRow<'_>, TreeItem) -> El) -> El {
+        let st = s.downcast::<S>();
+        let m = (self.get)(st);
+        let Some((data, r)) = m.row(i) else { return el() };
+        let item = match &self.row { Some(f) => f(data, &r), None => TreeItem::new((self.label)(data)) };
+        let e = finish(&m.meta, &r, item);
+        match &self.row_el { Some(f) => f(st, data, &r, e), None => e }
+    }
+    fn has_checkboxes(&self) -> bool { self.checkboxes.is_some() }
+    fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool> {
+        self.checkboxes.as_ref().and_then(|(get_chk, _)| get_chk(s.downcast::<S>(), id))
+    }
+    fn bind_checkbox_toggle(&self, cb: Checkbox, id: String) -> Checkbox {
+        let Some((get_chk, set_chk)) = self.checkboxes.clone() else { return cb };
+        cb.on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            let next = get_chk(s, &id) != Some(true);
+            set_chk(s, &id, next, tx);
+        })
+    }
+    fn build_editor(&self, row_id: &str, edit_snapshot: &TextEdit, item_label: &str, style: &TreeStyle, kit: &Kit) -> El {
+        build_inline_editor(row_id, edit_snapshot, item_label, style, kit, self.edit_hooks.clone())
+    }
+    fn open_on_click(&self) -> bool { self.open_on_click }
+    fn has_bg_menu(&self) -> bool { self.has_bg_menu }
+    fn has_on_open(&self) -> bool { self.on_open.is_some() }
+    fn has_drag_payload(&self) -> bool { self.on_drag_payload.is_some() }
+    fn has_drag_out(&self) -> bool { self.drag_out.is_some() }
+    fn has_menu(&self) -> bool { self.on_menu.is_some() }
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.on_select { f(s.downcast::<S>(), id, tx); }
+    }
+    fn on_select_with(&self, s: StateAccess<'_>, id: &str, cause: TreeSelectCause, tx: &mut Tx) {
+        if let Some(f) = &self.on_select_with { f(s.downcast::<S>(), id, cause, tx); }
+    }
+    fn on_toggle(&self, s: StateAccess<'_>, id: &str, open: bool, tx: &mut Tx) {
+        if let Some(f) = &self.on_toggle { f(s.downcast::<S>(), id, open, tx); }
+    }
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.on_open { f(s.downcast::<S>(), id, tx); }
+    }
+    fn drag_payload(&self, s: StateRef<'_>, id: &str) -> Option<DragPayload> {
+        self.on_drag_payload.as_ref().and_then(|f| f(s.downcast::<S>(), id))
+    }
+    fn drag_out(&self, s: StateRef<'_>, id: &str) -> Option<DragItem> {
+        self.drag_out.as_ref().and_then(|f| f(s.downcast::<S>(), id))
+    }
+    fn on_menu(&self, s: StateAccess<'_>, id: &str, press: PointerPress, tx: &mut Tx) {
+        if let Some(f) = &self.on_menu { f(s.downcast::<S>(), id, press, tx); }
+    }
+}
+
+fn pin_row_key<F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static>(f: F) -> F { f }
+
+fn swallow_secondary(e: El, ops: &Rc<dyn TreeRowOps>) -> El {
+    let ops = Rc::clone(ops);
+    e.on_secondary_press_local_handler(PointerHandler::from_erased(move |s, _, tx| {
+        ops.assert_state(s);
+        tx.live_only();
+    }))
+}
+
+#[inline(never)]
+fn handle_tree_row_press(
+    ops: &dyn TreeRowOps,
+    mut s: StateAccess<'_>,
+    id: &str,
+    openable: bool,
+    is_branch: bool,
+    tx: &mut Tx,
+) {
+    let (plain, toggled) = ops.meta_mut(s.reborrow()).click_row_outcome(id, openable, tx.mods());
+    ops.on_select(s.reborrow(), id, tx);
+    ops.on_select_with(s.reborrow(), id, TreeSelectCause::Pointer, tx);
+    if let Some(open) = toggled { ops.on_toggle(s.reborrow(), id, open, tx); }
+    if ops.open_on_click() && plain && !is_branch { ops.on_open(s, id, tx); }
+}
+
+#[inline(never)]
+fn finish_tree_row(
+    ops: &Rc<dyn TreeRowOps>,
+    s: StateRef<'_>,
+    cfg: &TreeRowConfig,
+    m: &TreeState,
+    r: &TreeRow<'_>,
+    mut item: TreeItem,
+) -> El {
+    let (id, openable, is_disabled) = (r.id.to_owned(), r.expanded.is_some(), r.is_disabled());
+    let is_branch = m.is_branch(&id);
+    let check_state = if ops.has_checkboxes() {
+        let state = ops.checkbox_get(s, &id);
+        let mut cb = Checkbox::new(state == Some(true)).indeterminate(state.is_none()).disabled(is_disabled);
+        if !is_disabled { cb = ops.bind_checkbox_toggle(cb, id.clone()); }
+        let checkbox = cb
+            .build_with_tokens(cfg.checkbox_tokens)
+            .key("checkbox")
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .a11y_hidden();
+        item = item.prepend_leading(checkbox, cfg.style.gap);
+        Some(state)
+    } else {
+        None
+    };
+    let editing_editor = if r.is_editing() { m.editor() } else { None };
+    let mut e = if let (Some(edit_snapshot), Some(kit)) = (editing_editor, cfg.edit_kit.as_deref()) {
+        let editor_el = ops.build_editor(&id, edit_snapshot, item.label_str(), &cfg.style, kit);
+        item.build_editing_with_tokens(cfg.row_tokens, r, &cfg.style, editor_el).key(r.id)
+    } else {
+        item.build_with_tokens(cfg.row_tokens, r, &cfg.style).key(r.id)
+    };
+    if let Some(state) = check_state {
+        e = match state { Some(on) => e.checked(on), None => e.checked_mixed() };
+    }
+    if is_disabled {
+        e = e.disabled(true);
+    } else if editing_editor.is_some() {
+        // Outer editing row skips click/double-press/drag/row-menu, preserves editor focus
+        // if the user clicks the row's own indent/icon margin, and swallows secondary
+        // presses so they never leak through to `on_background_menu`.
+        e = e.preserve_focus_on_press(true);
+        if ops.has_bg_menu() { e = swallow_secondary(e, ops); }
+    } else {
+        // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
+        // on a folder it also opens or closes it, and with `open_on_click` a plain leaf
+        // click invokes `on_open` once.
+        let (press_ops, pick) = (Rc::clone(ops), id.clone());
+        e = e.on_press(TxHandler::from_erased(move |s, tx| {
+            handle_tree_row_press(press_ops.as_ref(), s, &pick, openable, is_branch, tx);
+        }));
+        if !is_branch && !ops.open_on_click() && ops.has_on_open() {
+            let (open_ops, target) = (Rc::clone(ops), id.clone());
+            e = e.on_double_press(TxHandler::from_erased(move |s, tx| open_ops.on_open(s, &target, tx)));
+        }
+        if ops.has_drag_payload() {
+            let (drag_ops, drag_id) = (Rc::clone(ops), id.clone());
+            e = e.on_drag_payload_handler(DragPayloadHandler::from_erased(move |s| drag_ops.drag_payload(s, &drag_id)));
+        }
+        if ops.has_drag_out() {
+            let (drag_ops, drag_id) = (Rc::clone(ops), id.clone());
+            e = e.drag_out_handler(move |s| drag_ops.drag_out(s, &drag_id));
+        }
+        if ops.has_menu() {
+            let menu_ops = Rc::clone(ops);
+            e = e.on_secondary_press_local_handler(PointerHandler::from_erased(move |s, p, tx| {
+                menu_ops.on_menu(s, &id, p.window(), tx);
+            }));
+        } else if ops.has_bg_menu() {
+            e = swallow_secondary(e, ops);
+        }
+    }
+    e
+}
+
+#[inline(never)]
+fn bind_virtual_rows_inner(rows: El, count: usize, cfg: TreeRowConfig, ops: Rc<dyn TreeRowOps>) -> El {
+    let row_height = cfg.style.row_height;
+    let key_ops = Rc::clone(&ops);
+    rows.virtual_rows_erased(
+        count,
+        row_height,
+        pin_row_key(move |s, i| key_ops.row_key(s, i)),
+        move |s, i| ops.with_row(s, i, &|m, r, item| finish_tree_row(&ops, s, &cfg, m, r, item)),
+    )
+}
+
+struct KeyNavResult {
+    outcome: TreeKey,
+    moved: Option<String>,
+    toggled: Option<(String, bool)>,
+}
+
+trait TreeKeyOps: 'static {
+    fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState;
+    fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState;
+    fn handle_model_key(&self, s: StateAccess<'_>, rtl: bool, ev: &KeyEvent, tx: &mut Tx) -> KeyNavResult;
+    fn has_checkboxes(&self) -> bool;
+    fn toggle_checkbox(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_rename_cancel(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+    fn on_select_with(&self, s: StateAccess<'_>, id: &str, cause: TreeSelectCause, tx: &mut Tx);
+    fn on_toggle(&self, s: StateAccess<'_>, id: &str, open: bool, tx: &mut Tx);
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx);
+}
+
+const _: Option<&dyn TreeKeyOps> = None;
+
+struct TypedTreeKey<S, T> {
+    get: GetFn<S, T>, get_mut: GetMutFn<S, T>, label: LabelFn<T>,
+    on_select: Option<IdFn<S>>, on_select_with: Option<SelectWithFn<S>>, on_open: Option<IdFn<S>>,
+    on_toggle: Option<ToggleFn<S>>, on_rename_cancel: Option<IdFn<S>>,
+    checkboxes: Option<(CheckGetFn<S>, CheckSetFn<S>)>,
+}
+
+impl<S: 'static, T: 'static> TreeKeyOps for TypedTreeKey<S, T> {
+    fn meta<'a>(&self, s: StateRef<'a>) -> &'a TreeState { &(self.get)(s.downcast::<S>()).meta }
+    fn meta_mut<'a>(&self, s: StateAccess<'a>) -> &'a mut TreeState { &mut (self.get_mut)(s.downcast::<S>()).meta }
+    fn handle_model_key(&self, s: StateAccess<'_>, rtl: bool, ev: &KeyEvent, tx: &mut Tx) -> KeyNavResult {
+        let m = (self.get_mut)(s.downcast::<S>());
+        let (data, label) = (&m.data, &self.label);
+        apply_model_key(&mut m.meta, rtl, ev, &|i| label(&data[i]), tx)
+    }
+    fn has_checkboxes(&self) -> bool { self.checkboxes.is_some() }
+    fn toggle_checkbox(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some((get_chk, set_chk)) = &self.checkboxes {
+            let st = s.downcast::<S>();
+            let next = get_chk(st, id) != Some(true);
+            set_chk(st, id, next, tx);
+        }
+    }
+    fn on_rename_cancel(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.on_rename_cancel { f(s.downcast::<S>(), id, tx); }
+    }
+    fn on_select(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.on_select { f(s.downcast::<S>(), id, tx); }
+    }
+    fn on_select_with(&self, s: StateAccess<'_>, id: &str, cause: TreeSelectCause, tx: &mut Tx) {
+        if let Some(f) = &self.on_select_with { f(s.downcast::<S>(), id, cause, tx); }
+    }
+    fn on_toggle(&self, s: StateAccess<'_>, id: &str, open: bool, tx: &mut Tx) {
+        if let Some(f) = &self.on_toggle { f(s.downcast::<S>(), id, open, tx); }
+    }
+    fn on_open(&self, s: StateAccess<'_>, id: &str, tx: &mut Tx) {
+        if let Some(f) = &self.on_open { f(s.downcast::<S>(), id, tx); }
+    }
+}
+
+#[inline(never)]
+fn apply_model_key<'a>(
+    meta: &mut TreeState,
+    rtl: bool,
+    ev: &KeyEvent,
+    label: &dyn Fn(usize) -> &'a str,
+    tx: &mut Tx,
+) -> KeyNavResult {
+    meta.set_right_to_left(rtl);
+    let before = meta.cursor_index();
+    let before_open = before.map(|c| meta.open(c));
+    let outcome = meta.handle_key(ev, label, tx);
+    let moved = (before != meta.cursor_index()).then(|| meta.cursor().map(str::to_owned)).flatten();
+    let toggled = before.and_then(|c| {
+        let now = meta.open(c);
+        (before_open != Some(now)).then(|| (meta.id_of(c).to_owned(), now))
+    });
+    KeyNavResult { outcome, moved, toggled }
+}
+
+#[inline(never)]
+fn handle_tree_root_key(ops: &dyn TreeKeyOps, mut s: StateAccess<'_>, rtl: bool, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let editing_visible = {
+        let m = ops.meta(s.as_state_ref());
+        m.editing().is_some_and(|id| m.visible_row(id).is_some())
+    };
+    if editing_visible {
+        if !tx.text_focused()
+            && ev.key == Key::Escape
+            && ev.mods == rune::Mods::NONE
+            && let Some(id) = ops.meta_mut(s.reborrow()).cancel_edit()
+        {
+            ops.on_rename_cancel(s, &id, tx);
+            return true;
+        }
+        return false;
+    }
+    if ops.has_checkboxes()
+        && matches!(&ev.key, Key::Text(t) if t == " ")
+        && allows_list_mods(ev.mods)
+        && !ev.mods.cmd
+    {
+        let cursor = {
+            let m = ops.meta_mut(s.reborrow());
+            m.cursor().filter(|id| m.visible_row(id).is_some()).map(str::to_owned)
+        };
+        let Some(id) = cursor else { return false };
+        if ops.meta(s.as_state_ref()).is_disabled(&id) || tx.key_repeat() { return true; }
+        ops.toggle_checkbox(s, &id, tx);
+        return true;
+    }
+    let nav = ops.handle_model_key(s.reborrow(), rtl, ev, tx);
+    match nav.outcome {
+        TreeKey::Ignored => false,
+        TreeKey::Handled => {
+            if let Some(id) = nav.moved.as_deref() {
+                ops.on_select(s.reborrow(), id, tx);
+                ops.on_select_with(s.reborrow(), id, TreeSelectCause::Keyboard, tx);
+            }
+            if let Some((id, open)) = nav.toggled { ops.on_toggle(s, &id, open, tx); }
+            true
+        }
+        TreeKey::Open(id) => { ops.on_open(s, &id, tx); true }
+    }
+}
+
+#[inline(never)]
+fn bind_root_key_inner(root: El, rtl: bool, ops: Rc<dyn TreeKeyOps>) -> El {
+    root.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| handle_tree_root_key(ops.as_ref(), s, rtl, ev, tx)))
 }
 
 #[derive(Default)]

@@ -96,6 +96,7 @@ mod task;
 mod text_links;
 mod transform;
 
+pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};
@@ -134,7 +135,7 @@ use cache::{
     CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta,
 };
 use cache::{
-    CopySourceOwner, compute_src_digest, copy_src_string, doc_cached_verified, doc_cached_with_transform,
+    CopySourceOwner, compute_src_digest, copy_src_string, doc_cached_for_render, doc_cached_verified,
     insert_src_hints, lookup_src_hints, stream_cached_verified, stream_cached_with_transform,
 };
 pub(super) use frames::CodeWire;
@@ -381,11 +382,11 @@ impl Markdown {
             );
             rune::memo::cached(h, || {
                 let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
-                self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+                self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, true)
             })
         } else {
             let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
-            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, false)
         };
         let root = if let Some(k) = root_key { root.key(k) } else { root };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
@@ -505,15 +506,34 @@ impl Markdown {
         doc_id: Option<u64>,
         fence_doc: Option<u64>,
         settled_greedy_tail: bool,
+        root_cached: bool,
     ) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) =
-            self.prepare_document(src_ref, self.selectable && self.copy_source && borrowed_src.is_some());
-        let dirs = bidi::Dirs::default();
-        let root_dir =
-            chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
+        let stable_paths = self.stable_block_paths && !self.windowed;
+        // Under an outer digest memo, nested `memo::cached` keys are bound to the outer digest, so
+        // they cannot hit when the root misses and never run when the root hits. Keep them on for
+        // windowed views (row closures run lazily outside the root scope) and stable chunk paths.
+        let allow_inner_memo = !(root_cached && !self.windowed && !stable_paths);
+        let need_meta = allow_inner_memo
+            || self.text_links.is_some()
+            || self.windowed
+            || self.streaming
+            || self.stream_key.is_some();
+        let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) = self.prepare_document(
+            src_ref,
+            self.selectable && self.copy_source && borrowed_src.is_some(),
+            need_meta,
+        );
+        let has_meta = meta.len() == blocks.len();
+        let dirs = if has_meta { bidi::Dirs::default() } else { bidi::Dirs::new(&blocks) };
+        let root_dir = if has_meta {
+            chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta))
+        } else {
+            blocks.iter().find_map(|b| dirs.of(b))
+        }
+        .or(self.tentative);
         if blocks.is_empty() && (self.streaming || settled_greedy_tail) {
             render::clear_streamed_greedy_doc(doc_id);
         }
@@ -548,11 +568,12 @@ impl Markdown {
             fence_doc,
             verified_stream,
             settled_greedy_tail,
+            allow_inner_memo,
             tail_para_closed,
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
+        let stable = stable_paths && !blocks.is_empty();
         let chunked = !windowed_blocks && keys.is_empty()
             && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
         // The settled parser needs no incremental summaries. An empty index renders the
@@ -571,7 +592,7 @@ impl Markdown {
             bidi::directed(
                 r.blocks_with_chunks(
                     &blocks,
-                    Some(&meta),
+                    has_meta.then_some(meta.as_slice()),
                     render_chunks,
                     &maps,
                     &starts,

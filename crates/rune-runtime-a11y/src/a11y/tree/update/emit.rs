@@ -13,7 +13,7 @@ use rune_runtime::a11y::batch::{
 };
 
 use super::super::{
-    ANNOUNCER, ROOT, Slot, TOOLTIP, WalkView, is_owned_sub_id, is_top_sent_id, line_id,
+    ANNOUNCER, ROOT, Slot, TOOLTIP, WalkView, cache, is_owned_sub_id, is_top_sent_id, line_id,
     lines_box_id, mix, remove_sent_subtree, split_id, tree_info, walk,
 };
 #[cfg(any(test, feature = "test-helpers"))]
@@ -78,22 +78,51 @@ pub(super) struct MirrorState {
 }
 
 #[inline]
+fn for_each_direct_sub(b: &walk::BuiltNode, mut f: impl FnMut(AkId) -> bool) {
+    if b.deferred_run_count > 0 {
+        let nid = split_id(b.id).0;
+        for k in 0..b.deferred_run_count {
+            if !f(line_id(nid, k)) {
+                return;
+            }
+        }
+    }
+    for &c in b.node.children() {
+        if is_owned_sub_id(c) && !f(c) {
+            return;
+        }
+    }
+}
+
+#[inline]
+fn direct_subs_eq(b: &walk::BuiltNode, old: &[AkId]) -> bool {
+    if b.deferred_run_count > old.len() {
+        return false;
+    }
+    let mut pos = 0;
+    let mut eq = true;
+    for_each_direct_sub(b, |id| {
+        if old.get(pos).is_some_and(|&prev| prev == id) {
+            pos += 1;
+            true
+        } else {
+            eq = false;
+            false
+        }
+    });
+    eq && pos == old.len()
+}
+
+#[inline]
 fn collect_direct_subs(b: &walk::BuiltNode) -> Vec<AkId> {
     let mut subs = Vec::new();
     if b.deferred_run_count > 0 {
-        let nid = split_id(b.id).0;
         subs.reserve(b.deferred_run_count);
-        for k in 0..b.deferred_run_count {
-            subs.push(line_id(nid, k));
-        }
     }
-    subs.extend(
-        b.node
-            .children()
-            .iter()
-            .copied()
-            .filter(|&c| is_owned_sub_id(c)),
-    );
+    for_each_direct_sub(b, |id| {
+        subs.push(id);
+        true
+    });
     subs
 }
 
@@ -119,9 +148,15 @@ fn insert_deferred_run_prints(sent_prints: &mut FxHashMap<AkId, u64>, b: &walk::
     }
 }
 
+/// Returns whether element index `i` is in `sticky`. Callers in `update` always pass
+/// `cache::walk_cached` output, which is strictly ascending by element index (unlike `walk::walk`).
 #[inline]
-fn is_sticky_elem(found: WalkView<'_>, i: usize) -> bool {
-    !found.sticky_nodes.is_empty() && found.sticky_nodes.iter().any(|&(si, _)| si == i)
+pub(super) fn is_sticky_elem(sticky: &[(usize, [f64; 2])], i: usize) -> bool {
+    if sticky.len() <= 8 {
+        sticky.iter().any(|&(si, _)| si == i)
+    } else {
+        sticky.binary_search_by_key(&i, |&(si, _)| si).is_ok()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,7 +210,7 @@ pub(super) fn build_full_batch(
             {
                 m.sent_text_hashes.insert(b.id.0, hash);
             }
-            if is_sticky_elem(found, i) {
+            if is_sticky_elem(found.sticky_nodes, i) {
                 m.sticky_geom
                     .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
             }
@@ -271,17 +306,22 @@ pub(super) fn build_delta_batch(
                 kept_top += 1;
             }
             if b.id != ROOT && !b.reused_subs {
-                let new_subs = collect_direct_subs(&b);
-                let prev_subs = if new_subs.is_empty() {
-                    m.sent_sub_children.remove(&b.id.0)
-                } else {
-                    match m.sent_sub_children.get(&b.id.0) {
-                        Some(old) if old.as_slice() == new_subs.as_slice() => None,
-                        _ => m.sent_sub_children.insert(b.id.0, new_subs),
+                let unchanged = direct_subs_eq(
+                    &b,
+                    m.sent_sub_children
+                        .get(&b.id.0)
+                        .map_or(&[][..], Vec::as_slice),
+                );
+                if !unchanged {
+                    let new_subs = collect_direct_subs(&b);
+                    let prev_subs = if new_subs.is_empty() {
+                        m.sent_sub_children.remove(&b.id.0)
+                    } else {
+                        m.sent_sub_children.insert(b.id.0, new_subs)
+                    };
+                    if let Some(old_subs) = prev_subs {
+                        sub_stack.extend(old_subs.into_iter().map(|c| c.0));
                     }
-                };
-                if let Some(old_subs) = prev_subs {
-                    sub_stack.extend(old_subs.into_iter().map(|c| c.0));
                 }
             }
             m.sent_prints.insert(b.id, b.print);
@@ -300,7 +340,7 @@ pub(super) fn build_delta_batch(
                 } else {
                     m.sent_text_hashes.remove(&b.id.0);
                 }
-                if is_sticky_elem(found, i) {
+                if is_sticky_elem(found.sticky_nodes, i) {
                     m.sticky_geom
                         .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
                 }
@@ -328,7 +368,11 @@ pub(super) fn build_delta_batch(
         m.sticky_geom.insert(p.id.0, (p.bounds, p.transform));
     }
     if !sub_stack.is_empty() {
-        let mut written_subs: FxHashSet<u64> = FxHashSet::default();
+        // Reuse `live_slots` across its disjoint lifetime before the unmounted-slot sweep below,
+        // trimming back any transient multi-line spike so it never flushes `line_cache`.
+        let written_subs: &mut FxHashSet<u64> = live_slots;
+        let prev_cap = written_subs.capacity();
+        written_subs.clear();
         for bn in &batch_nodes {
             if is_owned_sub_id(bn.id) {
                 written_subs.insert(bn.id.0);
@@ -352,6 +396,12 @@ pub(super) fn build_delta_batch(
             if let Some(kids) = m.sent_sub_children.remove(&k) {
                 sub_stack.extend(kids.into_iter().map(|c| c.0));
             }
+        }
+        written_subs.clear();
+        if written_subs.capacity() > prev_cap
+            && cache::is_hash_oversized(written_subs.capacity(), found.slots.len(), 64)
+        {
+            written_subs.shrink_to(cache::target_cap(found.slots.len(), 64));
         }
     }
     let mut removed_top_ids = Vec::new();

@@ -4,9 +4,17 @@ use alloc::vec::Vec;
 
 use rune_deflate::{DeflateScratch, InflateScratch, compress_zlib_with_scratch, decompress_zlib_with_scratch};
 
-use crate::error::{ExrError, map_deflate_err, resize_scratch};
+use crate::error::{ExrError, grow_scratch, map_deflate_err, reserve_scratch_clear};
 use crate::piz::{PizScratch, decompress_piz};
 use crate::types::{Channel, Compression};
+
+/// Uncompressed byte size and pixel geometry of a single scanline or tile chunk.
+#[derive(Clone, Copy)]
+pub(crate) struct ChunkLayout {
+    pub(crate) expected_len: usize,
+    pub(crate) width: usize,
+    pub(crate) lines: usize,
+}
 
 /// Minimum identical-byte run emitted as a repeated token in OpenEXR RLE.
 const MIN_RUN_LEN: usize = 3;
@@ -61,18 +69,13 @@ pub(crate) fn reorder(raw: &[u8], dst: &mut [u8]) {
 pub(crate) fn interleave(src: &[u8], raw: &mut [u8]) {
     let half = raw.len().div_ceil(2);
     let (even_src, odd_src) = src.split_at(half);
-    let mut t1 = 0usize;
-    let mut t2 = 0usize;
-    let mut i = 0usize;
-    while i + 1 < raw.len() {
-        raw[i] = even_src[t1];
-        raw[i + 1] = odd_src[t2];
-        t1 += 1;
-        t2 += 1;
-        i += 2;
+    let mut pairs = raw.chunks_exact_mut(2);
+    for ((pair, &lo), &hi) in (&mut pairs).zip(even_src.iter()).zip(odd_src.iter()) {
+        pair[0] = lo;
+        pair[1] = hi;
     }
-    if i < raw.len() {
-        raw[i] = even_src[t1];
+    if let Some(last) = pairs.into_remainder().first_mut() {
+        *last = even_src[half - 1];
     }
 }
 
@@ -181,53 +184,56 @@ pub(crate) fn rle_compress(src: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// Decompresses one OpenEXR scanline chunk into `scratch.raw` (of exact length `expected_len`).
+/// Decompresses one OpenEXR scanline or tile chunk, returning a slice of exact length
+/// `layout.expected_len`.
 ///
-/// Per OpenEXR semantics, when `packed.len() == expected_len` for any compressed codec the chunk
-/// was stored uncompressed because compression did not reduce its size, so `packed` is copied
-/// verbatim without invoking the decompressor.
-pub(crate) fn decompress_chunk(
+/// Per OpenEXR semantics, when `packed.len() == layout.expected_len` for any supported codec the
+/// chunk was stored uncompressed because compression did not reduce its size, so `packed` is
+/// borrowed directly without allocating, zeroing, or copying into `scratch.raw`.
+pub(crate) fn decompress_chunk<'a>(
     compression: Compression,
-    packed: &[u8],
-    expected_len: usize,
-    width: usize,
-    lines_in_chunk: usize,
+    packed: &'a [u8],
+    layout: ChunkLayout,
     channels: &[Channel],
     max_bytes: usize,
-    scratch: &mut DecodeScratch,
-) -> Result<(), ExrError> {
-    if packed.len() > expected_len {
+    scratch: &'a mut DecodeScratch,
+) -> Result<&'a [u8], ExrError> {
+    let expected_len = layout.expected_len;
+    if packed.len() > expected_len
+        || (compression == Compression::None && packed.len() != expected_len)
+    {
         return Err(ExrError::InvalidData);
     }
+    if !matches!(
+        compression,
+        Compression::None
+            | Compression::Rle
+            | Compression::Zips
+            | Compression::Zip
+            | Compression::Piz
+    ) {
+        return Err(ExrError::UnsupportedCompression(compression.to_byte()));
+    }
+    if expected_len > (isize::MAX as usize) {
+        return Err(ExrError::MemoryLimitExceeded { needed: None, max: max_bytes });
+    }
+    if expected_len > max_bytes {
+        return Err(ExrError::MemoryLimitExceeded { needed: Some(expected_len), max: max_bytes });
+    }
+    if packed.len() == expected_len {
+        return Ok(packed);
+    }
     match compression {
-        Compression::None => {
-            if packed.len() != expected_len {
-                return Err(ExrError::InvalidData);
-            }
-            resize_scratch(&mut scratch.raw, expected_len, max_bytes)?;
-            scratch.raw.copy_from_slice(packed);
-            Ok(())
-        }
         Compression::Rle => {
-            resize_scratch(&mut scratch.raw, expected_len, max_bytes)?;
-            if packed.len() == expected_len {
-                scratch.raw.copy_from_slice(packed);
-                return Ok(());
-            }
-            resize_scratch(&mut scratch.tmp, expected_len, max_bytes)?;
+            reserve_scratch_clear(&mut scratch.tmp, expected_len, max_bytes)?;
             rle_decompress(packed, &mut scratch.tmp, expected_len)?;
             reconstruct(&mut scratch.tmp);
-            interleave(&scratch.tmp, &mut scratch.raw);
-            Ok(())
+            let raw = grow_scratch(&mut scratch.raw, expected_len, max_bytes)?;
+            interleave(&scratch.tmp, raw);
+            Ok(raw)
         }
         Compression::Zips | Compression::Zip => {
-            resize_scratch(&mut scratch.raw, expected_len, max_bytes)?;
-            if packed.len() == expected_len {
-                scratch.raw.copy_from_slice(packed);
-                return Ok(());
-            }
-            resize_scratch(&mut scratch.tmp, expected_len, max_bytes)?;
-            scratch.tmp.clear();
+            reserve_scratch_clear(&mut scratch.tmp, expected_len, max_bytes)?;
             let consumed = decompress_zlib_with_scratch(
                 packed,
                 &mut scratch.tmp,
@@ -242,25 +248,24 @@ pub(crate) fn decompress_chunk(
                 return Err(ExrError::InvalidData);
             }
             reconstruct(&mut scratch.tmp);
-            interleave(&scratch.tmp, &mut scratch.raw);
-            Ok(())
+            let raw = grow_scratch(&mut scratch.raw, expected_len, max_bytes)?;
+            interleave(&scratch.tmp, raw);
+            Ok(raw)
         }
         Compression::Piz => {
-            resize_scratch(&mut scratch.raw, expected_len, max_bytes)?;
-            if packed.len() == expected_len {
-                scratch.raw.copy_from_slice(packed);
-                return Ok(());
-            }
+            let raw = grow_scratch(&mut scratch.raw, expected_len, max_bytes)?;
             decompress_piz(
                 packed,
-                width,
-                lines_in_chunk,
+                layout.width,
+                layout.lines,
                 channels,
-                &mut scratch.raw,
+                raw,
                 &mut scratch.piz,
                 max_bytes,
-            )
+            )?;
+            Ok(raw)
         }
+        Compression::None => Err(ExrError::InvalidData),
         other => Err(ExrError::UnsupportedCompression(other.to_byte())),
     }
 }

@@ -12,9 +12,13 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+pub(crate) mod cull;
+#[cfg(test)]
+mod cull_tests;
 #[cfg(test)]
 mod park_tests;
 mod partial;
+mod prev;
 mod query;
 mod slot;
 mod splice;
@@ -24,10 +28,11 @@ mod trim;
 pub(crate) mod uniform;
 
 #[doc(hidden)]
-pub use query::PrevBoxesCursor;
+pub use prev::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
+pub(crate) use cull::{CullCacheKey, CulledColumnCache, UniformCulledRun};
 pub(crate) use slot::SlotMeta;
 pub(crate) use uniform::{
     UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
@@ -166,6 +171,7 @@ pub struct LayoutStore {
     pub(crate) retain_grid_info: bool,
     pub(super) seen_styles_scratch: RefCell<PtrSet>,
     pub(crate) scroll_cull_targets: Vec<ScrollCullTarget>,
+    pub(crate) cull_column_caches: Vec<CulledColumnCache>,
     pub(crate) scratch: SolverScratch,
 
     // --- Commit generation & evaluation counters ---
@@ -230,6 +236,7 @@ impl LayoutStore {
             retain_grid_info: false,
             seen_styles_scratch: RefCell::new(PtrSet::default()),
             scroll_cull_targets: Vec::new(),
+            cull_column_caches: Vec::new(),
             scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
             commit_gen: 0,
@@ -289,6 +296,7 @@ impl LayoutStore {
         self.retain_grid_info = false;
         self.seen_styles_scratch.get_mut().clear();
         self.scroll_cull_targets.clear();
+        self.clear_cull_column_caches();
         self.scratch.clear_transient();
         self.phase = CommitPhase::BetweenCommits;
         self.commit_gen = 0;
@@ -454,6 +462,7 @@ impl LayoutStore {
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(slot_id as u64));
         }
+        self.invalidate_cull_column_slot(slot_id);
         // Clear enclosing hidden ancestors before detaching `parents[idx]` so recycling this slot
         // index (e.g. a displaced slot reclaimed by a clean warm splice) cannot leave an ancestor
         // marked `HIDDEN_CLEARED` with the unchanged child index.

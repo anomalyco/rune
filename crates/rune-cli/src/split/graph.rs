@@ -1,11 +1,15 @@
 //! Whole-module reachability graph and ownership partitioning (`main`, `shared`, feature chunks).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use wasmparser::{ExternalKind, RefType, RelocationType, TableType, TypeRef};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::split::abi::{SHARED_CHUNK_NAME, SplitPoint};
+use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
+use crate::split::names::DenseNames;
 use crate::split::plan::{
     ChunkBuildCtx, ModulePlan, PlannedExport, PlannedExportTarget, build_chunk_plan,
     build_main_plan, plan_cross_module_exports,
@@ -23,16 +27,16 @@ pub(crate) const WBINDGEN_DESCRIBE_EXPORT_PREFIX: &str = "__wbindgen_describe_";
 /// (and out of `Table(0)` active element segments and split chunks) until `wasm-bindgen` runs.
 #[derive(Debug, Default)]
 pub(crate) struct WbindgenDescriptors {
-    pub marker_imports: BTreeSet<u32>,
-    pub generic_import_shims: BTreeSet<u32>,
-    pub pure_describe_funcs: BTreeSet<u32>,
-    pub runtime_table_referenced_shims: BTreeSet<u32>,
+    pub marker_imports: DenseBitSet,
+    pub generic_import_shims: DenseBitSet,
+    pub pure_describe_funcs: DenseBitSet,
+    pub runtime_table_referenced_shims: DenseBitSet,
 }
 
 impl WbindgenDescriptors {
     pub fn is_compile_time_descriptor(&self, func_idx: u32) -> bool {
-        self.generic_import_shims.contains(&func_idx)
-            || self.pure_describe_funcs.contains(&func_idx)
+        self.generic_import_shims.contains(func_idx)
+            || self.pure_describe_funcs.contains(func_idx)
     }
 }
 
@@ -53,69 +57,93 @@ pub struct SplitPlan {
     pub dispatch_slots: BTreeMap<u32, u32>,
 }
 
-#[derive(Default)]
 struct Reachable {
-    funcs: BTreeSet<u32>,
-    data: BTreeSet<u32>,
+    funcs: DenseBitSet,
+    data: DenseBitSet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnerSlot { Unassigned, Main, Shared, Chunk(u32) }
+
+/// Bounded `DenseMap` over table-0 slots (`< limit`) with lazy `BTreeMap` overflow for sparse keys.
+pub(super) struct SlotMap { dense: DenseMap, overflow: BTreeMap<u32, u32>, pub(super) limit: usize }
+impl SlotMap {
+    pub(super) fn new(limit: usize) -> Self { Self { dense: DenseMap::new(), overflow: BTreeMap::new(), limit: limit.min((isize::MAX as usize / std::mem::size_of::<u32>()).min(1 << 24)) } }
+    pub(super) fn is_empty(&self) -> bool { self.dense.is_empty() && self.overflow.is_empty() }
+    pub(super) fn insert(&mut self, k: u32, v: u32) { if (k as usize) < self.limit { self.dense.insert(k, v); } else { self.overflow.insert(k, v); } }
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ { self.dense.iter().chain(self.overflow.iter().map(|(&k, &v)| (k, v))) }
+}
+
+#[inline]
+pub(super) fn func_slot(num_imported_funcs: u32, slots: &[OwnerSlot], func_idx: u32) -> OwnerSlot {
+    func_idx
+        .checked_sub(num_imported_funcs)
+        .and_then(|off| slots.get(off as usize).copied())
+        .unwrap_or(OwnerSlot::Unassigned)
 }
 
 /// Builds the whole-module reachability graph and partitions functions, data, and table slots.
 pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
+    let total_funcs = module.total_funcs() as usize;
     let split_entries = module.resolve_split_entries()?;
-    let split_func_set: BTreeSet<u32> = split_entries.keys().copied().collect();
-
-    let mut logical_entries: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut split_func_set = DenseBitSet::with_capacity_bits(total_funcs);
+    let mut logical_entries: BTreeMap<String, DenseBitSet> = BTreeMap::new();
     for (&func_idx, point) in &split_entries {
+        check_dense_index(func_idx, total_funcs, "split-point function")?;
+        split_func_set.insert(func_idx);
         logical_entries.entry(point.logical_name.clone()).or_default().insert(func_idx);
     }
 
-    let wbg = classify_wbindgen_descriptors(module, &split_func_set);
-    let existing_slots = collect_active_table_slots(module);
-    let main_roots = collect_main_roots(module, &split_func_set, &wbg);
+    let wbg = classify_wbindgen_descriptors(module, &split_func_set)?;
+    let existing_slots = collect_active_table_slots(module)?;
+    let main_roots = collect_main_roots(module, &split_func_set, &wbg)?;
     // Follow explicit `TableIndex*` relocations (avoid sweeping all type-matching table slots).
-    let main_reach = traverse_reachable(module, &main_roots, &split_func_set, &BTreeSet::new());
+    let empty_set = DenseBitSet::new();
+    let main_reach = traverse_reachable(module, &main_roots, &split_func_set, &empty_set)?;
 
     let mut chunk_reach = BTreeMap::new();
     for (logical, entries) in &logical_entries {
         let mut stop = split_func_set.clone();
-        for &e in entries {
-            stop.remove(&e);
+        for e in entries {
+            stop.remove(e);
         }
         chunk_reach.insert(
             logical.clone(),
-            traverse_reachable(module, entries, &stop, &main_reach.funcs),
+            traverse_reachable(module, entries, &stop, &main_reach.funcs)?,
         );
     }
 
-    let (func_owner, data_owner) = assign_ownership(
+    let chunk_list: Vec<(&str, &Reachable)> =
+        chunk_reach.iter().map(|(name, reach)| (name.as_str(), reach)).collect();
+    let (func_slots, data_slots) = assign_ownership(
         module,
         &split_entries,
         &split_func_set,
         &wbg,
         &existing_slots,
         &main_reach,
-        &chunk_reach,
-    );
+        &chunk_list,
+    )?;
     let (dispatch_slots, all_table_slots, table_type) =
-        assign_dispatch_slots(module, &split_entries, &existing_slots);
+        assign_dispatch_slots(module, &split_entries, &existing_slots)?;
 
-    let (mut main_funcs, mut shared_funcs, mut chunk_funcs) =
-        group_by_owner(&logical_entries, &func_owner);
+    let (mut main_funcs, mut shared_funcs, func_off, mut chunk_funcs) =
+        group_by_owner(chunk_list.len(), module.num_imported_funcs, &func_slots);
     sort_funcs_canonical(module, &mut main_funcs);
     sort_funcs_canonical(module, &mut shared_funcs);
-    chunk_funcs.values_mut().for_each(|v| sort_funcs_canonical(module, v));
+    for c in 0..chunk_list.len() { sort_funcs_canonical(module, &mut chunk_funcs[func_off[c]..func_off[c + 1]]); }
 
-    let (mut main_data, mut shared_data, mut chunk_data) =
-        group_by_owner(&logical_entries, &data_owner);
+    let (mut main_data, mut shared_data, data_off, mut chunk_data) =
+        group_by_owner(chunk_list.len(), 0, &data_slots);
     sort_data_canonical(module, &mut main_data);
     sort_data_canonical(module, &mut shared_data);
-    chunk_data.values_mut().for_each(|v| sort_data_canonical(module, v));
+    for c in 0..chunk_list.len() { sort_data_canonical(module, &mut chunk_data[data_off[c]..data_off[c + 1]]); }
 
     let export_maps = plan_cross_module_exports(
         module,
         &split_func_set,
         &wbg,
-        &func_owner,
+        &func_slots,
         &shared_funcs,
         &chunk_funcs,
     )?;
@@ -128,19 +156,34 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         &wbg,
         &existing_slots,
         &all_table_slots,
-        &func_owner,
+        &func_slots,
         &dispatch_slots,
         table_type,
     )?;
 
-    let empty_shared = BTreeMap::new();
+    let shared_indirect_types = if shared_funcs.is_empty() {
+        DenseBitSet::new()
+    } else {
+        let mut types = DenseBitSet::with_capacity_bits(module.types.len());
+        for (_, target_fn) in existing_slots.iter() {
+            if func_slot(module.num_imported_funcs, &func_slots, target_fn) == OwnerSlot::Shared
+                && let Ok(ty_idx) = module.func_type_index(target_fn)
+            {
+                check_dense_index(ty_idx, module.types.len(), "function type")?;
+                types.insert(ty_idx);
+            }
+        }
+        types
+    };
+    let empty_shared = DenseNames::new();
     let shared_ctx = ChunkBuildCtx {
         module,
         wbg: &wbg,
         existing_slots: &existing_slots,
+        shared_indirect_types: &shared_indirect_types,
         all_table_slots: &all_table_slots,
-        func_owner: &func_owner,
-        data_owner: &data_owner,
+        func_slots: &func_slots,
+        data_slots: &data_slots,
         dispatch_slots: &dispatch_slots,
         main_func_exports: &export_maps.main_func_names,
         main_global_exports: &export_maps.main_global_names,
@@ -152,7 +195,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
             build_chunk_plan(
                 &shared_ctx,
                 SHARED_CHUNK_NAME,
-                Owner::Shared,
+                OwnerSlot::Shared,
                 &shared_funcs,
                 &shared_data,
                 export_maps.shared_exports,
@@ -166,22 +209,22 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         ..shared_ctx
     };
     let mut chunks = Vec::new();
-    for (logical, entries) in &logical_entries {
+    for (chunk_idx, (logical, entries)) in logical_entries.iter().enumerate() {
         let mut exports: Vec<PlannedExport> = entries
             .iter()
-            .map(|&f| PlannedExport {
+            .map(|f| PlannedExport {
                 name: split_entries[&f].symbol.clone(),
                 target: PlannedExportTarget::Func(f),
             })
             .collect();
         rune_core::sort::small_sort_unstable_by(&mut exports, |a, b| a.name < b.name);
         let split_syms: Vec<String> = exports.iter().map(|e| e.name.clone()).collect();
-        let funcs = chunk_funcs.get(logical).map(Vec::as_slice).unwrap_or(&[]);
-        let segs = chunk_data.get(logical).map(Vec::as_slice).unwrap_or(&[]);
+        let funcs = &chunk_funcs[func_off[chunk_idx]..func_off[chunk_idx + 1]];
+        let segs = &chunk_data[data_off[chunk_idx]..data_off[chunk_idx + 1]];
         chunks.push(build_chunk_plan(
             &chunk_ctx,
             logical,
-            Owner::Chunk(logical.clone()),
+            OwnerSlot::Chunk(chunk_idx as u32),
             funcs,
             segs,
             exports,
@@ -189,11 +232,11 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         )?);
     }
 
-    Ok(SplitPlan { main, shared, chunks, dispatch_slots })
+    Ok(SplitPlan { main, shared, chunks, dispatch_slots: dispatch_slots.iter().collect() })
 }
 
 fn for_each_direct_call(module: &ParsedModule, body: &ParsedFuncBody, mut f: impl FnMut(u32)) {
-    for &callee in &body.direct_calls {
+    for &callee in module.edges.direct_calls(&body.direct_calls) {
         f(callee);
     }
     for reloc in &body.relocs {
@@ -222,10 +265,11 @@ fn is_table_index_reloc(ty: RelocationType) -> bool {
 
 fn classify_wbindgen_descriptors(
     module: &ParsedModule,
-    split_func_set: &BTreeSet<u32>,
-) -> WbindgenDescriptors {
+    split_func_set: &DenseBitSet,
+) -> Result<WbindgenDescriptors, CliError> {
+    let total_funcs = module.total_funcs() as usize;
     let mut desc = WbindgenDescriptors::default();
-    let (mut describe_imports, mut describe_generic_imports) = (BTreeSet::new(), BTreeSet::new());
+    let (mut describe_imports, mut describe_generic_imports) = (DenseBitSet::new(), DenseBitSet::new());
 
     let mut imp_func_idx = 0u32;
     for imp in &module.imports {
@@ -245,15 +289,16 @@ fn classify_wbindgen_descriptors(
     }
 
     if desc.marker_imports.is_empty() {
-        return desc;
+        return Ok(desc);
     }
 
-    let mut runtime_exports = BTreeSet::new();
+    let mut runtime_exports = DenseBitSet::new();
     let mut describe_exports = Vec::new();
     for exp in &module.exports {
         if exp.kind != ExternalKind::Func {
             continue;
         }
+        check_dense_index(exp.index, total_funcs, "exported function")?;
         if exp.name.starts_with(WBINDGEN_DESCRIBE_EXPORT_PREFIX) {
             if module.defined_func_offset(exp.index).is_some() {
                 describe_exports.push(exp.index);
@@ -265,12 +310,12 @@ fn classify_wbindgen_descriptors(
 
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let f = module.num_imported_funcs + def_idx as u32;
-        if split_func_set.contains(&f) || runtime_exports.contains(&f) {
+        if split_func_set.contains(f) || runtime_exports.contains(f) {
             continue;
         }
         let mut is_generic = false;
         for_each_direct_call(module, body, |callee| {
-            if describe_generic_imports.contains(&callee) {
+            if describe_generic_imports.contains(callee) {
                 is_generic = true;
             }
         });
@@ -282,28 +327,33 @@ fn classify_wbindgen_descriptors(
     // Protect any function reachable from runtime roots without crossing a generic import shim
     // so runtime functions and export aliases of `__wbindgen_describe_*` are never pruned.
     let mut runtime_roots = runtime_exports.clone();
-    runtime_roots.extend(split_func_set);
+    runtime_roots.union_with(split_func_set);
     if let Some(start) = module.start_func {
+        check_dense_index(start, total_funcs, "start function")?;
         runtime_roots.insert(start);
     }
     for init in &module.linking.init_funcs {
         if let Some(LinkingSymbol::Func { index, .. }) =
             module.linking.symbols.get(init.symbol_index as usize)
         {
+            check_dense_index(*index, total_funcs, "init function")?;
             runtime_roots.insert(*index);
         }
     }
     for g in &module.defined_globals {
-        runtime_roots.extend(&g.init_funcs);
+        for &f in &g.init_funcs {
+            check_dense_index(f, total_funcs, "global init function")?;
+            runtime_roots.insert(f);
+        }
     }
     let runtime_reach =
-        traverse_reachable(module, &runtime_roots, &desc.generic_import_shims, &desc.marker_imports);
+        traverse_reachable(module, &runtime_roots, &desc.generic_import_shims, &desc.marker_imports)?;
 
     let is_excluded = |f: u32| {
-        split_func_set.contains(&f)
-            || desc.generic_import_shims.contains(&f)
-            || runtime_exports.contains(&f)
-            || runtime_reach.funcs.contains(&f)
+        split_func_set.contains(f)
+            || desc.generic_import_shims.contains(f)
+            || runtime_exports.contains(f)
+            || runtime_reach.funcs.contains(f)
     };
 
     let mut queue = VecDeque::new();
@@ -313,30 +363,41 @@ fn classify_wbindgen_descriptors(
         }
     }
 
-    let mut rev_callers: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let num_defs = module.bodies.len();
+    let mut rev_offsets = vec![0u32; num_defs + 1];
     for (def_idx, body) in module.bodies.iter().enumerate() {
         let caller = module.num_imported_funcs + def_idx as u32;
-        if is_excluded(caller) {
-            continue;
-        }
+        if is_excluded(caller) { continue; }
         let mut calls_describe = false;
         for_each_direct_call(module, body, |callee| {
-            if describe_imports.contains(&callee) {
+            if describe_imports.contains(callee) {
                 calls_describe = true;
-            } else if callee >= module.num_imported_funcs {
-                rev_callers.entry(callee).or_default().push(caller);
+            } else if let Some(off) = module.defined_func_offset(callee) {
+                rev_offsets[off + 1] += 1;
             }
         });
-        if calls_describe && desc.pure_describe_funcs.insert(caller) {
-            queue.push_back(caller);
-        }
+        if calls_describe && desc.pure_describe_funcs.insert(caller) { queue.push_back(caller); }
     }
-
-    while let Some(callee) = queue.pop_front() {
-        if let Some(callers) = rev_callers.get(&callee) {
-            for &caller in callers {
-                if desc.pure_describe_funcs.insert(caller) {
-                    queue.push_back(caller);
+    for i in 0..num_defs { rev_offsets[i + 1] += rev_offsets[i]; }
+    if !queue.is_empty() && rev_offsets[num_defs] > 0 {
+        let mut rev_callers = vec![0u32; rev_offsets[num_defs] as usize];
+        let mut cursor = rev_offsets[..num_defs].to_vec();
+        for (def_idx, body) in module.bodies.iter().enumerate() {
+            let caller = module.num_imported_funcs + def_idx as u32;
+            if is_excluded(caller) { continue; }
+            for_each_direct_call(module, body, |callee| {
+                if !describe_imports.contains(callee)
+                    && let Some(off) = module.defined_func_offset(callee)
+                {
+                    rev_callers[cursor[off] as usize] = caller;
+                    cursor[off] += 1;
+                }
+            });
+        }
+        while let Some(callee) = queue.pop_front() {
+            if let Some(off) = module.defined_func_offset(callee) {
+                for &caller in &rev_callers[rev_offsets[off] as usize..rev_offsets[off + 1] as usize] {
+                    if desc.pure_describe_funcs.insert(caller) { queue.push_back(caller); }
                 }
             }
         }
@@ -348,7 +409,7 @@ fn classify_wbindgen_descriptors(
                 if let Some(LinkingSymbol::Func { index, .. }) =
                     module.linking.symbols.get(sym_idx as usize)
                 {
-                    if desc.generic_import_shims.contains(index) {
+                    if desc.generic_import_shims.contains(*index) {
                         desc.runtime_table_referenced_shims.insert(*index);
                     }
                 }
@@ -356,7 +417,7 @@ fn classify_wbindgen_descriptors(
         };
         for (def_idx, body) in module.bodies.iter().enumerate() {
             let f = module.num_imported_funcs + def_idx as u32;
-            if desc.generic_import_shims.contains(&f) || desc.pure_describe_funcs.contains(&f) {
+            if desc.generic_import_shims.contains(f) || desc.pure_describe_funcs.contains(f) {
                 continue;
             }
             for reloc in &body.relocs {
@@ -370,167 +431,195 @@ fn classify_wbindgen_descriptors(
         }
     }
 
-    desc
+    Ok(desc)
 }
 
-fn collect_active_table_slots(module: &ParsedModule) -> BTreeMap<u32, u32> {
-    let mut slots = BTreeMap::new();
+fn collect_active_table_slots(module: &ParsedModule) -> Result<SlotMap, CliError> {
+    let total_funcs = module.total_funcs() as usize;
+    let elems: usize = module.elements.iter()
+        .filter(|e| matches!(e.kind, ParsedElementKind::Active { table_index: 0, offset_const: Some(_) }))
+        .map(|e| e.funcs.len()).sum();
+    let mut slots = SlotMap::new(elems.saturating_mul(2).saturating_add(module.split_points.len()).saturating_add(4096));
     for elem in &module.elements {
         if let ParsedElementKind::Active { table_index: 0, offset_const: Some(base) } = elem.kind {
             for (i, &func_idx) in elem.funcs.iter().enumerate() {
-                slots.insert(base + i as u32, func_idx);
+                check_dense_index(func_idx, total_funcs, "element segment function")?;
+                let slot = u32::try_from(i).ok().and_then(|n| base.checked_add(n)).filter(|&s| s != u32::MAX)
+                    .ok_or_else(|| error_fmt(format_args!("active element segment slot overflow at base {base} + {i}")))?;
+                slots.insert(slot, func_idx);
             }
         }
     }
-    slots
+    Ok(slots)
 }
 
 fn collect_main_roots(
     module: &ParsedModule,
-    split_funcs: &BTreeSet<u32>,
+    split_funcs: &DenseBitSet,
     wbg: &WbindgenDescriptors,
-) -> BTreeSet<u32> {
-    let mut roots = BTreeSet::new();
-    roots.extend(&wbg.generic_import_shims);
+) -> Result<DenseBitSet, CliError> {
+    let total_funcs = module.total_funcs() as usize;
+    let mut roots = DenseBitSet::with_capacity_bits(total_funcs);
+    roots.union_with(&wbg.generic_import_shims);
     for exp in &module.exports {
-        if exp.kind == ExternalKind::Func && !split_funcs.contains(&exp.index) {
+        if exp.kind == ExternalKind::Func && !split_funcs.contains(exp.index) {
+            check_dense_index(exp.index, total_funcs, "exported function")?;
             roots.insert(exp.index);
         }
     }
-    if let Some(start) = module.start_func.filter(|f| !split_funcs.contains(f)) {
+    if let Some(start) = module.start_func.filter(|&f| !split_funcs.contains(f)) {
+        check_dense_index(start, total_funcs, "start function")?;
         roots.insert(start);
     }
     for init in &module.linking.init_funcs {
         if let Some(LinkingSymbol::Func { index, .. }) =
             module.linking.symbols.get(init.symbol_index as usize)
+            && !split_funcs.contains(*index)
         {
-            if !split_funcs.contains(index) {
-                roots.insert(*index);
-            }
+            check_dense_index(*index, total_funcs, "init function")?;
+            roots.insert(*index);
         }
     }
     for g in &module.defined_globals {
-        roots.extend(g.init_funcs.iter().copied().filter(|f| !split_funcs.contains(f)));
+        for &f in &g.init_funcs {
+            if !split_funcs.contains(f) {
+                check_dense_index(f, total_funcs, "global init function")?;
+                roots.insert(f);
+            }
+        }
     }
-    roots
+    Ok(roots)
+}
+
+fn scan_chunk_owner(chunks: &[(&str, &Reachable)], mut has: impl FnMut(&Reachable) -> bool) -> OwnerSlot {
+    let mut slot = OwnerSlot::Unassigned;
+    for (idx, &(_, reach)) in chunks.iter().enumerate() {
+        if has(reach) {
+            if slot != OwnerSlot::Unassigned { return OwnerSlot::Shared; }
+            slot = OwnerSlot::Chunk(idx as u32);
+        }
+    }
+    slot
 }
 
 fn assign_ownership(
     module: &ParsedModule,
     split_entries: &BTreeMap<u32, SplitPoint>,
-    split_func_set: &BTreeSet<u32>,
+    split_func_set: &DenseBitSet,
     wbg: &WbindgenDescriptors,
-    existing_slots: &BTreeMap<u32, u32>,
+    existing_slots: &SlotMap,
     main_reach: &Reachable,
-    chunk_reach: &BTreeMap<String, Reachable>,
-) -> (BTreeMap<u32, Owner>, BTreeMap<u32, Owner>) {
-    let mut func_owner: BTreeMap<u32, Owner> = main_reach
-        .funcs
-        .iter()
-        .copied()
-        .filter(|&f| module.defined_func_offset(f).is_some())
-        .map(|f| (f, Owner::Main))
-        .collect();
+    chunks: &[(&str, &Reachable)],
+) -> Result<(Vec<OwnerSlot>, Vec<OwnerSlot>), CliError> {
+    if u32::try_from(chunks.len()).is_err() {
+        return Err(error_fmt(format_args!("split chunk count {} exceeds u32", chunks.len())));
+    }
+    let mut func_slots = vec![OwnerSlot::Unassigned; module.bodies.len()];
+    for f in main_reach.funcs.iter() {
+        if let Some(off) = module.defined_func_offset(f) {
+            func_slots[off] = OwnerSlot::Main;
+        }
+    }
     for (&f, point) in split_entries {
-        func_owner.insert(f, Owner::Chunk(point.logical_name.clone()));
+        if let Some(off) = module.defined_func_offset(f) {
+            let chunk_idx = chunks
+                .binary_search_by_key(&point.logical_name.as_str(), |&(name, _)| name)
+                .map_err(|_| error_fmt(format_args!("missing reachability for chunk `{}`", point.logical_name)))?;
+            func_slots[off] = OwnerSlot::Chunk(chunk_idx as u32);
+        }
     }
     for def_idx in 0..module.bodies.len() {
         let f = module.num_imported_funcs + def_idx as u32;
-        if func_owner.contains_key(&f) || wbg.pure_describe_funcs.contains(&f) {
+        if func_slots[def_idx] != OwnerSlot::Unassigned || wbg.pure_describe_funcs.contains(f) {
             continue;
         }
-        let users: Vec<&str> = chunk_reach
-            .iter()
-            .filter_map(|(name, r)| r.funcs.contains(&f).then_some(name.as_str()))
-            .collect();
-        match users.as_slice() {
-            [] => {}
-            [only] => {
-                func_owner.insert(f, Owner::Chunk((*only).to_string()));
-            }
-            _ => {
-                func_owner.insert(f, Owner::Shared);
-            }
-        }
+        func_slots[def_idx] = scan_chunk_owner(chunks, |r| r.funcs.contains(f));
     }
 
-    let mut data_owner: BTreeMap<u32, Owner> =
-        main_reach.data.iter().copied().map(|d| (d, Owner::Main)).collect();
+    let mut data_slots = vec![OwnerSlot::Unassigned; module.data_segments.len()];
+    for d in main_reach.data.iter() {
+        data_slots[d as usize] = OwnerSlot::Main;
+    }
 
     // Keep orphan active table-0 targets AND all data/functions reachable from them in `main`.
-    let orphan_table: BTreeSet<u32> = existing_slots
-        .values()
-        .copied()
-        .filter(|f| {
-            !func_owner.contains_key(f)
-                && !wbg.is_compile_time_descriptor(*f)
-                && module.defined_func_offset(*f).is_some()
+    let orphan_table: DenseBitSet = existing_slots
+        .iter()
+        .map(|(_, f)| f)
+        .filter(|&f| {
+            !wbg.is_compile_time_descriptor(f)
+                && module.defined_func_offset(f).is_some_and(|off| func_slots[off] == OwnerSlot::Unassigned)
         })
         .collect();
     if !orphan_table.is_empty() {
-        let extra = traverse_reachable(module, &orphan_table, split_func_set, &BTreeSet::new());
+        let extra = traverse_reachable(module, &orphan_table, split_func_set, &DenseBitSet::new())?;
         for f in extra.funcs {
-            if module.defined_func_offset(f).is_some() && !wbg.pure_describe_funcs.contains(&f) {
-                func_owner.insert(f, Owner::Main);
+            if let Some(off) = module.defined_func_offset(f)
+                && !wbg.pure_describe_funcs.contains(f)
+            {
+                func_slots[off] = OwnerSlot::Main;
             }
         }
         for d in extra.data {
-            data_owner.insert(d, Owner::Main);
+            data_slots[d as usize] = OwnerSlot::Main;
         }
     }
 
-    for d in 0..module.data_segments.len() as u32 {
-        if data_owner.contains_key(&d) {
+    for (d_usize, seg) in module.data_segments.iter().enumerate() {
+        if data_slots[d_usize] != OwnerSlot::Unassigned {
             continue;
         }
-        let users: Vec<&str> = chunk_reach
-            .iter()
-            .filter_map(|(name, r)| r.data.contains(&d).then_some(name.as_str()))
-            .collect();
-        match users.as_slice() {
-            [] if matches!(module.data_segments[d as usize].kind, ParsedDataKind::Active { .. }) => {
-                data_owner.insert(d, Owner::Main);
-            }
-            [] => {}
-            [only] => {
-                data_owner.insert(d, Owner::Chunk((*only).to_string()));
-            }
-            _ => {
-                data_owner.insert(d, Owner::Shared);
-            }
-        }
+        data_slots[d_usize] = match scan_chunk_owner(chunks, |r| r.data.contains(d_usize as u32)) {
+            OwnerSlot::Unassigned if matches!(seg.kind, ParsedDataKind::Active { .. }) => OwnerSlot::Main,
+            slot => slot,
+        };
     }
-    (func_owner, data_owner)
+    Ok((func_slots, data_slots))
 }
 
 fn assign_dispatch_slots(
     module: &ParsedModule,
     split_entries: &BTreeMap<u32, SplitPoint>,
-    existing_slots: &BTreeMap<u32, u32>,
-) -> (BTreeMap<u32, u32>, BTreeMap<u32, u32>, TableType) {
-    let mut all_table_slots = BTreeMap::new();
-    for (&slot, &func_idx) in existing_slots {
-        all_table_slots.entry(func_idx).or_insert(slot);
+    existing_slots: &SlotMap,
+) -> Result<(DenseMap, Arc<DenseMap>, TableType), CliError> {
+    let total_funcs = module.total_funcs() as usize;
+    let (mut all_table_slots, mut max_existing) = (DenseMap::with_capacity(total_funcs), 1u32);
+    for (slot, func_idx) in existing_slots.iter() {
+        check_dense_index(func_idx, total_funcs, "active element function")?;
+        let slot = checked_dense_value(slot as usize, "table slot")?;
+        if !all_table_slots.contains_key(func_idx) {
+            all_table_slots.insert(func_idx, slot);
+        }
+        max_existing = max_existing.max(slot + 1);
     }
     let existing_table = module.primary_table_type();
-    let max_existing = existing_slots.keys().next_back().map(|s| s + 1).unwrap_or(1);
-    let mut next_slot = existing_table
-        .map(|(_, _, t)| (t.initial as u32).max(max_existing))
-        .unwrap_or(max_existing)
-        .max(1);
+    let table_initial = match existing_table {
+        Some((_, _, t)) => u32::try_from(t.initial).map_err(|_| {
+            error_fmt(format_args!("primary table initial size {} exceeds u32", t.initial))
+        })?,
+        None => 0,
+    };
+    let mut next_slot = table_initial.max(max_existing).max(1);
 
     let mut ordered: Vec<(u32, &SplitPoint)> = split_entries.iter().map(|(&f, p)| (f, p)).collect();
     rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| {
         (&a.1.logical_name, &a.1.symbol, a.0) < (&b.1.logical_name, &b.1.symbol, b.0)
     });
 
-    let mut dispatch_slots = BTreeMap::new();
+    let mut dispatch_slots = DenseMap::with_capacity(total_funcs);
     for (func_idx, _) in ordered {
-        let slot = all_table_slots.get(&func_idx).copied().unwrap_or_else(|| {
-            let s = next_slot;
-            next_slot += 1;
-            s
-        });
+        check_dense_index(func_idx, total_funcs, "split-point function")?;
+        let slot = match all_table_slots.get(func_idx) {
+            Some(slot) => slot,
+            None => {
+                let s = next_slot;
+                next_slot = next_slot.checked_add(1).ok_or_else(|| {
+                    error_fmt(format_args!(
+                        "table slot overflow assigning dispatch slot for function {func_idx}"
+                    ))
+                })?;
+                s
+            }
+        };
         dispatch_slots.insert(func_idx, slot);
         all_table_slots.insert(func_idx, slot);
     }
@@ -551,37 +640,50 @@ fn assign_dispatch_slots(
             shared: false,
         },
     };
-    (dispatch_slots, all_table_slots, table_type)
+    Ok((dispatch_slots, Arc::new(all_table_slots), table_type))
 }
 
-fn group_by_owner(
-    logical_entries: &BTreeMap<String, BTreeSet<u32>>,
-    owners: &BTreeMap<u32, Owner>,
-) -> (Vec<u32>, Vec<u32>, BTreeMap<String, Vec<u32>>) {
-    let (mut main_v, mut shared_v) = (Vec::new(), Vec::new());
-    let mut chunk_v: BTreeMap<String, Vec<u32>> =
-        logical_entries.keys().map(|k| (k.clone(), Vec::new())).collect();
-    for (&idx, owner) in owners {
-        match owner {
-            Owner::Main => main_v.push(idx),
-            Owner::Shared => shared_v.push(idx),
-            Owner::Chunk(name) => chunk_v.entry(name.clone()).or_default().push(idx),
+fn group_by_owner(num_chunks: usize, base_idx: u32, slots: &[OwnerSlot]) -> (Vec<u32>, Vec<u32>, Vec<usize>, Vec<u32>) {
+    let (mut main_n, mut shared_n, mut off) = (0usize, 0usize, vec![0usize; num_chunks + 1]);
+    for &slot in slots {
+        match slot {
+            OwnerSlot::Unassigned => {}
+            OwnerSlot::Main => main_n += 1,
+            OwnerSlot::Shared => shared_n += 1,
+            OwnerSlot::Chunk(c) => off[c as usize + 1] += 1,
         }
     }
-    (main_v, shared_v, chunk_v)
+    for i in 0..num_chunks { off[i + 1] += off[i]; }
+    let (mut main_v, mut shared_v) = (Vec::with_capacity(main_n), Vec::with_capacity(shared_n));
+    let (mut items, mut cur) = (vec![0u32; off[num_chunks]], off[..num_chunks].to_vec());
+    for (i, &slot) in slots.iter().enumerate() {
+        let idx = base_idx + i as u32;
+        match slot {
+            OwnerSlot::Unassigned => {}
+            OwnerSlot::Main => main_v.push(idx),
+            OwnerSlot::Shared => shared_v.push(idx),
+            OwnerSlot::Chunk(c) => { let c = c as usize; items[cur[c]] = idx; cur[c] += 1; }
+        }
+    }
+    (main_v, shared_v, off, items)
 }
 
 fn traverse_reachable(
     module: &ParsedModule,
-    roots: &BTreeSet<u32>,
-    stop: &BTreeSet<u32>,
-    exclude: &BTreeSet<u32>,
-) -> Reachable {
-    let mut reach = Reachable::default();
+    roots: &DenseBitSet,
+    stop: &DenseBitSet,
+    exclude: &DenseBitSet,
+) -> Result<Reachable, CliError> {
+    let total_funcs = module.total_funcs() as usize;
+    let mut reach = Reachable {
+        funcs: DenseBitSet::with_capacity_bits(total_funcs),
+        data: DenseBitSet::with_capacity_bits(module.data_segments.len()),
+    };
     let (mut f_q, mut d_q) = (VecDeque::new(), VecDeque::new());
 
-    for &r in roots {
-        if !stop.contains(&r) && !exclude.contains(&r) && reach.funcs.insert(r) {
+    for r in roots {
+        check_dense_index(r, total_funcs, "function")?;
+        if !stop.contains(r) && !exclude.contains(r) && reach.funcs.insert(r) {
             f_q.push_back(r);
         }
     }
@@ -591,16 +693,18 @@ fn traverse_reachable(
                 continue;
             };
             let body = &module.bodies[off];
-            for &callee in &body.direct_funcs {
-                if !stop.contains(&callee)
-                    && !exclude.contains(&callee)
+            for &callee in module.edges.direct_funcs(&body.direct_funcs) {
+                check_dense_index(callee, total_funcs, "function reference")?;
+                if !stop.contains(callee)
+                    && !exclude.contains(callee)
                     && reach.funcs.insert(callee)
                 {
                     f_q.push_back(callee);
                 }
             }
-            for &d in &body.used_data {
-                if (d as usize) < module.data_segments.len() && reach.data.insert(d) {
+            for &d in module.edges.used_data(&body.used_data) {
+                check_dense_index(d, module.data_segments.len(), "data segment")?;
+                if reach.data.insert(d) {
                     d_q.push_back(d);
                 }
             }
@@ -614,7 +718,7 @@ fn traverse_reachable(
                     &mut reach,
                     &mut f_q,
                     &mut d_q,
-                );
+                )?;
             }
         }
         while let Some(d) = d_q.pop_front() {
@@ -629,24 +733,24 @@ fn traverse_reachable(
                         &mut reach,
                         &mut f_q,
                         &mut d_q,
-                    );
+                    )?;
                 }
             }
         }
     }
-    reach
+    Ok(reach)
 }
 
 fn enqueue_reloc(
     module: &ParsedModule,
     ty: RelocationType,
     index: u32,
-    stop: &BTreeSet<u32>,
-    exclude: &BTreeSet<u32>,
+    stop: &DenseBitSet,
+    exclude: &DenseBitSet,
     reach: &mut Reachable,
     f_q: &mut VecDeque<u32>,
     d_q: &mut VecDeque<u32>,
-) {
+) -> Result<(), CliError> {
     // `TypeIndexLeb` indexes the WASM type section directly (not the linking symbol table).
     if matches!(
         ty,
@@ -654,15 +758,15 @@ fn enqueue_reloc(
             | RelocationType::TableNumberLeb
             | RelocationType::SectionOffsetI32
     ) {
-        return;
+        return Ok(());
     }
     match module.linking.symbols.get(index as usize) {
-        Some(LinkingSymbol::Func { index: fn_idx, .. })
-            if !stop.contains(fn_idx)
-                && !exclude.contains(fn_idx)
-                && reach.funcs.insert(*fn_idx) =>
-        {
-            f_q.push_back(*fn_idx);
+        Some(LinkingSymbol::Func { index: fn_idx, .. }) => {
+            check_dense_index(*fn_idx, module.total_funcs() as usize, "relocation function symbol")?;
+            if !stop.contains(*fn_idx) && !exclude.contains(*fn_idx) && reach.funcs.insert(*fn_idx)
+            {
+                f_q.push_back(*fn_idx);
+            }
         }
         Some(LinkingSymbol::Data { symbol: Some(def), .. })
             if (def.index as usize) < module.data_segments.len()
@@ -672,12 +776,13 @@ fn enqueue_reloc(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn sort_funcs_canonical(module: &ParsedModule, funcs: &mut [u32]) {
     rune_core::sort::small_sort_unstable_by(funcs, |a, b| {
-        let na = module.func_names.get(a).map(String::as_str).unwrap_or("");
-        let nb = module.func_names.get(b).map(String::as_str).unwrap_or("");
+        let na = module.func_names.get(*a).unwrap_or("");
+        let nb = module.func_names.get(*b).unwrap_or("");
         (na, *a) < (nb, *b)
     });
 }

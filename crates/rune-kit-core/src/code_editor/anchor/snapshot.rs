@@ -1,13 +1,14 @@
 //! Build the fold-projected layout and map between source bytes, visual rows, and scroll offsets.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::Direction;
 use rune::text::RichLayoutOptions;
 
 use super::{
     CodeLayoutOptions, CodeLayoutSnapshot, LayoutRows, SnapshotMeasurer, SourceAnchor,
-    VisibleLineMetrics, VisualRow,
+    VisibleLineMetrics, VisualRow, line_index_for_byte, normalize_pad_y, normalize_wrap_width,
 };
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
 
@@ -36,12 +37,12 @@ impl CodeLayoutSnapshot {
         secure: bool,
     ) -> Self {
         let first_line = opts.first_line.max(1);
-        let pad_y = if opts.pad_y.is_finite() { opts.pad_y.max(0.0) } else { 0.0 };
+        let pad_y = normalize_pad_y(opts.pad_y);
         let line_height = {
             let h = opts.style.line_px();
             if h.is_finite() && h > 0.0 { h } else { 1.0 }
         };
-        let wrap_width = opts.wrap_width.filter(|&w| w.is_finite() && w > 0.0);
+        let wrap_width = normalize_wrap_width(opts.wrap_width);
         let line_count = starts.len();
         let line_ends: Box<[usize]> =
             (0..line_count).map(|i| line_content_end(source, &starts, i)).collect();
@@ -281,10 +282,36 @@ impl CodeLayoutSnapshot {
         self.rows.visible_lines.get(vis_idx).copied()
     }
 
+    #[inline]
+    pub(in crate::code_editor) fn source_text(&self) -> &str {
+        self.rows.folded_source.as_deref().unwrap_or(&self.rows.display)
+    }
+
+    #[inline]
+    pub(in crate::code_editor) fn line_starts(&self) -> &[usize] {
+        &self.rows.line_starts
+    }
+
+    #[inline]
+    pub(in crate::code_editor) fn clone_line_starts_or(
+        cached: Option<&Rc<Self>>,
+        owned: Option<Vec<usize>>,
+        resolve: impl FnOnce() -> Vec<usize>,
+    ) -> Vec<usize> {
+        owned.unwrap_or_else(|| cached.map_or_else(resolve, |s| s.line_starts().to_vec()))
+    }
+
+    #[inline]
+    pub(in crate::code_editor) fn clone_byte_map_for(
+        cached: Option<&Rc<Self>>,
+        owned: Option<FoldByteMap>,
+        folds: &FoldMap,
+    ) -> Option<FoldByteMap> {
+        owned.or_else(|| cached.filter(|s| folds.has_collapsed() && s.folds() == folds).map(|s| s.byte_map().clone()))
+    }
+
     fn floor_source_char_boundary(&self, byte: usize) -> usize {
-        let clamped = byte.min(self.source_len());
-        let source: &str = self.rows.folded_source.as_deref().unwrap_or(&self.rows.display);
-        source.floor_char_boundary(clamped)
+        self.source_text().floor_char_boundary(byte.min(self.source_len()))
     }
 
     /// Maps an authored UTF-8 `byte` offset (clamped to `source_len` and floored to a valid char
@@ -294,8 +321,7 @@ impl CodeLayoutSnapshot {
             return (0, 0);
         }
         let clamped = self.floor_source_char_boundary(byte);
-        let next = self.rows.line_starts.partition_point(|&s| s <= clamped);
-        let line = next.saturating_sub(1);
+        let line = line_index_for_byte(&self.rows.line_starts, clamped);
         (line, clamped.saturating_sub(self.rows.line_starts[line]))
     }
 

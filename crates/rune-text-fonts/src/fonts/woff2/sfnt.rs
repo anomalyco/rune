@@ -387,12 +387,14 @@ fn assemble_sfnt(
 
     let mut offset = header_len;
     let mut head_offset = None;
+    let mut tables_checksum = 0u32;
     for table in tables {
         let slice = table.data.as_slice();
         if &table.tag == b"head" {
             head_offset = Some(offset);
         }
         let checksum = opentype_checksum(slice);
+        tables_checksum = tables_checksum.wrapping_add(checksum);
         let off32 = u32::try_from(offset)
             .map_err(|_| Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
         let len32 = u32::try_from(slice.len())
@@ -414,7 +416,11 @@ fn assemble_sfnt(
     if let Some(h_off) = head_offset
         && h_off + 12 <= out.len()
     {
-        let whole = opentype_checksum(&out);
+        // `header_len` (`12 + 16 * num_tables`) and every emitted table slice (4-byte zero-padded
+        // above, with `head[8..12]` untouched since hashing) are 4-byte aligned, so summing the
+        // header checksum with `tables_checksum` matches scanning the entire `out` buffer.
+        let whole = opentype_checksum(&out[..header_len]).wrapping_add(tables_checksum);
+        debug_assert_eq!(whole, opentype_checksum(&out));
         let adj = HEAD_CHECKSUM_MAGIC.wrapping_sub(whole);
         out[h_off + 8..h_off + 12].copy_from_slice(&adj.to_be_bytes());
     }
@@ -545,8 +551,23 @@ fn write_sfnt_header(out: &mut Vec<u8>, flavor: u32, num_tables: u16) {
 
 /// Standard OpenType big-endian 32-bit wrapping checksum over 4-byte zero-padded `data`.
 pub fn opentype_checksum(data: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
+    let mut a0 = 0u32;
+    let mut a1 = 0u32;
+    let mut a2 = 0u32;
+    let mut a3 = 0u32;
+    let mut wide = data.chunks_exact(32);
+    for c in &mut wide {
+        a0 = a0.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        a1 = a1.wrapping_add(u32::from_be_bytes([c[4], c[5], c[6], c[7]]));
+        a2 = a2.wrapping_add(u32::from_be_bytes([c[8], c[9], c[10], c[11]]));
+        a3 = a3.wrapping_add(u32::from_be_bytes([c[12], c[13], c[14], c[15]]));
+        a0 = a0.wrapping_add(u32::from_be_bytes([c[16], c[17], c[18], c[19]]));
+        a1 = a1.wrapping_add(u32::from_be_bytes([c[20], c[21], c[22], c[23]]));
+        a2 = a2.wrapping_add(u32::from_be_bytes([c[24], c[25], c[26], c[27]]));
+        a3 = a3.wrapping_add(u32::from_be_bytes([c[28], c[29], c[30], c[31]]));
+    }
+    let mut sum = a0.wrapping_add(a1).wrapping_add(a2.wrapping_add(a3));
+    let mut chunks = wide.remainder().chunks_exact(4);
     for c in &mut chunks {
         sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
     }
@@ -557,4 +578,124 @@ pub fn opentype_checksum(data: &[u8]) -> u32 {
         sum = sum.wrapping_add(u32::from_be_bytes(tail));
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HEAD_CHECKSUM_MAGIC, MaterializedTable, TablePayload, Woff2Error, assemble_sfnt,
+        opentype_checksum,
+    };
+
+    fn reference_checksum(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        let mut chunks = data.chunks_exact(4);
+        for c in &mut chunks {
+            sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..rem.len()].copy_from_slice(rem);
+            sum = sum.wrapping_add(u32::from_be_bytes(tail));
+        }
+        sum
+    }
+
+    #[test]
+    fn opentype_checksum_matches_reference_across_lengths() {
+        for len in (0usize..=67).chain([127, 128, 129, 255, 256, 257, 1024]) {
+            let pattern: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(131).wrapping_add(len.wrapping_mul(17)) ^ 0xA5) as u8)
+                .collect();
+            assert_eq!(
+                opentype_checksum(&pattern),
+                reference_checksum(&pattern),
+                "pattern len={len}",
+            );
+
+            let ones = vec![0xFFu8; len];
+            assert_eq!(opentype_checksum(&ones), reference_checksum(&ones), "ones len={len}");
+        }
+    }
+
+    #[test]
+    fn assemble_sfnt_incremental_checksum_matches_full_scan() -> Result<(), Woff2Error> {
+        let t_one = [0x11u8];
+        let t_three = [0x22u8, 0x33, 0x44];
+        let t_glyf: Vec<u8> = (0u8..67).map(|i| i.wrapping_mul(29) ^ 0x5A).collect();
+        let mut t_head = [0x7Fu8; 54];
+        t_head[8..12].fill(0);
+        let t_hhea = [0xABu8; 36];
+        let t_maxp = [0xFFu8; 32];
+        let t_empty: [u8; 0] = [];
+
+        let specs: [([u8; 4], &[u8]); 7] = [
+            (*b"aaa1", &t_one),
+            (*b"bbb3", &t_three),
+            (*b"glyf", &t_glyf),
+            (*b"head", &t_head),
+            (*b"hhea", &t_hhea),
+            (*b"maxp", &t_maxp),
+            (*b"zzzz", &t_empty),
+        ];
+        let tables: Vec<MaterializedTable<'_>> = specs
+            .iter()
+            .enumerate()
+            .map(|(entry_index, &(tag, slice))| MaterializedTable {
+                entry_index,
+                tag,
+                data: TablePayload::Borrowed(slice),
+            })
+            .collect();
+
+        let sfnt = assemble_sfnt(0x0001_0000, &tables, 4096)?;
+        assert_eq!(sfnt.len(), 324);
+        assert_eq!(reference_checksum(&sfnt), HEAD_CHECKSUM_MAGIC);
+
+        let head_dir = 12 + 3 * 16;
+        assert_eq!(&sfnt[head_dir..head_dir + 4], b"head");
+        let head_off = u32::from_be_bytes([
+            sfnt[head_dir + 8],
+            sfnt[head_dir + 9],
+            sfnt[head_dir + 10],
+            sfnt[head_dir + 11],
+        ]) as usize;
+        assert_eq!(head_off, 200);
+
+        let adj = u32::from_be_bytes([
+            sfnt[head_off + 8],
+            sfnt[head_off + 9],
+            sfnt[head_off + 10],
+            sfnt[head_off + 11],
+        ]);
+        let mut unadjusted = sfnt.clone();
+        unadjusted[head_off + 8..head_off + 12].fill(0);
+        assert_eq!(adj, HEAD_CHECKSUM_MAGIC.wrapping_sub(reference_checksum(&unadjusted)));
+
+        for (i, &(tag, slice)) in specs.iter().enumerate() {
+            let dir = 12 + i * 16;
+            assert_eq!(&sfnt[dir..dir + 4], &tag);
+            let stored = u32::from_be_bytes([
+                sfnt[dir + 4],
+                sfnt[dir + 5],
+                sfnt[dir + 6],
+                sfnt[dir + 7],
+            ]);
+            assert_eq!(stored, reference_checksum(slice));
+        }
+
+        let no_head = assemble_sfnt(
+            0x0001_0000,
+            &[MaterializedTable {
+                entry_index: 0,
+                tag: *b"bbb3",
+                data: TablePayload::Borrowed(&t_three),
+            }],
+            4096,
+        )?;
+        assert_eq!(no_head.len(), 12 + 16 + 4);
+        assert_eq!(&no_head[28..32], &[0x22, 0x33, 0x44, 0x00]);
+        Ok(())
+    }
 }

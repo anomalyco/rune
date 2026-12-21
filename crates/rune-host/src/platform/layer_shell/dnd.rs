@@ -248,16 +248,16 @@ impl LayerSurface {
     pub fn sync_data_device(&mut self) {
         let surface_live = !self.state.readiness.closed() && !self.state.readiness.closing();
         let has_device = self.state.dnd.reg.is_some();
+        let has_seat = self.state.want_overlay_pointer && self.globals.bound_primary_seat().is_some();
         let has_manager = has_device
             || (surface_live
                 && !self.globals.is_dead()
-                && self.state.want_overlay_pointer
-                && self.seat.is_some()
+                && has_seat
                 && self.globals.has_data_device_manager());
         match dnd_machine::sync_data_device(
             has_device,
             self.state.want_overlay_pointer,
-            self.seat.is_some(),
+            has_seat,
             has_manager,
             surface_live,
         ) {

@@ -56,7 +56,7 @@ impl AdvanceBounds {
     }
 }
 
-const MAX_REACHABLE_GLYPHS: usize = 512;
+pub(super) const MAX_REACHABLE_GLYPHS: usize = 512;
 const MAX_CLOSURE_ITERS: usize = 64;
 const MAX_RELAX_ITERS: usize = 64;
 const MIRROR_PAIRS: [(u8, u8); 4] = [(b'(', b')'), (b'<', b'>'), (b'[', b']'), (b'{', b'}')];
@@ -90,12 +90,13 @@ impl Reachable {
         }
     }
 
-    pub(super) fn insert(
-        &mut self,
-        gid: GlyphId,
-        adv_of: &impl Fn(GlyphId) -> Option<u16>,
-        is_mark: &impl Fn(GlyphId) -> bool,
-    ) -> Option<usize> {
+    #[inline]
+    pub(super) fn insert(&mut self, gid: GlyphId, adv_of: &impl Fn(GlyphId) -> Option<u16>, is_mark: &impl Fn(GlyphId) -> bool) -> Option<usize> {
+        self.insert_dyn(gid, adv_of, is_mark)
+    }
+
+    #[inline(never)]
+    fn insert_dyn(&mut self, gid: GlyphId, adv_of: &dyn Fn(GlyphId) -> Option<u16>, is_mark: &dyn Fn(GlyphId) -> bool) -> Option<usize> {
         if let Some(&idx) = self.index_of.get(&gid) {
             return Some(idx);
         }
@@ -111,15 +112,25 @@ impl Reachable {
     }
 }
 
+/// Flat CSR ligature edges (`components -> target` index); zero heap allocation when empty.
+pub(super) struct LigEdges { comps: Vec<u16>, edges: Vec<(u32, u16, u16)> }
+
+impl LigEdges {
+    #[inline] pub(super) const fn new() -> Self { Self { comps: Vec::new(), edges: Vec::new() } }
+    #[inline] pub(super) fn iter(&self) -> impl Iterator<Item = (&[u16], usize)> {
+        self.edges.iter().map(|&(s, n, t)| (&self.comps[s as usize..s as usize + usize::from(n)], usize::from(t)))
+    }
+}
+
 struct RelaxGraph<'a, 'b, 'f> {
     reach: &'a Reachable,
     single_edges: &'a [(usize, usize)],
-    lig_edges: &'a [(Vec<usize>, usize)],
+    lig_edges: &'a LigEdges,
     inp: &'a BoundsInput<'b, 'f>,
 }
 
-fn lig_fits(comps: &[usize], src_len: Option<&[usize]>, max_lig: usize) -> bool {
-    src_len.is_none_or(|sl| comps.iter().fold(0_usize, |a, &c| a.saturating_add(sl[c])) <= max_lig)
+fn lig_fits(comps: &[u16], src_len: Option<&[usize]>, max_lig: usize) -> bool {
+    src_len.is_none_or(|sl| comps.iter().fold(0_usize, |a, &c| a.saturating_add(sl[usize::from(c)])) <= max_lig)
 }
 
 /// Computes sound lower and upper bounds in font units on the advance contributed by each printable
@@ -139,7 +150,7 @@ pub(super) fn compute_advance_bounds(
     let hmtx = inp.font.hmtx().ok()?;
     let adv_of = |g: GlyphId| hmtx.advance(g);
     let mut reach = Reachable::new();
-    let (mut single_edges, mut lig_edges) = (Vec::new(), Vec::new());
+    let (mut single_edges, mut lig_edges) = (Vec::new(), LigEdges::new());
     for s in 0..ASCII_COUNT {
         let b = ASCII_START + s as u8;
         if !has_byte(inp.eligible, b) || inp.cmap_gids[s] == GlyphId::NOTDEF {
@@ -218,12 +229,10 @@ fn compute_min_source_len(g: &RelaxGraph<'_, '_, '_>) -> Option<Vec<usize>> {
                 changed = true;
             }
         }
-        for (comps, lg) in g.lig_edges {
-            let sum = comps
-                .iter()
-                .fold(0_usize, |acc, &c| acc.saturating_add(len[c]));
-            if sum < len[*lg] {
-                len[*lg] = sum;
+        for (comps, lg) in g.lig_edges.iter() {
+            let sum = comps.iter().fold(0_usize, |acc, &c| acc.saturating_add(len[usize::from(c)]));
+            if sum < len[lg] {
+                len[lg] = sum;
                 changed = true;
             }
         }
@@ -253,13 +262,13 @@ fn relax_max(
                 changed = true;
             }
         }
-        for (comps, lg) in g.lig_edges {
+        for (comps, lg) in g.lig_edges.iter() {
             if !lig_fits(comps, sl, max_lig) {
                 continue;
             }
-            let &first = comps.first()?;
-            let sum: i64 = comps.iter().map(|&c| i64::from(pot[c])).sum();
-            let target = i64::from(pot[*lg]);
+            let first = usize::from(*comps.first()?);
+            let sum: i64 = comps.iter().map(|&c| i64::from(pot[usize::from(c)])).sum();
+            let target = i64::from(pot[lg]);
             if sum < target {
                 pot[first] =
                     i32::try_from(i64::from(pot[first]).checked_add(target - sum)?).ok()?;
@@ -297,7 +306,7 @@ fn relax_max(
     Some(out)
 }
 
-fn drain_min_excess(pot: &mut [i32], comps: &[usize], mut excess: i64) -> Option<()> {
+fn drain_min_excess(pot: &mut [i32], comps: &[u16], mut excess: i64) -> Option<()> {
     if comps.is_empty() {
         return None;
     }
@@ -307,7 +316,8 @@ fn drain_min_excess(pot: &mut [i32], comps: &[usize], mut excess: i64) -> Option
             if excess <= 0 {
                 return Some(());
             }
-            let cur = i64::from(pot[c]);
+            let ci = usize::from(c);
+            let cur = i64::from(pot[ci]);
             if cur <= 0 {
                 continue;
             }
@@ -317,15 +327,16 @@ fn drain_min_excess(pot: &mut [i32], comps: &[usize], mut excess: i64) -> Option
             } else {
                 cur.min((excess as u64).div_ceil(mult) as i64)
             };
-            pot[c] = i32::try_from(cur - drop).ok()?;
+            pot[ci] = i32::try_from(cur - drop).ok()?;
             excess -= drop * (mult as i64);
         }
     }
     if excess > 0 {
         let first = *comps.first()?;
+        let fi = usize::from(first);
         let mult = comps.iter().filter(|&&x| x == first).count() as u64;
         let drop = (excess as u64).div_ceil(mult) as i64;
-        pot[first] = i32::try_from(i64::from(pot[first]).checked_sub(drop)?).ok()?;
+        pot[fi] = i32::try_from(i64::from(pot[fi]).checked_sub(drop)?).ok()?;
     }
     Some(())
 }
@@ -353,12 +364,12 @@ fn relax_min(
                 changed = true;
             }
         }
-        for (comps, lg) in g.lig_edges {
+        for (comps, lg) in g.lig_edges.iter() {
             if !lig_fits(comps, sl, max_lig) {
                 continue;
             }
-            let sum: i64 = comps.iter().map(|&c| i64::from(pot[c])).sum();
-            let target = i64::from(pot[*lg]);
+            let sum: i64 = comps.iter().map(|&c| i64::from(pot[usize::from(c)])).sum();
+            let target = i64::from(pot[lg]);
             if sum > target {
                 if drain_min_excess(&mut pot, comps, sum - target).is_none() {
                     return fail;
@@ -404,9 +415,9 @@ fn compute_gsub_masks(g: &RelaxGraph<'_, '_, '_>) -> (u128, u128) {
     for &(a, _) in g.single_edges {
         is_single[a] = true;
     }
-    for (comps, _) in g.lig_edges {
+    for (comps, _) in g.lig_edges.iter() {
         for &c in comps {
-            is_lig[c] = true;
+            is_lig[usize::from(c)] = true;
         }
     }
     let mut converged = false;
@@ -454,17 +465,17 @@ fn compute_gsub_masks(g: &RelaxGraph<'_, '_, '_>) -> (u128, u128) {
     (mut_mask, lig_mask)
 }
 
+#[derive(Clone, Copy)]
+struct GlyphQueries<'a> { adv_of: &'a dyn Fn(GlyphId) -> Option<u16>, is_mark: &'a dyn Fn(GlyphId) -> bool }
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn collect_gsub_closure(
-    gsub: &Gsub<'_>,
-    gsub_active: &[u16],
-    gsub_nested: &[u16],
-    adv_of: &impl Fn(GlyphId) -> Option<u16>,
-    is_mark: &impl Fn(GlyphId) -> bool,
-    reach: &mut Reachable,
-    single_edges: &mut Vec<(usize, usize)>,
-    lig_edges: &mut Vec<(Vec<usize>, usize)>,
-) -> Option<()> {
+#[inline]
+pub(super) fn collect_gsub_closure(gsub: &Gsub<'_>, gsub_active: &[u16], gsub_nested: &[u16], adv_of: &impl Fn(GlyphId) -> Option<u16>, is_mark: &impl Fn(GlyphId) -> bool, reach: &mut Reachable, single_edges: &mut Vec<(usize, usize)>, lig_edges: &mut LigEdges) -> Option<()> {
+    collect_gsub_closure_dyn(gsub, gsub_active, gsub_nested, GlyphQueries { adv_of, is_mark }, reach, single_edges, lig_edges)
+}
+
+#[inline(never)]
+fn collect_gsub_closure_dyn(gsub: &Gsub<'_>, gsub_active: &[u16], gsub_nested: &[u16], q: GlyphQueries<'_>, reach: &mut Reachable, single_edges: &mut Vec<(usize, usize)>, lig_edges: &mut LigEdges) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
     let mut all = Vec::with_capacity(gsub_active.len() + gsub_nested.len());
     all.extend_from_slice(gsub_active);
@@ -513,7 +524,7 @@ pub(super) fn collect_gsub_closure(
                 for idx in scan_start..prev_len {
                     let g = reach.glyphs[idx];
                     if let Some(next) = sub.apply(g).ok()? {
-                        let next_idx = reach.insert(next, adv_of, is_mark)?;
+                        let next_idx = reach.insert_dyn(next, q.adv_of, q.is_mark)?;
                         if next_idx != idx {
                             single_edges.push((idx, next_idx));
                         }
@@ -552,13 +563,14 @@ pub(super) fn collect_gsub_closure(
                         if !all_in || !has_new {
                             continue;
                         }
-                        let mut comps = Vec::with_capacity(1 + trailing.len());
-                        comps.push(idx);
-                        for c in trailing.iter() {
-                            comps.push(reach.index_of[&c]);
-                        }
-                        let lg_idx = reach.insert(lig.ligature_glyph(), adv_of, is_mark)?;
-                        lig_edges.push((comps, lg_idx));
+                        let start = u32::try_from(lig_edges.comps.len()).ok()?;
+                        let len = trailing.len().checked_add(1).and_then(|k| u16::try_from(k).ok())?;
+                        let first = u16::try_from(idx).ok()?;
+                        let target = u16::try_from(reach.insert_dyn(lig.ligature_glyph(), q.adv_of, q.is_mark)?).ok()?;
+                        lig_edges.comps.reserve(usize::from(len));
+                        lig_edges.comps.push(first);
+                        for c in trailing.iter() { lig_edges.comps.push(u16::try_from(reach.index_of[&c]).ok()?); }
+                        lig_edges.edges.push((start, len, target));
                     }
                 }
             }
@@ -576,13 +588,13 @@ pub(super) fn collect_gsub_closure(
     for li in forbid_lookups {
         let covered = match lookups.get(usize::from(li)).ok()?.subtables().ok()? {
             SubstitutionSubtables::Multiple(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             SubstitutionSubtables::Alternate(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             SubstitutionSubtables::Reverse(subs) => {
-                any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)?
+                any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)?
             }
             _ => return None,
         };
@@ -593,17 +605,11 @@ pub(super) fn collect_gsub_closure(
     Some(())
 }
 
-fn any_subtable_covers<'a, T>(
-    subs: impl Iterator<Item = Result<T, rune_font::FontError>>,
-    cov_of: impl Fn(&T) -> rune_font::audit::Coverage<'a>,
-    glyphs: &[GlyphId],
-) -> Option<bool> {
-    for sub in subs {
-        let sub = sub.ok()?;
-        let cov = cov_of(&sub);
-        if glyphs.iter().any(|&g| cov.get(g).is_some()) {
-            return Some(true);
-        }
+#[inline(never)]
+fn any_coverage_hits(covs: &mut dyn Iterator<Item = Result<rune_font::audit::Coverage<'_>, rune_font::FontError>>, glyphs: &[GlyphId]) -> Option<bool> {
+    for cov in covs {
+        let cov = cov.ok()?;
+        if glyphs.iter().any(|&g| cov.get(g).is_some()) { return Some(true); }
     }
     Some(false)
 }
@@ -628,6 +634,7 @@ fn accumulate_gpos_bounds(
         return Some((extra_min, extra_max, false));
     };
     let lookups = gpos.lookup_list().ok()?;
+    let mut scratch: Vec<i32> = Vec::new();
     for &li in gpos_active {
         let lookup = lookups.get(usize::from(li)).ok()?;
         let flag = lookup.lookup_flag();
@@ -642,7 +649,8 @@ fn accumulate_gpos_bounds(
             | PositionSubtables::MarkToLig(_)
             | PositionSubtables::MarkToMark(_) => {}
             PositionSubtables::Single(subs) => {
-                let (mut lm_min, mut lm_max) = (vec![0_i32; n], vec![0_i32; n]);
+                if scratch.is_empty() { scratch.resize(n * 4, 0); } else { scratch[..n * 2].fill(0); }
+                let (lm_min, lm_max) = scratch[..n * 2].split_at_mut(n);
                 for sub in subs.iter() {
                     let sub = sub.ok()?;
                     for (i, &g) in reach.glyphs.iter().enumerate() {
@@ -653,39 +661,24 @@ fn accumulate_gpos_bounds(
                         }
                     }
                 }
-                for (e, d) in extra_min.iter_mut().zip(lm_min) {
-                    *e = e.checked_add(d)?;
-                }
-                for (e, d) in extra_max.iter_mut().zip(lm_max) {
-                    *e = e.checked_add(d)?;
-                }
+                for (e, &d) in extra_min.iter_mut().zip(lm_min.iter()) { *e = e.checked_add(d)?; }
+                for (e, &d) in extra_max.iter_mut().zip(lm_max.iter()) { *e = e.checked_add(d)?; }
             }
             PositionSubtables::Pair(subs) => {
-                let (mut min1, mut max1, mut min2, mut max2) = (
-                    vec![0_i32; n],
-                    vec![0_i32; n],
-                    vec![0_i32; n],
-                    vec![0_i32; n],
-                );
-                for sub in subs.iter() {
-                    let mut out = PairLookupBounds {
-                        min1: &mut min1,
-                        max1: &mut max1,
-                        min2: &mut min2,
-                        max2: &mut max2,
-                        has_value2: &mut has_pair_value2,
-                    };
-                    accumulate_pair_subtable(sub.ok()?, reach, &mut out)?;
-                }
-                for ((e, d1), d2) in extra_min.iter_mut().zip(min1).zip(min2) {
+                if scratch.is_empty() { scratch.resize(n * 4, 0); } else { scratch.fill(0); }
+                let (p1, p2) = scratch.split_at_mut(n * 2);
+                let ((min1, max1), (min2, max2)) = (p1.split_at_mut(n), p2.split_at_mut(n));
+                let mut out = PairLookupBounds { min1, max1, min2, max2, has_value2: &mut has_pair_value2 };
+                for sub in subs.iter() { accumulate_pair_subtable(sub.ok()?, reach, &mut out)?; }
+                for ((e, &d1), &d2) in extra_min.iter_mut().zip(out.min1.iter()).zip(out.min2.iter()) {
                     *e = e.checked_add(d1)?.checked_add(d2)?;
                 }
-                for ((e, d1), d2) in extra_max.iter_mut().zip(max1).zip(max2) {
+                for ((e, &d1), &d2) in extra_max.iter_mut().zip(out.max1.iter()).zip(out.max2.iter()) {
                     *e = e.checked_add(d1)?.checked_add(d2)?;
                 }
             }
             PositionSubtables::Cursive(subs) => {
-                if any_subtable_covers(subs.iter(), |s| s.coverage(), &reach.glyphs)? {
+                if any_coverage_hits(&mut subs.iter().map(|r| r.map(|s| s.coverage())), &reach.glyphs)? {
                     return None;
                 }
             }

@@ -13,15 +13,11 @@ use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplay
 use rune_wayland::protocol::wl_callback::{self, WlCallback};
 use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_surface::{self, WlSurface};
-use rune_wayland::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPointer}, wl_keyboard::{self, WlKeyboard}, wl_touch::{self, WlTouch}};
-use rune_wayland::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
-use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
-use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use rune_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
-use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1};
-use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
-use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
@@ -41,6 +37,7 @@ use crate::{OverlayInput, OverlayOptions, OverlayPlacement};
 #[doc(hidden)] pub mod outside;
 #[doc(hidden)] pub mod placement;
 #[doc(hidden)] pub mod role;
+#[doc(hidden)] pub mod seat;
 #[doc(hidden)] pub mod shortcuts_inhibit;
 #[doc(hidden)] pub mod surface;
 #[doc(hidden)] pub mod sync;
@@ -57,7 +54,7 @@ use crate::{OverlayInput, OverlayOptions, OverlayPlacement};
 #[doc(hidden)] pub use sync::{HideSync, SyncPoll};
 #[cfg_attr(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")), allow(unused_imports))]
 #[doc(hidden)] pub use watch::Watch;
-use keymap::{key_event, key_modifier_state, key_mods, read_keymap_fd, unmodified_text};
+use keymap::{key_event, key_modifier_state, key_mods, unmodified_text};
 #[doc(hidden)] pub use keymap::{modifier_keysym, named_keysym};
 #[cfg(any(test, feature = "test-hooks"))]
 use keymap::feed_compose;
@@ -122,6 +119,15 @@ impl CloseSyncState {
     }
 }
 
+/// Per-seat UI-thread keyboard state kept strictly on the owning `LayerSurface`'s thread.
+#[derive(Default)]
+#[doc(hidden)] pub struct SeatKeyboardState {
+    #[doc(hidden)] pub xkb: Option<xkb::State>,
+    #[doc(hidden)] pub xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
+    #[doc(hidden)] pub mod_state: Option<keyboard::ModState>,
+    #[doc(hidden)] pub repeat: repeat::State,
+}
+
 #[derive(Default)]
 #[doc(hidden)] pub struct State {
     /// How far the compositor has got with the surface: its first configure is what makes it
@@ -144,33 +150,34 @@ impl CloseSyncState {
     #[doc(hidden)] pub frame_done: Vec<u64>,
     #[doc(hidden)] pub input: Vec<Input>,
     #[doc(hidden)] pub surface: Option<WlSurface>,
+    /// Derived surface-wide hover summary (prefers an entered overlay seat over a catcher).
     #[doc(hidden)] pub over: Over,
+    /// Per-seat pointer location (`Overlay` with its own enter serial/cursor/pos, or `Catcher`).
+    #[doc(hidden)] pub pointer_over: rune_core::fx::FxHashMap<u32, Over>,
     #[doc(hidden)] pub keyboard_focus: keyboard::FocusState,
+    /// Shared `wl_seat` global names whose keyboard is currently entered on this surface.
+    #[doc(hidden)] pub focused_seats: rune_core::fx::FxHashSet<u32>,
     #[doc(hidden)] pub want_overlay_pointer: bool,
     #[doc(hidden)] pub want_catcher_pointer: bool,
     #[doc(hidden)] pub want_keys: bool,
-    #[doc(hidden)] pub capabilities: Option<wl_seat::Capability>,
-    #[doc(hidden)] pub pointer: Option<WlPointer>,
-    #[doc(hidden)] pub pointer_axis: pointer::State,
-    /// A finger on the surface acts as the primary button, so a tap is a click.
-    #[doc(hidden)] pub touch: Option<WlTouch>,
-    #[doc(hidden)] pub finger: touch::State,
-    /// `wp_cursor_shape_manager_v1` when the compositor has it, and its device for `pointer`.
-    #[doc(hidden)] pub shapes: Option<WpCursorShapeManagerV1>,
-    #[doc(hidden)] pub shape: Option<WpCursorShapeDeviceV1>,
-    /// `zwp_pointer_gestures_v1` when the compositor has it, its pinch proxy, and pinch state.
-    #[doc(hidden)] pub pointer_gestures: Option<ZwpPointerGesturesV1>,
-    #[doc(hidden)] pub pinch_gesture: Option<ZwpPointerGesturePinchV1>,
+    /// Registry global name of the shared `wl_seat` represented by `over`.
+    #[doc(hidden)] pub pointer_seat: Option<u32>,
+    /// Most recently entered focused `wl_seat` global name (for modifier snapshots).
+    #[doc(hidden)] pub keyboard_seat: Option<u32>,
+    /// Registry global name of the shared `wl_seat` whose `zwp_text_input_v3` entered this surface.
+    #[doc(hidden)] pub text_input_seat: Option<u32>,
+    /// Registry global name of the shared `wl_seat` that produced `input_serial`.
+    #[doc(hidden)] pub input_serial_seat: Option<u32>,
+    /// Per-seat pending pointer axis/scroll accumulator (flushed on that seat's `wl_pointer.frame`).
+    #[doc(hidden)] pub pointer_axes: rune_core::fx::FxHashMap<u32, pointer::State>,
+    /// Per-seat active finger state; one finger per seat acts as the primary button.
+    #[doc(hidden)] pub fingers: rune_core::fx::FxHashMap<u32, touch::State>,
     #[doc(hidden)] pub pinch: pinch::State,
-    #[doc(hidden)] pub keyboard: Option<WlKeyboard>,
-    #[doc(hidden)] pub xkb: Option<xkb::State>,
-    #[doc(hidden)] pub xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
+    /// Per-seat UI-thread XKB, modifier, and repeat state (`!Send` via libxkbcommon).
+    #[doc(hidden)] pub keyboards: rune_core::fx::FxHashMap<u32, SeatKeyboardState>,
     #[doc(hidden)] pub compose: compose::Slot,
     #[doc(hidden)] pub escape_cancel: crate::input::dead_key::State,
-    #[doc(hidden)] pub mod_state: Option<keyboard::ModState>,
     #[doc(hidden)] pub repeat_seq: crate::machine::Seq,
-    #[doc(hidden)] pub repeat: repeat::State,
-    #[doc(hidden)] pub text_input: Option<ZwpTextInputV3>,
     #[doc(hidden)] pub text_input_state: text_input_machine::State,
     #[doc(hidden)] pub idle_inhibit: idle_inhibit_machine::State,
     #[doc(hidden)] pub idle_inhibitor: Option<ZwpIdleInhibitorV1>,
@@ -200,14 +207,7 @@ impl CloseSyncState {
     #[doc(hidden)] pub lock_configured: bool,
 }
 
-impl Dispatch<WlSeat, ()> for State {
-    fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: rune_wayland::WEnum::Value(caps) } = event {
-            state.capabilities = Some(caps);
-            state.update_seat(seat, qh);
-        }
-    }
-}
+
 impl State {
     fn step_readiness(&mut self, event: readiness::Event, conn: &Connection, qh: &QueueHandle<Self>) {
         for effect in readiness::step(&mut self.readiness, event) {
@@ -225,7 +225,7 @@ impl State {
                 conn.backend().destroy_object(&cb.id()).ok();
             }
             self.frame_done.clear();
-            self.step_repeat(repeat::Event::Stop);
+            self.stop_surface_repeats();
             self.reset_compose();
         }
         if self.readiness.closed() {
@@ -264,8 +264,66 @@ impl State {
         }
     }
 
-    fn step_repeat(&mut self, event: repeat::Event) {
-        let _ = repeat::step(&mut self.repeat_seq, &mut self.repeat, event);
+    /// Stops held-key repeat across every seat when the surface itself releases keys, hides, or ends.
+    pub(super) fn stop_surface_repeats(&mut self) {
+        for kb in self.keyboards.values_mut() {
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+        }
+    }
+
+    pub(super) fn stop_repeat_for(&mut self, seat: u32) {
+        if let Some(kb) = self.keyboards.get_mut(&seat) {
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
+        }
+    }
+
+    pub(super) fn next_repeat_deadline(&self) -> Option<crate::time::Instant> {
+        self.keyboards.values().filter_map(|kb| kb.repeat.deadline()).min()
+    }
+
+    pub(super) fn armed_repeats(&self) -> Vec<(u32, crate::machine::Attempt)> {
+        let mut out: Vec<(u32, crate::machine::Attempt)> = self
+            .keyboards
+            .iter()
+            .filter_map(|(&seat, kb)| kb.repeat.attempt().map(|a| (seat, a)))
+            .collect();
+        out.sort_unstable_by_key(|&(seat, _)| seat);
+        out
+    }
+
+    pub(super) fn is_seat_focused(&self, seat: u32) -> bool {
+        self.keyboard_focus.focused() && self.focused_seats.contains(&seat)
+    }
+
+    pub(super) fn sync_over_summary(&mut self) {
+        if let Some(seat) = self.pointer_seat
+            && let Some(&over) = self.pointer_over.get(&seat)
+        {
+            self.over = over;
+            return;
+        }
+        if let Some((&seat, &over)) = self
+            .pointer_over
+            .iter()
+            .filter(|(_, o)| o.inside_overlay())
+            .min_by_key(|&(&s, _)| s)
+            .or_else(|| self.pointer_over.iter().min_by_key(|&(&s, _)| s))
+        {
+            self.pointer_seat = Some(seat);
+            self.over = over;
+        } else {
+            self.pointer_seat = None;
+            self.over = Over::Outside;
+        }
+    }
+
+    pub(super) fn seat_xkb_mods(&self, seat: Option<u32>) -> Option<(crate::Mods, crate::KeyModifierState)> {
+        let kb = seat
+            .or(self.keyboard_seat)
+            .and_then(|s| self.keyboards.get(&s))
+            .or_else(|| (self.keyboards.len() == 1).then(|| self.keyboards.values().next()).flatten())?;
+        let xkb = kb.xkb.as_ref()?;
+        Some((key_mods(xkb, kb.xkb_mod_masks), key_modifier_state(xkb, kb.xkb_mod_masks)))
     }
 
     fn reset_compose(&mut self) {
@@ -294,8 +352,23 @@ impl State {
         destroyed
     }
 
-    fn step_pointer(&mut self, event: pointer::Event) {
-        for effect in pointer::step(&mut self.pointer_axis, event) {
+    pub(super) fn step_pointer_for(&mut self, seat: u32, event: pointer::Event) {
+        let effects = match event {
+            pointer::Event::Reset => {
+                let Some(mut axis) = self.pointer_axes.remove(&seat) else { return };
+                pointer::step(&mut axis, pointer::Event::Reset)
+            }
+            pointer::Event::Frame { .. } => {
+                let Some(axis) = self.pointer_axes.get_mut(&seat) else { return };
+                let effects = pointer::step(axis, event);
+                if matches!(*axis, pointer::State::Idle { pending: None }) {
+                    self.pointer_axes.remove(&seat);
+                }
+                effects
+            }
+            _ => pointer::step(self.pointer_axes.entry(seat).or_default(), event),
+        };
+        for effect in effects {
             let pointer::Effect::Wheel(wheel) = effect;
             self.input.push(Input::Wheel(wheel));
         }
@@ -323,18 +396,18 @@ impl State {
         crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
     }
 
-    fn flush_pointer_frame(&mut self, framed: bool) {
-        let masks = self.xkb_mod_masks;
-        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, |xkb| key_mods(xkb, masks));
-        self.step_pointer(pointer::Event::Frame { mods, framed });
+    fn flush_pointer_frame(&mut self, seat: u32, framed: bool) {
+        let mods = self.seat_xkb_mods(Some(seat)).map_or_else(crate::Mods::default, |(m, _)| m);
+        self.step_pointer_for(seat, pointer::Event::Frame { mods, framed });
     }
-    fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
+    fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
         // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
         // nothing below can wrap onto keycode 7 or panic on the addition.
         let Some(keycode) = keyboard::xkb_keycode(key) else { return };
-        let Some(xkb) = &self.xkb else { return };
-        let masks = self.xkb_mod_masks;
+        let Some(kb) = self.keyboards.get(&seat) else { return };
+        let Some(xkb) = &kb.xkb else { return };
+        let masks = kb.xkb_mod_masks;
         let physical = match rune_el::shortcuts::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
@@ -359,86 +432,26 @@ impl State {
         }
     }
 
-    fn fire_repeat(&mut self, attempt: crate::machine::Attempt, now: crate::time::Instant) {
-        for effect in repeat::step(&mut self.repeat_seq, &mut self.repeat, repeat::Event::Due { attempt, now }) {
-            match effect {
-                repeat::Effect::Repeat { key } => {
-                    if self.keyboard_focus.focused() {
-                        self.emit_key(key, true, true);
-                    }
-                }
-                repeat::Effect::WakeAt(_) => {}
+    fn fire_repeat(&mut self, seat: u32, attempt: crate::machine::Attempt, now: crate::time::Instant) {
+        if !self.is_seat_focused(seat) {
+            self.stop_repeat_for(seat);
+            return;
+        }
+        let effects = {
+            let Some(kb) = self.keyboards.get_mut(&seat) else { return };
+            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Due { attempt, now })
+        };
+        for effect in effects {
+            if let repeat::Effect::Repeat { key } = effect {
+                self.emit_key(seat, key, true, true);
             }
         }
     }
 
-    fn need_pointer(&self) -> bool {
-        self.want_overlay_pointer || self.want_catcher_pointer
-    }
-
-    fn update_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<Self>) {
-        let caps = self.capabilities.unwrap_or_else(wl_seat::Capability::empty);
-        let need_pointer = self.need_pointer();
-        let pointer = need_pointer && caps.contains(wl_seat::Capability::Pointer);
-        let keyboard = self.want_keys && caps.contains(wl_seat::Capability::Keyboard);
-        if pointer && self.pointer.is_none() {
-            let p = seat.get_pointer(qh, ());
-            if self.want_overlay_pointer {
-                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
-                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(&p, qh, ()));
-            }
-            self.pointer = Some(p);
-        } else if pointer && self.want_overlay_pointer && let Some(p) = &self.pointer {
-            if self.shape.is_none() {
-                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(p, qh, ()));
-            }
-            if self.pinch_gesture.is_none() {
-                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(p, qh, ()));
-            }
-        } else if !self.want_overlay_pointer {
-            if let Some(shape) = self.shape.take() { shape.destroy(); }
-            if let Some(pg) = self.pinch_gesture.take() {
-                self.step_pinch(pinch::Event::Reset);
-                pg.destroy();
-            }
-        }
-        let touch = need_pointer && caps.contains(wl_seat::Capability::Touch);
-        if touch && self.touch.is_none() { self.touch = Some(seat.get_touch(qh, ())); }
-        if keyboard && self.keyboard.is_none() { self.keyboard = Some(seat.get_keyboard(qh, ())); }
-        if !pointer && let Some(p) = self.pointer.take() {
-            if let Some(pg) = self.pinch_gesture.take() { pg.destroy(); }
-            if let Some(shape) = self.shape.take() { shape.destroy(); }
-            if p.version() >= 3 { p.release(); } else { destroy_proxy(&p); }
-            self.over = Over::Outside;
-            self.step_pointer(pointer::Event::Reset);
-            self.step_pinch(pinch::Event::Reset);
-            self.step_all_catcher_gestures(outside_machine::GestureEvent::PointerLeave);
-        }
-        if !touch && let Some(t) = self.touch.take() {
-            if t.version() >= 3 { t.release(); } else { destroy_proxy(&t); }
-            touch::step(&mut self.finger, touch::Event::Gone);
-            self.step_all_catcher_gestures(outside_machine::GestureEvent::TouchCancel);
-        }
-        if self.pointer.is_none() && self.touch.is_none() {
-            self.dnd.reset_serial();
-        }
-        if !keyboard && let Some(k) = self.keyboard.take() {
-            if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
-            self.xkb = None;
-            self.compose.clear();
-            self.escape_cancel.reset();
-            self.mod_state = None;
-            self.step_repeat(repeat::Event::KeyboardGone);
-            self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
-        }
-    }
 }
 
 impl Dispatch<WlRegion, ()> for State {
     fn event(_: &mut Self, _: &WlRegion, _: <WlRegion as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
-    fn event(_: &mut Self, _: &WpCursorShapeDeviceV1, _: <WpCursorShapeDeviceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 impl Dispatch<ZwpIdleInhibitorV1, ()> for State {
     fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
@@ -581,7 +594,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
 #[doc(hidden)] pub struct LayerSurface {
     #[doc(hidden)] pub namespace: String,
     #[doc(hidden)] pub regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
-    #[doc(hidden)] pub seat: Option<WlSeat>,
+    /// Registration token inside `SharedGlobals::seats`.
+    #[doc(hidden)] pub seat_token: seat::SurfaceToken,
+    /// Lock-free flag set whenever `SharedGlobals::seats` enqueues an event for `seat_token`.
+    #[doc(hidden)] pub seat_pending: Arc<AtomicBool>,
     #[doc(hidden)] pub options: OverlayOptions,
     #[doc(hidden)] pub pointer_edge: crate::PointerEdgePolicy,
     #[doc(hidden)] pub layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
@@ -592,6 +608,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     #[doc(hidden)] pub role: role::SurfaceRole,
     #[doc(hidden)] pub surface: WlSurface,
     #[doc(hidden)] pub current_scale: scale_machine::SurfaceScale,
+    /// Staged layer, placement, and scale/viewport updates held until commit or buffer present.
+    #[doc(hidden)] pub staged: placement::StagedSurfaceState,
     #[doc(hidden)] pub display: NonNull<std::ffi::c_void>,
     #[doc(hidden)] pub seen_drain_gen: u64,
     /// Why the surface closed when a fatal display error ended it; `None` for compositor `closed`.
@@ -611,15 +629,6 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     #[doc(hidden)] pub globals: Arc<globals::SharedGlobals>,
 }
 
-fn destroy_proxy<P: Proxy>(proxy: &P) {
-    if let Some(backend) = proxy.backend().upgrade() {
-        backend.destroy_object(&proxy.id()).ok();
-    }
-}
-
-fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-    let _ = crate::platform::wayland::drain_queue(queue, state);
-}
 
 fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity {
     match mode {

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::keyboard::{Key, KeyLocation, NamedKey};
-use crate::unix::poll_loop::{TimerQueue, WakePipe, poll_fds};
+use crate::unix::poll_loop::{TimerQueue, WakePipe, duration_to_poll_ms, poll_fds};
 use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
@@ -34,6 +34,45 @@ fn wake_pipe_and_poll_fds_wake_and_drain() {
     let after = poll_fds(dummy.read_fd(), pipe.read_fd(), None, Some(Duration::ZERO))
         .expect("poll after drain");
     assert!(!after.wake_readable);
+}
+
+#[test]
+fn duration_to_poll_ms_rounds_up_and_saturates() {
+    let max_ms = libc::c_int::MAX as u64;
+    let cases = [
+        (Duration::ZERO, 0),
+        (Duration::from_nanos(1), 1),
+        (Duration::from_nanos(999_999), 1),
+        (Duration::from_millis(1), 1),
+        (Duration::from_nanos(1_000_001), 2),
+        (Duration::from_millis(5), 5),
+        (Duration::from_micros(5_001), 6),
+        (Duration::new(0, 999_999_999), 1_000),
+        (Duration::from_micros(496_600), 497),
+        (Duration::from_millis(max_ms), libc::c_int::MAX),
+        (Duration::from_millis(max_ms) + Duration::from_nanos(1), libc::c_int::MAX),
+        (Duration::from_secs(u64::MAX), libc::c_int::MAX),
+        (Duration::MAX, libc::c_int::MAX),
+    ];
+    for (dur, expected) in cases {
+        assert_eq!(duration_to_poll_ms(dur), expected, "dur={dur:?}");
+    }
+}
+
+#[test]
+fn poll_fds_fractional_timeout_does_not_wake_early() {
+    let pipe = WakePipe::new().expect("create WakePipe");
+    let dummy = WakePipe::new().expect("create dummy display pipe");
+    let wait = Duration::from_micros(5_800);
+
+    let t0 = rune_core::time::now();
+    let ready = poll_fds(dummy.read_fd(), pipe.read_fd(), None, Some(wait))
+        .expect("poll fractional timeout");
+    let elapsed = rune_core::time::now().saturating_duration_since(t0);
+
+    assert!(!ready.wake_readable);
+    assert!(!ready.display_readable);
+    assert!(elapsed >= wait, "poll_fds returned early: elapsed={elapsed:?}, wait={wait:?}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Vorbis I Huffman codebooks and VQ lookup unpacking (Vorbis I §3.2).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::bits::{BitReader, alloc_zeroed, float32_unpack, ilog, lookup1_values, reserve_exact};
@@ -7,6 +8,9 @@ use super::{ByteBudget, MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, Vorbis
 
 const CODEBOOK_SYNC: u32 = 0x564342;
 const MAX_CODE_LEN: usize = 32;
+const LUT_BITS: u32 = 8;
+const LUT_SIZE: usize = 1 << LUT_BITS;
+const LUT_SYM_MASK: u32 = 0x00FF_FFFF;
 
 /// Compact representation of a codebook's optional vector-quantization lookup table.
 #[derive(Clone, Debug)]
@@ -35,8 +39,13 @@ enum VqLookup {
 /// storing symbol `!slot as u32`.
 #[derive(Clone, Debug)]
 pub struct HuffmanTree {
-    used_entries: usize,
     nodes: Vec<[i32; 2]>,
+    /// 8-bit LSB-first root lookup table (`None` for empty codebooks).
+    ///
+    /// Entries with `(entry >> 24) != 0` decode directly to symbol `entry & LUT_SYM_MASK` with
+    /// bit length `entry >> 24` (`1..=8`). Entries with `(entry >> 24) == 0` store the non-zero
+    /// internal node index in `nodes` reached after consuming `LUT_BITS` bits.
+    lut: Option<Box<[u32; LUT_SIZE]>>,
 }
 
 impl HuffmanTree {
@@ -72,8 +81,8 @@ impl HuffmanTree {
         }
         if used == 0 {
             return Ok(Self {
-                used_entries: 0,
                 nodes: Vec::new(),
+                lut: None,
             });
         }
         if used == 1 {
@@ -142,19 +151,32 @@ impl HuffmanTree {
             }
         }
 
+        let lut = build_lut(&nodes, budget)?;
         Ok(Self {
-            used_entries: used,
             nodes,
+            lut: Some(lut),
         })
     }
 
     /// Decodes the next scalar symbol from `reader`, returning `Ok(None)` on end-of-packet.
     #[inline]
     pub fn decode_or_eof(&self, reader: &mut BitReader<'_>) -> Result<Option<u32>, VorbisError> {
-        if self.used_entries == 0 {
+        let Some(lut) = self.lut.as_deref() else {
             return Err(VorbisError::InvalidPacket);
-        }
+        };
         let mut cursor = 0usize;
+        if let Some(byte) = reader.peek_u8() {
+            let entry = lut[usize::from(byte)];
+            let len = entry >> 24;
+            if len != 0 {
+                reader.consume_buffered(len);
+                return Ok(Some(entry & LUT_SYM_MASK));
+            }
+            if entry != 0 {
+                reader.consume_buffered(LUT_BITS);
+                cursor = entry as usize;
+            }
+        }
         loop {
             let Some(bit) = reader.read_bit_or_eof() else {
                 return Ok(None);
@@ -169,6 +191,37 @@ impl HuffmanTree {
             cursor = next as usize;
         }
     }
+}
+
+fn build_lut(
+    nodes: &[[i32; 2]],
+    budget: &mut ByteBudget,
+) -> Result<Box<[u32; LUT_SIZE]>, VorbisError> {
+    budget.charge_count::<u32>(LUT_SIZE)?;
+    let mut table = alloc_zeroed(LUT_SIZE, 0u32)?;
+    for (idx, slot) in table.iter_mut().enumerate() {
+        let mut cursor = 0usize;
+        let mut step = 0u32;
+        let mut packed = 0u32;
+        while step < LUT_BITS {
+            let bit = (idx >> step) & 1;
+            let next = nodes[cursor][bit];
+            step += 1;
+            if next < 0 {
+                packed = (!next as u32) | (step << 24);
+                break;
+            }
+            if next == 0 {
+                return Err(VorbisError::InvalidCodebook);
+            }
+            cursor = next as usize;
+            if step == LUT_BITS {
+                packed = cursor as u32;
+            }
+        }
+        *slot = packed;
+    }
+    Box::<[u32; LUT_SIZE]>::try_from(table).map_err(|_| VorbisError::InvalidCodebook)
 }
 
 fn insert_codeword(
@@ -420,5 +473,50 @@ impl Codebook {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bits::BitReader;
+    use super::HuffmanTree;
+
+    fn walk_ref(nodes: &[[i32; 2]], reader: &mut BitReader<'_>) -> Option<u32> {
+        let mut cursor = 0usize;
+        loop {
+            let bit = reader.read_bit_or_eof()?;
+            let next = nodes[cursor][usize::from(bit)];
+            if next < 0 {
+                return Some(!next as u32);
+            }
+            cursor = next as usize;
+        }
+    }
+
+    #[test]
+    fn huffman_lut_matches_trie_walk_for_deep_and_single_trees() {
+        let lengths = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16];
+        let tree = HuffmanTree::from_lengths(&lengths).unwrap();
+        let data = [
+            0x00u8, 0x80, 0x00, 0xFF, 0x55, 0xAA, 0x01, 0x00, 0x00, 0x00, 0x80, 0x7F, 0x3C, 0xC3,
+            0x0F, 0xF0, 0x12,
+        ];
+        let mut r_fast = BitReader::new(&data, 0);
+        let mut r_ref = BitReader::new(&data, 0);
+        loop {
+            let got = tree.decode_or_eof(&mut r_fast).unwrap();
+            let exp = walk_ref(&tree.nodes, &mut r_ref);
+            assert_eq!(got, exp);
+            if got.is_none() {
+                break;
+            }
+        }
+
+        let single = HuffmanTree::from_lengths(&[0, 0, 1, 0]).unwrap();
+        let mut rs = BitReader::new(&[0x5A, 0xC3], 0);
+        for _ in 0..16 {
+            assert_eq!(single.decode_or_eof(&mut rs), Ok(Some(2)));
+        }
+        assert_eq!(single.decode_or_eof(&mut rs), Ok(None));
     }
 }

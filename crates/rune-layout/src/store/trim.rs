@@ -13,6 +13,7 @@ use super::tables::{
     KeyMap, PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
     remap_key_map, shrink_key_map,
 };
+use super::cull::CulledColumnCache;
 use super::uniform::UniformGridCache;
 use super::{CommitPhase, LayoutStore, StorageStats, UNMOUNTED, child_span_cap, is_mounted};
 
@@ -75,13 +76,14 @@ impl LayoutStore {
             || self.has_interior_holes(resident)
     }
 
+    #[inline(never)]
     fn compact_slots_inner(
         &mut self,
         idle_rest: bool,
         cap: usize,
         root: Option<&mut SlotId>,
-        mut remap: impl FnMut(u32, SlotId),
-        remap_parked: impl FnOnce(&[u32]),
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         if self.dead_children > 0 {
             self.compact_children_arena();
@@ -190,6 +192,8 @@ impl LayoutStore {
         remap_key_map(&mut self.grid_infos, &remap_table, idle_rest, 8);
         self.uniform_grids.clear();
         shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
+        self.clear_cull_column_caches();
+        shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
         for (cache, ov) in new_caches.iter_mut().zip(new_ov.iter_mut()) {
             if *ov != NO_OVERFLOW {
                 cache.remap_oof_candidates(ov, &mut self.cache_overflows, &remap_table, UNMOUNTED);
@@ -262,8 +266,10 @@ impl LayoutStore {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
             if idle_rest {
                 self.uniform_grids.clear();
+                self.clear_cull_column_caches();
             }
             shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
+            shrink_vec(&mut self.cull_column_caches, idle_rest, 4);
             if idle_rest {
                 let Self { caches, cache_overflow, dense_by_key, sparse_by_key, cache_overflows, .. } = self;
                 for &s in dense_by_key.iter().filter(|&&s| s != UNMOUNTED) {
@@ -340,8 +346,9 @@ impl LayoutStore {
     }
 
     #[inline]
-    pub fn compact_if_sparse(&mut self, remap: impl FnMut(u32, SlotId)) {
-        self.compact_if_sparse_with_parked(remap, |_| {
+    pub fn compact_if_sparse(&mut self, mut remap: impl FnMut(u32, SlotId)) {
+        let mut dummy = SlotId(UNMOUNTED);
+        self.compact_with_root_and_parked(&mut dummy, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "compact_if_sparse called with resident parked slots; use compact_if_sparse_with_parked"
@@ -352,15 +359,25 @@ impl LayoutStore {
     #[inline]
     pub fn compact_if_sparse_with_parked(
         &mut self,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
         remap_parked: impl FnOnce(&[u32]),
     ) {
         let mut dummy = SlotId(UNMOUNTED);
-        self.compact_with_root_and_parked(&mut dummy, remap, remap_parked);
+        let mut remap_parked = Some(remap_parked);
+        self.compact_with_root_and_parked(&mut dummy, &mut remap, &mut |table: &[u32]| {
+            if let Some(f) = remap_parked.take() {
+                f(table);
+            }
+        });
     }
 
-    pub(super) fn compact_with_root(&mut self, root: &mut SlotId, remap: impl FnMut(u32, SlotId)) {
-        self.compact_with_root_and_parked(root, remap, |_| {
+    #[inline]
+    pub(super) fn compact_with_root(
+        &mut self,
+        root: &mut SlotId,
+        mut remap: impl FnMut(u32, SlotId),
+    ) {
+        self.compact_with_root_and_parked(root, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "compact_with_root called with resident parked slots; use compact_if_sparse_with_parked"
@@ -368,11 +385,12 @@ impl LayoutStore {
         });
     }
 
+    #[inline(never)]
     fn compact_with_root_and_parked(
         &mut self,
         root: &mut SlotId,
-        remap: impl FnMut(u32, SlotId),
-        remap_parked: impl FnOnce(&[u32]),
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         self.drain_mutated_slots();
         let resident = self.resident_count();
@@ -388,13 +406,14 @@ impl LayoutStore {
         self.child_scratch.shrink_to(64);
     }
 
+    #[inline]
     pub fn trim(
         &mut self,
         idle_rest: bool,
         root: Option<&mut SlotId>,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
     ) {
-        self.trim_with_parked(idle_rest, root, remap, |_| {
+        self.trim_with_parked_inner(idle_rest, root, &mut remap, &mut |_: &[u32]| {
             debug_assert!(
                 false,
                 "trim called with resident parked slots; use trim_with_parked"
@@ -402,12 +421,29 @@ impl LayoutStore {
         });
     }
 
+    #[inline]
     pub fn trim_with_parked(
         &mut self,
         idle_rest: bool,
         root: Option<&mut SlotId>,
-        remap: impl FnMut(u32, SlotId),
+        mut remap: impl FnMut(u32, SlotId),
         remap_parked: impl FnOnce(&[u32]),
+    ) {
+        let mut remap_parked = Some(remap_parked);
+        self.trim_with_parked_inner(idle_rest, root, &mut remap, &mut |table: &[u32]| {
+            if let Some(f) = remap_parked.take() {
+                f(table);
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn trim_with_parked_inner(
+        &mut self,
+        idle_rest: bool,
+        root: Option<&mut SlotId>,
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
     ) {
         if self.phase != CommitPhase::BetweenCommits {
             return;
@@ -435,6 +471,7 @@ impl LayoutStore {
             self.oof_only_slots.clear();
             self.dirty_child_positions.clear();
             self.uniform_grids.clear();
+            self.clear_cull_column_caches();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
             self.box_written_slots.clear();
@@ -530,6 +567,7 @@ impl LayoutStore {
             copy_slot(s);
         }
         self.curr_children = next;
+        self.clear_cull_column_caches();
         for free in &mut self.child_free {
             free.clear();
         }
@@ -572,6 +610,7 @@ impl LayoutStore {
             self.node_idx.truncate(n);
             self.slot_keys.truncate(n);
             self.parents.truncate(n);
+            self.scratch.height_mono.truncate(n);
             let committed_len = self.committed_free_len.min(self.free.len());
             let mut kept_committed = 0usize;
             let mut idx = 0usize;
@@ -712,6 +751,7 @@ impl LayoutStore {
             + grid_payload
             + key_map_bytes(&self.uniform_grids)
             + ug_payload
+            + self.cull_column_caches.capacity() * size_of::<CulledColumnCache>()
             + seen_scratch_bytes
             + scratch_bytes;
         StorageStats {

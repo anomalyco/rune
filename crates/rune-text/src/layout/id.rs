@@ -48,6 +48,15 @@ impl TextSystem {
         of(layout)
     }
 
+    /// Stamps `layout` inline with a fresh monotonic [`LayoutId`] if it is currently unstamped.
+    #[doc(hidden)]
+    #[inline]
+    pub fn ensure_layout_id(&self, layout: &Rc<BrokenParagraph>) {
+        if of(layout).is_none() {
+            stamp(layout);
+        }
+    }
+
     /// Stamps `layout` again, as a fresh build or in-place re-break would.
     #[doc(hidden)]
     pub fn restamp_for_test(&mut self, layout: &Rc<BrokenParagraph>) {

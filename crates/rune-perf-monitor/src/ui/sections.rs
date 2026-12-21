@@ -202,8 +202,8 @@ pub(crate) fn format_quantiles_tooltip(
     )
 }
 
-pub(crate) fn render_frame_section<S: 'static>(
-    ctx: &PanelViewCtx<'_, S>,
+pub(crate) fn render_frame_section(
+    ctx: &PanelViewCtx<'_>,
     layout: PerfLayout,
     col_w: f32,
     tray_h: f32,

@@ -58,12 +58,13 @@ fn validate_parked_ids(
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn splice_parked_nodes(
     parked: &ParkedFlatSubtree,
     fast_ids: bool,
     parent: Option<usize>,
-    root_vm: impl Fn(usize) -> bool,
+    root_vm: bool,
     taffy: &mut LayoutEngine,
     nodes: &mut Vec<Node>,
     ctx: &mut MemoFlattenCtx<'_>,
@@ -73,7 +74,6 @@ fn splice_parked_nodes(
     let new_start = nodes.len();
     crate::runtime::types::reserve_quarter_octave(nodes, len);
 
-    let mut root_idx = 0usize;
     for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
         let path = if fast_ids {
             debug_assert_eq!(
@@ -112,8 +112,7 @@ fn splice_parked_nodes(
         match pnode.parent() {
             None => {
                 n.set_parent(parent);
-                n.set_virtual_mount(root_vm(root_idx));
-                root_idx += 1;
+                n.set_virtual_mount(root_vm);
             }
             Some(rp) => {
                 n.set_parent(Some(new_start + rp));
@@ -207,15 +206,7 @@ fn splice_parked_nodes(
         return None;
     }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
-    let new_start = splice_parked_nodes(
-        parked,
-        fast_ids,
-        parent,
-        |_| root_vm,
-        taffy,
-        nodes,
-        ctx,
-    );
+    let new_start = splice_parked_nodes(parked, fast_ids, parent, root_vm, taffy, nodes, ctx);
     deck.note_spliced(core.key);
     #[cfg(any(test, feature = "test-helpers"))]
     deck.splices.set(deck.splices.get() + 1);
@@ -265,15 +256,7 @@ fn splice_parked_nodes(
         return None;
     }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
-    let new_start = splice_parked_nodes(
-        parked,
-        fast_ids,
-        parent,
-        |_| root_vm,
-        taffy,
-        nodes,
-        ctx,
-    );
+    let new_start = splice_parked_nodes(parked, fast_ids, parent, root_vm, taffy, nodes, ctx);
     deck.note_spliced(core.key);
     #[cfg(any(test, feature = "test-helpers"))]
     deck.splices.set(deck.splices.get() + 1);
@@ -337,22 +320,19 @@ fn splice_parked_nodes(
     if found_roots != children_slice.len() {
         return false;
     }
-    let new_start = splice_parked_nodes(
-        parked,
-        fast_ids,
-        Some(parent),
-        |r| {
-            children_slice[r]
-                .flags
-                .has(crate::el::ElFlags::VIRTUAL_MOUNT)
-        },
-        taffy,
-        nodes,
-        ctx,
-    );
+    let new_start =
+        splice_parked_nodes(parked, fast_ids, Some(parent), false, taffy, nodes, ctx);
+    let mut root_idx = 0usize;
     for (k, pnode) in core.nodes.iter().enumerate() {
         if pnode.parent().is_none() {
-            taffy.push_child(nodes[new_start + k].taffy);
+            let node = &mut nodes[new_start + k];
+            node.set_virtual_mount(
+                children_slice[root_idx]
+                    .flags
+                    .has(crate::el::ElFlags::VIRTUAL_MOUNT),
+            );
+            taffy.push_child(node.taffy);
+            root_idx += 1;
         }
     }
     deck.note_spliced(core.key);

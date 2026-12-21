@@ -1,6 +1,6 @@
 //! Node-level AT-SPI2 role, state, attribute, interface, bounds, and change-diff mapping.
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
@@ -314,6 +314,9 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
+        if let Some(shortcut) = self.0.keyboard_shortcut() {
+            attributes.insert("keyshortcuts", shortcut.to_owned());
+        }
         if self.0.role() == Role::Heading {
             attributes.insert(
                 "level",
@@ -456,6 +459,14 @@ impl NodeWrapper<'_> {
             .get(custom_idx)
             .map(|a| a.description.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn get_action_key_binding(&self, index: i32) -> String {
+        if index == 0 && self.0.is_clickable(&filter) {
+            self.0.keyboard_shortcut().unwrap_or_default().to_owned()
+        } else {
+            String::new()
+        }
     }
 
     fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
@@ -617,16 +628,55 @@ impl NodeWrapper<'_> {
     }
 
     fn notify_children_changes(&self, adapter: &TreeAdapter, old: &NodeWrapper<'_>) {
-        let old_filtered_children: Vec<NodeId> = old.filtered_child_ids().collect();
-        let new_filtered_children: Vec<NodeId> = self.filtered_child_ids().collect();
-        for (index, child) in new_filtered_children.iter().enumerate() {
-            if !old_filtered_children.contains(child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildAdded(index, *child));
+        const LINEAR_DIFF_LIMIT: usize = 16;
+        let mut old_iter = old.filtered_child_ids();
+        let mut new_iter = self.filtered_child_ids();
+        let mut prefix = 0;
+        let (first_old, first_new) = loop {
+            match (old_iter.next(), new_iter.next()) {
+                (Some(a), Some(b)) if a == b => prefix += 1,
+                (None, None) => return,
+                pair => break pair,
+            }
+        };
+        let old_tail: Vec<NodeId> = first_old.into_iter().chain(old_iter).collect();
+        let new_tail: Vec<NodeId> = first_new.into_iter().chain(new_iter).collect();
+        let suffix = old_tail
+            .iter()
+            .rev()
+            .zip(new_tail.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old_mid = &old_tail[..old_tail.len() - suffix];
+        let new_mid = &new_tail[..new_tail.len() - suffix];
+        let id = self.id();
+        if old_mid.is_empty()
+            || new_mid.is_empty()
+            || (old_mid.len() <= LINEAR_DIFF_LIMIT && new_mid.len() <= LINEAR_DIFF_LIMIT)
+        {
+            for (offset, &child) in new_mid.iter().enumerate() {
+                if !old_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
+                }
+            }
+            for &child in old_mid {
+                if !new_mid.contains(&child) {
+                    adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
+                }
+            }
+            return;
+        }
+        let old_set: FxHashSet<NodeId> = old_mid.iter().copied().collect();
+        for (offset, &child) in new_mid.iter().enumerate() {
+            if !old_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildAdded(prefix + offset, child));
             }
         }
-        for child in old_filtered_children {
-            if !new_filtered_children.contains(&child) {
-                adapter.emit_object_event(self.id(), ObjectEvent::ChildRemoved(child));
+        drop(old_set);
+        let new_set: FxHashSet<NodeId> = new_mid.iter().copied().collect();
+        for &child in old_mid {
+            if !new_set.contains(&child) {
+                adapter.emit_object_event(id, ObjectEvent::ChildRemoved(child));
             }
         }
     }

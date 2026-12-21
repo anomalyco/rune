@@ -40,7 +40,7 @@ pub(crate) struct UniformResumeState {
     pub(super) border: Rect<f32>,
     pub(super) is_scroll: bool,
     pub(super) incremental_len: u8,
-    pub(super) incremental_indices: [u32; MAX_UNIFORM_GRID_DIRTY],
+    pub(super) incremental_base: u32,
     pub(super) is_incremental: bool,
     pub(super) cursor: u32,
     pub(super) waiting: bool,
@@ -235,9 +235,9 @@ pub(super) fn try_enter_uniform_grid(
             }
         }
         if ok {
-            let mut indices = [0u32; MAX_UNIFORM_GRID_DIRTY];
             let len = dirty_slice.len().min(MAX_UNIFORM_GRID_DIRTY);
-            indices[..len].copy_from_slice(&dirty_slice[..len]);
+            let incremental_base = solver.store.scratch.uniform_dirty_indices.len() as u32;
+            solver.store.scratch.uniform_dirty_indices.extend_from_slice(&dirty_slice[..len]);
             let mut state = UniformResumeState {
                 node,
                 child_start: c_start,
@@ -254,7 +254,7 @@ pub(super) fn try_enter_uniform_grid(
                 border,
                 is_scroll,
                 incremental_len: len as u8,
-                incremental_indices: indices,
+                incremental_base,
                 is_incremental: true,
                 cursor: 0,
                 waiting: false,
@@ -265,7 +265,7 @@ pub(super) fn try_enter_uniform_grid(
             };
             return Some(match step_uniform_grid(solver, &mut state, None) {
                 done @ StepOutcome::Done(_) => (None, done),
-                push @ StepOutcome::PushChild { .. } => (Some(state), push),
+                push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
             });
         }
     }
@@ -295,7 +295,7 @@ pub(super) fn try_enter_uniform_grid(
         border,
         is_scroll,
         incremental_len: 0,
-        incremental_indices: [0; MAX_UNIFORM_GRID_DIRTY],
+        incremental_base: 0,
         is_incremental: false,
         cursor: 0,
         waiting: false,
@@ -306,7 +306,7 @@ pub(super) fn try_enter_uniform_grid(
     };
     Some(match step_uniform_grid(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => (None, done),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
     })
 }
 
@@ -319,7 +319,11 @@ pub(super) fn step_uniform_grid(
     loop {
     let limit = if s.is_incremental { s.incremental_len as u32 } else { s.sig.child_count as u32 };
     while s.cursor < limit {
-        let ord = if s.is_incremental { s.incremental_indices[s.cursor as usize] } else { s.cursor };
+        let ord = if s.is_incremental {
+            solver.store.scratch.uniform_dirty_indices[s.incremental_base as usize + s.cursor as usize]
+        } else {
+            s.cursor
+        };
         let child = SlotId(solver.store.curr_children[(s.child_start + ord) as usize]);
         let ci = child.0 as usize;
         let (col, row) = if s.sig.flow.is_row() {
@@ -430,6 +434,7 @@ pub(super) fn step_uniform_grid(
         let cb = s.contrib_base as usize;
         let ok = s.overflow.apply_incremental(&solver.store.scratch.uniform_contribs[cb..]);
         solver.store.scratch.uniform_contribs.truncate(cb);
+        solver.store.scratch.uniform_dirty_indices.truncate(s.incremental_base as usize);
         if !ok {
             // A dirty cell shrank an active boundary or became non-finite: rescan all cells cleanly.
             s.is_incremental = false;

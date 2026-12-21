@@ -123,7 +123,15 @@ impl Instance {
 
     #[must_use]
     pub fn expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Adapter> {
-        self.raw.as_ref()?.wrap_dxgi_adapter(raw).map(Adapter)
+        self.try_expose_dxgi_adapter(raw).ok()
+    }
+
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn try_expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Result<Adapter, crate::dx12::Dx12Error> {
+        let Some(inst) = &self.raw else {
+            return Err(crate::dx12::Dx12Error::MissingLibrary("DX12 instance unavailable"));
+        };
+        inst.wrap_dxgi_adapter_checked(raw).map(Adapter)
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
@@ -269,6 +277,8 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
     #[must_use] pub fn luid(&self) -> LUID { self.0.luid() }
     #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> { self.0.qualify_tier2() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {

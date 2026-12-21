@@ -52,7 +52,6 @@ impl TextSystem {
             let size_px = sys_style.size_px;
             let fallback_lh = (style.line_px() * scale).max(size_px);
             let mut lines = Vec::with_capacity(shaped_lines.len());
-            let mut line_byte_ranges = Vec::with_capacity(shaped_lines.len());
             let mut line_extras = Vec::new();
             let mut sys_lines = Vec::with_capacity(shaped_lines.len());
             let mut y = 0.0f32;
@@ -119,8 +118,10 @@ impl TextSystem {
                         .min(text_len)
                 };
                 prev_end = byte_end;
-                line_byte_ranges.push((byte_start, byte_end));
-                lines.push(LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width));
+                lines.push(
+                    LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width)
+                        .with_byte_range(byte_start, byte_end),
+                );
                 sys_lines.push(SysLine { shaped: sl, font_size_px: size_px });
             }
 
@@ -129,7 +130,6 @@ impl TextSystem {
             Rc::new(BrokenParagraph {
                 shaped: ShapedParagraph::with_text_len(text.len()),
                 lines,
-                line_byte_ranges,
                 line_extras,
                 width: max_w,
                 full_width: max_w,
@@ -362,6 +362,25 @@ impl TextSystem {
 
     #[allow(clippy::too_many_arguments)]
     pub fn layout_cut_live_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        _spans: &[Span],
+        _pills: &[PillChip],
+        _span_boxes: &[SpanBoxRun],
+        _inline_boxes: &[InlineBoxRun],
+        _no_wrap_ranges: &[(u32, u32)],
+        _span_styles: &[SpanStyle],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<BrokenParagraph> {
+        self.shape_broken(text, spec.style, scale, max_width, align)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_probe_rich(
         &mut self,
         spec: &TextInput<'_>,
         text: &str,

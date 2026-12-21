@@ -114,6 +114,26 @@ impl InFlightCapture {
     }
 }
 
+struct SubmitTarget<'a> {
+    gpu: &'a Gpu,
+    renderer: &'a mut Renderer,
+    images: &'a mut crate::pixels::ImageAtlas,
+    atlas: &'a mut crate::text::Atlas,
+}
+
+struct SubmitRequest<'a> {
+    id: u64,
+    capture: &'a SubtreeCapture,
+    max_bytes: u64,
+    allow_tiling: bool,
+    max_dim: u32,
+}
+
+struct WakeHooks<'a> {
+    enqueue_map: &'a mut dyn FnMut(&rune_staging::Readback) -> MapStatus,
+    on_work_done: &'a mut dyn FnMut(&rune_gpu::Queue),
+}
+
 /// Non-blocking queue of in-flight GPU subtree captures owned by a live host (window, overlay, or
 /// web GPU canvas).
 #[derive(Default)]
@@ -128,6 +148,7 @@ impl SubtreeReadbackQueue {
     }
 
     #[must_use]
+    #[inline]
     #[doc(hidden)] pub fn submit(
         &mut self,
         gpu: &Gpu,
@@ -137,28 +158,16 @@ impl SubtreeReadbackQueue {
         prepared: &[(u64, SubtreeCapture)],
         wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> Vec<SubtreeReadbackResult> {
-        let mut immediate = Vec::new();
-        let max_dim = renderer.max_texture_dim().max(1);
-        for (id, capture) in prepared {
-            if let Some(err) = self.submit_one(
-                gpu,
-                renderer,
-                images,
-                atlas,
-                *id,
-                capture,
-                rune_paint::MAX_SUBTREE_CAPTURE_BYTES,
-                false,
-                max_dim,
-                wake.clone(),
-            ) {
-                immediate.push((*id, Err(err)));
-            }
-        }
-        immediate
+        let mut target = SubmitTarget { gpu, renderer, images, atlas };
+        let mut hooks = WakeHooks {
+            enqueue_map: &mut |readback| enqueue_readback_map(readback, wake.clone()),
+            on_work_done: &mut |queue| queue.on_submitted_work_done(wake.clone()),
+        };
+        self.submit_dyn(&mut target, prepared, &mut hooks)
     }
 
     #[must_use]
+    #[inline]
     #[doc(hidden)] pub fn submit_prepared(
         &mut self,
         gpu: &Gpu,
@@ -173,6 +182,7 @@ impl SubtreeReadbackQueue {
     }
 
     #[must_use]
+    #[inline]
     #[doc(hidden)] pub fn submit_prepared_with_max_dim(
         &mut self,
         gpu: &Gpu,
@@ -183,74 +193,103 @@ impl SubtreeReadbackQueue {
         max_dim: u32,
         wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> Vec<SubtreeReadbackResult> {
+        let mut target = SubmitTarget { gpu, renderer, images, atlas };
+        let mut hooks = WakeHooks {
+            enqueue_map: &mut |readback| enqueue_readback_map(readback, wake.clone()),
+            on_work_done: &mut |queue| queue.on_submitted_work_done(wake.clone()),
+        };
+        self.submit_prepared_dyn(&mut target, prepared, max_dim, &mut hooks)
+    }
+
+    #[inline(never)]
+    fn submit_dyn(
+        &mut self,
+        target: &mut SubmitTarget<'_>,
+        prepared: &[(u64, SubtreeCapture)],
+        hooks: &mut WakeHooks<'_>,
+    ) -> Vec<SubtreeReadbackResult> {
         let mut immediate = Vec::new();
-        let tile_dim = max_dim.min(renderer.max_texture_dim()).max(1);
-        for (id, capture, max_bytes, allow_tiling) in prepared {
-            if let Some(err) = self.submit_one(
-                gpu,
-                renderer,
-                images,
-                atlas,
-                *id,
+        let max_dim = target.renderer.max_texture_dim().max(1);
+        for (id, capture) in prepared {
+            let req = SubmitRequest {
+                id: *id,
                 capture,
-                *max_bytes,
-                *allow_tiling,
-                tile_dim,
-                wake.clone(),
-            ) {
+                max_bytes: rune_paint::MAX_SUBTREE_CAPTURE_BYTES,
+                allow_tiling: false,
+                max_dim,
+            };
+            if let Some(err) = self.submit_one_dyn(target, req, hooks) {
                 immediate.push((*id, Err(err)));
             }
         }
         immediate
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn submit_one(
+    #[inline(never)]
+    fn submit_prepared_dyn(
         &mut self,
-        gpu: &Gpu,
-        renderer: &mut Renderer,
-        images: &mut crate::pixels::ImageAtlas,
-        atlas: &mut crate::text::Atlas,
-        id: u64,
-        capture: &SubtreeCapture,
-        max_bytes: u64,
-        allow_tiling: bool,
+        target: &mut SubmitTarget<'_>,
+        prepared: &[PreparedSubtreeReadback],
         max_dim: u32,
-        wake: impl Fn() + Send + Sync + Clone + 'static,
+        hooks: &mut WakeHooks<'_>,
+    ) -> Vec<SubtreeReadbackResult> {
+        let mut immediate = Vec::new();
+        let tile_dim = max_dim.min(target.renderer.max_texture_dim()).max(1);
+        for (id, capture, max_bytes, allow_tiling) in prepared {
+            let req = SubmitRequest {
+                id: *id,
+                capture,
+                max_bytes: *max_bytes,
+                allow_tiling: *allow_tiling,
+                max_dim: tile_dim,
+            };
+            if let Some(err) = self.submit_one_dyn(target, req, hooks) {
+                immediate.push((*id, Err(err)));
+            }
+        }
+        immediate
+    }
+
+    #[inline(never)]
+    fn submit_one_dyn(
+        &mut self,
+        target: &mut SubmitTarget<'_>,
+        req: SubmitRequest<'_>,
+        hooks: &mut WakeHooks<'_>,
     ) -> Option<String> {
-        if gpu.is_lost() {
+        if target.gpu.is_lost() {
             return Some("GPU device lost".into());
         }
-        let (w, h) = capture.size;
+        let (w, h) = req.capture.size;
         if w == 0 || h == 0 {
             return Some("subtree capture has zero size".into());
         }
-        let cap = max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+        let cap = req.max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
         if rune_paint::checked_capture_bytes(w, h, cap).is_none() {
             return Some(oversize(format_args!(
                 "subtree capture ({w}x{h}) exceeds capture byte limit {cap}"
             )));
         }
-        let target_format = renderer.subtree_target_format(capture.srgb_blend);
+        let target_format = target.renderer.subtree_target_format(req.capture.srgb_blend);
         let bgra = matches!(
             target_format,
             rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
         );
         let srgb_target = target_format.is_srgb();
 
-        if w <= max_dim && h <= max_dim {
-            let readback = renderer.render_subtree_to_readback(
-                &gpu.device,
-                &gpu.queue,
-                images,
-                atlas,
-                capture,
+        if w <= req.max_dim && h <= req.max_dim {
+            let readback = target.renderer.render_subtree_to_readback(
+                &target.gpu.device,
+                &target.gpu.queue,
+                target.images,
+                target.atlas,
+                req.capture,
                 target_format,
             );
-            let status = enqueue_readback_map(&readback, wake.clone());
-            gpu.queue.on_submitted_work_done(wake);
+            let status = (hooks.enqueue_map)(&readback);
+            (hooks.on_work_done)(&target.gpu.queue);
             self.in_flight.push(InFlightCapture(InFlightKind::Single {
-                id,
+                id: req.id,
                 readback,
                 bgra,
                 srgb_target,
@@ -259,13 +298,14 @@ impl SubtreeReadbackQueue {
             return None;
         }
 
-        if !allow_tiling {
+        if !req.allow_tiling {
+            let max_dim = req.max_dim;
             return Some(oversize(format_args!(
                 "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
             )));
         }
 
-        let (planned, total_bytes) = match rune_paint::plan_capture_tiles(w, h, max_dim, cap) {
+        let (planned, total_bytes) = match rune_paint::plan_capture_tiles(w, h, req.max_dim, cap) {
             Ok(plan) => plan,
             Err(err) => return Some(err),
         };
@@ -275,25 +315,25 @@ impl SubtreeReadbackQueue {
         };
         let mut tiles = Vec::with_capacity(planned.len());
         for tile in planned {
-            if gpu.is_lost() {
+            if target.gpu.is_lost() {
                 return Some("GPU device lost".into());
             }
-            let tile_capture = capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
-            let readback = renderer.render_subtree_to_readback(
-                &gpu.device,
-                &gpu.queue,
-                images,
-                atlas,
+            let tile_capture = req.capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+            let readback = target.renderer.render_subtree_to_readback(
+                &target.gpu.device,
+                &target.gpu.queue,
+                target.images,
+                target.atlas,
                 &tile_capture,
                 target_format,
             );
-            let status = enqueue_readback_map(&readback, wake.clone());
+            let status = (hooks.enqueue_map)(&readback);
             tiles.push(Some(InFlightTile { tile, readback, status }));
         }
-        gpu.queue.on_submitted_work_done(wake);
+        (hooks.on_work_done)(&target.gpu.queue);
         let remaining = tiles.len();
         self.in_flight.push(InFlightCapture(InFlightKind::Tiled {
-            id,
+            id: req.id,
             width: w,
             height: h,
             bgra,

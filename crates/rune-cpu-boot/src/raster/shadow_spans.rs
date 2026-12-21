@@ -166,6 +166,7 @@ impl Painter<'_, '_> {
     /// that samples the same (all but the rows near its corners), so a pixel costs a blend.
     /// When a cutout hole (`uv[2] > 0`) is present, hole interiors strictly beyond the AA ring
     /// are skipped and flat spans still run on hole-exterior rows and segments.
+    #[inline(never)]
     pub(super) fn shadow(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let dither_shadow = self.dither_on() && i.params[2] > 0.5;
         let has_hole = i.uv[2] > 0.0;
@@ -290,6 +291,7 @@ impl Painter<'_, '_> {
     /// outer interior to `shaded`'s constant-fill span fast path; otherwise skips the provably lit
     /// hollow interior (`lit == 1.0`, so `1.0 - clamp01(lit) == 0.0`), leaving only the perimeter
     /// ring for `shade::boxes`. Falls back to unskipped `shaded` on non-finite or non-exact inputs.
+    #[inline(never)]
     pub(super) fn inset_sharp(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let spread = i.params[0];
         let [ox, oy, _, _] = i.uv;
@@ -389,6 +391,7 @@ impl Painter<'_, '_> {
     /// constant-coverage spans (flat middle/interior and zero-`lit` exterior rows) where the
     /// outer box and clip are whole or row-constant, and caches per-column erf sums across
     /// straight-side rows. Sharp insets (`params[2] < INSET_SHARP_SIGMA`) never enter this method.
+    #[inline(never)]
     pub(super) fn inset_blurred(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let dither_inset = self.dither_on() && i.params[2] >= shader_consts::INSET_SHARP_SIGMA;
         let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];

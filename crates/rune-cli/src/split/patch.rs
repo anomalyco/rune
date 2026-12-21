@@ -3,7 +3,6 @@
 //! Preserves exact 5-byte / 10-byte padded LEB128 and 4-byte / 8-byte fixed-width relocation
 //! encodings with addends, and treats `R_WASM_TYPE_INDEX_LEB` as a direct WASM type-section index.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use wasmparser::{
@@ -13,6 +12,7 @@ use wasmparser::{
 
 use crate::CliError;
 use crate::args::error_fmt;
+use crate::split::dense::DenseMap;
 use crate::split::reloc::{BodyReloc, DataReloc, LinkingSymbol, ParsedDataKind, ParsedModule};
 
 /// Deferred `FunctionOffsetI32`/`FunctionOffsetI64` patch resolved once Code body offsets are known.
@@ -27,10 +27,158 @@ pub struct DeferredFuncOffsetPatch {
 /// Remapping context used when patching `reloc.CODE` and `reloc.DATA`.
 pub struct PatchMaps<'a> {
     pub module_name: &'a str,
-    pub type_map: &'a BTreeMap<u32, u32>,
-    pub func_map: &'a BTreeMap<u32, u32>,
-    pub global_map: &'a BTreeMap<u32, u32>,
-    pub table_slots: &'a BTreeMap<u32, u32>,
+    pub type_map: &'a DenseMap,
+    pub func_map: &'a DenseMap,
+    pub global_map: &'a DenseMap,
+    pub table_slots: &'a DenseMap,
+}
+
+/// Reusable scratch buffers for patching and rewriting one function body without per-body `Vec` allocations.
+#[derive(Default)]
+pub(super) struct BodyEmitScratch {
+    pub(super) patched_body: Vec<u8>,
+    pub(super) patched_ranges: Vec<Range<usize>>,
+    pub(super) deferred: Vec<DeferredFuncOffsetPatch>,
+    pub(super) final_body: Vec<u8>,
+    pub(super) remapped_deferred: Vec<DeferredFuncOffsetPatch>,
+}
+
+/// Copies `raw_body` into `scratch.patched_body`, patches all `reloc.CODE` entries in place,
+/// sorts `scratch.patched_ranges` ascending by start offset when unsorted, and populates
+/// `scratch.deferred` in original relocation order.
+///
+/// Clears all `BodyEmitScratch` buffers on entry while keeping their existing heap capacities.
+pub(super) fn patch_code_relocs_into(
+    module: &ParsedModule,
+    raw_body: &[u8],
+    relocs: &[BodyReloc],
+    maps: &PatchMaps<'_>,
+    scratch: &mut BodyEmitScratch,
+) -> Result<(), CliError> {
+    scratch.patched_body.clear();
+    scratch.patched_body.extend_from_slice(raw_body);
+    scratch.patched_ranges.clear();
+    scratch.patched_ranges.reserve(relocs.len());
+    scratch.deferred.clear();
+    scratch.final_body.clear();
+    scratch.remapped_deferred.clear();
+    patch_code_relocs_slices(
+        module,
+        relocs,
+        maps,
+        &mut scratch.patched_body,
+        &mut scratch.patched_ranges,
+        &mut scratch.deferred,
+    )?;
+    if !scratch.patched_ranges.is_sorted_by_key(|r| r.start) {
+        scratch.patched_ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    }
+    Ok(())
+}
+
+/// Returns whether any range in `ranges` (sorted ascending by `start`) overlaps
+/// `rel_start..rel_end` under `r.start < rel_end && rel_start < r.end`, advancing `cur`
+/// past ranges ending at or before `rel_start`.
+pub(super) fn has_overlapping_range(
+    ranges: &[Range<usize>],
+    cur: &mut usize,
+    rel_start: usize,
+    rel_end: usize,
+) -> bool {
+    while *cur < ranges.len() && ranges[*cur].end <= rel_start {
+        *cur += 1;
+    }
+    let mut j = *cur;
+    while j < ranges.len() && ranges[j].start < rel_end {
+        if rel_start < ranges[j].end {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Appends remapped `FunctionOffset*` patches from `deferred` that lie completely inside
+/// `rel_range`, using `cur` when `sorted` is true and scanning linearly in original order
+/// otherwise so overlapping unsorted patches keep their sequential write order.
+pub(super) fn remap_deferred_in_op(
+    deferred: &[DeferredFuncOffsetPatch],
+    sorted: bool,
+    cur: &mut usize,
+    rel_range: Range<usize>,
+    out_pos: usize,
+    remapped: &mut Vec<DeferredFuncOffsetPatch>,
+) -> Result<(), CliError> {
+    if !sorted {
+        for &d in deferred {
+            let width = if d.is_64 { 8usize } else { 4usize };
+            if rel_range.start <= d.offset
+                && d.offset.checked_add(width).is_some_and(|e| e <= rel_range.end)
+            {
+                push_remapped_deferred(d, rel_range.start, out_pos, remapped)?;
+            }
+        }
+        return Ok(());
+    }
+    while *cur < deferred.len() && deferred[*cur].offset < rel_range.start {
+        *cur += 1;
+    }
+    let mut j = *cur;
+    while j < deferred.len() && deferred[j].offset < rel_range.end {
+        let d = deferred[j];
+        let width = if d.is_64 { 8usize } else { 4usize };
+        if d.offset.checked_add(width).is_some_and(|e| e <= rel_range.end) {
+            push_remapped_deferred(d, rel_range.start, out_pos, remapped)?;
+        }
+        j += 1;
+    }
+    Ok(())
+}
+
+fn push_remapped_deferred(
+    d: DeferredFuncOffsetPatch,
+    rel_start: usize,
+    out_pos: usize,
+    remapped: &mut Vec<DeferredFuncOffsetPatch>,
+) -> Result<(), CliError> {
+    let offset = out_pos.checked_add(d.offset - rel_start).ok_or_else(|| {
+        error_fmt(format_args!(
+            "remapped deferred FunctionOffset offset overflows usize at {out_pos}"
+        ))
+    })?;
+    remapped.push(DeferredFuncOffsetPatch { offset, ..d });
+    Ok(())
+}
+
+/// Returns the symbol index of the first `FunctionIndexLeb` relocation in `relocs` whose
+/// `body_offset` lies in `range`, using `cur` when `sorted` is true and scanning linearly otherwise.
+pub(super) fn find_func_index_reloc_symbol(
+    relocs: &[BodyReloc],
+    sorted: bool,
+    cur: &mut usize,
+    range: Range<usize>,
+) -> Option<u32> {
+    if !sorted {
+        return relocs
+            .iter()
+            .find(|r| {
+                r.entry.ty == RelocationType::FunctionIndexLeb
+                    && range.start <= r.body_offset
+                    && r.body_offset < range.end
+            })
+            .map(|r| r.entry.index);
+    }
+    while *cur < relocs.len() && relocs[*cur].body_offset < range.start {
+        *cur += 1;
+    }
+    let mut j = *cur;
+    while j < relocs.len() && relocs[j].body_offset < range.end {
+        if relocs[j].entry.ty == RelocationType::FunctionIndexLeb {
+            return Some(relocs[j].entry.index);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Patches all `reloc.CODE` entries directly inside `body_buf` (preserving 5/10-byte LEB widths),
@@ -43,7 +191,18 @@ pub fn patch_code_relocs(
 ) -> Result<(Vec<Range<usize>>, Vec<DeferredFuncOffsetPatch>), CliError> {
     let mut patched_ranges = Vec::with_capacity(relocs.len());
     let mut deferred = Vec::new();
+    patch_code_relocs_slices(module, relocs, maps, body_buf, &mut patched_ranges, &mut deferred)?;
+    Ok((patched_ranges, deferred))
+}
 
+fn patch_code_relocs_slices(
+    module: &ParsedModule,
+    relocs: &[BodyReloc],
+    maps: &PatchMaps<'_>,
+    body_buf: &mut [u8],
+    patched_ranges: &mut Vec<Range<usize>>,
+    deferred: &mut Vec<DeferredFuncOffsetPatch>,
+) -> Result<(), CliError> {
     for reloc in relocs {
         let off = reloc.body_offset;
         let extent = reloc.entry.ty.extent();
@@ -167,7 +326,7 @@ pub fn patch_code_relocs(
         patched_ranges.push(off..end);
     }
 
-    Ok((patched_ranges, deferred))
+    Ok(())
 }
 
 /// Patches all `reloc.DATA` entries inside a single data segment's payload bytes.
@@ -175,7 +334,7 @@ pub fn patch_data_relocs(
     module: &ParsedModule,
     relocs: &[DataReloc],
     maps: &PatchMaps<'_>,
-    func_code_offsets: &BTreeMap<u32, u32>,
+    func_code_offsets: &DenseMap,
     data_buf: &mut [u8],
 ) -> Result<(), CliError> {
     for reloc in relocs {
@@ -257,7 +416,7 @@ pub fn patch_data_relocs(
 pub fn apply_deferred_func_offsets(
     code_sec: &mut [u8],
     patches: &[(usize, DeferredFuncOffsetPatch)],
-    func_code_offsets: &BTreeMap<u32, u32>,
+    func_code_offsets: &DenseMap,
     module_name: &str,
 ) -> Result<(), CliError> {
     for &(sec_base, patch) in patches {
@@ -386,12 +545,12 @@ fn resolve_memory_addr(
 }
 
 fn lookup(
-    map: &BTreeMap<u32, u32>,
+    map: &DenseMap,
     old_idx: u32,
     kind: &str,
     module_name: &str,
 ) -> Result<u32, CliError> {
-    map.get(&old_idx).copied().ok_or_else(|| {
+    map.get(old_idx).ok_or_else(|| {
         error_fmt(format_args!(
             "missing remapped {kind} index {old_idx} while patching `{module_name}`"
         ))

@@ -79,18 +79,31 @@ pub(crate) fn classify_case(word: &str) -> CaseKind {
 /// Converts `word` to title case (first scalar uppercased, remainder lowercased).
 pub(crate) fn to_title_case(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
+    to_title_case_into(word, &mut out);
+    out
+}
+
+/// Writes `word` in title case (first scalar uppercased, remainder lowercased) into `out`.
+pub(crate) fn to_title_case_into(word: &str, out: &mut String) {
+    out.clear();
     let mut chars = word.chars();
     if let Some(first) = chars.next() {
-        for ch in first.to_uppercase() {
-            out.push(ch);
-        }
-        for ch in chars {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-        }
+        out.extend(first.to_uppercase());
+        out.extend(chars.flat_map(char::to_lowercase));
     }
-    out
+}
+
+/// Writes `word` in lowercase into `out`, matching `str::to_lowercase` (including final `'Σ'`).
+fn to_lowercase_into(word: &str, out: &mut String) {
+    out.clear();
+    if word.is_ascii() {
+        out.push_str(word);
+        out.make_ascii_lowercase();
+    } else if word.contains('Σ') {
+        out.push_str(&word.to_lowercase());
+    } else {
+        out.extend(word.chars().flat_map(char::to_lowercase));
+    }
 }
 
 /// Returns the canonical uppercase fold of `word` (`to_lowercase` then `to_uppercase`).
@@ -117,6 +130,15 @@ pub(crate) fn push_upper_key(word: &str, out: &mut String) {
             }
         }
     }
+}
+
+/// Reusable scratch buffers threaded across checks to avoid per-probe `String` allocations.
+#[derive(Default)]
+pub(crate) struct CheckScratch {
+    pub(crate) stem: String,
+    pub(crate) mid: String,
+    pub(crate) case_a: String,
+    pub(crate) case_b: String,
 }
 
 /// Result of probing a single word without `BREAK` splitting.
@@ -170,13 +192,13 @@ impl Dictionary {
         if cleaned.is_empty() || cleaned.len() > MAX_WORD_BYTES {
             return false;
         }
-        self.check_converted(&cleaned, false)
+        self.check_converted(&cleaned, false, &mut CheckScratch::default())
     }
 
     /// Validates an already-`ICONV`-converted word for suggestion emission (honors `NOSUGGEST` and
     /// `FORBIDDENWORD`).
-    pub(crate) fn check_for_suggest(&self, word: &str) -> bool {
-        !word.is_empty() && word.len() <= MAX_WORD_BYTES && self.check_converted(word, true)
+    pub(crate) fn check_for_suggest(&self, word: &str, scratch: &mut CheckScratch) -> bool {
+        !word.is_empty() && word.len() <= MAX_WORD_BYTES && self.check_converted(word, true, scratch)
     }
 
     /// Checks a space-containing candidate phrase as a whole dictionary entry before
@@ -185,77 +207,71 @@ impl Dictionary {
     /// Returns `Some(true)` if the phrase is directly valid for suggestions, `Some(false)` if the
     /// phrase is invalid/oversized, `FORBIDDENWORD`, or suppressed by `NOSUGGEST`, and `None` when
     /// it does not match a dictionary phrase as a whole.
-    pub(crate) fn check_phrase_for_suggest(&self, word: &str) -> Option<bool> {
-        if word.is_empty() || word.len() > MAX_WORD_BYTES {
-            return Some(false);
-        }
-        match self.eval_converted(word, true) {
+    pub(crate) fn check_phrase_for_suggest(
+        &self,
+        word: &str,
+        scratch: &mut CheckScratch,
+    ) -> Option<bool> {
+        if word.is_empty() || word.len() > MAX_WORD_BYTES { return Some(false); }
+        match self.eval_converted(word, true, scratch) {
             CheckHit::Valid => Some(true),
             CheckHit::Forbidden => Some(false),
-            CheckHit::Miss => (self.eval_converted(word, false) == CheckHit::Valid).then_some(false),
+            CheckHit::Miss => {
+                (self.eval_converted(word, false, scratch) == CheckHit::Valid).then_some(false)
+            }
         }
     }
 
-    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
-        self.eval_converted(word, for_suggest) == CheckHit::Valid
+    fn check_converted(&self, word: &str, for_suggest: bool, scratch: &mut CheckScratch) -> bool {
+        self.eval_converted(word, for_suggest, scratch) == CheckHit::Valid
     }
 
-    fn eval_converted(&self, word: &str, for_suggest: bool) -> CheckHit {
+    fn eval_converted(&self, word: &str, for_suggest: bool, scratch: &mut CheckScratch) -> CheckHit {
         let mut steps = MAX_BREAK_STEPS;
-        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps)
+        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps, scratch)
     }
 
     /// Applies Hunspell capitalization folding: exact -> Title -> lower -> `ALLCAPS`-only
     /// uppercase-folded index (probed on Title then lower so mixed-case and flagged all-caps stems
     /// match across affixes and compounds while independent lowercase entries still win) for
     /// `ALLCAPS`, exact -> lower for `InitCap`, and exact only for `Lower`/`Mixed`.
-    fn check_with_case(&self, word: &str, for_suggest: bool) -> CheckHit {
-        let exact = self.check_single(word, CheckOpts::standalone(false, for_suggest));
-        if exact != CheckHit::Miss {
-            return exact;
-        }
+    fn check_with_case(&self, word: &str, for_suggest: bool, scratch: &mut CheckScratch) -> CheckHit {
+        let opts = CheckOpts::standalone(false, for_suggest);
+        let exact = self.check_single(word, opts, &mut scratch.stem, &mut scratch.mid);
+        if exact != CheckHit::Miss { return exact; }
         let folded = CheckOpts::standalone(true, for_suggest);
         match classify_case(word) {
             CaseKind::Lower | CaseKind::Mixed => CheckHit::Miss,
             CaseKind::InitCap => {
-                let lower = word.to_lowercase();
-                if lower.as_str() == word {
+                to_lowercase_into(word, &mut scratch.case_a);
+                let lower = scratch.case_a.as_str();
+                if lower == word {
                     CheckHit::Miss
                 } else {
-                    self.check_single(&lower, folded)
+                    self.check_single(lower, folded, &mut scratch.stem, &mut scratch.mid)
                 }
             }
             CaseKind::AllCap => {
-                let title = to_title_case(word);
-                if title.as_str() != word {
-                    let hit = self.check_single(&title, folded);
-                    if hit != CheckHit::Miss {
-                        return hit;
-                    }
+                to_title_case_into(word, &mut scratch.case_a);
+                let title = scratch.case_a.as_str();
+                if title != word {
+                    let hit = self.check_single(title, folded, &mut scratch.stem, &mut scratch.mid);
+                    if hit != CheckHit::Miss { return hit; }
                 }
-                let lower = word.to_lowercase();
-                let lower_hit = if lower.as_str() != word && lower != title {
-                    self.check_single(&lower, folded)
+                to_lowercase_into(word, &mut scratch.case_b);
+                let lower = scratch.case_b.as_str();
+                let lower_diff = lower != word && lower != title;
+                let lower_hit = if lower_diff {
+                    self.check_single(lower, folded, &mut scratch.stem, &mut scratch.mid)
                 } else {
                     CheckHit::Miss
                 };
-                if lower_hit == CheckHit::Valid || !self.words.has_onlyupcase() {
-                    return lower_hit;
-                }
-                let up_opts = CheckOpts {
-                    allow_onlyupcase: true,
-                    ..folded
-                };
-                if title.as_str() != word {
-                    let hit = self.check_single(&title, up_opts);
-                    if hit != CheckHit::Miss {
-                        return hit;
-                    }
-                }
-                if lower.as_str() != word && lower != title {
-                    let hit = self.check_single(&lower, up_opts);
-                    if hit != CheckHit::Miss {
-                        return hit;
+                if lower_hit == CheckHit::Valid || !self.words.has_onlyupcase() { return lower_hit; }
+                let up = CheckOpts { allow_onlyupcase: true, ..folded };
+                for (try_it, cand) in [(title != word, title), (lower_diff, lower)] {
+                    if try_it {
+                        let hit = self.check_single(cand, up, &mut scratch.stem, &mut scratch.mid);
+                        if hit != CheckHit::Miss { return hit; }
                     }
                 }
                 lower_hit
@@ -271,15 +287,14 @@ impl Dictionary {
         allow_end: bool,
         depth: usize,
         steps: &mut usize,
+        scratch: &mut CheckScratch,
     ) -> CheckHit {
         if self.aff.breaks.is_empty() || depth >= MAX_BREAK_DEPTH || *steps == 0 || word.is_empty() {
             return CheckHit::Miss;
         }
         // Check Start, then End, then Anywhere so outer breaks uncover FORBIDDENWORD stems first.
         for (enabled, anchor) in [(allow_start, BreakAnchor::Start), (allow_end, BreakAnchor::End)] {
-            if !enabled {
-                continue;
-            }
+            if !enabled { continue; }
             for rule in self.aff.breaks.iter().filter(|r| r.anchor == anchor) {
                 let rest = if anchor == BreakAnchor::Start {
                     word.strip_prefix(&*rule.pattern)
@@ -289,10 +304,10 @@ impl Dictionary {
                 if let Some(rest) = rest {
                     if !rest.is_empty() && *steps > 0 {
                         *steps -= 1;
-                        match self.eval_break_piece(rest, for_suggest, allow_start, allow_end, depth + 1, steps) {
-                            CheckHit::Miss => {}
-                            hit => return hit,
-                        }
+                        let hit = self.eval_break_piece(
+                            rest, for_suggest, allow_start, allow_end, depth + 1, steps, scratch,
+                        );
+                        if hit != CheckHit::Miss { return hit; }
                     }
                 }
             }
@@ -301,16 +316,12 @@ impl Dictionary {
             let pat = &*rule.pattern;
             for (idx, _) in word.match_indices(pat) {
                 let (left, right) = (&word[..idx], &word[idx + pat.len()..]);
-                if left.is_empty() || right.is_empty() {
-                    continue;
-                }
-                if *steps == 0 {
-                    return CheckHit::Miss;
-                }
+                if left.is_empty() || right.is_empty() { continue; }
+                if *steps == 0 { return CheckHit::Miss; }
                 *steps -= 1;
-                let left_hit = match self.check_with_case(left, for_suggest) {
+                let left_hit = match self.check_with_case(left, for_suggest, scratch) {
                     CheckHit::Miss if allow_start => {
-                        self.check_break(left, for_suggest, true, false, depth + 1, steps)
+                        self.check_break(left, for_suggest, true, false, depth + 1, steps, scratch)
                     }
                     hit => hit,
                 };
@@ -319,10 +330,10 @@ impl Dictionary {
                     CheckHit::Forbidden => return CheckHit::Forbidden,
                     CheckHit::Miss => continue,
                 }
-                match self.eval_break_piece(right, for_suggest, false, allow_end, depth + 1, steps) {
-                    CheckHit::Miss => {}
-                    hit => return hit,
-                }
+                let hit = self.eval_break_piece(
+                    right, for_suggest, false, allow_end, depth + 1, steps, scratch,
+                );
+                if hit != CheckHit::Miss { return hit; }
             }
         }
         CheckHit::Miss
@@ -337,42 +348,41 @@ impl Dictionary {
         allow_end: bool,
         depth: usize,
         steps: &mut usize,
+        scratch: &mut CheckScratch,
     ) -> CheckHit {
-        match self.check_with_case(piece, for_suggest) {
-            CheckHit::Miss => self.check_break(piece, for_suggest, allow_start, allow_end, depth, steps),
+        match self.check_with_case(piece, for_suggest, scratch) {
+            CheckHit::Miss => {
+                self.check_break(piece, for_suggest, allow_start, allow_end, depth, steps, scratch)
+            }
             hit => hit,
         }
     }
 
-    fn check_single(&self, word: &str, opts: CheckOpts) -> CheckHit {
+    fn check_single(
+        &self,
+        word: &str,
+        opts: CheckOpts,
+        stem: &mut String,
+        mid: &mut String,
+    ) -> CheckHit {
         // 1. Direct stem lookup (`FORBIDDENWORD` on exact stem overrides any affix derivation).
         let direct = self.check_bare_stem(word, opts);
-        if direct != CheckHit::Miss {
-            return direct;
-        }
+        if direct != CheckHit::Miss { return direct; }
 
         // 2. 1-fold prefix and suffix stripping.
-        let mut stem = String::new();
         for is_prefix in [true, false] {
-            match self.check_one_affix(word, is_prefix, opts, &mut stem) {
-                CheckHit::Miss => {}
-                hit => return hit,
-            }
+            let hit = self.check_one_affix(word, is_prefix, opts, stem);
+            if hit != CheckHit::Miss { return hit; }
         }
 
         // 3. 2-fold affix stripping: PFX+SFX (cross-product/circumfix), SFX+SFX, PFX+PFX.
-        let mut mid = String::new();
         let mut budget = MAX_AFFIX_STEPS;
-        let ps_hit = self.check_pfx_sfx(word, opts, &mut mid, &mut stem, &mut budget);
-        if ps_hit != CheckHit::Miss {
-            return ps_hit;
-        }
+        let ps_hit = self.check_pfx_sfx(word, opts, mid, stem, &mut budget);
+        if ps_hit != CheckHit::Miss { return ps_hit; }
         for (enabled, is_prefix) in [(self.aff.has_sfx_cont, false), (self.aff.has_pfx_cont, true)] {
             if enabled {
-                match self.check_same_twofold(word, is_prefix, opts, &mut mid, &mut stem, &mut budget) {
-                    CheckHit::Miss => {}
-                    hit => return hit,
-                }
+                let hit = self.check_same_twofold(word, is_prefix, opts, mid, stem, &mut budget);
+                if hit != CheckHit::Miss { return hit; }
             }
         }
 
@@ -380,11 +390,11 @@ impl Dictionary {
         if opts.allow_compound {
             if self.aff.has_compound() {
                 let mut cpd_steps = MAX_COMPOUND_STEPS;
-                if self.check_compound(word, 0, opts, &mut cpd_steps) {
+                if self.check_compound(word, 0, opts, &mut cpd_steps, stem, mid) {
                     return CheckHit::Valid;
                 }
             }
-            if !self.aff.compound_rules.is_empty() && self.check_compound_rules(word, opts) {
+            if !self.aff.compound_rules.is_empty() && self.check_compound_rules(word, opts, stem, mid) {
                 return CheckHit::Valid;
             }
         }
@@ -495,33 +505,21 @@ impl Dictionary {
     ) -> bool {
         let add = self.aff.rule_add(rule);
         let strip = self.aff.rule_strip(rule);
-        if is_prefix {
-            let Some(rest) = word.strip_prefix(add) else {
-                return false;
+        let rest = if is_prefix { word.strip_prefix(add) } else { word.strip_suffix(add) };
+        let Some(rest) = rest else { return false; };
+        if rest.is_empty() && !strip.is_empty() && !self.aff.fullstrip { return false; }
+        if check_cond {
+            let ok = if is_prefix {
+                self.aff.conditions.matches_prefix_parts(rule.cond, strip, rest)
+            } else {
+                self.aff.conditions.matches_suffix_parts(rule.cond, rest, strip)
             };
-            if rest.is_empty() && !strip.is_empty() && !self.aff.fullstrip {
-                return false;
-            }
-            if check_cond && !self.aff.conditions.matches_prefix_parts(rule.cond, strip, rest) {
-                return false;
-            }
-            out.clear();
-            out.push_str(strip);
-            out.push_str(rest);
-        } else {
-            let Some(rest) = word.strip_suffix(add) else {
-                return false;
-            };
-            if rest.is_empty() && !strip.is_empty() && !self.aff.fullstrip {
-                return false;
-            }
-            if check_cond && !self.aff.conditions.matches_suffix_parts(rule.cond, rest, strip) {
-                return false;
-            }
-            out.clear();
-            out.push_str(rest);
-            out.push_str(strip);
+            if !ok { return false; }
         }
+        out.clear();
+        let (first, second) = if is_prefix { (strip, rest) } else { (rest, strip) };
+        out.push_str(first);
+        out.push_str(second);
         true
     }
 
@@ -733,35 +731,29 @@ impl Dictionary {
         depth: usize,
         opts: CheckOpts,
         steps: &mut usize,
+        stem: &mut String,
+        mid: &mut String,
     ) -> bool {
         let min_len = self.aff.compound_min;
         let total_chars = word.chars().count();
-        if total_chars < min_len.saturating_mul(2) {
-            return false;
-        }
-        let left_pos = if depth == 0 {
-            CompoundPos::Begin
-        } else {
-            CompoundPos::Middle
-        };
+        if total_chars < min_len.saturating_mul(2) { return false; }
+        let left_pos = if depth == 0 { CompoundPos::Begin } else { CompoundPos::Middle };
         let mut char_idx = 0usize;
         for (byte_idx, _) in word.char_indices() {
             if char_idx >= min_len && total_chars - char_idx >= min_len {
-                if *steps == 0 {
-                    return false;
-                }
+                if *steps == 0 { return false; }
                 *steps -= 1;
                 let left = &word[..byte_idx];
                 let right = &word[byte_idx..];
                 let mut part_opts = opts.compound_part(left_pos);
-                if self.check_single(left, part_opts) == CheckHit::Valid {
+                if self.check_single(left, part_opts, stem, mid) == CheckHit::Valid {
                     part_opts.compound = CompoundPos::End;
-                    if self.check_single(right, part_opts) == CheckHit::Valid {
+                    if self.check_single(right, part_opts, stem, mid) == CheckHit::Valid {
                         return true;
                     }
                     if depth + 2 < MAX_COMPOUND_PARTS
                         && total_chars - char_idx >= min_len.saturating_mul(2)
-                        && self.check_compound(right, depth + 1, opts, steps)
+                        && self.check_compound(right, depth + 1, opts, steps, stem, mid)
                     {
                         return true;
                     }
@@ -772,7 +764,13 @@ impl Dictionary {
         false
     }
 
-    fn check_compound_rules(&self, word: &str, opts: CheckOpts) -> bool {
+    fn check_compound_rules(
+        &self,
+        word: &str,
+        opts: CheckOpts,
+        stem: &mut String,
+        mid: &mut String,
+    ) -> bool {
         let min_len = self.aff.compound_min.max(1);
         let mut char_starts = [0usize; MAX_COMPOUND_RULE_CHARS + 1];
         let mut total_chars = 0usize;
@@ -839,7 +837,7 @@ impl Dictionary {
                         return false;
                     }
                     steps -= 1;
-                    if self.check_single(piece, opts.compound_part(CompoundPos::Any))
+                    if self.check_single(piece, opts.compound_part(CompoundPos::Any), stem, mid)
                         != CheckHit::Valid
                     {
                         continue;
@@ -847,11 +845,9 @@ impl Dictionary {
                 }
                 matched.clear();
                 for &flag in &needed {
-                    if steps == 0 {
-                        return false;
-                    }
+                    if steps == 0 { return false; }
                     steps -= 1;
-                    if self.check_single(piece, opts.compound_part(CompoundPos::Rule(flag)))
+                    if self.check_single(piece, opts.compound_part(CompoundPos::Rule(flag)), stem, mid)
                         == CheckHit::Valid
                     {
                         matched.push(flag);

@@ -26,7 +26,6 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
 /// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
 /// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating [`TextRare`] (`<= 160 B`).
 /// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextCold {
     pub rare: Cold<TextRare>,
     /// See [`El::selection_color`](crate::El::selection_color).
@@ -54,6 +53,9 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
     #[doc(hidden)] pub no_drag_selection: bool,
     /// Resolved non-secure content language stamped during flatten (`El::lang`).
     #[doc(hidden)] pub lang: Option<crate::text::Language>,
+    /// Pending authored bidi isolates (`El::isolate`), boxed out-of-line so `TextCold` stays
+    /// `<= 96 B` (`80 B` on 64-bit) without allocating `TextRare` or `TextExtra`.
+    #[doc(hidden)] pub isolates: Option<Box<Vec<(u32, u32, crate::Direction)>>>,
 }
 
 impl std::ops::Deref for TextCold {
@@ -72,7 +74,6 @@ impl std::ops::DerefMut for TextCold {
 /// ranges, find highlights, or primary/secondary link handlers avoid allocating the ~1.2 KiB
 /// [`TextExtra`] tail. Extra fields auto-deref through `extra: Cold<TextExtra>` with zero
 /// allocation on reads.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextRare {
     pub extra: Cold<TextExtra>,
     #[doc(hidden)] pub links: Vec<Link>,
@@ -97,7 +98,6 @@ impl std::ops::DerefMut for TextRare {
 
 /// Rarely set vectors, auxiliary closures, and rich-editor palettes stored behind
 /// `TextRare::extra`.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextExtra {
     pub source: Option<Box<crate::text::CaseSource>>,
     #[doc(hidden)] pub live: Option<crate::LiveText>,
@@ -143,7 +143,6 @@ impl std::ops::DerefMut for TextRare {
     pub blocks: Vec<crate::edit::Block>,
     #[doc(hidden)] pub soft_breaks: Vec<u32>,
     pub pills: Vec<crate::text::PillChip>,
-    #[doc(hidden)] pub isolates: Vec<(u32, u32, crate::Direction)>,
     pub pill_colors: Option<(Color, Option<Color>)>,
     #[doc(hidden)] pub rich_style: Option<crate::edit::RichStyle>,
     pub text_stroke: Option<TextStroke>,
@@ -157,6 +156,104 @@ impl std::ops::DerefMut for TextRare {
     #[doc(hidden)] pub grid_cell_extras: Vec<crate::el::grid::GridCellExtra>,
 }
 
+impl Clone for TextCold {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            rare: self.rare.clone(),
+            selection: self.selection,
+            copy_prefix: self.copy_prefix.clone(),
+            span_radius: self.span_radius,
+            text_indent: self.text_indent,
+            fade_em: self.fade_em,
+            copy_breaks: self.copy_breaks,
+            align_y: self.align_y,
+            mono_tab_columns: self.mono_tab_columns,
+            secure_revealed: self.secure_revealed,
+            secure_concealed: self.secure_concealed,
+            no_drag_selection: self.no_drag_selection,
+            lang: self.lang,
+            isolates: self.isolates.clone(),
+        }
+    }
+}
+
+impl Clone for TextRare {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            extra: self.extra.clone(),
+            links: self.links.clone(),
+            on_link: self.on_link.clone(),
+            on_link_secondary: self.on_link_secondary.clone(),
+            uncopied: self.uncopied.clone(),
+            no_wrap_ranges: self.no_wrap_ranges.clone(),
+            span_styles: self.span_styles.clone(),
+            highlights: self.highlights.clone(),
+        }
+    }
+}
+
+impl Clone for TextExtra {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            live: self.live.clone(),
+            live_reflow: self.live_reflow,
+            #[cfg(debug_assertions)]
+            live_source: self.live_source,
+            positioned: self.positioned.clone(),
+            link_cursor: self.link_cursor,
+            helps: self.helps.clone(),
+            on_link_hover: self.on_link_hover.clone(),
+            on_link_focus: self.on_link_focus.clone(),
+            on_hover_offset: self.on_hover_offset.clone(),
+            advance_in: self.advance_in.clone(),
+            caret: self.caret,
+            caret_style: self.caret_style,
+            selection_style: self.selection_style,
+            rings: self.rings.clone(),
+            hanging_indent: self.hanging_indent,
+            line_layouts: self.line_layouts.clone(),
+            middle_truncate: self.middle_truncate.clone(),
+            middle_truncate_options: self.middle_truncate_options.clone(),
+            strikes: self.strikes.clone(),
+            double_strikes: self.double_strikes.clone(),
+            double_underlines: self.double_underlines.clone(),
+            overlines: self.overlines.clone(),
+            text_decorations: self.text_decorations.clone(),
+            span_boxes: self.span_boxes.clone(),
+            case_ranges: self.case_ranges.clone(),
+            concealed: self.concealed.clone(),
+            replacements: self.replacements.clone(),
+            source_uncopied: self.source_uncopied.clone(),
+            a11y_replacements: self.a11y_replacements.clone(),
+            source_a11y_replacements: self.source_a11y_replacements.clone(),
+            font_features: self.font_features.clone(),
+            line_height_mode: self.line_height_mode,
+            text_columns: self.text_columns,
+            inline_boxes: self.inline_boxes.clone(),
+            inline_anchors: self.inline_anchors.clone(),
+            trailing_last_line: self.trailing_last_line,
+            line_widgets: self.line_widgets.clone(),
+            line_fills: self.line_fills.clone(),
+            blocks: self.blocks.clone(),
+            soft_breaks: self.soft_breaks.clone(),
+            pills: self.pills.clone(),
+            pill_colors: self.pill_colors,
+            rich_style: self.rich_style,
+            text_stroke: self.text_stroke,
+            text_shadows: self.text_shadows.clone(),
+            code_block_style: self.code_block_style,
+            text_gradient: self.text_gradient.clone(),
+            text_path: self.text_path.clone(),
+            copy_edit: self.copy_edit.clone(),
+            grid_cell_extras: self.grid_cell_extras.clone(),
+        }
+    }
+}
+
 impl TextCold {
     /// Whether any per-source-line layout override has a negative horizontal offset (outdent).
     #[inline]
@@ -168,6 +265,21 @@ impl TextCold {
     #[inline]
     #[doc(hidden)] pub fn has_nowrap_line_layout(&self) -> bool {
         self.line_layouts.iter().any(|ll| ll.nowrap)
+    }
+
+    /// Pending authored bidi isolates (`&[]` when none are stored).
+    #[inline(always)]
+    #[doc(hidden)] pub fn isolates_slice(&self) -> &[(u32, u32, crate::Direction)] {
+        self.isolates.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Retained heap bytes owned directly by `TextCold::isolates` (excluding `TextCold` itself).
+    #[inline]
+    pub(crate) fn isolates_heap_bytes(&self) -> usize {
+        self.isolates.as_deref().map_or(0, |v| {
+            std::mem::size_of::<Vec<(u32, u32, crate::Direction)>>()
+                .saturating_add(vec_cap_bytes(v))
+        })
     }
 }
 
@@ -186,6 +298,7 @@ impl Empty for TextCold {
         secure_concealed: false,
         no_drag_selection: false,
         lang: None,
+        isolates: None,
     };
 
     #[cold]
@@ -247,7 +360,7 @@ impl Empty for TextExtra {
         inline_boxes: Vec::new(), inline_anchors: Vec::new(),
         trailing_last_line: None, line_widgets: Vec::new(),
         line_fills: Vec::new(), blocks: Vec::new(), soft_breaks: Vec::new(),
-        pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
+        pills: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
         text_path: None, copy_edit: None, grid_cell_extras: Vec::new(),
@@ -320,7 +433,7 @@ impl TextExtra {
             + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
             + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.line_fills)
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
-            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows)
+            + vec_cap_bytes(&self.text_shadows)
             + self.middle_truncate.as_ref().map_or(0, |m| cow_cap_bytes(&m.ellipsis))
             + opt_box_bytes(&self.middle_truncate_options)
             + self.middle_truncate_options.as_deref().map_or(0, crate::text::MiddleTruncateOptions::retained_bytes)
@@ -359,7 +472,10 @@ impl TextSpec {
         if let Some(tc) = self.cold.get()
             && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc).addr()))
         {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(std::mem::size_of::<TextCold>());
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(std::mem::size_of::<TextCold>())
+                .saturating_add(tc.isolates_heap_bytes());
             if let Some(prefix) = &tc.copy_prefix
                 && (std::rc::Rc::strong_count(prefix) == 1
                     || seen.insert(std::rc::Rc::as_ptr(prefix).cast::<()>().addr()))
@@ -463,5 +579,38 @@ mod tests {
             second_bytes, expected_second,
             "shared Rc<TextExtra> must be deduplicated across CoW-cloned TextRare boxes",
         );
+    }
+
+    #[test]
+    fn isolate_stays_in_text_cold_and_apply_clears_box_to_none() {
+        assert!(std::mem::size_of::<TextCold>() <= 96);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<TextCold>(), 80);
+
+        let mut iso = text("hello world").isolate(0..5, crate::Direction::Ltr);
+        let spec = iso.text.as_deref().unwrap();
+        let tc = spec.cold.get().unwrap();
+        assert_eq!(tc.isolates_slice(), &[(0, 5, crate::Direction::Ltr)]);
+        assert!(tc.rare.get().is_none(), "isolate must not allocate TextRare or TextExtra");
+
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut seen = rune_core::HashSet::default();
+        let expected_iso = std::mem::size_of::<TextSpec>()
+            + rc_hdr
+            + std::mem::size_of::<TextCold>()
+            + tc.isolates_heap_bytes();
+        assert!(tc.isolates_heap_bytes() > 0);
+        assert_eq!(spec.retained_bytes(&mut seen), expected_iso);
+
+        let spec_mut = iso.text.as_mut().unwrap();
+        spec_mut.apply_isolates();
+        assert!(spec_mut.cold.get().unwrap().isolates.is_none());
+        assert_eq!(spec_mut.cold.get().unwrap().isolates_heap_bytes(), 0);
+        assert!(spec_mut.cold.rare.extra.is_empty());
+
+        // Even an empty boxed Vec is cleared back to `None` by `apply_isolates`.
+        spec_mut.cold.isolates = Some(Box::new(Vec::new()));
+        spec_mut.apply_isolates();
+        assert!(spec_mut.cold.get().unwrap().isolates.is_none());
     }
 }

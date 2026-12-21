@@ -4,13 +4,42 @@
 //! diagram draws the same pieces at once.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rune::Shape;
 
 pub(crate) use super::model::{Kind, LabelKey, Piece};
 use super::{Canvas, Op};
 use crate::layout::draw::Edge;
+
+const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Fast non-cryptographic hasher for internal `(from, to)` edge endpoint index pairs. Kept local
+/// so `tools/mermaid-wasm` can compile `canvas/parts.rs` directly without depending on
+/// `rune-core`.
+#[derive(Default)]
+struct PairHasher(u64);
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_add(u64::from(b)).wrapping_mul(FX_MUL);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.wrapping_add(i as u64).wrapping_mul(FX_MUL);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
 
 fn kind_prefix(kind: Kind) -> &'static str {
     match kind {
@@ -40,7 +69,8 @@ impl Names {
     /// Nodes and frames named as given, edges by their ends' names (`A>B`, then `A>B~1` for a
     /// second edge between the same two).
     pub(crate) fn new(nodes: Vec<String>, edges: &[Edge], frames: Vec<String>) -> Names {
-        let mut seen: HashMap<(usize, usize), usize> = HashMap::with_capacity(edges.len());
+        let mut seen: HashMap<(usize, usize), usize, BuildHasherDefault<PairHasher>> =
+            HashMap::with_capacity_and_hasher(edges.len(), BuildHasherDefault::default());
         let edges = edges
             .iter()
             .map(|e| {
@@ -154,19 +184,43 @@ impl Canvas {
 
 /// Splits `c`'s finished ops (already moved by `map`) into keyed pieces, and keys its labels by
 /// the part each belongs to.
+#[inline]
 pub(crate) fn pieces(
     c: &Canvas,
     map: impl Fn([f32; 2]) -> [f32; 2],
     analytic: Option<rune::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
+    pieces_inner(c, &map, analytic)
+}
+
+#[inline(never)]
+fn pieces_inner(
+    c: &Canvas,
+    map: &dyn Fn([f32; 2]) -> [f32; 2],
+    analytic: Option<rune::shape::PathBudget>,
+) -> (Vec<Piece>, Vec<LabelKey>) {
     let runs = c.runs();
     let mut pieces = Vec::with_capacity(runs.len());
     let mut label_keys = vec![(String::new(), None); c.labels.len()];
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(runs.len());
+    // Keep SipHash because `run_key` embeds user-authored Mermaid IDs. Move each unique key into
+    // `seen` once with its output piece slot (avoiding `clone()` and a second probe on unique
+    // runs), then transfer it into `Piece::key` after the loop.
+    let mut seen: HashMap<String, (usize, Option<usize>)> = HashMap::with_capacity(runs.len());
     let mut rest_labels = 0;
     let mut rest_runs = 0;
+    let mut fill_labels = |labels: std::ops::Range<usize>, key: &str, kind: Option<Kind>| {
+        for (j, i) in labels.enumerate() {
+            label_keys[i] = match kind {
+                Some(k) => (format!("{key}.t{j}"), Some(k)),
+                None => {
+                    rest_labels += 1;
+                    (format!("t{}", rest_labels - 1), None)
+                }
+            };
+        }
+    };
     for (part, ops, labels) in runs {
-        let (mut run_key, kind) = match part {
+        let (run_key, kind) = match part {
             Some(p) => {
                 let (key, kind) = c.part_key(p);
                 (key, Some(kind))
@@ -183,28 +237,31 @@ pub(crate) fn pieces(
                 )
             }
         };
-        let n = if let Some(n) = seen.get_mut(&run_key) {
-            let prev = *n;
-            *n += 1;
-            prev
-        } else {
-            seen.insert(run_key.clone(), 1);
-            0
-        };
-        if n > 0 {
-            write!(run_key, "~{n}").ok();
-        }
-        for (j, i) in labels.enumerate() {
-            label_keys[i] = match kind {
-                Some(k) => (format!("{run_key}.t{j}"), Some(k)),
-                None => {
-                    rest_labels += 1;
-                    (format!("t{}", rest_labels - 1), None)
+        match seen.entry(run_key) {
+            Entry::Occupied(mut entry) => {
+                let n = entry.get().0;
+                entry.get_mut().0 += 1;
+                let mut key = String::with_capacity(entry.key().len() + 4);
+                write!(key, "{}~{n}", entry.key()).ok();
+                fill_labels(labels, &key, kind);
+                if let Some(built) = piece(c, ops, key, kind, map, analytic) {
+                    pieces.push(built);
                 }
-            };
+            }
+            Entry::Vacant(entry) => {
+                fill_labels(labels, entry.key(), kind);
+                let slot = piece(c, ops, String::new(), kind, map, analytic).map(|built| {
+                    let idx = pieces.len();
+                    pieces.push(built);
+                    idx
+                });
+                entry.insert((1, slot));
+            }
         }
-        if let Some(piece) = piece(c, ops, run_key, kind, &map, analytic) {
-            pieces.push(piece);
+    }
+    for (key, (_, slot)) in seen {
+        if let Some(idx) = slot {
+            pieces[idx].key = key;
         }
     }
     (pieces, label_keys)
@@ -215,7 +272,7 @@ fn piece(
     op_range: std::ops::Range<usize>,
     key: String,
     kind: Option<Kind>,
-    map: &impl Fn([f32; 2]) -> [f32; 2],
+    map: &dyn Fn([f32; 2]) -> [f32; 2],
     analytic: Option<rune::shape::PathBudget>,
 ) -> Option<Piece> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -270,8 +327,10 @@ fn piece(
                 {
                     has_analytic = true;
                     shape.fill_diagram_path_at(spec.clone(), local(origin), *color, budget)
-                } else {
+                } else if points.len() >= 3 {
                     shape.fill(points.iter().map(|&p| local(p)).collect::<Vec<_>>(), *color)
+                } else {
+                    shape
                 }
             }
             Op::Stroke {
@@ -280,13 +339,19 @@ fn piece(
                 width,
                 cap,
                 color,
-            } => shape.stroke_with(
-                points.iter().map(|&p| local(p)).collect::<Vec<_>>(),
-                *closed,
-                *width,
-                *cap,
-                *color,
-            ),
+            } => {
+                if points.len() >= 2 && *width > 0.0 {
+                    shape.stroke_with(
+                        points.iter().map(|&p| local(p)).collect::<Vec<_>>(),
+                        *closed,
+                        *width,
+                        *cap,
+                        *color,
+                    )
+                } else {
+                    shape
+                }
+            }
         };
     }
     let size = [(b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)];

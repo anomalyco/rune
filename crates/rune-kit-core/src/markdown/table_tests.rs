@@ -167,9 +167,15 @@ fn row_hover_paints_body_rows_only_and_never_header() {
     assert!(has_hover_rect(&rt, r0), "body row r0 must paint hover overlay");
     assert!(!has_hover_rect(&rt, r1), "unhovered body row r1 must not paint hover overlay");
 
-    // Move pointer over last body row r1: r1 paints hover with bottom corner clip matching outline inset.
+    // Move pointer over last body row r1: r1 inherits the outlined frame's snapped 1 px inner clip
+    // (`6.0 - 1.0 = 5.0` at 1x) without opening a nested rounded-clip layer; its top stays clear.
     rt.pointer_move(r1[0] + 10.0, r1[1] + r1[3] * 0.5);
     rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.instances.iter().filter(|i| i.kind() == Some(rune::render::Kind::Layer)).count(),
+        0,
+        "outlined table hover must not open a Kind::Layer"
+    );
     let r1_inst = rt
         .instances
         .iter()
@@ -181,8 +187,14 @@ fn row_hover_paints_body_rows_only_and_never_header() {
         .expect("last body row r1 must paint hover overlay");
     assert_eq!(
         rune::render::unpack_clip_radii(r1_inst.fade[3]),
-        [0.0, 0.0, 5.5, 5.5],
-        "last body row hover stays inside the outlined frame's rounded bottom corners"
+        [5.0; 4],
+        "last body row hover inherits the outlined frame's snapped inner clip radii"
+    );
+    assert!(
+        r1_inst.rect[1] >= r1_inst.clip[1] + 5.0 && r1_inst.rect[1] + r1_inst.rect[3] >= r1_inst.clip[3],
+        "last body row stays clear of top corners and reaches bottom frame clip: rect={:?} clip={:?}",
+        r1_inst.rect,
+        r1_inst.clip
     );
 
     // Moving pointer off the table clears hover after the exit fade.

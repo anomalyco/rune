@@ -2,15 +2,36 @@
 //! slots, keyboard navigation, an optional virtualised list and an explicit bounded custom body.
 
 use std::borrow::Cow;
+use std::marker::PhantomData;
+use std::rc::Rc;
 
-use rune::{Anim, Color, Drag, El, GrowthSpec, Icon, Key, Phase, PointerEvent, ScrollFade, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{
+    Anim, Color, Drag, DragHandler, EditLens, El, GrowthSpec, Icon, Key, KeyHandler, Phase, PointerEvent,
+    PointerHandler, ScrollFade, ScrollSpec, StateAccess, StateRef, TextEdit, TextStyle, Tx, TxHandler, col, el,
+    icon, row, text, text_input,
+};
+use rune_headless::Lens;
 
 use super::reorder::Reorder;
 use crate::overlays::combobox::builder_setters;
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
-type Apply = Box<dyn FnOnce(El) -> El>;
 type Themed = Box<dyn FnOnce(&Kit) -> El>;
+type ReorderDropFn = Rc<dyn Fn(StateAccess<'_>, usize, usize, &mut Tx)>;
+type Rename = (TextEdit, EditLens, TxHandler, TxHandler);
+enum RowAct { Press(TxHandler), DoublePress(TxHandler) }
+trait VirtualRows: 'static {
+    fn key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str>;
+    fn build(&self, s: StateRef<'_>, i: usize) -> El;
+}
+const _: Option<&dyn VirtualRows> = None;
+struct TypedVirtualRows<S, K, B> { key: K, build: B, state: PhantomData<fn(&S)> }
+impl<S: 'static, K: for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static, B: Fn(&S, usize) -> El + 'static> VirtualRows for TypedVirtualRows<S, K, B> {
+    fn key<'a>(&self, s: StateRef<'a>, i: usize) -> Cow<'a, str> { (self.key)(s.downcast::<S>(), i) }
+    fn build(&self, s: StateRef<'_>, i: usize) -> El { (self.build)(s.downcast::<S>(), i) }
+}
+fn pin_row_key<F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static>(f: F) -> F { f }
+fn pin_reorder<F: for<'a> Fn(StateAccess<'a>) -> &'a mut Reorder + 'static>(f: F) -> F { f }
 
 /// A sidebar row's height (AppKit's medium source-list row).
 pub const ROW_HEIGHT: f32 = 28.0;
@@ -24,7 +45,7 @@ const INSET: f32 = 8.0;
 
 enum Body {
     Items(Vec<Themed>),
-    Virtual(Box<dyn FnOnce(El, f32) -> El>),
+    Virtual(usize, Rc<dyn VirtualRows>),
     Custom(El),
 }
 
@@ -109,15 +130,18 @@ impl Sidebar {
     /// [`SidebarRow`], or a [`SidebarHeader`] in a flattened list of sections (flattened headers
     /// scroll with their rows rather than sticking). `El::virtual_rows` has the rules. Replaces
     /// any sections, children or [`Self::body`].
+    #[inline]
     pub fn virtual_rows<S: 'static>(
-        mut self,
+        self,
         count: usize,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        self.body = Body::Virtual(Box::new(move |e: El, height: f32| e.virtual_rows(count, height, key, build)));
-        self
+        let rows: Rc<dyn VirtualRows> = Rc::new(TypedVirtualRows::<S, _, _> { key, build, state: PhantomData });
+        self.set_virtual_rows(count, rows)
     }
+    #[inline(never)]
+    fn set_virtual_rows(mut self, count: usize, rows: Rc<dyn VirtualRows>) -> Self { self.body = Body::Virtual(count, rows); self }
     /// An explicit bounded body slot in place of the source list, for self-scrolling or virtualised
     /// widgets such as [`crate::Tree`], [`crate::Table`], or a column holding a filter and a tree.
     ///
@@ -138,7 +162,7 @@ impl Sidebar {
     fn item(mut self, e: Themed) -> Self {
         match &mut self.body {
             Body::Items(v) => v.push(e),
-            Body::Virtual(_) | Body::Custom(_) => self.body = Body::Items(vec![e]),
+            Body::Virtual(..) | Body::Custom(_) => self.body = Body::Items(vec![e]),
         }
         self
     }
@@ -153,8 +177,8 @@ impl Sidebar {
             Body::Items(items) => sidebar_scroll_list(self.label, inset, row_height, |list| {
                 list.pb(INSET).gap(self.row_gap).children(items.into_iter().map(|f| f(k)))
             }),
-            Body::Virtual(rows) => sidebar_scroll_list(self.label, inset, row_height, |list| {
-                rows(list.growth(GrowthSpec::default()), row_height)
+            Body::Virtual(count, rows) => sidebar_scroll_list(self.label, inset, row_height, |list| {
+                bind_virtual_rows(list, count, row_height, rows)
             }),
         };
         let mut root = col().key("sidebar").w_full().h_full().min_h(0.0);
@@ -174,6 +198,12 @@ impl Default for Sidebar {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[inline(never)]
+fn bind_virtual_rows(list: El, count: usize, height: f32, rows: Rc<dyn VirtualRows>) -> El {
+    let key_rows = Rc::clone(&rows);
+    list.growth(GrowthSpec::default()).virtual_rows_erased(count, height, pin_row_key(move |s, i| key_rows.key(s, i)), move |s, i| rows.build(s, i))
 }
 
 fn sidebar_scroll_list(label: String, inset: f32, row_height: f32, populate: impl FnOnce(El) -> El) -> El {
@@ -197,7 +227,7 @@ pub struct SidebarHeader {
     count: Option<String>,
     collapsed: Option<bool>,
     action: Option<El>,
-    toggle: Option<Apply>,
+    toggle: Option<TxHandler>,
 }
 
 impl SidebarHeader {
@@ -215,11 +245,10 @@ impl SidebarHeader {
         self.count = Some(n.to_string());
         self
     }
-    pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.toggle = Some(Box::new(move |e: El| e.on_press(f)));
-        self.collapsed.get_or_insert(false);
-        self
-    }
+    #[inline]
+    pub fn on_toggle<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.set_toggle(TxHandler::new(f)) }
+    #[inline(never)]
+    fn set_toggle(mut self, toggle: TxHandler) -> Self { self.toggle = Some(toggle); self.collapsed.get_or_insert(false); self }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -256,7 +285,7 @@ impl SidebarHeader {
         match self.toggle {
             // Pointer only: in the list's focus group the arrows step through rows, and with
             // selection following focus they would toggle the section as they passed.
-            Some(toggle) => k.interactive(toggle(header)).role("button").expanded(!self.collapsed.unwrap_or(false))
+            Some(toggle) => k.interactive(header.on_press(toggle)).role("button").expanded(!self.collapsed.unwrap_or(false))
                 .hover_motion(Anim::INSTANT, Anim::INSTANT).focusable(false),
             None => header.role("heading"),
         }
@@ -341,7 +370,8 @@ struct Reordering {
     state: Reorder,
     index: usize,
     count: usize,
-    bind: Box<dyn FnOnce(El) -> El>,
+    access: Lens<Reorder>,
+    drop: ReorderDropFn,
 }
 
 /// A selectable sidebar row: icon, label, then a trailing detail (a time), badge or element.
@@ -361,7 +391,7 @@ pub struct SidebarRow {
     trailing: Option<El>,
     status: Option<RowStatus>,
     busy_essential: bool,
-    close: Option<Apply>,
+    close: Option<TxHandler>,
     selected: bool,
     depth: u8,
     height: Option<f32>,
@@ -369,9 +399,9 @@ pub struct SidebarRow {
     subtitle_style: Option<TextStyle>,
     subtitle_color: Option<Color>,
     select_only: bool,
-    rename: Option<(TextEdit, Apply)>,
+    rename: Option<Rename>,
     reorder: Option<Reordering>,
-    acts: Vec<Apply>,
+    acts: Vec<RowAct>,
 }
 
 impl SidebarRow {
@@ -449,20 +479,18 @@ impl SidebarRow {
     }
     /// A close button in the status slot, in place of the status while the pointer is on the
     /// row. It swaps at once, with no fade.
-    pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.close = Some(Box::new(move |e: El| e.on_press(f)));
-        self
-    }
+    #[inline]
+    pub fn on_close<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.set_close(TxHandler::new(f)) }
     /// Called when the row is pressed, or reached with the arrow keys.
-    pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.push(Box::new(move |e: El| e.on_press(f)));
-        self
-    }
+    #[inline]
+    pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.push_act(RowAct::Press(TxHandler::new(f))) }
     /// Called on a double click (rename, open in a new window).
-    pub fn on_double_click<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.push(Box::new(move |e: El| e.on_double_press(f)));
-        self
-    }
+    #[inline]
+    pub fn on_double_click<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.push_act(RowAct::DoublePress(TxHandler::new(f))) }
+    #[inline(never)]
+    fn set_close(mut self, close: TxHandler) -> Self { self.close = Some(close); self }
+    #[inline(never)]
+    fn push_act(mut self, act: RowAct) -> Self { self.acts.push(act); self }
     /// Drags the row to a new place among the list's `count` rows, of which it is row `index`.
     /// It lifts above its neighbours and follows the pointer, and they step aside on springs.
     /// A drop calls `drop(s, from, to)` to move the item; Escape, the window losing focus, or
@@ -526,22 +554,9 @@ impl SidebarRow {
         access: impl for<'a> Fn(&'a mut S) -> &'a mut Reorder + 'static,
         drop: impl Fn(&mut S, usize, usize, &mut Tx) + 'static,
     ) -> Self {
-        let held = state.held();
-        let access = std::rc::Rc::new(access);
-        let bind = Box::new(move |mut e: El| {
-            // While a row is held, every row hears where the pointer goes: a move its drag never
-            // hears means the release was lost (the row unmounted, or a modal took the pointer).
-            if held {
-                let pointer_access = access.clone();
-                e = e.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| reorder_pointer(pointer_access(s), p, tx));
-            }
-            e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                if let Some((from, to)) = reorder_drag(access(s), index, count, d, tx) {
-                    drop(s, from, to, tx);
-                }
-            })
-        });
-        self.set_reorder(*state, index, count, bind)
+        let access: Lens<Reorder> = Rc::new(pin_reorder(move |s: StateAccess<'_>| access(s.downcast::<S>())));
+        let drop: ReorderDropFn = Rc::new(move |s: StateAccess<'_>, from, to, tx| drop(s.downcast::<S>(), from, to, tx));
+        self.set_reorder(*state, index, count, access, drop)
     }
     /// Edits the label in place, in the field bound to `edit` (`access` finds it in the app's
     /// state). Set `edit.focused` and its text when renaming starts. Return calls `commit`,
@@ -553,23 +568,18 @@ impl SidebarRow {
         commit: impl Fn(&mut S, &mut Tx) + 'static,
         cancel: impl Fn(&mut S, &mut Tx) + 'static,
     ) -> Self {
-        let bind: Apply = Box::new(move |e: El| {
-            e.on_edit(access).on_submit(commit).on_input_key(move |s: &mut S, ev, tx| {
-                let esc = ev.key == Key::Escape;
-                if esc { cancel(s, tx); }
-                esc
-            })
-        });
-        self.set_rename(edit, bind)
+        self.set_rename(edit, EditLens::new(access), TxHandler::new(commit), TxHandler::new(cancel))
     }
 
-    fn set_reorder(mut self, state: Reorder, index: usize, count: usize, bind: Apply) -> Self {
-        self.reorder = Some(Reordering { state, index, count, bind });
+    #[inline(never)]
+    fn set_reorder(mut self, state: Reorder, index: usize, count: usize, access: Lens<Reorder>, drop: ReorderDropFn) -> Self {
+        self.reorder = Some(Reordering { state, index, count, access, drop });
         self
     }
 
-    fn set_rename(mut self, edit: &TextEdit, bind: Apply) -> Self {
-        self.rename = Some((edit.clone(), bind));
+    #[inline(never)]
+    fn set_rename(mut self, edit: &TextEdit, access: EditLens, commit: TxHandler, cancel: TxHandler) -> Self {
+        self.rename = Some((edit.clone(), access, commit, cancel));
         self
     }
 
@@ -636,18 +646,23 @@ impl SidebarRow {
         };
         let has_lead = lead.is_some();
         let label = match self.rename {
-            Some((edit, bind)) => bind(
-                text_input(&edit, font)
-                    .single_line()
-                    .key("rename")
-                    .label(self.label.clone())
-                    .focus_selected(true)
-                    .focus_return("sidebar-list")
-                    .grow(1.0)
-                    .shrink()
-                    .color(c.text_base)
-                    .caret(c.text_base, k.selection()),
-            ),
+            Some((edit, access, commit, cancel)) => text_input(&edit, font)
+                .single_line()
+                .key("rename")
+                .label(self.label.clone())
+                .focus_selected(true)
+                .focus_return("sidebar-list")
+                .grow(1.0)
+                .shrink()
+                .color(c.text_base)
+                .caret(c.text_base, k.selection())
+                .on_edit_handler(access)
+                .on_submit_handler(commit)
+                .on_input_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    let esc = ev.key == Key::Escape;
+                    if esc { cancel.call(s, tx); }
+                    esc
+                })),
             None => text(self.label).key("label").font(font).color(ink).truncate().grow(1.0).shrink().a11y_hidden(),
         };
         r = match self.subtitle {
@@ -694,15 +709,15 @@ impl SidebarRow {
                 let st = row().key("status-mark").size(side, side).center().child(st).a11y_hidden();
                 slot = slot.child(if self.close.is_some() { st.group_opacity(1.0, 0.0) } else { st });
             }
-            if let Some(bind) = self.close {
+            if let Some(on_close) = self.close {
                 let close = IconButton::new(k.glyph.close).control_size(ControlSize::Small).variant(IconButtonVariant::GhostMuted).label(rune::labels::label(rune::Label::Close)).build(k);
                 // Pointer only, like the row's other hover controls: the list's arrows step rows.
-                slot = slot.child(bind(close).key("close").absolute(0.0, 0.0).group_opacity(0.0, 1.0).focusable(false));
+                slot = slot.child(close.on_press(on_close).key("close").absolute(0.0, 0.0).group_opacity(0.0, 1.0).focusable(false));
             }
             r = r.child(slot);
         }
         for a in self.acts {
-            r = a(r);
+            r = match a { RowAct::Press(h) => r.on_press(h), RowAct::DoublePress(h) => r.on_double_press(h) };
         }
         if let Some(re) = self.reorder {
             let lifted = re.state.dragging() == Some(re.index);
@@ -715,11 +730,25 @@ impl SidebarRow {
             if let Some(slop) = re.state.click_slop() {
                 r = r.click_slop(slop);
             }
-            r = (re.bind)(r);
+            r = bind_reorder(r, re.state.held(), re.index, re.count, re.access, re.drop);
         }
         // After the handlers, which would make it a button.
         r.role("listitem")
     }
+}
+
+#[inline(never)]
+fn bind_reorder(mut e: El, held: bool, index: usize, count: usize, access: Lens<Reorder>, drop: ReorderDropFn) -> El {
+    // While a row is held, every row hears where the pointer goes: a move its drag never
+    // hears means the release was lost (the row unmounted, or a modal took the pointer).
+    if held {
+        let pointer_access = Rc::clone(&access);
+        e = e.on_pointer_move_local_handler(PointerHandler::from_erased(move |s, p, tx| reorder_pointer(pointer_access(s), p, tx)));
+    }
+    e.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+        let moved = reorder_drag(access(s.reborrow()), index, count, d, tx);
+        if let Some((from, to)) = moved { drop(s, from, to, tx); }
+    }))
 }
 
 fn reorder_pointer(r: &mut Reorder, p: PointerEvent, tx: &mut Tx) {

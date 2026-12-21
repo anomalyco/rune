@@ -11,7 +11,7 @@ use crate::types::{
 
 use key::{CacheKey, cache_mode, compute_cache_slot};
 pub use pool::CacheOverflowPool;
-pub(crate) use pool::CacheOverflow;
+pub(crate) use pool::OverflowSnapshot;
 pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
 
@@ -164,9 +164,7 @@ impl CompactCache {
                     return None;
                 }
                 let by0 = self.final_entry.baseline_first;
-                let cold = (overflow != NO_OVERFLOW)
-                    .then(|| pool.entries[overflow as usize].cold_final.as_ref())
-                    .flatten();
+                let cold = pool.cold_final(overflow);
                 let (lt, br, baseline_last) = match cold {
                     Some(c) => (c.overflow_lt, c.overflow_br, c.baseline_last),
                     None => (
@@ -202,10 +200,7 @@ impl CompactCache {
                 let (e, kd_def) = if bucket == m0_b {
                     (&self.m0, self.m0_kd_def())
                 } else {
-                    if overflow == NO_OVERFLOW {
-                        return None;
-                    }
-                    let ov = &pool.entries[overflow as usize];
+                    let ov = pool.get_full(overflow)?;
                     let ov_idx = Self::overflow_index(bucket, m0_b);
                     (&ov.measures[ov_idx], ((ov.kd_defs >> (ov_idx * 2)) & 0b11) as u8)
                 };
@@ -232,7 +227,7 @@ impl CompactCache {
         input: &LayoutInput,
         layout_output: LayoutOutput,
     ) {
-        self.store_masked(overflow, pool, input, layout_output, false, false);
+        self.store_masked(overflow, pool, input, &layout_output, false, false);
     }
 
     pub(crate) fn store_masked(
@@ -240,7 +235,7 @@ impl CompactCache {
         overflow: &mut u32,
         pool: &mut CacheOverflowPool,
         input: &LayoutInput,
-        layout_output: LayoutOutput,
+        layout_output: &LayoutOutput,
         ignore_parent_w: bool,
         ignore_parent_h: bool,
     ) {
@@ -290,23 +285,20 @@ impl CompactCache {
                     || layout_output.bottom_margin != CollapsibleMarginSet::ZERO
                     || !layout_output.oof_candidates.is_empty();
                 if needs_cold {
-                    if *overflow == NO_OVERFLOW {
-                        *overflow = pool.alloc();
-                    }
-                    pool.entries[*overflow as usize].cold_final = Some(ColdFinalOutput {
-                        overflow_lt: Point { x: r.left, y: r.top },
-                        overflow_br: Size { width: r.right, height: r.bottom },
-                        baseline_last: layout_output.baselines.last,
-                        top_margin: layout_output.top_margin,
-                        bottom_margin: layout_output.bottom_margin,
-                        margins_can_collapse_through: layout_output.margins_can_collapse_through,
-                        oof_candidates: layout_output.oof_candidates,
-                    });
+                    pool.set_cold_final(
+                        overflow,
+                        ColdFinalOutput {
+                            overflow_lt: Point { x: r.left, y: r.top },
+                            overflow_br: Size { width: r.right, height: r.bottom },
+                            baseline_last: layout_output.baselines.last,
+                            top_margin: layout_output.top_margin,
+                            bottom_margin: layout_output.bottom_margin,
+                            margins_can_collapse_through: layout_output.margins_can_collapse_through,
+                            oof_candidates: layout_output.oof_candidates.clone(),
+                        },
+                    );
                 } else if *overflow != NO_OVERFLOW {
-                    pool.entries[*overflow as usize].cold_final = None;
-                    if self.overflow_measure_bits() == 0 {
-                        pool.release(overflow);
-                    }
+                    pool.clear_cold_final(overflow, self.overflow_measure_bits() != 0);
                 }
             }
             RunMode::ComputeSize => {
@@ -328,10 +320,7 @@ impl CompactCache {
                     self.set_m0_kd_def(key.kd_def);
                     self.m0 = new_entry;
                 } else {
-                    if *overflow == NO_OVERFLOW {
-                        *overflow = pool.alloc();
-                    }
-                    let ov = &mut pool.entries[*overflow as usize];
+                    let ov = pool.ensure_full(overflow);
                     let ov_idx = Self::overflow_index(bucket, self.m0_bucket());
                     let shift = ov_idx * 2;
                     ov.kd_defs = (ov.kd_defs & !(0b11u32 << shift))
@@ -361,10 +350,7 @@ impl CompactCache {
     pub(crate) fn clear_final(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
         self.final_entry.meta &= !FINAL_VALID_BIT;
         if *overflow != NO_OVERFLOW {
-            pool.entries[*overflow as usize].cold_final = None;
-            if self.overflow_measure_bits() == 0 {
-                pool.release(overflow);
-            }
+            pool.clear_cold_final(overflow, self.overflow_measure_bits() != 0);
         }
     }
 
@@ -381,8 +367,7 @@ impl CompactCache {
 
     #[inline]
     pub(crate) fn strip_overflow_measures(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
-        let idx = *overflow;
-        if idx == NO_OVERFLOW {
+        if *overflow == NO_OVERFLOW {
             return;
         }
         let m = self.final_entry.meta & MEASURE_MASK_BITS;
@@ -392,11 +377,7 @@ impl CompactCache {
         } else {
             self.final_entry.meta &= !M0_BUCKET_MASK;
         }
-        let ov = &mut pool.entries[idx as usize];
-        ov.kd_defs = 0;
-        if ov.cold_final.is_none() {
-            pool.release(overflow);
-        }
+        pool.strip_measures(overflow);
     }
 
     pub(crate) fn remap_oof_candidates(
@@ -406,11 +387,7 @@ impl CompactCache {
         remap_table: &[u32],
         unmounted: u32,
     ) {
-        let idx = *overflow;
-        if idx == NO_OVERFLOW {
-            return;
-        }
-        let Some(cold) = pool.entries[idx as usize].cold_final.as_mut() else { return };
+        let Some(cold) = pool.cold_final_mut(*overflow) else { return };
         let mut all_valid = true;
         for cand in cold.oof_candidates.as_mut_slice() {
             let old_s = u64::from(cand.node) as usize;
@@ -452,9 +429,7 @@ impl CompactCache {
         if (self.final_entry.meta & FINAL_VALID_BIT) == 0 {
             return Rect::ZERO;
         }
-        if overflow != NO_OVERFLOW
-            && let Some(c) = pool.entries[overflow as usize].cold_final.as_ref()
-        {
+        if let Some(c) = pool.cold_final(overflow) {
             return Rect {
                 left: c.overflow_lt.x,
                 top: c.overflow_lt.y,

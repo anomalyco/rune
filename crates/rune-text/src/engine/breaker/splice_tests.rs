@@ -72,9 +72,9 @@ fn assert_broken_eq_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph) 
     assert_eq!(a.width.to_bits(), b.width.to_bits(), "{label}: width");
     assert_eq!(a.full_width.to_bits(), b.full_width.to_bits(), "{label}: full_width");
     assert_eq!(a.height.to_bits(), b.height.to_bits(), "{label}: height");
-    assert_eq!(a.line_byte_ranges, b.line_byte_ranges, "{label}: line_byte_ranges");
     assert_eq!(a.line_extras.len(), b.line_extras.len(), "{label}: line_extras.len");
     for (i, (la, lb)) in a.lines.iter().zip(b.lines.iter()).enumerate() {
+        assert_eq!((la.byte_start, la.byte_end), (lb.byte_start, lb.byte_end), "{label}: line {i} byte_range");
         assert_eq!(la.break_reason(), lb.break_reason(), "{label}: line {i} break_reason");
         assert_eq!(la.top.to_bits(), lb.top.to_bits(), "{label}: line {i} top");
         assert_eq!(la.baseline.to_bits(), lb.baseline.to_bits(), "{label}: line {i} baseline");
@@ -240,11 +240,15 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
         0,
     )
     .expect("valid packed mask");
-    for slot in &old_bp.inline_glyphs.borrow().glyph_masks {
-        slot.set(fake_mask);
-    }
     let stamp = MaskEpochStamp { owner_id: 42, k_bits: 1.0_f32.to_bits(), ..MaskEpochStamp::default() };
-    old_bp.mask_stamp.set(stamp);
+    {
+        let og = old_bp.inline_glyphs.borrow();
+        let og = og.as_deref().expect("populated");
+        for slot in &og.glyph_masks {
+            slot.set(fake_mask);
+        }
+        og.mask_stamp.set(stamp);
+    }
 
     let mid = text.len() / 2;
     let mut next = text.clone();
@@ -288,8 +292,9 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
     .expect("s2 hit");
     assert!(out.rebuilt_lines <= 6, "rebuilt_lines={} > 6", out.rebuilt_lines);
     assert_eq!(last_rebuilt_lines(), out.rebuilt_lines);
-    assert_eq!(target.mask_stamp.get(), stamp, "warm mask_stamp must be preserved");
-    let tg = target.inline_glyphs.borrow();
+    let tg_guard = target.inline_glyphs.borrow();
+    let tg = tg_guard.as_deref().expect("populated");
+    assert_eq!(tg.mask_stamp.get(), stamp, "warm mask_stamp must be preserved");
     let first_line_end = tg.line_glyph_ranges[0].1 as usize;
     let last_line_start = tg.line_glyph_ranges.last().unwrap().0 as usize;
     assert!(first_line_end > 0);
@@ -301,8 +306,11 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
         tg.glyph_masks[last_line_start..].iter().all(|m| m.get().state() == MASK_PLACED),
         "untouched suffix MASK_PLACED must be preserved",
     );
-    drop(tg);
-    assert!(target.placed_inline_mask_count() > old_bp.inline_glyphs.borrow().broken_glyphs.len() - 600);
+    drop(tg_guard);
+    assert!(
+        target.placed_inline_mask_count()
+            > old_bp.inline_glyphs.borrow().as_deref().expect("populated").broken_glyphs.len() - 600
+    );
 }
 
 #[test]
@@ -356,15 +364,19 @@ fn stage2_inline_glyph_overflow_above_32768_clears_and_shrinks() {
         run_delta: s1.run_delta,
     };
     let mut target = BrokenParagraph::empty();
-    target.inline_glyphs.get_mut().glyph_masks.push(Cell::new(PackedMask::UNKNOWN));
+    target
+        .inline_glyphs
+        .get_mut()
+        .get_or_insert_with(Box::default)
+        .glyph_masks
+        .push(Cell::new(PackedMask::UNKNOWN));
     let _ = rebreak_incremental_from(
         &old_bp, &mut target, &s1.shaped, diff, &params, None, &mut scratch.breaker_scratch,
     )
     .expect("s2 hit");
     assert!(!target.has_inline_glyphs());
-    let tg = target.inline_glyphs.borrow();
-    assert_eq!(tg.broken_glyphs.capacity(), 0);
-    assert_eq!(tg.glyph_masks.capacity(), 0);
+    assert!(target.inline_glyphs.borrow().is_none());
+    assert!(target.inline_glyphs_oversized.get());
 }
 
 #[test]
@@ -452,13 +464,17 @@ fn textless_lines_keep_monotonic_line_byte_ranges_and_range_boxes() {
         );
         scratch.break_paragraph(shaped, &BreakParams { max_width: Some(max_w), ..BreakParams::default() })
     };
+    let ranges = |bp: &BrokenParagraph| -> Vec<(u32, u32)> {
+        bp.lines.iter().map(|l| (l.byte_start, l.byte_end)).collect()
+    };
     let assert_monotonic = |label: &str, bp: &BrokenParagraph, text_len: usize| {
-        assert!(!bp.line_byte_ranges.is_empty(), "{label}: expected at least one line");
-        for (i, &(s, e)) in bp.line_byte_ranges.iter().enumerate() {
+        let rs = ranges(bp);
+        assert!(!rs.is_empty(), "{label}: expected at least one line");
+        for (i, &(s, e)) in rs.iter().enumerate() {
             assert!(s <= e && e as usize <= text_len, "{label}: invalid line {i} range {s}..{e} for len {text_len}");
             if i > 0 {
-                let prev_e = bp.line_byte_ranges[i - 1].1;
-                assert!(prev_e <= s, "{label}: non-monotonic ranges: {:?}", bp.line_byte_ranges);
+                let prev_e = rs[i - 1].1;
+                assert!(prev_e <= s, "{label}: non-monotonic ranges: {rs:?}");
             }
         }
     };
@@ -467,8 +483,8 @@ fn textless_lines_keep_monotonic_line_byte_ranges_and_range_boxes() {
     let url = "https://verylongsubdomain.example.com/path/that/wraps";
     let bp = break_with(url, &[InlineBox::new(1, 0, 160.0, 16.0)], 180.0);
     assert_monotonic("leading", &bp, url.len());
-    assert_eq!(bp.line_byte_ranges[0], (0, 0), "leading inline-only line must anchor at 0..0: {:?}", bp.line_byte_ranges);
-    assert!(bp.line_byte_ranges.len() >= 2, "expected wrapped text after leading inline box: {:?}", bp.line_byte_ranges);
+    assert_eq!((bp.lines[0].byte_start, bp.lines[0].byte_end), (0, 0), "leading inline-only line must anchor at 0..0: {:?}", ranges(&bp));
+    assert!(bp.lines.len() >= 2, "expected wrapped text after leading inline box: {:?}", ranges(&bp));
     let first_text = bp.line_at_byte(0).expect("line at byte 0");
     assert_eq!(first_text.index(), 1);
     assert!(first_text.text_range().start == 0 && !first_text.text_range().is_empty());
@@ -480,23 +496,23 @@ fn textless_lines_keep_monotonic_line_byte_ranges_and_range_boxes() {
     let mid = "hello world";
     let bp_mid = break_with(mid, &[InlineBox::new(1, 6, 200.0, 16.0)], 180.0);
     assert_monotonic("mid", &bp_mid, mid.len());
-    assert_eq!(bp_mid.line_byte_ranges, vec![(0, 6), (6, 6), (6, 11)]);
+    assert_eq!(ranges(&bp_mid), vec![(0, 6), (6, 6), (6, 11)]);
     assert_eq!(bp_mid.line_at_byte(6).expect("line at byte 6").index(), 2);
     assert_eq!(range_boxes(&bp_mid, 0, mid.len(), false).len(), 2);
 
     // 3. Multiple consecutive leading inline-only lines stay anchored at 0..0.
     let bp_multi = break_with("world", &[InlineBox::new(1, 0, 200.0, 16.0), InlineBox::new(2, 0, 200.0, 16.0)], 180.0);
     assert_monotonic("multi", &bp_multi, 5);
-    assert_eq!(bp_multi.line_byte_ranges, vec![(0, 0), (0, 0), (0, 5)]);
+    assert_eq!(ranges(&bp_multi), vec![(0, 0), (0, 0), (0, 5)]);
     assert_eq!(range_boxes(&bp_multi, 0, 5, false).len(), 1);
 
     // 4. Inline-only line after explicit newline, trailing empty lines, and empty paragraph.
     let bp_nl_mid = break_with("ab\ncd", &[InlineBox::new(1, 3, 200.0, 16.0)], 180.0);
-    assert_eq!(bp_nl_mid.line_byte_ranges, vec![(0, 3), (3, 3), (3, 5)]);
+    assert_eq!(ranges(&bp_nl_mid), vec![(0, 3), (3, 3), (3, 5)]);
 
     let bp_nl_end = break_with("ab\n", &[], 180.0);
-    assert_eq!(bp_nl_end.line_byte_ranges, vec![(0, 3), (3, 3)]);
+    assert_eq!(ranges(&bp_nl_end), vec![(0, 3), (3, 3)]);
 
     let bp_empty = break_with("", &[], 180.0);
-    assert_eq!(bp_empty.line_byte_ranges, vec![(0, 0)]);
+    assert_eq!(ranges(&bp_empty), vec![(0, 0)]);
 }

@@ -1,5 +1,12 @@
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use super::builders::{
+    build_affine_impl, build_blur_atlas_impl, build_layer_blur_impl, build_mask_impl,
+    build_scroll_fade_blur_impl,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use super::builders::{build_isolation, build_plus_lighter, checked_build};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::layers::LayersFxSlotExt as _;
 
 /// Whether `maybe_drop_startup_shader_modules` may fall back to the caller-supplied `device` to
@@ -15,250 +22,6 @@ pub(super) const fn should_fallback_clear_dx12_shader_cache(
     has_cached_upload_device: bool,
 ) -> bool {
     !has_host_hooks && !has_cached_upload_device
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn checked_build<T>(device: &rune_gpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
-    let (value, errors) = rune_gpu::health::with_error_scopes(device, build);
-    match errors.internal.or(errors.memory).or(errors.validation) {
-        None => Ok(value),
-        Some(err) => Err(err.to_string()),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn build_isolation(
-    device: &rune_gpu::Device,
-    layout: &rune_gpu::PipelineLayout,
-    shader: &mut Option<dxbc::Shaders>,
-    uber_key: crate::pipelines::cache::UberKey,
-    format: rune_gpu::TextureFormat,
-    layer_format: rune_gpu::TextureFormat,
-    vertex_entry: &'static str,
-    #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
-) -> Result<WarmedIsolation, String> {
-    use crate::pipelines::cache;
-    #[cfg(any(test, feature = "test-hooks"))]
-    let refused = refuse == Some(breaker::Feature::Isolation);
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let refused = false;
-    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
-    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
-    let target_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::SourceOver };
-    let mut local_shader = shader.clone();
-    let mut any_rebuilt = false;
-    let built = checked_build(device, || {
-        let mut build = |fmt, entry| {
-            let (p, rebuilt) = Renderer::build_uber_pipeline_lazy(device, uber_key, layout, &mut local_shader, fmt, entry, Blend::SourceOver);
-            any_rebuilt |= rebuilt;
-            p
-        };
-        let target = device_cache
-            .as_ref()
-            .and_then(|c| c.get_uber_pipeline(target_key))
-            .unwrap_or_else(|| build(target_format, vertex_entry));
-        let composites = if vertex_entry == "vs" {
-            Vec::new()
-        } else {
-            let main_key = cache::UberPipelineKey { uber: uber_key, format, vertex_entry: "vs", blend: Blend::SourceOver };
-            let main_comp = device_cache
-                .as_ref()
-                .and_then(|c| c.get_uber_pipeline(main_key))
-                .unwrap_or_else(|| build(format, "vs"));
-            // Exact capacity for the main and (when distinct) layer composite: no regrow on push.
-            let mut list = Vec::with_capacity(1 + usize::from(format != layer_format));
-            list.push((format, main_comp));
-            if format != layer_format {
-                let layer_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::SourceOver };
-                let layer_comp = device_cache
-                    .as_ref()
-                    .and_then(|c| c.get_uber_pipeline(layer_key))
-                    .unwrap_or_else(|| build(target_format, "vs"));
-                list.push((layer_format, layer_comp));
-            }
-            list
-        };
-        WarmedIsolation { target, composites }
-    })?;
-    if let Some(s) = local_shader {
-        if any_rebuilt && let Some(c) = &device_cache {
-            c.set_uber_shader(uber_key, s.clone());
-        }
-        if shader.is_none() {
-            *shader = Some(s);
-        }
-    }
-    if let Some(c) = &device_cache {
-        c.put_uber_pipeline(target_key, built.target.clone());
-        for (fmt, pipe) in &built.composites {
-            c.put_uber_pipeline(
-                cache::UberPipelineKey { uber: uber_key, format: *fmt, vertex_entry: "vs", blend: Blend::SourceOver },
-                pipe.clone(),
-            );
-        }
-    }
-    Ok(built)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_affine_impl(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: rune_gpu::TextureFormat, layer_format: rune_gpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::affine::AffinePipelines> {
-    let affine = checked_build(device, || {
-        let mut a = layers::affine::AffinePipelines::new(device, bind_layout, uber_key);
-        a.ensure(device, format, BlendMode::Normal);
-        if layer_format != format && !cancelled() { a.ensure(device, layer_format, BlendMode::Normal); }
-        a.drop_shader_module();
-        a
-    }).ok();
-    if affine.is_some() { crate::pipelines::cache::flush_pipeline_cache_async(device); }
-    affine
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_mask_impl(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout, uber_key: crate::pipelines::cache::UberKey, format: rune_gpu::TextureFormat, layer_format: rune_gpu::TextureFormat, cancelled: &dyn Fn() -> bool) -> Option<layers::mask::MaskPipelines> {
-    let mask = checked_build(device, || {
-        let mut m = layers::mask::MaskPipelines::new(device, bind_layout, uber_key);
-        m.ensure(device, format, BlendMode::Normal);
-        if layer_format != format && !cancelled() { m.ensure(device, layer_format, BlendMode::Normal); }
-        m.drop_shader_module();
-        m
-    }).ok();
-    if mask.is_some() { crate::pipelines::cache::flush_pipeline_cache_async(device); }
-    mask
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_plus_lighter(
-    device: &rune_gpu::Device,
-    layout: &rune_gpu::PipelineLayout,
-    shader: &mut Option<dxbc::Shaders>,
-    uber_key: crate::pipelines::cache::UberKey,
-    layer_format: rune_gpu::TextureFormat,
-    vertex_entry: &'static str,
-    #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
-) -> Result<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline), String> {
-    use crate::pipelines::cache;
-    #[cfg(any(test, feature = "test-hooks"))]
-    let refused = refuse == Some(breaker::Feature::PlusLighter);
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let refused = false;
-    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
-    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
-    let primary_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry, blend: Blend::PlusLighter };
-    let comp_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::PlusLighter };
-    let mut local_shader = shader.clone();
-    let mut any_rebuilt = false;
-    let (primary, composite) = checked_build(device, || {
-        let mut build = |entry| {
-            let (p, rebuilt) = Renderer::build_uber_pipeline_lazy(device, uber_key, layout, &mut local_shader, target_format, entry, Blend::PlusLighter);
-            any_rebuilt |= rebuilt;
-            p
-        };
-        let primary = device_cache
-            .as_ref()
-            .and_then(|c| c.get_uber_pipeline(primary_key))
-            .unwrap_or_else(|| build(vertex_entry));
-        let composite = if vertex_entry == "vs" {
-            primary.clone()
-        } else {
-            device_cache
-                .as_ref()
-                .and_then(|c| c.get_uber_pipeline(comp_key))
-                .unwrap_or_else(|| build("vs"))
-        };
-        (primary, composite)
-    })?;
-    if let Some(s) = local_shader {
-        if any_rebuilt && let Some(c) = &device_cache {
-            c.set_uber_shader(uber_key, s.clone());
-        }
-        if shader.is_none() {
-            *shader = Some(s);
-        }
-    }
-    if let Some(c) = &device_cache {
-        c.put_uber_pipeline(primary_key, primary.clone());
-        if vertex_entry != "vs" {
-            c.put_uber_pipeline(comp_key, composite.clone());
-        }
-    }
-    Ok((primary, composite))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_layer_blur_impl(
-    device: &rune_gpu::Device,
-    layer_format: rune_gpu::TextureFormat,
-    #[cfg(any(test, feature = "test-hooks"))] refuse: Option<breaker::Feature>,
-) -> Result<layer_blur::Pipeline, String> {
-    use crate::pipelines::cache;
-    #[cfg(any(test, feature = "test-hooks"))]
-    let refused = refuse == Some(breaker::Feature::LayerBlur);
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let refused = false;
-    let target_format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_format };
-    let precompiled = cache::pass_precompiled();
-    let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
-    if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
-        return Ok(cached);
-    }
-    let built = checked_build(device, || layer_blur::Pipeline::new_uncached_inner(device, target_format))?;
-    if let Some(c) = &device_cache {
-        c.put_layer_blur(target_format, precompiled, built.clone());
-    }
-    Ok(built)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_scroll_fade_blur_impl(
-    device: &rune_gpu::Device,
-    bind_layout: &rune_gpu::BindGroupLayout,
-    uber_key: crate::pipelines::cache::UberKey,
-    format: rune_gpu::TextureFormat,
-    layer_format: rune_gpu::TextureFormat,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
-    let sfb = checked_build(device, || {
-        let mut sfb = layers::scroll_fade_blur::ScrollFadeBlurPipelines::new(device, bind_layout, uber_key);
-        sfb.ensure_pass1(device, layer_format);
-        if cancelled() {
-            return None;
-        }
-        sfb.ensure_pass2(device, format, BlendMode::Normal);
-        if layer_format != format && !cancelled() {
-            sfb.ensure_pass2(device, layer_format, BlendMode::Normal);
-        }
-        sfb.drop_shader_modules();
-        Some(sfb)
-    })
-    .ok()
-    .flatten();
-    if sfb.is_some() {
-        crate::pipelines::cache::flush_pipeline_cache_async(device);
-    }
-    sfb
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_blur_atlas_impl(
-    device: &rune_gpu::Device,
-    bind_layout: &rune_gpu::BindGroupLayout,
-    uber_key: crate::pipelines::cache::UberKey,
-    format: rune_gpu::TextureFormat,
-    layer_format: rune_gpu::TextureFormat,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<layers::blur_atlas::BlurAtlasPipelines> {
-    let ba = checked_build(device, || {
-        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new_with_key(device, bind_layout, uber_key);
-        ba.ensure_blur(device, layer_format);
-        if cancelled() { return None; }
-        ba.ensure_for_format(device, format);
-        if layer_format != format && !cancelled() { ba.ensure_for_format(device, layer_format); }
-        ba.drop_shader_modules();
-        Some(ba)
-    }).ok().flatten();
-    if ba.is_some() { crate::pipelines::cache::flush_pipeline_cache_async(device); }
-    ba
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -300,6 +63,7 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         bind_layout,
         mut shader,
         uber_key,
+        is_software_adapter,
         format,
         layer_format,
         vertex_entry,
@@ -358,12 +122,12 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         };
         if effect == PrewarmEffects::ISOLATION {
             part.isolation = Some(build_isolation(
-                &device, &layout, &mut shader, uber_key, format, layer_format, vertex_entry,
+                &device, &layout, &mut shader, uber_key, is_software_adapter, format, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
             part.plus_lighter = Some(build_plus_lighter(
-                &device, &layout, &mut shader, uber_key, layer_format, vertex_entry,
+                &device, &layout, &mut shader, uber_key, is_software_adapter, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
@@ -463,6 +227,7 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             bind_layout: self.bind_layout.clone(),
             shader: plan.needs_uber_shader().then(|| self.shader.clone()).flatten(),
             uber_key: self.uber_key,
+            is_software_adapter: self.is_software_adapter,
             format: self.format,
             layer_format,
             vertex_entry: self.vertex_entry,

@@ -142,7 +142,7 @@ fn assert_shaped_eq_0ulp(label: &str, a: &ShapedParagraph, b: &ShapedParagraph) 
         assert_eq!((ca, va.to_bits()), (cb, vb.to_bits()), "{label}: ligature_advances");
     }
     assert_eq!(a.l1_resettable_clusters(), b.l1_resettable_clusters(), "{label}: l1_resettable");
-    assert_eq!(a.logical_items, b.logical_items, "{label}: logical_items");
+    assert_eq!(a.logical_items(), b.logical_items(), "{label}: logical_items");
 }
 
 fn shape_cold(
@@ -501,6 +501,7 @@ fn expected_builder_bytes(b: &ShapedParagraphBuilder) -> usize {
         text_len: _,
         base_level: _,
         quantize: _,
+        has_notdef: _,
         runs,
         run_style_indices,
         clusters,
@@ -513,6 +514,7 @@ fn expected_builder_bytes(b: &ShapedParagraphBuilder) -> usize {
         style_span_ids,
         cluster_style_indices,
         has_multi_span_cluster: _,
+        expected_clusters: _,
         ligature_advances,
         large_cluster_byte_lens,
         large_cluster_glyph_lens,
@@ -908,4 +910,42 @@ fn dirty_advances_inline_dedup_and_heap_spill_parity() {
             oracle.len() > 4,
         );
     }
+}
+
+#[test]
+fn splice_propagates_has_notdef_conservatively() {
+    let (fonts, sans) = make_collection();
+    let span = default_span(&sans, 14.0);
+    let old_text = "a".repeat(2_048);
+    let mid = 1_024;
+    let mut scratch = EngineScratch::new();
+    scratch.shaper.ascii_fast_path = false;
+    let mut old = scratch.shape_paragraph(
+        &old_text, &span, &[], &[], &[], BaseDirection::Ltr,
+        AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
+    );
+    assert!(!old.has_notdef);
+
+    // Clean edit into clean paragraph leaves both `has_notdef` and `window_has_notdef` false.
+    let mut clean_text = old_text.clone();
+    clean_text.replace_range(mid..mid + 1, "h");
+    let clean_params = plain_ltr_params(&old, &old_text, &clean_text, mid, mid + 1, mid + 1, &span);
+    let clean_out = scratch.try_shape_incremental(&fonts, &clean_params).expect("clean splice");
+    assert!(!clean_out.shaped.has_notdef && !clean_out.window_has_notdef);
+
+    // Edit inserting an unmapped glyph sets both `window_has_notdef` and `shaped.has_notdef`.
+    let cjk = "\u{6F22}";
+    let mut bad_text = old_text.clone();
+    bad_text.replace_range(mid..mid + 1, cjk);
+    let mut bad_params =
+        plain_ltr_params(&old, &old_text, &bad_text, mid, mid + 1, mid + cjk.len(), &span);
+    bad_params.whole_text_is_plain_ascii = false;
+    let bad_out = scratch.try_shape_incremental(&fonts, &bad_params).expect("notdef splice");
+    assert!(bad_out.window_has_notdef && bad_out.shaped.has_notdef);
+
+    // Conservative propagation: `old.has_notdef` stays set on a clean window edit.
+    Arc::get_mut(&mut old).expect("unique").has_notdef = true;
+    let prop_params = plain_ltr_params(&old, &old_text, &clean_text, mid, mid + 1, mid + 1, &span);
+    let prop_out = scratch.try_shape_incremental(&fonts, &prop_params).expect("prop splice");
+    assert!(prop_out.shaped.has_notdef && !prop_out.window_has_notdef);
 }

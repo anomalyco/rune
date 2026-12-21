@@ -171,10 +171,22 @@ fn decode_region_for_kind(
     #[doc(hidden)] pub items: Vec<CaptureItem>,
 }
 
+struct CaptureTarget<'a> {
+    device: &'a rune_gpu::Device,
+    encoder: &'a mut rune_gpu::CommandEncoder,
+    texture: &'a rune_gpu::Texture,
+    can_copy: bool,
+    format: rune_gpu::TextureFormat,
+    srgb_blend: bool,
+    size: (u32, u32),
+    scale: f32,
+}
+
 /// Encodes one staged `copy_texture_to_buffer` into `encoder` covering the bounding box of all
 /// valid `requests`. Requests with invalid rects, unsupported surface usage, or unsupported formats
 /// are answered immediately via `emit`.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 #[doc(hidden)] pub fn encode_gpu_captures(
     device: &rune_gpu::Device,
     encoder: &mut rune_gpu::CommandEncoder,
@@ -187,17 +199,30 @@ fn decode_region_for_kind(
     requests: Vec<PendingCapture>,
     emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
 ) -> Option<GpuCaptureBatch> {
+    encode_gpu_captures_dyn(
+        CaptureTarget { device, encoder, texture, can_copy, format, srgb_blend, size, scale },
+        requests,
+        emit,
+    )
+}
+
+#[inline(never)]
+fn encode_gpu_captures_dyn(
+    target: CaptureTarget<'_>,
+    requests: Vec<PendingCapture>,
+    emit: &mut dyn FnMut(u64, Result<CapturedData, CaptureError>),
+) -> Option<GpuCaptureBatch> {
     if requests.is_empty() {
         return None;
     }
-    if !can_copy {
+    if !target.can_copy {
         for req in requests {
             emit(req.id, Err(CaptureError::UnsupportedSurface));
         }
         return None;
     }
-    let compact_xr = crate::gpu::texture_compact_wide_color(texture).is_some();
-    let Some(bpp) = (if compact_xr { Some(4) } else { bytes_per_pixel(format) }) else {
+    let compact_xr = crate::gpu::texture_compact_wide_color(target.texture).is_some();
+    let Some(bpp) = (if compact_xr { Some(4) } else { bytes_per_pixel(target.format) }) else {
         for req in requests {
             emit(req.id, Err(CaptureError::UnsupportedFormat));
         }
@@ -206,7 +231,7 @@ fn decode_region_for_kind(
 
     let mut valid: Vec<(u64, CaptureKind, [u32; 4])> = Vec::with_capacity(requests.len());
     for req in requests {
-        match crop_rect(req.rect, scale, size) {
+        match crop_rect(req.rect, target.scale, target.size) {
             Ok(px) => valid.push((req.id, req.kind, px)),
             Err(err) => emit(req.id, Err(err)),
         }
@@ -227,22 +252,39 @@ fn decode_region_for_kind(
     }
     let bw = bx1 - bx0;
     let bh = by1 - by0;
-    let readback = rune_staging::Readback::new(device, "frame capture readback", bw, bh, bpp);
-    readback.copy_from_origin(encoder, texture, rune_gpu::Origin3d { x: bx0, y: by0, z: 0 });
+    let readback = rune_staging::Readback::new(target.device, "frame capture readback", bw, bh, bpp);
+    readback.copy_from_origin(target.encoder, target.texture, rune_gpu::Origin3d { x: bx0, y: by0, z: 0 });
     let items = valid
         .into_iter()
         .map(|(id, kind, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h], kind })
         .collect();
-    Some(GpuCaptureBatch { readback, format, compact_xr, srgb_blend, scale, items })
+    Some(GpuCaptureBatch {
+        readback,
+        format: target.format,
+        compact_xr,
+        srgb_blend: target.srgb_blend,
+        scale: target.scale,
+        items,
+    })
 }
 
 impl GpuCaptureBatch {
     /// Fails every request in this batch with `error`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     #[doc(hidden)] pub fn fail(
         self,
         error: CaptureError,
         emit: &mut impl FnMut(u64, Result<CapturedData, CaptureError>),
+    ) {
+        self.fail_dyn(error, emit);
+    }
+
+    #[inline(never)]
+    fn fail_dyn(
+        self,
+        error: CaptureError,
+        emit: &mut dyn FnMut(u64, Result<CapturedData, CaptureError>),
     ) {
         for item in self.items {
             emit(item.id, Err(error.clone()));

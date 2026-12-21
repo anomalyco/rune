@@ -22,6 +22,55 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
+struct Once<F, T>(Option<F>, Option<T>);
+trait TreeContextCb {
+    fn call(&mut self, tree: &A11yTree, context: &AdapterContext) -> Result<()>;
+}
+impl<F: FnOnce(&A11yTree, &AdapterContext) -> Result<T>, T> TreeContextCb for Once<F, T> {
+    fn call(&mut self, tree: &A11yTree, context: &AdapterContext) -> Result<()> {
+        self.1 = Some(self.0.take().unwrap()(tree, context)?);
+        Ok(())
+    }
+}
+trait ResolveCb {
+    fn call<'a>(&mut self, node: NodeRef<'a>, tree: &'a A11yTree, context: &AdapterContext) -> Result<()>;
+}
+impl<F, T> ResolveCb for Once<F, T>
+where
+    for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+{
+    fn call<'a>(&mut self, node: NodeRef<'a>, tree: &'a A11yTree, context: &AdapterContext) -> Result<()> {
+        self.1 = Some(self.0.take().unwrap()(node, tree, context)?);
+        Ok(())
+    }
+}
+trait ActionCb {
+    fn call(&mut self, tree: &A11yTree, context: &AdapterContext, node: NodeId, tree_id: TreeId) -> ActionRequest;
+}
+impl<F: FnOnce(&A11yTree, &AdapterContext, NodeId, TreeId) -> ActionRequest> ActionCb for Option<F> {
+    fn call(&mut self, tree: &A11yTree, context: &AdapterContext, node: NodeId, tree_id: TreeId) -> ActionRequest {
+        self.take().unwrap()(tree, context, node, tree_id)
+    }
+}
+trait AppContextCb {
+    fn call(&mut self, guard: RwLockReadGuard<'_, AppContext>) -> Result<()>;
+}
+impl<F, T> AppContextCb for Once<F, T>
+where
+    for<'a> F: FnOnce(RwLockReadGuard<'a, AppContext>) -> Result<T>,
+{
+    fn call(&mut self, guard: RwLockReadGuard<'_, AppContext>) -> Result<()> {
+        self.1 = Some(self.0.take().unwrap()(guard)?);
+        Ok(())
+    }
+}
+
+fn supports_selection(node: &NodeRef<'_>) -> bool { NodeWrapper(node).supports_selection() }
+fn supports_table(node: &NodeRef<'_>) -> bool { is_table_role(node.role()) }
+fn supports_hypertext(node: &NodeRef<'_>) -> bool { NodeWrapper(node).supports_hypertext() }
+fn supports_collection(node: &NodeRef<'_>) -> bool { NodeWrapper(node).supports_collection() }
+fn supports_hyperlink(node: &NodeRef<'_>) -> bool { NodeWrapper(node).supports_hyperlink() }
+
 #[derive(Clone)]
 pub(crate) struct PlatformNode {
     context: Weak<AdapterContext>,
@@ -38,58 +87,81 @@ impl PlatformNode {
         self.context.upgrade().ok_or(Error::Defunct)
     }
 
+    #[inline]
     pub(crate) fn with_tree_and_context<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&A11yTree, &AdapterContext) -> Result<T>,
     {
-        let context = self.upgrade_context()?;
-        let tree = context.read_tree();
-        f(&tree, &context)
+        let mut state = Once(Some(f), None);
+        self.with_tree_and_context_inner(&mut state)?;
+        Ok(state.1.unwrap())
     }
 
+    #[inline(never)]
+    fn with_tree_and_context_inner(&self, cb: &mut dyn TreeContextCb) -> Result<()> {
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        cb.call(&tree, &context)
+    }
+
+    #[inline]
+    fn resolve_with_predicate<F, T>(&self, predicate: Option<fn(&NodeRef<'_>) -> bool>, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        let mut state = Once(Some(f), None);
+        self.resolve_with_context_if(predicate, &mut state)?;
+        Ok(state.1.unwrap())
+    }
+
+    #[inline(never)]
+    fn resolve_with_context_if(&self, predicate: Option<fn(&NodeRef<'_>) -> bool>, cb: &mut dyn ResolveCb) -> Result<()> {
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        let tree_ref: &A11yTree = &tree;
+        let node = tree_ref.node_by_id(self.id).ok_or(Error::Defunct)?;
+        if predicate.is_some_and(|pred| !pred(&node)) {
+            return Err(Error::UnsupportedInterface);
+        }
+        cb.call(node, tree_ref, &context)
+    }
+
+    #[inline]
     pub(crate) fn resolve_with_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
-    {
-        self.with_tree_and_context(|tree, context| {
-            let node = tree.node_by_id(self.id).ok_or(Error::Defunct)?;
-            f(node, tree, context)
-        })
-    }
+    { self.resolve_with_predicate(None, f) }
 
+    #[inline]
     pub(crate) fn resolve<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-    {
-        self.resolve_with_context(|node, _, _| f(node))
-    }
+    { self.resolve_with_predicate(None, |node, _, _| f(node)) }
 
+    #[inline]
     fn resolve_for_selection_with_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
-    {
-        self.resolve_with_context(|node, tree, context| {
-            if NodeWrapper(&node).supports_selection() { f(node, tree, context) } else { Err(Error::UnsupportedInterface) }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_selection), f) }
 
+    #[inline]
     fn resolve_for_selection<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-    {
-        self.resolve(|node| {
-            if NodeWrapper(&node).supports_selection() { f(node) } else { Err(Error::UnsupportedInterface) }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_selection), |node, _, _| f(node)) }
 
+    #[inline]
     fn do_action_internal<F>(&self, target: NodeId, f: F) -> Result<()>
     where
         F: FnOnce(&A11yTree, &AdapterContext, NodeId, TreeId) -> ActionRequest,
-    {
+    { self.do_action_inner(target, &mut Some(f)) }
+
+    #[inline(never)]
+    fn do_action_inner(&self, target: NodeId, cb: &mut dyn ActionCb) -> Result<()> {
         let context = self.upgrade_context()?;
         let tree = context.read_tree();
         let (target_node, target_tree) = tree.locate_node(target).ok_or(Error::Defunct)?;
-        let request = f(&tree, &context, target_node, target_tree);
+        let request = cb.call(&tree, &context, target_node, target_tree);
         drop(tree);
         context.do_action(request);
         Ok(())
@@ -113,6 +185,7 @@ impl PlatformNode {
     pub(crate) fn interfaces(&self) -> Result<InterfaceSet> { self.resolve(|n| Ok(NodeWrapper(&n).interfaces())) }
     pub(crate) fn n_actions(&self) -> Result<i32> { self.resolve(|n| Ok(NodeWrapper(&n).n_actions())) }
     pub(crate) fn action_name(&self, index: i32) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).get_action_name(index))) }
+    pub(crate) fn action_key_binding(&self, index: i32) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).get_action_key_binding(index))) }
 
     pub(crate) fn parent(&self) -> Result<NodeIdOrRoot> {
         self.resolve(|node| {
@@ -151,31 +224,17 @@ impl PlatformNode {
         self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
     }
 
+    #[inline]
     fn resolve_for_table_with_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
-    {
-        self.resolve_with_context(|node, tree, context| {
-            if is_table_role(node.role()) {
-                f(node, tree, context)
-            } else {
-                Err(Error::UnsupportedInterface)
-            }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_table), f) }
 
+    #[inline]
     fn resolve_for_table<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-    {
-        self.resolve(|node| {
-            if is_table_role(node.role()) {
-                f(node)
-            } else {
-                Err(Error::UnsupportedInterface)
-            }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_table), |node, _, _| f(node)) }
 
     pub(crate) fn table_n_rows(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).0)) }
     pub(crate) fn table_n_columns(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).1)) }
@@ -286,7 +345,7 @@ impl PlatformNode {
                 out.push(AtspiAction {
                     localized_name: wrapper.get_action_name(i as i32),
                     description: String::new(),
-                    key_binding: String::new(),
+                    key_binding: wrapper.get_action_key_binding(i as i32),
                 });
             }
             Ok(out)
@@ -380,18 +439,11 @@ impl PlatformNode {
         })
     }
 
+    #[inline]
     fn resolve_for_hypertext<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-    {
-        self.resolve(|node| {
-            if NodeWrapper(&node).supports_hypertext() {
-                f(node)
-            } else {
-                Err(Error::UnsupportedInterface)
-            }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_hypertext), |node, _, _| f(node)) }
 
     pub(crate) fn hypertext_n_links(&self) -> Result<i32> {
         self.resolve_for_hypertext(|n| Ok(hypertext::n_links(n)))
@@ -403,18 +455,11 @@ impl PlatformNode {
         self.resolve_for_hypertext(|n| Ok(hypertext::link_index_at(n, character_offset)))
     }
 
+    #[inline]
     fn resolve_for_collection<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree) -> Result<T>,
-    {
-        self.resolve_with_context(|node, tree, _| {
-            if NodeWrapper(&node).supports_collection() {
-                f(node, tree)
-            } else {
-                Err(Error::UnsupportedInterface)
-            }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_collection), |node, tree, _| f(node, tree)) }
 
     pub(crate) fn collection_version(&self) -> Result<u32> {
         self.resolve_for_collection(|_, _| Ok(collection::COLLECTION_VERSION))
@@ -497,18 +542,11 @@ impl PlatformNode {
         self.resolve_for_collection(|node, tree| Ok(collection::active_descendant(node, tree)))
     }
 
+    #[inline]
     fn resolve_for_hyperlink<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-    {
-        self.resolve(|node| {
-            if NodeWrapper(&node).supports_hyperlink() {
-                f(node)
-            } else {
-                Err(Error::UnsupportedInterface)
-            }
-        })
-    }
+    { self.resolve_with_predicate(Some(supports_hyperlink), |node, _, _| f(node)) }
 
     pub(crate) fn n_anchors(&self) -> Result<i16> {
         self.resolve_for_hyperlink(|_| Ok(1))
@@ -647,13 +685,21 @@ impl PlatformRoot {
         Self { app_context: Arc::downgrade(app_context) }
     }
 
+    #[inline]
     fn resolve_app_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(RwLockReadGuard<'a, AppContext>) -> Result<T>,
     {
+        let mut state = Once(Some(f), None);
+        self.resolve_app_context_inner(&mut state)?;
+        Ok(state.1.unwrap())
+    }
+
+    #[inline(never)]
+    fn resolve_app_context_inner(&self, cb: &mut dyn AppContextCb) -> Result<()> {
         let app_context = self.app_context.upgrade().ok_or(Error::Defunct)?;
         let guard = app_context.read().unwrap();
-        f(guard)
+        cb.call(guard)
     }
 
     pub(crate) fn name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.name.clone().unwrap_or_default())) }

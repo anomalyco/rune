@@ -268,7 +268,7 @@ impl RuntimeCore {
                 None,
                 None,
                 &mut st.out,
-                &mut st.texts,
+                Some(&mut st.texts),
             );
             match outcome {
                 Ok(RowStepOutcome::Continue) => {

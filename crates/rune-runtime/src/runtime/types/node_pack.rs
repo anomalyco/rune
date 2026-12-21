@@ -222,6 +222,7 @@ impl super::Node {
     #[inline(always)]
     #[doc(hidden)] pub fn set_text_layout(&mut self, layout: Option<crate::text::TextLayout>) {
         if let Some(t) = self.cold.text_mut() {
+            self.layout_flags.set_layout_released(false);
             t.layout = layout;
         } else {
             debug_assert!(layout.is_none(), "set_text_layout(Some) on non-text node");

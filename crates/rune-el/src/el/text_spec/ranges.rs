@@ -189,6 +189,7 @@ impl TextSpec {
         }
         self.content = content;
         self.set_input_plain_content(false);
+        self.flags.set_sealed_isolates(false);
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_concealed = false;
         }
@@ -473,6 +474,7 @@ impl TextCold {
     /// Clears every byte-, line-, or paragraph-indexed vector tied to [`TextSpec::content`]
     /// (`wipe_links` when `wipe_sensitive`, else `links.clear()`).
     #[doc(hidden)] pub fn clear_content_ranges(&mut self, wipe_sensitive: bool) {
+        self.isolates = None;
         let Some(r) = self.rare.get_mut_if_some() else { return };
         if wipe_sensitive {
             crate::el::wipe_links(&mut r.links);
@@ -509,7 +511,6 @@ impl TextCold {
         }
         e.source_uncopied.clear();
         e.line_fills.clear();
-        e.isolates.clear();
         e.inline_boxes.clear();
         e.inline_anchors.clear();
         e.line_widgets.clear();
@@ -532,7 +533,13 @@ impl TextSpec {
         mut map_point: impl FnMut(u32) -> u32,
     ) {
         self.spans.remap_byte_ranges(&mut map_range);
-        if let Some(rare) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+        let Some(cold) = self.cold.get_mut_if_some() else { return };
+        if let Some(isolates) = cold.isolates.as_deref_mut() {
+            for r in isolates {
+                (r.0, r.1) = map_range(r.0, r.1);
+            }
+        }
+        if let Some(rare) = cold.rare.get_mut_if_some() {
             for link in &mut rare.links {
                 (link.start, link.end) = map_range(link.start, link.end);
             }
@@ -600,9 +607,6 @@ impl TextSpec {
             for f in &mut extra.line_fills {
                 (f.start, f.end) = map_range(f.start, f.end);
             }
-            for r in &mut extra.isolates {
-                (r.0, r.1) = map_range(r.0, r.1);
-            }
             // Flatten moves pills onto their marked content before case changes byte lengths.
             for p in &mut extra.pills {
                 (p.start, p.end) = map_range(p.start, p.end);
@@ -618,6 +622,7 @@ impl TextSpec {
         }
 
         self.clear_shape();
+        self.flags.set_sealed_isolates(false);
         let mask = if self.content.is_empty() {
             TextStr::EMPTY
         } else {

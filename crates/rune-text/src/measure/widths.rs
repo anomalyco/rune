@@ -425,6 +425,154 @@ pub fn content_widths_styled(text: &str, spans: &[Span], span_styles: &[SpanStyl
     })
 }
 
+/// Scoped batch handle for measuring multiple CSS `(min-content, max-content)` width pairs against
+/// one borrowed [`crate::TextSystem`], amortizing TLS borrow, epoch sync, scope lookup, and cached
+/// `AsciiLine` handles across a table.
+#[doc(hidden)]
+pub struct ContentWidthsBatch<'a> {
+    text: &'a mut crate::TextSystem,
+    scope: super::cache::MeasureScope,
+    ascii_cache: [Option<(super::cache::StyleKey, bool, Option<std::rc::Rc<crate::AsciiLine>>)>; 3],
+    ascii_cursor: usize,
+    padded_cache: [Option<(super::cache::PaddedCodeKey, Option<super::cache::PaddedCodeMetrics>)>; 2],
+    padded_cursor: usize,
+}
+
+impl ContentWidthsBatch<'_> {
+    #[inline]
+    fn clear_local_caches(&mut self) {
+        self.ascii_cache = [const { None }; 3];
+        self.ascii_cursor = 0;
+        self.padded_cache = [const { None }; 2];
+        self.padded_cursor = 0;
+    }
+
+    /// Like [`content_widths_styled`], reusing this batch's borrowed [`crate::TextSystem`] and
+    /// taking the 0-ULP `AsciiShapePlan` fast path for unstyled printable-ASCII cells.
+    pub fn content_widths(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        if spans.is_empty() && span_styles.is_empty() {
+            if text.is_empty() && !self.text.has_measurer() {
+                return (0.0, 0.0);
+            }
+            let prev_scope = self.scope;
+            let ascii_cache = &mut self.ascii_cache;
+            let ascii_cursor = &mut self.ascii_cursor;
+            let out = super::cache::get_or_measure_with_scope(
+                self.text,
+                &mut self.scope,
+                super::cache::MeasureKind::ContentWidths,
+                text,
+                style,
+                None,
+                options,
+                |t| {
+                    if t.can_fast_plain_ascii_widths(style, options)
+                        && crate::layout::rich::scan_printable_ascii_mask(text.as_bytes()).is_some()
+                    {
+                        let style_key = super::cache::StyleKey::from(style);
+                        let wrap_anywhere = options.is_wrap_anywhere();
+                        let (ascii_opt, mutated) = if let Some((_, _, cached)) = ascii_cache
+                            .iter()
+                            .flatten()
+                            .find(|(k, w, _)| *k == style_key && *w == wrap_anywhere)
+                        {
+                            (cached.clone(), false)
+                        } else {
+                            let loaded = t.ascii_line(style, 1.0, wrap_anywhere);
+                            ascii_cache[*ascii_cursor] = Some((style_key, wrap_anywhere, loaded.clone()));
+                            *ascii_cursor = (*ascii_cursor + 1) % ascii_cache.len();
+                            (loaded, true)
+                        };
+                        if let Some(ascii) = ascii_opt
+                            && let Some(widths) = t.try_content_widths_plain_ascii(text, style, options, Some(&ascii))
+                        {
+                            return (widths, mutated);
+                        }
+                    }
+                    (t.content_widths_styled(text, &[], &[], style, options), true)
+                },
+            );
+            if self.scope != prev_scope {
+                self.clear_local_caches();
+            }
+            return out;
+        }
+        let prev_scope = self.scope;
+        let out = self.text.content_widths_styled(text, spans, span_styles, style, options);
+        let next_scope = super::cache::scope_of(self.text);
+        if next_scope != prev_scope {
+            self.scope = next_scope;
+            self.clear_local_caches();
+        }
+        out
+    }
+
+    /// Evaluates exact 0-ULP `(min-content, max-content)` widths for a single Markdown
+    /// `OPEN + ascii + CLOSE` inline-code span using a sentinel-verified cached metric entry, or
+    /// returns `None` when the cell must fall back to [`Self::content_widths`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_widths_padded_ascii_code(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        pad_size: Option<f32>,
+        pad_letter_spacing: Option<f32>,
+        code_weight: Option<f32>,
+        code_size: Option<f32>,
+        code_features: &[([u8; 4], u16)],
+        options: RichLayoutOptions,
+    ) -> Option<(f32, f32)> {
+        let (bytes, mask) = crate::layout::rich::scan_padded_code_inner(text)?;
+        let params = crate::layout::rich::PaddedCodeParams {
+            style,
+            pad_size,
+            pad_letter_spacing,
+            code_weight,
+            code_size,
+            code_features,
+            options,
+        };
+        let key_ref = params.key_ref();
+        if let Some((_, cached)) = self.padded_cache.iter().flatten().find(|(k, _)| k.matches(&key_ref)) {
+            return crate::layout::rich::eval_padded_ascii_code(text, bytes, mask, cached.as_ref()?);
+        }
+        let (metrics, cacheable, changed) = self.text.resolve_padded_ascii_code(&mut self.scope, &params);
+        if changed {
+            self.clear_local_caches();
+        } else if cacheable {
+            self.padded_cache[self.padded_cursor] = Some((key_ref.to_owned(), metrics.clone()));
+            self.padded_cursor = (self.padded_cursor + 1) % self.padded_cache.len();
+        }
+        crate::layout::rich::eval_padded_ascii_code(text, bytes, mask, metrics.as_ref()?)
+    }
+}
+
+/// Runs `f` with a [`ContentWidthsBatch`] bound to this thread's active [`crate::TextSystem`].
+/// Callers must not invoke re-entrant free-standing measurement helpers (such as [`measure`] or
+/// [`super::metrics_stamp`]) inside `f`.
+#[doc(hidden)]
+pub fn with_content_widths<R>(f: impl FnOnce(&mut ContentWidthsBatch<'_>) -> R) -> R {
+    with_text(|text| {
+        let scope = super::cache::scope_of(text);
+        let mut batch = ContentWidthsBatch {
+            text,
+            scope,
+            ascii_cache: [const { None }; 3],
+            ascii_cursor: 0,
+            padded_cache: [const { None }; 2],
+            padded_cursor: 0,
+        };
+        f(&mut batch)
+    })
+}
+
 /// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
 /// of `El::advance_in` cells gets for it, to within a device pixel.
 pub fn advance(text: &str, style: TextStyle) -> f32 {

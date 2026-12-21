@@ -191,60 +191,104 @@ impl CpuPresentPlan {
     fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant);
 }
 
+#[derive(Clone, Copy)]
+struct CpuFramePolicy {
+    step_when_hidden: bool,
+    record_after_presented: bool,
+    meter_when_hidden: bool,
+    report_hidden: bool,
+    latch_post_frame: bool,
+    painter_of: fn(&mut Win) -> Option<&mut CpuPainter>,
+}
+
+// `CpuFrameBackend` has associated constants and receiverless `painter_of`, so erase its methods here.
+trait DynCpuFrameBackend {
+    fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate;
+    fn advance_runtime(&mut self, h: &mut Host, s: &CpuFrameState, now: Instant) -> (bool, f64);
+    fn before_sync_platform(&mut self, host: &mut Host, state: &mut CpuFrameState, info: &mut StepInfo);
+    fn after_sync_platform(&mut self, host: &mut Host, info: &StepInfo);
+    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame>;
+    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool;
+    fn on_presented_win(&mut self, win: &mut Win, state: &CpuFrameState);
+    fn unchanged(&self) -> bool;
+    fn after_presented_ready(&self, state: &CpuFrameState) -> bool;
+    fn after_submit(&mut self, host: &mut Host, info: &StepInfo);
+    fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool);
+    fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant);
+}
+
+const _: Option<&dyn DynCpuFrameBackend> = None;
+
+impl<B: CpuFrameBackend> DynCpuFrameBackend for B {
+    fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate { CpuFrameBackend::gate(self, host, state) }
+    fn advance_runtime(&mut self, h: &mut Host, s: &CpuFrameState, now: Instant) -> (bool, f64) { CpuFrameBackend::advance_runtime(self, h, s, now) }
+    fn before_sync_platform(&mut self, host: &mut Host, state: &mut CpuFrameState, info: &mut StepInfo) { CpuFrameBackend::before_sync_platform(self, host, state, info) }
+    fn after_sync_platform(&mut self, host: &mut Host, info: &StepInfo) { CpuFrameBackend::after_sync_platform(self, host, info) }
+    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame> { CpuFrameBackend::prepare_render(self, h, s) }
+    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool { CpuFrameBackend::render(self, h, s, p) }
+    fn on_presented_win(&mut self, win: &mut Win, state: &CpuFrameState) { CpuFrameBackend::on_presented_win(self, win, state) }
+    fn unchanged(&self) -> bool { CpuFrameBackend::unchanged(self) }
+    fn after_presented_ready(&self, state: &CpuFrameState) -> bool { CpuFrameBackend::after_presented_ready(self, state) }
+    fn after_submit(&mut self, host: &mut Host, info: &StepInfo) { CpuFrameBackend::after_submit(self, host, info) }
+    fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool) { CpuFrameBackend::settle_flags(self, host, state, info) }
+    fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) { CpuFrameBackend::after_settle(self, host, state, now) }
+}
+
 /// Runs one CPU-first frame on `host` through [`host_step::run`] using `backend`.
+#[inline]
 #[doc(hidden)] pub fn run_cpu_frame<B: CpuFrameBackend>(
     host: &mut Host,
     resizing: bool,
-    backend: B,
+    mut backend: B,
+) {
+    let policy = CpuFramePolicy {
+        step_when_hidden: B::STEP_WHEN_HIDDEN, record_after_presented: B::RECORD_AFTER_PRESENTED,
+        meter_when_hidden: B::METER_WHEN_HIDDEN, report_hidden: B::REPORT_HIDDEN,
+        latch_post_frame: B::LATCH_POST_FRAME, painter_of: B::painter_of,
+    };
+    run_cpu_frame_dyn(host, resizing, &mut backend, policy);
+}
+
+#[inline(never)]
+fn run_cpu_frame_dyn(
+    host: &mut Host,
+    resizing: bool,
+    backend: &mut dyn DynCpuFrameBackend,
+    policy: CpuFramePolicy,
 ) {
     host.reset_frame_hold();
     let frame_scope = host.observability.enter_frame(&mut host.frame_reports);
     let saved_attempt = frame_scope.saved_attempt();
     let state = CpuFrameState {
-        resizing,
-        owed: false,
-        hidden: false,
-        presented: false,
-        frame_decision: FrameDecision::Full,
-        ran_loop_step: false,
-        dt: 0.0,
-        update_ms: 0.0,
-        frame_scope,
+        resizing, owed: false, hidden: false, presented: false,
+        frame_decision: FrameDecision::Full, ran_loop_step: false,
+        dt: 0.0, update_ms: 0.0, frame_scope,
     };
-    let mut frame = CpuFrame {
-        host,
-        state,
-        now: None,
-        encoded: None,
-        backend,
-    };
+    let mut frame = CpuFrame { host, state, now: None, encoded: None, backend, policy };
     host_step::run(&mut frame);
-    host.frame_reports.end_attempt(saved_attempt);
+    frame.host.frame_reports.end_attempt(saved_attempt);
 }
 
-struct CpuFrame<'a, B> {
-    #[doc(hidden)] pub host: &'a mut Host,
-    #[doc(hidden)] pub state: CpuFrameState,
+struct CpuFrame<'a, 'b, 'c> {
+    host: &'a mut Host,
+    state: CpuFrameState,
     now: Option<Instant>,
     encoded: Option<Instant>,
-    backend: B,
+    backend: &'b mut (dyn DynCpuFrameBackend + 'c),
+    policy: CpuFramePolicy,
 }
 
-impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
+impl FrameHost for CpuFrame<'_, '_, '_> {
     type Drawable = ();
     type Prepared = PreparedFrame;
 
-    fn gate(&mut self) -> Gate {
-        self.backend.gate(self.host, &mut self.state)
-    }
+    fn gate(&mut self) -> Gate { self.backend.gate(self.host, &mut self.state) }
 
     fn before_acquire(&mut self) {
-        if (B::STEP_WHEN_HIDDEN || !self.state.hidden) && !self.state.resizing {
+        if (self.policy.step_when_hidden || !self.state.hidden) && !self.state.resizing {
             self.host.step_frame(crate::time::now());
         }
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
+        let Some(l) = self.host.win.as_mut() else { return };
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
         if self.host.frame_reports.wanted() {
@@ -252,10 +296,9 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         }
     }
 
-    fn acquire(&mut self) -> Acquire<()> {
-        Acquire::Ready(())
-    }
+    fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
 
+    #[inline(never)]
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = StageGuard::enter(FrameStage::Runtime);
         self.host.frame_reports.latch_input();
@@ -264,19 +307,14 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         if self.host.flush_edr_for_frame() {
             self.state.frame_decision = FrameDecision::Full;
         }
-        let virtual_clock = self.host.virtual_clock_enabled() || self.host.has_pending_virtual_dt();
-        let app_wake_pending = self.host.app_woken.is_pending();
+        let guard = CpuLoopStepGuard {
+            hidden: self.state.hidden,
+            resizing: self.state.resizing,
+            virtual_clock: self.host.virtual_clock_enabled() || self.host.has_pending_virtual_dt(),
+            app_wake_pending: self.host.app_woken.is_pending(),
+        };
         let (animating, dt) = if let Some(stepped) = try_cpu_loop_step(
-            self.state.frame_decision,
-            CpuLoopStepGuard {
-                hidden: self.state.hidden,
-                resizing: self.state.resizing,
-                virtual_clock,
-                app_wake_pending,
-            },
-            &mut self.host.clock,
-            self.host.app.rt_mut(),
-            now,
+            self.state.frame_decision, guard, &mut self.host.clock, self.host.app.rt_mut(), now,
         ) {
             self.state.ran_loop_step = true;
             stepped
@@ -291,40 +329,22 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         let _ = self.host.app.rt_mut().take_hold_frame();
         self.host.ensure_edr_observer();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
-        StepInfo {
-            runtime_animating: animating,
-            animating,
-            dt,
-            update_ms: 0.0,
-            presents_at: None,
-        }
+        StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
 
     fn sync_after_step(&mut self, info: &mut StepInfo) {
-        self.backend
-            .before_sync_platform(self.host, &mut self.state, info);
+        self.backend.before_sync_platform(self.host, &mut self.state, info);
         let now = self.now.unwrap_or_else(crate::time::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
         let menu = self.host.effective_menu_scheme();
         let h = &mut *self.host;
-        let Some(l) = h.win.as_mut() else {
-            return;
-        };
-        sync_platform_core(
-            l,
-            h.app.rt_mut(),
-            &mut h.secure_input,
-            &mut h.ime,
-            h.ime_waits,
-            &h.clipboard,
-            menu,
-        );
+        let Some(l) = h.win.as_mut() else { return };
+        sync_platform_core(l, h.app.rt_mut(), &mut h.secure_input, &mut h.ime, h.ime_waits, &h.clipboard, menu);
         self.backend.after_sync_platform(self.host, info);
     }
 
     fn prepare_render(&mut self, _: (), info: &mut StepInfo) -> RenderPrep<PreparedFrame> {
-        self.state.dt = info.dt;
-        self.state.update_ms = info.update_ms;
+        (self.state.dt, self.state.update_ms) = (info.dt, info.update_ms);
         self.backend.prepare_render(self.host, &mut self.state)
     }
 
@@ -332,32 +352,28 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.backend.render(self.host, &mut self.state, prepared)
     }
 
+    #[inline(never)]
     fn submit_and_present(&mut self, prepared: PreparedFrame, info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
         if !self.backend.unchanged() {
-            crate::window::frame_presented();
+            crate::window::frame_presented_for(self.host.app.rt().text.async_fallbacks_unresolved());
         }
         if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();
             rt.record_presented_damage_u32(&plan.present_rects);
-            if B::RECORD_AFTER_PRESENTED && self.backend.after_presented_ready(&self.state) {
+            if self.policy.record_after_presented && self.backend.after_presented_ready(&self.state) {
                 let ids = rt.take_after_presented();
-                self.host
-                    .record_window_presented(ids, Some(WaitKind::NextTurn { ready: false }));
+                self.host.record_window_presented(ids, Some(WaitKind::NextTurn { ready: false }));
             }
         }
-        if prepared.is_some()
-            && let Some(l) = self.host.win.as_mut()
-        {
+        if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
-            if !l.first_frame.ready() {
-                l.first_frame.gpu_done();
-            }
+            if !l.first_frame.ready() { l.first_frame.gpu_done(); }
             self.backend.on_presented_win(l, &self.state);
             if self.host.app.rt().has_pending_subtree_captures() {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();
-                let mut painter = B::painter_of(l);
+                let mut painter = (self.policy.painter_of)(l);
                 for (id, key, options) in requests {
                     let res = match (painter.as_deref_mut(), options) {
                         (Some(p), Some(o)) => p.capture_subtree_with_core(rt, &key, o),
@@ -378,19 +394,18 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         (Some(&mut self.host.clock), self.host.app.rt_mut())
     }
 
+    #[inline(never)]
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         let unchanged = self.backend.unchanged();
-        if !unchanged && (B::METER_WHEN_HIDDEN || !self.state.hidden) {
+        if !unchanged && (self.policy.meter_when_hidden || !self.state.hidden) {
             self.host.meter.presented();
         }
         if !unchanged && !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
             #[cfg(not(target_arch = "wasm32"))]
             if self.state.presented {
-                crate::platform::ready_signal::note_ready(
-                    crate::platform::ready_signal::ReadySource::Presented,
-                );
+                crate::platform::ready_signal::note_ready(crate::platform::ready_signal::ReadySource::Presented);
             }
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
@@ -402,19 +417,11 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
             self.host.frame_reports.set_cache_counts(counts);
             crate::window::host::draw::emit_fast_paths_if_observed(
-                &self.host.frame_reports,
-                self.encoded,
-                self.host.app.rt(),
-                None,
+                &self.host.frame_reports, self.encoded, self.host.app.rt(), None,
             );
-            let hidden = B::REPORT_HIDDEN && self.state.hidden;
+            let hidden = self.policy.report_hidden && self.state.hidden;
             let frame_seq = self.host.frame_reports.drawn_with_present(
-                self.encoded,
-                self.encoded,
-                None,
-                now,
-                info.update_ms,
-                hidden,
+                self.encoded, self.encoded, None, now, info.update_ms, hidden,
             );
             self.host.a11y_turn.note_drawn(frame_seq);
             self.host.app.inspect_frame();
@@ -423,37 +430,22 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         if self.host.app.has_compositor() && self.host.app.compositor_supports_cpu() {
             animating |= self.host.app.compositor_animating();
         }
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
+        let Some(l) = self.host.win.as_mut() else { return };
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let rt = self.host.app.rt();
         self.host.idle = Presented::settle_with_policy(
-            &mut l.presented,
-            rt,
-            &l.config,
-            crate::window::surface::PresentedSurface::default(),
-            animating,
-            next_tick,
-            rests,
-            false,
-            cfg!(target_os = "macos"),
+            &mut l.presented, rt, &l.config, crate::window::surface::PresentedSurface::default(),
+            animating, next_tick, rests, false, cfg!(target_os = "macos"),
         );
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
         let drew = note_cpu_frame_rest_with_delay(
-            &mut self.host.rest,
-            self.state.hidden,
-            self.state.presented,
-            now,
-            rest::low_memory(),
-            self.host.rest_after,
+            &mut self.host.rest, self.state.hidden, self.state.presented,
+            now, rest::low_memory(), self.host.rest_after,
         );
         #[cfg(target_os = "macos")]
-        if drew {
-            rest::note_active_frame_at(now);
-        }
+        if drew { rest::note_active_frame_at(now); }
         self.backend.after_settle(self.host, &self.state, now);
-        if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
+        if self.policy.latch_post_frame && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);
         }
         self.host.apply_post_frame_cold_trim();
@@ -541,6 +533,31 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
 }
 
+fn build_cpu_scene(rt: &RuntimeCore, size: (u32, u32), has_gpu_only_comp: bool) -> Scene<'_> {
+    let atlas = &rt.text.atlas;
+    let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+    let mut scene = Scene::new(&rt.instances, atlas, &rt.images, size, clear)
+        .lcd(!rt.transparent && atlas.lcd)
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .effect_backdrops(rt.effect_backdrops())
+        .native_surfaces(!rt.surfaces.is_empty())
+        .compositor(has_gpu_only_comp)
+        .font_smoothing(rt.font_smoothing());
+    let spatial_nodes = rt.spatial_nodes();
+    if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+    scene
+}
+
+fn resolve_cpu_needs_gpu(why: NeedsGpu, scene: &Scene<'_>) -> (NeedsGpu, Option<usize>) {
+    if why.is_cosmetic_modifier() && let Some(hard) = scene.hard_needs_gpu_cause() {
+        hard
+    } else {
+        (why, scene.needs_gpu_cause().filter(|(w, _)| *w == why).and_then(|(_, i)| i))
+    }
+}
+
 /// Paints `rt`'s current scene into `(bytes, stride)`, retrying in degraded mode when
 /// `allow_degraded` permits it, syncing resident caches, running `post_paint`, and fulfilling
 /// pending CPU frame captures.
@@ -578,7 +595,8 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         match first {
             Ok(p) => Ok((p, None)),
             Err(why) => {
-                let mut report = (why, None);
+                // CPU compositors handle `Kind::Effect` on CPU, matching `draw_ui`/`paint_with`.
+                let mut report = resolve_cpu_needs_gpu(why, &build_cpu_scene(app.rt(), opts.size, false));
                 if allow_degraded(report.0) {
                     let deg = app
                         .render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
@@ -596,7 +614,8 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
                         Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
-                                report = (blk, None);
+                                let deg_scene = build_cpu_scene(app.rt(), opts.size, false).degraded(true);
+                                report = (blk, deg_scene.blocking_needs_gpu_cause().filter(|(w, _)| *w == blk).and_then(|(_, i)| i));
                             }
                             Err(report)
                         }
@@ -607,25 +626,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             }
         }
     } else {
-        let rt = app.rt();
-        let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let mut scene = Scene::new(
-            inst,
-            atlas,
-            imgs,
-            opts.size,
-            rt.clear_color_for([w as f32, h as f32]),
-        )
-        .lcd(!rt.transparent && atlas.lcd)
-        .srgb_blend(rt.srgb_blend())
-        .fade_stops(rt.fade_stops())
-        .backdrop_filters(rt.backdrop_filters())
-        .effect_backdrops(rt.effect_backdrops())
-        .native_surfaces(!rt.surfaces.is_empty())
-        .compositor(has_comp)
-        .font_smoothing(rt.font_smoothing());
-        let spatial_nodes = rt.spatial_nodes();
-        if !spatial_nodes.is_empty() { scene = scene.spatial_nodes(spatial_nodes); }
+        let scene = build_cpu_scene(app.rt(), opts.size, has_comp);
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))
@@ -633,20 +634,14 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         match first {
             Ok(p) => Ok((p, None)),
             Err(why) => {
-                let mut report = if why.is_cosmetic_modifier()
-                    && let Some(hard) = scene.hard_needs_gpu_cause()
-                {
-                    hard
-                } else {
-                    (why, scene.needs_gpu_cause().and_then(|(_, i)| i))
-                };
+                let mut report = resolve_cpu_needs_gpu(why, &scene);
                 if allow_degraded(report.0) {
                     let deg = scene.degraded(true);
                     match painter.paint(&deg, &mut Target::with_stride(bytes, w, h, stride)) {
                         Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
-                                report = (blk, deg.blocking_needs_gpu_cause().and_then(|(_, i)| i));
+                                report = (blk, deg.blocking_needs_gpu_cause().filter(|(w, _)| *w == blk).and_then(|(_, i)| i));
                             }
                             Err(report)
                         }
@@ -784,3 +779,196 @@ static FIRST_CPU: AtomicBool = AtomicBool::new(false);
 static FIRST_LAYOUT: AtomicBool = AtomicBool::new(false);
 static FIRST_MASKS: AtomicBool = AtomicBool::new(false);
 static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[cfg(feature = "cpu-boot")]
+mod tests {
+    use std::sync::Arc;
+
+    use rune_paint::{
+        Instance, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, KIND_RECT, LAYER_MASK_PARAM,
+        LAYER_SHADER_PARAM, NO_CLIP,
+    };
+
+    use super::{CpuPaintOpts, CpuPaintOutcome, paint_cpu_buffer, resolve_cpu_needs_gpu};
+    use crate::compose::{Compositor, CpuFrame, Frame};
+    use crate::frame::capture::CaptureClient;
+    use crate::pixels::ImageAtlas;
+    use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene};
+    use crate::text::Atlas;
+    use crate::window::host::WindowApp;
+    use crate::window::host::app::TypedWindowApp;
+    use crate::{App, AppSpec};
+
+    struct CpuComp;
+
+    impl Compositor<()> for CpuComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+
+        fn supports_cpu(&self) -> bool {
+            true
+        }
+
+        fn render_cpu(&mut self, f: &mut CpuFrame<'_, ()>) {
+            let _result = f.draw_ui_with(&mut |_| {});
+        }
+    }
+
+    fn inst(params: [f32; 4]) -> Instance {
+        Instance {
+            rect: [8.0, 8.0, 16.0, 16.0],
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params,
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }
+    }
+
+    fn blur_then(tail: &[Instance]) -> Vec<Instance> {
+        let rect = inst([0.0, KIND_RECT, 0.0, 0.0]);
+        let blur = inst([0.0, KIND_LAYER, 6.0, 0.0]);
+        let end = inst([0.0, KIND_LAYER_END, 0.0, 0.0]);
+        let mut out = vec![blur, rect, end];
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn layer(param: f32) -> [Instance; 3] {
+        [
+            inst([0.0, KIND_LAYER, 0.0, param]),
+            inst([0.0, KIND_RECT, 0.0, 0.0]),
+            inst([0.0, KIND_LAYER_END, 0.0, 0.0]),
+        ]
+    }
+
+    fn paint_with_cpu_comp(
+        instances: Vec<Instance>,
+        allow: impl FnOnce(NeedsGpu) -> bool,
+    ) -> (Option<NeedsGpu>, CpuPaintOutcome) {
+        let mut app = TypedWindowApp::from_app(
+            App::new(AppSpec::new("Test", (64.0, 64.0), || (), |_, _| crate::el::el()))
+                .compositor(CpuComp),
+            Arc::new(|| {}),
+        );
+        app.rt_mut().instances = instances;
+        let mut painter = CpuPainter::new(1);
+        let capture = CaptureClient::default();
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        let opts = CpuPaintOpts {
+            size: (64, 64),
+            dt: 0.0,
+            update_ms: 0.0,
+            sync_resident_caches: false,
+            report_degraded_blocker: true,
+        };
+        let mut seen = None;
+        let outcome = paint_cpu_buffer(
+            &mut painter,
+            &mut app,
+            &capture,
+            (&mut buf, 64 * 4),
+            opts,
+            |why| {
+                seen = Some(why);
+                allow(why)
+            },
+            |_, _, _| {},
+        );
+        (seen, outcome)
+    }
+
+    #[test]
+    fn resolve_cpu_needs_gpu_rescans_hard_blockers_and_respects_cpu_effects() {
+        let atlas = Atlas::new();
+        let images = ImageAtlas::default();
+        let size = (64, 64);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+
+        let shader = blur_then(&layer(LAYER_SHADER_PARAM));
+        let shader_scene = Scene::new(&shader, &atlas, &images, size, clear);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &shader_scene),
+            (NeedsGpu::ElementShader, Some(3)),
+        );
+
+        let mask = blur_then(&layer(LAYER_MASK_PARAM));
+        let mask_scene = Scene::new(&mask, &atlas, &images, size, clear);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &mask_scene),
+            (NeedsGpu::LayerMask, Some(3)),
+        );
+
+        let effect = blur_then(&[inst([0.0, KIND_EFFECT, 0.0, 1.0])]);
+        let cpu_fx_scene = Scene::new(&effect, &atlas, &images, size, clear).compositor(false);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &cpu_fx_scene),
+            (NeedsGpu::LayerBlur, Some(0)),
+        );
+        let gpu_fx_scene = Scene::new(&effect, &atlas, &images, size, clear).compositor(true);
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::LayerBlur, &gpu_fx_scene),
+            (NeedsGpu::Effect, Some(3)),
+        );
+
+        // Non-cosmetic causes do not inherit an unrelated instance's index.
+        assert_eq!(
+            resolve_cpu_needs_gpu(NeedsGpu::Target, &shader_scene),
+            (NeedsGpu::Target, None),
+        );
+    }
+
+    #[test]
+    fn paint_cpu_buffer_cpu_comp_does_not_mask_hard_blockers_behind_layer_blur() {
+        let shader = blur_then(&layer(LAYER_SHADER_PARAM));
+        let (seen, outcome) = paint_with_cpu_comp(shader, NeedsGpu::is_cosmetic_modifier);
+        assert_eq!(seen, Some(NeedsGpu::ElementShader));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::NeedsGpu {
+                why: NeedsGpu::ElementShader,
+                cause_idx: Some(3),
+            }
+        ));
+
+        let mask = blur_then(&layer(LAYER_MASK_PARAM));
+        let (seen, outcome) = paint_with_cpu_comp(mask, NeedsGpu::is_degradable);
+        assert_eq!(seen, Some(NeedsGpu::LayerMask));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::Degraded {
+                why: NeedsGpu::LayerMask,
+                cause_idx: Some(3),
+                ..
+            }
+        ));
+
+        let effect = blur_then(&[inst([0.0, KIND_EFFECT, 0.0, 1.0])]);
+        let (seen, outcome) = paint_with_cpu_comp(effect, NeedsGpu::is_cosmetic_modifier);
+        assert_eq!(seen, Some(NeedsGpu::LayerBlur));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::Degraded {
+                why: NeedsGpu::LayerBlur,
+                cause_idx: Some(0),
+                ..
+            }
+        ));
+
+        let mut shader_and_unknown = blur_then(&layer(LAYER_SHADER_PARAM));
+        shader_and_unknown.push(inst([0.0, 255.0, 0.0, 0.0]));
+        let (seen, outcome) = paint_with_cpu_comp(shader_and_unknown, NeedsGpu::is_degradable);
+        assert_eq!(seen, Some(NeedsGpu::ElementShader));
+        assert!(matches!(
+            outcome,
+            CpuPaintOutcome::NeedsGpu {
+                why: NeedsGpu::UnknownKind,
+                cause_idx: Some(6),
+            }
+        ));
+    }
+}

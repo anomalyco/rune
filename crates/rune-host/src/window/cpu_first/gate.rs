@@ -112,8 +112,8 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
     let tracing = host.is_tracing();
     let app_wake_pending = host.app_woken.is_pending();
     let virtual_clock = host.virtual_clock_enabled() || host.has_pending_virtual_dt();
-    let window_frame_pending = host.window_motion_pending();
-    let frame_moving = host.window_motion_moving();
+    let window_frame_pending = host.frame_move_pending();
+    let frame_moving = host.frame_move_moving();
     let compositor_animating = host.app.compositor_animating();
     let compositor_draws_own = host.app.compositor_draws_own();
     let decision = decide_cpu_frame_path(CpuFrameGateInput {

@@ -159,12 +159,13 @@ impl LayerSurface {
         } else {
             self.globals.has_shortcuts_inhibit_manager()
         };
+        let seat = if need_create { self.globals.primary_seat() } else { None };
         let qh = self.queue.handle();
         let sent = crate::sync::lock_unpoisoned(&self.state.shortcuts_inhibit).apply_set(
             inhibit,
             manager.as_ref(),
             &self.surface,
-            self.seat.as_ref(),
+            seat.as_ref(),
             &qh,
         );
         if sent {
@@ -189,10 +190,10 @@ impl LayerSurface {
         if !is_idle {
             return;
         }
-        let Some(seat) = self.seat.as_ref() else { return };
+        let Some(seat) = self.globals.primary_seat() else { return };
         let Some(manager) = self.globals.shortcuts_inhibit_manager() else { return };
         let qh = self.queue.handle();
         let _ = crate::sync::lock_unpoisoned(&self.state.shortcuts_inhibit)
-            .create_if_requested(&manager, &self.surface, seat, &qh);
+            .create_if_requested(&manager, &self.surface, &seat, &qh);
     }
 }

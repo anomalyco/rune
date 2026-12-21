@@ -55,6 +55,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn apply_select_request_impl(&mut self, app: &dyn ViewDriver, request: SelectRequest, from_change: bool) {
         if !matches!(request, SelectRequest::Clear) {
             self.materialize_all_eager_scroll_culls();
+            self.ensure_all_released_text_layouts();
         }
         self.select_request(app, request);
         if from_change {

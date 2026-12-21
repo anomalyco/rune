@@ -147,29 +147,31 @@ pub fn side_key<S: 'static>(
     groups: &'static [Group],
     lens: fn(&mut S) -> &mut Knobs,
 ) -> impl Fn(&mut S, &KeyEvent, &mut rune::Tx) -> bool + 'static {
-    move |s, ev, tx| {
-        let k = lens(s);
-        k.prune_menu(groups, groups.len() > 1, None);
-        if k.menu_open() {
-            return k.handle_menu_key(groups, ev, tx);
-        }
-        if matches!(ev.key, Key::Escape | Key::Tab) {
-            return false;
-        }
-        if !ev.mods.cmd
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && matches!(&ev.key, Key::Text(t) if t.len() == 1 && matches!(t.as_bytes()[0], b'1'..=b'9'))
-        {
-            return false;
-        }
-        let ret = tx.focused().filter(|_| !tx.text_focused()).map(str::to_owned);
-        let taken = k.panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
-        if taken {
-            tx.instant();
-        }
-        taken
+    move |s, ev, tx| side_key_inner(lens(s), groups, ev, tx)
+}
+
+#[inline(never)]
+fn side_key_inner(k: &mut Knobs, groups: &'static [Group], ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    k.prune_menu(groups, groups.len() > 1, None);
+    if k.menu_open() {
+        return k.handle_menu_key(groups, ev, tx);
     }
+    if matches!(ev.key, Key::Escape | Key::Tab) {
+        return false;
+    }
+    if !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && matches!(&ev.key, Key::Text(t) if t.len() == 1 && matches!(t.as_bytes()[0], b'1'..=b'9'))
+    {
+        return false;
+    }
+    let ret = tx.focused().filter(|_| !tx.text_focused()).map(str::to_owned);
+    let taken = k.panel_key_with_focus(groups, ev, ret.as_deref(), Some(tx));
+    if taken {
+        tx.instant();
+    }
+    taken
 }
 
 impl Knobs {

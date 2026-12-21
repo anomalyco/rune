@@ -3,7 +3,10 @@
 
 use std::rc::Rc;
 
-use rune::{Direction, Drag, El, Key, KeyEvent, Phase, Tx};
+use rune::{
+    BoolHandler, Direction, Drag, DragHandler, El, Key, KeyEvent, KeyHandler, Phase, StateAccess, StepHandler, Tx,
+    TxHandler, ValueHandler,
+};
 use rune_headless::split_drag::{DragDirection, SplitKeyConfig, SplitKeyOutcome, step_key};
 use rune_headless::table::{self as htable, ColumnResizeDrag};
 
@@ -224,26 +227,161 @@ fn apply_resize_delta(
     }
 }
 
-fn emit_resize_end<S>(
-    on_resize_end: &Option<ResizeEndFn<S>>,
-    s: &mut S,
-    end: &ResizeEnd,
-    tx: &mut Tx,
-) {
-    let Some(f) = on_resize_end else { return };
+trait ResizeOps: 'static {
+    fn assert_state(&self, s: StateAccess<'_>);
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState>;
+    fn has_resize_end(&self) -> bool;
+    fn on_resize_end(&self, s: StateAccess<'_>, pairs: &[(&str, f32)], tx: &mut Tx);
+    fn run_fit(&self, s: StateAccess<'_>, tx: &mut Tx);
+}
+
+const _: Option<&dyn ResizeOps> = None;
+
+struct TypedResize<S> {
+    get_mut: GetMutFn<S>,
+    on_resize_end: Option<ResizeEndFn<S>>,
+    run_fit: Rc<dyn Fn(&mut S, &mut Tx)>,
+}
+
+impl<S: 'static> ResizeOps for TypedResize<S> {
+    fn assert_state(&self, s: StateAccess<'_>) { s.downcast::<S>(); }
+    fn get_mut<'a>(&self, s: StateAccess<'a>) -> Option<&'a mut TableState> { (self.get_mut)(s.downcast::<S>()) }
+    fn has_resize_end(&self) -> bool { self.on_resize_end.is_some() }
+    fn on_resize_end(&self, s: StateAccess<'_>, pairs: &[(&str, f32)], tx: &mut Tx) {
+        if let Some(f) = &self.on_resize_end { f(s.downcast::<S>(), pairs, tx); }
+    }
+    fn run_fit(&self, s: StateAccess<'_>, tx: &mut Tx) { (self.run_fit)(s.downcast::<S>(), tx); }
+}
+
+#[derive(Clone)]
+struct ResizeTarget {
+    columns: Rc<[TableColumn]>,
+    left_idx: usize,
+    right_idx: Option<usize>,
+}
+
+impl ResizeTarget {
+    fn pair(&self) -> (&TableColumn, Option<&TableColumn>) {
+        (&self.columns[self.left_idx], self.right_idx.map(|ri| &self.columns[ri]))
+    }
+}
+
+fn emit_resize_end(ops: &dyn ResizeOps, s: StateAccess<'_>, end: &ResizeEnd, tx: &mut Tx) {
+    if !ops.has_resize_end() { return; }
     let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
     let mut n = 0;
-    if let Some((ref id, w)) = end.left {
-        buf[n] = (id.as_str(), w);
-        n += 1;
-    }
-    if let Some((ref id, w)) = end.right {
-        buf[n] = (id.as_str(), w);
-        n += 1;
-    }
-    if n > 0 {
-        f(s, &buf[..n], tx);
-    }
+    if let Some((ref id, w)) = end.left { buf[n] = (id.as_str(), w); n += 1; }
+    if let Some((ref id, w)) = end.right { buf[n] = (id.as_str(), w); n += 1; }
+    if n > 0 { ops.on_resize_end(s, &buf[..n], tx); }
+}
+
+#[inline(never)]
+fn run_assistive_resize(
+    target: &ResizeTarget,
+    ops: &dyn ResizeOps,
+    mut s: StateAccess<'_>,
+    tx: &mut Tx,
+    pick: &dyn Fn((f32, f32, f32)) -> Option<f32>,
+) {
+    let (left, right) = target.pair();
+    let end = {
+        let Some(st) = ops.get_mut(s.reborrow()) else { return };
+        match pick(st.resize_range(left, right)) {
+            Some(t) => st.apply_assistive_resize(left, right, t),
+            None => ResizeEnd::default(),
+        }
+    };
+    if end.is_empty() { tx.live_only(); } else { emit_resize_end(ops, s, &end, tx); }
+}
+
+#[inline(never)]
+fn bind_resize_handle_inner(handle: El, target: ResizeTarget, keyboard_resize: bool, ops: Rc<dyn ResizeOps>) -> El {
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    let mut handle = handle.on_drag_handler(DragHandler::from_erased(move |mut s, d: &mut Drag, tx| {
+        let (left, right) = t.pair();
+        let end = { let Some(st) = o.get_mut(s.reborrow()) else { return }; st.resize_drag(left, right, d) };
+        emit_resize_end(o.as_ref(), s, &end, tx);
+    }));
+    let o = Rc::clone(&ops);
+    handle = handle.on_double_press(TxHandler::from_erased(move |s, tx| o.run_fit(s, tx)));
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    handle = handle.on_step_handler(StepHandler::from_erased(move |s, steps, tx| {
+        run_assistive_resize(&t, o.as_ref(), s, tx, &|(cur, _, _)| Some(cur + steps as f32 * KEYBOARD_RESIZE_STEP));
+    }));
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    handle = handle.on_step_limit_handler(BoolHandler::from_erased(move |s, to_max, tx| {
+        run_assistive_resize(&t, o.as_ref(), s, tx, &|(_, lo, hi)| {
+            let v = if to_max { hi } else { lo };
+            v.is_finite().then_some(v)
+        });
+    }));
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    handle = handle.on_set_value_handler(ValueHandler::from_erased(move |s, value, tx| {
+        run_assistive_resize(&t, o.as_ref(), s, tx, &|_| value.is_finite().then_some(value as f32));
+    }));
+    if !keyboard_resize { return handle; }
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    handle = handle.on_key_handler(KeyHandler::from_erased(move |mut s, ev: &KeyEvent, tx| {
+        o.assert_state(s.reborrow());
+        let (left, right) = t.pair();
+        let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.mods.shift;
+        if no_mods && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(k) if k == " ")) {
+            if tx.key_repeat() {
+                tx.live_only();
+            } else {
+                if let Some(st) = o.get_mut(s.reborrow()) { st.clear_key_resize(&left.id); }
+                o.run_fit(s, tx);
+            }
+            return true;
+        }
+        if no_mods && ev.key == Key::Escape {
+            let Some(st) = o.get_mut(s) else { return false };
+            return st.cancel_key_resize(left, right);
+        }
+        let (stale, moved) = {
+            let Some(st) = o.get_mut(s.reborrow()) else { return false };
+            let (current, lo, hi) = st.resize_range(left, right);
+            let dir = DragDirection::from_reversed(tx.key_direction() == Direction::Rtl);
+            let cfg = SplitKeyConfig::horizontal(dir, KEYBOARD_RESIZE_STEP, KEYBOARD_RESIZE_COARSE_STEP, lo, hi)
+                .home(lo)
+                .end(hi);
+            match step_key(current, ev, &cfg) {
+                SplitKeyOutcome::Unhandled => return false,
+                SplitKeyOutcome::Set { value, changed } => {
+                    let stale = st.flush_mismatched_key_resize(left, right);
+                    let moved = changed && st.step_key_resize(left, right, value);
+                    (stale, moved)
+                }
+            }
+        };
+        if !stale.is_empty() { emit_resize_end(o.as_ref(), s, &stale, tx); } else if !moved { tx.live_only(); }
+        true
+    }));
+    let (t, o) = (target.clone(), Rc::clone(&ops));
+    handle = handle.on_key_up_handler(KeyHandler::from_erased(move |mut s, ev: &KeyEvent, tx| {
+        o.assert_state(s.reborrow());
+        if !matches!(ev.key, Key::Left | Key::Right | Key::Home | Key::End) { return false; }
+        let (left, right) = t.pair();
+        let end = { let Some(st) = o.get_mut(s.reborrow()) else { return false }; st.commit_key_resize(left, right) };
+        if end.is_empty() { tx.live_only(); return false; }
+        emit_resize_end(o.as_ref(), s, &end, tx);
+        true
+    }));
+    handle.on_focus_change_handler(BoolHandler::from_erased(move |mut s, focused, tx| {
+        let (left, right) = target.pair();
+        let (end, pin_changed) = {
+            let Some(st) = ops.get_mut(s.reborrow()) else { return };
+            if focused {
+                let pinned = st.set_focused_divider(&left.id, true);
+                let stale = st.flush_mismatched_key_resize(left, right);
+                st.begin_key_resize(left, right);
+                (stale, pinned)
+            } else {
+                (st.end_key_resize(&left.id), st.set_focused_divider(&left.id, false))
+            }
+        };
+        if end.is_empty() && !pin_changed { tx.live_only(); } else if !end.is_empty() { emit_resize_end(ops.as_ref(), s, &end, tx); }
+    }))
 }
 
 /// Attaches drag, double-click fit/reset, assistive-technology range actions, and (when
@@ -259,157 +397,8 @@ pub(super) fn bind_resize_handle<S: 'static>(
     on_resize_end: Option<ResizeEndFn<S>>,
     run_fit: Rc<dyn Fn(&mut S, &mut Tx)>,
 ) -> El {
-    let mut handle = handle.on_drag({
-        let cols = Rc::clone(&columns);
-        let get_mut = get_mut.clone();
-        let on_resize_end = on_resize_end.clone();
-        move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            let left = &cols[left_idx];
-            let right = right_idx.map(|ri| &cols[ri]);
-            let end = {
-                let Some(st) = get_mut(s) else { return };
-                st.resize_drag(left, right, d)
-            };
-            emit_resize_end(&on_resize_end, s, &end, tx);
-        }
-    });
-    handle = handle.on_double_press({
-        let run_fit = Rc::clone(&run_fit);
-        move |s: &mut S, tx: &mut Tx| run_fit(s, tx)
-    });
-    let run_assistive: Rc<dyn Fn(&mut S, &mut Tx, &dyn Fn((f32, f32, f32)) -> Option<f32>)> =
-        Rc::new({
-            let cols = Rc::clone(&columns);
-            let get_mut = get_mut.clone();
-            let on_resize_end = on_resize_end.clone();
-            move |s, tx, pick| {
-                let (left, right) = (&cols[left_idx], right_idx.map(|ri| &cols[ri]));
-                let end = {
-                    let Some(st) = get_mut(s) else { return };
-                    match pick(st.resize_range(left, right)) {
-                        Some(t) => st.apply_assistive_resize(left, right, t),
-                        None => ResizeEnd::default(),
-                    }
-                };
-                if end.is_empty() {
-                    tx.live_only();
-                } else {
-                    emit_resize_end(&on_resize_end, s, &end, tx);
-                }
-            }
-        });
-    handle = handle.on_step({
-        let run = Rc::clone(&run_assistive);
-        move |s: &mut S, steps: i32, tx: &mut Tx| {
-            run(s, tx, &|(cur, _, _)| {
-                Some(cur + steps as f32 * KEYBOARD_RESIZE_STEP)
-            })
-        }
-    });
-    handle = handle.on_step_limit({
-        let run = Rc::clone(&run_assistive);
-        move |s: &mut S, to_max: bool, tx: &mut Tx| {
-            run(s, tx, &|(_, lo, hi)| {
-                let t = if to_max { hi } else { lo };
-                t.is_finite().then_some(t)
-            })
-        }
-    });
-    handle = handle.on_set_value(move |s: &mut S, value: f64, tx: &mut Tx| {
-        run_assistive(s, tx, &|_| value.is_finite().then_some(value as f32))
-    });
-    if !keyboard_resize {
-        return handle;
-    }
-    handle = handle.on_key({
-        let cols = Rc::clone(&columns);
-        let get_mut = get_mut.clone();
-        let on_resize_end = on_resize_end.clone();
-        move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let (left, right) = (&cols[left_idx], right_idx.map(|ri| &cols[ri]));
-            let no_mods =
-                !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.mods.shift;
-            if no_mods && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ")) {
-                if tx.key_repeat() {
-                    tx.live_only();
-                } else {
-                    if let Some(st) = get_mut(s) {
-                        st.clear_key_resize(&left.id);
-                    }
-                    run_fit(s, tx);
-                }
-                return true;
-            }
-            if no_mods && ev.key == Key::Escape {
-                let Some(st) = get_mut(s) else { return false };
-                return st.cancel_key_resize(left, right);
-            }
-            let (stale, moved) = {
-                let Some(st) = get_mut(s) else { return false };
-                let (current, lo, hi) = st.resize_range(left, right);
-                let dir = DragDirection::from_reversed(tx.key_direction() == Direction::Rtl);
-                let cfg = SplitKeyConfig::horizontal(dir, KEYBOARD_RESIZE_STEP, KEYBOARD_RESIZE_COARSE_STEP, lo, hi)
-                    .home(lo)
-                    .end(hi);
-                match step_key(current, ev, &cfg) {
-                    SplitKeyOutcome::Unhandled => return false,
-                    SplitKeyOutcome::Set { value, changed } => {
-                        let stale = st.flush_mismatched_key_resize(left, right);
-                        let moved = changed && st.step_key_resize(left, right, value);
-                        (stale, moved)
-                    }
-                }
-            };
-            if !stale.is_empty() {
-                emit_resize_end(&on_resize_end, s, &stale, tx);
-            } else if !moved {
-                tx.live_only();
-            }
-            true
-        }
-    });
-    handle = handle.on_key_up({
-        let cols = Rc::clone(&columns);
-        let get_mut = get_mut.clone();
-        let on_resize_end = on_resize_end.clone();
-        move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            if !matches!(ev.key, Key::Left | Key::Right | Key::Home | Key::End) {
-                return false;
-            }
-            let left = &cols[left_idx];
-            let right = right_idx.map(|ri| &cols[ri]);
-            let end = {
-                let Some(st) = get_mut(s) else { return false };
-                st.commit_key_resize(left, right)
-            };
-            if end.is_empty() {
-                tx.live_only();
-                return false;
-            }
-            emit_resize_end(&on_resize_end, s, &end, tx);
-            true
-        }
-    });
-    handle.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
-        let left = &columns[left_idx];
-        let right = right_idx.map(|ri| &columns[ri]);
-        let (end, pin_changed) = {
-            let Some(st) = get_mut(s) else { return };
-            if focused {
-                let pinned = st.set_focused_divider(&left.id, true);
-                let stale = st.flush_mismatched_key_resize(left, right);
-                st.begin_key_resize(left, right);
-                (stale, pinned)
-            } else {
-                (st.end_key_resize(&left.id), st.set_focused_divider(&left.id, false))
-            }
-        };
-        if end.is_empty() && !pin_changed {
-            tx.live_only();
-        } else if !end.is_empty() {
-            emit_resize_end(&on_resize_end, s, &end, tx);
-        }
-    })
+    let ops: Rc<dyn ResizeOps> = Rc::new(TypedResize { get_mut, on_resize_end, run_fit });
+    bind_resize_handle_inner(handle, ResizeTarget { columns, left_idx, right_idx }, keyboard_resize, ops)
 }
 
 impl TableState {

@@ -431,7 +431,7 @@ impl<'a> MslWriter<'a> {
                     }
                     return (AddressSpace::Function, AccessMode::ReadWrite);
                 }
-                if let Some(g) = self.module.globals().iter().find(|g| g.name == *name) {
+                if let Some(g) = self.global_by_name.get(name.as_str()) {
                     return match g.space {
                         AddressSpace::Private => (AddressSpace::Private, AccessMode::ReadWrite),
                         AddressSpace::Workgroup => (AddressSpace::Workgroup, AccessMode::ReadWrite),
@@ -469,12 +469,7 @@ impl<'a> MslWriter<'a> {
                 Some(self.emit_expr(ptr))
             }
             Expr::Ident(name) if !self.locals.contains_key(name) => {
-                let is_sa = self.globals.iter().any(|g| {
-                    g.name == *name
-                        && g.space == AddressSpace::Storage
-                        && matches!(g.ty, Type::Array { .. })
-                });
-                is_sa.then(|| self.emit_expr(inner))
+                self.storage_array_globals.contains(name.as_str()).then(|| self.emit_expr(inner))
             }
             Expr::Member { .. } | Expr::Index { .. } => {
                 if self.resolve_place_view(inner).0 != AddressSpace::Storage {
@@ -749,7 +744,7 @@ impl<'a> MslWriter<'a> {
             || self.renames.contains_key(name)
             || self.emitted_locals.get(&base).is_some_and(|prev| prev != name)
             || self.module_ident_owners.get(&base).is_some_and(|o| o != name);
-        self.locals.insert(name.to_owned(), init_uniform);
+        self.insert_local(name, init_uniform);
         if needs_rename {
             let renamed = loop {
                 let id = self.rename_counter;
@@ -761,12 +756,12 @@ impl<'a> MslWriter<'a> {
                     break candidate;
                 }
             };
-            self.renames.insert(name.to_owned(), renamed.clone());
-            self.emitted_locals.insert(renamed.clone(), name.to_owned());
+            self.insert_rename(name, renamed.clone());
+            self.insert_emitted_local(&renamed, name.to_owned());
             renamed
         } else {
             self.used_names.insert(base.clone());
-            self.emitted_locals.insert(base.clone(), name.to_owned());
+            self.insert_emitted_local(&base, name.to_owned());
             base
         }
     }

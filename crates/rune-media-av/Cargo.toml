@@ -6,7 +6,7 @@ license.workspace = true
 description = "Video and audio playback, color grading, remote streaming, thumbnails, voice, and audio recording for Rune."
 
 [features]
-default = ["ios-media", "macos-media", "metal-backend", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
+default = ["ios-media", "macos-media", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio` (with OS-native fallback for ALAC and
 # HE-AAC on Apple and Windows). Off by default so minimal windows avoid compiling the audio codec
@@ -49,6 +49,8 @@ web-audio = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 web-video = ["web-audio", "rune-media-surface/web-video", "web-sys?/HtmlVideoElement"]
 # Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).
 wgsl-compiler = ["rune-media-surface/wgsl-compiler", "rune-gpu/wgsl-compiler"]
+# macOS and iOS: runtime WGSL->MSL translation on Rune's native Metal backend (implied by `default`).
+metal-wgsl-compiler = ["wgsl-compiler", "rune-media-surface/metal-wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction

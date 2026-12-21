@@ -183,7 +183,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
-        || old.layout_flags != *layout_flags
+        || !old.layout_flags.same_for_epoch(*layout_flags)
         || old_geom.w(old).to_bits() != new_geom.w(new).to_bits()
         || old_geom.h(old).to_bits() != new_geom.h(new).to_bits()
         || !types::inset_bits_eq(old_geom.inset(old), new_geom.inset(new))

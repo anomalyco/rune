@@ -196,6 +196,11 @@ fn carry_declarative_live(
         // So does a kept live range value, over the number the view built with.
         if kept_range
             && let Some(v) = old.a11y.more.as_deref().and_then(|m| m.range).map(|r| r.value)
+            && nodes[i]
+                .cold
+                .get()
+                .and_then(|c| c.a11y.more.as_ref())
+                .is_some_and(|m| m.range.is_some_and(|r| r.value != v))
             && let Some(r) = nodes[i].cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
         {
             r.value = v;

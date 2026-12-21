@@ -7,31 +7,43 @@ use rune_motion::{NodeId, Vec2};
 use rune_core::fx::FxHashMap;
 
 use super::grid::{GridKind, RevCursor};
-use super::presented_cursor::{HitRun, resolve_content_idx, valid_run_entries};
+use super::presented_cursor::{HitRun, resolve_content_idx, resolve_root_idx, valid_run_entries};
 use crate::present::{
     HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame, RetainedLayerId,
     TargetGeneration, TargetRegistry,
 };
 use crate::runtime::{HashSet, RuntimeCore};
 
+const INLINE_SEEN_CAP: usize = 8;
+/// Stack-inline dedup buffer (`<= 8` distinct nodes), spilling to [`HashSet`] past 8.
+struct InlineSeen { inline: [usize; INLINE_SEEN_CAP], len: usize, overflow: Option<HashSet<usize>> }
+impl InlineSeen {
+    #[inline] fn new() -> Self { Self { inline: [0; INLINE_SEEN_CAP], len: 0, overflow: None } }
+    #[inline] fn insert(&mut self, value: usize) -> bool {
+        if let Some(set) = self.overflow.as_mut() { return set.insert(value); }
+        if self.inline[..self.len].contains(&value) { return false; }
+        if self.len < INLINE_SEEN_CAP { self.inline[self.len] = value; self.len += 1; return true; }
+        let mut set = HashSet::default();
+        set.reserve(INLINE_SEEN_CAP * 2);
+        set.extend(self.inline);
+        let inserted = set.insert(value);
+        self.overflow = Some(set);
+        inserted
+    }
+}
+
 /// Collects visible, unoccluded retained layers matching `slot_of` sorted descending by clamped
 /// base slot for `O(B + L)` wheel/help merge walks.
+#[inline(never)]
 fn collect_layer_slots(
     bridge: &PresentBridge,
     frame: &PresentedFrame,
     reg: &crate::present::TargetRegistry,
     point: Vec2,
     base_len: usize,
-    slot_of: impl Fn(&crate::present::RetainedLayerContent) -> Option<usize>,
+    index_map: Option<&FxHashMap<RetainedLayerId, usize>>,
+    slot_of: &dyn Fn(&crate::present::RetainedLayerContent) -> Option<usize>,
 ) -> Vec<(usize, usize, PresentRect, Vec2, Vec2)> {
-    let index_map = (bridge.contents.len() > 16).then(|| {
-        bridge
-            .contents
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| (c.layer_id, idx))
-            .collect::<FxHashMap<_, _>>()
-    });
     let mut slots = Vec::new();
     for sample in frame.layers.iter().rev() {
         if !sample.is_visible() {
@@ -43,7 +55,7 @@ fn collect_layer_slots(
         else {
             continue;
         };
-        let Some(ci) = resolve_content_idx(bridge, index_map.as_ref(), sample.id) else {
+        let Some(ci) = resolve_content_idx(bridge, index_map, sample.id) else {
             continue;
         };
         let content = &bridge.contents[ci];
@@ -87,13 +99,14 @@ fn retained_targets_before_base_help(
 fn check_retained_entry(
     bridge: &PresentBridge,
     reg: &TargetRegistry,
+    index_map: Option<&FxHashMap<RetainedLayerId, usize>>,
     cur_layer: &mut Option<(RetainedLayerId, TargetGeneration, bool)>,
     entry: &HitEntry,
 ) -> bool {
     let layer_ok = match *cur_layer {
         Some((l, g, ok)) if l == entry.layer && g == entry.layer_generation => ok,
         _ => {
-            let ok = bridge.contents.iter().any(|c| c.layer_id == entry.layer)
+            let ok = resolve_content_idx(bridge, index_map, entry.layer).is_some()
                 && reg.check_layer(entry.layer, entry.layer_generation).is_ok();
             *cur_layer = Some((entry.layer, entry.layer_generation, ok));
             ok
@@ -106,13 +119,14 @@ fn has_retained_live_hit_in_frame(
     bridge: &PresentBridge,
     frame: &PresentedFrame,
     reg: &TargetRegistry,
+    index_map: Option<&FxHashMap<RetainedLayerId, usize>>,
     id: NodeId,
 ) -> bool {
     let mut cur_layer = None;
     frame
         .hit_order
         .iter()
-        .any(|e| e.target.0 == id.0 && check_retained_entry(bridge, reg, &mut cur_layer, e))
+        .any(|e| e.target.0 == id.0 && check_retained_entry(bridge, reg, index_map, &mut cur_layer, e))
 }
 
 impl RuntimeCore {
@@ -154,14 +168,19 @@ impl RuntimeCore {
     #[inline]
     fn presented_pose_for(&self, i: usize) -> Option<(Vec2, Vec2, [f32; 4], Option<usize>)> {
         let bridge = self.paint.present.as_deref()?;
-        if !bridge.has_active_layers() { return None; }
+        if !bridge.has_active_layers() || bridge.contents.is_empty() { return None; }
         let target_node = self.tree.get_node(i)?;
-        let mut cur = Some(i);
-        let (content, root_idx) = loop {
-            let Some(idx) = cur else { break (bridge.content_for_node(target_node.id)?, None); };
-            let id = self.tree.node(idx).id;
-            if let Some(c) = bridge.contents.iter().find(|c| c.root_node == id) { break (c, Some(idx)); }
-            cur = self.tree.node(idx).parent();
+        let found = self.with_presented_contents_index(bridge, |_, root_map| {
+            let mut cur = Some(i);
+            while let Some(idx) = cur {
+                if let Some(ci) = resolve_root_idx(bridge, root_map, self.tree.node(idx).id) { return Some((ci, idx)); }
+                cur = self.tree.node(idx).parent();
+            }
+            None
+        });
+        let (content, root_idx) = match found {
+            Some((ci, idx)) => (&bridge.contents[ci], Some(idx)),
+            None => (bridge.content_for_node(target_node.id)?, None),
         };
         let (content_delta, root_translation, clip) = bridge.presented_content_pose(content, self.present_event_time_s())?;
         let in_stationary = content.stationary_targets.count > 0 && {
@@ -268,20 +287,22 @@ impl RuntimeCore {
             if let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) {
                 let reg = targets.as_ref();
                 let mut cur_layer: Option<(RetainedLayerId, TargetGeneration, bool)> = None;
-                for entry in &frame.hit_order {
-                    if missing == 0 { break; }
-                    let entry_id = NodeId(entry.target.0);
-                    let (mut matched, mut rem) = (0u64, missing);
-                    while rem != 0 {
-                        let bit = rem.trailing_zeros() as usize;
-                        rem &= rem - 1;
-                        if self.tree.node(nodes[bit]).id == entry_id { matched |= 1u64 << bit; }
+                self.with_presented_contents_index(bridge, |index_map, _| {
+                    for entry in &frame.hit_order {
+                        if missing == 0 { break; }
+                        let entry_id = NodeId(entry.target.0);
+                        let (mut matched, mut rem) = (0u64, missing);
+                        while rem != 0 {
+                            let bit = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            if self.tree.node(nodes[bit]).id == entry_id { matched |= 1u64 << bit; }
+                        }
+                        if matched != 0 && check_retained_entry(bridge, reg, index_map, &mut cur_layer, entry) {
+                            live |= matched;
+                            missing &= !matched;
+                        }
                     }
-                    if matched != 0 && check_retained_entry(bridge, reg, &mut cur_layer, entry) {
-                        live |= matched;
-                        missing &= !matched;
-                    }
-                }
+                });
             }
             let mut write = 0;
             for read in 0..nodes.len() {
@@ -302,7 +323,9 @@ impl RuntimeCore {
         let reg = targets.as_ref();
         nodes.retain(|&i| {
             let id = self.tree.node(i).id;
-            self.has_base_hit_id(id) || has_retained_live_hit_in_frame(bridge, &frame, reg, id)
+            self.has_base_hit_id(id) || self.with_presented_contents_index(bridge, |index_map, _| {
+                has_retained_live_hit_in_frame(bridge, &frame, reg, index_map, id)
+            })
         });
     }
 
@@ -470,13 +493,13 @@ impl RuntimeCore {
         let point = Vec2::new(x, y);
         let query = bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()));
         let selected = bridge.select_frame_for_query(&query).ok();
-        let layer_slots = selected
-            .as_ref()
-            .map_or_else(Vec::new, |(frame, _, targets)| {
-                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, |c| {
+        let layer_slots = selected.as_ref().map_or_else(Vec::new, |(frame, _, targets)| {
+            self.with_presented_contents_index(bridge, |index_map, _| {
+                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, index_map, &|c: &crate::present::RetainedLayerContent| {
                     (!c.wheel_targets.is_empty()).then_some(c.wheel_slot)
                 })
-            });
+            })
+        });
         let mut li = 0usize;
 
         for base_idx in (0..=base_len).rev() {
@@ -533,13 +556,13 @@ impl RuntimeCore {
         if let Some((ref frame, _, _)) = selected {
             self.ensure_presented_runs(bridge, frame, base_hits_len);
         }
-        let layer_slots = selected
-            .as_ref()
-            .map_or_else(Vec::new, |(frame, _, targets)| {
-                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, |c| {
+        let layer_slots = selected.as_ref().map_or_else(Vec::new, |(frame, _, targets)| {
+            self.with_presented_contents_index(bridge, |index_map, _| {
+                collect_layer_slots(bridge, frame, targets.as_ref(), point, base_len, index_map, &|c: &crate::present::RetainedLayerContent| {
                     (!c.help_targets.is_empty()).then_some(c.help_slot)
                 })
-            });
+            })
+        });
         let borrow = self.hit.grids.borrow();
         let prefix_targets: &[usize] = if selected.is_some() {
             borrow.as_deref().map_or(&[], |g| g.presented_runs.prefix_targets.as_slice())
@@ -593,7 +616,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn collect_hits_both_with_presented(
         &self, x: f32, y: f32, mut resolve: impl FnMut(NodeId) -> Option<usize>, out: &mut Vec<usize>,
     ) {
-        let mut seen = HashSet::default();
+        let mut seen = InlineSeen::new();
         let mut push = |id: NodeId, r: [f32; 4]| {
             if self.hit_contains(id, r, x, y) && let Some(i) = resolve(id) && seen.insert(i) { out.push(i); }
         };
@@ -739,5 +762,43 @@ impl RuntimeCore {
             }
             if let Some(&(id, _)) = slice.get(base_idx) { f(id); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INLINE_SEEN_CAP, InlineSeen};
+
+    #[test]
+    fn inline_seen_dedups_inline_then_spills_past_cap() {
+        let mut seen = InlineSeen::new();
+        assert!(seen.insert(0));
+        assert!(!seen.insert(0));
+        for i in 1..INLINE_SEEN_CAP {
+            assert!(seen.insert(i));
+        }
+        assert!(seen.overflow.is_none());
+        for i in 0..INLINE_SEEN_CAP {
+            assert!(!seen.insert(i));
+        }
+        assert!(seen.overflow.is_none());
+        assert!(seen.insert(INLINE_SEEN_CAP));
+        assert!(seen.overflow.is_some());
+        assert!(!seen.insert(0));
+        assert!(!seen.insert(INLINE_SEEN_CAP));
+        assert!(seen.insert(INLINE_SEEN_CAP + 42));
+    }
+
+    #[test]
+    fn inline_seen_does_not_leak_zero_on_spill() {
+        let mut seen = InlineSeen::new();
+        for i in 1..=INLINE_SEEN_CAP {
+            assert!(seen.insert(i * 10));
+        }
+        assert!(seen.overflow.is_none());
+        assert!(seen.insert(0));
+        assert!(seen.overflow.is_some());
+        assert!(!seen.insert(0));
+        assert!(!seen.insert(10));
     }
 }

@@ -15,7 +15,7 @@ use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::text;
 use super::tree::{self, Walk, WalkFlags, element_id, mix, rect};
-use crate::el::{A11yMore, Checked};
+use crate::el::Checked;
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 use crate::{AutoComplete, Current, HasPopup, Orientation};
@@ -230,12 +230,13 @@ fn role_with_text(
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
         view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref()
-        && *m != A11yMore::default()
+    if let Some(idx) = n.a11y.more.as_ref().and_then(crate::el::A11yMoreBox::index) {
+        idx.hash(&mut h);
+    }
+    if let Some(m) = n.a11y.more.as_ref().and_then(crate::el::A11yMoreBox::full)
+        && !m.is_non_index_empty()
     {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
-            m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
-        (m.row_span, m.column_span).hash(&mut h);
+        (&m.description, &m.value, &m.shortcut, m.flags, m.sorted).hash(&mut h);
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
@@ -578,14 +579,16 @@ fn role_with_text(
             node.set_max_numeric_value(r.max);
             if let Some(step) = r.step { node.set_numeric_value_step(step); }
         }
-        if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
-        if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
-        if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
-        if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }
-        if let Some(r) = m.row_index { node.set_row_index((r as usize).saturating_sub(1)); }
-        if let Some(c) = m.column_index { node.set_column_index((c as usize).saturating_sub(1)); }
-        if let Some(r) = m.row_span { node.set_row_span(r.get() as usize); }
-        if let Some(c) = m.column_span { node.set_column_span(c.get() as usize); }
+        if let Some(keys) = m.shortcut.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            node.set_keyboard_shortcut(keys);
+        }
+        if let Some((pos, _)) = n.a11y.set() { node.set_position_in_set(pos.saturating_sub(1)); }
+        if let Some(rows) = n.a11y.row_count() { node.set_row_count(rows as usize); }
+        if let Some(cols) = n.a11y.column_count() { node.set_column_count(cols as usize); }
+        if let Some(r) = n.a11y.row_index() { node.set_row_index((r as usize).saturating_sub(1)); }
+        if let Some(c) = n.a11y.column_index() { node.set_column_index((c as usize).saturating_sub(1)); }
+        if let Some(r) = n.a11y.row_span() { node.set_row_span(r.get() as usize); }
+        if let Some(c) = n.a11y.column_span() { node.set_column_span(c.get() as usize); }
     }
     let mut owns = Vec::new();
     if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(view, i, k)) {

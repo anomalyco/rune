@@ -274,6 +274,11 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         let next_old_h = k.inh[next_o];
         if !f32_same(next_old_h.dy, first_old_h.dy)
             || !f32_same(next_old_h.rigid[1], first_old_h.rigid[1])
+            || (plan.eff_opacity_base_xor != 0
+                && ((sr_next.extra_flags & HAS_EFF_OPACITY_SENSITIVE) != 0
+                    || (sr_next.flags & INNER_GROUP_HIDDEN) != 0
+                    || next_old_h.opacity.to_bits() != first_old_h.opacity.to_bits()
+                    || next_old_h.mod_id != first_old_h.mod_id))
             || (next_old_h.cold != first_old_h.cold
                 && !shift_cold_indices_compatible(&k.inh_cold, first_old_h.cold, next_old_h.cold))
             || (plan.has_scroll_err && (sr_next.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)

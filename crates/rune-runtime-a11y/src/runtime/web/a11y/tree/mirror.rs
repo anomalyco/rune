@@ -544,7 +544,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
             .find_map(|p| self.a11y_role(p))
             .unwrap_or(crate::a11y::Role::Window);
         if !roles::ordered_set_item_in(role, parent_role) { return None; }
-        n.a11y.more.as_ref().and_then(|m| m.set)
+        n.a11y.set()
             .map(|(pos, size)| (pos, Some(size)))
             .or_else(|| {
                 let (pos, size, _) = self.a11y_virtual_set_pos(i, parent_role)?;
@@ -590,12 +590,12 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
                 aria.controls = self.mirror_related_id(i, m.controls.as_deref(), id_counts);
                 aria.owns = self.mirror_related_id(i, m.owns.as_deref(), id_counts);
             }
-            aria.row_count = m.row_count;
-            aria.column_count = m.column_count;
-            aria.row_index = m.row_index;
-            aria.column_index = m.column_index;
-            aria.row_span = m.row_span.filter(|r| r.get() > 1);
-            aria.column_span = m.column_span.filter(|c| c.get() > 1);
+            aria.row_count = n.a11y.row_count();
+            aria.column_count = n.a11y.column_count();
+            aria.row_index = n.a11y.row_index();
+            aria.column_index = n.a11y.column_index();
+            aria.row_span = n.a11y.row_span().filter(|r| r.get() > 1);
+            aria.column_span = n.a11y.column_span().filter(|c| c.get() > 1);
             if n.role() == "list" { aria.list_start = m.list_start.filter(|&s| s != 1); }
         }
         // Use non-reparenting `aria-controls` (space-separated unique IDs) in the HTML mirror so
@@ -739,84 +739,59 @@ fn normalize_key_token(tok: &str) -> &str {
     tok
 }
 
-fn split_chord_parts(chord: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut rest = chord;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix('+') {
-            parts.push("+");
-            rest = after.strip_prefix('+').unwrap_or(after);
-            continue;
-        }
-        match rest.find('+') {
-            Some(idx) => {
-                let head = &rest[..idx];
-                let tail = &rest[idx + 1..];
-                parts.push(head);
-                if tail.is_empty() {
-                    parts.push("+");
-                    break;
-                }
-                rest = tail;
-            }
-            None => {
-                parts.push(rest);
-                break;
-            }
-        }
-    }
-    parts
-}
-
 /// Normalizes platform shortcut hints (`"Ctrl+S"`, `"⌘S"`, `"⇧⌘K"`, `"Opt+Return"`) into
 /// WAI-ARIA `aria-keyshortcuts` tokens (`"Control+S"`, `"Meta+S"`, `"Shift+Meta+K"`,
 /// `"Alt+Enter"`). Returns `None` for blank input.
 #[doc(hidden)] pub fn normalize_aria_keyshortcuts(raw: &str) -> Option<String> {
-    let words: Vec<&str> = raw.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
-    }
-    let mut chords: Vec<String> = Vec::with_capacity(words.len());
-    let mut i = 0;
-    while i < words.len() {
-        let mut chord = words[i].to_owned();
-        while i + 2 < words.len() && words[i + 1] == "+" {
-            chord.push('+');
-            chord.push_str(words[i + 2]);
-            i += 2;
-        }
-        chords.push(chord);
-        i += 1;
-    }
-
+    let mut words = raw.split_whitespace();
+    let mut pending = Some(words.next()?);
     let mut out = String::with_capacity(raw.len());
-    for chord in &chords {
-        let mut tokens: Vec<&str> = Vec::new();
-        for part in split_chord_parts(chord) {
-            let mut rem = part;
-            while let Some(c) = rem.chars().next() {
-                if let Some(mod_name) = mac_modifier_glyph(c) {
-                    tokens.push(mod_name);
-                    rem = &rem[c.len_utf8()..];
-                } else {
-                    break;
-                }
-            }
-            if !rem.is_empty() {
-                tokens.push(normalize_key_token(rem));
-            }
-        }
-        if tokens.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
+    let push_tok = |out: &mut String, has_tok: &mut bool, tok: &str| {
+        if *has_tok {
+            out.push('+');
+        } else if !out.is_empty() {
             out.push(' ');
         }
-        for (idx, tok) in tokens.iter().enumerate() {
-            if idx > 0 {
-                out.push('+');
+        out.push_str(tok);
+        *has_tok = true;
+    };
+    while let Some(mut seg) = pending.take() {
+        let (mut has_tok, mut pluses) = (false, 0usize);
+        loop {
+            let mut rest = seg;
+            while !rest.is_empty() {
+                let run = rest.bytes().take_while(|&b| b == b'+').count();
+                if run > 0 {
+                    pluses += run;
+                    rest = &rest[run..];
+                    continue;
+                }
+                if pluses > 0 {
+                    let count = if has_tok { pluses / 2 } else { pluses.div_ceil(2) };
+                    for _ in 0..count { push_tok(&mut out, &mut has_tok, "+"); }
+                    pluses = 0;
+                }
+                let end = rest.find('+').unwrap_or(rest.len());
+                let (mut rem, tail) = rest.split_at(end);
+                while let Some(c) = rem.chars().next() {
+                    let Some(mod_name) = mac_modifier_glyph(c) else { break; };
+                    push_tok(&mut out, &mut has_tok, mod_name);
+                    rem = &rem[c.len_utf8()..];
+                }
+                if !rem.is_empty() { push_tok(&mut out, &mut has_tok, normalize_key_token(rem)); }
+                rest = tail;
             }
-            out.push_str(tok);
+            match words.next() {
+                Some("+") => match words.next() {
+                    Some(next) => { pluses += 1; seg = next; }
+                    None => { pending = Some("+"); break; }
+                },
+                other => { pending = other; break; }
+            }
+        }
+        if pluses > 0 {
+            let count = if has_tok { (pluses / 2).max(1) } else { pluses.div_ceil(2) };
+            for _ in 0..count { push_tok(&mut out, &mut has_tok, "+"); }
         }
     }
     (!out.is_empty()).then_some(out)
@@ -871,6 +846,25 @@ mod tests {
         assert_eq!(normalize_aria_keyshortcuts("⌘+").as_deref(), Some("Meta++"));
         assert_eq!(normalize_aria_keyshortcuts("Ctrl + +").as_deref(), Some("Control++"));
         assert_eq!(normalize_aria_keyshortcuts("+").as_deref(), Some("+"));
+
+        // Leading, trailing, and consecutive '+' runs across spaced chord joins
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl+ + S").as_deref(), Some("Control+++S"));
+        assert_eq!(normalize_aria_keyshortcuts("A+ +").as_deref(), Some("A++ +"));
+        assert_eq!(normalize_aria_keyshortcuts("A +").as_deref(), Some("A +"));
+        assert_eq!(normalize_aria_keyshortcuts("A + + +").as_deref(), Some("A++ +"));
+        assert_eq!(normalize_aria_keyshortcuts("+ + S").as_deref(), Some("++S"));
+        assert_eq!(normalize_aria_keyshortcuts("+++").as_deref(), Some("+++"));
+        assert_eq!(normalize_aria_keyshortcuts("++A").as_deref(), Some("++A"));
+        assert_eq!(normalize_aria_keyshortcuts("+++A").as_deref(), Some("++++A"));
+        assert_eq!(normalize_aria_keyshortcuts("A+").as_deref(), Some("A++"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl+++").as_deref(), Some("Control++"));
+        assert_eq!(normalize_aria_keyshortcuts("Ctrl++++").as_deref(), Some("Control++++"));
+        assert_eq!(normalize_aria_keyshortcuts("A++B").as_deref(), Some("A+++B"));
+        assert_eq!(normalize_aria_keyshortcuts("A+++B").as_deref(), Some("A+++B"));
+        assert_eq!(normalize_aria_keyshortcuts("A++++B").as_deref(), Some("A+++++B"));
+        assert_eq!(normalize_aria_keyshortcuts("A+ B").as_deref(), Some("A++ B"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘ + +").as_deref(), Some("Meta++"));
+        assert_eq!(normalize_aria_keyshortcuts("⌘+S ⇧+⌥+F1").as_deref(), Some("Meta+S Shift+Alt+F1"));
 
         // Already-canonical WAI-ARIA tokens are preserved unchanged
         assert_eq!(

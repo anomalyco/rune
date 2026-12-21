@@ -1,0 +1,1 @@
+- Roll back virtual-list, scroll, and `NodeIndex` mutations after non-committing `Runtime::content_height` and `Runtime::measure_content` probes so `Tx::read_anchor`, `Tx::read_anchors`, and `Tx::read_scroll_offset` stay unchanged until the next frame (#11060).

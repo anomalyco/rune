@@ -898,3 +898,23 @@ fn retained_switch_guards_keys_return_anchor_and_focus_follows() {
         }
     }
 }
+
+#[test]
+fn switch_thumb_inherits_motion_and_avoids_visual_rare_extra() {
+    let mut k = Kit::neutral(true);
+    assert_ne!(k.motion.control, Spring::NONE);
+    for track in [Switch::new(false).compact_control(&k), Switch::new(false).standard_control(&k, false)] {
+        let thumb = &track.children[0];
+        assert_eq!(track.cold.motion, Some(k.motion.control));
+        assert!(thumb.cold.is_empty(), "thumb should inherit motion without allocating ElColdSlot/ElRare");
+        assert!(thumb.vis.cold.rare_extra_get().is_none(), "thumb gradient must stay out of VisualRareExtra");
+        assert!(track.vis.cold.rare_extra_get().is_none(), "track gradient must stay out of VisualRareExtra");
+    }
+
+    k.motion.control = Spring::NONE;
+    for track in [Switch::new(false).compact_control(&k), Switch::new(false).standard_control(&k, false)] {
+        let thumb = &track.children[0];
+        assert_eq!(thumb.cold.motion, Some(Spring::NONE));
+        assert!(thumb.vis.cold.instant_motion, "Spring::NONE must keep authored instant_motion on thumb");
+    }
+}

@@ -530,3 +530,24 @@ fn feed_playout_and_drift_guard_non_finite_timestamps_samples_and_bias() {
         assert!((drift.bias - (-nudge)).abs() < 1e-12, "bad_bias={bad_bias:?} bias={}", drift.bias);
     }
 }
+
+#[test]
+fn feed_plays_16khz_mono_64ms_packets_without_gaps_and_truncates_partial_stereo_frame() {
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, 16_000.0);
+    for i in 0..4usize {
+        let pts = (i * 1024) as f64 / 16_000.0;
+        let end = feed.push_pcm(pts, dc_pcm(1024, 1, 0.5), 1, 16_000.0, 0.0).expect("pushed");
+        assert!((end - ((i + 1) * 1024) as f64 / 16_000.0).abs() < 1e-12);
+    }
+    let mut out = vec![0.0; 1024 * 4];
+    assert_eq!(feed.fill(&mut playout, &mut out, 1, 16_000.0, 0.0, 0.0), None);
+    // After the initial de-click fade-in, every packet boundary remains continuous at 0.5.
+    assert!(out[512..].iter().all(|&s| (s - 0.5).abs() < 1e-5), "unexpected gap in 16 kHz mono output");
+
+    let mut stereo = Feed::new();
+    let end = stereo.push_pcm(0.0, vec![0.25, -0.25, 0.5, -0.5, 0.99], 2, 1_000.0, 0.0).expect("aligned");
+    assert!((end - 0.002).abs() < 1e-12);
+    assert_eq!(stereo.samples, 4);
+    assert_eq!(stereo.chunks[0].samples, vec![0.25, -0.25, 0.5, -0.5]);
+}

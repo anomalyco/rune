@@ -126,17 +126,17 @@ impl El {
         /// [`Self::on_scroll_offset`] (`ScrollSource::Programmatic`).
         [fn(e)] stick_bottom_stop_at /
         /// [`El::stick_bottom_stop_at`] in place. Passing an empty `key` clears any prior guard.
-        set_stick_bottom_stop_at(key: impl Into<Rc<str>>, top_offset: f32) => {
-            let key: Rc<str> = key.into();
-            if key.is_empty() {
-                if e.cold.stick_bottom_stop.is_some() {
-                    e.cold_mut().stick_bottom_stop = None;
-                }
-            } else {
-                let top_offset = if top_offset.is_finite() && top_offset != 0.0 { top_offset } else { 0.0 };
-                e.cold_mut().stick_bottom_stop = Some((key, top_offset));
-            }
-        };
+        set_stick_bottom_stop_at(key: impl Into<Rc<str>>, top_offset: f32) => e.set_stick_bottom_stop_at_inner(key.into(), top_offset);
+    }
+    #[inline(never)] fn set_stick_bottom_stop_at_inner(&mut self, key: Rc<str>, top_offset: f32) {
+        if key.is_empty() {
+            if self.cold.stick_bottom_stop.is_some() { self.cold_mut().stick_bottom_stop = None; }
+        } else {
+            let top_offset = if top_offset.is_finite() && top_offset != 0.0 { top_offset } else { 0.0 };
+            self.cold_mut().stick_bottom_stop = Some((key, top_offset));
+        }
+    }
+    el_setter_pairs! {
         /// Opts a horizontal-only scroll viewport ([`El::scroll_x`]) into scrolling horizontally on an
         /// unconsumed, non-precise, purely vertical mouse wheel (`dx == 0`, `dy != 0`, `!precise`,
         /// without `Ctrl` or `Shift`). Defaults to `false` for Chromium parity.
@@ -167,10 +167,10 @@ impl El {
         /// both with `list`, or every wide markdown table, each keyed `scroll`) each take the wheel
         /// over their own bar. Nothing keyed `key` leaves the wheel as it was.
         #[cfg_attr(debug_assertions, track_caller)]
-        [fn(e)] wheel_scrolls / set_wheel_scrolls(key: impl Into<String>) => {
-            e.cold_mut().wheel_scrolls = Some(key.into().into_boxed_str());
-        };
+        [fn(e)] wheel_scrolls / set_wheel_scrolls(key: impl Into<String>) => e.set_wheel_scrolls_inner(key.into());
     }
+    #[inline(never)] fn set_wheel_scrolls_inner(&mut self, key: String) {
+        self.cold_mut().wheel_scrolls = Some(key.into_boxed_str()); }
 
     el_cold_setters! {
         /// On a scroll viewport, fade its edges with the content hidden under them, as `fade`
@@ -253,7 +253,7 @@ impl El {
     /// On a scroll viewport, called with whether it shows its bottom (within a point): once
     /// after its first layout, then only when that changes, never per frame. Pair with
     /// [`Tx::scroll_to_bottom`] for a "jump to latest" button.
-    pub fn on_at_bottom<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+    #[inline] pub fn on_at_bottom<S: 'static>(self, f: impl Fn(&mut S, bool) + 'static) -> Self {
         self.on_at_bottom_if(move |s, at| {
             f(s, at);
             true
@@ -300,7 +300,7 @@ impl El {
 
     /// Like [`Self::on_at_bottom`], but a report that returns false does not rebuild the view.
     /// The first report after mounting can confirm state the app already drew.
-    pub fn on_at_bottom_if<S: 'static>(
+    #[inline] pub fn on_at_bottom_if<S: 'static>(
         self,
         f: impl Fn(&mut S, bool) -> bool + 'static,
     ) -> Self {
@@ -309,12 +309,12 @@ impl El {
 
     /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
     /// moving and its bottom feather clears to zero (never while climbing).
-    pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+    #[inline] pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_growth_settled_tx(move |s, _| f(s))
     }
 
     /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
-    pub fn on_growth_settled_tx<S: 'static>(
+    #[inline] pub fn on_growth_settled_tx<S: 'static>(
         self,
         f: impl Fn(&mut S, &mut crate::Tx) + 'static,
     ) -> Self {
@@ -328,7 +328,7 @@ impl El {
     /// To compare strictly against a fixed point distance without clamping to the viewport's
     /// height (for example `120.0` points on an `800.0`-point viewport), use
     /// [`Self::on_scroll_tail_gap`] or [`Self::on_scroll_tail_gap_if`].
-    pub fn on_far_from_bottom<S: 'static>(
+    #[inline] pub fn on_far_from_bottom<S: 'static>(
         self,
         min: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -343,7 +343,7 @@ impl El {
     /// keyed `frame` (a chat's pane, with a header and a dock over its scroll): far is more than
     /// the frame's height above the bottom, and at least `min`. The height is measured as it
     /// scrolls, so the view never reads it and a resize re-runs no view.
-    pub fn on_far_from_bottom_under<S: 'static>(
+    #[inline] pub fn on_far_from_bottom_under<S: 'static>(
         self,
         min: f32,
         frame: &str,
@@ -360,7 +360,7 @@ impl El {
     ///
     /// For a fixed point threshold that is not clamped to the viewport or frame height, use
     /// [`Self::on_scroll_tail_gap_if`].
-    pub fn on_far_from_bottom_if<S: 'static>(
+    #[inline] pub fn on_far_from_bottom_if<S: 'static>(
         self,
         min: f32,
         frame: Option<&str>,
@@ -377,7 +377,7 @@ impl El {
     /// Shares the viewport's bottom-distance observer slot with [`Self::on_far_from_bottom`] and
     /// its variants (the last call wins). Use [`Self::on_scroll_tail_gap_if`] to suppress view
     /// rebuilds when the callback reports no change.
-    pub fn on_scroll_tail_gap<S: 'static>(
+    #[inline] pub fn on_scroll_tail_gap<S: 'static>(
         self,
         margin: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -418,7 +418,7 @@ impl El {
     /// # assert_eq!(rt.state.reports, [false, true]);
     /// # assert!(rt.state.show_jump);
     /// ```
-    pub fn on_scroll_tail_gap_if<S: 'static>(
+    #[inline] pub fn on_scroll_tail_gap_if<S: 'static>(
         self,
         margin: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,
@@ -429,7 +429,7 @@ impl El {
     /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
     /// `threshold` points from the top (`offset_y < threshold.max(0.0)`): once after its first
     /// layout, then only when that boolean changes, never per frame.
-    pub fn on_near_top<S: 'static>(
+    #[inline] pub fn on_near_top<S: 'static>(
         self,
         threshold: f32,
         f: impl Fn(&mut S, bool) + 'static,
@@ -443,7 +443,7 @@ impl El {
     /// Like [`Self::on_near_top`], but the callback returns whether its report changed the view.
     /// Returning `false` triggers zero view rebuilds (including on the initial report after mount).
     /// Negative and `NaN` thresholds clamp to `0.0`.
-    pub fn on_near_top_if<S: 'static>(
+    #[inline] pub fn on_near_top_if<S: 'static>(
         self,
         threshold: f32,
         f: impl Fn(&mut S, bool) -> bool + 'static,

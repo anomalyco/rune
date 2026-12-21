@@ -294,6 +294,11 @@ impl<'a> Scene<'a> {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_outlines(self, _outlines: &'a rune_text::outline::OutlineStore) -> Self {
+        self
+    }
+
     pub fn needs_gpu(&self) -> Option<NeedsGpu> {
         Some(NeedsGpu::Target)
     }

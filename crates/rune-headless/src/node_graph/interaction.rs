@@ -1,19 +1,52 @@
 //! Selection, hit testing, change replay, and interaction stepping on [`NodeGraphState`].
 
+use std::collections::{HashMap, HashSet};
+
 use rune::Tx;
 
 use super::geometry::{
-    distance_to_edge, distance_to_path, has_ancestor_in, port_local_anchor_for_size,
-    rects_intersect, snap_point_xy,
+    distance_to_edge, distance_to_path, for_each_port_anchor, has_ancestor_in,
+    has_ancestor_in_indexed, rects_intersect, snap_point_xy,
 };
-use super::groups::{apply_reparent_in_place, refit_groups_in_place, should_reparent_on_drop};
+use super::groups::{
+    apply_reparent_in_place, compute_effective_rects_with_index, refit_groups_in_place,
+    should_reparent_on_drop,
+};
 use super::machine::{NodeGraphEffect, NodeGraphEvent, NodeGraphPhase, step_phase};
 use super::routing::compute_edge_slots;
 use super::state::NodeGraphState;
 use super::types::{
-    ChangePhase, ConnectionRequest, GraphEdgeId, GraphNodeId, NodeGraphChange, NodeMove,
-    PortEndpoint, sanitize_point,
+    ChangePhase, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId,
+    NodeGraphChange, NodeMove, PortEndpoint, sanitize_point,
 };
+
+fn apply_node_moves(nodes: &mut [GraphNode], moves: &[NodeMove], use_to: bool) {
+    let target = |m: &NodeMove| sanitize_point(if use_to { m.to } else { m.from });
+    if moves.len() >= 8 && nodes.len() >= 16 {
+        let updates = {
+            let mut index: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+            for (i, n) in nodes.iter().enumerate() {
+                index.entry(n.id.as_str()).or_insert(i);
+            }
+            let mut resolved = Vec::with_capacity(moves.len().min(nodes.len()));
+            for m in moves {
+                if let Some(&idx) = index.get(m.id.as_str()) {
+                    resolved.push((idx, target(m)));
+                }
+            }
+            resolved
+        };
+        for (idx, pos) in updates {
+            nodes[idx].position = pos;
+        }
+        return;
+    }
+    for m in moves {
+        if let Some(node) = nodes.iter_mut().find(|n| n.id == m.id) {
+            node.position = target(m);
+        }
+    }
+}
 
 impl NodeGraphState {
     /// Selects `id`. Replaces selection when `additive` is `false`, or toggles when `true`.
@@ -24,18 +57,22 @@ impl NodeGraphState {
         if !node.selectable {
             return false;
         }
-        let before_n = self.selected_nodes.clone();
-        let before_e = self.selected_edges.clone();
-        if additive {
+        let changed = if additive {
             if !self.selected_nodes.remove(id) {
                 self.selected_nodes.insert(id.clone());
             }
+            true
+        } else if self.selected_edges.is_empty()
+            && self.selected_nodes.len() == 1
+            && self.selected_nodes.contains(id)
+        {
+            false
         } else {
             self.selected_nodes.clear();
             self.selected_edges.clear();
             self.selected_nodes.insert(id.clone());
-        }
-        let changed = self.selected_nodes != before_n || self.selected_edges != before_e;
+            true
+        };
         if changed {
             self.sync_live_shapes();
         }
@@ -50,18 +87,22 @@ impl NodeGraphState {
         if !edge.selectable {
             return false;
         }
-        let before_n = self.selected_nodes.clone();
-        let before_e = self.selected_edges.clone();
-        if additive {
+        let changed = if additive {
             if !self.selected_edges.remove(id) {
                 self.selected_edges.insert(id.clone());
             }
+            true
+        } else if self.selected_nodes.is_empty()
+            && self.selected_edges.len() == 1
+            && self.selected_edges.contains(id)
+        {
+            false
         } else {
             self.selected_nodes.clear();
             self.selected_edges.clear();
             self.selected_edges.insert(id.clone());
-        }
-        let changed = self.selected_nodes != before_n || self.selected_edges != before_e;
+            true
+        };
         if changed {
             self.sync_live_shapes();
         }
@@ -70,25 +111,40 @@ impl NodeGraphState {
 
     /// Selects every selectable node intersecting `world_rect` (`[x, y, w, h]`).
     pub fn select_in_rect(&mut self, world_rect: [f32; 4], additive: bool) -> bool {
-        let before_n = self.selected_nodes.clone();
-        let before_e = self.selected_edges.clone();
-        if !additive {
-            self.selected_nodes.clear();
-            self.selected_edges.clear();
-        }
         let rects = self.compute_effective_rects();
-        let hits: Vec<GraphNodeId> = self
-            .nodes
-            .iter()
-            .zip(rects)
-            .filter(|(n, _)| n.selectable)
-            .filter(|(_, rect)| rects_intersect(*rect, world_rect))
-            .map(|(n, _)| n.id.clone())
-            .collect();
-        for id in hits {
-            self.selected_nodes.insert(id);
+        let mut changed = false;
+        if additive || self.selected_nodes.is_empty() {
+            if !additive && !self.selected_edges.is_empty() {
+                self.selected_edges.clear();
+                changed = true;
+            }
+            for (n, rect) in self.nodes.iter().zip(rects) {
+                if n.selectable
+                    && rects_intersect(rect, world_rect)
+                    && !self.selected_nodes.contains(&n.id)
+                {
+                    self.selected_nodes.insert(n.id.clone());
+                    changed = true;
+                }
+            }
+        } else {
+            let mut hits: HashSet<&GraphNodeId> = HashSet::new();
+            for (n, rect) in self.nodes.iter().zip(rects) {
+                if n.selectable && rects_intersect(rect, world_rect) {
+                    hits.insert(&n.id);
+                }
+            }
+            let prev_len = self.selected_nodes.len();
+            self.selected_nodes.retain(|id| hits.contains(id));
+            changed = self.selected_nodes.len() != prev_len || !self.selected_edges.is_empty();
+            self.selected_edges.clear();
+            for id in hits {
+                if !self.selected_nodes.contains(id) {
+                    self.selected_nodes.insert(id.clone());
+                    changed = true;
+                }
+            }
         }
-        let changed = self.selected_nodes != before_n || self.selected_edges != before_e;
         if changed {
             self.sync_live_shapes();
         }
@@ -97,19 +153,19 @@ impl NodeGraphState {
 
     /// Selects all selectable nodes and edges.
     pub fn select_all(&mut self) -> bool {
-        let before_n = self.selected_nodes.clone();
-        let before_e = self.selected_edges.clone();
+        let mut changed = false;
         for n in &self.nodes {
-            if n.selectable {
+            if n.selectable && !self.selected_nodes.contains(&n.id) {
                 self.selected_nodes.insert(n.id.clone());
+                changed = true;
             }
         }
         for e in &self.edges {
-            if e.selectable {
+            if e.selectable && !self.selected_edges.contains(&e.id) {
                 self.selected_edges.insert(e.id.clone());
+                changed = true;
             }
         }
-        let changed = self.selected_nodes != before_n || self.selected_edges != before_e;
         if changed {
             self.sync_live_shapes();
         }
@@ -159,20 +215,12 @@ impl NodeGraphState {
                 phase: ChangePhase::Commit | ChangePhase::Update,
                 moves,
             } => {
-                for m in moves {
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == m.id) {
-                        node.position = sanitize_point(m.to);
-                    }
-                }
+                apply_node_moves(&mut self.nodes, moves, true);
                 refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
             NodeGraphChange::MoveNodes { phase: ChangePhase::Cancel, moves } => {
-                for m in moves {
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == m.id) {
-                        node.position = sanitize_point(m.from);
-                    }
-                }
+                apply_node_moves(&mut self.nodes, moves, false);
                 refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
@@ -202,8 +250,8 @@ impl NodeGraphState {
             return None;
         }
         let tolerance = self.effective_edge_hit_tolerance();
-        let rects = self.compute_effective_rects();
-        let index = self.node_index_map();
+        let (rects, index) =
+            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase);
         let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
         let mut best: Option<(GraphEdgeId, f32)> = None;
         for (i, edge) in self.edges.iter().enumerate() {
@@ -249,36 +297,47 @@ impl NodeGraphState {
 
     /// Finds the nearest port within [`Self::effective_port_snap_radius`] world points of
     /// `world_point`, returning `(endpoint, is_valid)`.
+    #[inline]
     pub fn nearest_port_target(
         &self,
         from: &PortEndpoint,
         world_point: [f32; 2],
         extra_validator: impl Fn(&ConnectionRequest) -> bool,
     ) -> Option<(PortEndpoint, bool)> {
+        self.nearest_port_target_inner(from, world_point, &extra_validator)
+    }
+
+    #[inline(never)]
+    fn nearest_port_target_inner(
+        &self,
+        from: &PortEndpoint,
+        world_point: [f32; 2],
+        extra_validator: &dyn Fn(&ConnectionRequest) -> bool,
+    ) -> Option<(PortEndpoint, bool)> {
         let snap_radius = self.effective_port_snap_radius();
         let rects = self.compute_effective_rects();
-        let mut best: Option<(PortEndpoint, bool, f32)> = None;
+        let mut scratch = HashMap::new();
+        let mut best: Option<(&GraphNodeId, &GraphPortId, f32)> = None;
         for (node, rect) in self.nodes.iter().zip(rects) {
-            for port in &node.ports {
-                let ep = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
-                if &ep == from {
-                    continue;
+            if node.ports.is_empty() {
+                continue;
+            }
+            let is_from_node = node.id == from.node;
+            for_each_port_anchor(&node.ports, [rect[2], rect[3]], &mut scratch, |port, local| {
+                if is_from_node && port.id == from.port {
+                    return;
                 }
-                let Some(local) = port_local_anchor_for_size(node, [rect[2], rect[3]], &port.id)
-                else {
-                    continue;
-                };
                 let p = [rect[0] + local[0], rect[1] + local[1]];
                 let d = (world_point[0] - p[0]).hypot(world_point[1] - p[1]);
-                if d <= snap_radius && best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
-                    let valid = self
-                        .validate_connection(from, &ep)
-                        .is_ok_and(|req| extra_validator(&req));
-                    best = Some((ep, valid, d));
+                if d <= snap_radius && best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((&node.id, &port.id, d));
                 }
-            }
+            });
         }
-        best.map(|(ep, valid, _)| (ep, valid))
+        let (node_id, port_id, _) = best?;
+        let ep = PortEndpoint { node: node_id.clone(), port: port_id.clone() };
+        let valid = self.validate_connection(from, &ep).is_ok_and(|req| extra_validator(&req));
+        Some((ep, valid))
     }
 
     pub(crate) fn update_hover_at_screen(&mut self, screen_point: [f32; 2]) -> bool {
@@ -312,14 +371,31 @@ impl NodeGraphState {
     }
 
     fn drag_origins_for_selection(&self) -> Vec<(GraphNodeId, [f32; 2])> {
+        if self.selected_nodes.is_empty() {
+            return Vec::new();
+        }
+        let index = (self.nodes.len() >= 16).then(|| {
+            let mut map: HashMap<&GraphNodeId, usize> = HashMap::with_capacity(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                map.entry(&n.id).or_insert(i);
+            }
+            map
+        });
         self.nodes
             .iter()
             .filter(|n| n.draggable && self.selected_nodes.contains(&n.id))
             .filter(|n| {
-                !has_ancestor_in(&self.nodes, &n.id, |aid| {
-                    self.selected_nodes.contains(aid)
-                        && self.node(aid).is_some_and(|a| a.draggable)
-                })
+                if let Some(map) = &index {
+                    !has_ancestor_in_indexed(&self.nodes, map, &n.id, |aid| {
+                        self.selected_nodes.contains(aid)
+                            && map.get(aid).is_some_and(|&i| self.nodes[i].draggable)
+                    })
+                } else {
+                    !has_ancestor_in(&self.nodes, &n.id, |aid| {
+                        self.selected_nodes.contains(aid)
+                            && self.node(aid).is_some_and(|a| a.draggable)
+                    })
+                }
             })
             .map(|n| (n.id.clone(), n.position))
             .collect()
@@ -357,11 +433,7 @@ impl NodeGraphState {
         delta: [f32; 2],
     ) -> Vec<NodeMove> {
         let moves = Self::build_moves(origins, delta);
-        for m in &moves {
-            if let Some(node) = self.nodes.iter_mut().find(|n| n.id == m.id) {
-                node.position = m.to;
-            }
-        }
+        apply_node_moves(&mut self.nodes, &moves, true);
         refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.drag_live_offset.set([0.0, 0.0]);
         self.sync_live_shapes();
@@ -378,11 +450,7 @@ impl NodeGraphState {
         for effect in step_phase(&mut self.phase, NodeGraphEvent::NodeUp) {
             if let NodeGraphEffect::MoveCommit { origins, delta } = effect {
                 let moves = Self::build_moves(&origins, delta);
-                for m in &moves {
-                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == m.id) {
-                        node.position = m.to;
-                    }
-                }
+                apply_node_moves(&mut self.nodes, &moves, true);
                 let reparented = apply_reparent_in_place(
                     &mut self.nodes,
                     accepted_reparent,
@@ -412,10 +480,21 @@ impl NodeGraphState {
     /// Completes an active node drag at optional `drop_world`, hit-testing the innermost eligible
     /// group, filtering candidates through `reparent_validator`, eagerly reparenting accepted
     /// nodes, refitting affected groups, and emitting `MoveNodes::Commit` + `Reparent`.
+    #[inline]
     pub fn finish_node_drag_at(
         &mut self,
         drop_world: Option<[f32; 2]>,
         reparent_validator: impl Fn(&GraphNodeId, Option<&GraphNodeId>) -> bool,
+        tx: &mut Tx,
+    ) -> Vec<NodeGraphChange> {
+        self.finish_node_drag_at_inner(drop_world, &reparent_validator, tx)
+    }
+
+    #[inline(never)]
+    fn finish_node_drag_at_inner(
+        &mut self,
+        drop_world: Option<[f32; 2]>,
+        reparent_validator: &dyn Fn(&GraphNodeId, Option<&GraphNodeId>) -> bool,
         tx: &mut Tx,
     ) -> Vec<NodeGraphChange> {
         let (candidate, accepted) = if let NodeGraphPhase::DraggingNodes {
@@ -448,15 +527,27 @@ impl NodeGraphState {
 
     /// Cancels any active interaction (pan, drag, wire draft, keyboard connect, marquee).
     pub fn cancel_interaction(&mut self, tx: &mut Tx) -> Vec<NodeGraphChange> {
-        self.step_interaction(NodeGraphEvent::CancelInteraction, tx, false, |_| true)
+        self.step_interaction_inner(NodeGraphEvent::CancelInteraction, tx, false, &|_| true)
     }
 
+    #[inline]
     pub(crate) fn step_interaction(
         &mut self,
         event: NodeGraphEvent,
         tx: &mut Tx,
         allow_live_only_move: bool,
         extra_validator: impl Fn(&ConnectionRequest) -> bool,
+    ) -> Vec<NodeGraphChange> {
+        self.step_interaction_inner(event, tx, allow_live_only_move, &extra_validator)
+    }
+
+    #[inline(never)]
+    fn step_interaction_inner(
+        &mut self,
+        event: NodeGraphEvent,
+        tx: &mut Tx,
+        allow_live_only_move: bool,
+        extra_validator: &dyn Fn(&ConnectionRequest) -> bool,
     ) -> Vec<NodeGraphChange> {
         let mut changes = Vec::new();
         for effect in step_phase(&mut self.phase, event) {

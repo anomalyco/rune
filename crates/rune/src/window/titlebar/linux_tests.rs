@@ -840,3 +840,44 @@ fn custom_titlebar_floating_wayland_border_ring_scales_with_zoom_passes_hits_and
     rt.frame(0.0);
     assert!(border_idx(&rt).is_none(), "square window must omit floating perimeter border ring");
 }
+
+#[test]
+fn effective_own_frame_matrix_covers_wayland_fallback_x11_and_env_overrides() {
+    use crate::{DecorationMode, Titlebar};
+
+    let modes = [DecorationMode::Unknown, DecorationMode::Server, DecorationMode::Client];
+    for is_wayland in [false, true] {
+        for env_raw in [None, Some("0"), Some("1")] {
+            let forced_env = forced(env_raw);
+            let forced_native = forced_env == Some(false);
+            for titlebar_own in [false, true] {
+                let tb = titlebar_own.then(|| Titlebar::new(40.0).own_frame(true));
+                for probe_needs_frame in [false, true] {
+                    let initial = decide_own_frame(tb, forced_env, is_wayland, || probe_needs_frame);
+                    for mode in modes {
+                        let expected = if !is_wayland {
+                            initial
+                        } else {
+                            match mode {
+                                DecorationMode::Server => false,
+                                DecorationMode::Client => !forced_native,
+                                _ => initial,
+                            }
+                        };
+                        assert_eq!(
+                            effective_own_frame(initial, forced_native, is_wayland, mode),
+                            expected,
+                            "wayland={is_wayland} env={env_raw:?} titlebar_own={titlebar_own} probe={probe_needs_frame} mode={mode:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirmed Wayland Server is authoritative over own_frame(true) / RUNE_LINUX_FRAME=1,
+    // while X11 retains creation-time own_frame and Unknown preserves it before configure.
+    assert!(!effective_own_frame(true, false, true, DecorationMode::Server));
+    assert!(effective_own_frame(true, false, true, DecorationMode::Unknown));
+    assert!(effective_own_frame(true, false, false, DecorationMode::Server));
+}

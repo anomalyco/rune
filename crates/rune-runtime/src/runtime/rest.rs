@@ -5,6 +5,7 @@ use super::*;
 #[doc(hidden)] pub mod companion;
 #[doc(hidden)] pub mod overscan;
 #[doc(hidden)] pub mod residency;
+#[doc(hidden)] pub mod text_release;
 #[doc(hidden)] pub use companion::CompanionStore;
 pub use companion::{
     is_live_commit, runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
@@ -265,12 +266,14 @@ impl RuntimeCore {
         self.tree.local_overrides = HashMap::default();
         shrink_vec(&mut self.tree.root_origins, 64);
         shrink_vec(&mut self.tree.topo, 64);
+        self.kbd.swap_topo = Vec::new();
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
         self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
         self.tree.built = false;
+        self.tree.has_released_text_layouts = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
         self.surfaces = Vec::new();
@@ -318,6 +321,11 @@ impl RuntimeCore {
         self.hit.rest();
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
+        }
+        if idle_rest {
+            self.kbd.swap_topo = Vec::new();
+        } else {
+            shrink_clear(&mut self.kbd.swap_topo, 64);
         }
         self.scroll.rest(idle_rest);
         if idle_rest {
@@ -544,6 +552,7 @@ impl RuntimeCore {
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
         self.evict_offscreen_text(paint_state::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
+        self.release_offscreen_text_layouts();
         if self.text.rest_held_only() {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.invalidate();

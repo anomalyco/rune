@@ -90,6 +90,9 @@ use crate::platform::win32::dcomp_handover::Handover;
     /// Linux: whether this window opened with Rune's own frame (`titlebar::linux::choose`).
     #[cfg(target_os = "linux")]
     #[doc(hidden)] pub own_frame: bool,
+    /// Linux: whether `RUNE_LINUX_FRAME=0` forced native decorations at creation.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)] pub forced_native_frame: bool,
 }
 
 impl Host {
@@ -108,7 +111,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;
         #[cfg(target_os = "linux")]
-        let CreateStage { built, visible, own_frame, .. } = stage;
+        let CreateStage { built, visible, own_frame, forced_native_frame, .. } = stage;
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let CreateStage { built, visible, .. } = stage;
         let phys = window.inner_size();
@@ -364,7 +367,7 @@ impl Host {
                                         crate::gpu::pick::env_policy(),
                                         err.kind,
                                     )
-                                    && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }).is_ok()
+                                    && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame, forced_native_frame }).is_ok()
                                 {
                                     crate::marks::mark("cpu_first.transparent_fallback");
                                     return Ok(None);

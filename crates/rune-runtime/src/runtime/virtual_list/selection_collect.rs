@@ -7,13 +7,14 @@
 #[path = "selection_collect/span.rs"]
 #[doc(hidden)] pub mod span;
 
+use self::pinned::{MountedRowIndex, PinnedTextIndex};
 use super::{
     EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, OrderStep, PinsEvent,
     Source, TreeOrder, collect_virtual_row_selection_with_state, offscreen_piece,
 };
 use crate::el::SelectionCopy;
 use crate::el::virtual_list::VirtualList;
-use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection};
+use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection, copy_slice_aligned};
 use crate::runtime::types::TreeState;
 use crate::runtime::{RuntimeCore, ViewDriver};
 
@@ -44,7 +45,7 @@ struct CollectCtx<'a> {
     last_byte: usize,
     first_ord: TreeOrder,
     last_ord: TreeOrder,
-    texts: Vec<SelectedText>,
+    texts: Option<Vec<SelectedText>>,
     out: CopyJoin,
     unbuilt_rows: usize,
     prev_mounted: Option<usize>,
@@ -67,7 +68,7 @@ struct CollectCtx<'a> {
     last_ord: &TreeOrder,
     last_byte: usize,
     out: &mut CopyJoin,
-    texts: &mut Vec<SelectedText>,
+    texts: Option<&mut Vec<SelectedText>>,
 ) -> bool {
     if t.group_path.as_deref() != Some(g_path) {
         return false;
@@ -86,9 +87,16 @@ struct CollectCtx<'a> {
         }
         return false;
     }
-    let piece = offscreen_piece(t, a..b, base_path);
-    let capped = out.push(&t.spec, a..b, piece.text(), !*first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-    texts.push(piece);
+    let beside = !*first_in_row && t.tab_before;
+    let capped = if let Some(dst) = texts {
+        let piece = offscreen_piece(t, a..b, base_path);
+        let capped = out.push(&t.spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
+        dst.push(piece);
+        capped
+    } else {
+        let slice = t.spec.copy_slice(a as u32, b as u32).unwrap_or_default();
+        out.push(&t.spec, a..b, &slice, beside, MAX_VIRTUAL_COPY_BYTES)
+    };
     *first_in_row = false;
     capped
 }
@@ -129,7 +137,99 @@ impl RuntimeCore {
                     .unwrap_or_else(|| (sel.text, self.copy_html())),
             );
         }
-        self.collect_virtual_selection(app, None).map(|s| (s.text, self.copy_html()))
+        if !self.selection_skips_eager_collection()
+            && !self.prefix_hydration_state_untrusted()
+            && let Some(sel) = self.edit.cached_full_selection_snapshot(self.commit.commits)
+        {
+            return Some((sel.text().to_owned(), self.copy_html()));
+        }
+        self.collect_virtual_text(app).map(|text| (text, self.copy_html()))
+    }
+
+    /// Returns the leaf's `(child_path, leaf_key, text)` for strictly interior unmounted row `r`
+    /// when `v`'s retained `RowSource` supplies one and every scope, hydration, freeze, and bounds
+    /// guard holds.
+    #[doc(hidden)] pub fn plain_unmounted_row_text<'a>(
+        &self,
+        v: &VirtualList,
+        state: crate::states::StatesRef<'a>,
+        group_path: &str,
+        r: usize,
+    ) -> Option<(&'static str, Option<&'static str>, &'a str)> {
+        let scope = &v.selection.scope;
+        if self.prefix_hydration_state_untrusted()
+            || scope.in_secure
+            || scope.inert
+            || scope.selection_off
+            || scope.group_path.as_deref() != Some(group_path)
+            || (scope.freeze_while_selected && !self.edit.selectable.frozen_texts.is_empty())
+        {
+            return None;
+        }
+        let rows = v.selection.pins.source().and_then(|s| s.rebuild())?;
+        let in_bounds = (r < v.keys.len() || (v.has_unhydrated_prefix() && r < v.logical_item_count()))
+            && r < rows.count;
+        if !in_bounds {
+            return None;
+        }
+        rows.plain_row_text_unrecorded(state, r)
+    }
+
+    /// Appends strictly interior unmounted row `r` from `v`'s plain-text reader without building
+    /// its `El` subtree, synthesizing a matching `SelectedText` when `texts` is requested. Returns
+    /// `None` when a `base` copy hook is active, no plain-text reader applies, or the row key
+    /// cannot be resolved (leaving `out` and `texts` untouched); otherwise returns `Some(capped)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_append_plain_unmounted_row(
+        &self,
+        v: &VirtualList,
+        state: crate::states::StatesRef<'_>,
+        list_path: &str,
+        group_path: &str,
+        r: usize,
+        base: Option<usize>,
+        max_bytes: usize,
+        out: &mut CopyJoin,
+        texts: Option<&mut Vec<SelectedText>>,
+    ) -> Option<bool> {
+        if base.is_some() {
+            return None;
+        }
+        let (child_path, leaf_key, line) = self.plain_unmounted_row_text(v, state, group_path, r)?;
+        if line.is_empty() {
+            return Some(out.push_plain_row("", max_bytes));
+        }
+        if let Some(dst) = texts {
+            let owned_key;
+            let row_key = match v.keys.get(r) {
+                Some(k) => k.as_str(),
+                None => {
+                    owned_key = v.key_at_with_source(r, state)?;
+                    owned_key.as_str()
+                }
+            };
+            let base_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
+            let path = if child_path.is_empty() {
+                base_path
+            } else {
+                format!("{base_path}/{child_path}")
+            };
+            let len = line.len();
+            let piece = SelectedText {
+                path,
+                key: leaf_key.map(str::to_owned),
+                range: 0..len,
+                len,
+                whole: true,
+                text: line.to_owned(),
+                content: line.to_owned(),
+            };
+            let capped = out.push_plain_row(line, max_bytes);
+            dst.push(piece);
+            Some(capped)
+        } else {
+            Some(out.push_plain_row(line, max_bytes))
+        }
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
@@ -233,6 +333,17 @@ impl RuntimeCore {
     /// walking every live sibling and nested virtual list under the selection group in pre-order
     /// and bounded by [`MAX_VIRTUAL_COPY_ROWS`] and [`MAX_VIRTUAL_COPY_BYTES`].
     #[doc(hidden)] pub fn collect_virtual_selection(&self, app: &dyn ViewDriver, base: Option<usize>) -> Option<TextSelection> {
+        self.collect_virtual_inner(app, base, true)
+    }
+
+    /// Collects only the joined plain text when the selection touches offscreen or unbuilt rows,
+    /// skipping per-piece [`SelectedText`] allocations and using a list's unrecorded plain-text
+    /// reader on strictly interior unmounted rows when safe.
+    #[doc(hidden)] pub fn collect_virtual_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        self.collect_virtual_inner(app, None, false).map(|s| s.text)
+    }
+
+    fn collect_virtual_inner(&self, app: &dyn ViewDriver, base: Option<usize>, need_pieces: bool) -> Option<TextSelection> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
@@ -243,16 +354,28 @@ impl RuntimeCore {
             return match h {
                 EndRef::Mounted(i) => {
                     if a >= b || b > self.content_of(i).len() { return None; }
-                    let piece = self.selected_piece(i, a..b, base);
-                    let text = piece.text().to_owned();
-                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward(), truncated: false })
+                    let (texts, text) = if need_pieces {
+                        let piece = self.selected_piece(i, a..b, base);
+                        let text = piece.text().to_owned();
+                        (vec![piece], text)
+                    } else {
+                        let text = self.tree.node(i).text().and_then(|t| copy_slice_aligned(t, a, b)).unwrap_or_default();
+                        (Vec::new(), text)
+                    };
+                    Some(TextSelection { texts, text, backward: self.selection_backward(), truncated: false })
                 }
                 EndRef::Offscreen(vi, ti) => {
                     let t = self.offscreen_text(vi, ti);
                     if a >= b || b > t.spec.content_str().len() { return None; }
-                    let piece = offscreen_piece(t, a..b, base_path);
-                    let text = piece.text().to_owned();
-                    Some(TextSelection { texts: vec![piece], text, backward: self.selection_backward(), truncated: false })
+                    let (texts, text) = if need_pieces {
+                        let piece = offscreen_piece(t, a..b, base_path);
+                        let text = piece.text().to_owned();
+                        (vec![piece], text)
+                    } else {
+                        let text = t.spec.copy_slice(a as u32, b as u32).unwrap_or_default();
+                        (Vec::new(), text)
+                    };
+                    Some(TextSelection { texts, text, backward: self.selection_backward(), truncated: false })
                 }
             };
         }
@@ -288,9 +411,15 @@ impl RuntimeCore {
                         }
                         continue;
                     }
-                    let piece = offscreen_piece(t, a..b, base_path);
-                    let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-                    texts.push(piece);
+                    let capped = if need_pieces {
+                        let piece = offscreen_piece(t, a..b, base_path);
+                        let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
+                        texts.push(piece);
+                        capped
+                    } else {
+                        let slice = t.spec.copy_slice(a as u32, b as u32).unwrap_or_default();
+                        out.push(&t.spec, a..b, &slice, t.tab_before, MAX_VIRTUAL_COPY_BYTES)
+                    };
                     if capped {
                         hit_cap = true;
                         break;
@@ -315,7 +444,7 @@ impl RuntimeCore {
             last_byte,
             first_ord,
             last_ord,
-            texts: Vec::new(),
+            texts: need_pieces.then(Vec::new),
             out: CopyJoin::default(),
             unbuilt_rows: 0,
             prev_mounted: None,
@@ -327,7 +456,7 @@ impl RuntimeCore {
 
         let text = ctx.out.finish();
         (!text.is_empty()).then_some(TextSelection {
-            texts: ctx.texts,
+            texts: ctx.texts.unwrap_or_default(),
             text,
             backward: self.selection_backward(),
             truncated: ctx.hit_cap,
@@ -351,11 +480,17 @@ impl RuntimeCore {
             }
             return false;
         }
-        let piece = self.selected_piece(j, a..b, ctx.base);
         let Some(spec) = self.tree.node(j).text() else { return false };
         let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
-        let capped = ctx.out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
-        ctx.texts.push(piece);
+        let capped = if let Some(dst) = ctx.texts.as_mut() {
+            let piece = self.selected_piece(j, a..b, ctx.base);
+            let capped = ctx.out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
+            dst.push(piece);
+            capped
+        } else {
+            let slice = copy_slice_aligned(spec, a, b).unwrap_or_default();
+            ctx.out.push(spec, a..b, &slice, beside, MAX_VIRTUAL_COPY_BYTES)
+        };
         ctx.prev_mounted = Some(j);
         capped
     }
@@ -397,26 +532,31 @@ impl RuntimeCore {
         ctx: &mut CollectCtx<'_>,
     ) {
         let anc = self.list_ancestor_steps(list_node);
+        let span_rows = row_end.checked_sub(row_start).map_or(0, |d| d.saturating_add(1));
+        let mut mounted_rows =
+            MountedRowIndex::for_span(span_rows, v, row_start, row_end.saturating_add(1));
+        let mut pinned_texts = PinnedTextIndex::new(v.selection.pins.texts(), span_rows);
         for r in row_start..=row_end {
             if ctx.hit_cap {
                 break;
             }
             if v.is_mounted(r) {
-                let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
-                let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c)) else {
+                let Some(row_node) =
+                    mounted_rows.find(self, list_node, list_path, v.keys[r].as_str())
+                else {
                     continue;
                 };
                 self.walk_mounted_range_collect(row_node, ctx);
             } else {
                 ctx.prev_mounted = None;
                 let mut first_in_row = true;
-                if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
-                    for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
+                if let Some(row_texts) = v.keys.get(r).and_then(|rk| pinned_texts.get(rk.as_str())) {
+                    for t in row_texts {
                         if append_offscreen_piece(
                             &anc, list_node, r, t, &mut first_in_row,
                             ctx.g_path, ctx.base_path,
                             &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
-                            &mut ctx.out, &mut ctx.texts,
+                            &mut ctx.out, ctx.texts.as_mut(),
                         ) {
                             ctx.hit_cap = true;
                             break;
@@ -428,6 +568,26 @@ impl RuntimeCore {
                         break;
                     }
                     ctx.unbuilt_rows += 1;
+                    if TreeOrder::row_min(&anc, list_node, r) > ctx.first_ord
+                        && TreeOrder::row_max(&anc, list_node, r) < ctx.last_ord
+                        && let Some(capped) = self.try_append_plain_unmounted_row(
+                            v,
+                            ctx.app.states_ref(),
+                            list_path,
+                            ctx.g_path,
+                            r,
+                            ctx.base,
+                            MAX_VIRTUAL_COPY_BYTES,
+                            &mut ctx.out,
+                            ctx.texts.as_mut(),
+                        )
+                    {
+                        if capped {
+                            ctx.hit_cap = true;
+                            break;
+                        }
+                        continue;
+                    }
                     ctx.built_texts.clear();
                     ctx.ignored.clear();
                     let remaining = MAX_VIRTUAL_COPY_ROWS.saturating_sub(ctx.unbuilt_rows);
@@ -440,7 +600,7 @@ impl RuntimeCore {
                             &anc, list_node, r, t, &mut first_in_row,
                             ctx.g_path, ctx.base_path,
                             &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
-                            &mut ctx.out, &mut ctx.texts,
+                            &mut ctx.out, ctx.texts.as_mut(),
                         ) {
                             ctx.hit_cap = true;
                             break;

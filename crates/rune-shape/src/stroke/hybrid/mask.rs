@@ -7,44 +7,46 @@ use rune_core::sort::small_sort_unstable_by;
 
 use super::super::joins::offset_pt;
 use super::super::ribbon::{
-    CornerKind, RibbonScratch, classify_corner, corner_end_u, corner_start_u, to_world_f32,
+    CornerKind, classify_corner, corner_end_u, corner_start_u, to_world_f32,
 };
 use super::super::simple::{point_seg_dist2, segments_touch_or_cross};
-use super::super::{GEOM_EPS, LineCap, LineJoin};
-use super::{MAX_SINGLE_PATCH_SEGS, MAX_TOTAL_PATCH_SEGS, MIN_MARGIN_SEGS, seg_end};
+use super::super::{GEOM_EPS, LineCap};
+use super::{
+    HybridScratch, HybridSpec, MAX_SINGLE_PATCH_SEGS, MAX_TOTAL_PATCH_SEGS, MIN_MARGIN_SEGS,
+    RibbonGeom,
+};
 
-pub(super) fn classify_segments(
-    scratch: &RibbonScratch,
-    closed: bool,
-    anchor: [f64; 2],
-    hw: f64,
-    cap: LineCap,
-    join: LineJoin,
-    miter_limit: f64,
-) -> (Vec<Option<CornerKind>>, Vec<bool>, Vec<Option<f64>>) {
-    let m = scratch.dirs.len();
-    let mut corner_opt = vec![Some(CornerKind::Collinear); m];
+pub(super) fn classify_segments(geom: RibbonGeom<'_>, spec: HybridSpec, hybrid: &mut HybridScratch) {
+    let m = geom.dirs.len();
+    let (closed, anchor, hw, cap) = (spec.closed, spec.anchor, spec.hw, spec.cap);
+    let corner_opt = &mut hybrid.corner_opt;
+    corner_opt.clear();
+    corner_opt.resize(m, Some(CornerKind::Collinear));
     for i in (if closed { 0 } else { 1 })..m {
         let prev = if i == 0 { m - 1 } else { i - 1 };
         corner_opt[i] = classify_corner(
-            scratch.starts[i],
-            scratch.dirs[prev],
-            scratch.dirs[i],
-            scratch.left_n[prev],
-            scratch.left_n[i],
-            scratch.right_n[prev],
-            scratch.right_n[i],
-            scratch.lens[prev].min(scratch.lens[i]),
+            geom.starts[i],
+            geom.dirs[prev],
+            geom.dirs[i],
+            geom.left_n[prev],
+            geom.left_n[i],
+            geom.right_n[prev],
+            geom.right_n[i],
+            geom.lens[prev].min(geom.lens[i]),
             hw,
-            join,
-            miter_limit,
+            spec.join,
+            spec.miter_limit,
         );
     }
 
-    let mut seg_ok = vec![false; m];
-    let mut cut_u = vec![None; m];
+    let seg_ok = &mut hybrid.seg_ok;
+    let cut_u = &mut hybrid.cut_u;
+    seg_ok.clear();
+    seg_ok.resize(m, false);
+    cut_u.clear();
+    cut_u.resize(m, None);
     for s in 0..m {
-        let len = scratch.lens[s];
+        let len = geom.lens[s];
         let (u_r0, u_l0) = if !closed && s == 0 {
             let ext = if cap == LineCap::Square { -hw } else { 0.0 };
             (ext, ext)
@@ -72,11 +74,11 @@ pub(super) fn classify_segments(
         if u_hi - u_lo > 2.0 * min_gap {
             let u = 0.5 * (u_lo + u_hi);
             let p_cut = [
-                scratch.starts[s][0] + scratch.dirs[s][0] * u,
-                scratch.starts[s][1] + scratch.dirs[s][1] * u,
+                geom.starts[s][0] + geom.dirs[s][0] * u,
+                geom.starts[s][1] + geom.dirs[s][1] * u,
             ];
-            let rw = to_world_f32(offset_pt(p_cut, scratch.right_n[s], hw), anchor);
-            let lw = to_world_f32(offset_pt(p_cut, scratch.left_n[s], hw), anchor);
+            let rw = to_world_f32(offset_pt(p_cut, geom.right_n[s], hw), anchor);
+            let lw = to_world_f32(offset_pt(p_cut, geom.left_n[s], hw), anchor);
             if let (Some(r), Some(l)) = (rw, lw)
                 && r != l
             {
@@ -84,7 +86,6 @@ pub(super) fn classify_segments(
             }
         }
     }
-    (corner_opt, seg_ok, cut_u)
 }
 
 /// Marks non-adjacent segments whose expanded tubular ribbons (or miter tips) approach closely
@@ -98,13 +99,14 @@ pub(super) fn classify_segments(
 /// to full planar arrangement) on non-finite bounds, probe-budget overflow, or global crossings
 /// separated by more than `MAX_SINGLE_PATCH_SEGS`.
 pub(super) fn mark_overlapping_segments(
-    scratch: &RibbonScratch,
-    corner_opt: &[Option<CornerKind>],
+    geom: RibbonGeom<'_>,
     closed: bool,
     hw: f64,
     endpoints_overlap: bool,
-    seg_ok: &mut [bool],
+    hybrid: &mut HybridScratch,
 ) -> bool {
+    let corner_opt = hybrid.corner_opt.as_slice();
+    let seg_ok = hybrid.seg_ok.as_mut_slice();
     let m = seg_ok.len();
     if m < if closed { 4 } else { 3 } {
         return true;
@@ -113,10 +115,12 @@ pub(super) fn mark_overlapping_segments(
         return false;
     }
 
-    let mut prefix = Vec::with_capacity(m + 1);
+    let prefix = &mut hybrid.prefix;
+    prefix.clear();
+    prefix.reserve(m + 1);
     prefix.push(0.0f64);
     let mut total_len = 0.0f64;
-    for &l in &scratch.lens {
+    for &l in geom.lens {
         total_len += l;
         prefix.push(total_len);
     }
@@ -125,12 +129,14 @@ pub(super) fn mark_overlapping_segments(
     }
 
     let pad = hw + 1e-3;
-    let mut boxes = Vec::with_capacity(m);
+    let boxes = &mut hybrid.boxes;
+    boxes.clear();
+    boxes.reserve(m);
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut sums = [0.0f64; 2];
     for s in 0..m {
-        let (a, b) = (scratch.starts[s], seg_end(scratch, closed, m, s));
+        let (a, b) = (geom.starts[s], geom.seg_end(closed, m, s));
         let (mut x0, mut x1) = (a[0].min(b[0]), a[0].max(b[0]));
         let (mut y0, mut y1) = (a[1].min(b[1]), a[1].max(b[1]));
         if let Some(mpt) = outer_miter_of(corner_opt[s]) {
@@ -154,8 +160,10 @@ pub(super) fn mark_overlapping_segments(
 
     let use_y = sums[1] * (max_x - min_x).max(1e-6) < sums[0] * (max_y - min_y).max(1e-6);
     let (pri_lo, pri_hi, sec_lo, sec_hi) = if use_y { (2, 3, 0, 1) } else { (0, 1, 2, 3) };
-    let mut order: Vec<usize> = (0..m).collect();
-    small_sort_unstable_by(&mut order, |&a, &b| {
+    let order = &mut hybrid.order;
+    order.clear();
+    order.extend(0..m);
+    small_sort_unstable_by(order, |&a, &b| {
         boxes[a][pri_lo].total_cmp(&boxes[b][pri_lo]).then_with(|| a.cmp(&b)).is_lt()
     });
 
@@ -164,7 +172,9 @@ pub(super) fn mark_overlapping_segments(
     let pi_hw = PI * hw;
     let far_thresh2 = (2.0 * hw + 2e-3) * (2.0 * hw + 2e-3);
     let miter_thresh2 = (hw + 2e-3) * (hw + 2e-3);
-    let mut cover = vec![0i64; m + 1];
+    let cover = &mut hybrid.cover;
+    cover.clear();
+    cover.resize(m + 1, 0);
     let mut any_covered = false;
 
     for k1 in 0..m {
@@ -204,8 +214,8 @@ pub(super) fn mark_overlapping_segments(
                 t * t
             };
 
-            let (a_i, b_i) = (scratch.starts[i], seg_end(scratch, closed, m, i));
-            let (a_j, b_j) = (scratch.starts[j], seg_end(scratch, closed, m, j));
+            let (a_i, b_i) = (geom.starts[i], geom.seg_end(closed, m, i));
+            let (a_j, b_j) = (geom.starts[j], geom.seg_end(closed, m, j));
             let mut hit = seg_seg_dist2(a_i, b_i, a_j, b_j) <= thresh2;
             if !hit && far {
                 if let Some(mpt) = outer_miter_of(corner_opt[i])
@@ -254,14 +264,23 @@ pub(super) fn mark_overlapping_segments(
     true
 }
 
+#[derive(Clone, Copy)]
+struct ExpandCfg {
+    closed: bool,
+    margin_dist: f64,
+    aabb_pad2: f64,
+    bad_seg: ([f64; 2], [f64; 2]),
+}
+
 pub(super) fn build_patch_mask(
-    scratch: &RibbonScratch,
+    geom: RibbonGeom<'_>,
     closed: bool,
     hw: f64,
     pad_scale: f64,
-    seg_ok: &[bool],
-    cut_u: &[Option<f64>],
-) -> Option<Vec<bool>> {
+    hybrid: &mut HybridScratch,
+) -> Option<usize> {
+    let seg_ok = hybrid.seg_ok.as_slice();
+    let cut_u = hybrid.cut_u.as_slice();
     let m = seg_ok.len();
     let max_total = (m / 3).min(MAX_TOTAL_PATCH_SEGS);
     let raw_bad = seg_ok.iter().filter(|&&ok| !ok).count();
@@ -269,7 +288,9 @@ pub(super) fn build_patch_mask(
         return None;
     }
 
-    let mut in_patch = vec![false; m];
+    let in_patch = &mut hybrid.in_patch;
+    in_patch.clear();
+    in_patch.resize(m, false);
     let aabb_pad = hw * pad_scale.min(4.0) + 1e-3;
     let aabb_pad2 = aabb_pad * aabb_pad;
     let margin_dist = hw * 2.5;
@@ -279,9 +300,14 @@ pub(super) fn build_patch_mask(
             continue;
         }
         in_patch[s] = true;
-        let bad_seg = (scratch.starts[s], seg_end(scratch, closed, m, s));
-        if !expand_patch_dir(scratch, closed, s, false, margin_dist, bad_seg, aabb_pad2, cut_u, &mut in_patch)
-            || !expand_patch_dir(scratch, closed, s, true, margin_dist, bad_seg, aabb_pad2, cut_u, &mut in_patch)
+        let cfg = ExpandCfg {
+            closed,
+            margin_dist,
+            aabb_pad2,
+            bad_seg: (geom.starts[s], geom.seg_end(closed, m, s)),
+        };
+        if !expand_patch_dir(geom, cfg, s, false, cut_u, in_patch)
+            || !expand_patch_dir(geom, cfg, s, true, cut_u, in_patch)
         {
             return None;
         }
@@ -305,17 +331,14 @@ pub(super) fn build_patch_mask(
     }
 
     let patch_segs = in_patch.iter().filter(|&&b| b).count();
-    (patch_segs > 0 && patch_segs <= max_total && m - patch_segs >= 2).then_some(in_patch)
+    (patch_segs > 0 && patch_segs <= max_total && m - patch_segs >= 2).then_some(patch_segs)
 }
 
 fn expand_patch_dir(
-    scratch: &RibbonScratch,
-    closed: bool,
+    geom: RibbonGeom<'_>,
+    cfg: ExpandCfg,
     start: usize,
     forward: bool,
-    margin_dist: f64,
-    bad_seg: ([f64; 2], [f64; 2]),
-    aabb_pad2: f64,
     cut_u: &[Option<f64>],
     in_patch: &mut [bool],
 ) -> bool {
@@ -323,27 +346,27 @@ fn expand_patch_dir(
     let (mut dist, mut steps, mut cur) = (0.0f64, 0usize, start);
     while steps < MAX_SINGLE_PATCH_SEGS {
         let nxt = if forward {
-            if !closed && cur + 1 == m {
+            if !cfg.closed && cur + 1 == m {
                 break;
             }
             if cur + 1 == m { 0 } else { cur + 1 }
         } else {
-            if !closed && cur == 0 {
+            if !cfg.closed && cur == 0 {
                 break;
             }
             if cur == 0 { m - 1 } else { cur - 1 }
         };
-        let nxt_a = scratch.starts[nxt];
-        let nxt_b = seg_end(scratch, closed, m, nxt);
+        let nxt_a = geom.starts[nxt];
+        let nxt_b = geom.seg_end(cfg.closed, m, nxt);
         let need = steps < MIN_MARGIN_SEGS
-            || dist < margin_dist
+            || dist < cfg.margin_dist
             || cut_u[nxt].is_none()
-            || seg_seg_dist2(nxt_a, nxt_b, bad_seg.0, bad_seg.1) <= aabb_pad2;
+            || seg_seg_dist2(nxt_a, nxt_b, cfg.bad_seg.0, cfg.bad_seg.1) <= cfg.aabb_pad2;
         if !need {
             break;
         }
         in_patch[nxt] = true;
-        dist += scratch.lens[nxt];
+        dist += geom.lens[nxt];
         steps += 1;
         cur = nxt;
     }

@@ -132,14 +132,25 @@ fn unordered_pair<'a>(
 /// Precomputes one [`EdgeSlot`] per edge in `edges` order, before hover/selection z-bucketing so
 /// highlighting an edge never swaps lanes.
 pub(crate) fn compute_edge_slots(edges: &[GraphEdge]) -> Vec<EdgeSlot> {
-    let mut pair_counts: HashMap<(&GraphNodeId, &GraphNodeId), usize> = HashMap::new();
+    match edges {
+        [] => return Vec::new(),
+        [edge] => {
+            return vec![if edge.from.node == edge.to.node {
+                EdgeSlot::SelfLoop { index: 0 }
+            } else {
+                EdgeSlot::Parallel { index: 0, count: 1 }
+            }];
+        }
+        _ => {}
+    }
+    // Maps each unordered non-self-loop pair to `(seen, count)` using std SipHash.
+    let mut pairs: HashMap<(&GraphNodeId, &GraphNodeId), (usize, usize)> =
+        HashMap::with_capacity(edges.len());
     for edge in edges {
         if edge.from.node != edge.to.node {
-            *pair_counts.entry(unordered_pair(&edge.from.node, &edge.to.node)).or_insert(0) += 1;
+            pairs.entry(unordered_pair(&edge.from.node, &edge.to.node)).or_insert((0, 0)).1 += 1;
         }
     }
-    let mut pair_seen: HashMap<(&GraphNodeId, &GraphNodeId), usize> =
-        HashMap::with_capacity(pair_counts.len());
     let mut loop_seen: HashMap<&GraphNodeId, usize> = HashMap::new();
     let mut slots = Vec::with_capacity(edges.len());
     for edge in edges {
@@ -149,11 +160,12 @@ pub(crate) fn compute_edge_slots(edges: &[GraphEdge]) -> Vec<EdgeSlot> {
             *next += 1;
             slots.push(EdgeSlot::SelfLoop { index });
         } else {
-            let key = unordered_pair(&edge.from.node, &edge.to.node);
-            let next = pair_seen.entry(key).or_insert(0);
-            let index = *next;
-            *next += 1;
-            slots.push(EdgeSlot::Parallel { index, count: pair_counts[&key] });
+            let entry = pairs
+                .entry(unordered_pair(&edge.from.node, &edge.to.node))
+                .or_insert((0, 0));
+            let index = entry.0;
+            entry.0 += 1;
+            slots.push(EdgeSlot::Parallel { index, count: entry.1 });
         }
     }
     slots

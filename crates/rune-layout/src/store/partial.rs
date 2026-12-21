@@ -8,7 +8,7 @@
 
 use core::mem::size_of;
 
-use crate::cache::{CacheOverflow, CompactCache, NO_OVERFLOW};
+use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
@@ -32,7 +32,7 @@ pub(super) struct PartialCacheUndo {
     pub(super) slot: u32,
     pub(super) cache: CompactCache,
     pub(super) overflow: u32,
-    pub(super) overflow_entry: Option<Box<CacheOverflow>>,
+    pub(super) overflow_entry: Option<OverflowSnapshot>,
     pub(super) box_layout: BoxLayout,
 }
 
@@ -152,9 +152,9 @@ impl PartialCommitLog {
             + self
                 .cache_undo
                 .iter()
-                .filter(|u| u.overflow_entry.is_some())
-                .count()
-                * size_of::<CacheOverflow>()
+                .filter_map(|u| u.overflow_entry.as_ref())
+                .map(OverflowSnapshot::heap_bytes)
+                .sum::<usize>()
             + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
             + self
                 .grid_info_undo
@@ -209,8 +209,7 @@ impl LayoutStore {
     #[inline]
     pub(super) fn partial_clear_cache_final(&mut self, idx: usize) {
         let old_ov = self.cache_overflow[idx];
-        let overflow_entry = (old_ov != NO_OVERFLOW)
-            .then(|| Box::new(self.cache_overflows.entries[old_ov as usize].clone()));
+        let overflow_entry = self.cache_overflows.snapshot(old_ov);
         self.partial.cache_undo.push(PartialCacheUndo {
             slot: idx as u32,
             cache: self.caches[idx],
@@ -220,8 +219,7 @@ impl LayoutStore {
         });
         self.caches[idx].clear_final(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         if old_ov != NO_OVERFLOW && self.cache_overflow[idx] == NO_OVERFLOW {
-            let popped = self.cache_overflows.free.pop();
-            debug_assert_eq!(popped, Some(old_ov));
+            self.cache_overflows.unrelease_top(old_ov);
             self.partial.deferred_overflow_releases.push(old_ov);
         }
     }
@@ -427,7 +425,7 @@ impl LayoutStore {
             self.cache_overflow[idx] = u.overflow;
             self.boxes[idx] = u.box_layout;
             if let Some(entry) = u.overflow_entry {
-                self.cache_overflows.entries[u.overflow as usize] = *entry;
+                self.cache_overflows.restore_snapshot(u.overflow, entry);
             }
         }
         for (s, style) in self.partial.style_undo.drain(..).rev() {
@@ -488,6 +486,7 @@ impl LayoutStore {
         *self.prev_boxes_sorted_len.get_mut() = self.partial.saved_prev_boxes_sorted_len;
         self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
         *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;
+        self.clear_cull_column_caches();
         self.clear_commit_dirty_slots();
         self.child_scratch.clear();
         self.partial.clear();

@@ -54,6 +54,9 @@ use super::*;
     #[doc(hidden)] pub eager_scroll_cull_disabled: bool,
     #[doc(hidden)] pub prev_eager_culls: &'a [eager_scroll_cull::EagerCullViewport],
     #[doc(hidden)] pub eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
+    /// True on `Relayout` passes whose validated `prev_summary` proves `nodes` contains no `above`
+    /// overlay or `span_y_of` node, letting deferred-span placement skip `Box<NodeExtra>` reads.
+    #[doc(hidden)] pub no_above_or_span_y: bool,
     #[doc(hidden)] pub a11y_view: Option<&'a mut Option<bool>>,
     #[doc(hidden)] pub view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     #[doc(hidden)] pub env: Env,
@@ -181,7 +184,7 @@ use super::*;
     /// Read-only Pass-1 scroll coverage seed from at most one parked anchored probe this pass.
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub parked_scroll_seed: Option<Box<ParkedScrollSeed>>,
-    /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
+    /// Active rollback journal for `RetainedRegion` splices and non-committing probes.
     #[doc(hidden)] pub splice_undo: Option<retained::VirtualSpliceCheckpoint>,
     /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
     #[doc(hidden)] pub windowed_pass: bool,
@@ -195,6 +198,7 @@ use super::*;
     #[doc(hidden)] pub primary_pointer_read: bool,
     #[doc(hidden)] pub edr_headroom_read: bool,
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
+    pub(super) shader_reads_epoch: std::cell::Cell<Option<measure::scratch::ScratchEpoch>>,
     #[doc(hidden)] pub network_status_read: bool,
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     #[doc(hidden)] pub blur_allowed_read: bool,
@@ -248,6 +252,9 @@ impl Measurement<'_> {
     /// was superseded during that scope.
     #[inline]
     #[doc(hidden)] pub fn restore_memo(&mut self, mut memo: crate::memo::MemoCache) {
+        if !self.committing {
+            return;
+        }
         if !memo.dead_built_ids().is_empty() {
             self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout));
             memo.clear_dead_built_ids();
@@ -287,6 +294,116 @@ impl Measurement<'_> {
     }
 }
 
+impl Measurement<'_> {
+    /// Returns transient virtual-windowing staging buffers to `MemoReuseCache`.
+    #[inline]
+    pub(crate) fn recycle_windowed_scratch(&mut self) {
+        self.memo_reuse.recycle_windowed(
+            std::mem::take(&mut self.windowed),
+            std::mem::take(&mut self.kept_lists),
+        );
+    }
+
+    /// Returns `shader_status_reads` using its recorded checkout epoch and clears the epoch.
+    #[inline]
+    pub(crate) fn recycle_shader_reads_scratch(&mut self) {
+        if let Some(ep) = self.shader_reads_epoch.take() {
+            measure::scratch::recycle_shader_status_reads(
+                std::mem::take(&mut self.shader_status_reads),
+                ep,
+            );
+        }
+    }
+
+    /// Returns all per-measurement scratch buffers before returning from an aborted pass.
+    #[inline]
+    pub(crate) fn recycle_all_scratch(&mut self) {
+        self.memo_reuse.recycle_geom_scratch(
+            std::mem::take(&mut self.next_origins),
+            std::mem::take(&mut self.next_overrides),
+            false,
+        );
+        self.recycle_windowed_scratch();
+        self.recycle_shader_reads_scratch();
+    }
+
+    /// Restores non-committing probe mutations when measurement unwinds before returning `Measured`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rollback_probe_on_unwind(&mut self) {
+        self.recycle_all_scratch();
+        self.memo_reuse.parked.rollback_spliced(None);
+        self.memo_reuse.sync_tables_gauge();
+        self.parked_scroll_seed = None;
+        if let Some(mut cp) = self.splice_undo.take() {
+            if let Some(diag) = cp.take_probe_key_diagnostics() {
+                *self.key_diagnostics = diag;
+            }
+            let saved_next_id = cp.saved_next_id();
+            cp.rollback_measurement(self);
+            restore_probe_path_ids(self.path_ids, self.next_id, saved_next_id);
+        }
+        self.recent_virtuals.rollback_probes(self.virtuals);
+        self.virtual_items.clear_staged();
+        self.retained.clear_staged();
+        restore_node_index(self.node_index, self.nodes);
+    }
+}
+
+/// RAII guard restoring non-committing probe mutations if `Measurement::finish_from` unwinds
+/// before returning `Measured` to `RuntimeCore::discard_measured`.
+pub(super) struct ProbeRollbackGuard<'a, 'b> {
+    pub(super) m: &'a mut Measurement<'b>,
+    defused: bool,
+}
+
+impl<'a, 'b> ProbeRollbackGuard<'a, 'b> {
+    #[inline]
+    pub(super) fn new(m: &'a mut Measurement<'b>) -> Self {
+        let defused = m.committing;
+        Self { m, defused }
+    }
+
+    #[inline]
+    pub(super) fn disarm(mut self) {
+        self.defused = true;
+    }
+}
+
+impl Drop for ProbeRollbackGuard<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.defused && !self.m.committing {
+            self.m.rollback_probe_on_unwind();
+        }
+    }
+}
+
+#[inline]
+fn restore_probe_path_ids(
+    path_ids: &mut HashMap<types::NodePath, NodeId>,
+    next_id: &mut u64,
+    saved_next_id: Option<u64>,
+) {
+    if let Some(saved) = saved_next_id && *next_id > saved {
+        path_ids.retain(|_, id| id.0 < saved);
+        *next_id = saved;
+    }
+}
+
+#[inline]
+fn restore_node_index(node_index: &mut NodeIndex, nodes: &[Node]) {
+    if nodes.is_empty() {
+        *node_index = NodeIndex::default();
+    } else {
+        node_index.rebuild(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            node_index.insert(n.id, i);
+        }
+        node_index.mark_synced_unscanned(nodes.len());
+    }
+}
+
 impl CommitState {
     /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
@@ -318,6 +435,7 @@ impl CommitState {
                 &mut measured.layout,
             );
             self.memo_reuse.retained_scratch = patch.old_interior;
+            self.memo_reuse.recycle_geom_scratch(patch.old_interior_origins, HashMap::default(), true);
         } else {
             crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
                 old_nodes,
@@ -334,6 +452,10 @@ impl CommitState {
             measured.nodes.clear();
             *spare_nodes = measured.nodes;
         }
+        self.memo_reuse.recycle_geom_scratch(measured.root_origins, measured.local_overrides, false);
+        if let (Some(reads), Some(ep)) = (measured.shader_status_reads, measured.shader_reads_epoch) {
+            measure::scratch::recycle_shader_status_reads(reads, ep);
+        }
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();
             self.memo_reuse.pending_scratch = pending;
@@ -342,7 +464,10 @@ impl CommitState {
         measured.memo_reused.clear();
         self.memo_reuse.reused_scratch = measured.memo_reused;
         self.memo_reuse.sync_tables_gauge();
-        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+        if let Some(mut checkpoint) = measured.virtual_splice_rollback.take() {
+            if let Some(diag) = checkpoint.take_probe_key_diagnostics() {
+                self.key_diagnostics = diag;
+            }
             checkpoint.rollback(
                 &mut self.virtuals,
                 &mut self.recent_virtuals,
@@ -366,6 +491,37 @@ impl CommitState {
         } else {
             measured.layout.clear();
             self.spare_layout = Some(measured.layout);
+        }
+    }
+}
+
+impl RuntimeCore {
+    /// Restores any nodes moved out of `self.tree.nodes` and recycles `measured`'s buffers before
+    /// a commit pass re-measures or a non-committing probe returns.
+    #[inline]
+    #[doc(hidden)] pub fn discard_measured(&mut self, measured: Measured) {
+        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
+        let was_retained = measured.kind == relayout::CommitKind::Retained;
+        let owns_layout = measured.owns_layout;
+        let saved_next_id = measured.virtual_splice_rollback.as_deref().and_then(retained::VirtualSpliceCheckpoint::saved_next_id);
+        self.advance_measure_nodes_gen();
+        self.commit.discard_measured(
+            &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
+            &mut self.tree.spare_nodes,
+            &mut self.scroll.scrolls,
+            self.pointer.touch_scroll_mut(),
+            measured,
+            reason,
+        );
+        restore_probe_path_ids(&mut self.tree.path_ids, &mut self.tree.next_id, saved_next_id);
+        if was_retained || !owns_layout {
+            restore_node_index(&mut self.tree.node_index, &self.tree.nodes);
+        } else {
+            self.tree.node_index.clear_solve_meta();
         }
     }
 }

@@ -2283,8 +2283,8 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             2,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('shared_double'), 0x00, 1]),
@@ -2296,11 +2296,11 @@ test('web-chunk-loader.mjs verifies main rune_build_id fail-closed, verifies chu
         ...encodeSec(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
         ...encodeSec(2, [
             5,
-            ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1,
-            ...encodeStr('__rune_main'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
-            ...encodeStr('__rune_main'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
-            ...encodeStr('__rune_main'), ...encodeStr('add_ten'), 0x00, 0,
-            ...encodeStr('__rune_shared'), ...encodeStr('shared_double'), 0x00, 0,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 4,
+            ...encodeStr('m'), ...encodeStr('__stack_pointer'), 0x03, 0x7f, 0x01,
+            ...encodeStr('m'), ...encodeStr('add_ten'), 0x00, 0,
+            ...encodeStr('h'), ...encodeStr('shared_double'), 0x00, 0,
         ]),
         ...encodeSec(3, [1, 0]),
         ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 2]),
@@ -4632,5 +4632,243 @@ test('web-chunk-loader.mjs scopes __runeBuildId ownership to the active __runeSp
         assert.equal(target.__runeBuildId, idA);
         b.destroy();
         a.destroy();
+    }
+});
+
+test('--split strips internal split-bridge declarations using exact generated names while preserving colliding public exports and non-split builds', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const uleb = (n) => {
+            const out = [];
+            do {
+                let b = n & 0x7f;
+                n >>>= 7;
+                if (n) b |= 0x80;
+                out.push(b);
+            } while (n);
+            return out;
+        };
+        const encodeSec = (id, payload) => [id, ...uleb(payload.length), ...payload];
+        const encodeStr = (s) => {
+            const b = [...Buffer.from(s, 'utf8')];
+            return [...uleb(b.length), ...b];
+        };
+        const buildExportWasm = (exports) => {
+            const expPayload = [...uleb(exports.length)];
+            for (const [name, kind, idx] of exports) {
+                expPayload.push(...encodeStr(name), kind, ...uleb(idx));
+            }
+            return Buffer.from([
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                ...encodeSec(1, [0x01, 0x60, 0x00, 0x00]),
+                ...encodeSec(3, [0x02, 0x00, 0x00]),
+                ...encodeSec(4, [0x01, 0x70, 0x00, 0x01]),
+                ...encodeSec(5, [0x01, 0x00, 0x01]),
+                ...encodeSec(6, [0x02, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x00, 0x41, 0x01, 0x0b]),
+                ...encodeSec(7, expPayload),
+                ...encodeSec(10, [0x02, 0x02, 0x00, 0x0b, 0x02, 0x00, 0x0b]),
+            ]);
+        };
+        const preWasm = join(ws.dir, 'pre-split.wasm');
+        const mainWasm = join(ws.dir, 'main-split.wasm');
+        const publicExports = [
+            ['memory', 2, 0],
+            ['start', 0, 0],
+            ['a}b', 0, 0],
+            ['_mHsiBWzYr', 0, 0],
+            ['_myHandler', 0, 0],
+            ['_getStatus', 0, 0],
+            ['_s9Z8y7X6w', 0, 0],
+        ];
+        writeFileSync(
+            preWasm,
+            buildExportWasm([...publicExports, ['__rune_split_guard_alpha_deadbeef', 3, 1]]),
+        );
+        writeFileSync(
+            mainWasm,
+            buildExportWasm([
+                ...publicExports,
+                ['_mHsiBWzYr_1', 0, 1],
+                ['_m0A1b2C3d', 0, 1],
+                ['_g1a2B3c4D', 3, 1],
+                ['__indirect_function_table', 1, 0],
+                ['__stack_pointer', 3, 0],
+                ['__rune_host_0', 0, 0],
+                ['__rune_gen_5', 0, 0],
+                ['__rune_main_fn_4', 0, 0],
+            ]),
+        );
+
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const splitBranch = `if [[ "\${1:-}" == "run" ]]; then
+    while (($#)) && [[ "$1" != "split" ]]; do shift; done
+    shift
+    if [[ "\${1:-}" == "--finalize-manifest" ]]; then
+        exit 0
+    fi
+    out_dir=""
+    while (($#)); do
+        case "$1" in
+            --out-dir) out_dir="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    mkdir -p "$out_dir"
+    cp "${toPosix(mainWasm)}" "$out_dir/main.wasm"
+    cat > "$out_dir/split-manifest.json" <<'MANIFEST'
+{
+  "build_id": "0123456789abcdef",
+  "main": { "file": "main.wasm", "hash": "0000000000000000000000000000000000000000000000000000000000000000", "raw_bytes": 8, "brotli_bytes": null },
+  "shared": null,
+  "chunks": []
+}
+MANIFEST
+    exit 0
+fi
+if [[ "\${1:-}" == "build" ]]; then`;
+        const patchedCargo = origCargo
+            .replace('if [[ "${1:-}" == "build" ]]; then', splitBranch)
+            .replace(
+                "printf '\\0asm\\1\\0\\0\\0' > \"$artifact_dir/demo.wasm\"",
+                `cp "${toPosix(preWasm)}" "$artifact_dir/demo.wasm"`,
+            );
+        assert.ok(patchedCargo.includes(toPosix(preWasm)), 'cargo stub must copy pre-split wasm');
+        writeFileSync(cargoPath, patchedCargo);
+        chmodSync(cargoPath, 0o755);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=; out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'let wasm;\nexport default async function init() { return wasm; }\n' > "$out_dir/\${out_name}.js"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+cat <<'DTS' > "$out_dir/\${out_name}.d.ts"
+export class Widget {
+  readonly __stack_pointer: number;
+}
+export interface InitOutput {
+  readonly memory: WebAssembly.Memory;
+  readonly __indirect_function_table: WebAssembly.Table;
+  readonly __stack_pointer: WebAssembly.Global;
+  readonly _mHsiBWzYr: () => void;
+  readonly _mHsiBWzYr_1: () => void;
+  readonly _myHandler: () => void;
+  readonly _getStatus: () => void;
+  readonly _s9Z8y7X6w: () => void;
+  readonly "a}b": number;
+  // } decoy line-comment brace
+  /*
+  } decoy block-comment brace
+  */
+  readonly _m0A1b2C3d: (a: number) => number;
+  readonly _g1a2B3c4D: WebAssembly.Global;
+  readonly __rune_main_legacy: () => void;
+  readonly "__rune_main_core::ptr": () => void;
+  readonly __rune_shared_legacy: () => void;
+  readonly __rune_host_0: () => void;
+  readonly __rune_gen_5: () => void;
+  readonly __rune_split_guard_alpha_deadbeef: WebAssembly.Global;
+  readonly start: () => void;
+  readonly _myHelper: () => void;
+}
+export default function init(): Promise<InitOutput>;
+DTS
+cat <<'BGDTS' > "$out_dir/\${out_name}_bg.wasm.d.ts"
+export const memory: WebAssembly.Memory;
+export const __indirect_function_table: WebAssembly.Table;
+export const __stack_pointer: WebAssembly.Global;
+export function _mHsiBWzYr(): void;
+export function _mHsiBWzYr_1(): void;
+export function _myHandler(): void;
+export function _getStatus(): void;
+export function _s9Z8y7X6w(): void;
+export function _m0A1b2C3d(a: number): number;
+export const _g1a2B3c4D: WebAssembly.Global;
+export function __rune_host_0(): void;
+export function __rune_gen_5(): void;
+export function __rune_main_fn_4(): void;
+export function start(): void;
+export function _myHelper(): void;
+BGDTS
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+        const bgDts = readFileSync(join(ws.out, 'app_bg.wasm.d.ts'), 'utf8');
+        const initOutput = dts.slice(dts.indexOf('export interface InitOutput'));
+        for (const forbidden of [
+            '_mHsiBWzYr_1', '_m0A1b2C3d', '_g1a2B3c4D',
+            '__rune_main_', '__rune_shared_', '__rune_host_', '__rune_gen_', '__rune_split_guard_',
+            '__indirect_function_table', '__stack_pointer',
+        ]) {
+            assert.ok(!initOutput.includes(forbidden), `InitOutput must strip ${forbidden}:\n${dts}`);
+            assert.ok(!bgDts.includes(forbidden), `app_bg.wasm.d.ts must strip ${forbidden}:\n${bgDts}`);
+        }
+        assert.ok(dts.includes('readonly __stack_pointer: number;'), 'class fields outside InitOutput must stay untouched');
+        assert.ok(initOutput.includes('readonly "a}b": number;'), 'quoted brace export inside InitOutput must be preserved');
+        for (const kept of ['memory', 'start', '_mHsiBWzYr', '_myHandler', '_getStatus', '_s9Z8y7X6w', '_myHelper']) {
+            const re = new RegExp(`\\b${kept}\\b`);
+            assert.match(initOutput, re, `InitOutput must keep ${kept}:\n${dts}`);
+            assert.match(bgDts, re, `app_bg.wasm.d.ts must keep ${kept}:\n${bgDts}`);
+        }
+        assert.ok(dts.includes('export function releaseInstance(): void;'));
+        assert.ok(!bgDts.includes('releaseInstance'));
+
+        // Malformed pre-split Wasm (truncated trailing section or invalid UTF-8 export name) falls
+        // back to an empty diff set so neither `_myHandler` nor diff-only `_m0A1b2C3d` is stripped.
+        const validPre = readFileSync(preWasm);
+        const badUtf8Pre = Buffer.concat([
+            Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            Buffer.from(encodeSec(7, [0x01, 0x02, 0xff, 0xfe, 0x00, 0x00])),
+        ]);
+        for (const [label, badBytes] of [
+            ['truncated', Buffer.concat([validPre, Buffer.from([0x00, 0x05, 0x01])])],
+            ['bad-utf8', badUtf8Pre],
+        ]) {
+            writeFileSync(preWasm, badBytes);
+            const badOut = join(ws.dir, `bad-${label}`);
+            execFileSync('bash', [SCRIPT, 'demo', '--split', '--opt-level', 'none', '--no-html', '--out', badOut], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            const badDts = readFileSync(join(badOut, 'app.d.ts'), 'utf8');
+            const badBgDts = readFileSync(join(badOut, 'app_bg.wasm.d.ts'), 'utf8');
+            assert.match(badDts, /\b_myHandler\b/, `${label}: app.d.ts must keep _myHandler`);
+            assert.match(badBgDts, /\b_myHandler\b/, `${label}: app_bg.wasm.d.ts must keep _myHandler`);
+            assert.match(badDts, /\b_m0A1b2C3d\b/, `${label}: app.d.ts must keep _m0A1b2C3d`);
+            assert.match(badBgDts, /\b_m0A1b2C3d\b/, `${label}: app_bg.wasm.d.ts must keep _m0A1b2C3d`);
+        }
+        writeFileSync(preWasm, validPre);
+
+        // Non-split builds leave `.d.ts` declarations untouched aside from appending releaseInstance().
+        const singleOut = join(ws.dir, 'single-out');
+        execFileSync('bash', [SCRIPT, 'demo', '--opt-level', 'none', '--no-html', '--out', singleOut], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const singleDts = readFileSync(join(singleOut, 'app.d.ts'), 'utf8');
+        assert.ok(singleDts.includes('__indirect_function_table'));
+        assert.ok(singleDts.includes('_mHsiBWzYr_1'));
+        assert.ok(singleDts.includes('memory'));
+        assert.ok(singleDts.includes('export function releaseInstance(): void;'));
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
     }
 });

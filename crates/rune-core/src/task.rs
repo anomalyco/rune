@@ -329,9 +329,25 @@ pub fn can_wait() -> bool {
 }
 
 /// Runs a future to completion on the current thread by parking it until woken.
+#[inline]
 pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut output = None;
+    let mut poll = |cx: &mut std::task::Context<'_>| match fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(value) => {
+            output = Some(value);
+            true
+        }
+        std::task::Poll::Pending => false,
+    };
+    block_on_inner(&mut poll);
+    output.expect("block_on_inner returns only after poll yields Ready")
+}
+
+#[inline(never)]
+fn block_on_inner(poll: &mut dyn FnMut(&mut std::task::Context<'_>) -> bool) {
     use std::sync::{Arc, Condvar, Mutex};
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Wake, Waker};
 
     struct Signal {
         notified: Mutex<bool>,
@@ -356,21 +372,15 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => {
-                let mut notified = crate::sync::lock_unpoisoned(&signal.notified);
-                while !*notified {
-                    notified = signal
-                        .condvar
-                        .wait(notified)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                *notified = false;
-            }
+    while !poll(&mut cx) {
+        let mut notified = crate::sync::lock_unpoisoned(&signal.notified);
+        while !*notified {
+            notified = signal
+                .condvar
+                .wait(notified)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        *notified = false;
     }
 }
 

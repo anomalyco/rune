@@ -181,16 +181,18 @@ fn capture_all_scrolls(scrolls: &HashMap<NodeId, ScrollState>, out: &mut Vec<(No
 
 impl RuntimeCore {
     /// Queues `on_layout` and `on_screen_layout` for elements whose laid-out rect changed (or
-    /// that were just laid out).
+    /// that were just laid out); true when it queued any, so the host draws a delivery frame.
     #[inline]
-    #[doc(hidden)] pub fn report_layout(&mut self) {
+    #[doc(hidden)] pub fn report_layout(&mut self) -> bool {
         let lists = self.node_lists();
         let has_layout = !lists.on_layout.is_empty() || !self.commit.layout_fired_empty(false);
         let has_screen = !lists.on_screen_layout.is_empty() || !self.commit.layout_fired_empty(true);
-        if !has_layout && !has_screen { return; }
+        if !has_layout && !has_screen { return false; }
         let quiet = !self.layout_feedback_open();
-        if has_layout { self.report_rects(quiet, false); }
-        if has_screen { self.report_rects(quiet, true); }
+        let mut queued = false;
+        if has_layout { queued |= self.report_rects(quiet, false); }
+        if has_screen { queued |= self.report_rects(quiet, true); }
+        queued
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
@@ -404,6 +406,7 @@ impl RuntimeCore {
         }
         self.sync_captured_drawn_rects_latest();
         for &i in &lists.reveal_caret {
+            self.ensure_text_layouts_in_subtree(i);
             let Some(rect) = self.reveal_caret_of_node(i) else {
                 continue;
             };

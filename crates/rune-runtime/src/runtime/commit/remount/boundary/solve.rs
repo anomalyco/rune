@@ -217,9 +217,10 @@ fn place_interior_subtree(
     start: usize,
     end: usize,
     text_check: Option<(u64, u32)>,
-) -> (usize, Vec<(usize, usize, bool)>) {
+    clean_text_spans: &mut Vec<(usize, usize, bool)>,
+) -> usize {
     let can_fast_span = boxes_clean_since_apply(taffy);
-    let mut clean_text_spans: Vec<(usize, usize, bool)> = Vec::new();
+    clean_text_spans.clear();
     let mut cur_clean: Option<(usize, usize, bool)> = None;
     let mut span_idx = 0usize;
     let mut placed_count = 0usize;
@@ -395,7 +396,7 @@ fn place_interior_subtree(
     if let Some(run) = cur_clean {
         clean_text_spans.push(run);
     }
-    (placed_count, clean_text_spans)
+    placed_count
 }
 
 impl Measurement<'_> {
@@ -596,7 +597,8 @@ impl Measurement<'_> {
             && self.reflow_widths.is_none_or(|m| m.is_empty()))
             .then_some((start_text_epoch, scale.to_bits()));
         let old_geom = types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
-        let (placed_count, clean_text_spans) = place_interior_subtree(
+        let mut clean_text_spans = text_layout::scratch::take_sorted_spans();
+        let placed_count = place_interior_subtree(
             taffy,
             self.nodes,
             nodes,
@@ -609,6 +611,7 @@ impl Measurement<'_> {
             new_scroll_idx,
             new_scroll_end,
             text_check,
+            &mut clean_text_spans,
         );
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(

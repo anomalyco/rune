@@ -168,25 +168,55 @@ pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
     scratch.iter().map(<[u32]>::to_vec).collect()
 }
 
+#[inline]
+fn fill_shared_one<L: Lanes>(
+    s: &mut Scratch, store: &OutlineStore, q: &QueuedFill, rows_ready: &mut bool, out: &mut Vec<u8>, mut census: Option<&mut Census>,
+) {
+    let [x, y, w, h] = q.rect;
+    let pen_y = y as f32 + q.fill.pen[1];
+    let same = *rows_ready && (0..h).all(|row| pen_y - ((y + row) as f32 + 0.5) == s.ly[row as usize]);
+    if !same {
+        rows_in::<L>(s, store, &q.fill, y, h);
+        *rows_ready = true;
+        if let Some(c) = census.as_deref_mut() { c.pieces += s.pieces.len() as u64; c.row_sets += 1; }
+    }
+    texels_in::<L>(s, q.fill.coverage, q.fill.pen[0], x, w, h, out, census);
+}
+
 /// Fills one group of [`share_rows`] (`group` indexes `fills`), each mask into its `outs` entry
 /// (cleared first): the rows once, then each mask's texels. A mask whose rows land elsewhere
 /// (its pen y rounds otherwise on its page) takes rows of its own.
 #[doc(hidden)]
 pub fn fill_shared<L: Lanes>(store: &OutlineStore, fills: &[QueuedFill], group: &[u32], outs: &mut [Vec<u8>], mut census: Option<&mut Census>) {
     SCRATCH.with_borrow_mut(|s| {
-        let mut rows_for: Option<usize> = None;
+        let mut rows_ready = false;
         for (&i, out) in group.iter().zip(outs.iter_mut()) {
-            let q = &fills[i as usize];
-            let [x, y, w, h] = q.rect;
-            let pen_y = y as f32 + q.fill.pen[1];
-            let same = rows_for.is_some() && (0..h).all(|row| pen_y - ((y + row) as f32 + 0.5) == s.ly[row as usize]);
-            if !same {
-                rows_in::<L>(s, store, &q.fill, y, h);
-                rows_for = Some(i as usize);
-                if let Some(c) = census.as_deref_mut() { c.pieces += s.pieces.len() as u64; c.row_sets += 1; }
-            }
             out.clear();
-            texels_in::<L>(s, q.fill.coverage, q.fill.pen[0], x, w, h, out, census.as_deref_mut());
+            fill_shared_one::<L>(s, store, &fills[i as usize], &mut rows_ready, out, census.as_deref_mut());
+        }
+    });
+}
+
+/// Fills one group of [`share_rows`] (`group` indexes `fills`) contiguously into `bytes`
+/// (appending to any existing prefix) and replaces `offsets` with `group.len() + 1` byte bounds
+/// so mask `k` is `&bytes[offsets[k]..offsets[k + 1]]`.
+#[doc(hidden)]
+pub fn fill_shared_arena<L: Lanes>(
+    store: &OutlineStore, fills: &[QueuedFill], group: &[u32], bytes: &mut Vec<u8>, offsets: &mut Vec<usize>, mut census: Option<&mut Census>,
+) {
+    offsets.clear();
+    offsets.reserve(group.len().saturating_add(1));
+    offsets.push(bytes.len());
+    if group.is_empty() { return; }
+    if let Some(extra) = group.iter().try_fold(0usize, |acc, &i| {
+        let r = fills[i as usize].rect;
+        acc.checked_add((r[2] as usize).checked_mul(r[3] as usize)?)
+    }) { bytes.reserve(extra); }
+    SCRATCH.with_borrow_mut(|s| {
+        let mut rows_ready = false;
+        for &i in group {
+            fill_shared_one::<L>(s, store, &fills[i as usize], &mut rows_ready, bytes, census.as_deref_mut());
+            offsets.push(bytes.len());
         }
     });
 }
@@ -272,6 +302,22 @@ pub enum Stretch {
 /// piece the shader weighs in each row, with its y lanes and constants, and the order a texel
 /// sums them in. Masks of one outline and look whose rows sit at the same y share these.
 fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u32, h: u32) {
+    let pen_y = rows_in_prepare(s, store, fill, at_y, h);
+    for chunk in s.cands.chunks_mut(L::N) {
+        let mut v = [[0.0f32; MAX_LANES]; 5];
+        for k in 0..L::N {
+            let c = &chunk[k.min(chunk.len() - 1)];
+            [v[0][k], v[1][k], v[2][k], v[3][k], v[4][k]] = [c.q[0], c.q[1], c.q[2], c.lo, c.hi];
+        }
+        let l = |n: usize| L::load(&v[n]);
+        let [t0, t1] = y_lanes_on(l(0), l(1), l(2), l(3), l(4)).map(L::store);
+        for (k, c) in chunk.iter_mut().enumerate() { c.ty = [t0[k], t1[k]]; }
+    }
+    rows_in_finish(s, at_y, pen_y, h);
+}
+
+#[inline(never)]
+fn rows_in_prepare(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u32, h: u32) -> f32 {
     let t = |i: u32| store.texel(i);
     let f = f32::from_bits;
     let (rec, scale, r, hw) = (fill.record, fill.scale, fill.radius, 0.5f32);
@@ -293,45 +339,26 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
     let (_, last) = row_bands(ly_of(0));
     s.pieces.clear();
     let bands = first..=last.max(first);
-    if let Some([a, b, c]) = hint {
-        push_all_bands(
-            store,
-            head[0],
-            count,
-            y0,
-            inv_h,
-            bands,
-            scale,
-            r,
-            hw,
-            at_y,
-            pen_y,
-            h,
-            |y| hint_y(y, a, b, c),
-            &mut s.pieces,
-        );
-    } else {
-        push_all_bands(
-            store,
-            head[0],
-            count,
-            y0,
-            inv_h,
-            bands,
-            scale,
-            r,
-            hw,
-            at_y,
-            pen_y,
-            h,
-            |y| y,
-            &mut s.pieces,
-        );
-    }
+    push_all_bands(
+        store,
+        head[0],
+        count,
+        y0,
+        inv_h,
+        bands,
+        scale,
+        r,
+        hw,
+        at_y,
+        pen_y,
+        h,
+        hint,
+        &mut s.pieces,
+    );
     let pieces = &s.pieces;
     // Every piece's rows, piece by piece, so each row lists its pieces in record order: those the
     // shader weighs there (in the row's bands, reaching into its box), with their y lanes taken
-    // four at a time.
+    // `L::N` at a time by the caller.
     s.bands.clear();
     s.bands.extend((0..h).map(|row| row_bands(ly_of(row))));
     s.cands.clear();
@@ -352,16 +379,14 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
             s.cands.push(Cand { piece: i as u32, row, q, lo, hi, w: [wlo, whi], ty: [0.0; 2] });
         }
     }
-    for chunk in s.cands.chunks_mut(L::N) {
-        let mut v = [[0.0f32; MAX_LANES]; 5];
-        for k in 0..L::N {
-            let c = &chunk[k.min(chunk.len() - 1)];
-            [v[0][k], v[1][k], v[2][k], v[3][k], v[4][k]] = [c.q[0], c.q[1], c.q[2], c.lo, c.hi];
-        }
-        let l = |n: usize| L::load(&v[n]);
-        let [t0, t1] = y_lanes_on(l(0), l(1), l(2), l(3), l(4)).map(L::store);
-        for (k, c) in chunk.iter_mut().enumerate() { c.ty = [t0[k], t1[k]]; }
-    }
+    pen_y
+}
+
+#[inline(never)]
+fn rows_in_finish(s: &mut Scratch, at_y: u32, pen_y: f32, h: u32) {
+    let hw = 0.5f32;
+    let ly_of = |row: u32| pen_y - ((at_y + row) as f32 + 0.5);
+    let pieces = &s.pieces;
     // The row pieces, row by row (a stable count by row keeps record order within each).
     s.starts.clear();
     s.starts.resize(h as usize + 2, 0);
@@ -416,6 +441,7 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn push_all_bands(
     store: &OutlineStore,
     band_head: u32,
@@ -429,7 +455,7 @@ fn push_all_bands(
     at_y: u32,
     pen_y: f32,
     h: u32,
-    hy: impl Fn(f32) -> f32,
+    hint: Option<[[f32; 4]; 3]>,
     pieces: &mut Vec<Piece>,
 ) {
     // A row's y is `top - row`, near enough to start the search for a piece's rows.
@@ -438,16 +464,17 @@ fn push_all_bands(
         for band in bands {
             let e0 = (y0 + band as f32 / inv_h) * scale;
             let e1 = (y0 + (band + 1) as f32 / inv_h) * scale;
-            push_band_pieces(store, band_head, band, e0, e1, scale, r, hw, at_y, pen_y, top, h, &hy, pieces);
+            push_band_pieces(store, band_head, band, e0, e1, scale, r, hw, at_y, pen_y, top, h, hint, pieces);
         }
     } else {
         for band in bands {
-            push_band_pieces(store, band_head, band, -3.0e38, 3.0e38, scale, r, hw, at_y, pen_y, top, h, &hy, pieces);
+            push_band_pieces(store, band_head, band, -3.0e38, 3.0e38, scale, r, hw, at_y, pen_y, top, h, hint, pieces);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn push_band_pieces(
     store: &OutlineStore,
     band_head: u32,
@@ -461,7 +488,7 @@ fn push_band_pieces(
     pen_y: f32,
     top: f32,
     h: u32,
-    hy: impl Fn(f32) -> f32,
+    hint: Option<[[f32; 4]; 3]>,
     pieces: &mut Vec<Piece>,
 ) {
     let t = |i: u32| store.texel(i);
@@ -487,8 +514,11 @@ fn push_band_pieces(
         let at = |x: u32, y: u32, o: [f32; 2]| [f(x) * scale + o[0], f(y) * scale + o[1]];
         let (mut p0, mut p1, mut p2) =
             (at(t0[0], t0[1], oa), at(t0[2], t0[3], oa), at(t1[0], t1[1], ob));
-        let be = [hy(e0 + oa[1]), hy(e1 + oa[1])];
-        (p0[1], p1[1], p2[1]) = (hy(p0[1]), hy(p1[1]), hy(p2[1]));
+        let mut be = [e0 + oa[1], e1 + oa[1]];
+        if let Some([a, b, c]) = hint {
+            be = [hint_y(be[0], a, b, c), hint_y(be[1], a, b, c)];
+            (p0[1], p1[1], p2[1]) = (hint_y(p0[1], a, b, c), hint_y(p1[1], a, b, c), hint_y(p2[1], a, b, c));
+        }
         let connector = code & super::build::CONNECTOR != 0;
         if connector {
             p1 = [(p0[0] + p2[0]) * 0.5, (p0[1] + p2[1]) * 0.5];
@@ -513,50 +543,51 @@ fn push_band_pieces(
     }
 }
 
-/// A mask's texels from its rows ([`rows_in`]): `w` wide, its top-left texel at x `at_x` on its
-/// page, its pen `pen_x` texels right of that.
-#[allow(clippy::too_many_arguments)]
-fn texels_in<L: Lanes>(
-    s: &mut Scratch,
-    coverage: u32,
+#[derive(Clone, Copy)]
+struct MaskX {
     pen_x: f32,
     at_x: u32,
     w: u32,
     h: u32,
-    out: &mut Vec<u8>,
-    census: Option<&mut Census>,
+    subpixel: bool,
+}
+
+/// A mask's texels from its rows ([`rows_in`]): `w` wide, its top-left texel at x `at_x` on its
+/// page, its pen `pen_x` texels right of that.
+#[allow(clippy::too_many_arguments)]
+fn texels_in<L: Lanes>(
+    s: &mut Scratch, coverage: u32, pen_x: f32, at_x: u32, w: u32, h: u32, out: &mut Vec<u8>, census: Option<&mut Census>,
 ) {
-    if coverage == crate::atlas::fill::COVERAGE_LCD_RGB
-        || coverage == crate::atlas::fill::COVERAGE_LCD_BGR
-    {
-        let start = out.len();
-        texels_in_mode::<L, true>(s, pen_x, at_x, w, h, out, census);
-        if coverage == crate::atlas::fill::COVERAGE_LCD_BGR {
-            crate::raster::subpixel::swap_lcd_bgr(&mut out[start..]);
-        }
-    } else {
-        texels_in_mode::<L, false>(s, pen_x, at_x, w, h, out, census);
+    let is_bgr = coverage == crate::atlas::fill::COVERAGE_LCD_BGR;
+    let subpixel = is_bgr || coverage == crate::atlas::fill::COVERAGE_LCD_RGB;
+    let start = out.len();
+    texels_in_lanes::<L>(s, MaskX { pen_x, at_x, w, h, subpixel }, out, census);
+    if is_bgr {
+        crate::raster::subpixel::swap_lcd_bgr(&mut out[start..]);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
+#[inline]
 pub fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
+    s: &mut Scratch, pen_x: f32, at_x: u32, w: u32, h: u32, out: &mut Vec<u8>, census: Option<&mut Census>,
+) {
+    texels_in_lanes::<L>(s, MaskX { pen_x, at_x, w, h, subpixel: SUBPIXEL }, out, census);
+}
+
+#[inline(never)]
+fn texels_in_lanes<L: Lanes>(
     s: &mut Scratch,
-    pen_x: f32,
-    at_x: u32,
-    w: u32,
-    h: u32,
+    mask: MaskX,
     out: &mut Vec<u8>,
     mut census: Option<&mut Census>,
 ) {
     let hw = 0.5f32;
-    let pen = at_x as f32 + pen_x;
+    let (at_x, w, h, subpixel) = (mask.at_x, mask.w, mask.h, mask.subpixel);
+    let pen = at_x as f32 + mask.pen_x;
     // A texel's x from the pen (x / 1 is x exactly: only a subpixel mask divides).
-    let lx_of = |col: u32| {
-        let dx = (at_x + col) as f32 + 0.5 - pen;
-        if SUBPIXEL { dx / 3.0 } else { dx }
-    };
+    let lx_dx = |col: u32| (at_x + col) as f32 + 0.5 - pen;
     let (zero, one, half) = (L::splat(0.0), L::splat(1.0), L::splat(hw));
     for row in 0..h {
         let (a, b) = (s.starts[row as usize] as usize, s.starts[row as usize + 1] as usize);
@@ -583,7 +614,11 @@ pub fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         for g in 0..groups {
             let c0 = (g * L::N) as u32;
             let lanes = (w - c0).min(L::N as u32) as usize;
-            let lxs: [f32; MAX_LANES] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
+            let lxs: [f32; MAX_LANES] = if subpixel {
+                std::array::from_fn(|k| lx_dx(c0 + k.min(lanes - 1) as u32) / 3.0)
+            } else {
+                std::array::from_fn(|k| lx_dx(c0 + k.min(lanes - 1) as u32))
+            };
             let min_lx = lxs[0];
             let max_lx = lxs[lanes - 1];
             let lane_mask = if lanes >= 32 { u32::MAX } else { (1u32 << lanes) - 1 };

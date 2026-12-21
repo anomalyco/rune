@@ -261,9 +261,9 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     assert!(thumb.rect[3] >= 20.0 && bar.opacity > 0.5, "thumb={:?} opacity={}", thumb.rect, bar.opacity);
     assert!(bar.rect[0] > 200.0, "LTR bar sits on the right edge: {:?}", bar.rect);
 
-    // Drain Frame-1 budgeted virtual overscan fills before measuring zero-commit scrolling.
-    for _ in 0..20 {
-        if !rt.frame(1.0 / 60.0) {
+    // Drain budgeted virtual overscan fills and pending idle-tail wakes before measuring commits.
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }

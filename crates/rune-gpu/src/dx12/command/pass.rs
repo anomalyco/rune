@@ -38,7 +38,9 @@ fn report_pass_error(hub: &crate::error_hub::ErrorHub, err: &Dx12Error) {
         Dx12Error::DeviceLost(msg) => {
             hub.mark_lost_now(types::DeviceLostReason::Unknown, msg.clone());
         }
-        Dx12Error::MissingLibrary(_) | Dx12Error::HResult { .. } => {
+        Dx12Error::MissingLibrary(_)
+        | Dx12Error::UnsupportedResourceBindingTier { .. }
+        | Dx12Error::HResult { .. } => {
             hub.report_internal(err.to_string());
         }
     }

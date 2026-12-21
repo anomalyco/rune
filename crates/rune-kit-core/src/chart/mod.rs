@@ -17,6 +17,7 @@ use rune_core::FxHashMap;
 use crate::Kit;
 
 mod bar;
+mod cold;
 mod line;
 
 pub use bar::BarChart;
@@ -530,12 +531,11 @@ impl Frame<'_> {
         let mut top = 0.0;
         for (i, &t) in s.ticks.iter().rev().enumerate() {
             let at = (1.0 - s.frac(t)) * self.height;
-            let label = text((self.format)(t)).key(format!("y-{i}")).font(font).color(c.text_weak).single_line();
+            let label = cold::with_key_index(text((self.format)(t)), "", "y-", i).font(font).color(c.text_weak).single_line();
             axis = axis.child(el().h((at - top).max(0.0))).child(label.h(lh));
             top = at.max(top) + lh;
         }
-        let mut plot = el()
-            .key(format!("{}-plot", self.key))
+        let mut plot = cold::with_key_joined(el(), self.key, "-plot", "")
             .w_full()
             .h(self.height)
             .child(canvas(grid.view_box(VIEW, VIEW)).key("grid").absolute(0.0, 0.0).w_full().h_full().a11y_hidden())
@@ -543,7 +543,7 @@ impl Frame<'_> {
         let n = self.bands.max(1);
         let mut hits = row().key("bands").role("list").absolute(0.0, 0.0).w_full().h_full();
         for (i, item) in self.items.into_iter().enumerate() {
-            let band = el().key(format!("{}-band-{i}", self.key)).role("listitem").label(item);
+            let band = cold::with_key_index(el(), self.key, "-band-", i).role("listitem").label(item);
             let band = band.position_in_set(i + 1, self.bands).w_frac(1.0 / n as f32).h_full();
             hits = hits.child(if let Some(h) = self.hover { h(band, Some(i)) } else { band });
         }
@@ -551,57 +551,21 @@ impl Frame<'_> {
         if let Some(h) = self.hover {
             plot = h(plot, None);
         }
-        let mut body = col().grow(1.0).min_w(0.0);
-        if self.auto_fit_x {
-            let hide_strip = self.max_x_labels == Some(0);
-            let widths = if hide_strip { Rc::from([]) } else { measure_x_labels(self.labels, self.bands, font) };
-            let width_claim = (self.bands > 1 && !hide_strip && widths.iter().any(Option::is_some)).then(|| {
-                let pass = Rc::new(());
-                let cell = plot_widths_slot().borrow_mut().claim_cell(self.key, &pass);
-                (cell, pass)
-            });
-            let plot_width = width_claim.as_ref().and_then(|(c, _)| c.get());
-            let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
-            if let Some((width_cell, pass)) = width_claim {
-                let rendered = placed.clone();
-                let (bands, max_x) = (self.bands, self.max_x_labels);
-                plot = plot.on_layout_any(move |rect, tx| {
-                    let _keep_alive = &pass;
-                    // Only a width change that moves the labels needs a rebuild.
-                    if !update_plot_width(&width_cell, rect[2])
-                        || plan_x_labels(bands, &widths, Some(rect[2]), max_x, X_LABEL_MIN_GAP) == rendered
-                    {
-                        tx.live_only();
-                    }
-                });
-            }
-            body = body.child(plot);
-            if !hide_strip {
-                let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
-                if !placed.is_empty() {
-                    xs = xs.min_h(lh);
-                }
-                let mut cursor = 0usize;
-                for i in 0..self.bands {
-                    let mut slot = row().w_frac(1.0 / n as f32).min_w(0.0);
-                    if let Some(p) = placed.get(cursor).filter(|p| p.index == i) {
-                        cursor += 1;
-                        slot = match p.align {
-                            LabelAlign::Start => slot.justify_start(),
-                            LabelAlign::Center => slot.justify_center(),
-                            LabelAlign::End => slot.justify_end(),
-                        };
-                        if let Some(words) = self.labels.get(i) {
-                            let label = text(words.clone()).key(format!("{}-x-{i}", self.key)).font(font);
-                            slot = slot.child(label.color(c.text_weak).single_line().shrink_by(0.0));
-                        }
-                    }
-                    xs = xs.child(slot);
-                }
-                body = body.child(xs);
-            }
+        let body = col().grow(1.0).min_w(0.0);
+        let body = if self.auto_fit_x {
+            cold::build_auto_fit_x(
+                body,
+                plot,
+                cold::AutoFitX {
+                    key: self.key,
+                    labels: self.labels,
+                    bands: self.bands,
+                    max_x_labels: self.max_x_labels,
+                    font,
+                    text_weak: c.text_weak,
+                },
+            )
         } else {
-            body = body.child(plot);
             let stride = label_stride(self.bands, DEFAULT_MAX_X_LABELS);
             let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
             for i in 0..self.bands {
@@ -610,8 +574,8 @@ impl Frame<'_> {
                 let label = text(words).font(font).color(c.text_weak).single_line();
                 xs = xs.child(row().w_frac(1.0 / n as f32).justify_center().child(label));
             }
-            body = body.child(xs);
-        }
+            body.child(plot).child(xs)
+        };
         row().key("frame").w_full().items_start().child(axis).child(body)
     }
 }

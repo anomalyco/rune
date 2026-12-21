@@ -343,31 +343,61 @@ pub fn runtime_slot<T: 'static>(
 /// If the returned `RefCell<T>` is already borrowed, that callback invocation is skipped rather
 /// than panicking. Callbacks should likewise guard any additional thread-local `RefCell` accesses
 /// with `try_borrow_mut()` to avoid overlapping-borrow panics.
+#[inline]
 pub fn runtime_slot_with_trim<T: 'static>(
     init: impl FnOnce() -> T,
     rest: Option<fn(&mut T, u64)>,
     trim: Option<fn(&mut T, u64)>,
 ) -> std::rc::Rc<RefCell<T>> {
-    let store = current_companion();
-    let tid = std::any::TypeId::of::<T>();
-    let existing = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value));
-    if let Some(existing) = existing
-        && let Ok(typed) = existing.downcast::<RefCell<T>>()
-    {
-        return typed;
-    }
-    let created = std::rc::Rc::new(RefCell::new(init()));
-    let rest_cb = wrap_slot_callback(rest);
-    let trim_cb = wrap_slot_callback(trim);
-    let mut guard = store.borrow_mut();
-    let entry = guard.slots.entry(tid).or_insert_with(|| CompanionSlot {
-        value: std::rc::Rc::clone(&created) as std::rc::Rc<dyn std::any::Any>,
-        rest: rest_cb,
-        trim: trim_cb,
+    let mut init = Some(init);
+    let any = get_or_insert_slot_any(std::any::TypeId::of::<T>(), &mut || {
+        let Some(make) = init.take() else {
+            slot_init_consumed();
+        };
+        CompanionSlot {
+            value: std::rc::Rc::new(RefCell::new(make())) as std::rc::Rc<dyn std::any::Any>,
+            rest: wrap_slot_callback(rest),
+            trim: wrap_slot_callback(trim),
+        }
     });
-    std::rc::Rc::clone(&entry.value)
-        .downcast::<RefCell<T>>()
-        .unwrap_or(created)
+    match any.downcast::<RefCell<T>>() {
+        Ok(typed) => typed,
+        Err(_) => slot_type_mismatch(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn slot_type_mismatch() -> ! {
+    unreachable!("companion slot type mismatch for TypeId")
+}
+
+#[cold]
+#[inline(never)]
+fn slot_init_consumed() -> ! {
+    unreachable!("companion slot initializer already consumed")
+}
+
+#[inline(never)]
+fn get_or_insert_slot_any(
+    tid: std::any::TypeId,
+    build: &mut dyn FnMut() -> CompanionSlot,
+) -> std::rc::Rc<dyn std::any::Any> {
+    let store = current_companion();
+    let existing = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value));
+    if let Some(existing) = existing {
+        return existing;
+    }
+    let built = build();
+    let mut guard = store.borrow_mut();
+    match guard.slots.entry(tid) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            std::rc::Rc::clone(&entry.get().value)
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            std::rc::Rc::clone(&entry.insert(built).value)
+        }
+    }
 }
 
 /// Returns the active building runtime's own 1-based commit generation, or

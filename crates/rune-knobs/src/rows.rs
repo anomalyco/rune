@@ -1,8 +1,9 @@
 //! The rows every panel shares (the side panel, the floating one, a storybook's column): a
 //! group's preset tray and its card of knobs. Rows lay out for the card width they're given.
 
-use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Phase, TextStyle, col, el, icon, row, spacer, text};
 
+use crate::lens::KnobsLens;
 use crate::menu::{Event as MenuEvent, choice_anchor_key};
 use crate::{DEFAULT, Group, Knob, Knobs, Style, icons};
 
@@ -33,19 +34,13 @@ fn text_w(s: &str, style: TextStyle) -> f32 {
 
 /// What the rows need: the knobs, the look, the way back to the app's `Knobs`, and the card's
 /// width.
-pub(crate) struct Ctx<'a, S> {
+#[derive(Clone, Copy)]
+pub(crate) struct Ctx<'a> {
     pub k: &'a Knobs,
     pub st: Style,
-    pub lens: fn(&mut S) -> &mut Knobs,
+    pub lens: &'a KnobsLens,
     pub w: f32,
 }
-
-impl<S> Clone for Ctx<'_, S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<S> Copy for Ctx<'_, S> {}
 
 /// Which knob a row is: its group's name and index among the groups, and its own index.
 #[derive(Clone, Copy)]
@@ -67,27 +62,25 @@ fn touch(k: &mut Knobs, id: Id) {
 
 /// Hovering a knob shows what it does under the side panel; right-clicking it puts it back to
 /// its default.
-fn hovers<S: 'static>(e: El, lens: fn(&mut S) -> &mut Knobs, id: Id, d: Knob) -> El {
+fn hovers(e: El, lens: &KnobsLens, id: Id, d: Knob) -> El {
     let name = d.name;
-    e.on_secondary_press(move |s: &mut S, _, tx: &mut Tx| {
+    e.on_secondary_press_local_handler(lens.pointer(move |k, _, tx| {
         tx.instant();
-        let k = lens(s);
         touch(k, id);
         k.reset_knob(&d);
-    })
-    .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+    }))
+    .on_hover_change_handler(lens.hover(move |k, inside, tx| {
         tx.instant();
-        let k = lens(s);
         if inside {
             k.hot = Some(name.to_owned());
         } else if k.hot.as_deref() == Some(name) {
             k.hot = None;
         }
-    })
+    }))
 }
 
 /// Knobs `show` of `g` (group `gi` of the panel's) on one card; `mark` is the keyboard's knob.
-pub(crate) fn card<S: 'static>(mut cx: Ctx<'_, S>, g: &Group, gi: usize, show: &[usize], mark: Option<usize>) -> El {
+pub(crate) fn card(mut cx: Ctx<'_>, g: &Group, gi: usize, show: &[usize], mark: Option<usize>) -> El {
     // Rows that choose between an inline segmented control and a dropdown read the card's
     // laid-out width; `cx.w` is where the first frame starts. Rounded so only a real resize rebuilds.
     if let Some(w) = rune::memo::layout_with("knobs-card", |r| r[2].round()) {
@@ -110,7 +103,7 @@ pub(crate) fn card<S: 'static>(mut cx: Ctx<'_, S>, g: &Group, gi: usize, show: &
     card
 }
 
-pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
+pub(crate) fn presets(cx: Ctx<'_>, g: &Group) -> El {
     let (k, st, lens) = (cx.k, cx.st, cx.lens);
     let active = k.active(g);
     let names: Vec<(String, bool)> = std::iter::once((DEFAULT.to_owned(), false))
@@ -137,20 +130,20 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
             .radius(6.0)
             .fill(if on { st.raised } else { Color::TRANSPARENT })
             .hover(st.fill_hover)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            .on_press(lens.press(move |k, tx| {
                 tx.instant();
-                lens(s).apply(&g1, &n1);
-            })
+                k.apply(&g1, &n1);
+            }))
             .child(text(shown).font(CHIP).color(if on { st.fg } else { st.fg2 }));
         if drifted {
             chip = chip.child(el().key("drift").w(4.0).h(4.0).radius(2.0).fill(st.fg3));
         }
         if let Some(n2) = n2 {
             let g2 = *g;
-            chip = chip.help("Right-click to delete").on_secondary_press(move |s: &mut S, _, tx: &mut Tx| {
+            chip = chip.help("Right-click to delete").on_secondary_press_local_handler(lens.pointer(move |k, _, tx| {
                 tx.instant();
-                lens(s).delete(&g2, &n2);
-            });
+                k.delete(&g2, &n2);
+            }));
         }
         tray = tray.child(chip);
     }
@@ -166,10 +159,10 @@ pub(crate) fn presets<S: 'static>(cx: Ctx<'_, S>, g: &Group) -> El {
             .center()
             .radius(6.0)
             .hover(st.fill_hover)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            .on_press(lens.press(move |k, tx| {
                 tx.instant();
-                lens(s).save(&g);
-            })
+                k.save(&g);
+            }))
             .child(text("+").font(TITLE).color(st.fg3)),
     )
 }
@@ -185,7 +178,7 @@ fn readout(d: &Knob, v: f32) -> String {
     }
 }
 
-fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
+fn slider(cx: Ctx<'_>, id: Id, d: Knob) -> El {
     let i = id.i;
     let (k, st, lens) = (cx.k, cx.st, cx.lens);
     let v = k.get(&d);
@@ -195,9 +188,8 @@ fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
     let changed = (v - d.default).abs() > 1e-4;
     let tint = if held { st.slider_active } else if hot { st.slider_hover } else { st.slider };
     hovers(el().key(format!("knobs-knob-{i}")).role("slider").label(d.title()).w_full().h(ROW).fill(if hot || held { st.fill_hover } else { Color::TRANSPARENT }), lens, id, d)
-        .on_drag(move |s: &mut S, g: &mut Drag, tx: &mut Tx| {
+        .on_drag_handler(lens.drag(move |k, g, tx| {
             tx.instant();
-            let k = lens(s);
             let span = d.max - d.min;
             match g.phase {
                 Phase::Down => {
@@ -220,7 +212,7 @@ fn slider<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob) -> El {
                     k.drag = None;
                 }
             }
-        })
+        }))
         .child(
             row().key("fill").absolute(0.0, 0.0).w_frac(frac).h(ROW).fill(tint).child(spacer()).child(
                 el().key("handle")
@@ -271,16 +263,16 @@ pub(crate) fn shape(d: &Knob, w: f32, dot: bool) -> Shape {
     Shape::Dropdown
 }
 
-fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
+fn choice(cx: Ctx<'_>, id: Id, d: Knob, keyed: bool) -> El {
     let lens = cx.lens;
     // A click anywhere on the row, not only on an option, puts the keyboard on it for ←→.
-    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press(move |s: &mut S, tx: &mut Tx| {
+    hovers(choice_row(cx, id, d, keyed), lens, id, d).on_press(lens.press(move |k, tx| {
         tx.instant();
-        touch(lens(s), id);
-    })
+        touch(k, id);
+    }))
 }
 
-fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
+fn choice_row(cx: Ctx<'_>, id: Id, d: Knob, keyed: bool) -> El {
     let i = id.i;
     let (k, st, lens, w) = (cx.k, cx.st, cx.lens, cx.w);
     let at = d.choice_index(k.get(&d));
@@ -306,23 +298,21 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                     .radius(5.0)
                     .fill(if on { st.raised } else { Color::TRANSPARENT })
                     .hover(st.fill_hover)
-                    .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+                    .on_hover_change_handler(lens.hover(move |k, inside, tx| {
                         tx.instant();
-                        let k = lens(s);
                         if inside {
                             k.hot = Some(d.name.to_owned());
                             k.hot_opt = Some((d.name.to_owned(), j));
                         } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == d.name && *o == j) {
                             k.hot_opt = None;
                         }
-                    })
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                    }))
+                    .on_press(lens.press(move |k, tx| {
                         tx.instant();
-                        let k = lens(s);
                         k.close_menu();
                         k.change(&d, d.choice_value(j));
                         touch(k, id);
-                    })
+                    }))
                     .child(text(label).font(CHIP).color(if on { st.fg } else { st.fg2 }).truncate_fade().shrink())
                     .children((settled == Some(j)).then(|| el().key("current").w(4.0).h(4.0).radius(2.0).fill(st.fg3)))
                     .children((keyed && j < 9).then(|| text(DIGITS[j]).key("digit").font(DIGIT).color(st.fg3).absolute(1.5, 1.5)));
@@ -359,19 +349,17 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                 .radius(7.0)
                 .fill(if open { st.fill_selected } else { st.inset })
                 .hover(st.fill_hover)
-                .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+                .on_hover_change_handler(lens.hover(move |k, inside, tx| {
                     tx.instant();
-                    let k = lens(s);
                     if inside {
                         k.hot = Some(d.name.to_owned());
                         k.hot_opt = Some((d.name.to_owned(), at));
                     } else if k.hot_opt.as_ref().is_some_and(|(n, o)| *n == d.name && *o == at) {
                         k.hot_opt = None;
                     }
-                })
-                .on_press(move |s: &mut S, tx: &mut Tx| {
+                }))
+                .on_press(lens.press(move |k, tx| {
                     tx.instant();
-                    let k = lens(s);
                     let cur = d.choice_index(k.get(&d));
                     touch(k, id);
                     k.step_menu(MenuEvent::ToggleChoice {
@@ -379,7 +367,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                         knob: d.name,
                         current: cur,
                     });
-                })
+                }))
                 .child(
                     text(current_label)
                         .font(CHIP)

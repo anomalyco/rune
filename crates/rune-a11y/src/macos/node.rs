@@ -24,8 +24,10 @@ use crate::{
 
 use super::context::Context;
 use super::roles::{
-    NodeWrapper, Value, aria_current_str, can_be_focused, can_be_selected_via_click,
-    default_role_description, ns_role, ns_sub_role,
+    AX_KEY_SHORTCUTS_VALUE, AX_MENU_ITEM_CMD_CHAR, AX_MENU_ITEM_CMD_GLYPH,
+    AX_MENU_ITEM_CMD_MODIFIERS, NodeWrapper, ShortcutAttr, Value, aria_current_str,
+    can_be_focused, can_be_selected_via_click, default_role_description, ns_role, ns_sub_role,
+    shortcut_attr,
 };
 use super::table::{
     cell_range, container_rows, disclosed_by_row, disclosed_rows, disclosure_level,
@@ -41,6 +43,20 @@ mod text;
 use actions::selector_allowed;
 use text::to_ns_rect;
 pub(crate) use text::view_point_from_ns_point;
+
+struct Once<F, T>(Option<F>, Option<T>);
+trait ResolveCb { fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree, context: &Rc<Context>); }
+impl<F: FnOnce(&NodeRef<'_>, &A11yTree, &Rc<Context>) -> T, T> ResolveCb for Once<F, T> {
+    fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree, context: &Rc<Context>) {
+        self.1 = Some(self.0.take().unwrap()(node, tree, context));
+    }
+}
+trait ActionCb { fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree) -> Option<ActionRequest>; }
+impl<F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>> ActionCb for Option<F> {
+    fn call(&mut self, node: &NodeRef<'_>, tree: &A11yTree) -> Option<ActionRequest> {
+        self.take().unwrap()(node, tree)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct PlatformNodeIvars {
@@ -466,17 +482,42 @@ impl PlatformNode {
     pub(super) fn accessibility_attribute_value(
         &self,
         attr: *const AnyObject,
-    ) -> Option<NSString> {
+    ) -> Option<Retained<NSObject>> {
+        let str_obj = |s: NSString| {
+            // SAFETY: `NSString` subclasses `NSObject` via CoreFoundation toll-free bridging.
+            unsafe { s.into_retained().cast::<NSObject>() }
+        };
+        let is_attr = |name| {
+            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`;
+            // `name` is a process-lifetime cached `NSString *`.
+            unsafe { ns_str_eq(attr, name) }
+        };
         self.resolve(|node| {
-            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`.
-            if unsafe { ns_str_eq(attr, ns_string!("AXARIACurrent")) } {
-                return aria_current_str(node).map(NSString::from_str);
+            if is_attr(ns_string!("AXARIACurrent")) {
+                return aria_current_str(node).map(NSString::from_str).map(str_obj);
             }
-            // SAFETY: `attr` is null or a valid Objective-C object from `accessibilityAttributeValue:`.
-            if unsafe { ns_str_eq(attr, ns_string!("AXLanguage")) } {
-                return node.language().map(NSString::from_str);
+            if is_attr(ns_string!("AXLanguage")) {
+                return node.language().map(NSString::from_str).map(str_obj);
             }
-            None
+            match shortcut_attr(node)? {
+                ShortcutAttr::MenuCmd(cmd) => {
+                    if is_attr(ns_string!(AX_MENU_ITEM_CMD_CHAR)) {
+                        Some(str_obj(NSString::from_str(&cmd.cmd_char)))
+                    } else if is_attr(ns_string!(AX_MENU_ITEM_CMD_MODIFIERS)) {
+                        // SAFETY: `NSNumber` subclasses `NSObject`.
+                        Some(unsafe { NSNumber::new_u32(cmd.modifiers).cast::<NSObject>() })
+                    } else if is_attr(ns_string!(AX_MENU_ITEM_CMD_GLYPH)) {
+                        // SAFETY: `NSNumber` subclasses `NSObject`.
+                        cmd.glyph.map(|g| unsafe { NSNumber::new_i32(g).cast::<NSObject>() })
+                    } else {
+                        None
+                    }
+                }
+                ShortcutAttr::KeyShortcuts(s) => {
+                    is_attr(ns_string!(AX_KEY_SHORTCUTS_VALUE))
+                        .then(|| str_obj(NSString::from_str(&s)))
+                }
+            }
         })
         .flatten()
     }
@@ -696,42 +737,54 @@ impl PlatformNode {
         }
     }
 
+    #[inline]
     pub(super) fn resolve_with_context<F, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce(&NodeRef<'_>, &A11yTree, &Rc<Context>) -> T,
     {
-        if !self.on_main_thread() {
-            return None;
-        }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let ivars = self.try_ivars()?;
-            let context = ivars.context.upgrade()?;
-            super::adapter::note_ax_query(&context.last_ax_query_ms);
-            let tree = context.read_tree();
-            let node = tree.node_by_id(ivars.node_id)?;
-            Some(f(&node, &tree, &context))
-        }))
-        .ok()
-        .flatten()
+        let mut state = Once(Some(f), None);
+        if self.resolve_with_context_dyn(&mut state) { state.1 } else { None }
     }
 
+    #[inline(never)]
+    fn resolve_with_context_dyn(&self, cb: &mut dyn ResolveCb) -> bool {
+        if !self.on_main_thread() {
+            return false;
+        }
+        matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ivars = self.try_ivars()?;
+                let context = ivars.context.upgrade()?;
+                super::adapter::note_ax_query(&context.last_ax_query_ms);
+                let tree = context.read_tree();
+                let node = tree.node_by_id(ivars.node_id)?;
+                cb.call(&node, &tree, &context);
+                Some(())
+            })),
+            Ok(Some(()))
+        )
+    }
+
+    #[inline]
     pub(super) fn resolve<F, T>(&self, f: F) -> Option<T>
     where
         F: FnOnce(&NodeRef<'_>) -> T,
-    {
-        self.resolve_with_context(|node, _, _| f(node))
-    }
+    { self.resolve_with_context(|node, _, _| f(node)) }
 
     /// Resolves an [`ActionRequest`] under the tree read lock, drops the guard, and dispatches
     /// the action callback lock-free inside `catch_unwind` so re-entrant handlers mutating
     /// [`crate::SharedA11yTree`] cannot deadlock and panics cannot unwind across Objective-C FFI.
+    #[inline]
     pub(super) fn resolve_action<F>(&self, f: F) -> bool
     where
         F: FnOnce(&NodeRef<'_>, &A11yTree) -> Option<ActionRequest>,
-    {
+    { self.resolve_action_dyn(&mut Some(f)) }
+
+    #[inline(never)]
+    fn resolve_action_dyn(&self, cb: &mut dyn ActionCb) -> bool {
         let Some((context, request)) = self
             .resolve_with_context(|node, tree, context| {
-                f(node, tree).map(|req| (Rc::clone(context), req))
+                cb.call(node, tree).map(|req| (Rc::clone(context), req))
             })
             .flatten()
         else {

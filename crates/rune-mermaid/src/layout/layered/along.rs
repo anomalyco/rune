@@ -1,38 +1,63 @@
 //! Pack each layer and pull its nodes toward their neighbours without breaking spacing or streaming floors.
 
-use super::{Graph, Kind, LNode, Spacing};
+use super::super::order::FlatLayers;
+use super::{Graph, Kind, LGraph, LNode, Spacing};
+
+/// Minimum centre-to-centre separations between consecutive nodes in each layer, packed
+/// contiguously into one `data` buffer sliced by `offs` (`ranks + 1`, or empty when
+/// `ranks == 0`).
+pub(super) struct FlatSeps {
+    data: Vec<f32>,
+    offs: Vec<usize>,
+}
+
+impl FlatSeps {
+    #[inline]
+    pub(super) fn row(&self, r: usize) -> &[f32] {
+        &self.data[self.offs[r]..self.offs[r + 1]]
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &[f32]> {
+        self.offs.windows(2).map(|w| &self.data[w[0]..w[1]])
+    }
+}
 
 pub(super) fn positions(
     g: &Graph,
     sp: &Spacing,
-    nodes: &[LNode],
-    layers: &[Vec<usize>],
+    graph: LGraph<'_>,
+    layers: &FlatLayers,
     node_chains: &[&[usize]],
     floor: impl Fn(usize) -> Option<f32>,
     solver: &mut Solver,
-) -> (Vec<f32>, Vec<Vec<f32>>) {
+) -> (Vec<f32>, FlatSeps) {
     let ranks = layers.len();
     // 5. Positions along layers: pack, then pull each node toward its neighbours.
-    let seps: Vec<Vec<f32>> = layers
-        .iter()
-        .map(|layer| {
-            layer
-                .windows(2)
-                .map(|w| {
-                    let (a, b) = (&nodes[w[0]], &nodes[w[1]]);
-                    let real = |v: &LNode| matches!(v.kind, Kind::Real(_) | Kind::Dummy(_, true));
-                    let gap = if real(a) && real(b) { sp.node } else { sp.node / 2.0 };
-                    let (ca, cb) = (node_chains[w[0]], node_chains[w[1]]);
-                    let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
-                    let closing = (ca.len() - common) as f32 * sp.cluster;
-                    let opening: f32 = cb[common..].iter().map(|&c| sp.cluster + g.clusters[c].lead[0]).sum();
-                    (a.size[0] + b.size[0]) / 2.0 + gap + closing + opening
-                })
-                .collect()
-        })
-        .collect();
-    let mut x = vec![0.0f32; nodes.len()];
-    for (layer, sep) in layers.iter().zip(&seps) {
+    let seps = if ranks == 0 {
+        FlatSeps { data: Vec::new(), offs: Vec::new() }
+    } else {
+        let total: usize = layers.iter().map(|l| l.len().saturating_sub(1)).sum();
+        let mut data = Vec::with_capacity(total);
+        let mut offs = Vec::with_capacity(ranks + 1);
+        offs.push(0);
+        for layer in layers.iter() {
+            for w in layer.windows(2) {
+                let (a, b) = (&graph.nodes[w[0]], &graph.nodes[w[1]]);
+                let real = |v: &LNode| matches!(v.kind, Kind::Real(_) | Kind::Dummy(_, true));
+                let gap = if real(a) && real(b) { sp.node } else { sp.node / 2.0 };
+                let (ca, cb) = (node_chains[w[0]], node_chains[w[1]]);
+                let common = ca.iter().zip(cb).take_while(|(x, y)| x == y).count();
+                let closing = (ca.len() - common) as f32 * sp.cluster;
+                let opening: f32 = cb[common..].iter().map(|&c| sp.cluster + g.clusters[c].lead[0]).sum();
+                data.push((a.size[0] + b.size[0]) / 2.0 + gap + closing + opening);
+            }
+            offs.push(data.len());
+        }
+        FlatSeps { data, offs }
+    };
+    let mut x = vec![0.0f32; graph.nodes.len()];
+    for (layer, sep) in layers.iter().zip(seps.iter()) {
         let mut at = 0.0;
         for (i, &v) in layer.iter().enumerate() {
             if i > 0 {
@@ -50,12 +75,12 @@ pub(super) fn positions(
             let r = if it % 2 == 0 { step } else { ranks - 1 - step };
             let layer = &layers[r];
             let targets = layer.iter().map(|&v| {
-                let node = &nodes[v];
+                let node = &graph.nodes[v];
                 if let Some(at) = floor(v) {
                     return (at, HOLD, Some(at));
                 }
-                let preds = if it % 3 != 1 { &node.preds[..] } else { &[] };
-                let succs = if it % 3 != 0 { &node.succs[..] } else { &[] };
+                let preds = if it % 3 != 1 { &graph.preds[v] } else { &[] };
+                let succs = if it % 3 != 0 { &graph.succs[v] } else { &[] };
                 let count = preds.len() + succs.len();
                 if count == 0 {
                     return (x[v], 0.1, None);
@@ -63,7 +88,7 @@ pub(super) fn positions(
                 let sum: f32 = preds.iter().chain(succs).map(|&u| x[u]).sum();
                 (sum / count as f32, weight(node) * count as f32, None)
             });
-            let placed = solver.solve(targets, &seps[r]);
+            let placed = solver.solve(targets, seps.row(r));
             for (&v, &p) in layer.iter().zip(placed) {
                 x[v] = p;
             }

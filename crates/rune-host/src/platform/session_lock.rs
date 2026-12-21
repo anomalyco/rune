@@ -373,8 +373,7 @@ impl SessionLockWire {
         if self.dead {
             return Vec::new();
         }
-        let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
-        let dispatch_err = self.queue.dispatch_pending(&mut self.queue_state).err().or(inner_err);
+        let dispatch_err = self.globals.dispatch_peer_pending(&mut self.queue, &mut self.queue_state).err();
         self.globals.flush_globals_queue();
         self.seen_drain_gen = self.globals.inner_drain_gen();
 
@@ -642,6 +641,6 @@ impl Drop for SessionLockWire {
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
-        let _ = crate::platform::wayland::drain_queue(&mut self.queue, &mut self.queue_state);
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.queue_state);
     }
 }

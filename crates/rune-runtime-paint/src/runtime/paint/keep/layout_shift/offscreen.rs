@@ -244,16 +244,14 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             || k.cycles.has_open_cycle()
             || k.cycles.open.is_some()
             || (has_virtual_or_growth && !pcold.in_scroll)
-            || !self.scene.exiting().is_empty()
             || self.host.system_invert_colors
             || !self.paint.self_origin_delta.is_empty()
             || !self.paint.offset_snap_now.is_empty()
             || self.paint.paint_rank.is_some()
             || parent_clip_id == inh::CLIP_OVERFLOW
             || pinh.flags != 0
-            || pinh.mod_id != 0
             || pinh.scale_motion != ScaleMotion::Still
-            || pinh.opacity != 1.0
+            || !super::contain::inh_allows_offscreen_opacity(pinh, &self.paint.inh_mods, self.tree.nodes.get(i).is_some_and(|n| n.parent().is_some()))
             || pinh.cold != parent_cold
             || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
@@ -268,9 +266,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             return None;
         }
         let end = k.end.get(i).copied().unwrap_or(0) as usize;
-        if end <= i || end > n_nodes {
+        if end <= i || end > n_nodes || (tree_order && k.cur_paint_index.saturating_add(end - i) > n_nodes) {
             return None;
         }
+        let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
+        if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
         let capturing_retained = self.paint.is_capturing_retained();
         if capturing_retained
             && self
@@ -295,11 +295,12 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let has_row_or_virtual = has_row_dy || has_row_dy_exact || has_row_phase_pt || has_row_mask || has_virtuals;
         let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
         let (has_active, mut cached, mut anim_mask, mut clip_only_count, mut spatial_cull_cache) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16], 0u64, 0usize, None::<Option<[f32; 4]>>);
-        let (skip_grid, saved_len) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len());
+        let (skip_grid, saved_len, in_scroll_clip_ok) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len(), !pcold.in_scroll || super::contain::is_zero_phase_scroll(pinh, pcold));
         for d in 0..len {
             let (j, n, mut is_clip_only) = (i + d, &nodes[i + d], false);
             let row_h = if has_row_h { self.paint.row_h_at(j) } else { -1.0 };
             if (scan_flags[j] & SCAN_KEEP) == 0
+                || (tree_order && self.paint.layer_paint_order[order_pos + d] != j as u32)
                 || n.hidden()
                 || n.collapsing()
                 || n.elided.is_some()
@@ -313,7 +314,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || n.vis_flags.no_pixel_snap()
                 || n.vis_flags.hover_group()
                 || n.vis_flags.blend() != crate::render::Blend::SourceOver
-                || (!n.vis.cold.is_empty() && { is_clip_only = !pcold.in_scroll && !capturing_retained && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
+                || (!n.vis.cold.is_empty() && { is_clip_only = in_scroll_clip_ok && !capturing_retained && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
@@ -358,7 +359,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let (rect_pt, sr) = offscreen_edges_rect_px(p_rect, snapped_edges, n, geom, pinh.dx, pinh.dy, row_h, snap_scale, skip_grid);
             if !sr.iter().all(|v| v.is_finite())
                 || !(sr[2] < eff_clip[0] - 2.0 || sr[0] > eff_clip[2] + 2.0 || sr[3] < eff_clip[1] - 2.0 || sr[1] > eff_clip[3] + 2.0)
-                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } }))
+                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } } && (!pcold.in_scroll || super::contain::scroll_clip_only_exact(&self.scene, n.id, sr, pinh, pcold, row_h, geom.size(n), s))))
             { origins.truncate(saved_len); return None; }
             if is_clip_only { clip_only_count += 1; }
             if d < cached.len() { cached[d] = [rect_pt, sr]; }
@@ -816,5 +817,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn offscreen_opacity_and_zero_phase_scroll_gates() {
+        use crate::runtime::paint::keep::layout_shift::contain::{
+            inh_allows_offscreen_opacity, is_zero_phase_scroll,
+        };
+
+        let mut h = Inh::default();
+        assert!(inh_allows_offscreen_opacity(&h, &[], false));
+        assert!(inh_allows_offscreen_opacity(&h, &[], true));
+        for ok in [0.0_f32, 0.001, 0.5, 1.0] {
+            h.opacity = ok;
+            assert!(inh_allows_offscreen_opacity(&h, &[], true), "ok={ok}");
+        }
+        h.opacity = 0.5;
+        assert!(!inh_allows_offscreen_opacity(&h, &[], false));
+        for bad in [-0.0_f32, -0.01, 1.0001, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            h.opacity = bad;
+            assert!(!inh_allows_offscreen_opacity(&h, &[], true), "bad={bad:?}");
+        }
+
+        h.opacity = 0.0;
+        let mods = vec![
+            inh::InhMod { paint_opacity: 0.0, hit_opacity: 1.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { paint_opacity: 0.0, hit_opacity: 0.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { paint_opacity: 0.5, hit_opacity: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod::DEFAULT,
+            inh::InhMod { paint_opacity: -0.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { hit_opacity: 1.1, ..inh::InhMod::DEFAULT },
+            inh::InhMod { scale: 1.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { group: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { group: -0.0, paint_opacity: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { mark: 1, ..inh::InhMod::DEFAULT },
+            inh::InhMod { turn: 1, ..inh::InhMod::DEFAULT },
+        ];
+        for id in 1..=3 {
+            h.mod_id = id;
+            assert!(inh_allows_offscreen_opacity(&h, &mods, true), "mod_id={id}");
+            assert!(!inh_allows_offscreen_opacity(&h, &mods, false), "root mod_id={id}");
+        }
+        for id in 4..=(mods.len() as u32 + 1) {
+            h.mod_id = id;
+            assert!(!inh_allows_offscreen_opacity(&h, &mods, true), "bad mod_id={id}");
+        }
+
+        let base_h = Inh::default();
+        let base_c = InhCold { in_scroll: true, ..InhCold::DEFAULT };
+        assert!(is_zero_phase_scroll(&base_h, &base_c));
+        let reject_h = |label: &str, f: fn(&mut Inh)| {
+            let mut x = base_h;
+            f(&mut x);
+            assert!(!is_zero_phase_scroll(&x, &base_c), "{label}");
+        };
+        reject_h("dx", |x| x.dx = -1.0);
+        reject_h("dy", |x| x.dy = -1.0);
+        reject_h("rigid_x", |x| x.rigid[0] = 1.0);
+        reject_h("rigid_y", |x| x.rigid[1] = -0.5);
+        reject_h("dy_nan", |x| x.dy = f32::NAN);
+
+        let reject_c = |label: &str, f: fn(&mut InhCold)| {
+            let mut c = base_c;
+            f(&mut c);
+            assert!(!is_zero_phase_scroll(&base_h, &c), "{label}");
+        };
+        reject_c("scroll_dy_err", |c| c.scroll_dy_err = 1e-6);
+        reject_c("scroll_rigid_err", |c| c.scroll_rigid_err = -1e-6);
+        reject_c("snap_phase", |c| c.snap_phase = 0.25);
+        reject_c("snap_phase_err", |c| c.snap_phase_err = 1e-6);
+        reject_c("snap_phase_exact", |c| c.snap_phase_exact = 0.1);
+        reject_c("snap_shift_int", |c| c.snap_shift_int = 1);
     }
 }

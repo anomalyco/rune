@@ -25,7 +25,7 @@
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod macos;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-mod wayland;
+#[doc(hidden)] pub mod wayland;
 #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod win32;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

@@ -200,7 +200,7 @@ impl El {
 
     /// Observe the pointer moving over this element, in window points, without making a native
     /// overlay input region. [`El::on_pointer_move_local`] gives the element's own points.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move::<S, _>(f));
@@ -223,7 +223,7 @@ impl El {
     /// })
     /// # ;
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_local::<S, _>(f));
@@ -233,7 +233,7 @@ impl El {
     }
     /// [`El::on_pointer_move_local`] for a component that doesn't read the app's state (a scroll
     /// bar that widens under the pointer), so it works in any app.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_pointer_move_any(mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(crate::el::handlers::zst_cache::cached_on_pointer_move_any(f));
@@ -249,7 +249,7 @@ impl El {
     /// fire until capture releases (pure [`El::press_on_down`] triggers without drag handlers, such
     /// as menubar triggers, keep hover open for press-and-slide). For press-and-scrub gestures
     /// across segments (such as a chart scrubber), drive motion via [`El::on_drag`].
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover = Some(crate::el::handlers::zst_cache::cached_on_hover::<S, _>(f));
@@ -262,7 +262,7 @@ impl El {
     /// it leaves, descendants included (moving onto a child button is not a leave). It is not a
     /// hit target, so it never takes presses or hover from its children. A held press keeps the
     /// pointer inside until it releases.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change::<S, _>(f));
@@ -271,7 +271,7 @@ impl El {
         self
     }
     /// [`El::on_hover_change`] for a component that doesn't read the app's state.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover_change = Some(crate::el::handlers::zst_cache::cached_on_hover_change_any(f));

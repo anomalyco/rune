@@ -501,7 +501,7 @@ impl CutScratch {
         let content = input.content;
         bounded::record_clamp_layout_bytes(e.head + ellipsis.len() + (content.len() - e.tail));
         e.spans_into(&spec.spans, &mut self.spans);
-        if spec.redacted {
+        if spec.redacted || input.redacted {
             let s = rune_core::zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
             return text.layout_cut(input, &s, &self.spans, scale, max_w, align, false);
         }
@@ -517,7 +517,7 @@ impl CutScratch {
         if spec.cold.live.is_some() {
             text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align)
         } else {
-            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align, false)
+            text.layout_cut_probe_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, &self.span_styles, scale, max_w, align)
         }
     }
 }

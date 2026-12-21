@@ -107,12 +107,32 @@ pub(crate) fn walk_preorder_inclusive(
 }
 
 /// Stackless reverse pre-order walk of `root`'s subtree, stopping early on [`ControlFlow::Break`].
+#[inline]
 pub(crate) fn for_each_rev_preorder<T>(
     tree: &TreeState,
     root: usize,
     mut visit: impl FnMut(usize) -> ControlFlow<T>,
 ) -> Option<T> {
-    tree.get_node(root)?;
+    let mut out = None;
+    for_each_rev_preorder_dyn(tree, root, &mut |cur| match visit(cur) {
+        ControlFlow::Break(v) => {
+            out = Some(v);
+            true
+        }
+        ControlFlow::Continue(()) => false,
+    });
+    out
+}
+
+#[inline(never)]
+fn for_each_rev_preorder_dyn(
+    tree: &TreeState,
+    root: usize,
+    visit: &mut dyn FnMut(usize) -> bool,
+) -> bool {
+    if tree.get_node(root).is_none() {
+        return false;
+    }
     let descend_right = |mut u: usize| -> usize {
         while let Some(c) = tree.last_child(u) {
             u = c;
@@ -121,16 +141,18 @@ pub(crate) fn for_each_rev_preorder<T>(
     };
     let mut cur = descend_right(root);
     loop {
-        if let ControlFlow::Break(v) = visit(cur) {
-            return Some(v);
+        if visit(cur) {
+            return true;
         }
         if cur == root {
-            return None;
+            return false;
         }
         cur = if let Some(prev) = tree.prev_sibling(cur) {
             descend_right(prev)
+        } else if let Some(parent) = tree.parent_of(cur) {
+            parent
         } else {
-            tree.parent_of(cur)?
+            return false;
         };
     }
 }

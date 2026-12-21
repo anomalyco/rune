@@ -52,18 +52,20 @@ pub(crate) fn cursor_rect_inset_flags(mask: NSWindowStyleMask) -> (bool, bool) {
     (resizable_frame, resizable_frame && mask.contains(NSWindowStyleMask::FullSizeContentView))
 }
 
+/// Computes the cursor-rect kind and rectangle in `RuneView`'s flipped local coordinates.
+///
+/// Hidden cursors cover the full `bounds`. All visible cursors — including the default
+/// `arrowCursor` — are inset by [`MACOS_RESIZE_EDGE_INSET`] when `inset_edges` is set so
+/// `NSThemeFrame`'s outer resize-edge hit zone remains unobstructed while AppKit still has an
+/// interior rect to restore after leaving a non-arrow cursor (such as `iBeamCursor`).
 pub(crate) fn cursor_rect_action(
     visible: bool,
-    is_default_arrow: bool,
     bounds: NSRect,
     inset_edges: bool,
     inset_top: bool,
 ) -> Option<(CursorRectKind, NSRect)> {
     if !visible {
         return Some((CursorRectKind::Invisible, bounds));
-    }
-    if is_default_arrow {
-        return None;
     }
     let rect = if inset_edges {
         let inset = MACOS_RESIZE_EDGE_INSET;

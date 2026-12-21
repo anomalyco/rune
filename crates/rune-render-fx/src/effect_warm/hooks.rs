@@ -261,6 +261,7 @@ fn run_chained_effect_warm_impl(
         bind_layout: built.bind_layout.clone(),
         shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
         uber_key,
+        is_software_adapter: matches!(device.adapter_info().device_type, rune_gpu::DeviceType::Cpu),
         format: plan.format,
         layer_format: plan.layer_format,
         vertex_entry: "vs",

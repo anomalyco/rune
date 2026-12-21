@@ -88,79 +88,81 @@ impl super::MemoCache {
         {
             return 0;
         }
-        let mut scratch = std::mem::take(&mut self.cold_evict_scratch);
-        scratch.clear();
-        scratch.extend(
-            self.entries
-                .values()
-                .chain(self.digest_entries.values())
-                .filter(|e| proven_cold(e, since) && aged(e.cold.cold_at_s, now_s, max_age_s))
-                .map(|e| super::ColdEvictItem {
-                    cold_since: e.cold.cold_since,
-                    pass: e.pass,
-                    depth: e.depth,
-                    sort_len: e.id.sort_len(),
-                    id: e.id.clone(),
-                }),
-        );
-        if scratch.is_empty() {
-            self.cold_evict_scratch = scratch;
+        let has_aged = self
+            .entries
+            .values()
+            .chain(self.digest_entries.values())
+            .any(|e| proven_cold(e, since) && aged(e.cold.cold_at_s, now_s, max_age_s));
+        if !has_aged {
             return 0;
         }
-        let live = self.live_reachable(since);
-        let mut dropped: rune_core::HashSet<super::EntryKey> =
-            rune_core::HashSet::default();
-        for item in scratch.drain(..) {
-            if !live.contains(&item.id) && self.remove_entry(&item.id).is_some() {
-                dropped.insert(item.id);
+        let evict_keys = self.collect_expired_cold_keys(since, now_s, max_age_s);
+        let mut removed = 0;
+        for id in evict_keys {
+            if self.remove_entry(&id).is_some() {
+                removed += 1;
             }
         }
-        // A cold parent's `Built` and reads cover the dropped child; drop the parent too, so a
-        // later hit can't revive a parent whose nested memo is gone. Only cold parents cascade:
-        // a live root (or anything it reaches) stops the walk.
-        while !dropped.is_empty() {
-            scratch.clear();
-            scratch.extend(
-                self.entries
-                    .values()
-                    .chain(self.digest_entries.values())
-                    .filter(|e| {
-                        proven_cold(e, since)
-                            && !live.contains(&e.id)
-                            && e.cold.nested.iter().any(|nid| dropped.contains(nid))
-                    })
-                    .map(|e| super::ColdEvictItem {
-                        cold_since: e.cold.cold_since,
-                        pass: e.pass,
-                        depth: e.depth,
-                        sort_len: e.id.sort_len(),
-                        id: e.id.clone(),
-                    }),
-            );
-            if scratch.is_empty() {
-                break;
-            }
-            for item in scratch.drain(..) {
-                if self.remove_entry(&item.id).is_some() {
-                    dropped.insert(item.id);
-                }
-            }
-        }
-        scratch.clear();
-        self.cold_evict_scratch = scratch;
-        if dropped.is_empty() {
+        if removed == 0 {
             return 0;
         }
         self.sync_gauges();
-        dropped.len()
+        removed
+    }
+
+    /// Collects the owned keys of all non-live proven-cold entries that are aged or transitively
+    /// nest an evicted entry, borrowing `&EntryKey` until the final evicted set is materialized.
+    fn collect_expired_cold_keys(
+        &self,
+        since: u64,
+        now_s: f64,
+        max_age_s: f64,
+    ) -> Vec<super::EntryKey> {
+        let live = self.live_reachable(since);
+        let mut candidates: Vec<&super::Entry> = Vec::new();
+        let mut evicted: Vec<bool> = Vec::new();
+        let mut queue: Vec<u32> = Vec::new();
+        let mut has_non_aged_nested = false;
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            if !proven_cold(e, since) || live.contains(&e.id) {
+                continue;
+            }
+            let is_aged = aged(e.cold.cold_at_s, now_s, max_age_s);
+            let idx = u32::try_from(candidates.len())
+                .expect("cold memo candidate count fits in u32");
+            candidates.push(e);
+            evicted.push(is_aged);
+            if is_aged {
+                queue.push(idx);
+            } else if e.cold.get().is_some_and(|c| !c.nested.is_empty()) {
+                has_non_aged_nested = true;
+            }
+        }
+        drop(live);
+        let count = candidates.len();
+        if queue.is_empty() {
+            return Vec::new();
+        }
+        if queue.len() == count {
+            return candidates.into_iter().map(|e| e.id.clone()).collect();
+        }
+        if has_non_aged_nested {
+            // A cold parent's `Built` and reads cover the dropped child; drop the parent too, so a
+            // later hit can't revive a parent whose nested memo is gone. Only non-live proven-cold
+            // candidates enter this graph: a live root (or anything it reaches) stops the walk.
+            cascade_cold_parents(&candidates, &mut evicted, &mut queue);
+        }
+        queue
+            .into_iter()
+            .map(|idx| candidates[idx as usize].id.clone())
+            .collect()
     }
 
     /// Every memo id a live entry reaches through `nested`, transitively. Live entries
     /// themselves fail `proven_cold`, so only their nested closure needs recording.
-    fn live_reachable(&self, since: u64) -> rune_core::HashSet<super::EntryKey> {
-        let mut reached: rune_core::HashSet<super::EntryKey> =
-            rune_core::HashSet::default();
-        let mut stack: Vec<super::EntryKey> = Vec::new();
+    fn live_reachable(&self, since: u64) -> rune_core::HashSet<&super::EntryKey> {
+        let mut reached: rune_core::HashSet<&super::EntryKey> = rune_core::HashSet::default();
+        let mut stack: Vec<&super::EntryKey> = Vec::new();
         for e in self
             .entries
             .values()
@@ -168,11 +170,11 @@ impl super::MemoCache {
             .filter(|e| !proven_cold(e, since))
         {
             if let Some(c) = e.cold.get() {
-                stack.extend_from_slice(&c.nested);
+                stack.extend(&c.nested);
             }
         }
         while let Some(id) = stack.pop() {
-            let entry = match &id {
+            let entry = match id {
                 super::EntryKey::Named(name) => self.entries.get(name),
                 super::EntryKey::Digest(dk) => self.digest_entries.get(dk),
             };
@@ -180,7 +182,7 @@ impl super::MemoCache {
                 && reached.insert(id)
                 && let Some(c) = e.cold.get()
             {
-                stack.extend_from_slice(&c.nested);
+                stack.extend(&c.nested);
             }
         }
         reached
@@ -189,7 +191,8 @@ impl super::MemoCache {
     /// Seeds `seen` with every shared `Rc` address already accounted inside this `MemoCache`'s
     /// entries (`entries` and `digest_entries`, both live and cold) — keys, `Handlers`,
     /// `HandlersRare`, captured handler closures, `VisualCold` / `VisualRare` / `VisualRareExtra`, `TextSpec`
-    /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), and `ElCold::focus`.
+    /// (including `TextCold` / `TextRare` / `TextExtra` / `copy_prefix`), `ElCold::focus`, and
+    /// `ElCold::a11y.more`.
     ///
     /// Used by `TreeState::retained_bytes` and `ParkedSubtrees` snapshots so `Rc` boxes shared
     /// with any cached `memo(...)` / `region(...)` / digest `cached(...)` entry are never
@@ -230,6 +233,80 @@ impl super::MemoCache {
     }
 }
 
+/// Expands `queue` and `evicted` upward across non-aged `candidates` whose `nested` references an
+/// evicted candidate, using a flat CSR reverse-adjacency graph for `O(C + |nested|)` traversal.
+fn cascade_cold_parents(
+    candidates: &[&super::Entry],
+    evicted: &mut [bool],
+    queue: &mut Vec<u32>,
+) {
+    let count = candidates.len();
+    let mut index: rune_core::HashMap<&super::EntryKey, u32> =
+        rune_core::HashMap::with_capacity_and_hasher(count, Default::default());
+    for (idx, e) in candidates.iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).expect("cold memo candidate index fits in u32");
+        index.insert(&e.id, idx_u32);
+    }
+    let mut rev_offs = vec![0u32; count + 1];
+    for (parent_idx, parent) in candidates.iter().enumerate() {
+        if evicted[parent_idx] {
+            continue;
+        }
+        let Some(c) = parent.cold.get() else {
+            continue;
+        };
+        for nid in &c.nested {
+            if let Some(&child_idx) = index.get(nid) {
+                let slot = &mut rev_offs[child_idx as usize + 1];
+                *slot = slot.checked_add(1).expect("reverse nested edge count fits in u32");
+            }
+        }
+    }
+    let mut total = 0u32;
+    for off in &mut rev_offs {
+        total = total.checked_add(*off).expect("reverse nested edge count fits in u32");
+        *off = total;
+    }
+    if total == 0 {
+        return;
+    }
+    let mut cursor = rev_offs[..count].to_vec();
+    let mut rev_parents = vec![0u32; total as usize];
+    for (parent_idx, parent) in candidates.iter().enumerate() {
+        if evicted[parent_idx] {
+            continue;
+        }
+        let Some(c) = parent.cold.get() else {
+            continue;
+        };
+        let parent_u32 =
+            u32::try_from(parent_idx).expect("cold memo candidate index fits in u32");
+        for nid in &c.nested {
+            if let Some(&child_idx) = index.get(nid) {
+                let pos = &mut cursor[child_idx as usize];
+                rev_parents[*pos as usize] = parent_u32;
+                *pos += 1;
+            }
+        }
+    }
+    drop(index);
+    drop(cursor);
+    let mut head = 0;
+    while head < queue.len() {
+        let child = queue[head] as usize;
+        head += 1;
+        let start = rev_offs[child] as usize;
+        let end = rev_offs[child + 1] as usize;
+        for &parent in &rev_parents[start..end] {
+            let slot = &mut evicted[parent as usize];
+            if !*slot {
+                *slot = true;
+                queue.push(parent);
+            }
+        }
+    }
+}
+
 fn seed_entry_rc_addrs(e: &super::Entry, seen: &mut rune_core::HashSet<usize>) {
     fn visit_el(el: &crate::El, seen: &mut rune_core::HashSet<usize>) {
         if let Some(k) = el.key.shared_str() {
@@ -253,10 +330,13 @@ fn seed_entry_rc_addrs(e: &super::Entry, seen: &mut rune_core::HashSet<usize>) {
         {
             let _ = spec.retained_bytes(seen);
         }
-        if let Some(c) = el.cold.get()
-            && let Some(f) = c.focus.get()
-        {
-            seen.insert(std::ptr::from_ref(f).addr());
+        if let Some(c) = el.cold.get() {
+            if let Some(f) = c.focus.get() {
+                seen.insert(std::ptr::from_ref(f).addr());
+            }
+            if let Some(m) = c.a11y.more.as_ref() {
+                seen.insert(m.rc_addr());
+            }
         }
         if let Some(shared) = el.memo_children()
             && seen.insert(std::ptr::from_ref(shared.as_ref()).addr())

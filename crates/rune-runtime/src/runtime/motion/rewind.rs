@@ -122,6 +122,7 @@ impl RewindTargetCache {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn rebuild_for_test(
         &mut self,
@@ -146,7 +147,7 @@ impl RewindTargetCache {
             tape_synced,
             has_secure_nodes,
             targets,
-            lookup_slot,
+            &lookup_slot,
         );
         self.baseline_synced
     }
@@ -172,6 +173,7 @@ impl RewindTargetCache {
     /// by `(NodeId, path_fx_hash, path_len)` when `tape_id` and `compaction_epoch` match (with no
     /// secure nodes or prior duplicate keys) without cloning `NodePath` or recomputing
     /// `StableKey::for_path` / `Tape::lookup_slot`.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn rebuild(
         &mut self,
@@ -184,7 +186,7 @@ impl RewindTargetCache {
         tape_synced: bool,
         has_secure_nodes: bool,
         targets: &[usize],
-        lookup_slot: impl Fn(crate::rewind::StableKey) -> Option<u32>,
+        lookup_slot: &dyn Fn(crate::rewind::StableKey) -> Option<u32>,
     ) {
         let can_carry = self.valid
             && self.tape_id == tape_id
@@ -406,7 +408,7 @@ impl tracks::MotionState {
                             tape_synced,
                             false,
                             lists.rewind_targets(nodes),
-                            |key| tape.lookup_slot(key),
+                            &|key| tape.lookup_slot(key),
                         );
                     } else {
                         #[cfg(any(test, feature = "test-helpers"))]
@@ -498,7 +500,7 @@ impl tracks::MotionState {
                             false,
                             false,
                             lists.rewind_targets(nodes),
-                            |key| tape.lookup_slot(key),
+                            &|key| tape.lookup_slot(key),
                         );
                     }
                     tape.begin(clock, viewport);
@@ -650,7 +652,7 @@ impl tracks::MotionState {
                         true,
                         self.has_secure_nodes,
                         lists.rewind_targets(nodes),
-                        |key| tape.lookup_slot(key),
+                        &|key| tape.lookup_slot(key),
                     );
                 }
                 // Duplicate StableKeys follow first-sample-wins semantics in `Tape::record_sample`:

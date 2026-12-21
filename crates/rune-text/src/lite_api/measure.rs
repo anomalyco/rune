@@ -182,6 +182,43 @@ pub fn content_widths_styled(
     content_widths_with(text, spans, style, options)
 }
 
+#[doc(hidden)]
+pub struct ContentWidthsBatch<'a>(std::marker::PhantomData<&'a ()>);
+
+impl ContentWidthsBatch<'_> {
+    pub fn content_widths(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        content_widths_styled(text, spans, span_styles, style, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn content_widths_padded_ascii_code(
+        &mut self,
+        _text: &str,
+        _style: TextStyle,
+        _pad_size: Option<f32>,
+        _pad_letter_spacing: Option<f32>,
+        _code_weight: Option<f32>,
+        _code_size: Option<f32>,
+        _code_features: &[([u8; 4], u16)],
+        _options: RichLayoutOptions,
+    ) -> Option<(f32, f32)> {
+        None
+    }
+}
+
+#[doc(hidden)]
+pub fn with_content_widths<R>(f: impl FnOnce(&mut ContentWidthsBatch<'_>) -> R) -> R {
+    let mut batch = ContentWidthsBatch(std::marker::PhantomData);
+    f(&mut batch)
+}
+
 pub fn measure_line_metrics(text: &str, style: TextStyle, max_width: Option<f32>) -> Vec<MeasuredLineMetrics> {
     let (_, h) = measure(text, &[], style, max_width);
     if text.is_empty() {
@@ -289,6 +326,10 @@ pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> { None }
 pub fn lend<R>(_text: &mut TextSystem, f: impl FnOnce() -> R) -> R { f() }
 #[doc(hidden)]
 pub fn font_epoch() -> u64 { 0 }
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> { Some(0) }
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 pub fn metrics_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 
 pub struct FamiliesGuard;

@@ -267,7 +267,7 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
     let (gate_doc, gate_ranges) = build_doc(70, "\n", |i| match i % 5 {
         0 => format!("dirty arrow {i:02} a->b amber lantern orchard quiet harbor"),
         1 => format!("dirty fat {i:02} 12=>34 amber lantern orchard quiet harbor"),
-        2 => format!("dirty colon {i:02}: amber lantern orchard quiet harbor"),
+        2 => format!("dirty colon {i:02}:30 amber lantern orchard quiet harbor"),
         3 => format!("tabbed\t{i:02} amber lantern orchard quiet harbor"),
         _ => over_cap.clone(),
     });

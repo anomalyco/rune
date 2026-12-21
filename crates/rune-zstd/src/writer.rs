@@ -21,8 +21,7 @@ enum HeaderState {
     },
 }
 
-struct OpenEncoder<W> {
-    writer: W,
+struct OpenEncoder {
     header: HeaderState,
     history: Vec<u8>,
     committed: usize,
@@ -33,19 +32,24 @@ struct OpenEncoder<W> {
     scratch: EncodeScratch,
 }
 
-enum EncoderState<W> {
-    Open(OpenEncoder<W>),
+enum EncoderState {
+    Open(OpenEncoder),
     Closing {
-        writer: W,
         pending: Vec<u8>,
         pending_pos: usize,
     },
-    Closed(W),
+    Closed,
     Taken,
 }
 
-fn drain_pending<W: Write>(
-    writer: &mut W,
+#[cold]
+#[inline(never)]
+fn broken_pipe(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, msg)
+}
+
+fn drain_pending(
+    writer: &mut dyn Write,
     pending: &mut Vec<u8>,
     pos: &mut usize,
 ) -> io::Result<()> {
@@ -67,7 +71,7 @@ fn drain_pending<W: Write>(
     Ok(())
 }
 
-fn flush_retry<W: Write>(writer: &mut W) -> io::Result<()> {
+fn flush_retry(writer: &mut dyn Write) -> io::Result<()> {
     loop {
         match writer.flush() {
             Ok(()) => return Ok(()),
@@ -77,8 +81,8 @@ fn flush_retry<W: Write>(writer: &mut W) -> io::Result<()> {
     }
 }
 
-fn emit_next_block<W>(
-    st: &mut OpenEncoder<W>,
+fn emit_next_block(
+    st: &mut OpenEncoder,
     options: EncodeOptions,
     count: usize,
     last: bool,
@@ -136,28 +140,17 @@ fn emit_next_block<W>(
     }
 }
 
-/// Streaming [`Write`] adapter that emits a single RFC 8878 Zstandard frame.
-///
-/// For non-blocking writers, call [`Self::try_finish`] repeatedly until it returns `Ok(())` (it
-/// retains pending trailer bytes across [`io::ErrorKind::WouldBlock`] without duplicating the
-/// final block or consuming `self`), then call [`Self::finish`] to recover the inner writer.
-pub struct Encoder<W: Write> {
+struct EncoderCore {
     options: EncodeOptions,
-    state: EncoderState<W>,
+    state: EncoderState,
 }
 
-impl<W: Write> Encoder<W> {
-    /// Creates a new streaming encoder writing to `writer` at `level`.
-    pub fn new(writer: W, level: i32) -> Self {
-        Self::with_options(writer, EncodeOptions::new(level))
-    }
-
-    /// Creates a new streaming encoder writing to `writer` with `options`.
-    pub fn with_options(writer: W, options: EncodeOptions) -> Self {
+impl EncoderCore {
+    #[inline(never)]
+    fn with_options(options: EncodeOptions) -> Self {
         Self {
             options,
             state: EncoderState::Open(OpenEncoder {
-                writer,
                 header: HeaderState::Pending,
                 history: Vec::new(),
                 committed: 0,
@@ -170,10 +163,8 @@ impl<W: Write> Encoder<W> {
         }
     }
 
-    /// Sets the frame `window_log` (`10..=31`, or `0` for [`DEFAULT_WINDOW_LOG`]).
-    ///
-    /// Must be called before any bytes are written or flushed.
-    pub fn window_log(&mut self, window_log: u32) -> Result<&mut Self, ZstdError> {
+    #[inline(never)]
+    fn window_log(&mut self, window_log: u32) -> Result<(), ZstdError> {
         let EncoderState::Open(ref st) = self.state else {
             return Err(ZstdError::InvalidParameter);
         };
@@ -187,13 +178,11 @@ impl<W: Write> Encoder<W> {
         } else {
             self.options.window_log = window_log;
         }
-        Ok(self)
+        Ok(())
     }
 
-    /// Enables or disables the trailing 32-bit `xxHash64` content checksum.
-    ///
-    /// Must be called before the frame header has been emitted.
-    pub fn include_checksum(&mut self, enabled: bool) -> Result<&mut Self, ZstdError> {
+    #[inline(never)]
+    fn include_checksum(&mut self, enabled: bool) -> Result<(), ZstdError> {
         let EncoderState::Open(ref st) = self.state else {
             return Err(ZstdError::InvalidParameter);
         };
@@ -201,15 +190,11 @@ impl<W: Write> Encoder<W> {
             return Err(ZstdError::InvalidParameter);
         }
         self.options.checksum = enabled;
-        Ok(self)
+        Ok(())
     }
 
-    /// Emits the final block and optional content checksum once, then drains and flushes pending
-    /// output without consuming `self`.
-    ///
-    /// Safe to retry after [`io::ErrorKind::WouldBlock`]; [`io::ErrorKind::Interrupted`] is
-    /// retried automatically. Idempotent once the frame has finished flushing.
-    pub fn try_finish(&mut self) -> io::Result<()> {
+    #[inline(never)]
+    fn try_finish_dyn(&mut self, writer: &mut dyn Write) -> io::Result<()> {
         if matches!(self.state, EncoderState::Open(_)) {
             let max_chunk = self.max_chunk_size();
             let EncoderState::Open(mut st) = mem::replace(&mut self.state, EncoderState::Taken)
@@ -229,46 +214,69 @@ impl<W: Write> Encoder<W> {
                 st.pending.extend_from_slice(&h.checksum().to_le_bytes());
             }
             self.state = EncoderState::Closing {
-                writer: st.writer,
                 pending: st.pending,
                 pending_pos: st.pending_pos,
             };
         }
         match &mut self.state {
             EncoderState::Closing {
-                writer,
                 pending,
                 pending_pos,
             } => {
                 drain_pending(writer, pending, pending_pos)?;
                 flush_retry(writer)?;
-                let EncoderState::Closing { writer, .. } =
-                    mem::replace(&mut self.state, EncoderState::Taken)
-                else {
-                    unreachable!();
-                };
-                self.state = EncoderState::Closed(writer);
+                self.state = EncoderState::Closed;
                 Ok(())
             }
-            EncoderState::Closed(_) => Ok(()),
-            EncoderState::Taken | EncoderState::Open(_) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "encoder already finished",
-            )),
+            EncoderState::Closed => Ok(()),
+            EncoderState::Taken | EncoderState::Open(_) => {
+                Err(broken_pipe("encoder already finished"))
+            }
         }
     }
 
-    /// Finalizes the frame (if not already finalized via [`Self::try_finish`]), flushes the inner
-    /// writer, and returns it.
-    pub fn finish(mut self) -> io::Result<W> {
-        self.try_finish()?;
-        match mem::replace(&mut self.state, EncoderState::Taken) {
-            EncoderState::Closed(writer) => Ok(writer),
-            _ => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "encoder already finished",
-            )),
+    #[inline(never)]
+    fn write_dyn(&mut self, writer: &mut dyn Write, data: &[u8]) -> io::Result<usize> {
+        let max_blk = self.max_chunk_size();
+        let EncoderState::Open(ref mut st) = self.state else {
+            return Err(broken_pipe("write to finished encoder"));
+        };
+        drain_pending(writer, &mut st.pending, &mut st.pending_pos)?;
+        if data.is_empty() {
+            return Ok(0);
         }
+        while st.history.len() - st.committed >= max_blk {
+            emit_next_block(st, self.options, max_blk, false);
+            drain_pending(writer, &mut st.pending, &mut st.pending_pos)?;
+        }
+        let space = max_blk - (st.history.len() - st.committed);
+        let take = data.len().min(space);
+        st.history.extend_from_slice(&data[..take]);
+        Ok(take)
+    }
+
+    #[inline(never)]
+    fn flush_dyn(&mut self, writer: &mut dyn Write) -> io::Result<()> {
+        if matches!(self.state, EncoderState::Closing { .. }) {
+            return self.try_finish_dyn(writer);
+        }
+        let max_blk = self.max_chunk_size();
+        let EncoderState::Open(ref mut st) = self.state else {
+            return Err(broken_pipe("flush on finished encoder"));
+        };
+        while st.history.len() > st.committed {
+            let take = (st.history.len() - st.committed).min(max_blk);
+            emit_next_block(st, self.options, take, false);
+        }
+        drain_pending(writer, &mut st.pending, &mut st.pending_pos)?;
+        flush_retry(writer)
+    }
+
+    fn needs_finish(&self) -> bool {
+        matches!(
+            self.state,
+            EncoderState::Open(_) | EncoderState::Closing { .. }
+        )
     }
 
     fn max_chunk_size(&self) -> usize {
@@ -277,55 +285,91 @@ impl<W: Write> Encoder<W> {
     }
 }
 
+/// Streaming [`Write`] adapter that emits a single RFC 8878 Zstandard frame.
+///
+/// For non-blocking writers, call [`Self::try_finish`] repeatedly until it returns `Ok(())` (it
+/// retains pending trailer bytes across [`io::ErrorKind::WouldBlock`] without duplicating the
+/// final block or consuming `self`), then call [`Self::finish`] to recover the inner writer.
+pub struct Encoder<W: Write> {
+    writer: Option<W>,
+    core: EncoderCore,
+}
+
+impl<W: Write> Encoder<W> {
+    /// Creates a new streaming encoder writing to `writer` at `level`.
+    pub fn new(writer: W, level: i32) -> Self {
+        Self::with_options(writer, EncodeOptions::new(level))
+    }
+
+    /// Creates a new streaming encoder writing to `writer` with `options`.
+    pub fn with_options(writer: W, options: EncodeOptions) -> Self {
+        Self {
+            writer: Some(writer),
+            core: EncoderCore::with_options(options),
+        }
+    }
+
+    /// Sets the frame `window_log` (`10..=31`, or `0` for [`DEFAULT_WINDOW_LOG`]).
+    ///
+    /// Must be called before any bytes are written or flushed.
+    pub fn window_log(&mut self, window_log: u32) -> Result<&mut Self, ZstdError> {
+        self.core.window_log(window_log)?;
+        Ok(self)
+    }
+
+    /// Enables or disables the trailing 32-bit `xxHash64` content checksum.
+    ///
+    /// Must be called before the frame header has been emitted.
+    pub fn include_checksum(&mut self, enabled: bool) -> Result<&mut Self, ZstdError> {
+        self.core.include_checksum(enabled)?;
+        Ok(self)
+    }
+
+    /// Emits the final block and optional content checksum once, then drains and flushes pending
+    /// output without consuming `self`.
+    ///
+    /// Safe to retry after [`io::ErrorKind::WouldBlock`]; [`io::ErrorKind::Interrupted`] is
+    /// retried automatically. Idempotent once the frame has finished flushing.
+    pub fn try_finish(&mut self) -> io::Result<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(broken_pipe("encoder already finished"));
+        };
+        self.core.try_finish_dyn(writer)
+    }
+
+    /// Finalizes the frame (if not already finalized via [`Self::try_finish`]), flushes the inner
+    /// writer, and returns it.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.try_finish()?;
+        match (
+            mem::replace(&mut self.core.state, EncoderState::Taken),
+            self.writer.take(),
+        ) {
+            (EncoderState::Closed, Some(writer)) => Ok(writer),
+            _ => Err(broken_pipe("encoder already finished")),
+        }
+    }
+}
+
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let max_blk = self.max_chunk_size();
-        let EncoderState::Open(ref mut st) = self.state else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "write to finished encoder",
-            ));
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(broken_pipe("write to finished encoder"));
         };
-        drain_pending(&mut st.writer, &mut st.pending, &mut st.pending_pos)?;
-        if data.is_empty() {
-            return Ok(0);
-        }
-        while st.history.len() - st.committed >= max_blk {
-            emit_next_block(st, self.options, max_blk, false);
-            drain_pending(&mut st.writer, &mut st.pending, &mut st.pending_pos)?;
-        }
-        let space = max_blk - (st.history.len() - st.committed);
-        let take = data.len().min(space);
-        st.history.extend_from_slice(&data[..take]);
-        Ok(take)
+        self.core.write_dyn(writer, data)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if matches!(self.state, EncoderState::Closing { .. }) {
-            return self.try_finish();
-        }
-        let max_blk = self.max_chunk_size();
-        let EncoderState::Open(ref mut st) = self.state else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "flush on finished encoder",
-            ));
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(broken_pipe("flush on finished encoder"));
         };
-        while st.history.len() > st.committed {
-            let take = (st.history.len() - st.committed).min(max_blk);
-            emit_next_block(st, self.options, take, false);
-        }
-        drain_pending(&mut st.writer, &mut st.pending, &mut st.pending_pos)?;
-        flush_retry(&mut st.writer)
+        self.core.flush_dyn(writer)
     }
 }
 
 impl<W: Write> Drop for Encoder<W> {
     fn drop(&mut self) {
-        if matches!(
-            self.state,
-            EncoderState::Open(_) | EncoderState::Closing { .. }
-        ) {
+        if self.core.needs_finish() {
             self.try_finish().ok();
         }
     }

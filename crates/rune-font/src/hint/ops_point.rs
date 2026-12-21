@@ -153,6 +153,7 @@ impl Vm<'_> {
         self.push(val.0)
     }
 
+    #[inline(never)]
     pub(crate) fn op_scfs(&mut self) -> Result<(), HintError> {
         let value = self.pop_f26()?;
         let p = self.pop_usize()?;
@@ -168,6 +169,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_md(&mut self, op: u8) -> Result<(), HintError> {
         let p1 = self.pop_usize()?;
         let p2 = self.pop_usize()?;
@@ -203,6 +205,7 @@ impl Vm<'_> {
         self.push(self.graphics.retained.ppem.wrapping_mul(64))
     }
 
+    #[inline(never)]
     pub(crate) fn op_mdap(&mut self, op: u8) -> Result<(), HintError> {
         let p = self.pop_usize()?;
         let zp0 = self.graphics.zp0;
@@ -225,6 +228,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_miap(&mut self, op: u8) -> Result<(), HintError> {
         let cvt_ix = self.pop_usize()?;
         let p = self.pop_usize()?;
@@ -261,6 +265,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_mdrp(&mut self, op: u8) -> Result<(), HintError> {
         let p = self.pop_usize()?;
         let zp0 = self.graphics.zp0;
@@ -312,6 +317,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_mirp(&mut self, op: u8) -> Result<(), HintError> {
         let raw_n = self.pop()?;
         let p = self.pop_usize()?;
@@ -390,6 +396,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_shp(&mut self, op: u8) -> Result<(), HintError> {
         let disp = self.point_displacement(op)?;
         let count = self.graphics.loop_counter;
@@ -402,6 +409,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_shc(&mut self, op: u8) -> Result<(), HintError> {
         let contour_ix = self.pop_usize()?;
         let zp2 = self.graphics.zp2;
@@ -428,6 +436,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_shz(&mut self, op: u8) -> Result<(), HintError> {
         ZoneId::from_i32(self.pop()?)?;
         let disp = self.point_displacement(op)?;
@@ -448,6 +457,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_shpix(&mut self) -> Result<(), HintError> {
         let in_twilight = self.graphics.zp0.is_twilight()
             || self.graphics.zp1.is_twilight()
@@ -476,6 +486,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_msirp(&mut self, op: u8) -> Result<(), HintError> {
         let dist = self.pop_f26()?;
         let p = self.pop_usize()?;
@@ -504,6 +515,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_alignrp(&mut self) -> Result<(), HintError> {
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;

@@ -22,6 +22,8 @@ pub mod long_text;
 pub mod macos;
 mod model;
 mod roles;
+#[cfg(any(test, all(target_os = "macos", feature = "macos")))]
+pub(crate) mod shortcut;
 pub mod text;
 mod tree;
 #[cfg(all(target_os = "windows", feature = "windows"))]

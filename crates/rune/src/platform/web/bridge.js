@@ -112,6 +112,35 @@ function clearPreeditState(h) {
     h.preeditSel = null;
 }
 
+function clearImeHardResetPending(h) {
+    h.imeHardResetPending = false;
+    if (h.imeHardResetTimer) {
+        clearTimeout(h.imeHardResetTimer);
+        h.imeHardResetTimer = 0;
+    }
+}
+
+function clearImeHardReset(h) {
+    h.imeHardResetGen = 0;
+    clearImeHardResetPending(h);
+}
+
+function armImeHardReset(h) {
+    clearImeHardReset(h);
+    h.imeHardResetGen = h.syncGen;
+    h.imeHardResetPending = true;
+    if (typeof setTimeout === 'function') {
+        let timer = 0;
+        timer = setTimeout(() => {
+            if (!h.disposed && timer && h.imeHardResetTimer === timer) {
+                h.imeHardResetTimer = 0;
+                h.imeHardResetPending = false;
+            }
+        }, 0);
+        h.imeHardResetTimer = timer;
+    }
+}
+
 function replacement(
     old, next, composition, caret, clampSel, allowEqual = false,
     selStart = caret, selEnd = caret, compRange = null,
@@ -155,17 +184,24 @@ function replacement(
             end = compRange[1];
             nextEnd = compRange[0] + len;
             matched = true;
-        } else if (old !== next && len + delta >= 0) {
-            let rawSuffix = 0;
-            const maxSuffix = Math.min(old.length - minEnd, next.length);
-            while (rawSuffix < maxSuffix && old[old.length - 1 - rawSuffix] === next[next.length - 1 - rawSuffix]) rawSuffix++;
-            const lo = Math.max(0, selEnd - len, next.length - rawSuffix - len);
-            const hi = Math.min(selStart, rawPrefix, next.length - len);
+        } else if (len + delta >= 0 && (old !== next || (!clampSel && len > 0))) {
+            let lo, hi;
+            if (old !== next) {
+                let rawSuffix = 0;
+                const maxSuffix = Math.min(old.length - minEnd, next.length);
+                while (rawSuffix < maxSuffix && old[old.length - 1 - rawSuffix] === next[next.length - 1 - rawSuffix]) rawSuffix++;
+                lo = Math.max(0, selEnd - len, next.length - rawSuffix - len);
+                hi = Math.min(selStart, rawPrefix, next.length - len);
+            } else {
+                lo = Math.max(0, selEnd - len);
+                hi = Math.min(selStart, next.length - len);
+            }
             const pref = compRange ? compRange[0] : caret - len;
             let best = -1, bestDist = Infinity;
             for (let from = lo; from <= hi; from++) {
                 const to = from + len + delta;
-                if (boundary(old, from, false) === from && boundary(old, to, true) === to
+                if (from <= maxStart && to >= minEnd
+                    && boundary(old, from, false) === from && boundary(old, to, true) === to
                     && next.slice(from, from + len) === composition) {
                     const dist = Math.abs(from - pref);
                     if (dist < bestDist) { best = from; bestDist = dist; }
@@ -324,6 +360,38 @@ function shouldPreventKeydown(event, inField, used, copyText) {
     return Boolean(used);
 }
 
+// On macOS, calling `preventDefault()` on an unhandled Control chord inside a focused text field
+// stops browsers such as Firefox from calling `[NSTextInputContext handleEvent:]`, blocking Cocoa
+// `~/Library/KeyBindings/DefaultKeyBinding.dict` bindings (such as `^w` -> `deleteWordBackward:`).
+// Defer `preventDefault()` until after Rune runs, then cancel only if Rune consumes the key. Keep
+// Rune's built-in `control_binding_on` chords (and navigation, delete, function, media, browser,
+// modifier, and dead/IME keys) immediately prevented, and never defer outside an active text field.
+function isMacFieldControlChord(event, inField) {
+    if (!inField || !isMac()) return false;
+    if (!event.ctrlKey || event.metaKey || event.getModifierState?.('AltGraph')) return false;
+    const key = typeof event.key === 'string' ? event.key : '';
+    if (!key || key === 'Process' || key === 'Dead' || MOD_KEYS.includes(key)) return false;
+    if (key === 'Backspace' || key === 'Delete' || FIELD_NAV_KEYS.includes(key)) return false;
+    if (FUNCTION_KEY.test(key) || MEDIA_KEYS.includes(key) || BROWSER_NAV_KEYS.includes(key)) return false;
+    // Match Rust `web_key` (`crates/rune-runtime-a11y/src/runtime/web/runtime.rs`): keep single
+    // non-control ASCII characters (preserving ASCII remaps like Dvorak/Colemak) and fall back to
+    // physical `KeyA`–`KeyZ` for single non-ASCII characters.
+    if (!event.altKey) {
+        const chars = Array.from(key);
+        if (chars.length === 1) {
+            const cp = chars[0].codePointAt(0);
+            if (cp > 0x1f && (cp < 0x7f || cp > 0x9f)) {
+                const code = typeof event.code === 'string' ? event.code : '';
+                const ch = cp <= 0x7f
+                    ? chars[0].toLowerCase()
+                    : /^Key[A-Z]$/.test(code) ? code[3].toLowerCase() : '';
+                if (MAC_CONTROL_BINDINGS.includes(ch)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 function appWindow() {
     return navigator.standalone === true
         || matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)').matches;
@@ -345,6 +413,12 @@ const BROWSER_NAV_KEYS = [
     'BrowserFavorites',
     'BrowserStop',
 ];
+// Navigation keys shared between hidden text proxies and automation mirror textboxes.
+const FIELD_NAV_KEYS = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+// Built-in macOS Control-letter bindings handled directly by Rune (`KeyEvent::control_binding_on`
+// in `crates/rune-core/src/keys.rs`, matching `held & !SHIFT == CTRL`).
+const MAC_CONTROL_BINDINGS = ['a', 'b', 'e', 'f', 'p', 'n', 'd', 'h', 'k'];
+const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'Hyper'];
 
 const graphemeSegmenter = typeof Intl?.Segmenter === 'function'
     ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -434,6 +508,19 @@ const PAGE_CSS = `[data-rune-a11y] :focus-visible{outline:2px solid var(--rune-f
 [data-rune-a11y] ::selection{background:var(--rune-selection,rgba(80,150,255,.35));color:transparent}
 [data-rune-a11y] a,[data-rune-a11y] button{color:transparent;-webkit-tap-highlight-color:transparent}
 [data-rune-a11y] [data-rune-scroll-x]::-webkit-scrollbar{display:none}`;
+
+// Automation `<input>`/`<textarea>` mirrors keep the real `placeholder` attribute so Playwright
+// locators (`getByPlaceholder`) and AT see it while Rune paints the field on the canvas. Browser
+// UA stylesheets give `::placeholder` an explicit color that ignores inherited `color:transparent`;
+// vendor pseudo-element rules stay separated so an unrecognized selector never invalidates another.
+const AUTO_TEXTBOX_CSS = `[data-rune-a11y] input,[data-rune-a11y] textarea{color:transparent!important;-webkit-text-fill-color:transparent!important;caret-color:transparent!important}
+[data-rune-a11y] input::placeholder,[data-rune-a11y] textarea::placeholder{color:transparent!important;-webkit-text-fill-color:transparent!important;opacity:0!important}
+[data-rune-a11y] input::-webkit-input-placeholder,[data-rune-a11y] textarea::-webkit-input-placeholder{color:transparent!important;-webkit-text-fill-color:transparent!important;opacity:0!important}
+[data-rune-a11y] input::selection,[data-rune-a11y] textarea::selection{background:transparent;color:transparent}
+[data-rune-a11y] input[type="search"]::-webkit-search-cancel-button,[data-rune-a11y] input[type="search"]::-webkit-search-decoration,[data-rune-a11y] input[type="search"]::-webkit-search-results-button,[data-rune-a11y] input[type="search"]::-webkit-search-results-decoration{display:none!important;-webkit-appearance:none;appearance:none}
+[data-rune-a11y] input::-ms-clear{display:none!important}
+[data-rune-a11y] input::-ms-reveal{display:none!important}
+[data-rune-a11y] input::-webkit-credentials-auto-fill-button{display:none!important;visibility:hidden;pointer-events:none}`;
 
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
 const MAX_TRANSCODE_PIXELS = 4_000_000;
@@ -631,6 +718,20 @@ function canvasStyleRoot(canvas) {
     return shadow && typeof shadow.append === 'function' ? shadow : document.head;
 }
 
+function ensureA11yFormStyle(h) {
+    if (h.page || h.a11yStyle) return;
+    const target = shadowParentOf(h.canvas) || canvasStyleRoot(h.canvas);
+    if (!target) return;
+    const hasAppend = typeof target.append === 'function';
+    if (!hasAppend && typeof target.insertBefore !== 'function') return;
+    const style = document.createElement('style');
+    style.setAttribute('data-rune-a11y-style', '');
+    style.textContent = AUTO_TEXTBOX_CSS;
+    if (hasAppend) target.append(style);
+    else target.insertBefore(style, null);
+    h.a11yStyle = style;
+}
+
 function syncEmbeddedMirrorBox(h) {
     const canvasShadow = shadowParentOf(h.canvas);
     if (!h.embedded || h.page || (!canvasParentContainer(h.canvas) && !canvasShadow)) return;
@@ -724,27 +825,27 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         band.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow:hidden;overflow:clip;pointer-events:none;';
         canvas.replaceWith(band);
         band.append(canvas);
-        a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;';
+        a11y.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;overflow-x:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;touch-action:pan-y pinch-zoom;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         const style = document.createElement('style');
-        style.textContent = PAGE_CSS;
+        style.textContent = auto ? `${PAGE_CSS}\n${AUTO_TEXTBOX_CSS}` : PAGE_CSS;
         a11y.append(style);
         canvasRootContainer(canvas).append(a11y);
     } else if (embedded && canvasParentContainer(canvas)) {
         const container = canvasParentContainer(canvas);
         const styleHost = canvas.parentElement ?? (canvasShadowRoot(canvas)?.host || null);
         if (styleHost && getComputedStyle(styleHost).position === 'static') styleHost.style.position = 'relative';
-        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         if (canvas.parentElement && typeof canvas.after === 'function') canvas.after(a11y);
         else if (typeof container.insertBefore === 'function') container.insertBefore(a11y, canvas.nextSibling ?? null);
         else if (typeof container.append === 'function') container.append(a11y);
     } else {
-        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
-        selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
+        selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
@@ -766,6 +867,24 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         polite: createLiveRegion('polite', h.a11y),
         assertive: createLiveRegion('assertive', h.a11y),
     };
+    const onFontsDone = () => onA11yFontsChanged(h);
+    let fontHooks = globalThis[FONT_LOAD_HOOKS];
+    if (!fontHooks) { fontHooks = new Set(); globalThis[FONT_LOAD_HOOKS] = fontHooks; }
+    fontHooks.add(onFontsDone);
+    h.listeners.push(() => {
+        fontHooks.delete(onFontsDone);
+        if (fontHooks.size === 0 && globalThis[FONT_LOAD_HOOKS] === fontHooks) delete globalThis[FONT_LOAD_HOOKS];
+    });
+    const docFonts = globalThis.document?.fonts;
+    if (docFonts) {
+        if (typeof docFonts.addEventListener === 'function') {
+            docFonts.addEventListener('loadingdone', onFontsDone);
+            h.listeners.push(() => docFonts.removeEventListener?.('loadingdone', onFontsDone));
+        }
+        if (docFonts.status === 'loading' && docFonts.ready && typeof docFonts.ready.then === 'function') {
+            docFonts.ready.then(() => { if (!h.disposed) onFontsDone(); }).catch(() => {});
+        }
+    }
     if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
         const existingLang = document.documentElement.getAttribute('lang');
         if (!existingLang || !existingLang.trim()) {
@@ -799,7 +918,6 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         target.addEventListener(name, handler, options);
         h.listeners.push(() => target.removeEventListener(name, handler, options));
     };
-    const MOD_KEYS = ['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'Hyper'];
     listen(form, 'submit', event => event.preventDefault());
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
@@ -1135,6 +1253,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (typeof event.pointerId === 'number') {
             h.activePointerIds.add(event.pointerId);
         }
+        if (ownsTarget(event.target)) clearImeHardReset(h);
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -1176,6 +1295,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.pendingFieldBlur = false;
         h.domFocused = false;
         h.imeSoftReset = false;
+        h.imeNeedsDomReset = false;
+        clearImeHardReset(h);
         clearPreeditState(h);
         cancelReconcile();
         send({ kind: 'field_blur', key: h.key });
@@ -1542,6 +1663,39 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (prev && prev[0] === s && prev[1] === e && (s === e || prev[2] === b)) return;
         changed(textField, true);
     };
+    const syncFieldSelection = textField => {
+        if (h.disposed || h.syncing || h.focusingField || !h.key
+            || (textField !== textarea && textField !== input)
+            || h.field !== textField || activeElementIn(h) !== textField
+            || textField.value !== h.domValue) return;
+        if (!h.composing && h.imeHardResetPending && h.imeHardResetGen !== 0 && h.imeHardResetGen === h.syncGen) {
+            reselect(h);
+            return;
+        }
+        if (h.composing && h.preeditDomValue === null && h.clamped && h.selection && h.selection[0] < h.selection[1]) return;
+        if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
+        const s = Math.min(textField.selectionStart, textField.selectionEnd);
+        const e = Math.max(textField.selectionStart, textField.selectionEnd);
+        const domStart = boundary(h.domValue, s, false);
+        const domEnd = s === e ? domStart : boundary(h.domValue, e, true);
+        const backward = domStart < domEnd && textField.selectionDirection === 'backward';
+        const dir = backward ? 'backward' : 'forward';
+        if (h.selection && h.selection[0] === domStart && h.selection[1] === domEnd && (domStart === domEnd || h.selection[2] === dir)) return;
+        const selStart = domToRaw(domStart, h.crlfs);
+        const selEnd = domStart === domEnd ? selStart : domToRaw(domEnd, h.crlfs);
+        h.selection = [domStart, domEnd, dir];
+        if (h.composing && h.preeditDomValue === null) h.compRange = [domStart, domEnd];
+        send({ kind: 'selection', key: h.key, base: h.base, expected: h.value,
+            anchor: backward ? selEnd : selStart,
+            focus: backward ? selStart : selEnd });
+    };
+    const onSelectionEvent = textField => {
+        if (h.composing && (h.preeditDomValue !== null || isAppImeField(textField))) {
+            syncComposingSelection(textField);
+        } else if (!h.composing || (!h.compositionPending && h.preeditDomValue === null)) {
+            syncFieldSelection(textField);
+        }
+    };
     for (const textField of [textarea, input]) {
         listen(textField, 'input', event => {
             if (textField === input && h.field !== input) {
@@ -1570,6 +1724,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // No Rune field has the keyboard: nothing to edit, so the field stays empty.
             if (!h.key || h.field !== textField) { textField.value = ''; return; }
             h.compositionPending = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             const wasSoftReset = h.imeSoftReset;
             if (!event.isComposing) h.imeSoftReset = false;
             else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
@@ -1595,6 +1751,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if ((h.key && h.field === textField) || isAppImeField(textField)) {
                 h.composing = true;
                 h.imeSoftReset = false;
+                h.imeNeedsDomReset = false;
+                clearImeHardReset(h);
                 h.composition = '';
                 h.compositionPending = false;
                 h.compositionJustEnded = false;
@@ -1632,6 +1790,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 return;
             }
             if (!h.key || h.field !== textField) return;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             h.composition = event.data ?? '';
             // Re-arm once if cancelIme cleared h.composing mid-session on the same snapshot.
             if (h.composition && h.imeSoftReset) { h.composing = true; h.imeSoftReset = false; }
@@ -1664,7 +1824,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.imeSoftReset = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
                     clearPreeditState(h);
                 }
@@ -1673,6 +1833,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             h.compositionPending = false;
             h.compositionGen += 1;
+            h.imeNeedsDomReset = false;
+            if (!h.composing && h.imeHardResetGen !== 0 && h.imeHardResetGen === h.syncGen
+                && (h.syncing || textField.value === h.domValue)) {
+                if (!h.syncing) {
+                    clearImeHardResetPending(h);
+                    reselect(h);
+                }
+                return;
+            }
+            clearImeHardReset(h);
             const syncBefore = h.syncGen;
             const committed = typeof event?.data === 'string' ? normalizeTextarea(event.data).dom : '';
             const prevSel = h.selection;
@@ -1680,7 +1850,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 && committed === h.domValue.slice(prevSel[0], prevSel[1]);
             const cancel = h.clamped && textField.value === h.domValue && !committedMatchesMirror;
             changed(textField, false, committedMatchesMirror, cancel);
-            h.composing = false; h.imeSoftReset = false; h.composition = '';
+            h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
             clearPreeditState(h);
             if (cancel && h.clamped && textField.value === h.domValue) reselect(h);
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
@@ -1710,7 +1880,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.imeSoftReset = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
                     clearPreeditState(h);
                 }
@@ -1720,6 +1890,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const was = h.composing;
             h.composing = false;
             h.imeSoftReset = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             h.composition = '';
             h.compositionPending = false;
             h.compositionJustEnded = false;
@@ -1736,25 +1908,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 start, end, text: '', anchor: backward ? end : start, focus: backward ? start : end });
             send({ kind: 'sync' });
         });
-        listen(textField, 'select', () => {
-            if (h.syncing || h.field !== textField || activeElementIn(h) !== textField) return;
-            if (h.composing) {
-                syncComposingSelection(textField);
-                return;
-            }
-            if (!h.key) return;
-            if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
-            const backward = textField.selectionDirection === 'backward';
-            const selStart = domToRaw(textField.selectionStart, h.crlfs);
-            const selEnd = domToRaw(textField.selectionEnd, h.crlfs);
-            send({ kind: 'selection', key: h.key, base: h.base, expected: h.value,
-                anchor: backward ? selEnd : selStart,
-                focus: backward ? selStart : selEnd });
-        });
-        listen(textField, 'selectionchange', () => syncComposingSelection(textField));
+        listen(textField, 'select', () => onSelectionEvent(textField));
+        listen(textField, 'selectionchange', () => onSelectionEvent(textField));
     }
     listen(document, 'selectionchange', () => {
-        if (h.field === textarea || h.field === input) syncComposingSelection(h.field);
+        if (h.field === textarea || h.field === input) onSelectionEvent(h.field);
     });
     listen(password, 'input', event => {
         if (h.field !== password) {
@@ -1919,6 +2077,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (h.key && field !== h.field) return;
             h.shift = event.shiftKey;
             if (event.isComposing || h.composing || event.keyCode === 229) return;
+            clearImeHardReset(h);
             const inField = !!h.key;
             const appImeField = isAppImeField(field);
             if (h.autoscroll) {
@@ -1931,7 +2090,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             // On Windows European layouts AltGr sets both ctrlKey and altKey; let those characters type.
             const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-            const editing = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+            const editing = [...FIELD_NAV_KEYS];
             if (!inField) {
                 // A hidden proxy can still hold DOM focus for a turn after Rune focus leaves text
                 // (including an inactive <input> or password proxy after h.field resets). There
@@ -1965,11 +2124,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if ((inField || appImeField) && isPasteKeyChord(event)) return;
-            // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
-            // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
+            // Browser-reserved chords and non-built-in macOS Control chords in active text fields
+            // stay un-prevented unless a Rune handler consumes them synchronously (signaled via
+            // `syncKey`), while other text-editing chords always preventDefault.
             const browser = browserShortcut(event, inField);
             const deferTabPrevent = h.preserveHostFocus && event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey;
-            if (!browser && !deferTabPrevent) event.preventDefault();
+            const deferMacCtrl = isMacFieldControlChord(event, inField);
+            if (!browser && !deferTabPrevent && !deferMacCtrl) event.preventDefault();
             h.keyUsed = false;
             h.tabExiting = false;
             key(event.key, event, !inField && !appImeField ? () => releaseProxyFocus(field) : undefined);
@@ -1988,6 +2149,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     event.preventDefault();
                 }
             }
+            if (deferMacCtrl && used) event.preventDefault();
             if (h.preserveHostFocus && !used && !h.composing && event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
                 h.keyUsed = false;
                 if (h.key) send({ kind: 'field_blur', key: h.key, escape: true });
@@ -2014,6 +2176,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const onFieldLostFocus = event => {
             if (h.disposed || h.syncing || field !== h.field || isTempClipboard(event)) return;
             h.imeSoftReset = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             clearPreeditState(h);
             if (!h.key) {
                 if (isAppImeField(field) && h.domFocused) {
@@ -2991,12 +3155,18 @@ function focusInput(h, force = false) {
     removeAttrIfPresent(field, 'aria-hidden');
     const nextMode = h.inputMode || 'text';
     if (field.inputMode !== nextMode) field.inputMode = nextMode;
-    if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
-    if (activeElementIn(h) === field) {
-        h.domFocused = true;
-        if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
+    const prevFocusing = h.focusingField;
+    h.focusingField = true;
+    try {
+        if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
+        if (activeElementIn(h) === field) {
+            h.domFocused = true;
+            if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
+        }
+        reselect(h);
+    } finally {
+        h.focusingField = prevFocusing;
     }
-    reselect(h);
 }
 
 export function sync(
@@ -3008,7 +3178,11 @@ export function sync(
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
+    const prevSyncGen = h.syncGen;
+    const wasComposing = h.composing;
     h.syncGen += 1;
+    const needsDomReset = !!h.imeNeedsDomReset;
+    h.imeNeedsDomReset = false;
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
@@ -3035,8 +3209,30 @@ export function sync(
     if (key !== h.key || nextField !== h.field) {
         h.focusSemSig = '';
     }
-    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill) {
+    let nextSelection = null;
+    if (key && !wantAppIme && !secure) {
+        const domAnchor = rawToDom(anchor, crlfs), domFocus = rawToDom(focus, crlfs);
+        const start = Math.min(domAnchor, domFocus), end = Math.max(domAnchor, domFocus);
+        const direction = domAnchor > domFocus ? 'backward' : 'forward';
+        nextSelection = [start, end, direction];
+    }
+    const selChanged = !!(nextSelection && h.selection && (
+        h.selection[0] !== nextSelection[0]
+        || h.selection[1] !== nextSelection[1]
+        || (nextSelection[0] !== nextSelection[1] && h.selection[2] !== nextSelection[2])
+    ));
+    const sameSnapshot = !!key && !wantAppIme && !secure
+        && key === h.key && nextField === h.field
+        && text === h.value && base === h.base
+        && mode === h.inputMode && af === h.autofill;
+    if (!sameSnapshot || selChanged) {
         h.imeSoftReset = false;
+    }
+    if (!needsDomReset && !wasComposing && sameSnapshot
+        && h.imeHardResetGen !== 0 && h.imeHardResetGen === prevSyncGen) {
+        h.imeHardResetGen = h.syncGen;
+    } else {
+        clearImeHardReset(h);
     }
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs; h.clamped = !!(key && !secure && !wantAppIme && clamped);
     h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
@@ -3121,24 +3317,25 @@ export function sync(
         }
         applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
         h.inputMode = h.field.inputMode;
-        if (h.field === h.textarea) {
-            if (h.textarea.value !== dom) h.textarea.value = dom;
-            if (h.input.value !== '') h.input.value = '';
-        } else if (h.field === h.input) {
-            if (h.input.value !== dom) h.input.value = dom;
-            if (h.textarea.value !== '') h.textarea.value = '';
+        const hardResetDom = needsDomReset && !h.imeSoftReset;
+        if (h.field === h.textarea || h.field === h.input) {
+            const other = h.field === h.textarea ? h.input : h.textarea;
+            if (h.field.value !== dom) {
+                if (hardResetDom) armImeHardReset(h);
+                h.field.value = dom;
+            } else if (hardResetDom && dom.length > 0) {
+                // Force Blink's InputMethodController::Clear() without blurring when the
+                // committed DOM value already matches the synced snapshot.
+                armImeHardReset(h);
+                h.field.value = '';
+                h.field.value = dom;
+            }
+            if (other.value !== '') other.value = '';
         } else {
             if (h.textarea.value !== '') h.textarea.value = '';
             if (h.input.value !== '') h.input.value = '';
         }
-        if (secure) {
-            h.selection = null;
-        } else {
-            const domAnchor = rawToDom(anchor, crlfs), domFocus = rawToDom(focus, crlfs);
-            const start = Math.min(domAnchor, domFocus), end = Math.max(domAnchor, domFocus);
-            const direction = domAnchor > domFocus ? 'backward' : 'forward';
-            h.selection = [start, end, direction];
-        }
+        h.selection = nextSelection;
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
@@ -3187,7 +3384,9 @@ export function sync(
 
 // Drops browser composition tracking after Rune finished/cancelled composition (e.g. on blur or hide).
 export function cancelIme(h) {
-    h.imeSoftReset = !!(h.composing && h.key);
+    const wasComposingField = !!(h.composing && h.key);
+    h.imeSoftReset = wasComposingField && h.preeditDomValue === null;
+    h.imeNeedsDomReset = wasComposingField;
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
@@ -3793,11 +3992,169 @@ export function toggleFullScreen(h) {
     setFullScreen(h, !isHandleFullScreen(h));
 }
 
+const FONT_LOAD_HOOKS = Symbol.for('rune.fontLoadHooks');
+const MAX_MEASURE_CACHE = 2048;
+const CSS_GENERIC_FAMILIES = new Set([
+    'system-ui', 'sans-serif', 'serif', 'monospace',
+    'ui-sans-serif', 'ui-monospace', 'ui-serif', 'ui-rounded',
+    'emoji', 'math', 'fangsong', '-apple-system', 'blinkmacsystemfont',
+]);
+
+function cleanFontName(raw) {
+    return String(raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
+}
+
+function formatFontFamilyToken(raw) {
+    const clean = cleanFontName(raw);
+    if (!clean) return '';
+    return CSS_GENERIC_FAMILIES.has(clean.toLowerCase()) ? clean : `"${clean}"`;
+}
+
+function formatFontFamilyList(list, generic) {
+    const seen = new Set();
+    const tokens = [];
+    for (const part of String(list ?? '').split(',')) {
+        const tok = formatFontFamilyToken(part);
+        if (!tok) continue;
+        const key = tok.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        tokens.push(tok);
+    }
+    if (!seen.has(generic)) tokens.push(generic);
+    return tokens.join(',');
+}
+
+function resolvedFamilyCss(h, name) {
+    const sans = h.sansCss || 'sans-serif';
+    const mono = h.monoCss || 'monospace';
+    if (name === 'sans') return sans;
+    if (name === 'mono') return mono;
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},${sans}` : sans;
+}
+
+function getMeasureCtx(h) {
+    if (h.measureCtx !== undefined) return h.measureCtx;
+    let ctx = null;
+    try {
+        if (typeof OffscreenCanvas === 'function') {
+            ctx = new OffscreenCanvas(1, 1).getContext('2d');
+        } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const c = document.createElement('canvas');
+            if (c && typeof c.getContext === 'function') {
+                c.width = 1;
+                c.height = 1;
+                ctx = c.getContext('2d');
+            }
+        }
+    } catch {
+        ctx = null;
+    }
+    h.measureCtx = (ctx && typeof ctx.measureText === 'function') ? ctx : null;
+    return h.measureCtx;
+}
+
+function round3(v) {
+    const r = Math.round(v * 1000) / 1000;
+    return r === 0 ? 0 : r;
+}
+
+function calibrateLetterSpacing(h, text, fs, fontArr, targetW) {
+    const baseTracking = fontArr ? (fontArr[3] || 0) : 0;
+    if (!(targetW > 0) || !(fs > 0) || !text) return baseTracking;
+    let measuredText = String(text).replace(/[\r\n]+$/, '').replace(/[ \t]+$/, '');
+    if (!measuredText) return baseTracking;
+    const textTransform = fontArr ? fontArr[6] : undefined;
+    if (textTransform === 'uppercase') measuredText = measuredText.toUpperCase();
+    else if (textTransform === 'lowercase') measuredText = measuredText.toLowerCase();
+    else if (textTransform === 'capitalize') measuredText = measuredText.replace(/\b\w/g, ch => ch.toUpperCase());
+    const len = Array.from(measuredText).length;
+    if (len <= 1) return baseTracking;
+    const ctx = getMeasureCtx(h);
+    if (!ctx) return baseTracking;
+    const fam = resolvedFamilyCss(h, fontArr ? fontArr[0] : 'sans');
+    const weight = fontArr ? fontArr[1] : 400;
+    const italic = fontArr ? !!fontArr[4] : false;
+    const fontSpec = `${italic ? 'italic ' : ''}${weight} ${fs}px ${fam}`;
+    let cache = h.measureCache;
+    const cacheKey = `${fontSpec}\0${measuredText}`;
+    let rawW = cache ? cache.get(cacheKey) : undefined;
+    if (rawW === undefined) {
+        ctx.font = fontSpec;
+        if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
+        const w = ctx.measureText(measuredText)?.width;
+        if (!(typeof w === 'number' && Number.isFinite(w) && w > 0)) return baseTracking;
+        rawW = w;
+        if (!cache) { cache = new Map(); h.measureCache = cache; }
+        if (cache.size >= MAX_MEASURE_CACHE) {
+            cache.delete(cache.keys().next().value);
+        }
+        cache.set(cacheKey, rawW);
+    } else {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, rawW);
+    }
+    const gaps = len - 1;
+    const diff = targetW - (rawW + gaps * baseTracking);
+    if (Math.abs(diff) <= 0.35) return baseTracking;
+    const delta = Math.max(-2, Math.min(4, diff / gaps));
+    return round3(baseTracking + delta);
+}
+
+function updateCalibratedRuns(h, el) {
+    const entries = el._calRuns;
+    if (!entries) return;
+    for (const entry of entries) {
+        const ls = calibrateLetterSpacing(h, entry.text, entry.fs, entry.font, entry.targetW);
+        if (entry.ls !== ls) {
+            entry.ls = ls;
+            entry.node.style.cssText = `${entry.before}${ls}${entry.after}`;
+        }
+    }
+}
+
+function recalibrateA11yNodes(h) {
+    if (!h.a11yCalibrated?.size) return;
+    for (const el of h.a11yCalibrated) {
+        const cal = el._calItem;
+        if (!cal || (el._a11yKey !== undefined && h.a11yNodes.get(el._a11yKey) !== el)) {
+            h.a11yCalibrated.delete(el);
+            delete el._calItem;
+            continue;
+        }
+        const { item, origin } = cal;
+        const css = itemStyle(h, item, origin);
+        if (el._css !== css) { el._css = css; el.style.cssText = css; }
+        if (item.u?.length && !el._autoTextbox && el._calRuns) {
+            updateCalibratedRuns(h, el);
+        }
+    }
+}
+
+function onA11yFontsChanged(h) {
+    if (!h || h.disposed) return;
+    h.a11yFontGen = (h.a11yFontGen || 0) + 1;
+    if (h.measureCache) h.measureCache.clear();
+    if (!h.a11yCalibrated?.size || h.a11yRecalPending) return;
+    h.a11yRecalPending = true;
+    queueMicrotask(() => {
+        h.a11yRecalPending = false;
+        if (!h.disposed) recalibrateA11yNodes(h);
+    });
+}
+
 // The sans and mono slots' families (CSS lists): the mirror's text sets in them (`family`).
 export function syncFamilies(h, sans, mono) {
-    const css = (list, generic) => list.split(',').map(n => n.trim()).filter(Boolean).map(n => `"${n.replace(/["\\]/g, '')}"`).concat(generic).join(',');
-    h.a11y.style.setProperty('--rune-sans', css(sans, 'sans-serif'));
-    h.a11y.style.setProperty('--rune-mono', css(mono, 'monospace'));
+    const nextSans = formatFontFamilyList(sans, 'sans-serif');
+    const nextMono = formatFontFamilyList(mono, 'monospace');
+    h.a11y.style.setProperty('--rune-sans', nextSans);
+    h.a11y.style.setProperty('--rune-mono', nextMono);
+    if (h.sansCss !== nextSans || h.monoCss !== nextMono) {
+        h.sansCss = nextSans;
+        h.monoCss = nextMono;
+        onA11yFontsChanged(h);
+    }
 }
 
 // A pop-up menu (`Tx::popup_menu`, a field's menu with its spelling suggestions, selected
@@ -4002,8 +4359,10 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const onDown = (event) => {
         if (!menus.some(m => m.menu.contains(event.target))) {
             const outsideHost = h.preserveHostFocus && !ownsBridgeTarget(h, event.target);
+            const onTouchHandle = !!(h.touchHandles?.root && typeof h.touchHandles.root.contains === 'function'
+                && event.target && h.touchHandles.root.contains(event.target));
             if (outsideHost) h.priorHostFocus = null;
-            answer(null, !outsideHost);
+            answer(null, !outsideHost && !onTouchHandle);
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
@@ -4792,8 +5151,18 @@ const RANGE_ROLES = new Set(['slider', 'spinbutton', 'progressbar', 'meter', 'sc
 function family(name) {
     if (name === 'sans') return 'var(--rune-sans,sans-serif)';
     if (name === 'mono') return 'var(--rune-mono,monospace)';
-    const clean = String(name).replace(/[\u0000-\u001f\u007f-\u009f"'\\;{}<>]/g, '').trim();
-    return clean ? `"${clean}",var(--rune-sans,sans-serif)` : 'var(--rune-sans,sans-serif)';
+    const tok = formatFontFamilyToken(name);
+    return tok ? `${tok},var(--rune-sans,sans-serif)` : 'var(--rune-sans,sans-serif)';
+}
+
+function fontCss(h, item, forceStart = false) {
+    const fs = item.s || 14;
+    const [fam, weight, lh, tracking, italic, align, textTransform] = item.f;
+    const tt = (textTransform === 'uppercase' || textTransform === 'lowercase') ? `text-transform:${textTransform};` : '';
+    const ls = (!item.u?.length && item.tw > 0 && (item.k === 'text' || item.k === 'heading'))
+        ? calibrateLetterSpacing(h, item.t, fs, item.f, item.tw)
+        : tracking;
+    return `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${ls}px;font-variation-settings:'opsz' ${round1(fs)};text-align:${forceStart ? 'start' : (align || 'start')};${tt}`;
 }
 
 // The mirror's first item element, after its stylesheet.
@@ -4804,26 +5173,90 @@ function firstItem(el) {
 }
 
 function runs(h, el, item) {
+    const calRuns = [];
+    const isCtrl = item.k === 'button' || item.k === 'link' || item.k === 'textbox';
+    const baseFs = item.s > 0 ? item.s : 14;
+    const cb = Array.isArray(item.cb) && item.cb.length === 4 ? item.cb : null;
+    let target = el;
+    let offX = 0;
+    let offY = 0;
+    if (cb) {
+        offX = round1(cb[0]);
+        offY = round1(cb[1]);
+        const clip = document.createElement('span');
+        clip.style.cssText = `position:absolute;left:${offX}px;top:${offY}px;width:${round1(cb[2])}px;height:${round1(cb[3])}px;overflow:hidden;pointer-events:none;`;
+        el.append(clip);
+        target = clip;
+    }
     for (const run of item.u) {
         const href = run.h ? safeHref(run.h) : null;
         const pos = Array.isArray(run.r) && run.r.length === 4 ? run.r : null;
-        const posCss = pos
-            ? `position:absolute;left:${round1(pos[0])}px;top:${round1(pos[1])}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${Math.max(1, round1(pos[3] * 0.85))}px;line-height:${round1(pos[3])}px;white-space:pre;overflow:visible;`
-            : '';
+        if (pos && isCtrl && run.sb) target.append(document.createTextNode(' '));
+        let posBefore = '';
+        let posAfter = '';
+        let posLs = null;
+        let posFs = 0;
+        if (pos) {
+            posFs = isCtrl && item.s > 0 ? item.s : Math.max(1, round1(pos[3] * 0.85));
+            const posLh = isCtrl && item.f ? item.f[2] : round1(pos[3]);
+            posBefore = `position:absolute;left:${round1(pos[0] - offX)}px;top:${round1(pos[1] - offY)}px;width:${round1(pos[2])}px;height:${round1(pos[3])}px;font-size:${posFs}px;line-height:${posLh}px;text-align:start;white-space:pre;overflow:visible;`;
+            if (pos[2] > 0) {
+                posLs = calibrateLetterSpacing(h, run.t, posFs, item.f, pos[2]);
+                posBefore += 'letter-spacing:';
+                posAfter = `px;font-variation-settings:'opsz' ${round1(posFs)};`;
+            }
+        }
+        const posCss = pos ? (posLs !== null ? `${posBefore}${posLs}${posAfter}` : posBefore) : '';
         const appendPlain = () => {
             if (pos) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 span.style.cssText = `${posCss}color:transparent;`;
-                el.append(span);
+                if (posLs !== null) {
+                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}color:transparent;`, ls: posLs });
+                }
+                target.append(span);
+            } else if (run.tw > 0 || run.sw > 0) {
+                const raw = String(run.t ?? '');
+                const sw = run.sw > 0 ? round1(run.sw) : 0;
+                let body = raw;
+                let trail = '';
+                if (sw > 0) {
+                    const m = raw.match(/([ \t]+)$/);
+                    if (m) {
+                        body = raw.slice(0, raw.length - m[1].length);
+                        trail = m[1];
+                    }
+                }
+                if (body || !trail) {
+                    const span = document.createElement('span');
+                    span.textContent = body;
+                    if (run.lg !== undefined) span.setAttribute('lang', run.lg);
+                    if (run.tw > 0) {
+                        const ls = calibrateLetterSpacing(h, body, baseFs, item.f, run.tw);
+                        const before = 'display:inline;letter-spacing:';
+                        const after = sw > 0 && !trail ? `px;padding-right:${sw}px;` : 'px;';
+                        span.style.cssText = `${before}${ls}${after}`;
+                        calRuns.push({ node: span, text: body, fs: baseFs, font: item.f, targetW: run.tw, before, after, ls });
+                    } else {
+                        span.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    }
+                    target.append(span);
+                }
+                if (trail) {
+                    const pad = document.createElement('span');
+                    pad.textContent = trail;
+                    pad.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    target.append(pad);
+                }
             } else if (run.lg !== undefined) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
                 span.setAttribute('lang', run.lg);
-                el.append(span);
+                target.append(span);
             } else {
-                el.append(document.createTextNode(run.t));
+                target.append(document.createTextNode(run.t));
             }
         };
         if (run.h && !href) { appendPlain(); continue; }
@@ -4834,7 +5267,11 @@ function runs(h, el, item) {
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
         if (run.lg !== undefined) a.setAttribute('lang', run.lg);
-        a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
+        const linkTail = `color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
+        a.style.cssText = `${posCss}${linkTail}`;
+        if (pos && posLs !== null) {
+            calRuns.push({ node: a, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}${linkTail}`, ls: posLs });
+        }
         if (item.dis) {
             a.setAttribute('role', 'link');
             a.setAttribute('aria-disabled', 'true');
@@ -4859,8 +5296,9 @@ function runs(h, el, item) {
                 h.send({ kind: 'a11y_link', path: run.p, link: run.i });
             });
         }
-        el.append(a);
+        target.append(a);
     }
+    el._calRuns = calRuns.length ? calRuns : null;
 }
 
 function round1(v) {
@@ -4898,27 +5336,26 @@ function itemStyle(h, item, origin) {
     // block scrolls the block at the compositor's rate while a vertical drag still scrolls the
     // page.
     if (item.k === 'scroll_x') return css + 'overflow-x:auto;overflow-y:hidden;pointer-events:auto;touch-action:pan-x pan-y pinch-zoom;scrollbar-width:none;';
-    if (item.k === 'link') return css + (item.dis
-        ? `display:block;overflow:hidden;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};font:14px/1.25 sans-serif;`
-        : 'display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;font:14px/1.25 sans-serif;');
-    if (item.k === 'textbox') {
-        return css + (auto
-            ? 'overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;font:14px/1.25 sans-serif;'
-            : 'overflow:hidden;pointer-events:none;font:14px/1.25 sans-serif;');
-    }
-    if (item.k === 'button') {
+    if (item.k === 'link' || item.k === 'textbox' || item.k === 'button') {
+        const fc = item.f ? fontCss(h, item, !!item.u?.length) : 'font:14px/1.25 var(--rune-sans,sans-serif);text-align:start;';
+        if (item.k === 'link') return css + (item.dis
+            ? `display:block;overflow:hidden;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};${fc}`
+            : `display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;${fc}`);
+        if (item.k === 'textbox') {
+            return css + (auto
+                ? `overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;${fc}-webkit-text-fill-color:transparent;`
+                : `overflow:hidden;pointer-events:none;${fc}`);
+        }
         const pe = auto && !item.ca ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;`;
+        return css + `overflow:hidden;${pe}${fc}`;
     }
     if (item.k === 'image' || item.k === 'progressbar') {
         const pe = auto ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;`;
+        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;text-align:start;`;
     }
     const fs = item.s || 14;
-    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;overflow:hidden;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
-    const [fam, weight, lh, tracking, italic, align, textTransform] = item.f;
-    const tt = (textTransform === 'uppercase' || textTransform === 'lowercase') ? `text-transform:${textTransform};` : '';
-    css += `font:${italic ? 'italic ' : ''}${weight} ${fs}px/${lh}px ${family(fam)};letter-spacing:${tracking}px;text-align:${align};${tt}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
+    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;text-align:start;overflow:hidden;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
+    css += `${fontCss(h, item)}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
     if (item.e) return css + 'pointer-events:auto;user-select:text;-webkit-user-select:text;cursor:text;';
     return css + (auto ? 'pointer-events:auto;user-select:none;-webkit-user-select:none;' : 'pointer-events:none;user-select:none;-webkit-user-select:none;');
 }
@@ -5049,6 +5486,13 @@ function focusMirrorNode(h, el) {
     finally { h.syncing = prevSync; }
 }
 
+function dropA11yCalibrated(h, el) {
+    if (!el) return;
+    h.a11yCalibrated.delete(el);
+    delete el._calItem;
+    delete el._calRuns;
+}
+
 function ensureA11yNode(h, item, tag, key, opts = null) {
     const cursors = opts?.cursors ?? null;
     const pendingReplace = opts?.pendingReplace ?? null;
@@ -5113,6 +5557,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         }
         h.a11yNodes.set(key, el);
         if (replaced) {
+            dropA11yCalibrated(h, replaced);
             const prevSync = h.syncing;
             h.syncing = true;
             try {
@@ -5139,6 +5584,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         el._textboxBound = true;
         if (h.automation && (tag === 'input' || tag === 'textarea')) {
             el._autoTextbox = true;
+            ensureA11yFormStyle(h);
             el._secure = false;
             el._mirrorValue = '';
             el.tabIndex = h.preserveHostFocus ? -1 : 0;
@@ -5191,7 +5637,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 if (el.getAttribute('aria-disabled') === 'true') return;
                 h.shift = ev.shiftKey;
                 const chord = (ev.metaKey || ev.ctrlKey) && !ev.getModifierState?.('AltGraph');
-                const nav = ['Enter', 'Tab', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+                const nav = FIELD_NAV_KEYS;
                 const sendBackDel = el._secure && (ev.key === 'Backspace' || ev.key === 'Delete');
                 const atBoundaryDel = !el._secure && (
                     (ev.key === 'Backspace' && el.selectionStart === 0 && el.selectionEnd === 0) ||
@@ -5202,7 +5648,8 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 if (h.key !== el._a11yPath) h.send({ kind: 'a11y_press', path: el._a11yPath });
                 const browser = browserShortcut(ev, true);
                 const deferTabPrevent = h.preserveHostFocus && ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
-                if (!browser && !deferTabPrevent) ev.preventDefault();
+                const deferMacCtrl = isMacFieldControlChord(ev, true);
+                if (!browser && !deferTabPrevent && !deferMacCtrl) ev.preventDefault();
                 h.keyUsed = false;
                 h.tabExiting = false;
                 h.send({ kind: 'key', key: ev.key, code: ev.code ?? '', shift: !!ev.shiftKey,
@@ -5222,6 +5669,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                         ev.preventDefault();
                     }
                 }
+                if (deferMacCtrl && used) ev.preventDefault();
                 if (h.preserveHostFocus && !used && ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
                     h.keyUsed = false;
                     if (h.key) h.send({ kind: 'field_blur', key: h.key, escape: true });
@@ -5278,6 +5726,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
     if (noContent && el._sig !== undefined) {
         delete el._sig;
+        delete el._calRuns;
         el.replaceChildren();
         el.textContent = '';
     }
@@ -5422,7 +5871,8 @@ function applyA11yItem(h, el, item, tag, origin) {
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
     const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
-    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl) {
+    const labelOnly = !!item.lo && (item.k === 'button' || item.k === 'link');
+    if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl || (labelOnly && item.k === 'button')) {
         if (item.t) {
             if (semEl.getAttribute('aria-label') !== item.t) semEl.setAttribute('aria-label', item.t);
         } else if (semEl.getAttribute('aria-label') !== null) {
@@ -5431,6 +5881,11 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (item.k === 'button') {
         if (el.getAttribute('aria-label') !== null) el.removeAttribute('aria-label');
     } else if (item.k === 'link') {
+        if (labelOnly && item.t) {
+            if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
+        } else if (el.getAttribute('aria-label') !== null) {
+            el.removeAttribute('aria-label');
+        }
         const href = item.dis ? null : safeHref(item.h);
         if (href) {
             el.href = href;
@@ -5486,17 +5941,26 @@ function applyA11yItem(h, el, item, tag, origin) {
             finally { h.syncing = prevSync; }
         }
     }
-    const content = (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
-    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${JSON.stringify(item.u)}` : content;
+    const content = labelOnly ? '' : (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
+    const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${item.s ?? ''}:${item.f ? item.f.join(',') : ''}:${item.cb ? item.cb.join(',') : ''}:${JSON.stringify(item.u)}` : content;
     if (!noContent && el._sig !== sig) {
         el._sig = sig;
         if (item.u?.length) {
             el.replaceChildren();
             runs(h, el, item);
         } else {
+            delete el._calRuns;
             if (el.firstElementChild) el.replaceChildren();
             el.textContent = content;
         }
+    }
+    const hasCal = !noContent && ((!item.u?.length && item.tw > 0 && (item.k === 'text' || item.k === 'heading')) || !!el._calRuns?.length);
+    if (hasCal) {
+        el._calItem = { item, origin };
+        h.a11yCalibrated.add(el);
+    } else if (el._calItem) {
+        delete el._calItem;
+        h.a11yCalibrated.delete(el);
     }
     return container;
 }
@@ -5610,6 +6074,7 @@ function syncA11yPatch(h, patch) {
             if (path && h.a11yByPath.get(path) === el) h.a11yByPath.delete(path);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
+            dropA11yCalibrated(h, el);
             if (isReplaced) {
                 if (!pendingReplace) pendingReplace = new Map();
                 pendingReplace.set(path, el);
@@ -5723,6 +6188,7 @@ export function syncA11y(h, json) {
             removeA11yNode(el);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
+            dropA11yCalibrated(h, el);
         }
     }
     if (h.a11yMasked.size) syncA11yMasked(h, []);
@@ -8249,10 +8715,14 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.fieldCopyText = null; h.clamped = false; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; clearPreeditState(h); h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.fieldCopyText = null; h.clamped = false; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.focusingField = false; h.compositionPending = false; h.compositionJustEnded = false; clearPreeditState(h); h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yMasked.clear();
     h.a11yByPath.clear();
+    h.a11yCalibrated.clear();
+    h.measureCache?.clear();
+    h.measureCache = null;
+    h.measureCtx = undefined;
     h.mirrorSel = false;
     h.scrollEls.clear();
     if (h.keyboardShiftY) {
@@ -8282,6 +8752,10 @@ export function destroy(h) {
     if (h.pickStyle) {
         h.pickStyle.remove();
         h.pickStyle = null;
+    }
+    if (h.a11yStyle) {
+        h.a11yStyle.remove();
+        h.a11yStyle = null;
     }
     syncFocusOwnership(h, null);
     h.focusActive = false;

@@ -415,6 +415,9 @@ impl LayoutStore {
         let was_oof_only = self.meta[idx].is_oof_only_dirty();
         let was_hidden_cleared = self.meta[idx].is_hidden_cleared();
         let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
+        if style_changed || kids_changed || measure_changed || was_parked || was_staged {
+            self.invalidate_cull_column_slot(s);
+        }
         let track_grids = !self.uniform_grids.is_empty();
 
         let (dirty, now_commit_dirty, now_ancestors_stale, now_oof_only) = match mode {
@@ -494,6 +497,7 @@ impl LayoutStore {
                         self.partial.grid_info_undo.push((s as u64, prev));
                     }
                     self.caches[idx] = w.cache;
+                    self.invalidate_cull_cleared_for_slot(s);
                     if let Some(cf) = w.cold_final {
                         self.cache_overflow[idx] = self.cache_overflows.alloc_cold_final(cf);
                     }
@@ -662,6 +666,7 @@ impl LayoutStore {
         let hash = measure.unwrap_or(0);
         let idx = s as usize;
         if reused_free {
+            self.invalidate_cull_column_slot(s);
             self.mark_box_written(idx);
             self.meta[idx] = meta;
             self.styles[idx] = style;

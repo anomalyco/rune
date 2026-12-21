@@ -31,7 +31,7 @@ pub(super) struct BodySnapshot {
     vars_len: usize,
     body_len: usize,
     cur_label: u32,
-    const_memo: HashMap<String, Val>,
+    const_memo_mark: usize,
 }
 
 #[derive(Clone)]
@@ -55,11 +55,13 @@ pub(super) enum OutputSink {
 }
 
 pub(super) struct FnCtx<'a, 'b> {
+    pub(super) has_f16: bool,
     pub(super) b: &'a mut SpvBuilder<'b>,
     pub(super) cur_fn: &'a FnDecl,
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    scope: flow::ScopeLogs,
     pub(super) param_ptr_roots: HashSet<u32>,
     pub(super) const_visiting: HashSet<String>,
     pub(super) const_memo: HashMap<String, Val>,
@@ -121,11 +123,13 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     push_inst(&mut header, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
+        has_f16: b.has_f16,
         b,
         cur_fn: f,
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots,
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -308,11 +312,13 @@ pub(crate) fn emit_entry_point(
     push_inst(&mut header, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
+        has_f16: b.has_f16,
         b,
         cur_fn: f,
         vars: Vec::new(),
         body: preload,
         locals,
+        scope: flow::ScopeLogs::default(),
         param_ptr_roots: HashSet::new(),
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
@@ -385,12 +391,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn emit_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), WgslError> {
         match stmt {
-            Stmt::Block(s) => {
-                let saved = self.locals.clone();
-                let res = self.emit_block(s);
-                self.locals = saved;
-                res
-            }
+            Stmt::Block(s) => self.emit_scoped_block(s),
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let hint = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
@@ -417,7 +418,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let v = self.coerce_native_f16(v, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
-                self.locals.insert(name.clone(), slot);
+                self.bind_local(name, slot);
                 Ok(())
             }
             Stmt::Var { name, ty, init, .. } => {
@@ -438,7 +439,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     None => self.zero_value(&var_ty)?.id,
                 };
                 push_inst(&mut self.body, OP_STORE, &[ptr_id, init_id]);
-                self.locals.insert(name.clone(), LocalSlot::Var { ptr_id, ty: var_ty });
+                self.bind_local(name, LocalSlot::Var { ptr_id, ty: var_ty });
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
@@ -721,7 +722,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let bv = self.emit_value_or_deref(base)?;
                 if let Type::Struct(sn) = &bv.ty {
-                    let sl = self.b.module.struct_layout(sn).cloned()
+                    let module = self.b.module;
+                    let sl = module.struct_layout(sn)
                         .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
                     let (idx, fl) = sl.fields.iter().enumerate()
                         .find(|(_, f)| f.name == *field)
@@ -732,29 +734,30 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(Val { id, ty: fl.ty.clone() });
                 }
                 if let Type::Vec(_, s) = bv.ty {
-                    let indices: Vec<u32> = field
-                        .bytes()
-                        .map(|c| match c {
-                            b'x' | b'r' => Ok(0u32),
-                            b'y' | b'g' => Ok(1u32),
-                            b'z' | b'b' => Ok(2u32),
-                            b'w' | b'a' => Ok(3u32),
-                            _ => Err(WgslError::msg(format!("invalid swizzle '{field}'"))),
-                        })
-                        .collect::<Result<_, _>>()?;
-                    if indices.len() == 1 {
+                    let len = field.len();
+                    if !(1..=4).contains(&len) { return Err(WgslError::msg(format!("invalid swizzle '{field}'"))); }
+                    let mut w = [0u32; 8];
+                    for (slot, c) in w[4..4 + len].iter_mut().zip(field.bytes()) {
+                        *slot = match c {
+                            b'x' | b'r' => 0,
+                            b'y' | b'g' => 1,
+                            b'z' | b'b' => 2,
+                            b'w' | b'a' => 3,
+                            _ => return Err(WgslError::msg(format!("invalid swizzle '{field}'"))),
+                        };
+                    }
+                    if len == 1 {
                         let st = Type::Scalar(s);
                         let st_id = self.b.intern_type(self.b.spv_type_for(&st, false)?)?;
                         let id = self.b.alloc_id();
-                        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[st_id, id, bv.id, indices[0]]);
+                        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[st_id, id, bv.id, w[4]]);
                         return Ok(Val { id, ty: st });
                     }
-                    let vt = Type::Vec(indices.len() as u8, s);
+                    let vt = Type::Vec(len as u8, s);
                     let vt_id = self.b.intern_type(self.b.spv_type_for(&vt, false)?)?;
                     let id = self.b.alloc_id();
-                    let mut w = vec![vt_id, id, bv.id, bv.id];
-                    w.extend_from_slice(&indices);
-                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &w);
+                    w[..4].copy_from_slice(&[vt_id, id, bv.id, bv.id]);
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &w[..4 + len]);
                     return Ok(Val { id, ty: vt });
                 }
                 Err(WgslError::msg(format!("SPIR-V: cannot access '.{field}' on {:?}", bv.ty)))

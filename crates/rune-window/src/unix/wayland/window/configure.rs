@@ -326,6 +326,43 @@ impl ConfirmedConfigure {
     }
 }
 
+/// Resolves whether a Wayland window currently uses server-side decorations from its latest
+/// confirmed configure, falling back to `has_decoration && decorate` only before the initial
+/// `xdg_surface.configure` arrives.
+#[inline]
+pub(crate) const fn resolve_has_server_decorations(
+    has_decoration: bool,
+    decorate: bool,
+    last_configure: Option<ConfirmedConfigure>,
+) -> bool {
+    match last_configure {
+        Some(configure) => matches!(configure.decoration_mode, XdgDecorationMode::Server),
+        None => has_decoration && decorate,
+    }
+}
+
+/// Resolves the effective corner radius in logical points: `0.0` when maximized, fullscreen, or
+/// tiled; the host's explicit override when `Some(r)` (preserving `Some(0.0)` as square); or
+/// `10.0` when unset (`None`) on a decorated floating window confirmed as
+/// [`XdgDecorationMode::Client`].
+#[inline]
+pub(crate) fn resolve_effective_corner_radius(
+    content_corner_radius: Option<f32>,
+    decorate: bool,
+    last_configure: Option<ConfirmedConfigure>,
+) -> f32 {
+    if !last_configure.is_none_or(ConfirmedConfigure::is_floating) {
+        return 0.0;
+    }
+    if let Some(radius) = content_corner_radius {
+        return radius;
+    }
+    if decorate && last_configure.is_some_and(|c| c.decoration_mode == XdgDecorationMode::Client) {
+        return 10.0;
+    }
+    0.0
+}
+
 /// Outcome of applying a committed `xdg_surface.configure`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConfigureOutcome {

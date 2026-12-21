@@ -114,15 +114,15 @@ pub fn apply_patch(
 /// from any [`Read`] source and optionally uses copy-on-write cloning via [`ApplyHooks::clone_file`].
 pub fn apply_patch_reader_with<R: Read>(
     base_dir: &Path,
-    patch_reader: R,
+    mut patch_reader: R,
     out_dir: &Path,
     expected_from_sha256: Option<&str>,
     expected_to_sha256: Option<&str>,
     hooks: ApplyHooks<'_>,
 ) -> Result<ApplyStats, String> {
-    apply_patch_reader_with_digest(
+    apply_patch_reader_inner(
         base_dir,
-        patch_reader,
+        &mut patch_reader,
         out_dir,
         expected_from_sha256,
         expected_to_sha256,
@@ -134,7 +134,28 @@ pub fn apply_patch_reader_with<R: Read>(
 /// Like [`apply_patch_reader_with`], verifying entry SHA-256 digests through `digest`.
 pub fn apply_patch_reader_with_digest<R: Read>(
     base_dir: &Path,
-    patch_reader: R,
+    mut patch_reader: R,
+    out_dir: &Path,
+    expected_from_sha256: Option<&str>,
+    expected_to_sha256: Option<&str>,
+    hooks: ApplyHooks<'_>,
+    digest: &dyn DigestProvider,
+) -> Result<ApplyStats, String> {
+    apply_patch_reader_inner(
+        base_dir,
+        &mut patch_reader,
+        out_dir,
+        expected_from_sha256,
+        expected_to_sha256,
+        hooks,
+        digest,
+    )
+}
+
+#[inline(never)]
+fn apply_patch_reader_inner(
+    base_dir: &Path,
+    patch_reader: &mut dyn Read,
     out_dir: &Path,
     expected_from_sha256: Option<&str>,
     expected_to_sha256: Option<&str>,
@@ -417,7 +438,7 @@ fn create_new_output_file(
 }
 
 fn stream_hash_only(
-    reader: &mut impl Read,
+    reader: &mut dyn Read,
     max_bytes: u64,
     path: &str,
     buf: &mut [u8],
@@ -527,7 +548,7 @@ struct PatchOutcome {
 #[allow(clippy::too_many_arguments)]
 fn patch_entry(
     ctx: &mut ApplyCtx<'_, '_, '_>,
-    decoder: &mut impl Read,
+    decoder: &mut dyn Read,
     path: &str,
     source: &str,
     expected_base_size: u64,
@@ -679,7 +700,7 @@ fn patch_entry(
 
 fn replace_entry(
     ctx: &mut ApplyCtx<'_, '_, '_>,
-    decoder: &mut impl Read,
+    decoder: &mut dyn Read,
     path: &str,
     expected_size: u64,
     expected_sha256: &str,
@@ -710,7 +731,7 @@ fn replace_entry(
 }
 
 fn stream_hash_write(
-    reader: &mut impl Read,
+    reader: &mut dyn Read,
     writer: &mut BufWriter<File>,
     max_bytes: u64,
     path: &str,

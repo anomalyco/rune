@@ -99,6 +99,8 @@ pub mod vulkan;
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
+#[cfg(test)]
+mod spv_stage_tests;
 pub mod wgsl_hooks;
 #[cfg(all(test, feature = "wgsl-compiler"))]
 mod wgsl_hooks_tests;

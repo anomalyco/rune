@@ -1,5 +1,6 @@
 use crate::be::{
-    Cursor, GlyphId, i16_at, round_f32_to_i32, tags, try_reserve, try_resize_fill, u16_at, u32_at,
+    Cursor, F2Dot14, GlyphId, Tag, i16_at, round_f32_to_i32, slice_at, tags, try_reserve,
+    try_resize_fill, u16_at, u32_at,
 };
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
@@ -14,9 +15,9 @@ use crate::hint::state::{MAX_INSTRUCTIONS, Vm};
 use crate::hint::zone::{DefTable, ON_CURVE, ProgramKind};
 use crate::hint::{HintError, HintInstance, HintMode, HintScratch, copy_into};
 use crate::hvar::Hvar;
-use crate::metrics::{Head, Hmtx, Maxp, Vmtx};
-use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, outline_glyph_scaled};
-use crate::sfnt::FontRef;
+use crate::metrics::{Head, Hhea, Hmtx, Vmtx};
+use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, outline_glyph_scaled_dyn};
+use crate::sfnt::{FontRef, TableRecord};
 use crate::var::has_non_zero_coords;
 
 const X_SHORT_VECTOR: u8 = 0x02;
@@ -54,7 +55,7 @@ pub fn outline_glyph_hinted(
     }
     if !instance.has_glyf || instance.effective_mode() == HintMode::None {
         let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
-        return outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+        return outline_glyph_scaled_dyn(font, gid, instance.coords(), scale, scratch, sink)
             .map_err(HintError::Font);
     }
     scratch.hint.reset();
@@ -101,9 +102,209 @@ pub fn outline_glyph_hinted(
     })
 }
 
+/// Pre-validated SFNT table byte ranges and header scalars cached on [`HintInstance`].
+///
+/// Guards reuse against the face's length, SFNT version, table count, first directory record,
+/// `head` directory record, and `head.checkSumAdjustment`, falling back to full lookups when
+/// a caller supplies a different [`FontRef`] or builds an instance via
+/// [`HintInstance::from_program`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HintTables {
+    data_len: usize,
+    sfnt_version: u32,
+    num_tables: u16,
+    first_record: TableRecord,
+    head_record: TableRecord,
+    head_check_adj: u32,
+    long_loca: bool,
+    num_glyphs: u16,
+    number_of_h_metrics: u16,
+    hmtx: (u32, u32),
+    vmtx: Option<(u32, u32, u16)>,
+    v_ascender: i32,
+    v_height: i32,
+    loca: (u32, u32),
+    glyf: (u32, u32),
+    fpgm: (u32, u32),
+    prep: (u32, u32),
+    hvar: Option<(u32, u32)>,
+    gvar: Option<(u32, u32)>,
+}
+
+impl HintTables {
+    pub(super) fn from_font(font: &FontRef<'_>, coords: &[F2Dot14]) -> Option<Self> {
+        let data = font.data();
+        let head_record = font.table_record(tags::HEAD)?;
+        let first_record = font.table_records().next()?;
+        let head_bytes = table_slice(data, (head_record.offset, head_record.length))?;
+        let head = Head::parse(head_bytes).ok()?;
+        let head_check_adj = u32_at(head_bytes, 8)?;
+        let maxp = font.maxp().ok()?;
+        let hhea = font.hhea().ok()?;
+        let hmtx = validated_range(font, tags::HMTX)?;
+        Hmtx::parse(
+            table_slice(data, hmtx)?,
+            hhea.number_of_h_metrics,
+            maxp.num_glyphs,
+        )
+        .ok()?;
+        let (v_ascender, v_height) = vertical_metrics(font, hhea);
+        let vmtx = match font.vhea().ok()? {
+            None => None,
+            Some(vhea) => match font.table_record(tags::VMTX) {
+                None => None,
+                Some(rec) => {
+                    let bytes = table_slice(data, (rec.offset, rec.length))?;
+                    Vmtx::parse(bytes, vhea.number_of_long_ver_metrics, maxp.num_glyphs).ok()?;
+                    Some((rec.offset, rec.length, vhea.number_of_long_ver_metrics))
+                }
+            },
+        };
+        let loca = validated_range(font, tags::LOCA)?;
+        let glyf = validated_range(font, tags::GLYF)?;
+        let fpgm = validated_range(font, tags::FPGM).unwrap_or((0, 0));
+        let prep = validated_range(font, tags::PREP).unwrap_or((0, 0));
+        let varied = has_non_zero_coords(coords);
+        let hvar = if varied {
+            match font.table_record(tags::HVAR) {
+                None => None,
+                Some(rec) => {
+                    let bytes = table_slice(data, (rec.offset, rec.length))?;
+                    Hvar::parse(bytes).ok()?;
+                    Some((rec.offset, rec.length))
+                }
+            }
+        } else {
+            None
+        };
+        let gvar = if varied {
+            match font.table_record(tags::GVAR) {
+                None => None,
+                Some(rec) => {
+                    let bytes = table_slice(data, (rec.offset, rec.length))?;
+                    Gvar::parse(bytes).ok()?;
+                    Some((rec.offset, rec.length))
+                }
+            }
+        } else {
+            None
+        };
+        Some(Self {
+            data_len: data.len(),
+            sfnt_version: font.sfnt_version(),
+            num_tables: font.num_tables(),
+            first_record,
+            head_record,
+            head_check_adj,
+            long_loca: head.is_long_loca(),
+            num_glyphs: maxp.num_glyphs,
+            number_of_h_metrics: hhea.number_of_h_metrics,
+            hmtx,
+            vmtx,
+            v_ascender,
+            v_height,
+            loca,
+            glyf,
+            fpgm,
+            prep,
+            hvar,
+            gvar,
+        })
+    }
+
+    #[inline]
+    fn matches(&self, font: &FontRef<'_>) -> bool {
+        let data = font.data();
+        data.len() == self.data_len
+            && font.sfnt_version() == self.sfnt_version
+            && font.num_tables() == self.num_tables
+            && font.table_records().next() == Some(self.first_record)
+            && font.table_record(tags::HEAD) == Some(self.head_record)
+            && (self.head_record.offset as usize)
+                .checked_add(8)
+                .and_then(|off| u32_at(data, off))
+                == Some(self.head_check_adj)
+    }
+
+    fn loader<'a>(&self, font: &FontRef<'a>, instance: &'a HintInstance) -> Option<HintLoader<'a>> {
+        if !self.matches(font) {
+            return None;
+        }
+        let data = font.data();
+        let hmtx = Hmtx::parse(
+            table_slice(data, self.hmtx)?,
+            self.number_of_h_metrics,
+            self.num_glyphs,
+        )
+        .ok()?;
+        let vmtx = match self.vmtx {
+            Some((off, len, num_long)) => {
+                Some(Vmtx::parse(table_slice(data, (off, len))?, num_long, self.num_glyphs).ok()?)
+            }
+            None => None,
+        };
+        let loca = table_slice(data, self.loca)?;
+        let glyf = table_slice(data, self.glyf)?;
+        let fpgm = table_slice(data, self.fpgm)?;
+        let prep = table_slice(data, self.prep)?;
+        let hvar = match self.hvar {
+            Some(range) => Some(Hvar::parse(table_slice(data, range)?).ok()?),
+            None => None,
+        };
+        let gvar = match self.gvar {
+            Some(range) => Some(Gvar::parse(table_slice(data, range)?).ok()?),
+            None => None,
+        };
+        Some(HintLoader {
+            long_loca: self.long_loca,
+            num_glyphs: self.num_glyphs,
+            hmtx,
+            vmtx,
+            v_ascender: self.v_ascender,
+            v_height: self.v_height,
+            loca,
+            glyf,
+            fpgm,
+            prep,
+            hvar,
+            gvar,
+            instance,
+            visited_components: 0,
+            remaining_instructions: MAX_INSTRUCTIONS,
+            phantom: [Point26::ZERO; PHANTOM_POINTS],
+            linear_advance: 0.0,
+            top_lsb: 0,
+        })
+    }
+}
+
+#[inline]
+fn table_slice(data: &[u8], range: (u32, u32)) -> Option<&[u8]> {
+    slice_at(data, range.0 as usize, range.1 as usize)
+}
+
+fn validated_range(font: &FontRef<'_>, tag: Tag) -> Option<(u32, u32)> {
+    let rec = font.table_record(tag)?;
+    table_slice(font.data(), (rec.offset, rec.length))?;
+    Some((rec.offset, rec.length))
+}
+
+fn vertical_metrics(font: &FontRef<'_>, hhea: Hhea) -> (i32, i32) {
+    match font.os2() {
+        Ok(os2) if os2.s_typo_ascender != 0 || os2.s_typo_descender != 0 => (
+            os2.s_typo_ascender as i32,
+            os2.s_typo_ascender as i32 - os2.s_typo_descender as i32,
+        ),
+        _ => (
+            hhea.ascender as i32,
+            hhea.ascender as i32 - hhea.descender as i32,
+        ),
+    }
+}
+
 pub(super) struct HintLoader<'a> {
-    head: Head,
-    maxp: Maxp,
+    long_loca: bool,
+    num_glyphs: u16,
     hmtx: Hmtx<'a>,
     vmtx: Option<Vmtx<'a>>,
     v_ascender: i32,
@@ -124,6 +325,18 @@ pub(super) struct HintLoader<'a> {
 
 impl<'a> HintLoader<'a> {
     fn from_font(font: &FontRef<'a>, instance: &'a HintInstance) -> Result<Self, HintError> {
+        if let Some(loader) = instance
+            .tables
+            .as_ref()
+            .and_then(|tables| tables.loader(font, instance))
+        {
+            return Ok(loader);
+        }
+        Self::from_font_uncached(font, instance)
+    }
+
+    #[inline(never)]
+    fn from_font_uncached(font: &FontRef<'a>, instance: &'a HintInstance) -> Result<Self, HintError> {
         let head = font.head()?;
         let maxp = font.maxp()?;
         let hhea = font.hhea()?;
@@ -132,16 +345,7 @@ impl<'a> HintLoader<'a> {
             hhea.number_of_h_metrics,
             maxp.num_glyphs,
         )?;
-        let (v_ascender, v_height) = match font.os2() {
-            Ok(os2) if os2.s_typo_ascender != 0 || os2.s_typo_descender != 0 => (
-                os2.s_typo_ascender as i32,
-                os2.s_typo_ascender as i32 - os2.s_typo_descender as i32,
-            ),
-            _ => (
-                hhea.ascender as i32,
-                hhea.ascender as i32 - hhea.descender as i32,
-            ),
-        };
+        let (v_ascender, v_height) = vertical_metrics(font, hhea);
         let vmtx = font.vmtx()?;
         let loca = font.expect_table(tags::LOCA)?;
         let glyf = font.expect_table(tags::GLYF)?;
@@ -151,8 +355,8 @@ impl<'a> HintLoader<'a> {
         let hvar = if varied { font.hvar()? } else { None };
         let gvar = if varied { font.gvar()? } else { None };
         Ok(Self {
-            head,
-            maxp,
+            long_loca: head.is_long_loca(),
+            num_glyphs: maxp.num_glyphs,
             hmtx,
             vmtx,
             v_ascender,
@@ -173,12 +377,12 @@ impl<'a> HintLoader<'a> {
     }
 
     fn glyph_slice(&self, gid: GlyphId) -> Result<&'a [u8], FontError> {
-        if gid.0 >= self.maxp.num_glyphs {
+        if gid.0 >= self.num_glyphs {
             return Err(FontError::InvalidGlyphId);
         }
         let err = FontError::InvalidTable(tags::LOCA);
         let idx = gid.0 as usize;
-        let (start, end) = if self.head.is_long_loca() {
+        let (start, end) = if self.long_loca {
             (
                 u32_at(self.loca, idx.checked_mul(4).ok_or(FontError::Overflow)?)
                     .ok_or(err)? as usize,

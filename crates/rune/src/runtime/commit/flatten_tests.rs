@@ -486,7 +486,7 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
     assert!(fspec.cold.double_strikes.is_empty(), "masked secure input must clear double_strikes");
     assert!(fspec.cold.double_underlines.is_empty(), "masked secure input must clear double_underlines");
     assert!(fspec.cold.highlights.is_empty(), "masked secure input must clear highlights");
-    assert!(fspec.cold.isolates.is_empty(), "masked secure input must clear isolates");
+    assert!(fspec.cold.isolates.is_none(), "masked secure input must clear isolates");
 
     // 2. Revealed secure static label keeps highlights while open and clears them on exit conceal.
     struct Card {

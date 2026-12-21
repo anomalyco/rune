@@ -92,7 +92,13 @@ fn bump_atlas_page(
     bounds = union_bounds(bounds, info.rect_pt.map(|v| v * s));
 
     let has_round = n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some();
-    let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
+    let inh_i = rt.paint.inh_scratch[i];
+    // Borrow `inh_cold` directly so `c` stays live across `&mut rt.paint.keep` below.
+    let c = if inh_i.cold == 0 {
+        &InhCold::DEFAULT
+    } else {
+        rt.paint.inh_cold.get(inh_i.cold as usize - 1).unwrap_or(&InhCold::DEFAULT)
+    };
     let growth_card_reached = n.vis.cold.get().and_then(|v| v.growth_card).is_some_and(|[inset_b, _]| {
         if n.instant_changes() {
             return false;
@@ -136,7 +142,7 @@ fn bump_atlas_page(
         && !n.vis_flags.no_pixel_snap()
         && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
         && !(n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
-        && !rt.scene.store().is_node_animating(n.id);
+        && (rt.scene.store().active_len() == 0 || !rt.scene.store().is_node_animating(n.id));
     let mut shift_off = common_ok
         && !info.isolate
         && (!has_round
@@ -188,7 +194,6 @@ fn bump_atlas_page(
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
-    let inh_i = rt.paint.inh_scratch[i];
     let linear_gliding_icon = shift_vis
         && info.visible
         && capture_slot == 0
@@ -217,7 +222,9 @@ fn bump_atlas_page(
         });
     let insts = &rt.instances[start..];
     if !insts.is_empty() {
-        let glyph_bits = pack_kind_spatial(Kind::Glyph, rt.paint.spatial.cur_sid()).to_bits();
+        let cur_sid = rt.paint.spatial.cur_sid();
+        let glyph_bits = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits();
+        let rect_bits = pack_kind_spatial(Kind::Rect, cur_sid).to_bits();
         let pages = &mut rt.paint.keep.or_insert().pages;
         let mut last_page = u32::MAX;
         let mut last_texels = 0u32;
@@ -225,7 +232,8 @@ fn bump_atlas_page(
         // lane already in `bounds` when no finite unturned glyph is seen.
         let mut glyph_bounds = [f32::NAN; 4];
         for q in insts {
-            if q.params[1].to_bits() == glyph_bits
+            let kind_bits = q.params[1].to_bits();
+            if kind_bits == glyph_bits
                 && q.radii[3] == 0.0
                 && q.params[0] == 0.0
                 && !linear_gliding_icon
@@ -241,6 +249,18 @@ fn bump_atlas_page(
                 );
                 let r = q.rect;
                 glyph_bounds = union_bounds(glyph_bounds, [r[0], r[1], r[0] + r[2], r[1] + r[3]]);
+                continue;
+            }
+            if kind_bits == rect_bits
+                && !has_outer_shadow
+                && q.params[2] == 0.0
+                && !(q.uv[2] < 0.0)
+            {
+                let r = q.rect;
+                bounds = union_bounds(
+                    bounds,
+                    [r[0] - 2.0, r[1] - 2.0, r[0] + r[2] + 2.0, r[1] + r[3] + 2.0],
+                );
                 continue;
             }
             let kind = q.kind();
@@ -320,7 +340,7 @@ fn bump_atlas_page(
                     continue;
                 }
             }
-            bounds = union_bounds(bounds, reach(q));
+            bounds = union_bounds(bounds, reach_with_kind(q, kind));
         }
         if last_page != u32::MAX {
             flush_atlas_page(pages, pages_from, last_page as u16, last_texels);
@@ -338,11 +358,11 @@ fn bump_atlas_page(
     if !has_marker
         && rt.track_marks
         && rt.instances.len() > start
-        && rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).mark != 0
+        && rt.paint.inh_mod_of(&inh_i).mark != 0
     {
         has_marker = true;
     }
-    if has_marker {
+    if has_marker || shape_flags.clip_culled {
         shift_vis = false;
         shift_off = false;
         layout_vis = false;
@@ -390,16 +410,39 @@ fn bump_atlas_page(
     if has_clipped_shadow { extra_flags |= HAS_CLIPPED_SHADOW; }
     if has_outlines { extra_flags |= HAS_TRUE_OUTLINE; }
     if sub_half_px_box { extra_flags |= HAS_SUB_HALF_PX; }
-    let has_own_inh = match n.parent() {
+    let (has_own_inh, own_opacity_or_mod) = match n.parent() {
         Some(p) => {
             let ph = rt.paint.inh_scratch[p];
-            inh_i.cold != ph.cold || inh_i.clip_id != ph.clip_id || inh_i.mod_id != ph.mod_id
+            let own_mod = inh_i.mod_id != ph.mod_id;
+            (
+                inh_i.cold != ph.cold || inh_i.clip_id != ph.clip_id || own_mod,
+                inh_i.opacity.to_bits() != ph.opacity.to_bits() || own_mod,
+            )
         }
-        None => inh_i.cold != 0 || inh_i.clip_id != inh::CLIP_DEFAULT || inh_i.mod_id != 0,
+        None => {
+            let own_mod = inh_i.mod_id != 0;
+            (
+                inh_i.cold != 0 || inh_i.clip_id != inh::CLIP_DEFAULT || own_mod,
+                inh_i.opacity.to_bits() != 1.0_f32.to_bits() || own_mod,
+            )
+        }
     };
     if has_own_inh { extra_flags |= HAS_OWN_INH_HANDLE; }
+    let eff_opacity_sensitive = own_opacity_or_mod
+        || info.group_hidden
+        || n.group_fade()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.layer_opacity.to_bits() != 1.0_f32.to_bits()
+                || vc.paint_alpha.to_bits() != 1.0_f32.to_bits()
+                || vc.group_opacity.is_some()
+                || vc.dot_cycle.is_some()
+                || vc.effect.is_some()
+        })
+        || (rt.tree.has_dissolve
+            && (rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false)
+                || n.parent().is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false))));
+    if eff_opacity_sensitive { extra_flags |= HAS_EFF_OPACITY_SENSITIVE; }
 
-    let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);
     let k = rt.paint.keep.or_insert();
     k.recs[i].set_sub_err(has_virtual_sub_err);

@@ -11,7 +11,7 @@ pub(crate) const FIXED_DIST_SYMS: usize = 32;
 pub(crate) const END_OF_BLOCK: u16 = 256;
 
 /// Transmission order of the 19 code-length alphabet symbols (RFC 1951 §3.2.7).
-pub(crate) const CODE_LEN_ORDER: [usize; MAX_CL_SYMS] = [
+pub(crate) static CODE_LEN_ORDER: [usize; MAX_CL_SYMS] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
@@ -39,7 +39,7 @@ pub(crate) const DIST_EXTRA: [u8; 30] = [
 ];
 
 /// Fixed Huffman literal/length bit lengths (RFC 1951 §3.2.6).
-pub(crate) const FIXED_LITLEN_LENGTHS: [u8; FIXED_LITLEN_SYMS] = {
+pub(crate) static FIXED_LITLEN_LENGTHS: [u8; FIXED_LITLEN_SYMS] = {
     let mut lens = [0u8; FIXED_LITLEN_SYMS];
     let mut i = 0;
     while i < 144 {
@@ -65,7 +65,7 @@ pub(crate) const FIXED_LITLEN_LENGTHS: [u8; FIXED_LITLEN_SYMS] = {
 pub(crate) const FIXED_DIST_LENGTHS: [u8; FIXED_DIST_SYMS] = [5u8; FIXED_DIST_SYMS];
 
 /// Maps `len - 3` (`0..=255`) to index `0..=28` into [`LEN_BASE`] / [`LEN_EXTRA`].
-const LEN_CODE: [u8; 256] = {
+static LEN_CODE: [u8; 256] = {
     let mut lut = [0u8; 256];
     let mut code = 0usize;
     while code < 29 {
@@ -85,7 +85,7 @@ const LEN_CODE: [u8; 256] = {
 ///
 /// Every distance bucket starting at `d >= 256` (`dist >= 257`, code `>= 16`) has `DIST_EXTRA >= 7`,
 /// so its span is an exact multiple of 128 bytes.
-const DIST_CODE: [u8; 512] = {
+static DIST_CODE: [u8; 512] = {
     let mut lut = [0u8; 512];
     let mut code = 0usize;
     while code < 30 {

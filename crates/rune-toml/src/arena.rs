@@ -1,5 +1,6 @@
 //! Arena-backed parse tree tracking explicit TOML v1.0 table and array kinds.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -150,21 +151,22 @@ impl Arena {
     /// Returns `(table_node_idx, in_aot)`.
     pub(crate) fn open_header(
         &mut self,
-        keys: &[String],
+        keys: &[Cow<'_, str>],
         is_aot: bool,
     ) -> Result<(usize, bool), TomlErrorKind> {
         let mut cur = 0usize;
         let mut in_aot = false;
-        let last_i = keys.len() - 1;
-        for (i, seg) in keys.iter().enumerate() {
-            if i < last_i {
-                (cur, in_aot) = self.step_header_parent(cur, in_aot, seg)?;
-            } else if is_aot {
-                cur = self.step_header_aot(cur, seg)?;
-                in_aot = true;
-            } else {
-                (cur, in_aot) = self.step_header_table(cur, in_aot, seg)?;
-            }
+        let Some((last, parents)) = keys.split_last() else {
+            return Err(TomlErrorKind::ExpectedKey);
+        };
+        for seg in parents {
+            (cur, in_aot) = self.step_header_parent(cur, in_aot, seg.as_ref())?;
+        }
+        if is_aot {
+            cur = self.step_header_aot(cur, last.as_ref())?;
+            in_aot = true;
+        } else {
+            (cur, in_aot) = self.step_header_table(cur, in_aot, last.as_ref())?;
         }
         Ok((cur, in_aot))
     }
@@ -274,18 +276,21 @@ impl Arena {
     pub(crate) fn resolve_dotted_target(
         &mut self,
         start_table: usize,
-        keys: &[String],
+        keys: &[Cow<'_, str>],
     ) -> Result<(usize, usize), TomlErrorKind> {
         let mut cur = start_table;
-        let last_i = keys.len() - 1;
-        for seg in &keys[..last_i] {
+        let Some((leaf, parents)) = keys.split_last() else {
+            return Err(TomlErrorKind::ExpectedKey);
+        };
+        for seg in parents {
             let parent_in_aot = self.table_in_aot(cur);
-            match self.table_get(cur, seg) {
+            let key: &str = seg.as_ref();
+            match self.table_get(cur, key) {
                 None => {
                     let depth = self.check_child_depth(self.table_depth(cur))?;
                     let child = self.push_table(TableKind::Dotted, depth, parent_in_aot);
                     self.pending_dotted.push(child);
-                    self.table_insert(cur, seg.clone(), child);
+                    self.table_insert(cur, String::from(key), child);
                     cur = child;
                 }
                 Some(node_idx) => match &mut self.nodes[node_idx] {
@@ -307,7 +312,7 @@ impl Arena {
                 },
             }
         }
-        if self.table_get(cur, &keys[last_i]).is_some() {
+        if self.table_get(cur, leaf.as_ref()).is_some() {
             return Err(TomlErrorKind::DuplicateKey);
         }
         Ok((cur, self.table_depth(cur)))

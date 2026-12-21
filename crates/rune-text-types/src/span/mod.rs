@@ -94,23 +94,39 @@ impl Span {
         self
     }
 
+    /// Whether this span alters font selection, glyph shaping, or line metrics, excluding
+    /// paint-only `color`, `bg`, `bg_pad`, and `underline`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn affects_shaping(&self) -> bool {
+        self.weight.is_some() || self.mono || self.size.is_some() || self.italic
+    }
+
     /// Whether this span changes shaping, line metrics or painted decorations (`decorations.rs`),
     /// rather than glyph ink alone.
     #[doc(hidden)]
     pub fn affects_layout(&self) -> bool {
-        self.weight.is_some()
-            || self.mono
-            || self.size.is_some()
-            || self.italic
-            || self.bg.is_some()
-            || self.underline.is_some()
+        self.affects_shaping() || self.bg.is_some() || self.underline.is_some()
     }
 
     /// What [`Self::affects_layout`] depends on, hashed into a layout's key.
+    #[inline(always)]
     #[doc(hidden)]
     pub fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
-        use std::hash::Hash;
-        (self.start, self.end, self.layout_attr_key()).hash(h);
+        let Self { start, end, weight, mono, size, color: _, bg, bg_pad, underline, italic } = self;
+        let has_bg = bg.is_some();
+        let flags = u64::from(*mono)
+            | (u64::from(*italic) << 1)
+            | (u64::from(has_bg) << 2)
+            | (u64::from(underline.is_some()) << 3)
+            | (u64::from(weight.is_some()) << 4)
+            | (u64::from(size.is_some()) << 5);
+        let weight_bits = weight.map_or(0, f32::to_bits);
+        let size_bits = size.map_or(0, f32::to_bits);
+        let bg_pad_bits = if has_bg { bg_pad.to_bits() } else { 0 };
+        h.write_u64(u64::from(*start) | (u64::from(*end) << 32));
+        h.write_u64(flags | (u64::from(weight_bits) << 32));
+        h.write_u64(u64::from(size_bits) | (u64::from(bg_pad_bits) << 32));
     }
 
     /// Non-range fields that affect shaping, line metrics, or decorations.
@@ -646,5 +662,68 @@ impl TextHighlight {
         self.authored_start = start;
         self.authored_end = end;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::Hasher;
+
+    use super::*;
+
+    fn hash_span(s: &Span) -> u64 {
+        let mut h = crate::hash::KeyHasher::default();
+        s.hash_layout(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn hash_layout_distinguishes_every_layout_field_and_ignores_paint_only_fields() {
+        let base = Span::new(1, 5);
+        let h_base = hash_span(&base);
+
+        // Paint-only `color`, `bg_pad` while `bg.is_none()`, and `bg`/`underline` color values
+        // do not alter the layout hash.
+        assert_eq!(hash_span(&base.clone().color(Color::WHITE)), h_base);
+        assert_eq!(hash_span(&Span { bg_pad: 4.0, ..base.clone() }), h_base);
+        assert_eq!(hash_span(&base.clone().bg(Color::WHITE, 2.0)), hash_span(&base.clone().bg(Color::BLACK, 2.0)));
+        assert_eq!(hash_span(&base.clone().underline(Color::WHITE)), hash_span(&base.clone().underline(Color::BLACK)));
+
+        let max_bits = f32::from_bits(u32::MAX);
+        let variants = [
+            Span::new(2, 5),
+            Span::new(1, 6),
+            Span::new(0, u32::MAX as usize),
+            base.clone().mono(),
+            base.clone().italic(),
+            base.clone().underline(Color::WHITE),
+            base.clone().weight(0.0),
+            base.clone().weight(-0.0),
+            base.clone().weight(600.0),
+            base.clone().weight(max_bits),
+            base.clone().size(0.0),
+            base.clone().size(-0.0),
+            base.clone().size(16.0),
+            base.clone().size(max_bits),
+            base.clone().bg(Color::WHITE, 0.0),
+            base.clone().bg(Color::WHITE, -0.0),
+            base.clone().bg(Color::WHITE, 2.5),
+        ];
+        let mut seen = std::collections::HashSet::with_capacity(variants.len() + 1);
+        seen.insert(h_base);
+        for v in &variants {
+            assert!(seen.insert(hash_span(v)), "collision for span {v:?}");
+        }
+        assert!(!base.affects_shaping());
+        assert!(!base.clone().color(Color::WHITE).affects_shaping());
+        assert!(!base.clone().bg(Color::WHITE, 2.5).affects_shaping());
+        assert!(!Span { bg_pad: 4.0, ..base.clone() }.affects_shaping());
+        assert!(!base.clone().underline(Color::WHITE).affects_shaping());
+        assert!(base.clone().bg(Color::WHITE, 2.5).affects_layout());
+        assert!(base.clone().underline(Color::WHITE).affects_layout());
+        assert!(base.clone().weight(600.0).affects_shaping());
+        assert!(base.clone().mono().affects_shaping());
+        assert!(base.clone().size(16.0).affects_shaping());
+        assert!(base.italic().affects_shaping());
     }
 }

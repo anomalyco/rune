@@ -1,6 +1,7 @@
-use super::{NodeId, ReusedSpan, types};
+use super::{NodeId, ReusedSpan, deferred, types};
 use crate::el::{Align, Side};
-use crate::{Cx, El, Env, Runtime, col, el, memo};
+use crate::runtime::MRect;
+use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, memo, row, text};
 
 #[test]
 fn place_with_reused_bulk_copy_restores_zero_flags_and_reuses_node_index() {
@@ -132,4 +133,145 @@ fn place_with_reused_keeps_anchored_overlay_and_origins_len_exact() {
     let pop1 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).expect("pop");
     assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
     assert_eq!(rt.node_target(pop1), target0);
+}
+
+#[test]
+fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
+    fn view(with_overlays: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().key("root").w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(col().key("list").w_full().children((0..96).map(|i| {
+                    row()
+                        .key(format!("r{i}"))
+                        .w_full()
+                        .h(32.0)
+                        .child(text(format!("row-{i:02}")))
+                        .child(text("meta"))
+                }))),
+        );
+        if *with_overlays {
+            root = root
+                .child(el().key("pop").size(40.0, 16.0).anchored("r0", Side::Bottom, Align::Start, 4.0))
+                .child(el().key("bar").w(4.0).span_y_of("list"));
+        }
+        root
+    }
+
+    let bits = |v: &[[f32; 2]]| -> Vec<[u32; 2]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
+    let assert_parity = |culled: &Runtime<bool>, unculled: &Runtime<bool>| {
+        let cn_all = &culled.core().tree.nodes;
+        let un_all = &unculled.core().tree.nodes;
+        assert_eq!(cn_all.len(), un_all.len());
+        for (i, (cn, un)) in cn_all.iter().zip(un_all).enumerate() {
+            if cn.deferred_offscreen() {
+                assert_eq!(cn.geom_flags, types::NodeGeomFlags::ZERO);
+                assert_eq!(culled.node_local_of(cn), MRect::ZERO);
+                let p = cn.parent().unwrap();
+                assert_eq!(
+                    culled.core().tree.root_origins[i].map(f32::to_bits),
+                    culled.core().tree.root_origins[p].map(f32::to_bits)
+                );
+            } else {
+                assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un));
+                assert_eq!(culled.node_target(i).map(f32::to_bits), unculled.node_target(i).map(f32::to_bits));
+            }
+        }
+    };
+
+    for with_overlays in [false, true] {
+        let mut culled = Runtime::new(with_overlays, view, (600.0, 240.0), Env::new(true, 1.0));
+        let mut unculled = Runtime::new(with_overlays, view, (600.0, 240.0), Env::new(true, 1.0));
+        unculled.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+        culled.frame(0.0);
+        unculled.frame(0.0);
+        let flags = &culled.core().commit.apply_scratch.prev_summary.flags;
+        assert_eq!((flags.flag_bits & crate::runtime::commit::prune::flags::F_ABOVE) != 0, with_overlays);
+        assert_eq!(!flags.span_y_nodes.is_empty(), with_overlays);
+
+        // Width resizes exercise coalesced `extend_from_slice` when `!with_overlays` and the
+        // single-row fallback when `above` / `span_y_of` are present; the height shrink newly
+        // defers previously active rows whose `prev_origins` differ from their parent's origin.
+        for (step, size) in [(1u32, (780.0, 240.0)), (2, (520.0, 240.0)), (3, (520.0, 128.0))] {
+            deferred::reset_deferred_span_fast_copies();
+            culled.set_viewport(size, 1.0);
+            unculled.set_viewport(size, 1.0);
+            culled.frame(f64::from(step) / 60.0);
+            unculled.frame(f64::from(step) / 60.0);
+            assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
+            if step <= 2 {
+                assert!(deferred::deferred_span_fast_copies() > 20);
+            }
+            assert_parity(&culled, &unculled);
+        }
+
+        if with_overlays {
+            continue;
+        }
+        // Direct check: `no_above_or_span_y = false` stops after one row (k = 3); `true` coalesces
+        // all consecutive offscreen rows in one call for both already-ZERO and dirty `geom_flags`.
+        let base = culled.core().tree.nodes.clone();
+        let orig0 = culled.core().tree.root_origins.clone();
+        let list_i = base.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
+        let first_row = (list_i + 1..base.len())
+            .find(|&i| {
+                base[i].parent() == Some(list_i)
+                    && !base[i].deferred_offscreen()
+                    && base.get(i + 1).is_some_and(|c| c.deferred_offscreen())
+            })
+            .expect("deferred row");
+        let end_row = base.len();
+        let span = ReusedSpan {
+            new_start: first_row,
+            old_start: first_row,
+            len: end_row - first_row,
+            same_path: true,
+            moved: true,
+        };
+        assert!(span.len >= 30 && span.len % 3 == 0);
+
+        let (core, app) = culled.split_mut();
+        let (mut m, _text) = core.measurement(&app, false);
+        let taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
+
+        let mut single_nodes = base.clone();
+        let mut clean = Vec::new();
+        m.no_above_or_span_y = false;
+        m.next_origins.clear();
+        m.next_origins.extend_from_slice(&orig0[..=first_row]);
+        assert_eq!(m.copy_deferred_span_children(&taffy, &mut single_nodes, span, first_row, true, true, &mut clean), 3);
+
+        let mut zero_nodes = base.clone();
+        clean.clear();
+        m.no_above_or_span_y = true;
+        m.next_origins.clear();
+        m.next_origins.extend_from_slice(&orig0[..=first_row]);
+        deferred::reset_deferred_span_fast_copies();
+        assert_eq!(m.copy_deferred_span_children(&taffy, &mut zero_nodes, span, first_row, true, true, &mut clean), span.len);
+        assert_eq!(deferred::deferred_span_fast_copies(), ((span.len / 3) * 2) as u64);
+        assert_eq!(clean, vec![(first_row, end_row)]);
+        assert_eq!(bits(&m.next_origins[..end_row]), bits(&orig0[..end_row]));
+
+        let mut dirty_nodes = base.clone();
+        clean.clear();
+        m.next_overrides.clear();
+        let ov_id = dirty_nodes[first_row + 1].id;
+        m.next_overrides.insert(ov_id, MRect::new(1.0, 2.0, 3.0, 4.0));
+        dirty_nodes[first_row + 1].geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HAS_LOCAL_OVERRIDE);
+        dirty_nodes[first_row + 3].geom_flags = types::NodeGeomFlags::ZERO;
+        dirty_nodes[first_row + 4].geom_flags = types::NodeGeomFlags::EMPTY;
+        m.next_origins.clear();
+        m.next_origins.extend_from_slice(&orig0[..=first_row]);
+        assert_eq!(m.copy_deferred_span_children(&taffy, &mut dirty_nodes, span, first_row, true, true, &mut clean), span.len);
+        assert!(!m.next_overrides.contains_key(&ov_id));
+        for n in &dirty_nodes[first_row..end_row] {
+            let want = if n.deferred_offscreen() { types::NodeGeomFlags::ZERO } else { types::NodeGeomFlags::EMPTY };
+            assert_eq!(n.geom_flags, want);
+        }
+        assert_eq!(bits(&m.next_origins[..end_row]), bits(&orig0[..end_row]));
+        *m.layout = taffy;
+    }
 }

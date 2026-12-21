@@ -30,6 +30,8 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn measure_virtuals_matching(&mut self, nodes: &[Node], taffy: &LayoutEngine, pin_bottom: bool, tx: Option<&Tx>, mut include: impl FnMut(&str) -> bool) -> bool {
         let uniform_grid_hint = UNIFORM_GRID_CELL_H.take();
         if self.virtuals.is_empty() { return false; }
+        let mut vscratch = nested_anchor::take_virtual_measure_scratch();
+        let nested_anchor::VirtualMeasureScratch { scrollport_ends, ordered } = &mut *vscratch;
         let park_env = self.committing.then(|| keeps::park_env(self));
         let virtuals = &mut *self.virtuals;
         let mut ctx = MeasureVirtualCtx {
@@ -37,7 +39,7 @@ impl Measurement<'_> {
             splice_undo: &mut self.splice_undo, scroll_requests: self.scroll_requests, scrolls: self.scrolls,
             resize_proportions: self.resize_proportions, touch_scroll: self.touch_scroll, pass: self.pass,
             committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
-            viewport: self.viewport, scrollport_ends: HashMap::default(), uniform_grid_hint,
+            viewport: self.viewport, scrollport_ends, uniform_grid_hint,
             windowed_pass: self.windowed_pass, hold_windows: self.hold_windows,
             parked_scroll_seed: self.parked_scroll_seed.as_deref(),
         };
@@ -46,18 +48,20 @@ impl Measurement<'_> {
             if !include(path.as_str()) { return false; }
             let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, path.as_str(), |n| n.virtual_list()) else { return false };
             if nodes[ci].hidden() { return false; }
-            let path = path.clone();
-            return measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
+            let mut count = 0usize; super::scratch::push_ordered_path(ordered, &mut count, ci, path.as_str());
+            return measure_one_virtual(&mut ctx, virtuals, ordered[0].1.as_str(), ci);
         }
         let mut retry = false;
         // Measure outer lists before inner ones in ascending `ci` pre-order so an outer list
         // shifts `scrolls[scroll_id].offset` before nested lists run `v.locate`.
-        let mut ordered: Vec<(usize, String)> = virtuals.keys().filter(|p| include(p)).filter_map(|p| {
-            let ci = node_at(ctx.path_ids, ctx.node_index, nodes, p, |n| n.virtual_list())?;
-            (!nodes[ci].hidden()).then(|| (ci, p.clone()))
-        }).collect();
-        if ordered.len() > 1 { rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| a.0 < b.0); }
-        for (ci, path) in ordered { retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci); }
+        let mut count = 0usize;
+        for p in virtuals.keys() {
+            if include(p) && let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, p, |n| n.virtual_list()) && !nodes[ci].hidden() {
+                super::scratch::push_ordered_path(ordered, &mut count, ci, p.as_str());
+            }
+        }
+        if count > 1 { rune_core::sort::small_sort_unstable_by(&mut ordered[..count], |a, b| a.0 < b.0); }
+        for (ci, path) in &ordered[..count] { retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), *ci); }
         retry
     }
 
@@ -508,7 +512,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     #[doc(hidden)] pub commits: u64,
     reduced_motion: bool,
     #[doc(hidden)] pub viewport: (f32, f32),
-    scrollport_ends: HashMap<(usize, bool), f64>,
+    scrollport_ends: &'a mut HashMap<(usize, bool), f64>,
     uniform_grid_hint: Option<(NodeId, u64, u32)>,
     windowed_pass: bool,
     hold_windows: bool,
@@ -524,7 +528,7 @@ fn measure_one_virtual(
     let nodes = ctx.nodes;
     let mut retry = false;
     let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
-        nested_anchor::unsettled_nested_rows(nodes, ctx.geom, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+        nested_anchor::unsettled_nested_rows(nodes, ctx.geom, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom, ctx.motion, virtual_list::enclosing_growth::TreeGrowthMode::PreApply { tx: ctx.tx, first: ctx.commits == 0, reduced_motion: ctx.reduced_motion, viewport: ctx.viewport, geom: ctx.geom })
     } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
@@ -611,7 +615,7 @@ fn measure_one_virtual(
     let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
     let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
     let tail = if !sole_scroll_child {
-        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, ctx.geom, virtuals, si, horizontal);
+        let end = nested_anchor::scrollport_logical_end(ctx.scrollport_ends, nodes, ctx.geom, virtuals, si, horizontal);
         let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
         (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
     } else { 0.0 };

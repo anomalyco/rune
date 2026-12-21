@@ -372,19 +372,9 @@ impl RuntimeCore {
             if ran_other || besides || ran_layout || read_moved || scroll_tell_deferred {
                 self.frame.clear_live_check();
             }
-            let tracing = self.tracing();
             {
                 let _motion = StageGuard::enter(FrameStage::Motion);
-                self.motion.capture_flights(
-                    &self.tree, self.tree.geom(&self.commit.layout),
-                    &mut self.paint,
-                    &mut self.text,
-                    self.env.scale,
-                    self.viewport,
-                    self.t,
-                    tracing,
-                    &mut tx,
-                );
+                self.capture_flights_from_tx(&mut tx);
                 self.capture_highlight_read_anchors(&mut tx);
                 let retained_scope = state_unchanged
                     && !self.commit.relayout

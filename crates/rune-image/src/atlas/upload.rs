@@ -331,11 +331,22 @@ impl ImageAtlas {
     /// When `force_full` is true (new/resized texture, wake from hide, or device loss) or the page
     /// was invalidated, uploads every live slot directly from `Pixels` (plus any in-frame pending
     /// snapshots) without needing a retained `ImagePage::data` buffer.
+    #[inline]
     pub fn drain_page_uploads(
         &mut self,
         index: usize,
         force_full: bool,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
+    ) {
+        self.drain_page_uploads_dyn(index, force_full, &mut upload);
+    }
+
+    #[inline(never)]
+    fn drain_page_uploads_dyn(
+        &mut self,
+        index: usize,
+        force_full: bool,
+        upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
     ) {
         self.budget_scratch.invalidate();
         let budget_active = self.gpu_budget_active();

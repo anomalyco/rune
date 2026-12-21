@@ -288,3 +288,37 @@ fn seed_built_rc_addrs_walks_only_requested_named_and_digest_entries() {
     assert!(seen.contains(&addr(digest)), "digest entry must be seeded");
     assert!(!seen.contains(&addr(unrelated)), "unrelated entry must not be walked or seeded");
 }
+
+#[test]
+fn memo_accounts_and_seeds_a11y_more_rc_addrs() {
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = scope(cache);
+    drop(memo("plain", 1u32, || el().label_static("row")));
+    drop(memo("indexed", 1u32, || {
+        el().label_static("row").position_in_set(1, 5)
+    }));
+    drop(memo("full", 1u32, || {
+        el().label_static("row").description_static("details")
+    }));
+    cache = g.finish().0;
+    cache.keep_since(since, 1.0);
+
+    let plain = &cache.entries["plain"];
+    let indexed = &cache.entries["indexed"];
+    let full = &cache.entries["full"];
+    let idx_bytes = indexed.built.root.cold.a11y.heap_bytes();
+    let full_bytes = full.built.root.cold.a11y.heap_bytes();
+    assert!(idx_bytes > 0 && idx_bytes <= 64);
+    assert!(full_bytes > std::mem::size_of::<crate::el::A11yMore>());
+    assert_eq!(indexed.built.own_bytes - plain.built.own_bytes, idx_bytes);
+    assert_eq!(full.built.own_bytes - plain.built.own_bytes, full_bytes);
+
+    let idx_addr = indexed.built.root.cold.a11y.more.as_ref().unwrap();
+    let idx_addr = idx_addr.rc_addr();
+    let full_addr = full.built.root.cold.a11y.more.as_ref().unwrap().rc_addr();
+    let mut seen = rune_core::HashSet::default();
+    cache.seed_owned_rc_addrs(&mut seen);
+    assert!(seen.contains(&idx_addr));
+    assert!(seen.contains(&full_addr));
+}

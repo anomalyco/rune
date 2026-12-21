@@ -35,6 +35,22 @@ impl UpdateEngine {
         staged_base: Option<DeltaBase<'_>>,
         mut stage_one: impl FnMut(&Payload, Option<(&DeltaPatch, &Path)>) -> Result<T, UpdateError>,
     ) -> Result<T, UpdateError> {
+        let mut out = None;
+        self.stage_candidate_inner(cand, running_root, staged_base, &mut |payload, delta| {
+            out = Some(stage_one(payload, delta)?);
+            Ok(())
+        })?;
+        Ok(out.expect("stage_candidate_inner returns Ok only after stage_one succeeds"))
+    }
+
+    #[inline(never)]
+    fn stage_candidate_inner(
+        &self,
+        cand: &FeedCandidate,
+        running_root: Option<&Path>,
+        staged_base: Option<DeltaBase<'_>>,
+        stage_one: &mut dyn FnMut(&Payload, Option<(&DeltaPatch, &Path)>) -> Result<(), UpdateError>,
+    ) -> Result<(), UpdateError> {
         let cancel_gen = self.cancellation_generation();
         self.check_cancelled(cancel_gen)?;
         let primary =
@@ -48,9 +64,9 @@ impl UpdateEngine {
             && self.verify_delta(cand, patch).is_ok()
         {
             match stage_one(primary, Some((patch, base.root))) {
-                Ok(staged) => {
+                Ok(()) => {
                     self.check_cancelled(cancel_gen)?;
-                    return Ok(staged);
+                    return Ok(());
                 }
                 Err(err) => {
                     if matches!(err.kind(), UpdateErrorKind::Cancelled(_))
@@ -81,9 +97,9 @@ impl UpdateEngine {
             });
             if !same_as_staged && self.verify_delta(cand, patch).is_ok() {
                 match stage_one(primary, Some((patch, root))) {
-                    Ok(staged) => {
+                    Ok(()) => {
                         self.check_cancelled(cancel_gen)?;
-                        return Ok(staged);
+                        return Ok(());
                     }
                     Err(err) => {
                         if matches!(err.kind(), UpdateErrorKind::Cancelled(_))
@@ -102,9 +118,9 @@ impl UpdateEngine {
         self.check_cancelled(cancel_gen)?;
 
         match stage_one(primary, None) {
-            Ok(staged) => {
+            Ok(()) => {
                 self.check_cancelled(cancel_gen)?;
-                Ok(staged)
+                Ok(())
             }
             Err(primary_err) => {
                 if matches!(primary_err.kind(), UpdateErrorKind::Cancelled(_))
@@ -242,6 +258,29 @@ impl UpdateEngine {
         out_dir: &Path,
         policy: crate::tar_zst::Policy<'_>,
         unpack_zip: impl FnOnce(&Path, &Path) -> Result<(), UpdateError>,
+        report: crate::platform::Report<'_>,
+    ) -> Result<(), UpdateError> {
+        let mut unpack_zip = Some(unpack_zip);
+        self.stream_or_unpack_archive_inner(
+            payload,
+            out_dir,
+            policy,
+            &mut |src, dst| unpack_zip.take().expect("unpack_zip called once")(src, dst),
+            report,
+        )
+    }
+
+    #[cfg(all(
+        feature = "tar-zst",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    ))]
+    #[inline(never)]
+    fn stream_or_unpack_archive_inner(
+        &self,
+        payload: &Payload,
+        out_dir: &Path,
+        policy: crate::tar_zst::Policy<'_>,
+        unpack_zip: &mut dyn FnMut(&Path, &Path) -> Result<(), UpdateError>,
         report: crate::platform::Report<'_>,
     ) -> Result<(), UpdateError> {
         use crate::model::StagePhase;

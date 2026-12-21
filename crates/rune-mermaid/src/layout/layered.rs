@@ -12,7 +12,7 @@ mod ranking;
 
 use super::order::{order_layers, positions};
 use super::steady::{self, Memo};
-use ranking::Ranked;
+use ranking::{FlatChains, Ranked};
 
 /// The most ranks one edge asks to span (`minlen`); longer links draw this long.
 pub const MAX_MINLEN: usize = 8;
@@ -82,8 +82,14 @@ pub(super) struct LNode {
     pub(super) rank: usize,
     size: [f32; 2],
     cluster: Option<usize>,
-    pub(super) preds: Vec<usize>,
-    pub(super) succs: Vec<usize>,
+}
+
+/// Borrowed view of the ranked layered graph shared by ordering and coordinate assignment.
+#[derive(Clone, Copy)]
+pub(super) struct LGraph<'a> {
+    pub(super) nodes: &'a [LNode],
+    pub(super) preds: &'a Csr<usize>,
+    pub(super) succs: &'a Csr<usize>,
 }
 
 /// `None` when long edges would need more than [`MAX_DUMMIES`] points: such a chart is too
@@ -96,41 +102,29 @@ pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
     steady::layout(&g.ids, |held| place(g, sp, held))
 }
 
-fn cluster_chain(chains: &[Vec<usize>], cluster: Option<usize>) -> &[usize] {
-    cluster.map_or(&[], |c| chains[c].as_slice())
-}
-
 /// [`layout`], holding to `held` while a diagram streams in (see [`steady`]).
 fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)> {
     let n = g.sizes.len();
-    let chain = |mut c: Option<usize>| {
-        let mut v = Vec::new();
-        while let Some(i) = c {
-            if v.len() > g.clusters.len() {
-                break;
-            }
-            v.push(i);
-            c = g.clusters[i].parent;
-        }
-        v.reverse();
-        v
-    };
-    let chains: Vec<Vec<usize>> = (0..g.clusters.len()).map(|c| chain(Some(c))).collect();
+    let chains = FlatChains::build(&g.clusters);
     let Ranked {
         nodes,
+        preds,
+        succs,
         rank,
         reversed,
         edge_chain,
-    } = ranking::build(g, &chains, held)?;
+    } = ranking::build_with_chains(g, &chains, held)?;
+    let graph = LGraph {
+        nodes: &nodes,
+        preds: &preds,
+        succs: &succs,
+    };
     let ranks = nodes.iter().map(|v| v.rank).max().map_or(0, |r| r + 1);
 
     // 4. Order within layers: DFS for a start, then barycentre sweeps; keep the fewest crossings.
-    let node_chains: Vec<&[usize]> = nodes
-        .iter()
-        .map(|v| cluster_chain(&chains, v.cluster))
-        .collect();
+    let node_chains: Vec<&[usize]> = nodes.iter().map(|v| chains.get(v.cluster)).collect();
     let parents: Vec<Option<usize>> = g.clusters.iter().map(|c| c.parent).collect();
-    let layers = order_layers(&nodes, n, ranks, &node_chains, &parents, g.turned, held);
+    let layers = order_layers(graph, n, ranks, &node_chains, &parents, g.turned, held);
 
     // Streaming nodes keep their previous position as a floor during both placement and collision resolution.
     let floor = |v: usize| {
@@ -138,7 +132,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             .and_then(|m| m.along.get(v).copied().flatten())
     };
     let mut solver = along::Solver::default();
-    let (mut x, seps) = along::positions(g, sp, &nodes, &layers, &node_chains, floor, &mut solver);
+    let (mut x, seps) = along::positions(g, sp, graph, &layers, &node_chains, floor, &mut solver);
 
     // 6. Layer depths, with room at each cluster's top and bottom.
     let mut first = vec![usize::MAX; g.clusters.len()];
@@ -194,7 +188,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     for r in 1..ranks {
         let mut need = 0.0f32;
         for &v in layers[r].iter().filter(|&&v| drawn(v)) {
-            for &u in nodes[v].preds.iter().filter(|&&u| drawn(u)) {
+            for &u in preds[v].iter().filter(|&&u| drawn(u)) {
                 let dx = (x[u] - x[v]).abs() - slide(u) - slide(v);
                 let dy =
                     (base[r] - nodes[v].size[1] / 2.0) - (base[r - 1] + nodes[u].size[1] / 2.0);
@@ -218,7 +212,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
 
     // 7. Cluster boxes from their members (nested ones included).
     let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
-    crate::sort::small_sort_unstable_by(&mut depth_order, |&a, &b| chains[b].len() < chains[a].len());
+    crate::sort::small_sort_unstable_by(&mut depth_order, |&a, &b| chains.depth(b) < chains.depth(a));
     let rect = |x: &[f32], v: usize| {
         let (node, cx) = (&nodes[v], x[v]);
         let cy = y[node.rank];
@@ -279,12 +273,13 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
 
     // 8. Push overlapping sibling clusters and loose nodes apart across layers.
     if !g.clusters.is_empty() {
-        let mut members: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len()];
-        for (v, ch) in node_chains.iter().enumerate() {
-            for &c in *ch {
-                members[c].push(v);
+        let members: Csr<usize> = Csr::build(g.clusters.len(), |w| {
+            for (v, ch) in node_chains.iter().enumerate() {
+                for &c in *ch {
+                    w.push(c, v);
+                }
             }
-        }
+        });
         let pos = positions(&layers, nodes.len());
         #[derive(Clone, Copy)]
         enum Item {
@@ -292,7 +287,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             Node(usize),
         }
         let item_nodes = |it: Item| match it {
-            Item::Cluster(c) => members[c].as_slice(),
+            Item::Cluster(c) => &members[c],
             Item::Node(v) => std::slice::from_ref(&layers[nodes[v].rank][pos[v]]),
         };
         // Each cluster's first member on each rank it spans, packed into one dense table: cluster
@@ -300,7 +295,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         // no member on that rank). One allocation, and a lookup is an index, not a hash probe.
         let mut rank_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(members.len());
         let mut first_on_rank: Vec<usize> = Vec::new();
-        for m in &members {
+        for c in 0..members.len() {
+            let m = &members[c];
             let start = first_on_rank.len();
             let Some((lo, hi)) =
                 m.iter()
@@ -342,20 +338,24 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         };
         // Sibling nodes grouped by parent cluster (0 = top-level, c + 1 = inside cluster c).
         let bucket = |p: Option<usize>| p.map_or(0, |c| c + 1);
-        let mut nodes_by_parent: Vec<Vec<usize>> = vec![Vec::new(); g.clusters.len() + 1];
-        for v in 0..n {
-            nodes_by_parent[bucket(g.node_cluster[v])].push(v);
-        }
+        let parent_buckets = g.clusters.len() + 1;
+        let nodes_by_parent: Csr<usize> = Csr::build(parent_buckets, |w| {
+            for v in 0..n {
+                w.push(bucket(g.node_cluster[v]), v);
+            }
+        });
+        let mut clusters_by_parent: Csr<(usize, [f32; 4])> = Csr::new();
+        let mut shift = vec![0.0f32; nodes.len()];
         for _ in 0..12 {
             let boxes = boxes_of(&x);
-            let mut clusters_by_parent: Vec<Vec<(usize, [f32; 4])>> =
-                vec![Vec::new(); g.clusters.len() + 1];
-            for c in 0..g.clusters.len() {
-                if boxes[c][0] <= boxes[c][2] {
-                    clusters_by_parent[bucket(g.clusters[c].parent)].push((c, boxes[c]));
+            clusters_by_parent.rebuild(parent_buckets, |w| {
+                for c in 0..g.clusters.len() {
+                    if boxes[c][0] <= boxes[c][2] {
+                        w.push(bucket(g.clusters[c].parent), (c, boxes[c]));
+                    }
                 }
-            }
-            let mut shift = vec![0.0f32; nodes.len()];
+            });
+            shift.fill(0.0);
             let mut moved = false;
             let mut push_pair = |a: Item, ba: [f32; 4], b: Item, bb: [f32; 4]| {
                 if ba[1] >= bb[3] || bb[1] >= ba[3] {
@@ -379,7 +379,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                     moved = true;
                 }
             };
-            for (p, siblings) in clusters_by_parent.iter().enumerate() {
+            for p in 0..clusters_by_parent.len() {
+                let siblings = &clusters_by_parent[p];
                 if siblings.is_empty() {
                     continue;
                 }
@@ -411,7 +412,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                         let edge = &g.edges[e];
                         if [edge.from, edge.to]
                             .iter()
-                            .any(|&u| node_chains[u].contains(&c))
+                            .any(|&u| chains.contains(node_chains[u], c))
                         {
                             continue;
                         }
@@ -430,7 +431,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             for (xv, s) in x.iter_mut().zip(&shift) {
                 *xv += s;
             }
-            for (layer, sep) in layers.iter().zip(&seps) {
+            for (layer, sep) in layers.iter().zip(seps.iter()) {
                 let targets = layer.iter().map(|&v| (x[v], 1.0, floor(v)));
                 let placed = solver.solve(targets, sep);
                 for (&v, &p) in layer.iter().zip(placed) {
@@ -507,6 +508,99 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         },
         memo,
     ))
+}
+
+/// Two-array compressed sparse row (CSR) table storing `len()` buckets in exact insertion order
+/// across one `offsets` array (`len() + 1` when non-empty) and one flat `entries` array.
+pub(crate) struct Csr<T> {
+    offsets: Vec<usize>,
+    entries: Vec<T>,
+}
+
+/// Two-pass writer passed to [`Csr::build`] and [`Csr::rebuild`]: counts bucket lengths on the
+/// first pass and scatters entries directly into their final slots on the second.
+pub(crate) struct CsrBuilder<T> {
+    offsets: Vec<usize>,
+    entries: Vec<T>,
+}
+
+impl<T> Csr<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            offsets: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T: Copy + Default> Csr<T> {
+    /// Builds a CSR table with `buckets` rows. `visit` is invoked once to count per-bucket
+    /// lengths and, when at least one entry is emitted, a second time to fill the flat buffer;
+    /// both passes must push the same `(bucket, value)` sequence.
+    pub(crate) fn build(buckets: usize, visit: impl FnMut(&mut CsrBuilder<T>)) -> Self {
+        let mut csr = Self::new();
+        csr.rebuild(buckets, visit);
+        csr
+    }
+
+    /// Replaces `self` with `buckets` rows while reusing the existing `offsets` and `entries`
+    /// allocations. `visit` is called once to count and a second time when any entry is emitted;
+    /// both passes must push the same `(bucket, value)` sequence.
+    pub(crate) fn rebuild(&mut self, buckets: usize, mut visit: impl FnMut(&mut CsrBuilder<T>)) {
+        self.offsets.clear();
+        self.entries.clear();
+        if buckets == 0 {
+            return;
+        }
+        self.offsets.resize(buckets + 1, 0);
+        let mut builder = CsrBuilder {
+            offsets: std::mem::take(&mut self.offsets),
+            entries: std::mem::take(&mut self.entries),
+        };
+        visit(&mut builder);
+        for i in 1..=buckets {
+            builder.offsets[i] += builder.offsets[i - 1];
+        }
+        let total = builder.offsets[buckets];
+        if total > 0 {
+            builder.entries.resize(total, T::default());
+            visit(&mut builder);
+            builder.offsets.copy_within(0..buckets, 1);
+            builder.offsets[0] = 0;
+        }
+        self.offsets = builder.offsets;
+        self.entries = builder.entries;
+    }
+}
+
+impl<T> std::ops::Index<usize> for Csr<T> {
+    type Output = [T];
+
+    #[inline]
+    fn index(&self, bucket: usize) -> &Self::Output {
+        &self.entries[self.offsets[bucket]..self.offsets[bucket + 1]]
+    }
+}
+
+impl<T: Copy> CsrBuilder<T> {
+    #[inline]
+    pub(crate) fn push(&mut self, bucket: usize, value: T) {
+        if self.entries.is_empty() {
+            self.offsets[bucket + 1] += 1;
+        } else {
+            let slot = &mut self.offsets[bucket];
+            self.entries[*slot] = value;
+            *slot += 1;
+        }
+    }
 }
 
 #[cfg(test)]

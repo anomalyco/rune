@@ -129,6 +129,7 @@ impl RuntimeCore {
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn a11y_update(&mut self) -> Option<TreeUpdate> {
+        self.ensure_all_released_text_layouts();
         (hooks::a11y().update)(&mut self.semantic_host())
     }
 

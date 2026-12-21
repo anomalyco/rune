@@ -120,6 +120,23 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     base_no_rigid ^ rigid_glide_mask(rigid_gliding, rigid_corr)
 }
 
+/// Deterministic, order-independent 64-bit XOR mask for `(Inh::opacity, InhMod::hit_opacity)`
+/// folded into `inh_base`. Returns `0` when both equal `1.0` bit-for-bit (steady state); all
+/// other pairs hash with domain tag `0x61` and clamp `0 -> 1`.
+#[inline(always)]
+#[doc(hidden)] pub fn mix_eff_opacity(opacity: f32, hit_opacity: f32) -> u64 {
+    const ONE: u32 = 1.0_f32.to_bits();
+    let (ob, hb) = (opacity.to_bits(), hit_opacity.to_bits());
+    if ob == ONE && hb == ONE {
+        return 0;
+    }
+    let mut h = rune_motion::Fx::default();
+    h.write_u8(0x61);
+    h.write_u64(u64::from(ob) | (u64::from(hb) << 32));
+    let m = h.finish();
+    if m == 0 { 1 } else { m }
+}
+
 /// The translation-invariant base bits of what a node inherits (the second element of
 /// [`inh_keys`]). Hashes `cold` and `m` by value (never by handle index) and skips cold hashing
 /// when `is_default_cold`.
@@ -130,7 +147,7 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     is_default_cold: bool,
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
-    hash_f32s(&mut h, &[p.opacity, m.paint_opacity, m.hit_opacity, m.scale, m.group]);
+    hash_f32s(&mut h, &[m.paint_opacity, m.scale, m.group]);
     h.write_u32(m.mark);
     h.write_u32(m.turn);
     h.write_u8(p.scale_motion as u8);
@@ -210,7 +227,7 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
             None => h.write_u8(0),
         }
     }
-    let base_no_rigid = h.finish() ^ mix_growth_bottom(c.growth_bottom);
+    let base_no_rigid = h.finish() ^ mix_growth_bottom(c.growth_bottom) ^ mix_eff_opacity(p.opacity, m.hit_opacity);
     mix_rigid_glide(base_no_rigid, c.rigid_gliding, c.rigid_corr)
 }
 

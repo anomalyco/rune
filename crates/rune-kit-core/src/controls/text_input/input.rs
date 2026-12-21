@@ -194,13 +194,10 @@ impl TextInput {
         /// # ;
         /// ```
         [some_into] clear_button_label(label: impl Into<String>) => clear_label;
-        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_edit_lens(lens: rune::EditLens) => edit_lens;
-        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_change_handler(handler: rune::TxHandler) => change_handler;
         #[cfg(feature = "extra-widgets")]
         [crate_edit] on_submit_handler(handler: rune::TxHandler) => submit_handler;
-        #[cfg(feature = "extra-widgets")]
         [crate_edit] on_key_handler(handler: rune::KeyHandler) => key_handler;
         #[cfg(feature = "extra-widgets")]
         [crate_edit] on_input_paste_handler(handler: rune::InputPasteHandler) => paste_handler;

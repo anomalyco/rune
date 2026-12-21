@@ -34,11 +34,79 @@ pub(crate) struct MeasuredItem {
     pub allow_drop_onto: bool,
 }
 
+/// Flat CSR storage for per-group, per-item effective `allow_drop_onto` flags.
+#[derive(Default)]
+pub(crate) struct DropOntoCsr {
+    flags: Vec<bool>,
+    group_offs: Vec<usize>,
+}
+
+/// Borrowed CSR view over [`DropOntoCsr`] aligned with `SortableLayout::groups`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DropOntoFlags<'a> {
+    flags: &'a [bool],
+    group_offs: &'a [usize],
+}
+
+impl DropOntoCsr {
+    /// Packs nested per-group flag vectors into a flat CSR buffer (zero allocation if empty).
+    pub(crate) fn from_nested(nested: &[Vec<bool>]) -> Self {
+        let mut csr = Self::default();
+        if !csr.begin(nested.len(), nested.iter().map(Vec::len).sum()) { return csr; }
+        for group in nested {
+            csr.flags.extend_from_slice(group);
+            csr.group_offs.push(csr.flags.len());
+        }
+        csr
+    }
+
+    /// Rebuilds the CSR buffer from `groups`, reusing existing `Vec` capacity across rebuilds.
+    fn rebuild(&mut self, groups: &[MeasuredGroup]) {
+        if !self.begin(groups.len(), groups.iter().map(|g| g.items.len()).sum()) { return; }
+        for group in groups {
+            self.flags.extend(group.items.iter().map(|it| it.allow_drop_onto));
+            self.group_offs.push(self.flags.len());
+        }
+    }
+
+    fn begin(&mut self, group_count: usize, total_flags: usize) -> bool {
+        self.flags.clear();
+        self.group_offs.clear();
+        if group_count == 0 { return false; }
+        self.flags.reserve(total_flags);
+        self.group_offs.reserve(group_count + 1);
+        self.group_offs.push(0);
+        true
+    }
+
+    #[inline]
+    pub(crate) fn as_flags(&self) -> DropOntoFlags<'_> {
+        DropOntoFlags { flags: &self.flags, group_offs: &self.group_offs }
+    }
+}
+
+impl<'a> DropOntoFlags<'a> {
+    pub(crate) const EMPTY: Self = Self { flags: &[], group_offs: &[] };
+
+    #[inline]
+    pub(crate) fn len(self) -> usize { self.group_offs.len().saturating_sub(1) }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool { self.len() == 0 }
+
+    #[inline]
+    pub(crate) fn group(self, g_idx: usize) -> &'a [bool] {
+        let next = g_idx.checked_add(1).and_then(|i| self.group_offs.get(i));
+        let (Some(&start), Some(&end)) = (self.group_offs.get(g_idx), next) else { return &[] };
+        self.flags.get(start..end).unwrap_or(&[])
+    }
+}
+
 #[derive(Default)]
 struct SnapshotCache {
     layout: SortableLayout,
     /// Per-group, per-item effective `allow_drop_onto` flags aligned with `layout.groups`.
-    drop_onto: Vec<Vec<bool>>,
+    drop_onto: DropOntoCsr,
     /// Per-group `SortableGroup::locked` flags aligned with `layout.groups`.
     group_locked: Vec<bool>,
 }
@@ -621,7 +689,7 @@ impl SortableMeasure {
     /// from the latest view build.
     pub(crate) fn with_drag_snapshot<R>(
         &self,
-        f: impl FnOnce(&SortableLayout, &[Vec<bool>]) -> R,
+        f: impl FnOnce(&SortableLayout, DropOntoFlags<'_>) -> R,
     ) -> R {
         self.with_confinement_snapshot(|layout, drop_onto, _, _| f(layout, drop_onto))
     }
@@ -630,7 +698,7 @@ impl SortableMeasure {
     /// `SortableGroup::locked` flags from the latest view build.
     pub(crate) fn with_confinement_snapshot<R>(
         &self,
-        f: impl FnOnce(&SortableLayout, &[Vec<bool>], bool, &[bool]) -> R,
+        f: impl FnOnce(&SortableLayout, DropOntoFlags<'_>, bool, &[bool]) -> R,
     ) -> R {
         let mut cache = self.cache.borrow_mut();
         self.refresh_rects(&mut cache.layout);
@@ -640,7 +708,7 @@ impl SortableMeasure {
         cache.layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
         cache.layout.scroll_offset = pos.offset[1];
         cache.layout.max_scroll = pos.max[1];
-        f(&cache.layout, &cache.drop_onto, self.cross_group.get(), &cache.group_locked)
+        f(&cache.layout, cache.drop_onto.as_flags(), self.cross_group.get(), &cache.group_locked)
     }
 
     /// Updates the cached vertical scroll offset immediately after an auto-scroll step, before
@@ -688,20 +756,14 @@ impl SortableMeasure {
 
 fn rebuild_layout(
     out: &mut Vec<SortableGroupLayout>,
-    drop_onto: &mut Vec<Vec<bool>>,
+    drop_onto: &mut DropOntoCsr,
     group_locked: &mut Vec<bool>,
     next: &[MeasuredGroup],
 ) {
     group_locked.clear();
     group_locked.extend(next.iter().map(|g| g.locked));
+    drop_onto.rebuild(next);
     for (idx, measured) in next.iter().enumerate() {
-        if idx >= drop_onto.len() {
-            drop_onto.push(measured.items.iter().map(|it| it.allow_drop_onto).collect());
-        } else {
-            let flags = &mut drop_onto[idx];
-            flags.clear();
-            flags.extend(measured.items.iter().map(|it| it.allow_drop_onto));
-        }
         if idx >= out.len() {
             out.push(SortableGroupLayout {
                 id: measured.id.clone(),
@@ -744,7 +806,6 @@ fn rebuild_layout(
         slot.items.truncate(measured.items.len());
     }
     out.truncate(next.len());
-    drop_onto.truncate(next.len());
 }
 
 #[cfg(test)]

@@ -391,7 +391,14 @@ impl Renderer {
                     .as_ref()
                     .and_then(|c| c.get_uber_pipeline(primary_key))
                     .unwrap_or_else(|| Self::build_uber_pipeline_lazy(device, self.uber_key, &self.layout, &mut shader, format, self.vertex_entry, Blend::PlusLighter).0);
-                let composite = if self.vertex_entry == "vs" {
+                let composite = if let Some(pinned) = self.warp_pinned_layer_composite(
+                    device,
+                    format,
+                    "layer composite plus lighter",
+                    super::blend_state(Blend::PlusLighter),
+                ) {
+                    pinned
+                } else if self.vertex_entry == "vs" {
                     primary.clone()
                 } else {
                     let comp_key = cache::UberPipelineKey {
@@ -463,7 +470,9 @@ impl Renderer {
                         },
                         primary.clone(),
                     );
-                    if self.vertex_entry != "vs" {
+                    if self.vertex_entry != "vs"
+                        && !self.uses_warp_pinned_layer_composite(device, layer_fmt)
+                    {
                         c.put_uber_pipeline(
                             cache::UberPipelineKey {
                                 uber: self.uber_key,

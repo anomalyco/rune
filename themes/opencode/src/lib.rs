@@ -16,6 +16,9 @@
 pub mod app_icons;
 pub mod file_icons;
 pub mod icons;
+mod kit_tokens {
+    include!(concat!(env!("OUT_DIR"), "/kit_tokens.rs"));
+}
 mod pack;
 pub mod provider_icons;
 pub mod tree_icons;
@@ -23,13 +26,22 @@ pub mod tree_icons;
 pub use file_icons::register_file_icons_json;
 pub use provider_icons::register_provider_icons_json;
 
+pub(crate) use kit_tokens::{
+    V2_BORDER_BORDER_MUTED, V2_ICON_ICON_MUTED, V2_OVERLAY_SIMPLE_OVERLAY_HOVER, V2_OVERLAY_SIMPLE_OVERLAY_PRESSED,
+    V2_TEXT_TEXT_BASE, V2_TEXT_TEXT_MUTED,
+};
+
+#[cfg(test)]
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
-use rune_json::{Document, Node};
 use rune_kit_core::{
     Elevation, Glyphs, Kit, KitExtensions, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
 };
+
+#[cfg(test)]
+use crate::pack::JsonScanner;
 
 /// Error returned when a runtime icon pack JSON payload is malformed or references an unknown icon.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,15 +61,26 @@ impl std::fmt::Display for IconPackError {
 
 impl std::error::Error for IconPackError {}
 
+macro_rules! static_bytes {
+    ($name:ident, $bytes:expr) => {
+        static $name: [u8; $bytes.len()] = *$bytes;
+    };
+}
+
+static_bytes!(INTER_VARIABLE_FONT, include_bytes!("../assets/fonts/InterVariable.ttf"));
+static_bytes!(IBM_PLEX_MONO_REGULAR_FONT, include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"));
+static_bytes!(IBM_PLEX_MONO_MEDIUM_FONT, include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"));
+
 /// The theme as data: palette, light and dark tokens, computed shadows and numbers.
 pub const THEME: &str = include_str!("../assets/theme.json");
 
+// Safe Rust (`#![forbid(unsafe_code)]`) cannot back `pub const THEME: &str` with a `static` (`str`
+// is `!Sized` and `str::from_utf8` reads the static at CTFE), so internal callers read one
+// canonical `static` while the public `const` signature stays unchanged.
+static THEME_STATIC: &str = THEME;
+
 /// Inter (variable) and IBM Plex Mono, for `AppSpec::fonts`.
-pub const FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/InterVariable.ttf"),
-    include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
-];
+pub const FONTS: &[&[u8]] = &[&INTER_VARIABLE_FONT, &IBM_PLEX_MONO_REGULAR_FONT, &IBM_PLEX_MONO_MEDIUM_FONT];
 
 /// `AppSpec::families`: (sans, mono).
 pub const FAMILIES: (&str, &str) = ("Inter", "IBM Plex Mono");
@@ -67,14 +90,66 @@ pub const FAMILIES: (&str, &str) = ("Inter", "IBM Plex Mono");
 pub fn theme(dark: bool) -> &'static Theme {
     static DARK: OnceLock<Theme> = OnceLock::new();
     static LIGHT: OnceLock<Theme> = OnceLock::new();
-    let load = || Theme::from_json(THEME, dark).unwrap_or_else(|e| panic!("{e}"));
+    let load = || Theme::from_json(THEME_STATIC, dark).unwrap_or_else(|e| panic!("{e}"));
     if dark { DARK.get_or_init(load) } else { LIGHT.get_or_init(load) }
 }
 
-/// `theme.json`, parsed once into a zero-copy tape for the kit's shadows.
-fn document() -> &'static Document<'static> {
-    static DOC: OnceLock<Document<'static>> = OnceLock::new();
-    DOC.get_or_init(|| rune_json::parse(THEME).expect("theme.json"))
+#[cfg(test)]
+const SHADOW_KEYS: [&str; 10] = [
+    "v2-elevation-input",
+    "v2-elevation-raised",
+    "v2-elevation-floating",
+    "v2-elevation-overlay",
+    "v2-elevation-button-neutral",
+    "v2-elevation-button-contrast",
+    "v2-elevation-elements",
+    "v2-elevation-switch-off",
+    "v2-elevation-switch-on",
+    "shadow-md",
+];
+
+#[cfg(test)]
+/// Streams `src` without allocating or retaining a `rune_json::Document` to extract the elevation
+/// shadow strings for `mode` (`"dark"` or `"light"`), matching `Node::get` last-key-wins semantics.
+fn scan_shadows<'a>(src: &'a str, mode: &str) -> Result<[Option<Cow<'a, str>>; SHADOW_KEYS.len()], IconPackError> {
+    let mut out = [const { None }; SHADOW_KEYS.len()];
+    let mut scanner = JsonScanner::new("theme", src);
+    if scanner.peek() == Some(b'{') {
+        scanner.parse_object(|s, key| {
+            if key.as_ref() != "shadows" {
+                return s.skip_value();
+            }
+            out = [const { None }; SHADOW_KEYS.len()];
+            if s.peek() != Some(b'{') {
+                return s.skip_value();
+            }
+            s.parse_object(|s, appearance| {
+                if appearance.as_ref() != mode {
+                    return s.skip_value();
+                }
+                out = [const { None }; SHADOW_KEYS.len()];
+                if s.peek() != Some(b'{') {
+                    return s.skip_value();
+                }
+                s.parse_object(|s, name| {
+                    let Some(idx) = SHADOW_KEYS.iter().position(|&k| k == name.as_ref()) else {
+                        return s.skip_value();
+                    };
+                    if s.peek() == Some(b'"') {
+                        out[idx] = Some(s.parse_string()?);
+                        Ok(())
+                    } else {
+                        out[idx] = None;
+                        s.skip_value()
+                    }
+                })
+            })
+        })?;
+    } else {
+        scanner.skip_value()?;
+    }
+    scanner.finish()?;
+    Ok(out)
 }
 
 /// The brand's hot colour for one appearance: ember step 9, for marks like a logo or a
@@ -122,6 +197,7 @@ pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     theme(dark).color(&format!("{name}-{mode}-{step}"))
 }
 
+#[cfg(test)]
 /// Token `name` as the theme authors it, without sRGB re-solving: translucent tokens keep their
 /// authored alpha.
 #[track_caller]
@@ -132,17 +208,12 @@ fn authored(dark: bool, name: &str) -> Color {
     }
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 #[track_caller]
 fn missing_token(name: &str) -> ! {
     panic!("theme.json has no {name:?}")
-}
-
-#[cold]
-#[inline(never)]
-fn missing_shadow(mode: &str, name: &str) -> ! {
-    panic!("theme.json has no {mode} shadow {name:?}")
 }
 
 /// The kit tokens for one appearance, resolved for the blend mode of the window building the
@@ -170,110 +241,138 @@ pub const GLYPHS: Glyphs = Glyphs {
     ..glyphs::DEFAULT
 };
 
+/// Resolves one prebaked `kit_tokens::KIT_COLORS` entry for `dark` and the active blend mode,
+/// matching `theme(dark).color(...)` without referencing `THEME_STATIC` or `Theme::from_json`.
+pub(crate) fn kit_color(dark: bool, idx: usize) -> Color {
+    let colors = &kit_tokens::KIT_COLORS[usize::from(dark)];
+    rune::theme::for_blend(Color::srgba(colors[idx]), Color::srgba(colors[kit_tokens::V2_BACKGROUND_BG_BASE]))
+}
+
 fn build(dark: bool) -> Kit {
-    let t = theme(dark);
-    let c = |n: &str| t.color(n);
-    let v = |n: &str| t.color(&["v2-", n].concat());
-    let raw = |n: &str| authored(dark, &["v2-", n].concat());
-    // Each state token is built in one exact-size allocation, not a `state-*` name and then a `v2-` one.
-    let state = |n: &str, icon: Color| StateColors {
-        bg: t.color(&["v2-state-bg-", n].concat()),
-        fg: t.color(&["v2-state-fg-", n].concat()),
-        border: t.color(&["v2-state-border-", n].concat()),
+    let mode = usize::from(dark);
+    let raw = |idx: usize| Color::srgba(kit_tokens::KIT_COLORS[mode][idx]);
+    let blend_raw = raw(kit_tokens::V2_BACKGROUND_BG_BASE);
+    let c = |idx: usize| rune::theme::for_blend(raw(idx), blend_raw);
+    let state = |bg: usize, fg: usize, border: usize, icon: Color| StateColors {
+        bg: c(bg),
+        fg: c(fg),
+        border: c(border),
         icon,
     };
-    let blend = v("background-bg-base");
+    let blend = c(kit_tokens::V2_BACKGROUND_BG_BASE);
     let solve = |x: Color| rune::theme::for_blend(x, blend);
-    let mode = if dark { "dark" } else { "light" };
-    let shadows = document().root().get("shadows").and_then(|s| s.get(mode));
-    let sh = |n: &str| {
-        let Some(src) = shadows.and_then(|s| s.get(n)).and_then(Node::as_str) else { missing_shadow(mode, n) };
-        css::box_shadows(src, solve)
-    };
-    let opaque = |n: &str| t.color(n).alpha(1.0);
+    let opaque = |idx: usize| c(idx).alpha(1.0);
     // Tokens some components read but the kit never defines resolve as CSS does: no colour
     // (transparent backgrounds) or the inherited text colour.
-    let or = |n: &str, fallback: Color| t.try_color(n).unwrap_or(fallback);
-    let palette = Palette {
-        page: c("background-base"),
-        bg_base: blend,
-        bg_deep: v("background-bg-deep"),
-        layer_01: v("background-bg-layer-01"),
-        layer_02: v("background-bg-layer-02"),
-        layer_03: v("background-bg-layer-03"),
-        layer_04: v("background-bg-layer-04"),
-        bg_inverse: v("background-bg-inverse"),
-        bg_contrast: v("background-bg-contrast"),
-        bg_button_neutral: v("background-bg-button-neutral"),
-        bg_icon_button_contrast: v("background-bg-icon-button-contrast"),
-        bg_accent: v("background-bg-accent"),
-        submit_highlight: if dark { raw("alpha-light-60") } else { raw("alpha-light-20") },
-        submit_hover: if dark { raw("alpha-dark-8") } else { raw("overlay-simple-overlay-contrast-hover") },
-        submit_fg: if dark { v("text-text-inverse") } else { v("text-text-contrast") },
-        submit_icon: if dark { v("icon-icon-inverse") } else { v("text-text-contrast") },
-        text_base: v("text-text-base"),
-        text_muted: v("text-text-muted"),
-        text_faint: v("text-text-faint"),
-        text_inverse: v("text-text-inverse"),
-        text_contrast: v("text-text-contrast"),
-        text_accent: v("text-text-accent"),
-        icon_base: v("icon-icon-base"),
-        icon_muted: v("icon-icon-muted"),
-        icon_faint: v("icon-icon-faint"),
-        icon_inverse: v("icon-icon-inverse"),
-        icon_contrast: v("icon-icon-contrast"),
-        icon_accent: v("icon-icon-accent"),
-        border_muted: v("border-border-muted"),
-        border_base: v("border-border-base"),
-        border_strong: v("border-border-strong"),
-        border_focus: v("border-border-focus"),
-        hover: v("overlay-simple-overlay-hover"),
-        pressed: v("overlay-simple-overlay-pressed"),
-        contrast_hover: raw("overlay-simple-overlay-contrast-hover"),
-        contrast_pressed: raw("overlay-simple-overlay-contrast-pressed"),
-        scrim: v("overlay-simple-overlay-scrim"),
-        depth_top: raw("overlay-gradient-depth-overlay-depth-top"),
-        depth_bottom: raw("overlay-gradient-depth-overlay-depth-bot"),
-        white: opaque("v2-alpha-light-100"),
-        black: opaque("v2-alpha-dark-100"),
-        knob: v("grey-200"),
-        knob_on: v("grey-300"),
-        success: state("success", c("icon-success-active")),
-        warning: state("warning", c("icon-warning-active")),
-        danger: state("danger", v("state-fg-danger")),
-        info: state("info", c("icon-info-active")),
-        surface_base: c("surface-base"),
-        surface_weak: c("surface-weak"),
-        surface_hover: or("surface-hover", Color::TRANSPARENT),
-        surface_raised: c("surface-raised-stronger-non-alpha"),
-        surface_raised_base: c("surface-raised-base"),
-        surface_raised_hover: c("surface-raised-base-hover"),
-        surface_float: c("surface-float-base"),
-        surface_disabled: or("surface-disabled", Color::TRANSPARENT),
-        border_weak: c("border-weak-base"),
-        border_hover: c("border-hover"),
-        border_active: c("border-active"),
-        border_disabled: c("border-disabled"),
-        text_strong: c("text-strong"),
-        text_weak: c("text-weak"),
-        text_invert_strong: c("text-invert-strong"),
-        icon_weaker: or("icon-weaker", c("text-base")),
-        std_border: c("border-base"),
-        std_icon: c("icon-base"),
-        std_icon_invert: c("icon-invert-base"),
-        std_icon_strong: c("icon-strong-base"),
-        std_text: c("text-base"),
+    let or = |idx: usize, fallback: Color| {
+        kit_tokens::KIT_OPT_COLORS[mode][idx].map_or(fallback, |p| rune::theme::for_blend(Color::srgba(p), blend_raw))
     };
-    let mut elevation = Elevation::default().with_input(sh("v2-elevation-input"));
-    elevation.raised = sh("v2-elevation-raised");
-    elevation.floating = sh("v2-elevation-floating");
-    elevation.overlay = sh("v2-elevation-overlay");
-    elevation.button_neutral = sh("v2-elevation-button-neutral");
-    elevation.button_contrast = sh("v2-elevation-button-contrast");
-    elevation.elements = sh("v2-elevation-elements");
-    elevation.switch_off = sh("v2-elevation-switch-off");
-    elevation.switch_on = sh("v2-elevation-switch-on");
-    elevation.md = sh("shadow-md");
+    let palette = Palette {
+        page: c(kit_tokens::BACKGROUND_BASE),
+        bg_base: blend,
+        bg_deep: c(kit_tokens::V2_BACKGROUND_BG_DEEP),
+        layer_01: c(kit_tokens::V2_BACKGROUND_BG_LAYER_01),
+        layer_02: c(kit_tokens::V2_BACKGROUND_BG_LAYER_02),
+        layer_03: c(kit_tokens::V2_BACKGROUND_BG_LAYER_03),
+        layer_04: c(kit_tokens::V2_BACKGROUND_BG_LAYER_04),
+        bg_inverse: c(kit_tokens::V2_BACKGROUND_BG_INVERSE),
+        bg_contrast: c(kit_tokens::V2_BACKGROUND_BG_CONTRAST),
+        bg_button_neutral: c(kit_tokens::V2_BACKGROUND_BG_BUTTON_NEUTRAL),
+        bg_icon_button_contrast: c(kit_tokens::V2_BACKGROUND_BG_ICON_BUTTON_CONTRAST),
+        bg_accent: c(kit_tokens::V2_BACKGROUND_BG_ACCENT),
+        submit_highlight: if dark { raw(kit_tokens::V2_ALPHA_LIGHT_60) } else { raw(kit_tokens::V2_ALPHA_LIGHT_20) },
+        submit_hover: if dark {
+            raw(kit_tokens::V2_ALPHA_DARK_8)
+        } else {
+            raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_HOVER)
+        },
+        submit_fg: if dark { c(kit_tokens::V2_TEXT_TEXT_INVERSE) } else { c(kit_tokens::V2_TEXT_TEXT_CONTRAST) },
+        submit_icon: if dark { c(kit_tokens::V2_ICON_ICON_INVERSE) } else { c(kit_tokens::V2_TEXT_TEXT_CONTRAST) },
+        text_base: c(kit_tokens::V2_TEXT_TEXT_BASE),
+        text_muted: c(kit_tokens::V2_TEXT_TEXT_MUTED),
+        text_faint: c(kit_tokens::V2_TEXT_TEXT_FAINT),
+        text_inverse: c(kit_tokens::V2_TEXT_TEXT_INVERSE),
+        text_contrast: c(kit_tokens::V2_TEXT_TEXT_CONTRAST),
+        text_accent: c(kit_tokens::V2_TEXT_TEXT_ACCENT),
+        icon_base: c(kit_tokens::V2_ICON_ICON_BASE),
+        icon_muted: c(kit_tokens::V2_ICON_ICON_MUTED),
+        icon_faint: c(kit_tokens::V2_ICON_ICON_FAINT),
+        icon_inverse: c(kit_tokens::V2_ICON_ICON_INVERSE),
+        icon_contrast: c(kit_tokens::V2_ICON_ICON_CONTRAST),
+        icon_accent: c(kit_tokens::V2_ICON_ICON_ACCENT),
+        border_muted: c(kit_tokens::V2_BORDER_BORDER_MUTED),
+        border_base: c(kit_tokens::V2_BORDER_BORDER_BASE),
+        border_strong: c(kit_tokens::V2_BORDER_BORDER_STRONG),
+        border_focus: c(kit_tokens::V2_BORDER_BORDER_FOCUS),
+        hover: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_HOVER),
+        pressed: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_PRESSED),
+        contrast_hover: raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_HOVER),
+        contrast_pressed: raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_PRESSED),
+        scrim: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_SCRIM),
+        depth_top: raw(kit_tokens::V2_OVERLAY_GRADIENT_DEPTH_OVERLAY_DEPTH_TOP),
+        depth_bottom: raw(kit_tokens::V2_OVERLAY_GRADIENT_DEPTH_OVERLAY_DEPTH_BOT),
+        white: opaque(kit_tokens::V2_ALPHA_LIGHT_100),
+        black: opaque(kit_tokens::V2_ALPHA_DARK_100),
+        knob: c(kit_tokens::V2_GREY_200),
+        knob_on: c(kit_tokens::V2_GREY_300),
+        success: state(
+            kit_tokens::V2_STATE_BG_SUCCESS,
+            kit_tokens::V2_STATE_FG_SUCCESS,
+            kit_tokens::V2_STATE_BORDER_SUCCESS,
+            c(kit_tokens::ICON_SUCCESS_ACTIVE),
+        ),
+        warning: state(
+            kit_tokens::V2_STATE_BG_WARNING,
+            kit_tokens::V2_STATE_FG_WARNING,
+            kit_tokens::V2_STATE_BORDER_WARNING,
+            c(kit_tokens::ICON_WARNING_ACTIVE),
+        ),
+        danger: state(
+            kit_tokens::V2_STATE_BG_DANGER,
+            kit_tokens::V2_STATE_FG_DANGER,
+            kit_tokens::V2_STATE_BORDER_DANGER,
+            c(kit_tokens::V2_STATE_FG_DANGER),
+        ),
+        info: state(
+            kit_tokens::V2_STATE_BG_INFO,
+            kit_tokens::V2_STATE_FG_INFO,
+            kit_tokens::V2_STATE_BORDER_INFO,
+            c(kit_tokens::ICON_INFO_ACTIVE),
+        ),
+        surface_base: c(kit_tokens::SURFACE_BASE),
+        surface_weak: c(kit_tokens::SURFACE_WEAK),
+        surface_hover: or(kit_tokens::OPT_SURFACE_HOVER, Color::TRANSPARENT),
+        surface_raised: c(kit_tokens::SURFACE_RAISED_STRONGER_NON_ALPHA),
+        surface_raised_base: c(kit_tokens::SURFACE_RAISED_BASE),
+        surface_raised_hover: c(kit_tokens::SURFACE_RAISED_BASE_HOVER),
+        surface_float: c(kit_tokens::SURFACE_FLOAT_BASE),
+        surface_disabled: or(kit_tokens::OPT_SURFACE_DISABLED, Color::TRANSPARENT),
+        border_weak: c(kit_tokens::BORDER_WEAK_BASE),
+        border_hover: c(kit_tokens::BORDER_HOVER),
+        border_active: c(kit_tokens::BORDER_ACTIVE),
+        border_disabled: c(kit_tokens::BORDER_DISABLED),
+        text_strong: c(kit_tokens::TEXT_STRONG),
+        text_weak: c(kit_tokens::TEXT_WEAK),
+        text_invert_strong: c(kit_tokens::TEXT_INVERT_STRONG),
+        icon_weaker: or(kit_tokens::OPT_ICON_WEAKER, c(kit_tokens::TEXT_BASE)),
+        std_border: c(kit_tokens::BORDER_BASE),
+        std_icon: c(kit_tokens::ICON_BASE),
+        std_icon_invert: c(kit_tokens::ICON_INVERT_BASE),
+        std_icon_strong: c(kit_tokens::ICON_STRONG_BASE),
+        std_text: c(kit_tokens::TEXT_BASE),
+    };
+    let [input, raised, floating, overlay, button_neutral, button_contrast, elements, switch_off, switch_on, md] =
+        std::array::from_fn(|i| css::box_shadows(kit_tokens::KIT_SHADOWS[mode][i], solve));
+    let mut elevation = Elevation::default().with_input(input);
+    elevation.raised = raised;
+    elevation.floating = floating;
+    elevation.overlay = overlay;
+    elevation.button_neutral = button_neutral;
+    elevation.button_contrast = button_contrast;
+    elevation.elements = elements;
+    elevation.switch_off = switch_off;
+    elevation.switch_on = switch_on;
+    elevation.md = md;
     // switch.css, standard appearance: rgba(19, 16, 16, .04/.06/.08).
     elevation.knob =
         css::box_shadows("#1310100a 0px 1px 2px -1px, #1310100f 0px 1px 2px 0px, #13101014 0px 1px 3px 0px", solve);
@@ -447,5 +546,196 @@ mod tests {
     #[should_panic(expected = "has no colour")]
     fn scale_rejects_unknown_name() {
         super::scale("unknown", true, 5);
+    }
+
+    #[test]
+    fn static_assets_match_embedded_files_and_keep_canonical_pointers() {
+        assert_eq!(super::THEME_STATIC, super::THEME);
+        assert_eq!(super::FONTS.len(), 3);
+        let expected: [&[u8]; 3] = [
+            include_bytes!("../assets/fonts/InterVariable.ttf"),
+            include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+            include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
+        ];
+        for (got, want) in super::FONTS.iter().zip(expected) {
+            assert_eq!(*got, want);
+        }
+        assert!(std::ptr::eq(super::FONTS[0].as_ptr(), super::INTER_VARIABLE_FONT.as_ptr()));
+        assert!(std::ptr::eq(super::FONTS[1].as_ptr(), super::IBM_PLEX_MONO_REGULAR_FONT.as_ptr()));
+        assert!(std::ptr::eq(super::FONTS[2].as_ptr(), super::IBM_PLEX_MONO_MEDIUM_FONT.as_ptr()));
+    }
+
+    #[test]
+    fn scan_shadows_matches_document_and_handles_edge_cases() {
+        let doc = rune_json::parse(super::THEME).expect("theme.json");
+        for mode in ["dark", "light"] {
+            let expected = doc.root().get("shadows").and_then(|s| s.get(mode)).expect("shadows section");
+            let scanned = super::scan_shadows(super::THEME_STATIC, mode).expect("scan shadows");
+            for (key, got) in super::SHADOW_KEYS.iter().zip(scanned.iter()) {
+                assert_eq!(got.as_deref(), expected.get(key).and_then(rune_json::Node::as_str), "{mode}.{key}");
+                assert!(matches!(got, Some(std::borrow::Cow::Borrowed(_))), "{mode}.{key} borrows without allocating");
+            }
+        }
+        // Nested decoy ignored; escaped key/value decoded; last duplicate wins (including non-string reset).
+        let edge = r#"{
+            "nested": { "shadows": { "dark": { "v2-elevation-input": "decoy" } } },
+            "shadows": { "dark": { "v2-elevation-raised": "stale" } },
+            "sh\u0061dows": {
+                "dark": {
+                    "v2-elevation-input": "0px\u00201px \"a\" \\b",
+                    "v2-elevation-overlay": "keep",
+                    "v2-elevation-overlay": null,
+                    "shadow-md": "first",
+                    "shadow-md": "second"
+                }
+            }
+        }"#;
+        let parsed = super::scan_shadows(edge, "dark").expect("edge shadows");
+        assert!(matches!(parsed[0], Some(std::borrow::Cow::Owned(_))));
+        assert_eq!(parsed[0].as_deref(), Some("0px 1px \"a\" \\b"));
+        assert_eq!(parsed[1], None);
+        assert_eq!(parsed[3], None);
+        assert_eq!(parsed[9].as_deref(), Some("second"));
+
+        let dup_mode = r#"{"shadows": {"dark": {"shadow-md": "old"}, "dark": {"v2-elevation-input": "new"}}}"#;
+        let parsed_mode = super::scan_shadows(dup_mode, "dark").expect("dup mode");
+        assert_eq!(parsed_mode[0].as_deref(), Some("new"));
+        assert_eq!(parsed_mode[9], None);
+
+        assert!(super::scan_shadows(r#"{"shadows": null}"#, "dark").expect("null shadows").iter().all(Option::is_none));
+        assert!(super::scan_shadows("[]", "dark").expect("non-object root").iter().all(Option::is_none));
+        assert!(super::scan_shadows(r#"{"shadows": {}} junk"#, "dark").is_err());
+    }
+
+    #[test]
+    fn palette_tokens_match_v2_keys() {
+        for dark in [false, true] {
+            rune::theme::with_blend(true, || {
+                let k = super::kit(dark);
+                let t = super::theme(dark);
+                let v = |s: &str| t.color(&format!("v2-{s}"));
+                let raw = |s: &str| super::authored(dark, &format!("v2-{s}"));
+                let c = &k.c;
+                assert_eq!(c.bg_base, v("background-bg-base"));
+                assert_eq!(c.bg_deep, v("background-bg-deep"));
+                assert_eq!(c.layer_01, v("background-bg-layer-01"));
+                assert_eq!(c.layer_02, v("background-bg-layer-02"));
+                assert_eq!(c.layer_03, v("background-bg-layer-03"));
+                assert_eq!(c.layer_04, v("background-bg-layer-04"));
+                assert_eq!(c.bg_inverse, v("background-bg-inverse"));
+                assert_eq!(c.bg_contrast, v("background-bg-contrast"));
+                assert_eq!(c.bg_button_neutral, v("background-bg-button-neutral"));
+                assert_eq!(c.bg_icon_button_contrast, v("background-bg-icon-button-contrast"));
+                assert_eq!(c.bg_accent, v("background-bg-accent"));
+                assert_eq!(c.submit_highlight, raw(if dark { "alpha-light-60" } else { "alpha-light-20" }));
+                assert_eq!(
+                    c.submit_hover,
+                    raw(if dark { "alpha-dark-8" } else { "overlay-simple-overlay-contrast-hover" })
+                );
+                assert_eq!(c.submit_fg, v(if dark { "text-text-inverse" } else { "text-text-contrast" }));
+                assert_eq!(c.submit_icon, v(if dark { "icon-icon-inverse" } else { "text-text-contrast" }));
+                assert_eq!(c.text_base, v("text-text-base"));
+                assert_eq!(c.text_muted, v("text-text-muted"));
+                assert_eq!(c.text_faint, v("text-text-faint"));
+                assert_eq!(c.text_inverse, v("text-text-inverse"));
+                assert_eq!(c.text_contrast, v("text-text-contrast"));
+                assert_eq!(c.text_accent, v("text-text-accent"));
+                assert_eq!(c.icon_base, v("icon-icon-base"));
+                assert_eq!(c.icon_muted, v("icon-icon-muted"));
+                assert_eq!(c.icon_faint, v("icon-icon-faint"));
+                assert_eq!(c.icon_inverse, v("icon-icon-inverse"));
+                assert_eq!(c.icon_contrast, v("icon-icon-contrast"));
+                assert_eq!(c.icon_accent, v("icon-icon-accent"));
+                assert_eq!(c.border_muted, v("border-border-muted"));
+                assert_eq!(c.border_base, v("border-border-base"));
+                assert_eq!(c.border_strong, v("border-border-strong"));
+                assert_eq!(c.border_focus, v("border-border-focus"));
+                assert_eq!(c.hover, v("overlay-simple-overlay-hover"));
+                assert_eq!(c.pressed, v("overlay-simple-overlay-pressed"));
+                assert_eq!(c.contrast_hover, raw("overlay-simple-overlay-contrast-hover"));
+                assert_eq!(c.contrast_pressed, raw("overlay-simple-overlay-contrast-pressed"));
+                assert_eq!(c.scrim, v("overlay-simple-overlay-scrim"));
+                assert_eq!(c.depth_top, raw("overlay-gradient-depth-overlay-depth-top"));
+                assert_eq!(c.depth_bottom, raw("overlay-gradient-depth-overlay-depth-bot"));
+                assert_eq!(c.knob, v("grey-200"));
+                assert_eq!(c.knob_on, v("grey-300"));
+                for (name, st, icon) in [
+                    ("success", c.success, t.color("icon-success-active")),
+                    ("warning", c.warning, t.color("icon-warning-active")),
+                    ("danger", c.danger, v("state-fg-danger")),
+                    ("info", c.info, t.color("icon-info-active")),
+                ] {
+                    assert_eq!(st.bg, t.color(&format!("v2-state-bg-{name}")));
+                    assert_eq!(st.fg, t.color(&format!("v2-state-fg-{name}")));
+                    assert_eq!(st.border, t.color(&format!("v2-state-border-{name}")));
+                    assert_eq!(st.icon, icon);
+                }
+                let e = &k.elevation;
+                for layers in [
+                    e.input(),
+                    e.raised.as_slice(),
+                    e.floating.as_slice(),
+                    e.overlay.as_slice(),
+                    e.button_neutral.as_slice(),
+                    e.button_contrast.as_slice(),
+                    e.elements.as_slice(),
+                    e.switch_off.as_slice(),
+                    e.switch_on.as_slice(),
+                    e.md.as_slice(),
+                ] {
+                    assert!(!layers.is_empty());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn kit_matches_theme_json_for_all_tokens() {
+        let doc = rune_json::parse(super::THEME).expect("theme.json");
+        let transparent = super::Color::TRANSPARENT;
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let shadow_node = doc.root().get("shadows").and_then(|s| s.get(mode)).expect("shadows section");
+            let baked_shadows = &super::kit_tokens::KIT_SHADOWS[usize::from(dark)];
+            for (key, &baked) in super::SHADOW_KEYS.iter().zip(baked_shadows.iter()) {
+                assert_eq!(Some(baked), shadow_node.get(key).and_then(rune_json::Node::as_str), "{mode}.{key}");
+            }
+            for srgb in [true, false] {
+                rune::theme::with_blend(srgb, || {
+                    let k = super::kit(dark);
+                    let t = super::theme(dark);
+                    let c = &k.c;
+                    assert_eq!(k.blend_over, Some(t.color("v2-background-bg-base")));
+                    assert_eq!(c.page, t.color("background-base"));
+                    assert_eq!(c.white, t.color("v2-alpha-light-100").alpha(1.0));
+                    assert_eq!(c.black, t.color("v2-alpha-dark-100").alpha(1.0));
+                    assert_eq!(c.surface_base, t.color("surface-base"));
+                    assert_eq!(c.surface_weak, t.color("surface-weak"));
+                    assert_eq!(c.surface_hover, t.try_color("surface-hover").unwrap_or(transparent));
+                    assert_eq!(c.surface_raised, t.color("surface-raised-stronger-non-alpha"));
+                    assert_eq!(c.surface_raised_base, t.color("surface-raised-base"));
+                    assert_eq!(c.surface_raised_hover, t.color("surface-raised-base-hover"));
+                    assert_eq!(c.surface_float, t.color("surface-float-base"));
+                    assert_eq!(c.surface_disabled, t.try_color("surface-disabled").unwrap_or(transparent));
+                    assert_eq!(c.border_weak, t.color("border-weak-base"));
+                    assert_eq!(c.border_hover, t.color("border-hover"));
+                    assert_eq!(c.border_active, t.color("border-active"));
+                    assert_eq!(c.border_disabled, t.color("border-disabled"));
+                    assert_eq!(c.text_strong, t.color("text-strong"));
+                    assert_eq!(c.text_weak, t.color("text-weak"));
+                    assert_eq!(c.text_invert_strong, t.color("text-invert-strong"));
+                    assert_eq!(c.icon_weaker, t.try_color("icon-weaker").unwrap_or_else(|| t.color("text-base")));
+                    assert_eq!(c.std_border, t.color("border-base"));
+                    assert_eq!(c.std_icon, t.color("icon-base"));
+                    assert_eq!(c.std_icon_invert, t.color("icon-invert-base"));
+                    assert_eq!(c.std_icon_strong, t.color("icon-strong-base"));
+                    assert_eq!(c.std_text, t.color("text-base"));
+                    assert_eq!(c.scrim, t.color("v2-overlay-simple-overlay-scrim"));
+                    assert_eq!(c.contrast_hover, super::authored(dark, "v2-overlay-simple-overlay-contrast-hover"));
+                    assert_eq!(c.depth_top, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-top"));
+                    assert_eq!(c.depth_bottom, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-bot"));
+                });
+            }
+        }
     }
 }

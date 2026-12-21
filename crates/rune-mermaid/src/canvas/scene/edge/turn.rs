@@ -4,7 +4,7 @@ use std::f32::consts::TAU;
 
 use super::{Op, Piece, Rect, Shape};
 use crate::canvas::model::RouteInk;
-use crate::canvas::model::cut::{dist, lerp, outside};
+use crate::canvas::model::cut::{RunScratch, dist, lerp};
 
 type Pt = [f32; 2];
 
@@ -197,8 +197,22 @@ impl Span {
         }
     }
 
+    #[cfg(test)]
     fn draw(&self, out: &mut Shape, pen: &Op, [a, b]: [Pt; 2], dirs: [Pt; 2], scale: f32, cut: Option<(Rect, bool)>) {
-        let ports = cut.map_or([true; 2], |(_, near)| [near, !near]);
+        let mut scratch = RunScratch::default();
+        self.draw_into(out, pen, [a, b], dirs, scale, cut.map(|(rect, near)| (rect, near, &mut scratch)));
+    }
+
+    fn draw_into(
+        &self,
+        out: &mut Shape,
+        pen: &Op,
+        [a, b]: [Pt; 2],
+        dirs: [Pt; 2],
+        scale: f32,
+        mut cut: Option<(Rect, bool, &mut RunScratch)>,
+    ) {
+        let ports = cut.as_ref().map_or([true; 2], |c| [c.1, !c.1]);
         let Op::Stroke { width, cap, color, .. } = pen else { return };
         // Hermite endpoint correction. Zero at either settled layout. A two-point
         // stroke also bends into the port instead of approaching it backwards.
@@ -213,6 +227,7 @@ impl Span {
             let delta = add(mul(bend, scale), mul(lerp(v, mul(w, -1.0), u), u * (1.0 - u)));
             add(lerp(a, b, u), delta)
         };
+        let mut buf = [[0.0; 2]; STEPS + 1];
         for &[lo, hi] in &self.ink {
             if hi <= lo {
                 continue;
@@ -223,12 +238,12 @@ impl Span {
             let end_port = ports[1] && hi == 1.0;
             let min = 1 + usize::from(start_port) + usize::from(end_port);
             let steps = (((hi - lo) * STEPS as f32).ceil() as usize).clamp(min, STEPS);
-            let mut points = Vec::with_capacity(steps + 1);
-            points.push(point(lo));
+            let points = &mut buf[..=steps];
+            points[0] = point(lo);
             for i in 1..steps {
-                points.push(point(blend(lo, hi, i as f32 / steps as f32)));
+                points[i] = point(blend(lo, hi, i as f32 / steps as f32));
             }
-            points.push(point(hi));
+            points[steps] = point(hi);
             // The renderer uses the terminal segment, not the derivative.
             if start_port {
                 points[1] = add(a, mul(dirs[0], dist(points[1], a)));
@@ -238,12 +253,30 @@ impl Span {
             }
             let mut stroke =
                 |points| out.ops.push(Op::Stroke { points, closed: false, width: *width, cap: *cap, color: *color });
-            if let Some((rect, _)) = cut {
-                for run in outside(&points, rect) {
-                    stroke(run);
+            if let Some((rect, _, scratch)) = &mut cut {
+                let rect = *rect;
+                let safe_bound = f32::MAX * 0.25;
+                let mut bounds = [points[0][0], points[0][1], points[0][0], points[0][1]];
+                let mut safe = rect.iter().all(|v| v.abs() <= safe_bound);
+                for &[x, y] in points.iter() {
+                    safe &= x.abs() <= safe_bound && y.abs() <= safe_bound;
+                    bounds[0] = bounds[0].min(x);
+                    bounds[1] = bounds[1].min(y);
+                    bounds[2] = bounds[2].max(x);
+                    bounds[3] = bounds[3].max(y);
+                }
+                let miss = bounds[2] < rect[0] || bounds[0] > rect[2] || bounds[3] < rect[1] || bounds[1] > rect[3];
+                if safe && miss {
+                    stroke(points.to_vec());
+                } else {
+                    scratch.cut_single(points, rect);
+                    let cut_pts = scratch.pts();
+                    for range in scratch.ranges() {
+                        stroke(cut_pts[range.clone()].to_vec());
+                    }
                 }
             } else {
-                stroke(points);
+                stroke(points.to_vec());
             }
         }
     }
@@ -360,10 +393,11 @@ impl Presenter {
             let [l, r] = pose.cuts.map(|s| cut_point(s, gap));
             let [x, y, w, h] = gap;
             let clip = [x, y, x + w, y + h];
-            pose.spans[0].draw(out, pen, [p, l], [d; 2], fit, Some((clip, true)));
-            pose.spans[1].draw(out, pen, [r, q], [e; 2], fit, Some((clip, false)));
+            let mut scratch = RunScratch::default();
+            pose.spans[0].draw_into(out, pen, [p, l], [d; 2], fit, Some((clip, true, &mut scratch)));
+            pose.spans[1].draw_into(out, pen, [r, q], [e; 2], fit, Some((clip, false, &mut scratch)));
         } else {
-            pose.spans[0].draw(out, pen, [p, q], [d, e], fit, None);
+            pose.spans[0].draw_into(out, pen, [p, q], [d, e], fit, None);
         }
         let heads = self.route.end_head.clone();
         for (i, range) in [(1, heads.clone()), (0, heads.end..shape.ops.len())] {

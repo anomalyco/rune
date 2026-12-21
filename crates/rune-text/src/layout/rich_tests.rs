@@ -906,3 +906,93 @@ fn mono_tab_stops_ignores_non_char_boundary_ranges() {
     ];
     assert_eq!(mono_tab_stops_with_styles(text, &[], &mixed, true, nz(4)), full);
 }
+
+#[test]
+fn content_widths_ascii_and_padded_code_match_full_layout_zero_ulp() {
+    const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let oracle = |ts: &mut TextSystem, s: &str, spans: &[Span], ss: &[SpanStyle], st: TextStyle, o: RichLayoutOptions| {
+        (ts.layout_rich_styled(s, spans, ss, st, 1.0, Some(0.0), o).width(), ts.layout_rich_styled(s, spans, ss, st, 1.0, None, o).width())
+    };
+    let bits = |w: (f32, f32)| (w.0.to_bits(), w.1.to_bits());
+    let (mut fast, mut cold) = (TextSystem::default(), TextSystem::default());
+    let base = TextStyle::new(14.0, 400.0);
+    let tnum = TextStyle { features: "'tnum' 1", ..base };
+    let styles = [base, tnum, base.tracking(1.25), base.tracking(-0.35), base.tracking(-20.0), TextStyle { family: Family::Mono, ..TextStyle::new(13.0, 400.0) }];
+    let samples = [
+        "", "Key", "   ", "abc   ", "   abc   ", "a   b   c", "AVATAR To Wa 0123456789",
+        "Component 12.3", "64 KiB", "Verified", "Verified invariant for row 42 in section 7",
+        "Prefix Verified invariant for row 99 in section 3", "office waffle",
+        "a-1", "-1", " -1", "foo-bar", "a-$1", "a/b/c", "fn(x)", "(x)", "a?b", "a?\"", "a\tb\tc",
+    ];
+    let opts_list = [
+        RichLayoutOptions::new(), RichLayoutOptions::new().wrap_anywhere(),
+        RichLayoutOptions::new().direction(Direction::Ltr), RichLayoutOptions::new().direction(Direction::Rtl),
+        RichLayoutOptions::new().byte_order(true), RichLayoutOptions::new().align(Alignment::Center),
+    ];
+    for st in styles {
+        for o in opts_list {
+            for &s in &samples {
+                let want = bits(oracle(&mut cold, s, &[], &[], st, o));
+                if let Some(got) = fast.try_content_widths_plain_ascii(s, st, o, None) { assert_eq!(bits(got), want, "fast {s:?} {st:?} {o:?}"); }
+                assert_eq!(bits(fast.content_widths_styled(s, &[], &[], st, o)), want, "styled {s:?} {st:?} {o:?}");
+            }
+        }
+    }
+    assert!(fast.try_content_widths_plain_ascii("Component 12.3", base, RichLayoutOptions::new(), None).is_some());
+    let (multi_sp, multi_ss, multi_s) = ([Span::new(0, 6).bold(), Span::new(7, 13).italic()], [SpanStyle::new(0, 6).letter_spacing(1.5)], "Prefix middle suffix   ");
+    let (mut batch_ts, want_m) = (TextSystem::default(), bits(oracle(&mut cold, multi_s, &multi_sp, &multi_ss, base, RichLayoutOptions::new())));
+    crate::lend(&mut batch_ts, || crate::with_content_widths(|b| {
+        assert_eq!(bits(b.content_widths(multi_s, &multi_sp, &multi_ss, base, RichLayoutOptions::new())), want_m);
+        for r in 1..=12 {
+            let cell = format!("Verified invariant for row {r} in section 3");
+            assert_eq!(bits(b.content_widths(&cell, &[], &[], tnum, RichLayoutOptions::new())), bits(oracle(&mut cold, &cell, &[], &[], tnum, RichLayoutOptions::new())), "batch {cell:?}");
+        }
+    }));
+    let (open, close) = ("\u{202f}\u{202f}\u{2066}", "\u{2069}\u{202f}\u{202f}");
+    let check_code = |ts: &mut TextSystem, rf: &mut TextSystem, st: TextStyle, o: RichLayoutOptions, pad_sz: Option<f32>, pad_ls: Option<f32>, feats: &[([u8; 4], u16)], inner: &str, expect_hit: bool| {
+        let full = format!("{open}{inner}{close}");
+        let (e, tot) = (open.len() + inner.len(), full.len());
+        let (mut l, mut tr, mut cd) = (Span::new(0, open.len()), Span::new(e, tot), Span::new(open.len(), e).mono());
+        (l.size, tr.size, cd.weight, cd.size) = (pad_sz, pad_sz, Some(400.0), Some(12.5));
+        let spans = [l, tr, cd];
+        let mut ss = Vec::new();
+        if let Some(ls) = pad_ls { ss.push(SpanStyle::new(0, 6).letter_spacing(ls)); }
+        if !feats.is_empty() { ss.push(SpanStyle::new(open.len(), e).features(feats.iter().copied())); }
+        if let Some(ls) = pad_ls { ss.push(SpanStyle::new(tot - 6, tot).letter_spacing(ls)); }
+        let want = bits(oracle(rf, &full, &spans, &ss, st, o));
+        let p = crate::layout::rich::PaddedCodeParams { style: st, pad_size: pad_sz, pad_letter_spacing: pad_ls, code_weight: Some(400.0), code_size: Some(12.5), code_features: feats, options: o };
+        let got = ts.content_widths_padded_ascii_code(&full, p);
+        if expect_hit { assert_eq!(bits(got.expect("expected padded-code fast-path hit")), want, "code {inner:?}"); } else { assert!(got.is_none(), "expected miss for {inner:?}"); }
+        let got_b = crate::lend(ts, || crate::with_content_widths(|b| {
+            b.content_widths_padded_ascii_code(&full, st, pad_sz, pad_ls, Some(400.0), Some(12.5), feats, o)
+                .unwrap_or_else(|| b.content_widths(&full, &spans, &ss, st, o))
+        }));
+        assert_eq!(bits(got_b), want, "code batch {inner:?}");
+    };
+    // Brand-new cold `TextSystem`: must hit on the very first call for both `Auto` and `Ltr` (`BidiLevel(2)` + 187 B warmup) without poisoning the cache.
+    let mut ref_mix = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    for o in [RichLayoutOptions::new(), RichLayoutOptions::new().direction(Direction::Ltr)] {
+        let mut cold_mix = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+        check_code(&mut cold_mix, &mut ref_mix, tnum, o, None, Some(0.5), &[], "key_0_0", true);
+        let s0 = cold_mix.shaped;
+        check_code(&mut cold_mix, &mut ref_mix, tnum, o, None, Some(0.5), &[], "key_40_11", true);
+        assert_eq!(cold_mix.shaped, s0, "second padded-code call must hit cache under {o:?}");
+    }
+    let mut mix = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    for (pad_sz, pad_ls, feats) in [(None, Some(0.5), &[][..]), (Some(8.0), None, &[][..]), (Some(0.0), None, &[][..]), (None, Some(0.25), &[(*b"zero", 1)][..])] {
+        for inner in ["key_0_0", "key_40_11", "inline_code_0", "123", "a", "a_b.c/d"] { check_code(&mut mix, &mut ref_mix, tnum, RichLayoutOptions::new(), pad_sz, pad_ls, feats, inner, true); }
+        for inner in ["a-b", "a b"] { check_code(&mut mix, &mut ref_mix, tnum, RichLayoutOptions::new(), pad_sz, pad_ls, feats, inner, false); }
+    }
+    // `Family::Mono` body with `pad_size == code_size` and differing `code_features` must not capture `CLOSE`'s table.
+    let (mut mono_ts, mut ref_mono) = (TextSystem::new_local(&[INTER], ("Inter", "Inter")), TextSystem::new_local(&[INTER], ("Inter", "Inter")));
+    let mono_body = TextStyle { family: Family::Mono, ..base };
+    for feats in [&[][..], &[(*b"kern", 0)][..], &[(*b"liga", 0), (*b"kern", 0)][..]] {
+        for inner in ["AVATAR", "ToWa", "key_0_0"] { check_code(&mut mono_ts, &mut ref_mono, mono_body, RichLayoutOptions::new(), Some(12.5), None, feats, inner, true); }
+    }
+    let (sc, huge) = (crate::measure::cache::scope_of(&mono_ts), vec![(*b"zero", 1u16); 2048]);
+    let put = |sz: f32, fs: &[([u8; 4], u16)]| crate::measure::cache::padded_code_insert(sc, crate::measure::cache::PaddedCodeKeyRef::new(TextStyle::new(sz, 400.0), None, None, None, None, fs, RichLayoutOptions::new()).to_owned(), None);
+    put(14.0, &huge);
+    for i in 0..40u32 { put(10.0 + i as f32 * 0.25, &huge[..300]); }
+    assert!(crate::measure::cache::cache_gauge_bytes_for_test() <= 128 << 10);
+}

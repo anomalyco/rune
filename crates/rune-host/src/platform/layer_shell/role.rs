@@ -152,13 +152,8 @@ impl LayerSurface {
                 return Err(NewError::NoActiveLock);
             }
         };
-        let seat = globals.bind_seat(&qh);
-        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
-        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
-        let text_input = globals
-            .text_input_manager()
-            .zip(seat.as_ref())
-            .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
+        let (seat_token, seat_pending) =
+            globals.register_seat_surface(surface.clone(), want_overlay_pointer, want_keys);
         let mut idle_inhibit = idle_inhibit_machine::State::Idle;
         let mut idle_inhibitor = None;
         if options.inhibit_idle
@@ -196,9 +191,6 @@ impl LayerSurface {
             want_overlay_pointer,
             want_catcher_pointer: false,
             want_keys,
-            shapes,
-            pointer_gestures,
-            text_input,
             idle_inhibit,
             idle_inhibitor,
             scale,
@@ -222,7 +214,8 @@ impl LayerSurface {
         let mut this = LayerSurface {
             namespace: namespace.to_owned(),
             regions: std::cell::RefCell::new(None),
-            seat,
+            seat_token,
+            seat_pending,
             options: options.clone(),
             pointer_edge: crate::PointerEdgePolicy::Clamp,
             layer_config: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
@@ -233,6 +226,7 @@ impl LayerSurface {
             role,
             surface,
             current_scale,
+            staged: placement::StagedSurfaceState::default(),
             display: display.display,
             seen_drain_gen,
             close_reason: None,

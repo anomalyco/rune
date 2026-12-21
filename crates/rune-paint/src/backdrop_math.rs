@@ -337,13 +337,12 @@ fn instance_write_bounds(inst: &Instance) -> WriteBounds {
 }
 
 /// Summarizes conservative write bounds and barrier presence across `instances[start..end]`.
-pub fn summarize_gap(
-    start: u32,
-    end: u32,
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> GapSummary {
+#[inline]
+pub fn summarize_gap(start: u32, end: u32, instances: &[Instance], surfaces: &[u32], layer_at: &impl Fn(u32) -> Option<LayerStep>) -> GapSummary {
+    summarize_gap_dyn(start, end, instances, surfaces, layer_at)
+}
+
+fn summarize_gap_dyn(start: u32, end: u32, instances: &[Instance], surfaces: &[u32], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> GapSummary {
     let barrier = GapSummary {
         start,
         end,
@@ -401,7 +400,7 @@ fn scan_gap_range(
     end: u32,
     region_px: [f32; 4],
     instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
+    layer_at: &dyn Fn(u32) -> Option<LayerStep>,
 ) -> bool {
     while idx < end {
         let Some(inst) = instances.get(idx as usize) else {
@@ -438,12 +437,12 @@ fn scan_gap_range(
 }
 
 /// Returns `true` when `gap` is a barrier or contains a draw touching `region_px`.
-pub fn gap_touches_region(
-    gap: GapSummary,
-    region_px: [f32; 4],
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
+#[inline]
+pub fn gap_touches_region(gap: GapSummary, region_px: [f32; 4], instances: &[Instance], layer_at: &impl Fn(u32) -> Option<LayerStep>) -> bool {
+    gap_touches_region_dyn(gap, region_px, instances, layer_at)
+}
+
+fn gap_touches_region_dyn(gap: GapSummary, region_px: [f32; 4], instances: &[Instance], layer_at: &dyn Fn(u32) -> Option<LayerStep>) -> bool {
     if gap.barrier {
         return true;
     }
@@ -667,7 +666,7 @@ fn gap_has_backdrop_blur(
     start: u32,
     end: u32,
     instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
+    layer_at: &dyn Fn(u32) -> Option<LayerStep>,
 ) -> bool {
     let mut idx = start;
     while idx < end {
@@ -698,7 +697,7 @@ fn summarize_effect_gap(
     next_at: u32,
     instances: &[Instance],
     surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
+    layer_at: &dyn Fn(u32) -> Option<LayerStep>,
 ) -> GapSummary {
     let start = prev_at.saturating_add(1);
     if start > next_at
@@ -714,7 +713,7 @@ fn summarize_effect_gap(
             bounds: None,
         };
     }
-    summarize_gap(start, next_at, instances, surfaces, layer_at)
+    summarize_gap_dyn(start, next_at, instances, surfaces, layer_at)
 }
 
 /// Groups consecutive bounded `El::effect_backdrop_coalesce(true)` slots within each render pass
@@ -723,17 +722,22 @@ fn summarize_effect_gap(
 /// touching any member's copy rect.
 ///
 /// Returns groups of indices into `inputs`, sorted by each group's first member `at`.
-pub fn plan_effect_backdrop_batches(
-    inputs: &[EffectBackdropInput],
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: impl Fn(u32) -> Option<LayerStep>,
-) -> Vec<Vec<usize>> {
+#[inline]
+pub fn plan_effect_backdrop_batches(inputs: &[EffectBackdropInput], instances: &[Instance], surfaces: &[u32], layer_at: impl Fn(u32) -> Option<LayerStep>) -> Vec<Vec<usize>> {
+    let mut out = Vec::with_capacity(inputs.len());
+    plan_effect_backdrop_batches_into(inputs, instances, surfaces, &layer_at, &mut |g| out.push(g.to_vec()));
+    out
+}
+
+/// Streaming variant of [`plan_effect_backdrop_batches`] that invokes `on_batch` with each
+/// sorted group slice in place without allocating an outer or per-group `Vec`.
+pub fn plan_effect_backdrop_batches_into(inputs: &[EffectBackdropInput], instances: &[Instance], surfaces: &[u32], layer_at: &dyn Fn(u32) -> Option<LayerStep>, on_batch: &mut dyn FnMut(&[usize])) {
     if inputs.is_empty() {
-        return Vec::new();
+        return;
     }
     if inputs.len() == 1 {
-        return vec![vec![0]];
+        on_batch(&[0]);
+        return;
     }
     let mut by_target: SmallBuf<(Option<usize>, SmallVec<usize, MAX_EFFECT_BACKDROP_BATCH>), 4> =
         SmallBuf::new();
@@ -744,11 +748,11 @@ pub fn plan_effect_backdrop_batches(
             by_target.push((inp.target, SmallVec::from(std::slice::from_ref(&idx))));
         }
     }
-    let mut out: Vec<Vec<usize>> = Vec::with_capacity(inputs.len());
+    let mut ranges: SmallVec<(usize, usize, usize), MAX_EFFECT_BACKDROP_BATCH> = SmallVec::new();
     let mut gaps: SmallBuf<GapSummary, MAX_EFFECT_BACKDROP_BATCH> = SmallBuf::new();
-    for (_, list) in by_target {
+    for (ti, (_, list)) in by_target.iter().enumerate() {
         if list.len() == 1 {
-            out.push(list.into_vec());
+            ranges.push((ti, 0, 1));
             continue;
         }
         gaps.clear();
@@ -758,7 +762,7 @@ pub fn plan_effect_backdrop_batches(
                 inputs[w[1]].at,
                 instances,
                 surfaces,
-                &layer_at,
+                layer_at,
             )
         }));
         let mut batch_start = 0usize;
@@ -770,22 +774,24 @@ pub fn plan_effect_backdrop_batches(
                 && (batch_start..pos)
                     .all(|m| !rects_overlap(inputs[list[m]].region_px, cand.region_px))
                 && (batch_start..pos)
-                    .all(|g| !gap_touches_region(gaps[g], cand.region_px, instances, &layer_at))
+                    .all(|g| !gap_touches_region_dyn(gaps[g], cand.region_px, instances, layer_at))
                 && (batch_start..pos).all(|m| {
-                    !gap_touches_region(
+                    !gap_touches_region_dyn(
                         gaps[pos - 1],
                         inputs[list[m]].region_px,
                         instances,
-                        &layer_at,
+                        layer_at,
                     )
                 });
             if !can_join {
-                out.push(list[batch_start..pos].to_vec());
+                ranges.push((ti, batch_start, pos));
                 batch_start = pos;
             }
         }
-        out.push(list[batch_start..].to_vec());
+        ranges.push((ti, batch_start, list.len()));
     }
-    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| inputs[a[0]].at < inputs[b[0]].at);
-    out
+    rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| inputs[by_target[a.0].1[a.1]].at < inputs[by_target[b.0].1[b.1]].at);
+    for &(ti, start, end) in &ranges {
+        on_batch(&by_target[ti].1[start..end]);
+    }
 }

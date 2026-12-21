@@ -3,6 +3,3 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_host::haptics::*;
-#[cfg(test)]
-#[path = "haptics_tests.rs"]
-mod tests;

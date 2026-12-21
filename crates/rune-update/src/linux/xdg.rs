@@ -16,9 +16,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rune_core::time::now;
-
 use super::LinuxUpdateConfig;
+use super::appimage::wait_child_timeout;
 use super::clone::LinuxCloner;
 use super::detect::resolve_trusted_binary;
 use super::dirfd::{self, VerifiedDir};
@@ -479,19 +478,9 @@ fn run_bounded(bin: &Path, args: &[&OsStr], timeout: Duration) {
     else {
         return;
     };
-    let deadline = now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                if now() >= deadline {
-                    child.kill().ok();
-                    child.wait().ok();
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
+    if matches!(wait_child_timeout(&mut child, timeout), Ok(None)) {
+        child.kill().ok();
+        child.wait().ok();
     }
 }
 

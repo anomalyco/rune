@@ -341,6 +341,7 @@ fn assert_table_widths_async_fallback(
         ts,
     );
     rt.set_live_waker(Arc::new(|| {}));
+    rt.set_system_reduced_motion(true);
     rt.core_mut().enable_async_system_fallbacks();
     rt.text.set_defer_async_fallbacks_for_test(true);
     let renders = || super::super::RENDERS.with(Cell::get);
@@ -354,26 +355,28 @@ fn assert_table_widths_async_fallback(
     assert_eq!(measure::last_sampled_body_rows(), 2);
     assert_eq!(rt.state.last_stamp.get(), None, "metrics_stamp must be None while family is pending");
 
-    // Frame 1: repeat build while still pending keeps `"md"` memoized; probing `table_plan`
-    // directly verifies `TableMetricCaches::widths` misses instead of caching unresolved widths.
-    measure::reset_last_sampled_body_rows();
-    rt.update(|s, _| {
-        s.tick = 1;
-        s.probe_widths.set(true);
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(renders(), renders_before, "pending render stays memoized before arrival");
-    assert_eq!(measure::last_sampled_body_rows(), 2, "unresolved table widths must not be cached");
-    assert!((col0_w(&rt) - w0).abs() <= 0.5);
+    // Frames 1-2: repeat builds while still pending keep `"md"` memoized; probing `table_plan`
+    // twice verifies `TableMetricCaches::widths` misses instead of caching unresolved widths.
+    for (tick, t) in [(1u32, 1.0 / 60.0), (2u32, 2.0 / 60.0)] {
+        measure::reset_last_sampled_body_rows();
+        rt.update(|s, _| {
+            s.tick = tick;
+            s.probe_widths.set(true);
+        });
+        rt.frame(t);
+        assert_eq!(renders(), renders_before, "pending render stays memoized before arrival");
+        assert_eq!(measure::last_sampled_body_rows(), 2, "unresolved table widths must not be cached");
+        assert!((col0_w(&rt) - w0).abs() <= 0.5);
+    }
 
-    // Frame 2: arrival with zero user input clears memo, rebuilds view(), and widens.
+    // Frame 3: arrival with zero user input clears memo, rebuilds view(), and widens.
     let (views_before, rebuilds_before) = (rt.state.views.get(), rt.stats.rebuilds);
     measure::reset_last_sampled_body_rows();
     rt.text.push_installed_family_for_test(
         family.to_owned(),
         vec![(PathBuf::from(fake_path), FontBlob::from_static(ASYNC_TEST_PLEX))],
     );
-    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
     if expect_same_font_epoch {
         assert_eq!(rt.state.last_epoch.get(), epoch_before, "shared TextSystem must keep font_epoch unchanged");
     } else {
@@ -387,18 +390,29 @@ fn assert_table_widths_async_fallback(
     let w1 = col0_w(&rt);
     assert!(w1 > w0 + 4.0, "column 0 must widen once IBM Plex Mono arrives: {w0} -> {w1}");
 
-    // Frame 3: subsequent rebuild hits `"md"`'s whole-doc memo; probing `table_plan` inside
-    // the lent `TextSystem` scope hits `TableMetricCaches::widths` populated on Frame 2.
+    // Frame 4: root-memoized static render bypassed `TableMetricCaches`, so the first settled
+    // `table_plan` probe measures and populates it while `"md"` stays memoized.
     let renders_settled = renders();
     measure::reset_last_sampled_body_rows();
     rt.update(|s, _| {
-        s.tick = 2;
+        s.tick = 3;
         s.probe_widths.set(true);
     });
-    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
     assert_eq!(renders(), renders_settled, "settled render hits whole-doc memo");
+    assert_eq!(measure::last_sampled_body_rows(), 2, "root-memoized static render bypasses table width cache");
+
+    // Frame 5: repeat `table_plan` probe hits `TableMetricCaches::widths` populated on Frame 4.
+    measure::reset_last_sampled_body_rows();
+    rt.update(|s, _| {
+        s.tick = 4;
+        s.probe_widths.set(true);
+    });
+    rt.frame(5.0 / 60.0);
+    assert_eq!(renders(), renders_settled, "settled render stays on whole-doc memo");
     assert_eq!(measure::last_sampled_body_rows(), 0, "settled table widths must hit cache");
-    assert!((col0_w(&rt) - w1).abs() <= 0.5);
+    let w2 = col0_w(&rt);
+    assert!((w2 - w1).abs() <= 0.5, "settled column 0 width must stay stable: {w1} -> {w2}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -436,4 +450,78 @@ fn table_widths_shared_text_system_keeps_font_epoch_and_widens_on_fallback() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn direct_columns_match_cached_bit_exact_and_keep_cached_paths_populated() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let docs = [
+        "| Plain | Bold | Code | RTL |\n|---|---|---|---|\n| alpha | **strong** | `fn main()` | مرحبا |\n| 12.34 | **bold `x`** | `key_1` | שלום |\n",
+        "| `head_code` | Only | Sparse |\n|---|---|---|\n| a |\n| | `mid` | c |\n",
+        "| Header | Only |\n|---|---|\n",
+    ];
+    let styles = [
+        MarkdownStyle::neutral(true),
+        MarkdownStyle::neutral(false).table_tabular_figures(true).table_header_pad(10.0, 6.0).table_cell_padding(8.0, 6.0),
+    ];
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|w| w.to_bits()).collect() };
+    for style in &styles {
+        let md = Markdown::new("");
+        let mut r_direct = super::super::render::test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        r_direct.allow_inner_memo = false;
+        let r_cached = super::super::render::test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+        // Reuse the same `Renderer` across multiple tables to exercise the 2-slot `code_cell_tpl` cache.
+        for src in docs.iter().chain(docs.iter()) {
+            let (blocks, ..) = parser::parse_doc_with(src, Dialect::default());
+            let [Block::Table(t)] = blocks.as_slice() else { panic!("expected table for {src:?}") };
+            let n = t.align.len().max(t.head.len()).max(1);
+            let got = r_direct.columns(t, None, None, &[], &[], n);
+            let want = r_cached.columns(t, None, None, &[], &[], n);
+            assert_eq!(bits(&got.natural), bits(&want.natural), "natural mismatch for {src:?}");
+            assert_eq!(bits(&got.min), bits(&want.min), "min mismatch for {src:?}");
+            assert_eq!(bits(&got.fit), bits(&want.fit), "fit mismatch for {src:?}");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        StaticDirect,
+        StaticTextWidth,
+        Streaming,
+        Windowed,
+    }
+    struct Probe {
+        mode: Mode,
+        rows: Cell<usize>,
+    }
+    const SAMPLE: &str = "| K | V |\n|---|---|\n| `a` | one |\n| `b` | two |\n";
+    fn view(s: &Probe, _: &mut Cx<Probe>) -> El {
+        measure::reset_table_caches();
+        let base = MarkdownStyle::neutral(true);
+        let child = match s.mode {
+            Mode::StaticDirect => Markdown::new(SAMPLE).render(&base),
+            Mode::StaticTextWidth => Markdown::new(SAMPLE).render(&base.text_width(480.0)),
+            Mode::Streaming => Markdown::new(SAMPLE).streaming(true).render(&base),
+            Mode::Windowed => Markdown::new(SAMPLE).windowed(true).render(&base),
+        };
+        s.rows.set(measure::row_widths_count());
+        col().key("vp").size(480.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(child.key("md"))
+    }
+    for (mode, expect_cached) in [
+        (Mode::StaticDirect, false),
+        (Mode::StaticTextWidth, true),
+        (Mode::Streaming, true),
+        (Mode::Windowed, true),
+    ] {
+        let mut rt = Runtime::new(Probe { mode, rows: Cell::new(usize::MAX) }, view, (480.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let count = rt.state.rows.get();
+        if expect_cached {
+            assert!(count > 0, "expected row_widths populated, got 0");
+        } else {
+            assert_eq!(count, 0, "root-memoized static render without text_width must bypass row_widths");
+        }
+    }
 }

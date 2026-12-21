@@ -1,0 +1,1 @@
+- Runtime: stop substituting the silent no-op `DEFAULT_GRID_PAINT_HOOKS` fallback in `grid_paint_cold()` when `terminal-grid` is disabled so debug builds trip `paint_grid`'s `debug_assert!` with a message naming `terminal-grid`, while release builds keep the early return and `DEFAULT_GRID_PAINT_HOOKS` stays exported (Closes #10665)

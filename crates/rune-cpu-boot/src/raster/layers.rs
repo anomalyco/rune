@@ -45,6 +45,7 @@ use rune_paint::Instance;
 
 impl Painter<'_, '_> {
     /// A layer drawn to its own target begins: a cleared scratch tile.
+    #[inline(never)]
     pub(super) fn open(&mut self, n: u32) {
         let Some(&plan) = self.bins.scope.get(&n) else { return };
         let l = &self.bins.layers[plan as usize];
@@ -62,6 +63,7 @@ impl Painter<'_, '_> {
 
     /// The innermost layer ends: its tile composited over pixels `r` of its parent, by its
     /// opacity, clip, hole, and composite [`BlendMode`](rune_core::BlendMode).
+    #[inline(never)]
     pub(super) fn close(&mut self, end: &Instance, r: [u32; 4]) {
         let _ = end;
         if self.depth == 0 { return; }
@@ -149,6 +151,7 @@ impl Painter<'_, '_> {
     /// Composites a resident `El::cache()` bitmap over pixels `r` of its parent: fast row blit
     /// for exact integer 1:1 translations, clamped bilinear resampling for `live_scale` or
     /// fractional offsets (matching `shader.wgsl`'s `KIND_LAYER` branch).
+    #[inline(never)]
     pub(super) fn cached_layer(&mut self, plan: usize, r: [u32; 4]) {
         let l = self.bins.layers[plan];
         let Some(cache_ref) = l.cache_ref else { return };
@@ -259,6 +262,7 @@ impl Painter<'_, '_> {
     /// Composites a pre-rendered unturned isolated `Show::Render` layer containing `Kind::Effect`
     /// (`l.cpu_effect == true`) over pixels `r`, applying its opacity, rounded/faded clip,
     /// circular cutout hole, and composite `BlendMode`.
+    #[inline(never)]
     pub(super) fn cpu_effect_layer(&mut self, plan: usize, r: [u32; 4]) {
         let Some(Some(layer)) = self.effect_layers.get(plan) else { return };
         let l = self.bins.layers[plan];

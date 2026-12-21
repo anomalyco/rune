@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::runtime::commit::inline::is_elided_inline_child;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 use crate::runtime::layout_read::SelectedRange;
 use crate::runtime::selectable::virtual_selection::{OrderStep, TreeOrder, VirtualEnd};
 use crate::runtime::selection::positioned::PositionedTransform;
@@ -306,7 +307,7 @@ impl RuntimeCore {
                 });
                 let mut content: Option<[f32; 4]> = None;
                 for (path, a, b) in ranges {
-                    if let Some(j) = nodes.iter().position(|n| n.path == *path) {
+                    if let Some(j) = find_node_at_path(&self.tree, nodes, path) {
                         let clip = self.node_visible_clip_in(nodes, j, None);
                         self.for_each_selectable_box_in(nodes, j, *a, *b, |r| {
                             content = union_rect(content, intersect(r, clip));
@@ -343,11 +344,11 @@ impl RuntimeCore {
         {
             let row_idx = v.index_of(&end.row_key)?;
             let full = end.full_path();
-            if let Some(i) = nodes.iter().position(|n| n.path == full) {
+            if let Some(i) = find_node_at_path(&self.tree, nodes, &full) {
                 let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
                 return Some((Some(i), ord));
             }
-            let list_node = nodes.iter().position(|n| n.path == end.list_path)?;
+            let list_node = find_node_at_path(&self.tree, nodes, &end.list_path)?;
             let order_in_row = v
                 .selection
                 .pins
@@ -363,13 +364,13 @@ impl RuntimeCore {
             );
             return Some((None, ord));
         }
-        if let Some(i) = nodes.iter().position(|n| n.path == path) {
+        if let Some(i) = find_node_at_path(&self.tree, nodes, path) {
             let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
             return Some((Some(i), ord));
         }
         for (list_path, v) in &self.commit.virtuals {
             if let Some(t) = v.selection.pins.texts().iter().find(|t| t.path == path) {
-                let list_node = nodes.iter().position(|n| n.path == *list_path)?;
+                let list_node = find_node_at_path(&self.tree, nodes, list_path)?;
                 let row_idx = v.index_of(&t.row_key).unwrap_or(t.row_index);
                 let ord = self.build_tree_order_in(
                     nodes,

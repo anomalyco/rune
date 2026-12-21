@@ -58,25 +58,15 @@ required-features = ["markdown"]
 name = "markdown_math"
 required-features = ["markdown", "math"]
 
-[[example]]
-name = "markdown_resize"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "scroll_bench"
-required-features = ["markdown", "frame-profile"]
-
-[[example]]
-name = "layout_text_cost"
-required-features = ["markdown", "frame-profile"]
+# `markdown_resize` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `scroll_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
+# `layout_text_cost` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "mermaid_snap"
 required-features = ["mermaid"]
 
-[[example]]
-name = "markdown_large_bench"
-required-features = ["markdown"]
+# `markdown_large_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "shell"

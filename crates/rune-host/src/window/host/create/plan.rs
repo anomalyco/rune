@@ -21,6 +21,8 @@ use super::*;
     #[doc(hidden)] pub x11_defer_show: bool,
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     #[doc(hidden)] pub own_frame: bool,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub forced_native_frame: bool,
     #[doc(hidden)] pub center_on_create: bool,
 }
 
@@ -162,7 +164,7 @@ impl Host {
         // interior resize edges): GNOME Wayland by default, or any Wayland compositor / X11 when
         // `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` asks for it (`titlebar::linux`).
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let own_frame = crate::titlebar::linux::choose(event_loop, self.titlebar);
+        let (own_frame, forced_native_frame) = crate::titlebar::linux::choose_frame(event_loop, self.titlebar);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if own_frame { attrs = attrs.with_decorations(false); }
         let chrome = frame_chrome(self.chrome, self.titlebar, self.app.rt().titlebar_set());
@@ -191,6 +193,8 @@ impl Host {
             x11_defer_show,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             own_frame,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            forced_native_frame,
             center_on_create,
         }
     }

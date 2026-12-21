@@ -90,7 +90,7 @@ impl Wire for StartWire<'_> {
 
     fn drain_pending(&mut self) {
         self.globals.dispatch_inner_queue().ok();
-        while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.state);
     }
 
     fn flush(&mut self) {
@@ -171,8 +171,8 @@ impl PendingActivationToken {
         let Some(globals) = self.globals.clone() else {
             return TokenPoll::Done(None);
         };
-        let inner_err = globals.dispatch_inner_queue().err().map(rune_wayland::DispatchError::Backend);
-        let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
+        let dispatch_err = globals.dispatch_peer_pending(&mut self.queue, &mut self.state).err();
+        globals.flush_globals_queue();
         self.seen_drain_gen = globals.inner_drain_gen();
         if let Some(raw) = self.state.0.take() {
             self.teardown();
@@ -202,15 +202,15 @@ impl PendingActivationToken {
         // events (each holds a `QueueHandle` cycle) when this queue drops, then flush best-effort.
         if let Some(globals) = &self.globals {
             globals.dispatch_inner_queue().ok();
+            let _ = globals.drain_peer_queue(&mut self.queue, &mut self.state);
         }
-        while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         if let Some(token) = self.token.take() {
             token.destroy();
         }
         if let Some(globals) = &self.globals {
             globals.dispatch_inner_queue().ok();
+            let _ = globals.drain_peer_queue(&mut self.queue, &mut self.state);
         }
-        while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         self.queue.flush().ok();
         self.globals = None;
     }

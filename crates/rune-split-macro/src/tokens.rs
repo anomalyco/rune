@@ -4,6 +4,7 @@
 //! directly without hitting `proc_macro`'s runtime panic outside a compiler invocation.
 
 use core::fmt::{self, Write as _};
+use std::sync::OnceLock;
 
 /// Opaque index into the `proc_macro::Span` side table (`0` means `Span::call_site()`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -602,10 +603,31 @@ fn scan_char_lit(src: &str, quote_pos: usize) -> Option<usize> {
     (bytes.get(i) == Some(&b'\'')).then_some(i + 1)
 }
 
-/// Expands a static Rust template string, splicing each `$slot` placeholder from `subs`.
-pub(crate) fn template(src: &str, subs: &[(&str, &[Tok])]) -> Vec<Tok> {
-    let raw = lex_str(src).expect("valid internal macro template");
-    substitute(&raw, subs)
+/// Lazily lexed static Rust template cached in a `OnceLock` for reuse across macro invocations.
+pub(crate) struct CachedTemplate {
+    src: &'static str,
+    tokens: OnceLock<Vec<Tok>>,
+}
+
+impl CachedTemplate {
+    /// Creates an uninitialized cached template backed by a static Rust snippet.
+    pub(crate) const fn new(src: &'static str) -> Self {
+        Self {
+            src,
+            tokens: OnceLock::new(),
+        }
+    }
+
+    /// Returns the cached token slice, lexing `src` on first access.
+    pub(crate) fn tokens(&self) -> &[Tok] {
+        self.tokens
+            .get_or_init(|| lex_str(self.src).expect("valid internal macro template"))
+    }
+
+    /// Expands the cached template, splicing each `$slot` placeholder from `subs`.
+    pub(crate) fn expand(&self, subs: &[(&str, &[Tok])]) -> Vec<Tok> {
+        substitute(self.tokens(), subs)
+    }
 }
 
 fn substitute(tokens: &[Tok], subs: &[(&str, &[Tok])]) -> Vec<Tok> {

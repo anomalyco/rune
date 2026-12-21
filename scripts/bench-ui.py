@@ -6,9 +6,9 @@ Frame-CPU mode:
   python3 scripts/bench-ui.py --frame-cpu --out target/frame-cpu --runs 9
 
 Scroll frame-CPU mode (windowless; input through draw lists, no GPU submission):
-  cargo build --profile perf -p rune-kit --example scroll_bench --features markdown,frame-profile
+  cargo build --profile perf -p kit-bench --bin scroll_bench --features frame-profile
   python3 scripts/bench-ui.py --frame-cpu --scroll --out target/scroll --runs 9
-Save scroll_bench under saved/target/perf/examples/ to compare scroll workloads.
+Save scroll_bench under saved/target/perf/ to compare scroll workloads.
 
 Save the baseline binaries in saved/target/perf,
 then build the candidate and add --compare saved/target/perf. Use separate Cargo
@@ -40,7 +40,7 @@ p.add_argument('--out', required=True, type=pathlib.Path)
 p.add_argument('--runs', type=int, default=7)
 p.add_argument('--only', default='')
 p.add_argument('--frame-cpu', action='store_true', help='include dense fixtures and phase/allocation metrics (build --features frame-profile)')
-p.add_argument('--scroll', action='store_true', help='windowless scroll workloads; build rune-kit example scroll_bench with markdown,frame-profile')
+p.add_argument('--scroll', action='store_true', help='windowless scroll workloads; build kit-bench bin scroll_bench with frame-profile')
 p.add_argument('--compare', type=pathlib.Path, help='alternate with saved baseline binaries in a target/perf directory')
 a = p.parse_args()
 if a.runs < 1:
@@ -52,7 +52,7 @@ workloads = {
 if a.frame_cpu:
     workloads['startup'] = ('settings', ['--first-pixels', '--frames', '1'])
 if a.scroll:
-    workloads = {f'scroll-{name}': ('examples/scroll_bench', ['--workload', name, '--frames', '480'])
+    workloads = {f'scroll-{name}': ('scroll_bench', ['--workload', name, '--frames', '480'])
                  for name in ('list', 'markdown', 'sticky', 'growth', 'prose')}
 rx = re.compile(r'gpu init ([\d.]+) ms, first frame ([\d.]+) ms, frame cpu mean ([\d.]+) ms p50 ([\d.]+) p95 ([\d.]+) max ([\d.]+), (\d+) instances')
 names = ['gpu_ms', 'first_ms', 'mean_ms', 'p50_ms', 'p95_ms', 'max_ms', 'instances']

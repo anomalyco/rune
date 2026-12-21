@@ -132,98 +132,75 @@ impl<T: Wipe> Drop for WipeGuard<T> {
 }
 
 /// Minimal read-only view shared by borrowed [`Value`] and zero-copy tape [`Node`] cursors.
-trait JsonNode<'a>: Copy {
-    fn is_object(self) -> bool;
-    fn is_null(self) -> bool;
-    fn as_u64(self) -> Option<u64>;
-    fn as_str(self) -> Option<&'a str>;
-    fn get(self, key: &str) -> Option<Self>;
-    fn index(self, i: usize) -> Option<Self>;
-    fn array_len(self) -> Option<usize>;
-    fn map_array<T>(self, f: impl FnMut(Self) -> Option<T>) -> Option<Vec<T>>;
+#[derive(Clone, Copy)]
+enum HistNode<'a> {
+    Val(&'a Value),
+    Tape(Node<'a>),
 }
 
-impl<'a> JsonNode<'a> for &'a Value {
+impl<'a> HistNode<'a> {
     #[inline]
     fn is_object(self) -> bool {
-        Value::is_object(self)
+        match self {
+            Self::Val(v) => Value::is_object(v),
+            Self::Tape(n) => Node::is_object(n),
+        }
     }
 
     #[inline]
     fn is_null(self) -> bool {
-        Value::is_null(self)
+        match self {
+            Self::Val(v) => Value::is_null(v),
+            Self::Tape(n) => Node::is_null(n),
+        }
     }
 
     #[inline]
     fn as_u64(self) -> Option<u64> {
-        Value::as_u64(self)
+        match self {
+            Self::Val(v) => Value::as_u64(v),
+            Self::Tape(n) => Node::as_u64(n),
+        }
     }
 
     #[inline]
     fn as_str(self) -> Option<&'a str> {
-        Value::as_str(self)
+        match self {
+            Self::Val(v) => Value::as_str(v),
+            Self::Tape(n) => Node::as_str(n),
+        }
     }
 
     #[inline]
     fn get(self, key: &str) -> Option<Self> {
-        Value::get(self, key)
+        match self {
+            Self::Val(v) => Value::get(v, key).map(Self::Val),
+            Self::Tape(n) => Node::get(n, key).map(Self::Tape),
+        }
     }
 
     #[inline]
     fn index(self, i: usize) -> Option<Self> {
-        Value::index(self, i)
+        match self {
+            Self::Val(v) => Value::index(v, i).map(Self::Val),
+            Self::Tape(n) => Node::index(n, i).map(Self::Tape),
+        }
     }
 
     #[inline]
     fn array_len(self) -> Option<usize> {
-        Value::as_array(self).map(<[Value]>::len)
+        match self {
+            Self::Val(v) => Value::as_array(v).map(<[Value]>::len),
+            Self::Tape(n) => Node::is_array(n).then(|| Node::len(n)),
+        }
     }
 
     #[inline]
-    fn map_array<T>(self, f: impl FnMut(Self) -> Option<T>) -> Option<Vec<T>> {
-        Value::as_array(self)?.iter().map(f).collect()
-    }
-}
-
-impl<'a> JsonNode<'a> for Node<'a> {
-    #[inline]
-    fn is_object(self) -> bool {
-        Node::is_object(self)
-    }
-
-    #[inline]
-    fn is_null(self) -> bool {
-        Node::is_null(self)
-    }
-
-    #[inline]
-    fn as_u64(self) -> Option<u64> {
-        Node::as_u64(self)
-    }
-
-    #[inline]
-    fn as_str(self) -> Option<&'a str> {
-        Node::as_str(self)
-    }
-
-    #[inline]
-    fn get(self, key: &str) -> Option<Self> {
-        Node::get(self, key)
-    }
-
-    #[inline]
-    fn index(self, i: usize) -> Option<Self> {
-        Node::index(self, i)
-    }
-
-    #[inline]
-    fn array_len(self) -> Option<usize> {
-        self.is_array().then(|| Node::len(self))
-    }
-
-    #[inline]
-    fn map_array<T>(self, f: impl FnMut(Self) -> Option<T>) -> Option<Vec<T>> {
-        Node::iter_array(self)?.map(f).collect()
+    fn map_array<T>(self, mut f: impl FnMut(Self) -> Option<T>) -> Option<Vec<T>> {
+        match self {
+            Self::Val(v) => Value::as_array(v)?.iter().map(|item| f(Self::Val(item))).collect(),
+            Self::Tape(n) => Node::iter_array(n)?.map(|item| f(Self::Tape(item))).collect(),
+        }
     }
 }
 
@@ -314,14 +291,14 @@ impl TextEdit {
     /// step whose text or offsets aren't in its document) is left out and the field keeps no
     /// history. Reads version 1 too. Returns whether it was taken.
     pub fn restore_history_json(&mut self, v: &Value) -> bool {
-        self.restore_history_node(v)
+        self.restore_history_node(HistNode::Val(v))
     }
 
-    fn restore_history_node<'a, J: JsonNode<'a>>(&mut self, v: J) -> bool {
+    fn restore_history_node(&mut self, v: HistNode<'_>) -> bool {
         if self.secure || self.group.is_open() {
             return false;
         }
-        let parsed = match v.get("v").and_then(J::as_u64) {
+        let parsed = match v.get("v").and_then(HistNode::as_u64) {
             Some(2) => read_v2(v),
             Some(1) => read_v1(v),
             _ => return false,
@@ -402,24 +379,24 @@ impl TextEdit {
         let ok = tape
             .0
             .parse_with_retain_on_error(json, options)
-            .is_ok_and(|root| self.restore_history_node(root));
+            .is_ok_and(|root| self.restore_history_node(HistNode::Tape(root)));
         tape.wipe_now();
         ok
     }
 }
 
 /// Maps every item of the JSON array `v`; `None` when `v` isn't an array or an item doesn't map.
-fn each<'a, J: JsonNode<'a>, T>(v: J, f: impl FnMut(J) -> Option<T>) -> Option<Vec<T>> {
+fn each<'a, T>(v: HistNode<'a>, f: impl FnMut(HistNode<'a>) -> Option<T>) -> Option<Vec<T>> {
     v.map_array(f)
 }
 
 /// A JSON number as a `usize` offset or length.
-fn index<'a, J: JsonNode<'a>>(v: J) -> Option<usize> {
+fn index(v: HistNode<'_>) -> Option<usize> {
     v.as_u64().and_then(|n| usize::try_from(n).ok())
 }
 
 /// Version 2: the document as written, and each step's change.
-fn read_v2<'a, J: JsonNode<'a>>(v: J) -> Option<Parsed> {
+fn read_v2(v: HistNode<'_>) -> Option<Parsed> {
     let doc = Zeroizing::new(v.get("d")?.as_str()?.to_owned());
     let read = |key: &str| {
         let steps = each(v.get(key)?, change_from)?;
@@ -434,8 +411,8 @@ fn read_v2<'a, J: JsonNode<'a>>(v: J) -> Option<Parsed> {
 
 /// Version 1: each step the document before and after it; the document as written is the
 /// newest undo step's after (or the next redo step's before).
-fn read_v1<'a, J: JsonNode<'a>>(v: J) -> Option<Parsed> {
-    let pair = |c: J| Some((snapshot_from(c.get("b")?)?, snapshot_from(c.get("a")?)?));
+fn read_v1(v: HistNode<'_>) -> Option<Parsed> {
+    let pair = |c: HistNode<'_>| Some((snapshot_from(c.get("b")?)?, snapshot_from(c.get("a")?)?));
     let undo = each(v.get("undo")?, pair)?;
     let redo = each(v.get("redo")?, pair)?;
     let (after, before) = (undo.last().map(|c| &c.1), redo.last().map(|c| &c.0));
@@ -548,7 +525,7 @@ fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> Value {
     }
 }
 
-fn change_from<'a, J: JsonNode<'a>>(v: J) -> Option<WipeGuard<Step>> {
+fn change_from(v: HistNode<'_>) -> Option<WipeGuard<Step>> {
     if !v.is_object() {
         return None;
     }
@@ -660,14 +637,14 @@ fn meta_json(m: &Meta, lines: usize) -> Value {
 
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
-fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(WipeGuard<Meta>, Option<usize>)> {
+fn meta_from(v: HistNode<'_>) -> Option<(WipeGuard<Meta>, Option<usize>)> {
     let guarded_marks = each(v.get("m")?, |m| {
         let (start, end) = (index(m.index(0)?)?, index(m.index(1)?)?);
         let kind = m.index(2)?;
         let mark = match (
             kind.as_str(),
-            kind.index(0).and_then(J::as_str),
-            kind.index(1).and_then(J::as_str),
+            kind.index(0).and_then(HistNode::as_str),
+            kind.index(1).and_then(HistNode::as_str),
         ) {
             (Some("b"), ..) => Mark::Bold,
             (Some("i"), ..) => Mark::Italic,
@@ -687,8 +664,8 @@ fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(WipeGuard<Meta>, Option<usize
     let blocks_dense = each(k, |b| {
         match (
             b.as_str(),
-            b.index(0).and_then(J::as_str),
-            b.index(1).and_then(J::as_u64),
+            b.index(0).and_then(HistNode::as_str),
+            b.index(1).and_then(HistNode::as_u64),
         ) {
             (Some("p"), ..) => Some(Block::Paragraph),
             (Some("q"), ..) => Some(Block::Quote),
@@ -732,7 +709,7 @@ fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(WipeGuard<Meta>, Option<usize
 }
 
 /// A version-1 snapshot, when every offset in it is on a character boundary of its text.
-fn snapshot_from<'a, J: JsonNode<'a>>(v: J) -> Option<WipeGuard<Snapshot>> {
+fn snapshot_from(v: HistNode<'_>) -> Option<WipeGuard<Snapshot>> {
     let text = Wiped(v.get("t")?.as_str()?.to_owned());
     let (m, k_len) = meta_from(v)?;
     meta_holds(&m, k_len, &text)

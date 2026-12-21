@@ -46,13 +46,19 @@ pub const FADE_SECS: f32 = 0.16;
 pub const CONTENT_FADE_SECS: f32 = 0.4;
 
 
+/// Non-generic counter and interaction state of a [`ToastStack`].
+#[derive(Clone, Copy, Debug, Default)]
+struct ToastCore {
+    issued: u64,
+    stack: ToastStackState,
+    page: ToastPage,
+}
+
 /// The toasts, oldest first, and the stack's state. See the module docs.
 #[derive(Clone, Debug)]
 pub struct ToastStack<O> {
-    issued: u64,
+    core: ToastCore,
     entries: Vec<ToastEntry<O>>,
-    stack: ToastStackState,
-    page: ToastPage,
 }
 
 /// One toast: its id, the key that coalesces copies (its title, description, variant and
@@ -160,12 +166,7 @@ pub struct ToastPlacement {
 
 impl<O> Default for ToastStack<O> {
     fn default() -> Self {
-        Self {
-            issued: 0,
-            entries: Vec::new(),
-            stack: ToastStackState::Collapsed,
-            page: ToastPage::Shown,
-        }
+        Self { core: ToastCore::default(), entries: Vec::new() }
     }
 }
 
@@ -187,165 +188,109 @@ impl<O> ToastStack<O> {
 
     /// Current expand/hold state of the stack.
     pub fn stack(&self) -> ToastStackState {
-        self.stack
+        self.core.stack
     }
 
     /// The timer that comes due first.
+    #[inline]
     pub fn next_due(&self) -> Option<f64> {
-        self.entries
-            .iter()
-            .filter_map(|e| match e.timer {
-                ToastTimer::Running { due } if due.is_finite() => Some(due),
-                _ => None,
-            })
-            .reduce(f64::min)
+        next_due_inner(self.entries.len(), &|i| self.entries[i].timer)
     }
 
     /// Where toast `id` sits, given each toast's own height by id (`height`).
+    #[inline]
     pub fn place(&self, id: u64, height: impl Fn(u64) -> f32) -> Option<ToastPlacement> {
-        let at = self.entries.iter().position(|e| e.id == id)?;
-        let index = self.entries.len() - 1 - at;
-        let visible = index < VISIBLE;
-        let measure = |entry_id| {
-            let h = height(entry_id);
-            if h.is_finite() { h.max(0.0) } else { 0.0 }
-        };
-        let own = measure(id);
-        if self.stack.expanded() {
-            // Sonner's `--offset`: the heights of the toasts in front, and a gap after each.
-            let lift = self.entries[at + 1..]
-                .iter()
-                .map(|e| f64::from(measure(e.id)) + f64::from(GAP))
-                .sum::<f64>()
-                .clamp(0.0, f64::from(f32::MAX)) as f32;
-            return Some(ToastPlacement { lift, scale: 1.0, height: own, content: true, visible, index });
-        }
-        if index == 0 {
-            return Some(ToastPlacement { lift: 0.0, scale: 1.0, height: own, content: true, visible, index });
-        }
-        let front = self.front().map_or(own, |f| measure(f.id));
-        let k = index as f32;
-        Some(ToastPlacement {
-            lift: k * PEEK,
-            scale: (1.0 - k * SHRINK).clamp(0.05, 1.0),
-            height: front,
-            content: false,
-            visible,
-            index,
-        })
+        place_inner(self.entries.len(), self.core.stack.expanded(), id, &|i| self.entries[i].id, &height)
     }
 
     /// Whether the window shows.
     pub fn page(&self) -> ToastPage {
-        self.page
+        self.core.page
     }
 
+    /// Advances the stack by one [`ToastEvent`] and returns any pulse/close/wake effects.
+    #[inline]
+    pub fn step(&mut self, event: ToastEvent<O>) -> Effects<ToastEffect> {
+        let (op, now) = match event {
+            ToastEvent::Shown { key, options, secs, now } => return self.shown(key, options, secs, now),
+            ToastEvent::Dismissed { id, now } => (ToastOp::Dismissed(id), now),
+            ToastEvent::PointerOver { now } => (ToastOp::PointerOver, now),
+            ToastEvent::PointerLeft { now } => (ToastOp::PointerLeft, now),
+            ToastEvent::Pressed { now } => (ToastOp::Pressed, now),
+            ToastEvent::Released { now } => (ToastOp::Released, now),
+            ToastEvent::Hotkey { now } => (ToastOp::Hotkey, now),
+            ToastEvent::Escape { now } => (ToastOp::Escape, now),
+            ToastEvent::Tick { now } => (ToastOp::Tick, now),
+            ToastEvent::Page { page, now } => (ToastOp::Page(page), now),
+        };
+        self.core.step_op(op, now, &mut self.entries)
+    }
+
+    fn shown(&mut self, key: String, options: O, secs: Option<f64>, now: f64) -> Effects<ToastEffect> {
+        let before = self.entries.len();
+        let timer = self.core.begin_shown(secs, now, &mut self.entries);
+        let effects = if let Some(front) = self.entries.last_mut().filter(|e| e.key == key) {
+            front.options = options;
+            front.timer = timer;
+            Effects::one(ToastEffect::Pulse(front.id))
+        } else {
+            self.entries.retain(|e| e.key != key);
+            self.core.issued += 1;
+            self.entries.push(ToastEntry { id: self.core.issued, key, options, timer });
+            Effects::none()
+        };
+        self.core.finish_step(before, now, effects, &mut self.entries)
+    }
+}
+
+enum ToastOp {
+    Dismissed(Option<u64>),
+    PointerOver,
+    PointerLeft,
+    Pressed,
+    Released,
+    Hotkey,
+    Escape,
+    Tick,
+    Page(ToastPage),
+}
+
+trait ToastEntries {
+    fn len(&self) -> usize;
+    fn timer_at(&self, idx: usize) -> ToastTimer;
+    fn set_timer(&mut self, idx: usize, timer: ToastTimer);
+    fn dismiss(&mut self, id: Option<u64>);
+    fn retain_tick(&mut self, now: f64, closed: &mut Effects<ToastEffect>);
+}
+
+const _: Option<&dyn ToastEntries> = None;
+
+impl<O> ToastEntries for Vec<ToastEntry<O>> {
+    fn len(&self) -> usize { Vec::len(self) }
+    fn timer_at(&self, idx: usize) -> ToastTimer { self[idx].timer }
+    fn set_timer(&mut self, idx: usize, timer: ToastTimer) { self[idx].timer = timer; }
+    fn dismiss(&mut self, id: Option<u64>) {
+        match id {
+            Some(id) => self.retain(|e| e.id != id),
+            None => self.clear(),
+        }
+    }
+    fn retain_tick(&mut self, now: f64, closed: &mut Effects<ToastEffect>) {
+        self.retain_mut(|e| tick_entry(e.id, &mut e.timer, now, closed));
+    }
+}
+
+impl ToastCore {
     /// No toast's time runs: the stack is expanded or held, or the window is hidden.
     fn paused(&self) -> bool {
         self.stack.expanded() || self.page == ToastPage::Hidden
     }
 
-    /// Advances the stack by one [`ToastEvent`] and returns any pulse/close/wake effects.
-    pub fn step(&mut self, event: ToastEvent<O>) -> Effects<ToastEffect> {
-        let before = self.entries.len();
-        let now = match &event {
-            ToastEvent::Shown { now, .. }
-            | ToastEvent::Dismissed { now, .. }
-            | ToastEvent::PointerOver { now }
-            | ToastEvent::PointerLeft { now }
-            | ToastEvent::Pressed { now }
-            | ToastEvent::Released { now }
-            | ToastEvent::Hotkey { now }
-            | ToastEvent::Escape { now }
-            | ToastEvent::Tick { now }
-            | ToastEvent::Page { now, .. } => *now,
-        };
+    #[inline(never)]
+    fn begin_shown(&self, secs: Option<f64>, now: f64, entries: &mut dyn ToastEntries) -> ToastTimer {
         // Reconcile any timer left out of sync with `paused()` by an earlier non-finite clock.
-        self.retime(now);
-        let mut effects = match event {
-            ToastEvent::Dismissed { id, .. } => {
-                match id {
-                    Some(id) => self.entries.retain(|e| e.id != id),
-                    None => self.entries.clear(),
-                }
-                Effects::none()
-            }
-            ToastEvent::Shown { key, options, secs, .. } => self.shown(key, options, secs, now),
-            ToastEvent::PointerOver { .. } => {
-                self.stack = match self.stack {
-                    ToastStackState::Held { .. } => ToastStackState::Held { left: false },
-                    _ => ToastStackState::Expanded,
-                };
-                Effects::none()
-            }
-            ToastEvent::PointerLeft { .. } => {
-                self.stack = match self.stack {
-                    ToastStackState::Held { .. } => ToastStackState::Held { left: true },
-                    _ => ToastStackState::Collapsed,
-                };
-                Effects::none()
-            }
-            ToastEvent::Pressed { .. } => {
-                self.stack = ToastStackState::Held { left: false };
-                Effects::none()
-            }
-            ToastEvent::Released { .. } => {
-                self.stack = match self.stack {
-                    ToastStackState::Held { left: false } => ToastStackState::Expanded,
-                    ToastStackState::Held { left: true } => ToastStackState::Collapsed,
-                    other => other,
-                };
-                Effects::none()
-            }
-            ToastEvent::Hotkey { .. } => {
-                if self.stack == ToastStackState::Collapsed {
-                    self.stack = ToastStackState::Expanded;
-                }
-                Effects::none()
-            }
-            ToastEvent::Escape { .. } => {
-                if self.stack == ToastStackState::Expanded {
-                    self.stack = ToastStackState::Collapsed;
-                }
-                Effects::none()
-            }
-            ToastEvent::Tick { .. } => {
-                let mut closed = Effects::none();
-                self.entries.retain_mut(|e| {
-                    let ToastTimer::Running { due } = e.timer else {
-                        return true;
-                    };
-                    if !due.is_finite() {
-                        e.timer = ToastTimer::Forever;
-                        return true;
-                    }
-                    if now.is_finite() && now + 1e-3 >= due {
-                        closed.push(ToastEffect::Closed(e.id));
-                        return false;
-                    }
-                    true
-                });
-                closed
-            }
-            ToastEvent::Page { page, .. } => {
-                self.page = page;
-                Effects::none()
-            }
-        };
-        // One toast left collapses the stack (Sonner's `toasts.length <= 1` effect); a held
-        // press keeps it until it lets go.
-        if self.entries.len() <= 1 && self.entries.len() != before && self.stack == ToastStackState::Expanded {
-            self.stack = ToastStackState::Collapsed;
-        }
-        self.retime(now);
-        if let Some(due) = self.next_due() {
-            effects.push(ToastEffect::WakeAt(due));
-        }
-        effects
-    }
-
-    fn shown(&mut self, key: String, options: O, secs: Option<f64>, now: f64) -> Effects<ToastEffect> {
-        let timer = match secs {
+        self.retime(now, entries);
+        match secs {
             Some(s) if s.is_finite() => {
                 let left = s.max(0.0);
                 if self.paused() || !now.is_finite() {
@@ -356,57 +301,169 @@ impl<O> ToastStack<O> {
                 }
             }
             _ => ToastTimer::Forever,
-        };
-        if let Some(front) = self.entries.last_mut().filter(|e| e.key == key) {
-            front.options = options;
-            front.timer = timer;
-            return Effects::one(ToastEffect::Pulse(front.id));
         }
-        self.entries.retain(|e| e.key != key);
-        self.issued += 1;
-        self.entries.push(ToastEntry { id: self.issued, key, options, timer });
-        Effects::none()
+    }
+
+    #[inline(never)]
+    fn step_op(&mut self, op: ToastOp, now: f64, entries: &mut dyn ToastEntries) -> Effects<ToastEffect> {
+        let before = entries.len();
+        // Reconcile any timer left out of sync with `paused()` by an earlier non-finite clock.
+        self.retime(now, entries);
+        let mut effects = Effects::none();
+        match op {
+            ToastOp::Dismissed(id) => entries.dismiss(id),
+            ToastOp::PointerOver => {
+                self.stack = match self.stack {
+                    ToastStackState::Held { .. } => ToastStackState::Held { left: false },
+                    _ => ToastStackState::Expanded,
+                };
+            }
+            ToastOp::PointerLeft => {
+                self.stack = match self.stack {
+                    ToastStackState::Held { .. } => ToastStackState::Held { left: true },
+                    _ => ToastStackState::Collapsed,
+                };
+            }
+            ToastOp::Pressed => self.stack = ToastStackState::Held { left: false },
+            ToastOp::Released => {
+                self.stack = match self.stack {
+                    ToastStackState::Held { left: false } => ToastStackState::Expanded,
+                    ToastStackState::Held { left: true } => ToastStackState::Collapsed,
+                    other => other,
+                };
+            }
+            ToastOp::Hotkey if self.stack == ToastStackState::Collapsed => {
+                self.stack = ToastStackState::Expanded;
+            }
+            ToastOp::Escape if self.stack == ToastStackState::Expanded => {
+                self.stack = ToastStackState::Collapsed;
+            }
+            ToastOp::Hotkey | ToastOp::Escape => {}
+            ToastOp::Tick => entries.retain_tick(now, &mut effects),
+            ToastOp::Page(page) => self.page = page,
+        }
+        self.finish_step(before, now, effects, entries)
+    }
+
+    #[inline(never)]
+    fn finish_step(
+        &mut self,
+        before: usize,
+        now: f64,
+        mut effects: Effects<ToastEffect>,
+        entries: &mut dyn ToastEntries,
+    ) -> Effects<ToastEffect> {
+        let len = entries.len();
+        // One toast left collapses the stack (Sonner's `toasts.length <= 1` effect); a held
+        // press keeps it until it lets go.
+        if len <= 1 && len != before && self.stack == ToastStackState::Expanded {
+            self.stack = ToastStackState::Collapsed;
+        }
+        self.retime(now, entries);
+        if let Some(due) = next_due_inner(len, &|i| entries.timer_at(i)) {
+            effects.push(ToastEffect::WakeAt(due));
+        }
+        effects
     }
 
     /// Reconciles every timer with [`Self::paused`]: pauses `Running` timers while the stack is
     /// expanded, held, or hidden, and resumes `Paused` timers with what they had left once none
     /// of those hold.
-    fn retime(&mut self, now: f64) {
+    #[inline(never)]
+    fn retime(&self, now: f64, entries: &mut dyn ToastEntries) {
         if !now.is_finite() {
             return;
         }
-        if self.paused() {
-            for e in &mut self.entries {
-                if let ToastTimer::Running { due } = e.timer {
-                    e.timer = if due.is_finite() {
-                        let left = (due - now).max(0.0);
-                        if left.is_finite() {
-                            ToastTimer::Paused { left }
-                        } else {
-                            ToastTimer::Forever
-                        }
-                    } else {
-                        ToastTimer::Forever
-                    };
-                }
-            }
-        } else {
-            for e in &mut self.entries {
-                if let ToastTimer::Paused { left } = e.timer {
-                    e.timer = if left.is_finite() {
-                        let due = now + left.max(0.0);
-                        if due.is_finite() {
-                            ToastTimer::Running { due }
-                        } else {
-                            ToastTimer::Forever
-                        }
-                    } else {
-                        ToastTimer::Forever
-                    };
-                }
+        let paused = self.paused();
+        for i in 0..entries.len() {
+            if let Some(next) = retime_one(entries.timer_at(i), paused, now) {
+                entries.set_timer(i, next);
             }
         }
     }
+}
+
+fn retime_one(timer: ToastTimer, paused: bool, now: f64) -> Option<ToastTimer> {
+    match (paused, timer) {
+        (true, ToastTimer::Running { due }) => Some(if due.is_finite() {
+            let left = (due - now).max(0.0);
+            if left.is_finite() { ToastTimer::Paused { left } } else { ToastTimer::Forever }
+        } else {
+            ToastTimer::Forever
+        }),
+        (false, ToastTimer::Paused { left }) => Some(if left.is_finite() {
+            let due = now + left.max(0.0);
+            if due.is_finite() { ToastTimer::Running { due } } else { ToastTimer::Forever }
+        } else {
+            ToastTimer::Forever
+        }),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn next_due_inner(len: usize, timer_at: &dyn Fn(usize) -> ToastTimer) -> Option<f64> {
+    (0..len)
+        .filter_map(|i| match timer_at(i) {
+            ToastTimer::Running { due } if due.is_finite() => Some(due),
+            _ => None,
+        })
+        .reduce(f64::min)
+}
+
+#[inline(never)]
+fn place_inner(
+    len: usize,
+    expanded: bool,
+    id: u64,
+    id_at: &dyn Fn(usize) -> u64,
+    height: &dyn Fn(u64) -> f32,
+) -> Option<ToastPlacement> {
+    let at = (0..len).position(|i| id_at(i) == id)?;
+    let index = len - 1 - at;
+    let visible = index < VISIBLE;
+    let measure = |entry_id| {
+        let h = height(entry_id);
+        if h.is_finite() { h.max(0.0) } else { 0.0 }
+    };
+    let own = measure(id);
+    if expanded {
+        // Sonner's `--offset`: the heights of the toasts in front, and a gap after each.
+        let lift = (at + 1..len)
+            .map(|i| f64::from(measure(id_at(i))) + f64::from(GAP))
+            .sum::<f64>()
+            .clamp(0.0, f64::from(f32::MAX)) as f32;
+        return Some(ToastPlacement { lift, scale: 1.0, height: own, content: true, visible, index });
+    }
+    if index == 0 {
+        return Some(ToastPlacement { lift: 0.0, scale: 1.0, height: own, content: true, visible, index });
+    }
+    let front = measure(id_at(len - 1));
+    let k = index as f32;
+    Some(ToastPlacement {
+        lift: k * PEEK,
+        scale: (1.0 - k * SHRINK).clamp(0.05, 1.0),
+        height: front,
+        content: false,
+        visible,
+        index,
+    })
+}
+
+#[inline(never)]
+fn tick_entry(id: u64, timer: &mut ToastTimer, now: f64, closed: &mut Effects<ToastEffect>) -> bool {
+    let ToastTimer::Running { due } = *timer else {
+        return true;
+    };
+    if !due.is_finite() {
+        *timer = ToastTimer::Forever;
+        return true;
+    }
+    if now.is_finite() && now + 1e-3 >= due {
+        closed.push(ToastEffect::Closed(id));
+        return false;
+    }
+    true
 }
 
 /// Headless live-region toast builder: attaches `key`, `role` (`"status"` polite by default, or

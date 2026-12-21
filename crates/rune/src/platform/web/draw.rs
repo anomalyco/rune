@@ -183,11 +183,12 @@ impl Draw {
     /// Applies a CPU-fallback `WebDrawEvent` driven by `WebDrawMode::step`. Creates a
     /// replacement `CpuCanvas` under `canvas` only when currently in `Draw::Gpu` and the
     /// event transitions `Gpu` into `Cpu`.
+    #[inline(never)]
     pub(super) fn fallback_to_cpu(
         &mut self,
         canvas: Option<&web_sys::HtmlCanvasElement>,
         transparent: bool,
-        make_event: impl Fn(bool) -> WebDrawEvent,
+        make_event: &dyn Fn(bool) -> WebDrawEvent,
     ) -> CpuFallbackOutcome {
         let mut mode = self.mode();
         let new_cpu = if matches!(self, Draw::Gpu(_)) {

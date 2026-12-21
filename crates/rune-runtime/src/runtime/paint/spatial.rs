@@ -281,7 +281,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
-    scratch: Vec<FlattenSlot>, content_hash: u64,
+    scratch: Vec<FlattenSlot>, content_hash: u64, has_non_identity: bool,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fast_scroll_hits: u64,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub full_builds: u64,
 }
@@ -295,6 +295,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
     #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; self.scroll_bg_safe_mask = [0; 4]; self.damage_hints = None; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_draw_chunks_stamp = (0, 0, 0, 0); } }
     #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { self.nodes.len() > 1 }
+    #[inline(always)] #[doc(hidden)] pub fn has_non_identity_nodes(&self) -> bool { self.nodes.len() > 1 && self.has_non_identity }
     #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { self.entries.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { !self.active_stack.is_empty() }
     #[inline(always)] #[doc(hidden)] pub fn cur_sid(&self) -> u16 { self.active_stack.last().map_or(0, |&(_, s)| s) }
@@ -406,8 +407,11 @@ impl SpatialTree {
     /// Propagates prior-frame node `spatial_id`s across a `PaintKeep` subtree/sibling copy.
     #[inline(always)] #[doc(hidden)] pub fn copy_kept_node_sids(&mut self, i: usize, o: usize, len: usize) {
         if len == 0 || (!self.prev_had_spatial && self.cur_node_sid.is_empty()) { return; }
-        if self.cur_node_sid.len() < i + len { self.cur_node_sid.resize(i + len, 0); }
-        for d in 0..len { self.cur_node_sid[i + d] = self.prev_node_sid.get(o + d).copied().unwrap_or(0); }
+        let end = i + len;
+        if self.cur_node_sid.len() < end { self.cur_node_sid.resize(end, 0); }
+        let copy_len = len.min(self.prev_node_sid.len().saturating_sub(o));
+        if copy_len > 0 { self.cur_node_sid[i..i + copy_len].copy_from_slice(&self.prev_node_sid[o..o + copy_len]); }
+        if copy_len < len { self.cur_node_sid[i + copy_len..end].fill(0); }
     }
 
     /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
@@ -460,7 +464,7 @@ impl SpatialTree {
                 }));
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
             } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
-            self.rigid.begin_frame_swap(self.prev_had_spatial);
+            self.rigid.begin_frame_swap(self.prev_had_spatial, self.has_layer_effects_in_chunks);
             if self.spilled_gen != nodes_gen {
                 self.spilled_gen = nodes_gen;
                 self.spilled_nodes.retain_mut(|s| {
@@ -479,7 +483,7 @@ impl SpatialTree {
         self.live_rects.clear(); self.live_children.clear(); self.waiting_nodes.clear(); self.waiting_wake_at = None; self.rigid.begin_pass_clear();
         self.clear_draw_chunks(false);
         self.prev_draw_chunks_stamp = prev_chunks_stamp;
-        (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash) = (vp, allow, false, None, 0);
+        (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash, self.has_non_identity) = (vp, allow, false, None, 0, false);
         self.pretagged = (0, 0..0);
     }
 
@@ -563,7 +567,7 @@ impl SpatialTree {
             if entry.max_chain_depth > MAX_FADE_CHAIN_DEPTH { return None; }
         }
         self.entries.push(entry); self.nodes.push(SpatialNode::IDENTITY); self.offsets_pt.push([0.0; 2]); self.scratch.push(FlattenSlot::default());
-        self.flatten_one(sid, scale);
+        self.flatten_one(sid, scale); self.has_non_identity |= !self.nodes[sid].is_identity();
         let vw = self.scratch[sid].vis_win;
         let (pop, cull) = if vw[2] > vw[0] && vw[3] > vw[1] {
             let off = self.nodes[sid].offset;
@@ -620,7 +624,7 @@ impl SpatialTree {
     /// Walks `entries` in pre-order (slot `0` = identity), updating flattened `SpatialNode`s.
     #[doc(hidden)] pub fn flatten(&mut self, scale: f32) -> &[SpatialNode] {
         let len = self.entries.len().min(MAX_SPATIAL_NODES);
-        if len <= 1 { self.nodes.clear(); self.offsets_pt.clear(); self.content_hash = 0; return &[]; }
+        if len <= 1 { self.nodes.clear(); self.offsets_pt.clear(); self.content_hash = 0; self.has_non_identity = false; return &[]; }
         self.prepare_flatten(len, self.frame_vp);
         for sid in 1..len { self.flatten_one(sid, scale); }
         self.recompute_hash(len);
@@ -716,6 +720,7 @@ impl SpatialTree {
         h.write_usize(len);
         h.write(bytemuck::cast_slice(&self.nodes[1..len]));
         self.content_hash = h.finish().max(1);
+        self.has_non_identity = self.nodes[1..len].iter().any(|n| !n.is_identity());
     }
 
     /// Heap bytes retained across all vectors in this tree (`0` when unused).

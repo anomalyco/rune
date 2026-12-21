@@ -8,28 +8,42 @@ use super::machine::NodeGraphPhase;
 use super::state::NodeGraphState;
 use super::types::{GraphNode, GraphNodeId, GroupLayout, GroupPadding};
 
+const NO_CHILD: usize = usize::MAX;
+
 struct Hierarchy {
     parent_idx: Vec<Option<usize>>,
-    children_of: Vec<Vec<usize>>,
+    child_head: Vec<usize>,
+    child_next: Vec<usize>,
     in_cycle: Vec<bool>,
     acyclic_bottom_up: Vec<usize>,
 }
 
+/// Builds a first-match `GraphNodeId -> index` table backed by std SipHash.
+fn build_node_index(nodes: &[GraphNode]) -> HashMap<&GraphNodeId, usize> {
+    let mut index = HashMap::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        index.entry(&node.id).or_insert(i);
+    }
+    index
+}
+
 /// Builds an O(N) parent/child hierarchy, detects every node in or descending from a parent cycle
 /// (including self-parenting), and computes a deterministic bottom-up order over acyclic nodes.
-fn build_hierarchy(nodes: &[GraphNode]) -> Hierarchy {
+fn build_hierarchy(nodes: &[GraphNode], index: &HashMap<&GraphNodeId, usize>) -> Hierarchy {
     let n = nodes.len();
-    let index: HashMap<&GraphNodeId, usize> =
-        nodes.iter().enumerate().map(|(i, node)| (&node.id, i)).collect();
     let mut parent_idx: Vec<Option<usize>> = vec![None; n];
-    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, node) in nodes.iter().enumerate() {
+    let mut child_head = vec![NO_CHILD; n];
+    let mut child_next = vec![NO_CHILD; n];
+    // Iterate in reverse so prepending into each parent's intrusive list preserves ascending
+    // node-index (FIFO) order without a separate tail array or reversal pass.
+    for (i, node) in nodes.iter().enumerate().rev() {
         if let Some(pid) = &node.parent
             && let Some(&p) = index.get(pid)
         {
             parent_idx[i] = Some(p);
             if p != i {
-                children_of[p].push(i);
+                child_next[i] = child_head[p];
+                child_head[p] = i;
             }
         }
     }
@@ -93,7 +107,7 @@ fn build_hierarchy(nodes: &[GraphNode]) -> Hierarchy {
         }
     }
 
-    Hierarchy { parent_idx, children_of, in_cycle, acyclic_bottom_up }
+    Hierarchy { parent_idx, child_head, child_next, in_cycle, acyclic_bottom_up }
 }
 
 /// Computes each node's effective world-space rectangle `[x, y, w, h]` in O(N), accounting for
@@ -104,11 +118,22 @@ pub(crate) fn compute_effective_rects(
     groups: &BTreeMap<GraphNodeId, GroupLayout>,
     phase: &NodeGraphPhase,
 ) -> Vec<[f32; 4]> {
+    compute_effective_rects_with_index(nodes, groups, phase).0
+}
+
+/// Same as [`compute_effective_rects`], also returning the first-match SipHash node-index map so
+/// callers (such as `sync_live_shapes`) can reuse it across edge and overlay passes.
+pub(super) fn compute_effective_rects_with_index<'a>(
+    nodes: &'a [GraphNode],
+    groups: &BTreeMap<GraphNodeId, GroupLayout>,
+    phase: &NodeGraphPhase,
+) -> (Vec<[f32; 4]>, HashMap<&'a GraphNodeId, usize>) {
     let n = nodes.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
-    let h = build_hierarchy(nodes);
+    let index = build_node_index(nodes);
+    let h = build_hierarchy(nodes, &index);
     let drag_info: Option<(&[(GraphNodeId, [f32; 2])], [f32; 2])> = match phase {
         NodeGraphPhase::DraggingNodes { origins, delta, moved: true, .. } => {
             Some((origins.as_slice(), *delta))
@@ -118,8 +143,8 @@ pub(crate) fn compute_effective_rects(
 
     let mut is_detached = vec![false; n];
     if let Some((origins, _)) = drag_info {
-        for (i, node) in nodes.iter().enumerate() {
-            if origins.iter().any(|(oid, _)| oid == &node.id) {
+        for (oid, _) in origins {
+            if let Some(&i) = index.get(oid) {
                 is_detached[i] = true;
             }
         }
@@ -171,7 +196,8 @@ pub(crate) fn compute_effective_rects(
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
             let mut any = false;
-            for &c in &h.children_of[i] {
+            let mut c = h.child_head[i];
+            while c != NO_CHILD {
                 if !h.in_cycle[c] && !is_detached[c] {
                     let r = rects[c];
                     min_x = min_x.min(r[0]);
@@ -180,6 +206,7 @@ pub(crate) fn compute_effective_rects(
                     max_y = max_y.max(r[1] + r[3]);
                     any = true;
                 }
+                c = h.child_next[c];
             }
             if any {
                 let pad = layout.padding;
@@ -201,7 +228,7 @@ pub(crate) fn compute_effective_rects(
             rects[i] = [moved_world[i][0], moved_world[i][1], nodes[i].size[0], nodes[i].size[1]];
         }
     }
-    rects
+    (rects, index)
 }
 
 /// Derives every acyclic auto-sized group's committed position and size bottom-up from its members
@@ -215,7 +242,7 @@ pub(crate) fn refit_groups_in_place(
     if n == 0 || groups.is_empty() {
         return;
     }
-    let h = build_hierarchy(nodes);
+    let h = build_hierarchy(nodes, &build_node_index(nodes));
 
     // Top-down world positions for acyclic nodes only.
     let mut world_pos = vec![[0.0; 2]; n];
@@ -237,7 +264,8 @@ pub(crate) fn refit_groups_in_place(
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
             let mut any = false;
-            for &c in &h.children_of[i] {
+            let mut c = h.child_head[i];
+            while c != NO_CHILD {
                 if !h.in_cycle[c] {
                     let r = rects[c];
                     min_x = min_x.min(r[0]);
@@ -246,6 +274,7 @@ pub(crate) fn refit_groups_in_place(
                     max_y = max_y.max(r[1] + r[3]);
                     any = true;
                 }
+                c = h.child_next[c];
             }
             if any {
                 let pad = layout.padding;

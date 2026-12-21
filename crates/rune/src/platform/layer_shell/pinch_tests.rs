@@ -194,20 +194,18 @@ fn zwp_pointer_gesture_pinch_begin_update_end_reaches_on_magnify() -> std::io::R
     let options = OverlayOptions::default();
     let mut layer = LayerSurface::new(display, "test-pinch", placement, true, &options, None, false)
         .expect("layer surface");
-    while !layer.is_configured() && layer.is_live() {
+    while (!layer.is_configured()
+        || layer.pointer_id().is_none()
+        || layer.pinch_gesture_id().is_none())
+        && layer.is_live()
+    {
         host_read_once(&host);
         let _ = layer.dispatch();
     }
     assert!(layer.is_configured());
 
-    let pointer_id = layer.state.pointer.as_ref().expect("bound wl_pointer").id().protocol_id();
-    let pinch_id = layer
-        .state
-        .pinch_gesture
-        .as_ref()
-        .expect("bound zwp_pointer_gesture_pinch_v1")
-        .id()
-        .protocol_id();
+    let pointer_id = layer.pointer_id().expect("bound wl_pointer");
+    let pinch_id = layer.pinch_gesture_id().expect("bound zwp_pointer_gesture_pinch_v1");
     let surface_id = layer.surface.id().protocol_id();
 
     // Flush and verify the mock compositor saw get_pinch_gesture for this pointer.

@@ -196,7 +196,7 @@ pub(crate) fn enter_block(
     };
     match step_block(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
     }
 }
 

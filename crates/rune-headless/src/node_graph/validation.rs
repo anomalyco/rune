@@ -1,6 +1,6 @@
 //! Pure graph connectivity validation and iterative cycle-detection helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
 
 use super::types::{
     ConnectionError, ConnectionRequest, GraphEdge, GraphNode, GraphNodeId, PortDirection, PortEndpoint, PortSpec,
@@ -28,18 +28,41 @@ pub fn would_create_cycle(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNod
     if from == to {
         return true;
     }
-    let mut stack: Vec<&GraphNodeId> = vec![to];
-    let mut visited: BTreeSet<&GraphNodeId> = BTreeSet::new();
-    while let Some(curr) = stack.pop() {
-        if !visited.insert(curr) {
-            continue;
+    if edges.is_empty() {
+        return false;
+    }
+    if edges.len() <= SMALL_EDGE_LIMIT {
+        return would_create_cycle_small(edges, from, to);
+    }
+    let mut has_out = false;
+    let mut has_in = false;
+    for edge in edges {
+        let from_to = &edge.from.node == to;
+        let to_from = &edge.to.node == from;
+        if from_to && to_from {
+            return true;
         }
-        for edge in edges.iter().filter(|e| &e.from.node == curr) {
-            if &edge.to.node == from {
+        has_out |= from_to;
+        has_in |= to_from;
+    }
+    if !has_out || !has_in {
+        return false;
+    }
+    let csr = build_edge_csr(edges, false);
+    let (Some(&start), Some(&goal)) = (csr.index.get(to), csr.index.get(from)) else {
+        return false;
+    };
+    let mut visited = vec![false; csr.index.len()];
+    let mut stack = vec![start];
+    visited[start] = true;
+    while let Some(curr) = stack.pop() {
+        for &next in &csr.targets[csr.offsets[curr]..csr.offsets[curr + 1]] {
+            if next == goal {
                 return true;
             }
-            if !visited.contains(&edge.to.node) {
-                stack.push(&edge.to.node);
+            if !visited[next] {
+                visited[next] = true;
+                stack.push(next);
             }
         }
     }
@@ -48,38 +71,34 @@ pub fn would_create_cycle(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNod
 
 /// Returns `true` if `edges` currently contain any directed cycle.
 ///
-/// Uses Kahn's iterative topological sort over the nodes referenced by `nodes` and `edges`.
+/// Uses Kahn's iterative topological sort over the nodes referenced by `edges` (isolated entries in
+/// `nodes` have in-degree 0 and cannot participate in a cycle).
 pub fn has_cycle(nodes: &[GraphNode], edges: &[GraphEdge]) -> bool {
+    let _ = nodes;
     if edges.is_empty() {
         return false;
     }
-    let mut in_degree: BTreeMap<&GraphNodeId, usize> = BTreeMap::new();
-    let mut outgoing: BTreeMap<&GraphNodeId, Vec<&GraphNodeId>> = BTreeMap::new();
-    for node in nodes {
-        in_degree.entry(&node.id).or_insert(0);
+    if edges.iter().any(|e| e.from.node == e.to.node) {
+        return true;
     }
-    for edge in edges {
-        if edge.from.node == edge.to.node {
-            return true;
-        }
-        in_degree.entry(&edge.from.node).or_insert(0);
-        *in_degree.entry(&edge.to.node).or_insert(0) += 1;
-        outgoing.entry(&edge.from.node).or_default().push(&edge.to.node);
+    if edges.len() < 2 {
+        return false;
     }
-    let mut ready: Vec<&GraphNodeId> = in_degree.iter().filter_map(|(&id, &deg)| (deg == 0).then_some(id)).collect();
+    let mut csr = build_edge_csr(edges, true);
+    let node_count = csr.in_degree.len();
+    let mut ready: Vec<usize> =
+        csr.in_degree.iter().enumerate().filter_map(|(i, &deg)| (deg == 0).then_some(i)).collect();
     let mut visited = 0usize;
-    while let Some(id) = ready.pop() {
+    while let Some(curr) = ready.pop() {
         visited += 1;
-        for &target in outgoing.get(id).into_iter().flatten() {
-            if let Some(deg) = in_degree.get_mut(target) {
-                *deg = deg.saturating_sub(1);
-                if *deg == 0 {
-                    ready.push(target);
-                }
+        for &next in &csr.targets[csr.offsets[curr]..csr.offsets[curr + 1]] {
+            csr.in_degree[next] -= 1;
+            if csr.in_degree[next] == 0 {
+                ready.push(next);
             }
         }
     }
-    visited < in_degree.len()
+    visited < node_count
 }
 
 /// Validates a candidate connection between `a` and `b` against `nodes`, `edges`, and `rules`.
@@ -153,4 +172,77 @@ pub fn validate_connection_with_self_loops(
 fn port_of<'a>(nodes: &'a [GraphNode], ep: &PortEndpoint) -> Result<&'a PortSpec, ConnectionError> {
     let node = nodes.iter().find(|n| n.id == ep.node).ok_or_else(|| ConnectionError::MissingNode(ep.node.clone()))?;
     node.find_port(&ep.port).ok_or_else(|| ConnectionError::MissingPort(ep.clone()))
+}
+
+const SMALL_EDGE_LIMIT: usize = 8;
+
+struct EdgeCsr<'a> {
+    index: HashMap<&'a GraphNodeId, usize>,
+    offsets: Vec<usize>,
+    targets: Vec<usize>,
+    in_degree: Vec<usize>,
+}
+
+fn intern_node<'a>(index: &mut HashMap<&'a GraphNodeId, usize>, id: &'a GraphNodeId) -> usize {
+    let next = index.len();
+    *index.entry(id).or_insert(next)
+}
+
+fn build_edge_csr(edges: &[GraphEdge], need_in_degree: bool) -> EdgeCsr<'_> {
+    // SipHash map: node IDs may originate from untrusted app or serialized graph payloads.
+    let mut index: HashMap<&GraphNodeId, usize> = HashMap::with_capacity(edges.len() + 1);
+    let mut pairs = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let u = intern_node(&mut index, &edge.from.node);
+        let v = intern_node(&mut index, &edge.to.node);
+        pairs.push((u, v));
+    }
+    let node_count = index.len();
+    let mut offsets = vec![0usize; node_count + 1];
+    let mut in_degree = if need_in_degree { vec![0usize; node_count] } else { Vec::new() };
+    for &(u, v) in &pairs {
+        offsets[u + 1] += 1;
+        if need_in_degree {
+            in_degree[v] += 1;
+        }
+    }
+    for i in 0..node_count {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut targets = vec![0usize; pairs.len()];
+    for (u, v) in pairs {
+        targets[offsets[u]] = v;
+        offsets[u] += 1;
+    }
+    offsets.copy_within(0..node_count, 1);
+    offsets[0] = 0;
+    EdgeCsr { index, offsets, targets, in_degree }
+}
+
+fn would_create_cycle_small(edges: &[GraphEdge], from: &GraphNodeId, to: &GraphNodeId) -> bool {
+    debug_assert!(edges.len() <= SMALL_EDGE_LIMIT);
+    let mut visited = [to; SMALL_EDGE_LIMIT + 1];
+    let mut visited_len = 1usize;
+    let mut stack = [to; SMALL_EDGE_LIMIT + 1];
+    let mut stack_len = 1usize;
+    while stack_len > 0 {
+        stack_len -= 1;
+        let curr = stack[stack_len];
+        for edge in edges {
+            if &edge.from.node != curr {
+                continue;
+            }
+            let next = &edge.to.node;
+            if next == from {
+                return true;
+            }
+            if !visited[..visited_len].contains(&next) {
+                visited[visited_len] = next;
+                visited_len += 1;
+                stack[stack_len] = next;
+                stack_len += 1;
+            }
+        }
+    }
+    false
 }

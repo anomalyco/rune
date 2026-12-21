@@ -1,10 +1,13 @@
-use std::io::{ErrorKind, Read, Write};
+use std::ffi::CString;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::handoff::{
     ACCEPTED, ANSWER_WITHIN, DecodedMessage, HANDED_WAIT, HEAD_LEN, MAGIC_LEN, MAGIC_V2, MAGIC_V3, MAX_MESSAGE,
@@ -34,7 +37,7 @@ use super::handoff::{
 #[doc(hidden)] pub fn claim(id: &str) -> bool {
     // No runtime folder of the user's own: run unclaimed rather than not at all.
     let Some(path) = socket_path(id) else { return true };
-    let handed = crate::relaunch::handed_from().map(|pid| (pid, crate::time::now() + HANDED_WAIT));
+    let mut handed = crate::relaunch::handed_from().map(|pid| (pid, crate::time::now() + HANDED_WAIT));
     // One launch at a time decides: between finding the socket stale (or its process hung) and
     // binding its own, no other launch looks. The kernel lets go of a killed holder's lock.
     let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")) else { return true };
@@ -42,6 +45,7 @@ use super::handoff::{
         return true;
     }
     let deadline = crate::time::now() + REACH_FOR;
+    let mut backoff = Duration::from_millis(1);
     loop {
         match UnixListener::bind(&path) {
             Ok(listener) => {
@@ -60,7 +64,9 @@ use super::handoff::{
             && crate::time::now() < until
             && crate::relaunch::alive(pid)
         {
-            std::thread::sleep(Duration::from_millis(1));
+            if wait_for_release(&path, Some(pid), until, &mut backoff) {
+                handed = None;
+            }
             continue;
         }
         match send(&path) {
@@ -251,12 +257,254 @@ use super::handoff::{
 /// it); a socket still there then is taken over.
 #[doc(hidden)] pub fn wait_free(path: &Path) {
     let until = crate::time::now() + HANDED_WAIT;
+    let mut backoff = Duration::from_millis(1);
+    let mut exited_pid = None;
     while crate::time::now() < until {
         match UnixStream::connect(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => break,
-            _ => std::thread::sleep(Duration::from_millis(1)),
+            Ok(stream) => {
+                let pid = peer_pid(&stream).filter(|p| Some(*p) != exited_pid);
+                drop(stream);
+                if wait_for_release(path, pid, until, &mut backoff) {
+                    exited_pid = pid;
+                }
+            }
+            Err(_) => sleep_backoff(until, &mut backoff),
         }
     }
     std::fs::remove_file(path).ok();
+}
+
+const MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+fn path_ino(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path).ok().map(|m| m.ino())
+}
+
+fn parent_cstring(path: &Path) -> Option<CString> {
+    let bytes = path.parent()?.as_os_str().as_bytes();
+    if bytes.is_empty() { None } else { CString::new(bytes).ok() }
+}
+
+fn sleep_backoff(until: Instant, backoff: &mut Duration) {
+    let rem = until.saturating_duration_since(crate::time::now());
+    if rem.is_zero() {
+        return;
+    }
+    std::thread::sleep((*backoff).min(rem));
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    // SAFETY: `libc::ucred` is a plain C struct; zero-initialization is valid.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix domain socket and `cred` holds `len` writable bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 { u32::try_from(cred.pid).ok().filter(|&p| p > 0) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix domain socket and `pid` holds `len` writable bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::from_mut(&mut pid).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 { u32::try_from(pid).ok().filter(|&p| p > 0) } else { None }
+}
+
+/// Waits until `path` is unlinked/replaced, `pid` exits, or `until` elapses. Returns `true`
+/// when `pid` was observed exiting (so callers do not spin if it lingers as a zombie).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn wait_for_release(path: &Path, pid: Option<u32>, until: Instant, backoff: &mut Duration) -> bool {
+    let Some(ino) = path_ino(path) else { return false };
+    let pfd = match pid.and_then(|p| libc::pid_t::try_from(p).ok().filter(|&p| p > 0)) {
+        None => None,
+        Some(pid_t) => {
+            // SAFETY: `SYS_pidfd_open(pid_t, 0)` returns a new fd or `-1` with errno.
+            let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
+            if rc >= 0 {
+                // SAFETY: `rc` is a newly opened pidfd owned exclusively by `OwnedFd`.
+                Some(unsafe { OwnedFd::from_raw_fd(rc as libc::c_int) })
+            } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            } else {
+                None
+            }
+        }
+    };
+    let ifd = parent_cstring(path).and_then(|dir| {
+        // SAFETY: `inotify_init1` takes only flags and returns a new fd or `-1`.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 { return None; }
+        // SAFETY: `raw` is a newly opened inotify fd owned exclusively by `OwnedFd`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mask = libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_DELETE_SELF;
+        // SAFETY: `fd` is an open inotify fd and `dir` is NUL-terminated.
+        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), dir.as_ptr(), mask) };
+        (wd >= 0).then_some(fd)
+    });
+    let mut fds = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 2];
+    let mut nfds: usize = 0;
+    let pid_idx = pfd.as_ref().map(|fd| { fds[nfds].fd = fd.as_raw_fd(); nfds += 1; nfds - 1 });
+    let dir_idx = ifd.as_ref().map(|fd| { fds[nfds].fd = fd.as_raw_fd(); nfds += 1; nfds - 1 });
+    if nfds == 0 {
+        sleep_backoff(until, backoff);
+        return false;
+    }
+    let both = pfd.is_some() && ifd.is_some();
+    let mut buf = [0u8; 512];
+    loop {
+        if path_ino(path) != Some(ino) { return false; }
+        let rem = until.saturating_duration_since(crate::time::now());
+        if rem.is_zero() { return false; }
+        let slice = if both { rem } else { (*backoff).min(rem) };
+        let ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        for entry in &mut fds[..nfds] { entry.revents = 0; }
+        // SAFETY: `fds[..nfds]` holds valid `pollfd` entries for open fds owned above.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, ms) };
+        if n < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; }
+            sleep_backoff(until, backoff);
+            return false;
+        }
+        if n == 0 {
+            if !both { *backoff = (*backoff * 2).min(MAX_BACKOFF); return false; }
+            continue;
+        }
+        if pid_idx.is_some_and(|i| fds[i].revents & (libc::POLLIN | libc::POLLHUP) != 0) {
+            return true;
+        }
+        if pid_idx.is_some_and(|i| fds[i].revents != 0) {
+            sleep_backoff(until, backoff);
+            return false;
+        }
+        if let Some(i) = dir_idx && fds[i].revents != 0 {
+            if fds[i].revents & libc::POLLIN == 0 {
+                sleep_backoff(until, backoff);
+                return false;
+            }
+            if let Some(ref fd) = ifd {
+                loop {
+                    // SAFETY: `fd` is an open non-blocking inotify fd; `buf` is writable.
+                    let r = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if r <= 0 { break; }
+                }
+            }
+        }
+    }
+}
+
+/// Waits until `path` is unlinked/replaced, `pid` exits, or `until` elapses. Returns `true`
+/// when `pid` was observed exiting (so callers do not spin if it lingers as a zombie).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn wait_for_release(path: &Path, pid: Option<u32>, until: Instant, backoff: &mut Duration) -> bool {
+    let Some(ino) = path_ino(path) else { return false };
+    // SAFETY: `kqueue(2)` takes no arguments and returns a new fd or `-1`.
+    let raw_kq = unsafe { libc::kqueue() };
+    if raw_kq < 0 {
+        sleep_backoff(until, backoff);
+        return false;
+    }
+    // SAFETY: `raw_kq` is a newly opened kqueue fd owned exclusively by `OwnedFd`.
+    let kq = unsafe { OwnedFd::from_raw_fd(raw_kq) };
+    let register = |ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32| -> Result<(), Option<i32>> {
+        let change = libc::kevent {
+            ident, filter, flags: flags | libc::EV_RECEIPT, fflags, data: 0, udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+        let mut receipt: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: `kq` is open; `change` and `receipt` are valid single-element pointers.
+            let n = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, &mut receipt, 1, std::ptr::null()) };
+            if n < 0 {
+                let err = io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) && crate::time::now() < until { continue; }
+                return Err(err);
+            }
+            if n == 0 { return Err(None); }
+            if (receipt.flags & libc::EV_ERROR) != 0 && receipt.data != 0 {
+                return Err(Some(receipt.data as i32));
+            }
+            return Ok(());
+        }
+    };
+    let has_pid = match pid.and_then(|p| libc::pid_t::try_from(p).ok().filter(|&p| p > 0)) {
+        None => false,
+        Some(pid_t) => match register(
+            pid_t as libc::uintptr_t, libc::EVFILT_PROC, libc::EV_ADD | libc::EV_ONESHOT, libc::NOTE_EXIT,
+        ) {
+            Ok(()) => true,
+            Err(Some(libc::ESRCH)) => return true,
+            Err(_) => false,
+        },
+    };
+    let dir_fd = parent_cstring(path).and_then(|dir| {
+        // SAFETY: `dir` is NUL-terminated; `O_EVTONLY | O_CLOEXEC` takes no mode argument.
+        let raw = unsafe { libc::open(dir.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if raw < 0 { return None; }
+        // SAFETY: `raw` is a newly opened descriptor owned exclusively by `OwnedFd`.
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    });
+    let has_dir = dir_fd.as_ref().is_some_and(|fd| {
+        register(
+            fd.as_raw_fd() as libc::uintptr_t,
+            libc::EVFILT_VNODE,
+            libc::EV_ADD | libc::EV_CLEAR,
+            libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
+        ).is_ok()
+    });
+    if !has_pid && !has_dir {
+        sleep_backoff(until, backoff);
+        return false;
+    }
+    // Post-register race check in case `pid` exited right around filter registration.
+    if has_pid && pid.is_some_and(|p| !crate::relaunch::alive(p)) { return true; }
+    let both = has_pid && has_dir;
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        if path_ino(path) != Some(ino) { return false; }
+        let rem = until.saturating_duration_since(crate::time::now());
+        if rem.is_zero() { return false; }
+        let slice = if both { rem } else { (*backoff).min(rem) };
+        let ts = libc::timespec {
+            tv_sec: slice.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: slice.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `kq` is open; `event` and `ts` are valid single-element pointers.
+        let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &ts) };
+        if n < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) { continue; }
+            sleep_backoff(until, backoff);
+            return false;
+        }
+        if n == 0 {
+            if !both { *backoff = (*backoff * 2).min(MAX_BACKOFF); return false; }
+            continue;
+        }
+        if event.filter == libc::EVFILT_PROC { return true; }
+    }
 }

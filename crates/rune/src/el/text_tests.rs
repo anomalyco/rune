@@ -150,7 +150,7 @@ fn set_content_drops_the_old_strings_isolates_and_inline_ranges() {
         .inline(5, InlineBox::new(24.0, 18.0), el());
     label.set_content("hi");
     let t = label.text.as_ref().unwrap();
-    assert!(t.cold.isolates.is_empty(), "the old string's isolate must not slice the new one");
+    assert!(t.cold.isolates.is_none(), "the old string's isolate must not slice the new one");
     assert!(t.cold.inline_boxes.is_empty(), "no inline run keeps an old byte offset");
     assert!(t.cold.inline_anchors.is_empty(), "no authored anchor keeps an old byte offset");
     // Flattening for the next commit must not slice "hi" at the old bytes.

@@ -45,7 +45,7 @@ struct LevelConfig {
     max_lazy: usize,
 }
 
-const LEVELS: [LevelConfig; 9] = [
+static LEVELS: [LevelConfig; 9] = [
     LevelConfig { max_chain: 4, nice_len: 16, good_len: 4, max_lazy: 0 },
     LevelConfig { max_chain: 8, nice_len: 24, good_len: 4, max_lazy: 0 },
     LevelConfig { max_chain: 16, nice_len: 32, good_len: 8, max_lazy: 4 },

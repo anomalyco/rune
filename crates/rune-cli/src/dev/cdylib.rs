@@ -479,14 +479,25 @@ pub fn run_cdylib(cfg: &ResolvedDevConfig, lib_name: &str) -> Result<(), CliErro
 
 /// Runs opt-in native `cdylib` hot reload across Windows, macOS, and Linux without `dx`,
 /// reloading config when manifests change.
+#[inline]
 pub fn run_cdylib_with_reloader<F>(
-    mut cfg: ResolvedDevConfig,
+    cfg: ResolvedDevConfig,
     lib_name: &str,
-    mut reload_cfg: F,
+    reload_cfg: F,
 ) -> Result<(), CliError>
 where
     F: FnMut() -> Result<ResolvedDevConfig, CliError>,
 {
+    let mut reload_cfg = reload_cfg;
+    run_cdylib_with_reloader_dyn(cfg, lib_name, &mut reload_cfg)
+}
+
+#[inline(never)]
+fn run_cdylib_with_reloader_dyn(
+    mut cfg: ResolvedDevConfig,
+    lib_name: &str,
+    reload_cfg: &mut dyn FnMut() -> Result<ResolvedDevConfig, CliError>,
+) -> Result<(), CliError> {
     println!(
         "rune dev: native cdylib hot reload for `{}` (lib `{lib_name}`, zero dx dependency)",
         cfg.package

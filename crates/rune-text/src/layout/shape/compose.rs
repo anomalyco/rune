@@ -18,7 +18,7 @@ use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{FontStyle, FontWeight, Language};
 use crate::layout::shape_styles::{ShapeScratch, resolve_variations};
 use crate::layout::span::{LIGATURES_OFF, LIGATURES_ON};
-use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
+use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span};
 
 
 fn push_resolved_family(
@@ -76,7 +76,7 @@ pub(crate) fn resolve_family_stack_split(
         push_resolved_family(fonts, aliases, fam, &mut out);
     }
     out.set_explicit_len(explicit);
-    out
+    out.into_shared()
 }
 
 
@@ -112,7 +112,7 @@ fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
-/// Reusable sweep-line buffers for [`SpanArena::compose_with_scratch`], kept separate from
+/// Reusable sweep-line buffers for [`SpanArena::with_composed`], kept separate from
 /// [`SpanArena`] so `SpanInput<'a>` outputs borrow only the arena.
 #[derive(Default)]
 pub(in crate::layout) struct ComposeScratch {
@@ -176,6 +176,9 @@ impl SpanArena {
             .map(|f| match f {
                 FamilyStack::Inline { .. } => 0,
                 FamilyStack::Heap { items, .. } => vec_heap_bytes(items),
+                FamilyStack::Shared { items, .. } => {
+                    items.len() * std::mem::size_of::<crate::fonts::collection::FamilyId>()
+                }
             })
             .sum();
         let feature_heap: usize = self.features.iter().map(InlineFeatures::heap_bytes).sum();
@@ -228,98 +231,152 @@ impl SpanArena {
     /// Composes all pushed property overlays onto `default_span` into sorted non-overlapping
     /// [`SpanInput`]s (zero allocations when `self.props` is empty).
     pub(super) fn compose<'a>(&'a self, text: &str, default_span: &SpanInput<'a>) -> Vec<SpanInput<'a>> {
-        self.compose_with_scratch(&mut ComposeScratch::default(), text, default_span)
+        self.with_composed(&mut ComposeScratch::default(), text, text.is_ascii(), default_span, <[SpanInput<'a>]>::to_vec)
     }
 
-    /// Like [`Self::compose`], reusing caller-supplied `scratch` sweep-line buffers across passes
-    /// without tying the scratch borrow to the returned `SpanInput<'a>` slices.
-    pub(super) fn compose_with_scratch<'a>(
-        &'a self,
-        scratch: &mut ComposeScratch,
-        text: &str,
-        default_span: &SpanInput<'a>,
-    ) -> Vec<SpanInput<'a>> {
+    #[cfg(test)]
+    pub(super) fn compose_with_scratch<'a>(&'a self, scratch: &mut ComposeScratch, text: &str, default_span: &SpanInput<'a>) -> Vec<SpanInput<'a>> {
+        self.with_composed(scratch, text, text.is_ascii(), default_span, <[SpanInput<'a>]>::to_vec)
+    }
+
+    /// Composes pushed property overlays onto `default_span` and passes the sorted non-overlapping
+    /// slice to `f`, skipping `cuts`/sweep on identical-or-disjoint groups and backing `<= 12`
+    /// outputs on zero-`unsafe` stack tiers (`0` / `4` / `12` / `Vec`).
+    pub(super) fn with_composed<'a, R>(
+        &'a self, scratch: &mut ComposeScratch, text: &str, is_ascii: bool,
+        default_span: &SpanInput<'a>, f: impl FnOnce(&[SpanInput<'a>]) -> R,
+    ) -> R {
         scratch.cuts.clear();
         scratch.events.clear();
         scratch.active.clear();
-        if self.props.is_empty() || text.is_empty() {
-            return Vec::new();
-        }
+        if self.props.is_empty() || text.is_empty() { return f(&[]); }
         let len = text.len();
-        let cuts = &mut scratch.cuts;
         let events = &mut scratch.events;
-        let active = &mut scratch.active;
-        cuts.reserve(2 + self.props.len() * 2);
-        cuts.push(0);
-        cuts.push(len);
-        // Pre-snap and sort `(start, end, prop_idx)` by `start` so the sweep advances linearly.
         events.reserve(self.props.len());
+        let (mut events_sorted, mut prev_start) = (true, 0usize);
         for (idx, (r, _)) in self.props.iter().enumerate() {
-            let s = snap_boundary(text, r.start.min(len));
-            let e = snap_boundary(text, r.end.min(len));
-            if s < e {
-                cuts.push(s);
-                cuts.push(e);
-                events.push((s, e, idx));
+            let (s, e) = if is_ascii { (r.start.min(len), r.end.min(len)) }
+            else { (snap_boundary(text, r.start.min(len)), snap_boundary(text, r.end.min(len))) };
+            if s < e { events_sorted &= s >= prev_start; prev_start = s; events.push((s, e, idx)); }
+        }
+        if events.is_empty() { return f(&[]); }
+        if !events_sorted {
+            rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+        }
+        let (mut disjoint, mut group_count, mut gs, mut ge) = (true, 1usize, events[0].0, events[0].1);
+        for &(s, e, _) in &events[1..] {
+            if s == gs && e == ge { continue; }
+            if s >= ge { (gs, ge) = (s, e); group_count += 1; } else { disjoint = false; break; }
+        }
+        let (cuts, active) = (&mut scratch.cuts, &mut scratch.active);
+        let max_out = if disjoint { group_count } else {
+            cuts.reserve(2 + events.len() * 2);
+            cuts.push(0);
+            let (mut ps, mut pe) = (usize::MAX, usize::MAX);
+            for &(s, e, _) in events.iter() {
+                if s != ps || e != pe { cuts.push(s); cuts.push(e); (ps, pe) = (s, e); }
+            }
+            cuts.push(len);
+            rune_core::sort::sort_usize(cuts);
+            cuts.dedup();
+            cuts.len().saturating_sub(1)
+        };
+        macro_rules! run_tier { ($n:expr) => {{
+            let mut buf: [SpanInput<'a>; $n] = std::array::from_fn(|_| SpanInput::plain(FamilyStack::new(), 0.0));
+            let n = { let mut s = SpanSink::Slice(&mut buf, 0); self.emit_composed(events, cuts, active, disjoint, default_span, &mut s); s.len() };
+            f(&buf[..n])
+        }}; }
+        match max_out {
+            0 => f(&[]),
+            1..=4 => run_tier!(4),
+            5..=12 => run_tier!(12),
+            _ => {
+                let mut s = SpanSink::Vec(Vec::with_capacity(max_out));
+                self.emit_composed(events, cuts, active, disjoint, default_span, &mut s);
+                let SpanSink::Vec(v) = s else { unreachable!() };
+                f(&v)
             }
         }
-        if events.is_empty() {
-            return Vec::new();
-        }
-        rune_core::sort::sort_usize(cuts);
-        cuts.dedup();
-        rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+    }
 
+    fn emit_composed<'a>(
+        &'a self, events: &[(usize, usize, usize)], cuts: &[usize],
+        active: &mut Vec<(usize, usize)>, disjoint: bool, default_span: &SpanInput<'a>,
+        sink: &mut SpanSink<'a, '_>,
+    ) {
+        if disjoint {
+            let mut i = 0;
+            while i < events.len() {
+                let (a, b, idx0) = events[i];
+                let (mut cur, mut fam) = (SpanInput { range: a..b, families: FamilyStack::new(), ..*default_span }, None);
+                self.apply_prop(idx0, &mut cur, &mut fam);
+                i += 1;
+                while i < events.len() && events[i].0 == a && events[i].1 == b {
+                    self.apply_prop(events[i].2, &mut cur, &mut fam);
+                    i += 1;
+                }
+                self.push_or_merge(cur, fam, default_span, sink);
+            }
+            return;
+        }
         let mut ev_cursor = 0usize;
-        let mut out: Vec<SpanInput<'a>> = Vec::with_capacity(cuts.len().saturating_sub(1));
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);
-            if a >= b {
-                continue;
-            }
+            if a >= b { continue; }
             active.retain(|&(_, e)| e > a);
             while ev_cursor < events.len() && events[ev_cursor].0 <= a {
                 let (_, e, idx) = events[ev_cursor];
                 ev_cursor += 1;
-                if e > a {
-                    let pos = active.partition_point(|&(p, _)| p < idx);
-                    active.insert(pos, (idx, e));
-                }
+                if e > a { let pos = active.partition_point(|&(p, _)| p < idx); active.insert(pos, (idx, e)); }
             }
-            if active.is_empty() {
-                continue;
-            }
-            let mut cur = default_span.clone();
-            cur.range = a..b;
-            for &(idx, _) in active.iter() {
-                match self.props[idx].1 {
-                    Prop::SpanId(id) => cur.span_id = id,
-                    Prop::Families(i) => cur.families = self.families[i].clone(),
-                    Prop::FontSize(sz) => cur.font_size = sz,
-                    Prop::Weight(w) => cur.weight = w,
-                    Prop::FontStyle(st) => cur.font_style = st,
-                    Prop::LineHeight(lh) => cur.line_height = lh,
-                    Prop::VerticalAlign(va) => cur.vertical_align = va,
-                    Prop::LetterSpacing(ls) => cur.letter_spacing = ls,
-                    Prop::WordSpacing(ws) => cur.word_spacing = ws,
-                    Prop::MonoShiftPx(px) => cur.mono_shift_px = px,
-                    Prop::SynthBold(v) => cur.synth_bold = v,
-                    Prop::Locale(l) => cur.locale = l,
-                    Prop::Features(i) => cur.features = self.features[i].as_slice(),
-                    Prop::Variations(i) => cur.variations = self.variations[i].as_slice(),
-                    Prop::TextWrap(v) => cur.text_wrap = v,
-                }
-            }
-            if let Some(prev) = out.last_mut()
-                && prev.range.end == a
-                && same_span_fields(prev, &cur)
-            {
-                prev.range.end = b;
-            } else {
-                out.push(cur);
-            }
+            if active.is_empty() { continue; }
+            let (mut cur, mut fam) = (SpanInput { range: a..b, families: FamilyStack::new(), ..*default_span }, None);
+            for &(idx, _) in active.iter() { self.apply_prop(idx, &mut cur, &mut fam); }
+            self.push_or_merge(cur, fam, default_span, sink);
         }
-        out
+    }
+
+    #[inline]
+    fn apply_prop<'a>(&'a self, idx: usize, cur: &mut SpanInput<'a>, fam: &mut Option<usize>) {
+        match self.props[idx].1 {
+            Prop::SpanId(id) => cur.span_id = id,
+            Prop::Families(i) => *fam = Some(i),
+            Prop::FontSize(sz) => cur.font_size = sz,
+            Prop::Weight(w) => cur.weight = w,
+            Prop::FontStyle(st) => cur.font_style = st,
+            Prop::LineHeight(lh) => cur.line_height = lh,
+            Prop::VerticalAlign(va) => cur.vertical_align = va,
+            Prop::LetterSpacing(ls) => cur.letter_spacing = ls,
+            Prop::WordSpacing(ws) => cur.word_spacing = ws,
+            Prop::MonoShiftPx(px) => cur.mono_shift_px = px,
+            Prop::SynthBold(v) => cur.synth_bold = v,
+            Prop::Locale(l) => cur.locale = l,
+            Prop::Features(i) => cur.features = self.features[i].as_slice(),
+            Prop::Variations(i) => cur.variations = self.variations[i].as_slice(),
+            Prop::TextWrap(v) => cur.text_wrap = v,
+        }
+    }
+
+    #[inline]
+    fn push_or_merge<'a>(&'a self, mut cur: SpanInput<'a>, fam: Option<usize>, default_span: &SpanInput<'a>, sink: &mut SpanSink<'a, '_>) {
+        let fam_ref = fam.map_or(&default_span.families, |i| &self.families[i]);
+        if let Some(prev) = sink.last_mut() && prev.range.end == cur.range.start && same_span_fields_with_family(prev, &cur, fam_ref) {
+            prev.range.end = cur.range.end;
+        } else {
+            cur.families = fam_ref.clone();
+            sink.push(cur);
+        }
+    }
+}
+
+enum SpanSink<'a, 'b> { Slice(&'b mut [SpanInput<'a>], usize), Vec(Vec<SpanInput<'a>>) }
+impl<'a> SpanSink<'a, '_> {
+    #[inline] fn len(&self) -> usize { match self { Self::Slice(_, n) => *n, Self::Vec(v) => v.len() } }
+    #[inline] fn last_mut(&mut self) -> Option<&mut SpanInput<'a>> {
+        match self { Self::Slice(b, n) => if *n > 0 { Some(&mut b[*n - 1]) } else { None }, Self::Vec(v) => v.last_mut() }
+    }
+    #[inline] fn push(&mut self, span: SpanInput<'a>) {
+        match self { Self::Slice(b, n) => { b[*n] = span; *n += 1; } Self::Vec(v) => v.push(span) }
     }
 }
 
@@ -332,15 +389,21 @@ fn snap_boundary(text: &str, mut b: usize) -> usize {
 }
 
 #[inline]
-fn same_span_fields(a: &SpanInput<'_>, b: &SpanInput<'_>) -> bool {
+fn same_span_fields_with_family(a: &SpanInput<'_>, b: &SpanInput<'_>, b_families: &FamilyStack) -> bool {
     a.span_id == b.span_id
-        && a.same_font_query_as(b)
+        && a.attributes() == b.attributes() && &a.families == b_families
         && a.same_shaping_as(b)
         && a.line_height == b.line_height
         && a.vertical_align == b.vertical_align
         && a.text_wrap == b.text_wrap
         && a.overflow_wrap == b.overflow_wrap
         && a.preserve_whitespace == b.preserve_whitespace
+}
+
+#[cfg(test)]
+#[inline]
+fn same_span_fields(a: &SpanInput<'_>, b: &SpanInput<'_>) -> bool {
+    same_span_fields_with_family(a, b, &b.families)
 }
 
 /// Builds engine [`InlineBox`] entries for pills, padded span boxes, and placed inline boxes
@@ -638,73 +701,8 @@ pub(super) fn resolve_engine_variations(
     }
 }
 
-/// Pushes per-span `LineHeightMode` overrides from `flat_styles` into `arena` (device px).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_span_line_height_modes(
-    arena: &mut SpanArena,
-    text: &str,
-    flat_styles: &[SpanStyle],
-    resized_ranges: &[Range<usize>],
-    paragraph_mode: LineHeightMode,
-    line_px: f32,
-    rel_ratio: f32,
-    scale: f32,
-) {
-    let abs_px = line_px * scale;
-    for s in flat_styles {
-        let Some(mode) = s.span_line_height_mode() else { continue };
-        let start = (s.start() as usize).min(text.len());
-        let end = (s.end() as usize).min(text.len());
-        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-            continue;
-        }
-        let range = start..end;
-        match mode {
-            LineHeightMode::Relative => {
-                arena.push(range.clone(), Prop::LineHeight(LineHeight::Absolute(abs_px)));
-                for rr in resized_ranges {
-                    let lo = rr.start.max(range.start);
-                    let hi = rr.end.min(range.end);
-                    if lo < hi {
-                        arena.push(lo..hi, Prop::LineHeight(LineHeight::FontSizeRelative(rel_ratio)));
-                    }
-                }
-                if paragraph_mode == LineHeightMode::TopAligned {
-                    arena.push(range, Prop::VerticalAlign(VerticalAlign::BASELINE));
-                }
-            }
-            LineHeightMode::Absolute => {
-                arena.push(range.clone(), Prop::LineHeight(LineHeight::Absolute(abs_px)));
-                if paragraph_mode == LineHeightMode::TopAligned {
-                    arena.push(range, Prop::VerticalAlign(VerticalAlign::BASELINE));
-                }
-            }
-            LineHeightMode::FontMetrics => {
-                arena.push(range.clone(), Prop::LineHeight(LineHeight::MetricsRelative(1.0)));
-                if paragraph_mode == LineHeightMode::TopAligned {
-                    arena.push(range, Prop::VerticalAlign(VerticalAlign::BASELINE));
-                }
-            }
-            LineHeightMode::TopAligned => {
-                arena.push(range.clone(), Prop::LineHeight(LineHeight::Absolute(abs_px)));
-                arena.push(range, Prop::VerticalAlign(VerticalAlign::TOP));
-            }
-        }
-    }
-}
-
-/// Pushes `no_wrap` `TextWrap(false)` ranges matching `prepare::push_no_wrap` so emergency breaks
-/// under `wrap_anywhere` never split inside a no-wrap range.
-pub(super) fn push_no_wrap_props(arena: &mut SpanArena, text: &str, no_wrap: &[(usize, usize)]) {
-    for &(start, end) in no_wrap {
-        let last_rel = crate::segmenter::prev_grapheme_boundary(&text[start..end], end - start);
-        if last_rel > 0 {
-            arena.push(start..start + last_rel, Prop::TextWrap(false));
-        }
-    }
-}
-
 /// Maps `Span` / `SpanStyle` / pass-override properties into `arena`.
+/// `Prop::SpanId` carries the 1-based ordinal among non-empty `Span::affects_shaping()` spans.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_span_props(
     arena: &mut SpanArena,
@@ -727,7 +725,7 @@ pub(super) fn push_span_props(
     let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
     let mut layout_span = 0u32;
     for (i, s) in spans.iter().enumerate() {
-        if !(s.start < s.end && s.affects_layout()) {
+        if !(s.start < s.end && s.affects_shaping()) {
             continue;
         }
         layout_span = layout_span.saturating_add(1);

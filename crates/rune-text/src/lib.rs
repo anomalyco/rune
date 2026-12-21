@@ -189,6 +189,8 @@ pub struct TextSystem {
     /// Reused across lines and frames when mapping glyphs back to cluster start bytes.
     cluster_scratch: Vec<u32>,
     coords_scratch: Vec<i16>,
+    /// Reusable SLRU candidate buffers for layout/elision/run eviction passes.
+    slru_scratch: layout::cache::SlruScratch,
     /// The mode glyphs draw in: `requested`'s, or its grayscale twin while subpixel
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]

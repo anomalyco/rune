@@ -12,7 +12,7 @@ mod linux_codecs {
     use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
 
     impl JsonEncode for StagedKind {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             let s = match self {
                 Self::AppImage => "appimage",
                 Self::Unpacked => "unpacked",
@@ -33,7 +33,7 @@ mod linux_codecs {
     }
 
     impl JsonEncode for StagedLinux {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "kind", &self.kind)?;
             field(w, "version", &self.version)?;
@@ -72,7 +72,7 @@ mod linux_codecs {
     }
 
     impl JsonEncode for InstalledLinux {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field(w, "sha256", &self.sha256)?;
@@ -95,7 +95,7 @@ mod linux_codecs {
     }
 
     impl JsonEncode for ApplyFailure {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field_opt(w, "digest", &self.digest)?;
@@ -118,7 +118,7 @@ mod linux_codecs {
     }
 
     impl JsonEncode for InstallReceipt {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "schema", &self.schema)?;
             field(w, "channel", &self.channel)?;
@@ -152,7 +152,7 @@ mod macos_codecs {
     use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for InstalledBundle {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field(w, "sha256", &self.sha256)?;
@@ -175,7 +175,7 @@ mod macos_codecs {
     }
 
     impl JsonEncode for StagedBundle {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field(w, "sha256", &self.sha256)?;
@@ -212,7 +212,7 @@ mod macos_codecs {
     }
 
     impl JsonEncode for ApplyError {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field_opt(w, "digest", &self.digest)?;
@@ -245,7 +245,7 @@ mod windows_codecs {
     use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for BundleId {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "file_id", &self.file_id)?;
             field(w, "exe_len", &self.exe_len)?;
@@ -270,7 +270,7 @@ mod windows_codecs {
     }
 
     impl JsonEncode for Release {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field(w, "sha256", &self.sha256)?;
@@ -295,7 +295,7 @@ mod windows_codecs {
     }
 
     impl JsonEncode for ApplyFailure {
-        fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
             w.begin_object().map_err(jerr)?;
             field(w, "version", &self.version)?;
             field_opt(w, "digest", &self.digest)?;

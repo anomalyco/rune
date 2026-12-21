@@ -381,14 +381,14 @@ impl ErasedNodeGraph {
         let look = self.look.sanitized();
         let node_view = self.node_view.take();
         let edge_label_view = self.edge_label_view.take();
-        self.build_with(
+        self.build_with_inner(
             state,
             viewport,
-            move |node, ctx, is_group, drop_target| match node_view.as_deref() {
+            &move |node, ctx, is_group, drop_target| match node_view.as_deref() {
                 Some(render) => render(node, ctx),
                 None => default_headless_node_view(node, ctx, is_group, drop_target, look),
             },
-            move |edge, ctx| match edge_label_view.as_deref() {
+            &move |edge, ctx| match edge_label_view.as_deref() {
                 Some(render) => render(edge, ctx),
                 None => default_headless_edge_label(edge, ctx, look),
             },
@@ -398,21 +398,33 @@ impl ErasedNodeGraph {
     /// Builds the interactive node graph pane using borrowed synchronous `node_renderer` and
     /// `edge_label_renderer` closures (used by themed wrappers such as `rune-kit-core` to supply
     /// `&Kit`-styled cards and edge label pills without cloning theme state).
+    #[inline]
     pub fn build_with(
-        mut self,
+        self,
         state: &NodeGraphState,
         viewport: [f32; 2],
         node_renderer: impl Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
         edge_label_renderer: impl Fn(&GraphEdge, EdgeLabelCtx) -> El,
     ) -> El {
+        self.build_with_inner(state, viewport, &node_renderer, &edge_label_renderer)
+    }
+
+    #[inline(never)]
+    fn build_with_inner(
+        mut self,
+        state: &NodeGraphState,
+        viewport: [f32; 2],
+        node_renderer: &dyn Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
+        edge_label_renderer: &dyn Fn(&GraphEdge, EdgeLabelCtx) -> El,
+    ) -> El {
         let look = self.look.sanitized();
         let port_view = self.port_view.take();
-        self.build_with_ports(
+        self.build_with_ports_inner(
             state,
             viewport,
             node_renderer,
             edge_label_renderer,
-            move |port, ctx| match port_view.as_deref() {
+            &move |port, ctx| match port_view.as_deref() {
                 Some(render) => render(port, ctx),
                 None => default_port_visual(port, ctx, look),
             },
@@ -421,6 +433,7 @@ impl ErasedNodeGraph {
 
     /// Like [`Self::build_with`], also supplying a borrowed synchronous `port_renderer` for the
     /// inner decorative visual inside each port handle.
+    #[inline]
     pub fn build_with_ports(
         self,
         state: &NodeGraphState,
@@ -428,6 +441,24 @@ impl ErasedNodeGraph {
         node_renderer: impl Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
         edge_label_renderer: impl Fn(&GraphEdge, EdgeLabelCtx) -> El,
         port_renderer: impl Fn(&PortSpec, PortRenderCtx) -> El,
+    ) -> El {
+        self.build_with_ports_inner(
+            state,
+            viewport,
+            &node_renderer,
+            &edge_label_renderer,
+            &port_renderer,
+        )
+    }
+
+    #[inline(never)]
+    fn build_with_ports_inner(
+        self,
+        state: &NodeGraphState,
+        viewport: [f32; 2],
+        node_renderer: &dyn Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
+        edge_label_renderer: &dyn Fn(&GraphEdge, EdgeLabelCtx) -> El,
+        port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
     ) -> El {
         let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
         let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
@@ -535,10 +566,10 @@ impl ErasedNodeGraph {
                 dragging,
                 drop_target,
                 scale,
-                &node_renderer,
+                node_renderer,
                 default_port_shape,
                 port_style_for,
-                &port_renderer,
+                port_renderer,
                 &shared,
                 look,
             ));
@@ -557,7 +588,7 @@ impl ErasedNodeGraph {
                 show_labels,
                 self.focusable_edges,
                 self.on_edge_label_press.as_ref(),
-                &edge_label_renderer,
+                edge_label_renderer,
                 &shared,
                 look,
             );

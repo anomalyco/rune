@@ -1,6 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rune_paint::{
+    MAX_SPATIAL_NODES, SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY,
+    SPATIAL_FLAG_HAS_ROUND_CLIP, SpatialNode, pack_clip_radii, pack_fade,
+};
+
 use crate::app::CloseResponse;
 use crate::el::Cursor;
 use crate::overlay::{Availability, OverlaySpec};
@@ -13,7 +18,8 @@ use crate::{
 };
 
 use super::compose::{
-    ChromeStyle, build_window_instances, composite_bgra_over, padded_shadow_bounds_px,
+    ChromeStyle, build_window_instances, composite_bgra_over, content_rect_px,
+    padded_shadow_bounds_px, shift_window_spatial_nodes,
 };
 use super::host::InCanvasManager;
 use super::machine::{
@@ -200,6 +206,65 @@ fn build_window_instances_translates_clips_and_preserves_layer_end_and_rounded_c
     let end = staged.iter().find(|i| i.kind() == Some(crate::render::Kind::LayerEnd)).expect("layer end preserved");
     assert_eq!(end.rect, layer_end.rect);
     assert_eq!(staged.last().expect("outer border").radii, [CORNER_RADIUS * 2.0; 4]);
+}
+
+#[test]
+fn build_window_instances_skips_content_clip_clamp_for_spatial_instances() {
+    let base = Instance {
+        rect: [10.0, 20.0, 30.0, 40.0], radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0], uv: [0.0; 4], clip: [-20.0, 15.0, 500.0, 150.0], fade: [0; 4],
+    };
+    let sid1_closed = Instance { rect: [10.0, 1200.0, 30.0, 40.0], clip: [5.0, 1180.0, 80.0, 1260.0], ..base }.with_spatial_id(1);
+    let sid1_open = Instance { clip: NO_CLIP, ..base }.with_spatial_id(1);
+    let style = ChromeStyle {
+        outer: [100.0, 50.0, 200.0, 100.0], content: [100.0, 50.0, 200.0, 100.0], scale: 2.0,
+        titled: false, shadow: false, transparent: true, focused: true, dark: true,
+        srgb_blend: true, close_hovered: false, close_pressed: false, clear_color: [0.0; 4],
+    };
+    assert_eq!(content_rect_px(style), [200.0, 100.0, 400.0, 200.0]);
+    let mut staged = Vec::new();
+    build_window_instances(&[base, sid1_closed, sid1_open], style, &mut staged);
+    assert_eq!(staged.len(), 3);
+    assert_eq!(staged[0].clip, [200.0, 115.0, 600.0, 250.0]);
+    assert_eq!(staged[1].spatial_id(), 1);
+    assert_eq!(staged[1].rect, [210.0, 1300.0, 30.0, 40.0]);
+    assert_eq!(staged[1].clip, [205.0, 1280.0, 280.0, 1360.0]);
+    assert_eq!(staged[2].spatial_id(), 1);
+    assert_eq!(staged[2].clip, NO_CLIP);
+}
+
+#[test]
+fn shift_window_spatial_nodes_shifts_and_clamps_active_clips_only() {
+    let content_px = [100.0, 50.0, 200.0, 100.0];
+    let mut out = vec![SpatialNode::IDENTITY];
+    shift_window_spatial_nodes(&[], content_px, &mut out);
+    assert!(out.is_empty() && out.capacity() >= 1);
+
+    let box3 = [0.0, -10.0, 200.0, 90.0];
+    let mut fade = pack_fade([0.0, 16.0, 0.0, 16.0], box3, box3);
+    fade[3] = pack_clip_radii(box3, [6.0; 4]);
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [12.0, -400.0], opacity: 0.75, meta: SPATIAL_FLAG_HAS_OPACITY, clip: [-20.0, 10.0, 250.0, 80.0], fade: [0; 4] },
+        SpatialNode { offset: [0.0, -30.0], clip: NO_CLIP, ..SpatialNode::IDENTITY },
+        SpatialNode {
+            offset: [4.0, -8.0], opacity: 0.5,
+            meta: SPATIAL_FLAG_HAS_FADE | SPATIAL_FLAG_HAS_ROUND_CLIP | SPATIAL_FLAG_HAS_OPACITY | (1 << 8),
+            clip: [NO_CLIP[0], -10.0, NO_CLIP[2], 90.0], fade,
+        },
+        SpatialNode { clip: [f32::NAN, 0.0, 50.0, 50.0], ..SpatialNode::IDENTITY },
+    ];
+    shift_window_spatial_nodes(&nodes, content_px, &mut out);
+    assert_eq!(out[0], SpatialNode::IDENTITY);
+    assert_eq!(out[1], SpatialNode { clip: [100.0, 60.0, 300.0, 130.0], ..nodes[1] });
+    assert_eq!(out[2], SpatialNode { clip: [100.0, 50.0, 300.0, 150.0], ..nodes[2] });
+    assert_eq!(out[3], SpatialNode { clip: [100.0, 40.0, 300.0, 140.0], ..nodes[3] });
+    assert!(out[4].clip[0].is_nan());
+
+    shift_window_spatial_nodes(&[SpatialNode::IDENTITY, nodes[2]], [0.0, 0.0, 200.0, 100.0], &mut out);
+    assert_eq!(out[1].clip, [0.0, 0.0, 200.0, 100.0]);
+    shift_window_spatial_nodes(&[SpatialNode::IDENTITY; MAX_SPATIAL_NODES + 4], content_px, &mut out);
+    assert_eq!(out.len(), MAX_SPATIAL_NODES);
 }
 
 #[test]

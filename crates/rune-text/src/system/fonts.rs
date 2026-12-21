@@ -298,6 +298,7 @@ impl TextSystem {
             rebroken: 0,
             cluster_scratch: Vec::new(),
             coords_scratch: Vec::new(),
+            slru_scratch: Default::default(),
             smoothing: FontSmoothing::default(),
             frame_counter: 0,
             instance_id: next_instance_id(),

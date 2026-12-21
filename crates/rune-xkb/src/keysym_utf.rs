@@ -8,7 +8,7 @@
 // and are outside the UTF-16 surrogate range.
 
 #[rustfmt::skip]
-pub(crate) const KEYSYMTAB: [(u16, u16); 763] = [
+const KEYSYMTAB_DATA: [(u16, u16); 763] = [
     (0x01a1, 0x0104), (0x01a2, 0x02d8), (0x01a3, 0x0141), (0x01a5, 0x013d), (0x01a6, 0x015a),
     (0x01a9, 0x0160), (0x01aa, 0x015e), (0x01ab, 0x0164), (0x01ac, 0x0179), (0x01ae, 0x017d),
     (0x01af, 0x017b), (0x01b1, 0x0105), (0x01b2, 0x02db), (0x01b3, 0x0142), (0x01b5, 0x013e),
@@ -164,13 +164,15 @@ pub(crate) const KEYSYMTAB: [(u16, u16); 763] = [
     (0x13bd, 0x0153), (0x13be, 0x0178), (0x20ac, 0x20ac),
 ];
 
+pub(crate) static KEYSYMTAB: [(u16, u16); 763] = KEYSYMTAB_DATA;
+
 const _: () = {
-    assert!(!KEYSYMTAB.is_empty());
-    assert!(KEYSYMTAB[0].1 < 0xd800 || KEYSYMTAB[0].1 > 0xdfff);
+    assert!(!KEYSYMTAB_DATA.is_empty());
+    assert!(KEYSYMTAB_DATA[0].1 < 0xd800 || KEYSYMTAB_DATA[0].1 > 0xdfff);
     let mut i = 1;
-    while i < KEYSYMTAB.len() {
-        assert!(KEYSYMTAB[i].0 > KEYSYMTAB[i - 1].0);
-        assert!(KEYSYMTAB[i].1 < 0xd800 || KEYSYMTAB[i].1 > 0xdfff);
+    while i < KEYSYMTAB_DATA.len() {
+        assert!(KEYSYMTAB_DATA[i].0 > KEYSYMTAB_DATA[i - 1].0);
+        assert!(KEYSYMTAB_DATA[i].1 < 0xd800 || KEYSYMTAB_DATA[i].1 > 0xdfff);
         i += 1;
     }
 };

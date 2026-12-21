@@ -188,6 +188,11 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         &virtual_rows.as_ref().and_then(|r| r.evicted),
         "virtual_rows_evicted"
     );
+    cmp_eq!(
+        a.virtual_rows.as_ref().and_then(|r| r.plain_text.as_ref()).map(|p| (p.child_path, p.leaf_key)),
+        &virtual_rows.as_ref().and_then(|r| r.plain_text.as_ref()).map(|p| (p.child_path, p.leaf_key)),
+        "virtual_rows_plain_text"
+    );
     cmp_eq!(a.virtual_rows_append_only, virtual_rows_append_only, "virtual_rows_append_only");
     cmp_eq!(
         a.virtual_selection_skip_eager,

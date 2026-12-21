@@ -18,7 +18,7 @@ mod defer_patch;
 pub(crate) use defer_patch::{
     DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_moved_and_undo,
 };
-use defer_patch::TextMatch;
+use defer_patch::{ContentCheck, TextMatch, opt_bytes_eq, short_bytes_eq};
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 const _: () = assert!(MAX_PLAIN_REUSE_CHILDREN <= 4);
@@ -280,7 +280,7 @@ fn plain_node_matches(
     old: &Node,
     is_root: bool,
     is_virtual: bool,
-    allow_defer_patch: bool,
+    content: ContentCheck,
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
@@ -290,11 +290,14 @@ fn plain_node_matches(
     taffy: &LayoutEngine,
     tables: &types::NodeTables,
 ) -> bool {
-    if old.is_moved_stub()
-        || old.has_table_overflow()
-        || old.cold.get().is_some() || (is_virtual && old.has_inline_cold())
+    if is_root {
+        debug_assert!(!old.is_moved_stub() && old.cold.get().is_none() && !el.cold.has_memo());
+    } else if old.is_moved_stub() || old.cold.get().is_some() || el.cold.has_memo() {
+        return false;
+    }
+    if old.has_table_overflow()
+        || (is_virtual && old.has_inline_cold())
         || (!is_virtual && !old.layout_flags.plain_motion_matches(&el.cold))
-        || el.cold.has_memo()
         || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
@@ -336,17 +339,20 @@ fn plain_node_matches(
             new_t,
             old_t,
             old.deferred_offscreen(),
-            allow_defer_patch,
+            content,
             scale_bits,
             foreground,
         ) {
             TextMatch::Equal => {}
-            TextMatch::DeferPatch if allow_defer_patch => {}
+            TextMatch::DeferPatch if content == ContentCheck::KnownDifferDefer => {}
             TextMatch::DeferPatch | TextMatch::Mismatch => return false,
         },
         _ => return false,
     }
-    taffy.can_reuse(old.id.0, old.taffy) && el.style == *taffy.style(old.taffy)
+    taffy.can_reuse(old.id.0, old.taffy) && {
+        let old_style = taffy.style(old.taffy);
+        el.style.bits_eq(old_style) || el.style == *old_style
+    }
 }
 
 struct MatchedPlainRoot {
@@ -425,92 +431,72 @@ fn match_plain_root(
     }
     let key = el.key.as_bytes();
     let cursor_oi = t.memo_ctx.old_cursor;
-    let cursor_matches_key = |oi: usize, k: &[u8]| -> bool {
-        if oi >= old_limit {
-            return false;
+    let parent_id = parent_node.id;
+    let cursor_matches_key = |oi: usize, k: &[u8]| -> Option<(usize, usize)> {
+        let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
+        let r = old_nodes.get(oi)?;
+        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition()
+            || !r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
+        {
+            return None;
         }
-        let r = &t.memo_ctx.old_nodes[oi];
-        if r.is_moved_stub() || r.cold.get().is_some() || r.has_inline_transition() || r.key.as_deref().map(str::as_bytes) != Some(k) {
-            return false;
-        }
-        r.parent()
-            .and_then(|pi| t.memo_ctx.old_nodes.get(pi))
-            .is_some_and(|p| !p.is_moved_stub() && p.text().is_none() && p.id == parent_node.id)
+        let pi = r.parent()?;
+        let p = old_nodes.get(pi)?;
+        (!p.is_moved_stub() && p.text().is_none() && p.id == parent_id).then_some((oi, pi))
     };
-    let oi = match key {
-        Some(k) if cursor_matches_key(cursor_oi, k) => cursor_oi,
+    let (oi, old_parent_idx) = match key {
         Some(k) => {
-            // Re-sync `oi` via `path_ids` + `old_node_index` with zero heap allocation using
-            // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
-            // re-align `old_cursor` for all trailing siblings.
-            let prev_len = t.path_buf.len();
-            push_segment(t.path_buf, el.key.as_deref(), at.index);
-            let found = t
-                .memo_ctx
-                .path_ids
-                .get(t.path_buf.as_str())
-                .and_then(|id| t.memo_ctx.old_node_index.get(id).copied())
-                .filter(|&idx| idx < old_limit);
-            t.path_buf.truncate(prev_len);
-            let resync_oi = found?;
-            if !cursor_matches_key(resync_oi, k) {
-                return None;
-            }
-            resync_oi
-        }
-        None => {
-            if cursor_oi >= old_limit {
-                return None;
-            }
-            cursor_oi
-        }
-    };
-    let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
-    let old_root = &old_nodes[oi];
-    // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal root
-    // (every portal root populates `NodeRare::portal.meta`), so its path is strictly
-    // `node_path(old_parent.path, old_root.key, ordinal)`.
-    if old_root.is_moved_stub() || old_root.cold.get().is_some() || old_root.has_inline_transition() {
-        return None;
-    }
-    // Reject reuse if the old parent was a text node (e.g. `line_widgets` parent promoting
-    // children into hit targets), already moved, or a different parent `NodeId` (whose path
-    // bijection with `path_ids` proves `old_parent.path == t.path_buf` with zero heap deref).
-    let old_parent_idx = old_root.parent()?;
-    let old_parent = old_nodes.get(old_parent_idx)?;
-    if old_parent.is_moved_stub() || old_parent.text().is_some() || old_parent.id != parent_node.id
-    {
-        return None;
-    }
-    debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
-    match key {
-        Some(k) => {
-            if old_root.key.as_deref().map(str::as_bytes) != Some(k) {
-                return None;
-            }
+            let matched = if let Some(pair) = cursor_matches_key(cursor_oi, k) {
+                pair
+            } else {
+                // Re-sync `oi` via `path_ids` + `old_node_index` with zero heap allocation using
+                // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
+                // re-align `old_cursor` for all trailing siblings.
+                let prev_len = t.path_buf.len();
+                push_segment(t.path_buf, el.key.as_deref(), at.index);
+                let found = t
+                    .memo_ctx
+                    .path_ids
+                    .get(t.path_buf.as_str())
+                    .and_then(|id| t.memo_ctx.old_node_index.get(id).copied())
+                    .filter(|&idx| idx < old_limit);
+                t.path_buf.truncate(prev_len);
+                cursor_matches_key(found?, k)?
+            };
             #[cfg(debug_assertions)]
-            debug_assert!(el.key.as_deref().is_some_and(|ks| keyed_path_matches(old_root.path.as_str(), t.path_buf, ks)));
+            {
+                let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
+                debug_assert_eq!(old_nodes[matched.1].path.as_str(), t.path_buf.as_str());
+                debug_assert!(el.key.as_deref().is_some_and(|ks| keyed_path_matches(old_nodes[matched.0].path.as_str(), t.path_buf, ks)));
+            }
+            matched
         }
         None => {
-            if old_root.key.is_some() {
+            let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
+            let old_root = old_nodes.get(cursor_oi)?;
+            // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal
+            // root (every portal root populates `NodeRare::portal.meta`), so its path is strictly
+            // `node_path(old_parent.path, old_root.key, ordinal)`.
+            if old_root.is_moved_stub() || old_root.cold.get().is_some() || old_root.has_inline_transition() || old_root.key.is_some() {
                 return None;
             }
-            let fast_first_unkeyed = at.index == 0
-                && oi == old_parent_idx + 1
-                && !parent_node.virtual_list()
-                && !parent_node.virtual_items();
-            if !fast_first_unkeyed
-                && !unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index)
-            {
+            // Reject reuse if the old parent was a text node (e.g. `line_widgets`), already moved,
+            // or a different parent `NodeId` (whose path bijection proves `old_parent.path == t.path_buf`).
+            let pi = old_root.parent()?;
+            let old_parent = old_nodes.get(pi)?;
+            if old_parent.is_moved_stub() || old_parent.text().is_some() || old_parent.id != parent_id {
                 return None;
             }
-            debug_assert!(unkeyed_path_matches(
-                old_root.path.as_str(),
-                t.path_buf,
-                at.index
-            ));
+            debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
+            let fast_first_unkeyed = at.index == 0 && cursor_oi == pi + 1 && !parent_node.virtual_list() && !parent_node.virtual_items();
+            if !fast_first_unkeyed && !unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index) {
+                return None;
+            }
+            debug_assert!(unkeyed_path_matches(old_root.path.as_str(), t.path_buf, at.index));
+            (cursor_oi, pi)
         }
-    }
+    };
+    let old_root = &t.memo_ctx.old_nodes[oi];
     let mut root_flags = types::NodeFlags::default();
     root_flags.set_in_row(at.in_row);
     root_flags.set(
@@ -538,7 +524,7 @@ fn match_plain_root(
         old_root,
         true,
         is_virtual,
-        false,
+        ContentCheck::Unchecked,
         root_flags,
         at.motion,
         hw_idx,
@@ -624,8 +610,6 @@ fn record_reused_span(
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-
-
 #[inline]
 fn match_plain_same_slot(
     el: &El,
@@ -657,21 +641,25 @@ fn match_plain_same_slot(
             let old_child = &old_nodes[oi + 1 + k];
             if !child.children.is_empty()
                 || old_child.parent() != Some(oi)
-                || old_child.cold.get().is_some() || old_child.has_inline_transition()
-                || old_child.key.as_deref().map(str::as_bytes) != child.key.as_bytes()
+                || old_child.cold.get().is_some()
+                || !old_child.layout_flags.plain_motion_matches(&child.cold)
+                || !opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
             {
                 return None;
             }
-            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
-                && !nt.content_eq(ot)
-            {
-                if !defer_patch::can_patch_child(
-                    child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
-                    patch_mask != 0,
-                ) {
+            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text()) {
+                if nt.is_input_plain_content() || ot.is_input_plain_content() {
                     return None;
                 }
-                patch_mask |= 1u8 << k;
+                if !nt.content_eq(ot) {
+                    if !defer_patch::can_patch_child(
+                        child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
+                        patch_mask != 0,
+                    ) {
+                        return None;
+                    }
+                    patch_mask |= 1u8 << k;
+                }
             }
         }
         let child_in_row = match at.in_row {
@@ -687,13 +675,13 @@ fn match_plain_same_slot(
                 matched.root_in_whole_rows || child.style.whole_rows_column(),
             );
             let old_child = &old_nodes[oi + 1 + k];
-            let allow_defer_patch = (patch_mask & (1u8 << k)) != 0;
+            let content = if (patch_mask & (1u8 << k)) != 0 { ContentCheck::KnownDifferDefer } else { ContentCheck::KnownEqual };
             if !plain_node_matches(
                 child,
                 old_child,
                 false,
                 false,
-                allow_defer_patch,
+                content,
                 child_flags,
                 at.motion,
                 matched.hw_idx,
@@ -795,4 +783,147 @@ pub(super) fn try_reuse_plain_same_slot_owned(
         );
     }
     Some((root_taffy, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use rune_layout::{Dimension, LayoutStyle};
+
+    use super::{ContentCheck, TextMatch, defer_patch, opt_bytes_eq, short_bytes_eq};
+    use crate::el::{TextSpec, TextStr};
+
+    #[test]
+    fn short_bytes_eq_and_opt_bytes_eq_parity() {
+        for len in 0..=32usize {
+            let a: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            assert!(short_bytes_eq(&a, &a.clone()));
+            let mut b = a.clone();
+            for pos in 0..len {
+                b[pos] ^= 0x01;
+                assert!(!short_bytes_eq(&a, &b), "len={len} pos={pos}");
+                b[pos] = a[pos];
+            }
+            for other_len in 0..=32usize {
+                let c: Vec<u8> = (0..other_len)
+                    .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                    .collect();
+                assert_eq!(short_bytes_eq(&a, &c), len == other_len);
+            }
+        }
+        assert!(opt_bytes_eq(None, None));
+        assert!(!opt_bytes_eq(None, Some(b"")));
+        assert!(!opt_bytes_eq(Some(b""), None));
+        assert!(opt_bytes_eq(Some(b"g-1234"), Some(b"g-1234")));
+        assert!(!opt_bytes_eq(Some(b"g-1234"), Some(b"g-1235")));
+        assert!(!opt_bytes_eq(Some(b"row-12345"), Some(b"row-1234")));
+    }
+
+    #[test]
+    fn match_plain_text_content_check_parity() {
+        let scale_bits = 1.0f32.to_bits();
+        let mut old_keyed = TextSpec::new(TextStr::from_static("alpha"));
+        old_keyed.set_shape(Some((scale_bits, 1)));
+        let mut old_deferred = TextSpec::new(TextStr::from_static("alpha"));
+        old_deferred.defer_shape_at_scale(scale_bits);
+
+        let same = TextSpec::new(TextStr::from("alpha"));
+        let diff = TextSpec::new(TextStr::from("beta"));
+
+        for (old, is_def) in [(&old_keyed, false), (&old_deferred, true)] {
+            assert_eq!(
+                defer_patch::match_plain_text(&same, old, is_def, ContentCheck::Unchecked, scale_bits, None),
+                TextMatch::Equal
+            );
+            assert_eq!(
+                defer_patch::match_plain_text(&same, old, is_def, ContentCheck::KnownEqual, scale_bits, None),
+                TextMatch::Equal
+            );
+            assert_eq!(
+                defer_patch::match_plain_text(&diff, old, is_def, ContentCheck::Unchecked, scale_bits, None),
+                TextMatch::Mismatch
+            );
+        }
+        assert_eq!(
+            defer_patch::match_plain_text(&diff, &old_deferred, true, ContentCheck::KnownDifferDefer, scale_bits, None),
+            TextMatch::DeferPatch
+        );
+        assert_eq!(
+            defer_patch::match_plain_text(&diff, &old_keyed, false, ContentCheck::KnownDifferDefer, scale_bits, None),
+            TextMatch::Mismatch
+        );
+
+        let mut trunc = TextSpec::new(TextStr::from("beta"));
+        trunc.truncate = true;
+        assert_eq!(
+            defer_patch::match_plain_text(&trunc, &old_deferred, true, ContentCheck::KnownDifferDefer, scale_bits, None),
+            TextMatch::Mismatch
+        );
+
+        let mut wrapped_same = TextSpec::new(TextStr::from("alpha"));
+        wrapped_same.wrap = true;
+        assert_eq!(
+            defer_patch::match_plain_text(&wrapped_same, &old_keyed, false, ContentCheck::KnownEqual, scale_bits, None),
+            TextMatch::Mismatch
+        );
+    }
+
+    #[test]
+    fn match_plain_text_rejects_input_plain_content() {
+        let scale_bits = 1.0f32.to_bits();
+        let make = |s: &'static str, input_plain: bool, shape: Option<bool>| {
+            let mut spec = TextSpec::new(TextStr::from_static(s));
+            match shape {
+                Some(true) => spec.defer_shape_at_scale(scale_bits),
+                Some(false) => spec.set_shape(Some((scale_bits, 1))),
+                None => {}
+            }
+            spec.set_input_plain_content(input_plain);
+            spec
+        };
+        let checks = [
+            ContentCheck::Unchecked,
+            ContentCheck::KnownEqual,
+            ContentCheck::KnownDifferDefer,
+        ];
+        for (new_in, old_in) in [(true, false), (false, true), (true, true)] {
+            for old_def in [false, true] {
+                let new_t = make("", new_in, None);
+                let old_t = make("alpha", old_in, Some(old_def));
+                for check in checks {
+                    assert_eq!(
+                        defer_patch::match_plain_text(&new_t, &old_t, old_def, check, scale_bits, None),
+                        TextMatch::Mismatch,
+                        "new_in={new_in} old_in={old_in} old_def={old_def} check={check:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_style_bits_eq_fallback_parity() {
+        let base = LayoutStyle::default();
+        assert!(base.bits_eq(&base));
+
+        let mut pos_zero = base.clone();
+        pos_zero.set_width(Dimension::length(0.0));
+        let mut neg_zero = base.clone();
+        neg_zero.set_width(Dimension::length(-0.0));
+        assert!(!pos_zero.bits_eq(&neg_zero));
+        assert_eq!(pos_zero.bits_eq(&neg_zero) || pos_zero == neg_zero, pos_zero == neg_zero);
+
+        let mut nan_a = base.clone();
+        nan_a.set_width(Dimension::length(f32::NAN));
+        let mut nan_b = base.clone();
+        nan_b.set_width(Dimension::length(f32::NAN));
+        assert_eq!(nan_a.bits_eq(&nan_b) || nan_a == nan_b, nan_a == nan_b);
+
+        let mut cold_a = base.clone();
+        cold_a.set_margin_left(4.0);
+        let cold_b = cold_a.clone();
+        assert!(!cold_a.bits_eq(&cold_b));
+        assert!(cold_a.bits_eq(&cold_b) || cold_a == cold_b);
+    }
 }

@@ -268,6 +268,29 @@ impl PositionedRunGlyphs<'_> {
     /// split-ligature pen positioning (`pen_x`) and glyph-local `(x, y, advance)`.
     #[inline]
     pub fn next_with_pen(&mut self) -> Option<(f32, Glyph)> {
+        if self.sub_start >= self.sub_end && !self.is_rtl && self.j_amt == 0.0 {
+            let ci = self.cursor;
+            if ci >= self.end {
+                return None;
+            }
+            let c = self.shaped.clusters[ci];
+            let next = ci + 1;
+            if c.is_inline_glyph()
+                && !c.is_ligature_cont()
+                && (next >= self.run_end || !self.shaped.clusters[next].is_ligature_cont())
+            {
+                let adv = c.advance + 0.0; // matches `+ j_extra` (`-0.0` -> `+0.0`)
+                let gx = self.x;
+                self.cursor = next;
+                self.x += adv;
+                return Some((gx, Glyph { id: c.glyph_data, x: 0.0, y: 0.0, advance: adv }));
+            }
+        }
+        self.next_with_pen_slow()
+    }
+
+    #[inline(never)]
+    fn next_with_pen_slow(&mut self) -> Option<(f32, Glyph)> {
         loop {
             if self.sub_start < self.sub_end {
                 let g = self.shaped.glyphs[self.sub_start];

@@ -52,6 +52,7 @@ fn for_each_line_inner<R>(
             wl.start_col = vl.start_col;
             wl.line_adv = vl.advance;
             wl.hanging = vl.hanging;
+            wl.indent = vl.indent;
             wl.src_start = src_doc_start;
             wl.src_end = src_doc_start + line_bytes.len();
             vis_idx += 1;
@@ -139,6 +140,7 @@ fn line_x_offset_with(
     cfg: FixedWrapCfg,
     line_adv: f32,
     hanging: f32,
+    indent: f32,
 ) -> f32 {
     let line_width = (cfg.max_width - p.pad[0] - p.pad[1]).max(0.0);
     let free_space = line_width - line_adv + hanging;
@@ -151,12 +153,12 @@ fn line_x_offset_with(
             Alignment::Center => free_space * 0.5,
         }
     };
-    p.x + p.pad[0] + offset
+    p.x + p.pad[0] + indent + offset
 }
 
 #[inline]
 fn line_x_offset(pl: &ParagraphLayout, p: &Piece<'_>, cfg: FixedWrapCfg, wl: WaitingLine) -> f32 {
-    line_x_offset_with(pl, p, cfg, wl.line_adv, wl.hanging)
+    line_x_offset_with(pl, p, cfg, wl.line_adv, wl.hanging, wl.indent)
 }
 
 pub(super) fn line_at(
@@ -166,7 +168,7 @@ pub(super) fn line_at(
     side: Affinity,
 ) -> Option<WaitingLine> {
     let lazy = pl.lazy.as_deref()?;
-    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent)?;
     let total = (pl.paragraphs[p.index].lines as usize).max(1);
     let len = lazy.content.len();
     let run_start = p.start.min(len);
@@ -204,7 +206,7 @@ pub(super) fn line_nth(
     target: usize,
 ) -> Option<WaitingLine> {
     let lazy = pl.lazy.as_deref()?;
-    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent)?;
     let max_line = (pl.paragraphs[p.index].lines as usize).saturating_sub(1);
     let want = target.min(max_line);
     let mut last: Option<WaitingLine> = None;
@@ -228,7 +230,7 @@ pub(super) fn line_x_at(
     at: usize,
 ) -> Option<f32> {
     let lazy = pl.lazy.as_deref()?;
-    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent)?;
     let line_len = wl.end.saturating_sub(wl.start);
     let end_plus = if wl.soft_wrap_end && wl.src_end >= wl.end { wl.src_end } else { wl.end }.min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
@@ -247,7 +249,7 @@ pub(super) fn line_x_at(
         && let Some(advs) = row.get(rs..re).filter(|s| s.len() == n)
     {
         let (la, hg) = shaped_visual_metrics(advs, &bytes[..n], wl.soft_wrap_end, cfg.max_width);
-        let mut cx = line_x_offset_with(pl, p, cfg, la, hg);
+        let mut cx = line_x_offset_with(pl, p, cfg, la, hg, wl.indent);
         for &a in &advs[..rel] {
             cx += a;
         }
@@ -268,7 +270,7 @@ pub(super) fn hit_on_line(
     x: f32,
 ) -> Option<(usize, Affinity, Option<usize>)> {
     let lazy = pl.lazy.as_deref()?;
-    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent)?;
     let line_len = wl.end.saturating_sub(wl.start);
     let end_plus = if wl.soft_wrap_end && wl.src_end >= wl.end { wl.src_end } else { wl.end }.min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
@@ -286,7 +288,7 @@ pub(super) fn hit_on_line(
         && let Some(advs) = row.get(rs..re).filter(|s| s.len() == n)
     {
         let (la, hg) = shaped_visual_metrics(advs, &bytes[..n], wl.soft_wrap_end, cfg.max_width);
-        let x0 = line_x_offset_with(pl, p, cfg, la, hg);
+        let x0 = line_x_offset_with(pl, p, cfg, la, hg, wl.indent);
         if n == 0 || x <= x0 {
             return Some((wl.start, Affinity::Downstream, None));
         }
@@ -329,7 +331,7 @@ pub(super) fn for_each_line(
     mut f: impl FnMut(WaitingLine, &[u8]),
 ) {
     let Some(lazy) = pl.lazy.as_deref() else { return };
-    let Some(cfg) = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align) else { return };
+    let Some(cfg) = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent) else { return };
     if let ControlFlow::Break(()) = for_each_line_inner(pl, p, lazy, cfg, |wl, bytes| {
         f(wl, bytes);
         ControlFlow::Continue(())
@@ -348,7 +350,7 @@ pub(super) fn range_x(
     cache: &mut ShapedRowCache,
 ) -> Option<(f32, f32, f32, f32)> {
     let lazy = pl.lazy.as_deref()?;
-    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
+    let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align, pl.hanging_indent)?;
     let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
     let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
     let tail = (wl.soft_wrap_end && wl.end < wl.src_end && wl.src_end <= lazy.content.len())
@@ -366,7 +368,7 @@ pub(super) fn range_x(
         && let Some(advs) = row.get(rs..re).filter(|s| s.len() == line_bytes.len())
     {
         let (la, hg) = shaped_visual_metrics(advs, line_bytes, wl.soft_wrap_end, cfg.max_width);
-        let x0 = line_x_offset_with(pl, p, cfg, la, hg);
+        let x0 = line_x_offset_with(pl, p, cfg, la, hg, wl.indent);
         if ra == 0 && rb == line_bytes.len() {
             return Some((x0, la, x0, (f64::from(x0) + f64::from(la)) as f32));
         }
@@ -447,7 +449,7 @@ impl ParagraphLayout {
             return false;
         }
         let Some(lazy) = self.lazy.as_deref() else { return false };
-        let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align) else { return false };
+        let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align, self.hanging_indent) else { return false };
         let needs_align = !matches!(self.align, Alignment::Left | Alignment::Start | Alignment::Justify);
         let want_shaped = (resolve_advances || needs_align) && p.flow != Flow::Rtl;
         let mut cache = None;
@@ -462,7 +464,7 @@ impl ParagraphLayout {
             let advs = row.as_deref().and_then(|r| r.get(rs..re).filter(|s| s.len() == vis.len()));
             let x = if needs_align && let Some(advs) = advs {
                 let (la, hg) = shaped_visual_metrics(advs, vis, wl.soft_wrap_end, cfg.max_width);
-                line_x_offset_with(self, p, cfg, la, hg)
+                line_x_offset_with(self, p, cfg, la, hg, wl.indent)
             } else {
                 line_x_offset(self, p, cfg, wl)
             };

@@ -60,7 +60,7 @@ use crate::window::{DriverBridge, WakeEvent};
     /// Whether the DIB backing was missing, newly created, or replaced since the last full blit.
     #[doc(hidden)] pub backing_lost: bool,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
-    show: Option<bool>,
+    pub(crate) show: Option<bool>,
     /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
     /// exact same-scene CPU and GPU frames when the GPU takes over).
     #[doc(hidden)] pub last_frame: CpuLastFrame,
@@ -649,12 +649,20 @@ impl Host {
         if self.closing_at_creation() {
             return Ok(());
         }
+        // Clear any stale prior-attempt error before the synchronous first frame so only a
+        // fresh failure recorded during `draw_cpu` (e.g. `give_up_surface`) returns `Err`.
+        if !self.gpu_loss_failed() {
+            self.shared.set_window_error(None);
+        }
         // The first frame, into the hidden window, then the window with it.
         crate::marks::mark("frame.first.begin");
         self.draw_cpu(false);
         crate::marks::mark("frame.first.done");
         let Some(w) = self.win.as_mut() else {
-            return Ok(());
+            return match self.shared.window_error() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         };
         if !w.first_frame.ready() {
             // Only the GPU draws this frame (`start_gpu` began it): shown cloaked until it has.
@@ -697,3 +705,4 @@ struct Win32CpuFrame {
 }
 
 mod backend;
+mod demote;

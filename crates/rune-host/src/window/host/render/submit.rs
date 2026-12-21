@@ -359,6 +359,7 @@ use super::*;
             && !l.native.dxgi_present.can_record_pending_present(),
     }
     .eligible();
+    #[cfg(target_os = "windows")] let is_plain_hwnd_flip = l.native.note_gpu_present_dispatch(l.surface.as_ref());
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let (materials_ok, offloaded_present) = {
         let rt = host.app.rt();
@@ -408,10 +409,7 @@ use super::*;
     #[cfg(target_os = "linux")]
     crate::window::linux::handover::handed(l, gpu, readback);
     #[cfg(target_os = "windows")]
-    {
-        l.native.slot.presented_surface(l.surface.as_ref());
-        l.native.compositor_pace.note_presented(crate::time::now());
-    }
+    l.native.note_gpu_presented(l.surface.as_ref(), is_plain_hwnd_flip);
     #[cfg(target_os = "windows")]
     if want_dxgi_feedback
         && !gpu.is_lost()
@@ -569,7 +567,7 @@ use super::*;
                     renderer.surface_drew_isolated(key)
                 });
         }
-        l.note_gpu_frame_presented();
+        l.note_gpu_frame_presented(host.app.rt().text.async_fallbacks_unresolved());
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow {
             shadow.presented(transactional);

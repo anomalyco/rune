@@ -89,14 +89,12 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
-        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio {
-            (scale_ratio, 1.0)
-        } else if scale_ratio == 1.0 {
+        let non_scaling = n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes;
+        let (stroke_sc, stroke_user_sc) = if !non_scaling && scale_ratio == 1.0 {
             let ss = sc * baked_stroke_scale;
             (ss, ss)
         } else {
-            let ss = sc * baked_stroke_scale;
-            (ss, ss / scale_ratio)
+            resolve_stroke_scales_cold(non_scaling, sc, scale_ratio, baked_stroke_scale)
         };
         // `El::focus_within_flat`: focus inside drops its own shadows and hover paint.
         let focus_flat = n.focus.flat_within && self.focus_within(i);
@@ -172,23 +170,11 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             false
         };
         let n = self.tree.node(i);
-        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
-            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
-            _ => (0.0, &[]),
+        let overlay = if n.focus.highlight.is_some() || n.focus.fill.is_some() || hov_v > 0.0 || prs_v > 0.0 {
+            resolve_overlay_cold(self, i, (focus_flat, srgb), (hov_v, prs_v))
+        } else {
+            [0.0; 4]
         };
-        let mut overlay = [0.0f32; 4];
-        if let Some(c) = n.focus.highlight && self.highlight_visible(i) {
-            overlay = over(premul(c, 1.0, srgb), overlay);
-        }
-        if let Some(c) = n.focus.fill && self.focus_ring_visible(i) {
-            overlay = over(premul(c, 1.0, srgb), overlay);
-        }
-        if !focus_flat && (n.vis.hover().a > 0.0 || self.scene.store().is_animating(n.id, P_HOVER_C)) && hov_v > 0.0 {
-            overlay = over(premul(self.color(n.id, P_HOVER_C, n.vis.hover()), hov_v, srgb), overlay);
-        }
-        if (n.vis.press().a > 0.0 || self.scene.store().is_animating(n.id, P_PRESS_C)) && prs_v > 0.0 {
-            overlay = over(premul(self.color(n.id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
-        }
         let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
         let base = if native_material.is_some() || under_punched { [0.0; 4] } else { base_color(resolved_fill) };
@@ -206,15 +192,11 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         let border = if bw > 0.0 { premul(resolved_border, o, srgb) } else { [0.0; 4] };
         // A gradient border draws as KIND_GRADIENT with a width: `border` top, `uv` bottom.
         // After a switch back to `border`, it stays a gradient until both stops meet.
-        let store = self.scene.store();
-        let springing = store.has(n.id, P_BORDER_BOTTOM)
-            && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
-        let border_bottom = (bw > 0.0 && focus_border.is_none() && (n.vis.border_bottom.is_some() || springing))
-            .then(|| {
-                let rest_bot = self.color(n.id, P_BORDER_BOTTOM, n.vis.border_bottom.unwrap_or(n.vis.border()));
-                premul(resolve_border(rest_bot).0, o, srgb)
-            })
-            .filter(|b| (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || *b != border);
+        let border_bottom = if bw > 0.0 && focus_border.is_none() && (n.vis.border_bottom.is_some() || self.scene.store().has(n.id, P_BORDER_BOTTOM)) {
+            resolve_border_bottom_cold(self, i, (o, srgb, border_replace_w), border, ((group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v)))
+        } else {
+            None
+        };
         let (border_kind, border_uv) = border_bottom.map_or((KIND_RECT, [0.0; 4]), |b| (KIND_GRADIENT, b));
         let border_a = border[3].max(border_uv[3]);
         let raw_border_a = if bw > 0.0 && o > 0.0 { border_a / o } else { 0.0 };
@@ -230,7 +212,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
         let padding = sides.unwrap_or([bw; 4]);
         let has_border_linear = bw > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
-        let emit_border_linear = has_area && has_border_linear && n.vis.border_linear.as_deref().is_some_and(|rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o > 0.0005);
+        let emit_border_linear = has_area && has_border_linear && has_visible_border_linear_cold(n, o);
         let (bw, border, border_kind, border_uv, border_a) =
             if n.vis.border_dash.is_some() || has_border_linear { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
         // The border's own instance, `o` in `params.w` so the shader knows how much it
@@ -247,7 +229,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         };
-        let apart = has_area && bw > 0.0 && border_a > 0.0005 && (n.vis.shadows.iter().chain(stuck_shadows.1).any(|sh| sh.inset) || self.motion.retreating_shadows_of(n.id).iter().any(|rs| rs.shadow.inset && !rs.alpha_cast));
+        let apart = has_area && bw > 0.0 && border_a > 0.0005 && has_any_shadow && has_inset_shadow_cold(self, n, stuck_k);
         // Dimmed, an opaque fill and its gradient draw as one opaque gradient, so they fade
         // together as a layer at that opacity would (CSS `opacity`), not one through the other.
         let flat = layered && o < 1.0 && base[3] >= 1.0 && n.vis.gradient.is_some();
@@ -258,18 +240,12 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 clip, fade, fade_origin, loop_value, video_clock, video_signature,
             });
         } else if apart {
-            if fill[3] > 0.0005 {
-                let mut under = border_paint::fill_under(Instance { fill, ..ring }, true);
-                if upright_border { under.uv = slant_uv; }
-                if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
-            }
+            if fill[3] > 0.0005 { push_apart_fill_cold(&mut self.instances, fill, ring, upright_border, slant_uv); }
         } else if has_area && (fill[3] > 0.0005 || border_a > 0.0005) {
-            if let Some(turn) = direct_shape_turn { crate::runtime::paint::hooks::push_rotated_box(&mut self.instances, [r[0], r[1], w, h], radii, fill, border, bw, o, turn, clip, fade); }
-            else if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() { bands::push_ring(&mut self.instances, ring); }
-            else if upright_border && fill[3] > 0.0005 {
-                self.instances.push(Instance { fill, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
-                self.instances.push(ring);
-            } else {
+            if let Some(turn) = direct_shape_turn { push_direct_turn_box_cold(&mut self.instances, [r[0], r[1], w, h], radii, (fill, border), (bw, o), turn, (clip, fade)); }
+            else if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() { push_ring_inst(&mut self.instances, ring); }
+            else if upright_border && fill[3] > 0.0005 { push_upright_slanted_box_cold(&mut self.instances, fill, ring, blur * s, slant_uv); }
+            else {
                 if n.looping.is_some() {
                     recorded_plain_rect = self.maybe_record_opacity_cycle_rect_cold(cold::OpacityCycleRectArgs {
                         i, next, isolate, in_cache, skip_paint, loop_vis, base_opacity, base_own,
@@ -281,95 +257,30 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 }
                 self.instances.push(Instance { fill, ..ring });
                 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-                {
-                    let abs_idx = (self.instances.len() - 1) as u32;
-                    let n = self.tree.node(i);
-                    let node_id = n.id;
-                    let eligible = n.cold.get().is_some_and(|c| !c.live.is_empty())
-                        && !recorded_plain_rect
-                        && n.vis.border_width() == 0.0
-                        && n.vis.border_dash.is_none()
-                        && n.vis.outline.is_none()
-                        && n.vis.effect.is_none()
-                        && n.vis.backdrop_blur == 0.0
-                        && n.vis.blend_mode.is_normal()
-                        && n.vis.cutouts.is_empty()
-                        && n.vis
-                            .cold
-                            .get()
-                            .is_none_or(|vc| vc.shader.is_none() && vc.mask.is_none())
-                        && slant == 0.0
-                        && !has_any_shadow
-                        && native_material.is_none()
-                        && !under_punched
-                        && n.material.is_none()
-                        && !turned
-                        && cover.is_none()
-                        && !isolate
-                        && !in_cache
-                        && !skip_paint
-                        && !in_open_layer
-                        && n.looping.is_none()
-                        && !n.vis_flags.raise()
-                        && n.above.is_none()
-                        && n.matched.is_none()
-                        && fill[3] > 0.0005
-                        && overlay == [0.0; 4]
-                        && fill_replace_w == 0.0
-                        && group_fill.is_none()
-                        && n.vis.hover_fill.is_none()
-                        && n.vis.press_fill.is_none()
-                        && n.vis.hover().a == 0.0
-                        && n.vis.press().a == 0.0
-                        && n.focus.highlight.is_none()
-                        && n.focus.fill.is_none()
-                        && !self.scene.store().is_animating(node_id, P_HOVER_C)
-                        && !self.scene.store().is_animating(node_id, P_PRESS_C)
-                        && n.live
-                            .iter()
-                            .any(|b| b.property == crate::live::Property::Fill)
-                        && n.live
-                            .iter()
-                            .filter(|b| b.property == crate::live::Property::Fill)
-                            .all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
-                    if eligible {
-                        self.record_pending_direct_fill(
-                            paint_content::live_fill::PendingDirectFill {
-                                node_idx: i,
-                                node_id,
-                                abs_idx,
-                                o,
-                                was_opaque: resolved_fill.a * o >= 1.0,
-                            },
-                        );
-                    }
+                if !recorded_plain_rect && self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()) {
+                    maybe_record_direct_fill_cold(self, &DirectFillCheck {
+                        i, o, fill_alpha: fill[3], resolved_alpha: resolved_fill.a, fill_replace_w,
+                        plain_flags: slant == 0.0 && !has_any_shadow && native_material.is_none() && !under_punched
+                            && !turned && cover.is_none() && !isolate && !in_cache && !skip_paint && !in_open_layer
+                            && overlay == [0.0; 4] && group_fill.is_none(),
+                    });
                 }
             }
         }
         // Inset shadows draw inside the border (CSS's padding box), under it.
         let (inner, inner_radii) = border_paint::inset_box([r[0], r[1], w, h], radii, padding);
         if has_any_shadow && inner[2] > 0.0 && inner[3] > 0.0 {
-            let n = self.tree.node(i);
-            let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
-                Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
-                _ => (0.0, &[]),
-            };
-            shadow_paint::push_node_inset_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, (inner, inner_radii), o, srgb, k_px, clip, fade);
+            push_inset_shadows_cold(self, i, (stuck_k, o, k_px), (focus_flat, srgb), (inner, inner_radii), (clip, fade));
         }
         if apart {
-            if sides.is_none() && border_kind == KIND_RECT { bands::push_ring(&mut self.instances, ring); } else { self.instances.push(ring); }
+            if sides.is_none() && border_kind == KIND_RECT { push_ring_inst(&mut self.instances, ring); } else { self.instances.push(ring); }
         }
         self.instances.extend(dashed);
         if emit_border_linear {
             self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
         }
         if !effect_emitted && let Some(effect) = self.tree.node(i).vis.effect {
-            let fade = crate::render::pack_fade(fade, clip, clip);
-            let before_effect = self.instances.len();
-            faded_slot = paint_slots::push_effect(&mut self.instances, &mut self.paint.effect_backdrops, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), (s, sc), o, slant);
-            if self.instances.len() > before_effect {
-                self.paint.has_compositor_markers = true;
-            }
+            faded_slot = emit_effect_slot_cold(self, (effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant));
         }
         let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
@@ -400,14 +311,10 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         let contain_shift = [(contain_px[0] + 0.5).floor() - contain_px[0], (contain_px[1] + 0.5).floor() - contain_px[1]];
         let steady = pc_steady.map(|v| pixel_snap::quantize_px(v * s));
         let (exact_off, still_exact, still_r) = if moving_to_one {
-            let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
-                let (rg, st) = (rigid[a], steady[a]);
-                (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
-            });
-            self.resolve_moving_to_one_grid_cold(
+            resolve_moving_to_one_cold(self, &MovingToOneArgs {
                 i, s, sc, r, r_exact, raw_edges, pinh, pcold_buf, snaps, snap_disabled, unscaled,
-                un_snapped_offset, cover.is_none(), snap_rest, rigid, eff_shift, steady, contain_shift, rigid_shift,
-            )
+                un_snapped_offset, cover_is_none: cover.is_none(), snap_rest, rigid, eff_shift, steady, contain_shift,
+            })
         } else {
             let exact_off = if pinh.snap_shifted() || un_snapped_offset {
                 [0.0; 2]
@@ -428,67 +335,17 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
             .is_some_and(|t| !t.axis_aligned_scale);
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         let ca_caret_eligible = self.paint.native_carets
-            && cfg!(any(feature = "retained-paint", test, feature = "test-helpers"))
             && self.tree.node(i).input.is_some()
-            && self.paint.spatial.cur_sid_of(i) == 0
-            && !gliding
-            && !pos_gliding
-            && !pc_gliding[0]
-            && !pc_gliding[1]
-            && !self.paint.is_snapshot()
-            && self.frame.live.visible()
-            && (self.time_scale - 1.0).abs() <= 1e-5
-            && self.paint.srgb_blend
-            && !self.paint.is_capturing_retained()
-            && !self.paint.has_manual_retained_layers()
-            && self.motion.flying.is_empty()
-            && self.motion.flights().is_empty()
-            && !self.subtree_exiting(i)
-            && self.modal_member(i)
-            && !in_open_layer
-            && !isolate
-            && !in_cache
-            && !(self.tree.has_cache && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(false))
-            && !skip_paint
-            && loop_vis
-            && turn_index == 0
-            && direct_shape_turn.is_none()
-            && cover.is_none()
-            && (sc - 1.0).abs() <= 1e-5
-            && o.is_finite()
-            && o >= 1.0 / 255.0
-            && fade == [0.0; 4]
-            && {
-                let nc = self.tree.node(i);
-                let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-                (self.scene.store().node_time_scale(nc.id) - 1.0).abs() <= 1e-5
-                    && !nc.vis_flags.cache()
-                    && pc.brightness == 1.0
-                    && nc.vis.brightness == 1.0
-                    && nc.vis.hover_brightness.is_none()
-                    && nc.vis.press_brightness.is_none()
-                    && !self.scene.store().is_animating(nc.id, P_BRIGHTNESS)
-                    && pc.blur == 0.0
-                    && nc.vis.blur == 0.0
-                    && nc.vis.backdrop_blur == 0.0
-                    && pc.rounded.is_none()
-                    && nc.vis.clip_radius.is_none()
-                    && nc.vis.clip_corners.is_none()
-                    && nc.vis.slant == 0.0
-                    && !nc.vis.has_layer_affine()
-                    && nc.vis.rotate == 0.0
-                    && !nc.vis.has_3d_static()
-                    && nc.vis.blend_mode.is_normal()
-                    && nc.vis.cutouts.is_empty()
-                    && nc.vis.mask.is_none()
-                    && nc.vis.motion_blur.is_none()
-                    && nc.vis.shader.is_none()
-                    && nc.vis.effect.is_none()
-                    && nc.vis.resolve_color_matrix(pc.color_matrix).is_none()
-                    && self.paint.row_mask_at(i) < 0.0
-                    && self.scene.presented(nc.id).is_none_or(|pr| pr.mask.is_none())
-            };
+            && is_ca_caret_eligible_cold(self, &CaCaretCheck {
+                i, pinh, pcold_buf, sc, o, fade,
+                untransformed: !gliding && !pos_gliding && !pc_gliding[0] && !pc_gliding[1]
+                    && !in_open_layer && !isolate && !in_cache && !skip_paint && loop_vis
+                    && turn_index == 0 && direct_shape_turn.is_none() && cover.is_none(),
+            });
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        let ca_caret_eligible = false;
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -531,8 +388,8 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                 rot_eligible,
                 loop_vis,
                 caret,
-                shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
-                shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
+                shown: if (!turned || (direct_shape_turn.is_some() && pmod.turn == 0)) && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
+                shown_x: if (!turned || (direct_shape_turn.is_some() && pmod.turn == 0)) && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
                 ca_caret_eligible,
                 caret_mark: mark,
             },
@@ -559,8 +416,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             });
         }
         if self.tree.node(i).vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
-            let pc_dc = pcold_buf.copied().unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
-            self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold: &pc_dc, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
+            paint_dot_cycle_cold(self, DotCycleArgs { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold_buf, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
             self.record_web_image(i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
@@ -574,4 +430,194 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintBuildPrimitivesCoreExt {
     fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]);
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+struct DirectFillCheck { i: usize, o: f32, fill_alpha: f32, resolved_alpha: f32, fill_replace_w: f32, plain_flags: bool }
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+struct CaCaretCheck<'a> { i: usize, pinh: &'a Inh, pcold_buf: Option<&'a InhCold>, sc: f32, o: f32, fade: [f32; 4], untransformed: bool }
+
+struct MovingToOneArgs<'a> {
+    i: usize, s: f32, sc: f32, r: [f32; 4], r_exact: [f32; 4], raw_edges: [f32; 4],
+    pinh: &'a Inh, pcold_buf: Option<&'a InhCold>, snaps: bool, snap_disabled: bool,
+    unscaled: bool, un_snapped_offset: bool, cover_is_none: bool, snap_rest: Option<&'a pixel_snap::Parent>,
+    rigid: [f32; 2], eff_shift: [f32; 2], steady: [f32; 2], contain_shift: [f32; 2],
+}
+
+struct DotCycleArgs<'a> {
+    i: usize, r: [f32; 4], w: f32, h: f32, sc: f32, o: f32, hairline_alpha: f32,
+    effective_opacity: f32, base_opacity: f32, pinh: &'a Inh, pcold_buf: Option<&'a InhCold>,
+    content_clip: [f32; 4], fade: [f32; 4], vp: [f32; 4], mark: u32, isolate: bool,
+    in_cache: bool, skip_paint: bool, in_open_layer: bool, loop_vis: bool, turn_index: u32,
+    direct_shape_turn: Option<(f32, [f32; 2])>, cover: Option<(f32, [f32; 2])>,
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_stroke_scales_cold(non_scaling: bool, sc: f32, scale_ratio: f32, baked_stroke_scale: f32) -> (f32, f32) {
+    if non_scaling && sc > 1e-6 * scale_ratio {
+        (scale_ratio, 1.0)
+    } else if scale_ratio == 1.0 {
+        let ss = sc * baked_stroke_scale;
+        (ss, ss)
+    } else {
+        let ss = sc * baked_stroke_scale;
+        (ss, ss / scale_ratio)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_overlay_cold(rt: &RuntimeCore, i: usize, (focus_flat, srgb): (bool, bool), (hov_v, prs_v): (f32, f32)) -> [f32; 4] {
+    let n = rt.tree.node(i);
+    let mut overlay = [0.0f32; 4];
+    if let Some(c) = n.focus.highlight && rt.highlight_visible(i) { overlay = over(premul(c, 1.0, srgb), overlay); }
+    if let Some(c) = n.focus.fill && rt.focus_ring_visible(i) { overlay = over(premul(c, 1.0, srgb), overlay); }
+    if !focus_flat && (n.vis.hover().a > 0.0 || rt.scene.store().is_animating(n.id, P_HOVER_C)) && hov_v > 0.0 {
+        overlay = over(premul(rt.color(n.id, P_HOVER_C, n.vis.hover()), hov_v, srgb), overlay);
+    }
+    if (n.vis.press().a > 0.0 || rt.scene.store().is_animating(n.id, P_PRESS_C)) && prs_v > 0.0 {
+        overlay = over(premul(rt.color(n.id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
+    }
+    overlay
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_border_bottom_cold(rt: &RuntimeCore, i: usize, (o, srgb, border_replace_w): (f32, bool, f32), border: [f32; 4], tracks: ((Option<Color>, f32), (Option<Color>, f32), (Option<Color>, f32))) -> Option<[f32; 4]> {
+    let n = rt.tree.node(i);
+    let store = rt.scene.store();
+    let springing = store.has(n.id, P_BORDER_BOTTOM) && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
+    if n.vis.border_bottom.is_none() && !springing { return None; }
+    let rest_bot = rt.color(n.id, P_BORDER_BOTTOM, n.vis.border_bottom.unwrap_or(n.vis.border()));
+    let b = premul(paint_tracks::replace_color(rest_bot, tracks.0, tracks.1, tracks.2).0, o, srgb);
+    ((n.vis.border_bottom.is_some() && border_replace_w < 1.0) || b != border).then_some(b)
+}
+
+#[cold]
+#[inline(never)]
+fn has_visible_border_linear_cold(n: &Node, o: f32) -> bool {
+    n.vis.border_linear.as_deref().is_some_and(|rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o > 0.0005)
+}
+
+#[cold]
+#[inline(never)]
+fn has_inset_shadow_cold(rt: &RuntimeCore, n: &Node, stuck_k: f32) -> bool {
+    let stuck: &[crate::el::Shadow] = match &n.sticky { Some(s) if stuck_k > 0.0 => &s.shadows, _ => &[] };
+    n.vis.shadows.iter().chain(stuck).any(|sh| sh.inset)
+        || rt.motion.retreating_shadows_of(n.id).iter().any(|rs| rs.shadow.inset && !rs.alpha_cast)
+}
+
+#[cold]
+#[inline(never)]
+fn push_apart_fill_cold(out: &mut Vec<Instance>, fill: [f32; 4], ring: Instance, upright_border: bool, slant_uv: [f32; 4]) {
+    let mut under = border_paint::fill_under(Instance { fill, ..ring }, true);
+    if upright_border { under.uv = slant_uv; }
+    if under.rect[2] > 0.0 && under.rect[3] > 0.0 { out.push(under); }
+}
+
+#[cold]
+#[inline(never)]
+fn push_direct_turn_box_cold(out: &mut Vec<Instance>, rect: [f32; 4], radii: [f32; 4], (fill, border): ([f32; 4], [f32; 4]), (bw, o): (f32, f32), turn: (f32, [f32; 2]), (clip, fade): ([f32; 4], [f32; 4])) {
+    crate::runtime::paint::hooks::push_rotated_box(out, rect, radii, fill, border, bw, o, turn, clip, fade);
+}
+
+#[inline(never)]
+fn push_ring_inst(out: &mut Vec<Instance>, ring: Instance) {
+    bands::push_ring(out, ring);
+}
+
+#[cold]
+#[inline(never)]
+fn push_upright_slanted_box_cold(out: &mut Vec<Instance>, fill: [f32; 4], ring: Instance, blur_px: f32, slant_uv: [f32; 4]) {
+    out.push(Instance { fill, border: [0.0; 4], params: [0.0, KIND_RECT, blur_px, 1.0], uv: slant_uv, ..ring });
+    out.push(ring);
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[cold]
+#[inline(never)]
+fn maybe_record_direct_fill_cold(rt: &mut RuntimeCore, a: &DirectFillCheck) {
+    let abs_idx = (rt.instances.len() - 1) as u32;
+    let n = rt.tree.node(a.i);
+    let node_id = n.id;
+    let eligible = a.plain_flags && a.fill_alpha > 0.0005 && a.fill_replace_w == 0.0
+        && n.vis.border_width() == 0.0 && n.vis.border_dash.is_none() && n.vis.outline.is_none()
+        && n.vis.effect.is_none() && n.vis.backdrop_blur == 0.0 && n.vis.blend_mode.is_normal()
+        && n.vis.cutouts.is_empty() && n.vis.cold.get().is_none_or(|vc| vc.shader.is_none() && vc.mask.is_none())
+        && n.material.is_none() && n.looping.is_none() && !n.vis_flags.raise()
+        && n.above.is_none() && n.matched.is_none() && n.vis.hover_fill.is_none()
+        && n.vis.press_fill.is_none() && n.vis.hover().a == 0.0 && n.vis.press().a == 0.0
+        && n.focus.highlight.is_none() && n.focus.fill.is_none()
+        && !rt.scene.store().is_animating(node_id, P_HOVER_C)
+        && !rt.scene.store().is_animating(node_id, P_PRESS_C)
+        && n.live.iter().any(|b| b.property == crate::live::Property::Fill)
+        && n.live.iter().filter(|b| b.property == crate::live::Property::Fill).all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
+    if eligible {
+        rt.record_pending_direct_fill(paint_content::live_fill::PendingDirectFill {
+            node_idx: a.i, node_id, abs_idx, o: a.o, was_opaque: a.resolved_alpha * a.o >= 1.0,
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_inset_shadows_cold(rt: &mut RuntimeCore, i: usize, (stuck_k, o, k_px): (f32, f32, f32), (focus_flat, srgb): (bool, bool), inner_box: ([f32; 4], [f32; 4]), (clip, fade): ([f32; 4], [f32; 4])) {
+    let n = rt.tree.node(i);
+    let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky { Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows), _ => (0.0, &[]) };
+    shadow_paint::push_node_inset_shadows(&mut rt.instances, &rt.scene, &rt.motion, rt.reduced_motion, n, stuck_shadows, focus_flat, inner_box, o, srgb, k_px, clip, fade);
+}
+
+#[cold]
+#[inline(never)]
+fn emit_effect_slot_cold(rt: &mut RuntimeCore, (effect, mark): (crate::el::effect::EffectSlot, u32), rect: [f32; 4], radii: [f32; 4], (clip, fade): ([f32; 4], [f32; 4]), scales: (f32, f32), (o, slant): (f32, f32)) -> Option<usize> {
+    let packed = crate::render::pack_fade(fade, clip, clip);
+    let before = rt.instances.len();
+    let slot = paint_slots::push_effect(&mut rt.instances, &mut rt.paint.effect_backdrops, (effect, mark), (rect, radii, clip, packed), scales, o, slant);
+    if rt.instances.len() > before { rt.paint.has_compositor_markers = true; }
+    slot
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_moving_to_one_cold(rt: &RuntimeCore, a: &MovingToOneArgs<'_>) -> ([f32; 2], Option<[f32; 4]>, Option<[f32; 4]>) {
+    let rigid_shift: [f32; 2] = core::array::from_fn(|ax| {
+        let (rg, st) = (a.rigid[ax], a.steady[ax]);
+        (a.eff_shift[ax] - rg) - ((st + 0.5).floor() - st) + a.contain_shift[ax]
+    });
+    rt.resolve_moving_to_one_grid_cold(a.i, a.s, a.sc, a.r, a.r_exact, a.raw_edges, a.pinh, a.pcold_buf, a.snaps, a.snap_disabled, a.unscaled, a.un_snapped_offset, a.cover_is_none, a.snap_rest, a.rigid, a.eff_shift, a.steady, a.contain_shift, rigid_shift)
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[cold]
+#[inline(never)]
+fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
+    if !(a.untransformed && rt.paint.spatial.cur_sid_of(a.i) == 0 && !rt.paint.is_snapshot()
+        && rt.frame.live.visible() && (rt.time_scale - 1.0).abs() <= 1e-5 && rt.paint.srgb_blend
+        && !rt.paint.is_capturing_retained() && !rt.paint.has_manual_retained_layers()
+        && rt.motion.flying.is_empty() && rt.motion.flights().is_empty() && !rt.subtree_exiting(a.i)
+        && rt.modal_member(a.i) && !(rt.tree.has_cache && rt.paint.cache_inside_scratch.get(a.i).copied().unwrap_or(false))
+        && (a.sc - 1.0).abs() <= 1e-5 && a.o.is_finite() && a.o >= 1.0 / 255.0 && a.fade == [0.0; 4])
+    { return false; }
+    let nc = rt.tree.node(a.i);
+    let pc = a.pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(a.pinh));
+    (rt.scene.store().node_time_scale(nc.id) - 1.0).abs() <= 1e-5
+        && !nc.vis_flags.cache() && pc.brightness == 1.0 && nc.vis.brightness == 1.0
+        && nc.vis.hover_brightness.is_none() && nc.vis.press_brightness.is_none()
+        && !rt.scene.store().is_animating(nc.id, P_BRIGHTNESS) && pc.blur == 0.0
+        && nc.vis.blur == 0.0 && nc.vis.backdrop_blur == 0.0 && pc.rounded.is_none()
+        && nc.vis.clip_radius.is_none() && nc.vis.clip_corners.is_none() && nc.vis.slant == 0.0
+        && !nc.vis.has_layer_affine() && nc.vis.rotate == 0.0 && !nc.vis.has_3d_static()
+        && nc.vis.blend_mode.is_normal() && nc.vis.cutouts.is_empty() && nc.vis.mask.is_none()
+        && nc.vis.motion_blur.is_none() && nc.vis.shader.is_none() && nc.vis.effect.is_none()
+        && nc.vis.resolve_color_matrix(pc.color_matrix).is_none() && rt.paint.row_mask_at(a.i) < 0.0
+        && rt.scene.presented(nc.id).is_none_or(|pr| pr.mask.is_none())
+}
+
+#[cold]
+#[inline(never)]
+fn paint_dot_cycle_cold(rt: &mut RuntimeCore, a: DotCycleArgs<'_>) {
+    let pc_dc = a.pcold_buf.copied().unwrap_or_else(|| *rt.paint.inh_cold_of(a.pinh));
+    rt.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i: a.i, r: a.r, w: a.w, h: a.h, sc: a.sc, o: a.o, hairline_alpha: a.hairline_alpha, effective_opacity: a.effective_opacity, base_opacity: a.base_opacity, pinh: a.pinh, pcold: &pc_dc, content_clip: a.content_clip, fade: a.fade, vp: a.vp, mark: a.mark, isolate: a.isolate, in_cache: a.in_cache, skip_paint: a.skip_paint, in_open_layer: a.in_open_layer, loop_vis: a.loop_vis, turn_index: a.turn_index, direct_shape_turn: a.direct_shape_turn, cover: a.cover });
 }

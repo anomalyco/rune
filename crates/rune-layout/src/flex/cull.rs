@@ -1,13 +1,11 @@
 //! Iterative fail-closed offscreen child culling for definite-height vertical flex columns.
 
 use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::scratch::{
-    compute_scrollable_overflow_contribution, resolve_self_alignment_safety, sum_axis_gaps,
-};
+use crate::scratch::{compute_scrollable_overflow_contribution, resolve_self_alignment_safety};
 use crate::solver::LayoutSolver;
 use crate::solver::StepOutcome;
 use crate::solver::aspect::{round_dim, round_lpa};
-use crate::store::SlotId;
+use crate::store::{SlotId, UNMOUNTED};
 use crate::types::{
     AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxSizing, Contain, Direction,
     Display, FlexWrap, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea,
@@ -15,6 +13,7 @@ use crate::types::{
 };
 
 use super::fast_row::{is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite};
+use super::cull_cache::{resolve_or_cache_cull_scan, step_uniform_culled_run};
 use super::resolve_normal_alignment;
 
 /// Minimum direct child count before offscreen column culling engages.
@@ -103,14 +102,14 @@ pub struct ScrollCullResult {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ResolvedRow {
-    cw: f32,
-    ch: f32,
-    pad: Rect<f32>,
-    border: Rect<f32>,
-    margin: Rect<f32>,
-    cov: Point<Overflow>,
-    contain: Contain,
-    cx: f32,
+    pub(super) cw: f32,
+    pub(super) ch: f32,
+    pub(super) pad: Rect<f32>,
+    pub(super) border: Rect<f32>,
+    pub(super) margin: Rect<f32>,
+    pub(super) cov: Point<Overflow>,
+    pub(super) contain: Contain,
+    pub(super) cx: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +182,7 @@ fn fixed_or_auto_lpa(d: crate::length::LengthPercentageAuto) -> Option<Option<f3
 }
 
 #[inline]
-fn resolve_child_fixed_vertical(
+pub(super) fn resolve_child_fixed_vertical(
     cs: &crate::style::LayoutStyle,
     inner_w: Option<f32>,
     whole_rows: bool,
@@ -286,7 +285,7 @@ fn resolve_child_fixed(
 }
 
 #[inline]
-fn resolve_row(
+pub(super) fn resolve_row(
     cs: &crate::style::LayoutStyle,
     inner_w: f32,
     inset_left: f32,
@@ -408,54 +407,18 @@ pub(super) fn try_enter_culled_column(
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
-    let styles = &solver.store.styles;
-    let curr_children = &solver.store.curr_children;
-    let mut total_h = 0.0f32;
-    let mut cur_y = inset.top;
-    let mut last_full: Option<(usize, ResolvedRow)> = None;
-    let mut last_vert: Option<(usize, f32, Rect<f32>)> = None;
-    let mut all_same = true;
-    for k in 0..count {
-        let ci = curr_children[c_start as usize + k] as usize;
-        let cs = &styles[ci];
-        let (ch, margin) = if let Some(inner_w) = inner_w_opt {
-            let row = if let Some((pi, pr)) = last_full
-                && cs.bits_eq(&styles[pi])
-            {
-                pr
-            } else {
-                if last_full.is_some() {
-                    all_same = false;
-                }
-                let r = resolve_row(cs, inner_w, inset.left, align_items, whole_rows)?;
-                last_full = Some((ci, r));
-                r
-            };
-            (row.ch, row.margin)
-        } else if let Some((pi, pch, pm)) = last_vert
-            && cs.bits_eq(&styles[pi])
-        {
-            (pch, pm)
-        } else {
-            let (ch, _, _, margin, _) = resolve_child_fixed_vertical(cs, None, whole_rows)?;
-            last_vert = Some((ci, ch, margin));
-            (ch, margin)
-        };
-        let gap_before = if k == 0 { 0.0 } else { gap };
-        let row_y = cur_y + gap_before + margin.top;
-        let row_end = row_y + ch;
-        let mv = margin.vertical_axis_sum();
-        cur_y += gap_before + mv + ch;
-        if !row_y.is_finite() || !row_end.is_finite() || !cur_y.is_finite() {
-            return None;
-        }
-        total_h += ch + mv;
-    }
-    total_h += sum_axis_gaps(gap, count);
-    let content_h = total_h + inset_sum.height;
-    if !content_h.is_finite() {
-        return None;
-    }
+    let (content_h, uniform_row) = resolve_or_cache_cull_scan(
+        solver.store,
+        node.0,
+        c_start,
+        count,
+        gap,
+        inset,
+        inset_sum.height,
+        inner_w_opt,
+        align_items,
+        whole_rows,
+    )?;
     let outer_h = match known.height {
         Some(h) => h,
         None if inputs.sizing_mode == SizingMode::InherentSize => {
@@ -535,19 +498,20 @@ pub(super) fn try_enter_culled_column(
         first_baseline: None,
         overflow_rect: Rect::ZERO,
         oof_candidates: OofCandidates::new(),
-        uniform_row: if all_same { last_full.map(|(_, r)| r) } else { None },
+        uniform_row,
     };
     match step_culled_column(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
-        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
     }
 }
 
-pub(super) fn step_culled_column(
+pub(crate) fn step_culled_column(
     solver: &mut LayoutSolver<'_, '_>,
     s: &mut CullResumeState,
     mut child_out: Option<LayoutOutput>,
 ) -> StepOutcome {
+    let list_slot = if s.cursor < s.count { solver.store.scroll_cull_targets[s.target_idx].list_slot.0 } else { UNMOUNTED };
     let mut last_style: Option<(usize, ResolvedRow)> = None;
     while s.cursor < s.count {
         let k = s.cursor;
@@ -601,6 +565,7 @@ pub(super) fn step_culled_column(
         if materialize {
             let mut lo = if s.waiting {
                 s.waiting = false;
+                solver.store.clear_cull_materializing_for(list_slot);
                 child_out.take().expect("culled child output")
             } else {
                 let inp = LayoutInput {
@@ -616,7 +581,9 @@ pub(super) fn step_culled_column(
                     },
                     vertical_margins_are_collapsible: Line::FALSE,
                 };
+                solver.store.note_cull_child_materializing(list_slot, child.0, k);
                 if let Some(out) = solver.try_eval_immediate(child, inp, s.whole_rows) {
+                    solver.store.clear_cull_materializing_for(list_slot);
                     out
                 } else {
                     s.waiting = true;
@@ -656,6 +623,9 @@ pub(super) fn step_culled_column(
                 contain,
                 s.is_scroll,
             ));
+        } else if let Some(u) = s.uniform_row {
+            step_uniform_culled_run(solver.store, s, list_slot, k, row_y, u);
+            continue;
         } else {
             s.culled_count += 1;
             solver.store.set_box_layout(
@@ -711,6 +681,9 @@ pub(super) fn step_culled_column(
         size: size - s.border.sum_axes(),
         offset: Point { x: s.border.left, y: s.border.top },
     });
+    if list_slot != UNMOUNTED {
+        solver.store.clear_cull_materializing_for(list_slot);
+    }
     StepOutcome::Done(out)
 }
 
@@ -1006,5 +979,102 @@ mod tests {
             s
         }));
         assert!(!entered_uniform_row(|_| cold.clone()));
+    }
+
+    #[test]
+    fn cull_cache_hits_across_probes_and_vertical_mixed_sets_all_same_false() {
+        let count = MIN_SCROLL_CULL_ROWS as u32;
+        let build = |mixed: bool| {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut rows = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+                leaf_s.set_size(Size::new(length(20.0), length(10.0)));
+                let leaf = add_node(&mut st, 10_000 + i as u64, 1_000 + i, leaf_s, &[]);
+                let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+                rs.set_width(percent(1.0));
+                rs.set_height(length(if mixed && i == 17 { 28.0 } else { 20.0 }));
+                rows.push(add_node(&mut st, 1_000 + i as u64, 10 + i, rs, &[leaf]));
+            }
+            let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+            ls.set_width(percent(1.0));
+            ls.set_overflow(Overflow::Clip, Overflow::Scroll);
+            let list = add_node(&mut st, 1, 0, ls, &rows);
+            st.finish_flatten();
+            st.set_scroll_cull_targets(vec![ScrollCullTarget::new(
+                list,
+                list,
+                0.0,
+                0.0,
+                false,
+                vec![],
+            )]);
+            (st, list)
+        };
+
+        // 1. Uniform list: vertical-only probe sets `all_same = true`, then MaxContent, MinContent,
+        //    and PerformLayout (plus width toggle 960 -> 1280) all hit the cached entry.
+        let (mut st, list) = build(false);
+        let run_probe = |st: &mut LayoutStore, run_mode: RunMode, axis: RequestedAxis, kw: Option<f32>, kh: Option<f32>, avail_h: AvailableSpace| {
+            let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+                compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+            };
+            let mut solver = LayoutSolver {
+                store: st,
+                measure: &mut measure,
+                leaf_parent_independent: false,
+                computed_nodes: 0,
+                completed: true,
+            };
+            let inp = LayoutInput {
+                run_mode,
+                sizing_mode: SizingMode::ContentSize,
+                axis,
+                known_dimensions: Size { width: kw, height: kh },
+                known_dimensions_are_definite: Size { width: kw.is_some(), height: kh.is_some() },
+                parent_size: Size { width: kw, height: kh },
+                available_space: Size { width: AvailableSpace::MaxContent, height: avail_h },
+                vertical_margins_are_collapsible: Line::FALSE,
+            };
+            try_enter_culled_column(&mut solver, list, inp, 0, false).is_some()
+        };
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, None, None, AvailableSpace::MaxContent));
+        assert!(st.cull_column_caches[0].all_same);
+        assert_eq!(st.cull_column_caches[0].cached_inner_w_bits, None);
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, Some(960.0), None, AvailableSpace::MaxContent));
+        assert!(run_probe(&mut st, RunMode::ComputeSize, RequestedAxis::Vertical, Some(960.0), None, AvailableSpace::MinContent));
+        assert!(run_probe(&mut st, RunMode::PerformLayout, RequestedAxis::Both, Some(1280.0), Some(200.0), AvailableSpace::Definite(200.0)));
+        // Dropping `LayoutSolver` while suspended on `PushChild` resets `materializing_slot`.
+        assert_eq!(st.cull_column_caches[0].materializing_slot, crate::store::UNMOUNTED);
+        // Fast path A hit without rewriting `cached_inner_w_bits`.
+        assert_eq!(st.cull_column_caches[0].cached_inner_w_bits, None);
+
+        // 2. Mixed list: vertical-only probe must set `all_same = false` so PerformLayout never
+        //    reuses row 0's height for all rows.
+        let (mut st_mix, list_mix) = build(true);
+        let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+            compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        };
+        let mut solver = LayoutSolver {
+            store: &mut st_mix,
+            measure: &mut measure,
+            leaf_parent_independent: false,
+            computed_nodes: 0,
+            completed: true,
+        };
+        let inp = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Vertical,
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size { width: false, height: false },
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        assert!(try_enter_culled_column(&mut solver, list_mix, inp, 0, false).is_some());
+        drop(solver);
+        assert!(!st_mix.cull_column_caches[0].all_same);
     }
 }

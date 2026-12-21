@@ -1,10 +1,13 @@
 //! Edges on layered diagrams: each routed through [`Ctx`], broken where its label sits, with its
 //! heads at both ends and a hover trace.
 
+use std::ops::Range;
+
 use rune::{Align, Color, TextStyle};
 
 use super::draw::{Edge, Head, Line};
 use super::route::{Ctx, Route};
+use crate::canvas::model::cut::RunScratch;
 use crate::canvas::parts::{Kind, Part};
 use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, over_color, rounded_rect, smooth, unit};
 use crate::{DiagramStyle, adapt_stroke};
@@ -81,13 +84,14 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
         .enumerate()
         .filter_map(|(j, o)| o.as_ref().and_then(|o| o.1).map(|g| (j, g)))
         .collect();
-    for (i, e) in edges.iter().enumerate() {
+    let mut scratch = RunScratch::default();
+    for (i, (e, route)) in edges.iter().zip(routes).enumerate() {
         c.part(Some(Part::Index(Kind::Edge, i)));
         let start = c.ops.len();
         let (color, _) = pen(e, paint);
         let back = backs.get(i).copied().unwrap_or(paint.surface);
         let mut lit_label = None;
-        match &routes[i] {
+        match route {
             None => {
                 let s = labels[i].as_ref().map_or(0.0, |m| label_box(m)[0]);
                 let ctr = ctx.screen(ctx.placed.centers[e.from]);
@@ -110,43 +114,56 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                 let hits_curve = |rect: [f32; 4]| {
                     curve_box[2] >= rect[0] && curve_box[0] <= rect[2] && curve_box[3] >= rect[1] && curve_box[1] <= rect[3]
                 };
-                let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
                 // Cut the edge's own label first. Further cuts (titles and other labels)
                 // and dash expansion must preserve which side of this gap owns each op.
-                let mut runs = match *gap {
-                    Some(g) if hits_curve(g) => outside(&r.curve, g),
-                    _ => vec![r.curve.clone()],
-                };
-                // Keep the material joins before any other cuts or dashing.
-                let joins = match runs.as_slice() {
-                    [left, right] => Some([left[0], *left.last().unwrap(), right[0], *right.last().unwrap()]),
-                    [line] if gap.is_none() && !line.is_empty() => {
-                        let (a, b) = (line[0], *line.last().unwrap());
-                        Some([a, a, b, b])
+                // When no obstacle hits `curve_box`, skip `RunScratch` and pass `r.curve` directly.
+                let mut in_scratch = false;
+                let (joins, mut split) = match gap {
+                    Some(g) if hits_curve(g) => {
+                        scratch.cut_single(&r.curve, g);
+                        in_scratch = true;
+                        let ranges = scratch.ranges();
+                        let pts = scratch.pts();
+                        // Keep the material joins before any other cuts or dashing.
+                        let joins = match ranges {
+                            [left, right] => {
+                                let a = &pts[left.clone()];
+                                let b = &pts[right.clone()];
+                                Some([a[0], *a.last().unwrap(), b[0], *b.last().unwrap()])
+                            }
+                            _ => None,
+                        };
+                        (joins, (ranges.len() == 2).then_some(1))
                     }
-                    _ => None,
-                };
-                let mut split = (runs.len() == 2).then_some(1);
-                let mut cut = Vec::new();
-                for rect in titles.iter().copied().chain(others).filter(|&r| hits_curve(r)) {
-                    let mut before = 0;
-                    for (j, run) in runs.iter().enumerate() {
-                        cut.extend(outside(run, rect));
-                        if split.is_some_and(|n| j < n) {
-                            before = cut.len();
-                        }
+                    _ => {
+                        let joins = (gap.is_none() && !r.curve.is_empty()).then(|| {
+                            let (a, b) = (r.curve[0], *r.curve.last().unwrap());
+                            [a, a, b, b]
+                        });
+                        (joins, None)
                     }
-                    split = split.map(|_| before);
-                    std::mem::swap(&mut runs, &mut cut);
-                    cut.clear();
+                };
+                let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
+                for rect in titles.iter().copied().chain(others).filter(|&rect| hits_curve(rect)) {
+                    if in_scratch {
+                        scratch.cut_all(rect, &mut split);
+                    } else {
+                        scratch.cut_single(&r.curve, rect);
+                        in_scratch = true;
+                    }
                 }
                 let tips = [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)];
-                let (far, end_head) = draw_connector(c, &runs, tips, e, paint, split);
+                let runs = if in_scratch {
+                    Runs::Flat { pts: scratch.pts(), ranges: scratch.ranges() }
+                } else {
+                    Runs::OwnedOne(r.curve)
+                };
+                let (far, end_head) = draw_connector(c, runs, tips, e, paint, split);
                 if let Some(joins) = joins && end_head.start > 0 {
                     let ink = crate::canvas::model::RouteInk { tips, end_head, joins };
                     c.routes.push((start, far, ink));
                 }
-                if let (Some(m), Some(at), Some(g)) = (&labels[i], r.label, *gap) {
+                if let (Some(m), Some(at), Some(g)) = (&labels[i], r.label, gap) {
                     // Every label sits on a chip a shade off what's behind it, so it reads as the
                     // edge's tag (and hides a subgraph's border it lands on, as the line does).
                     let chip = [g[0] + 1.0, g[1] + 1.0, g[2] - 1.0, g[3] - 1.0];
@@ -163,33 +180,83 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
     c.part(None);
 }
 
+#[cfg(test)]
 pub(crate) use crate::canvas::model::cut::outside;
 
 /// Draws `e` along `runs` (its curve, broken where a label sits) with its heads at `tips`
 /// (`[start, end]`, each a tip and the unit direction it points).
 pub(crate) fn connector(c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2], e: &Edge, paint: &DiagramStyle) {
-    draw_connector(c, runs, tips, e, paint, None);
+    draw_connector(c, Runs::Vecs(runs), tips, e, paint, None);
+}
+
+/// Draws `e` along a single borrowed polyline `run` with its heads at `tips`, avoiding an extra
+/// `Vec` wrapper when the caller already has a stack or flat slice.
+pub(crate) fn connector_run(c: &mut Canvas, run: &[[f32; 2]], tips: [([f32; 2], [f32; 2]); 2], e: &Edge, paint: &DiagramStyle) {
+    draw_connector(c, Runs::One(run), tips, e, paint, None);
+}
+
+enum Runs<'a> {
+    One(&'a [[f32; 2]]),
+    OwnedOne(Vec<[f32; 2]>),
+    Flat { pts: &'a [[f32; 2]], ranges: &'a [Range<usize>] },
+    Vecs(&'a [Vec<[f32; 2]>]),
+}
+
+fn push_run_slice(c: &mut Canvas, run: &[[f32; 2]], line: Line, width: f32, color: Color) {
+    if line == Line::Dotted {
+        c.dashed(run, width, color, 3.0, 3.0);
+    } else if run.len() >= 2 {
+        c.stroke(run.to_vec(), false, width, color);
+    }
 }
 
 fn draw_connector(
-    c: &mut Canvas, runs: &[Vec<[f32; 2]>], tips: [([f32; 2], [f32; 2]); 2],
+    c: &mut Canvas, runs: Runs<'_>, tips: [([f32; 2], [f32; 2]); 2],
     e: &Edge, paint: &DiagramStyle, split: Option<usize>,
-) -> (Option<std::ops::Range<usize>>, std::ops::Range<usize>) {
+) -> (Option<Range<usize>>, Range<usize>) {
     if e.line == Line::Invisible { return (None, 0..0); }
     let start = c.ops.len();
     let (color, width) = pen(e, paint);
     let mut far = None;
-    for (i, run) in runs.iter().enumerate() {
-        if split == Some(i) {
-            far = Some(c.ops.len() - start);
+    let count = match runs {
+        Runs::One(run) => {
+            if split == Some(0) {
+                far = Some(0);
+            }
+            push_run_slice(c, run, e.line, width, color);
+            1
         }
-        if e.line == Line::Dotted {
-            c.dashed(run, width, color, 3.0, 3.0);
-        } else {
-            c.stroke(run.clone(), false, width, color);
+        Runs::OwnedOne(run) => {
+            if split == Some(0) {
+                far = Some(0);
+            }
+            if e.line == Line::Dotted {
+                c.dashed(&run, width, color, 3.0, 3.0);
+            } else {
+                c.stroke(run, false, width, color);
+            }
+            1
         }
-    }
-    if split == Some(runs.len()) {
+        Runs::Flat { pts, ranges } => {
+            for (i, range) in ranges.iter().enumerate() {
+                if split == Some(i) {
+                    far = Some(c.ops.len() - start);
+                }
+                push_run_slice(c, &pts[range.clone()], e.line, width, color);
+            }
+            ranges.len()
+        }
+        Runs::Vecs(list) => {
+            for (i, run) in list.iter().enumerate() {
+                if split == Some(i) {
+                    far = Some(c.ops.len() - start);
+                }
+                push_run_slice(c, run, e.line, width, color);
+            }
+            list.len()
+        }
+    };
+    if split == Some(count) {
         far = Some(c.ops.len() - start);
     }
     let shaft = c.ops.len() - start;

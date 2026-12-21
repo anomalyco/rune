@@ -10,6 +10,7 @@
 //! as the glide lands (`restore_above`), again with the offset taking it up; at a pinned end,
 //! it grows from its bottom instead, the header rising back to the top (`ride_from_end`).
 use super::*;
+use crate::runtime::input::focus::set::fallback::find_node_at_path_indexed;
 
 /// The farthest a fold's own spring carries it across its viewport: at most this share of the
 /// window, and never more than 320 pt. The rest lands at once out of view (`Stage::StopAt`), so
@@ -370,7 +371,7 @@ impl RuntimeCore {
         while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
         let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
             k.viewport == *viewport
-                && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
+                && (find_node_at_path_indexed(&self.tree, nodes, &k.path).is_some_and(|i| i < end)
                     || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
                         *vp == nodes[c].path
                             && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
@@ -387,7 +388,8 @@ impl RuntimeCore {
             }
             return 0.0;
         }
-        self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| nodes.iter().position(|n| n.path == path) });
+        let tree = &self.tree;
+        self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| find_node_at_path_indexed(tree, nodes, path) });
         if !pinned && self.paint.drawn.len() == self.tree.nodes.len()
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
             && let Some(i) = self.tree.nodes.iter().position(|n| n.id == below.id)

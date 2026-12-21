@@ -346,9 +346,10 @@ impl ImeSync {
     let (_window, _focused) = (window, focused);
 }
 
-/// Returns the current IME cursor area converted to window points.
+/// Returns the current IME cursor area converted to window points (`None` when the focused field
+/// or any ancestor is secure).
 #[doc(hidden)] pub fn ime_area_window(rt: &RuntimeCore) -> Option<[f32; 4]> {
-    rt.ime_area.map(|a| rt.to_window(a))
+    rt.window_ime_area()
 }
 
 /// Takes any pending IME reset flag and returns the current IME cursor area in window points.
@@ -420,7 +421,7 @@ fn ime_sync_step_inner(
         reset,
         area,
         purpose: rt.edit.ime_purpose,
-        secure_focus: rt.has_secure_focus(),
+        secure_focus: rt.focused_ime_is_secure(),
         focused,
         scale: rt.window_scale(),
         keep_warm,
@@ -561,7 +562,7 @@ fn windows_active_layout_uses_ime() -> bool {
     }
     if ime_state.is_os_associated()
         || !window.has_focus()
-        || rt.has_secure_focus()
+        || rt.focused_ime_is_secure()
         || windows_active_layout_uses_ime()
     {
         return;
@@ -601,7 +602,7 @@ fn windows_active_layout_uses_ime() -> bool {
     let keep_warm = was_associated
         && focused
         && rt.ime_area.is_none()
-        && !rt.has_secure_focus()
+        && !rt.focused_ime_is_secure()
         && crate::platform::ime::install(window)
         && !windows_active_layout_uses_ime();
     #[cfg(not(target_os = "windows"))]

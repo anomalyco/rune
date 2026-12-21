@@ -90,9 +90,8 @@ pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
-pub(crate) struct Budget<K, V> {
-    map: HashMap<K, Slot<V>, BuildHasherDefault<rune_motion::Fx>>,
-    bytes: usize,
+/// Non-generic accounting, commit-generation, and gauge state shared across all `Budget<K, V>` instantiations.
+struct BudgetMeta {
     gauge_payload_bytes: usize,
     limit: usize,
     clock: u64,
@@ -102,22 +101,193 @@ pub(crate) struct Budget<K, V> {
     evict_exhausted_commit: u64,
     per_runtime: bool,
     gauge: Option<procwatch::Lease>,
-    #[cfg(test)]
-    evict_scans: usize,
 }
 
-impl<K: Hash + Eq, V> Budget<K, V> {
-    fn build(limit: usize, per_runtime: bool, gauge: Option<procwatch::Lease>) -> Self {
-        Budget {
-            map: HashMap::default(),
-            bytes: 0,
+#[derive(Clone, Copy)]
+struct SlotStamp {
+    bytes: usize,
+    gauge_bytes: usize,
+    commit: u64,
+    prev_live: u64,
+    touched_at: TouchedAt,
+}
+
+#[derive(Clone, Copy)]
+enum ShrinkAction {
+    Keep,
+    Fit,
+    To(usize),
+}
+
+#[inline(never)]
+fn slot_is_live(commit: u64, prev_live: u64) -> bool {
+    rune::is_live_commit(commit) || rune::is_live_commit(prev_live)
+}
+
+#[inline(never)]
+fn resolve_prev_live(old_commit: u64, old_prev_live: u64, now: u64) -> u64 {
+    if old_commit != now && rune::is_live_commit(old_commit) {
+        old_commit
+    } else if rune::is_live_commit(old_prev_live) {
+        old_prev_live
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+fn desired_shrink_cap(len: usize, capacity: usize, at_rest: bool) -> ShrinkAction {
+    if len == 0 {
+        let empty_limit = if at_rest { 0 } else { 16 };
+        return if capacity > empty_limit { ShrinkAction::Fit } else { ShrinkAction::Keep };
+    }
+    let cap = len.saturating_mul(2).max(8);
+    let threshold = if at_rest { hash_usable_cap(cap) } else { cap.saturating_mul(2).max(hash_usable_cap(cap)) };
+    if capacity > threshold { ShrinkAction::To(cap) } else { ShrinkAction::Keep }
+}
+
+#[cfg(feature = "code-editor")]
+#[inline(never)]
+fn select_lru_to_cutoff(mut bytes: usize, max_bytes: usize, mut candidates: Vec<(u64, usize)>) -> Option<u64> {
+    rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| a < b);
+    let mut last = None;
+    for (used, b) in candidates {
+        if bytes <= max_bytes {
+            break;
+        }
+        bytes = bytes.saturating_sub(b);
+        last = Some(used);
+    }
+    last
+}
+
+impl BudgetMeta {
+    #[inline(never)]
+    fn new(limit: usize, per_runtime: bool, gauge: Option<&'static procwatch::Gauge>) -> Self {
+        BudgetMeta {
             gauge_payload_bytes: 0,
             limit,
             clock: 0,
             last_sweep: 0,
             evict_exhausted_commit: 0,
             per_runtime,
-            gauge,
+            gauge: gauge.map(procwatch::Lease::empty),
+        }
+    }
+
+    #[inline(never)]
+    fn current_commit(&self) -> u64 {
+        if self.per_runtime { rune::runtime_commit_generation() } else { rune::commit_generation() }
+    }
+
+    #[inline(never)]
+    fn sync_gauge(&mut self, table_bytes: usize) {
+        if let Some(g) = &mut self.gauge {
+            g.set(self.gauge_payload_bytes.saturating_add(table_bytes));
+        }
+    }
+
+    #[inline(never)]
+    fn record_hit(&mut self, now: u64, used: &mut u64, commit: &mut u64, prev_live: &mut u64) {
+        self.clock += 1;
+        *used = self.clock;
+        if !self.per_runtime && *commit != now && rune::is_live_commit(*commit) {
+            *prev_live = *commit;
+        }
+        *commit = now;
+    }
+
+    #[inline(never)]
+    fn begin_insert(&self, total_bytes: usize) -> (u64, bool) {
+        let now = self.current_commit();
+        let should_sweep = now > 0 && total_bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL;
+        (now, should_sweep)
+    }
+
+    #[inline(never)]
+    fn prepare_insert_slot(&mut self, now: u64, existing: Option<(u64, u64)>) -> (u64, u64) {
+        self.clock += 1;
+        let prev_live = match existing {
+            Some((old_commit, old_prev_live)) => resolve_prev_live(old_commit, old_prev_live, now),
+            None => 0,
+        };
+        (self.clock, prev_live)
+    }
+
+    #[inline(never)]
+    fn account_insert(
+        &mut self,
+        total_bytes: &mut usize,
+        now: u64,
+        removed: Option<(usize, usize)>,
+        added: (usize, usize),
+    ) -> bool {
+        if let Some((old_bytes, old_gauge)) = removed {
+            *total_bytes -= old_bytes;
+            self.gauge_payload_bytes -= old_gauge;
+        }
+        *total_bytes += added.0;
+        self.gauge_payload_bytes += added.1;
+        *total_bytes > self.limit && (now == 0 || self.evict_exhausted_commit != now)
+    }
+
+    #[inline(never)]
+    fn retain_if_fresh(&mut self, bytes: &mut usize, now: u64, now_wall: TouchedAt, slot: SlotStamp) -> bool {
+        let keep = slot.commit == 0
+            || slot.commit == now
+            || (!self.per_runtime && slot_is_live(slot.commit, slot.prev_live))
+            || (now.saturating_sub(slot.commit) <= STALE_COMMITS && !wall_stale(slot.touched_at, now_wall));
+        if !keep {
+            *bytes -= slot.bytes;
+            self.gauge_payload_bytes -= slot.gauge_bytes;
+        }
+        keep
+    }
+
+    #[inline(never)]
+    fn select_evict_cutoff(
+        &mut self,
+        now: u64,
+        mut bytes: usize,
+        mut old: Vec<(u64, usize, usize)>,
+    ) -> Option<(u64, usize, usize)> {
+        rune_core::sort::small_sort_unstable_by(&mut old, |a, b| a < b);
+        let target = self.limit / 4 * 3;
+        let mut gauge_payload = self.gauge_payload_bytes;
+        // Every lookup gets its own stamp, so evicting up to a stamp evicts exactly these.
+        let mut last = None;
+        for (used, b, gb) in old {
+            if bytes <= target {
+                break;
+            }
+            bytes -= b;
+            gauge_payload -= gb;
+            last = Some(used);
+        }
+        if now > 0 && bytes > target {
+            // Every non-live entry was evicted (or none existed) and the cache still exceeds
+            // target; later inserts in the same commit cannot make any remaining slot evictable.
+            self.evict_exhausted_commit = now;
+        }
+        last.map(|cutoff| (cutoff, bytes, gauge_payload))
+    }
+}
+
+pub(crate) struct Budget<K, V> {
+    map: HashMap<K, Slot<V>, BuildHasherDefault<rune_motion::Fx>>,
+    bytes: usize,
+    meta: BudgetMeta,
+    #[cfg(test)]
+    evict_scans: usize,
+}
+
+impl<K: Hash + Eq, V> Budget<K, V> {
+    #[inline]
+    fn build(limit: usize, per_runtime: bool, gauge: Option<&'static procwatch::Gauge>) -> Self {
+        Budget {
+            map: HashMap::default(),
+            bytes: 0,
+            meta: BudgetMeta::new(limit, per_runtime, gauge),
             #[cfg(test)]
             evict_scans: 0,
         }
@@ -129,18 +299,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
-        Self::build(limit, false, Some(procwatch::Lease::empty(gauge)))
+        Self::build(limit, false, Some(gauge))
     }
 
     /// Creates a gauge-tracked budget stamped with the active runtime's own commit generation
     /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
     pub(crate) fn per_runtime_with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
-        Self::build(limit, true, Some(procwatch::Lease::empty(gauge)))
-    }
-
-    #[inline]
-    fn current_commit(&self) -> u64 {
-        if self.per_runtime { rune::runtime_commit_generation() } else { rune::commit_generation() }
+        Self::build(limit, true, Some(gauge))
     }
 
     /// Estimated heap bytes occupied by the `HashMap` bucket table (`capacity * (entry + ctrl byte)`).
@@ -151,12 +316,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        if self.gauge.is_some() {
-            let total = self.gauge_payload_bytes.saturating_add(self.table_bytes());
-            if let Some(g) = &mut self.gauge {
-                g.set(total);
-            }
-        }
+        self.meta.sync_gauge(self.table_bytes());
     }
 
     pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
@@ -174,18 +334,14 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.get_inner(key, || TouchedAt::from_instant(wall))
     }
 
+    #[inline]
     fn get_inner<Q: Hash + Eq + ?Sized>(&mut self, key: &Q, wall: impl FnOnce() -> TouchedAt) -> Option<&V>
     where
         K: Borrow<Q>,
     {
-        let now = self.current_commit();
+        let now = self.meta.current_commit();
         let slot = self.map.get_mut(key)?;
-        self.clock += 1;
-        slot.used = self.clock;
-        if !self.per_runtime && slot.commit != now && rune::is_live_commit(slot.commit) {
-            slot.prev_live = slot.commit;
-        }
-        slot.commit = now;
+        self.meta.record_hit(now, &mut slot.used, &mut slot.commit, &mut slot.prev_live);
         slot.touched_at = wall();
         Some(&slot.value)
     }
@@ -198,6 +354,14 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.map.get(key).map(|s| &s.value)
     }
 
+    /// Returns a reference to the stored key equal to `key` without counting it as used.
+    pub(crate) fn get_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&K>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get_key_value(key).map(|(k, _)| k)
+    }
+
     /// Drops `key`, returning whether it was there.
     pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> bool
     where
@@ -205,8 +369,8 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     {
         let Some(slot) = self.map.remove(key) else { return false };
         self.bytes -= slot.bytes;
-        self.gauge_payload_bytes -= slot.gauge_bytes;
-        self.shrink_sparse();
+        self.meta.gauge_payload_bytes -= slot.gauge_bytes;
+        self.apply_shrink(false);
         self.sync_gauge();
         true
     }
@@ -216,7 +380,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     where
         K: Borrow<Q>,
     {
-        let now = self.current_commit();
+        let now = self.meta.current_commit();
         now > 0 && self.map.get(key).is_some_and(|s| s.commit == now)
     }
 
@@ -229,12 +393,12 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// Disjoint payload bytes reported to the gauge (excluding `table_bytes`).
     #[cfg(test)]
     pub(crate) fn gauge_payload_bytes(&self) -> usize {
-        self.gauge_payload_bytes
+        self.meta.gauge_payload_bytes
     }
 
     #[cfg(test)]
     pub(crate) fn gauge_bytes(&self) -> usize {
-        self.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
+        self.meta.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
     }
 
     #[cfg(test)]
@@ -249,27 +413,53 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity at rest.
     pub(crate) fn rest(&mut self) {
-        if self.per_runtime {
+        if self.meta.per_runtime {
             self.rest_at(rune::runtime_commit_generation());
             return;
         }
-        let now = rune::commit_generation();
-        self.last_sweep = now;
-        self.map.retain(|_, s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
+        self.meta.last_sweep = rune::commit_generation();
+        self.map.retain(|_, s| slot_is_live(s.commit, s.prev_live));
         self.finish_rest();
     }
 
     /// Drops entries not used in `now` (this runtime's last commit) and shrinks sparse capacity.
     pub(crate) fn rest_at(&mut self, now: u64) {
-        self.last_sweep = now;
+        self.meta.last_sweep = now;
         self.map.retain(|_, s| now > 0 && s.commit == now);
+        self.finish_rest();
+    }
+
+    /// Like [`Self::rest`], also dropping live entries whose individual byte weight exceeds `limit`
+    /// so a single oversized entry does not stay pinned past idle rest.
+    pub(crate) fn rest_evict_oversized(&mut self) {
+        let limit = self.meta.limit;
+        if self.meta.per_runtime {
+            let now = rune::runtime_commit_generation();
+            self.meta.last_sweep = now;
+            self.map.retain(|_, s| now > 0 && s.commit == now && s.bytes <= limit);
+        } else {
+            self.meta.last_sweep = rune::commit_generation();
+            self.map.retain(|_, s| slot_is_live(s.commit, s.prev_live) && s.bytes <= limit);
+        }
+        self.finish_rest();
+    }
+
+    /// Drops every entry (including entries touched in a live commit), releases bucket-table
+    /// capacity to zero, and zeroes the gauge lease.
+    pub(crate) fn rest_clear(&mut self) {
+        self.meta.last_sweep = self.meta.current_commit();
+        if self.map.is_empty() && self.map.capacity() == 0 {
+            self.meta.evict_exhausted_commit = 0;
+            return;
+        }
+        self.map.clear();
         self.finish_rest();
     }
 
     /// Sweeps stale entries older than [`STALE_COMMITS`] (or [`STALE_WALL_AGE`] on native) and
     /// shrinks sparse capacity with hysteresis while keeping warm entries cached.
     pub(crate) fn trim_unused(&mut self) {
-        let now = self.current_commit();
+        let now = self.meta.current_commit();
         self.trim_unused_at(now);
     }
 
@@ -282,7 +472,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused_at_wall(&mut self, now_wall: rune::time::Instant) {
-        let now = self.current_commit();
+        let now = self.meta.current_commit();
         self.trim_unused_inner(now, TouchedAt::from_instant(now_wall));
     }
 
@@ -290,29 +480,17 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if now > 0 {
             self.sweep_stale(now, now_wall);
         }
-        self.shrink_sparse();
+        self.apply_shrink(false);
         self.sync_gauge();
     }
 
     fn finish_rest(&mut self) {
-        self.evict_exhausted_commit = 0;
-        let (mut bytes, mut gauge_payload) = (0usize, 0usize);
-        for s in self.map.values() {
-            bytes += s.bytes;
-            gauge_payload += s.gauge_bytes;
-        }
+        self.meta.evict_exhausted_commit = 0;
+        let (bytes, gauge_payload) =
+            self.map.values().fold((0usize, 0usize), |(b, g), s| (b + s.bytes, g + s.gauge_bytes));
         self.bytes = bytes;
-        self.gauge_payload_bytes = gauge_payload;
-        if self.map.is_empty() {
-            if self.map.capacity() > 0 {
-                self.map.shrink_to_fit();
-            }
-        } else {
-            let cap = (self.map.len().saturating_mul(2)).max(8);
-            if self.map.capacity() > hash_usable_cap(cap) {
-                self.map.shrink_to(cap);
-            }
-        }
+        self.meta.gauge_payload_bytes = gauge_payload;
+        self.apply_shrink(true);
         self.sync_gauge();
     }
 
@@ -334,36 +512,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     fn insert_inner(&mut self, key: K, value: V, bytes: usize, gauge_bytes: usize, wall: TouchedAt) -> bool {
-        let now = self.current_commit();
-        let mut evicted = false;
-        if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
-            evicted |= self.sweep_stale(now, wall);
-        }
-        self.clock += 1;
-        let prev_live = if !self.per_runtime {
-            self.map
-                .get(&key)
-                .map(|old| {
-                    if old.commit != now && rune::is_live_commit(old.commit) {
-                        old.commit
-                    } else if rune::is_live_commit(old.prev_live) {
-                        old.prev_live
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let slot = Slot { value, bytes, gauge_bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
-        if let Some(old) = self.map.insert(key, slot) {
-            self.bytes -= old.bytes;
-            self.gauge_payload_bytes -= old.gauge_bytes;
-        }
-        self.bytes += bytes;
-        self.gauge_payload_bytes += gauge_bytes;
-        if self.bytes > self.limit && (now == 0 || self.evict_exhausted_commit != now) {
+        let (now, should_sweep) = self.meta.begin_insert(self.bytes);
+        let mut evicted = should_sweep && self.sweep_stale(now, wall);
+        let existing = if self.meta.per_runtime { None } else { self.map.get(&key).map(|o| (o.commit, o.prev_live)) };
+        let (used, prev_live) = self.meta.prepare_insert_slot(now, existing);
+        let slot = Slot { value, bytes, gauge_bytes, used, commit: now, prev_live, touched_at: wall };
+        let removed = self.map.insert(key, slot).map(|old| (old.bytes, old.gauge_bytes));
+        if self.meta.account_insert(&mut self.bytes, now, removed, (bytes, gauge_bytes)) {
             evicted |= self.evict(now);
         }
         self.sync_gauge();
@@ -371,43 +526,35 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     fn sweep_stale(&mut self, now: u64, now_wall: TouchedAt) -> bool {
-        self.last_sweep = now;
-        if self.map.is_empty() {
+        self.meta.last_sweep = now;
+        let before = self.map.len();
+        if before == 0 {
             return false;
         }
-        let before = self.map.len();
-        let per_runtime = self.per_runtime;
-        let bytes = &mut self.bytes;
-        let gauge_payload = &mut self.gauge_payload_bytes;
+        let (bytes, meta) = (&mut self.bytes, &mut self.meta);
         self.map.retain(|_, s| {
-            let keep = s.commit == 0
-                || s.commit == now
-                || (!per_runtime && (rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live)))
-                || (now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, now_wall));
-            if !keep {
-                *bytes -= s.bytes;
-                *gauge_payload -= s.gauge_bytes;
-            }
-            keep
+            let stamp = SlotStamp {
+                bytes: s.bytes,
+                gauge_bytes: s.gauge_bytes,
+                commit: s.commit,
+                prev_live: s.prev_live,
+                touched_at: s.touched_at,
+            };
+            meta.retain_if_fresh(bytes, now, now_wall, stamp)
         });
         let removed = self.map.len() < before;
         if removed {
-            self.evict_exhausted_commit = 0;
-            self.shrink_sparse();
+            self.meta.evict_exhausted_commit = 0;
+            self.apply_shrink(false);
         }
         removed
     }
 
-    fn shrink_sparse(&mut self) {
-        if self.map.is_empty() {
-            if self.map.capacity() > 16 {
-                self.map.shrink_to_fit();
-            }
-            return;
-        }
-        let cap = (self.map.len().saturating_mul(2)).max(8);
-        if self.map.capacity() > cap.saturating_mul(2).max(hash_usable_cap(cap)) {
-            self.map.shrink_to(cap);
+    fn apply_shrink(&mut self, at_rest: bool) {
+        match desired_shrink_cap(self.map.len(), self.map.capacity(), at_rest) {
+            ShrinkAction::Keep => {}
+            ShrinkAction::Fit => self.map.shrink_to_fit(),
+            ShrinkAction::To(cap) => self.map.shrink_to(cap),
         }
     }
 
@@ -419,36 +566,22 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             self.evict_scans += 1;
         }
         // Outside any commit (a test, a tool) nothing counts as on screen.
-        let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
-        let mut old: Vec<(u64, usize, usize)> =
-            self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes, s.gauge_bytes)).collect();
-        rune_core::sort::small_sort_unstable_by(&mut old, |a, b| a < b);
-        let target = self.limit / 4 * 3;
-        let mut bytes = self.bytes;
-        let mut gauge_payload = self.gauge_payload_bytes;
-        // Every lookup gets its own stamp, so evicting up to a stamp evicts exactly these.
-        let mut last = None;
-        for (used, b, gb) in old {
-            if bytes <= target {
-                break;
-            }
-            bytes -= b;
-            gauge_payload -= gb;
-            last = Some(used);
-        }
-        if now > 0 && bytes > target {
-            // Every non-live entry was evicted (or none existed) and the cache still exceeds
-            // target; later inserts in the same commit cannot make any remaining slot evictable.
-            self.evict_exhausted_commit = now;
-        }
-        let Some(last) = last else { return false };
+        let old: Vec<(u64, usize, usize)> = self
+            .map
+            .values()
+            .filter(|s| now == 0 || s.commit + 1 < now)
+            .map(|s| (s.used, s.bytes, s.gauge_bytes))
+            .collect();
+        let Some((last, bytes, gauge_payload)) = self.meta.select_evict_cutoff(now, self.bytes, old) else {
+            return false;
+        };
         let before = self.map.len();
-        self.map.retain(|_, s| kept(s) || s.used > last);
+        self.map.retain(|_, s| (now > 0 && s.commit + 1 >= now) || s.used > last);
         self.bytes = bytes;
-        self.gauge_payload_bytes = gauge_payload;
+        self.meta.gauge_payload_bytes = gauge_payload;
         let removed = self.map.len() < before;
         if removed {
-            self.shrink_sparse();
+            self.apply_shrink(false);
         }
         removed
     }
@@ -460,29 +593,15 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         if self.bytes <= max_bytes {
             return;
         }
-        let mut candidates: Vec<(u64, usize)> = self
-            .map
-            .iter()
-            .filter(|&(k, _)| k != keep)
-            .map(|(_, s)| (s.used, s.bytes))
-            .collect();
-        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| a < b);
-        let mut bytes = self.bytes;
-        let mut last = None;
-        for (used, b) in candidates {
-            if bytes <= max_bytes {
-                break;
-            }
-            bytes = bytes.saturating_sub(b);
-            last = Some(used);
-        }
-        let Some(last) = last else { return };
+        let candidates: Vec<(u64, usize)> =
+            self.map.iter().filter(|&(k, _)| k != keep).map(|(_, s)| (s.used, s.bytes)).collect();
+        let Some(last) = select_lru_to_cutoff(self.bytes, max_bytes, candidates) else { return };
         let before = self.map.len();
         self.map.retain(|k, s| k == keep || s.used > last);
         self.bytes = self.map.values().map(|s| s.bytes).sum();
         if self.map.len() < before {
-            self.evict_exhausted_commit = 0;
-            self.shrink_sparse();
+            self.meta.evict_exhausted_commit = 0;
+            self.apply_shrink(false);
         }
         self.sync_gauge();
     }

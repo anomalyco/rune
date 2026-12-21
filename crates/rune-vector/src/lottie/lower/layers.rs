@@ -7,7 +7,10 @@ use rune_json::Value;
 
 use rune_core::color::Color;
 use rune_shape::{Area, FillRule, Path};
-use crate::{MAX_GROUP_DEPTH, Track, VectorGroup, VectorMatte, VectorMatteMode, VectorNode, VectorShape};
+use crate::{
+    MAX_GROUP_DEPTH, Track, Transform2D, VectorGroup, VectorMatte, VectorMatteMode, VectorNode,
+    VectorShape,
+};
 use crate::lottie::anim::{LowerCtx, TimeMap, path_track_vertex_count};
 use crate::lottie::compose::parse_transform;
 use crate::lottie::limits::{LottieError, LottieWarningKind};
@@ -15,6 +18,8 @@ use crate::lottie::parse::{JsonObj, field_array, field_bool, field_f32, field_f6
 use crate::lottie::shapes::lower_shape_items;
 
 use super::masks::{extract_layer_mask, extract_matte_path};
+
+const MAX_PARENT_HOPS: usize = MAX_GROUP_DEPTH / 2;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_layers<'a>(
@@ -60,6 +65,7 @@ pub(super) fn lower_layers<'a>(
     }
 
     let mut matte_cache: FxHashMap<usize, Option<Track<Path>>> = FxHashMap::default();
+    let mut parent_cache: FxHashMap<usize, (Track<Transform2D>, usize)> = FxHashMap::default();
     let mut out = Vec::new();
     for idx in (0..layers.len()).rev() {
         if matte_sources[idx] {
@@ -238,7 +244,8 @@ pub(super) fn lower_layers<'a>(
         }
 
         // Apply ancestor parent transform chain (transforms only, matching After Effects).
-        let final_group = wrap_with_parents(layer, wrapped, layers, &by_ind, time, ctx)?;
+        let final_group =
+            wrap_with_parents(layer, wrapped, layers, &by_ind, time, &mut parent_cache, ctx)?;
         out.push(VectorNode::Group(final_group));
     }
 
@@ -251,24 +258,43 @@ fn wrap_with_parents(
     layers: &[Value],
     by_ind: &FxHashMap<i64, usize>,
     time: TimeMap,
+    parent_cache: &mut FxHashMap<usize, (Track<Transform2D>, usize)>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<VectorGroup, LottieError> {
-    let mut visited: Vec<i64> = Vec::new();
-    if let Some(ind) = field_i64(layer, "ind") {
-        visited.push(ind);
-    }
     let mut cur_parent = field_i64(layer, "parent");
+    if cur_parent.is_none() {
+        return Ok(group);
+    }
+    // Capacity accounts for the layer's own `ind` plus up to `MAX_PARENT_HOPS` ancestor `ind`s.
+    let mut visited = [0i64; MAX_PARENT_HOPS + 1];
+    let mut visited_len = 0usize;
+    if let Some(ind) = field_i64(layer, "ind") {
+        visited[0] = ind;
+        visited_len = 1;
+    }
     let mut hops = 0usize;
     while let Some(pid) = cur_parent {
-        if hops >= MAX_GROUP_DEPTH / 2 || visited.contains(&pid) {
+        if hops >= MAX_PARENT_HOPS || visited[..visited_len].contains(&pid) {
             ctx.warn(LottieWarningKind::ParentCycleBroken, "cyclic layer parent chain broken");
             break;
         }
-        visited.push(pid);
+        visited[visited_len] = pid;
+        visited_len += 1;
         hops += 1;
         let Some(&p_idx) = by_ind.get(&pid) else { break };
         let Some(p_layer) = layers[p_idx].as_object() else { break };
-        let (p_xform, _) = parse_transform(obj_get(p_layer, "ks"), time, ctx)?;
+        let p_xform = if let Some((cached, charged)) = parent_cache.get(&p_idx) {
+            if *charged > 0 {
+                ctx.count_keyframes(*charged)?;
+            }
+            cached.clone()
+        } else {
+            let before = ctx.keys_seen;
+            let (xform, _) = parse_transform(obj_get(p_layer, "ks"), time, ctx)?;
+            let charged = ctx.keys_seen.saturating_sub(before);
+            parent_cache.insert(p_idx, (xform.clone(), charged));
+            xform
+        };
         group = VectorGroup::new().transform(p_xform).group(group);
         cur_parent = field_i64(p_layer, "parent");
     }

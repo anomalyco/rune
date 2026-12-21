@@ -250,6 +250,21 @@ struct PerScriptFallbacks {
     others: Vec<(Language, Vec<FamilyId>)>,
 }
 
+/// Monotonic non-zero counter matching `FontBlob::id()` (`AtomicU64` + `Relaxed`, native & wasm32).
+static NEXT_COLLECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-[`CollectionData`] identity that allocates a fresh non-zero ID on `default()` and every
+/// `clone()` (so `Arc::make_mut` COW forks and `make_shared()` never alias sibling caches).
+struct CollectionId(u64);
+impl Default for CollectionId {
+    #[inline]
+    fn default() -> Self { Self(NEXT_COLLECTION_ID.fetch_add(1, Ordering::Relaxed)) }
+}
+impl Clone for CollectionId {
+    #[inline]
+    fn clone(&self) -> Self { Self::default() }
+}
+
 #[derive(Clone, Default)]
 struct CollectionData {
     families: Vec<FamilyEntry>,
@@ -262,6 +277,7 @@ struct CollectionData {
     retired_blobs: FxHashMap<u64, FontBlob>,
     next_source_id: u32,
     mutation_epoch: u64,
+    collection_id: CollectionId,
 }
 
 impl CollectionData {
@@ -446,6 +462,7 @@ struct SharedCollectionInner {
     data: RwLock<CollectionData>,
     family_count: AtomicUsize,
     mutation_epoch: AtomicU64,
+    collection_id: u64,
 }
 
 enum FamilyFaces<'a> {
@@ -490,12 +507,12 @@ impl FontCollection {
     pub fn make_shared(&mut self) {
         if let CollectionStorage::Private(arc) = &self.storage {
             let data = (**arc).clone();
-            let count = data.families.len();
-            let epoch = data.mutation_epoch;
+            let (count, epoch, collection_id) = (data.families.len(), data.mutation_epoch, data.collection_id.0);
             self.storage = CollectionStorage::Shared(Arc::new(SharedCollectionInner {
                 data: RwLock::new(data),
                 family_count: AtomicUsize::new(count),
                 mutation_epoch: AtomicU64::new(epoch),
+                collection_id,
             }));
         }
     }
@@ -521,6 +538,16 @@ impl FontCollection {
         match &self.storage {
             CollectionStorage::Private(arc) => arc.mutation_epoch,
             CollectionStorage::Shared(shared) => shared.mutation_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns `(collection_id, mutation_epoch)` for lock-free cross-collection cache validation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cache_identity(&self) -> (u64, u64) {
+        match &self.storage {
+            CollectionStorage::Private(arc) => (arc.collection_id.0, arc.mutation_epoch),
+            CollectionStorage::Shared(shared) => (shared.collection_id, shared.mutation_epoch.load(Ordering::Acquire)),
         }
     }
 

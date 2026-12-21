@@ -17,6 +17,13 @@ pub struct CpuFlushScratch {
     pub queued: Vec<QueuedFill>,
     pub evicted: Vec<GlyphKey>,
     pub groups: outline::RowGroupsScratch,
+    /// Contiguous filled mask texels for the active row-sharing group.
+    pub mask_bytes: Vec<u8>,
+    /// CSR byte bounds (`group.len() + 1`) indexing `mask_bytes` for each mask in the group.
+    pub mask_offs: Vec<usize>,
+    /// Legacy slot vector retained only for `cpu_flush_tests` until migrated; unused during flushes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub masks: Vec<Vec<u8>>,
 }
 
@@ -26,6 +33,9 @@ impl CpuFlushScratch {
         self.queued.clear();
         self.evicted.clear();
         self.groups.clear();
+        self.mask_bytes.clear();
+        self.mask_offs.clear();
+        #[cfg(any(test, feature = "test-hooks"))]
         for mask in &mut self.masks {
             mask.clear();
         }
@@ -37,23 +47,34 @@ impl CpuFlushScratch {
         shrink_clear(&mut self.queued, floor(SOFT_FILL_FLOOR));
         shrink_clear(&mut self.evicted, floor(SOFT_GROUP_FLOOR));
         self.groups.shrink_to(floor(SOFT_FILL_FLOOR), floor(SOFT_GROUP_FLOOR));
-        let slots = floor(SOFT_MASK_SLOTS);
-        self.masks.truncate(slots);
-        if self.masks.capacity() > slots {
-            self.masks.shrink_to(slots);
-        }
-        for mask in &mut self.masks {
-            shrink_clear(mask, SOFT_MASK_BYTES);
+        shrink_clear(&mut self.mask_bytes, floor(SOFT_MASK_SLOTS * SOFT_MASK_BYTES));
+        shrink_clear(&mut self.mask_offs, floor(SOFT_MASK_SLOTS + 1));
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let slots = floor(SOFT_MASK_SLOTS);
+            self.masks.truncate(slots);
+            if self.masks.capacity() > slots {
+                self.masks.shrink_to(slots);
+            }
+            for mask in &mut self.masks {
+                shrink_clear(mask, SOFT_MASK_BYTES);
+            }
         }
     }
 
     pub fn retained_bytes(&self) -> usize {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let legacy = self.masks.capacity() * std::mem::size_of::<Vec<u8>>()
+            + self.masks.iter().map(Vec::capacity).sum::<usize>();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let legacy = 0;
         self.pages.capacity() * std::mem::size_of::<usize>()
             + self.queued.capacity() * std::mem::size_of::<QueuedFill>()
             + self.evicted.capacity() * std::mem::size_of::<GlyphKey>()
             + self.groups.retained_bytes()
-            + self.masks.capacity() * std::mem::size_of::<Vec<u8>>()
-            + self.masks.iter().map(Vec::capacity).sum::<usize>()
+            + self.mask_bytes.capacity()
+            + self.mask_offs.capacity() * std::mem::size_of::<usize>()
+            + legacy
     }
 }
 
@@ -161,23 +182,18 @@ impl Atlas {
         if flushed {
             outline::share_rows_into(&s.queued, &mut s.groups);
             for group in s.groups.iter() {
-                if s.masks.len() < group.len() {
-                    s.masks.resize_with(group.len(), Vec::new);
-                }
-                for (&i, mask) in group.iter().zip(s.masks.iter_mut()) {
-                    let [_, _, w, h] = s.queued[i as usize].rect;
-                    mask.clear();
-                    mask.reserve((w * h) as usize);
-                }
-                outline::fill_shared::<outline::F8>(
+                s.mask_bytes.clear();
+                outline::fill_shared_arena::<outline::F8>(
                     &self.outlines,
                     &s.queued,
                     group,
-                    &mut s.masks[..group.len()],
+                    &mut s.mask_bytes,
+                    &mut s.mask_offs,
                     None,
                 );
-                for (&i, mask) in group.iter().zip(s.masks.iter()) {
+                for (k, &i) in group.iter().enumerate() {
                     let idx = i as usize;
+                    let mask = &s.mask_bytes[s.mask_offs[k]..s.mask_offs[k + 1]];
                     self.write_cpu_fill(s.pages[idx], s.queued[idx].rect, mask);
                 }
             }

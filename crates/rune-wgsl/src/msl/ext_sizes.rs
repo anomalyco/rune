@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
+use super::helper_scope::Indent;
 use super::helpers::{bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar};
 use super::ptr_ident::{emit_angle_conv, emit_fmod_binary};
 use super::MslWriter;
@@ -38,8 +39,12 @@ pub(super) struct MslHelperNames {
 }
 
 impl MslHelperNames {
-    pub(super) fn allocate(module: &ValidatedModule) -> Self {
-        let mut used = collect_module_names(module);
+    pub(super) fn allocate(
+        module: &ValidatedModule,
+        top_names: &HashSet<String>,
+        calls_sign: bool,
+    ) -> (Self, bool) {
+        let (mut used, calls_sign) = collect_module_names(module, top_names, calls_sign);
         let mat_mul_assign = alloc_helper_name(&mut used, "_rune_mat_mul_assign");
         let fmod_assign = alloc_helper_name(&mut used, "_rune_fmod_assign");
         let tex_dims2 = alloc_helper_name(&mut used, "_rune_tex_dims2");
@@ -53,10 +58,14 @@ impl MslHelperNames {
         let sample2d_clamp = alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge");
         let sizes_struct = alloc_helper_name(&mut used, "_mslBufferSizes");
         let sizes_param = alloc_helper_name(&mut used, "_buffer_sizes");
-        Self {
-            used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
-            ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct, sizes_param,
-        }
+        (
+            Self {
+                used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
+                ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct,
+                sizes_param,
+            },
+            calls_sign,
+        )
     }
 
     pub(super) fn alloc(&mut self, base: &str) -> String {
@@ -214,7 +223,7 @@ impl<'a> MslWriter<'a> {
     }
 
     fn write_zero_init_target(&mut self, target: &str, ty: &Type, indent: usize) {
-        let pad = "    ".repeat(indent);
+        let pad = Indent(indent);
         match ty {
             Type::Atomic(s) => {
                 let z = if *s == Scalar::I32 { "0" } else { "0u" };
@@ -261,11 +270,7 @@ impl<'a> MslWriter<'a> {
     }
 
     pub(super) fn record_rta_alias(&mut self, name: &str, alias: Option<RtaAlias>) {
-        if let Some(a) = alias {
-            self.rta_aliases.insert(name.to_owned(), a);
-        } else {
-            self.rta_aliases.remove(name);
-        }
+        self.set_rta_alias(name, alias);
     }
 
     pub(super) fn resolve_rta_ptr(&self, expr: &Expr) -> Option<RtaAlias> {

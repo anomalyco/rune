@@ -113,7 +113,6 @@ impl DeflateScratch {
 
 #[cfg(feature = "std")]
 mod io_adapters {
-    use core::mem;
     use std::io::{self, Read, Write};
 
     use alloc::vec::Vec;
@@ -177,15 +176,7 @@ mod io_adapters {
         }
     }
 
-    /// Incremental [`Read`] adapter that decompresses a [`Format`] stream with a bounded 8 KiB
-    /// input buffer and a configurable output byte cap.
-    ///
-    /// Preserves the decoder phase and buffered bytes across transient I/O errors (such as
-    /// [`io::ErrorKind::WouldBlock`]) so callers can retry [`Read::read`] without losing input;
-    /// [`io::ErrorKind::Interrupted`] is retried automatically. Fatal stream and non-transient I/O
-    /// errors are latched and returned on subsequent reads.
-    pub struct Decoder<R> {
-        reader: R,
+    struct DecoderCore {
         format: Format,
         inflater: ZlibInflater,
         in_buf: Vec<u8>,
@@ -197,15 +188,9 @@ mod io_adapters {
         phase: DecoderPhase,
     }
 
-    impl<R: Read> Decoder<R> {
-        /// Wraps `reader` using `format` with no explicit output cap.
-        pub fn new(reader: R, format: Format) -> Self {
-            Self::with_limit(reader, format, usize::MAX)
-        }
-
-        /// Wraps `reader` using `format`, failing with `InvalidData` if decompressed output would
-        /// exceed `max_output_bytes`.
-        pub fn with_limit(reader: R, format: Format, max_output_bytes: usize) -> Self {
+    impl DecoderCore {
+        #[inline(never)]
+        fn new(format: Format, max_output_bytes: usize) -> Self {
             let limit = max_output_bytes as u64;
             let (inflater, phase) = match format {
                 Format::Raw => (
@@ -222,7 +207,6 @@ mod io_adapters {
                 ),
             };
             Self {
-                reader,
                 format,
                 inflater,
                 in_buf: Vec::new(),
@@ -266,7 +250,7 @@ mod io_adapters {
             Ok(())
         }
 
-        fn fill_input(&mut self) -> io::Result<bool> {
+        fn fill_input(&mut self, reader: &mut dyn Read) -> io::Result<bool> {
             if self.in_pos < self.in_len {
                 return Ok(true);
             }
@@ -283,7 +267,7 @@ mod io_adapters {
             self.in_len = 0;
             let requested = self.in_buf.len();
             loop {
-                match self.reader.read(&mut self.in_buf) {
+                match reader.read(&mut self.in_buf) {
                     Ok(0) => {
                         self.eof = true;
                         return Ok(false);
@@ -305,19 +289,22 @@ mod io_adapters {
             }
         }
 
-        fn pull_or_eof(&mut self, total_written: usize) -> io::Result<Option<usize>> {
+        fn pull_or_eof(
+            &mut self,
+            reader: &mut dyn Read,
+            total_written: usize,
+        ) -> io::Result<Option<usize>> {
             if total_written > 0 {
                 return Ok(Some(total_written));
             }
-            if !self.fill_input()? {
+            if !self.fill_input(reader)? {
                 return Err(self.fail(DeflateError::UnexpectedEof));
             }
             Ok(None)
         }
-    }
 
-    impl<R: Read> Read for Decoder<R> {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        #[inline(never)]
+        fn read_dyn(&mut self, reader: &mut dyn Read, out: &mut [u8]) -> io::Result<usize> {
             match self.phase {
                 DecoderPhase::Failed(err) => return Err(err.into()),
                 DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
@@ -341,7 +328,7 @@ mod io_adapters {
                             if total_written > 0 {
                                 return Ok(total_written);
                             }
-                            if !self.fill_input()? {
+                            if !self.fill_input(reader)? {
                                 if !first && len == 0 {
                                     self.phase = DecoderPhase::Done;
                                     return Ok(0);
@@ -377,7 +364,7 @@ mod io_adapters {
                         self.copy_header_bytes(&mut buf, &mut len)?;
                         if usize::from(len) < buf.len() {
                             self.phase = DecoderPhase::GzipExtraLen { buf, len, flg, hcrc };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                             continue;
@@ -404,7 +391,7 @@ mod io_adapters {
                         }
                         if remaining > 0 {
                             self.phase = DecoderPhase::GzipSkipExtra { remaining, flg, hcrc };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                         } else {
@@ -432,7 +419,7 @@ mod io_adapters {
                                 self.in_pos = self.in_len;
                             }
                             self.phase = DecoderPhase::GzipSkipNul { flg, hcrc };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                         }
@@ -441,7 +428,7 @@ mod io_adapters {
                         self.copy_header_bytes(&mut buf, &mut len)?;
                         if usize::from(len) < buf.len() {
                             self.phase = DecoderPhase::GzipHcrc { buf, len, hcrc };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                             continue;
@@ -482,7 +469,7 @@ mod io_adapters {
                             return Ok(total_written);
                         } else if p.consumed == 0 && p.written == 0 {
                             self.phase = DecoderPhase::Inflate { crc, member_bytes };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                         } else {
@@ -505,7 +492,7 @@ mod io_adapters {
                         }
                         if usize::from(len) < buf.len() {
                             self.phase = DecoderPhase::GzipTrailer { buf, len, crc, member_bytes };
-                            if let Some(n) = self.pull_or_eof(total_written)? {
+                            if let Some(n) = self.pull_or_eof(reader, total_written)? {
                                 return Ok(n);
                             }
                             continue;
@@ -536,7 +523,7 @@ mod io_adapters {
                         if total_written > 0 {
                             return Ok(total_written);
                         }
-                        if !self.fill_input()? {
+                        if !self.fill_input(reader)? {
                             self.phase = DecoderPhase::Done;
                             return Ok(0);
                         }
@@ -547,6 +534,37 @@ mod io_adapters {
                     DecoderPhase::FailedIo(kind) => return Err(latched_io(kind)),
                 }
             }
+        }
+    }
+
+    /// Incremental [`Read`] adapter that decompresses a [`Format`] stream with a bounded 8 KiB
+    /// input buffer and a configurable output byte cap.
+    ///
+    /// Preserves the decoder phase and buffered bytes across transient I/O errors (such as
+    /// [`io::ErrorKind::WouldBlock`]) so callers can retry [`Read::read`] without losing input;
+    /// [`io::ErrorKind::Interrupted`] is retried automatically. Fatal stream and non-transient I/O
+    /// errors are latched and returned on subsequent reads.
+    pub struct Decoder<R> {
+        reader: R,
+        core: DecoderCore,
+    }
+
+    impl<R: Read> Decoder<R> {
+        /// Wraps `reader` using `format` with no explicit output cap.
+        pub fn new(reader: R, format: Format) -> Self {
+            Self::with_limit(reader, format, usize::MAX)
+        }
+
+        /// Wraps `reader` using `format`, failing with `InvalidData` if decompressed output would
+        /// exceed `max_output_bytes`.
+        pub fn with_limit(reader: R, format: Format, max_output_bytes: usize) -> Self {
+            Self { reader, core: DecoderCore::new(format, max_output_bytes) }
+        }
+    }
+
+    impl<R: Read> Read for Decoder<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.core.read_dyn(&mut self.reader, out)
         }
     }
 
@@ -591,8 +609,8 @@ mod io_adapters {
         }
     }
 
-    fn drain_pending<W: Write>(
-        writer: &mut W,
+    fn drain_pending(
+        writer: &mut dyn Write,
         pending: &mut Vec<u8>,
         pos: &mut usize,
     ) -> io::Result<()> {
@@ -625,17 +643,85 @@ mod io_adapters {
         }
     }
 
-    enum EncoderState<W> {
-        Open {
-            writer: W,
-            buf: Vec<u8>,
-            pending: Vec<u8>,
-            pending_pos: usize,
-            scratch: DeflateScratch,
-            header_written: bool,
-            checksum: RunningChecksum,
-        },
-        Finished,
+    #[cold]
+    #[inline(never)]
+    fn finished_err(msg: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, msg)
+    }
+
+    struct EncoderOpen {
+        buf: Vec<u8>,
+        pending: Vec<u8>,
+        pending_pos: usize,
+        scratch: DeflateScratch,
+        header_written: bool,
+        checksum: RunningChecksum,
+    }
+
+    struct EncoderCore {
+        format: Format,
+        level: u8,
+        open: Option<EncoderOpen>,
+    }
+
+    impl EncoderCore {
+        #[inline(never)]
+        fn new(format: Format, level: u8) -> Self {
+            Self {
+                format,
+                level: level.min(9),
+                open: Some(EncoderOpen {
+                    buf: Vec::new(),
+                    pending: Vec::new(),
+                    pending_pos: 0,
+                    scratch: DeflateScratch::new(),
+                    header_written: false,
+                    checksum: RunningChecksum::for_format(format),
+                }),
+            }
+        }
+
+        #[inline(never)]
+        fn finish_dyn(&mut self, writer: &mut dyn Write) -> io::Result<()> {
+            let Some(mut open) = self.open.take() else {
+                return Err(finished_err("encoder already finished"));
+            };
+            write_header(self.format, self.level, &mut open.header_written, &mut open.pending);
+            open.checksum.update(&open.buf);
+            compress_raw_with_scratch(&open.buf, self.level, &mut open.pending, &mut open.scratch);
+            open.checksum.write_trailer(&mut open.pending);
+            drain_pending(writer, &mut open.pending, &mut open.pending_pos)?;
+            writer.flush()
+        }
+
+        #[inline(never)]
+        fn write_dyn(&mut self, data: &[u8]) -> io::Result<usize> {
+            let Some(open) = self.open.as_mut() else {
+                return Err(finished_err("write to finished encoder"));
+            };
+            open.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        #[inline(never)]
+        fn flush_dyn(&mut self, writer: &mut dyn Write) -> io::Result<()> {
+            let Some(open) = self.open.as_mut() else {
+                return Err(finished_err("flush on finished encoder"));
+            };
+            if !open.buf.is_empty() {
+                write_header(self.format, self.level, &mut open.header_written, &mut open.pending);
+                open.checksum.update(&open.buf);
+                compress_raw_sync_flush_with_scratch(
+                    &open.buf,
+                    self.level,
+                    &mut open.pending,
+                    &mut open.scratch,
+                );
+                open.buf.clear();
+            }
+            drain_pending(writer, &mut open.pending, &mut open.pending_pos)?;
+            writer.flush()
+        }
     }
 
     /// [`Write`] adapter that emits a [`Format`] stream.
@@ -645,108 +731,44 @@ mod io_adapters {
     /// checksum, and flushes the inner writer. [`Encoder::finish`] (or best-effort [`Drop`]) emits
     /// the final `BFINAL = 1` block and container trailer.
     pub struct Encoder<W: Write> {
-        format: Format,
-        level: u8,
-        state: EncoderState<W>,
+        writer: Option<W>,
+        core: EncoderCore,
     }
 
     impl<W: Write> Encoder<W> {
         /// Creates a new encoder writing compressed `format` output at `level` (`0..=9`).
         pub fn new(writer: W, format: Format, level: u8) -> Self {
-            Self {
-                format,
-                level: level.min(9),
-                state: EncoderState::Open {
-                    writer,
-                    buf: Vec::new(),
-                    pending: Vec::new(),
-                    pending_pos: 0,
-                    scratch: DeflateScratch::new(),
-                    header_written: false,
-                    checksum: RunningChecksum::for_format(format),
-                },
-            }
+            Self { writer: Some(writer), core: EncoderCore::new(format, level) }
         }
 
         /// Compresses all remaining buffered bytes as `BFINAL = 1`, emits the container trailer,
         /// flushes `writer`, and returns the inner writer.
         pub fn finish(mut self) -> io::Result<W> {
-            self.finish_inner()
-        }
-
-        fn finish_inner(&mut self) -> io::Result<W> {
-            match mem::replace(&mut self.state, EncoderState::Finished) {
-                EncoderState::Open {
-                    mut writer,
-                    buf,
-                    mut pending,
-                    mut pending_pos,
-                    mut scratch,
-                    mut header_written,
-                    mut checksum,
-                } => {
-                    write_header(self.format, self.level, &mut header_written, &mut pending);
-                    checksum.update(&buf);
-                    compress_raw_with_scratch(&buf, self.level, &mut pending, &mut scratch);
-                    checksum.write_trailer(&mut pending);
-                    drain_pending(&mut writer, &mut pending, &mut pending_pos)?;
-                    writer.flush()?;
-                    Ok(writer)
-                }
-                EncoderState::Finished => Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "encoder already finished",
-                )),
-            }
+            let Some(mut writer) = self.writer.take() else {
+                return Err(finished_err("encoder already finished"));
+            };
+            self.core.finish_dyn(&mut writer)?;
+            Ok(writer)
         }
     }
 
     impl<W: Write> Write for Encoder<W> {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            match &mut self.state {
-                EncoderState::Open { buf, .. } => {
-                    buf.extend_from_slice(data);
-                    Ok(data.len())
-                }
-                EncoderState::Finished => Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "write to finished encoder",
-                )),
-            }
+            self.core.write_dyn(data)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            match &mut self.state {
-                EncoderState::Open {
-                    writer,
-                    buf,
-                    pending,
-                    pending_pos,
-                    scratch,
-                    header_written,
-                    checksum,
-                } => {
-                    if !buf.is_empty() {
-                        write_header(self.format, self.level, header_written, pending);
-                        checksum.update(buf);
-                        compress_raw_sync_flush_with_scratch(buf, self.level, pending, scratch);
-                        buf.clear();
-                    }
-                    drain_pending(writer, pending, pending_pos)?;
-                    writer.flush()
-                }
-                EncoderState::Finished => Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "flush on finished encoder",
-                )),
-            }
+            let Some(writer) = self.writer.as_mut() else {
+                return Err(finished_err("flush on finished encoder"));
+            };
+            self.core.flush_dyn(writer)
         }
     }
 
     impl<W: Write> Drop for Encoder<W> {
         fn drop(&mut self) {
-            if matches!(self.state, EncoderState::Open { .. }) {
-                self.finish_inner().ok();
+            if let Some(mut writer) = self.writer.take() {
+                self.core.finish_dyn(&mut writer).ok();
             }
         }
     }

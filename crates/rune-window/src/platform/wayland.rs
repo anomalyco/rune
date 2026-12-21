@@ -395,6 +395,11 @@ pub fn record_test_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
     })
 }
 
+/// Records `event` into `rune-window`'s live Wayland serial tracker (no-op if unregistered).
+pub fn record_live_serial_event(display_ptr: usize, event: WaylandSerialEvent) {
+    if_wayland!(wl_serial::record_live_serial_event(display_ptr, event), else { let _ = (display_ptr, event); })
+}
+
 /// Removes a synthetic test serial tracker entry created by `record_test_serial_event`.
 #[doc(hidden)]
 pub fn clear_test_serial_display(display_ptr: usize) {

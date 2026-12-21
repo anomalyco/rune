@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use raw_window_handle::{AppKitDisplayHandle, DisplayHandle, HandleError, RawDisplayHandle};
 use rune_core::time::{self, Instant};
-use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
+use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
 use rune_objc::cf::{
     CFIndex, CFOptionFlags, CFRunLoop, CfRef, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
 };
@@ -42,6 +42,7 @@ use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig};
 use crate::window::{Theme, WindowAttributes};
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+static APP_IN_RUN: AtomicBool = AtomicBool::new(false);
 
 /// Claims single-instance ownership of a process-wide event-loop slot, returning
 /// [`EventLoopError::RecreationAttempt`] if already claimed.
@@ -89,20 +90,15 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
+    if !APP_IN_RUN.load(Ordering::Relaxed) {
+        return;
+    }
     autoreleasepool(|| {
         app.stop(None);
         if let Some(ev) = dummy_event() {
             app.post_event(&ev, true);
         }
     });
-}
-
-pub(crate) fn notify_windows_of_exit(app: &NSApplication) {
-    for obj in app.windows().to_vec() {
-        // SAFETY: Every element of `NSApplication.windows` is an `NSWindow`.
-        let window = unsafe { obj.cast::<NSWindow>() };
-        window.close();
-    }
 }
 
 #[inline]
@@ -777,15 +773,23 @@ impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
                     self.delegate.dispatch_init_events();
                 }
 
-                self.app.run();
-
-                if let Some(payload) = self.panic_info.take() {
-                    resume_unwind(payload);
+                if !self.panic_info.is_panicking() {
+                    struct ClearInRunOnDrop;
+                    impl Drop for ClearInRunOnDrop {
+                        fn drop(&mut self) { APP_IN_RUN.store(false, Ordering::Relaxed); }
+                    }
+                    APP_IN_RUN.store(true, Ordering::Relaxed);
+                    let _in_run = ClearInRunOnDrop;
+                    self.app.run();
                 }
 
                 self.delegate.internal_exit();
             });
         });
+
+        if let Some(payload) = self.panic_info.take() {
+            resume_unwind(payload);
+        }
 
         Ok(())
     }

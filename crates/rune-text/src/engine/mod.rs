@@ -26,6 +26,7 @@ pub mod views;
 #[cfg(test)]
 mod tests;
 
+use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,6 +52,84 @@ pub use spans::{SpanInput, SpanStyleMetrics, StyleRun};
 pub use unicode::Whitespace;
 
 pub use rune_text_types::engine_types::*;
+
+/// Counts adjacent `BidiLevel` transitions via borrow-free 8-byte SWAR (zero `unsafe`).
+#[inline]
+pub(super) fn count_level_transitions(levels: &[BidiLevel]) -> usize {
+    if levels.len() <= 1 {
+        return 0;
+    }
+    const LO7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut count = 0_usize;
+    let mut prev = levels[0].to_u8();
+    let mut chunks = levels[1..].chunks_exact(8);
+    for c in &mut chunks {
+        let cur = u64::from_le_bytes([
+            c[0].to_u8(),
+            c[1].to_u8(),
+            c[2].to_u8(),
+            c[3].to_u8(),
+            c[4].to_u8(),
+            c[5].to_u8(),
+            c[6].to_u8(),
+            c[7].to_u8(),
+        ]);
+        let diff = cur ^ ((cur << 8) | u64::from(prev));
+        let nz = ((diff & LO7F) + LO7F) | diff;
+        count += (nz & HI).count_ones() as usize;
+        prev = c[7].to_u8();
+    }
+    for &lvl in chunks.remainder() {
+        let b = lvl.to_u8();
+        count += usize::from(b != prev);
+        prev = b;
+    }
+    count
+}
+
+/// Counts distinct active `font_query` and `(font_query, font_size, variations)` entries (capped at 8).
+#[inline]
+fn estimate_face_and_metric_counts(flattened: &spans::FlattenedSpans<'_, '_>) -> (usize, usize) {
+    let (mut faces, mut metrics, mut seen_len) = (0_usize, 0_usize, 0_usize);
+    let mut seen = [0_usize; 8];
+    for run in flattened.runs {
+        if run.char_range.is_empty() {
+            continue;
+        }
+        let si = run.style_index as usize;
+        if seen[..seen_len].contains(&si) {
+            continue;
+        }
+        let style = &flattened.styles[si];
+        let (mut same_face, mut same_metrics) = (false, false);
+        for &psi in &seen[..seen_len] {
+            let ps = &flattened.styles[psi];
+            if ps.same_font_query_as(style) {
+                same_face = true;
+                if ps.font_size.to_bits() == style.font_size.to_bits()
+                    && ps.variations == style.variations
+                {
+                    same_metrics = true;
+                    break;
+                }
+            }
+        }
+        if !same_face {
+            faces += 1;
+        }
+        if !same_metrics {
+            metrics += 1;
+            if seen_len < seen.len() {
+                seen[seen_len] = si;
+                seen_len += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (faces.min(8), metrics.min(8))
+}
 
 /// Extracts scaled metrics from `rune_font::ScaledMetrics` matching HarfBuzz / Parley defaults.
 pub(crate) fn font_metrics_from_scaled(metrics: &rune_font::ScaledMetrics, font_size: f32) -> FontMetrics {
@@ -188,10 +267,34 @@ impl crate::fonts::shaped_runs::ShapedLayoutRuns for BrokenParagraph {
 }
 
 /// Stack-inline resolved family stack (up to 8 [`FamilyId`]s inline with zero heap allocation).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub enum FamilyStack {
     Inline { items: [FamilyId; 8], len: u8, explicit_len: u8 },
     Heap { items: Vec<FamilyId>, explicit_len: u32 },
+    Shared { items: Arc<[FamilyId]>, explicit_len: u32 },
+}
+
+const _: () = assert!(std::mem::size_of::<FamilyStack>() <= 40);
+
+impl PartialEq for FamilyStack {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.explicit_len() != other.explicit_len() {
+            return false;
+        }
+        let (a, b) = (self.as_slice(), other.as_slice());
+        a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+    }
+}
+
+impl Eq for FamilyStack {}
+
+impl Hash for FamilyStack {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+        self.explicit_len().hash(state);
+    }
 }
 
 impl Default for FamilyStack {
@@ -242,6 +345,23 @@ impl FamilyStack {
                     *explicit_len = u32::try_from(items.len()).unwrap_or(u32::MAX);
                 }
             }
+            Self::Shared { items, explicit_len } => {
+                let all_explicit = (*explicit_len as usize) == items.len();
+                let mut vec = Vec::with_capacity(items.len() + 1);
+                vec.extend_from_slice(items);
+                vec.push(id);
+                let next = if all_explicit { vec.len() } else { *explicit_len as usize };
+                *self = Self::Heap { items: vec, explicit_len: u32::try_from(next).unwrap_or(u32::MAX) };
+            }
+        }
+    }
+
+    /// Converts an owned spilled `Heap` stack into a cheaply-cloneable `Shared` `Arc<[FamilyId]>`.
+    #[inline]
+    pub(crate) fn into_shared(self) -> Self {
+        match self {
+            Self::Heap { items, explicit_len } => Self::Shared { items: Arc::from(items), explicit_len },
+            other => other,
         }
     }
 
@@ -250,6 +370,7 @@ impl FamilyStack {
         match self {
             Self::Inline { items, len, .. } => &items[..*len as usize],
             Self::Heap { items, .. } => items.as_slice(),
+            Self::Shared { items, .. } => items.as_ref(),
         }
     }
 
@@ -260,6 +381,7 @@ impl FamilyStack {
         match self {
             Self::Inline { explicit_len, .. } => usize::from(*explicit_len),
             Self::Heap { items, explicit_len } => (*explicit_len as usize).min(items.len()),
+            Self::Shared { items, explicit_len } => (*explicit_len as usize).min(items.len()),
         }
     }
 
@@ -271,6 +393,9 @@ impl FamilyStack {
                 *explicit_len = explicit.min(usize::from(*len)) as u8;
             }
             Self::Heap { items, explicit_len } => {
+                *explicit_len = u32::try_from(explicit.min(items.len())).unwrap_or(u32::MAX);
+            }
+            Self::Shared { items, explicit_len } => {
                 *explicit_len = u32::try_from(explicit.min(items.len())).unwrap_or(u32::MAX);
             }
         }
@@ -391,15 +516,17 @@ impl EngineScratch {
             Some(text.len()),
             "shape_analyzed_paragraph requires analyze_paragraph for the same text",
         );
-        let flattened = spans::flatten_spans(
+        let char_count = self.analysis.char_len();
+        let (mut flattened, lazy_styles) = spans::flatten_spans_analyzed_lazy(
             text,
+            char_count,
             default_span,
             override_spans,
             &mut self.span_scratch,
         );
         debug_assert!(
             flattened.char_style_indices.is_empty()
-                || self.analysis.char_info().len() == flattened.char_style_indices.len(),
+                || char_count == flattened.char_style_indices.len(),
             "analysis char count must match flattened text char count",
         );
         let (mut builder, recycled_arc, recycled_boxes, recycled_items) =
@@ -413,16 +540,85 @@ impl EngineScratch {
             builder.para_base_levels.clone_from(&self.analysis.para_byte_levels);
         }
         if !text.is_empty() {
-            self.shaper.shape_into(
+            if recycled_arc.is_none() {
+                builder.clusters.reserve_exact(char_count);
+                if !flattened.char_style_indices.is_empty() || lazy_styles.is_some() {
+                    builder.expected_clusters = char_count as u32;
+                }
+                let levels = self.analysis.bidi_levels();
+                let est_runs = if !flattened.has_multiple_styles
+                    && levels.is_empty()
+                    && inline_boxes.is_empty()
+                {
+                    usize::from(flattened.runs.first().is_some_and(|r| !r.char_range.is_empty()))
+                } else {
+                    let mut n = 0_usize;
+                    let mut prev: Option<(u32, &SpanInput<'_>, BidiLevel)> = None;
+                    for run in flattened.runs {
+                        if run.char_range.is_empty() {
+                            continue;
+                        }
+                        let style = &flattened.styles[run.style_index as usize];
+                        let (first_lvl, last_lvl) = if levels.len() >= run.char_range.end {
+                            let run_levels = &levels[run.char_range.clone()];
+                            n += count_level_transitions(run_levels);
+                            (run_levels[0], run_levels[run_levels.len() - 1])
+                        } else {
+                            let lvl = self.analysis.paragraph_level();
+                            (lvl, lvl)
+                        };
+                        if prev.is_none_or(|(psi, ps, pl)| {
+                            pl != first_lvl
+                                || (psi != run.style_index
+                                    && (!ps.same_shaping_as(style) || !ps.same_font_query_as(style)))
+                        }) {
+                            n += 1;
+                        }
+                        prev = Some((run.style_index, style, last_lvl));
+                    }
+                    n + inline_boxes
+                        .iter()
+                        .filter(|b| !b.is_transparent_overlay() && b.index > 0 && b.index < text.len())
+                        .count()
+                };
+                builder.runs.reserve_exact(est_runs);
+                builder.run_style_indices.reserve_exact(est_runs);
+                if self.analysis.l1_count > 0 {
+                    builder.l1_resettable_clusters.reserve_exact(self.analysis.l1_count as usize);
+                }
+                if self.analysis.isolate_count > 0 {
+                    builder.isolate_events.reserve_exact(self.analysis.isolate_count as usize);
+                }
+                if !flattened.has_multiple_styles {
+                    builder.faces.reserve_exact(1);
+                    builder.font_metrics.reserve_exact(1);
+                } else {
+                    let (est_faces, est_metrics) = estimate_face_and_metric_counts(&flattened);
+                    if est_faces > 0 {
+                        builder.faces.reserve_exact(est_faces);
+                    }
+                    if est_metrics > 0 {
+                        builder.font_metrics.reserve_exact(est_metrics);
+                    }
+                }
+            }
+            self.shaper.shape_into_mut(
                 text,
-                &self.analysis,
-                &flattened,
+                &mut self.analysis,
+                &mut flattened,
+                lazy_styles,
                 inline_boxes,
                 collection,
                 &mut builder,
             );
         }
-        spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
+        spans::finalize_span_metrics_cached(
+            &flattened,
+            collection,
+            &mut builder,
+            quantize,
+            Some(self.shaper.first_face_cache_mut()),
+        );
         builder.finish_with_graphemes_into(
             text,
             self.analysis.char_info(),
@@ -555,6 +751,7 @@ impl EngineScratch {
         self.shaper.clear_caches();
         self.analysis.clear();
         self.analysis.info.shrink_to(0);
+        self.analysis.fast_flags.shrink_to(0);
         self.analysis.levels.shrink_to(0);
         self.analysis.para_levels.shrink_to(0);
         self.analysis.para_byte_levels.shrink_to(0);

@@ -84,7 +84,7 @@ pub fn outline_glyph_hinted(
         );
     }
     let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
-    crate::outline::outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+    crate::outline::outline_glyph_scaled_dyn(font, gid, instance.coords(), scale, scratch, sink)
         .map_err(HintError::Font)
 }
 
@@ -367,6 +367,8 @@ pub struct HintInstance {
     pub(crate) coords: SmallVec<F2Dot14, 8>,
     #[cfg(feature = "tt-hinting")]
     pub(crate) has_glyf: bool,
+    #[cfg(feature = "tt-hinting")]
+    tables: Option<glyph::HintTables>,
     pub(crate) requested_mode: HintMode,
     #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) autohint: Option<AutoHintMetrics>,
@@ -381,13 +383,17 @@ impl HintInstance {
         mode: HintMode,
     ) -> Result<Self, HintError> {
         let program = HintProgram::parse(font)?;
-        #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        #[cfg(any(feature = "tt-hinting", all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
         let mut inst = Self::from_program(&program, ppem, coords, mode)?;
-        #[cfg(not(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        #[cfg(not(any(feature = "tt-hinting", all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))))]
         let inst = Self::from_program(&program, ppem, coords, mode)?;
         #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
         if inst.autohint.is_some() {
             inst.autohint = Some(AutoHintMetrics::from_font(font, ppem, coords));
+        }
+        #[cfg(feature = "tt-hinting")]
+        if inst.has_glyf && !matches!(inst.retained.mode, HintMode::None) && !inst.uses_autohint() {
+            inst.tables = glyph::HintTables::from_font(font, coords);
         }
         Ok(inst)
     }
@@ -469,6 +475,8 @@ impl HintInstance {
             coords,
             #[cfg(feature = "tt-hinting")]
             has_glyf: program.has_glyf,
+            #[cfg(feature = "tt-hinting")]
+            tables: None,
             requested_mode,
             #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
             autohint,
@@ -568,6 +576,7 @@ impl HintInstance {
             ppem,
             coords: owned_coords,
             has_glyf: true,
+            tables: None,
             requested_mode: mode,
             #[cfg(all(feature = "autohint", not(all(target_arch = "wasm32", target_os = "unknown"))))]
             autohint: None,

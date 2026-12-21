@@ -110,6 +110,7 @@ impl SpatialRigidChild {
     #[doc(hidden)] pub from_scene_scratch: Vec<u32>,
     layout_gen: u64,
     layout_gen_set: bool,
+    prev_had_layer_effects: bool,
     #[doc(hidden)] pub motion: bool,
 }
 
@@ -185,18 +186,23 @@ impl SpatialRigidState {
         self.layout_gen_set = true;
         self.motion = live_resize_x || springs || gen_changed;
         if !self.motion && !self.promoted.is_empty() {
-            self.promoted.retain_mut(|p| {
-                if p.ttl <= 1 {
-                    return false;
-                }
-                p.ttl -= 1;
-                true
-            });
+            if self.prev_had_layer_effects {
+                self.promoted.clear();
+            } else {
+                self.promoted.retain_mut(|p| {
+                    if p.ttl <= 1 {
+                        return false;
+                    }
+                    p.ttl -= 1;
+                    true
+                });
+            }
         }
     }
 
     #[inline]
-    #[doc(hidden)] pub fn begin_frame_swap(&mut self, prev_had_spatial: bool) {
+    #[doc(hidden)] pub fn begin_frame_swap(&mut self, prev_had_spatial: bool, prev_had_layer_effects: bool) {
+        self.prev_had_layer_effects = prev_had_layer_effects;
         if prev_had_spatial && !self.scopes.is_empty() {
             swap(&mut self.prev_scopes, &mut self.scopes);
             swap(&mut self.prev_children, &mut self.children);
@@ -220,6 +226,7 @@ impl SpatialRigidState {
         self.children.clear();
         self.prev_children.clear();
         self.from_scene_scratch.clear();
+        self.prev_had_layer_effects = false;
         self.motion = false;
     }
 
@@ -246,6 +253,7 @@ impl SpatialRigidState {
             self.children = Vec::new();
             self.prev_children = Vec::new();
             self.from_scene_scratch = Vec::new();
+            self.prev_had_layer_effects = false;
             self.motion = false;
         } else {
             shrink_live_vec(&mut self.promoted, 8, false);

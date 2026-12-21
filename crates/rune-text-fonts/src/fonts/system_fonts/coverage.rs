@@ -8,7 +8,8 @@ use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
-use crate::fonts::locale::Attributes;
+use crate::fonts::active_ids::NnbspCovKey;
+use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 #[cfg(any(
     all(unix, not(target_vendor = "apple"), not(target_os = "android")),
     all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
@@ -171,12 +172,12 @@ impl FontState {
     }
 
     /// `FamilyId`s of colour fonts explicitly selected by name in the active stack for `family`
-    /// (or the mono-span stack when `mono_span` is true), in shaping order and excluding
-    /// `symbol_families`, `math`, and `mono_scripts`.
-    fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
-        use rune_core::tok::Family;
+    /// (or the mono-span stack when `mono_span` is true) plus loaded on-demand fallback colour
+    /// fonts, in shaping order and excluding `symbol_families`, `math`, and `mono_scripts`.
+    fn selected_color_family_ids_inner(&mut self, slot: (&str, &str), named: Option<&str>, mono: bool) -> Vec<FamilyId> {
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
+        let on_demand = self.on_demand_fallback_families();
         let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let mut push_named_only = |list: Vec<FontFamilyName<'_>>| {
@@ -186,14 +187,77 @@ impl FontState {
             });
             push_named_ids(collection, aliases, names, &mut candidates);
         };
-        let mono = mono_span || matches!(family, Family::Mono | Family::SystemMono);
-        if !mono_span && let Family::Named(list) = family {
+        if let Some(list) = named {
             push_named_only(named_list(list, system));
         }
         let primary = if mono { slot.1 } else { slot.0 };
         push_named_only(family_list(primary, system, slot.0));
+        push_named_ids(collection, aliases, on_demand.iter().map(String::as_str), &mut candidates);
         candidates.retain(|&id| self.is_color_family(id));
         candidates
+    }
+
+    fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+        use rune_core::tok::Family;
+        let mono = mono_span || matches!(family, Family::Mono | Family::SystemMono);
+        let named = match family {
+            Family::Named(list) if !mono_span => Some(list),
+            _ => None,
+        };
+        self.selected_color_family_ids_inner(slot, named, mono)
+    }
+
+    /// Family names of colour fonts explicitly selected by an inline [`rune_text_types::SpanFamily`]
+    /// (plus its slot fallback and loaded on-demand fallback colour fonts), in shaping order.
+    pub fn selected_color_family_names_for_span(
+        &mut self,
+        slot: (&str, &str),
+        family: &rune_text_types::SpanFamily,
+    ) -> Vec<String> {
+        let (named, mono) = match family {
+            rune_text_types::SpanFamily::Sans => (None, false),
+            rune_text_types::SpanFamily::Mono | rune_text_types::SpanFamily::SystemMono => (None, true),
+            rune_text_types::SpanFamily::Named(list) => (Some(list.as_str()), false),
+        };
+        self.selected_color_family_ids_inner(slot, named, mono)
+            .into_iter()
+            .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
+            .collect()
+    }
+
+    /// Target-independent resolver for [`Self::fallback_emoji_families`].
+    ///
+    /// Returns `self.emoji` when loaded, else `&["Rune Platform"]` when `use_platform_face` is
+    /// `true`, system fonts are allowed, and the synthetic platform face is registered. Leaves
+    /// `self.emoji` and `emoji_family()` untouched.
+    pub fn fallback_emoji_families_with(&self, use_platform_face: bool) -> &[&'static str] {
+        if self.emoji.is_some() {
+            return self.emoji.as_slice();
+        }
+        if use_platform_face
+            && self.allows_system_fonts()
+            && self.fonts.family_id(crate::fonts::web_fallback::PLATFORM_FAMILY_NAME).is_some()
+        {
+            const PLATFORM: &[&str] = &[crate::fonts::web_fallback::PLATFORM_FAMILY_NAME];
+            return PLATFORM;
+        }
+        &[]
+    }
+
+    /// Fallback emoji families tried by `Route::Emoji` after explicit `preferred_emoji` and
+    /// selected colour fonts.
+    ///
+    /// On browser `wasm32` (`web-browser`), falls back to `"Rune Platform"` while system fonts are
+    /// allowed and the platform face is registered so emoji with monochrome base glyphs in text
+    /// fonts still reach the browser's colour emoji stack.
+    pub fn fallback_emoji_families(&self) -> &[&'static str] {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        let use_platform_face = true;
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), any(test, feature = "test-hooks")))]
+        let use_platform_face = self.fallbacks.platform_emoji_fallback;
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), not(any(test, feature = "test-hooks"))))]
+        let use_platform_face = false;
+        self.fallback_emoji_families_with(use_platform_face)
     }
 
     /// `FamilyId`s resolved from the app's opt-in `preferred_emoji` setting, lazily loading any
@@ -224,6 +288,64 @@ impl FontState {
         ids.into_iter()
             .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
+    }
+
+    /// Whether the active non-emoji stack for `family` (or the mono-span stack when `mono_span`
+    /// is true) covers `U+202F` (NNBSP) for `(weight, italic)`.
+    ///
+    /// Returns `false` for `Family::Named` so callers fall through to full `load_fallbacks`.
+    /// Cached inline in [`ActiveFamilyIdCache`] and invalidated on slot, alias, epoch, and
+    /// `FontCollection::cache_identity` changes.
+    pub fn active_covers_nnbsp_cached(
+        &mut self,
+        slot: (&str, &str),
+        family: rune_core::tok::Family,
+        weight: f32,
+        italic: bool,
+        mono_span: bool,
+    ) -> bool {
+        let stack_kind = if mono_span {
+            1
+        } else {
+            match family {
+                rune_core::tok::Family::Sans => 0,
+                rune_core::tok::Family::Mono => 1,
+                rune_core::tok::Family::SystemMono => 2,
+                rune_core::tok::Family::Named(_) => return false,
+            }
+        };
+        let key = NnbspCovKey {
+            stack_kind,
+            weight_bits: if weight == 0.0 { 0.0_f32.to_bits() } else { weight.to_bits() },
+            italic,
+        };
+        self.sync_active_ids(slot);
+        let identity = self.fonts.cache_identity();
+        if let Some(covered) = self.active_ids.nnbsp_covered(identity, key) {
+            return covered;
+        }
+        let ids = self.active_family_ids(slot, family, mono_span);
+        let font_style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+        let attrs = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
+        let covered = FamilyCoverage::from_ids(ids, attrs).covers(&self.fonts, '\u{202F}');
+        if self.fonts.cache_identity() == identity {
+            self.active_ids.set_nnbsp_covered(identity, key, covered);
+        }
+        covered
+    }
+
+    /// Whether Windows' `Segoe UI` direct fast-path style-upgrade check must run in
+    /// `load_fallbacks` (always `false` off Windows without `test-hooks` and on `wasm32`).
+    #[inline]
+    pub fn needs_segoe_upgrade_check(&self) -> bool {
+        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+        {
+            !self.fallbacks.text_symbols && self.fallbacks.windows_fast.segoe.has_loaded()
+        }
+        #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+        {
+            false
+        }
     }
 
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when

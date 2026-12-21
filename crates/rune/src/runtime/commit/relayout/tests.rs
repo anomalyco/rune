@@ -905,18 +905,20 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
     let mut rt = Runtime::new(State { with_extras: false }, view, (400.0, 300.0), env);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (0, 0));
 
-    // Consecutive Relayouts populate and hit RelayoutScanCache with all scan flags false.
-    for w in [520.0, 440.0, 600.0] {
+    // Relayout #1 seeds from NodeIndex; Relayout #2+ hits RelayoutScanCache with all flags false.
+    for (idx, w) in [520.0, 440.0, 600.0].into_iter().enumerate() {
         rt.set_viewport((w, 300.0), 1.0);
         rt.frame(DT);
         assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (1, idx as u64));
         let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache populated");
         assert!(!scan.has_aspect_fit && !scan.has_trailing && !scan.has_auto_line_widgets);
     }
 
-    // Rebuild introducing aspect_fit + trailing_on_last_line must invalidate the cached scan
-    // explicitly even if public stats counters are mutated.
+    // Rebuild introducing aspect_fit + trailing_on_last_line invalidates the cached scan and
+    // re-seeds from NodeIndex even if public stats counters are mutated.
     rt.update(|s, _| s.with_extras = true);
     rt.frame(DT);
     assert!(rt.core().commit.reuse.layout_scan.is_none(), "Rebuild must clear RelayoutScanCache");
@@ -925,6 +927,7 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
     rt.set_viewport((320.0, 240.0), 1.0);
     rt.frame(DT);
     assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (2, 2));
     let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache refreshed");
     assert!(scan.has_aspect_fit && scan.has_trailing && !scan.has_auto_line_widgets);
 
@@ -937,6 +940,15 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
             assert!((a[k] - b[k]).abs() < 0.05, "{key} rect {a:?} != fresh {b:?}");
         }
     }
+    // Dropping both caches forces the fused full scan without missing flags, then caches again.
+    let len = rt.core().tree.nodes.len();
+    rt.core_mut().tree.node_index.mark_synced_unscanned(len);
+    rt.core_mut().commit.reuse.layout_scan = None;
+    rt.set_viewport((360.0, 240.0), 1.0);
+    rt.frame(DT);
+    assert_eq!((rt.core().commit.reuse.layout_scan_seeds, rt.core().commit.reuse.layout_scan_hits), (2, 2));
+    let scan = rt.core().commit.reuse.layout_scan.expect("RelayoutScanCache rescanned");
+    assert!(scan.has_aspect_fit && scan.has_trailing && !scan.has_auto_line_widgets);
 }
 #[test]
 fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {

@@ -216,7 +216,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         else {
             return;
         };
-        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) {
+        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) || self.subtree_exiting(i) {
             return;
         }
         if p.abs_idx != rec_inst0 || self.instances.len() as u32 != rec_inst0 + 1 {
@@ -355,6 +355,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
             if !retained_keep::scan::static_ok_ignoring_live(n)
                 || !retained_keep::scan::dynamic_ok(self, i, scan_flags)
+                || self.subtree_exiting(i)
                 || !has_only_direct_fill_bindings(n)
             {
                 return false;

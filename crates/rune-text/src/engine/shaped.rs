@@ -138,11 +138,11 @@ pub struct ShapedFace {
     pub family: Option<FamilyId>,
 }
 
-/// Bit 31 in `ShapedRare::l1_resettable_clusters` tags X9-transparent clusters
+/// Bit 31 in `ShapedParagraph::l1_resettable_clusters` tags X9-transparent clusters
 /// (`LRE`, `RLE`, `LRO`, `RLO`, `PDF`, `BN`); clear bit 31 tags directly L1-resettable
 /// clusters (`WS`, `S`, `B`, `FSI`, `LRI`, `RLI`, `PDI`) outside the `Whitespace` fast path.
 pub const L1_ENTRY_X9_BIT: u32 = 0x8000_0000;
-/// Mask extracting the cluster index from an entry in `ShapedRare::l1_resettable_clusters`.
+/// Mask extracting the cluster index from an entry in `ShapedParagraph::l1_resettable_clusters`.
 pub const L1_ENTRY_INDEX_MASK: u32 = 0x7FFF_FFFF;
 
 /// UAX #9 Rule L1 classification of one shaped cluster.
@@ -228,7 +228,7 @@ fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 /// Cold, rarely populated side tables for [`ShapedParagraph`] (multi-span clusters, multi-grapheme
-/// ligature advances, `u16`/`u8` overflow tables, and non-whitespace UAX #9 Rule L1 / X9 markers).
+/// ligature advances, `u16`/`u8` overflow tables, and explicit `logical_items` when inline boxes exist).
 ///
 /// Allocated lazily behind `Option<Box<ShapedRare>>` only when at least one table is non-empty so
 /// plain single-script ASCII labels pay a single nullable pointer (`8 B` on 64-bit) instead of
@@ -245,9 +245,8 @@ pub struct ShapedRare {
     pub large_cluster_glyph_lens: Vec<(u32, u32)>,
     /// Lossless overflow table for runs whose coords start/len exceed `u16::MAX` (`(run_idx, start, len)`).
     pub large_run_coords: Vec<(u32, u32, u32)>,
-    /// Sorted cluster entries for UAX #9 L1 classification outside the `Whitespace` fast path:
-    /// low 31 bits hold `cluster_idx`; bit 31 clear = `L1Class::Resettable`, bit 31 set = `L1Class::X9Transparent`.
-    pub l1_resettable_clusters: Vec<u32>,
+    /// Explicit logical item order interleaving runs and inline boxes (elided when `inline_boxes` is empty).
+    pub logical_items: Vec<LogicalItem>,
 }
 
 impl ShapedRare {
@@ -259,7 +258,7 @@ impl ShapedRare {
             && self.large_cluster_byte_lens.is_empty()
             && self.large_cluster_glyph_lens.is_empty()
             && self.large_run_coords.is_empty()
-            && self.l1_resettable_clusters.is_empty()
+            && self.logical_items.is_empty()
     }
 
     /// Clears all six side tables while preserving their backing `Vec` capacities.
@@ -269,7 +268,7 @@ impl ShapedRare {
         self.large_cluster_byte_lens.clear();
         self.large_cluster_glyph_lens.clear();
         self.large_run_coords.clear();
-        self.l1_resettable_clusters.clear();
+        self.logical_items.clear();
     }
 
     /// Boxes `self` only when at least one side table is non-empty.
@@ -287,7 +286,7 @@ impl ShapedRare {
             + vec_heap_bytes(&self.large_cluster_byte_lens)
             + vec_heap_bytes(&self.large_cluster_glyph_lens)
             + vec_heap_bytes(&self.large_run_coords)
-            + vec_heap_bytes(&self.l1_resettable_clusters)
+            + vec_heap_bytes(&self.logical_items)
     }
 }
 
@@ -303,6 +302,8 @@ pub struct ShapedParagraph {
     pub text_len: u32,
     pub base_level: BidiLevel,
     pub quantize: bool,
+    /// Conservative flag: `true` if shaping may have emitted a `.notdef` (glyph ID `0`).
+    pub has_notdef: bool,
     pub runs: Vec<ShapedRun>,
     pub clusters: Vec<ShapedCluster>,
     pub glyphs: Vec<Glyph>,
@@ -320,8 +321,9 @@ pub struct ShapedParagraph {
     /// Sorted `(cluster_idx, delta)` isolate depth events (`+1` for LRI/RLI/FSI, `-1` for PDI).
     pub isolate_events: Vec<(u32, i8)>,
     pub inline_boxes: Vec<ShapedInlineBox>,
-    pub logical_items: Vec<LogicalItem>,
-    /// Lazily boxed overflow, multi-span, ligature, and UAX #9 L1 side tables (`None` when empty).
+    /// Sorted UAX #9 L1/X9 cluster entries (low 31 bits = index; bit 31 = `X9Transparent`).
+    pub l1_resettable_clusters: Vec<u32>,
+    /// Lazily boxed overflow, multi-span, ligature, and explicit `logical_items` tables (`None` when empty).
     pub rare: Option<Box<ShapedRare>>,
 }
 
@@ -342,6 +344,7 @@ impl ShapedParagraph {
                 text_len: 0,
                 base_level: BidiLevel::new(0),
                 quantize: true,
+                has_notdef: false,
                 runs: Vec::new(),
                 clusters: Vec::new(),
                 glyphs: Vec::new(),
@@ -355,7 +358,7 @@ impl ShapedParagraph {
                 para_base_levels: Vec::new(),
                 isolate_events: Vec::new(),
                 inline_boxes: Vec::new(),
-                logical_items: Vec::new(),
+                l1_resettable_clusters: Vec::new(),
                 rare: None,
             })
         }))
@@ -366,6 +369,7 @@ impl ShapedParagraph {
         self.text_len = 0;
         self.base_level = BidiLevel::new(0);
         self.quantize = true;
+        self.has_notdef = false;
         self.runs.clear();
         self.clusters.clear();
         self.glyphs.clear();
@@ -379,40 +383,37 @@ impl ShapedParagraph {
         self.para_base_levels.clear();
         self.isolate_events.clear();
         self.inline_boxes.clear();
-        self.logical_items.clear();
+        self.l1_resettable_clusters.clear();
         if let Some(rare) = self.rare.as_deref_mut() {
             rare.clear();
         }
     }
 
+    #[inline] pub fn cluster_style_indices(&self) -> &[u32] { self.rare.as_deref().map_or(&[], |r| r.cluster_style_indices.as_slice()) }
+    #[inline] pub fn ligature_advances(&self) -> &[(u32, f32)] { self.rare.as_deref().map_or(&[], |r| r.ligature_advances.as_slice()) }
+    #[inline] pub fn large_cluster_byte_lens(&self) -> &[(u32, u32)] { self.rare.as_deref().map_or(&[], |r| r.large_cluster_byte_lens.as_slice()) }
+    #[inline] pub fn large_cluster_glyph_lens(&self) -> &[(u32, u32)] { self.rare.as_deref().map_or(&[], |r| r.large_cluster_glyph_lens.as_slice()) }
+    #[inline] pub fn large_run_coords(&self) -> &[(u32, u32, u32)] { self.rare.as_deref().map_or(&[], |r| r.large_run_coords.as_slice()) }
+    #[inline] pub fn l1_resettable_clusters(&self) -> &[u32] { self.l1_resettable_clusters.as_slice() }
+    #[inline] pub fn logical_items(&self) -> &[LogicalItem] { self.rare.as_deref().map_or(&[], |r| r.logical_items.as_slice()) }
+
+    /// Logical item count (`runs.len()` when `inline_boxes` is empty and `logical_items` is elided).
     #[inline]
-    pub fn cluster_style_indices(&self) -> &[u32] {
-        self.rare.as_deref().map_or(&[], |r| r.cluster_style_indices.as_slice())
+    pub fn logical_item_count(&self) -> usize {
+        let explicit = self.logical_items();
+        if explicit.is_empty() && self.inline_boxes.is_empty() { self.runs.len() } else { explicit.len() }
     }
 
+    /// Logical item at `idx`, synthesizing `LogicalItem::TextRun(idx as u32)` when elided.
     #[inline]
-    pub fn ligature_advances(&self) -> &[(u32, f32)] {
-        self.rare.as_deref().map_or(&[], |r| r.ligature_advances.as_slice())
-    }
-
-    #[inline]
-    pub fn large_cluster_byte_lens(&self) -> &[(u32, u32)] {
-        self.rare.as_deref().map_or(&[], |r| r.large_cluster_byte_lens.as_slice())
-    }
-
-    #[inline]
-    pub fn large_cluster_glyph_lens(&self) -> &[(u32, u32)] {
-        self.rare.as_deref().map_or(&[], |r| r.large_cluster_glyph_lens.as_slice())
-    }
-
-    #[inline]
-    pub fn large_run_coords(&self) -> &[(u32, u32, u32)] {
-        self.rare.as_deref().map_or(&[], |r| r.large_run_coords.as_slice())
-    }
-
-    #[inline]
-    pub fn l1_resettable_clusters(&self) -> &[u32] {
-        self.rare.as_deref().map_or(&[], |r| r.l1_resettable_clusters.as_slice())
+    pub fn logical_item(&self, idx: usize) -> LogicalItem {
+        let explicit = self.logical_items();
+        if explicit.is_empty() && self.inline_boxes.is_empty() {
+            debug_assert!(idx < self.runs.len());
+            LogicalItem::TextRun(idx as u32)
+        } else {
+            explicit[idx]
+        }
     }
 
     /// Returns the dense `style_index` of cluster `cluster_idx` in run `run_idx`.
@@ -586,7 +587,7 @@ impl ShapedParagraph {
             + vec_heap_bytes(&self.para_base_levels)
             + vec_heap_bytes(&self.isolate_events)
             + vec_heap_bytes(&self.inline_boxes)
-            + vec_heap_bytes(&self.logical_items)
+            + vec_heap_bytes(&self.l1_resettable_clusters)
             + self.rare.as_deref().map_or(0, ShapedRare::heap_bytes)
     }
 }
@@ -596,6 +597,7 @@ pub struct ShapedParagraphBuilder {
     pub text_len: u32,
     pub base_level: BidiLevel,
     pub quantize: bool,
+    pub has_notdef: bool,
     pub runs: Vec<ShapedRun>,
     pub run_style_indices: Vec<u32>,
     pub clusters: Vec<ShapedCluster>,
@@ -608,6 +610,7 @@ pub struct ShapedParagraphBuilder {
     pub style_span_ids: Vec<u32>,
     pub cluster_style_indices: Vec<u32>,
     pub has_multi_span_cluster: bool,
+    pub(super) expected_clusters: u32,
     pub ligature_advances: Vec<(u32, f32)>,
     pub large_cluster_byte_lens: Vec<(u32, u32)>,
     pub large_cluster_glyph_lens: Vec<(u32, u32)>,
@@ -623,6 +626,7 @@ impl ShapedParagraphBuilder {
             text_len,
             base_level,
             quantize,
+            has_notdef: false,
             runs: Vec::new(),
             run_style_indices: Vec::new(),
             clusters: Vec::new(),
@@ -635,6 +639,7 @@ impl ShapedParagraphBuilder {
             style_span_ids: Vec::new(),
             cluster_style_indices: Vec::new(),
             has_multi_span_cluster: false,
+            expected_clusters: 0,
             ligature_advances: Vec::new(),
             large_cluster_byte_lens: Vec::new(),
             large_cluster_glyph_lens: Vec::new(),
@@ -668,7 +673,7 @@ impl ShapedParagraphBuilder {
             large_cluster_byte_lens,
             large_cluster_glyph_lens,
             large_run_coords,
-            l1_resettable_clusters,
+            logical_items,
         ) = match inner.rare.as_deref_mut() {
             Some(rare) => (
                 std::mem::take(&mut rare.cluster_style_indices),
@@ -676,7 +681,7 @@ impl ShapedParagraphBuilder {
                 std::mem::take(&mut rare.large_cluster_byte_lens),
                 std::mem::take(&mut rare.large_cluster_glyph_lens),
                 std::mem::take(&mut rare.large_run_coords),
-                std::mem::take(&mut rare.l1_resettable_clusters),
+                std::mem::take(&mut rare.logical_items),
             ),
             None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
@@ -684,6 +689,7 @@ impl ShapedParagraphBuilder {
             text_len,
             base_level,
             quantize,
+            has_notdef: false,
             runs: std::mem::take(&mut inner.runs),
             run_style_indices: std::mem::take(&mut inner.run_style_indices),
             clusters: std::mem::take(&mut inner.clusters),
@@ -696,17 +702,72 @@ impl ShapedParagraphBuilder {
             style_span_ids: std::mem::take(&mut inner.style_span_ids),
             cluster_style_indices,
             has_multi_span_cluster: false,
+            expected_clusters: 0,
             ligature_advances,
             large_cluster_byte_lens,
             large_cluster_glyph_lens,
             large_run_coords,
             para_base_levels: std::mem::take(&mut inner.para_base_levels),
-            l1_resettable_clusters,
+            l1_resettable_clusters: std::mem::take(&mut inner.l1_resettable_clusters),
             isolate_events: std::mem::take(&mut inner.isolate_events),
         };
         let inline_boxes = std::mem::take(&mut inner.inline_boxes);
-        let logical_items = std::mem::take(&mut inner.logical_items);
         (builder, Some(arc), inline_boxes, logical_items)
+    }
+
+    /// Materializes `cluster_style_indices` on the first per-cluster style mismatch, backfilling
+    /// completed runs from `run_style_indices` and the active run's `0..cur_clusters` prefix with
+    /// `cur_run_style`. Preserves existing capacity on recycled builders and sizes fresh builders
+    /// exactly to `expected_clusters`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn enable_cluster_styles(&mut self, cur_clusters: usize, cur_run_style: u32) {
+        debug_assert!(!self.has_multi_span_cluster);
+        debug_assert!(self.cluster_style_indices.is_empty());
+        debug_assert_eq!(self.runs.len(), self.run_style_indices.len());
+        debug_assert!(self.runs.last().map_or(0, |r| r.cluster_end as usize) <= cur_clusters);
+        let expected = self.expected_clusters as usize;
+        if expected > 0 {
+            let target = expected.max(cur_clusters);
+            if self.cluster_style_indices.capacity() < target {
+                self.cluster_style_indices
+                    .reserve_exact(target - self.cluster_style_indices.len());
+            }
+        } else if self.cluster_style_indices.capacity() < cur_clusters {
+            self.cluster_style_indices
+                .reserve(cur_clusters - self.cluster_style_indices.len());
+        }
+        for (run, &style_idx) in self.runs.iter().zip(&self.run_style_indices) {
+            self.cluster_style_indices.resize(run.cluster_end as usize, style_idx);
+        }
+        self.cluster_style_indices.resize(cur_clusters, cur_run_style);
+        self.has_multi_span_cluster = true;
+    }
+
+    /// Records `c_style` for the cluster appended at `cluster_idx`, lazily backfilling prior
+    /// clusters on the first mismatch against `run_style_idx` when `track_styles` is enabled.
+    #[inline]
+    pub(super) fn push_cluster_style(
+        &mut self,
+        track_styles: bool,
+        cluster_idx: usize,
+        run_style_idx: u32,
+        c_style: u32,
+        run_multi_span: &mut bool,
+    ) {
+        if c_style != run_style_idx {
+            *run_multi_span = true;
+            if !self.has_multi_span_cluster {
+                if track_styles {
+                    self.enable_cluster_styles(cluster_idx, run_style_idx);
+                } else {
+                    self.has_multi_span_cluster = true;
+                }
+            }
+        }
+        if track_styles && self.has_multi_span_cluster {
+            self.cluster_style_indices.push(c_style);
+        }
     }
 
     pub fn intern_face(&mut self, face: ShapedFace) -> u32 {
@@ -778,7 +839,7 @@ impl ShapedParagraphBuilder {
             || (inline_boxes.iter().all(|b| snap_box_index(b.index) == b.index)
                 && inline_boxes.windows(2).all(|w| w[0].index <= w[1].index))
         {
-            self.finish_ordered_into(inline_boxes.iter().copied(), None, Vec::new(), Vec::new())
+            self.finish_ordered_into(inline_boxes, None, Vec::new(), Vec::new())
         } else {
             let mut v: Vec<InlineBox> = inline_boxes
                 .iter()
@@ -789,7 +850,7 @@ impl ShapedParagraphBuilder {
                 })
                 .collect();
             rune_core::sort::sort_by_u64_key_stable(&mut v, |b| b.index as u64);
-            self.finish_ordered_into(v.into_iter(), None, Vec::new(), Vec::new())
+            self.finish_ordered_into(&v, None, Vec::new(), Vec::new())
         }
     }
 
@@ -808,91 +869,89 @@ impl ShapedParagraphBuilder {
         debug_assert_eq!(self.text_len as usize, text.len());
         if inline_boxes.is_empty() {
             return self.finish_ordered_into(
-                inline_boxes.iter().copied(),
-                recycled_arc,
-                shaped_boxes,
-                logical_items,
+                inline_boxes, recycled_arc, shaped_boxes, logical_items,
             );
         }
         let sorted = inline_boxes.windows(2).all(|w| w[0].index <= w[1].index);
         if sorted
             && snap_sorted_offsets(
-                text,
-                0,
-                infos,
-                inline_boxes,
-                |b| b.index,
-                |b, snapped| b.index == snapped,
+                text, 0, infos, inline_boxes, |b| b.index, |b, snapped| b.index == snapped,
             )
         {
             return self.finish_ordered_into(
-                inline_boxes.iter().copied(),
-                recycled_arc,
-                shaped_boxes,
-                logical_items,
+                inline_boxes, recycled_arc, shaped_boxes, logical_items,
             );
         }
-        let mut indexed: Vec<(usize, InlineBox)> =
-            inline_boxes.iter().copied().enumerate().collect();
+        assert!(u32::try_from(inline_boxes.len()).is_ok(), "inline_boxes length exceeds u32::MAX");
+        let mut order: Vec<(u64, u32)> =
+            inline_boxes.iter().enumerate().map(|(i, b)| (b.index as u64, i as u32)).collect();
         if !sorted {
-            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(_, a), &(_, b)| a.index < b.index);
+            rune_core::sort::sort_u64_u32_pairs(&mut order);
         }
-        snap_sorted_offsets(
-            text,
-            0,
-            infos,
-            indexed.iter_mut(),
-            |(_, b)| b.index,
-            |(_, b), snapped| {
-                b.index = snapped;
-                true
-            },
-        );
+        snap_sorted_offsets(text, 0, infos, order.iter_mut(), |p| p.0 as usize, |p, snapped| {
+            p.0 = snapped as u64;
+            true
+        });
+        // Re-sort by `(snapped, orig_index)` so inverted raw offsets collapsing into one grapheme
+        // cluster keep caller order (matching `finish`).
         if !sorted {
-            rune_core::sort::small_sort_unstable_by(&mut indexed, |&(oa, a), &(ob, b)| (a.index, oa) < (b.index, ob));
+            rune_core::sort::sort_u64_u32_pairs(&mut order);
         }
-        self.finish_ordered_into(
-            indexed.into_iter().map(|(_, b)| b),
-            recycled_arc,
-            shaped_boxes,
-            logical_items,
-        )
+        let boxes: Vec<InlineBox> = order
+            .into_iter()
+            .map(|(snapped, i)| {
+                let mut b = inline_boxes[i as usize];
+                b.index = snapped as usize;
+                b
+            })
+            .collect();
+        self.finish_ordered_into(&boxes, recycled_arc, shaped_boxes, logical_items)
     }
 
+    #[inline(never)]
     fn finish_ordered_into(
         mut self,
-        ordered_boxes: impl ExactSizeIterator<Item = InlineBox>,
+        ordered_boxes: &[InlineBox],
         mut recycled_arc: Option<Arc<ShapedParagraph>>,
         mut shaped_boxes: Vec<ShapedInlineBox>,
         mut logical_items: Vec<LogicalItem>,
     ) -> Arc<ShapedParagraph> {
+        let box_len = ordered_boxes.len();
+        let is_fresh = recycled_arc.is_none();
         shaped_boxes.clear();
-        shaped_boxes.reserve(ordered_boxes.len());
         logical_items.clear();
-        logical_items.reserve(self.runs.len() + ordered_boxes.len());
-
-        let has_runs = !self.runs.is_empty();
-        let mut box_iter = ordered_boxes.enumerate().peekable();
-        for (run_idx, run) in self.runs.iter().enumerate() {
-            let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
-            while let Some(&(bi, ib)) = box_iter.peek() {
-                if ib.index <= run.byte_start as usize {
-                    shaped_boxes.push(place_inline_box(ib, prev_lvl, 0, &self.span_metrics, self.quantize));
-                    if !has_runs || !ib.is_transparent_overlay() {
-                        logical_items.push(LogicalItem::InlineBox(bi as u32));
-                    }
-                    box_iter.next();
-                } else {
-                    break;
-                }
+        if box_len > 0 {
+            let item_len = self.runs.len() + box_len;
+            if is_fresh {
+                shaped_boxes.reserve_exact(box_len);
+                logical_items.reserve_exact(item_len);
+            } else {
+                shaped_boxes.reserve(box_len);
+                logical_items.reserve(item_len);
             }
-            logical_items.push(LogicalItem::TextRun(run_idx as u32));
-        }
-        let last_lvl = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
-        for (bi, ib) in box_iter {
-            shaped_boxes.push(place_inline_box(ib, last_lvl, 0, &self.span_metrics, self.quantize));
-            if !has_runs || !ib.is_transparent_overlay() {
-                logical_items.push(LogicalItem::InlineBox(bi as u32));
+            let has_runs = !self.runs.is_empty();
+            let mut box_iter = ordered_boxes.iter().copied().enumerate().peekable();
+            for (run_idx, run) in self.runs.iter().enumerate() {
+                let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
+                while let Some(&(bi, ib)) = box_iter.peek() {
+                    if ib.index <= run.byte_start as usize {
+                        shaped_boxes.push(place_inline_box(ib, prev_lvl, 0, &self.span_metrics, self.quantize));
+                        if !has_runs || !ib.is_transparent_overlay() {
+                            logical_items.push(LogicalItem::InlineBox(bi as u32));
+                        }
+                        box_iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                logical_items.push(LogicalItem::TextRun(run_idx as u32));
+            }
+            let last_lvl = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
+            for (bi, ib) in box_iter {
+                shaped_boxes.push(place_inline_box(ib, last_lvl, 0, &self.span_metrics, self.quantize));
+                if !has_runs || !ib.is_transparent_overlay() {
+                    logical_items.push(LogicalItem::InlineBox(bi as u32));
+                }
             }
         }
 
@@ -902,6 +961,14 @@ impl ShapedParagraphBuilder {
                 self.cluster_style_indices.shrink_to(0);
             }
         }
+        if is_fresh {
+            if self.runs.capacity() > self.runs.len() {
+                self.runs.shrink_to_fit();
+            }
+            if self.run_style_indices.capacity() > self.run_style_indices.len() {
+                self.run_style_indices.shrink_to_fit();
+            }
+        }
 
         let rare_data = ShapedRare {
             cluster_style_indices: self.cluster_style_indices,
@@ -909,7 +976,7 @@ impl ShapedParagraphBuilder {
             large_cluster_byte_lens: self.large_cluster_byte_lens,
             large_cluster_glyph_lens: self.large_cluster_glyph_lens,
             large_run_coords: self.large_run_coords,
-            l1_resettable_clusters: self.l1_resettable_clusters,
+            logical_items,
         };
         let rare = if rare_data.is_empty() {
             None
@@ -926,6 +993,7 @@ impl ShapedParagraphBuilder {
             text_len: self.text_len,
             base_level: self.base_level,
             quantize: self.quantize,
+            has_notdef: self.has_notdef,
             runs: self.runs,
             clusters: self.clusters,
             glyphs: self.glyphs,
@@ -939,7 +1007,7 @@ impl ShapedParagraphBuilder {
             para_base_levels: self.para_base_levels,
             isolate_events: self.isolate_events,
             inline_boxes: shaped_boxes,
-            logical_items,
+            l1_resettable_clusters: self.l1_resettable_clusters,
             rare,
         };
         if let Some(mut arc) = recycled_arc
@@ -1022,3 +1090,7 @@ fn place_inline_box(
     let baseline_offset = if quantize { raw.round() } else { raw };
     ShapedInlineBox { inline_box: ib, bidi_level, span_id, ascent, descent, baseline_offset }
 }
+
+#[cfg(test)]
+#[path = "shaped_tests.rs"]
+mod tests;

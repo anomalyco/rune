@@ -57,19 +57,19 @@ fn first_line_width(l: &BrokenParagraph) -> f32 {
     l.get(0).map_or(l.full_width(), |line| line.metrics().indent + line.metrics().advance)
 }
 
+type MakeLayout<'a> = dyn FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph> + 'a;
+
 #[allow(clippy::too_many_arguments)]
-fn end_truncated<M>(
+#[inline(never)]
+fn end_truncated(
     text: &mut TextSystem,
     content: &str,
     bounds: &[usize],
-    blank: &impl Fn(usize) -> bool,
+    blank: &dyn Fn(usize) -> bool,
     ellipsis_len: usize,
     max_w: f32,
-    make: &mut M,
-) -> Option<(Rc<BrokenParagraph>, Elision)>
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> Option<(Rc<BrokenParagraph>, Elision)> {
     let n = bounds.len() - 1;
     if max_w > 0.0 && n <= 1 {
         return None;
@@ -177,6 +177,7 @@ where
             (l, e)
         }
     };
+    text.ensure_layout_id(&layout);
     if let Some((shape, key)) = keys {
         text.insert_elision(
             key,
@@ -199,20 +200,16 @@ fn all_lines_fit(l: &BrokenParagraph, lines: usize, max_w: f32) -> bool {
 
 type ElisionBest = (usize, Rc<BrokenParagraph>, Elision);
 
-fn search_elision<C, M, F>(
+#[inline(never)]
+fn search_elision(
     text: &mut TextSystem,
     mut lo: usize,
     mut hi: usize,
     mut best: Option<ElisionBest>,
-    cut: &C,
-    make: &mut M,
-    fits: &F,
-) -> (usize, Option<ElisionBest>)
-where
-    C: Fn(usize) -> Elision,
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-    F: Fn(&BrokenParagraph) -> bool,
-{
+    cut: &dyn Fn(usize) -> Elision,
+    make: &mut MakeLayout<'_>,
+    fits: &dyn Fn(&BrokenParagraph) -> bool,
+) -> (usize, Option<ElisionBest>) {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         let e = cut(mid);
@@ -228,7 +225,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_end<M>(
+#[inline(never)]
+fn clamp_end(
     text: &mut TextSystem,
     content: &str,
     pills: &[crate::text::PillChip],
@@ -237,11 +235,8 @@ fn clamp_end<M>(
     lines: usize,
     max_w: f32,
     ellipsis_len: usize,
-    make: &mut M,
-) -> Option<(Rc<BrokenParagraph>, Elision)>
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> Option<(Rc<BrokenParagraph>, Elision)> {
     let limit = probe_end.min(content.len());
     // The cut falls in the last shown line or the next, whose first word may fill the last.
     let start = pill_start_before(pills, full.lines().nth(lines.min(full.len()).max(1) - 1)?.text_range().start.min(limit));
@@ -265,17 +260,14 @@ where
     })
 }
 
-fn finish_elision<C, M>(
+#[inline(never)]
+fn finish_elision(
     text: &mut TextSystem,
     lo: usize,
     best: Option<ElisionBest>,
-    cut: &C,
-    make: &mut M,
-) -> (Rc<BrokenParagraph>, Elision)
-where
-    C: Fn(usize) -> Elision,
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    cut: &dyn Fn(usize) -> Elision,
+    make: &mut MakeLayout<'_>,
+) -> (Rc<BrokenParagraph>, Elision) {
     match best {
         Some((k, l, e)) if k == lo => (l, e),
         _ => {
@@ -286,7 +278,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_middle_tail<M>(
+#[inline(never)]
+fn clamp_middle_tail(
     text: &mut TextSystem,
     spec: &TextSpec,
     content: &str,
@@ -300,11 +293,8 @@ fn clamp_middle_tail<M>(
     ellipsis: &str,
     tail_b: usize,
     mt: Option<&crate::text::MiddleTruncateOptions>,
-    make: &mut M,
-) -> Option<(Rc<BrokenParagraph>, Elision)>
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> Option<(Rc<BrokenParagraph>, Elision)> {
     let ellipsis_len = ellipsis.len();
     let e0 = Elision::new(0, tail_b, ellipsis_len);
     let l0 = make(text, e0);
@@ -378,7 +368,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_head<M>(
+#[inline(never)]
+fn clamp_head(
     text: &mut TextSystem,
     spec: &TextSpec,
     content: &str,
@@ -387,11 +378,8 @@ fn clamp_head<M>(
     lines: usize,
     max_w: f32,
     ellipsis: &str,
-    make: &mut M,
-) -> (Rc<BrokenParagraph>, Elision)
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> (Rc<BrokenParagraph>, Elision) {
     let ellipsis_len = ellipsis.len();
     let fits = |l: &BrokenParagraph| all_lines_fit(l, lines, max_w);
     let mut budget = bounded::initial_byte_budget(spec, scale, max_w, lines);
@@ -401,7 +389,7 @@ where
             break cut_bounds(content, 0, content.len(), pills);
         }
         let floor = content.len() - budget;
-        let check_suffix = |text: &mut TextSystem, make: &mut M, raw: usize, hit_hb: bool| -> Result<Vec<usize>, usize> {
+        let mut check_suffix = |raw: usize, hit_hb: bool| -> Result<Vec<usize>, usize> {
             let start = bounded::snap_suffix_start(content, raw, spec);
             let b = cut_bounds(content, start, content.len(), pills);
             if start == 0 {
@@ -424,11 +412,11 @@ where
             }
         };
         if let Some(hs) = bounded::hard_break_suffix_start(content, lines, floor)
-            && let Ok(b) = check_suffix(text, make, hs, true)
+            && let Ok(b) = check_suffix(hs, true)
         {
             break b;
         }
-        match check_suffix(text, make, floor, false) {
+        match check_suffix(floor, false) {
             Ok(b) => break b,
             Err(start) => budget = budget.max(content.len() - start).saturating_mul(2),
         }
@@ -459,18 +447,16 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_middle_full<M>(
+#[inline(never)]
+fn clamp_middle_full(
     text: &mut TextSystem,
     content: &str,
     pills: &[crate::text::PillChip],
     lines: usize,
     max_w: f32,
     ellipsis_len: usize,
-    make: &mut M,
-) -> (Rc<BrokenParagraph>, Elision)
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> (Rc<BrokenParagraph>, Elision) {
     let bounds = cut_bounds(content, 0, content.len(), pills);
     let n = bounds.len() - 1;
     let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
@@ -518,7 +504,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clamp_middle_even<M>(
+#[inline(never)]
+fn clamp_middle_even(
     text: &mut TextSystem,
     spec: &TextSpec,
     content: &str,
@@ -527,11 +514,8 @@ fn clamp_middle_even<M>(
     lines: usize,
     max_w: f32,
     ellipsis: &str,
-    make: &mut M,
-) -> (Rc<BrokenParagraph>, Elision)
-where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
-{
+    make: &mut MakeLayout<'_>,
+) -> (Rc<BrokenParagraph>, Elision) {
     let ellipsis_len = ellipsis.len();
     let init = bounded::initial_byte_budget(spec, scale, max_w, lines);
     let mut head_budget = init;
@@ -673,6 +657,7 @@ where
             }
         }
     };
+    text.ensure_layout_id(&layout);
     if let Some((shape, key)) = keys {
         text.insert_elision(
             key,

@@ -9,6 +9,38 @@ pub trait OutlineSink {
     fn close(&mut self);
 }
 
+/// Transparent `Sized` forwarder allowing `?Sized` [`OutlineSink`] references to coerce into
+/// `&mut dyn OutlineSink` without heap allocation.
+#[repr(transparent)]
+pub(crate) struct DynSink<'a, S: OutlineSink + ?Sized>(pub(crate) &'a mut S);
+
+impl<S: OutlineSink + ?Sized> OutlineSink for DynSink<'_, S> {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    #[inline]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.quad_to(cx, cy, x, y);
+    }
+
+    #[inline]
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.0.curve_to(c1x, c1y, c2x, c2y, x, y);
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Axis-aligned bounding box in font units (or scaled units for scaled emission).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -79,10 +111,11 @@ pub(crate) fn compute_bbox(points: &[Point]) -> Option<Rect> {
     bbox
 }
 
-pub(crate) fn emit_contours<S: OutlineSink + ?Sized>(
+#[inline(never)]
+pub(crate) fn emit_contours(
     points: &[Point],
     contour_ends: &[usize],
-    sink: &mut S,
+    sink: &mut dyn OutlineSink,
 ) {
     let mut start = 0usize;
     for &end in contour_ends {
@@ -94,7 +127,7 @@ pub(crate) fn emit_contours<S: OutlineSink + ?Sized>(
     }
 }
 
-fn emit_contour<S: OutlineSink + ?Sized>(pts: &[Point], sink: &mut S) {
+fn emit_contour(pts: &[Point], sink: &mut dyn OutlineSink) {
     let n = pts.len();
     if n < 2 {
         return;
@@ -276,12 +309,24 @@ impl<S: OutlineSink + ?Sized> OutlineSink for BboxSink<'_, S> {
 ///
 /// Dispatches automatically to `CFF2` or `CFF ` when present (or for `OTTO` fonts), and
 /// otherwise decodes TrueType `loca`/`glyf` outlines (with optional `gvar` deltas).
+#[inline]
 pub fn outline_glyph<S: OutlineSink + ?Sized>(
     font: &crate::sfnt::FontRef<'_>,
     gid: crate::be::GlyphId,
     coords: &[crate::be::F2Dot14],
     scratch: &mut crate::glyf::GlyphScratch,
     sink: &mut S,
+) -> Result<GlyphMetrics, crate::error::FontError> {
+    outline_glyph_dyn(font, gid, coords, scratch, &mut DynSink(sink))
+}
+
+#[inline(never)]
+pub(crate) fn outline_glyph_dyn(
+    font: &crate::sfnt::FontRef<'_>,
+    gid: crate::be::GlyphId,
+    coords: &[crate::be::F2Dot14],
+    scratch: &mut crate::glyf::GlyphScratch,
+    sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, crate::error::FontError> {
     if font.table_record(crate::be::tags::CFF2).is_some() {
         return crate::cff::outline_cff2_from_font(font, gid, coords, &mut scratch.cff, sink);
@@ -296,6 +341,7 @@ pub fn outline_glyph<S: OutlineSink + ?Sized>(
 }
 
 /// Emits the outline of `gid` scaled by `scale` (typically `px_size / units_per_em`).
+#[inline]
 pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
     font: &crate::sfnt::FontRef<'_>,
     gid: crate::be::GlyphId,
@@ -303,6 +349,18 @@ pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
     scale: f32,
     scratch: &mut crate::glyf::GlyphScratch,
     sink: &mut S,
+) -> Result<GlyphMetrics, crate::error::FontError> {
+    outline_glyph_scaled_dyn(font, gid, coords, scale, scratch, &mut DynSink(sink))
+}
+
+#[inline(never)]
+pub(crate) fn outline_glyph_scaled_dyn(
+    font: &crate::sfnt::FontRef<'_>,
+    gid: crate::be::GlyphId,
+    coords: &[crate::be::F2Dot14],
+    scale: f32,
+    scratch: &mut crate::glyf::GlyphScratch,
+    sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, crate::error::FontError> {
     if !scale.is_finite() {
         return Err(crate::error::FontError::Overflow);
@@ -312,7 +370,7 @@ pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
         scale,
         overflowed: false,
     };
-    let mut metrics = outline_glyph(font, gid, coords, scratch, &mut scaled)?;
+    let mut metrics = outline_glyph_dyn(font, gid, coords, scratch, &mut scaled)?;
     if scaled.overflowed {
         return Err(crate::error::FontError::Overflow);
     }

@@ -81,7 +81,7 @@ fn format_cache_line(label: &str, counts: CacheCounts) -> String {
 
 /// Renders [`PerfLayout::BottomTape`]: a chart-free `36 pt` horizontal telemetry strip with
 /// graceful width shedding and a pixel-locked far-right chrome dock.
-pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
+pub(crate) fn render_bottom_tape(ctx: &PanelViewCtx<'_>) -> El {
     let theme = &ctx.theme;
     let snap = &ctx.snapshot;
     let w = &snap.window;
@@ -449,7 +449,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
 }
 
 /// Renders [`PerfLayout::RightTape`]: a `52 pt` chromeless full-height vertical strip.
-pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
+pub(crate) fn render_right_tape(ctx: &PanelViewCtx<'_>) -> El {
     let theme = &ctx.theme;
     let snap = &ctx.snapshot;
     let w = &snap.window;

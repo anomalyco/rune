@@ -390,7 +390,10 @@ impl RuntimeCore {
         let g = self.end_group_path(h).and_then(|gp| self.live(gp));
         let Some((mut j, mut at)) = (match (g, h) {
             (Some(g), _) => self.group_point(g, h, x, y),
-            (None, EndRef::Mounted(hi)) => self.text_index_at(hi, x, y).map(|at| (hi, at)),
+            (None, EndRef::Mounted(hi)) => {
+                self.ensure_text_layout(hi);
+                self.text_index_at(hi, x, y).map(|at| (hi, at))
+            }
             (None, EndRef::Offscreen(..)) => None,
         }) else {
             return false;

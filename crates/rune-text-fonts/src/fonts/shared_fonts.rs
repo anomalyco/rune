@@ -81,6 +81,9 @@ pub struct SharedCollectionState {
     /// font faces, weights, or aliases into it, so sibling `TextSystem`s invalidate cached
     /// plain-ASCII plans and primary face lookups even when family/file counts are unchanged.
     mutation_epoch: AtomicU64,
+    /// Monotonic counter matching [`Self::mutation_epoch`] excluding purely additive lazy bundled
+    /// Inter weight inflations (`ensure_bundled_inter_slow`).
+    non_additive_mutation_epoch: AtomicU64,
     /// Bitmask of native bundled Inter weights (`BundledInterMask`) currently registered in this
     /// shared collection (`ALL` for custom-font stores where lazy bundled Inter does not apply).
     #[cfg(all(
@@ -123,6 +126,7 @@ impl SharedCollectionState {
             script_fallbacks: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
             mutation_epoch: AtomicU64::new(0),
+            non_additive_mutation_epoch: AtomicU64::new(0),
             #[cfg(all(
                 not(all(target_arch = "wasm32", target_os = "unknown")),
                 any(any(test, feature = "test-hooks"), feature = "embedded-sans"),
@@ -148,8 +152,14 @@ impl SharedCollectionState {
     }
 
     #[inline]
+    pub fn non_additive_mutation_epoch(&self) -> u64 {
+        self.non_additive_mutation_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn bump_mutation_epoch(&self) {
         self.mutation_epoch.fetch_add(1, Ordering::Release);
+        self.non_additive_mutation_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(all(
@@ -227,7 +237,9 @@ impl SharedCollectionState {
         }
         default_fonts::register_bundled_inter_mask(collection, missing, faces);
         self.bundled_inter_mask.store(have.union(missing).bits(), Ordering::Release);
-        self.bump_mutation_epoch();
+        // Purely additive weight inflation; leave `non_additive_mutation_epoch` unchanged so a cold
+        // single-style measurement pass does not treat it as an external invalidation.
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
         true
     }
 }

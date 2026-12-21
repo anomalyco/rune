@@ -14,6 +14,7 @@ impl El {
             inp.decorations = SharedSpans::from_vec(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.spans = SharedSpans::from_vec(crate::el::pills::with_pill_colors(&spans, &t.cold.pills));
         }
         self
@@ -25,6 +26,7 @@ impl El {
             inp.decorations = SharedSpans::from_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             if t.cold.pills.is_empty() && spans_already_flat(&spans) {
                 t.spans = SharedSpans::from_shared(spans);
             } else {
@@ -80,6 +82,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let canon = crate::text::CaseSource::canonicalize_concealed(&t.content, ranges);
             if canon.is_empty() {
                 if let Some(cold) = t.cold.get_mut_if_some()
@@ -127,6 +130,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let len = t.content.len();
             let s = t.content.floor_char_boundary(range.start.min(len));
             let e = t.content.floor_char_boundary(range.end.min(len));
@@ -191,6 +195,7 @@ impl El {
         } else if let Some(t) = &mut self.text
             && !t.redacted
         {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             let canon = crate::text::CaseSource::canonicalize_replacements(&t.content, list);
             if canon.is_empty() {
                 if let Some(cold) = t.cold.get_mut_if_some()
@@ -215,6 +220,7 @@ impl El {
     /// on each line; selection is painted over the chip and below the glyphs.
     pub fn span_ring(mut self, start: usize, end: usize, color: Color, width: f32) -> Self {
         if let Some(t) = &mut self.text && start < end && width > 0.0 && width.is_finite() {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.rings.push((start as u32, end as u32, color, width));
         }
         self
@@ -280,6 +286,7 @@ impl El {
             return self;
         }
         let Some(t) = &mut self.text else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         for (r, style) in boxes {
             let ok = r.start < r.end
                 && r.end <= t.content.len()
@@ -332,7 +339,10 @@ impl El {
                 self.sync_input_rich();
             }
         } else if let Some(t) = &mut self.text {
-            ranges.for_each(|range| text(&mut t.cold).push(range));
+            ranges.for_each(|range| {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                text(&mut t.cold).push(range);
+            });
         }
         self
     }
@@ -414,6 +424,7 @@ impl El {
             inp.decoration_lines.push(decoration);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.text_decorations.push(decoration);
         }
         self
@@ -430,6 +441,7 @@ impl El {
         } else if let Some(t) = &mut self.text {
             let mut iter = decorations.into_iter().filter(|d| d.start < d.end);
             if let Some(first) = iter.next() {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
                 let target = &mut t.cold.text_decorations;
                 target.push(first);
                 target.extend(iter);
@@ -452,6 +464,7 @@ impl El {
             inp.highlights.push(highlight);
             self.sync_input_highlights();
         } else if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.highlights.push(highlight);
         }
         self
@@ -467,6 +480,7 @@ impl El {
         } else if let Some(t) = &mut self.text {
             let mut iter = highlights.into_iter().filter(|h| h.start < h.end || h.is_caret());
             if let Some(first) = iter.next() {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
                 let target = &mut t.cold.highlights;
                 target.push(first);
                 target.extend(iter);
@@ -509,6 +523,7 @@ impl El {
         } else if let Some(t) = &mut self.text {
             for f in fills {
                 if f.is_visible() {
+                    crate::el::TextSpec::ensure_unsealed_isolates(t);
                     t.cold.line_fills.push(f);
                 }
             }
@@ -646,6 +661,7 @@ impl El {
             return self;
         }
         let Some(t) = &mut self.text else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         let len = t.content.len();
         let mut added = false;
         for s in styles {

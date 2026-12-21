@@ -174,7 +174,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
     let _ = take_lay_out_text_calls();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
-    assert_eq!(take_lay_out_text_calls(), 1, "only the 1 streaming sibling should run lay_out_text");
+    assert_eq!(take_lay_out_text_calls(), 0, "reused rows and the Taffy-measured wrapped streaming sibling should skip lay_out_text");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(Rc::ptr_eq(node_by_key(&rt, "trunc_0").text_layout().unwrap().single().unwrap(), &trunc0_before));
     assert!(Rc::ptr_eq(node_by_key(&rt, "wrap_0").text_layout().unwrap().single().unwrap(), &wrap0_before));

@@ -787,6 +787,7 @@ pub(in crate::paragraphs) fn finish_spliced_wrap_cache_with_len(
 ) -> Option<Rc<RefCell<FixedWrapCache>>> {
     if !allow_fw_plain || stamped_epoch != epoch_start { return None; }
     let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
+    if !spec.hanging_indent.is_none() { return None; }
     let old_stamp = WrapCacheStamp::from_ascii_cfg(old_len, style_key, epoch_start, family_features_hash, ascii, fw);
     let new_stamp = WrapCacheStamp::from_ascii_cfg(new_len, style_key, stamped_epoch, family_features_hash, ascii, fw);
     let probe = (spec.paragraphs_flow() != Some(Flow::Rtl))

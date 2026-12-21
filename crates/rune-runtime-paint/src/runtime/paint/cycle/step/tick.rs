@@ -373,21 +373,29 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
     /// can't draw it.
     fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
+        let mut turns = Vec::new();
+        self.rotation_turns_into(wall, t, &mut turns)?;
+        Ok(turns)
+    }
+
+    /// Like `rotation_turns`, reusing caller-owned `out` storage.
+    fn rotation_turns_into(&self, wall: f64, t: f64, out: &mut Vec<f32>) -> Result<(), &'static str> {
+        out.clear();
         let rotations = &self.paint.keep.or_init().cycles.rotations;
         if rotations.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let store = self.scene.store();
-        let mut turns = Vec::with_capacity(rotations.len());
+        out.reserve(rotations.len());
         for s in rotations {
             let track = self.motion.loop_track(s.node_id).ok_or("a rotation stopped")?;
             let time = store.node_time(s.node_id) + (t - self.t) * f64::from(store.node_time_scale(s.node_id));
             if !track.active(time) {
                 return Err("a rotation stopped");
             }
-            turns.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
+            out.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
         }
-        Ok(turns)
+        Ok(())
     }
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, preserving
@@ -557,6 +565,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     fn record_cycle_rewind(&mut self);
     fn loop_refusal(&self) -> &'static str;
     fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str>;
+    fn rotation_turns_into(&self, wall: f64, t: f64, out: &mut Vec<f32>) -> Result<(), &'static str>;
     fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>);
     fn apply_rotations_with(&mut self, turns: &[f32], patched: &mut Vec<u32>, include_prior_dirty: bool);
     fn rearm_loop_wake(&mut self, icon_wake: Option<f64>);

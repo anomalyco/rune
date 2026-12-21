@@ -66,7 +66,7 @@ jobs:
       - name: Check Web/Wasm core and guest targets
         run: |
           cargo check-wasm
-          cargo check-webgl
+          # dev full-runtime,webgl is already checked by clippy-wasm in clippy.yml.
           cargo check-webgl --release
           cargo check --locked -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/mermaid-wasm/Cargo.toml --target wasm32-unknown-unknown --lib

@@ -1,11 +1,14 @@
 //! Live vector [`Shape`] builders and state sync for grid, edge, and overlay layers.
 
+use std::collections::HashMap;
+
 use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
-    edge_bounds, edge_path, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
+    edge_bounds, edge_path, extract_path_subpaths, normalize_rect, opposite_side,
     projected_edge_path, rects_intersect,
 };
+use super::groups::compute_effective_rects_with_index;
 use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
 use super::machine::NodeGraphPhase;
 use super::markers::{
@@ -14,7 +17,9 @@ use super::markers::{
 use super::ports::resolve_port_radius;
 use super::routing::compute_edge_slots;
 use super::state::NodeGraphState;
-use super::types::{EdgeStyle, GraphEdge, GraphNode, GridStyle, PortEndpoint, PortSide, PortSpec};
+use super::types::{
+    EdgeStyle, GraphEdge, GraphNode, GraphNodeId, GridStyle, PortEndpoint, PortSide, PortSpec,
+};
 use super::view::PortStyleFn;
 
 /// Builds the viewport-space repeating dot or line background grid into `buf`.
@@ -207,6 +212,7 @@ fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32) -> Option<Stroke
     (period.is_finite() && period >= 1.0).then_some(style)
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn paint_world_edge(
     mut buf: Shape,
@@ -216,7 +222,7 @@ fn paint_world_edge(
     stroke_color: Color,
     halo_color: Color,
     dash_style: Option<&StrokeStyle>,
-    world_to_screen: &impl Fn([f32; 2]) -> [f32; 2],
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
 ) -> Shape {
     let plan = resolve_edge_markers(
         world_path,
@@ -254,7 +260,7 @@ fn paint_world_edge(
         }
         if let Some(plan) = plan {
             for marker in [plan.start, plan.end].into_iter().flatten() {
-                buf = paint_marker_halo(buf, marker, width, halo_color, world_to_screen);
+                buf = paint_marker_halo(buf, marker, width, halo_color, &world_to_screen);
             }
         }
     }
@@ -267,19 +273,32 @@ fn paint_world_edge(
     }
     if let Some(plan) = plan {
         for marker in [plan.start, plan.end].into_iter().flatten() {
-            buf = paint_marker_core(buf, marker, width, stroke_color, world_to_screen);
+            buf = paint_marker_core(buf, marker, width, stroke_color, &world_to_screen);
         }
     }
     buf
 }
 
 /// Builds all visible committed edges in viewport space into `buf`.
+#[inline]
 pub(crate) fn build_edges_shape<'a>(
-    mut buf: Shape,
+    buf: Shape,
     edges: &[ResolvedEdge<'a>],
     visible_world: [f32; 4],
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
+    look: NodeGraphLook,
+) -> Shape {
+    build_edges_shape_inner(buf, edges, visible_world, scale, &world_to_screen, look)
+}
+
+#[inline(never)]
+fn build_edges_shape_inner(
+    mut buf: Shape,
+    edges: &[ResolvedEdge<'_>],
+    visible_world: [f32; 4],
+    scale: f32,
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
     look: NodeGraphLook,
 ) -> Shape {
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -333,7 +352,7 @@ pub(crate) fn build_edges_shape<'a>(
                     stroke_color,
                     halo_color,
                     dash_style.as_ref(),
-                    &world_to_screen,
+                    world_to_screen,
                 );
             } else {
                 let bounds = edge_bounds(
@@ -363,7 +382,7 @@ pub(crate) fn build_edges_shape<'a>(
                         stroke_color,
                         halo_color,
                         dash_style.as_ref(),
-                        &world_to_screen,
+                        world_to_screen,
                     );
                 } else {
                     let path = projected_edge_path(
@@ -372,7 +391,7 @@ pub(crate) fn build_edges_shape<'a>(
                         item.from_side,
                         item.to_world,
                         item.to_side,
-                        &world_to_screen,
+                        world_to_screen,
                     );
                     if let Some(style) = &dash_style {
                         if item.selected {
@@ -413,11 +432,23 @@ pub(crate) enum OverlayPreview {
 }
 
 /// Builds the transient overlay vector layer in viewport space into `buf`.
+#[inline]
 pub(crate) fn build_overlay_shape(
-    mut buf: Shape,
+    buf: Shape,
     preview: OverlayPreview,
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
+    look: NodeGraphLook,
+) -> Shape {
+    build_overlay_shape_inner(buf, preview, scale, &world_to_screen, look)
+}
+
+#[inline(never)]
+fn build_overlay_shape_inner(
+    mut buf: Shape,
+    preview: OverlayPreview,
+    scale: f32,
+    world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
     look: NodeGraphLook,
 ) -> Shape {
     match preview {
@@ -444,7 +475,7 @@ pub(crate) fn build_overlay_shape(
                 from_side,
                 to_world,
                 to_side,
-                &world_to_screen,
+                world_to_screen,
             );
             let to_s = world_to_screen(to_world);
             buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
@@ -526,6 +557,14 @@ fn resolved_marker_port_radius(
     )
 }
 
+fn overlay_needs_rects(phase: &NodeGraphPhase) -> bool {
+    matches!(
+        phase,
+        NodeGraphPhase::Connecting { .. }
+            | NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(_), .. }
+    )
+}
+
 impl NodeGraphState {
     pub(crate) fn drag_live_offset(&self) -> &Live<[f32; 2]> {
         &self.drag_live_offset
@@ -557,8 +596,13 @@ impl NodeGraphState {
     /// Rebuilds the cached live vector layers (`grid`, `edges`, `overlay`) from the current state.
     pub fn sync_live_shapes(&self) {
         self.sync_grid_shape();
-        self.sync_edges_shape();
-        self.sync_overlay_shape();
+        let needs_layout = !self.edges.is_empty() || overlay_needs_rects(&self.phase);
+        let shared = needs_layout.then(|| {
+            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        });
+        let layout = shared.as_ref().map(|(rects, index)| (rects.as_slice(), index));
+        self.sync_edges_shape_with_layout(layout);
+        self.sync_overlay_shape_with_layout(layout);
     }
 
     pub(super) fn sync_grid_shape(&self) {
@@ -573,64 +617,85 @@ impl NodeGraphState {
     }
 
     pub(super) fn sync_edges_shape(&self) {
+        let shared = (!self.edges.is_empty()).then(|| {
+            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        });
+        self.sync_edges_shape_with_layout(
+            shared.as_ref().map(|(rects, index)| (rects.as_slice(), index)),
+        );
+    }
+
+    fn sync_edges_shape_with_layout(
+        &self,
+        layout: Option<(&[[f32; 4]], &HashMap<&GraphNodeId, usize>)>,
+    ) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
         let look = self.cached_look.get();
-        let rects = self.compute_effective_rects();
-        let index = self.node_index_map();
-        let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
-        let port_style_for = self.cached_port_style_for.borrow().clone();
-        let port_style_for = port_style_for.as_deref();
-        let resolved: Vec<ResolvedEdge<'_>> = self
-            .edges
-            .iter()
-            .enumerate()
-            .filter_map(|(i, edge)| {
-                let &from_idx = index.get(&edge.from.node)?;
-                let &to_idx = index.get(&edge.to.node)?;
-                let (from_world, from_side) =
-                    self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
-                let (to_world, to_side) =
-                    self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
-                let slot = slots.as_ref().map(|s| s[i]);
-                let custom_path = self.routed_edge_path_with_slot(
-                    edge,
-                    from_world,
-                    from_side,
-                    rects[from_idx],
-                    to_world,
-                    to_side,
-                    rects[to_idx],
-                    slot,
-                );
-                let markers = self.resolved_edge_markers(&edge.id);
-                let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
-                    resolved_marker_port_radius(self, from_idx, &edge.from, port_style_for, look)
-                } else {
-                    look.port_radius
-                };
-                let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
-                    resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
-                } else {
-                    look.port_radius
-                };
-                Some(ResolvedEdge {
-                    edge,
-                    stroke: self.edge_strokes.get(&edge.id),
-                    markers,
-                    from_port_radius,
-                    to_port_radius,
-                    from_world,
-                    from_side,
-                    to_world,
-                    to_side,
-                    custom_path,
-                    selected: self.selected_edges.contains(&edge.id),
-                    hovered: self.hovered_edge.as_ref() == Some(&edge.id),
+        let resolved: Vec<ResolvedEdge<'_>> = if let Some((rects, index)) = layout
+            && !self.edges.is_empty()
+        {
+            let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
+            let port_style_for = self.cached_port_style_for.borrow().clone();
+            let port_style_for = port_style_for.as_deref();
+            self.edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, edge)| {
+                    let &from_idx = index.get(&edge.from.node)?;
+                    let &to_idx = index.get(&edge.to.node)?;
+                    let (from_world, from_side) =
+                        self.port_world_pos_with_rects(index, rects, &edge.from)?;
+                    let (to_world, to_side) =
+                        self.port_world_pos_with_rects(index, rects, &edge.to)?;
+                    let slot = slots.as_ref().map(|s| s[i]);
+                    let custom_path = self.routed_edge_path_with_slot(
+                        edge,
+                        from_world,
+                        from_side,
+                        rects[from_idx],
+                        to_world,
+                        to_side,
+                        rects[to_idx],
+                        slot,
+                    );
+                    let markers = self.resolved_edge_markers(&edge.id);
+                    let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
+                        resolved_marker_port_radius(
+                            self,
+                            from_idx,
+                            &edge.from,
+                            port_style_for,
+                            look,
+                        )
+                    } else {
+                        look.port_radius
+                    };
+                    let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
+                        resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
+                    } else {
+                        look.port_radius
+                    };
+                    Some(ResolvedEdge {
+                        edge,
+                        stroke: self.edge_strokes.get(&edge.id),
+                        markers,
+                        from_port_radius,
+                        to_port_radius,
+                        from_world,
+                        from_side,
+                        to_world,
+                        to_side,
+                        custom_path,
+                        selected: self.selected_edges.contains(&edge.id),
+                        hovered: self.hovered_edge.as_ref() == Some(&edge.id),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.edges_shape.update(|buf| {
             build_edges_shape(
                 buf,
@@ -644,34 +709,47 @@ impl NodeGraphState {
     }
 
     pub(super) fn sync_overlay_shape(&self) {
+        let shared = overlay_needs_rects(&self.phase).then(|| {
+            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        });
+        self.sync_overlay_shape_with_layout(
+            shared.as_ref().map(|(rects, index)| (rects.as_slice(), index)),
+        );
+    }
+
+    fn sync_overlay_shape_with_layout(
+        &self,
+        layout: Option<(&[[f32; 4]], &HashMap<&GraphNodeId, usize>)>,
+    ) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let look = self.cached_look.get();
-        let preview = match &self.phase {
-            NodeGraphPhase::Connecting { from, cursor_world, target, valid } => {
-                if let (Some(from_world), Some((_, fp))) =
-                    (self.port_world_position(from), lookup_endpoint(&self.nodes, from))
+        let preview = match (&self.phase, layout) {
+            (
+                NodeGraphPhase::Connecting { from, cursor_world, target, valid },
+                Some((rects, index)),
+            ) => {
+                if let Some((from_world, from_side)) =
+                    self.port_world_pos_with_rects(index, rects, from)
                 {
                     if let Some(target_ep) = target
-                        && let (Some(to_world), Some((_, tp))) = (
-                            self.port_world_position(target_ep),
-                            lookup_endpoint(&self.nodes, target_ep),
-                        )
+                        && let Some((to_world, to_side)) =
+                            self.port_world_pos_with_rects(index, rects, target_ep)
                     {
                         OverlayPreview::DraftWire {
                             from_world,
-                            from_side: fp.side,
+                            from_side,
                             to_world,
-                            to_side: tp.side,
+                            to_side,
                             valid: *valid,
                             snapped: true,
                         }
                     } else {
                         OverlayPreview::DraftWire {
                             from_world,
-                            from_side: fp.side,
+                            from_side,
                             to_world: *cursor_world,
-                            to_side: opposite_side(fp.side),
+                            to_side: opposite_side(from_side),
                             valid: false,
                             snapped: false,
                         }
@@ -680,13 +758,16 @@ impl NodeGraphState {
                     OverlayPreview::None
                 }
             }
-            NodeGraphPhase::Marquee { start_world, current_world, .. } => {
+            (NodeGraphPhase::Marquee { start_world, current_world, .. }, _) => {
                 OverlayPreview::Marquee {
                     world_rect: normalize_rect(*start_world, *current_world),
                 }
             }
-            NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. } => {
-                if let Some(world_rect) = self.effective_node_rect(gid) {
+            (
+                NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. },
+                Some((rects, index)),
+            ) => {
+                if let Some(world_rect) = index.get(gid).and_then(|&idx| rects.get(idx).copied()) {
                     OverlayPreview::DropTarget { world_rect }
                 } else {
                     OverlayPreview::None

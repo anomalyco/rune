@@ -412,6 +412,12 @@ impl OverlayCore {
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
             self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
+            if missed == crate::window::Missed::Timeout
+                && self.awaiting_layer_frame()
+                && self.staged_layer_deadline.is_none()
+            {
+                self.commit_staged_live_layer_geometry_only();
+            }
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))
@@ -425,7 +431,7 @@ impl OverlayCore {
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            self.unchanged_frame_with_commit(app, false, Self::commit_live_layer)
+            self.unchanged_frame_with_commit(app, false, Self::commit_live_layer_geometry_only)
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         {
@@ -457,7 +463,7 @@ impl OverlayCore {
         // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
         // surface turning on); no presentation follows to commit them.
         let regions_changed = self.publish_regions(app.rt()) || force_regions_changed;
-        if regions_changed {
+        if regions_changed || (!follow_up && self.has_staged_live_layer_geometry()) {
             commit_layer(self);
         }
         self.meter.redraw(true);

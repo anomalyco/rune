@@ -1,6 +1,6 @@
 //! X11 window handle (`X11Window`, `X11WindowState`) and [`PlatformWindow`] implementation.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +35,18 @@ use super::super::sync_counter::SyncCounter;
 use super::super::xim::ImeRequest;
 
 pub(crate) use crate::platform::x11::X11Visibility as Visibility;
+
+/// Cached X11 hidden/minimized flag: `_NET_WM_STATE` contains `_NET_WM_STATE_HIDDEN`.
+pub(crate) const HIDDEN_EWMH: u8 = 1 << 0;
+/// Cached X11 hidden/minimized flag: ICCCM `WM_STATE` is `IconicState` (`3`).
+pub(crate) const HIDDEN_ICONIC: u8 = 1 << 1;
+/// Cached X11 hidden/minimized flag: window was externally unmapped (`UnmapNotify`).
+pub(crate) const HIDDEN_UNMAPPED: u8 = 1 << 2;
+const HIDDEN_MASK: u8 = HIDDEN_EWMH | HIDDEN_ICONIC | HIDDEN_UNMAPPED;
+/// Last emitted `WindowEvent::Occluded` edge; preserved across `set_visible` clears.
+const OCCLUDED_REPORTED: u8 = 1 << 3;
+/// ICCCM §4.1.3.1 `WM_STATE` value for an iconified window.
+pub(crate) const WM_STATE_ICONIC: u32 = 3;
 
 /// Shared mutable X11 window state synchronized between event dispatch and [`X11Window`].
 pub(crate) struct X11WindowState {
@@ -71,6 +83,7 @@ pub(crate) struct X11WindowInner {
     pub(crate) cursor_cache: Arc<X11CursorCache>,
     pub(crate) state: Mutex<X11WindowState>,
     pub(crate) wm_state_changed: AtomicBool,
+    pub(crate) hidden_state: AtomicU8,
     pub(crate) redraw_requested: AtomicBool,
     pub(crate) dnd_feedback_managed: AtomicBool,
     pub(crate) dnd_feedback: crate::platform::x11::X11DndFeedbackState,
@@ -279,6 +292,7 @@ impl X11WindowInner {
                 cursor_grab: CursorGrabMode::None,
             }),
             wm_state_changed: AtomicBool::new(false),
+            hidden_state: AtomicU8::new(0),
             redraw_requested: AtomicBool::new(true),
             dnd_feedback_managed: AtomicBool::new(false),
             dnd_feedback: crate::platform::x11::X11DndFeedbackState::default(),
@@ -607,6 +621,16 @@ impl X11WindowInner {
         self.wm_state_changed.swap(false, Ordering::AcqRel)
     }
 
+    #[inline]
+    pub(crate) fn is_minimized(&self) -> bool {
+        (self.hidden_state.load(Ordering::Acquire) & HIDDEN_MASK) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_hidden_flag(&self, flag: u8, on: bool) -> Option<bool> {
+        update_hidden_flag(&self.hidden_state, flag, on)
+    }
+
     pub(crate) fn note_sync_request(&self, value: sync::Int64) {
         if let Some(sc) = self.sync_counter.lock().unwrap().as_mut() {
             sc.state.note_request(value);
@@ -694,6 +718,25 @@ impl X11WindowInner {
     }
 }
 
+/// Updates one `HIDDEN_*` bit and reconciles `OCCLUDED_REPORTED`, returning `Some(occluded)`
+/// only when the effective hidden state differs from the last reported edge.
+pub(crate) fn update_hidden_flag(hidden_state: &AtomicU8, flag: u8, on: bool) -> Option<bool> {
+    let mut prev = hidden_state.load(Ordering::Acquire);
+    loop {
+        let updated = if on { prev | flag } else { prev & !flag };
+        let now_hidden = (updated & HIDDEN_MASK) != 0;
+        let was_reported = (prev & OCCLUDED_REPORTED) != 0;
+        let next = if now_hidden { updated | OCCLUDED_REPORTED } else { updated & !OCCLUDED_REPORTED };
+        if next == prev {
+            return None;
+        }
+        match hidden_state.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return (now_hidden != was_reported).then_some(now_hidden),
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
 /// Clamps physical dimensions to `i32::MAX` so `hints::cast_size_to_hint` never wraps `u32` into
 /// negative `WM_NORMAL_HINTS` values.
 #[inline]
@@ -748,4 +791,38 @@ fn pick_visual(
         }
     }
     (screen.root_depth, screen.root_visual)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::{HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_MASK, HIDDEN_UNMAPPED, update_hidden_flag};
+
+    #[test]
+    fn hidden_state_preserves_pending_occluded_false_across_set_visible_clear() {
+        let state = AtomicU8::new(0);
+        // Initial with_visible(false) -> set_visible(true) -> MapNotify stays silent.
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+        assert_eq!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+
+        // External UnmapNotify emits Occluded(true); set_visible clears HIDDEN_UNMAPPED
+        // (keeping is_minimized false) while preserving OCCLUDED_REPORTED until MapNotify.
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, true), Some(true));
+        assert_ne!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(state.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), Some(false));
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+
+        // Overlapping flags never duplicate Occluded(true) or emit Occluded(false) early.
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, true), Some(true));
+        state.fetch_and(!HIDDEN_UNMAPPED, Ordering::AcqRel);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_EWMH, true), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_UNMAPPED, false), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_ICONIC, true), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_EWMH, false), None);
+        assert_eq!(update_hidden_flag(&state, HIDDEN_ICONIC, false), Some(false));
+    }
 }

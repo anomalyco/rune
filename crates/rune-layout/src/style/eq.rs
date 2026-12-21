@@ -414,7 +414,7 @@ impl LayoutStyle {
     /// Returns `false` whenever either style carries cold storage (`extra.is_some()`), so callers
     /// fail closed without inspecting `ColdStyle` or normalizing `±0.0` / `NaN`.
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub(crate) fn bits_eq(&self, other: &Self) -> bool {
+    pub fn bits_eq(&self, other: &Self) -> bool {
         let Self {
             size_vals,
             f16_vals,

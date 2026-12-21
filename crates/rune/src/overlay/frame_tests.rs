@@ -11,12 +11,12 @@ fn shown_overlay_present_records_first_presented_mark_and_prewarm_does_not() {
     let has = |name: &str| crate::marks::marks().iter().any(|(n, _)| *n == name);
 
     // Prewarm draws while hidden: must not record `frame.first.presented` or stop totals.
-    record_presented(true);
+    record_presented(true, false);
     assert!(!has("frame.first.presented"), "a hidden prewarm frame must not record frame.first.presented");
     assert!(crate::marks::counting(), "a hidden prewarm frame must not stop startup totals");
 
     // A shown overlay present records `frame.first.presented` and lets `input.ready` follow.
-    record_presented(false);
+    record_presented(false, false);
     assert!(has("frame.first.presented"), "a shown overlay present must record frame.first.presented");
     assert!(!crate::marks::counting(), "a shown overlay present must stop startup totals");
     crate::marks::loop_waits();

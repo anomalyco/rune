@@ -7,9 +7,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
+use std::process::{Child, ExitStatus};
 use std::time::Duration;
 
-use rune_core::time::now;
+use rune_core::time::{Instant, now};
 
 use super::ls_fallback::normalize_bundle_path;
 use super::spawn::SpawnedChild;
@@ -70,17 +71,12 @@ pub fn terminate_stale_siblings(
         // SAFETY: terminating a stale sibling GUI process owned by this user at the swapped bundle.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
-    let start = now();
-    while now().saturating_duration_since(start) < SIBLING_EXIT_TIMEOUT {
-        let any_alive = siblings.iter().any(|&pid| {
-            // SAFETY: `kill(pid, 0)` only probes process existence.
-            unsafe { libc::kill(pid, 0) == 0 }
-        });
-        if !any_alive {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_pids_kqueue(
+        &siblings,
+        SIBLING_EXIT_TIMEOUT,
+        Duration::from_millis(2),
+        &mut pid_not_signallable,
+    );
     siblings.len()
 }
 
@@ -119,20 +115,248 @@ pub(super) fn is_swept_gui_pid(
     exact_exe || named_gui
 }
 
-pub(super) fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
-    let start = now();
-    while now().saturating_duration_since(start) < timeout {
-        // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+struct KqFd(libc::c_int);
+
+impl Drop for KqFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open kqueue descriptor owned exclusively by `KqFd`.
+        unsafe { libc::close(self.0) };
     }
-    // SAFETY: final existence probe after timeout.
+}
+
+fn pid_gone(pid: libc::pid_t) -> bool {
+    // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
     let rc = unsafe { libc::kill(pid, 0) };
     rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn pid_not_signallable(pid: libc::pid_t) -> bool {
+    // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
+    unsafe { libc::kill(pid, 0) != 0 }
+}
+
+fn wait_pids_poll(
+    pending: &mut Vec<libc::pid_t>,
+    start: Instant,
+    timeout: Duration,
+    poll_interval: Duration,
+    is_done: &mut dyn FnMut(libc::pid_t) -> bool,
+) -> bool {
+    loop {
+        pending.retain(|&pid| !is_done(pid));
+        if pending.is_empty() {
+            return true;
+        }
+        let rem = timeout.saturating_sub(now().saturating_duration_since(start));
+        if rem.is_zero() {
+            return false;
+        }
+        std::thread::sleep(rem.min(poll_interval));
+    }
+}
+
+/// Waits up to `timeout` for every PID in `pids` to satisfy `is_done` using a single macOS
+/// `kqueue` (`EVFILT_PROC` | `EV_ADD | EV_ONESHOT`, `NOTE_EXIT`), falling back to bounded polling
+/// only when `kqueue`/`kevent` fails, a PID rejects registration (e.g. `EPERM`), or `NOTE_EXIT`
+/// fires slightly before `is_done` observes completion (such as `waitpid(WNOHANG)`).
+fn wait_pids_kqueue(
+    pids: &[libc::pid_t],
+    timeout: Duration,
+    poll_interval: Duration,
+    is_done: &mut dyn FnMut(libc::pid_t) -> bool,
+) -> bool {
+    if pids.is_empty() {
+        return true;
+    }
+    let mut pending: Vec<libc::pid_t> = pids.iter().copied().filter(|&pid| !is_done(pid)).collect();
+    pending.sort_unstable();
+    pending.dedup();
+    if pending.is_empty() {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    let start = now();
+    if pending.iter().any(|&pid| pid <= 0) {
+        return wait_pids_poll(&mut pending, start, timeout, poll_interval, is_done);
+    }
+    // SAFETY: `kqueue(2)` takes no arguments and returns a new fd or `-1` on error.
+    let raw_kq = unsafe { libc::kqueue() };
+    if raw_kq < 0 {
+        return wait_pids_poll(&mut pending, start, timeout, poll_interval, is_done);
+    }
+    let kq = KqFd(raw_kq);
+
+    let mut watched = Vec::with_capacity(pending.len());
+    let mut fallback = Vec::new();
+    let mut idx = 0usize;
+    while idx < pending.len() {
+        let pid = pending[idx];
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT | libc::EV_RECEIPT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+        let mut receipt: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `kq.0` is open; `change` and `receipt` point to valid single elements.
+        let n = unsafe {
+            libc::kevent(
+                kq.0,
+                &raw const change,
+                1,
+                &raw mut receipt,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if n < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                if now().saturating_duration_since(start) >= timeout {
+                    return watched
+                        .iter()
+                        .chain(&fallback)
+                        .chain(&pending[idx..])
+                        .all(|&p| is_done(p));
+                }
+                continue;
+            }
+            drop(kq);
+            watched.extend(fallback);
+            watched.extend_from_slice(&pending[idx..]);
+            return wait_pids_poll(&mut watched, start, timeout, poll_interval, is_done);
+        }
+        idx += 1;
+        if n == 0 {
+            fallback.push(pid);
+            continue;
+        }
+        if (receipt.flags & libc::EV_ERROR) != 0 {
+            if receipt.data == 0 {
+                watched.push(pid);
+            } else if receipt.data == libc::ESRCH as libc::intptr_t {
+                if !is_done(pid) {
+                    fallback.push(pid);
+                }
+            } else {
+                fallback.push(pid);
+            }
+        } else if receipt.filter == libc::EVFILT_PROC
+            && (receipt.fflags & libc::NOTE_EXIT) != 0
+        {
+            if !is_done(pid) {
+                fallback.push(pid);
+            }
+        } else {
+            watched.push(pid);
+        }
+    }
+
+    // Post-register check catches exits that raced with filter installation.
+    watched.retain(|&pid| !is_done(pid));
+    if watched.is_empty() && fallback.is_empty() {
+        return true;
+    }
+
+    // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
+    let zero_ev: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut events = vec![zero_ev; watched.len().clamp(1, 64)];
+    loop {
+        fallback.retain(|&pid| !is_done(pid));
+        if watched.is_empty() && fallback.is_empty() {
+            return true;
+        }
+        let rem = timeout.saturating_sub(now().saturating_duration_since(start));
+        if rem.is_zero() {
+            return watched.iter().chain(&fallback).all(|&pid| is_done(pid));
+        }
+        if watched.is_empty() {
+            drop(kq);
+            return wait_pids_poll(&mut fallback, start, timeout, poll_interval, is_done);
+        }
+        let wait = if fallback.is_empty() {
+            rem
+        } else {
+            rem.min(poll_interval)
+        };
+        let ts = libc::timespec {
+            tv_sec: wait.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+            tv_nsec: wait.subsec_nanos() as libc::c_long,
+        };
+        let nev = events.len().min(libc::c_int::MAX as usize) as libc::c_int;
+        // SAFETY: `kq.0` is open; `events` holds `nev` writable entries and `ts` is valid.
+        let n = unsafe {
+            libc::kevent(
+                kq.0,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                nev,
+                &raw const ts,
+            )
+        };
+        if n < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            drop(kq);
+            watched.extend(fallback);
+            return wait_pids_poll(&mut watched, start, timeout, poll_interval, is_done);
+        }
+        for ev in &events[..n as usize] {
+            if ev.filter != libc::EVFILT_PROC {
+                continue;
+            }
+            let pid = ev.ident as libc::pid_t;
+            if let Some(pos) = watched.iter().position(|&p| p == pid) {
+                watched.swap_remove(pos);
+                if !is_done(pid) {
+                    fallback.push(pid);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &mut pid_gone)
+}
+
+/// Waits up to `timeout` for a direct `child` to exit via `wait_pids_kqueue` (`EVFILT_PROC` /
+/// `NOTE_EXIT`), keeping `kqueue` `unsafe` code out of `super::bundle`.
+pub(super) fn wait_child_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let pid = libc::pid_t::try_from(child.id()).unwrap_or(-1);
+    let mut outcome = None;
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(2), &mut |_| {
+        if outcome.is_some() {
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                outcome = Some(Ok(status));
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                outcome = Some(Err(err));
+                true
+            }
+        }
+    });
+    outcome.transpose()
 }
 
 fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
@@ -160,14 +384,9 @@ fn try_reap(pid: libc::pid_t) -> Option<Option<libc::c_int>> {
 }
 
 fn wait_until_reaped(pid: libc::pid_t, timeout: Duration) -> bool {
-    let start = now();
-    while now().saturating_duration_since(start) < timeout {
-        if try_reap(pid).is_some() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    try_reap(pid).is_some()
+    wait_pids_kqueue(&[pid], timeout, Duration::from_millis(5), &mut |p| {
+        try_reap(p).is_some()
+    })
 }
 
 pub(super) fn reap_or_terminate(child: &mut SpawnedChild, prefix: &str) -> String {

@@ -10,10 +10,11 @@ use super::{Recorder, RecorderError, Shared};
 #[cfg(test)]
 use crate::audio::AudioInputError;
 use crate::audio::{AudioInputState, AudioInputStream};
+use crate::lock::lock;
 use rune_core::machine::Attempt;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Weak};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 /// `stop` and `cancel` give up waiting on the recorder worker thread after this long.
@@ -25,8 +26,54 @@ rune_core::tls::thread_local! {
     static ON_RECORDER_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Wakeup gate shared by [`Session`] (commands and channel close) and the paused `DeviceLost`
+/// waker so the worker blocks without polling while paused. Producers update their observable
+/// state before calling [`Self::notify`], and [`recv_paused`] checks both sources while holding
+/// `gate` before waiting on `cv`, preventing lost wakeups.
+struct PauseGate {
+    gate: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl PauseGate {
+    const fn new() -> Self {
+        Self { gate: Mutex::new(0), cv: Condvar::new() }
+    }
+
+    fn notify(&self) {
+        let mut epoch = lock(&self.gate);
+        *epoch = epoch.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
 pub(crate) struct Session {
-    commands: Sender<Command>,
+    commands: Option<Sender<Command>>,
+    wake: Option<Arc<PauseGate>>,
+}
+
+impl Session {
+    fn send(&self, command: Command) -> bool {
+        let sent = self.commands.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+        if sent {
+            self.notify();
+        }
+        sent
+    }
+
+    fn notify(&self) {
+        if let Some(gate) = &self.wake {
+            gate.notify();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Drop `Sender` before notifying so `recv_paused` observes `Disconnected`.
+        drop(self.commands.take());
+        self.notify();
+    }
 }
 
 pub(super) enum Command {
@@ -59,28 +106,29 @@ where
     F: FnOnce() -> Result<(AudioInputStream, Box<dyn AudioSink>), RecorderError> + Send + 'static,
 {
     let (commands, rx) = mpsc::channel();
+    let gate = Arc::new(PauseGate::new());
+    let worker_gate = Arc::clone(&gate);
     let weak = Arc::downgrade(shared);
     std::thread::Builder::new()
         .name("rune-recorder".into())
-        .spawn(move || run(weak, attempt, path, max_duration, open, rx))
+        .spawn(move || run(weak, attempt, path, max_duration, open, rx, worker_gate))
         .map_err(|e| RecorderError::Backend(format!("couldn't start the recorder thread: {e}")))?;
-    Ok(Session { commands })
+    Ok(Session { commands: Some(commands), wake: Some(gate) })
 }
 
 pub(super) fn pause(session: &Session) {
-    session.commands.send(Command::Pause).ok();
+    session.send(Command::Pause);
 }
 
 pub(super) fn resume(session: &Session) {
-    session.commands.send(Command::Resume).ok();
+    session.send(Command::Resume);
 }
 
 pub(super) fn stop(session: Session) -> Result<StoppedDevice, RecorderError> {
     let (reply, done) = mpsc::channel();
-    session
-        .commands
-        .send(Command::Stop(reply))
-        .map_err(|_| RecorderError::Backend("the recording already ended".to_string()))?;
+    if !session.send(Command::Stop(reply)) {
+        return Err(RecorderError::Backend("the recording already ended".to_string()));
+    }
     done.recv_timeout(REPLY_PATIENCE)
         .unwrap_or_else(|_| Err(RecorderError::Backend("the recorder didn't stop".into())))
 }
@@ -95,7 +143,7 @@ pub(super) fn finish(session: Session) {
 
 pub(super) fn cancel(session: Session) {
     let (reply, done) = mpsc::channel();
-    if session.commands.send(Command::Cancel(reply)).is_ok() {
+    if session.send(Command::Cancel(reply)) {
         done.recv_timeout(REPLY_PATIENCE).ok();
     }
 }
@@ -108,7 +156,7 @@ pub(super) fn mark_recorder_thread() {
 #[cfg(test)]
 pub(super) fn sync(session: &Session) {
     let (reply, done) = mpsc::channel();
-    if session.commands.send(Command::Sync(reply)).is_ok() {
+    if session.send(Command::Sync(reply)) {
         done.recv_timeout(REPLY_PATIENCE).ok();
     }
 }
@@ -116,7 +164,7 @@ pub(super) fn sync(session: &Session) {
 #[cfg(test)]
 pub(super) fn idle_session() -> (Session, Receiver<Command>) {
     let (commands, rx) = mpsc::channel();
-    (Session { commands }, rx)
+    (Session { commands: Some(commands), wake: None }, rx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,10 +216,78 @@ fn drain_stream(
     }
 }
 
-fn wait_timeout(paused: bool, recorded_frames: u64, max_frames: Option<u64>, sample_rate: u32) -> Duration {
-    if paused {
-        return Recorder::METER_INTERVAL;
+/// Installs a `DeviceLost`-only waker on `stream` strictly while paused and restores a no-op
+/// waker on resume or drop (after stopping `stream`) so the waker never holds a reference cycle
+/// back to `stream` past [`run`].
+struct PauseWaker<'a> {
+    stream: &'a AudioInputStream,
+    gate: &'a Arc<PauseGate>,
+    wake: Option<rune_core::Waker>,
+    noop: Option<rune_core::Waker>,
+    armed: bool,
+}
+
+impl PauseWaker<'_> {
+    fn arm(&mut self) {
+        if self.armed {
+            return;
+        }
+        if self.noop.is_none() {
+            self.noop = Some(Arc::new(|| {}));
+        }
+        let wake = self.wake.get_or_insert_with(|| {
+            let gate = Arc::clone(self.gate);
+            let stream = self.stream.clone();
+            Arc::new(move || {
+                if matches!(stream.state(), AudioInputState::DeviceLost(_)) {
+                    gate.notify();
+                }
+            })
+        });
+        self.stream.set_waker(Arc::clone(wake));
+        self.armed = true;
     }
+
+    fn disarm(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(noop) = &self.noop {
+            self.stream.set_waker(Arc::clone(noop));
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for PauseWaker<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stream.stop();
+            self.disarm();
+        }
+    }
+}
+
+fn recv_paused(
+    commands: &Receiver<Command>,
+    stream: &AudioInputStream,
+    gate: &PauseGate,
+) -> Result<Command, RecvTimeoutError> {
+    let mut epoch = lock(&gate.gate);
+    loop {
+        match commands.try_recv() {
+            Ok(cmd) => return Ok(cmd),
+            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => {}
+        }
+        if matches!(stream.state(), AudioInputState::DeviceLost(_)) {
+            return Err(RecvTimeoutError::Timeout);
+        }
+        epoch = gate.cv.wait(epoch).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn wait_timeout(recorded_frames: u64, max_frames: Option<u64>, sample_rate: u32) -> Duration {
     let Some(limit) = max_frames else {
         return Recorder::METER_INTERVAL;
     };
@@ -204,6 +320,7 @@ fn run<F>(
     max_duration: Option<Duration>,
     open: F,
     commands: Receiver<Command>,
+    gate: Arc<PauseGate>,
 ) where
     F: FnOnce() -> Result<(AudioInputStream, Box<dyn AudioSink>), RecorderError>,
 {
@@ -232,10 +349,17 @@ fn run<F>(
     let mut scratch = vec![0.0f32; DRAIN_SCRATCH_SAMPLES];
     let mut paused = false;
     let mut recorded_frames = 0u64;
+    let mut pause_waker = PauseWaker { stream: &stream, gate: &gate, wake: None, noop: None, armed: false };
 
     loop {
-        let timeout = wait_timeout(paused, recorded_frames, max_frames, sample_rate);
-        match commands.recv_timeout(timeout) {
+        let command = if paused {
+            // The input stream's ring buffer is bounded and drop-oldest, and `Resume` calls
+            // `stream.clear()`, so block until a command, disconnect, or `DeviceLost` arrives.
+            recv_paused(&commands, &stream, &gate)
+        } else {
+            commands.recv_timeout(wait_timeout(recorded_frames, max_frames, sample_rate))
+        };
+        match command {
             Ok(Command::Pause) => {
                 if !paused {
                     match drain_stream(
@@ -249,6 +373,7 @@ fn run<F>(
                     ) {
                         Ok(DrainStatus::Continue) => {
                             meter = Meter::default();
+                            pause_waker.arm();
                             paused = true;
                         }
                         Ok(DrainStatus::ReachedLimit) => {
@@ -272,6 +397,7 @@ fn run<F>(
                 }
             }
             Ok(Command::Resume) => {
+                pause_waker.disarm();
                 stream.clear();
                 paused = false;
             }

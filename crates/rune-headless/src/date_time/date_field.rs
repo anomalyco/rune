@@ -85,7 +85,24 @@ impl DatePickerConfig {
     }
 }
 
+struct PopoverInputs<'a> {
+    prefix: &'a str,
+    picker_open: bool,
+    labels: Option<DateLabels>,
+    label: Option<String>,
+    picker_state: Option<&'a DatePickerState>,
+    constraints: (Option<DateValue>, Option<DateValue>, Option<DisabledDateFn>),
+    has_wire: bool,
+}
+
+struct PopoverEmbedHooks {
+    lens: OptionalLens<DatePickerState>,
+    on_select: SelectFn<DateValue>,
+    on_escape: TxHandler,
+}
+
 impl DatePickerConfig {
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_button<St: PickerState>(
         &self,
@@ -96,6 +113,22 @@ impl DatePickerConfig {
         disabled: bool,
         custom_toggle: Option<TxHandler>,
         toggle_ctx: Option<(&Lens<St>, Option<DateValue>, Option<DateValue>)>,
+    ) -> El {
+        let toggle = custom_toggle.or_else(|| {
+            toggle_ctx.map(|(lens, min, max)| make_picker_toggle(lens, prefix, self.today, min, max))
+        });
+        self.build_button_inner(prefix, choose_date_label, open, controls, disabled, toggle)
+    }
+
+    #[inline(never)]
+    fn build_button_inner(
+        &self,
+        prefix: &str,
+        choose_date_label: &str,
+        open: bool,
+        controls: Option<String>,
+        disabled: bool,
+        toggle: Option<TxHandler>,
     ) -> El {
         let button_key = seg_key(prefix, "picker");
         let visual = match &self.render_picker_button {
@@ -109,41 +142,21 @@ impl DatePickerConfig {
         };
         let mut btn = decorate_picker_button(
             visual,
-            button_key.clone(),
+            button_key,
             choose_date_label,
             open,
             controls,
             disabled,
         );
-        let toggle = custom_toggle.or_else(|| {
-            toggle_ctx.map(|(lens, min, max)| {
-                let (lens, cal, bk, today) = (
-                    Rc::clone(lens),
-                    [prefix, "-calendar"].concat(),
-                    button_key,
-                    self.today,
-                );
-                TxHandler::from_erased(move |s, tx| {
-                    let st = lens(s);
-                    if st.popover().is_open() {
-                        st.popover_mut().close();
-                        tx.focus(bk.clone(), true);
-                    } else {
-                        let selected = st.anchor_date();
-                        let anchor = st.popover_mut().open(selected, today, min, max);
-                        tx.focus(day_key(&cal, anchor), true);
-                    }
-                })
-            })
-        });
         if !disabled && let Some(toggle) = toggle {
             btn = btn.on_press(toggle);
         }
         btn
     }
 
+    #[inline]
     pub(super) fn build_popover<B: FieldBackend>(
-        mut self,
+        self,
         common: &mut FieldCommon<B::State, B::Value, B::Seg>,
         wire: Option<&SegmentFieldWiring<B>>,
         prefix: &str,
@@ -154,87 +167,148 @@ impl DatePickerConfig {
     where
         B::State: PickerState,
     {
-        let (min, max, is_disabled) = constraints;
-        let popover_key = [prefix, "-popover"].concat();
-        let calendar_key = [prefix, "-calendar"].concat();
-        let picker_btn_key = seg_key(prefix, "picker");
-        let labels = common.labels.take();
-        let popover_label = common.label.take().unwrap_or_else(|| {
+        let mut apply_pick = Some(apply_pick);
+        let inputs = PopoverInputs {
+            prefix,
+            picker_open,
+            labels: common.labels.take(),
+            label: common.label.take(),
+            picker_state: picker_open.then(|| common.state.popover().picker()).flatten(),
+            constraints,
+            has_wire: wire.is_some(),
+        };
+        self.build_popover_inner(
+            inputs,
+            &|bk: &str| wire.map(|w| make_picker_close(w.lens(), bk)),
+            &mut |bk: &str| Some(make_popover_embed_hooks(wire?, bk, apply_pick.take()?)),
+        )
+    }
+
+    #[inline(never)]
+    fn build_popover_inner(
+        mut self,
+        inputs: PopoverInputs<'_>,
+        make_close: &dyn Fn(&str) -> Option<TxHandler>,
+        make_embed: &mut dyn FnMut(&str) -> Option<PopoverEmbedHooks>,
+    ) -> DatePickerPopover {
+        let (min, max, is_disabled) = inputs.constraints;
+        let popover_key = [inputs.prefix, "-popover"].concat();
+        let calendar_key = [inputs.prefix, "-calendar"].concat();
+        let picker_btn_key = seg_key(inputs.prefix, "picker");
+        let labels = inputs.labels;
+        let popover_label = inputs.label.unwrap_or_else(|| {
             labels
                 .as_ref()
                 .map_or("Choose date", DateLabels::choose_date_label)
                 .to_owned()
         });
-        let lens = wire.map(SegmentFieldWiring::lens);
-        let on_close = lens.map(|l| make_picker_close(l, &picker_btn_key));
-        let on_close_any =
-            lens.and_then(|_| self.legacy_close.take().map(|m| m(picker_btn_key.clone())));
-        let picker = picker_open
-            .then(|| common.state.popover().picker())
-            .flatten()
-            .map(|picker_state| {
-                let (lens_opt, on_select, on_escape) = match wire {
-                    Some(w) => {
-                        let lens_p = Rc::clone(w.lens());
-                        let lens_opt: OptionalLens<DatePickerState> =
-                            Rc::new(pin_opt_lens(move |s| lens_p(s).popover_mut().picker_mut()));
-                        let (lens_s, on_change, on_commit, bk_s) = (
-                            Rc::clone(w.lens()),
-                            w.on_change(),
-                            w.on_commit(),
-                            picker_btn_key.clone(),
-                        );
-                        let on_select: SelectFn<DateValue> = Rc::new(
-                            move |mut s: StateAccess<'_>, picked: DateValue, tx: &mut Tx| {
-                                let st = lens_s(s.reborrow());
-                                let (changed, next) = apply_pick(st, picked);
-                                st.popover_mut().close();
-                                tx.focus(bk_s.clone(), true);
-                                if changed && let Some(cb) = &on_change {
-                                    cb(s.reborrow(), next, tx);
-                                }
-                                if let Some(cb) = &on_commit {
-                                    cb(s, next, tx);
-                                }
-                            },
-                        );
-                        let on_escape = make_picker_close(w.lens(), &picker_btn_key);
-                        (Some(lens_opt), Some(on_select), Some(on_escape))
-                    }
-                    None => (None, None, None),
-                };
-                DatePicker::with_erased(
-                    picker_state,
-                    DatePickerEmbed {
-                        key: calendar_key.clone(),
-                        label: Some(popover_label.clone()),
-                        labels,
-                        today: self.today,
-                        min,
-                        max,
-                        first_day_of_week: self.resolved_first_day(),
-                        is_disabled,
-                        year_navigation: self.year_navigation,
-                        lens: lens_opt,
-                        on_select,
-                        on_escape,
-                    },
-                )
-            });
-
+        let on_close = make_close(&picker_btn_key);
+        let on_close_any = if inputs.has_wire {
+            self.legacy_close.take().map(|m| m(picker_btn_key.clone()))
+        } else {
+            None
+        };
+        let picker = inputs.picker_state.map(|picker_state| {
+            let (lens, on_select, on_escape) = match make_embed(&picker_btn_key) {
+                Some(h) => (Some(h.lens), Some(h.on_select), Some(h.on_escape)),
+                None => (None, None, None),
+            };
+            DatePicker::with_erased(
+                picker_state,
+                DatePickerEmbed {
+                    key: calendar_key.clone(),
+                    label: Some(popover_label.clone()),
+                    labels,
+                    today: self.today,
+                    min,
+                    max,
+                    first_day_of_week: self.resolved_first_day(),
+                    is_disabled,
+                    year_navigation: self.year_navigation,
+                    lens,
+                    on_select,
+                    on_escape,
+                },
+            )
+        });
         DatePickerPopover::new(
             popover_key,
             calendar_key,
             picker_btn_key,
             popover_label,
             self.placement,
-            picker_open,
+            inputs.picker_open,
             self.year_navigation,
             on_close,
             on_close_any,
             picker,
         )
     }
+}
+
+fn make_picker_toggle<St: PickerState>(
+    lens: &Lens<St>,
+    prefix: &str,
+    today: Option<DateValue>,
+    min: Option<DateValue>,
+    max: Option<DateValue>,
+) -> TxHandler {
+    let (lens, cal, bk) =
+        (Rc::clone(lens), [prefix, "-calendar"].concat(), seg_key(prefix, "picker"));
+    TxHandler::from_erased(move |s, tx| {
+        let st = lens(s);
+        let selected = if st.popover().is_open() { None } else { st.anchor_date() };
+        toggle_popover(st.popover_mut(), selected, today, min, max, (bk.as_str(), cal.as_str()), tx);
+    })
+}
+
+#[inline(never)]
+fn toggle_popover(
+    popover: &mut DatePopoverPhase,
+    selected: Option<DateValue>,
+    today: Option<DateValue>,
+    min: Option<DateValue>,
+    max: Option<DateValue>,
+    keys: (&str, &str),
+    tx: &mut Tx,
+) {
+    if popover.is_open() {
+        popover.close();
+        tx.focus(keys.0.to_owned(), true);
+    } else {
+        let anchor = popover.open(selected, today, min, max);
+        tx.focus(day_key(keys.1, anchor), true);
+    }
+}
+
+fn make_popover_embed_hooks<B: FieldBackend>(
+    w: &SegmentFieldWiring<B>,
+    picker_btn_key: &str,
+    apply_pick: impl Fn(&mut B::State, DateValue) -> (bool, Option<B::Value>) + 'static,
+) -> PopoverEmbedHooks
+where
+    B::State: PickerState,
+{
+    let lens_p = Rc::clone(w.lens());
+    let lens: OptionalLens<DatePickerState> =
+        Rc::new(pin_opt_lens(move |s| lens_p(s).popover_mut().picker_mut()));
+    let (lens_s, on_change, on_commit, bk_s) =
+        (Rc::clone(w.lens()), w.on_change(), w.on_commit(), picker_btn_key.to_owned());
+    let on_select: SelectFn<DateValue> =
+        Rc::new(move |mut s: StateAccess<'_>, picked: DateValue, tx: &mut Tx| {
+            let st = lens_s(s.reborrow());
+            let (changed, next) = apply_pick(st, picked);
+            st.popover_mut().close();
+            tx.focus(bk_s.clone(), true);
+            if changed && let Some(cb) = &on_change {
+                cb(s.reborrow(), next, tx);
+            }
+            if let Some(cb) = &on_commit {
+                cb(s, next, tx);
+            }
+        });
+    let on_escape = make_picker_close(w.lens(), picker_btn_key);
+    PopoverEmbedHooks { lens, on_select, on_escape }
 }
 
 macro_rules! impl_date_picker_builders {

@@ -31,7 +31,7 @@ mod fast;
 #[cfg(any(test, feature = "test-helpers"))]
 use emit::check_sent;
 pub(crate) use emit::SentSlotMeta;
-use emit::{MirrorState, build_delta_batch, build_full_batch};
+use emit::{MirrorState, build_delta_batch, build_full_batch, is_sticky_elem};
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
@@ -362,6 +362,10 @@ fn prepare_full_or_incremental(
     );
     host.note_a11y_walk_gen(host.view().nodes_gen());
     let found = cache.as_view();
+    debug_assert!(
+        found.sticky_nodes.is_sorted_by_key(|&(si, _)| si),
+        "walk_cached sticky_nodes must stay sorted by element index"
+    );
     let hold = full && host.view().announcement().recent();
     host.a11y_mut()?.sync_modal_live(found, full);
     let defer_bounds = !full && !held && bounds_mode == BoundsMode::DeferInMotion;
@@ -465,7 +469,7 @@ fn prepare_full_or_incremental(
         if !outcome.relations_dirty && !scroll_rels.is_empty() {
             scroll_rels.retain(|&i, rel| {
                 let keep = found.scrollers.iter().any(|&(s, _)| s == i)
-                    || found.sticky_nodes.iter().any(|&(s, _)| s == i);
+                    || is_sticky_elem(found.sticky_nodes, i);
                 if !keep {
                     scroll_rels_heap_bytes -= rel.heap_bytes();
                 }

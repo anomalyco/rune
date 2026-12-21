@@ -770,6 +770,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kit-bench"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-kit-core",
+]
+
+[[package]]
 name = "kit-gallery"
 version = "0.0.1"
 dependencies = [
@@ -1827,7 +1836,6 @@ dependencies = [
  "rune-motion",
  "rune-sha",
  "rune-svg",
- "rune-theme-opencode",
  "rune-unicode",
  "wasm-bindgen",
  "wasmi",

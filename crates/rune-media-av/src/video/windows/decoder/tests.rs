@@ -689,4 +689,104 @@ fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
     }
 }
 
+#[test]
+fn midstream_format_change_drains_prewarms_survives_mute_and_reconciles_seek() {
+    use super::format::{
+        FormatSwap, MAX_PENDING_AUDIO, PREWARM_LEAD, PendingAction, earlier_deadline,
+        next_pending_action, pending_wake_at, plan_format_swap, resolve_seek_format,
+        should_prefetch_pending, should_restore_active_wake,
+    };
+    use crate::video::playout::{Feed, Playout};
+
+    let t0 = rune_core::time::now();
+    let clock = Anchor { at: t0, pos: 5.0, rate: 1.0 };
+    let fmt_a = Sound { channels: 2, rate: 48_000 };
+    let fmt_b = Sound { channels: 1, rate: 16_000 };
+
+    // Packet 0 (empty queue) and already-drained queues swap immediately.
+    assert_eq!(plan_format_swap(None, None, t0), FormatSwap::Immediate);
+    assert_eq!(plan_format_swap(None, Some(clock), t0), FormatSwap::Immediate);
+    assert_eq!(plan_format_swap(Some(5.8), Some(clock), t0 + Duration::from_millis(800)), FormatSwap::Immediate);
+
+    // Midstream format change with 0.8 s queued stages instead of dropping, including while muted/paused.
+    let mut feed_a = Feed::new();
+    let mut playout_a = Playout::new(2, 1_000.0);
+    let end_a = feed_a.push_pcm(5.0, vec![0.5; 1_600], 2, 1_000.0, 0.0).expect("queued A");
+    assert_eq!(plan_format_swap(Some(end_a), Some(clock), t0), FormatSwap::Stage { drain_until: end_a });
+    assert_eq!(plan_format_swap(Some(end_a), None, t0), FormatSwap::Stage { drain_until: end_a });
+
+    // Next-format queue is populated ahead of drain_until; before drain_until a pre-warmed
+    // stream emits silence and enters format B seamlessly on the exact boundary sample.
+    let mut feed_b = Feed::new();
+    let mut playout_b = Playout::new(1, 1_000.0);
+    let end_b = feed_b.push_pcm(5.8, vec![0.25; 200], 1, 1_000.0, 0.0).expect("queued B");
+    assert!((end_b - 6.0).abs() < 1e-12);
+    let mut out_b = vec![0.0; 120]; // spans [5.75 .. 5.87]
+    feed_b.fill(&mut playout_b, &mut out_b, 1, 1_000.0, 5.75, 5.75);
+    assert!(out_b[..50].iter().all(|&s| s == 0.0), "pre-warmed stream must stay silent before 5.8 s");
+    assert!(out_b[50..].iter().any(|&s| s > 0.0), "format-B PCM must start at 5.8 s without skipping");
+
+    // Pre-warm schedule: wake targets drain_until - PREWARM_LEAD while unmuted and not yet opened.
+    assert_eq!(next_pending_action(5.8, false, false, true, Some(clock), t0), PendingAction::Wait);
+    let expected_prewarm = t0 + Duration::from_millis(800) - PREWARM_LEAD;
+    assert_eq!(pending_wake_at(5.8, false, false, true, Some(clock)), Some(expected_prewarm));
+    assert_eq!(next_pending_action(5.8, false, false, true, Some(clock), expected_prewarm), PendingAction::Prewarm);
+    // Once pre-warmed (or after a failed attempt), wait until drain_until without retrying.
+    assert_eq!(next_pending_action(5.8, true, true, true, Some(clock), expected_prewarm), PendingAction::Wait);
+    assert_eq!(pending_wake_at(5.8, true, true, true, Some(clock)), Some(t0 + Duration::from_millis(800)));
+    assert_eq!(next_pending_action(5.8, false, true, true, Some(clock), expected_prewarm), PendingAction::Wait);
+
+    // Pausing (or leaving 1x rate) while pre-warmed requests DropPrewarm so the active output
+    // regains `Clock::wake`; once dropped, paused/stalled stays Wait with no wake_at.
+    assert_eq!(next_pending_action(5.8, true, true, true, None, expected_prewarm), PendingAction::DropPrewarm);
+    let stalled = Anchor { at: t0, pos: 5.0, rate: 0.0 };
+    assert_eq!(next_pending_action(5.8, false, false, true, None, t0), PendingAction::Wait);
+    assert_eq!(pending_wake_at(5.8, false, false, true, None), None);
+    assert_eq!(next_pending_action(5.8, false, false, true, Some(stalled), t0), PendingAction::Wait);
+    assert_eq!(pending_wake_at(5.8, false, false, true, Some(stalled)), None);
+
+    // Temporary mute (can_prewarm = false) does NOT commit early or drop buffered format-A audio;
+    // it waits until drain_until and commits then (even if still muted).
+    assert_eq!(next_pending_action(5.8, false, false, false, Some(clock), t0 + Duration::from_millis(400)), PendingAction::Wait);
+    assert_eq!(pending_wake_at(5.8, false, false, false, Some(clock)), Some(t0 + Duration::from_millis(800)));
+    let mut out_a = vec![0.0; 1_600];
+    feed_a.fill(&mut playout_a, &mut out_a, 2, 1_000.0, 5.0, 5.0);
+    assert!(out_a[64..].iter().all(|&s| (s - 0.5).abs() < 1e-5), "format-A tail was truncated");
+    assert_eq!(next_pending_action(5.8, false, false, false, Some(clock), t0 + Duration::from_millis(800)), PendingAction::Commit);
+    assert_eq!(next_pending_action(5.8, true, true, true, Some(clock), t0 + Duration::from_millis(800)), PendingAction::Commit);
+
+    // Seek reconciliation: after Reader::rebuild() back to format A, keep A (do not blindly install B).
+    assert_eq!(resolve_seek_format(Some(fmt_a), true, Some(fmt_a)), None);
+    // In-place seek where the reader stayed on B adopts B.
+    assert_eq!(resolve_seek_format(Some(fmt_a), true, Some(fmt_b)), Some(fmt_b));
+    // Normal seek with no pending swap preserves resolved facts.sound (avoids tentative-format churn).
+    assert_eq!(resolve_seek_format(Some(fmt_b), false, Some(fmt_a)), None);
+    assert_eq!(resolve_seek_format(Some(fmt_a), true, None), None);
+
+    // Failed pre-warm (or dropped pre-warmed output) must restore Clock::wake while active output exists.
+    assert!(should_restore_active_wake(true, true));
+    assert!(!should_restore_active_wake(true, false));
+    assert!(!should_restore_active_wake(false, true));
+    assert!(!should_restore_active_wake(false, false));
+
+    // Video wait deadline picks pending_wake_at whenever it precedes the next video frame.
+    let video_at = t0 + Duration::from_millis(1_000);
+    let early = t0 + Duration::from_millis(720);
+    let late = t0 + Duration::from_millis(1_200);
+    assert_eq!(earlier_deadline(video_at, None), video_at);
+    assert_eq!(earlier_deadline(video_at, Some(early)), early);
+    assert_eq!(earlier_deadline(video_at, Some(late)), video_at);
+
+    // Aggregate staged prefetch stops once total duration >= PREWARM_BUFFER_SECS or count >= MAX_PENDING_AUDIO.
+    assert!(!should_prefetch_pending([]));
+    assert!(should_prefetch_pending([(5.8, None)]));
+    assert!(should_prefetch_pending([(5.8, Some(5.85)), (5.85, Some(5.90))]));
+    assert!(!should_prefetch_pending([(5.8, Some(5.88)), (5.88, Some(5.96))]));
+    let many: Vec<(f64, Option<f64>)> = (0..MAX_PENDING_AUDIO).map(|i| {
+        let s = 5.8 + i as f64 * 0.01;
+        (s, Some(s + 0.01))
+    }).collect();
+    assert!(!should_prefetch_pending(many));
+}
+
 

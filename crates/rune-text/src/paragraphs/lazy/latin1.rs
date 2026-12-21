@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::ops::ControlFlow;
-
 use rune_core::Affinity;
 use rune_unicode::{LineBreakOptions, line_break_boundaries};
 
@@ -228,6 +226,7 @@ pub(in crate::paragraphs) fn latin1_advance_sum(
     sum
 }
 
+#[inline]
 pub(in crate::paragraphs) fn latin1_line_x_at(
     ascii: &AsciiLine,
     bytes: &[u8],
@@ -236,7 +235,17 @@ pub(in crate::paragraphs) fn latin1_line_x_at(
     x0_of: impl FnOnce(f32) -> f32,
 ) -> f32 {
     let line_adv = latin1_advance_sum(ascii, bytes, after);
-    let mut cx = x0_of(line_adv);
+    latin1_line_x_at_inner(ascii, bytes, after, col, x0_of(line_adv))
+}
+
+#[inline(never)]
+fn latin1_line_x_at_inner(
+    ascii: &AsciiLine,
+    bytes: &[u8],
+    after: Option<&[u8]>,
+    col: usize,
+    mut cx: f32,
+) -> f32 {
     let _ = for_each_char_advance(ascii, bytes, after, |i, _, adv| {
         if i >= col {
             return false;
@@ -247,6 +256,7 @@ pub(in crate::paragraphs) fn latin1_line_x_at(
     cx
 }
 
+#[inline]
 pub(in crate::paragraphs) fn latin1_hit_on_line(
     ascii: &AsciiLine,
     bytes: &[u8],
@@ -257,7 +267,19 @@ pub(in crate::paragraphs) fn latin1_hit_on_line(
     x0_of: impl FnOnce(f32) -> f32,
 ) -> (usize, Affinity, Option<usize>) {
     let line_adv = latin1_advance_sum(ascii, bytes, after);
-    let x0 = x0_of(line_adv);
+    latin1_hit_on_line_inner(ascii, bytes, after, wl_start, wl_end, x, x0_of(line_adv))
+}
+
+#[inline(never)]
+fn latin1_hit_on_line_inner(
+    ascii: &AsciiLine,
+    bytes: &[u8],
+    after: Option<&[u8]>,
+    wl_start: usize,
+    wl_end: usize,
+    x: f32,
+    x0: f32,
+) -> (usize, Affinity, Option<usize>) {
     if bytes.is_empty() || x <= x0 {
         return (wl_start, Affinity::Downstream, None);
     }
@@ -280,6 +302,7 @@ pub(in crate::paragraphs) fn latin1_hit_on_line(
     found.unwrap_or((wl_end, Affinity::Upstream, last_start))
 }
 
+#[inline]
 pub(in crate::paragraphs) fn latin1_range_x(
     ascii: &AsciiLine,
     bytes: &[u8],
@@ -289,7 +312,19 @@ pub(in crate::paragraphs) fn latin1_range_x(
     x0_of: impl FnOnce(f32) -> f32,
 ) -> (f32, f32, f32, f32) {
     let line_adv = latin1_advance_sum(ascii, bytes, after);
-    let x0 = x0_of(line_adv);
+    latin1_range_x_inner(ascii, bytes, after, ra, rb, line_adv, x0_of(line_adv))
+}
+
+#[inline(never)]
+fn latin1_range_x_inner(
+    ascii: &AsciiLine,
+    bytes: &[u8],
+    after: Option<&[u8]>,
+    ra: usize,
+    rb: usize,
+    line_adv: f32,
+    x0: f32,
+) -> (f32, f32, f32, f32) {
     if ra == 0 && rb == bytes.len() {
         return (
             x0,
@@ -402,14 +437,12 @@ fn measure_with_plan(
     bytes: &[u8],
 ) -> Option<FixedWrapMetrics> {
     let (mut width, mut full_width, mut lines) = (0.0_f32, 0.0_f32, 0_u32);
-    if for_each_visual_line_with_plan::<()>(cfg, plan, l1, bytes, |vl| {
+    if !for_each_visual_line_with_plan(cfg, plan, l1, bytes, &mut |vl| {
         width = width.max(vl.advance - vl.hanging);
         full_width = full_width.max(vl.advance);
         lines = lines.saturating_add(1);
-        ControlFlow::Continue(())
-    })
-    .is_break()
-    {
+        true
+    }) {
         return None;
     }
     if lines == 0 {
@@ -428,19 +461,19 @@ fn measure_with_plan(
 
 /// Streams visual lines of a verified precomposed Latin-1 source line using exact UTF-8 byte
 /// offsets and `chromium_break_override` + UAX #14 breaks (matching `engine::analyze`).
-pub(in crate::paragraphs) fn for_each_visual_line_latin1<R>(
+pub(in crate::paragraphs) fn for_each_visual_line_latin1(
     cfg: FixedWrapCfg,
     ascii: &AsciiLine,
     bytes: &[u8],
-    f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
-) -> ControlFlow<R> {
+    f: &mut dyn FnMut(FixedVisualLine) -> bool,
+) {
     let Some(plan) = ascii.shape_plan.as_ref() else {
-        return ControlFlow::Continue(());
+        return;
     };
     let Some(l1) = plan.latin1() else {
-        return ControlFlow::Continue(());
+        return;
     };
-    for_each_visual_line_with_plan(cfg, plan, l1, bytes, f)
+    let _ = for_each_visual_line_with_plan(cfg, plan, l1, bytes, f);
 }
 
 #[derive(Clone, Copy)]
@@ -451,22 +484,23 @@ struct CharItem {
     soft_wrap: bool,
 }
 
-fn for_each_visual_line_with_plan<R>(
+#[inline(never)]
+fn for_each_visual_line_with_plan(
     cfg: FixedWrapCfg,
     plan: &AsciiShapePlan,
     l1: &Latin1Table,
     bytes: &[u8],
-    mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
-) -> ControlFlow<R> {
+    f: &mut dyn FnMut(FixedVisualLine) -> bool,
+) -> bool {
     let Ok(text) = core::str::from_utf8(bytes) else {
-        return ControlFlow::Continue(());
+        return true;
     };
     let mut ru = line_break_boundaries(text, LineBreakOptions::default()).peekable();
     let mut items = Vec::with_capacity(bytes.len());
     let (mut i, mut pp, mut prev) = (0_usize, None::<char>, None::<char>);
     while i < bytes.len() {
         let Some((cur, len)) = decode_at(bytes, i) else {
-            return ControlFlow::Continue(());
+            return true;
         };
         let next = decode_at(bytes, i + len).map(|(c, _)| c);
         let ch = l1_to_char(cur);
@@ -519,14 +553,17 @@ fn for_each_visual_line_with_plan<R>(
             ci += 1;
         } else if let Some((bi, bx, bws)) = soft.take().or_else(|| emerg.take()) {
             emerg = None;
-            f(FixedVisualLine {
+            if !f(FixedVisualLine {
                 start: items[line_start].byte,
                 end: items[bi].byte,
                 start_col: line_start as u32,
                 advance: bx,
                 hanging: sum_ws_rev(bws, bi),
                 soft_wrap_end: true,
-            })?;
+                indent: 0.0,
+            }) {
+                return false;
+            }
             (line_start, ci, cur_x, ws_start) = (bi, bi, 0.0, bi);
         } else {
             cur_x = next_x;
@@ -539,14 +576,15 @@ fn for_each_visual_line_with_plan<R>(
     if line_start < items.len() {
         let raw_hang = (ws_start < items.len()).then(|| sum_ws_rev(ws_start, items.len()));
         let hanging = raw_hang.map_or(0.0, |ca| ca - (ca - ca.min(cur_x - avail).max(0.0)));
-        f(FixedVisualLine {
+        return f(FixedVisualLine {
             start: items[line_start].byte,
             end: bytes.len(),
             start_col: line_start as u32,
             advance: cur_x,
             hanging,
             soft_wrap_end: false,
-        })?;
+            indent: 0.0,
+        });
     }
-    ControlFlow::Continue(())
+    true
 }

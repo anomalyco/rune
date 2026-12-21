@@ -8,10 +8,7 @@ use super::config::GradeError;
 use rune_core::HashMap;
 use std::num::NonZeroU64;
 
-pub(crate) const PASS_SINGLE_WGSL: &str = include_str!("pass_single.wgsl");
-pub(crate) const PASS_LUT_WGSL: &str = include_str!("pass_lut.wgsl");
-pub(crate) const PASS_DUAL_WGSL: &str = include_str!("pass_dual.wgsl");
-pub(crate) const PASS_EXTERNAL_WGSL: &str = include_str!("pass_external.wgsl");
+include!("wgsl_gen.rs.inc");
 
 /// Default bounded capacity for compiled render pipelines inside [`PipelineCache`].
 pub const DEFAULT_MAX_PIPELINES: usize = 128;

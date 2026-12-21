@@ -420,7 +420,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) {
         self.paint.node_image = NodeImage::None;
         self.paint.keep.or_insert().node_unquantized_tri = false;
-        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
+        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; fast.node_clip_culled_shape = false; }
     }
 
     #[inline(always)]

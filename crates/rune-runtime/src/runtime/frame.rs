@@ -738,18 +738,7 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        let tracing = self.tracing();
-        self.motion.capture_flights(
-            &self.tree,
-            self.tree.geom(&self.commit.layout),
-            &mut self.paint,
-            &mut self.text,
-            self.env.scale,
-            self.viewport,
-            self.t,
-            tracing,
-            tx,
-        );
+        self.capture_flights_from_tx(tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => {

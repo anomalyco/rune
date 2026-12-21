@@ -2,8 +2,9 @@ use crate::fonts::css::FontFamilyName;
 use crate::fonts::locale::GenericFamily;
 
 use super::{
-    DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
-    format_canvas_font, format_css_family_stack, web_default_families, web_slot_families,
+    DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, EmojiScopeStack, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
+    build_platform_family_scope, format_canvas_font, format_css_family_stack, web_default_families,
+    web_slot_families,
 };
 
 #[test]
@@ -224,4 +225,286 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
     assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k2), id2);
     assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k3), id3);
     assert_eq!(collided.len(), 3);
+}
+
+#[test]
+fn build_platform_family_scope_prepends_emoji_for_routed_ranges_and_preserves_neighbors() {
+    use rune_text_types::Span;
+    use std::ops::Range;
+
+    let sans = [
+        FontFamilyName::named("InterVariable"),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let mono = [
+        FontFamilyName::named("OpenMono"),
+        FontFamilyName::Generic(GenericFamily::UiMonospace),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let no_sf: &[(Range<usize>, &[FontFamilyName<'static>])] = &[];
+    let base_sans = "\"InterVariable\", system-ui, sans-serif";
+    let base_mono = "\"OpenMono\", ui-monospace, monospace";
+    let emoji_sans = "emoji, \"InterVariable\", system-ui, sans-serif";
+    let emoji_mono = "emoji, \"OpenMono\", ui-monospace, monospace";
+
+    // Unrouted text-presentation base glyph and explicit U+FE0E stay on the base sans stack.
+    for text in ["\u{2600}", "\u{2600}\u{FE0E}"] {
+        let scope = build_platform_family_scope(
+            text, &sans, &mono, false, &[], no_sf, std::iter::empty(), None, &[], &[],
+        );
+        assert_eq!(scope.resolve(text), base_sans, "unrouted {text:?}");
+    }
+
+    // Routed U+2600 U+FE0F and keycap 1\u{FE0F}\u{20E3} prepend `emoji` ahead of InterVariable.
+    for text in ["\u{2600}\u{FE0F}", "1\u{FE0F}\u{20E3}"] {
+        let scope = build_platform_family_scope(
+            text,
+            &sans,
+            &mono,
+            false,
+            &[],
+            no_sf,
+            [(0..text.len(), EmojiScopeStack::Base)],
+            None,
+            &[],
+            &[],
+        );
+        assert_eq!(scope.resolve(text), emoji_sans, "routed {text:?}");
+    }
+
+    // Routed U+274C in a mono paragraph prepends `emoji` ahead of OpenMono.
+    let cross = "\u{274C}";
+    let mono_para = build_platform_family_scope(
+        cross,
+        &mono,
+        &[],
+        true,
+        &[],
+        no_sf,
+        [(0..cross.len(), EmojiScopeStack::Base)],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(mono_para.resolve(cross), emoji_mono);
+
+    // Inline mono span: only the routed emoji range gets `emoji`; adjacent bytes stay on OpenMono.
+    let in_mono = "a \u{274C} b";
+    let c_start = "a ".len();
+    let c_end = c_start + cross.len();
+    let mono_span = [Span::new(0, in_mono.len()).mono()];
+    let inline_scope = build_platform_family_scope(
+        in_mono,
+        &sans,
+        &mono,
+        false,
+        &mono_span,
+        no_sf,
+        [(c_start..c_end, EmojiScopeStack::Mono)],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(inline_scope.resolve(&in_mono[..c_start]), base_mono);
+    assert_eq!(inline_scope.resolve(&in_mono[c_start..c_end]), emoji_mono);
+    assert_eq!(inline_scope.resolve(&in_mono[c_end..]), base_mono);
+
+    // Explicit `preferred_emoji` and `selected_color` precede `emoji`, stripping "Rune Platform".
+    let sun = "\u{2600}\u{FE0F}";
+    let pref_scope = build_platform_family_scope(
+        sun,
+        &sans,
+        &mono,
+        false,
+        &[],
+        no_sf,
+        [(0..sun.len(), EmojiScopeStack::Base)],
+        Some("Noto Color Emoji"),
+        &[],
+        &[],
+    );
+    assert_eq!(
+        pref_scope.resolve(sun),
+        "\"Noto Color Emoji\", emoji, \"InterVariable\", system-ui, sans-serif",
+    );
+    let selected = vec!["Twemoji".to_owned()];
+    let full_scope = build_platform_family_scope(
+        sun,
+        &sans,
+        &mono,
+        false,
+        &[],
+        no_sf,
+        [(0..sun.len(), EmojiScopeStack::Base)],
+        Some("\"Noto Color Emoji\", \"Rune Platform\""),
+        &selected,
+        &[],
+    );
+    assert_eq!(
+        full_scope.resolve(sun),
+        "\"Noto Color Emoji\", \"Twemoji\", emoji, \"InterVariable\", system-ui, sans-serif",
+    );
+
+    // Mixed text keeps surrounding bytes on the base stack.
+    let mixed = "hi \u{2600}\u{FE0F} bye";
+    let s_start = "hi ".len();
+    let s_end = s_start + sun.len();
+    let mixed_scope = build_platform_family_scope(
+        mixed,
+        &sans,
+        &mono,
+        false,
+        &[],
+        no_sf,
+        [(s_start..s_end, EmojiScopeStack::Base)],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(mixed_scope.resolve(&mixed[..s_start]), base_sans);
+    assert_eq!(mixed_scope.resolve(&mixed[s_start..s_end]), emoji_sans);
+    assert_eq!(mixed_scope.resolve(&mixed[s_end..]), base_sans);
+
+    // Inline `span_families` preserves its selected colour prefix and base stack for emoji slices,
+    // while surrounding non-emoji bytes keep the span's normal CSS stack.
+    let span_stack = [
+        FontFamilyName::named("Georgia"),
+        FontFamilyName::named("SpanColor"),
+        FontFamilyName::Generic(GenericFamily::Serif),
+        FontFamilyName::named("InterVariable"),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let span_selected = vec!["SpanColor".to_owned()];
+    let span_families = [(0..mixed.len(), span_stack.as_slice())];
+    let styled_scope = build_platform_family_scope(
+        mixed,
+        &sans,
+        &mono,
+        false,
+        &[],
+        &span_families,
+        [(s_start..s_end, EmojiScopeStack::Span { span_idx: 0, is_mono: false, selected: &span_selected })],
+        None,
+        &[],
+        &[],
+    );
+    let want_span_text = "\"Georgia\", \"SpanColor\", serif, \"InterVariable\", system-ui, sans-serif";
+    let want_span_emoji = "\"SpanColor\", emoji, \"Georgia\", serif, \"InterVariable\", system-ui, sans-serif";
+    assert_eq!(styled_scope.resolve(&mixed[..s_start]), want_span_text);
+    assert_eq!(styled_scope.resolve(&mixed[s_start..s_end]), want_span_emoji);
+    assert_eq!(styled_scope.resolve(&mixed[s_end..]), want_span_text);
+
+    // A monospace `SpanFamily` without an explicit generic still gets the monospace fallback tail.
+    let bare_mono = [
+        FontFamilyName::named("OpenMono"),
+        FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let bare_mono_sf = [(0..cross.len(), bare_mono.as_slice())];
+    let bare_mono_scope = build_platform_family_scope(
+        cross,
+        &sans,
+        &mono,
+        false,
+        &[],
+        &bare_mono_sf,
+        [(0..cross.len(), EmojiScopeStack::Span { span_idx: 0, is_mono: true, selected: &[] })],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(bare_mono_scope.resolve(cross), emoji_mono);
+
+    // Adjacent sans + mono emoji (no space) resolve to separate emoji stacks on each half.
+    let adj = "\u{2600}\u{FE0F}\u{274C}";
+    let mid = sun.len();
+    let adj_mono_span = [Span::new(mid, adj.len()).mono()];
+    let adj_mono_scope = build_platform_family_scope(
+        adj,
+        &sans,
+        &mono,
+        false,
+        &adj_mono_span,
+        no_sf,
+        [(0..mid, EmojiScopeStack::Base), (mid..adj.len(), EmojiScopeStack::Mono)],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(adj_mono_scope.resolve(&adj[..mid]), emoji_sans);
+    assert_eq!(adj_mono_scope.resolve(&adj[mid..]), emoji_mono);
+
+    // Adjacent sans + inline named span emoji (no space) preserve the named span's prefix & base.
+    let adj_sf = [(mid..adj.len(), span_stack.as_slice())];
+    let adj_span_scope = build_platform_family_scope(
+        adj,
+        &sans,
+        &mono,
+        false,
+        &[],
+        &adj_sf,
+        [
+            (0..mid, EmojiScopeStack::Base),
+            (mid..adj.len(), EmojiScopeStack::Span { span_idx: 0, is_mono: false, selected: &span_selected }),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    assert_eq!(adj_span_scope.resolve(&adj[..mid]), emoji_sans);
+    assert_eq!(adj_span_scope.resolve(&adj[mid..]), want_span_emoji);
+}
+
+#[test]
+fn platform_family_scope_splits_graphemes_only_when_resolved_css_changes() {
+    let text = "a \u{2600}\u{FE0F}\u{274C}\u{274C} z";
+    let sun_start = "a ".len();
+    let cross1_start = sun_start + "\u{2600}\u{FE0F}".len();
+    let cross2_start = cross1_start + "\u{274C}".len();
+    let emoji_end = cross2_start + "\u{274C}".len();
+    let emoji_run = &text[sun_start..emoji_end];
+    let graphemes = [0u32, (cross1_start - sun_start) as u32, (cross2_start - sun_start) as u32];
+
+    // No overrides -> None (fast path).
+    let plain = PlatformFamilyScope::new(text, "base".to_owned(), Vec::new());
+    assert_eq!(plain.split_grapheme_families(emoji_run, &graphemes), None);
+
+    // Identical resolved CSS across an interior override -> None.
+    let same_css = PlatformFamilyScope::new(
+        text,
+        "emoji-a".to_owned(),
+        vec![(cross1_start..emoji_end, "emoji-a".to_owned())],
+    );
+    assert_eq!(same_css.split_grapheme_families(emoji_run, &graphemes), None);
+
+    // Distinct resolved CSS splits and merges adjacent graphemes sharing the same stack.
+    let split = PlatformFamilyScope::new(
+        text,
+        "base".to_owned(),
+        vec![
+            (sun_start..cross1_start, "emoji-sans".to_owned()),
+            (cross1_start..emoji_end, "emoji-mono".to_owned()),
+        ],
+    );
+    assert_eq!(
+        split.split_grapheme_families(emoji_run, &graphemes),
+        Some(vec![(0..1, "emoji-sans"), (1..3, "emoji-mono")]),
+    );
+
+    // Mid-grapheme override starting at U+FE0F keeps grapheme 0 on its start offset's CSS and
+    // switches grapheme 1 to the override CSS.
+    let mid_fe0f = sun_start + "\u{2600}".len();
+    let mid_split = PlatformFamilyScope::new(
+        text,
+        "emoji-sans".to_owned(),
+        vec![(mid_fe0f..emoji_end, "emoji-mono".to_owned())],
+    );
+    assert_eq!(
+        mid_split.split_grapheme_families(emoji_run, &graphemes),
+        Some(vec![(0..1, "emoji-sans"), (1..3, "emoji-mono")]),
+    );
+
+    // Single-grapheme runs and unrelated string allocations never split.
+    assert_eq!(split.split_grapheme_families(&text[sun_start..cross1_start], &[0]), None);
+    let external = emoji_run.to_owned();
+    assert_eq!(split.split_grapheme_families(&external, &graphemes), None);
 }

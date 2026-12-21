@@ -68,6 +68,7 @@ impl El {
             return self;
         }
         // Each paragraph's direction skips its isolates, and its piece takes their marks.
+        t.flags.set_sealed_isolates(false);
         t.apply_isolates();
         let paragraphs = paragraphs(&t.content);
         // A paragraph with no strong character reads the way the one before it does, and the

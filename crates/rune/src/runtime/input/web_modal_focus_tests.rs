@@ -699,3 +699,283 @@ fn nested_scoped_modal_rescues_lost_focus_to_inner_modal_first() {
     assert!(!rt.state.outer_input.focused && !rt.state.inner_input.focused);
     assert_eq!(focused_key(&rt).as_deref(), Some("inner-dlg"));
 }
+
+#[test]
+fn modal_container_on_key_fires_on_initial_open_and_after_focus_lost() {
+    #[derive(Default)]
+    struct S {
+        open: bool,
+        disabled: bool,
+        show_rm: bool,
+        take_escape: bool,
+        log: Vec<&'static str>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let mut root = col().key("root").size(400.0, 300.0);
+        if s.open {
+            let mut dlg = col()
+                .key("dlg")
+                .size(260.0, 180.0)
+                .gap(8.0)
+                .role("dialog")
+                .modal(true, |s: &mut S| {
+                    s.log.push("closed");
+                    s.open = false;
+                })
+                .on_key(|s: &mut S, ev, _| match ev.key {
+                    Key::Escape => {
+                        s.log.push("dlg-esc");
+                        s.take_escape
+                    }
+                    _ => false,
+                })
+                .child(button("act").disabled(s.disabled).on_press(|s: &mut S| s.disabled = true));
+            if s.show_rm {
+                dlg = dlg.child(button("rm").on_press(|s: &mut S| s.show_rm = false));
+            }
+            dlg = dlg.child(button("ok").on_press(|_: &mut S| {}));
+            root = root.child(dlg);
+        }
+        root
+    }
+    let check_escape = |rt: &mut Runtime<S>, label: &str| {
+        assert_eq!(focused_key(rt).as_deref(), Some("dlg"), "{label}");
+        rt.update(|s, _| {
+            s.take_escape = true;
+            s.log.clear();
+        });
+        press(rt, Key::Escape);
+        assert!(rt.state.open, "{label}: consumed Escape must block dismissal");
+        assert_eq!(rt.state.log, ["dlg-esc"], "{label}");
+        rt.update(|s, _| s.take_escape = false);
+        press(rt, Key::Escape);
+        assert!(!rt.state.open, "{label}: declined Escape must dismiss");
+        assert_eq!(rt.state.log, ["dlg-esc", "dlg-esc", "closed"], "{label}");
+    };
+    let reopen = |rt: &mut Runtime<S>| {
+        rt.update(|s, _| {
+            s.open = true;
+            s.disabled = false;
+            s.show_rm = true;
+            s.take_escape = true;
+        });
+        rt.frame(0.016);
+    };
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    reopen(&mut rt);
+    check_escape(&mut rt, "initial button-only open");
+
+    reopen(&mut rt);
+    click(&mut rt, "act");
+    check_escape(&mut rt, "after disabling focused button");
+
+    reopen(&mut rt);
+    click(&mut rt, "rm");
+    check_escape(&mut rt, "after unmounting focused button");
+
+    reopen(&mut rt);
+    rt.update(|_, tx| tx.focus("ok", true));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.blur());
+    rt.frame(0.016);
+    check_escape(&mut rt, "after Tx::blur");
+}
+
+#[test]
+fn child_on_key_bubbles_to_modal_container_before_escape_modal() {
+    struct S {
+        open: bool,
+        child_takes: bool,
+        dlg_takes: bool,
+        log: Vec<&'static str>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        col().key("root").size(400.0, 300.0).children(s.open.then(|| {
+            col().key("dlg")
+                .size(240.0, 140.0)
+                .role("dialog")
+                .modal(true, |s: &mut S| {
+                    s.log.push("closed");
+                    s.open = false;
+                })
+                .on_key(|s: &mut S, ev, _| {
+                    if ev.key == Key::Escape {
+                        s.log.push("dlg");
+                        return s.dlg_takes;
+                    }
+                    false
+                })
+                .child(button("child").on_key(|s: &mut S, ev, _| {
+                    if ev.key == Key::Escape {
+                        s.log.push("child");
+                        return s.child_takes;
+                    }
+                    false
+                }))
+        }))
+    }
+
+    let mut rt = Runtime::new(
+        S { open: true, child_takes: true, dlg_takes: true, log: Vec::new() },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("child", true));
+    rt.frame(0.016);
+
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.log, ["child"]);
+
+    rt.update(|s, _| {
+        s.child_takes = false;
+        s.log.clear();
+    });
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.log, ["child", "dlg"]);
+
+    rt.update(|s, _| {
+        s.dlg_takes = false;
+        s.log.clear();
+    });
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.log, ["child", "dlg", "closed"]);
+}
+
+#[test]
+fn nested_modal_container_stops_element_keys_and_focus_local_keymap_at_boundary() {
+    use crate::Keymap;
+
+    struct S {
+        scoped_exempt: bool,
+        m1_open: bool,
+        m2_open: bool,
+        log: Vec<&'static str>,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let mut root = col()
+            .key("root")
+            .size(500.0, 500.0)
+            .on_key(|s: &mut S, _, _| { s.log.push("root-key"); false })
+            .on_action_id("root.act", |s: &mut S, _| { s.log.push("root-act"); true });
+        if s.scoped_exempt {
+            root = root.child(col().key("pane").size(100.0, 100.0).child(button("bg")));
+        }
+        let m1 = s.m1_open.then(|| {
+            let mut m2 = col()
+                .key("m2")
+                .size(200.0, 160.0)
+                .role("dialog")
+                .modal(true, |s: &mut S| { s.log.push("m2-closed"); s.m2_open = false; })
+                .on_key(|s: &mut S, ev, _| {
+                    if ev.key == Key::Enter { s.log.push("m2-enter"); }
+                    if ev.key == Key::Escape { s.log.push("m2-esc"); }
+                    false
+                })
+                .on_action_id("m2.act", |s: &mut S, _| { s.log.push("m2-act"); true })
+                .child(button("m2-btn"));
+            let mut m1 = col()
+                .key("m1")
+                .size(260.0, 220.0)
+                .role("dialog")
+                .modal(true, |s: &mut S| { s.log.push("m1-closed"); s.m1_open = false; })
+                .on_key_preview(|s: &mut S, _, _| { s.log.push("m1-pre"); false })
+                .on_key(|s: &mut S, _, _| { s.log.push("m1-key"); false })
+                .on_action_id("m1.act", |s: &mut S, _| { s.log.push("m1-act"); true });
+            if s.scoped_exempt {
+                m1 = m1.modal_scope("pane");
+                m2 = m2.modal_scope("pane");
+            }
+            m1.children(s.m2_open.then_some(m2))
+        });
+        if s.scoped_exempt {
+            root.child(
+                col().key("exempt")
+                    .size(300.0, 300.0)
+                    .modal_exempt(true)
+                    .on_key(|s: &mut S, _, _| { s.log.push("exempt-key"); false })
+                    .on_action_id("exempt.act", |s: &mut S, _| { s.log.push("exempt-act"); true })
+                    .children(m1),
+            )
+        } else {
+            root.children(m1)
+        }
+    }
+
+    for scoped_exempt in [false, true] {
+        let km = Keymap::new()
+            .bind("ctrl+p", "root.act")
+            .bind("ctrl+e", "exempt.act")
+            .bind("ctrl+o", "m1.act")
+            .bind("ctrl+k", "m2.act");
+        let mut rt = Runtime::new(
+            S { scoped_exempt, m1_open: true, m2_open: true, log: Vec::new() },
+            view,
+            (500.0, 500.0),
+            Env::new(true, 1.0),
+        )
+        .with_keymap(km);
+        rt.frame(0.016);
+        assert_eq!(focused_key(&rt).as_deref(), Some("m2"), "scoped_exempt={scoped_exempt}");
+
+        press(&mut rt, Key::Enter);
+        for c in ['p', 'e', 'o', 'k'] {
+            rt.key(KeyEvent { key: Key::Command(c), mods: Mods { ctrl: true, ..Mods::default() } });
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.log, ["m2-enter", "m2-act"], "scoped_exempt={scoped_exempt}");
+
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.m2_open && rt.state.m1_open, "scoped_exempt={scoped_exempt}");
+        assert_eq!(
+            rt.state.log,
+            ["m2-enter", "m2-act", "m2-esc", "m2-closed"],
+            "scoped_exempt={scoped_exempt}",
+        );
+    }
+}
+
+#[test]
+fn disabled_modal_container_does_not_fire_on_key() {
+    struct S {
+        disable_ancestor: bool,
+        hits: usize,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.web_focus();
+        let dlg = col()
+            .key("dlg")
+            .size(220.0, 120.0)
+            .role("dialog")
+            .disabled(!s.disable_ancestor)
+            .modal(true, |_: &mut S| {})
+            .on_key_preview(|s: &mut S, _, _| { s.hits += 1; true })
+            .on_key(|s: &mut S, _, _| { s.hits += 1; true })
+            .child(button("ok"));
+        col().key("root")
+            .size(400.0, 300.0)
+            .child(col().key("wrap").size(300.0, 200.0).disabled(s.disable_ancestor).child(dlg))
+    }
+
+    for disable_ancestor in [false, true] {
+        let mut rt = Runtime::new(
+            S { disable_ancestor, hits: 0 },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.016);
+        assert_eq!(focused_key(&rt).as_deref(), Some("dlg"), "disable_ancestor={disable_ancestor}");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.hits, 0, "disable_ancestor={disable_ancestor}");
+    }
+}

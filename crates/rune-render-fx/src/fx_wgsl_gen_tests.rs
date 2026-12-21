@@ -442,7 +442,7 @@ fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: 
     writeln!(out, "pub(crate) const {name}: &str = \"{b3}\";").unwrap();
 }
 
-const INLINE_FX_WGSL: [(&str, &str, &str, &str); 10] = [
+const INLINE_FX_WGSL: [(&str, &str, &str, &str); 11] = [
     ("BACKDROP_FILTER_COMPOSITE", "src/backdrop_blur/filter.rs", "FILTER_COMPOSITE_WGSL", "Backdrop filter composite shader body (`backdrop_blur/filter.rs`), pre-minified for `wasm32`."),
     ("AFFINE", "src/layers/affine.rs", "WGSL", "Affine layer composite shader body (`layers/affine.rs`), pre-minified for `wasm32`."),
     ("LAYER_MASK", "src/layers/mask.rs", "WGSL", "Linear-mask layer composite shader body (`layers/mask.rs`), pre-minified for `wasm32`."),
@@ -453,6 +453,7 @@ const INLINE_FX_WGSL: [(&str, &str, &str, &str); 10] = [
     ("DROP_SHADOW_COMPOSITE", "src/layers/drop_shadow/wgsl.rs", "COMPOSITE_WGSL", "Drop-shadow composite shader body (`layers/drop_shadow/wgsl.rs`), pre-minified for `wasm32`."),
     ("CUTOUT", "src/layers/cutout/wgsl.rs", "WGSL", "Inline cutout leaf shader body (`layers/cutout/wgsl.rs`), pre-minified for `wasm32`."),
     ("MOTION_BLUR", "src/layers/motion_blur/wgsl.rs", "WGSL", "Motion-blur layer composite shader body (`layers/motion_blur/wgsl.rs`), pre-minified for `wasm32`."),
+    ("LAYER_FILTER", "src/layers/filter.rs", "FILTERED_WGSL", "Filtered affine/perspective composite shader body (`layers/filter.rs`), pre-minified for `wasm32`."),
 ];
 
 fn push_wasm_only_wgsl(out: &mut String, doc: &str, name: &str, src: &str) {
@@ -645,6 +646,7 @@ fn inline_fx_wgsl_matches_minified_wasm_entries() {
     assert_eq!(crate::backdrop_blur::filter::FILTER_COMPOSITE_WGSL, extract("src/backdrop_blur/filter.rs", "FILTER_COMPOSITE_WGSL"));
     assert_eq!(crate::layers::affine::WGSL, extract("src/layers/affine.rs", "WGSL"));
     assert_eq!(crate::layers::mask::WGSL, extract("src/layers/mask.rs", "WGSL"));
+    assert_eq!(crate::layers::filter::FILTERED_WGSL, extract("src/layers/filter.rs", "FILTERED_WGSL"));
     assert_eq!(crate::layers::drop_shadow::ALPHA_BLUR_WGSL, extract("src/layers/drop_shadow/wgsl.rs", "ALPHA_BLUR_WGSL"));
     assert_eq!(crate::layers::drop_shadow::COMPOSITE_WGSL, extract("src/layers/drop_shadow/wgsl.rs", "COMPOSITE_WGSL"));
     assert_eq!(crate::layers::motion_blur::WGSL, extract("src/layers/motion_blur/wgsl.rs", "WGSL"));

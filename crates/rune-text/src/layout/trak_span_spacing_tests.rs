@@ -581,7 +581,7 @@ fn tab_widened_mixed_script_trak_retry_with_no_wrap_ranges_isolates_probe_from_p
     let space_in_nowrap = text[..nowrap_end as usize].rfind(' ').unwrap();
     let space_ci = text[..space_in_nowrap].chars().count();
     assert!(
-        !ts.engine_scratch.analysis.char_info()[space_ci + 1].is_soft_wrap_before(),
+        !layout.shaped.clusters[space_ci + 1].is_soft_wrap_before(),
         "no_wrap_ranges must suppress soft wrap inside 'keep together'"
     );
 }
@@ -643,8 +643,67 @@ fn sequential_single_byte_edits_secret_isolation_and_rest_trim_counters_and_buff
     ts.rest();
     assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), None);
     assert_eq!(ts.engine_scratch.analysis.info.capacity(), 0);
+    assert_eq!(ts.engine_scratch.analysis.fast_flags.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.levels.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.para_levels.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.para_byte_levels.capacity(), 0);
     assert_eq!(ts.engine_scratch.shaper.retained_bytes(), 0);
+}
+#[test]
+fn resolve_exact_spacings_skips_untracked_with_zero_spacing_and_span_ls_and_falls_back_when_needed() {
+    let mut chars: Vec<char> = (b' '..=b'~').map(char::from).collect();
+    chars.push('\u{202F}');
+    let sans = make_test_font("UntrackedSans", &chars, false);
+    let mono = make_test_font("UntrackedMono", &chars, false);
+    let tracked_fb = make_trak_test_font("TrackedFallback", &['é']);
+    let trak_only = inject_sfnt_tables(
+        &make_test_font("TrakOnlySans", &chars, false),
+        &[(*b"trak", system_like_trak_table())],
+    );
+    assert!(!Traks::new().has_trak(&FontBlob::from_vec(trak_only.clone()), 0));
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("UntrackedSans", "UntrackedMono")
+            .bundled_fonts(false)
+            .system_fonts(false)
+            .with_font(sans)
+            .with_font(mono)
+            .with_font(tracked_fb)
+            .with_font(trak_only),
+    );
+    let style = TextStyle { tracking: -0.04, ..TextStyle::new(13.0, 400.0) };
+    let text = "hi \u{202F}\u{202F}\u{2066}ok\u{2069}\u{202F}\u{202F}\u{200B} end";
+    let code_s = text.find("ok").unwrap();
+    let code_e = code_s + 2;
+    let spans = [Span::new(code_s, code_e).mono()];
+    let span_styles = [SpanStyle::new(3, code_s).letter_spacing(0.0)];
+
+    // Untracked fonts with non-empty `zero_spacing` + `span_ls` skip `exact_spacings`.
+    let (skips0, runs0) = (ts.family_stacks.exact_skips, ts.family_stacks.exact_runs);
+    let _ = ts.layout_rich_styled(text, &spans, &span_styles, style, 2.0, None, RichLayoutOptions::new());
+    assert_eq!(ts.family_stacks.exact_skips, skips0 + 1);
+    assert_eq!(ts.family_stacks.exact_runs, runs0);
+
+    // `trak` without `STAT` is not tracked and also skips.
+    ts.set_families("TrakOnlySans", "UntrackedMono");
+    let _ = ts.layout_rich_styled(text, &spans, &span_styles, style, 2.0, None, RichLayoutOptions::new());
+    assert_eq!(ts.family_stacks.exact_skips, skips0 + 2);
+    assert_eq!(ts.family_stacks.exact_runs, runs0);
+
+    // A zero-size span with non-zero `tracking` populates `given_map` and runs `exact_spacings`.
+    ts.set_families("UntrackedSans", "UntrackedMono");
+    let _ = ts.layout_rich("ab", &[Span::new(0, 1).size(0.0)], style, 1.0, None);
+    assert_eq!(ts.family_stacks.exact_runs, runs0 + 1);
+
+    // `style.size <= 0.0` falls back to `exact_spacings`.
+    let _ = ts.layout_rich("ab", &[Span::new(0, 1).mono()], TextStyle::new(0.0, 400.0), 1.0, None);
+    assert_eq!(ts.family_stacks.exact_runs, runs0 + 2);
+
+    // A fallback face carrying `STAT` + `trak` falls back to `exact_spacings` even with `zero_spacing` + `span_ls`.
+    ts.set_families("UntrackedSans, TrackedFallback", "UntrackedMono");
+    let fb_text = "hi \u{202F}\u{202F}\u{2066}ok\u{2069}\u{202F}\u{202F}\u{200B} é";
+    let _ = ts.layout_rich_styled(fb_text, &spans, &span_styles, TextStyle::new(14.0, 400.0), 2.0, None, RichLayoutOptions::new());
+    assert_eq!(ts.family_stacks.exact_skips, skips0 + 2);
+    assert_eq!(ts.family_stacks.exact_runs, runs0 + 3);
 }

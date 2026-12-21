@@ -528,7 +528,7 @@ fn cached_verified_in(
     match outcome {
         BorrowOutcome::Hit(hit) => hit,
         BorrowOutcome::InvalidProof => {
-            let (doc, meta, chunks) = cached_in(tls, src, parse, streaming, dialect, transform);
+            let (doc, meta, chunks) = cached_in(tls, src, parse, streaming, dialect, transform, true);
             (doc, meta, chunks, None)
         }
         BorrowOutcome::Extend { mut entry, prev_len, plan } => {
@@ -548,55 +548,58 @@ fn cached_verified_in(
 
             let base_last_idx = entry.parsed.doc.0.len().saturating_sub(1);
             let (mut parsed, valid_blocks) = plan
-                .and_then(|plan| match plan {
-                    ExtendPlan::DeepTail { base_len, cut_start, min_cols, .. } => {
-                        if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
-                            None
-                        } else {
-                            #[cfg(test)]
-                            REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
-                            Some((
-                                extend_eof_deep_tail_owned(
-                                    entry.parsed,
-                                    base_len,
-                                    (cut_start, min_cols),
-                                    src,
-                                    streaming,
-                                ),
-                                base_last_idx,
-                            ))
+                .and_then(|plan| {
+                    entry.parsed.ensure_meta();
+                    match plan {
+                        ExtendPlan::DeepTail { base_len, cut_start, min_cols, .. } => {
+                            if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
+                                None
+                            } else {
+                                #[cfg(test)]
+                                REPARSED_BLOCKS.with(|n| n.set(n.get() + 1));
+                                Some((
+                                    extend_eof_deep_tail_owned(
+                                        entry.parsed,
+                                        base_len,
+                                        (cut_start, min_cols),
+                                        src,
+                                        streaming,
+                                    ),
+                                    base_last_idx,
+                                ))
+                            }
                         }
-                    }
-                    ExtendPlan::TableTail { base_len, open, eof_scan } => table_tail::extend_table_tail_owned(
-                        entry.parsed,
-                        base_len,
-                        open,
-                        eof_scan,
-                        src,
-                        parse,
-                        streaming,
-                        dialect,
-                    )
-                    .map(|p| (p, base_last_idx)),
-                    ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
-                        let valid = cut.blocks;
-                        extend_owned(
+                        ExtendPlan::TableTail { base_len, open, eof_scan } => table_tail::extend_table_tail_owned(
                             entry.parsed,
                             base_len,
-                            cut_idx,
-                            cut,
+                            open,
                             eof_scan,
                             src,
                             parse,
                             streaming,
                             dialect,
-                            transform,
-                            transform.is_some(),
                         )
-                        .map(|p| (p, valid))
+                        .map(|p| (p, base_last_idx)),
+                        ExtendPlan::Cut { base_len, cut_idx, cut, eof_scan } => {
+                            let valid = cut.blocks;
+                            extend_owned(
+                                entry.parsed,
+                                base_len,
+                                cut_idx,
+                                cut,
+                                eof_scan,
+                                src,
+                                parse,
+                                streaming,
+                                dialect,
+                                transform,
+                                transform.is_some(),
+                            )
+                            .map(|p| (p, valid))
+                        }
                     }
                 })
-                .unwrap_or_else(|| (parse_full(src, parse, streaming, dialect, transform), 0));
+                .unwrap_or_else(|| (parse_full(src, parse, streaming, dialect, transform, true), 0));
             if !streaming {
                 sync_verified_chunks(&mut parsed, valid_blocks);
             }
@@ -607,7 +610,13 @@ fn cached_verified_in(
             out
         }
         BorrowOutcome::Fresh { docs_hit } => {
-            let mut parsed = docs_hit.unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform));
+            let mut parsed = match docs_hit {
+                Some(mut p) => {
+                    p.ensure_meta();
+                    p
+                }
+                None => parse_full(src, parse, streaming, dialect, transform, true),
+            };
             if !streaming {
                 sync_verified_chunks(&mut parsed, 0);
             }

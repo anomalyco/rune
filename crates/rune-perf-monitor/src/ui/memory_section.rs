@@ -75,8 +75,8 @@ struct MemoryColKey<'a> {
     close_hint: Option<&'a str>,
 }
 
-pub(crate) fn render_memory_section<S: 'static>(
-    ctx: &PanelViewCtx<'_, S>,
+pub(crate) fn render_memory_section(
+    ctx: &PanelViewCtx<'_>,
     layout: PerfLayout,
     col_w: f32,
     spark_h: f32,

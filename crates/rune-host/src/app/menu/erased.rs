@@ -130,20 +130,26 @@ pub type ErasedMenuItem = MenuItem<ErasedMenu>;
 /// Action handle extracted from an [`ErasedMenuItem`] via [`MenuItem::action`].
 pub type ErasedMenuItemAction = MenuItemAction<ErasedMenu>;
 
-fn into_typed_action<S: 'static>(action: MenuAction<ErasedMenu>) -> MenuAction<S> {
+#[inline(never)]
+fn erased_menu_action_handler(action: MenuAction<ErasedMenu>) -> MenuActionHandler {
     match action {
-        MenuAction::Erased(handler, _) => MenuAction::erased(handler),
-        MenuAction::Fn(f) => MenuAction::erased(MenuActionHandler::from_erased(move |_, tx| {
+        MenuAction::Erased(handler, _) => handler,
+        MenuAction::Fn(f) => MenuActionHandler::from_erased(move |_, tx| {
             let mut dummy = ErasedMenu(());
             f(&mut dummy, tx);
-        })),
-        MenuAction::Shared(f) => {
-            MenuAction::erased(MenuActionHandler::from_erased(move |_, tx| {
-                let mut dummy = ErasedMenu(());
-                f(&mut dummy, tx);
-            }))
-        }
+        }),
+        MenuAction::Shared(f) => MenuActionHandler::from_erased(move |_, tx| {
+            let mut dummy = ErasedMenu(());
+            f(&mut dummy, tx);
+        }),
     }
+}
+
+#[inline(never)]
+fn handler_item_meta(title: String, replaces_about: bool) -> ItemMeta {
+    let mut meta = ItemMeta::new(title);
+    meta.replaces_about = replaces_about;
+    meta
 }
 
 impl ErasedMenuItem {
@@ -154,7 +160,7 @@ impl ErasedMenuItem {
     /// Moves [`MenuActionHandler`] leaves in `O(1)` without extra wrapping or closure allocations.
     pub fn into_typed<S: 'static>(self) -> MenuItem<S> {
         let kind = match self.kind {
-            ItemKind::Action(action) => ItemKind::Action(into_typed_action(action)),
+            ItemKind::Action(action) => ItemKind::Action(MenuAction::erased(erased_menu_action_handler(action))),
             ItemKind::Separator => ItemKind::Separator,
             ItemKind::Submenu(children) => {
                 ItemKind::Submenu(children.into_iter().map(Self::into_typed).collect())
@@ -165,10 +171,7 @@ impl ErasedMenuItem {
 }
 
 #[inline]
-fn invoke_if_erased_menu<S: 'static>(
-    f: &(impl Fn(&mut S, &mut Tx) + ?Sized),
-    tx: &mut Tx,
-) -> bool {
+fn invoke_if_erased_menu<S: 'static>(f: &dyn Fn(&mut S, &mut Tx), tx: &mut Tx) -> bool {
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<ErasedMenu>() {
         let mut dummy = ErasedMenu(());
         if let Some(s) = (&mut dummy as &mut dyn std::any::Any).downcast_mut::<S>() {
@@ -185,112 +188,52 @@ impl<S: 'static> MenuAction<S> {
         Self::Erased(handler, MenuActionHandler::call_typed::<S>)
     }
 
+    #[inline(never)]
     fn call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) {
-        match self {
-            Self::Fn(f) => {
-                if !invoke_if_erased_menu(f, tx) {
-                    f(state.downcast::<S>(), tx);
-                }
-            }
-            Self::Shared(f) => {
-                if !invoke_if_erased_menu(f.as_ref(), tx) {
-                    f(state.downcast::<S>(), tx);
-                }
-            }
-            Self::Erased(h, _) => h.call(state, tx),
+        let f: &dyn Fn(&mut S, &mut Tx) = match self {
+            Self::Fn(f) => f,
+            Self::Shared(f) => f.as_ref(),
+            Self::Erased(h, _) => { h.call(state, tx); return; }
+        };
+        if !invoke_if_erased_menu(f, tx) {
+            f(state.downcast::<S>(), tx);
         }
     }
 
+    #[inline(never)]
     fn try_call_erased(&self, state: StateAccess<'_>, tx: &mut Tx) -> bool {
-        match self {
-            Self::Fn(f) => {
-                if invoke_if_erased_menu(f, tx) {
-                    return true;
-                }
-                match state.cast::<S>() {
-                    Some(s) => {
-                        f(s, tx);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            Self::Shared(f) => {
-                if invoke_if_erased_menu(f.as_ref(), tx) {
-                    return true;
-                }
-                match state.cast::<S>() {
-                    Some(s) => {
-                        f(s, tx);
-                        true
-                    }
-                    None => false,
-                }
-            }
-            Self::Erased(h, _) => {
-                h.call(state, tx);
-                true
-            }
-        }
+        let f: &dyn Fn(&mut S, &mut Tx) = match self {
+            Self::Fn(f) => f,
+            Self::Shared(f) => f.as_ref(),
+            Self::Erased(h, _) => { h.call(state, tx); return true; }
+        };
+        if invoke_if_erased_menu(f, tx) { return true; }
+        let Some(s) = state.cast::<S>() else { return false };
+        f(s, tx);
+        true
     }
 
+    #[inline]
     fn to_tx_handler(&self) -> TxHandler {
-        match self {
-            Self::Fn(f) => {
-                let f = *f;
-                TxHandler::from_erased(move |state, tx| {
-                    if !invoke_if_erased_menu(&f, tx) {
-                        f(state.downcast::<S>(), tx);
-                    }
-                })
-            }
-            Self::Shared(f) => {
-                let f = Arc::clone(f);
-                TxHandler::from_erased(move |state, tx| {
-                    if !invoke_if_erased_menu(f.as_ref(), tx) {
-                        f(state.downcast::<S>(), tx);
-                    }
-                })
-            }
-            Self::Erased(h, _) => h.to_tx_handler(),
-        }
+        self.clone().into_tx_handler()
     }
 
+    #[inline(never)]
     fn into_tx_handler(self) -> TxHandler {
         match self {
-            Self::Fn(f) => TxHandler::from_erased(move |state, tx| {
-                if !invoke_if_erased_menu(&f, tx) {
-                    f(state.downcast::<S>(), tx);
-                }
-            }),
-            Self::Shared(f) => TxHandler::from_erased(move |state, tx| {
-                if !invoke_if_erased_menu(f.as_ref(), tx) {
-                    f(state.downcast::<S>(), tx);
-                }
-            }),
             Self::Erased(h, _) => h.into(),
+            action => TxHandler::from_erased(move |state, tx| action.call_erased(state, tx)),
         }
     }
 
+    #[inline(never)]
     fn to_action_handler(&self) -> MenuActionHandler {
         match self {
-            Self::Fn(f) => {
-                let f = *f;
-                MenuActionHandler::from_erased(move |state, tx| {
-                    if !invoke_if_erased_menu(&f, tx) {
-                        f(state.downcast::<S>(), tx);
-                    }
-                })
-            }
-            Self::Shared(f) => {
-                let f = Arc::clone(f);
-                MenuActionHandler::from_erased(move |state, tx| {
-                    if !invoke_if_erased_menu(f.as_ref(), tx) {
-                        f(state.downcast::<S>(), tx);
-                    }
-                })
-            }
             Self::Erased(h, _) => h.clone(),
+            Self::Fn(_) | Self::Shared(_) => {
+                let action = self.clone();
+                MenuActionHandler::from_erased(move |state, tx| action.call_erased(state, tx))
+            }
         }
     }
 }
@@ -334,20 +277,18 @@ impl<S: 'static> MenuItem<S> {
     /// A menu item backed by a pre-erased [`MenuActionHandler`]. Defaults to the app menu,
     /// enabled and unchecked, with its title as id. Works identically on typed [`MenuItem<S>`]
     /// and non-generic [`ErasedMenuItem`].
+    #[inline]
     pub fn with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
         rune_core::render_used::mark_layer_isolation();
-        Self {
-            meta: ItemMeta::new(title.into()),
-            kind: ItemKind::Action(MenuAction::erased(handler)),
-        }
+        Self { meta: handler_item_meta(title.into(), false), kind: ItemKind::Action(MenuAction::erased(handler)) }
     }
 
     /// Like [`Self::about`], accepting a pre-erased [`MenuActionHandler`]. Works identically on
     /// typed [`MenuItem<S>`] and non-generic [`ErasedMenuItem`].
+    #[inline]
     pub fn about_with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
-        let mut item = Self::with_handler(title, handler);
-        item.meta.replaces_about = true;
-        item
+        rune_core::render_used::mark_layer_isolation();
+        Self { meta: handler_item_meta(title.into(), true), kind: ItemKind::Action(MenuAction::erased(handler)) }
     }
 
     /// Converts a non-generic [`ErasedMenuItem`] (and any nested submenu tree) into a typed

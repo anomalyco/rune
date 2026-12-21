@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { measureBrotliSize, parseWasm } from './wasm-size-report.mjs';
+import { MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE } from './web-chunk-loader.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -24,6 +25,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
 const SPLIT_SUBMODULE_RE = /\bweb_split::(settings|dashboard|shared)::/;
 const CALLER_STUB_RE = /\bweb_split::(?:settings::load_settings|dashboard::load_dashboard)\b/g;
 const UNTAGGED_CHUNK_FILE_RE = /^[a-z0-9][a-z0-9_-]*\.[0-9a-f]{12}\.wasm$/;
+const GENERIC_WRAPPER_NAME_RE = /^(?:_w[0-9A-Za-z]+|__rune_gen_\d+)(?:_[1-9]\d*)?$/;
 
 function chunkFileMatches(file, expectedName, expectedChunkTag) {
     if (typeof file !== 'string') return false;
@@ -138,16 +140,16 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (sharedArt) {
         try {
             const sharedMod = new WebAssembly.Module(sharedArt.bytes);
-            sharedInst = new WebAssembly.Instance(sharedMod, { __rune_main: mainInst.exports });
+            sharedInst = new WebAssembly.Instance(sharedMod, { [MAIN_IMPORT_MODULE]: mainInst.exports });
             linkedModules.push(sharedMod);
         } catch (err) {
             errors.push(`shared (${sharedFile}) failed WebAssembly.Instance link check: ${err.message}`);
         }
     }
 
-    const chunkImports = { __rune_main: mainInst.exports };
+    const chunkImports = { [MAIN_IMPORT_MODULE]: mainInst.exports };
     if (sharedInst) {
-        chunkImports.__rune_shared = sharedInst.exports;
+        chunkImports[SHARED_IMPORT_MODULE] = sharedInst.exports;
     }
     for (const { name, file, art } of chunkArts) {
         try {
@@ -162,16 +164,16 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
     if (requireGenericWrapper) {
         const mainGenExports = new Set(
             WebAssembly.Module.exports(mainMod)
-                .filter((exp) => exp.kind === 'function' && exp.name.startsWith('__rune_gen_'))
+                .filter((exp) => exp.kind === 'function' && GENERIC_WRAPPER_NAME_RE.test(exp.name))
                 .map((exp) => exp.name),
         );
         const matched = new Set();
         for (const mod of linkedModules) {
             for (const imp of WebAssembly.Module.imports(mod)) {
                 if (
-                    imp.module === '__rune_main'
+                    imp.module === MAIN_IMPORT_MODULE
                     && imp.kind === 'function'
-                    && imp.name.startsWith('__rune_gen_')
+                    && GENERIC_WRAPPER_NAME_RE.test(imp.name)
                     && mainGenExports.has(imp.name)
                 ) {
                     matched.add(imp.name);
@@ -180,7 +182,7 @@ function verifyWasmLinkage(mainLabel, mainArt, sharedArt, sharedFile, chunkArts,
         }
         if (matched.size === 0) {
             errors.push(
-                `${mainLabel} matched 0 __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
+                `${mainLabel} matched 0 _w* / __rune_gen_* wrapper export/import pair(s) across shared/chunks (expected >= 1; main exported ${mainGenExports.size})`,
             );
         }
     }

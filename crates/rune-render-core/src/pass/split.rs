@@ -71,6 +71,14 @@ pub(super) fn reopen_scissor(scissor: Option<[u32; 4]>, src_size: [u32; 2]) -> O
     (vw > 0 && vh > 0).then(|| scissor.unwrap_or([0, 0, vw, vh]))
 }
 
+#[derive(Clone, Copy)]
+struct SplitTarget {
+    format: rune_gpu::TextureFormat,
+    origin: [f32; 2],
+    size: [u32; 2],
+    in_layer: bool,
+}
+
 struct SplitPlan<'r, 'c> {
     bd: &'r Backdrop,
     bd_size: [u32; 2],
@@ -281,6 +289,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// Returns `None` when the pass is borrowed, no backdrop of `format` is pooled, or the target
     /// exposes neither a usable render-pass blit nor `COPY_SRC`.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn split<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -291,27 +300,22 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
-        if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
-            return Some(bd);
+        let target = SplitTarget { format, origin, size, in_layer };
+        let mut then = Some(then);
+        let bd = self.split_raw_dyn(renderer, target, copy, &mut |encoder: &mut rune_gpu::CommandEncoder, bd: &'r Backdrop| {
+            if let Some(f) = then.take() { f(encoder, bd); }
+        });
+        drop(then);
+        if bd.is_none() {
+            self.report_split_failure(renderer, target, copy);
         }
-        let err = self.diagnose_split_failure(renderer, format, origin, size, copy);
-        if err.is_missing_target_copy_usage() {
-            report_missing_backdrop_copy_usage(
-                "ActivePass::split",
-                err,
-                format,
-                in_layer,
-                &renderer.backdrops,
-            );
-        } else if crate::gpu_log_enabled() {
-            log_split_fallback(err, format, in_layer, &renderer.backdrops);
-        }
-        None
+        bd
     }
 
     /// Like [`Self::split`], returning the structured [`SplitFailure`] when the pass cannot be
     /// split so callers can inspect or log the exact reason.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn split_checked<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -322,16 +326,20 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Result<&'r Backdrop, SplitFailure> {
-        if let Some(bd) = self.split_raw(renderer, format, origin, size, in_layer, copy, then) {
-            return Ok(bd);
-        }
-        Err(self.diagnose_split_failure(renderer, format, origin, size, copy))
+        let target = SplitTarget { format, origin, size, in_layer };
+        let mut then = Some(then);
+        let bd = self.split_raw_dyn(renderer, target, copy, &mut |encoder: &mut rune_gpu::CommandEncoder, bd: &'r Backdrop| {
+            if let Some(f) = then.take() { f(encoder, bd); }
+        });
+        drop(then);
+        bd.ok_or_else(|| self.diagnose_split_failure(renderer, format, origin, size, copy))
     }
 
     /// Fast path for [`Self::split`] that avoids collecting [`SplitFailure`] diagnostic metadata
     /// unless a caller explicitly requests it (e.g. under `RUNE_GPU_LOG=1`).
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
+    #[inline]
     pub fn split_raw<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -342,9 +350,49 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         copy: Option<&[[f32; 4]]>,
         then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> Option<&'r Backdrop> {
-        let split = self.try_plan_split(renderer, format, origin, size, copy)?;
+        let mut then = Some(then);
+        self.split_raw_dyn(
+            renderer,
+            SplitTarget { format, origin, size, in_layer },
+            copy,
+            &mut |encoder: &mut rune_gpu::CommandEncoder, bd: &'r Backdrop| {
+                if let Some(f) = then.take() { f(encoder, bd); }
+            },
+        )
+    }
+
+    fn split_raw_dyn<'r>(
+        &mut self,
+        renderer: &'r Renderer,
+        target: SplitTarget,
+        copy: Option<&[[f32; 4]]>,
+        then: &mut dyn FnMut(&mut rune_gpu::CommandEncoder, &'r Backdrop),
+    ) -> Option<&'r Backdrop> {
+        let split = self.try_plan_split(renderer, target.format, target.origin, target.size, copy)?;
         let open = self.take()?;
-        Some(self.finish_split(renderer, split, open, origin, in_layer, then))
+        Some(self.finish_split(renderer, split, open, target.origin, target.in_layer, then))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_split_failure(
+        &self,
+        renderer: &Renderer,
+        target: SplitTarget,
+        copy: Option<&[[f32; 4]]>,
+    ) {
+        let err = self.diagnose_split_failure(renderer, target.format, target.origin, target.size, copy);
+        if err.is_missing_target_copy_usage() {
+            report_missing_backdrop_copy_usage(
+                "ActivePass::split",
+                err,
+                target.format,
+                target.in_layer,
+                &renderer.backdrops,
+            );
+        } else if crate::gpu_log_enabled() {
+            log_split_fallback(err, target.format, target.in_layer, &renderer.backdrops);
+        }
     }
 
     fn try_plan_split<'r, 'c>(
@@ -425,7 +473,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         open: OpenPass<'a, 'p>,
         origin: [f32; 2],
         in_layer: bool,
-        then: impl FnOnce(&mut rune_gpu::CommandEncoder, &'r Backdrop),
+        then: &mut dyn FnMut(&mut rune_gpu::CommandEncoder, &'r Backdrop),
     ) -> &'r Backdrop {
         let SplitPlan { bd, bd_size, src_size, size, plan, path } = split;
         let OpenPass {

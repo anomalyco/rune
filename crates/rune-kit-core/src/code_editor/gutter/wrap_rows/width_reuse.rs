@@ -412,7 +412,7 @@ pub(super) fn reuse_width_or_remeasure(
     let Some(WidthReuseResult { mut cached, mut floor, is_full_mru }) = reused else {
         return full_measure_rows(display_text, line_count, config.style, wrap_width, options, line_starts, false);
     };
-    let Some(post_metrics) = crate::metrics_key() else {
+    let Some((post_metrics, _)) = super::wrap_metrics_key() else {
         return cached;
     };
     if post_metrics != config.metrics {
@@ -420,7 +420,7 @@ pub(super) fn reuse_width_or_remeasure(
         if !(is_full_mru && config.metrics.0 == 0 && post_metrics.0 == 1 && post_metrics.1 == config.metrics.1) {
             cached =
                 full_measure_rows(display_text, line_count, config.style, wrap_width, options, line_starts, false);
-            if crate::settled_metrics_key(post_metrics.0) != Some(post_metrics) {
+            if super::wrap_metrics_key().map(|(m, _)| m) != Some(post_metrics) {
                 return cached;
             }
         }

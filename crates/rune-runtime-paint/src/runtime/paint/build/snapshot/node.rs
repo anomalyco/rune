@@ -9,17 +9,22 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
+mod cold;
+
 impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
-            i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
+            i, s, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, base_opacity, m, clip, hit_clip, rounded,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
-            caret, video_clock, sel_ranges, mark_ranges, video_signature, loop_vis, gliding,
-            unscaled, un_snapped_offset, ..
+            caret, sel_ranges, mark_ranges, loop_vis, gliding, unscaled, un_snapped_offset,
+            #[cfg(feature = "media")] now,
+            #[cfg(feature = "media")] video_clock,
+            #[cfg(feature = "media")] video_signature,
+            ..
         } = node;
         let inv_s = inv_scale(s);
         let srgb = self.paint.srgb_blend;
@@ -33,29 +38,16 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 || ((n.vis.clip_corners.is_some() || n.vis.clip_radius.is_some())
                     && rounded.is_some_and(|(_, cr)| cr.iter().any(|&v| v != 0.0))));
 
-        let wrapped_turn = direct_shape_turn.map(|(angle, pivot)| turn_matrix_pt(angle, pivot, inv_s));
-        if let Some(mat) = wrapped_turn
-            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
-        {
-            rec.push(PaintCommand::PushTransform(mat));
-        }
+        let wrapped_turn = direct_shape_turn.is_some_and(|(angle, pivot)| cold::push_wrapped_turn(self, angle, pivot, inv_s));
 
         // System material diagnostic + fallback tracking (resolve fallback fill matching headless path).
-        let has_material = self.tree.node(i).material.is_some();
-        if has_material && effective_opacity * self.tree.node(i).vis.paint_alpha > 0.001 {
-            self.paint.snapshot_warn("system_material", key_arc.as_deref());
-            if cold::material_box_in_view(&self.paint, r, clip, hit_clip, vp, turn_index, false) {
-                self.paint.material_fallbacks.push(node_id);
-            }
+        if self.tree.node(i).material.is_some() && effective_opacity * self.tree.node(i).vis.paint_alpha > 0.001 {
+            cold::warn_system_material(self, (node_id, key_arc.as_deref()), r, (clip, hit_clip, vp), turn_index);
         }
 
         let stuck_k = self.stuck_shadow_alpha(i);
         let focus_flat = self.tree.node(i).focus.flat_within && self.focus_within(i);
         let n = self.tree.node(i);
-        let stuck_shadows: &[crate::el::Shadow] = match &n.sticky {
-            Some(st) if stuck_k > 0.0 => &st.shadows,
-            _ => &[],
-        };
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(node_id, P_HOVER_C))
         {
@@ -103,146 +95,43 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         let (resolved_fill, fill_replace_w) = resolve_fill(rest_fill);
 
         // Shadows (outer & inset) -> single `"shadow"` diagnostic per element when any is visible.
-        let n_own_shadows = n.vis.shadows.len();
-        let has_visible_shadow = n.vis.shadows.iter().chain(stuck_shadows).enumerate().any(|(k, sh)| {
-            if focus_flat && k < n_own_shadows {
-                return false;
-            }
-            let mut c = if k >= n_own_shadows {
-                sh.color.alpha(sh.color.a * stuck_k)
-            } else if k < P_SHADOWS.len() {
-                self.color(node_id, P_SHADOWS[k], sh.color)
-            } else {
-                sh.color
-            };
-            if k < n_own_shadows {
-                let la = self.shadow_loop_alpha(node_id, k);
-                if la != 1.0 {
-                    c = c.alpha(c.a * la);
-                }
-            }
-            c.a > 0.0
-        }) || (!focus_flat && self.motion.retreating_shadows_of(node_id).iter().any(|rs| {
-            self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
-        }));
-        let slant = self.tree.node(i).vis.slant;
-        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-            if has_visible_shadow {
-                rec.warn("shadow", key_arc.as_deref());
-            }
-            if slant != 0.0 {
-                rec.warn("slant", key_arc.as_deref());
-            }
+        let has_visible_shadow = (!n.vis.shadows.is_empty() || stuck_k > 0.0 || (!focus_flat && self.motion.has_retreating_shadows(node_id)))
+            && cold::has_visible_shadow(self, i, node_id, stuck_k, focus_flat);
+        if (has_visible_shadow || n.vis.slant != 0.0)
+            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
+        {
+            if has_visible_shadow { rec.warn("shadow", key_arc.as_deref()); }
+            if self.tree.node(i).vis.slant != 0.0 { rec.warn("slant", key_arc.as_deref()); }
         }
 
         // Interaction / focus overlays over fill.
-        let mut overlay = [0.0f32; 4];
-        if let Some(c) = self.tree.node(i).focus.highlight && self.highlight_visible(i) {
-            overlay = over(premul(c, 1.0, srgb), overlay);
-        }
-        if let Some(c) = self.tree.node(i).focus.fill && self.focus_ring_visible(i) {
-            overlay = over(premul(c, 1.0, srgb), overlay);
-        }
         let n = self.tree.node(i);
-        if !focus_flat
-            && (n.vis.hover().a > 0.0 || self.scene.store().is_animating(node_id, P_HOVER_C))
-            && hov_v > 0.0
-        {
-            overlay = over(premul(self.color(node_id, P_HOVER_C, n.vis.hover()), hov_v, srgb), overlay);
-        }
-        if (n.vis.press().a > 0.0 || self.scene.store().is_animating(node_id, P_PRESS_C)) && prs_v > 0.0 {
-            overlay = over(premul(self.color(node_id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
-        }
-
+        let overlay = if n.focus.highlight.is_some() || n.focus.fill.is_some() || hov_v > 0.0 || prs_v > 0.0 {
+            cold::resolve_overlay(self, i, node_id, (focus_flat, srgb), (hov_v, prs_v))
+        } else {
+            [0.0; 4]
+        };
         let has_grad = n.vis.gradient.is_some();
-        let has_radial = n.vis.radial.is_some();
-        let has_surface = n.vis.has_surface();
-        let layered = has_grad || has_radial || has_surface;
-
-        if layered {
-            let base_c = scale_color_alpha(resolved_fill, o);
-            if has_area && base_c.a > 0.0005
-                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
-            {
-                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                    element_index: Some(i),
-                    key: key_arc.clone(),
-                    role: "surface",
-                    shape,
-                    color: base_c,
-                    text_line_index: None,
-                    text_bytes: None,
-                    decoration_style: None,
-                    composition_target: false,
-                }));
-            }
-            let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
-            if has_area && has_grad && grad_keep > 0.0005 {
-                let g = self.tree.node(i).vis.gradient.as_deref().copied().unwrap_or_default();
-                let top_a = self.color(node_id, P_GRADIENT[0], g[0]).a * o * grad_keep;
-                let bot_a = self.color(node_id, P_GRADIENT[1], g[1]).a * o * grad_keep;
-                if top_a > 0.0005 || bot_a > 0.0005 {
-                    self.paint.snapshot_warn("gradient", key_arc.as_deref());
-                }
-            }
-            if has_area && grad_keep > 0.0005 && let Some(rg) = &self.tree.node(i).vis.radial {
-                let feat = match rg.geometry {
-                    crate::el::GradientGeometry::Radial { .. } => "radial_gradient",
-                    crate::el::GradientGeometry::Linear { .. } => "linear_gradient",
-                    crate::el::GradientGeometry::Conic { .. } => "conic_gradient",
-                };
-                self.paint.snapshot_warn(feat, key_arc.as_deref());
-            }
-            #[cfg(feature = "media")]
-            if self.tree.node(i).vis.has_surface() {
-                crate::runtime::paint::hooks::snapshot_surface_leaf(
-                    self,
-                    i,
-                    (w, h, now),
-                    key_arc.as_deref(),
-                    video_clock,
-                    video_signature,
-                );
-            }
-            #[cfg(not(feature = "media"))]
-            let _ = (now, video_clock, video_signature);
-            let ov = overlay.map(|c| c * o);
-            if has_area && ov[3] > 0.0005
-                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
-            {
-                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                    element_index: Some(i),
-                    key: key_arc.clone(),
-                    role: "surface",
-                    shape,
-                    color: unpremul_to_color(ov, srgb),
-                    text_line_index: None,
-                    text_bytes: None,
-                    decoration_style: None,
-                    composition_target: false,
-                }));
-            }
+        if has_grad || n.vis.radial.is_some() || n.vis.has_surface() {
+            cold::emit_layered_surface(
+                self,
+                &cold::LayeredSurfaceArgs {
+                    i, node_id, key: &key_arc, has_area, has_grad, shape, resolved_fill, fill_replace_w, overlay, o, srgb,
+                    #[cfg(feature = "media")] dims: (w, h, now),
+                    #[cfg(feature = "media")] video_clock,
+                },
+                #[cfg(feature = "media")] video_signature,
+            );
         } else if has_area {
             let final_fill = if overlay[3] <= 0.0 {
                 scale_color_alpha(resolved_fill, o)
             } else {
-                let base_pre = premul(resolved_fill, 1.0, srgb);
-                unpremul_to_color(over(overlay, base_pre).map(|c| c * o), srgb)
+                unpremul_to_color(over(overlay, premul(resolved_fill, 1.0, srgb)).map(|c| c * o), srgb)
             };
             if final_fill.a > 0.0005
                 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
-                rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                    element_index: Some(i),
-                    key: key_arc.clone(),
-                    role: "surface",
-                    shape,
-                    color: final_fill,
-                    text_line_index: None,
-                    text_bytes: None,
-                    decoration_style: None,
-                    composition_target: false,
-                }));
+                cold::push_fill(rec, i, key_arc.clone(), "surface", shape, final_fill);
             }
         }
 
@@ -270,35 +159,21 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         } else {
             (Color::TRANSPARENT, 0.0)
         };
-        let store = self.scene.store();
-        let springing = store.has(node_id, P_BORDER_BOTTOM)
-            && (store.is_animating(node_id, P_BORDER_BOTTOM) || store.is_animating(node_id, P_BORDER));
-        let mut border_bot_a = 0.0f32;
-        let has_border_grad = bw_px > 0.0
-            && focus_border.is_none()
-            && (n.vis.border_bottom.is_some() || springing)
-            && {
-                let rest_bot = self.color(
-                    node_id,
-                    P_BORDER_BOTTOM,
-                    n.vis.border_bottom.unwrap_or(n.vis.border()),
-                );
-                let bot = resolve_border(rest_bot).0;
-                border_bot_a = bot.a * o;
-                (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || bot != resolved_border
-            };
-        let sides_px = n
-            .vis
-            .border_sides
-            .filter(|_| bw_px > 0.0)
-            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc));
+        let has_border_linear = bw_px > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
+        let (has_border_grad, border_bot_a) = if bw_px > 0.0 && focus_border.is_none()
+            && (n.vis.border_bottom.is_some() || has_border_linear || self.scene.store().has(node_id, P_BORDER_BOTTOM))
+        {
+            cold::resolve_border_gradient(
+                self, i, (node_id, resolved_border), (o, border_replace_w, has_border_linear),
+                ((group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v)),
+            )
+        } else {
+            (false, 0.0)
+        };
+        let sides_px = n.vis.border_sides.filter(|_| bw_px > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc));
         let padding_px = sides_px.unwrap_or([bw_px; 4]);
         let border_dash = n.vis.border_dash.map(|[d, g]| [d * stroke_user_sc, g * stroke_user_sc]);
         let border_c = scale_color_alpha(resolved_border, o);
-        let has_border_linear = bw_px > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
-        if has_border_linear {
-            border_bot_a = border_bot_a.max(n.vis.border_linear.as_deref().map_or(0.0, |rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a))) * o);
-        }
         let border_visible = has_area && bw_px > 0.0 && border_c.a > 0.0005;
         let border_inset = if has_area && bw_px > 0.0 && border_c.a.max(border_bot_a) > 0.0005 {
             padding_px
@@ -326,29 +201,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         // Outline / keyboard focus ring.
         let focus_ring = self.node_focus_ring(i, default_ring);
         if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
-            let c = if focus_ring.is_some() {
-                ol.color
-            } else {
-                self.color(node_id, P_OUTLINE, ol.color)
-            };
-            let oc = scale_color_alpha(c, o);
-            if oc.a > 0.0 && ol.width > 0.0 {
-                let mut ol_shape = shape;
-                if focus_ring.is_some()
-                    && let Some(rr) = self.tree.node(i).focus.ring_radius
-                {
-                    ol_shape.radii = [rr.max(0.0) * sc; 4];
-                }
-                if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                    rec.push(PaintCommand::outline(rune_runtime::runtime::paint::build::snapshot::types::PaintOutlineFields {
-                        element_index: Some(i),
-                        shape: ol_shape,
-                        width: ol.width * sc,
-                        offset: ol.offset * sc,
-                        color: oc,
-                    }));
-                }
-            }
+            cold::emit_outline(self, i, (node_id, ol, focus_ring.is_some()), shape, (sc, o));
         }
 
         // Leaf content (same order as `paint_content`).
@@ -370,8 +223,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         };
 
         if self.tree.node(i).vis.grid.is_some() {
-            let grid_s = if sc == 1.0 { s } else { s * sc };
-            self.snapshot_grid(i, &key_arc, grid_s, inv_s, r, r_exact, content_clip, o);
+            cold::emit_grid(self, i, &key_arc, (s, sc, inv_s, o), (r, r_exact, content_clip));
         }
 
         let (pc_rigid_err, pc_phase, pc_phase_err, pc_still_0, pc_contain, pc_steady, pc_corr, pc_gliding) = {
@@ -398,19 +250,12 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             let eo = sr.exact_off(steady);
             [eo[0] + contain_shift[0], eo[1] + contain_shift[1]]
         } else if snaps && !snap_disabled && moving_to_one {
-            let eff_shift = pixel_snap::rigid_shift_px(rigid, pc_corr, pc_gliding);
-            let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
-                let (rg, st) = (rigid[a], steady[a]);
-                (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
-            });
-            core::array::from_fn(|a| {
-                let q = pixel_snap::quantize_px(r_exact[a] - rigid[a]) + rigid[a];
-                q - r[a] + rigid_shift[a]
-            })
+            cold::moving_to_one_exact_off(rigid, steady, contain_shift, pc_corr, pc_gliding, (r_exact, r))
         } else {
             contain_shift
         };
 
+        self.ensure_text_layout(i);
         self.fill_visible_by_line(
             i, r, exact_off, sc, cover, scale_motion, pc_still_0, moving_to_one, gliding, shown,
         );
@@ -484,20 +329,14 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         if self.tree.node(i).vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
-            self.record_web_image(
-                i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index,
-            );
-            self.paint.snapshot_warn("web_image", key_arc.as_deref());
+            cold::record_web_image_warn(self, i, (r, radii, border_inset), (pinh_clip, content_clip), (effective_opacity, turn_index), key_arc.as_deref());
         }
-
-        if wrapped_turn.is_some()
-            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
-        {
-            rec.pop_one();
-        }
+        if wrapped_turn { cold::pop_wrapped_turn(self); }
         border_inset
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn snapshot_pixels(
         &mut self,
@@ -571,6 +410,8 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn snapshot_leaf_icon(
         &mut self,
@@ -666,6 +507,8 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn snapshot_dot_cycle(
         &mut self,
@@ -765,17 +608,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             if shape.radii[0] > 0.0 {
                 any_rounded_dot = true;
             }
-            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                element_index: Some(i),
-                key: key.clone(),
-                role: "dot_cycle",
-                shape,
-                color,
-                text_line_index: None,
-                text_bytes: None,
-                decoration_style: None,
-                composition_target: false,
-            }));
+            cold::push_fill(rec, i, key.clone(), "dot_cycle", shape, color);
         }
         if needs_content_clip {
             rec.pop_one();

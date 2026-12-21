@@ -1,0 +1,47 @@
+[package]
+name = "kit-bench"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "markdown_large_bench"
+path = "src/markdown_large/main.rs"
+
+[[bin]]
+name = "scroll_bench"
+path = "src/scroll_bench.rs"
+required-features = ["frame-profile"]
+
+[[bin]]
+name = "markdown_resize"
+path = "src/markdown_resize.rs"
+required-features = ["frame-profile"]
+
+[[bin]]
+name = "layout_text_cost"
+path = "src/layout_text_cost/main.rs"
+required-features = ["frame-profile", "text-edit"]
+
+[features]
+frame-profile = ["rune/frame-profile", "rune-kit-core/frame-profile"]
+text-edit = ["rune/text-edit"]
+
+[dependencies]
+procwatch = { workspace = true }
+rune = { workspace = true, default-features = false, features = [
+    "aat",
+    "autohint",
+    "embedded-fonts",
+    "full-runtime",
+    "retained-paint",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "virtual-list",
+] }
+rune-kit-core = { workspace = true, default-features = false, features = ["markdown", "syntax"] }
+
+[lints]
+workspace = true

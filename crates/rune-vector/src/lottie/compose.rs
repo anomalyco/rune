@@ -43,51 +43,71 @@ fn decode_gradient_stops(
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Vec<(f32, Color)>, LottieError> {
     ctx.count_walk_steps(raw_vals.len())?;
-    let nums: Vec<f32> = raw_vals.iter().filter_map(val_f32).collect();
-    let max_colors = (nums.len() / 4).min(color_count).min(MAX_GRADIENT_STOPS);
-    if max_colors == 0 {
+    let max_colors_cap = color_count.min(MAX_GRADIENT_STOPS);
+    if max_colors_cap == 0 || raw_vals.len() < 4 {
         return Ok(Vec::new());
     }
-    let mut rgb_stops: Vec<(f32, [f32; 3])> = Vec::with_capacity(max_colors);
-    for idx in 0..max_colors {
-        let base = idx * 4;
-        let pos = nums[base].clamp(0.0, 1.0);
-        let r = srgb_decode(nums[base + 1].clamp(0.0, 1.0));
-        let g = srgb_decode(nums[base + 2].clamp(0.0, 1.0));
-        let b = srgb_decode(nums[base + 3].clamp(0.0, 1.0));
-        rgb_stops.push((pos, [r, g, b]));
-    }
-    let alpha_start = color_count * 4;
-    let pairs = (nums.len().saturating_sub(alpha_start) / 2).min(MAX_GRADIENT_STOPS);
-    let mut alpha_stops: Vec<(f32, f32)> = Vec::with_capacity(pairs);
-    for idx in 0..pairs {
-        let base = alpha_start + idx * 2;
-        alpha_stops.push((nums[base].clamp(0.0, 1.0), nums[base + 1].clamp(0.0, 1.0)));
-    }
-    let sample_alpha = |t: f32| -> f32 {
-        if alpha_stops.is_empty() {
-            return 1.0;
+    let mut nums = raw_vals.iter().filter_map(val_f32);
+    let mut stops = Vec::new();
+    for _ in 0..max_colors_cap {
+        let (Some(pos), Some(r), Some(g), Some(b)) =
+            (nums.next(), nums.next(), nums.next(), nums.next())
+        else {
+            break;
+        };
+        if stops.is_empty() {
+            stops.reserve_exact(max_colors_cap.min(raw_vals.len() / 4));
         }
-        if t <= alpha_stops[0].0 {
-            return alpha_stops[0].1;
-        }
+        stops.push((
+            pos.clamp(0.0, 1.0),
+            Color {
+                r: srgb_decode(r.clamp(0.0, 1.0)),
+                g: srgb_decode(g.clamp(0.0, 1.0)),
+                b: srgb_decode(b.clamp(0.0, 1.0)),
+                a: 1.0,
+            },
+        ));
+    }
+    if stops.len() < max_colors_cap {
+        return Ok(stops);
+    }
+    let skip = (color_count - stops.len()).saturating_mul(4);
+    if skip > raw_vals.len() || (skip > 0 && nums.nth(skip - 1).is_none()) {
+        return Ok(stops);
+    }
+    let mut alpha_buf = [(0.0f32, 0.0f32); MAX_GRADIENT_STOPS];
+    let mut alpha_len = 0usize;
+    while alpha_len < MAX_GRADIENT_STOPS {
+        let (Some(pos), Some(alpha)) = (nums.next(), nums.next()) else {
+            break;
+        };
+        alpha_buf[alpha_len] = (pos.clamp(0.0, 1.0), alpha.clamp(0.0, 1.0));
+        alpha_len += 1;
+    }
+    let alpha_stops = &alpha_buf[..alpha_len];
+    if !alpha_stops.is_empty() {
         let last = alpha_stops[alpha_stops.len() - 1];
-        if t >= last.0 {
-            return last.1;
+        for (p, color) in &mut stops {
+            let t = *p;
+            color.a = if t <= alpha_stops[0].0 {
+                alpha_stops[0].1
+            } else if t >= last.0 {
+                last.1
+            } else {
+                let mut sampled = last.1;
+                for w in alpha_stops.windows(2) {
+                    if t <= w[1].0 {
+                        let span = w[1].0 - w[0].0;
+                        let u = if span > 1e-6 { ((t - w[0].0) / span).clamp(0.0, 1.0) } else { 1.0 };
+                        sampled = w[0].1 + (w[1].1 - w[0].1) * u;
+                        break;
+                    }
+                }
+                sampled
+            };
         }
-        for w in alpha_stops.windows(2) {
-            if t <= w[1].0 {
-                let span = w[1].0 - w[0].0;
-                let u = if span > 1e-6 { ((t - w[0].0) / span).clamp(0.0, 1.0) } else { 1.0 };
-                return w[0].1 + (w[1].1 - w[0].1) * u;
-            }
-        }
-        last.1
-    };
-    Ok(rgb_stops
-        .into_iter()
-        .map(|(p, [r, g, b])| (p, Color { r, g, b, a: sample_alpha(p) }))
-        .collect())
+    }
+    Ok(stops)
 }
 
 fn build_shape_gradient(

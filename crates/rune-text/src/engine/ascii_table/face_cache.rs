@@ -16,6 +16,7 @@ use rune_font::GlyphId;
 
 use super::audit::{AuditState, GposVar};
 use super::context::{ContextRule, MAX_CONTEXT_RULES, push_or_merge_rule};
+use super::index::SlotReach;
 use super::punct::PunctAuditCache;
 use super::{ASCII_COUNT, TOTAL_SLOTS, slot_to_byte};
 
@@ -172,6 +173,8 @@ struct GsubSnapshot {
     fallback_next_mask: [u128; ASCII_COUNT],
     context_rules: Box<[ContextRule]>,
     ignore_rules: Box<[ContextRule]>,
+    ignore_anchor_unsafe: u128,
+    ignore_neighbor_unsafe: u128,
     any_skip_non_marks: bool,
     nested_unsafe: bool,
     max_back: u8,
@@ -183,8 +186,8 @@ struct GsubSnapshot {
 }
 
 impl GsubSnapshot {
-    fn capture(st: &AuditState, reachable: &[Vec<GlyphId>]) -> Self {
-        let total: usize = reachable.iter().map(Vec::len).sum();
+    fn capture(st: &AuditState, reachable: &[SlotReach]) -> Self {
+        let total: usize = reachable.iter().map(SlotReach::len).sum();
         let mut offsets = [0_u32; TOTAL_SLOTS + 1];
         let mut gids = Vec::with_capacity(total);
         for (slot, list) in reachable.iter().enumerate().take(TOTAL_SLOTS) {
@@ -199,6 +202,8 @@ impl GsubSnapshot {
             fallback_next_mask: st.fallback_next_mask,
             context_rules: st.context_rules.as_slice().into(),
             ignore_rules: st.ignore_rules.as_slice().into(),
+            ignore_anchor_unsafe: st.ignore_anchor_unsafe,
+            ignore_neighbor_unsafe: st.ignore_neighbor_unsafe,
             any_skip_non_marks: st.any_skip_non_marks,
             nested_unsafe: st.nested_unsafe,
             max_back: st.max_back,
@@ -210,7 +215,7 @@ impl GsubSnapshot {
         }
     }
 
-    fn apply_into(&self, active: Vec<u16>, st: &mut AuditState, reachable: &mut [Vec<GlyphId>]) {
+    fn apply_into(&self, active: Vec<u16>, st: &mut AuditState, reachable: &mut [SlotReach]) {
         st.eligible = self.eligible;
         st.ctx_unsafe = self.ctx_unsafe;
         st.edge_unsafe = self.edge_unsafe;
@@ -219,6 +224,8 @@ impl GsubSnapshot {
         st.context_rules.extend_from_slice(&self.context_rules);
         st.ignore_rules.clear();
         st.ignore_rules.extend_from_slice(&self.ignore_rules);
+        st.ignore_anchor_unsafe = self.ignore_anchor_unsafe;
+        st.ignore_neighbor_unsafe = self.ignore_neighbor_unsafe;
         st.any_skip_non_marks = self.any_skip_non_marks;
         st.nested_unsafe = self.nested_unsafe;
         st.max_back = self.max_back;
@@ -560,7 +567,7 @@ impl FaceAuditCache {
         slot_gid: &[GlyphId; TOTAL_SLOTS],
         active: &[u16],
         st: &mut AuditState,
-        reachable: &mut [Vec<GlyphId>],
+        reachable: &mut [SlotReach],
     ) -> Option<bool> {
         let hash = hash_audit_key(blob_id, face_index, init_eligible, slot_gid, active, 0);
         let pos = self.gsub.iter().position(|(k, _)| {
@@ -589,7 +596,7 @@ impl FaceAuditCache {
         init_eligible: u128,
         slot_gid: [GlyphId; TOTAL_SLOTS],
         active: &[u16],
-        ok: Option<(&AuditState, &[Vec<GlyphId>])>,
+        ok: Option<(&AuditState, &[SlotReach])>,
     ) {
         let hash = hash_audit_key(blob_id, face_index, init_eligible, &slot_gid, active, 0);
         if let Some(pos) = self.gsub.iter().position(|(k, _)| {

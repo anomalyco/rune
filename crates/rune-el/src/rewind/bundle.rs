@@ -45,16 +45,28 @@ impl Clip {
             range.start.min(end.saturating_sub(1))..end.max(1).min(self.len())
         };
         std::fs::create_dir_all(dir)?;
-        let changes: Vec<Vec<Change>> = range.clone().map(|k| self.changes(k)).collect();
-        self.write_trace(&dir.join("trace.jsonl"), range.clone())?;
+        let mut change_data = Vec::new();
+        let mut change_offs = Vec::with_capacity(range.len() + 1);
+        for k in range.clone() {
+            change_offs.push(change_data.len());
+            self.push_changes_into(k, &mut change_data);
+        }
+        change_offs.push(change_data.len());
+        self.write_trace(&dir.join("trace.jsonl"), range.clone(), &change_data, &change_offs)?;
         let tiles = self.pick_tiles(range.clone());
         self.write_contact(&dir.join("contact.png"), &tiles)?;
-        let summary = self.summary_text(range.clone(), note, &changes, &tiles);
+        let summary = self.summary_text(range.clone(), note, &change_data, &change_offs, &tiles);
         std::fs::write(dir.join("summary.md"), &summary)?;
         Ok(Bundle { dir: dir.to_owned(), summary, frames: range })
     }
 
-    fn write_trace(&self, path: &Path, range: Range<usize>) -> std::io::Result<()> {
+    fn write_trace(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        change_data: &[Change],
+        change_offs: &[usize],
+    ) -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
         let (vw, vh) = (finite_or_zero(self.viewport.0), finite_or_zero(self.viewport.1));
         let hz = sanitized_hz(self.frame_interval());
@@ -68,8 +80,8 @@ impl Clip {
             state[id as usize] = Some(shot);
         }
         let (mut metas, mut elems, mut gone) = (String::new(), String::new(), String::new());
-        for k in range {
-            for c in self.changes(k) { state[c.id as usize] = c.after; }
+        for (k, w) in range.zip(change_offs.windows(2)) {
+            for c in &change_data[w[0]..w[1]] { state[c.id as usize] = c.after; }
             metas.clear();
             elems.clear();
             gone.clear();
@@ -168,7 +180,14 @@ impl Clip {
         crate::hooks::write_png(path, w, h, &px)
     }
 
-    fn summary_text(&self, range: Range<usize>, note: &str, changes: &[Vec<Change>], tiles: &[usize]) -> String {
+    fn summary_text(
+        &self,
+        range: Range<usize>,
+        note: &str,
+        change_data: &[Change],
+        change_offs: &[usize],
+        tiles: &[usize],
+    ) -> String {
         let mut s = String::with_capacity(512);
         s.push_str("# Rewind clip\n\n");
         if !note.trim().is_empty() { writeln!(s, "> {}\n", note.trim().replace('\n', "\n> ")).ok(); }
@@ -178,8 +197,8 @@ impl Clip {
             range.start, range.end.saturating_sub(1), self.len(), self.time(range.start), self.time(range.end.saturating_sub(1)),
             range.len()).ok();
         let mut has_jumps = false;
-        for (k, cs) in range.clone().zip(changes) {
-            for c in cs.iter().filter(|c| c.jump) {
+        for (k, w) in range.clone().zip(change_offs.windows(2)) {
+            for c in change_data[w[0]..w[1]].iter().filter(|c| c.jump) {
                 if !has_jumps {
                     has_jumps = true;
                     s.push_str("## Jumps\n\nMoved much further in one frame than in the frames either side.\n\n");
@@ -192,8 +211,8 @@ impl Clip {
         }
         // Per element: how many frames it changed in, and its largest single-frame move.
         let mut most: Vec<(u32, usize, f32, usize, String)> = Vec::new();
-        for (k, cs) in range.clone().zip(changes) {
-            for c in cs {
+        for (k, w) in range.clone().zip(change_offs.windows(2)) {
+            for c in &change_data[w[0]..w[1]] {
                 let d = c.distance();
                 match most.iter_mut().find(|m| m.0 == c.id) {
                     Some(m) => { m.1 += 1; if d > m.2 { (m.2, m.3, m.4) = (d, k, c.label()); } }

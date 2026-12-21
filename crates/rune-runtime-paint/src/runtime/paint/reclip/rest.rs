@@ -204,6 +204,7 @@ impl PaintKeep {
         self.prev_instances_stamp = (0, 0, 0, 0);
         self.prev_cache_overflow = true;
         self.prev_growth_dirty_overflow = true;
+        self.prev_exiting_start = 0;
         let cur_stamps_live = if self.cur_scene_stamps.is_empty() { 0 } else { live_nodes };
         let prev_stamps_live = if self.prev_scene_stamps.is_empty() { 0 } else { live_nodes };
         shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);

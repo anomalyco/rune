@@ -78,7 +78,7 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
         shadows,
         hover_motion,
         press_motion,
-        offset_motion,
+        gradient,
         radial,
         border_sides,
         group_color,
@@ -107,7 +107,7 @@ fn diff_visual_rare(a: &VisualRare, b: &VisualRare, is_secure: bool) -> Option<S
     cmp_opt_rc_eq!(a.press_motion, press_motion, "press_motion");
     cmp_opt_eq!(a.group_color, group_color, "group_color");
     cmp_eq!(a.hover_pointer_only, hover_pointer_only, "hover_pointer_only");
-    cmp_opt_box!(a.offset_motion, offset_motion, "offset_motion");
+    cmp_opt_rc_eq!(a.gradient, gradient, "gradient");
     cmp_opt_eq!(a.origin, origin, "origin");
     cmp_eq!(a.motion_intent, motion_intent, "motion_intent");
     cmp_eq!(a.instant_motion, instant_motion, "instant_motion");
@@ -142,7 +142,7 @@ fn diff_visual_rare_extra(
         icon_stroke_scale,
         icon_anim_rate,
         icon_playback,
-        gradient,
+        offset_motion,
         outline,
         shape,
         shape_builder,
@@ -244,7 +244,7 @@ fn diff_visual_rare_extra(
     cmp_f32!(a.icon_stroke_scale, icon_stroke_scale, "icon_stroke_scale");
     cmp_eq!(a.icon_anim_rate, icon_anim_rate, "icon_anim_rate");
     cmp_eq!(a.icon_playback, icon_playback, "icon_playback");
-    cmp_opt_box!(a.gradient, gradient, "gradient");
+    cmp_opt_box!(a.offset_motion, offset_motion, "offset_motion");
     cmp_opt_eq!(a.outline, outline, "outline");
     if a.shape != *shape {
         return Some(field_opt_changed("shape", a.shape.is_some(), shape.is_some()));

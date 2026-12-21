@@ -187,40 +187,55 @@ pub(super) fn enter_no_island() -> IslandScopeGuard {
 /// recovery (`App::recover_panics`) is enabled on a `panic = "unwind"` build, catches panics
 /// escaping commit, layout, paint, render, settle, or input handling so the failure is contained
 /// to this island's fallback UI while sibling islands keep running.
+#[inline]
 pub(super) fn run_with_island_recovery<R>(
     r: &mut Running,
     window: &rune_window::window::Window,
     phase: crate::PanicPhase,
     body: impl FnOnce(&mut Running) -> R,
 ) -> Option<R> {
+    let mut out = None;
+    let mut body = Some(body);
+    run_with_island_recovery_dyn(r, window, phase, &mut |running: &mut Running| {
+        if let Some(f) = body.take() {
+            out = Some(f(running));
+        }
+    });
+    out
+}
+
+#[inline(never)]
+fn run_with_island_recovery_dyn(
+    r: &mut Running,
+    window: &rune_window::window::Window,
+    phase: crate::PanicPhase,
+    body: &mut dyn FnMut(&mut Running),
+) {
     let _island = r.panic_target.enter();
     let _phase = enter_phase(phase);
     if !r.app.rt().panic_recovery_enabled() {
-        return Some(body(r));
+        body(r);
+        return;
     }
     let was_panicked = r.app.rt().is_panicked();
     let capture_loc = r.app.rt().panic_location_capture_enabled();
     let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(r))) {
-        Ok(res) => Some(res),
-        Err(payload) => {
-            let mut payload = Some(payload);
-            r.app.with_driver(&mut |core, driver| {
-                if let Some(p) = payload.take() {
-                    core.handle_caught_panic(driver, phase, p);
-                }
-            });
-            let is_repeat = r
-                .app
-                .rt()
-                .panic_report()
-                .is_some_and(crate::PanicReport::is_repeat);
-            r.last_presented = None;
-            r.frame_touch.mark_full();
-            if web_math::panic::should_redraw_after_recovered_panic(was_panicked, is_repeat) {
-                r.request_redraw(window);
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(r))) {
+        let mut payload = Some(payload);
+        r.app.with_driver(&mut |core, driver| {
+            if let Some(p) = payload.take() {
+                core.handle_caught_panic(driver, phase, p);
             }
-            None
+        });
+        let is_repeat = r
+            .app
+            .rt()
+            .panic_report()
+            .is_some_and(crate::PanicReport::is_repeat);
+        r.last_presented = None;
+        r.frame_touch.mark_full();
+        if web_math::panic::should_redraw_after_recovered_panic(was_panicked, is_repeat) {
+            r.request_redraw(window);
         }
     }
 }

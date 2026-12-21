@@ -199,6 +199,9 @@ impl Prime {
     /// Whether this window opened without native decorations so Rune draws its caption buttons
     /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
     #[doc(hidden)] pub own_frame: bool,
+    /// Whether `RUNE_LINUX_FRAME=0` explicitly forced native decorations at window creation,
+    /// suppressing the Wayland fallback to Rune's own frame on `DecorationMode::Client`.
+    #[doc(hidden)] pub forced_native_frame: bool,
     /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
     #[doc(hidden)] pub desktop_layout_gen: std::cell::Cell<u64>,
     /// X11: keeps a replacement window created for runtime transparency switching unmapped until
@@ -272,9 +275,17 @@ impl Prime {
     #[doc(hidden)] pub video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     #[doc(hidden)] pub mode: crate::window::win32::handover::SurfaceMode,
+    /// Whether `follow_font_families()` drained a font update during `SurfaceMode::HandingOver`
+    /// whose full CPU relayout/repaint is still owed before handing over.
+    #[doc(hidden)] pub font_redraw_pending: bool,
     /// Remembered DirectComposition target slot (`topmost`) while an old-generation `Handover`
     /// awaits reconstruction across bounded retries or `0x0` suspension.
     #[doc(hidden)] pub lost_handover_topmost: Option<bool>,
+    /// Whether a plain `HWND` GPU swap chain (`SurfaceMode::Gpu`, outside DirectComposition
+    /// `Handover`) has presented on this live `HWND`. DXGI forbids subsequent GDI rendering on an
+    /// `HWND` after its first plain flip-model present even after swap-chain destruction, so once
+    /// latched `Host::give_up_surface` must tear down instead of demoting to `CpuPainter`.
+    #[doc(hidden)] pub hwnd_flip_presented: bool,
     /// Whether its accessibility adapter waits for the first frame (`Host::a11y_after_frame`).
     #[doc(hidden)] pub a11y_start: A11yStart,
     /// Opt-in synchronized drag resize state and D3D11 copy-model resources (`resize_sync`).
@@ -293,6 +304,57 @@ impl Prime {
     /// Windows: latest validated resize extent waiting to configure the swap chain inside
     /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
     #[doc(hidden)] pub win32_pending_resize: super::configure::PendingSurfaceResize,
+}
+
+/// Whether dispatching a Windows GPU present targets a plain `HWND` flip-model swap chain
+/// (`SurfaceMode::Gpu` without `CreateSwapChainForComposition`).
+#[cfg(any(target_os = "windows", test))]
+#[doc(hidden)] pub const fn is_plain_hwnd_flip_present(
+    is_plain_gpu_mode: bool,
+    uses_composition_swapchain: bool,
+) -> bool {
+    is_plain_gpu_mode && !uses_composition_swapchain
+}
+
+#[cfg(target_os = "windows")]
+impl Native {
+    /// Conservatively latches `hwnd_flip_presented` immediately before dispatching a GPU present
+    /// on a plain `HWND` flip-model swap chain (`SurfaceMode::Gpu` and not backed by
+    /// `CreateSwapChainForComposition`), so a `Present1` that succeeds right before
+    /// `DXGI_ERROR_DEVICE_REMOVED` still blocks demoting back to a blank GDI `HWND`.
+    #[doc(hidden)] pub fn note_gpu_present_dispatch(
+        &mut self,
+        surface: Option<&rune_gpu::Surface<'_>>,
+    ) -> bool {
+        let is_plain_gpu_mode =
+            matches!(self.mode, crate::window::win32::handover::SurfaceMode::Gpu);
+        if !is_plain_gpu_mode {
+            return false;
+        }
+        if self.hwnd_flip_presented {
+            return true;
+        }
+        let is_composition = surface.is_some_and(rune_gpu::Surface::uses_composition_swapchain);
+        let is_plain = is_plain_hwnd_flip_present(is_plain_gpu_mode, is_composition);
+        if is_plain {
+            self.hwnd_flip_presented = true;
+        }
+        is_plain
+    }
+
+    /// Updates the waitable swap-chain slot, compositor pacer, and (when `is_plain_hwnd_flip`)
+    /// latches `hwnd_flip_presented` after a GPU present.
+    #[doc(hidden)] pub fn note_gpu_presented(
+        &mut self,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        is_plain_hwnd_flip: bool,
+    ) {
+        self.slot.presented_surface(surface);
+        self.compositor_pace.note_presented(crate::time::now());
+        if is_plain_hwnd_flip {
+            self.hwnd_flip_presented = true;
+        }
+    }
 }
 
 /// When a window's accessibility adapter is made: with the window (Windows / macOS when an
@@ -377,5 +439,26 @@ mod prime_tests {
         assert_eq!(panel, Prime::PanelFrames { left: 2 });
         panel.stop();
         assert_eq!(panel, Prime::Steady);
+    }
+
+    #[test]
+    fn give_up_plain_hwnd_flip_latch_distinguishes_composition_swapchains() {
+        use super::is_plain_hwnd_flip_present;
+        assert!(!is_plain_hwnd_flip_present(false, false));
+        assert!(!is_plain_hwnd_flip_present(false, true));
+        assert!(!is_plain_hwnd_flip_present(true, true));
+        assert!(is_plain_hwnd_flip_present(true, false));
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut native = super::Native::default();
+            assert!(!native.hwnd_flip_presented);
+            native.note_gpu_presented(None, false);
+            assert!(!native.hwnd_flip_presented);
+            native.note_gpu_presented(None, true);
+            assert!(native.hwnd_flip_presented);
+            native.note_gpu_presented(None, false);
+            assert!(native.hwnd_flip_presented);
+        }
     }
 }

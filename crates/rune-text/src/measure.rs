@@ -39,6 +39,8 @@ pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, f
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;
+#[doc(hidden)]
+pub use widths::{ContentWidthsBatch, with_content_widths};
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with,
     measure, measure_byte_x_with, measure_byte_x_with_measurer, measure_inline,
@@ -95,12 +97,12 @@ struct Measurer {
 }
 
 rune_core::tls::thread_local! {
-    static MEASURER: RefCell<Option<Measurer>> = const { RefCell::new(None) };
+    static MEASURER: RefCell<Option<Box<Measurer>>> = const { RefCell::new(None) };
     /// The text system of the window or overlay whose setup or view is running on this thread (`lend`), if any.
-    static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
+    static LENT: RefCell<Option<Box<TextSystem>>> = const { RefCell::new(None) };
     /// Recycled empty placeholder swapped into `text` during `lend` (allocated at most once per
     /// thread so steady-state `lend` does 0 allocations and 0 `SHAPER_GAUGE_LOCK` acquisitions).
-    static LENT_DUMMY: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
+    static LENT_DUMMY: RefCell<Option<Box<TextSystem>>> = const { RefCell::new(None) };
 }
 
 /// Drops this thread's fallback measurement `TextSystem` (when one was created) at rest.
@@ -121,37 +123,59 @@ pub(crate) fn rest() {
     drop(dummy);
 }
 
+struct Restore<'a> {
+    dest: &'a mut TextSystem,
+    previous: Option<Box<TextSystem>>,
+}
+
+impl Drop for Restore<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        lend_restore(self.dest, self.previous.take());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_empty_text() -> Box<TextSystem> {
+    Box::new(TextSystem::empty())
+}
+
+#[inline(never)]
+fn lend_enter(text: &mut TextSystem) -> Option<Box<TextSystem>> {
+    let mut dummy = LENT_DUMMY
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(alloc_empty_text);
+    LENT.with_borrow_mut(|slot| {
+        std::mem::swap(text, dummy.as_mut());
+        slot.replace(dummy)
+    })
+}
+
+#[inline(never)]
+fn lend_restore(dest: &mut TextSystem, previous: Option<Box<TextSystem>>) {
+    let returned = LENT.with_borrow_mut(|slot| std::mem::replace(slot, previous));
+    if let Some(mut lent) = returned {
+        std::mem::swap(dest, lent.as_mut());
+        let _res = LENT_DUMMY.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(lent);
+            }
+        });
+    }
+}
+
 /// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using
 /// `text`, the runtime's own text system, rather than this thread's copy. The copy loads every
 /// font and fallback again (a title with one Arabic or emoji character costs 6-30 ms its first
 /// time), and its shapes aren't the ones the window lays out. Moves `text` into thread-local
 /// storage for the duration of `f` and restores it on return or unwind.
 #[doc(hidden)]
+#[inline]
 pub fn lend<R>(text: &mut TextSystem, f: impl FnOnce() -> R) -> R {
-    struct Restore<'a> {
-        dest: &'a mut TextSystem,
-        previous: Option<TextSystem>,
-    }
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            let previous = self.previous.take();
-            let returned = LENT.with_borrow_mut(|slot| std::mem::replace(slot, previous));
-            if let Some(lent) = returned {
-                let dummy = std::mem::replace(self.dest, lent);
-                let _res = LENT_DUMMY.try_with(|cell| {
-                    if let Ok(mut slot) = cell.try_borrow_mut()
-                        && slot.is_none()
-                    {
-                        *slot = Some(dummy);
-                    }
-                });
-            }
-        }
-    }
-    let dummy = LENT_DUMMY
-        .with_borrow_mut(Option::take)
-        .unwrap_or_else(TextSystem::empty);
-    let previous = LENT.with_borrow_mut(|slot| slot.replace(std::mem::replace(text, dummy)));
+    let previous = lend_enter(text);
     let _restore = Restore {
         dest: text,
         previous,
@@ -207,7 +231,100 @@ pub fn metrics_stamp() -> Option<(u64, u64)> {
     .flatten()
 }
 
-fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem) -> R) -> R {
+#[inline]
+fn mix_stamp_words(seed: u64, words: &[u64]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::layout::hash::KeyHasher::from_state(seed);
+    for &word in words {
+        h.write_u64(word);
+    }
+    h.finish()
+}
+
+/// Returns a 128-bit stamp identifying this thread's active, synced measurement scope, matching
+/// [`metrics_stamp`] when settled and falling back to the active [`TextSystem`]'s local
+/// `(instance_id, text_epoch, pretty_wrap)` scope — plus the shared collection's pointer, epochs,
+/// alias/file counts, lazy-PUA materialization epoch, and shaping config hash when backed by a
+/// shared non-isolated store — while a font fallback is unresolved or pending.
+/// Returns `None` only when called re-entrantly while the active text system is borrowed or during
+/// thread-local teardown, and never arms `measured_unresolved_fallback`.
+#[doc(hidden)]
+pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
+    const UNRESOLVED_SHARED_LO: u64 = 0x510e_527f_ade6_82d1;
+    const UNRESOLVED_SHARED_HI: u64 = 0x9b05_688c_2b3e_6c1f;
+    try_with_text(|t| {
+        if !t.is_isolated()
+            && !t.has_measurer()
+            && t.font_state.has_unresolved_or_pending_fallback()
+            && let Some(shared) = t.font_state.shared_fonts.as_ref()
+        {
+            let shared_stamp = cache::MeasureScope::Shared {
+                shared_ptr: std::sync::Arc::as_ptr(shared).addr(),
+                mutation_epoch: shared.mutation_epoch(),
+                collection_epoch: t.font_state.fonts.mutation_epoch(),
+                aliases_len: t.font_state.family_aliases.len(),
+                files_len: t.font_state.font_files.len(),
+                lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
+                config_hash: t.measure_config_hash(),
+                pretty_wrap: crate::pretty_wrap(),
+            }
+            .stamp();
+            let lo = mix_stamp_words(
+                UNRESOLVED_SHARED_LO,
+                &[t.instance_id, t.text_epoch(), shared_stamp.0, shared_stamp.1],
+            ) | (1u64 << 63);
+            let hi = mix_stamp_words(
+                UNRESOLVED_SHARED_HI,
+                &[shared_stamp.1, shared_stamp.0, t.text_epoch(), t.instance_id],
+            );
+            return (lo, hi);
+        }
+        cache::scope_of(t).stamp()
+    })
+}
+
+/// Returns a 64-bit digest of the active, synced [`TextSystem`]'s non-additive invalidation state
+/// (`font_epoch`, `instance_id`, full `drop_shaped` base `fallback_chain.0`,
+/// `unresolved_resolved_epoch`, shaping config hash including global
+/// language/script/feature/on-demand epochs, `pretty_wrap`, and — for non-isolated shared systems
+/// — shared-store pointer and `non_additive_mutation_epoch`, or local `invalidation_epoch` when
+/// isolated/unshared). Excludes purely additive lazy font-slot loads (`ui-monospace`, bundled Inter
+/// weights, and synchronous fallback-chain extensions that cover none of the recorded `.notdef`
+/// code points), while advancing whenever a synchronous fallback covers an earlier `.notdef` glyph
+/// (or when unresolved tracking saturated). Returns `None` on re-entrancy or TLS teardown, and
+/// never arms `measured_unresolved_fallback`.
+#[doc(hidden)]
+pub fn metrics_invalidation_epoch() -> Option<u64> {
+    const INV_SEED: u64 = 0x6a09_e667_f3bc_c908;
+    const INV_FINAL_SEED: u64 = 0xbb67_ae85_84ca_a73b;
+    let local = try_with_text(|t| {
+        t.flush_font_effects();
+        let (shared_ptr, shared_mut) = if !t.is_isolated()
+            && !t.has_measurer()
+            && let Some(shared) = t.font_state.shared_fonts.as_ref()
+        {
+            (std::sync::Arc::as_ptr(shared).addr() as u64, shared.non_additive_mutation_epoch())
+        } else {
+            (0, t.font_state.invalidation_epoch)
+        };
+        mix_stamp_words(
+            INV_SEED,
+            &[
+                t.instance_id,
+                t.fallback_chain.0,
+                t.font_state.fallbacks.unresolved_resolved_epoch,
+                t.measure_config_hash(),
+                u64::from(crate::pretty_wrap()),
+                shared_ptr,
+                shared_mut,
+            ],
+        )
+    })?;
+    Some(mix_stamp_words(INV_FINAL_SEED, &[font_epoch(), local]))
+}
+
+#[inline(never)]
+fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
     let current = font_epoch();
     if m.as_ref().is_none_or(|m| m.generation != current) {
         let measure_scope::MeasurerSnapshot {
@@ -219,7 +336,7 @@ fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem
             script_fallbacks,
             family_features,
         } = measure_scope::measurer_snapshot();
-        match m.as_mut() {
+        match m.as_deref_mut() {
             // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
             Some(m) if m.fonts_generation == fonts_generation => {
                 m.text.follow_full_faces();
@@ -234,18 +351,18 @@ fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem
                 text.apply_emoji_family(emoji_family.as_deref());
                 text.apply_script_fallbacks(&script_fallbacks);
                 text.apply_family_features(&family_features);
-                *m = Some(Measurer {
+                *m = Some(Box::new(Measurer {
                     generation: epoch,
                     fonts_generation,
                     text,
                     calls: 0,
-                });
+                }));
             }
         }
-    } else if let Some(m) = m.as_mut() {
+    } else if let Some(m) = m.as_deref_mut() {
         m.text.follow_full_faces();
     }
-    let m = m.as_mut().expect("set above");
+    let m = m.as_deref_mut().expect("set above");
     m.text.follow_global_epochs();
     m.calls = m.calls.wrapping_add(1);
     if m.calls.is_multiple_of(EVICT_EVERY) {
@@ -254,7 +371,7 @@ fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem
     if m.calls.is_multiple_of(TRIM_EVERY) {
         m.text.trim_unused_local();
     }
-    f(&mut m.text)
+    &mut m.text
 }
 
 /// Non-panicking, non-measuring counterpart to [`with_text`] for read-only metadata queries
@@ -268,7 +385,7 @@ fn try_with_text<R, F: FnOnce(&mut TextSystem) -> R>(f: F) -> Option<R> {
         .flatten()?;
     let f = if !has_override {
         match LENT.try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut slot) => match slot.as_mut() {
+            Ok(mut slot) => match slot.as_deref_mut() {
                 Some(text) => {
                     text.follow_full_faces();
                     text.follow_global_epochs();
@@ -300,40 +417,58 @@ fn try_with_text<R, F: FnOnce(&mut TextSystem) -> R>(f: F) -> Option<R> {
     MEASURER
         .try_with(|cell| {
             let mut m = cell.try_borrow_mut().ok()?;
-            Some(run_with_measurer(&mut m, f))
+            Some(f(prepare_measurer(&mut m)))
         })
         .ok()
         .flatten()
 }
 
-/// Runs `f` on this thread's text system, built from the fonts the app was given.
-pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
+#[cold]
+#[inline(never)]
+fn missing_text_result() -> ! {
+    unreachable!("with_text_dyn invokes callback once")
+}
+
+#[inline(never)]
+fn with_text_dyn(f: &mut dyn FnMut(&mut TextSystem)) {
     // A view's measures use its window's text system, unless a `with_families` or `with_fonts`
     // guard asks for different ones. Borrowed in place; a re-entrant call sees the active borrow
     // and falls through to `MEASURER` instead of aliasing.
-    let f = if !measure_scope::has_override() {
-        match LENT.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut slot) => match slot.as_mut() {
+    let ran = !measure_scope::has_override()
+        && LENT.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut slot) => match slot.as_deref_mut() {
                 Some(text) => {
                     text.follow_full_faces();
                     text.follow_global_epochs();
-                    let out = f(text);
+                    f(text);
                     if text.font_state.has_unresolved_or_pending_fallback() {
                         text.font_state.measured_unresolved_fallback = true;
                     }
-                    Ok(out)
+                    true
                 }
-                None => Err(f),
+                None => false,
             },
-            Err(_) => Err(f),
-        }) {
-            Ok(result) => return result,
-            Err(f) => f,
+            Err(_) => false,
+        });
+    if !ran {
+        MEASURER.with_borrow_mut(|m| f(prepare_measurer(m)));
+    }
+}
+
+/// Runs `f` on this thread's text system, built from the fonts the app was given.
+#[inline]
+pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
+    let mut f = Some(f);
+    let mut out = None;
+    with_text_dyn(&mut |t: &mut TextSystem| {
+        if let Some(f) = f.take() {
+            out = Some(f(t));
         }
-    } else {
-        f
+    });
+    let Some(out) = out else {
+        missing_text_result();
     };
-    MEASURER.with_borrow_mut(|m| run_with_measurer(m, f))
+    out
 }
 
 #[cfg(test)]

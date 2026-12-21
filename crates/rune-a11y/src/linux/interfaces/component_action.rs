@@ -155,9 +155,14 @@ impl Interface for ActionInterface {
         args: &mut Decoder<'_>,
     ) -> fdo::Result<EncodedBody> {
         match member {
-            "GetDescription" | "GetKeyBinding" => {
+            "GetDescription" => {
                 let _index = args.read_i32()?;
                 Ok(EncodedBody::encode(&("",))?)
+            }
+            "GetKeyBinding" => {
+                let index = args.read_i32()?;
+                let binding = self.0.action_key_binding(index).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(binding,))?)
             }
             "GetName" | "GetLocalizedName" => {
                 let index = args.read_i32()?;

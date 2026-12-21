@@ -103,18 +103,28 @@ impl IslandManager {
                     .iter()
                     .map(|url| (url.clone(), platform::fetch_bytes(url)))
                     .collect();
-                let (slot, font_proxy, font_key) = (fonts.clone(), proxy.clone(), pending.window_key.clone());
+                let (slot, font_proxy, font_key, font_shared, font_control) = (fonts.clone(), proxy.clone(), pending.window_key.clone(), pending.shared.clone(), pending.control.clone());
                 rune_core::web_promise::spawn_local(async move {
+                    let cancelled = || font_control.is_closed() || font_control.unmount_requested() || font_shared.quitting.load(std::sync::atomic::Ordering::Acquire);
                     let mut loaded = Vec::new();
                     for (url, fut) in fetches {
+                        if cancelled() { return; }
                         match rune_core::web_promise::JsFuture::from(fut).await {
-                            Ok(bytes) => loaded.extend(super::super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec(), Some(font_key.as_str()))),
+                            Ok(bytes) => {
+                                if cancelled() { return; }
+                                if let Some(decoded) = super::super::page_fonts::decode_fetched_font_keep_wire(&url, js_sys::Uint8Array::new(&bytes).to_vec(), Some(font_key.as_str())) {
+                                    if !cancelled() { super::super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt); }
+                                    loaded.push(decoded.into_sfnt());
+                                }
+                            }
                             Err(e) => {
+                                if cancelled() { return; }
                                 web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e);
                                 rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Image, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed, Some(font_key.as_str()), format!("font {url} did not load: {e:?}"));
                             }
                         }
                     }
+                    if cancelled() { return; }
                     *slot.borrow_mut() = Some(loaded);
                     font_proxy.send_event(Wake::Islands).ok();
                 });

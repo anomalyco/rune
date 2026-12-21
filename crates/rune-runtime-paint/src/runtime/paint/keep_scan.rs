@@ -50,13 +50,19 @@ fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTa
     h.finish()
 }
 
+#[inline(always)]
+fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
+    shift::contain::mix_growth_bottom(c.growth_bottom)
+        ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr)
+        ^ inh::mix_eff_opacity(p.opacity, m.hit_opacity)
+}
+
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
     if !has_sticky && c.snap_layer == 0 { return inh_keys(p, m, c, is_default_cold, clips); }
-    let xor_mix = shift::contain::mix_growth_bottom(c.growth_bottom)
-        ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr);
+    let xor_mix = inh_xor_mix(p, m, c);
     let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky {
         base = fold_sticky_band(base, nodes, sticky_frame, i);
@@ -126,10 +132,7 @@ impl InhBaseKey {
             Some((k, base)) if k == key => base,
             _ => {
                 let base = inh::inh_base_key(p, pmod, pcold, is_default);
-                let xor_mix = if has_sticky || pcold.snap_layer != 0 {
-                    shift::contain::mix_growth_bottom(pcold.growth_bottom)
-                        ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
-                } else { 0 };
+                let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
                 let base = (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix;
                 *cache = Some((key, base));
@@ -137,10 +140,7 @@ impl InhBaseKey {
             }
         }
     } else {
-        let xor_mix = if has_sticky || pcold.snap_layer != 0 {
-            shift::contain::mix_growth_bottom(pcold.growth_bottom)
-                ^ inh::rigid_glide_mask(pcold.rigid_gliding, pcold.rigid_corr)
-        } else { 0 };
+        let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
         let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
         (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
     };
@@ -167,6 +167,7 @@ impl InhBaseKey {
     has_unresolved_hold: bool,
     has_unresolved_fold_header: bool,
     has_exits: bool,
+    #[doc(hidden)] pub exiting_start: usize,
     #[doc(hidden)] pub any_per_node_dynamic: bool,
     #[doc(hidden)] pub has_sparse_growth_dirty: bool,
     #[doc(hidden)] pub plain_own: Option<u64>,
@@ -175,7 +176,7 @@ impl InhBaseKey {
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
 /// `keep_begin`'s `0..n` walk — covering collapsed caret-browse focus, settling static scales,
 /// retreating shadows, sparse loops/reveals, held sticky headers, fold headers, active growth or
-/// rigid-glide roots, and sparse exiting subtrees — and builds [`ScanCtx`] for the remaining
+/// rigid-glide roots, and sparse exiting roots — and builds [`ScanCtx`] for the remaining
 /// per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     const SPARSE_DYNAMIC_LIMIT: usize = 64;
@@ -297,33 +298,23 @@ impl InhBaseKey {
         }
     }
     let mut has_exits = !rt.scene.exiting().is_empty();
+    let mut exiting_start = if has_exits { 0 } else { n };
     if has_exits && rt.tree.topo_is_synced() {
+        rt.begin_exit_mask();
         let tree = &rt.tree;
-        let scene = &rt.scene;
-        let exiting = scene.exiting();
-        let limit = (n / 4).max(SPARSE_DYNAMIC_LIMIT);
-        let mut marked_exits = 0usize;
-        let flags = &mut rt.paint.keep.or_insert().scan_flags;
-        has_exits = false;
-        'exits: for &id in exiting {
-            let Some(&root) = tree.node_index.get(&id).filter(|&&i| i < n) else {
-                continue;
-            };
-            let mut cur = tree.walk_preorder_skip(root);
-            while let Some(s) = cur.next() {
-                if s != root
-                    && exiting.len() > 1
-                    && matches!(scene.phase(tree.node(s).id), Some(rune_motion::Phase::Exiting { .. }))
-                {
-                    cur.skip_subtree(s);
-                    continue;
-                }
-                if marked_exits >= limit {
+        let exiting = rt.scene.exiting();
+        if exiting.len() <= (n / 4).max(SPARSE_DYNAMIC_LIMIT) {
+            let flags = &mut rt.paint.keep.or_insert().scan_flags;
+            has_exits = false;
+            exiting_start = n;
+            for &id in exiting {
+                let Some(&root) = tree.node_index.get(&id).filter(|&&i| i < n) else {
                     has_exits = true;
-                    break 'exits;
-                }
-                flags[s] |= SCAN_DYNAMIC_EXCL;
-                marked_exits += 1;
+                    exiting_start = 0;
+                    break;
+                };
+                flags[root] |= SCAN_DYNAMIC_EXCL;
+                exiting_start = exiting_start.min(root);
             }
         }
     }
@@ -347,7 +338,7 @@ impl InhBaseKey {
         has_sparse_growth_dirty = true;
     }
     let plain_own = (!has_dissolve && (growth_empty || has_sparse_growth_dirty))
-        .then(default_plain_own);
+        .then(|| default_plain_own_with(false));
     let any_per_node_dynamic = has_row_mask
         || has_row_pose
         || has_reveals
@@ -371,6 +362,7 @@ impl InhBaseKey {
         has_unresolved_hold,
         has_unresolved_fold_header,
         has_exits,
+        exiting_start,
         any_per_node_dynamic,
         has_sparse_growth_dirty,
         plain_own,
@@ -401,11 +393,11 @@ fn growth_rows_tracked_sparse(rt: &RuntimeCore) -> bool {
 }
 
 #[inline]
-fn default_plain_own() -> u64 {
+fn default_plain_own_with(exiting: bool) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[0.0, -1.0, -1.0]);
     h.write_u64(0);
-    h.write_u8(1 << 1);
+    h.write_u8((1 << 1) | ((exiting as u8) << 5));
     h.finish()
 }
 
@@ -413,7 +405,8 @@ fn default_plain_own() -> u64 {
 /// commit knows whether Paint N used uniform `default_own`.
 #[doc(hidden)] pub fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
     let growth_ok = growth_rows_empty(&rt.paint) || growth_rows_tracked_sparse(rt);
-    (!rt.tree.has_dissolve && rt.active_modal().is_none() && growth_ok).then(default_plain_own)
+    (!rt.tree.has_dissolve && rt.active_modal().is_none() && rt.scene.exiting().is_empty() && growth_ok)
+        .then(|| default_plain_own_with(false))
 }
 
 /// Same-topology commit metadata proven in `finalize_apply` so `keep_begin` reuses `k.old`,
@@ -730,7 +723,8 @@ fn own_key_with(
     let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let screen_box = rt.tree.node(i).vis.screen_box();
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4));
+    let exiting_sub = !rt.scene.exiting().is_empty() && rt.subtree_exiting(i);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5));
     if has_versioned_shape
         && let Some(sb) = rt.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -748,6 +742,7 @@ fn own_key_with(
         ctx.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let is_growth_dirty = ctx.has_sparse_growth_dirty
         && u32::try_from(i).is_ok_and(|idx| rt.paint.growth_dirty_nodes.binary_search(&idx).is_ok());
+    let in_exiting = i >= ctx.exiting_start && rt.subtree_exiting(i);
     let own = match ctx.plain_own {
         Some(default_own)
             if !is_versioned
@@ -757,7 +752,7 @@ fn own_key_with(
                 && !rt.tree.node(i).virtual_list()
                 && !rt.tree.node(i).vis.screen_box() =>
         {
-            default_own
+            if in_exiting { default_plain_own_with(true) } else { default_own }
         }
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
@@ -796,7 +791,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     {
         return false;
     }
-    if ctx.has_exits && rt.subtree_exiting(i) {
+    if ctx.has_exits && rt.is_exiting(rt.tree.node(i).id) {
         return false;
     }
     true
@@ -870,7 +865,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 }
 
 /// What the runtime holds for a node besides it: selection and marks (`SCAN_RANGED`),
-/// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
+/// reveals, loops, scales settling, sticky holds, exiting roots and folds.
 #[doc(hidden)] pub fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
     if (flags & SCAN_RANGED) != 0
         || (rt.paint.keep.or_init().has_lifted && (flags & SCAN_LIFTED_EXCL) != 0)
@@ -888,7 +883,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.node(i).path).is_none())
         && (rt.motion.fold_headers.is_empty()
             || !rt.motion.fold_headers.values().any(|p| p == &rt.tree.node(i).path))
-        && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
+        && (rt.scene.exiting().is_empty() || !rt.is_exiting(id))
         && invalidation::row_pose_ancestor_ok(rt, i, flags)
 }
 

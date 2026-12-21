@@ -2,7 +2,14 @@
 //! bitpacked subtree flag collection, duplicate sibling-key detection, and retained heap byte
 //! accounting in one DFS traversal.
 
-use super::own_has_pixels;
+mod cold;
+pub(super) use cold::suppress_inner_memo_extras;
+use cold::{
+    cold_heap_bytes, prepare_portal_entries, push_seal_portal_descendants, text_rare_heap_bytes,
+    visual_rare_heap_bytes,
+};
+#[cfg(test)]
+use cold::{cold_portal_may_share, scan_portal_content_flags};
 use crate::El;
 
 /// Estimated heap allocation per boxed/`Rc` UI closure (`RcBox` header + typical captures).
@@ -119,39 +126,6 @@ fn may_share_text_extra(
         || ts.strong_count() > 1
 }
 
-fn text_extra_heap_bytes(ex: &crate::el::TextExtra) -> usize {
-    let link_closures = usize::from(ex.on_link_hover.is_some())
-        + usize::from(ex.on_link_focus.is_some())
-        + usize::from(ex.on_hover_offset.is_some());
-    (2 * std::mem::size_of::<usize>())
-        .saturating_add(ex.retained_bytes())
-        .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
-}
-
-fn text_rare_heap_bytes(
-    tr: &crate::el::TextRare,
-    may_share_extra: bool,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-) -> usize {
-    let link_closures =
-        usize::from(tr.on_link.is_some()) + usize::from(tr.on_link_secondary.is_some());
-    let mut bytes = tr
-        .own_retained_bytes()
-        .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES));
-    if let Some(ex) = tr.extra.get() {
-        if may_share_extra {
-            // Defer shared tails until `Built::new` sums `shared_extra_seen` so a later wrapped or
-            // nested memo overwriting the entry with `0` cancels the charge regardless of order.
-            shared_extra_seen
-                .entry(std::ptr::from_ref(ex).addr())
-                .or_insert_with(|| text_extra_heap_bytes(ex));
-        } else {
-            bytes = bytes.saturating_add(text_extra_heap_bytes(ex));
-        }
-    }
-    bytes
-}
-
 #[inline]
 fn may_share_visual_rare_extra(
     slot: &crate::el::VisualColdSlot,
@@ -165,112 +139,9 @@ fn may_share_visual_rare_extra(
         || slot.extra_strong_count() > 1
 }
 
-fn visual_rare_heap_bytes(
-    vr: &crate::el::VisualRare,
-    may_share_extra: bool,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-) -> usize {
-    let mut bytes = vr.own_retained_bytes();
-    if let Some(ex) = vr.extra.get() {
-        let extra_bytes =
-            || (2 * std::mem::size_of::<usize>()).saturating_add(ex.retained_bytes());
-        if may_share_extra {
-            // Defer shared tails until `Built::new` sums `shared_extra_seen` so a later wrapped or
-            // nested memo overwriting the entry with `0` cancels the charge regardless of order.
-            shared_extra_seen
-                .entry(std::ptr::from_ref(ex).addr())
-                .or_insert_with(extra_bytes);
-        } else {
-            bytes = bytes.saturating_add(extra_bytes());
-        }
-    }
-    bytes
-}
-
-fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
-    if let Some(f) = c.focus.get() {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(f))
-            .saturating_add(
-                usize::from(f.on_group_move.is_some()).saturating_mul(CLOSURE_BOX_BYTES),
-            );
-    }
-    if let Some(lbl) = &c.label {
-        bytes = bytes.saturating_add(lbl.len());
-    }
-    if let Some(help) = &c.help {
-        bytes = bytes.saturating_add(help.len());
-    }
-    if let Some(inp) = c.input.as_deref() {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(inp))
-            .saturating_add(inp.edit.text.capacity())
-            .saturating_add(inp.placeholder.capacity());
-    }
-    let rc_hdr = 2 * std::mem::size_of::<usize>();
-    if !shared_rare && let Some(r) = c.rare.get() {
-        bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(std::mem::size_of_val(r))
-            .saturating_add(vec_cap_bytes(&r.live))
-            .saturating_add(vec_cap_bytes(&r.help_icons))
-            .saturating_add(vec_cap_bytes(&r.data))
-            .saturating_add(opt_box_bytes(&r.looping))
-            .saturating_add(opt_box_bytes(&r.transition))
-            .saturating_add(opt_box_bytes(&r.frame_motion))
-            .saturating_add(opt_box_bytes(&r.opacity_motion))
-            .saturating_add(opt_box_bytes(&r.transition_motion))
-            .saturating_add(opt_box_bytes(&r.transition_opacity_motion))
-            .saturating_add(opt_box_bytes(&r.matched_motion))
-            .saturating_add(opt_box_bytes(&r.scroll_snap))
-            .saturating_add(opt_box_bytes(&r.sticky))
-            .saturating_add(opt_box_bytes(&r.growth))
-            .saturating_add(opt_box_bytes(&r.retained_layer));
-        if let Some(boundary) = &r.above_boundary {
-            bytes = bytes.saturating_add(boundary.capacity());
-        }
-        if let Some(ws) = r.wheel_scrolls.as_deref() {
-            bytes = bytes.saturating_add(ws.len());
-        }
-        if let Some(rs) = r.virtual_rows.as_deref() {
-            // `RowSource` owns two boxed closures (`key` + `build`).
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(rs))
-                .saturating_add(2 * CLOSURE_BOX_BYTES);
-        }
-        let cold_closures = usize::from(r.on_path.is_some())
-            + usize::from(r.virtual_row_heights.is_some())
-            + usize::from(r.virtual_row_estimates.is_some())
-            + usize::from(r.virtual_row_set_pos.is_some())
-            + usize::from(r.virtual_row_labels.is_some())
-            + usize::from(r.virtual_items.is_some());
-        bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
-        if let Some(sh) = r.virtual_sticky_headers.as_deref() {
-            bytes = bytes.saturating_add(sh.len().saturating_mul(std::mem::size_of::<(usize, u8)>()));
-        }
-        if let Some(fr) = r.virtual_grid_full_rows.as_deref() {
-            bytes = bytes.saturating_add(
-                fr.len()
-                    .saturating_mul(std::mem::size_of::<crate::el::virtual_list::GridFullRow>()),
-            );
-        }
-        if let Some(target) = &r.help_cut_target {
-            bytes = bytes.saturating_add(target.capacity());
-        }
-        if let Some(anchor) = &r.help_anchor {
-            bytes = bytes.saturating_add(anchor.capacity());
-        }
-        if let Some(lc) = r.large_content.as_deref() {
-            bytes = bytes.saturating_add(lc.heap_bytes());
-        }
-        if let Some(p) = r.portal.as_deref() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(p))
-                .saturating_add(vec_cap_bytes(&p.portals));
-        }
-    }
-    bytes
+#[inline]
+fn cold_slot_shared(slot: &crate::el::ElColdSlot) -> bool {
+    slot.0.as_ref().is_some_and(|rc| std::rc::Rc::strong_count(rc) > 1)
 }
 
 #[inline]
@@ -284,7 +155,9 @@ fn text_extra_ref(el: &El) -> Option<&crate::el::TextExtra> {
 
 #[inline]
 fn el_has_own_extra_tail(el: &El) -> bool {
-    el.vis.cold.rare_extra_get().is_some() || text_extra_ref(el).is_some()
+    el.vis.cold.rare_extra_get().is_some()
+        || text_extra_ref(el).is_some()
+        || el.cold.get().is_some_and(|c| c.a11y.more.is_some())
 }
 
 /// O(1) conservative check for whether `b` (its root, root portals, or descendants) may hold a
@@ -298,213 +171,6 @@ fn built_has_extra_tail(b: &super::Built) -> bool {
         || b.root.flags.has(crate::el::ElFlags::HAS_PORTAL)
 }
 
-fn suppress_el_extras(
-    el: &El,
-    visited: &mut rune_core::HashSet<usize>,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-    remaining: &mut usize,
-) {
-    if *remaining == 0 {
-        return;
-    }
-    for addr in [
-        text_extra_ref(el).map(|e| std::ptr::from_ref(e).addr()),
-        el.vis.cold.rare_extra_get().map(|e| std::ptr::from_ref(e).addr()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(slot) = shared_extra_seen.get_mut(&addr)
-            && *slot != 0
-        {
-            *slot = 0;
-            *remaining -= 1;
-        }
-    }
-    if *remaining == 0 {
-        return;
-    }
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref())
-        && visited.insert(std::ptr::from_ref(p).addr())
-    {
-        for entry in &p.portals {
-            suppress_el_extras(&entry.content, visited, shared_extra_seen, remaining);
-        }
-    }
-    if let Some(b) = el.cold.memo_ref()
-        && visited.insert(std::ptr::from_ref(b).addr())
-    {
-        suppress_built_extras(b, visited, shared_extra_seen, remaining);
-    }
-    for child in &el.children {
-        suppress_el_extras(child, visited, shared_extra_seen, remaining);
-    }
-}
-
-fn suppress_built_extras(
-    built: &super::Built,
-    visited: &mut rune_core::HashSet<usize>,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-    remaining: &mut usize,
-) {
-    if *remaining == 0 {
-        return;
-    }
-    suppress_el_extras(&built.root, visited, shared_extra_seen, remaining);
-    if *remaining > 0
-        && built.children.has_extra_tail
-        && visited.insert(std::ptr::from_ref(built.children.as_ref()).addr())
-    {
-        for child in &built.children.children {
-            suppress_el_extras(child, visited, shared_extra_seen, remaining);
-        }
-    }
-}
-
-fn walk_outer_for_inner_memos(
-    el: &El,
-    visited: &mut rune_core::HashSet<usize>,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-    remaining: &mut usize,
-) {
-    if *remaining == 0 {
-        return;
-    }
-    if let Some(b) = el.cold.memo_ref()
-        && visited.insert(std::ptr::from_ref(b).addr())
-    {
-        suppress_built_extras(b, visited, shared_extra_seen, remaining);
-    }
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref())
-        && !visited.contains(&std::ptr::from_ref(p).addr())
-    {
-        for entry in &p.portals {
-            walk_outer_for_inner_memos(&entry.content, visited, shared_extra_seen, remaining);
-        }
-    }
-    for child in &el.children {
-        walk_outer_for_inner_memos(child, visited, shared_extra_seen, remaining);
-    }
-}
-
-/// Zeros any pending `shared_extra_seen` entry owned by a wrapped or nested inner [`Built`]
-/// (including its descendants and nested memos), without suppressing outer-owned siblings.
-/// Skips inner memos whose `Shared::has_extra_tail` is false and stops as soon as `remaining == 0`.
-#[cold]
-#[inline(never)]
-pub(super) fn suppress_inner_memo_extras(
-    root: &El,
-    children: &[El],
-    wrapped: Option<&super::Built>,
-    has_nested_memo: bool,
-    shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-) {
-    let mut remaining = shared_extra_seen.values().filter(|&&v| v != 0).count();
-    if remaining == 0 {
-        return;
-    }
-    let mut visited = rune_core::HashSet::default();
-    if let Some(wb) = wrapped
-        && visited.insert(std::ptr::from_ref(wb).addr())
-    {
-        suppress_built_extras(wb, &mut visited, shared_extra_seen, &mut remaining);
-    }
-    if remaining == 0 || !has_nested_memo {
-        return;
-    }
-    walk_outer_for_inner_memos(root, &mut visited, shared_extra_seen, &mut remaining);
-    if wrapped.is_none() {
-        for child in children {
-            walk_outer_for_inner_memos(child, &mut visited, shared_extra_seen, &mut remaining);
-        }
-    }
-}
-
-#[inline]
-fn cold_portal_may_share(slot: &crate::el::ElColdSlot, c: &crate::el::ElCold) -> bool {
-    if c.rare.strong_count() > 1 {
-        return true;
-    }
-    let Some(rc) = slot.0.as_ref() else {
-        return false;
-    };
-    if std::rc::Rc::strong_count(rc) > 1 {
-        return true;
-    }
-    match rc.as_ref() {
-        crate::el::ElColdSlotInner::Memo(b) => {
-            b.root.cold.0.as_ref().is_some_and(|inner| std::rc::Rc::strong_count(inner) > 1)
-        }
-        crate::el::ElColdSlotInner::Cold(_) => false,
-    }
-}
-
-/// Read-only portal content flag scan used only when `el.cold` is pointer-shared with an inner
-/// `Built::root` and must not be cloned via `Cold::get_mut_if_some`.
-///
-/// Allocates `visited` lazily on the first nested shared `ElPortalCold` so single-level or
-/// uniquely owned portals allocate zero bytes while shared portal/memo DAGs stay `O(N)`.
-/// Exits early as soon as every bit in `SealFlags::PORTAL_PROPAGATE` is set.
-fn scan_portal_content_flags(
-    el: &El,
-    flags: &mut SealFlags,
-    visited: &mut Option<rune_core::HashSet<usize>>,
-) {
-    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-        return;
-    }
-    flags.insert_if(SealFlags::HAS_PIXELS, own_has_pixels(el));
-    flags.insert_if(SealFlags::HAS_SURFACE, el.vis.cold.get().is_some_and(|v| v.has_surface()));
-    flags.insert_if(SealFlags::HAS_EXTRA_TAIL, el_has_own_extra_tail(el));
-    flags.insert_if(SealFlags::HAS_INPUT_OR_IME, el.flags.has(crate::el::ElFlags::IME_CURSOR));
-    if let Some(b) = el.cold.memo_ref() {
-        let m = &b.children;
-        flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
-        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, m.focused_input || m.has_input_or_ime);
-        flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
-        flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
-        flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
-        flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
-        flags.insert_if(SealFlags::HAS_NESTED_MEMO, true);
-        flags.insert_if(SealFlags::HAS_EXTRA_TAIL, built_has_extra_tail(b));
-    }
-    if let Some(c) = el.cold.get() {
-        flags.insert_if(SealFlags::FOCUSED_INPUT, c.input.as_ref().is_some_and(|i| i.edit.focused));
-        flags.insert_if(SealFlags::HAS_INPUT_OR_IME, c.input.is_some());
-        flags.insert_if(SealFlags::HAS_PATH_BIND, c.on_path.is_some());
-        flags.insert_if(SealFlags::HAS_RETAINED, c.retained.is_some());
-        if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-            return;
-        }
-        if let Some(p) = c.portal.as_deref() {
-            if let Some(bits) = p.cached_portal_flags() {
-                *flags = flags.union(SealFlags::from_bits(bits));
-                if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-                    return;
-                }
-            } else if !cold_portal_may_share(&el.cold, c)
-                || visited.get_or_insert_default().insert(std::ptr::from_ref(p).addr())
-            {
-                for entry in &p.portals {
-                    scan_portal_content_flags(&entry.content, flags, visited);
-                    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-        return;
-    }
-    for child in &el.children {
-        scan_portal_content_flags(child, flags, visited);
-        if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-            return;
-        }
-    }
-}
-
 pub(super) struct DeferredHandlers {
     handlers: crate::cold::Cold<crate::el::Handlers>,
     shared: crate::cold::Cold<crate::el::Handlers>,
@@ -512,15 +178,52 @@ pub(super) struct DeferredHandlers {
     shared_rare: bool,
 }
 
+/// Inherited memo-sealing context propagated down non-portal children (portals reset `flow`
+/// while keeping `secure`, matching `flatten/portal.rs`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct SealCtx {
+    pub(super) flow: Option<crate::el::Flow>,
+    pub(super) secure: bool,
+}
+
 pub(super) enum SealWork<'a> {
-    Children(std::slice::IterMut<'a, El>, SealFlags),
-    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags),
+    Children(std::slice::IterMut<'a, El>, SealFlags, SealCtx),
+    Portals(std::slice::IterMut<'a, crate::el::portal::PortalEntry>, SealFlags, bool),
     FinishPortal {
         slot: &'a mut u16,
         outer_flags: SealFlags,
         outer_mask: SealFlags,
     },
     Handlers(DeferredHandlers),
+}
+
+/// Resolves the explicit, content-independent [`Flow`](crate::el::Flow) inside `el` when an
+/// ancestor or `el` itself sets `El::dir(Ltr | Rtl)` inside the memo without crossing an
+/// `InputSpec`, `TextDir::ByteOrder`, or `Direction::Auto`.
+#[inline]
+pub(in crate::memo) fn explicit_child_flow(
+    el: &El,
+    parent_flow: Option<crate::el::Flow>,
+) -> Option<crate::el::Flow> {
+    if el.cold.input.is_some()
+        || el.text.as_ref().is_some_and(|t| t.dir() == crate::el::TextDir::ByteOrder)
+    {
+        return None;
+    }
+    match el.flags.dir() {
+        Some(crate::Direction::Ltr) => Some(crate::el::Flow::Ltr),
+        Some(crate::Direction::Rtl) => Some(crate::el::Flow::Rtl),
+        Some(crate::Direction::Auto) => None,
+        None => parent_flow,
+    }
+}
+
+/// Returns whether `el` marks itself (or its text/input) as secure, matching `flatten/enter.rs`.
+#[inline]
+pub(super) fn el_is_secure(el: &El) -> bool {
+    el.cold.get().is_some_and(|c| {
+        c.a11y.secure || c.input.as_deref().is_some_and(|i| i.secure || i.edit.is_secure())
+    }) || el.text.as_deref().is_some_and(|t| t.redacted)
 }
 
 #[inline]
@@ -537,37 +240,6 @@ fn account_handlers(
         let _ = sh.seal_heap_bytes(false, false, closure_seen);
     }
     h.seal_heap_bytes(shared_mid, shared_rare, closure_seen)
-}
-
-#[inline]
-fn push_seal_portal_descendants<'a>(
-    el: &'a mut El,
-    mask: SealFlags,
-    total_flags: &mut SealFlags,
-    deferred_handlers: Option<DeferredHandlers>,
-    work: &mut Vec<SealWork<'a>>,
-) {
-    // LIFO order runs `p.portals` -> `FinishPortal` -> deferred host `handlers` -> `el.children`,
-    // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while
-    // stamping `p.sealed_flags` with `p.portals`'s propagated flags alone.
-    if !el.children.is_empty() {
-        work.push(SealWork::Children(el.children.iter_mut(), mask));
-    }
-    if let Some(deferred) = deferred_handlers {
-        work.push(SealWork::Handlers(deferred));
-    }
-    if let Some(r) = el.cold.rare_get_mut_if_some()
-        && let Some(p) = r.portal.as_deref_mut()
-        && !p.portals.is_empty()
-    {
-        work.push(SealWork::FinishPortal {
-            slot: &mut p.sealed_flags,
-            outer_flags: *total_flags,
-            outer_mask: mask,
-        });
-        *total_flags = SealFlags::EMPTY;
-        work.push(SealWork::Portals(p.portals.iter_mut(), SealFlags::PORTAL_PROPAGATE));
-    }
 }
 
 /// Single-pass subtree sealing for [`Built::new`](super::Built::new): prekeys plain text shapes
@@ -588,9 +260,11 @@ fn push_seal_portal_descendants<'a>(
 /// Reuses `work` across siblings and traverses children and uniquely owned inline portal entries
 /// iteratively so deep element chains (e.g. Markdown's 510-blockquote cap -> ~1,020 nested `El`s)
 /// stay `O(1)` in call stack even when `rune-el` compiles at `opt-level = 0` in tests.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seal_memo_el_with<'a>(
     el: &'a mut El,
     scale: f32,
+    initial_ctx: SealCtx,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
@@ -599,17 +273,17 @@ pub(super) fn seal_memo_el_with<'a>(
 ) -> SubtreeSeal {
     work.clear();
     let mut cur = el;
+    let mut cur_ctx = initial_ctx;
     let mut shared = shared_root;
     let mut mask = SealFlags::ALL;
     let mut total = SubtreeSeal::default();
     loop {
+        let node_ctx = SealCtx {
+            flow: explicit_child_flow(cur, cur_ctx.flow),
+            secure: cur_ctx.secure || el_is_secure(cur),
+        };
         let (ns, has_portals, deferred_handlers) = seal_memo_node(
-            cur,
-            scale,
-            shared,
-            hashes,
-            closure_seen,
-            shared_extra_seen,
+            cur, scale, node_ctx, shared, hashes, closure_seen, shared_extra_seen,
         );
         shared = None;
         total.flags = total.flags.union(ns.flags.intersect(mask));
@@ -617,35 +291,38 @@ pub(super) fn seal_memo_el_with<'a>(
         total.closure_extra = total.closure_extra.saturating_add(ns.closure_extra);
         total.max_sub = total.max_sub.max(ns.max_sub);
         if has_portals {
-            push_seal_portal_descendants(cur, mask, &mut total.flags, deferred_handlers, work);
+            push_seal_portal_descendants(
+                cur, mask, node_ctx, &mut total.flags, deferred_handlers, work,
+            );
         } else {
             debug_assert!(deferred_handlers.is_none());
             if let Some((first, rest)) = cur.children.split_first_mut() {
                 if !rest.is_empty() {
-                    work.push(SealWork::Children(rest.iter_mut(), mask));
+                    work.push(SealWork::Children(rest.iter_mut(), mask, node_ctx));
                 }
                 cur = first;
+                cur_ctx = node_ctx;
                 continue;
             }
         }
         let mut next_item = None;
         while let Some(task) = work.pop() {
             match task {
-                SealWork::Children(mut it, next_mask) => {
+                SealWork::Children(mut it, next_mask, next_ctx) => {
                     if let Some(child) = it.next() {
                         if !it.as_slice().is_empty() {
-                            work.push(SealWork::Children(it, next_mask));
+                            work.push(SealWork::Children(it, next_mask, next_ctx));
                         }
-                        next_item = Some((child, next_mask));
+                        next_item = Some((child, next_mask, next_ctx));
                         break;
                     }
                 }
-                SealWork::Portals(mut it, next_mask) => {
+                SealWork::Portals(mut it, next_mask, portal_secure) => {
                     if let Some(entry) = it.next() {
                         if !it.as_slice().is_empty() {
-                            work.push(SealWork::Portals(it, next_mask));
+                            work.push(SealWork::Portals(it, next_mask, portal_secure));
                         }
-                        next_item = Some((&mut entry.content, next_mask));
+                        next_item = Some((&mut entry.content, next_mask, SealCtx { flow: None, secure: portal_secure }));
                         break;
                     }
                 }
@@ -670,11 +347,12 @@ pub(super) fn seal_memo_el_with<'a>(
                 }
             }
         }
-        let Some((next_el, next_mask)) = next_item else {
+        let Some((next_el, next_mask, next_ctx)) = next_item else {
             return total;
         };
         cur = next_el;
         mask = next_mask;
+        cur_ctx = next_ctx;
     }
 }
 
@@ -687,45 +365,24 @@ pub(super) fn seal_memo_el_with<'a>(
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
     let mut work = Vec::new();
-    seal_memo_el_with(el, scale, shared_root, hashes, closure_seen, shared_extra_seen, &mut work)
+    seal_memo_el_with(
+        el, scale, SealCtx::default(), shared_root, hashes, closure_seen, shared_extra_seen, &mut work,
+    )
 }
 
 fn seal_memo_node(
     el: &mut El,
     scale: f32,
+    node_ctx: SealCtx,
     shared_root: Option<&El>,
     hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
-    // Prekey plain, non-input, non-cased text shapes at `scale` while uniquely owned.
-    if el.cold.input.is_none()
-        && let Some(t) = el.text.as_ref()
-        && !t.redacted
-        && !t.has_display_projection()
-        && t.cold.rings.is_empty()
-        && t.shape().is_none_or(|s| s.0 != scale.to_bits())
-        && let Some(t) = el.text.as_mut()
-    {
-        t.key_shape(scale);
-    }
-
-    // Tighten immutable doubling slack on uniquely owned text and child containers before
-    // recording retained heap bytes.
-    if let Some(t) = el.text.as_mut()
-        && t.strong_count() == 1
-    {
-        let shrink_content = t.content.capacity() > t.content.len();
-        let shrink_spans = t.spans.capacity() > t.spans.len();
-        if shrink_content || shrink_spans {
-            let inner: &mut crate::el::TextSpec = t;
-            if shrink_content {
-                inner.content.shrink_to_fit();
-            }
-            if shrink_spans {
-                inner.spans.shrink_to_fit();
-            }
-        }
+    if let Some(t) = el.text.as_mut() {
+        crate::el::TextSpec::seal_for_memo(
+            t, scale, el.cold.input.is_some(), node_ctx.flow, node_ctx.secure,
+        );
     }
     if el.children.capacity() > el.children.len() {
         el.children.shrink_to_fit();
@@ -734,49 +391,27 @@ fn seal_memo_node(
     let mut flags = SealFlags::EMPTY;
     let mut closure_extra = 0usize;
     let max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
-    let mut seal_portals = false;
-    let (cold_shared, cold_rare_shared) = {
+    let (cold_shared, cold_rare_shared, a11y_more_shared) = {
         let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
         let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
-        let crs = cs
-            || shared.is_some_and(|r| {
-                matches!(
-                    (el.cold.get(), r.cold.get()),
-                    (Some(c), Some(sc)) if crate::cold::Cold::ptr_eq(&c.rare, &sc.rare)
-                )
-            });
-        (cs, crs)
+        let (crs, ams) = if cs {
+            (true, true)
+        } else if let (Some(c), Some(sc)) = (el.cold.get(), shared.and_then(|r| r.cold.get())) {
+            (
+                crate::cold::Cold::ptr_eq(&c.rare, &sc.rare),
+                matches!((c.a11y.more.as_ref(), sc.a11y.more.as_ref()), (Some(a), Some(b)) if a.rc_addr() == b.rc_addr()),
+            )
+        } else {
+            (false, false)
+        };
+        (cs, crs, ams)
     };
     let has_portal_entries = el
         .cold
         .get()
         .is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()));
-    if has_portal_entries {
-        if !cold_rare_shared {
-            if let Some(r) = el.cold.rare_get_mut_if_some()
-                && let Some(p) = r.portal.as_deref_mut()
-            {
-                if p.portals.capacity() > p.portals.len() {
-                    p.portals.shrink_to_fit();
-                }
-                seal_portals = true;
-            }
-        } else if let Some(c) = el.cold.get()
-            && let Some(p) = c.portal.as_deref()
-        {
-            if let Some(bits) = p.cached_portal_flags() {
-                flags = flags.union(SealFlags::from_bits(bits));
-            } else {
-                let mut visited = None;
-                for entry in &p.portals {
-                    scan_portal_content_flags(&entry.content, &mut flags, &mut visited);
-                    if flags.has_all(SealFlags::PORTAL_PROPAGATE) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let seal_portals =
+        has_portal_entries && prepare_portal_entries(el, cold_rare_shared, &mut flags);
 
     let mut bytes = vec_cap_bytes(&el.children);
     let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
@@ -832,7 +467,7 @@ fn seal_memo_node(
                 .saturating_add(t.content.capacity())
                 .saturating_add(t.spans.owned_heap_bytes());
             if let Some(tc) = t.cold.get() {
-                bytes = bytes.saturating_add(std::mem::size_of_val(tc));
+                bytes = bytes.saturating_add(std::mem::size_of_val(tc)).saturating_add(tc.isolates_heap_bytes());
                 if let Some(prefix) = &tc.copy_prefix {
                     bytes = bytes.saturating_add(prefix.len());
                 }
@@ -935,6 +570,12 @@ fn seal_memo_node(
             }
         }
     }
+    if let Some(sr) = shared
+        && let Some(sm) = sr.cold.get().and_then(|sc| sc.a11y.more.as_ref())
+        && (sm.strong_count() > 1 || cold_slot_shared(&sr.cold))
+    {
+        shared_extra_seen.insert(sm.rc_addr(), 0);
+    }
     if let Some(c) = el.cold.get() {
         let mut cold_reusable =
             !c.a11y.secure && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
@@ -971,7 +612,7 @@ fn seal_memo_node(
             }
         }
         if !cold_shared {
-            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared));
+            bytes = bytes.saturating_add(cold_heap_bytes(c, cold_rare_shared, a11y_more_shared, cold_slot_shared(&el.cold), shared_extra_seen));
         }
     }
 
@@ -1600,6 +1241,277 @@ mod tests {
         let (host_child_built, _) =
             super::super::Built::new(col().child(host_then_child), 1.0, false, None);
         assert_eq!(host_child_built.closure_extra_bytes, host_first);
+    }
+
+    #[test]
+    fn seal_memo_skips_prekey_for_isolates_and_non_bare_pills() {
+        let bare_pill = crate::text::PillChip {
+            start: 0,
+            end: 5,
+            icon: None,
+            icon_anim_rate: None,
+            icon_playback: None,
+            image: None,
+            bg: None,
+            fg: None,
+            ring: None,
+            radius: None,
+            pad_x: None,
+            margin_x: None,
+            bare: Some(Box::new(crate::text::BareIcon {
+                size: 12.0,
+                gap: 0.0,
+                radius: 0.0,
+                image: None,
+                replace: None,
+                label: None,
+                help: None,
+            })),
+        };
+        let mut with_bare = text("hello world");
+        with_bare.text.as_mut().unwrap().cold.pills.push(bare_pill);
+
+        let (plain_built, _) = super::super::Built::new(text("hello world"), 1.0, false, None);
+        let plain_spec = plain_built.root.text.as_deref().unwrap();
+        assert_eq!(
+            plain_spec.shape(),
+            Some((1.0f32.to_bits(), plain_spec.fresh_shape_key_for("hello world", 1.0))),
+        );
+
+        let (iso_built, _) = super::super::Built::new(
+            text("hello world").isolate(0..5, crate::Direction::Ltr),
+            1.0,
+            false,
+            None,
+        );
+        let iso_spec = iso_built.root.text.as_deref().unwrap();
+        assert_eq!(iso_spec.content, "\u{2066}hello\u{2069} world");
+        assert!(iso_spec.cold.get().unwrap().isolates.is_none());
+        assert!(iso_spec.cold.rare.extra.is_empty());
+        assert!(iso_spec.flags.has_sealed_isolates());
+        assert_eq!(
+            iso_spec.shape(),
+            Some((1.0f32.to_bits(), iso_spec.fresh_shape_key_for("\u{2066}hello\u{2069} world", 1.0))),
+        );
+
+        let (pill_built, _) = super::super::Built::new(
+            text("hello world").pill(0..5, crate::el::PillStyle::new()),
+            1.0,
+            false,
+            None,
+        );
+        assert!(pill_built.root.text.as_deref().unwrap().shape().is_none());
+
+        let (bare_built, _) = super::super::Built::new(with_bare, 1.0, false, None);
+        assert!(bare_built.root.text.as_deref().unwrap().shape().is_some());
+    }
+
+    #[test]
+    fn seal_memo_preapplies_explicit_dir_only_when_safe() {
+        use crate::Direction;
+        use crate::cold::SharedBox;
+        use crate::el::{Flow, OverlayTarget, TextDir, text_input};
+        const POPOVERS: OverlayTarget = OverlayTarget::new("seal-dir-popovers");
+
+        // Pre-keyed text preserves a valid shape key when explicit `Ltr` is pre-applied.
+        let mut prekeyed = text("hello").dir(Direction::Ltr);
+        prekeyed.text.as_mut().unwrap().key_shape(2.0);
+        let (pk_built, _) = super::super::Built::new(prekeyed, 2.0, false, None);
+        let pk_spec = pk_built.root.text.as_deref().unwrap();
+        assert_eq!(pk_spec.dir(), TextDir::Fixed(Flow::Ltr));
+        assert_eq!(pk_spec.shape(), Some((2.0f32.to_bits(), pk_spec.fresh_shape_key_for("hello", 2.0))));
+
+        // Root explicit `Ltr` flows into children; inner `Rtl` overrides; `Auto` clears;
+        // `ByteOrder`, `Plaintext`, redacted, input, shared `TextSpec`, and portals stay untouched.
+        let mut redacted = text("secret");
+        redacted.text.as_mut().unwrap().redacted = true;
+        let mut shared_orig = text("shared");
+        shared_orig.text.as_mut().unwrap().key_shape(1.0);
+        let shared_keep = shared_orig.text.as_ref().unwrap().clone();
+        let edit = crate::edit::TextEdit::new("field");
+        let tree = col()
+            .dir(Direction::Ltr)
+            .portal(POPOVERS, text("portal"))
+            .child(text("inherited"))
+            .child(col().dir(Direction::Rtl).child(text("inner_rtl")))
+            .child(col().dir(Direction::Auto).child(text("under_auto")))
+            .child(text("auto_leaf").dir(Direction::Auto))
+            .child(text("byte_order").text_byte_order(true))
+            .child(text("plaintext").dir_by_paragraph())
+            .child(redacted)
+            .child(text_input(&edit, crate::tok::TextStyle::new(14.0, 400.0)))
+            .child(shared_orig)
+            .child(text("hello world").isolate(0..5, Direction::Ltr))
+            .child(text("hello world").pill(0..5, crate::el::PillStyle::new()));
+        let (built, _) = super::super::Built::new(tree, 1.0, false, None);
+        let kids = &built.children.children;
+        let dir_of = |e: &El| e.text.as_deref().unwrap().dir();
+
+        assert_eq!(dir_of(&kids[0]), TextDir::Fixed(Flow::Ltr));
+        assert_eq!(dir_of(&kids[1].children[0]), TextDir::Fixed(Flow::Rtl));
+        assert_eq!(dir_of(&kids[2].children[0]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[3]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[4]), TextDir::ByteOrder);
+        assert_eq!(dir_of(&kids[5]), TextDir::Plaintext(None));
+        assert_eq!(dir_of(&kids[6]), TextDir::Auto);
+        assert_eq!(dir_of(&kids[7]), TextDir::Auto);
+        assert!(SharedBox::ptr_eq(kids[8].text.as_ref().unwrap(), &shared_keep));
+        assert_eq!(dir_of(&kids[8]), TextDir::Auto);
+        // Isolated text gets explicit dir, sealed isolates, and prekey; non-bare pill stays unkeyed.
+        assert_eq!(dir_of(&kids[9]), TextDir::Fixed(Flow::Ltr));
+        let iso_kid = kids[9].text.as_deref().unwrap();
+        assert_eq!(iso_kid.content, "\u{2066}hello\u{2069} world");
+        assert!(iso_kid.cold.get().unwrap().isolates.is_none());
+        assert_eq!(
+            iso_kid.shape(),
+            Some((1.0f32.to_bits(), iso_kid.fresh_shape_key_for("\u{2066}hello\u{2069} world", 1.0))),
+        );
+        assert_eq!(dir_of(&kids[10]), TextDir::Fixed(Flow::Ltr));
+        assert!(kids[10].text.as_deref().unwrap().shape().is_none());
+        let portal_leaf = &built.root.cold.portal.as_deref().unwrap().portals[0].content;
+        assert_eq!(dir_of(portal_leaf), TextDir::Auto);
+
+        // Undirected memo leaves `TextDir::Auto` untouched so an RTL outer parent wins later.
+        let (undir, _) = super::super::Built::new(col().child(text("plain")), 1.0, false, None);
+        assert_eq!(dir_of(&undir.children.children[0]), TextDir::Auto);
+    }
+
+    #[test]
+    fn seal_memo_isolates_remaps_shrinks_and_respects_secure_and_sharing() {
+        use crate::Direction;
+        use crate::cold::SharedBox;
+        use crate::el::{OverlayTarget, rich};
+        use crate::text::{Span, SpanStyle};
+        const POPOVERS: OverlayTarget = OverlayTarget::new("seal-iso-popovers");
+
+        // Rich text with isolate and over-allocated TextRare vecs seals in place and trims slack.
+        let mut item = rich("run npm now", vec![Span::new(4, 7).bold()])
+            .isolate(4..7, Direction::Ltr);
+        {
+            let rare = &mut *item.text.as_mut().unwrap().cold.rare;
+            rare.span_styles.reserve(16);
+            rare.span_styles.push(SpanStyle::new(4, 7).letter_spacing(0.5));
+            rare.uncopied.reserve(16);
+            rare.uncopied.push((0, 1));
+            rare.no_wrap_ranges.reserve(16);
+            rare.no_wrap_ranges.push((4, 7));
+        }
+        let (built, _) = super::super::Built::new(item, 2.0, false, None);
+        let spec = built.root.text.as_deref().unwrap();
+        assert_eq!(spec.content, "run \u{2066}npm\u{2069} now");
+        assert!(spec.flags.has_sealed_isolates());
+        assert!(spec.cold.get().unwrap().isolates.is_none());
+        assert!(spec.cold.rare.extra.is_empty());
+        assert_eq!(spec.spans[0].start, 7);
+        assert_eq!(spec.spans[0].end, 10);
+        assert_eq!(spec.shape(), Some((2.0f32.to_bits(), spec.fresh_shape_key_for("run \u{2066}npm\u{2069} now", 2.0))));
+        let rare = spec.cold.get().unwrap().rare.get().unwrap();
+        assert_eq!(rare.span_styles.capacity(), rare.span_styles.len());
+        assert_eq!(rare.uncopied.capacity(), rare.uncopied.len());
+        assert_eq!(rare.no_wrap_ranges.capacity(), rare.no_wrap_ranges.len());
+
+        // Shared `TextSpec` is never mutated in place or prekeyed.
+        let shared_el = text("run npm now").isolate(4..7, Direction::Ltr);
+        let keep = shared_el.text.as_ref().unwrap().clone();
+        let (sb, _) = super::super::Built::new(shared_el, 1.0, false, None);
+        let sspec = sb.root.text.as_deref().unwrap();
+        assert!(SharedBox::ptr_eq(sb.root.text.as_ref().unwrap(), &keep));
+        assert_eq!(sspec.content, "run npm now");
+        assert_eq!(sspec.cold.isolates_slice(), &[(4, 7, Direction::Ltr)]);
+        assert!(!sspec.flags.has_sealed_isolates());
+        assert!(sspec.shape().is_none());
+
+        // Shared `TextRare` on a unique `TextSpec` is not CoW-cloned to shrink.
+        let mut slack = text("plain");
+        slack.text.as_mut().unwrap().cold.rare.span_styles.reserve(16);
+        let rare_keep = slack.text.as_deref().unwrap().cold.rare.clone();
+        let (rb, _) = super::super::Built::new(slack, 1.0, false, None);
+        assert!(crate::cold::Cold::ptr_eq(&rb.root.text.as_deref().unwrap().cold.rare, &rare_keep));
+        assert!(rare_keep.get().unwrap().span_styles.capacity() >= 16);
+
+        // `.secure()` root, ancestor, and portal owner skip seal-time `apply_isolates`.
+        let (sec_built, _) = super::super::Built::new(
+            col()
+                .secure()
+                .portal(POPOVERS, text("hello world").isolate(0..5, Direction::Ltr))
+                .child(text("hello world").isolate(0..5, Direction::Ltr)),
+            1.0,
+            false,
+            None,
+        );
+        let sec_child = sec_built.children.children[0].text.as_deref().unwrap();
+        assert_eq!(sec_child.content, "hello world");
+        assert_eq!(sec_child.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(!sec_child.flags.has_sealed_isolates());
+        assert!(sec_child.shape().is_none());
+        let sec_portal = sec_built.root.cold.portal.as_deref().unwrap().portals[0].content.text.as_deref().unwrap();
+        assert_eq!(sec_portal.cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        assert!(!sec_portal.flags.has_sealed_isolates());
+
+        // Display projection (`text_case`) and `copy_edit` stay unsealed.
+        let (cased_built, _) = super::super::Built::new(
+            text("hello world").text_case(crate::TextCase::Uppercase).isolate(0..5, Direction::Ltr),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(cased_built.root.text.as_deref().unwrap().cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+        let mut with_ce = text("hello world").isolate(0..5, Direction::Ltr);
+        with_ce.text.as_mut().unwrap().cold.copy_edit = Some(Box::new(crate::el::RichCopySpec {
+            edit: crate::edit::TextEdit::new("hello world"),
+            pill_replacements: Vec::new(),
+            isolate_marks: Vec::new(),
+        }));
+        let (ce_built, _) = super::super::Built::new(with_ce, 1.0, false, None);
+        assert_eq!(ce_built.root.text.as_deref().unwrap().cold.isolates_slice(), &[(0, 5, Direction::Ltr)]);
+    }
+
+    #[test]
+    fn seal_memo_deduplicates_shared_a11y_more_across_siblings_and_wrappers() {
+        let make_base = || el().description("shared accessibility details");
+        let base = make_base();
+        let expected = base.cold.a11y.heap_bytes();
+        assert!(expected > std::mem::size_of::<crate::el::A11yMore>());
+
+        let a_shared = base.clone().key("a").label_static("a");
+        let b_shared = base.key("b").label_static("b");
+        let (shared_built, _) =
+            super::super::Built::new(col().child(a_shared).child(b_shared), 1.0, false, None);
+        let (distinct_built, _) = super::super::Built::new(
+            col().child(make_base().key("a").label_static("a"))
+                .child(make_base().key("b").label_static("b")),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(distinct_built.own_bytes - shared_built.own_bytes, expected);
+
+        // Wrapping a memo whose root has `a11y.more` and changing another `ElCold` field skips it.
+        let (inner, _) = super::super::Built::new(make_base(), 1.0, false, None);
+        let (wrapped, _) = super::super::Built::new(
+            inner.placeholder(None).label_static("outer"),
+            1.0,
+            false,
+            None,
+        );
+        let (plain_inner, _) = super::super::Built::new(el(), 1.0, false, None);
+        let (wrapped_unshared, _) = super::super::Built::new(
+            plain_inner.placeholder(None).description("shared accessibility details").label_static("outer"),
+            1.0,
+            false,
+            None,
+        );
+        assert_eq!(wrapped_unshared.own_bytes - wrapped.own_bytes, expected);
+
+        // Unique `a11y.more` leaves `shared_extra_seen` unallocated (zero map overhead).
+        let mut unique = el().position_in_set(1, 5);
+        let mut hashes = Vec::new();
+        let mut seen = rune_core::HashSet::default();
+        let mut extra_seen = rune_core::HashMap::default();
+        let unique_seal =
+            seal_memo_el(&mut unique, 1.0, None, &mut hashes, &mut seen, &mut extra_seen);
+        assert!(unique_seal.own_bytes >= unique.cold.a11y.heap_bytes());
+        assert_eq!(extra_seen.capacity(), 0);
     }
 }
 

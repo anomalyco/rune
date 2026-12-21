@@ -312,10 +312,11 @@ fn estimate_block_content_height(
                     let lines = if cfg.scroll_wide && !cfg.wrap_code {
                         code.split('\n').count().max(1) as f32
                     } else {
-                        let inner_w = (avail_w - 2.0 * px - 1.0).max(40.0);
+                        // The card's hairline border takes no layout space (`render/code.rs`).
+                        let inner_w = (avail_w - 2.0 * px).max(40.0);
                         estimate_wrapped_lines(code, font.size, inner_w, MONO_CHAR_EM, true)
                     };
-                    total += lines * font.line_px() + 2.0 * py + 1.0;
+                    total += lines * font.line_px() + 2.0 * py;
                 }
                 (Block::Diff(src), _) => {
                     let font = style.code_block;

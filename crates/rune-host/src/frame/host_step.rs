@@ -117,174 +117,241 @@ use crate::window::Missed;
     fn settle(&mut self, _submitted: Instant, _info: &StepInfo) {}
 }
 
-#[inline(always)]
-fn run_pre_reblend<H: FrameHost>(phase: &mut Phase, host: &mut H) -> bool {
-    let ok = !host.needs_reblend() || host.reblend();
-    let event = if ok { Event::ReblendOk } else { Event::ReblendFailed };
+enum GateAction {
+    Done(Outcome),
+    FrameMove,
+    QuietStep,
+    PreReblend,
+}
+
+enum PostStepDrop {
+    Reacquire(ReacquireReason),
+    #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
+    Miss(Missed, Outcome),
+    #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    Hold(Outcome),
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    Unchanged(Outcome),
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_transition() -> ! { unreachable!() }
+
+#[inline(never)]
+fn expect_effect(phase: &mut Phase, event: Event, expected: Effect) {
+    let Effects::One(actual) = step(phase, event) else { invalid_transition() };
+    if actual != expected { invalid_transition() }
+}
+
+#[inline(never)]
+fn finish_none(phase: &mut Phase, event: Event) -> Outcome {
+    let Effects::None = step(phase, event) else { invalid_transition() };
+    phase.outcome()
+}
+
+#[inline(never)]
+fn begin_after_gate(gate: GateKind) -> (Phase, GateAction) {
+    let mut phase = Phase::Start;
+    expect_effect(&mut phase, Event::Begin, Effect::Gate);
+    let action = match step(&mut phase, Event::Gate(gate)) {
+        Effects::None => GateAction::Done(phase.outcome()),
+        Effects::One(Effect::FrameMove) => GateAction::FrameMove,
+        Effects::One(Effect::QuietStep) => GateAction::QuietStep,
+        Effects::One(Effect::PreReblend) => GateAction::PreReblend,
+        _ => invalid_transition(),
+    };
+    (phase, action)
+}
+
+#[inline(never)]
+fn advance_quiet(phase: &mut Phase, unchanged: bool) -> Option<Outcome> {
+    let event = if unchanged { Event::QuietUnchanged } else { Event::QuietChanged };
     match step(phase, event) {
-        Effects::One(Effect::Acquire) => true,
-        Effects::One(Effect::Missed { missed, stepped }) => {
-            host.on_missed(missed, stepped);
-            false
-        }
-        _ => unreachable!(),
+        Effects::One(Effect::Unchanged) => Some(phase.outcome()),
+        Effects::One(Effect::Acquire) => None,
+        _ => invalid_transition(),
     }
 }
 
-#[inline(always)]
-fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawable> {
+#[inline(never)]
+fn advance_acquired(phase: &mut Phase, stepped: bool) {
+    let expected = if stepped { Effect::PostStepCheck } else { Effect::Step };
+    expect_effect(phase, Event::Acquired, expected);
+    if !stepped { debug_assert_eq!(*phase, Phase::Stepping); }
+}
+
+#[cold]
+#[inline(never)]
+fn advance_missed(phase: &mut Phase, event: Event) -> (Missed, bool, Outcome) {
+    let Effects::One(Effect::Missed { missed, stepped }) = step(phase, event) else { invalid_transition() };
+    (missed, stepped, phase.outcome())
+}
+
+#[inline(never)]
+fn advance_post_step(phase: &mut Phase, check: PostStepCheck) -> Option<PostStepDrop> {
+    let event = match check {
+        PostStepCheck::Keep => Event::PostStepKeep,
+        PostStepCheck::Reacquire(reason) => Event::PostStepReacquire(reason),
+        #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
+        PostStepCheck::Missed(missed) => Event::PostStepMissed(missed),
+        #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        PostStepCheck::Hold => Event::PostStepHold,
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        PostStepCheck::Unchanged => Event::PostStepUnchanged,
+    };
+    match step(phase, event) {
+        Effects::One(Effect::Sync) => None,
+        Effects::One(Effect::DropAndReacquire(reason)) => Some(PostStepDrop::Reacquire(reason)),
+        #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
+        Effects::One(Effect::DropAndMiss(missed)) => Some(PostStepDrop::Miss(missed, phase.outcome())),
+        #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        Effects::One(Effect::DropAndHold) => Some(PostStepDrop::Hold(phase.outcome())),
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        Effects::One(Effect::DropAndUnchanged) => Some(PostStepDrop::Unchanged(phase.outcome())),
+        _ => invalid_transition(),
+    }
+}
+
+#[inline(never)]
+fn record_presented(
+    phase: &mut Phase,
+    clock: Option<&mut FrameClock>,
+    rt: &mut RuntimeCore,
+    submitted: Instant,
+    presents_at: Option<Instant>,
+) {
+    expect_effect(phase, Event::Presented, Effect::RecordPresented);
+    if let Some(clock) = clock { clock.presented_core(rt, submitted); }
+    rt.interaction_presented(submitted, presents_at);
+    expect_effect(phase, Event::Recorded, Effect::Settle);
+}
+
+#[cold]
+#[inline(never)]
+fn finish_missed<H: FrameHost>(phase: &mut Phase, event: Event, host: &mut H) -> Outcome {
+    let (missed, stepped, outcome) = advance_missed(phase, event);
+    host.on_missed(missed, stepped);
+    outcome
+}
+
+#[inline]
+fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H, stepped: bool) -> Result<H::Drawable, Outcome> {
     match host.acquire() {
         Acquire::Ready(drawable) => {
-            let _ = step(phase, Event::Acquired);
-            Some(drawable)
+            advance_acquired(phase, stepped);
+            Ok(drawable)
         }
-        Acquire::Missed(missed) => {
-            let Effects::One(Effect::Missed { missed, stepped }) = step(phase, Event::AcquireMissed(missed)) else { unreachable!() };
-            host.on_missed(missed, stepped);
-            None
+        Acquire::Missed(missed) => Err(finish_missed(phase, Event::AcquireMissed(missed), host)),
+    }
+}
+
+#[inline]
+fn reblend_and_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H, stepped: bool) -> Result<H::Drawable, Outcome> {
+    if !host.needs_reblend() || host.reblend() {
+        expect_effect(phase, Event::ReblendOk, Effect::Acquire);
+        return run_acquire(phase, host, stepped);
+    }
+    Err(finish_missed(phase, Event::ReblendFailed, host))
+}
+
+#[cold]
+#[inline(never)]
+fn handle_post_step_drop<H: FrameHost>(
+    phase: &mut Phase,
+    host: &mut H,
+    info: &mut StepInfo,
+    drawable: H::Drawable,
+    action: PostStepDrop,
+) -> Result<H::Drawable, Outcome> {
+    drop(drawable);
+    host.on_drawable_dropped();
+    match action {
+        PostStepDrop::Reacquire(reason) => {
+            let reacquired = if host.prepare_reacquire(reason, info) {
+                host.acquire()
+            } else {
+                Acquire::Missed(Missed::Unconfigured)
+            };
+            match reacquired {
+                Acquire::Ready(next) => {
+                    expect_effect(phase, Event::Reacquired, Effect::PostStepCheck);
+                    Ok(next)
+                }
+                Acquire::Missed(missed) => Err(finish_missed(phase, Event::ReacquireMissed(missed), host)),
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
+        PostStepDrop::Miss(missed, outcome) => {
+            host.on_missed(missed, true);
+            Err(outcome)
+        }
+        #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        PostStepDrop::Hold(outcome) => Err(outcome),
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        PostStepDrop::Unchanged(outcome) => {
+            host.on_unchanged(info);
+            Err(outcome)
         }
     }
 }
 
-/// Runs one frame through the shared [`step`] state machine for `host`.
 #[inline]
-#[doc(hidden)] pub fn run<H: FrameHost>(host: &mut H) -> Outcome {
-    let mut phase = Phase::Start;
-    let Effects::One(Effect::Gate) = step(&mut phase, Event::Begin) else { unreachable!() };
+fn run_step<H: FrameHost>(host: &mut H) -> Result<Outcome, Outcome> {
     let gate = host.gate();
-    let (mut drawable, mut info) = match step(&mut phase, Event::Gate(gate.kind())) {
-        Effects::None => return phase.outcome(),
-        Effects::One(Effect::FrameMove) => {
+    let (mut phase, action) = begin_after_gate(gate.kind());
+    let (mut drawable, mut info) = match action {
+        GateAction::Done(outcome) => return Err(outcome),
+        GateAction::FrameMove => {
             host.before_acquire();
-            let Effects::One(Effect::PreReblend) = step(&mut phase, Event::FrameMoved) else { unreachable!() };
-            if !run_pre_reblend(&mut phase, host) {
-                return phase.outcome();
-            }
-            let Some(drawable) = run_acquire(&mut phase, host) else {
-                return phase.outcome();
-            };
-            debug_assert_eq!(phase, Phase::Stepping);
+            expect_effect(&mut phase, Event::FrameMoved, Effect::PreReblend);
+            let drawable = reblend_and_acquire(&mut phase, host, false)?;
             let info = host.step_runtime();
-            let Effects::One(Effect::PostStepCheck) = step(&mut phase, Event::Stepped) else { unreachable!() };
+            expect_effect(&mut phase, Event::Stepped, Effect::PostStepCheck);
             (drawable, info)
         }
-        Effects::One(Effect::QuietStep) => {
+        GateAction::QuietStep => {
             let info = host.step_quiet();
-            let event = if host.is_unchanged(&info) { Event::QuietUnchanged } else { Event::QuietChanged };
-            match step(&mut phase, event) {
-                Effects::One(Effect::Unchanged) => {
-                    host.on_unchanged(&info);
-                    return phase.outcome();
-                }
-                Effects::One(Effect::Acquire) => {
-                    host.on_quiet_will_draw();
-                    let Some(drawable) = run_acquire(&mut phase, host) else {
-                        return phase.outcome();
-                    };
-                    (drawable, info)
-                }
-                _ => unreachable!(),
-            }
-        }
-        Effects::One(Effect::PreReblend) => {
-            let Gate::PreStepped(info) = gate else { unreachable!() };
-            if !run_pre_reblend(&mut phase, host) {
-                return phase.outcome();
-            }
-            let Some(drawable) = run_acquire(&mut phase, host) else {
-                return phase.outcome();
-            };
-            (drawable, info)
-        }
-        _ => unreachable!(),
-    };
-
-    loop {
-        let event = match host.post_step_check(&mut info) {
-            PostStepCheck::Keep => Event::PostStepKeep,
-            PostStepCheck::Reacquire(reason) => Event::PostStepReacquire(reason),
-            #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
-            PostStepCheck::Missed(missed) => Event::PostStepMissed(missed),
-            #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            PostStepCheck::Hold => Event::PostStepHold,
-            #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
-            PostStepCheck::Unchanged => Event::PostStepUnchanged,
-        };
-        match step(&mut phase, event) {
-            Effects::One(Effect::Sync) => break,
-            Effects::One(Effect::DropAndReacquire(reason)) => {
-                drop(drawable);
-                host.on_drawable_dropped();
-                let reacquired = if host.prepare_reacquire(reason, &mut info) {
-                    host.acquire()
-                } else {
-                    Acquire::Missed(Missed::Unconfigured)
-                };
-                match reacquired {
-                    Acquire::Ready(next) => {
-                        drawable = next;
-                        let Effects::One(Effect::PostStepCheck) = step(&mut phase, Event::Reacquired) else { unreachable!() };
-                    }
-                    Acquire::Missed(missed) => {
-                        let Effects::One(Effect::Missed { missed, stepped }) = step(&mut phase, Event::ReacquireMissed(missed)) else { unreachable!() };
-                        host.on_missed(missed, stepped);
-                        return phase.outcome();
-                    }
-                }
-            }
-            #[cfg(any(test, feature = "test-hooks", feature = "frame-profile"))]
-            Effects::One(Effect::DropAndMiss(missed)) => {
-                drop(drawable);
-                host.on_drawable_dropped();
-                host.on_missed(missed, true);
-                return phase.outcome();
-            }
-            #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            Effects::One(Effect::DropAndHold) => {
-                drop(drawable);
-                host.on_drawable_dropped();
-                return phase.outcome();
-            }
-            #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
-            Effects::One(Effect::DropAndUnchanged) => {
-                drop(drawable);
-                host.on_drawable_dropped();
+            if let Some(outcome) = advance_quiet(&mut phase, host.is_unchanged(&info)) {
                 host.on_unchanged(&info);
-                return phase.outcome();
+                return Err(outcome);
             }
-            _ => unreachable!(),
+            host.on_quiet_will_draw();
+            (run_acquire(&mut phase, host, true)?, info)
         }
+        GateAction::PreReblend => {
+            let Gate::PreStepped(info) = gate else { invalid_transition() };
+            (reblend_and_acquire(&mut phase, host, true)?, info)
+        }
+    };
+    while let Some(action) = advance_post_step(&mut phase, host.post_step_check(&mut info)) {
+        drawable = handle_post_step_drop(&mut phase, host, &mut info, drawable, action)?;
     }
-
     host.sync_after_step(&mut info);
-    let Effects::One(Effect::Prepare) = step(&mut phase, Event::Synced) else { unreachable!() };
+    expect_effect(&mut phase, Event::Synced, Effect::Prepare);
     let mut prepared = match host.prepare_render(drawable, &mut info) {
         RenderPrep::Ready(prepared) => {
-            let Effects::One(Effect::Render) = step(&mut phase, Event::Prepared) else { unreachable!() };
+            expect_effect(&mut phase, Event::Prepared, Effect::Render);
             prepared
         }
         #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
-        RenderPrep::Abort => {
-            let Effects::None = step(&mut phase, Event::PrepareAborted) else { unreachable!() };
-            return phase.outcome();
-        }
+        RenderPrep::Abort => return Err(finish_none(&mut phase, Event::PrepareAborted)),
     };
     let comp_animating = host.render(&mut prepared, &info);
     info.animating |= comp_animating;
-    let Effects::One(Effect::Present) = step(&mut phase, Event::Rendered) else { unreachable!() };
+    expect_effect(&mut phase, Event::Rendered, Effect::Present);
     let submitted = host.submit_and_present(prepared, &info);
-    let Effects::One(Effect::RecordPresented) = step(&mut phase, Event::Presented) else { unreachable!() };
-    {
-        let (clock, rt) = host.present_targets();
-        if let Some(clock) = clock {
-            clock.presented_core(rt, submitted);
-        }
-        rt.interaction_presented(submitted, info.presents_at);
-    }
-    let Effects::One(Effect::Settle) = step(&mut phase, Event::Recorded) else { unreachable!() };
+    let (clock, rt) = host.present_targets();
+    record_presented(&mut phase, clock, rt, submitted, info.presents_at);
     host.settle(submitted, &info);
-    let Effects::None = step(&mut phase, Event::Settled) else { unreachable!() };
-    phase.outcome()
+    Ok(finish_none(&mut phase, Event::Settled))
+}
+
+/// Runs one frame through the shared [`step`] state machine for `host`.
+#[doc(hidden)] pub fn run<H: FrameHost>(host: &mut H) -> Outcome {
+    match run_step(host) {
+        Ok(outcome) | Err(outcome) => outcome,
+    }
 }
 
 /// Uploads dirty images, optionally kicks off asynchronous native-surface pipeline compilation,

@@ -8,7 +8,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// found, say whether it can be copied.
     fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
-        let node_unshiftable_shape = self.paint.fast.get_mut().is_some_and(|fast| std::mem::take(&mut fast.node_unshiftable_shape));
+        let (node_unshiftable_shape, node_clip_culled_shape) = self.paint.fast.get_mut().map_or((false, false), |fast| {
+            (std::mem::take(&mut fast.node_unshiftable_shape), std::mem::take(&mut fast.node_clip_culled_shape))
+        });
         let (node_unquantized_tri, open_start, inst_start, capture_slot) = {
             let k = self.paint.keep.or_insert();
             let node_unquantized_tri = std::mem::take(&mut k.node_unquantized_tri);
@@ -26,6 +28,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 crate::runtime::paint::shape::ShapeEmitFlags {
                     unquantized_tri: node_unquantized_tri,
                     unshiftable: node_unshiftable_shape,
+                    clip_culled: node_clip_culled_shape,
                 },
                 open_start.pages as usize,
                 inst_start,
@@ -187,6 +190,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             let k = keep_slot.or_insert();
             let guard = super::bank::StampGuard {
                 text_fill_gen: self.tree.text_fill_gen,
+                text_release_gen: self.tree.text_release_gen,
                 eager_cull_release_gen: self.commit.eager_scroll_cull.release_gen,
                 defer_patch_gen: self.commit.memo_reuse.defer_patch_gen,
                 defer_flag_gen: self.commit.memo_reuse.defer_flag_gen,
@@ -198,7 +202,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 has_sticky: self.tree.has_sticky,
             };
             let next_guard = (!scene_pending && !defer_pending && guard.key.is_some()).then_some(guard);
-            if k.cur_bank_stamps.len() == n {
+            if k.cur_bank_stamps.len() == n
+                && (!k.swapped_from_bank || k.bank_text_release_gen == self.tree.text_release_gen)
+            {
                 super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree.nodes, inh);
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]

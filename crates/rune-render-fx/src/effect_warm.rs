@@ -14,6 +14,8 @@
 //! `Rgba16Float` into `Renderer::extra` ahead of time) ensures glass-only frames never allocate
 //! an extra window-sized `Rgba16Float` backdrop texture.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod builders;
 pub mod hooks;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pace;
@@ -50,7 +52,8 @@ pub struct WarmedIsolation {
     /// Uber pipeline targeting `Renderer::layer_format()`.
     pub target: rune_gpu::RenderPipeline,
     /// Layer composite pipelines using the `"vs"` vertex entry; empty when `vertex_entry == "vs"`
-    /// because the renderer clones its main / `extra` pipelines instead of compiling duplicates.
+    /// outside Windows DX12 WARP because the renderer clones its main / `extra` pipelines instead
+    /// of compiling duplicates. On Windows DX12 WARP, carries `PINNED_SLOT_LAYER` composites.
     pub composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
@@ -306,6 +309,7 @@ pub struct WarmJob {
     pub bind_layout: rune_gpu::BindGroupLayout,
     pub shader: Option<dxbc::Shaders>,
     pub uber_key: super::pipelines::cache::UberKey,
+    pub is_software_adapter: bool,
     pub format: rune_gpu::TextureFormat,
     pub layer_format: rune_gpu::TextureFormat,
     pub vertex_entry: &'static str,

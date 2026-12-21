@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use super::ast::*;
 use super::check::{ConstValue, Type, ValidatedModule};
@@ -30,7 +30,7 @@ use bindings::{
 };
 use helpers::*;
 use io::{SpecialConstantsNames, hlsl_param_io, hlsl_return_io};
-use ptr::{PtrTarget, collect_io_struct_kinds};
+use ptr::{PtrTarget, ScopeLog, ScopeUndo, collect_io_struct_kinds};
 use super::{WgslError, WgslStage};
 
 /// Options controlling WGSL -> HLSL SM 5.1 translation.
@@ -94,7 +94,9 @@ pub(super) struct HlslWriter<'a> {
     ptr_lets: HashMap<String, PtrTarget>,
     pub(super) local_consts: HashMap<String, ConstValue>,
     pub(super) local_renames: HashMap<String, String>,
-    reserved_names: HashSet<String>,
+    scope: ScopeLog,
+    module_reserved_names: HashSet<String>,
+    fn_reserved_names: HashSet<String>,
     local_rename_counter: u64,
     pub(super) const_map: HashMap<&'a str, &'a ConstDecl>,
     pub(super) const_types_cache: RefCell<HashMap<String, String>>,
@@ -115,6 +117,29 @@ pub(super) enum IoKind {
     FragmentOutput,
 }
 
+const SPACES: &str = "                                                                ";
+
+#[derive(Clone, Copy)]
+pub(super) struct Indent(usize);
+
+impl fmt::Display for Indent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rem = self.0.saturating_mul(4);
+        while rem > 0 {
+            let n = rem.min(SPACES.len());
+            f.write_str(&SPACES[..n])?;
+            rem -= n;
+        }
+        Ok(())
+    }
+}
+
+fn insert_reserved(set: &mut HashSet<String>, name: &str) {
+    let escaped = hlsl_ident(name);
+    if escaped != name { set.insert(name.to_owned()); }
+    set.insert(escaped);
+}
+
 impl<'a> HlslWriter<'a> {
     pub(super) fn new(module: &'a ValidatedModule, opts: &'a HlslOptions) -> Self {
         let struct_names = module.structs().keys().cloned().collect();
@@ -133,6 +158,12 @@ impl<'a> HlslWriter<'a> {
             }
         }
         let const_map = module.ast.consts.iter().map(|c| (c.name.as_str(), c)).collect();
+        let mut module_reserved_names = HashSet::new();
+        for g in module.globals() { insert_reserved(&mut module_reserved_names, &g.name); }
+        for c in &module.ast.consts { insert_reserved(&mut module_reserved_names, &c.name); }
+        for o in &module.ast.overrides { insert_reserved(&mut module_reserved_names, &o.name); }
+        for s in &module.ast.structs { insert_reserved(&mut module_reserved_names, &s.name); }
+        for d in &module.ast.functions { insert_reserved(&mut module_reserved_names, &d.name); }
         Self {
             module,
             opts,
@@ -149,7 +180,9 @@ impl<'a> HlslWriter<'a> {
             ptr_lets: HashMap::new(),
             local_consts: HashMap::new(),
             local_renames: HashMap::new(),
-            reserved_names: HashSet::new(),
+            scope: ScopeLog::default(),
+            module_reserved_names,
+            fn_reserved_names: HashSet::new(),
             local_rename_counter: 0,
             const_map,
             const_types_cache: RefCell::new(HashMap::new()),
@@ -164,42 +197,47 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
+    fn is_reserved(&self, name: &str) -> bool {
+        self.module_reserved_names.contains(name) || self.fn_reserved_names.contains(name)
+    }
+
+    fn reserve_name(&mut self, name: String) -> bool {
+        !self.module_reserved_names.contains(&name) && self.fn_reserved_names.insert(name)
+    }
+
+    fn bind_local(&mut self, name: &str, scalar: Option<String>, array_elem: Option<String>) {
+        self.scope.set(&mut self.ptr_lets, name, None, ScopeUndo::Ptr);
+        self.scope.set(&mut self.local_consts, name, None, ScopeUndo::Const);
+        self.scope.set(&mut self.locals, name, scalar, ScopeUndo::Local);
+        self.scope.set(&mut self.local_array_elems, name, array_elem, ScopeUndo::Array);
+    }
+
     pub(super) fn alloc_temp(&self, prefix: &str) -> String {
         loop {
             let id = self.temp_counter.get();
             self.temp_counter.set(id + 1);
             let candidate = format!("{prefix}_{id}");
-            if !self.reserved_names.contains(&candidate) {
-                return candidate;
-            }
+            if !self.is_reserved(&candidate) { return candidate; }
         }
     }
 
-    fn take_hoisted(&self) -> Vec<String> {
-        std::mem::take(&mut *self.hoisted_stmts.borrow_mut())
+    fn take_hoisted(&self) -> Vec<String> { std::mem::take(&mut *self.hoisted_stmts.borrow_mut()) }
+
+    fn write_hoisted(&mut self, stmts: &[String], pad: Indent) {
+        for s in stmts { writeln!(self.out, "{pad}{s}").ok(); }
     }
 
-    fn write_hoisted(&mut self, stmts: &[String], pad: &str) {
-        for s in stmts {
-            writeln!(self.out, "{pad}{s}").ok();
-        }
-    }
-
-    pub(super) fn flush_hoisted(&mut self, pad: &str) {
+    pub(super) fn flush_hoisted(&mut self, pad: Indent) {
         let stmts = self.take_hoisted();
         self.write_hoisted(&stmts, pad);
     }
 
     fn alloc_continuing_flag(&mut self) -> String {
-        if self.reserved_names.insert("_rune_cont".to_owned()) {
-            return "_rune_cont".to_owned();
-        }
+        if self.reserve_name("_rune_cont".to_owned()) { return "_rune_cont".to_owned(); }
         let mut n = 1usize;
         loop {
             let candidate = format!("_rune_cont_{n}");
-            if self.reserved_names.insert(candidate.clone()) {
-                return candidate;
-            }
+            if self.reserve_name(candidate.clone()) { return candidate; }
             n += 1;
         }
     }
@@ -251,37 +289,15 @@ impl<'a> HlslWriter<'a> {
         self.ptr_lets.clear();
         self.local_consts.clear();
         self.local_renames.clear();
-        self.reserved_names.clear();
+        self.scope.clear();
+        self.fn_reserved_names.clear();
         self.local_rename_counter = 0;
         self.continuing_stack.clear();
         self.hoisted_stmts.borrow_mut().clear();
         *self.ptr_idx_pre_decls.borrow_mut() = None;
         self.temp_counter.set(0);
-        for g in self.module.globals() {
-            self.reserved_names.insert(g.name.clone());
-            self.reserved_names.insert(hlsl_ident(&g.name));
-        }
-        for c in &self.module.ast.consts {
-            self.reserved_names.insert(c.name.clone());
-            self.reserved_names.insert(hlsl_ident(&c.name));
-        }
-        for o in &self.module.ast.overrides {
-            self.reserved_names.insert(o.name.clone());
-            self.reserved_names.insert(hlsl_ident(&o.name));
-        }
-        for s in &self.module.ast.structs {
-            self.reserved_names.insert(s.name.clone());
-            self.reserved_names.insert(hlsl_ident(&s.name));
-        }
-        for decl in &self.module.ast.functions {
-            self.reserved_names.insert(decl.name.clone());
-            self.reserved_names.insert(hlsl_ident(&decl.name));
-        }
-        for p in &f.params {
-            self.reserved_names.insert(p.name.clone());
-            self.reserved_names.insert(hlsl_ident(&p.name));
-        }
-        collect_stmt_local_names(&f.body, &mut self.reserved_names);
+        for p in &f.params { insert_reserved(&mut self.fn_reserved_names, &p.name); }
+        collect_stmt_local_names(&f.body, &mut self.fn_reserved_names);
         let ep = if stage.is_some() { self.module.entry_point(&f.name) } else { None };
         if stage == Some(WgslStage::Compute)
             && let Some(ep) = ep
@@ -319,15 +335,9 @@ impl<'a> HlslWriter<'a> {
                     ("", self.hlsl_type_expr(&p.ty), String::new(), None, false)
                 };
             let pname = self.alloc_local_ident(&p.name);
-            self.local_consts.remove(&p.name);
-            if let Some(elem_ty) = arr_elem {
-                self.locals.remove(&p.name);
-                self.local_array_elems.insert(p.name.clone(), elem_ty);
-            } else {
-                self.locals.insert(p.name.clone(), base_ty.clone());
-            }
+            self.bind_local(&p.name, arr_elem.is_none().then(|| base_ty.clone()), arr_elem);
             if is_ptr {
-                self.ptr_lets.insert(p.name.clone(), PtrTarget::Lvalue(pname.clone()));
+                self.scope.set(&mut self.ptr_lets, &p.name, Some(PtrTarget::Lvalue(pname.clone())), ScopeUndo::Ptr);
             }
             write!(self.out, "{mods}{ptr_mod}{base_ty} {pname}{dims}{sem}").ok();
         }
@@ -362,14 +372,14 @@ impl<'a> HlslWriter<'a> {
             || self.const_map.keys().any(|k| shadows_ident(*k))
             || self.module.ast.overrides.iter().any(|o| shadows_ident(&o.name));
         if !shadows {
-            self.local_renames.remove(name);
+            self.scope.set(&mut self.local_renames, name, None, ScopeUndo::Rename);
             return escaped;
         }
         loop {
             let candidate = format!("_rune_loc_{name}_{}", self.local_rename_counter);
             self.local_rename_counter += 1;
-            if self.reserved_names.insert(candidate.clone()) {
-                self.local_renames.insert(name.to_owned(), candidate.clone());
+            if self.reserve_name(candidate.clone()) {
+                self.scope.set(&mut self.local_renames, name, Some(candidate.clone()), ScopeUndo::Rename);
                 return candidate;
             }
         }
@@ -380,16 +390,14 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize) -> Result<(), WgslError> {
-        let saved = self.save_local_scope();
-        for s in stmts {
-            self.write_stmt(s, indent)?;
-        }
-        self.restore_local_scope(saved);
-        Ok(())
+        let mark = self.enter_local_scope();
+        let res = stmts.iter().try_for_each(|s| self.write_stmt(s, indent));
+        self.leave_local_scope(mark);
+        res
     }
 
     fn write_stmt(&mut self, stmt: &Stmt, indent: usize) -> Result<(), WgslError> {
-        let pad = "    ".repeat(indent);
+        let pad = Indent(indent);
         match stmt {
             Stmt::Block(stmts) => {
                 writeln!(self.out, "{pad}{{").ok();
@@ -397,39 +405,39 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::Let { name, init, .. } if self.try_bind_ptr_let(name, init) => {
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let cv = matches!(stmt, Stmt::Const { .. }).then(|| self.eval_const_scoped(init, ty.as_ref())).flatten();
                 let decl = self.format_local_decl(name, ty.as_ref(), Some(init), true, "float")?;
-                if let Some(v) = cv { self.local_consts.insert(name.clone(), v); }
-                self.flush_hoisted(&pad);
+                if let Some(v) = cv { self.scope.set(&mut self.local_consts, name, Some(v), ScopeUndo::Const); }
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}{decl};").ok();
             }
             Stmt::Var { name, ty, init, .. } => {
                 let decl =
                     self.format_local_decl(name, ty.as_ref(), init.as_ref(), false, "float")?;
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}{decl};").ok();
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
                 if let Some(store) = self.try_emit_raw_storage_store(lhs, *op, rhs) {
-                    self.flush_hoisted(&pad);
+                    self.flush_hoisted(pad);
                     writeln!(self.out, "{pad}{store};").ok();
                     return Ok(());
                 }
                 if let Some(split) = self.try_emit_split_mat_member_write(lhs, *op, rhs) {
-                    self.flush_hoisted(&pad);
+                    self.flush_hoisted(pad);
                     writeln!(self.out, "{pad}{split}").ok();
                     return Ok(());
                 }
                 let stmt_s = self.emit_assign_expr(lhs, *op, rhs);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}{stmt_s};").ok();
             }
             Stmt::PhonyAssign { rhs, .. } => {
                 let r = self.emit_expr(rhs);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 if !r.is_empty() {
                     writeln!(self.out, "{pad}{r};").ok();
                 }
@@ -438,18 +446,18 @@ impl<'a> HlslWriter<'a> {
                 let one = Expr::Lit(Literal::Int(1, Some('u')));
                 let op = if *incr { AssignOp::Add } else { AssignOp::Sub };
                 if let Some(store) = self.try_emit_raw_storage_store(lhs, op, &one) {
-                    self.flush_hoisted(&pad);
+                    self.flush_hoisted(pad);
                     writeln!(self.out, "{pad}{store};").ok();
                     return Ok(());
                 }
                 let l = self.emit_expr(lhs);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}{l}{};", if *incr { "++" } else { "--" }).ok();
             }
             Stmt::Return { value, .. } => match value {
                 Some(v) => {
                     let e = self.emit_expr(v);
-                    self.flush_hoisted(&pad);
+                    self.flush_hoisted(pad);
                     writeln!(self.out, "{pad}return {e};").ok();
                 }
                 None => {
@@ -458,7 +466,7 @@ impl<'a> HlslWriter<'a> {
             },
             Stmt::If { cond, then_body, else_body, .. } => {
                 let c = self.emit_expr(cond);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}if ({c}) {{").ok();
                 self.write_scoped_stmts(then_body, indent + 1)?;
                 if let Some(eb) = else_body {
@@ -468,7 +476,7 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::For { init, cond, update, body, .. } => {
-                self.write_for_stmt(init.as_deref(), cond.as_ref(), update.as_deref(), body, indent, &pad)?;
+                self.write_for_stmt(init.as_deref(), cond.as_ref(), update.as_deref(), body, indent)?;
             }
             Stmt::While { cond, body, .. } => {
                 let c = self.emit_expr(cond);
@@ -476,9 +484,9 @@ impl<'a> HlslWriter<'a> {
                 if hoisted.is_empty() {
                     writeln!(self.out, "{pad}while ({c}) {{").ok();
                 } else {
-                    let inner_pad = "    ".repeat(indent + 1);
+                    let inner_pad = Indent(indent + 1);
                     writeln!(self.out, "{pad}while (true) {{").ok();
-                    self.write_hoisted(&hoisted, &inner_pad);
+                    self.write_hoisted(&hoisted, inner_pad);
                     writeln!(self.out, "{inner_pad}if (!({c})) {{ break; }}").ok();
                 }
                 self.continuing_stack.push(HlslLoopFrame::Plain);
@@ -503,7 +511,7 @@ impl<'a> HlslWriter<'a> {
                     self.continuing_stack.push(HlslLoopFrame::SwitchInContinuing(flag.clone()));
                 }
                 let sel = self.emit_expr(selector);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 writeln!(self.out, "{pad}switch ({sel}) {{").ok();
                 for case in cases {
                     for s in &case.selectors {
@@ -548,7 +556,7 @@ impl<'a> HlslWriter<'a> {
             }
             Stmt::Expr(e) => {
                 let s = self.emit_expr(e);
-                self.flush_hoisted(&pad);
+                self.flush_hoisted(pad);
                 if !s.is_empty() {
                     writeln!(self.out, "{pad}{s};").ok();
                 }
@@ -558,15 +566,20 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn write_for_stmt(
-        &mut self,
-        init: Option<&Stmt>,
-        cond: Option<&Expr>,
-        update: Option<&Stmt>,
-        body: &[Stmt],
-        indent: usize,
-        pad: &str,
+        &mut self, init: Option<&Stmt>, cond: Option<&Expr>, update: Option<&Stmt>,
+        body: &[Stmt], indent: usize,
     ) -> Result<(), WgslError> {
-        let saved = self.save_local_scope();
+        let mark = self.enter_local_scope();
+        let res = self.write_for_body(init, cond, update, body, indent);
+        self.leave_local_scope(mark);
+        res
+    }
+
+    fn write_for_body(
+        &mut self, init: Option<&Stmt>, cond: Option<&Expr>, update: Option<&Stmt>,
+        body: &[Stmt], indent: usize,
+    ) -> Result<(), WgslError> {
+        let pad = Indent(indent);
         let init_s = match init {
             Some(s) => self.inline_simple_stmt(s)?,
             None => String::new(),
@@ -587,9 +600,9 @@ impl<'a> HlslWriter<'a> {
             self.continuing_stack.pop();
         } else {
             let hdr_upd = if upd_hoisted.is_empty() { upd_s.as_str() } else { "" };
-            let inner_pad = "    ".repeat(indent + 1);
+            let inner_pad = Indent(indent + 1);
             writeln!(self.out, "{pad}for ({init_s}; true; {hdr_upd}) {{").ok();
-            self.write_hoisted(&cond_hoisted, &inner_pad);
+            self.write_hoisted(&cond_hoisted, inner_pad);
             if !cond_s.is_empty() {
                 writeln!(self.out, "{inner_pad}if (!({cond_s})) {{ break; }}").ok();
             }
@@ -608,52 +621,52 @@ impl<'a> HlslWriter<'a> {
                     "{inner_pad}    {flag} = true;\n{inner_pad}}} while (false);\n{inner_pad}if (!{flag}) {{ break; }}"
                 )
                 .ok();
-                self.write_hoisted(&upd_hoisted, &inner_pad);
+                self.write_hoisted(&upd_hoisted, inner_pad);
                 if !upd_s.is_empty() {
                     writeln!(self.out, "{inner_pad}{upd_s};").ok();
                 }
             }
         }
         writeln!(self.out, "{pad}}}").ok();
-        self.restore_local_scope(saved);
         Ok(())
     }
 
     fn write_loop_with_continuing(
-        &mut self,
-        body: &[Stmt],
-        cont: &[Stmt],
-        indent: usize,
+        &mut self, body: &[Stmt], cont: &[Stmt], indent: usize,
     ) -> Result<(), WgslError> {
         let flag = self.alloc_continuing_flag();
-        let pre_pad = "    ".repeat(indent + 1);
-        let body_pad = "    ".repeat(indent + 2);
-        let saved = self.save_local_scope();
+        let mark = self.enter_local_scope();
+        let res = self.write_loop_with_continuing_body(body, cont, indent, &flag);
+        self.leave_local_scope(mark);
+        res
+    }
+
+    fn write_loop_with_continuing_body(
+        &mut self, body: &[Stmt], cont: &[Stmt], indent: usize, flag: &str,
+    ) -> Result<(), WgslError> {
+        let pre_pad = Indent(indent + 1);
+        let body_pad = Indent(indent + 2);
         let saved_out = std::mem::take(&mut self.out);
         let mut pre_decls = Vec::new();
-        self.continuing_stack.push(HlslLoopFrame::Continuing(flag.clone()));
+        self.continuing_stack.push(HlslLoopFrame::Continuing(flag.to_owned()));
         let mut body_res = Ok(());
         for s in body {
             let r = match s {
                 Stmt::Let { name, init, .. }
-                    if self.try_bind_loop_ptr_let(
-                        name,
-                        init,
-                        &pre_pad,
-                        &body_pad,
-                        &mut pre_decls,
-                    ) =>
+                    if self.try_bind_loop_ptr_let(name, init, pre_pad, body_pad, &mut pre_decls) =>
                 {
                     Ok(())
                 }
                 Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                     let cv = matches!(s, Stmt::Const { .. }).then(|| self.eval_const_scoped(init, ty.as_ref())).flatten();
-                    let res = self.emit_hoisted_loop_decl(name, ty.as_ref(), Some(init), &pre_pad, &body_pad, &mut pre_decls);
-                    if res.is_ok() && let Some(v) = cv { self.local_consts.insert(name.clone(), v); }
+                    let res = self.emit_hoisted_loop_decl(name, ty.as_ref(), Some(init), pre_pad, body_pad, &mut pre_decls);
+                    if res.is_ok() && let Some(v) = cv {
+                        self.scope.set(&mut self.local_consts, name, Some(v), ScopeUndo::Const);
+                    }
                     res
                 }
                 Stmt::Var { name, ty, init, .. } => {
-                    self.emit_hoisted_loop_decl(name, ty.as_ref(), init.as_ref(), &pre_pad, &body_pad, &mut pre_decls)
+                    self.emit_hoisted_loop_decl(name, ty.as_ref(), init.as_ref(), pre_pad, body_pad, &mut pre_decls)
                 }
                 other => self.write_stmt(other, indent + 2),
             };
@@ -675,12 +688,9 @@ impl<'a> HlslWriter<'a> {
         writeln!(self.out, "{pre_pad}}} while (false);").ok();
         writeln!(self.out, "{pre_pad}if (!{flag}) {{ break; }}").ok();
         self.continuing_stack.push(HlslLoopFrame::Plain);
-        for s in cont {
-            self.write_stmt(s, indent + 1)?;
-        }
+        let cont_res = cont.iter().try_for_each(|s| self.write_stmt(s, indent + 1));
         self.continuing_stack.pop();
-        self.restore_local_scope(saved);
-        Ok(())
+        cont_res
     }
 
     fn emit_hoisted_loop_decl(
@@ -688,8 +698,8 @@ impl<'a> HlslWriter<'a> {
         name: &str,
         ty: Option<&TypeExpr>,
         init: Option<&Expr>,
-        pre_pad: &str,
-        body_pad: &str,
+        pre_pad: Indent,
+        body_pad: Indent,
         pre_decls: &mut Vec<String>,
     ) -> Result<(), WgslError> {
         if let Some((elem_ty, len)) = self.resolve_hlsl_array_spec(ty, init) {
@@ -704,10 +714,7 @@ impl<'a> HlslWriter<'a> {
             };
             self.flush_hoisted(body_pad);
             let decl_name = self.alloc_local_ident(name);
-            self.ptr_lets.remove(name);
-            self.local_consts.remove(name);
-            self.locals.remove(name);
-            self.local_array_elems.insert(name.to_owned(), elem_ty.clone());
+            self.bind_local(name, None, Some(elem_ty.clone()));
             pre_decls.push(format!("{pre_pad}{elem_ty} {decl_name}[{len}] = ({elem_ty}[{len}])0;"));
             match arr_init {
                 ArrInit::Elems(elems) => {
@@ -734,10 +741,7 @@ impl<'a> HlslWriter<'a> {
         let rhs = init.map(|e| self.emit_expr(e));
         self.flush_hoisted(body_pad);
         let decl_name = self.alloc_local_ident(name);
-        self.ptr_lets.remove(name);
-        self.local_consts.remove(name);
-        self.local_array_elems.remove(name);
-        self.locals.insert(name.to_owned(), ty_str.clone());
+        self.bind_local(name, Some(ty_str.clone()), None);
         pre_decls.push(format!("{pre_pad}{ty_str} {decl_name} = ({ty_str})0;"));
         if let Some(rhs) = rhs {
             writeln!(self.out, "{body_pad}{decl_name} = {rhs};").ok();
@@ -756,10 +760,7 @@ impl<'a> HlslWriter<'a> {
         let kw = if is_const { "const " } else { "" };
         if let Some((elem_ty, len, rhs)) = self.try_format_array_init(ty, init) {
             let decl_name = self.alloc_local_ident(name);
-            self.ptr_lets.remove(name);
-            self.local_consts.remove(name);
-            self.locals.remove(name);
-            self.local_array_elems.insert(name.to_owned(), elem_ty.clone());
+            self.bind_local(name, None, Some(elem_ty.clone()));
             return Ok(format!("{kw}{elem_ty} {decl_name}[{len}] = {rhs}"));
         }
         if self.is_array_decl(ty, init) {
@@ -773,10 +774,7 @@ impl<'a> HlslWriter<'a> {
             .unwrap_or_else(|| default_ty.to_owned());
         let rhs = init.map(|e| self.emit_expr(e));
         let decl_name = self.alloc_local_ident(name);
-        self.ptr_lets.remove(name);
-        self.local_consts.remove(name);
-        self.local_array_elems.remove(name);
-        self.locals.insert(name.to_owned(), ty_str.clone());
+        self.bind_local(name, Some(ty_str.clone()), None);
         Ok(match rhs {
             Some(rhs) => format!("{kw}{ty_str} {decl_name} = {rhs}"),
             None => format!("{kw}{ty_str} {decl_name} = ({ty_str})0"),

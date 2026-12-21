@@ -88,7 +88,7 @@ impl BankStamp {
         origin: [f64; 2],
         exact_size: [f32; 2],
     ) -> Self {
-        if n.input.is_some() || n.is_secure() || n.has_table_overflow() {
+        if n.input.is_some() || n.is_secure() || n.has_table_overflow() || n.layout_released() {
             return Self::NONE;
         }
         let layout_tag: (u8, u64) = match n.text_layout() {
@@ -217,7 +217,7 @@ fn resolve_resting_top_down(
 /// epoch changes, or shared paint-key / sticky-state transitions).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StampGuard {
-    pub(super) text_fill_gen: u64,
+    pub(super) text_fill_gen: u64, pub(super) text_release_gen: u64,
     pub(super) eager_cull_release_gen: u64,
     pub(super) defer_patch_gen: u64,
     pub(super) defer_flag_gen: u64,
@@ -712,6 +712,7 @@ impl ParkedPaintFrame {
         k.prev_cache_overflow = true;
         k.prev_growth_dirty.clear();
         k.prev_growth_dirty_overflow = true;
+        k.prev_exiting_start = 0;
         k.deferred_recs.clear();
         k.deferred_recs_all = false;
         k.deferred_recs_stamp = None;

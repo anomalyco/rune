@@ -24,6 +24,7 @@ use super::window::FrameCallbackState;
 const XDG_TOPLEVEL_STATE_SUSPENDED: u32 = 9;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const WL_SEAT_CAPABILITY_TOUCH: u32 = 4;
 const WL_POINTER_AXIS_VERTICAL: u32 = 0;
 const WL_POINTER_BUTTON_RELEASED: u32 = 0;
 const WL_POINTER_BUTTON_PRESSED: u32 = 1;
@@ -835,6 +836,92 @@ fn wayland_pointer_position_survives_keyboard_leave_and_tracks_active_seat() {
 
     drop(win2);
     drop(win1);
+    drop(active);
+    let _ = event_loop.state.borrow_mut().take_closed_windows();
+}
+
+#[test]
+fn windowless_event_loop_defers_seat_device_binds_until_create_window() {
+    let Ok((client, mut server)) = UnixStream::pair() else {
+        return;
+    };
+    server.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+    let Ok(conn) = Connection::from_socket(client) else {
+        return;
+    };
+
+    let handshake = thread::spawn(move || -> Result<(UnixStream, u32, Vec<(u32, u16, Vec<u8>)>), String> {
+        let mut registry_id = 0u32;
+        let mut seat_id = 0u32;
+        let mut sync_count = 0u32;
+        let mut seen = Vec::new();
+        while sync_count < 2 {
+            let (sender, opcode, payload) = read_blocking_msg(&mut server)
+                .map_err(|e| format!("handshake failed after {sync_count}/2 syncs: {e}"))?;
+            seen.push((sender, opcode, payload.clone()));
+            if sender == 1 && opcode == wl_display::REQ_GET_REGISTRY_OPCODE {
+                registry_id = read_u32(&payload, 0);
+                send_registry_global(&mut server, registry_id, 1, "wl_compositor", 6);
+                send_registry_global(&mut server, registry_id, 2, "xdg_wm_base", 6);
+                send_registry_global(&mut server, registry_id, 3, "wl_seat", 5);
+                #[cfg(feature = "wayland-full")]
+                send_registry_global(&mut server, registry_id, 4, "zwp_text_input_manager_v3", 1);
+            } else if sender == registry_id && registry_id != 0 && opcode == wl_registry::REQ_BIND_OPCODE {
+                let name = read_u32(&payload, 0);
+                let padded = (read_u32(&payload, 4) as usize).next_multiple_of(4);
+                let new_id = read_u32(&payload, 12 + padded);
+                if name == 3 {
+                    seat_id = new_id;
+                    let caps = WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD | WL_SEAT_CAPABILITY_TOUCH;
+                    send_wire_words(&mut server, new_id, wl_seat::EVT_CAPABILITIES_OPCODE, &[caps]);
+                }
+            } else if sender == 1 && opcode == wl_display::REQ_SYNC_OPCODE {
+                send_callback_done(&mut server, read_u32(&payload, 0), sync_count);
+                sync_count += 1;
+            }
+        }
+        Ok((server, seat_id, seen))
+    });
+
+    let event_loop = WaylandEventLoop::<()>::from_connection(conn).expect("init event loop");
+    let (mut server, seat_id, mut msgs) = handshake.join().expect("join").expect("handshake");
+    assert_ne!(seat_id, 0, "wl_seat global must be bound");
+    event_loop.conn.flush().expect("flush");
+    msgs.extend(drain_wire_msgs(&mut server));
+
+    let count_op = |list: &[(u32, u16, Vec<u8>)], op: u16| {
+        list.iter().filter(|(s, o, _)| *s == seat_id && *o == op).count()
+    };
+    assert_eq!(count_op(&msgs, wl_seat::REQ_GET_POINTER_OPCODE), 0, "no get_pointer before create_window");
+    assert_eq!(count_op(&msgs, wl_seat::REQ_GET_KEYBOARD_OPCODE), 0, "no get_keyboard before create_window");
+    assert_eq!(count_op(&msgs, wl_seat::REQ_GET_TOUCH_OPCODE), 0, "no get_touch before create_window");
+    {
+        let st = event_loop.state.borrow();
+        let seat = st.seats.values().next().expect("seat state");
+        assert!(!st.seats_activated);
+        assert!(seat.capabilities.contains(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard | wl_seat::Capability::Touch));
+        assert!(seat.pointer.is_none() && seat.keyboard.is_none() && seat.touch.is_none());
+        #[cfg(feature = "wayland-full")]
+        assert!(seat.text_input.is_none());
+    }
+
+    // Live serial forwarding works while windowless (e.g. from layer_shell's shared seat).
+    let display_ptr = event_loop.conn.backend().display_ptr() as usize;
+    crate::platform::wayland::record_live_serial_event(display_ptr, crate::platform::wayland::WaylandSerialEvent::PointerEnter { seat: 3, surface: 99 });
+    crate::platform::wayland::record_live_serial_event(display_ptr, crate::platform::wayland::WaylandSerialEvent::PointerButton { seat: 3, serial: 77, pressed: true });
+    assert_eq!(crate::platform::wayland::latest_input_serial(display_ptr).map(|s| s.serial), Some(77));
+
+    // Creating the first window activates all cached seat capabilities at once.
+    let active = event_loop.make_active_loop();
+    let window = active.create_window(WindowAttributes::default()).expect("create window");
+    event_loop.conn.flush().expect("flush after create_window");
+    let after = drain_wire_msgs(&mut server);
+    assert_eq!(count_op(&after, wl_seat::REQ_GET_POINTER_OPCODE), 1);
+    assert_eq!(count_op(&after, wl_seat::REQ_GET_KEYBOARD_OPCODE), 1);
+    assert_eq!(count_op(&after, wl_seat::REQ_GET_TOUCH_OPCODE), 1);
+    assert!(event_loop.state.borrow().seats_activated);
+
+    drop(window);
     drop(active);
     let _ = event_loop.state.borrow_mut().take_closed_windows();
 }

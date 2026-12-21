@@ -13127,6 +13127,182 @@ test('browserShortcut covers macOS/non-macOS browser chords, Emacs Ctrl separati
     }
 });
 
+test('keydown defers preventDefault on unconsumed macOS Control chords in active text fields', () => {
+    const mountWith = ({ platform, automation = false }) => {
+        const { doc, body } = installDom({ platform });
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        let consumeCtrlW = false;
+        let h;
+        h = bridge.mount(canvas, msg => {
+            const ev = JSON.parse(msg);
+            events.push(ev);
+            if (ev.kind === 'key' && consumeCtrlW && ev.ctrl && (ev.key.toLowerCase() === 'w' || ev.code === 'KeyW')) {
+                bridge.syncKey(h, true);
+            }
+        }, false, false, false, 'data-testid', automation);
+        return { doc, canvas, events, h, setConsume(v) { consumeCtrlW = v; } };
+    };
+
+    // 1. macOS text proxy: unconsumed non-built-in Ctrl chords stay un-prevented and still forward.
+    const mac = mountWith({ platform: 'MacIntel' });
+    try {
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+
+        // Stale syncKey(true) before keydown must not leak into an unconsumed chord.
+        bridge.syncKey(mac.h, true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.deepEqual(mac.events, [
+            { kind: 'key', key: 'w', code: 'KeyW', shift: false, ctrl: true, alt: false, meta: false, repeat: false },
+        ]);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'W', code: 'KeyW', ctrlKey: true, shiftKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true, altKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'a', code: 'KeyA', ctrlKey: true, altKey: true }), false);
+
+        // Single-line input shares the same deferred pass-through.
+        bridge.sync(mac.h, 'single', 'one two', 0, 7, 7, false, true, 'text', '');
+        bridge.activate(mac.h);
+        assert.equal(dispatchKeydown(mac.h.input, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+
+        // 2. Consumed Ctrl+W prevents default synchronously, then resets for the next press.
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.setConsume(true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        mac.setConsume(false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+
+        // 3. Built-in macOS control_binding_on chords (held & !SHIFT == CTRL) stay prevented.
+        for (const ch of ['a', 'b', 'e', 'f', 'p', 'n', 'd', 'h', 'k']) {
+            assert.equal(
+                dispatchKeydown(mac.h.textarea, { key: ch, code: `Key${ch.toUpperCase()}`, ctrlKey: true }),
+                true,
+                `Ctrl+${ch} must stay prevented`,
+            );
+            assert.equal(
+                dispatchKeydown(mac.h.textarea, { key: ch.toUpperCase(), code: `Key${ch.toUpperCase()}`, ctrlKey: true, shiftKey: true }),
+                true,
+                `Ctrl+Shift+${ch} must stay prevented`,
+            );
+        }
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'K', code: 'KeyK', ctrlKey: true }), true);
+        // Non-ASCII layouts fall back to physical KeyA-KeyZ (matching Rust `web_key`), while ASCII
+        // layouts preserve logical `event.key` (e.g. Dvorak/Colemak).
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ф', code: 'KeyA', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), false);
+        mac.setConsume(true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'ц', code: 'KeyW', ctrlKey: true }), true);
+        mac.setConsume(false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyA', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'a', code: 'KeyQ', ctrlKey: true }), true);
+
+        // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
+        for (const ev of [
+            { key: 'Enter', code: 'Enter', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+            { key: 'Backspace', code: 'Backspace', ctrlKey: true },
+            { key: 'Delete', code: 'Delete', ctrlKey: true },
+            { key: 'F1', code: 'F1', ctrlKey: true },
+            { key: 'MediaPlayPause', code: 'MediaPlayPause', ctrlKey: true },
+            { key: 'Control', code: 'ControlLeft', ctrlKey: true },
+            { key: 'Dead', code: 'KeyW', ctrlKey: true },
+            { key: 'Process', code: 'KeyW', ctrlKey: true },
+            { key: 'w', code: 'KeyW', ctrlKey: true, metaKey: true },
+        ]) {
+            assert.equal(dispatchKeydown(mac.h.textarea, ev), true, `${JSON.stringify(ev)} must stay prevented`);
+        }
+
+        // 5. appImeField (El::ime_cursor, !inField), stray proxy, and canvas keep Ctrl+W prevented.
+        bridge.sync(mac.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(mac.h.appIme, true);
+        assert.equal(mac.doc.activeElement, mac.h.textarea);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        bridge.sync(mac.h, '', '', 0, 0, 0, false);
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(mac.canvas, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+
+        // 6. End-to-end deleteWordBackward after unconsumed Ctrl+W (mid-field, offset 0, secure).
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.textarea, { inputType: 'deleteWordBackward' }), false);
+        mac.h.textarea.value = 'one ';
+        mac.h.textarea.setSelectionRange(4, 4, 'forward');
+        mac.h.textarea.dispatchEvent({ type: 'input', inputType: 'deleteWordBackward', isComposing: false });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'edit', key: 'field', base: 0, expected: 'one two', start: 4, end: 7, text: '', anchor: 4, focus: 4,
+        });
+
+        bridge.sync(mac.h, 'field', 'one two', 0, 0, 0, false);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.textarea, { inputType: 'deleteWordBackward' }), true);
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'key', key: 'Backspace', code: 'Backspace', shift: false, ctrl: false, alt: true, meta: false, repeat: false,
+        });
+
+        bridge.sync(mac.h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.password, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.equal(dispatchBeforeInput(mac.h.password, { inputType: 'deleteWordBackward' }), true);
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'key', key: 'Backspace', code: 'Backspace', shift: false, ctrl: false, alt: true, meta: false, repeat: false,
+        });
+    } finally {
+        bridge.destroy(mac.h);
+    }
+
+    // 7. macOS automation mirror textbox (_autoTextbox) defers Ctrl+W identically.
+    const auto = mountWith({ platform: 'MacIntel', automation: true });
+    try {
+        bridge.syncA11y(auto.h, JSON.stringify([{ k: 'textbox', p: 'mirror-1', t: 'Prompt', r: [0, 0, 120, 32] }]));
+        const mirrorEl = auto.h.a11y.children.find(el => el._autoTextbox);
+        assert.ok(mirrorEl);
+        bridge.sync(auto.h, 'mirror-1', 'one two', 0, 7, 7, false);
+        bridge.activate(auto.h);
+        auto.events.length = 0;
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        assert.deepEqual(auto.events, [
+            { kind: 'key', key: 'w', code: 'KeyW', shift: false, ctrl: true, alt: false, meta: false, repeat: false },
+        ]);
+        auto.setConsume(true);
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        auto.setConsume(false);
+        assert.equal(dispatchKeydown(mirrorEl, { key: 'f', code: 'KeyF', ctrlKey: true }), true);
+    } finally {
+        bridge.destroy(auto.h);
+    }
+
+    // 8. Non-macOS keeps existing contract (Ctrl+U/B prevented; Ctrl+W is browser shortcut outside PWA).
+    const lin = mountWith({ platform: 'Linux x86_64' });
+    try {
+        bridge.sync(lin.h, 'field', 'hello', 0, 5, 5, false);
+        bridge.activate(lin.h);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'u', code: 'KeyU', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'b', code: 'KeyB', ctrlKey: true }), true);
+        assert.equal(dispatchKeydown(lin.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), false);
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { platform: 'Linux x86_64', standalone: true },
+            configurable: true,
+        });
+        try {
+            assert.equal(dispatchKeydown(lin.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
+        } finally {
+            Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        }
+    } finally {
+        bridge.destroy(lin.h);
+    }
+});
+
 test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & proxy bounds, and integrates print/tab-exit (#7477)', async () => {
     // 1. Embedded island: absolute overlay sibling alongside a11y with immediate + resize box sync.
     {
@@ -15012,7 +15188,7 @@ test('clamped hidden textarea mirror intercepts copy/cut via syncFieldCopy, forw
 });
 
 test('clamped hidden textarea mirror preserves selection bounds on repeating-char replacement and IME cancel', async () => {
-    const { canvas, h: initialH } = setup();
+    const { doc, canvas, h: initialH } = setup();
     bridge.destroy(initialH);
     const events = [];
     const applyClamped = (doc, ev, clampedStart, clampedEnd, selA, selB) => {
@@ -15140,6 +15316,31 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
             assert.equal(h.clamped, false);
             assert.equal(applyClamped(full, ev, true, false, 0, 20_000).length, 512);
         }
+
+        // 7. Pre-preedit collapsed selectionchange after compositionstart must not overwrite the
+        //    clamped selection or compRange before an identical 512-char commit.
+        bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = tail;
+        h.textarea.setSelectionRange(512, 512);
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0, 'pre-preedit selectionchange must not emit selection on clamped range');
+        assert.deepEqual(h.selection, [0, 512, 'forward']);
+        assert.equal(h.compRange, null);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: tail });
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: tail });
+        const clampedCommit = events.find(e => e.kind === 'edit');
+        assert.ok(clampedCommit, 'clamped commit after pre-preedit selectionchange must emit edit');
+        assert.equal(clampedCommit.cancel, undefined);
+        assert.equal(clampedCommit.start, 0);
+        assert.equal(clampedCommit.end, 512);
+        assert.equal(clampedCommit.text, tail);
+        assert.equal(h.clamped, false);
+        assert.equal(applyClamped(full, clampedCommit, true, false, 0, 20_000).length, 512);
     } finally {
         bridge.destroy(h);
     }
@@ -15419,6 +15620,7 @@ test('shadow DOM activeElement resolves across select, copy, sync mirror focus, 
         h.field = h.textarea;
         h.base = 0;
         h.value = 'hello';
+        h.domValue = 'hello';
         h.textarea.value = 'hello';
         h.textarea.selectionStart = 1;
         h.textarea.selectionEnd = 4;
@@ -16925,5 +17127,997 @@ test('IME preedit tracks caret and selection moves inside uncommitted text and c
         assert.equal(events.length, 0);
     } finally {
         if (!h.disposed) bridge.destroy(h);
+    }
+});
+
+test('Gboard mid-word setComposingRegion recomposition preserves span and tracks caret', async () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        assert.deepEqual(h.compRange, [2, 2]);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 2, focus: 2 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+
+        // Subsequent mid-word selectionchange stays inside [0, 5] without resetting IME.
+        events.length = 0;
+        h.textarea.selectionStart = 4;
+        h.textarea.selectionEnd = 4;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 4, focus: 4 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Duplicate word picks the occurrence spanning the caret.
+        bridge.sync(h, 'field', 'hello hello', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello hello', start: 6, end: 11, text: 'hello', anchor: 8, focus: 8 },
+        ]);
+        assert.deepEqual(h.compRange, [6, 11]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('collapsed selectionchange forwards space-bar cursor swipes and suppresses echoes and focusInput transitions', () => {
+    const { doc, canvas, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 5, 5, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        // Non-composing collapsed selectionchange (space-bar cursor swipe) emits selection.
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 2, focus: 2 },
+        ]);
+
+        // Async echo at the same collapsed caret (even with different direction) is suppressed.
+        events.length = 0;
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+
+        // Post-compositionend collapsed selectionchange also emits once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        events.length = 0;
+        h.textarea.selectionStart = 9;
+        h.textarea.selectionEnd = 9;
+        h.textarea.selectionDirection = 'none';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 9, focus: 9 },
+        ]);
+
+        // Pre-preedit selectionchange after compositionstart updates compRange and emits selection.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.selectionStart = 7;
+        h.textarea.selectionEnd = 7;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.compRange, [7, 7]);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 7, focus: 7 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Synchronous selectionchange during focusInput (before reselect) and trailing echo are suppressed.
+        bridge.sync(h, 'field', 'hello world', 0, 9, 9, false);
+        canvas.focus();
+        events.length = 0;
+        h.textarea.onFocus = () => {
+            h.textarea.selectionStart = 0;
+            h.textarea.selectionEnd = 0;
+            h.textarea.selectionDirection = 'none';
+            doc.dispatchEvent({ type: 'selectionchange' });
+        };
+        bridge.activate(h);
+        h.textarea.onFocus = null;
+        assert.equal(h.textarea.selectionStart, 9);
+        assert.equal(h.textarea.selectionEnd, 9);
+        assert.equal(events.length, 0);
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+
+        // Mid-surrogate selectionchange snaps to UTF-16 boundary in both h.selection and emitted event.
+        bridge.sync(h, 'field', 'a😀b', 0, 4, 4, false);
+        events.length = 0;
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [1, 1, 'forward']);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'a😀b', anchor: 1, focus: 1 },
+        ]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('hard cancelIme resets DOM value without blur and drops stale compositionend while soft reset stays silent', async () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+
+        const valueDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h.textarea), 'value');
+        const valueWrites = [];
+        let fireSyncEndOnEmpty = false;
+        Object.defineProperty(h.textarea, 'value', {
+            configurable: true,
+            get() { return valueDesc.get.call(this); },
+            set(next) {
+                const str = String(next);
+                valueWrites.push(str);
+                const res = valueDesc.set.call(this, next);
+                if (fireSyncEndOnEmpty && str === '') {
+                    h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+                }
+                return res;
+            },
+        });
+        let blurCalls = 0;
+        const origBlur = h.textarea.blur.bind(h.textarea);
+        h.textarea.blur = () => { blurCalls += 1; return origBlur(); };
+
+        // Same-snapshot soft reset (SwiftKey invariant) performs zero DOM .value writes.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(h.imeSoftReset, true);
+        assert.deepEqual(valueWrites, []);
+        assert.equal(blurCalls, 0);
+
+        // Hard cancelIme + sync where text changed to match DOM value writes '' -> dom without blurring.
+        bridge.sync(h, 'prompt', 'hello world', 0, 11, 11, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hello worldx';
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'worldx' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'worldx', isComposing: true });
+        assert.equal(h.value, 'hello world');
+        assert.equal(h.composing, true);
+
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello worldx', 0, 2, 2, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello worldx']);
+        assert.equal(blurCalls, 0);
+        assert.equal(doc.activeElement, h.textarea);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // Stale selectionchange before compositionend is suppressed and reselects 2.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.deepEqual(h.selection, [2, 2, 'forward']);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // First and duplicate stale compositionend events are both ignored and reselect 2.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // A genuine subsequent space-bar selectionchange swipe after compositionend is emitted.
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello worldx', anchor: 5, focus: 5 },
+        ]);
+
+        // Caret-only tap while mid-word recomposing (text unchanged, 2 -> 8) still runs hard DOM reset.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.equal(h.preeditDomValue, 'hello world');
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(blurCalls, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+
+        // Same-offset tap (2 -> 2) during active recomposition with synchronous compositionend inside
+        // setValue('') still suppresses queued stale selectionchange and duplicate async compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        events.length = 0;
+        valueWrites.length = 0;
+        fireSyncEndOnEmpty = true;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        fireSyncEndOnEmpty = false;
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(events.length, 0);
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+
+        // Timeout fallback releases pending suppression when Blink never fires compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        await new Promise(r => setTimeout(r, 0));
+        h.textarea.selectionStart = 6;
+        h.textarea.selectionEnd = 6;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [6, 6, 'forward']);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello world', anchor: 6, focus: 6 },
+        ]);
+
+        // Rust's same-snapshot sync echo preserves imeHardResetGen; delayed stale compositionend
+        // is still swallowed and keeps caret at 6.
+        valueWrites.length = 0;
+        bridge.sync(h, 'prompt', 'hello world', 0, 6, 6, false);
+        assert.deepEqual(valueWrites, []);
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 6);
+        assert.equal(h.textarea.selectionEnd, 6);
+
+        // A later sync with no cancelIme does not re-trigger the DOM reset; changing text clears imeHardResetGen.
+        valueWrites.length = 0;
+        bridge.sync(h, 'prompt', 'hello world', 0, 4, 4, false);
+        assert.deepEqual(valueWrites, []);
+        assert.notEqual(h.imeHardResetGen, 0);
+        bridge.sync(h, 'prompt', 'hello world!', 0, 12, 12, false);
+        assert.equal(h.imeHardResetGen, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('pointerdown on touch handle closes showMenu without refocusing textarea', () => {
+    const { doc, body, events, h } = setup({ coarse: true });
+    try {
+        const spec = JSON.stringify({ items: [{ id: 'copy', title: 'Copy' }] });
+        bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncTouchHandles(h, true, 10, 20, 40, true, 50, 20, 40, true);
+        const startHandle = h.touchHandles.start.el;
+        assert.equal(startHandle.getAttribute('data-rune-touch-handle'), 'start');
+
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+        assert.ok(menu);
+        assert.equal(doc.activeElement, menu);
+
+        let focusCalls = 0;
+        const origFocus = h.textarea.focus.bind(h.textarea);
+        h.textarea.focus = (...args) => { focusCalls += 1; return origFocus(...args); };
+        events.length = 0;
+
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle, pointerType: 'touch', pointerId: 1 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Child element inside the touch handle (stem/dot) also skips refocus.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle.children[0], pointerType: 'touch', pointerId: 2 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Pointerdown outside both menu and touch handles still refocuses the active field.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: body, pointerType: 'touch', pointerId: 3 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 1);
+        assert.equal(doc.activeElement, h.textarea);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('automation mode hides native ::placeholder and browser input chrome inside [data-rune-a11y] across all mount modes (#10918)', () => {
+    const parseRules = css => String(css)
+        .split('}')
+        .map(chunk => chunk.trim())
+        .filter(Boolean)
+        .map(chunk => {
+            const idx = chunk.indexOf('{');
+            return {
+                selector: idx >= 0 ? chunk.slice(0, idx).trim() : chunk,
+                body: idx >= 0 ? chunk.slice(idx + 1).trim() : '',
+            };
+        });
+
+    const assertAutoTextboxRules = (css, label) => {
+        const rules = parseRules(css);
+        const baseRule = rules.find(r => r.selector === '[data-rune-a11y] input,[data-rune-a11y] textarea');
+        assert.ok(baseRule, `${label}: includes base input/textarea rule`);
+        assert.ok(baseRule.body.includes('color:transparent!important'), `${label}: base sets color:transparent!important`);
+        assert.ok(baseRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: base sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(baseRule.body.includes('caret-color:transparent!important'), `${label}: base sets caret-color:transparent!important`);
+
+        const phRule = rules.find(r => r.selector === '[data-rune-a11y] input::placeholder,[data-rune-a11y] textarea::placeholder');
+        assert.ok(phRule, `${label}: includes isolated standard ::placeholder rule`);
+        assert.doesNotMatch(phRule.selector, /::-webkit-|::-ms-|::-moz-/, `${label}: ::placeholder stays standard-only`);
+        assert.ok(phRule.body.includes('color:transparent!important'), `${label}: ::placeholder sets color:transparent!important`);
+        assert.ok(phRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: ::placeholder sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(phRule.body.includes('opacity:0!important'), `${label}: ::placeholder sets opacity:0!important`);
+
+        const webkitPhRule = rules.find(r => r.selector === '[data-rune-a11y] input::-webkit-input-placeholder,[data-rune-a11y] textarea::-webkit-input-placeholder');
+        assert.ok(webkitPhRule, `${label}: includes isolated ::-webkit-input-placeholder rule`);
+        assert.notEqual(webkitPhRule, phRule, `${label}: ::-webkit-input-placeholder is separate from ::placeholder`);
+        assert.ok(webkitPhRule.body.includes('color:transparent!important'), `${label}: ::-webkit-input-placeholder sets color:transparent!important`);
+        assert.ok(webkitPhRule.body.includes('-webkit-text-fill-color:transparent!important'), `${label}: ::-webkit-input-placeholder sets -webkit-text-fill-color:transparent!important`);
+        assert.ok(webkitPhRule.body.includes('opacity:0!important'), `${label}: ::-webkit-input-placeholder sets opacity:0!important`);
+
+        assert.ok(rules.some(r => r.selector === '[data-rune-a11y] input::selection,[data-rune-a11y] textarea::selection' && r.body.includes('background:transparent')), `${label}: hides native input selection highlight`);
+
+        const searchRule = rules.find(r => r.selector.includes('::-webkit-search-cancel-button'));
+        assert.ok(searchRule, `${label}: includes separate ::-webkit-search-* rule`);
+        assert.doesNotMatch(searchRule.selector, /::-ms-/, `${label}: ::-webkit-search-* does not share selector with ::-ms-*`);
+        assert.ok(searchRule.body.includes('display:none!important'), `${label}: hides ::-webkit-search-* controls`);
+
+        const msClearRule = rules.find(r => r.selector.includes('::-ms-clear'));
+        const msRevealRule = rules.find(r => r.selector.includes('::-ms-reveal'));
+        assert.ok(msClearRule, `${label}: includes separate ::-ms-clear rule`);
+        assert.ok(msRevealRule, `${label}: includes separate ::-ms-reveal rule`);
+        assert.notEqual(msClearRule, msRevealRule, `${label}: ::-ms-clear and ::-ms-reveal are in distinct rule blocks`);
+        assert.equal(msClearRule.selector, '[data-rune-a11y] input::-ms-clear', `${label}: ::-ms-clear selector is standalone`);
+        assert.equal(msRevealRule.selector, '[data-rune-a11y] input::-ms-reveal', `${label}: ::-ms-reveal selector is standalone`);
+        assert.ok(msClearRule.body.includes('display:none!important'), `${label}: ::-ms-clear sets display:none!important`);
+        assert.ok(msRevealRule.body.includes('display:none!important'), `${label}: ::-ms-reveal sets display:none!important`);
+
+        assert.ok(rules.some(r => r.selector === '[data-rune-a11y] input::-webkit-credentials-auto-fill-button' && r.body.includes('display:none!important')), `${label}: separates WebKit autofill button rule`);
+    };
+
+    const makeShadow = host => {
+        const sr = {
+            nodeType: 11,
+            host,
+            children: [],
+            append(...nodes) {
+                for (const n of nodes) {
+                    n.parentElement = null;
+                    n.parentNode = sr;
+                    n.getRootNode = () => sr;
+                    n.remove = () => {
+                        const i = sr.children.indexOf(n);
+                        if (i >= 0) sr.children.splice(i, 1);
+                        n.parentNode = null;
+                        n.parentElement = null;
+                    };
+                    sr.children.push(n);
+                }
+            },
+            insertBefore(node, ref) {
+                node.parentElement = null;
+                node.parentNode = sr;
+                node.getRootNode = () => sr;
+                node.remove = () => {
+                    const i = sr.children.indexOf(node);
+                    if (i >= 0) sr.children.splice(i, 1);
+                    node.parentNode = null;
+                    node.parentElement = null;
+                };
+                const idx = ref ? sr.children.indexOf(ref) : -1;
+                if (idx >= 0) sr.children.splice(idx, 0, node);
+                else sr.children.push(node);
+                return node;
+            },
+        };
+        return sr;
+    };
+
+    const snapshot = JSON.stringify([
+        { k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Enter title' },
+        { k: 'textbox', g: 'input', p: '#0/search', r: [10, 50, 200, 32], o: 'searchbox', t: 'Search', v: '', ph: 'Search inbox' },
+        { k: 'textbox', g: 'input', p: '#0/pw', r: [10, 90, 200, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Enter password' },
+        { k: 'textbox', g: 'textarea', p: '#0/notes', r: [10, 130, 200, 80], o: 'textbox', t: 'Notes', v: '', ml: true, ph: 'Write notes' },
+    ]);
+
+    const prevAuto = globalThis.RUNE_AUTOMATION;
+    delete globalThis.RUNE_AUTOMATION;
+    try {
+        // 1. Default non-automation full-window mode injects no mirror or head <style data-rune-a11y-style>.
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, false, false, false);
+            try {
+                assert.equal(h.a11yStyle, null);
+                assert.equal(h.a11y.children.filter(c => c.tagName === 'STYLE').length, 0);
+                assert.equal(doc.head.children.filter(c => c.hasAttribute('data-rune-a11y-style')).length, 0);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 2. Document mode without automation keeps PAGE_CSS only (no automation input rules).
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, false, false, true);
+            try {
+                const styles = h.a11y.children.filter(c => c.tagName === 'STYLE');
+                assert.equal(styles.length, 1);
+                assert.equal(h.a11yStyle, null);
+                assert.match(styles[0].textContent, /\[data-rune-a11y\] :focus-visible/);
+                assert.doesNotMatch(styles[0].textContent, /::placeholder/);
+                assert.equal(doc.head.children.filter(c => c.hasAttribute('data-rune-a11y-style')).length, 0);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 3. Automation mode across full-window, embedded, ShadowRoot, and document modes.
+        const cases = [
+            { label: 'full-window', embedded: false, page: false, shadow: false, viaGlobal: false },
+            { label: 'embedded', embedded: true, page: false, shadow: false, viaGlobal: false },
+            { label: 'shadow', embedded: true, page: false, shadow: true, viaGlobal: false },
+            { label: 'document', embedded: false, page: true, shadow: false, viaGlobal: true },
+        ];
+        for (const c of cases) {
+            if (c.viaGlobal) globalThis.RUNE_AUTOMATION = true;
+            else delete globalThis.RUNE_AUTOMATION;
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            let shadowRoot = null;
+            if (c.shadow) {
+                const host = doc.createElement('div');
+                body.append(host);
+                shadowRoot = makeShadow(host);
+                host.shadowRoot = shadowRoot;
+                shadowRoot.append(canvas);
+            } else if (c.embedded) {
+                const host = doc.createElement('div');
+                body.append(host);
+                host.append(canvas);
+            } else {
+                body.append(canvas);
+            }
+            const h = bridge.mount(canvas, () => {}, c.embedded, false, c.page, 'data-testid', !c.viaGlobal);
+            try {
+                if (!c.page) {
+                    // Non-textbox sync stays lazy and keeps h.a11y.children free of <style>.
+                    bridge.syncA11y(h, JSON.stringify([{ k: 'text', p: '#0/lbl', r: [0, 0, 100, 20], t: 'Label' }]));
+                    assert.equal(h.a11yStyle, null, `${c.label}: no style before auto textbox exists`);
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0);
+                }
+
+                // Full syncA11y installs the textbox style lazily in !page mode and keeps placeholders intact.
+                bridge.syncA11y(h, snapshot);
+                let styleEl;
+                if (c.page) {
+                    const styles = h.a11y.children.filter(n => n.tagName === 'STYLE');
+                    assert.equal(styles.length, 1, `${c.label}: single PAGE_CSS <style> inside [data-rune-a11y]`);
+                    assert.equal(h.a11yStyle, null, `${c.label}: page mode does not allocate h.a11yStyle`);
+                    assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0, `${c.label}: no duplicate head style in page mode`);
+                    assert.equal(h.a11y.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0, `${c.label}: no duplicate data-rune-a11y-style in page mode`);
+                    assert.equal(h.a11y.children[0], styles[0], `${c.label}: <style> stays first child in page mode`);
+                    styleEl = styles[0];
+                    const pageSelIdx = styleEl.textContent.indexOf('[data-rune-a11y] ::selection');
+                    const inputSelIdx = styleEl.textContent.indexOf('[data-rune-a11y] input::selection');
+                    assert.ok(pageSelIdx >= 0 && inputSelIdx > pageSelIdx, `${c.label}: input::selection overrides page ::selection`);
+                } else {
+                    const expectedRoot = c.shadow ? shadowRoot : doc.head;
+                    assert.ok(h.a11yStyle, `${c.label}: installs h.a11yStyle on first auto textbox`);
+                    assert.equal(h.a11yStyle.tagName, 'STYLE');
+                    assert.equal(h.a11yStyle.getAttribute('data-rune-a11y-style'), '');
+                    assert.ok(expectedRoot.children.includes(h.a11yStyle), `${c.label}: attaches <style data-rune-a11y-style> to ${c.shadow ? 'ShadowRoot' : 'document.head'}`);
+                    if (c.shadow) {
+                        assert.equal(doc.head.children.includes(h.a11yStyle), false, `${c.label}: does not leak style into document.head`);
+                    }
+                    assert.equal(expectedRoot.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 1, `${c.label}: installs only one style per handle`);
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0, `${c.label}: h.a11y.children does not contain <style>`);
+                    assert.equal(h.a11y.children.length, 4, `${c.label}: h.a11y.children holds only mirror controls`);
+                    styleEl = h.a11yStyle;
+                }
+
+                assertAutoTextboxRules(styleEl.textContent, c.label);
+
+                const title = h.a11yNodes.get('input:#0/title');
+                const search = h.a11yNodes.get('input:#0/search');
+                const pw = h.a11yNodes.get('input:#0/pw');
+                const notes = h.a11yNodes.get('textarea:#0/notes');
+                assert.equal(title.getAttribute('placeholder'), 'Enter title');
+                assert.equal(search.getAttribute('placeholder'), 'Search inbox');
+                assert.equal(pw.type, 'password');
+                assert.equal(pw.value, '');
+                assert.equal(pw.getAttribute('placeholder'), 'Enter password');
+                assert.equal(notes.getAttribute('placeholder'), 'Write notes');
+                assert.ok(title.style.cssText.includes('-webkit-text-fill-color:transparent'), `${c.label}: input inline style includes -webkit-text-fill-color:transparent`);
+                assert.ok(notes.style.cssText.includes('-webkit-text-fill-color:transparent'), `${c.label}: textarea inline style includes -webkit-text-fill-color:transparent`);
+
+                bridge.syncA11y(h, JSON.stringify({
+                    p: 1,
+                    u: [{ k: 'textbox', g: 'input', p: '#0/title', r: [10, 10, 200, 32], o: 'textbox', t: 'Title', v: '', ph: 'Updated title' }],
+                    o: { '': ['input:#0/title', 'input:#0/search', 'input:#0/pw', 'textarea:#0/notes'] },
+                }));
+                assert.equal(h.a11yNodes.get('input:#0/title').getAttribute('placeholder'), 'Updated title');
+                if (c.page) {
+                    assert.equal(h.a11y.children[0], styleEl, `${c.label}: <style> stays first child after incremental patch`);
+                } else {
+                    assert.equal(h.a11y.children.filter(n => n.tagName === 'STYLE').length, 0, `${c.label}: incremental patch does not inject <style> into h.a11y`);
+                    assert.equal(h.a11y.children.length, 4);
+                }
+            } finally {
+                const prevStyle = h.a11yStyle;
+                bridge.destroy(h);
+                assert.equal(h.a11yStyle, null, `${c.label}: destroy clears h.a11yStyle`);
+                if (prevStyle) {
+                    const expectedRoot = c.shadow ? shadowRoot : doc.head;
+                    assert.equal(expectedRoot.children.includes(prevStyle), false, `${c.label}: destroy removes h.a11yStyle from root`);
+                }
+            }
+        }
+
+        // 4. Two handles sharing document.head keep independent <style data-rune-a11y-style> elements.
+        delete globalThis.RUNE_AUTOMATION;
+        {
+            const { doc, body } = installDom();
+            const c1 = doc.createElement('canvas');
+            const c2 = doc.createElement('canvas');
+            body.append(c1, c2);
+            const h1 = bridge.mount(c1, () => {}, false, false, false, 'data-testid', true);
+            const h2 = bridge.mount(c2, () => {}, false, false, false, 'data-testid', true);
+            try {
+                bridge.syncA11y(h1, snapshot);
+                bridge.syncA11y(h2, snapshot);
+                assert.ok(h1.a11yStyle && h2.a11yStyle && h1.a11yStyle !== h2.a11yStyle);
+                assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 2);
+
+                const s1 = h1.a11yStyle;
+                bridge.destroy(h1);
+                assert.equal(h1.a11yStyle, null);
+                assert.equal(doc.head.children.includes(s1), false, 'destroying first handle removes its style');
+                assert.ok(doc.head.children.includes(h2.a11yStyle), 'destroying first handle keeps surviving handle style');
+
+                const s2 = h2.a11yStyle;
+                bridge.destroy(h2);
+                assert.equal(h2.a11yStyle, null);
+                assert.equal(doc.head.children.includes(s2), false, 'destroying second handle removes its style');
+                assert.equal(doc.head.children.filter(n => n.hasAttribute('data-rune-a11y-style')).length, 0);
+            } finally {
+                if (!h1.disposed) bridge.destroy(h1);
+                if (!h2.disposed) bridge.destroy(h2);
+            }
+        }
+
+        // 5. Minimal DOM missing document.head does not throw when creating an automation textbox.
+        {
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, true, false, false, 'data-testid', true);
+            doc.head = null;
+            try {
+                bridge.syncA11y(h, snapshot);
+                assert.equal(h.a11yStyle, null);
+                assert.equal(h.a11y.children.length, 4);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
+    }
+});
+
+test('syncA11y aligns button/combobox/switch text runs, label_only aria-label, and legacy button compatibility', () => {
+    const { h } = setup();
+    try {
+        // Root [data-rune-a11y] isolates alignment, kerning, synthesis, and box-sizing.
+        assert.match(h.a11y.style.cssText, /text-align:start;/);
+        assert.match(h.a11y.style.cssText, /font-kerning:normal;/);
+        assert.match(h.a11y.style.cssText, /font-synthesis:none;/);
+        assert.match(h.a11y.style.cssText, /box-sizing:border-box;/);
+
+        bridge.syncA11y(h, JSON.stringify([
+            // 1. Tab button with positioned visible text span matching accessible name.
+            {
+                k: 'button', p: '#0/tab', o: 'tab', r: [0, 0, 140, 28], t: 'Projects',
+                s: 13, f: ['sans', 500, 16, 0, false, 'center'],
+                u: [{ t: 'Projects', r: [30, 6, 48, 16] }],
+            },
+            // 2. Combobox trigger with distinct label_only accessible name and positioned visual value.
+            {
+                k: 'button', p: '#0/select', o: 'combobox', r: [0, 32, 180, 28],
+                t: 'New sessions start in', lo: true, v: 'Current project',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [{ t: 'Current project', r: [8, 4, 92, 16] }],
+            },
+            // 3. Switch with label_only and no visible child text (no phantom Ctrl+F hit).
+            {
+                k: 'button', p: '#0/sw', o: 'switch', r: [0, 64, 36, 20],
+                t: 'Auto-accept permissions', lo: true, c: 'true',
+            },
+            // 4. Icon-only link with label_only keeps href, sets aria-label, and empties textContent.
+            {
+                k: 'link', p: '#0/gh', r: [0, 88, 24, 24],
+                h: 'https://github.com/anomalyco/rune', t: 'GitHub', lo: true,
+            },
+            // 5. Legacy button without lo or u preserves existing textContent and omits aria-label.
+            {
+                k: 'button', p: '#0/apply', r: [0, 116, 80, 28], t: 'Apply',
+            },
+        ]));
+
+        const tab = h.a11yNodes.get('button:#0/tab');
+        assert.equal(tab.getAttribute('role'), 'tab');
+        assert.equal(tab.getAttribute('aria-label'), null);
+        assert.match(tab.style.cssText, /text-align:start;/);
+        assert.equal(tab.children.length, 1);
+        assert.equal(tab.children[0].tagName, 'SPAN');
+        assert.equal(tab.children[0].textContent, 'Projects');
+        assert.match(tab.children[0].style.cssText, /position:absolute;left:30px;top:6px;width:48px;height:16px;/);
+        assert.match(tab.children[0].style.cssText, /font-size:13px;line-height:16px;/);
+
+        const sel = h.a11yNodes.get('button:#0/select');
+        assert.equal(sel.getAttribute('role'), 'combobox');
+        assert.equal(sel.getAttribute('aria-label'), 'New sessions start in');
+        assert.equal(sel.children.length, 1);
+        assert.equal(sel.children[0].textContent, 'Current project');
+        assert.match(sel.children[0].style.cssText, /left:8px;top:4px;width:92px;height:16px;/);
+
+        const sw = h.a11yNodes.get('button:#0/sw');
+        assert.equal(sw.getAttribute('aria-label'), 'Auto-accept permissions');
+        assert.equal(sw.textContent, '');
+        assert.equal(sw.children.length, 0);
+
+        const gh = h.a11yNodes.get('a:#0/gh');
+        assert.equal(gh.getAttribute('aria-label'), 'GitHub');
+        assert.equal(gh.href, 'https://github.com/anomalyco/rune');
+        assert.equal(gh.textContent, '');
+
+        const apply = h.a11yNodes.get('button:#0/apply');
+        assert.equal(apply.getAttribute('aria-label'), null);
+        assert.equal(apply.textContent, 'Apply');
+        assert.match(apply.style.cssText, /text-align:start;/);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncFamilies preserves unquoted CSS generic keywords and quotes custom families', () => {
+    const { h } = setup();
+    try {
+        const props = new Map();
+        h.a11y.style.setProperty = (k, v) => props.set(k, v);
+        bridge.syncFamilies(
+            h,
+            'IBM Plex Sans, system-ui, -apple-system, BlinkMacSystemFont, sans-serif, Inter',
+            'ui-monospace, JetBrains Mono, monospace',
+        );
+        assert.equal(
+            props.get('--rune-sans'),
+            '"IBM Plex Sans",system-ui,-apple-system,BlinkMacSystemFont,sans-serif,"Inter"',
+        );
+        assert.equal(
+            props.get('--rune-mono'),
+            'ui-monospace,"JetBrains Mono",monospace',
+        );
+        assert.equal(h.sansCss, props.get('--rune-sans'));
+        assert.equal(h.monoCss, props.get('--rune-mono'));
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('calibrateLetterSpacing shrinks mismatch, skips sub-0.35px noise, clamps extremes, and recalibrates on font load', async () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    let charWidth = 10;
+    let measureCalls = 0;
+    const seenFonts = [];
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return {
+                font: '',
+                letterSpacing: '0px',
+                measureText(text) {
+                    measureCalls += 1;
+                    seenFonts.push(this.font);
+                    return { width: Array.from(text).length * charWidth };
+                },
+            };
+        }
+    } });
+    const { doc, h } = setup();
+    const fontListeners = new Set();
+    doc.fonts = {
+        status: 'loaded',
+        addEventListener(type, fn) { if (type === 'loadingdone') fontListeners.add(fn); },
+        removeEventListener(type, fn) { if (type === 'loadingdone') fontListeners.delete(fn); },
+    };
+    // Re-mount so doc.fonts listener attaches.
+    bridge.destroy(h);
+    const canvas = doc.createElement('canvas');
+    doc.body.append(canvas);
+    const h2 = bridge.mount(canvas, () => {}, false, false, false);
+    const fontLoadHookKey = Symbol.for('rune.fontLoadHooks');
+    try {
+        bridge.syncFamilies(h2, 'Inter, system-ui', 'ui-monospace');
+        // 11 chars ("hello world") => 10 gaps. rawW = 110. targetW = 90 => diff = -20 => -2px/gap.
+        // 6 chars ("abcdef") => 5 gaps. rawW = 60. targetW = 60.2 => diff = +0.2 (<= 0.35) => 0px.
+        // 3 chars ("abc") => 2 gaps. rawW = 30. targetW = 100 => diff = +70 => clamped to +4px/gap.
+        bridge.syncA11y(h2, JSON.stringify([
+            { k: 'text', p: '#0/shrink', r: [0, 0, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'hello world', tw: 90 },
+            { k: 'text', p: '#0/noise', r: [0, 24, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'abcdef', tw: 60.2 },
+            { k: 'text', p: '#0/clamp', r: [0, 48, 200, 20], s: 14, f: ['sans', 400, 18, 0, false, 'start'], t: 'abc', tw: 100 },
+            {
+                k: 'button', p: '#0/btn', r: [0, 72, 160, 28], t: 'Projects',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [{ t: 'Projects', r: [20, 6, 73, 16] }],
+            },
+        ]));
+        assert.ok(seenFonts.some(f => f.includes('"Inter",system-ui,sans-serif') && !f.includes('var(')), 'measureText receives resolved font stack without var()');
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:-2px;/);
+        assert.match(h2.a11yNodes.get('p:#0/noise').style.cssText, /letter-spacing:0px;/);
+        assert.match(h2.a11yNodes.get('p:#0/clamp').style.cssText, /letter-spacing:4px;/);
+        // "Projects" (8 chars, 7 gaps): rawW=80, targetW=73 => diff=-7 => -1px.
+        const btnSpan = h2.a11yNodes.get('button:#0/btn').children[0];
+        assert.match(btnSpan.style.cssText, /letter-spacing:-1px;/);
+
+        // Cache avoids redundant measureText calls on identical font/text; syncFamilies invalidates cache.
+        const callsAfterFirst = measureCalls;
+        bridge.syncFamilies(h2, 'Inter, system-ui', 'ui-monospace');
+        assert.equal(measureCalls, callsAfterFirst, 'unchanged syncFamilies keeps measureCache');
+
+        charWidth = 8; // Loaded webfont now matches slightly narrower metrics.
+        bridge.syncFamilies(h2, 'Geist, system-ui', 'ui-monospace');
+        await Promise.resolve();
+        assert.ok(measureCalls > callsAfterFirst, 'changed syncFamilies invalidates cache and recalibrates');
+        // "hello world": rawW=88, targetW=90 => diff=+2 => +0.2px.
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:0\.2px;/);
+        // "Projects": rawW=64, targetW=73 => diff=+9 => 9/7 = 1.286px.
+        assert.match(btnSpan.style.cssText, /letter-spacing:1\.286px;/);
+
+        // document.fonts loadingdone invalidates cache and recalibrates live nodes.
+        charWidth = 9;
+        for (const fn of fontListeners) fn({ fontfaces: [] });
+        await Promise.resolve();
+        // "hello world": rawW=99, targetW=90 => diff=-9 => -0.9px.
+        assert.match(h2.a11yNodes.get('p:#0/shrink').style.cssText, /letter-spacing:-0\.9px;/);
+        assert.ok(globalThis[fontLoadHookKey]?.size >= 1, 'addFontFace hook is registered while mounted');
+    } finally {
+        bridge.destroy(h2);
+        assert.equal(fontListeners.size, 0, 'destroy removes document.fonts loadingdone listener');
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('syncA11y renders multi-line inline runs with tw and sw without absolute positioning and preserves full text', () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return { font: '', measureText: text => ({ width: Array.from(text).length * 10 }) };
+        }
+    } });
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'text', p: '#0/para', r: [0, 0, 200, 36],
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                u: [
+                    // "Ask about " -> body "Ask about" (9 chars, 8 gaps, rawW=90, tw=82 => -1px), trail " " with sw=38.
+                    { t: 'Ask about ', tw: 82, sw: 38 },
+                    { t: 'projects', tw: 80 },
+                ],
+            },
+        ]));
+        const p = h.a11yNodes.get('p:#0/para');
+        assert.equal(p.children.length, 3);
+        assert.match(p.children[0].style.cssText, /display:inline;letter-spacing:-1px;/);
+        assert.equal(p.children[0].textContent, 'Ask about');
+        assert.match(p.children[1].style.cssText, /display:inline;padding-right:38px;/);
+        assert.equal(p.children[1].textContent, ' ');
+        assert.match(p.children[2].style.cssText, /display:inline;letter-spacing:0px;/);
+        assert.equal(p.children[2].textContent, 'projects');
+        for (const child of p.children) {
+            assert.doesNotMatch(child.style.cssText, /position:absolute/);
+            assert.equal(child.tagName, 'SPAN');
+        }
+        assert.equal(p.children.map(c => c.textContent).join(''), 'Ask about projects');
+    } finally {
+        bridge.destroy(h);
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('syncA11y separates sibling positioned control runs with a space text node, wraps clipped textbox runs, drops replaced calibrated nodes, and sanitizes syncFamilies', () => {
+    const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    Object.defineProperty(globalThis, 'OffscreenCanvas', { configurable: true, writable: true, value: class MockOffscreenCanvas {
+        getContext(kind) {
+            if (kind !== '2d') return null;
+            return { font: '', measureText: text => ({ width: Array.from(text).length * 10 }) };
+        }
+    } });
+    const { h } = setup();
+    try {
+        // 1. Two sibling positioned labels inside a button insert a literal ' ' separator without shifting spans.
+        // 2. Single-run button still emits zero extra text nodes.
+        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden inset container.
+        // 4. Multi-line wrapped run with trailing space calibrates visible glyphs against tw (excluding hanging space).
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'button', p: '#0/save', r: [0, 0, 120, 28], t: 'Save Ctrl+S',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [
+                    { t: 'Save', r: [8, 4, 30, 16] },
+                    { t: 'Ctrl+S', r: [56, 4, 48, 16], sb: 1 },
+                ],
+            },
+            {
+                k: 'button', p: '#0/wrap-latin', r: [0, 0, 40, 40], t: 'foobar',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [
+                    { t: 'foo', r: [4, 4, 24, 16] },
+                    { t: 'bar', r: [4, 20, 24, 16] },
+                ],
+            },
+            {
+                k: 'button', p: '#0/wrap-cjk', r: [0, 0, 56, 40], t: '日本語テスト',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [
+                    { t: '日本語', r: [4, 4, 42, 16] },
+                    { t: 'テスト', r: [4, 20, 42, 16] },
+                ],
+            },
+            {
+                k: 'button', p: '#0/solo', r: [0, 32, 80, 28], t: 'Close',
+                s: 13, f: ['sans', 500, 16, 0, false, 'start'],
+                u: [{ t: 'Close', r: [10, 4, 36, 16] }],
+            },
+            {
+                k: 'textbox', p: '#0/field', o: 'textbox', r: [0, 64, 120, 28], t: 'Query', v: 'long-query-text',
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                cb: [8, 0, 104, 28],
+                u: [{ t: 'long-query-text', r: [-12, 5, 150, 18] }],
+            },
+            {
+                k: 'text', p: '#0/wrap', r: [0, 96, 140, 36],
+                s: 14, f: ['sans', 400, 18, 0, false, 'start'],
+                // "Hello " has visible body "Hello" (5 chars * 10 = 50px). tw = 50 (visible advance, NOT 60 with trailing space).
+                // With trailing space width 10, sw = 140 - 60 = 80. Visible body must stay at letter-spacing:0px.
+                u: [
+                    { t: 'Hello ', tw: 50, sw: 80 },
+                    { t: 'world', tw: 50 },
+                ],
+            },
+        ]));
+
+        const save = h.a11yNodes.get('button:#0/save');
+        assert.equal(save.children.length, 3);
+        assert.equal(save.children[0].tagName, 'SPAN');
+        assert.equal(save.children[1].tagName, '#TEXT');
+        assert.equal(save.children[1].textContent, ' ');
+        assert.equal(save.children[2].tagName, 'SPAN');
+        assert.equal(save.children.map(c => c.textContent).join(''), 'Save Ctrl+S');
+        assert.match(save.children[0].style.cssText, /left:8px;top:4px;/);
+        assert.match(save.children[2].style.cssText, /left:56px;top:4px;/);
+
+        const wrapLatin = h.a11yNodes.get('button:#0/wrap-latin');
+        assert.equal(wrapLatin.children.length, 2);
+        assert.equal(wrapLatin.children.map(c => c.textContent).join(''), 'foobar');
+
+        const wrapCjk = h.a11yNodes.get('button:#0/wrap-cjk');
+        assert.equal(wrapCjk.children.length, 2);
+        assert.equal(wrapCjk.children.map(c => c.textContent).join(''), '日本語テスト');
+
+        const solo = h.a11yNodes.get('button:#0/solo');
+        assert.equal(solo.children.length, 1);
+
+        const field = h.a11yNodes.get('div:#0/field');
+        assert.equal(field.children.length, 1);
+        const clip = field.children[0];
+        assert.equal(clip.tagName, 'SPAN');
+        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;/);
+        assert.equal(clip.children.length, 1);
+        assert.match(clip.children[0].style.cssText, /left:-20px;top:5px;width:150px;height:18px;/);
+        assert.equal(clip.children[0].textContent, 'long-query-text');
+
+        const wrap = h.a11yNodes.get('p:#0/wrap');
+        assert.match(wrap.children[0].style.cssText, /display:inline;letter-spacing:0px;/, 'trailing space must not stretch visible word');
+        assert.match(wrap.children[1].style.cssText, /display:inline;padding-right:80px;/);
+
+        // 5. Same-path tag replacement (text <p> -> heading <h2>) immediately evicts old calibrated node.
+        const oldWrap = wrap;
+        assert.equal(h.a11yCalibrated.has(oldWrap), true);
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'heading', l: 2, p: '#0/wrap', r: [0, 96, 140, 24], s: 18, f: ['sans', 600, 22, 0, false, 'start'], t: 'Title', tw: 45 },
+        ]));
+        assert.equal(h.a11yCalibrated.has(oldWrap), false, 'replaced node evicted from a11yCalibrated');
+        assert.equal(oldWrap._calItem, undefined);
+        const newWrap = h.a11yNodes.get('h2:#0/wrap');
+        assert.equal(h.a11yCalibrated.has(newWrap), true);
+        assert.equal(h.a11yCalibrated.size, 1);
+
+        // 6. syncFamilies strips control chars, newlines, semicolons, braces, angle brackets, quotes, and backslashes.
+        const props = new Map();
+        h.a11y.style.setProperty = (k, v) => props.set(k, v);
+        bridge.syncFamilies(h, 'Inter;\n}body{color:red}<script>\x00"\\, system-ui', 'Jet\r\nBrains;Mono');
+        const sansVal = props.get('--rune-sans');
+        const monoVal = props.get('--rune-mono');
+        for (const v of [sansVal, monoVal]) {
+            assert.doesNotMatch(v, /[\u0000-\u001f\u007f-\u009f;{}<>\\]/);
+        }
+        assert.match(sansVal, /,system-ui,sans-serif$/);
+        assert.match(monoVal, /,monospace$/);
+    } finally {
+        bridge.destroy(h);
+        if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
+        else delete globalThis.OffscreenCanvas;
     }
 });

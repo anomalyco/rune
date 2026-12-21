@@ -3,13 +3,14 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 use rune_wayland::globals::{GlobalList, GlobalListContents};
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_data_device_manager::WlDataDeviceManager;
 use rune_wayland::protocol::wl_output::{self, WlOutput};
 use rune_wayland::protocol::wl_region::WlRegion;
 use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_shm::WlShm;
 use rune_wayland::protocol::wl_subcompositor::WlSubcompositor;
 use rune_wayland::protocol::wl_subsurface::WlSubsurface;
@@ -36,6 +37,7 @@ use rune_wayland::plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use rune_wayland::plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 
+use super::super::seat::{SeatGlobal, SeatRegistryEvent, SeatRouterState};
 use crate::platform::wayland::backdrop::policy::ext_capabilities_has_blur;
 
 const MAX_RELEASED_OUTPUTS: usize = 16;
@@ -105,6 +107,14 @@ impl ReleasedOutputs {
     /// Set once a surface created with no explicit output asks to follow `wl_surface.enter` /
     /// `wl_surface.leave`, so hot-plugged `wl_output` globals are bound automatically.
     #[doc(hidden)] pub bind_all_outputs: bool,
+    /// Queue handle for binding shared `wl_seat` globals onto `SeatRouter`'s queue.
+    #[doc(hidden)] pub seat_qh: Option<QueueHandle<SeatRouterState>>,
+    /// Set once any surface or guard demands a `wl_seat`, so hot-plugged seats bind automatically.
+    #[doc(hidden)] pub bind_all_seats: bool,
+    /// Registry global names of currently bound `wl_seat` proxies owned by `SeatRouter`.
+    #[doc(hidden)] pub bound_seat_names: FxHashSet<u32>,
+    /// FIFO `wl_seat` / seat-manager registry events drained into `SeatRouter` by `SharedGlobals`.
+    #[doc(hidden)] pub pending_seat_events: Vec<SeatRegistryEvent>,
     #[doc(hidden)] pub shell: Option<(u32, ZwlrLayerShellV1)>,
     #[doc(hidden)] pub subcompositor: Option<(u32, WlSubcompositor)>,
     #[doc(hidden)] pub cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
@@ -155,9 +165,29 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     registry.bind::<WlOutput, _, _>(name, version.min(4), qh, OutputGlobal(name))
                 });
             }
+            wl_registry::Event::Global { name, interface, version }
+                if interface == "wl_seat"
+                    && version >= 1
+                    && state.bind_all_seats
+                    && !state.bound_seat_names.contains(&name) =>
+            {
+                if let Some(seat_qh) = &state.seat_qh {
+                    let seat = registry.bind::<WlSeat, _, _>(
+                        name,
+                        version.min(8),
+                        seat_qh,
+                        SeatGlobal(name),
+                    );
+                    state.bound_seat_names.insert(name);
+                    state.pending_seat_events.push(SeatRegistryEvent::Bound { name, seat });
+                }
+            }
             wl_registry::Event::GlobalRemove { name } => {
                 state.output_refresh_mhz.remove(&name);
                 state.session_lock.note_output_removed(name);
+                if state.bound_seat_names.remove(&name) {
+                    state.pending_seat_events.push(SeatRegistryEvent::Removed { name });
+                }
                 if let Some(output) = state.outputs.remove(&name) {
                     state.released_outputs.note(output.id().protocol_id(), name);
                     release_output(conn, output);
@@ -170,9 +200,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 }
                 if let Some(shapes) = take_bound(&mut state.cursor_shapes, name) {
                     shapes.destroy();
+                    state.pending_seat_events.push(SeatRegistryEvent::ClearCursorShapes);
                 }
                 if let Some(pg) = take_bound(&mut state.pointer_gestures, name) {
                     release_pointer_gestures(conn, pg);
+                    state.pending_seat_events.push(SeatRegistryEvent::ClearPointerGestures);
                 }
                 if let Some(mgr) = take_bound(&mut state.fractional_scale_manager, name) {
                     mgr.destroy();
@@ -197,6 +229,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 }
                 if let Some(tim) = take_bound(&mut state.text_input_manager, name) {
                     tim.destroy();
+                    state.pending_seat_events.push(SeatRegistryEvent::ClearTextInputManager);
                 }
                 if let Some(act) = take_bound(&mut state.activation, name) {
                     act.destroy();
@@ -382,16 +415,20 @@ impl Dispatch<WlOutput, OutputGlobal> for GlobalsState {
 
 #[doc(hidden)] pub struct DrainResult {
     #[doc(hidden)] pub any: bool,
+    #[doc(hidden)] pub moved: usize,
     #[doc(hidden)] pub fatal: bool,
 }
 
 #[doc(hidden)] pub fn drain_queue(queue: &mut EventQueue<GlobalsState>, state: &mut GlobalsState) -> DrainResult {
     let mut any = false;
+    let mut total_moved = 0usize;
     loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return DrainResult { any, fatal: false },
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => any = true,
-            Err(_) => return DrainResult { any, fatal: true },
+        let (moved, res) = queue.dispatch_pending_with_moved(state);
+        total_moved += moved;
+        match res {
+            Ok(n) => return DrainResult { any: any || n > 0, moved: total_moved, fatal: false },
+            Err(DispatchError::BadMessage { .. }) => any = true,
+            Err(_) => return DrainResult { any, moved: total_moved, fatal: true },
         }
     }
 }

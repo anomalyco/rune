@@ -1,0 +1,1 @@
+- Skip rebuilding strictly interior unmounted `LogView` rows during plain Copy via an internal plain-text `RowSource` reader while preserving row/byte copy caps, byte-for-byte output, unique `Rc<AnsiLog>` ownership, `selection_copy` hooks, and `virtual_document_copy` overrides (Closes #10649)

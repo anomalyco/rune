@@ -16,6 +16,20 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<rune::ElementInfo> 
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
 }
 
+#[track_caller]
+fn assert_paced_running<S: 'static>(rt: &Runtime<S>, continuous: bool, context: &str) {
+    assert!(!continuous, "{context}: paced countdown must not request continuous frames");
+    let expected = 1.0 / f64::from(rune_motion::AnimRate::DEFAULT_ICON_FPS);
+    let wait = rt.wake_deadline().expect(context) - rt.clock();
+    assert!((wait - expected).abs() < 1e-6, "{context}: expected ~{expected} s wake, got {wait} s");
+}
+
+#[track_caller]
+fn step_paced_running<S: 'static>(rt: &mut Runtime<S>, dt: f64, context: &str) {
+    let continuous = rt.frame(dt);
+    assert_paced_running(rt, continuous, context);
+}
+
 #[test]
 fn countdown_fraction_clamps_and_handles_forever_and_non_finite() {
     assert_eq!(Toast::countdown_fraction(ToastTimer::Forever, 5.0, 0.0), None);
@@ -278,7 +292,7 @@ fn toast_countdown_animates_linearly_with_zero_view_rebuilds_between_mount_and_d
     );
 
     // Mount frame (build #1): full 200 pt visible width, animating on render clock.
-    assert!(rt.frame(0.0), "running countdown must request frames");
+    step_paced_running(&mut rt, 0.0, "running countdown must arm 30 Hz timer wake");
     assert_eq!(rt.state.views.get(), 1, "mount takes exactly 1 view() build");
     let track = find_el(&rt, "progress").expect("track");
     let fill0 = find_el(&rt, "progress-fill").expect("fill at t=0");
@@ -287,7 +301,7 @@ fn toast_countdown_animates_linearly_with_zero_view_rebuilds_between_mount_and_d
 
     // Advance 2.0 s (128 exact 1/64 s frames) with zero view() rebuilds -> ~50% (100 pt).
     for _ in 0..128 {
-        assert!(rt.frame(DT), "countdown remains active through t=2.0 s");
+        step_paced_running(&mut rt, DT, "countdown remains paced through t=2.0 s");
     }
     assert_eq!(rt.state.views.get(), 1, "zero view() rebuilds while countdown runs to midpoint");
     let fill_mid = find_el(&rt, "progress-fill").expect("fill at t=2");
@@ -300,11 +314,10 @@ fn toast_countdown_animates_linearly_with_zero_view_rebuilds_between_mount_and_d
 
     // Advance remaining 2.0 s (128 frames -> exact t=4.0 s) with zero view() rebuilds -> 0 pt and idle.
     for step in 0..128 {
-        let active = rt.frame(DT);
         if step < 127 {
-            assert!(active, "countdown stays active before t=4.0 s (step {step})");
+            step_paced_running(&mut rt, DT, "countdown stays paced before t=4.0 s");
         } else {
-            assert!(!active, "countdown finishes and goes idle at t=4.0 s");
+            assert!(!rt.frame(DT) && rt.wake_deadline().is_none(), "countdown finishes and goes idle at t=4.0 s");
         }
     }
     assert_eq!(rt.state.views.get(), 1, "zero view() rebuilds across entire 4 s countdown");
@@ -355,18 +368,18 @@ fn toast_countdown_unrelated_view_rebuild_does_not_restart_bar() {
         (600.0, 400.0),
         Env::new(true, 1.0),
     );
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount paced countdown");
 
     // Advance 1.5 s (96 frames): 62.5% = 125 pt remaining.
     for _ in 0..96 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "countdown paced before unrelated commit");
     }
     let before = find_el(&rt, "progress-fill").expect("fill before unrelated commit").visible[2];
     assert!((before - 125.0).abs() < 1.0, "expected ~125 pt at t=1.5 s, got {before}");
 
     // Unrelated view rebuild with unchanged timer + now must not restart the countdown.
     rt.update(|s, _| s.counter += 1);
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "countdown stays paced after unrelated commit");
     assert_eq!(rt.state.views.get(), 2);
     let after = find_el(&rt, "progress-fill").expect("fill after unrelated commit").visible[2];
     assert!((after - 125.0).abs() < 1.0, "unrelated view rebuild restarted countdown: {after}");
@@ -375,7 +388,7 @@ fn toast_countdown_unrelated_view_rebuild_does_not_restart_bar() {
     for _ in 0..160 {
         rt.frame(DT);
     }
-    assert!(!rt.animating());
+    assert!(!rt.animating() && rt.wake_deadline().is_none());
     assert!(find_el(&rt, "progress-fill").expect("fill at t=4").visible[2] < 0.5);
 }
 
@@ -428,12 +441,12 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
         (600.0, 400.0),
         Env::new(true, 1.0),
     );
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount hover countdown");
     assert_eq!(rt.state.views.get(), 1);
 
     // Run 1.0 s (64 frames, 0 extra view() calls): 75% (150 pt) remaining.
     for _ in 0..64 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "hover countdown paced before pause");
     }
     assert_eq!(rt.state.views.get(), 1);
     let fill_1s = find_el(&rt, "progress-fill").expect("fill at 1s");
@@ -442,7 +455,7 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
     // Hover at t=1.0 s -> pauses cleanly at exact 150 pt with no cooling spring or animation.
     let card = find_el(&rt, "saved").expect("saved").rect;
     rt.pointer_move(card[0] + 10.0, card[1] + 10.0);
-    assert!(!rt.frame(0.0), "paused countdown bar must stop animating immediately");
+    assert!(!rt.frame(0.0) && rt.wake_deadline().is_none(), "paused countdown bar must stop animating immediately");
     assert_eq!(rt.state.views.get(), 2);
     assert_eq!(rt.state.stack.front().expect("front").timer, ToastTimer::Paused { left: 3.0 });
     let fill_paused = find_el(&rt, "progress-fill").expect("paused fill");
@@ -451,7 +464,7 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
 
     // Advance 5.0 s while hovered: zero view() rebuilds, bar stays frozen at 150 pt.
     for _ in 0..5 {
-        assert!(!rt.frame(1.0), "hovered countdown stays idle");
+        assert!(!rt.frame(1.0) && rt.wake_deadline().is_none(), "hovered countdown stays idle");
     }
     assert_eq!(rt.state.views.get(), 2);
     let fill_still = find_el(&rt, "progress-fill").expect("still paused fill");
@@ -459,7 +472,7 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
 
     // Pointer leaves at t=6.0 s -> resumes with 3.0 s remaining (due at 9.0) from 150 pt (not 200 pt!).
     rt.pointer_move(5.0, 5.0);
-    assert!(rt.frame(0.0), "resumed countdown starts animating again");
+    step_paced_running(&mut rt, 0.0, "resumed countdown starts animating again");
     assert_eq!(rt.state.views.get(), 3);
     assert_eq!(rt.state.stack.front().expect("front").timer, ToastTimer::Running { due: 9.0 });
     let fill_resumed = find_el(&rt, "progress-fill").expect("resumed fill");
@@ -471,7 +484,7 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
 
     // Advance 1.5 s (96 frames, 0 extra view() calls) -> halfway through 3.0 s remaining = 75 pt.
     for _ in 0..96 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "resumed countdown stays paced");
     }
     assert_eq!(rt.state.views.get(), 3);
     let fill_half = find_el(&rt, "progress-fill").expect("half remaining fill");
@@ -479,11 +492,10 @@ fn toast_countdown_hover_pause_freezes_immediately_and_resume_continues_without_
 
     // Advance final 1.5 s (96 frames, 0 extra view() calls) -> 0 pt and idle.
     for step in 0..96 {
-        let active = rt.frame(DT);
         if step < 95 {
-            assert!(active);
+            step_paced_running(&mut rt, DT, "resumed countdown stays paced before end");
         } else {
-            assert!(!active);
+            assert!(!rt.frame(DT) && rt.wake_deadline().is_none());
         }
     }
     assert_eq!(rt.state.views.get(), 3);
@@ -515,9 +527,9 @@ fn toast_countdown_reshow_with_new_deadline_restarts_from_full_width() {
         (600.0, 400.0),
         Env::new(true, 1.0),
     );
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount reshow countdown");
     for _ in 0..128 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "reshow countdown paced before reset");
     }
     assert!((find_el(&rt, "progress-fill").expect("mid").visible[2] - 100.0).abs() < 1.0);
 
@@ -527,12 +539,12 @@ fn toast_countdown_reshow_with_new_deadline_restarts_from_full_width() {
         s.now = 2.0;
         s.timer = ToastTimer::Running { due: 6.0 };
     });
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "reshow countdown paced at reset");
     let reset = find_el(&rt, "progress-fill").expect("reset fill").visible[2];
     assert!((reset - 200.0).abs() < 0.5, "re-show must restart at 200 pt, got {reset}");
 
     for _ in 0..128 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "reshow countdown paced after reset");
     }
     let mid2 = find_el(&rt, "progress-fill").expect("second mid").visible[2];
     assert!((mid2 - 100.0).abs() < 1.0, "expected ~100 pt 2 s after re-show, got {mid2}");
@@ -564,7 +576,7 @@ fn toast_countdown_rtl_shrinks_toward_start_edge() {
         (600.0, 400.0),
         Env::new(true, 1.0),
     );
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount rtl countdown");
     let track = find_el(&rt, "progress").expect("rtl track").rect;
     let right_edge = track[0] + track[2];
 
@@ -574,7 +586,7 @@ fn toast_countdown_rtl_shrinks_toward_start_edge() {
 
     // At t=2.0 s (0 extra view() builds): 100 pt visible, flush against the right/start edge.
     for _ in 0..128 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "rtl countdown paced");
     }
     assert_eq!(rt.state.views.get(), 1);
     let fill_mid = find_el(&rt, "progress-fill").expect("rtl fill t=2").visible;
@@ -592,7 +604,7 @@ fn toast_countdown_rtl_shrinks_toward_start_edge() {
     for _ in 0..128 {
         rt.frame(DT);
     }
-    assert!(!rt.animating());
+    assert!(!rt.animating() && rt.wake_deadline().is_none());
     assert!(find_el(&rt, "progress-fill").expect("rtl fill t=4").visible[2] < 0.5);
 }
 
@@ -705,14 +717,14 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
         (600.0, 400.0),
         Env::new(true, 1.0),
     );
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount same-deadline countdown");
     assert!((find_el(&rt, "progress-fill").expect("t=0").visible[2] - 200.0).abs() < 0.5);
     let btn = find_el(&rt, "rebuild").expect("rebuild button").rect;
     let (bx, by) = (btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
 
     // Run 1.0 s with zero rebuilds -> 75% (150 pt).
     for _ in 0..64 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "same-deadline countdown paced before rebuild");
     }
     assert_eq!(rt.state.views.get(), 1);
     assert!((find_el(&rt, "progress-fill").expect("t=1").visible[2] - 150.0).abs() < 0.5);
@@ -721,7 +733,7 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     // a nonzero 0.5 s frame. The bar must land at exact 62.5% (125 pt), NOT 50% (100 pt).
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
-    assert!(rt.frame(0.5));
+    step_paced_running(&mut rt, 0.5, "same-deadline countdown paced after 0.5 s rebuild");
     assert_eq!(rt.state.views.get(), 2);
     assert!((rt.state.now - 1.5).abs() < 1e-9);
     let w_1_5 = find_el(&rt, "progress-fill").expect("t=1.5").visible[2];
@@ -731,7 +743,7 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     );
 
     // Advance 0.5 s more with zero rebuilds -> exact 50% (100 pt) at t=2.0 s.
-    assert!(rt.frame(0.5));
+    step_paced_running(&mut rt, 0.5, "same-deadline countdown paced at t=2.0 s");
     assert_eq!(rt.state.views.get(), 2);
     let w_2_0 = find_el(&rt, "progress-fill").expect("t=2.0").visible[2];
     assert!((w_2_0 - 100.0).abs() < 0.5, "expected ~100 pt at t=2.0 s, got {w_2_0}");
@@ -741,7 +753,7 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     for step in 0..16 {
         rt.pointer_down(bx, by);
         rt.pointer_up(bx, by);
-        assert!(rt.frame(1.0 / 16.0));
+        step_paced_running(&mut rt, 1.0 / 16.0, "per-frame rebuild countdown paced");
         let expected = ((TOTAL - rt.clock()) / TOTAL) as f32 * 200.0;
         let got = find_el(&rt, "progress-fill").expect("per-frame rebuild").visible[2];
         assert!(
@@ -754,11 +766,10 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     // Stop rebuilding and finish the final 1.0 s on the render clock with zero extra rebuilds.
     let views_at_3 = rt.state.views.get();
     for step in 0..64 {
-        let active = rt.frame(DT);
         if step < 63 {
-            assert!(active);
+            step_paced_running(&mut rt, DT, "same-deadline countdown paced before t=4.0 s");
         } else {
-            assert!(!active, "countdown must finish at exact t=4.0 s");
+            assert!(!rt.frame(DT) && rt.wake_deadline().is_none(), "countdown must finish at exact t=4.0 s");
         }
     }
     assert_eq!(rt.state.views.get(), views_at_3);
@@ -819,14 +830,15 @@ fn toast_countdown_catches_up_after_one_second_stall_without_drifting_from_dismi
     // 1. After a 1.0 s host stall (animation dt capped at 250 ms while clock advances 1.0 s),
     // the countdown catches up to 50% (100 pt) with zero view rebuilds and finishes at clock=4.0 s.
     let mut rt = make_rt();
-    assert!(rt.frame(0.0));
+    step_paced_running(&mut rt, 0.0, "mount stall countdown");
     for _ in 0..64 {
-        assert!(rt.frame(DT));
+        step_paced_running(&mut rt, DT, "stall countdown paced before gap");
     }
     assert!((rt.clock() - 1.0).abs() < 1e-9);
     assert!((find_el(&rt, "progress-fill").expect("pre-stall").visible[2] - 150.0).abs() < 0.5);
 
-    assert!(rt.frame_after_gap(1.0), "still has 2.0 s remaining after 1.0 s stall");
+    let continuous = rt.frame_after_gap(1.0);
+    assert_paced_running(&rt, continuous, "still has 2.0 s remaining after 1.0 s stall");
     assert_eq!(rt.state.views.get(), 1, "stall catch-up requires zero view() rebuilds");
     assert!((rt.clock() - 2.0).abs() < 1e-9);
     let post_stall = find_el(&rt, "progress-fill").expect("post-stall").visible[2];
@@ -837,11 +849,10 @@ fn toast_countdown_catches_up_after_one_second_stall_without_drifting_from_dismi
 
     // Remaining 2.0 s finishes cleanly at clock == 4.0 s (locked to dismissal deadline).
     for step in 0..128 {
-        let active = rt.frame(DT);
         if step < 127 {
-            assert!(active, "active before clock=4.0 (step {step})");
+            step_paced_running(&mut rt, DT, "stall countdown paced before clock=4.0");
         } else {
-            assert!(!active, "finishes right at clock=4.0");
+            assert!(!rt.frame(DT) && rt.wake_deadline().is_none(), "finishes right at clock=4.0");
         }
     }
     assert_eq!(rt.state.views.get(), 1);
@@ -850,15 +861,16 @@ fn toast_countdown_catches_up_after_one_second_stall_without_drifting_from_dismi
 
     // 2. Hovering right after a 1.0 s stall freezes at the exact caught-up width (no jump).
     let mut hover_rt = make_rt();
-    assert!(hover_rt.frame(0.0));
+    step_paced_running(&mut hover_rt, 0.0, "mount hover stall countdown");
     for _ in 0..64 {
-        assert!(hover_rt.frame(DT));
+        step_paced_running(&mut hover_rt, DT, "hover stall countdown paced before gap");
     }
-    assert!(hover_rt.frame_after_gap(1.0));
+    let continuous = hover_rt.frame_after_gap(1.0);
+    assert_paced_running(&hover_rt, continuous, "hover stall countdown paced after gap");
     let before_hover = find_el(&hover_rt, "progress-fill").expect("before hover").visible[2];
     let card = find_el(&hover_rt, "saved").expect("card").rect;
     hover_rt.pointer_move(card[0] + 10.0, card[1] + 10.0);
-    assert!(!hover_rt.frame(0.0));
+    assert!(!hover_rt.frame(0.0) && hover_rt.wake_deadline().is_none());
     let after_hover = find_el(&hover_rt, "progress-fill").expect("after hover").visible[2];
     assert!(
         (after_hover - before_hover).abs() < 0.5 && (after_hover - 100.0).abs() < 0.5,

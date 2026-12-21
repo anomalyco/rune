@@ -448,7 +448,7 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
             },
             settingsOpts: {
                 extraTypes: [[0x60, 0x01, 0x7f, 0x00]], // (i32) -> ()
-                imports: [['__rune_main', '__rune_host_0', 1]],
+                imports: [['m', '__rune_host_0', 1]],
             },
         });
         const res = verifySplitBuild(dir, { expectNames: false });
@@ -460,22 +460,35 @@ test('verifySplitBuild rejects lingering wasm-bindgen placeholder/unused imports
     });
 });
 
-test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* export/import pair', () => {
+test('verifySplitBuild requireGenericWrapper enforces a linked _w* / __rune_gen_* export/import pair', () => {
     withTempDir((dir) => {
         writeSplitFixture(dir);
         const missing = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
         assert.equal(missing.ok, false);
-        assert.ok(missing.errors.some((e) => e.includes('matched 0 __rune_gen_* wrapper')));
+        assert.ok(missing.errors.some((e) => e.includes('matched 0 _w* / __rune_gen_* wrapper')));
     });
 
-    withTempDir((dir) => {
-        writeSplitFixture(dir, {
-            mainOpts: { definedTypes: [0], exports: [['__rune_gen_42', 0]] },
-            sharedOpts: { imports: [['__rune_main', '__rune_gen_42', 0]] },
+    for (const bad of ['_m1234ABCD', '_h1234ABCD', '_g0', '_w', '_w_bad', '_w0_0']) {
+        withTempDir((dir) => {
+            writeSplitFixture(dir, {
+                mainOpts: { definedTypes: [0], exports: [[bad, 0]] },
+                sharedOpts: { imports: [['m', bad, 0]] },
+            });
+            const res = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+            assert.equal(res.ok, false, `expected non-generic export ${bad} to be rejected`);
         });
-        const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
-        assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
-    });
+    }
+
+    for (const name of ['_w0', '_w00', '_w0_1', '_w1234ABCD', '_w1234ABCD_1', '__rune_gen_42']) {
+        withTempDir((dir) => {
+            writeSplitFixture(dir, {
+                mainOpts: { definedTypes: [0], exports: [[name, 0]] },
+                sharedOpts: { imports: [['m', name, 0]] },
+            });
+            const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
+            assert.equal(ok.ok, true, `expected matching ${name} pair to pass: ${ok.errors.join('; ')}`);
+        });
+    }
 });
 
 test('CLI runs when invoked through a symlinked path without firing on import (#9717)', () => {

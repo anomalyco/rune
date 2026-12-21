@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::super::shaped::{
-    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, LogicalItem, ShapedCluster, ShapedFace,
+    L1Class, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, ShapedCluster, ShapedFace,
     ShapedParagraph, ShapedParagraphBuilder, ShapedRare, ShapedRun,
 };
 use super::super::unicode::Whitespace;
@@ -470,27 +470,29 @@ pub(super) fn splice_shaped_paragraph(
         clusters.push(nc);
     }
 
-    // 3. Check window `.notdef` in O(window_glyphs).
+    // 3. Check window `.notdef` in O(window_glyphs) only when `win` may contain one.
     let mut window_has_notdef = false;
-    'notdef: for run in &win.runs {
-        let rs = (run.cluster_start as usize).max(win_left_seam);
-        let re = (run.cluster_end as usize).min(win_right_seam);
-        if rs >= re || crate::is_hidden_size(run.font_size) {
-            continue;
-        }
-        for ci in rs..re {
-            let c = win.clusters[ci];
-            if c.is_inline_glyph() {
-                if c.glyph_data == 0 {
-                    window_has_notdef = true;
-                    break 'notdef;
-                }
-            } else {
-                let gl = win_cluster_glyph_len(win, ci);
-                let gs = c.glyph_data as usize;
-                if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
-                    window_has_notdef = true;
-                    break 'notdef;
+    if win.has_notdef {
+        'notdef: for run in &win.runs {
+            let rs = (run.cluster_start as usize).max(win_left_seam);
+            let re = (run.cluster_end as usize).min(win_right_seam);
+            if rs >= re || crate::is_hidden_size(run.font_size) {
+                continue;
+            }
+            for ci in rs..re {
+                let c = win.clusters[ci];
+                if c.is_inline_glyph() {
+                    if c.glyph_data == 0 {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
+                } else {
+                    let gl = win_cluster_glyph_len(win, ci);
+                    let gs = c.glyph_data as usize;
+                    if win.glyphs[gs..gs + gl].iter().any(|g| g.id == 0) {
+                        window_has_notdef = true;
+                        break 'notdef;
+                    }
                 }
             }
         }
@@ -690,14 +692,11 @@ pub(super) fn splice_shaped_paragraph(
         );
     }
 
-    let logical_items: Vec<LogicalItem> = (0..emitter.runs.len() as u32)
-        .map(LogicalItem::TextRun)
-        .collect();
-
     let shaped = Arc::new(ShapedParagraph {
         text_len: new_text_len_u32,
         base_level: old.base_level,
         quantize: old.quantize,
+        has_notdef: old.has_notdef || win.has_notdef,
         runs: emitter.runs,
         clusters,
         glyphs,
@@ -711,14 +710,14 @@ pub(super) fn splice_shaped_paragraph(
         para_base_levels: Vec::new(),
         isolate_events: Vec::new(),
         inline_boxes: Vec::new(),
-        logical_items,
+        l1_resettable_clusters,
         rare: ShapedRare {
             cluster_style_indices,
             ligature_advances,
             large_cluster_byte_lens,
             large_cluster_glyph_lens,
             large_run_coords: emitter.large_run_coords,
-            l1_resettable_clusters,
+            logical_items: Vec::new(),
         }
         .into_non_empty_box(),
     });

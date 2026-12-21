@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::engine::ascii_table::{AsciiShapeTable, UNBOUNDED_ADVANCE};
 
-pub(super) use super::fallback::AsciiFallbackFace;
+pub(crate) use super::fallback::AsciiFallbackFace;
 #[cfg(test)]
 pub(super) use super::fallback::take_fallback_shape_calls;
 
@@ -229,7 +229,7 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
-    pub(super) face: Option<Box<AsciiFallbackFace>>,
+    pub(crate) face: Option<Box<AsciiFallbackFace>>,
     pub(super) latin1: OnceCell<Option<Box<crate::engine::ascii_table::Latin1Table>>>,
 }
 
@@ -251,6 +251,17 @@ impl AsciiShapePlan {
         }
         let has_kern = table.has_any_kerning();
         Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern, face, latin1: OnceCell::new() })
+    }
+
+    #[inline]
+    pub(crate) fn advance_bounds(&self) -> Option<&crate::engine::ascii_table::AdvanceBounds> {
+        if let Some(cached) = self.table.advance_bounds_state() { return cached; }
+        self.face.as_deref()?.advance_bounds(&self.table)
+    }
+
+    #[inline]
+    pub(crate) fn max_x_advance(&self) -> Option<&[i32; 95]> {
+        self.advance_bounds().map(|b| &b.max)
     }
 
     pub(super) fn latin1(&self) -> Option<&crate::engine::ascii_table::Latin1Table> {
@@ -601,7 +612,7 @@ impl AsciiLine {
     fn fallback_one_line_width(&self, bytes: &[u8]) -> Option<f32> {
         if bytes.len() > MAX_FALLBACK_BOUND_BYTES { return None; }
         let p = self.shape_plan.as_ref()?;
-        let max_adv = p.table.max_x_advance()?;
+        let max_adv = p.max_x_advance()?;
         let (ls, ws) = (f64::from(p.letter_spacing.max(0.0)), f64::from(p.word_spacing.max(0.0)));
         let (mut units, mut extra) = (0_i64, 0.0_f64);
         for &b in bytes {

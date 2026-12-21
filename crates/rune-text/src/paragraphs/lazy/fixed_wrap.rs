@@ -9,7 +9,7 @@
 use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
-use super::super::{Alignment, Family, Flow, TextInput};
+use super::super::{Alignment, Family, Flow, HangingIndent, TextInput};
 use super::{AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab, tab_advance};
 
 /// Maximum source-paragraph byte length deferred via proportional `AsciiShapeTable` wrapping.
@@ -25,6 +25,8 @@ pub(crate) struct FixedWrapCfg {
     pub(in crate::paragraphs) tab_columns: u8,
     pub(in crate::paragraphs) wrap_anywhere: bool,
     pub(in crate::paragraphs) proportional: bool,
+    /// `HangingIndent::LeadingWhitespace { extra_cols }` continuation indent (fixed-pitch only).
+    pub(in crate::paragraphs) hang: Option<u8>,
 }
 
 /// Measured summary of one source line (no `\n`) broken under [`FixedWrapCfg`].
@@ -55,6 +57,8 @@ pub(crate) struct FixedVisualLine {
     pub(in crate::paragraphs) hanging: f32,
     /// `true` when this line ended at a soft wrap (`Regular` / `Emergency`), `false` on the last line.
     pub(in crate::paragraphs) soft_wrap_end: bool,
+    /// Hanging indent before this line (device px): `0.0` on a source line's first visual line.
+    pub(in crate::paragraphs) indent: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +108,8 @@ impl FixedWrapCfg {
     /// Editable inputs retain full eligibility; read-only `by_line` blocks qualify strictly for
     /// start-aligned LTR monospace with `wrap_anywhere`, greedy wrapping, no letter spacing, and
     /// no redaction (line-clamp and ellipsis are already excluded by `TextSpec::by_paragraph_for`).
+    /// Read-only blocks may also carry `HangingIndent::LeadingWhitespace`, resolved per source line
+    /// by [`Self::hang_px`].
     #[inline]
     pub(in crate::paragraphs) fn input_eligible(
         input: bool,
@@ -120,16 +126,22 @@ impl FixedWrapCfg {
                 && !spec.pretty
                 && !spec.redacted
                 && spec.style.tracking == 0.0);
+        let hang_ok = match spec.hanging_indent {
+            HangingIndent::None => true,
+            HangingIndent::LeadingWhitespace { .. } => !input,
+            HangingIndent::Points(_) | HangingIndent::Chars(_) => false,
+        };
         mode_ok
             && can_defer
-            && spec.hanging_indent.is_none()
+            && hang_ok
             && !spec.total_fit
             && align != Alignment::Justify
     }
 
     /// Builds a [`FixedWrapCfg`] when `max_width` is finite and strictly positive and `ascii` is
     /// either an unkerned fixed-pitch face (allowing `\t`) or carries a verified
-    /// `AsciiShapePlan` (printable ASCII only, no `\t`, `<= PROP_WRAP_MAX_BYTES`).
+    /// `AsciiShapePlan` (printable ASCII only, no `\t`, `<= PROP_WRAP_MAX_BYTES`). Carries no
+    /// hanging indent: see [`Self::with_hanging`].
     #[inline]
     pub(crate) fn from_ascii(
         ascii: &AsciiLine,
@@ -161,7 +173,21 @@ impl FixedWrapCfg {
             tab_columns: mono_tab_columns.get(),
             wrap_anywhere,
             proportional,
+            hang: None,
         })
+    }
+
+    /// Applies the layout's hanging indent: `HangingIndent::LeadingWhitespace` qualifies on
+    /// fixed-pitch faces only; any other hanging indent returns `None` (shape eagerly instead).
+    #[inline]
+    pub(crate) fn with_hanging(self, hanging: HangingIndent) -> Option<Self> {
+        match hanging {
+            HangingIndent::None => Some(self),
+            HangingIndent::LeadingWhitespace { extra_cols } if !self.proportional => {
+                Some(Self { hang: Some(extra_cols), ..self })
+            }
+            HangingIndent::LeadingWhitespace { .. } | HangingIndent::Points(_) | HangingIndent::Chars(_) => None,
+        }
     }
 
     /// Reconstructs a [`FixedWrapCfg`] from an attached [`Lazy`] payload.
@@ -170,6 +196,7 @@ impl FixedWrapCfg {
         lazy: &Lazy,
         max_width: Option<f32>,
         align: Alignment,
+        hanging: HangingIndent,
     ) -> Option<Self> {
         if !lazy.spans.is_empty() || align == Alignment::Justify {
             return None;
@@ -181,7 +208,25 @@ impl FixedWrapCfg {
             max_width,
             lazy.mono_tab_columns,
             lazy.wrap_anywhere,
-        )
+        )?
+        .with_hanging(hanging)
+    }
+
+    /// Continuation-line indent (device px) of source line `bytes` once it wraps, matching
+    /// `layout::indent::resolve_hanging` for `HangingIndent::LeadingWhitespace` to 0 ULP: the
+    /// forward `f32` sum of its leading whitespace and `extra_cols` more byte advances (tabs
+    /// expanded), clamped to half the line width. `0.0` without a hanging indent.
+    #[inline]
+    pub(in crate::paragraphs) fn hang_px(self, ascii: &AsciiLine, bytes: &[u8]) -> f32 {
+        let Some(extra) = self.hang else { return 0.0 };
+        let n = (crate::layout::indent::leading_whitespace_chars(bytes) + usize::from(extra)).min(bytes.len());
+        let mut col = 0u32;
+        let mut px = 0.0f32;
+        for i in 0..n {
+            px += self.byte_advance(ascii, bytes[i], bytes.get(i + 1).copied(), &mut col);
+        }
+        let px = if px.is_finite() { px.clamp(0.0, 1e7) } else { 0.0 };
+        px.min(self.max_width * 0.5)
     }
 
     /// Whether a printable-ASCII (`0x20..=0x7E`) source paragraph can be deferred as wrapped
@@ -373,12 +418,12 @@ impl FixedWrapCfg {
         let mut width = 0.0f32;
         let mut full_width = 0.0f32;
         let mut lines = 0u32;
-        let (_, w_lo, w_hi) =
-            self.for_each_visual_line_inner::<true, ()>(ascii, bytes, has_tab, pairs, |vl| {
-                width = width.max(vl.advance - vl.hanging);
-                full_width = full_width.max(vl.advance);
+        let (w_lo, w_hi) =
+            self.for_each_visual_line_inner(ascii, bytes, has_tab, pairs, true, &mut |vl| {
+                width = width.max(vl.indent + vl.advance - vl.hanging);
+                full_width = full_width.max(vl.indent + vl.advance);
                 lines = lines.saturating_add(1);
-                ControlFlow::Continue(())
+                true
             });
         let lines = lines.max(1);
         let height = advance_waiting_y(0.0, lines, ascii.height) as f32;
@@ -387,55 +432,75 @@ impl FixedWrapCfg {
 
     /// Streams each visual line of a validated printable-ASCII (plus `\t` when fixed-pitch) source
     /// line `bytes`, stopping early if `f` returns [`ControlFlow::Break`].
+    #[inline]
     pub(crate) fn for_each_visual_line<R>(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
-        f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
+        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
     ) -> ControlFlow<R> {
-        self.for_each_visual_line_inner::<false, R>(ascii, bytes, has_tab, pairs, f).0
+        let mut out = None;
+        self.for_each_visual_line_inner(ascii, bytes, has_tab, pairs, false, &mut |vl| {
+            match f(vl) {
+                ControlFlow::Continue(()) => true,
+                ControlFlow::Break(r) => {
+                    out = Some(r);
+                    false
+                }
+            }
+        });
+        match out {
+            Some(r) => ControlFlow::Break(r),
+            None => ControlFlow::Continue(()),
+        }
     }
 
-    fn for_each_visual_line_inner<const TRACK_BOUNDS: bool, R>(
+    #[inline(never)]
+    fn for_each_visual_line_inner(
         self,
         ascii: &AsciiLine,
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
-        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
-    ) -> (ControlFlow<R>, f32, f32) {
+        track_bounds: bool,
+        f: &mut dyn FnMut(FixedVisualLine) -> bool,
+    ) -> (f32, f32) {
         if bytes.is_empty() {
-            let cf = f(FixedVisualLine {
+            f(FixedVisualLine {
                 start: 0,
                 end: 0,
                 start_col: 0,
                 advance: 0.0,
                 hanging: 0.0,
                 soft_wrap_end: false,
+                indent: 0.0,
             });
-            return (cf, f32::INFINITY, 0.0);
+            return (f32::INFINITY, 0.0);
         }
         if self.proportional && !has_tab && !bytes.is_ascii() {
-            return (super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f), f32::INFINITY, 0.0);
+            super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f);
+            return (f32::INFINITY, 0.0);
         }
-        let avail = self.max_width;
-        if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
+        let mut avail = self.max_width;
+        let mut indent = 0.0f32;
+        if !track_bounds && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
             let mut adv = 0.0f32;
             for &b in bytes {
                 adv += ascii.advance[(b - 0x20) as usize];
             }
             if adv <= avail {
-                let cf = f(FixedVisualLine {
+                f(FixedVisualLine {
                     start: 0,
                     end: bytes.len(),
                     start_col: 0,
                     advance: adv,
                     hanging: 0.0,
                     soft_wrap_end: false,
+                    indent: 0.0,
                 });
-                return (cf, f32::INFINITY, 0.0);
+                return (f32::INFINITY, 0.0);
             }
         }
         let prop = self.proportional;
@@ -479,7 +544,7 @@ impl FixedWrapCfg {
         };
         let mut w_lo = 0.0_f32;
         let mut w_hi = f32::INFINITY;
-        let mut valid = TRACK_BOUNDS && ascii.all_positive && avail.is_finite() && avail > 0.0;
+        let mut valid = track_bounds && ascii.all_positive && avail.is_finite() && avail > 0.0;
         let mut has_break_opp = false;
         let mut cur_fit_req = 0.0_f32;
         let mut soft_break: Option<BreakPoint> = None;
@@ -498,12 +563,12 @@ impl FixedWrapCfg {
             let mut next_col = column;
             let adv = step_byte(i, &mut next_col);
             let next_x = cur_x + adv;
-            if TRACK_BOUNDS && !next_x.is_finite() {
+            if track_bounds && !next_x.is_finite() {
                 valid = false;
             }
             let hangs_full = b == b' ' || b == b'\t';
             if next_x <= avail || hangs_full {
-                if TRACK_BOUNDS && !hangs_full && has_break_opp {
+                if track_bounds && !hangs_full && has_break_opp {
                     cur_fit_req = cur_fit_req.max(next_x);
                 }
                 cur_x = next_x;
@@ -518,7 +583,7 @@ impl FixedWrapCfg {
                 }
                 i += 1;
             } else if let Some(bp) = soft_break.take() {
-                if TRACK_BOUNDS {
+                if track_bounds {
                     w_lo = w_lo.max(bp.fit_req_before);
                     let mut look_x = next_x;
                     let mut look_col = next_col;
@@ -541,15 +606,23 @@ impl FixedWrapCfg {
                 emerg_break = None;
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                if let ControlFlow::Break(r) = f(FixedVisualLine {
+                if !f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
+                    indent,
                 }) {
-                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                    return (f32::INFINITY, 0.0);
+                }
+                if self.hang.is_some() && line_start == 0 {
+                    // Continuation lines start past the hanging indent, so the width interval
+                    // below no longer describes this line's breaks: fail closed.
+                    indent = self.hang_px(ascii, bytes);
+                    avail = self.max_width - indent;
+                    valid = false;
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -561,21 +634,29 @@ impl FixedWrapCfg {
                 has_break_opp = false;
                 cur_fit_req = 0.0;
             } else if let Some(bp) = emerg_break.take() {
-                if TRACK_BOUNDS {
+                if track_bounds {
                     w_lo = w_lo.max(bp.fit_req_before);
                     w_hi = w_hi.min(next_x);
                 }
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                if let ControlFlow::Break(r) = f(FixedVisualLine {
+                if !f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
+                    indent,
                 }) {
-                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                    return (f32::INFINITY, 0.0);
+                }
+                if self.hang.is_some() && line_start == 0 {
+                    // Continuation lines start past the hanging indent, so the width interval
+                    // below no longer describes this line's breaks: fail closed.
+                    indent = self.hang_px(ascii, bytes);
+                    avail = self.max_width - indent;
+                    valid = false;
                 }
                 line_start = bp.idx;
                 line_start_col = bp.col;
@@ -608,7 +689,7 @@ impl FixedWrapCfg {
             } else {
                 Some(sum_ws_rev(ws_start, bytes.len()))
             };
-            if TRACK_BOUNDS {
+            if track_bounds {
                 w_lo = w_lo.max(cur_fit_req);
                 if ws_start < bytes.len() {
                     if cur_x <= avail {
@@ -619,22 +700,22 @@ impl FixedWrapCfg {
                 }
             }
             let hanging = raw_hang.map_or(0.0, |ca| ca - (ca - ca.min(cur_x - avail).max(0.0)));
-            if let ControlFlow::Break(r) = f(FixedVisualLine {
+            if !f(FixedVisualLine {
                 start: line_start,
                 end: bytes.len(),
                 start_col: line_start_col,
                 advance: cur_x,
                 hanging,
                 soft_wrap_end: false,
+                indent,
             }) {
-                return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                return (f32::INFINITY, 0.0);
             }
         }
-        let (out_lo, out_hi) = if TRACK_BOUNDS && valid && avail >= w_lo && avail < w_hi {
+        if track_bounds && valid && avail >= w_lo && avail < w_hi {
             (w_lo, w_hi)
         } else {
             (f32::INFINITY, 0.0)
-        };
-        (ControlFlow::Continue(()), out_lo, out_hi)
+        }
     }
 }

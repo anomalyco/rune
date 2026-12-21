@@ -234,11 +234,11 @@ impl Node {
     released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
     released_layouts.clear();
-    let mut sorted_buf: Vec<(usize, usize, bool)> = Vec::new();
+    let mut sorted_buf = scratch::take_sorted_spans();
     let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
     if !ordered {
         sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        rune_core::sort::small_sort_unstable_by(&mut sorted_buf, |a, b| a.0 < b.0);
+        rune_core::sort::small_sort_unstable_by(&mut *sorted_buf, |a, b| a.0 < b.0);
     }
     let span_len = if ordered { reused.len() } else { sorted_buf.len() };
     let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };
@@ -632,26 +632,12 @@ fn can_carry_single_line_across_rebuild(
         && single_line_fits_without_elision(layout, spec, w, scale)
 }
 
-/// Whether a non-memo-reused text node that already carries an un-elided `!spec.wrap` layout
-/// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
-/// leaf measurement) can skip `lay_out_text` at final content width `w`.
+/// Whether a non-memo-reused text node that already carries an un-elided layout (a `!spec.wrap`
+/// layout from `release_kept_layouts` or Taffy leaf measurement, or a wrapped `PerformLayout`
+/// `Single` layout) can skip `lay_out_text` at final content width `w`.
 #[inline]
 #[doc(hidden)] pub fn can_keep_carried_single_line_layout(node: &Node, spec: &TextSpec, w: f32, scale: f32, epoch_stale: bool) -> bool {
-    let Some(layout) = node.text_layout() else { return false };
-    !epoch_stale
-        && !spec.wrap
-        && node.elided.is_none()
-        && node.input.is_none()
-        && !spec.redacted
-        && !node.is_secure()
-        && !node.in_secure()
-        && spec.cold.live.is_none()
-        && spec.cold.advance_in.is_none()
-        && spec.positioned().is_none()
-        && !spec.has_text_path()
-        && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
-        && matches!(layout, TextLayout::Single(_) | TextLayout::Custom(_))
-        && (!text_width_sensitive(spec) || single_line_fits_without_elision(layout, spec, w, scale))
+    scratch::can_keep_carried_layout(node, spec, w, scale, epoch_stale)
 }
 
 /// Prior single-layout identity and elision recorded when a live-size measure drops a node's layout.

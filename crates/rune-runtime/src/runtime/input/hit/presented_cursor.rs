@@ -30,15 +30,24 @@ use crate::runtime::RuntimeCore;
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<HitRun>() == 40);
 
+/// Minimum `bridge.contents.len()` above which cached `index_map` and `root_map` tables replace
+/// linear scans (matching the existing `> 16` threshold).
+const CONTENTS_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContentsIndexStamp {
+    bridge_scene_gen: SceneGeneration,
+    grid_seq: u64,
+    contents_len: usize,
+    contents_ptr: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PresentedRunStamp {
     frame_id: FrameId,
     frame_scene_gen: SceneGeneration,
-    bridge_scene_gen: SceneGeneration,
+    contents: ContentsIndexStamp,
     base_len: usize,
-    grid_seq: u64,
-    contents_len: usize,
-    contents_ptr: usize,
     hit_order_len: usize,
     hit_order_ptr: usize,
 }
@@ -145,15 +154,18 @@ impl LayerTargetGrid {
 const LAYER_GRID_SWEEP_CAP: usize = 32;
 
 /// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
-/// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes,
-/// plus lazy local-space target grids keyed by [`RetainedLayerId`] across 120 Hz `PoseOnly` ticks.
+/// base_len, grid_seq)` and stamp-validated `(index_map, root_map)` lookups for `bridge.contents`
+/// so repeated point, wheel, tooltip, and pose queries allocate zero bytes, plus lazy local-space
+/// target grids keyed by [`RetainedLayerId`] across 120 Hz `PoseOnly` ticks.
 #[derive(Default)]
 #[doc(hidden)] pub struct PresentedRunCache {
     stamp: Option<PresentedRunStamp>,
     #[doc(hidden)] pub runs: Vec<HitRun>,
     #[doc(hidden)] pub prefix_targets: Vec<usize>,
     #[doc(hidden)] pub total_targets: usize,
+    contents_stamp: Option<ContentsIndexStamp>,
     index_map: FxHashMap<RetainedLayerId, usize>,
+    root_map: FxHashMap<NodeId, usize>,
     layer_grids: FxHashMap<RetainedLayerId, Option<LayerTargetGrid>>,
     layer_grids_gen: u64,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -175,6 +187,7 @@ impl PresentedRunCache {
         self.runs.capacity().saturating_mul(size_of::<HitRun>())
             .saturating_add(self.prefix_targets.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.index_map.capacity().saturating_mul(size_of::<(RetainedLayerId, usize)>() + 1))
+            .saturating_add(self.root_map.capacity().saturating_mul(size_of::<(NodeId, usize)>() + 1))
             .saturating_add(
                 self.layer_grids
                     .capacity()
@@ -236,6 +249,32 @@ impl PresentedRunCache {
     #[inline]
     fn is_fresh(&self, stamp: PresentedRunStamp) -> bool { self.stamp == Some(stamp) }
 
+    fn ensure_contents_index(&mut self, stamp: ContentsIndexStamp, bridge: &PresentBridge) {
+        if bridge.contents.len() <= CONTENTS_INDEX_THRESHOLD {
+            if self.contents_stamp.is_some() {
+                self.index_map.clear();
+                self.root_map.clear();
+                self.contents_stamp = None;
+            }
+            return;
+        }
+        if self.contents_stamp == Some(stamp) {
+            return;
+        }
+        self.index_map.clear();
+        self.root_map.clear();
+        self.index_map.reserve(bridge.contents.len());
+        self.root_map.reserve(bridge.contents.len());
+        for (idx, c) in bridge.contents.iter().enumerate() {
+            // Preserve `origin/dev` duplicate parity: `index_map` is last-wins (matching prior
+            // `collect`/`insert` for `len > 16`), while `root_map` is first-wins (matching
+            // `Iterator::find` in `presented_pose_for`).
+            self.index_map.insert(c.layer_id, idx);
+            self.root_map.entry(c.root_node).or_insert(idx);
+        }
+        self.contents_stamp = Some(stamp);
+    }
+
     fn rebuild(&mut self, stamp: PresentedRunStamp, bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize) {
         self.prefix_targets.clear();
         self.prefix_targets.reserve(bridge.contents.len());
@@ -246,15 +285,8 @@ impl PresentedRunCache {
         }
         self.total_targets = total;
 
-        self.index_map.clear();
-        let use_map = bridge.contents.len() > 16;
-        if use_map {
-            self.index_map.reserve(bridge.contents.len());
-            for (idx, c) in bridge.contents.iter().enumerate() {
-                self.index_map.insert(c.layer_id, idx);
-            }
-        }
-        let map_ref = use_map.then_some(&self.index_map);
+        self.ensure_contents_index(stamp.contents, bridge);
+        let map_ref = self.contents_stamp.is_some().then_some(&self.index_map);
 
         self.runs.clear();
         let entries = &frame.hit_order;
@@ -290,8 +322,25 @@ impl PresentedRunCache {
 ) -> Option<usize> {
     if let Some(map) = index_map {
         map.get(&layer).copied()
+    } else if bridge.contents.len() > CONTENTS_INDEX_THRESHOLD {
+        bridge.contents.iter().rposition(|c| c.layer_id == layer)
     } else {
         bridge.contents.iter().position(|c| c.layer_id == layer)
+    }
+}
+
+/// Looks up `root_node` inside `bridge.contents` in `O(1)` when `root_map` is populated
+/// (`L > 16`, first-wins) or via a tiny linear scan when `L <= 16`.
+#[inline]
+pub(super) fn resolve_root_idx(
+    bridge: &PresentBridge,
+    root_map: Option<&FxHashMap<NodeId, usize>>,
+    root_node: NodeId,
+) -> Option<usize> {
+    if let Some(map) = root_map {
+        map.get(&root_node).copied()
+    } else {
+        bridge.contents.iter().position(|c| c.root_node == root_node)
     }
 }
 
@@ -309,15 +358,22 @@ impl PresentedRunCache {
 }
 
 #[inline]
+fn contents_index_stamp(bridge: &PresentBridge, grid_seq: u64) -> ContentsIndexStamp {
+    ContentsIndexStamp {
+        bridge_scene_gen: bridge.scene_gen(),
+        grid_seq,
+        contents_len: bridge.contents.len(),
+        contents_ptr: bridge.contents.as_ptr().addr(),
+    }
+}
+
+#[inline]
 fn run_stamp(bridge: &PresentBridge, frame: &PresentedFrame, base_len: usize, grid_seq: u64) -> PresentedRunStamp {
     PresentedRunStamp {
         frame_id: frame.frame_id,
         frame_scene_gen: frame.scene_gen,
-        bridge_scene_gen: bridge.scene_gen(),
+        contents: contents_index_stamp(bridge, grid_seq),
         base_len,
-        grid_seq,
-        contents_len: bridge.contents.len(),
-        contents_ptr: bridge.contents.as_ptr().addr(),
         hit_order_len: frame.hit_order.len(),
         hit_order_ptr: frame.hit_order.as_ptr().addr(),
     }
@@ -334,6 +390,46 @@ impl RuntimeCore {
         let grids = slot.get_or_insert_with(|| Box::new(HitGrids::default()));
         grids.presented_runs.rebuild(stamp, bridge, frame, base_len);
         grids.presented_runs.ensure_layer_grids(bridge);
+    }
+
+    /// Passes cached `(index_map, root_map)` to `f` when `bridge.contents.len() > 16`, populating
+    /// them once per `(bridge_scene_gen, grid_seq, contents_len, contents_ptr)`. Passes
+    /// `(None, None)` without allocating when `len <= 16`, and without panicking if
+    /// `self.hit.grids` is already borrowed while a rebuild is needed.
+    #[inline]
+    pub(super) fn with_presented_contents_index<R>(
+        &self,
+        bridge: &PresentBridge,
+        f: impl FnOnce(
+            Option<&FxHashMap<RetainedLayerId, usize>>,
+            Option<&FxHashMap<NodeId, usize>>,
+        ) -> R,
+    ) -> R {
+        if bridge.contents.len() <= CONTENTS_INDEX_THRESHOLD {
+            return f(None, None);
+        }
+        let stamp = contents_index_stamp(bridge, self.hit.grid_seq());
+        if let Ok(borrow) = self.hit.grids.try_borrow() {
+            if let Some(g) = borrow.as_deref()
+                && g.presented_runs.contents_stamp == Some(stamp)
+            {
+                return f(Some(&g.presented_runs.index_map), Some(&g.presented_runs.root_map));
+            }
+        }
+        if let Ok(mut slot) = self.hit.grids.try_borrow_mut() {
+            let grids = slot.get_or_insert_with(|| Box::new(HitGrids::default()));
+            grids.presented_runs.ensure_contents_index(stamp, bridge);
+        } else {
+            return f(None, None);
+        }
+        let borrow = self.hit.grids.borrow();
+        if let Some(g) = borrow.as_deref()
+            && g.presented_runs.contents_stamp == Some(stamp)
+        {
+            f(Some(&g.presented_runs.index_map), Some(&g.presented_runs.root_map))
+        } else {
+            f(None, None)
+        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -362,16 +458,33 @@ impl RuntimeCore {
     /// Variant of [`Self::find_hit_with_presented`] allowing callers to bypass `SpatialGrid` on
     /// fractional-zoom 1-ULP cell boundaries while preserving cached retained runs and zero-alloc
     /// traversal. Holds a shared `self.hit.grids.borrow()` across `f`.
+    #[inline]
     #[doc(hidden)] pub fn find_hit_with_presented_opt_grid<T>(
         &self, x: f32, y: f32, allow_grid: bool, mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
     ) -> Option<T> {
+        let mut out = None;
+        self.find_hit_with_presented_opt_grid_dyn(x, y, allow_grid, &mut |k, id, r| {
+            out = f(k, id, r);
+            out.is_some()
+        });
+        out
+    }
+
+    #[inline(never)]
+    fn find_hit_with_presented_opt_grid_dyn(
+        &self,
+        x: f32,
+        y: f32,
+        allow_grid: bool,
+        visit: &mut dyn FnMut(usize, NodeId, [f32; 4]) -> bool,
+    ) -> bool {
         let slice = &self.hit.hits;
         let base_len = slice.len();
         let Some(bridge) = self.paint.present.as_deref() else {
             return if allow_grid {
-                self.find_base_hit_index_at(x, y, f)
+                self.find_base_hit_index_at(x, y, |k, id, r| visit(k, id, r).then_some(())).is_some()
             } else {
-                slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r))
+                slice.iter().enumerate().rev().any(|(k, &(id, r))| visit(k, id, r))
             };
         };
         let point = Vec2::new(x, y);
@@ -449,10 +562,10 @@ impl RuntimeCore {
                                     return None;
                                 }
                                 let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                                f(unified_k, binding.node_id, clipped_rect.edges())
+                                visit(unified_k, binding.node_id, clipped_rect.edges()).then_some(())
                             });
                             if hit.is_some() {
-                                return hit;
+                                return true;
                             }
                             continue;
                         }
@@ -477,8 +590,8 @@ impl RuntimeCore {
                                 .map_or(0, |idx| { local_cursor = idx; idx })
                         };
                         let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                        if let Some(out) = f(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
-                            return Some(out);
+                        if visit(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
+                            return true;
                         }
                     }
                 }
@@ -489,10 +602,10 @@ impl RuntimeCore {
                     rem_targets = rem_targets.saturating_sub(bridge.contents[c_end].targets.len());
                 }
                 let (id, r) = slice[k];
-                if let Some(out) = f(k + rem_targets, id, r) { return Some(out); }
+                if visit(k + rem_targets, id, r) { return true; }
             }
         }
-        None
+        false
     }
 
     /// Visits merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)`

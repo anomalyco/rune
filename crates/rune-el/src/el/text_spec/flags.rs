@@ -33,6 +33,9 @@ impl TextFlags {
     const ELIDE_MASK: u16 = 0b11 << Self::ELIDE_SHIFT;
     const CASE_SHIFT: u32 = 10;
     const CASE_MASK: u16 = 0b11 << Self::CASE_SHIFT;
+    /// Unused `CASE_MASK` sentinel (`case() == None`) marking that memo sealing eagerly folded
+    /// pending `TextCold::isolates` into `content` and `uncopied`.
+    const CASE_SEALED_ISOLATES: u16 = 3 << Self::CASE_SHIFT;
     const DIR_SHIFT: u32 = 12;
     const DIR_MASK: u16 = 0b111 << Self::DIR_SHIFT;
 
@@ -74,12 +77,38 @@ impl TextFlags {
 
     #[inline(always)]
     #[doc(hidden)] pub fn set_case(&mut self, case: Option<crate::TextCase>) {
+        debug_assert!(case.is_none() || !self.has_sealed_isolates(), "unseal isolates before setting TextCase");
         let bits = match case {
+            None if self.has_sealed_isolates() => 3,
             None => 0,
             Some(crate::TextCase::Uppercase) => 1,
             Some(crate::TextCase::Lowercase) => 2,
         };
         self.0 = (self.0 & !Self::CASE_MASK) | (bits << Self::CASE_SHIFT);
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_sealed_isolates(self) -> bool {
+        (self.0 & Self::CASE_MASK) == Self::CASE_SEALED_ISOLATES
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_sealed_isolates(&mut self, on: bool) {
+        debug_assert!(!on || self.case().is_none());
+        if on {
+            self.0 = (self.0 & !Self::CASE_MASK) | Self::CASE_SEALED_ISOLATES;
+        } else if self.has_sealed_isolates() {
+            self.0 &= !Self::CASE_MASK;
+        }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn without_sealed_isolates(self) -> Self {
+        if self.has_sealed_isolates() {
+            Self(self.0 & !Self::CASE_MASK)
+        } else {
+            self
+        }
     }
 
     #[inline(always)]

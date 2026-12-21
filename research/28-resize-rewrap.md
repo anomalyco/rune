@@ -10,10 +10,10 @@ change only re-breaks lines, and a frame costs 4.6 ms.
 
 ## How it was measured
 
-`crates/rune-kit/examples/markdown_resize.rs`, headless, no window:
+`examples/kit-bench/src/markdown_resize.rs`, headless, no window:
 
 ```
-cargo run --profile perf -p rune-kit --example markdown_resize --features markdown,frame-profile -- \
+cargo run --profile perf -p kit-bench --bin markdown_resize --features frame-profile -- \
   --sizes 5,50,200 [--memo]
 ```
 

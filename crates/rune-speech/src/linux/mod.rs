@@ -14,7 +14,7 @@ mod client {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -447,12 +447,31 @@ mod client {
         else {
             return;
         };
-        let start = rune_core::time::now();
-        while start.elapsed() < SPAWN_WAIT_BUDGET {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        // `rune-speech` forbids `unsafe` on Linux (no `libc`/`pidfd_open`), so block a one-shot
+        // reaper in `waitpid` instead of polling at 50 Hz; it also reaps past the budget.
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let shared = Arc::new(Mutex::new(Some(child)));
+        let worker = Arc::clone(&shared);
+        let spawned = thread::Builder::new().name("rune-speech-spawn-wait".into()).spawn(move || {
+            let taken = worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mut c) = taken { let _ok = c.wait().is_ok(); }
+            let _ok = done_tx.send(()).is_ok();
+        });
+        if spawned.is_ok() {
+            let _ok = done_rx.recv_timeout(SPAWN_WAIT_BUDGET).is_ok();
+            return;
+        }
+        let taken = shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(mut c) = taken {
+            let start = rune_core::time::now();
+            while !matches!(c.try_wait(), Ok(Some(_)) | Err(_)) {
+                let rem = SPAWN_WAIT_BUDGET.saturating_sub(start.elapsed());
+                if rem.is_zero() { break; }
+                thread::sleep(rem.min(Duration::from_millis(10)));
             }
-            thread::sleep(Duration::from_millis(20));
         }
     }
 

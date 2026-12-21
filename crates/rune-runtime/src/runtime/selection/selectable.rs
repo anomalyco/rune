@@ -306,10 +306,10 @@ impl RuntimeCore {
     /// truncates the returned string on a character boundary.
     #[doc(hidden)] pub fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
         if self.is_host_selection() {
-            return self.collect_host_selection(app, None).map(|s| s.text);
+            return self.collect_host_selection_text(app);
         }
         if self.selection_spans_unmounted() {
-            return self.collect_virtual_selection(app, None).map(|s| s.text);
+            return self.collect_virtual_text(app);
         }
         let out = self.joined(&self.selection_ranges());
         (!out.is_empty()).then_some(out)
@@ -546,13 +546,14 @@ impl RuntimeCore {
     /// `anchor` on exact overlap ties. Between bands a drag down stops at the end of the band
     /// above, and a drag up at the start of the band below, so it reaches no further than the
     /// pointer has.
-    #[doc(hidden)] pub fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
+    #[doc(hidden)] pub fn group_point(&mut self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
         use virtual_selection::EndRef;
         let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
         rune_core::sort::small_sort_unstable_by(&mut boxes, group_box_lt);
         let bands = group_bands(&boxes);
         let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
         if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {
+            self.ensure_text_layout(j);
             return Some((j, self.text_index_at(j, x, y)?));
         }
         let texts = |b: &(f32, f32, usize, usize)| boxes[b.2..b.3].iter().map(|t| t.0);
@@ -621,7 +622,7 @@ impl RuntimeCore {
         let g = self.end_group_path(h).and_then(|gp| self.live(gp));
         let Some((j, at)) = (match (g, h) {
             (Some(g), _) => self.group_point(g, h, x, y),
-            (None, EndRef::Mounted(hi)) => self.text_index_at(hi, x, y).map(|at| (hi, at)),
+            (None, EndRef::Mounted(hi)) => { self.ensure_text_layout(hi); self.text_index_at(hi, x, y).map(|at| (hi, at)) },
             (None, EndRef::Offscreen(..)) => None,
         }) else { return };
         let j_end = EndRef::Mounted(j);
@@ -689,6 +690,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn selection_menu_impl(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
         if !self.is_selectable(i) || self.tree.node(i).handlers.on_secondary_press.is_some() { return false; }
+        self.ensure_text_layout(i);
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
             && let Some(at) = self.text_index_at(i, x, y)
             && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)

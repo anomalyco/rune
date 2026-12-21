@@ -167,12 +167,13 @@ impl<S: 'static> LogView<S> {
         let look = Rc::new(self.opts.into_row_look(k, &r, self.active_match_at));
 
         let key_get = self.get.clone();
+        let text_get = self.opts.selectable.then(|| self.get.clone());
         let row_get = self.get;
         let line_hl = self.line_highlights;
         let hl_ver = self.highlights_version;
         let row_look = look.clone();
 
-        let list = col()
+        let mut list = col()
             .key("rows")
             .w_full()
             .py(self.opts.pad_y)
@@ -215,6 +216,11 @@ impl<S: 'static> LogView<S> {
             .virtual_rows_version((stream_id, structure_version))
             .virtual_rows_append_only()
             .virtual_rows_evicted(stream_id, evicted);
+        if let Some(text_get) = text_get {
+            list = list.virtual_rows_plain_text_erased("cell/text", Some("text"), move |st, i| {
+                st.cast::<S>().and_then(|s| text_get(s).line(i)).map(AnsiLine::text)
+            });
+        }
 
         let mut vp = col().key("scroll").w_full();
         let flex_root_grow = match (self.opts.height, self.opts.max_height, self.opts.rows) {

@@ -56,17 +56,24 @@ impl Host {
     #[doc(hidden)] pub fn sync_corner_radius_points(&self, window: &Win) -> f32 {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            let tiled = self.app.rt().window_manager_state().tiled_edges.unwrap_or_default();
+            let wm = self.app.rt().window_manager_state();
+            let tiled = wm.tiled_edges.unwrap_or_default();
             let tiled = crate::titlebar::linux::Sides {
                 top: tiled.top,
                 right: tiled.right,
                 bottom: tiled.bottom,
                 left: tiled.left,
             };
+            let own_frame = crate::titlebar::linux::effective_own_frame(
+                window.native.own_frame,
+                window.native.forced_native_frame,
+                self.wayland,
+                wm.decoration_mode,
+            );
             let radius = live_csd_corner_radius_points(
                 self.rounds_corners(),
-                window.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque,
-                window.native.own_frame,
+                surface_has_csd_alpha(window.config.alpha_mode),
+                own_frame,
                 window.is_maximized(),
                 window.is_full_screen(),
                 tiled,
@@ -98,6 +105,18 @@ impl Host {
         }
         0.
     }
+}
+
+/// Whether `alpha_mode` explicitly composites translucent pixels for Wayland CSD corner
+/// rounding. Treats [`rune_gpu::CompositeAlphaMode::Auto`] as opaque too, because Vulkan's
+/// `Auto` resolves to `OPAQUE` when a window opened before its initial configure assuming server
+/// decorations.
+#[cfg_attr(
+    not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub const fn surface_has_csd_alpha(alpha_mode: rune_gpu::CompositeAlphaMode) -> bool {
+    !matches!(alpha_mode, rune_gpu::CompositeAlphaMode::Opaque | rune_gpu::CompositeAlphaMode::Auto)
 }
 
 /// Computes the live logical Wayland CSD 4-corner radius (in window points) from current window

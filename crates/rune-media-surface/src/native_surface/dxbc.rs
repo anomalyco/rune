@@ -68,20 +68,15 @@ fn pipeline_inner(
     None
 }
 
-/// Whether the bytecode was compiled from this build's `video.wgsl` (its `\r\n` read as `\n`); says
-/// once when it wasn't.
+/// Whether the bytecode was compiled from this build's `video.wgsl` (normalizing `\r\n` and `\r` to
+/// `\n`, or decoding a pre-hashed `"b3:<64-hex>"` sentinel on lean builds); says once when it wasn't.
 fn fresh() -> bool {
     static FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mut diag = None;
     let is_fresh = *FRESH.get_or_init(|| {
-        let mut hasher = rune_core::blake3::Hasher::new();
-        for (i, part) in super::pipeline::WGSL.split("\r\n").enumerate() {
-            if i > 0 {
-                hasher.update(b"\n");
-            }
-            hasher.update(part.as_bytes());
-        }
-        let now = hasher.finalize().to_hex();
+        // `rune_gpu::shader_hash` is crate-private; `builtin_spv` re-exports `source_hash`
+        // unconditionally without pulling SPIR-V archives or registry statics on Windows.
+        let now = rune_gpu::builtin_spv::source_hash(super::pipeline::WGSL).to_hex();
         let fresh = !VERTEX.is_empty() && !FRAGMENT.is_empty() && now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
         if !fresh {
             let msg = format!("the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");

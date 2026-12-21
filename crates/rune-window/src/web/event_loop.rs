@@ -27,16 +27,18 @@ use crate::platform::web::{
 };
 use crate::window::{Theme, WindowAttributes, WindowId};
 
-use super::canvas::{CanvasState, EventListenerHandle, dispatch_scale_change};
+use super::canvas::{CanvasState, EventListenerHandle};
 use super::detach::{DetachGuard, current_detach_epoch};
 use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
-use super::schedule::{AnimationFrameRequest, TimeoutRequest, schedule_microtask};
+use super::schedule::{AnimationFrameRequest, TimeoutRequest};
 use super::turn_queue::{
-    DrainSchedule, MicrotaskDrainBudget, TurnQueue, external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
+    MicrotaskDrainBudget, TurnQueue, external_turn_depth, should_defer_sync_wake,
 };
 use super::window::{WebWindow, web_monitor_handle};
 use super::{is_dark_mode, is_visible};
+
+mod runner;
 
 thread_local! {
     static NEXT_LOOP_ID: Cell<u64> = const { Cell::new(1) };
@@ -44,8 +46,8 @@ thread_local! {
     static ACTIVE_RUNNERS: RefCell<Vec<(u64, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn register_loop<T: 'static>(id: u64, runner: Weak<RunnerInner<T>>) {
-    LOOP_REGISTRY.with(|reg| reg.borrow_mut().push((id, Box::new(runner))));
+fn register_loop(id: u64, runner: Box<dyn Any>) {
+    LOOP_REGISTRY.with(|reg| reg.borrow_mut().push((id, runner)));
 }
 
 fn unregister_loop(id: u64) {
@@ -58,8 +60,8 @@ fn unregister_loop(id: u64) {
         .ok();
 }
 
-fn pin_active_runner<T: 'static>(id: u64, runner: Rc<RunnerInner<T>>) {
-    ACTIVE_RUNNERS.with(|reg| reg.borrow_mut().push((id, Box::new(runner))));
+fn pin_active_runner(id: u64, runner: Box<dyn Any>) {
+    ACTIVE_RUNNERS.with(|reg| reg.borrow_mut().push((id, runner)));
 }
 
 fn unpin_active_runner(id: u64) {
@@ -149,11 +151,24 @@ pub(crate) struct RunnerCore {
     ops: RefCell<Option<Rc<dyn RunnerOps>>>,
 }
 
-trait RunnerOps { fn push_event(&self, event: QueuedEvent); fn wake_turn(&self); fn schedule_pending_drain(&self); }
+trait RunnerOps {
+    fn is_alive(&self) -> bool;
+    fn push_event(&self, event: QueuedEvent);
+    fn promote_staged_user_events(&self);
+    fn has_ready_queue(&self) -> bool;
+    fn has_pending_queue(&self) -> bool;
+    fn schedule_pending_drain(&self);
+    fn run_turn(&self, cause: StartCause, initial: Option<QueuedEvent>);
+}
+
 impl<T: 'static> RunnerOps for Weak<RunnerInner<T>> {
+    fn is_alive(&self) -> bool { self.strong_count() > 0 }
     fn push_event(&self, event: QueuedEvent) { if let Some(r) = self.upgrade() { r.queue.borrow_mut().push_event(event); } }
-    fn wake_turn(&self) { if let Some(r) = self.upgrade() { r.wake_turn(); } }
-    fn schedule_pending_drain(&self) { if let Some(r) = self.upgrade() { r.schedule_pending_drain(); } }
+    fn promote_staged_user_events(&self) { if let Some(r) = self.upgrade() { r.queue.borrow_mut().promote_staged_user_events(); } }
+    fn has_ready_queue(&self) -> bool { self.upgrade().is_some_and(|r| r.queue.borrow().has_ready_work()) }
+    fn has_pending_queue(&self) -> bool { self.upgrade().is_some_and(|r| r.has_pending_queue()) }
+    fn schedule_pending_drain(&self) { if let Some(r) = self.upgrade() { r.core.schedule_pending_drain(); } }
+    fn run_turn(&self, cause: StartCause, initial: Option<QueuedEvent>) { if let Some(r) = self.upgrade() { r.run_turn(cause, initial); } }
 }
 
 /// Unwind-safe RAII guard deferring synchronous wakes until the outermost batch exits.
@@ -173,6 +188,28 @@ pub(crate) struct RunnerInner<T: 'static> {
     core: Rc<RunnerCore>,
     app: RefCell<Option<Box<dyn ApplicationHandler<T>>>>,
     queue: RefCell<TurnQueue<QueuedEvent, T>>,
+}
+
+struct ActiveTurn<'a, 'b, T: 'static> {
+    queue: &'a RefCell<TurnQueue<QueuedEvent, T>>,
+    app: &'a mut (dyn ApplicationHandler<T> + 'b),
+}
+
+impl<T: 'static> runner::TurnHost for ActiveTurn<'_, '_, T> {
+    fn pop_event(&mut self) -> Option<QueuedEvent> { self.queue.borrow_mut().pop_event() }
+    fn new_events(&mut self, active: &ActiveEventLoop, cause: StartCause) { self.app.new_events(active, cause); }
+    fn window_event(&mut self, active: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) { self.app.window_event(active, window_id, event); }
+    fn device_event(&mut self, active: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) { self.app.device_event(active, device_id, event); }
+    fn suspended(&mut self, active: &ActiveEventLoop) { self.app.suspended(active); }
+    fn resumed(&mut self, active: &ActiveEventLoop) { self.app.resumed(active); }
+    fn dispatch_user_event(&mut self, active: &ActiveEventLoop) -> bool {
+        let next = self.queue.borrow_mut().pop_ready_user_event();
+        let Some(ev) = next else { return false };
+        self.app.user_event(active, ev);
+        true
+    }
+    fn about_to_wait(&mut self, active: &ActiveEventLoop) { self.app.about_to_wait(active); }
+    fn exiting(&mut self, active: &ActiveEventLoop) { self.app.exiting(active); }
 }
 
 /// Thread-safe handle waking a [`WebEventLoop`] with custom user events `T` via `queueMicrotask`.
@@ -196,7 +233,7 @@ impl<T: Send + 'static> ProxyBackend<T> for WebProxy<T> {
             return Err(EventLoopClosed(event));
         }
         runner.queue.borrow_mut().stage_user_event(event);
-        runner.schedule_pending_drain();
+        runner.core.schedule_pending_drain();
         Ok(())
     }
 }
@@ -297,65 +334,22 @@ impl<T: 'static> Drop for WebEventLoop<T> {
 impl<T: 'static> WebEventLoop<T> {
     /// Creates a new browser event loop attached to `web_sys::window()`.
     pub fn new(config: WebEventLoopConfig) -> Result<Self, EventLoopError> {
-        let window = web_sys::window()
-            .ok_or_else(|| EventLoopError::Os(OsError::new("web_sys::window() unavailable")))?;
-        let document = window
-            .document()
-            .ok_or_else(|| EventLoopError::Os(OsError::new("window.document() unavailable")))?;
-        let loop_id = NEXT_LOOP_ID.with(|cell| {
-            let id = cell.get();
-            cell.set(id.wrapping_add(1).max(1));
-            id
-        });
-        let core = Rc::new(RunnerCore {
-            loop_id,
-            detach_epoch: current_detach_epoch(),
-            window,
-            document,
-            control_flow: Cell::new(ControlFlow::default()),
-            poll_strategy: Cell::new(config.poll_strategy),
-            wait_until_strategy: Cell::new(config.wait_until_strategy),
-            exit: Cell::new(false),
-            stopped: Cell::new(false),
-            suspended: Cell::new(false),
-            dispatching: Cell::new(false),
-            device_events: Cell::new(DeviceEvents::default()),
-            state: RefCell::new(RunnerState::Pending),
-            batch_depth: Cell::new(0),
-            batch_dirty: Cell::new(false),
-            drain_scheduled: Cell::new(false),
-            microtask_budget: MicrotaskDrainBudget::default(),
-            drain_timeout: RefCell::new(None),
-            all_canvases: RefCell::new(Vec::new()),
-            redraw_pending: RefCell::new(Vec::new()),
-            destroy_pending: RefCell::new(VecDeque::new()),
-            global_listeners: RefCell::new(Vec::new()),
-            _pin_detach: RefCell::new(None),
-            ops: RefCell::new(None),
-        });
+        let core = RunnerCore::new(config)?;
         let runner = Rc::new(RunnerInner {
             core: Rc::clone(&core),
             app: RefCell::new(None),
             queue: RefCell::new(TurnQueue::new()),
         });
         *core.ops.borrow_mut() = Some(Rc::new(Rc::downgrade(&runner)) as Rc<dyn RunnerOps>);
-        register_loop(loop_id, Rc::downgrade(&runner));
+        register_loop(core.loop_id, Box::new(Rc::downgrade(&runner)));
         Ok(Self { runner, spawned: Cell::new(false) })
     }
 
     pub(crate) fn spawn_app(self, app: Box<dyn ApplicationHandler<T>>) {
         self.spawned.set(true);
-        let runner = Rc::clone(&self.runner);
-        let loop_id = runner.core.loop_id;
-        *runner.app.borrow_mut() = Some(app);
-        *runner.core.state.borrow_mut() = RunnerState::Running(RunningPhase::Init);
-        pin_active_runner(loop_id, Rc::clone(&runner));
-        *runner.core._pin_detach.borrow_mut() = Some(DetachGuard::new(move || {
-            unregister_loop(loop_id);
-            unpin_active_runner(loop_id);
-        }));
-        runner.core.install_global_listeners();
-        runner.run_turn(StartCause::Init, Some(QueuedEvent::Resumed));
+        *self.runner.app.borrow_mut() = Some(app);
+        self.runner.core.begin_spawn(Box::new(Rc::clone(&self.runner)));
+        self.runner.run_turn(StartCause::Init, Some(QueuedEvent::Resumed));
     }
 
     pub(crate) fn set_web_poll_strategy(&self, strategy: PollStrategy) {
@@ -417,8 +411,8 @@ impl RunnerCore {
         if should_defer_sync_wake(dispatching, batch, external_turn_depth()) {
             if batch > 0 { self.batch_dirty.set(true); }
             else if !dispatching && let Some(ops) = self.ops() { ops.schedule_pending_drain(); }
-        } else if let Some(ops) = self.ops() {
-            ops.wake_turn();
+        } else {
+            self.wake_turn();
         }
     }
 
@@ -592,208 +586,36 @@ impl RunnerCore {
             }),
         );
     }
-
-    fn finish_destroyed(&self) {
-        self.stopped.set(true);
-        unregister_loop(self.loop_id);
-        unpin_active_runner(self.loop_id);
-        *self._pin_detach.borrow_mut() = None;
-        *self.drain_timeout.borrow_mut() = None;
-        *self.ops.borrow_mut() = None;
-        self.global_listeners.borrow_mut().clear();
-        let canvases = std::mem::take(&mut *self.all_canvases.borrow_mut());
-        *self.state.borrow_mut() = RunnerState::Destroyed;
-        for (_, weak) in canvases {
-            if let Some(canvas) = weak.upgrade()
-                && let Ok(mut c) = canvas.try_borrow_mut()
-            {
-                c.remove_listeners();
-            }
-        }
-    }
 }
 
 impl<T: 'static> RunnerInner<T> {
-    fn active_loop(&self) -> ActiveEventLoop {
-        ActiveEventLoop::from_inner(WebActiveLoop { core: Rc::clone(&self.core) })
+    fn has_pending_queue(&self) -> bool {
+        let queue = self.queue.borrow();
+        queue.has_ready_work() || queue.has_staged_user_events()
     }
 
-    fn has_ready_work(&self) -> bool {
-        self.queue.borrow().has_ready_work()
-            || !self.core.destroy_pending.borrow().is_empty()
-            || !self.core.redraw_pending.borrow().is_empty()
-            || self.core.exit.get()
-    }
-
-    fn has_pending_work(&self) -> bool {
-        self.has_ready_work() || self.queue.borrow().has_staged_user_events()
-    }
-
-    fn schedule_pending_drain(self: &Rc<Self>) {
-        if self.core.is_closed() { return; }
-        if external_turn_depth() > 0 {
-            let weak = Rc::downgrade(self);
-            register_external_turn_wake_hook(self.core.loop_id, move || {
-                if let Some(r) = weak.upgrade() { r.schedule_pending_drain(); }
-            });
-            return;
-        }
-        if self.core.drain_scheduled.replace(true) { return; }
-        let weak = Rc::downgrade(self);
-        let run = move |from_macrotask: bool| {
-            let Some(r) = weak.upgrade() else { return };
-            if from_macrotask { let prev = r.core.drain_timeout.borrow_mut().take(); drop(prev); r.core.microtask_budget.reset(); }
-            r.core.drain_scheduled.set(false);
-            if r.core.is_closed() { return; }
-            if external_turn_depth() > 0 { r.schedule_pending_drain(); return; }
-            r.queue.borrow_mut().promote_staged_user_events();
-            if r.has_ready_work() { r.wake_turn(); }
-            if !r.core.drain_scheduled.get() { r.core.microtask_budget.reset(); }
-        };
-        if self.core.microtask_budget.next_schedule() == DrainSchedule::Microtask {
-            schedule_microtask(&self.core.window, move || run(false));
-        } else {
-            let prev = self.core.drain_timeout.borrow_mut().replace(TimeoutRequest::new(self.core.window.clone(), 0, move || run(true)));
-            drop(prev);
-        }
-    }
-
-    fn wake_turn(self: &Rc<Self>) {
-        if self.core.is_closed() || self.core.dispatching.get() { return; }
-        let cause = {
-            let state = self.core.state.borrow();
-            match &*state {
-                RunnerState::Running(RunningPhase::Init) => StartCause::Init,
-                RunnerState::Running(RunningPhase::Poll(_)) => return,
-                RunnerState::Running(RunningPhase::Wait { start }) => {
-                    StartCause::WaitCancelled { start: *start, requested_resume: None }
-                }
-                RunnerState::Running(RunningPhase::WaitUntil { start, end, .. }) => {
-                    StartCause::WaitCancelled { start: *start, requested_resume: Some(*end) }
-                }
-                RunnerState::Pending | RunnerState::Destroyed | RunnerState::Running(RunningPhase::Exiting) => return,
-            }
-        };
-        self.run_turn(cause, None);
-    }
-
-    fn drain_destroyed_windows(&self, app: &mut dyn ApplicationHandler<T>, active: &ActiveEventLoop) {
-        loop {
-            let next_id = self.core.destroy_pending.borrow_mut().pop_front();
-            let Some(id) = next_id else { break };
-            let mut removed = Vec::new();
-            let mut canvases = self.core.all_canvases.borrow_mut();
-            let mut i = 0;
-            while i < canvases.len() {
-                if canvases[i].0 == id { removed.push(canvases.swap_remove(i)); } else { i += 1; }
-            }
-            drop(canvases);
-            drop(removed);
-            self.core.redraw_pending.borrow_mut().retain(|&wid| wid != id);
-            app.window_event(active, id, WindowEvent::Destroyed);
-        }
-    }
-
-    fn drain_queued(&self, app: &mut dyn ApplicationHandler<T>, active: &ActiveEventLoop) {
-        loop {
-            let next_ev = self.queue.borrow_mut().pop_event();
-            if let Some(ev) = next_ev {
-                match ev {
-                    QueuedEvent::Window { window_id, event } => app.window_event(active, window_id, event),
-                    QueuedEvent::Device { device_id, event } => app.device_event(active, device_id, event),
-                    QueuedEvent::ScaleChange { canvas, size, scale } => {
-                        if let Some(canvas) = canvas.upgrade() {
-                            let wid = canvas.borrow().id;
-                            dispatch_scale_change(&canvas, size, scale, |ev| {
-                                app.window_event(active, wid, ev);
-                            });
-                        }
-                    }
-                    QueuedEvent::Suspended => app.suspended(active),
-                    QueuedEvent::Resumed => app.resumed(active),
-                }
-                continue;
-            }
-            let next_user = self.queue.borrow_mut().pop_ready_user_event();
-            if let Some(user_ev) = next_user {
-                app.user_event(active, user_ev);
-                continue;
-            }
-            break;
-        }
-    }
-
-    fn run_turn(self: &Rc<Self>, cause: StartCause, initial: Option<QueuedEvent>) {
+    fn run_turn(&self, cause: StartCause, initial: Option<QueuedEvent>) {
         if self.core.is_closed() { return; }
         if self.core.dispatching.replace(true) {
             if let Some(ev) = initial { self.queue.borrow_mut().push_event(ev); }
             return;
         }
         if let Some(ev) = initial { self.queue.borrow_mut().push_event_front(ev); }
-        let active = self.active_loop();
         let _turn_clock = rune_core::time::enter_turn_clock();
         let taken_app = self.app.borrow_mut().take();
         if let Some(mut app) = taken_app {
-            app.new_events(&active, cause);
-            self.drain_queued(app.as_mut(), &active);
-            self.drain_destroyed_windows(app.as_mut(), &active);
-
-            let redraws = std::mem::take(&mut *self.core.redraw_pending.borrow_mut());
-            if !redraws.is_empty() {
-                rune_core::time::refresh_turn_clock();
-                for window_id in redraws {
-                    app.window_event(&active, window_id, WindowEvent::RedrawRequested);
-                    self.drain_queued(app.as_mut(), &active);
-                }
-                rune_core::time::refresh_turn_clock();
-            }
-            self.drain_destroyed_windows(app.as_mut(), &active);
-
-            app.about_to_wait(&active);
-            self.drain_destroyed_windows(app.as_mut(), &active);
-
-            if self.core.exit.get() {
-                *self.core.state.borrow_mut() = RunnerState::Running(RunningPhase::Exiting);
-                app.exiting(&active);
+            let exiting = {
+                let mut host = ActiveTurn { queue: &self.queue, app: app.as_mut() };
+                runner::run_turn_body(&self.core, cause, &mut host)
+            };
+            if exiting {
                 drop(app);
                 self.core.finish_destroyed();
             } else {
                 *self.app.borrow_mut() = Some(app);
-                self.apply_control_flow();
+                self.core.apply_control_flow();
             }
         }
-        self.core.dispatching.set(false);
-        if !self.core.is_closed() && self.has_pending_work() {
-            self.schedule_pending_drain();
-        }
-    }
-
-    fn apply_control_flow(self: &Rc<Self>) {
-        let phase = if self.core.exit.get() {
-            RunningPhase::Exiting
-        } else {
-            match self.core.control_flow.get() {
-                ControlFlow::Poll => {
-                    let weak = Rc::downgrade(self);
-                    let timeout = TimeoutRequest::new(self.core.window.clone(), 0, move || {
-                        if let Some(runner) = weak.upgrade() { runner.run_turn(StartCause::Poll, None); }
-                    });
-                    RunningPhase::Poll(timeout)
-                }
-                ControlFlow::Wait => RunningPhase::Wait { start: rune_core::time::turn_now() },
-                ControlFlow::WaitUntil(end) => {
-                    let start = rune_core::time::refresh_turn_clock();
-                    let delay_ms = end.checked_duration_since(start).map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
-                    let weak = Rc::downgrade(self);
-                    let timeout = TimeoutRequest::new(self.core.window.clone(), delay_ms, move || {
-                        if let Some(runner) = weak.upgrade() {
-                            runner.run_turn(StartCause::ResumeTimeReached { start, requested_resume: end }, None);
-                        }
-                    });
-                    RunningPhase::WaitUntil { start, end, timeout }
-                }
-            }
-        };
-        *self.core.state.borrow_mut() = RunnerState::Running(phase);
+        self.core.finish_turn();
     }
 }

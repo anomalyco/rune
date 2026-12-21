@@ -43,6 +43,93 @@ use limiter::{Drive, Limiter, shared_limiter};
 /// State outlives a closed window (see `App`), so an app that wants a close to stop
 /// its requests calls `cancel` from `App::on_close`.
 ///
+/// # Drop semantics
+///
+/// `Latest` always releases its internal slot lock before dropping replaced, cancelled, or stale
+/// values, so a slow or panicking `Drop` never deadlocks or blocks the lock. Synchronous
+/// destruction on the caller is preserved by default so drop order remains deterministic and
+/// observable. On the single-threaded browser `wasm32-unknown-unknown` target, every drop runs on
+/// the calling thread: unread landed answers and stored key clones still drop synchronously when
+/// replaced or cancelled, while an already-scheduled request's closure stays owned by its spawned
+/// task until that task runs (even while waiting out a debounce).
+///
+/// Natively, where a value drops depends on its state:
+/// - **Still running when superseded or cancelled:** the discarded `T` drops **on the worker
+///   thread** when `work` finishes, with panics caught.
+/// - **Not yet started (debounced or queued) or already landed and unread
+///   ([`has_ready`](Latest::has_ready) is `true`), plus any stored
+///   [`request_if_changed`](Latest::request_if_changed) key clone:** extracted under the slot lock
+///   and dropped **synchronously on the calling thread** inside [`request`](Latest::request),
+///   [`request_opt`](Latest::request_opt), [`request_if_changed`](Latest::request_if_changed)
+///   (when the key changed), [`cancel`](Latest::cancel), and `Drop`, as well as on rollback if a
+///   request is refused during submission.
+/// - **Already taken via [`take`](Latest::take):** ownership moves to the caller; replacing the
+///   stored value (for example in `poll`) drops the previous `T` synchronously on the calling
+///   thread.
+///
+/// To offload heavy destructors with bounded backpressure, wrap `T` in a small RAII guard backed
+/// by [`std::sync::mpsc::sync_channel`] and [`task::serve`](crate::task::serve). One wrapper
+/// covers unread landed answers (cancel/supersede), stale in-flight jobs (handed off or dropped on
+/// the worker), and values from [`take`](Latest::take) kept wrapped (or unwrapped via an
+/// `into_inner` helper and sent to `try_send` on replacement). When the channel holds `cap` items
+/// or is disconnected (reaper stopped or thread spawn failed), `try_send` returns `Err(Full(v))`
+/// or `Err(Disconnected(v))` and drops `v` synchronously on the caller—bounding queued garbage to
+/// `cap` items (plus one currently dropping) without blocking in `send`.
+///
+/// ```
+/// use std::ops::{ControlFlow, Deref};
+/// use std::sync::{Arc, mpsc::{self, SyncSender}};
+/// use std::time::Duration;
+/// use rune_core::{Latest, task};
+///
+/// struct Reap<T: Send + 'static> { value: Option<T>, tx: SyncSender<T> }
+/// impl<T: Send + 'static> Reap<T> {
+///     fn new(value: T, tx: SyncSender<T>) -> Self { Self { value: Some(value), tx } }
+/// }
+/// impl<T: Send + 'static> Deref for Reap<T> {
+///     type Target = T;
+///     fn deref(&self) -> &T { self.value.as_ref().expect("held until drop") }
+/// }
+/// impl<T: Send + 'static> Drop for Reap<T> {
+///     fn drop(&mut self) {
+///         if let Some(v) = self.value.take() {
+///             // `Err(Full(v))` or `Err(Disconnected(v))` drops `v` synchronously on the caller.
+///             drop(self.tx.try_send(v));
+///         }
+///     }
+/// }
+///
+/// let (reap_tx, reap_rx) = mpsc::sync_channel::<Vec<String>>(4);
+/// drop(task::serve("search-reap", reap_rx, |v| { drop(v); ControlFlow::Continue(()) }));
+///
+/// let (wake_tx, wake_rx) = mpsc::sync_channel(4);
+/// let results = Latest::<Reap<Vec<String>>>::new(Arc::new(move || { wake_tx.try_send(()).ok(); }));
+/// let mut active = Some(Reap::new(vec!["prev".into()], reap_tx.clone()));
+///
+/// // 1. Cancelling or superseding an unread landed answer sends it to `reap_tx` in O(1).
+/// let tx = reap_tx.clone();
+/// results.request("a", move |q| Reap::new(vec![q.to_owned()], tx));
+/// wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+/// results.cancel();
+///
+/// // 2. A superseded in-flight job hands its stale `Reap` off on the worker.
+/// let tx = reap_tx.clone();
+/// results.request("b", move |q| Reap::new(vec![q.to_owned()], tx));
+/// let tx = reap_tx.clone();
+/// results.request("c", move |q| Reap::new(vec![q.to_owned()], tx));
+/// while wake_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+///     if let Some(next) = results.take() {
+///         // 3. Keeping `active` wrapped offloads freeing the replaced value too.
+///         active = Some(next);
+///         if active.as_deref().is_some_and(|v| v.as_slice() == ["c"]) { break; }
+///     }
+/// }
+/// assert!(active.as_deref().is_some_and(|v| v.as_slice() == ["c"]));
+/// // Dropping `active`, `results`, and `reap_tx` closes the channel and stops the reaper.
+/// ```
+///
+/// # Example
+///
 /// ```no_run
 /// # mod rune {
 /// #     pub use rune_core::{Latest, tok::TextStyle};
@@ -446,6 +533,11 @@ impl<T: Send + 'static> Latest<T> {
     /// Asks for `work(input)` off the main thread, superseding every earlier request: their
     /// answers, landed or not, are dropped unless taken already. Forgets the key of
     /// [`request_if_changed`](Latest::request_if_changed).
+    ///
+    /// Natively, any unstarted request, unread landed answer, or forgotten key clone drops
+    /// synchronously on the caller after releasing the slot lock; an in-flight job's stale answer
+    /// drops on its worker. On `wasm32-unknown-unknown`, an already-scheduled request stays owned
+    /// by its task until it runs (see [drop semantics](Latest#drop-semantics)).
     pub fn request<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> T + Send + 'static) {
         self.enqueue_unkeyed(self.box_work(move || Some(work(input))));
     }
@@ -453,7 +545,8 @@ impl<T: Send + 'static> Latest<T> {
     /// [`request`](Latest::request) for work that may have nothing to say: when `work` returns
     /// `None`, nothing lands and the waker doesn't fire, so `poll` doesn't run for it. The
     /// request still supersedes the older ones, so their answers stay dropped, and it stops
-    /// being [pending](Latest::is_pending).
+    /// being [pending](Latest::is_pending). Uses the same [drop semantics](Latest#drop-semantics)
+    /// as [`request`](Latest::request).
     pub fn request_opt<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> Option<T> + Send + 'static) {
         self.enqueue_unkeyed(self.box_work(move || work(input)));
     }
@@ -467,7 +560,10 @@ impl<T: Send + 'static> Latest<T> {
     /// request. The key is forgotten by [`request`](Latest::request),
     /// [`request_opt`](Latest::request_opt) and [`cancel`](Latest::cancel), so the same key asks
     /// again after one of them. It is kept when the work panics, returns nothing, or lands:
-    /// an unchanged key is never asked twice.
+    /// an unchanged key is never asked twice. When `key` changes, the replaced key clone, any
+    /// unread landed answer, and (natively) any unstarted request drop synchronously on the caller
+    /// after releasing the slot lock; on `wasm32-unknown-unknown`, scheduled work stays owned by
+    /// its task until it runs (see [drop semantics](Latest#drop-semantics)).
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -596,8 +692,11 @@ impl<T: Send + 'static> Latest<T> {
         !matches!(guard(&self.inner.slot).request, Request::Settled(None))
     }
 
-    /// Drops every request and any answer not yet taken. A request already running finishes
-    /// on its worker, but its answer never lands.
+    /// Drops every request and any answer not yet taken. Natively, an unstarted request, unread
+    /// landed answer, or stored key clone drops synchronously on the caller after releasing the
+    /// slot lock, while an already-running job's stale answer drops on its worker. On
+    /// `wasm32-unknown-unknown`, scheduled work stays owned by its task until it runs (see
+    /// [drop semantics](Latest#drop-semantics)).
     pub fn cancel(&self) {
         let (old_key, old_request) = guard(&self.inner.slot).cancel();
         self::core::drop_key(old_key);

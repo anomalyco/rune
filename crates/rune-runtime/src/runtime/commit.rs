@@ -66,7 +66,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None, windowed_pass: false, parked_scroll_seed: None, no_above_or_span_y: false,
             $($rest)*
         }
     };
@@ -503,6 +503,7 @@ impl CommitState {
     #[inline]
     fn keep_memo_since(&mut self, since: u64, now_s: f64) {
         self.flush_dead_built_ids();
+        self.recent_virtuals.flush_dropped_rows(&self.virtuals, &mut self.memo);
         if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
         self.memo_reuse.sync_tables_gauge();
     }
@@ -566,6 +567,16 @@ use fired::Fired;
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
+        struct StagedDropsGuard<'a>(&'a mut RuntimeCore);
+        impl Drop for StagedDropsGuard<'_> {
+            #[inline]
+            fn drop(&mut self) { self.0.commit.recent_virtuals.clear_staged_drops(); }
+        }
+        let mut guard = StagedDropsGuard(self);
+        guard.0.commit_inner(app, tx);
+    }
+
+    fn commit_inner(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         let _commit_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Commit);
         let _first_view = crate::runtime::tooling_hooks::FirstView::start(self.commit.commits == 0);
         let budget = crate::runtime::tooling_hooks::BudgetCommit::start();
@@ -577,6 +588,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();
+        self.commit.recent_virtuals.clear_staged_drops();
         if let Some(cold) = tx.cold().filter(|c| !c.scroll_releases.is_empty()) {
             self.release_stick_bottoms(&cold.scroll_releases);
         }
@@ -739,8 +751,6 @@ impl RuntimeCore {
         }
     }
 
-    /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
-    /// commit pass re-measures.
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
     /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
     /// `tree.nodes` slice.
@@ -755,31 +765,6 @@ impl RuntimeCore {
             before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
         ) {
             self.commit.advance_summary_gen(after_gen, false);
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn discard_measured(&mut self, measured: Measured) {
-        self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
-        let was_retained = measured.kind == relayout::CommitKind::Retained;
-        self.advance_measure_nodes_gen();
-        self.commit.discard_measured(
-            &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
-            &mut self.tree.spare_nodes,
-            &mut self.scroll.scrolls,
-            self.pointer.touch_scroll_mut(),
-            measured,
-            reason,
-        );
-        if was_retained {
-            self.tree.node_index.rebuild(self.tree.nodes.len());
-            for (i, n) in self.tree.nodes.iter().enumerate() {
-                self.tree.node_index.insert(n.id, i);
-            }
         }
     }
 }

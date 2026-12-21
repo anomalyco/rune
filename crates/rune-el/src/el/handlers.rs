@@ -469,7 +469,7 @@ impl El {
     /// rt.key(KeyEvent::from(Key::Escape));
     /// assert!(!rt.pointer_locked());
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn pointer_lock<S: 'static>(
         self,

@@ -235,7 +235,15 @@ impl Native {
                         self.last_shown = Some(prev);
                     }
                 }
-                Effect::Clock(anchor) => self.clock.set(anchor),
+                Effect::Clock(anchor) => {
+                    self.clock.set(anchor);
+                    if let Some(pipe) = &self.pipe {
+                        // Synchronize with `pipe.lock()` so a concurrent `pipe.wait()` cannot
+                        // miss start/resume/pause/rate transitions while a format drain is staged.
+                        drop(pipe.lock());
+                        pipe.poke();
+                    }
+                }
             }
         }
     }
@@ -282,6 +290,15 @@ impl Native {
                         c.open(Ok(facts.meta));
                     }
                     self.event(shared, c, Event::Opened);
+                }
+                News::AudioLost => {
+                    if let Some(facts) = &mut self.facts {
+                        facts.sound = None;
+                        facts.meta.sound = false;
+                    }
+                    if let Some(meta) = &mut c.meta {
+                        meta.sound = false;
+                    }
                 }
                 News::Failed(e) => {
                     if decoder::logging() {

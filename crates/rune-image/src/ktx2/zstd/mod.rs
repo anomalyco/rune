@@ -15,16 +15,30 @@ const MAX_BLOCK_SIZE: usize = 128 * 1024;
 const MAX_WINDOW_SIZE: usize = 128 * 1024 * 1024;
 
 struct FrameState {
-    huff: Option<HuffTable>,
-    ll: Option<FseTable>,
-    of: Option<FseTable>,
-    ml: Option<FseTable>,
+    huff: HuffTable,
+    ll: FseTable,
+    of: FseTable,
+    ml: FseTable,
     rep: [usize; 3],
 }
 
 impl FrameState {
-    fn new() -> Self {
-        Self { huff: None, ll: None, of: None, ml: None, rep: [1, 4, 8] }
+    const fn new() -> Self {
+        Self {
+            huff: HuffTable::new(),
+            ll: FseTable::new(),
+            of: FseTable::new(),
+            ml: FseTable::new(),
+            rep: [1, 4, 8],
+        }
+    }
+
+    fn reset_frame(&mut self) {
+        self.huff.clear();
+        self.ll.clear();
+        self.of.clear();
+        self.ml.clear();
+        self.rep = [1, 4, 8];
     }
 }
 
@@ -90,40 +104,19 @@ fn decode_literals(
     }
     let payload = block.get(hdr_len..hdr_len + comp).ok_or_else(|| err("truncated compressed literals"))?;
     let stream_start = if lit_type == 2 {
-        let (table, used) = HuffTable::read(payload)?;
-        state.huff = Some(table);
-        used
+        state.huff.read_into(payload)?
     } else {
-        if state.huff.is_none() {
+        if state.huff.is_empty() {
             return Err(err("treeless literals without previous Huffman table"));
         }
         0
     };
-    let table = state.huff.as_ref().unwrap();
     let streams = payload.get(stream_start..).ok_or_else(|| err("missing Huffman streams"))?;
     literals.reserve(regen);
     if single_stream {
-        table.decode_stream(streams, literals, regen)?;
+        state.huff.decode_stream(streams, literals, regen)?;
     } else {
-        if streams.len() < 6 {
-            return Err(err("truncated 4-stream jump table"));
-        }
-        let s1 = u16::from_le_bytes([streams[0], streams[1]]) as usize;
-        let s2 = u16::from_le_bytes([streams[2], streams[3]]) as usize;
-        let s3 = u16::from_le_bytes([streams[4], streams[5]]) as usize;
-        let p0 = 6usize;
-        let p1 = p0.checked_add(s1).ok_or_else(|| err("jump table overflow"))?;
-        let p2 = p1.checked_add(s2).ok_or_else(|| err("jump table overflow"))?;
-        let p3 = p2.checked_add(s3).ok_or_else(|| err("jump table overflow"))?;
-        if p3 > streams.len() {
-            return Err(err("4-stream jump table out of bounds"));
-        }
-        let chunk = regen.div_ceil(4);
-        let last = regen.checked_sub(chunk * 3).ok_or_else(|| err("invalid 4-stream literal length"))?;
-        table.decode_stream(&streams[p0..p1], literals, chunk)?;
-        table.decode_stream(&streams[p1..p2], literals, chunk)?;
-        table.decode_stream(&streams[p2..p3], literals, chunk)?;
-        table.decode_stream(&streams[p3..], literals, last)?;
+        state.huff.decode_four_streams(streams, literals, regen)?;
     }
     Ok(hdr_len + comp)
 }
@@ -131,7 +124,7 @@ fn decode_literals(
 fn load_seq_table(
     mode: u8,
     input: &[u8],
-    prev: &mut Option<FseTable>,
+    prev: &mut FseTable,
     predef: &[i16],
     predef_log: u8,
     max_sym: usize,
@@ -139,7 +132,7 @@ fn load_seq_table(
 ) -> Result<usize, ImageError> {
     match mode {
         0 => {
-            *prev = Some(FseTable::from_probs(predef, predef_log)?);
+            prev.from_probs_into(predef, predef_log)?;
             Ok(0)
         }
         1 => {
@@ -147,16 +140,12 @@ fn load_seq_table(
             if sym as usize > max_sym {
                 return Err(err("RLE sequence symbol out of range"));
             }
-            *prev = Some(FseTable::rle(sym));
+            prev.set_rle(sym);
             Ok(1)
         }
-        2 => {
-            let (table, used) = FseTable::read(input, max_sym, max_log)?;
-            *prev = Some(table);
-            Ok(used)
-        }
+        2 => prev.read_into(input, max_sym, max_log),
         _ => {
-            if prev.is_none() {
+            if prev.is_empty() {
                 return Err(err("repeat sequence table without previous table"));
             }
             Ok(0)
@@ -203,9 +192,9 @@ fn decode_sequences(
     pos += load_seq_table(ll_mode, &section[pos..], &mut state.ll, &PREDEF_LL, 6, 35, 9)?;
     pos += load_seq_table(of_mode, &section[pos..], &mut state.of, &PREDEF_OF, 5, 31, 8)?;
     pos += load_seq_table(ml_mode, &section[pos..], &mut state.ml, &PREDEF_ML, 6, 52, 9)?;
-    let ll_tbl = state.ll.as_ref().unwrap();
-    let of_tbl = state.of.as_ref().unwrap();
-    let ml_tbl = state.ml.as_ref().unwrap();
+    let ll_tbl = &state.ll;
+    let of_tbl = &state.of;
+    let ml_tbl = &state.ml;
 
     let mut br = RevBitReader::new(section.get(pos..).ok_or_else(|| err("missing sequence bitstream"))?)?;
     let mut ll_s = br.read_bits(ll_tbl.accuracy_log)? as usize;
@@ -272,15 +261,23 @@ fn decode_sequences(
         let match_start = out.len() - offset;
         if offset >= match_len {
             out.extend_from_within(match_start..match_start + match_len);
+        } else if offset == 1 {
+            let byte = out[match_start];
+            out.resize(out.len() + match_len, byte);
         } else {
+            // Overlapping match (`1 < offset < match_len`): exponential doubling (`O(log len)`).
             out.reserve(match_len);
-            for k in 0..match_len {
-                let b = out[match_start + k];
-                out.push(b);
+            let mut avail = offset;
+            let mut remaining = match_len;
+            while remaining > avail {
+                out.extend_from_within(match_start..match_start + avail);
+                remaining -= avail;
+                avail <<= 1;
             }
+            out.extend_from_within(match_start..match_start + remaining);
         }
     }
-    if br.remaining() != 0 {
+    if !br.is_empty() {
         return Err(err("trailing bits in sequence bitstream"));
     }
     let rem = &literals[lit_pos..];
@@ -297,6 +294,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
     let mut pos = 0usize;
     let mut out = Vec::new();
     let mut literals = Vec::new();
+    let mut state = FrameState::new();
     let mut saw_frame = false;
 
     while pos < input.len() {
@@ -385,7 +383,7 @@ pub(crate) fn decompress(input: &[u8], max_output: usize) -> Result<Vec<u8>, Ima
             window_size = max_output.max(1024);
         }
         let frame_start = out.len();
-        let mut state = FrameState::new();
+        state.reset_frame();
         loop {
             let bh_bytes = input.get(pos..pos + 3).ok_or_else(|| err("truncated block header"))?;
             pos += 3;

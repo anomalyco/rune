@@ -355,6 +355,56 @@ impl SlruPlan {
     }
 }
 
+/// Reusable SLRU candidate buffers shared across `evict_shared_slru`, `evict_to`, and
+/// `evict_stale_to`, accounted to `rune.text.caches` (`CACHES_GAUGE`) and shrunk to `0` on
+/// `IdleRest` / `ColdTrim` (`64` on `ActiveSoft`).
+#[derive(Default)]
+pub(crate) struct SlruScratch {
+    prot: Vec<(u32, usize)>,
+    prob: Vec<(u32, usize)>,
+    lease: super::CacheLease,
+}
+
+impl SlruScratch {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.prot.capacity().saturating_add(self.prob.capacity()).saturating_mul(std::mem::size_of::<(u32, usize)>())
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.lease.set(self.heap_bytes()); }
+    }
+
+    #[inline]
+    fn clear_and_sync(&mut self) {
+        self.prot.clear();
+        self.prob.clear();
+        self.sync_gauge();
+    }
+
+    #[inline]
+    pub(super) fn trim(&mut self, cap: usize) {
+        self.prot.clear();
+        self.prob.clear();
+        if self.prot.capacity() > cap { self.prot.shrink_to(cap); }
+        if self.prob.capacity() > cap { self.prob.shrink_to(cap); }
+        self.sync_gauge();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn gauge_bytes(&self) -> usize { self.lease.bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize { self.prot.len() + self.prob.len() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn max_cap(&self) -> usize { self.prot.capacity().max(self.prob.capacity()) }
+}
+
 struct ProbTracker {
     has: bool,
     oldest: u32,
@@ -366,15 +416,10 @@ struct ProbTracker {
 
 impl ProbTracker {
     #[inline]
-    fn for_cache<T>(cache: &Cache<T>) -> Self {
-        Self {
-            has: false,
-            oldest: 0,
-            bytes: 0,
-            ring: None,
-            rebuild_ring: cache.should_rebuild_prob_ring(),
-            ring_overflow: false,
-        }
+    fn for_cache<T>(cache: &mut Cache<T>) -> Self {
+        let rebuild_ring = cache.should_rebuild_prob_ring();
+        let ring = if rebuild_ring { cache.take_parked_prob_ring() } else { None };
+        Self { has: false, oldest: 0, bytes: 0, ring, rebuild_ring, ring_overflow: false }
     }
 
     #[inline]
@@ -387,12 +432,9 @@ impl ProbTracker {
             }
             self.bytes = self.bytes.saturating_add(e.cost as u64);
             if self.rebuild_ring && !self.ring_overflow {
-                if age > PROB_MAX_AGE_COMMITS
-                    || !self
-                        .ring
-                        .get_or_insert_with(ProbRing::new_boxed)
-                        .push(key, e.used)
-                {
+                if age > PROB_MAX_AGE_COMMITS {
+                    self.ring_overflow = true;
+                } else if !self.ring.get_or_insert_with(ProbRing::new_boxed).push(key, e.used) {
                     self.ring_overflow = true;
                     self.ring = None;
                 }
@@ -403,8 +445,12 @@ impl ProbTracker {
     #[inline]
     fn sync<T>(self, cache: &mut Cache<T>) {
         cache.sync_prob_scan(self.has, self.oldest, self.bytes);
-        if self.has && self.rebuild_ring && !self.ring_overflow {
-            cache.restore_prob_ring(self.ring);
+        if self.has && self.rebuild_ring {
+            if !self.ring_overflow {
+                cache.restore_prob_ring(self.ring);
+            } else if let Some(ring) = self.ring {
+                cache.park_prob_ring(ring);
+            }
         }
     }
 }
@@ -422,7 +468,7 @@ pub(super) fn take_stale_scans() -> usize {
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
 /// hashbrown `map_bytes()` outgrow `budget` bytes, using 2-segment scan-resistant SLRU while
 /// preserving entries pinned live by mounted nodes (`CachePinned::is_pinned`).
-pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32, budget: usize) {
+pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32, budget: usize, scratch: &mut SlruScratch) {
     cache.prune_detached();
     if cache.heap_bytes() <= budget {
         return;
@@ -442,20 +488,15 @@ pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32
     if stale_bytes <= entry_budget {
         return;
     }
-    let mut prot = Vec::new();
-    let mut prob = Vec::new();
+    scratch.prot.clear();
+    scratch.prob.clear();
     for e in cache.values() {
-        if e.used == g || e.value.is_pinned() {
-            continue;
-        }
+        if e.used == g || e.value.is_pinned() { continue; }
         let item = (g.wrapping_sub(e.used), e.cost as usize);
-        if e.is_promoted() {
-            prot.push(item);
-        } else {
-            prob.push(item);
-        }
+        if e.is_promoted() { scratch.prot.push(item); } else { scratch.prob.push(item); }
     }
-    let mut plan = SlruPlan::build(&prot, &mut prob, entry_budget, None);
+    let mut plan = SlruPlan::build(&scratch.prot, &mut scratch.prob, entry_budget, None);
+    scratch.clear_and_sync();
     let mut pt = ProbTracker::for_cache(cache);
     let mut demoted = false;
     cache.retain(|&k, e| {
@@ -488,7 +529,7 @@ struct StaleScan {
     prob: ProbTracker,
 }
 
-fn scan_stale<T: CachePinned>(cache: &Cache<T>, g: u32, max_age: Option<u32>) -> StaleScan {
+fn scan_stale<T: CachePinned>(cache: &mut Cache<T>, g: u32, max_age: Option<u32>) -> StaleScan {
     #[cfg(test)]
     if cache.len() > 0 {
         STALE_SCANS.with(|c| c.set(c.get() + 1));
@@ -559,6 +600,7 @@ pub(super) fn evict_shared_slru(
     budget: usize,
     max_age: Option<u32>,
     recycle: bool,
+    scratch: &mut SlruScratch,
 ) {
     layouts.prune_detached();
     paragraphs.prune_detached();
@@ -645,11 +687,13 @@ pub(super) fn evict_shared_slru(
     let mut plan = if stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
         None
     } else {
-        let mut prot = Vec::new();
-        let mut prob = Vec::new();
-        collect_slru_items(layouts, g, max_age, &mut prot, &mut prob);
-        collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
-        Some(SlruPlan::build(&prot, &mut prob, entry_budget, Some(prob_cap)))
+        scratch.prot.clear();
+        scratch.prob.clear();
+        collect_slru_items(layouts, g, max_age, &mut scratch.prot, &mut scratch.prob);
+        collect_slru_items(paragraphs, g, max_age, &mut scratch.prot, &mut scratch.prob);
+        let plan = SlruPlan::build(&scratch.prot, &mut scratch.prob, entry_budget, Some(prob_cap));
+        scratch.clear_and_sync();
+        Some(plan)
     };
     let mut l_demoted = false;
     layouts.retain_evicting_with_ghost(shapes, recycle, recycle, |_, e| {
@@ -711,6 +755,7 @@ pub(super) fn evict_stale_to<T: CacheValue>(
     g: u32,
     budget: usize,
     max_age: u32,
+    scratch: &mut SlruScratch,
     mut keep_always: impl FnMut(&Entry<T>) -> bool,
 ) {
     cache.prune_detached();
@@ -735,23 +780,17 @@ pub(super) fn evict_stale_to<T: CacheValue>(
     let mut plan = if stale_bytes <= entry_budget {
         None
     } else {
-        let mut prot = Vec::new();
-        let mut prob = Vec::new();
+        scratch.prot.clear();
+        scratch.prob.clear();
         for e in cache.values() {
-            if keep_always(e) {
-                continue;
-            }
+            if keep_always(e) { continue; }
             let age = g.wrapping_sub(e.used);
-            if age >= max_age {
-                continue;
-            }
-            if e.is_promoted() {
-                prot.push((age, e.cost as usize));
-            } else {
-                prob.push((age, e.cost as usize));
-            }
+            if age >= max_age { continue; }
+            if e.is_promoted() { scratch.prot.push((age, e.cost as usize)); } else { scratch.prob.push((age, e.cost as usize)); }
         }
-        Some(SlruPlan::build(&prot, &mut prob, entry_budget, None))
+        let plan = SlruPlan::build(&scratch.prot, &mut scratch.prob, entry_budget, None);
+        scratch.clear_and_sync();
+        Some(plan)
     };
     let mut pt = ProbTracker::for_cache(cache);
     let mut demoted = false;

@@ -6,18 +6,44 @@
 //! device, creates a fresh surface, and walks remaining adapters (other hardware first,
 //! software/WARP last; a named adapter is never replaced).
 
-use super::Gpu;
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Renderer, gpu_events, prewarm};
+use super::{Gpu, Renderer, gpu_events, prewarm};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod fallback;
+mod headless;
 
 /// Failure from configuring or setting up a surface on a candidate GPU (`Gpu::for_surface_setup`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct SurfaceSetupError {
     pub kind: rune_gpu::fallback::Failure,
     pub message: String,
+}
+
+/// Failure from hardware-aware surface setup (`Gpu::for_surface_setup_with_requirement`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum SurfaceSetupFailure {
+    /// `hardware_only` was requested (under `Policy::Automatic`) and only software adapters
+    /// qualified; rejected before `request_device` and shader compilation.
+    NoHardwareAdapter(String),
+    /// Surface or adapter setup failed for another reason.
+    Error(SurfaceSetupError),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SurfaceSetupFailure {
+    #[doc(hidden)] pub fn into_error(self) -> SurfaceSetupError {
+        match self {
+            Self::NoHardwareAdapter(message) => SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message },
+            Self::Error(err) => err,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<SurfaceSetupError> for SurfaceSetupFailure {
+    fn from(err: SurfaceSetupError) -> Self { Self::Error(err) }
 }
 
 impl SurfaceSetupError {
@@ -117,6 +143,7 @@ impl SurfaceSetupError {
     SwitchBackend(rune_gpu::Instance),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Gpu {
     /// Latches direct Linux Vulkan driver loading as bypassed, logs once for this switch, and
     /// returns the cached unlimited `wgpu::Instance` with all installed drivers.
@@ -268,6 +295,7 @@ impl Gpu {
     /// Launch speed: when the prewarmed GPU or first picked adapter succeeds, no other adapters
     /// are enumerated, `make_surface` is called once, and no fallback instance is created.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup<'w, T>(
         wanted: rune_gpu::Features,
         translucent: bool,
@@ -282,6 +310,7 @@ impl Gpu {
     /// parked warm device that died while waiting trips the owner's latch and never falls back to
     /// creating a replacement device), and disables adapter fallback under `Terminal`.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup_with_latch<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
         wanted: rune_gpu::Features,
@@ -318,24 +347,38 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn for_surface_setup_with_latch_policy_dyn<'w>(
+        latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
+        policy: fallback::SetupPolicy,
+        cb: &mut fallback::SurfaceCallbacks<'_, 'w>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
+        let early = Self::take_prewarm_with_latch(latch)?;
+        Self::for_surface_setup_from_policy_dyn(early, latch.is_none(), policy, cb)
+            .map_err(SurfaceSetupFailure::into_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup_with_latch_policy<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
         wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
-        let early = Self::take_prewarm_with_latch(latch)?;
-        Self::for_surface_setup_from_policy(
-            early,
-            latch.is_none(),
-            wanted,
-            translucent,
-            allow_software_gl,
-            make_surface,
-            setup,
-        )
+        let mut out = None;
+        let mut cb = fallback::SurfaceCallbacks {
+            make: &mut make_surface,
+            setup: &mut |gpu, surface, early| {
+                out = Some(setup(gpu, surface, early)?);
+                Ok(())
+            },
+        };
+        let policy = fallback::SetupPolicy { wanted, translucent, allow_software_gl, hardware_only: false };
+        let (gpu, surface) = Self::for_surface_setup_with_latch_policy_dyn(latch, policy, &mut cb)?;
+        Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
     }
 
     /// Like [`Self::for_surface_setup`], on a caller-supplied `wgpu::Instance` (such as
@@ -344,131 +387,46 @@ impl Gpu {
     /// selection and the normal fallback chain). Never takes a prewarmed GPU from another
     /// instance and never replaces the caller's instance with `Self::instance_for`.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn for_surface_setup_with_requirement<'w, T>(
+        wanted: rune_gpu::Features, translucent: bool, hardware_only: bool,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupFailure> {
+        let early = Self::take_prewarm_with_latch(None)?;
+        let mut out = None;
+        let mut cb = fallback::SurfaceCallbacks { make: &mut make_surface, setup: &mut |gpu, s, e| { out = Some(setup(gpu, s, e)?); Ok(()) } };
+        let policy = fallback::SetupPolicy { wanted, translucent, allow_software_gl: true, hardware_only };
+        let (gpu, surface) = Self::for_surface_setup_from_policy_dyn(early, true, policy, &mut cb)?;
+        Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn for_surface_setup_on_with_requirement<'w, T>(
+        instance: rune_gpu::Instance, wanted: rune_gpu::Features, translucent: bool, hardware_only: bool,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupFailure> {
+        let initial_surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
+            kind: crate::gpu::fallback::Failure::SurfaceCreate, message,
+        })?;
+        let mut out = None;
+        let mut cb = fallback::SurfaceCallbacks { make: &mut make_surface, setup: &mut |gpu, s, e| { out = Some(setup(gpu, s, e)?); Ok(()) } };
+        let policy = fallback::SetupPolicy { wanted, translucent, allow_software_gl: true, hardware_only };
+        let (gpu, surface) = Self::finish_surface_setup_on_dyn(instance, initial_surface, true, false, policy, &mut cb)?;
+        Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[doc(hidden)] pub fn for_surface_setup_on<'w, T>(
-        instance: rune_gpu::Instance,
-        wanted: rune_gpu::Features,
-        translucent: bool,
-        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        instance: rune_gpu::Instance, wanted: rune_gpu::Features, translucent: bool,
+        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
-        let initial_surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
-            kind: crate::gpu::fallback::Failure::SurfaceCreate,
-            message,
-        })?;
-        Self::finish_surface_setup_on(instance, initial_surface, true, false, wanted, translucent, true, make_surface, setup)
-    }
-
-    /// Picks a headless GPU and runs `setup` (typically building a `Renderer`), walking remaining
-    /// adapters (other hardware first, software/WARP last) when `setup` fails with a
-    /// fallback-eligible failure such as `Failure::ShaderRejected`.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)] pub fn for_headless_setup<T>(
-        wanted: rune_gpu::Features,
-        setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
-        Self::for_headless_setup_with_policy(wanted, true, setup)
-    }
-
-    /// Like [`Self::for_headless_setup`], gating Linux lazy software-GL rescue on
-    /// `allow_software_gl` so callers with a `CpuPainter` fallback reject software GL under
-    /// automatic selection while preserving hardware Vulkan, hardware GL, `lavapipe`, and WARP.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)] pub fn for_headless_setup_with_policy<T>(
-        wanted: rune_gpu::Features,
-        allow_software_gl: bool,
-        mut setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
-        if let Some(err) = apple_unavailable_backend_error() {
-            return Err(err);
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        if wanted.is_empty() {
-            use std::sync::{Arc, Mutex};
-            static SHARED_TEST_HEADLESS_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
-            static SHARED_TEST_HEADLESS_INIT: Mutex<()> = Mutex::new(());
-            let compatible = |gpu: &Arc<Gpu>| {
-                !gpu.is_lost()
-                    && (allow_software_gl
-                        || gpu.backend() != rune_gpu::Backend::Gl
-                        || !crate::gpu::pick::is_software_info(&gpu.adapter.get_info()))
-            };
-            let take_cached = || {
-                SHARED_TEST_HEADLESS_GPU
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .filter(|gpu| compatible(gpu))
-                    .cloned()
-            };
-            let clear_if_same = |failed: &Arc<Gpu>| {
-                let mut slot = SHARED_TEST_HEADLESS_GPU
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_some_and(|existing| Arc::ptr_eq(existing, failed)) {
-                    *slot = None;
-                }
-            };
-            if let Some(gpu) = take_cached() {
-                if let Ok(value) = setup(&gpu) {
-                    return Ok((gpu, value));
-                }
-                clear_if_same(&gpu);
-            } else {
-                let _init_guard = SHARED_TEST_HEADLESS_INIT
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(gpu) = take_cached() {
-                    drop(_init_guard);
-                    if let Ok(value) = setup(&gpu) {
-                        return Ok((gpu, value));
-                    }
-                    clear_if_same(&gpu);
-                } else {
-                    let instance = Self::instance_for(wanted);
-                    let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
-                    let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
-                        instance,
-                        (),
-                        None,
-                        false,
-                        wanted,
-                        false,
-                        allow_software_gl,
-                        |_| Ok(()),
-                        fallback,
-                        |_| None,
-                        |gpu, _| setup(gpu),
-                    )?;
-                    let gpu = Arc::new(gpu);
-                    if !gpu.is_lost() {
-                        let mut slot = SHARED_TEST_HEADLESS_GPU
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if slot.as_ref().is_none_or(|existing| existing.is_lost()) {
-                            *slot = Some(Arc::clone(&gpu));
-                        }
-                    }
-                    return Ok((gpu, value));
-                }
-            }
-        }
-        let instance = Self::instance_for(wanted);
-        let fallback = Self::instance_fallback_with_policy(&instance, allow_software_gl);
-        let (gpu, (), value) = Self::try_setup_on_with_fallback_inner(
-            instance,
-            (),
-            None,
-            false,
-            wanted,
-            false,
-            allow_software_gl,
-            |_| Ok(()),
-            fallback,
-            |_| None,
-            |gpu, _| setup(gpu),
-        )?;
-        Ok((std::sync::Arc::new(gpu), value))
+        Self::for_surface_setup_on_with_requirement(instance, wanted, translucent, false, make_surface, setup)
+            .map_err(SurfaceSetupFailure::into_error)
     }
 
     /// Picks a software adapter (`DeviceType::Cpu`, e.g. DX12 WARP on Windows) for repeated
@@ -593,34 +551,6 @@ impl Gpu {
         Ok((gpu, surface, out.expect("software surface setup returned Ok without producing output")))
     }
 
-    /// Parameterized software-adapter setup helper so offscreen GPU tests can verify software
-    /// fallback without opening a native window.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)] pub fn try_software_setup_on<S, T>(
-        instance: rune_gpu::Instance,
-        surface: S,
-        wanted: rune_gpu::Features,
-        surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
-        mut setup: impl FnMut(&Gpu, &S) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(Gpu, S, T), SurfaceSetupError> {
-        let adapter = Self::pick_software_adapter(&instance, surface_ref(&surface))?;
-        let (device, queue) = Self::create_device_serialized(&adapter, wanted)
-            .map_err(|message| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
-        let draws_surfaces = surface_ref(&surface).is_some();
-        let gpu = Gpu::made(instance, adapter, device, queue, draws_surfaces);
-        match setup(&gpu, &surface) {
-            Ok(value) => {
-                #[cfg(feature = "native-surface")]
-                crate::native_surface::note_device(&gpu.device, draws_surfaces);
-                Ok((gpu, surface, value))
-            }
-            Err(err) => {
-                drop((surface, gpu));
-                Err(err)
-            }
-        }
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     fn log_surface_gpu(gpu: &Gpu) {
         static GPU_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -633,25 +563,6 @@ impl Gpu {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub fn for_headless_setup<T>(
-        _: rune_gpu::Features,
-        _: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
-        Err(SurfaceSetupError {
-            kind: rune_gpu::fallback::Failure::DeviceCreate,
-            message: "synchronous GPU initialization is unsupported on web; use App::run".into(),
-        })
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub fn for_headless_setup_with_policy<T>(
-        wanted: rune_gpu::Features,
-        _allow_software_gl: bool,
-        setup: impl FnMut(&Gpu) -> Result<T, SurfaceSetupError>,
-    ) -> Result<(std::sync::Arc<Gpu>, T), SurfaceSetupError> {
-        Self::for_headless_setup(wanted, setup)
-    }
 }
 
 /// Target-parameterized form of [`apple_unavailable_backend_error`] for cross-platform tests.

@@ -60,7 +60,7 @@ mod text;
 pub fn text(content: impl IntoTextStr) -> El {
     text_inner(content.into_text_str())
 }
-#[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
+#[inline] #[doc(hidden)] pub fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
     e.text = Some(pool::alloc_text_spec(content));
@@ -76,7 +76,7 @@ mod visual;
 
 pub use crate::a11y::A11yTextAction;
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
-#[doc(hidden)] pub use a11y::{A11y, A11yMore, Checked};
+#[doc(hidden)] pub use a11y::{A11y, A11yIndex, A11yMore, A11yMoreBox, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 #[doc(hidden)] pub use crate::clipboard::tx::{
     CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,

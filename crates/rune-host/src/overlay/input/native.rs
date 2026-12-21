@@ -553,7 +553,7 @@ impl OverlayCore {
         }
         self.publish_regions(rt);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.commit_live_layer();
+        self.commit_live_layer_without_staged();
     }
 
     #[cfg(target_os = "macos")]

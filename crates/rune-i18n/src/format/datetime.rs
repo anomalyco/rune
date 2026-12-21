@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use core::fmt::Write as _;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::borrow::Cow;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -136,12 +138,12 @@ pub(super) fn format_date_time(
     let wd_wide = names_data::split_7(names.weekdays_wide)[dow];
     let wd_abbr = names_data::split_7(names.weekdays_abbr)[dow];
 
-    let fmt_time = |with_seconds: bool, force_24: bool| -> String {
+    let write_time = |out: &mut String, with_seconds: bool, force_24: bool| {
         if force_24 || hour_cycle.is_24_hour() {
             if with_seconds {
-                format!("{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second)
+                write!(out, "{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second).ok();
             } else {
-                format!("{:02}:{:02}", lt.hour, lt.minute)
+                write!(out, "{:02}:{:02}", lt.hour, lt.minute).ok();
             }
         } else {
             let h12 = match lt.hour % 12 {
@@ -149,104 +151,128 @@ pub(super) fn format_date_time(
                 h => h,
             };
             let period = if lt.hour < 12 { names.am } else { names.pm };
-            let clock = if with_seconds {
-                format!("{h12}:{:02}:{:02}", lt.minute, lt.second)
-            } else {
-                format!("{h12}:{:02}", lt.minute)
-            };
             if names.period_before_time {
-                format!("{period} {clock}")
+                out.push_str(period);
+                out.push(' ');
+            }
+            if with_seconds {
+                write!(out, "{h12}:{:02}:{:02}", lt.minute, lt.second).ok();
             } else {
-                format!("{clock} {period}")
+                write!(out, "{h12}:{:02}", lt.minute).ok();
+            }
+            if !names.period_before_time {
+                out.push(' ');
+                out.push_str(period);
             }
         }
     };
 
     let y = lt.year;
     let d = lt.day;
-    let date_part = |sk: DateSkeleton| -> String {
+    let write_date_part = |out: &mut String, sk: DateSkeleton| -> core::fmt::Result {
         match sk {
-            DateSkeleton::YMd => {
-                DateFieldFormat::from_locale(tag).format_ymd(y, lt.month as u8, d as u8)
-            }
             DateSkeleton::YMMMM => match layout {
-                DateLayout::JaCjk | DateLayout::ZhCjk => format!("{y}年{m_standalone}"),
-                DateLayout::KoCjk => format!("{y}년 {m_standalone}"),
-                DateLayout::HuDot => format!("{y}. {m_standalone}"),
-                DateLayout::LtYear => format!("{y} m. {m_standalone}"),
-                DateLayout::DeConnector => format!("{m_standalone} de {y}"),
-                _ => format!("{m_standalone} {y}"),
+                DateLayout::JaCjk | DateLayout::ZhCjk => write!(out, "{y}年{m_standalone}"),
+                DateLayout::KoCjk => write!(out, "{y}년 {m_standalone}"),
+                DateLayout::HuDot => write!(out, "{y}. {m_standalone}"),
+                DateLayout::LtYear => write!(out, "{y} m. {m_standalone}"),
+                DateLayout::DeConnector => write!(out, "{m_standalone} de {y}"),
+                _ => write!(out, "{m_standalone} {y}"),
             },
             DateSkeleton::YMMMMd => match layout {
-                DateLayout::EnUs => format!("{m_format} {d}, {y}"),
+                DateLayout::EnUs => write!(out, "{m_format} {d}, {y}"),
                 DateLayout::EnGb | DateLayout::DayMonthYear | DateLayout::CommaWeekdayDmy => {
-                    format!("{d} {m_format} {y}")
+                    write!(out, "{d} {m_format} {y}")
                 }
-                DateLayout::DotDay => format!("{d}. {m_format} {y}"),
-                DateLayout::DeConnector => format!("{d} de {m_format} de {y}"),
-                DateLayout::JaCjk | DateLayout::ZhCjk => format!("{y}年{}月{d}日", lt.month),
-                DateLayout::KoCjk => format!("{y}년 {}월 {d}일", lt.month),
-                DateLayout::HuDot => format!("{y}. {m_format} {d}."),
-                DateLayout::LtYear => format!("{y} m. {m_format} {d} d."),
+                DateLayout::DotDay => write!(out, "{d}. {m_format} {y}"),
+                DateLayout::DeConnector => write!(out, "{d} de {m_format} de {y}"),
+                DateLayout::JaCjk | DateLayout::ZhCjk => write!(out, "{y}年{}月{d}日", lt.month),
+                DateLayout::KoCjk => write!(out, "{y}년 {}월 {d}일", lt.month),
+                DateLayout::HuDot => write!(out, "{y}. {m_format} {d}."),
+                DateLayout::LtYear => write!(out, "{y} m. {m_format} {d} d."),
             },
             DateSkeleton::YMMMd => match layout {
-                DateLayout::EnUs => format!("{m_abbr} {d}, {y}"),
+                DateLayout::EnUs => write!(out, "{m_abbr} {d}, {y}"),
                 DateLayout::EnGb | DateLayout::DayMonthYear | DateLayout::CommaWeekdayDmy => {
-                    format!("{d} {m_abbr} {y}")
+                    write!(out, "{d} {m_abbr} {y}")
                 }
-                DateLayout::DotDay => format!("{d}. {m_abbr} {y}"),
-                DateLayout::DeConnector => format!("{d} {m_abbr} {y}"),
-                DateLayout::JaCjk | DateLayout::ZhCjk => format!("{y}年{}月{d}日", lt.month),
-                DateLayout::KoCjk => format!("{y}년 {}월 {d}일", lt.month),
-                DateLayout::HuDot => format!("{y}. {m_abbr} {d}."),
-                DateLayout::LtYear => format!("{y}-{:02}-{:02}", lt.month, d),
+                DateLayout::DotDay => write!(out, "{d}. {m_abbr} {y}"),
+                DateLayout::DeConnector => write!(out, "{d} {m_abbr} {y}"),
+                DateLayout::JaCjk | DateLayout::ZhCjk => write!(out, "{y}年{}月{d}日", lt.month),
+                DateLayout::KoCjk => write!(out, "{y}년 {}월 {d}일", lt.month),
+                DateLayout::HuDot => write!(out, "{y}. {m_abbr} {d}."),
+                DateLayout::LtYear => write!(out, "{y}-{:02}-{:02}", lt.month, d),
             },
             DateSkeleton::MMMd => match layout {
-                DateLayout::EnUs => format!("{m_abbr} {d}"),
-                DateLayout::DotDay => format!("{d}. {m_abbr}"),
-                DateLayout::JaCjk | DateLayout::ZhCjk => format!("{}月{d}日", lt.month),
-                DateLayout::KoCjk => format!("{}월 {d}일", lt.month),
-                DateLayout::HuDot => format!("{m_abbr} {d}."),
-                _ => format!("{d} {m_abbr}"),
+                DateLayout::EnUs => write!(out, "{m_abbr} {d}"),
+                DateLayout::DotDay => write!(out, "{d}. {m_abbr}"),
+                DateLayout::JaCjk | DateLayout::ZhCjk => write!(out, "{}月{d}日", lt.month),
+                DateLayout::KoCjk => write!(out, "{}월 {d}일", lt.month),
+                DateLayout::HuDot => write!(out, "{m_abbr} {d}."),
+                _ => write!(out, "{d} {m_abbr}"),
             },
             DateSkeleton::MMMEd => match layout {
-                DateLayout::EnUs => format!("{wd_abbr}, {m_abbr} {d}"),
-                DateLayout::DotDay => format!("{wd_abbr}, {d}. {m_abbr}"),
-                DateLayout::JaCjk => format!("{}月{d}日({wd_abbr})", lt.month),
-                DateLayout::ZhCjk => format!("{}月{d}日{wd_abbr}", lt.month),
-                DateLayout::KoCjk => format!("{}월 {d}일 ({wd_abbr})", lt.month),
-                DateLayout::HuDot => format!("{m_abbr} {d}., {wd_abbr}"),
-                DateLayout::DayMonthYear => format!("{wd_abbr} {d} {m_abbr}"),
-                _ => format!("{wd_abbr}, {d} {m_abbr}"),
+                DateLayout::EnUs => write!(out, "{wd_abbr}, {m_abbr} {d}"),
+                DateLayout::DotDay => write!(out, "{wd_abbr}, {d}. {m_abbr}"),
+                DateLayout::JaCjk => write!(out, "{}月{d}日({wd_abbr})", lt.month),
+                DateLayout::ZhCjk => write!(out, "{}月{d}日{wd_abbr}", lt.month),
+                DateLayout::KoCjk => write!(out, "{}월 {d}일 ({wd_abbr})", lt.month),
+                DateLayout::HuDot => write!(out, "{m_abbr} {d}., {wd_abbr}"),
+                DateLayout::DayMonthYear => write!(out, "{wd_abbr} {d} {m_abbr}"),
+                _ => write!(out, "{wd_abbr}, {d} {m_abbr}"),
             },
             DateSkeleton::YMMMMEEEEd => match layout {
-                DateLayout::EnUs => format!("{wd_wide}, {m_format} {d}, {y}"),
-                DateLayout::DotDay => format!("{wd_wide}, {d}. {m_format} {y}"),
-                DateLayout::DayMonthYear => format!("{wd_wide} {d} {m_format} {y}"),
-                DateLayout::DeConnector => format!("{wd_wide}, {d} de {m_format} de {y}"),
-                DateLayout::JaCjk => format!("{y}年{}月{d}日{wd_wide}", lt.month),
-                DateLayout::ZhCjk => format!("{y}年{}月{d}日{wd_wide}", lt.month),
-                DateLayout::KoCjk => format!("{y}년 {}월 {d}일 {wd_wide}", lt.month),
-                DateLayout::HuDot => format!("{y}. {m_format} {d}., {wd_wide}"),
-                DateLayout::LtYear => format!("{y} m. {m_format} {d} d., {wd_wide}"),
+                DateLayout::EnUs => write!(out, "{wd_wide}, {m_format} {d}, {y}"),
+                DateLayout::DotDay => write!(out, "{wd_wide}, {d}. {m_format} {y}"),
+                DateLayout::DayMonthYear => write!(out, "{wd_wide} {d} {m_format} {y}"),
+                DateLayout::DeConnector => write!(out, "{wd_wide}, {d} de {m_format} de {y}"),
+                DateLayout::JaCjk => write!(out, "{y}年{}月{d}日{wd_wide}", lt.month),
+                DateLayout::ZhCjk => write!(out, "{y}年{}月{d}日{wd_wide}", lt.month),
+                DateLayout::KoCjk => write!(out, "{y}년 {}월 {d}일 {wd_wide}", lt.month),
+                DateLayout::HuDot => write!(out, "{y}. {m_format} {d}., {wd_wide}"),
+                DateLayout::LtYear => write!(out, "{y} m. {m_format} {d} d., {wd_wide}"),
                 DateLayout::EnGb | DateLayout::CommaWeekdayDmy => {
-                    format!("{wd_wide}, {d} {m_format} {y}")
+                    write!(out, "{wd_wide}, {d} {m_format} {y}")
                 }
             },
-            DateSkeleton::EEEE => wd_wide.to_owned(),
-            _ => String::new(),
+            _ => Ok(()),
         }
     };
 
     match skeleton {
-        DateSkeleton::Jm => fmt_time(false, false),
-        DateSkeleton::Jms => fmt_time(true, false),
-        DateSkeleton::Hm => fmt_time(false, true),
-        DateSkeleton::Hms => fmt_time(true, true),
-        DateSkeleton::MMMEdJm => format!("{}, {}", date_part(DateSkeleton::MMMEd), fmt_time(false, false)),
-        DateSkeleton::YMMMdJm => format!("{}, {}", date_part(DateSkeleton::YMMMd), fmt_time(false, false)),
-        DateSkeleton::YMdJm => format!("{}, {}", date_part(DateSkeleton::YMd), fmt_time(false, false)),
-        other => date_part(other),
+        DateSkeleton::YMd => {
+            DateFieldFormat::from_locale(tag).format_ymd(y, lt.month as u8, d as u8)
+        }
+        DateSkeleton::EEEE => wd_wide.to_owned(),
+        DateSkeleton::YMdJm => {
+            let mut out = DateFieldFormat::from_locale(tag).format_ymd(y, lt.month as u8, d as u8);
+            out.push_str(", ");
+            write_time(&mut out, false, false);
+            out
+        }
+        _ => {
+            let mut out = String::with_capacity(32);
+            match skeleton {
+                DateSkeleton::Jm => write_time(&mut out, false, false),
+                DateSkeleton::Jms => write_time(&mut out, true, false),
+                DateSkeleton::Hm => write_time(&mut out, false, true),
+                DateSkeleton::Hms => write_time(&mut out, true, true),
+                DateSkeleton::MMMEdJm => {
+                    write_date_part(&mut out, DateSkeleton::MMMEd).ok();
+                    out.push_str(", ");
+                    write_time(&mut out, false, false);
+                }
+                DateSkeleton::YMMMdJm => {
+                    write_date_part(&mut out, DateSkeleton::YMMMd).ok();
+                    out.push_str(", ");
+                    write_time(&mut out, false, false);
+                }
+                other => {
+                    write_date_part(&mut out, other).ok();
+                }
+            }
+            out
+        }
     }
 }
 
@@ -270,7 +296,25 @@ pub(super) fn format_relative(
     let num = num_fn(abs);
     let noun = data.unit_noun(unit, cat);
     let pattern = if value < 0 { data.past } else { data.future };
-    pattern.replace("{0}", &num).replace("{u}", noun)
+    let cap = pattern.len().saturating_add(num.len()).saturating_add(noun.len());
+    let mut out = String::with_capacity(cap);
+    let mut rest = pattern;
+    while let Some(brace) = rest.find('{') {
+        out.push_str(&rest[..brace]);
+        let tail = &rest[brace..];
+        if let Some(after) = tail.strip_prefix("{0}") {
+            out.push_str(&num);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{u}") {
+            out.push_str(noun);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

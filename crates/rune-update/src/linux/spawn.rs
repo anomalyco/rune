@@ -17,7 +17,7 @@ use rune_core::time::{Instant, now};
 use crate::apply::{LinuxApplyArgs, build_linux_apply_argv};
 
 use super::LinuxUpdateConfig;
-use super::appimage::{self, PidfdOpen, pgid_gone, pidfd_open};
+use super::appimage::{self, PidfdOpen, pidfd_open, wait_child_timeout, wait_pgid_gone};
 use super::env;
 use super::receipt::StagedMeta;
 
@@ -403,15 +403,10 @@ pub(super) fn abort_parked_child(child: &mut SpawnedChild, wait_w: OwnedFd) {
     drop(wait_w);
     let pgid = child.child.id() as libc::pid_t;
     let deadline = now() + REAP_GRACE;
-    let mut leader_reaped = false;
-    while now() < deadline {
-        if !leader_reaped && child.child.try_wait().ok().flatten().is_some() {
-            leader_reaped = true;
-        }
-        if leader_reaped && pgid_gone(pgid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if matches!(wait_child_timeout(&mut child.child, REAP_GRACE), Ok(Some(_)))
+        && wait_pgid_gone(pgid, deadline)
+    {
+        return;
     }
     let _ = appimage::reap_or_kill_child(&mut child.child, "aborted parked child");
 }
@@ -652,12 +647,11 @@ pub fn spawn_supervisor_with_exe(
 /// if a slow filesystem rollback is still in flight, hands `supervisor` to a detached reaper
 /// thread instead of signaling it — preserving 100% rollback ownership with zero zombie leaks.
 fn reap_supervisor_after_failure(mut supervisor: Child) {
-    let rollback_deadline = now() + DEFAULT_SUPERVISOR_ROLLBACK_WAIT;
-    while now() < rollback_deadline {
-        if supervisor.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if matches!(
+        wait_child_timeout(&mut supervisor, DEFAULT_SUPERVISOR_ROLLBACK_WAIT),
+        Ok(Some(_))
+    ) {
+        return;
     }
     std::thread::Builder::new()
         .name("updater-reap".into())

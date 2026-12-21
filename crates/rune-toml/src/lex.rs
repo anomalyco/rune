@@ -1,7 +1,7 @@
 //! Context-driven TOML v1.0 lexer for whitespace, comments, keys, and strings.
 
-use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::borrow::Cow;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{Span, TomlError, TomlErrorKind};
@@ -27,6 +27,109 @@ const fn is_disallowed_ctrl(b: u8) -> bool {
 #[inline]
 const fn is_value_delim(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}')
+}
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+#[inline]
+const fn splat(b: u8) -> u64 {
+    (b as u64) * SWAR_LO
+}
+
+/// Sets bit 7 of each byte lane iff that lane differs from `b` (no cross-lane carry).
+#[inline]
+const fn neq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ splat(b);
+    ((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (no cross-lane carry).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    !neq_byte(w, b) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane falls outside printable ASCII `0x20..=0x7e`
+/// (no cross-lane carry).
+#[inline]
+const fn not_printable_ascii(w: u64) -> u64 {
+    let lo7 = w & SWAR_LO7;
+    let lt_20 = !lo7.wrapping_add(splat(0x60));
+    let ge_7f = lo7.wrapping_add(SWAR_LO);
+    (w | lt_20 | ge_7f) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane lies within `lo..=hi` (`lo <= hi <= 0x7f`),
+/// with no cross-lane carry.
+#[inline]
+const fn in_ascii_range(w: u64, lo: u8, hi: u8) -> u64 {
+    let lo7 = w & SWAR_LO7;
+    let ge_lo = lo7.wrapping_add(splat(0x80 - lo));
+    let le_hi = !lo7.wrapping_add(splat(0x7f - hi));
+    !w & ge_lo & le_hi & SWAR_HI
+}
+
+#[inline(always)]
+fn find_stop(
+    bytes: &[u8],
+    word_mask: impl Fn(u64) -> u64,
+    byte_stop: impl Fn(u8) -> bool,
+) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if byte_stop(b) {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+#[inline]
+fn find_comment_stop(bytes: &[u8]) -> usize {
+    find_stop(bytes, not_printable_ascii, |b| !(0x20..=0x7e).contains(&b))
+}
+
+#[inline]
+fn find_basic_string_stop(bytes: &[u8]) -> usize {
+    find_stop(
+        bytes,
+        |w| not_printable_ascii(w) | eq_byte(w, b'"') | eq_byte(w, b'\\'),
+        |b| !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\',
+    )
+}
+
+#[inline]
+fn find_literal_string_stop(bytes: &[u8]) -> usize {
+    find_stop(
+        bytes,
+        |w| not_printable_ascii(w) | eq_byte(w, b'\''),
+        |b| !(0x20..=0x7e).contains(&b) || b == b'\'',
+    )
+}
+
+#[inline]
+fn find_non_bare_key(bytes: &[u8]) -> usize {
+    find_stop(
+        bytes,
+        |w| {
+            let folded = w | splat(0x20);
+            let is_bare = in_ascii_range(folded, b'a', b'z')
+                | in_ascii_range(w, b'0', b'9')
+                | eq_byte(w, b'_')
+                | eq_byte(w, b'-');
+            !is_bare & SWAR_HI
+        },
+        |b| !is_bare_key_byte(b),
+    )
 }
 
 /// Byte-oriented TOML v1.0 lexer operating over a valid UTF-8 source slice.
@@ -138,12 +241,16 @@ impl<'a> Lexer<'a> {
     pub(crate) fn skip_comment(&mut self) -> Result<(), TomlError> {
         debug_assert_eq!(self.peek(), Some(b'#'));
         self.pos += 1;
-        while let Some(b) = self.peek() {
+        loop {
+            self.pos += find_comment_stop(&self.bytes[self.pos..]);
+            let Some(b) = self.peek() else {
+                return Ok(());
+            };
             match b {
-                b'\n' => break,
+                b'\n' => return Ok(()),
                 b'\r' => {
                     if self.peek_at(1) == Some(b'\n') {
-                        break;
+                        return Ok(());
                     }
                     return Err(self.err(TomlErrorKind::BareCarriageReturn, self.pos));
                 }
@@ -153,7 +260,6 @@ impl<'a> Lexer<'a> {
                 _ => self.pos += 1,
             }
         }
-        Ok(())
     }
 
     /// Skips whitespace, `#` comments, and newlines (including `\r\n`).
@@ -183,79 +289,73 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scans a simple key (bare, single-line basic, or single-line literal).
-    fn scan_simple_key(&mut self) -> Result<(String, Span), TomlError> {
+    fn scan_simple_key(&mut self) -> Result<Cow<'a, str>, TomlError> {
         let start = self.pos;
         match self.peek() {
             Some(b'"') => {
                 if self.starts_with(b"\"\"\"") {
                     return Err(self.err(TomlErrorKind::MultilineKey, start));
                 }
-                let key = self.scan_basic_string()?;
-                Ok((key, Span::new(start, self.pos)))
+                self.scan_basic_string()
             }
             Some(b'\'') => {
                 if self.starts_with(b"'''") {
                     return Err(self.err(TomlErrorKind::MultilineKey, start));
                 }
-                let key = self.scan_literal_string()?;
-                Ok((key, Span::new(start, self.pos)))
+                Ok(Cow::Borrowed(self.scan_literal_string()?))
             }
             Some(b) if is_bare_key_byte(b) => {
                 self.pos += 1;
-                while let Some(next) = self.peek() {
-                    if is_bare_key_byte(next) {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Ok((
-                    self.input[start..self.pos].to_string(),
-                    Span::new(start, self.pos),
-                ))
+                self.pos += find_non_bare_key(&self.bytes[self.pos..]);
+                Ok(Cow::Borrowed(&self.input[start..self.pos]))
             }
             _ => Err(self.err(TomlErrorKind::ExpectedKey, start)),
         }
     }
 
-    /// Scans a simple or dotted key (`simple (ws '.' ws simple)*`).
-    pub(crate) fn scan_key(&mut self) -> Result<(Vec<String>, Span), TomlError> {
-        let (first, first_span) = self.scan_simple_key()?;
-        let mut parts = vec![first];
-        let mut end = first_span.end;
+    /// Scans a simple or dotted key (`simple (ws '.' ws simple)*`) into `out`,
+    /// clearing prior entries so the caller can reuse the backing buffer.
+    pub(crate) fn scan_key_into(&mut self, out: &mut Vec<Cow<'a, str>>) -> Result<(), TomlError> {
+        out.clear();
+        out.push(self.scan_simple_key()?);
         loop {
             let saved = self.pos;
             self.skip_ws();
             if self.peek() == Some(b'.') {
                 self.pos += 1;
                 self.skip_ws();
-                let (part, span) = self.scan_simple_key()?;
-                parts.push(part);
-                end = span.end;
+                out.push(self.scan_simple_key()?);
             } else {
                 self.pos = saved;
                 break;
             }
         }
-        Ok((parts, Span::new(first_span.start, end)))
+        Ok(())
     }
 
-    fn scan_basic_string(&mut self) -> Result<String, TomlError> {
+    fn scan_basic_string(&mut self) -> Result<Cow<'a, str>, TomlError> {
         let start = self.pos;
         self.pos += 1;
         let mut out = String::new();
+        let mut escaped = false;
         let mut chunk_start = self.pos;
         loop {
+            self.pos += find_basic_string_stop(&self.bytes[self.pos..]);
             let Some(b) = self.peek() else {
                 return Err(self.err(TomlErrorKind::UnterminatedString, start));
             };
             match b {
                 b'"' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
+                    let tail = &self.input[chunk_start..self.pos];
                     self.pos += 1;
-                    return Ok(out);
+                    if !escaped {
+                        return Ok(Cow::Borrowed(tail));
+                    }
+                    out.push_str(tail);
+                    return Ok(Cow::Owned(out));
                 }
                 b'\\' => {
+                    escaped = true;
                     out.push_str(&self.input[chunk_start..self.pos]);
                     self.pos += 1;
                     self.scan_escape(&mut out)?;
@@ -329,17 +429,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn scan_literal_string(&mut self) -> Result<String, TomlError> {
+    fn scan_literal_string(&mut self) -> Result<&'a str, TomlError> {
         let start = self.pos;
         self.pos += 1;
         let body_start = self.pos;
         loop {
+            self.pos += find_literal_string_stop(&self.bytes[self.pos..]);
             let Some(b) = self.peek() else {
                 return Err(self.err(TomlErrorKind::UnterminatedString, start));
             };
             match b {
                 b'\'' => {
-                    let text = self.input[body_start..self.pos].to_string();
+                    let text = &self.input[body_start..self.pos];
                     self.pos += 1;
                     return Ok(text);
                 }
@@ -460,7 +561,7 @@ impl<'a> Lexer<'a> {
                 let s = if self.starts_with(b"\"\"\"") {
                     self.scan_multiline_basic_string()?
                 } else {
-                    self.scan_basic_string()?
+                    self.scan_basic_string()?.into_owned()
                 };
                 Ok((Value::String(s), Span::new(start, self.pos)))
             }
@@ -468,7 +569,7 @@ impl<'a> Lexer<'a> {
                 let s = if self.starts_with(b"'''") {
                     self.scan_multiline_literal_string()?
                 } else {
-                    self.scan_literal_string()?
+                    String::from(self.scan_literal_string()?)
                 };
                 Ok((Value::String(s), Span::new(start, self.pos)))
             }
@@ -500,5 +601,149 @@ impl<'a> Lexer<'a> {
                 Ok((value, Span::new(start, self.pos)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::borrow::Cow;
+    use alloc::format;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use crate::error::TomlErrorKind;
+
+    use super::{
+        Lexer, find_basic_string_stop, find_comment_stop, find_literal_string_stop,
+        find_non_bare_key, is_bare_key_byte,
+    };
+
+    #[test]
+    fn swar_scanners_match_scalar_across_lengths_and_lanes() {
+        let stops = [
+            0x00, 0x08, 0x09, 0x0a, 0x0d, 0x1f, b'"', b'\'', b'\\', 0x7f, 0x80, 0xff,
+        ];
+        for len in 0..=32 {
+            let clean = vec![b'a'; len];
+            assert_eq!(find_comment_stop(&clean), len);
+            assert_eq!(find_basic_string_stop(&clean), len);
+            assert_eq!(find_literal_string_stop(&clean), len);
+            assert_eq!(find_non_bare_key(&clean), len);
+            for pos in 0..len {
+                for &stop in &stops {
+                    let mut buf = vec![b'a'; len];
+                    buf[pos] = stop;
+                    let c_exp = if (0x20..=0x7e).contains(&stop) {
+                        len
+                    } else {
+                        pos
+                    };
+                    let b_exp = if stop == b'"' || stop == b'\\' {
+                        pos
+                    } else {
+                        c_exp
+                    };
+                    let l_exp = if stop == b'\'' { pos } else { c_exp };
+                    assert_eq!(find_comment_stop(&buf), c_exp);
+                    assert_eq!(find_basic_string_stop(&buf), b_exp);
+                    assert_eq!(find_literal_string_stop(&buf), l_exp);
+                    assert_eq!(find_non_bare_key(&buf), pos);
+                }
+            }
+        }
+        assert_eq!(find_comment_stop(b" !      "), 8);
+        assert_eq!(find_basic_string_stop(b" !\x1f     "), 2);
+        assert_eq!(find_literal_string_stop(b" !'     "), 2);
+        assert_eq!(find_non_bare_key(b" !      "), 0);
+        assert_eq!(find_non_bare_key(b"Az09_- !"), 6);
+
+        for bg in [b'a', b'0', b'_', b'-'] {
+            for lane in 0..8 {
+                for b in 0u8..=255 {
+                    let mut buf = [bg; 8];
+                    buf[lane] = b;
+                    let c_exp = if (0x20..=0x7e).contains(&b) { 8 } else { lane };
+                    let b_exp = if b == b'"' || b == b'\\' { lane } else { c_exp };
+                    let l_exp = if b == b'\'' { lane } else { c_exp };
+                    let k_exp = if is_bare_key_byte(b) { 8 } else { lane };
+                    assert_eq!(find_comment_stop(&buf), c_exp);
+                    assert_eq!(find_basic_string_stop(&buf), b_exp);
+                    assert_eq!(find_literal_string_stop(&buf), l_exp);
+                    assert_eq!(find_non_bare_key(&buf), k_exp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swar_comments_strings_and_error_offsets() {
+        for len in 0..=32 {
+            let body = "x".repeat(len);
+            let comment = format!("#{body}\tcafé\r\n");
+            let mut lex = Lexer::new(&comment);
+            assert_eq!(lex.skip_comment(), Ok(()));
+            assert_eq!(lex.pos(), comment.len() - 2);
+
+            let basic = format!("\"{body}\tcafé\"");
+            let mut lex = Lexer::new(&basic);
+            let res = lex.scan_basic_string();
+            assert!(res.is_ok(), "len={len}: {res:?}");
+            let expected_basic = format!("{body}\tcafé");
+            if let Ok(text) = res {
+                assert!(matches!(text, Cow::Borrowed(_)));
+                assert_eq!(text.as_ref(), expected_basic.as_str());
+            }
+
+            let lit = format!("'{body}\tcafé\"\\'");
+            let expected = format!("{body}\tcafé\"\\");
+            let mut lex = Lexer::new(&lit);
+            assert_eq!(lex.scan_literal_string(), Ok(expected.as_str()));
+        }
+
+        let mut lex = Lexer::new("\"0123456789\\\"\\\\\\n\"");
+        let escaped = lex.scan_basic_string();
+        assert!(escaped.is_ok(), "escaped failed: {escaped:?}");
+        if let Ok(text) = escaped {
+            assert!(matches!(text, Cow::Owned(_)));
+            assert_eq!(text.as_ref(), "0123456789\"\\\n");
+        }
+
+        let mut lex = Lexer::new("# ok123456789\x7fend\n");
+        let err = lex.skip_comment().err();
+        assert!(err.is_some_and(|e| e.kind == TomlErrorKind::InvalidControlChar && e.offset == 13));
+
+        let mut lex = Lexer::new("# ok123456789\rx");
+        let err = lex.skip_comment().err();
+        assert!(err.is_some_and(|e| e.kind == TomlErrorKind::BareCarriageReturn && e.offset == 13));
+
+        let mut lex = Lexer::new("\"0123456789\\\"\\\\\\n\x00\"");
+        let err = lex.scan_basic_string().err();
+        assert!(err.is_some_and(|e| e.kind == TomlErrorKind::InvalidControlChar && e.offset == 17));
+    }
+
+    #[test]
+    fn scan_key_into_borrows_and_reuses_buffer() {
+        let mut keys = Vec::new();
+        let mut lex = Lexer::new("bare_0123456789 . 'lit_key' . \"basic_key\" . \"esc\\nkey\"");
+        assert_eq!(lex.scan_key_into(&mut keys), Ok(()));
+        assert_eq!(keys.len(), 4);
+        assert!(matches!(keys[0], Cow::Borrowed(_)));
+        assert_eq!(keys[0].as_ref(), "bare_0123456789");
+        assert!(matches!(keys[1], Cow::Borrowed(_)));
+        assert_eq!(keys[1].as_ref(), "lit_key");
+        assert!(matches!(keys[2], Cow::Borrowed(_)));
+        assert_eq!(keys[2].as_ref(), "basic_key");
+        assert!(matches!(keys[3], Cow::Owned(_)));
+        assert_eq!(keys[3].as_ref(), "esc\nkey");
+
+        let ptr = keys.as_ptr();
+        let cap = keys.capacity();
+        let mut lex2 = Lexer::new("short.next");
+        assert_eq!(lex2.scan_key_into(&mut keys), Ok(()));
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.as_ptr(), ptr);
+        assert_eq!(keys.capacity(), cap);
+        assert_eq!(keys[0].as_ref(), "short");
+        assert_eq!(keys[1].as_ref(), "next");
     }
 }

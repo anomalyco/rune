@@ -5,6 +5,10 @@
 use super::launches::{Airborne, LaunchEffect, LaunchPhase, Launched};
 use super::*;
 
+mod cold;
+
+type ArrivalMap<'a> = HashMap<&'a str, (usize, bool, &'a Rc<str>)>;
+
 /// A poll can insert or remove rows before input commits in the same frame.
 /// Layout belongs to the current nodes, but the source's rect and its parent's
 /// clip still belong to the last paint. Never borrow a different node's slot.
@@ -133,49 +137,36 @@ impl tracks::MotionState {
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
-        if instant || tx.commit.lands() { return; }
+        if instant || tx.commit.lands() || old.is_empty() { return; }
+        let env = cold::MatchEnv { tree, old_geom, paint, nodes, tx, root_dy, scale };
         if reduced_motion {
-            for (key, from) in old.into_iter().rev() {
-                if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
-                    if nodes[i]
-                        .transition()
-                        .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
-                    {
-                        scene.enter_now(nodes[i].id);
-                    }
-                    let token = matched_flight_anim(&nodes[i], tx).token;
-                    if token != 0 {
-                        scene.bind_reduced_match_completion(nodes[i].id, token);
-                    }
-                }
-            }
+            cold::match_elements_reduced(&by_id, old, &env, scene);
             return;
         }
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
         if self.launches.pending() || self.launches.has_live_airborne_source(&tree.node_index) {
-            let pairs: Vec<(NodeId, usize)> = old
-                .iter()
-                .filter_map(|(key, from)| {
-                    matched_arrival_index(&by_id, key, *from, nodes, tree, scene).map(|i| (*from, i))
-                })
-                .collect();
-            if !pairs.is_empty() {
-                for source in self.launches.waiting_sources() {
-                    let receiver = placeholder_receiver(tree, nodes, &pairs, source);
-                    self.launches.set_waiting_receiver(source, receiver);
-                }
-                self.launches.rebind_recent_receivers(&tree.node_index, |receiver| {
-                    placeholder_receiver(tree, nodes, &pairs, receiver)
-                });
-            }
+            cold::rebind_placeholder_receivers(&mut self.launches, &by_id, &old, &env, scene);
         }
+        self.apply_matched_pairs(&by_id, old, &env, scene, new_geom);
+    }
+
+    #[cold] #[inline(never)]
+    fn apply_matched_pairs(
+        &mut self,
+        by_id: &ArrivalMap<'_>,
+        old: Vec<(Rc<str>, NodeId)>,
+        env: &cold::MatchEnv<'_>,
+        scene: &mut Scene,
+        new_geom: types::NodeGeom<'_>,
+    ) {
+        let (tree, paint, nodes, tx, root_dy, scale) = (env.tree, env.paint, env.nodes, env.tx, env.root_dy, env.scale);
         let mut old_index: Option<HashMap<NodeId, usize>> = None;
         let mut built_index: Option<HashMap<NodeId, usize>> = None;
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
         for (key, from) in old.into_iter().rev() {
-            let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) else { continue };
+            let Some(i) = matched_arrival_index(by_id, &key, from, nodes, tree, scene) else { continue };
             let to = nodes[i].id;
             let index = old_index.get_or_insert_with(|| tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect());
             let Some(&from_i) = index.get(&from) else { continue };
@@ -212,26 +203,7 @@ impl tracks::MotionState {
             let opacity = scene.get(from, prop::OPACITY);
             let anim = LayoutAnim::new(flight_anim).screen();
             if self.flying.iter().any(|f| f.0 == from) && !self.launches.launched(from) {
-                // Mid-flight toggle: `from` drew along its blended flight frame rather than its
-                // parent's full zoom, so continue from that exact drawn rect and speed.
-                let held = from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).held);
-                let dxy = from_parent_inh.map_or([0.0, row], |h| {
-                    let cover = paint.inh_cold_of(&h).cover;
-                    [h.dx - cover[0] + from_spatial_off[0], h.dy - cover[1] + from_spatial_off[1] + row]
-                });
-                let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.node(from_i).parent());
-                let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
-                let from_node = tree.node(from_i);
-                let from_p = scene.presented(from);
-                let p_rect = from_p.map_or_else(|| old_geom.local(&tree.nodes, from_i), |p| p.rect);
-                let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
-                    * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-                    * super::tracks::interaction_scale(scene, from_node, old_geom.target(&tree.nodes, from_i));
-                let delta = super::tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
-                let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
-                let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
-                let radius_scale = 1.0 + (held.0 - 1.0) * k_t;
-                scene.match_geometry_from_flight(from, to, delta, radius_scale, anim);
+                cold::match_geometry_from_flight(env, scene, built, cold::MidFlightArgs { from, to, from_i, from_parent_inh, from_spatial_off, row, anim });
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
                     from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
@@ -260,17 +232,7 @@ impl tracks::MotionState {
                     anim,
                 );
             }
-            for h in scene.take_handovers() {
-                let start = [h.start.x, h.start.y, h.start.w, h.start.h];
-                let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d))).unwrap_or(start);
-                self.record_handover(tracks::RecordedHandover {
-                    from_path: tree.node(from_i).path.to_string(),
-                    to_path: nodes[i].path.to_string(),
-                    to_id: h.to,
-                    from_rect,
-                    start_rect: start,
-                });
-            }
+            cold::record_matched_handovers(self, scene, built, paint, (tree.node(from_i).path.as_str(), nodes[i].path.as_str()), scale);
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
                 scene.set(to, P_FILL, fill);
@@ -361,68 +323,15 @@ impl tracks::MotionState {
         let crate::flight::LaunchRequest { source, target, gate, clearance } = request;
         let nodes = &tree.nodes;
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
-            self.launches.push_trace(tracing, LaunchTraceEvent {
-                ev: "miss",
-                target,
-                from: None,
-                from_clip: None,
-                start: None,
-                to: None,
-                reason: Some("source_not_found"),
-            });
-            if let Some(g) = gate {
-                self.launches.release_gates(vec![g]);
-            }
+            cold::capture_launch_miss(&mut self.launches, tracing, target, gate, "source_not_found");
             return;
         };
-        let found = tree.walk_preorder(i).filter(|&j| !(tree.is_present(i) && tree.is_exiting(j))).find_map(|j| {
-            let (Some(spec), Some(laid)) = (&tree.node(j).text(), &tree.node(j).text_layout()) else { return None };
-            let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
-            if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-            let (_, origin) = text_extent(geom.inset(&nodes[j]), spec, laid.view(), r, scale);
-            let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
-            let from_clip = has_clip.then_some([
-                raw_clip[0].max(0.0),
-                raw_clip[1].max(0.0),
-                raw_clip[2].min(viewport.0),
-                raw_clip[3].min(viewport.1),
-            ]).filter(|c| c[2] > c[0] && c[3] > c[1]);
-            let mut sr = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-            if let Some(fc) = from_clip {
-                sr = [sr[0].max(fc[0]), sr[1].max(fc[1]), sr[2].min(fc[2]), sr[3].min(fc[3])];
-            }
-            Some((nodes[j].id, origin, from_clip, sr))
-        });
-        let Some((src_id, origin, from_clip, source_rect)) = found else {
-            self.launches.push_trace(tracing, LaunchTraceEvent {
-                ev: "miss",
-                target,
-                from: None,
-                from_clip: None,
-                start: None,
-                to: None,
-                reason: Some("source_no_text"),
-            });
-            if let Some(g) = gate {
-                self.launches.release_gates(vec![g]);
-            }
+        let Some((src_id, origin, from_clip, source_rect)) = cold::find_launch_source(tree, geom, paint, i, scale, viewport) else {
+            cold::capture_launch_miss(&mut self.launches, tracing, target, gate, "source_no_text");
             return;
         };
         // The keyed source owns the fill even when its text lives in a child.
-        let from_fill = n.vis.launch_fill.or_else(|| {
-            if !clearance.is_finite() || clearance <= 0.0 { return None; }
-            // Composite solid and tinted field surfaces in front-to-back order.
-            let mut surface = Color::TRANSPARENT;
-            for j in std::iter::successors(Some(i), |&j| nodes[j].parent()) {
-                let fill = nodes[j].vis.fill;
-                if fill.a <= 0.0 { continue; }
-                let weight = (1.0 - surface.a) * fill.a;
-                let alpha = surface.a + weight;
-                surface = surface.mix(fill, weight / alpha).alpha(alpha);
-                if alpha >= 1.0 { return Some(surface); }
-            }
-            None
-        });
+        let from_fill = n.vis.launch_fill.or_else(|| cold::composite_launch_fill(nodes, i, clearance));
         self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, from_fill, gate, clearance, tracing);
     }
 
@@ -558,17 +467,6 @@ impl tracks::MotionState {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn warn_duplicate_match(&mut self, commit: &mut commit::CommitState, key: &Rc<str>) {
-        let message = || format!("duplicate matched id {key:?}: the last element in tree order is matched; give each element its own id");
-        commit.push_key_warning(message);
-        #[cfg(debug_assertions)]
-        if !self.matched_warned.contains(key) {
-            self.matched_warned.insert(key.clone());
-            eprintln!("rune: {}", message());
-        }
-    }
 }
 
 impl RuntimeCore {
@@ -677,7 +575,7 @@ impl RuntimeCore {
 }
 
 fn matched_arrival_index(
-    by_id: &HashMap<&str, (usize, bool, &Rc<str>)>,
+    by_id: &ArrivalMap<'_>,
     key: &str,
     from: NodeId,
     nodes: &[Node],
@@ -688,115 +586,6 @@ fn matched_arrival_index(
     let is_exiting = matches!(scene.phase(from), Some(PresencePhase::Exiting { .. }));
     (from != nodes[i].id && !tree.node_index.contains_key(&from) && scene.contains(from) && !is_exiting)
         .then_some(i)
-}
-
-/// The editor whose placeholder must wait for an input launch from `source`: `source` itself
-/// while it stays mounted, else the one empty input holding the same relative keyed path under
-/// the nearest paired element that carried it across (including direct `El::matched` on the
-/// input). Scoped strictly to that paired subtree—and, after climbing past an inert childless
-/// flight anchor, to that anchor's host container—so a shared leaf key or outer matched shell
-/// never receives the guard.
-fn placeholder_receiver(
-    tree: &types::TreeState,
-    nodes: &[Node],
-    pairs: &[(NodeId, usize)],
-    source: NodeId,
-) -> NodeId {
-    if pairs.is_empty() || tree.node_index.contains_key(&source) {
-        return source;
-    }
-    let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
-    if tree.node(si).input.is_none() {
-        return source;
-    }
-    let mut anchor_host: Option<usize> = None;
-    let mut ancestor = Some(si);
-    while let Some(p) = ancestor {
-        let old = tree.node(p);
-        let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
-            ancestor = old.parent();
-            continue;
-        };
-        if let Some(host) = anchor_host
-            && ni != host
-            && !is_descendant(nodes, ni, host)
-            && !is_descendant(nodes, host, ni)
-        {
-            return source;
-        }
-        let rel = keyed_path(&tree.nodes, p, si);
-        let mut matched_input = None;
-        let mut ambiguous = false;
-        for j in ni..nodes.len() {
-            if j > ni && !is_descendant(nodes, ni, j) {
-                break;
-            }
-            if anchor_host.is_some_and(|host| j != host && !is_descendant(nodes, host, j)) {
-                continue;
-            }
-            if nodes[j].input.is_none() || keyed_path(nodes, ni, j) != rel {
-                continue;
-            }
-            if matched_input.is_some() {
-                ambiguous = true;
-                break;
-            }
-            matched_input = Some(j);
-        }
-        if ambiguous {
-            return source;
-        }
-        if let Some(j) = matched_input {
-            let Some(inp) = &nodes[j].input else { return source };
-            return if inp.edit.text.is_empty() && inp.edit.preedit().is_none() {
-                nodes[j].id
-            } else {
-                source
-            };
-        }
-        // Only climb past an inert childless flight anchor (`{card}/editor` ->
-        // `editor-flight-anchor`), locking any outer match to that anchor's host container;
-        // never climb out of a real paired card (even when empty) into an outer matched shell.
-        let has_children = nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni));
-        if anchor_host.is_some() || !nodes[ni].inert() || has_children {
-            return source;
-        }
-        let Some(host) = nodes[ni].parent() else { return source };
-        anchor_host = Some(host);
-        ancestor = old.parent();
-    }
-    source
-}
-
-fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
-    while cur > ancestor {
-        let Some(parent) = nodes[cur].parent() else { return false };
-        if parent == ancestor {
-            return true;
-        }
-        if parent >= cur {
-            return false;
-        }
-        cur = parent;
-    }
-    false
-}
-
-/// The keys on the way from below `ancestor` down to `node`, root first: an input's relative
-/// keyed path inside the card it lives in.
-fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>> {
-    let mut keys = Vec::new();
-    let mut cur = node;
-    while cur != ancestor {
-        keys.push(nodes[cur].key.as_deref());
-        let Some(parent) = nodes[cur].parent() else { return Vec::new() };
-        if parent >= cur {
-            return Vec::new();
-        }
-        cur = parent;
-    }
-    keys.reverse();
-    keys
 }
 
 fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {

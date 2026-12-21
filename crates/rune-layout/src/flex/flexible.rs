@@ -23,7 +23,7 @@ pub(super) fn step_resolve_flexible_lengths(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let line_end = s.line_end;
@@ -180,7 +180,7 @@ pub(super) fn step_resolve_flexible_lengths(
                     let it = &solver.store.scratch.flex_items[item_idx];
                     (it.node, it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin, it.margin_is_auto)
                 };
-                let (_, t_max, cross_avail, ckd, _) = child_cross_avail_and_known_dims(&c, s.available_space, sz, sz_style, min_sz, max_sz, ar, aself, m, ma);
+                let (_, t_max, cross_avail, ckd, _) = child_cross_avail_and_known_dims(c, s.available_space, sz, sz_style, min_sz, max_sz, ar, aself, m, ma);
                 let slot = SlotId::from_node(node);
                 let inp = measure_input(ckd, child_parent, Size::MIN_CONTENT.with_cross_axis(dir, cross_avail), SizingMode::ContentSize, main_axis.into());
                 if let Some(out) = solver.try_eval_immediate(slot, inp, s.in_whole_rows_col) {
@@ -343,7 +343,7 @@ pub(super) fn step_hypothetical_cross_size(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let cross_axis = dir_cross_axis(dir);
@@ -373,7 +373,7 @@ pub(super) fn step_hypothetical_cross_size(
                 let is_min_main = s.available_space.main_axis(dir) == AvailableSpace::MinContent;
                 if let Some(push) = finish_remeasure_main(
                     solver,
-                    &c,
+                    c,
                     is_min_main,
                     s.in_whole_rows_col,
                     idx,
@@ -392,7 +392,7 @@ pub(super) fn step_hypothetical_cross_size(
                     child_out.take().expect("clamped min output").size.get_abs(main_axis);
                 let it = &mut solver.store.scratch.flex_items[idx];
                 *any_main_changed |=
-                    apply_remeasured_main(&c, it, new_raw_main, Some(new_min_main));
+                    apply_remeasured_main(c, it, new_raw_main, Some(new_min_main));
                 *i += 1;
                 continue;
             }
@@ -405,10 +405,10 @@ pub(super) fn step_hypothetical_cross_size(
             let it = &solver.store.scratch.flex_items[idx];
             (it.node, (it.padding + it.border).cross_axis_sum(dir), it.margin.main_axis_sum(dir),
              it.margin.cross_axis_sum(dir), it.min_size, it.max_size, it.aspect_ratio, it.size,
-             it.size_style, it.target_size, item_known_dimension_definiteness(&c, it),
+             it.size_style, it.target_size, item_known_dimension_definiteness(c, it),
              !it.margin_is_auto.cross_start(dir) && !it.margin_is_auto.cross_end(dir),
              it.align_self.keyword, it.participates_in_baseline_alignment(dir),
-             !s.cross_remeasured && want_main && can_remeasure_clamped_cross(&c, it))
+             !s.cross_remeasured && want_main && can_remeasure_clamped_cross(c, it))
         };
         let t_min_c = min_sz.maybe_apply_aspect_ratio(ar).cross_axis(dir);
         let t_max_c = max_sz.maybe_apply_aspect_ratio(ar).cross_axis(dir);
@@ -505,7 +505,7 @@ pub(super) fn step_hypothetical_cross_size(
                 let new_raw_main = out.size.get_abs(main_axis);
                 if let Some(push) = finish_remeasure_main(
                     solver,
-                    &c,
+                    c,
                     is_min_main,
                     s.in_whole_rows_col,
                     idx,

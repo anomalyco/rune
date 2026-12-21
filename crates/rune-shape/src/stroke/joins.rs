@@ -1,17 +1,151 @@
 //! Stroke cap dots, corner joins, circular arc tessellation, and AABB-clustered triangulation for
 //! [`expand_stroke`](super::expand_stroke).
 
+use std::cell::{Cell, RefCell, RefMut};
 use std::f64::consts::{PI, TAU};
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 use crate::LineCap;
 
+use super::contours::ContourPool;
 use super::dash::DashScratch;
+use super::ribbon::{ACTIVE_TRIM_PTS, MAX_RETAINED_PTS, trim_vec};
 use super::{GEOM_EPS, LineJoin};
 
 /// Maximum chord sagitta error (in the caller's coordinate unit) when tessellating round arcs.
 const ARC_TOLERANCE: f64 = 0.15;
 /// Hard ceiling on polygonal steps for a full 2π round cap or zero-length dot.
 const MAX_CIRCLE_STEPS: usize = 64;
+const NO_EDGE: u32 = u32::MAX;
+
+/// Flat intrusive LIFO adjacency-list scratch for [`extract_snapped_boundary_loops_into`].
+///
+/// Kept in a sibling TLS `RefCell` rather than inside `STROKE_SCRATCH` or `CONTOUR_SCRATCH` so
+/// callers holding either scratch mutably still hit the pool without fallback allocations.
+struct BoundaryLoopScratch {
+    head: Vec<u32>,
+    edges: Vec<(u32, u32)>,
+}
+
+impl BoundaryLoopScratch {
+    const fn new() -> Self {
+        Self { head: Vec::new(), edges: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.head.clear();
+        self.edges.clear();
+    }
+
+    fn init(&mut self, vert_count: usize) {
+        assert!(
+            u32::try_from(vert_count).is_ok(),
+            "boundary vertex count exceeds u32 index capacity"
+        );
+        self.head.clear();
+        self.head.resize(vert_count, NO_EDGE);
+        self.edges.clear();
+    }
+
+    #[inline]
+    fn push_edge(&mut self, from: usize, to: usize) {
+        let idx = u32::try_from(self.edges.len())
+            .expect("boundary edge count exceeds u32 index capacity");
+        assert_ne!(idx, NO_EDGE, "boundary edge count exceeds u32 index capacity");
+        let to = u32::try_from(to).expect("boundary vertex index exceeds u32 index capacity");
+        self.edges.push((to, self.head[from]));
+        self.head[from] = idx;
+    }
+
+    #[inline]
+    fn pop_edge(&mut self, from: usize) -> Option<usize> {
+        let idx = self.head[from];
+        if idx == NO_EDGE {
+            return None;
+        }
+        let (to, next) = self.edges[idx as usize];
+        self.head[from] = next;
+        Some(to as usize)
+    }
+
+    fn trim_to(&mut self, max_cap: usize) {
+        trim_vec(&mut self.head, max_cap);
+        trim_vec(&mut self.edges, max_cap);
+    }
+
+    fn clear_all(&mut self) {
+        *self = Self::new();
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.head.capacity() * size_of::<u32>()
+            + self.edges.capacity() * size_of::<(u32, u32)>()
+    }
+}
+
+rune_core::tls::thread_local! {
+    static JOINS_SCRATCH: RefCell<BoundaryLoopScratch> =
+        const { RefCell::new(BoundaryLoopScratch::new()) };
+    static JOINS_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn clear_joins_scratch() {
+    JOINS_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.clear_all();
+            }
+        })
+        .ok();
+}
+
+pub(super) fn trim_joins_scratch_active() {
+    JOINS_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                scratch.trim_to(ACTIVE_TRIM_PTS);
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+pub(super) fn joins_scratch_bytes() -> usize {
+    JOINS_SCRATCH
+        .try_with(|cell| cell.try_borrow().map_or(0, |s| s.heap_bytes()))
+        .unwrap_or(0)
+}
+
+fn with_joins_scratch<R>(f: impl FnOnce(&mut BoundaryLoopScratch) -> R) -> R {
+    struct ScratchGuard<'a>(RefMut<'a, BoundaryLoopScratch>);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.trim_to(MAX_RETAINED_PTS);
+        }
+    }
+    if !JOINS_HOOKS_REGISTERED.try_with(|c| c.replace(true)).unwrap_or(true) {
+        register_thread_rest_hook(clear_joins_scratch);
+        register_thread_trim_hook(trim_joins_scratch_active);
+    }
+    let mut f = Some(f);
+    if let Ok(res) = JOINS_SCRATCH.try_with(|cell| {
+        let run = f.take().expect("joins scratch closure consumed once");
+        match cell.try_borrow_mut() {
+            Ok(guard) => {
+                let mut scoped = ScratchGuard(guard);
+                scoped.0.clear();
+                run(&mut scoped.0)
+            }
+            Err(_) => run(&mut BoundaryLoopScratch::new()),
+        }
+    }) {
+        return res;
+    }
+    f.expect("joins scratch closure consumed once")(&mut BoundaryLoopScratch::new())
+}
 
 #[inline]
 pub(super) fn offset_pt(p: [f64; 2], n: [f64; 2], hw: f64) -> [f64; 2] {
@@ -29,30 +163,35 @@ fn try_push_miter(out: &mut Vec<[f64; 2]>, p: [f64; 2], n1: [f64; 2], n2: [f64; 
     }
 }
 
-/// Expands a zero-length subpath or zero-length dash dot according to `cap`.
-pub(super) fn expand_dot(center: [f64; 2], dir: [f64; 2], hw: f64, cap: LineCap) -> Vec<Vec<[f64; 2]>> {
+/// Appends the contour of a zero-length subpath or dash dot into `out` according to `cap`.
+pub(super) fn expand_dot_into(
+    center: [f64; 2],
+    dir: [f64; 2],
+    hw: f64,
+    cap: LineCap,
+    out: &mut ContourPool<[f64; 2]>,
+) {
     match cap {
-        LineCap::Butt => Vec::new(),
+        LineCap::Butt => {}
         LineCap::Square => {
             let len = dir[0].hypot(dir[1]);
             let d = if len > GEOM_EPS { [dir[0] / len, dir[1] / len] } else { [1.0, 0.0] };
             let n = [-d[1], d[0]];
-            vec![vec![
+            out.push_ring().extend_from_slice(&[
                 offset_pt(center, [-d[0] - n[0], -d[1] - n[1]], hw),
                 offset_pt(center, [d[0] - n[0], d[1] - n[1]], hw),
                 offset_pt(center, [d[0] + n[0], d[1] + n[1]], hw),
                 offset_pt(center, [-d[0] + n[0], -d[1] + n[1]], hw),
-            ]]
+            ]);
         }
         LineCap::Round => {
             let steps = arc_steps(hw, TAU).max(8);
-            let ring = (0..steps)
-                .map(|i| {
-                    let (s, c) = (TAU * (i as f64) / (steps as f64)).sin_cos();
-                    offset_pt(center, [c, s], hw)
-                })
-                .collect();
-            vec![ring]
+            let ring = out.push_ring();
+            ring.reserve(steps);
+            for i in 0..steps {
+                let (s, c) = (TAU * (i as f64) / (steps as f64)).sin_cos();
+                ring.push(offset_pt(center, [c, s], hw));
+            }
         }
     }
 }
@@ -222,64 +361,78 @@ fn is_collinear_forward_interior(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool 
     perp <= 1e-6
 }
 
-/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges using
-/// quantized world vertices recentered around `snap_anchor`.
+/// Traces closed oriented boundary loops from `tris`'s AA-flagged outer/hole edges into `out`
+/// using quantized world vertices recentered around `snap_anchor`, reusing `out`'s inner buffers.
+pub(super) fn extract_snapped_boundary_loops_into(
+    world_verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    snap_anchor: [f64; 2],
+    out: &mut ContourPool<[f32; 2]>,
+) {
+    out.clear();
+    if tris.is_empty() {
+        return;
+    }
+    with_joins_scratch(|scratch| {
+        scratch.init(world_verts.len());
+        for &([a, b, c], mask) in tris {
+            if (mask & 0b001) != 0 {
+                scratch.push_edge(a, b);
+            }
+            if (mask & 0b010) != 0 {
+                scratch.push_edge(b, c);
+            }
+            if (mask & 0b100) != 0 {
+                scratch.push_edge(c, a);
+            }
+        }
+        let edge_count = scratch.edges.len();
+        if edge_count < 3 {
+            return;
+        }
+        let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
+            let p = world_verts[idx];
+            let pt = [
+                (f64::from(p[0]) - snap_anchor[0]) as f32,
+                (f64::from(p[1]) - snap_anchor[1]) as f32,
+            ];
+            if pt[0].is_finite() && pt[1].is_finite() {
+                ring.push(pt);
+            }
+        };
+        let mut step_guard = edge_count;
+        for start in 0..world_verts.len() {
+            while let Some(mut cur) = scratch.pop_edge(start) {
+                let ring = out.push_ring();
+                let mut prev = start;
+                push_pt(ring, prev);
+                while cur != start && step_guard > 0 {
+                    step_guard -= 1;
+                    push_pt(ring, cur);
+                    prev = cur;
+                    let Some(next) = scratch.pop_edge(prev) else {
+                        break;
+                    };
+                    cur = next;
+                }
+                if cur != start || ring.len() < 3 {
+                    out.pop_ring();
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+/// Owned-vector wrapper retained for `ribbon::scratch_tests`.
 pub(super) fn extract_snapped_boundary_loops(
     world_verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
     snap_anchor: [f64; 2],
 ) -> Vec<Vec<[f32; 2]>> {
-    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); world_verts.len()];
-    let mut edge_count = 0usize;
-    for &([a, b, c], mask) in tris {
-        if (mask & 0b001) != 0 {
-            out_edges[a].push(b);
-            edge_count += 1;
-        }
-        if (mask & 0b010) != 0 {
-            out_edges[b].push(c);
-            edge_count += 1;
-        }
-        if (mask & 0b100) != 0 {
-            out_edges[c].push(a);
-            edge_count += 1;
-        }
-    }
-    if edge_count < 3 {
-        return Vec::new();
-    }
-    let mut loops = Vec::new();
-    let mut step_guard = edge_count;
-    for start in 0..out_edges.len() {
-        while let Some(mut cur) = out_edges[start].pop() {
-            let mut ring = Vec::new();
-            let mut prev = start;
-            let push_pt = |ring: &mut Vec<[f32; 2]>, idx: usize| {
-                let p = world_verts[idx];
-                let pt = [
-                    (f64::from(p[0]) - snap_anchor[0]) as f32,
-                    (f64::from(p[1]) - snap_anchor[1]) as f32,
-                ];
-                if pt[0].is_finite() && pt[1].is_finite() {
-                    ring.push(pt);
-                }
-            };
-            push_pt(&mut ring, prev);
-            while cur != start && step_guard > 0 {
-                step_guard -= 1;
-                push_pt(&mut ring, cur);
-                prev = cur;
-                let Some(next) = out_edges[prev].pop() else {
-                    break;
-                };
-                cur = next;
-            }
-            if cur == start && ring.len() >= 3 {
-                loops.push(ring);
-            }
-        }
-    }
-    loops
+    let mut out = ContourPool::new();
+    extract_snapped_boundary_loops_into(world_verts, tris, snap_anchor, &mut out);
+    out.into_vecs()
 }
 
 /// Clusters piece indices whose conservative AABBs overlap (within `extra_pad`, including

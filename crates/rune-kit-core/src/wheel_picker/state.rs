@@ -5,8 +5,8 @@ use rune::{GesturePhase, Haptic, Tx, WheelEvent};
 
 use super::WheelOption;
 use super::math::{
-    apply_bounds, circular_delta, project_landing_offset, snap_nearest_index, step_enabled_index,
-    wrap_offset,
+    apply_bounds, circular_delta, project_landing_offset, snap_nearest_index_inner,
+    step_enabled_index, wrap_offset,
 };
 
 /// Target wake interval during momentum/spring settling (~60 Hz).
@@ -48,6 +48,15 @@ pub(crate) struct WheelStepOutcome {
     pub haptic: bool,
     /// Whether `poll` needs a scheduled wake (`Tx::wake_at`).
     pub needs_wake: bool,
+}
+
+struct WheelStepCtx {
+    item_height: f32,
+    len: usize,
+    looping: bool,
+    animate_poll: bool,
+    now: f64,
+    current_selected: Option<usize>,
 }
 
 /// App-owned scroll offset, gesture, momentum spring, and typeahead state for a
@@ -273,6 +282,7 @@ impl WheelPickerState {
     /// earlier rows downward into the center band).
     ///
     /// Returns `(nearest_enabled_index, crossed_row_boundary)`.
+    #[inline]
     pub fn update_drag(
         &mut self,
         dy_px: f32,
@@ -280,6 +290,18 @@ impl WheelPickerState {
         len: usize,
         looping: bool,
         is_disabled: impl Fn(usize) -> bool,
+    ) -> (Option<usize>, bool) {
+        self.update_drag_inner(dy_px, item_height, len, looping, &is_disabled)
+    }
+
+    #[inline(never)]
+    fn update_drag_inner(
+        &mut self,
+        dy_px: f32,
+        item_height: f32,
+        len: usize,
+        looping: bool,
+        is_disabled: &dyn Fn(usize) -> bool,
     ) -> (Option<usize>, bool) {
         self.len = len;
         self.looping = looping;
@@ -291,7 +313,7 @@ impl WheelPickerState {
         self.offset = apply_bounds(raw, len, looping, true);
         self.target_offset = self.offset;
         self.phase = WheelPhase::Dragging;
-        let nearest = snap_nearest_index(self.offset, len, looping, is_disabled);
+        let nearest = snap_nearest_index_inner(self.offset, len, looping, is_disabled);
         let crossed = nearest.is_some() && nearest != self.last_tick_index;
         if let Some(idx) = nearest {
             self.last_tick_index = Some(idx);
@@ -405,6 +427,7 @@ impl WheelPickerState {
 
     /// Processes a mouse wheel or trackpad [`WheelEvent`].
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn apply_wheel(
         &mut self,
         ev: WheelEvent,
@@ -416,6 +439,18 @@ impl WheelPickerState {
         current_selected: Option<usize>,
         is_disabled: impl Fn(usize) -> bool,
     ) -> WheelStepOutcome {
+        let ctx = WheelStepCtx { item_height, len, looping, animate_poll, now, current_selected };
+        self.apply_wheel_inner(ev, ctx, &is_disabled)
+    }
+
+    #[inline(never)]
+    fn apply_wheel_inner(
+        &mut self,
+        ev: WheelEvent,
+        ctx: WheelStepCtx,
+        is_disabled: &dyn Fn(usize) -> bool,
+    ) -> WheelStepOutcome {
+        let WheelStepCtx { item_height, len, looping, animate_poll, now, current_selected } = ctx;
         self.len = len;
         self.looping = looping;
         if len == 0 || !item_height.is_finite() || item_height <= 0.0 {
@@ -485,7 +520,7 @@ impl WheelPickerState {
             self.offset = apply_bounds(self.offset + delta_rows, len, looping, false);
             self.target_offset = self.offset;
         }
-        let nearest = snap_nearest_index(self.offset, len, looping, &is_disabled);
+        let nearest = snap_nearest_index_inner(self.offset, len, looping, is_disabled);
         let crossed = nearest.is_some() && nearest != self.last_tick_index;
         if let Some(idx) = nearest {
             self.last_tick_index = Some(idx);
@@ -539,8 +574,8 @@ impl WheelPickerState {
             fragment,
             now,
             labels.len(),
-            |idx| labels[idx].as_str(),
-            |idx| disabled.get(idx).copied().unwrap_or(false),
+            &|idx| labels[idx].as_str(),
+            &|idx| disabled.get(idx).copied().unwrap_or(false),
         )
     }
 
@@ -554,18 +589,19 @@ impl WheelPickerState {
             fragment,
             now,
             options.len(),
-            |idx| options.label(idx),
-            |idx| options.disabled(idx),
+            &|idx| options.label(idx),
+            &|idx| options.disabled(idx),
         )
     }
 
+    #[inline(never)]
     fn apply_typeahead_with<'a>(
         &mut self,
         fragment: &str,
         now: f64,
         len: usize,
-        label_at: impl Fn(usize) -> &'a str,
-        disabled_at: impl Fn(usize) -> bool,
+        label_at: &dyn Fn(usize) -> &'a str,
+        disabled_at: &dyn Fn(usize) -> bool,
     ) -> Option<usize> {
         if len == 0 || !fragment.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
             return None;

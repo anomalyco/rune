@@ -1,6 +1,7 @@
 //! Flowcharts: the parser for `graph`/`flowchart` sources and their drawing on [`crate::layout::draw`].
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use rune::Color;
 
@@ -18,6 +19,35 @@ mod lex;
 
 pub(crate) use lex::{ident, link, shape};
 use lex::{NodeRef, group};
+
+const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
+
+/// Fast non-cryptographic hasher for internal bounded `usize` edge and node indices. Kept local so
+/// `tools/mermaid-wasm` can compile `graph/flowchart.rs` directly without depending on
+/// `rune-core`.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_add(u64::from(b)).wrapping_mul(FX_MUL);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.wrapping_add(i as u64).wrapping_mul(FX_MUL);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+type IndexMap<V> = HashMap<usize, V, BuildHasherDefault<IndexHasher>>;
 
 #[derive(Debug)]
 pub(crate) struct Node {
@@ -54,9 +84,13 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
         f: Flowchart { title: None, dir, nodes: Vec::new(), edges: Vec::new(), subgraphs: Vec::new() },
         ids: HashMap::new(),
         stack: Vec::new(),
+        ref_items: Vec::new(),
+        group_nodes: Vec::new(),
+        group_offs: Vec::new(),
+        chain_links: Vec::new(),
         styles: StyleSheet::default(),
         default_edge_style: EdgeStyle::default(),
-        edge_styles: HashMap::new(),
+        edge_styles: HashMap::default(),
         edge_ids: HashSet::new(),
         max_items,
         limit: None,
@@ -84,7 +118,7 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
         }
         e.style = st;
     }
-    resolve_subgraph_endpoints(&mut p.f);
+    resolve_subgraph_endpoints(&mut p.f, &p.ids);
     if p.f.nodes.is_empty() {
         return Err(skipped.into_no_items());
     }
@@ -94,54 +128,58 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
 /// Redirects edges targeting a `subgraph id` placeholder onto that subgraph's first/last member,
 /// which ranks the edge, and marks that end to stop on the subgraph's border. An edge from inside
 /// the subgraph to itself keeps the member.
-fn resolve_subgraph_endpoints(f: &mut Flowchart) {
+fn resolve_subgraph_endpoints(f: &mut Flowchart, ids: &HashMap<String, usize>) {
     let candidates: Vec<(usize, usize)> = f
         .subgraphs
         .iter()
         .enumerate()
         .filter_map(|(sg_idx, sg)| {
-            let id = sg.id.as_deref()?;
-            let node_idx = f.nodes.iter().position(|n| n.id == id && !n.explicit_shape)?;
-            Some((sg_idx, node_idx))
+            let &node_idx = ids.get(sg.id.as_deref()?)?;
+            (!f.nodes[node_idx].explicit_shape).then_some((sg_idx, node_idx))
         })
         .collect();
     if candidates.is_empty() {
         return;
     }
-    // A dense mask of candidate placeholders; simultaneously unmark any whose subgraph has no kept
-    // member so nested or mutual placeholders never redirect to a removed node.
+    // A dense mask of candidate placeholders; compute initial kept `(first, last)` bounds per
+    // subgraph, then simultaneously unmark any placeholder whose subgraph has no kept member so
+    // nested or mutual placeholders never redirect to a removed node. One synchronous wave is a
+    // fixpoint because unmarking only adds kept members and never empties a non-empty subgraph.
     let mut gone = vec![false; f.nodes.len()];
     for &(_, node_idx) in &candidates {
         gone[node_idx] = true;
     }
-    loop {
-        let clear: Vec<usize> = candidates
-            .iter()
-            .filter_map(|&(sg_idx, node_idx)| {
-                if !gone[node_idx] {
-                    return None;
-                }
-                let has_kept = (0..f.nodes.len())
-                    .any(|i| !gone[i] && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs));
-                (!has_kept).then_some(node_idx)
-            })
-            .collect();
-        if clear.is_empty() {
-            break;
-        }
-        for node_idx in clear {
-            gone[node_idx] = false;
+    let mut bounds: Vec<Option<(usize, usize)>> = vec![None; f.subgraphs.len()];
+    for (i, node) in f.nodes.iter().enumerate() {
+        if !gone[i]
+            && let Some(c) = node.cluster
+        {
+            bounds[c] = Some(match bounds[c] {
+                Some((first, _)) => (first, i),
+                None => (i, i),
+            });
         }
     }
-    let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
-    for &(sg_idx, node_idx) in &candidates {
-        if !gone[node_idx] {
-            continue;
+    for s in 0..f.subgraphs.len() {
+        if let Some(span) = bounds[s] {
+            merge_bounds(f.subgraphs[s].parent, span, &f.subgraphs, &mut bounds);
         }
-        let mut members = (0..f.nodes.len())
-            .filter(|&i| !gone[i] && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs));
-        if let Some(first) = members.next() {
-            let last = members.next_back().unwrap_or(first);
+    }
+    let mut revived = Vec::new();
+    for &(sg_idx, node_idx) in &candidates {
+        if gone[node_idx] && bounds[sg_idx].is_none() {
+            gone[node_idx] = false;
+            revived.push(node_idx);
+        }
+    }
+    for node_idx in revived {
+        merge_bounds(f.nodes[node_idx].cluster, (node_idx, node_idx), &f.subgraphs, &mut bounds);
+    }
+    let mut redirects: IndexMap<(usize, usize, usize)> = HashMap::default();
+    for &(sg_idx, node_idx) in &candidates {
+        if gone[node_idx]
+            && let Some((first, last)) = bounds[sg_idx]
+        {
             redirects.insert(node_idx, (first, last, sg_idx));
         }
     }
@@ -180,6 +218,27 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
     f.nodes.retain(|_| !gone.next().unwrap_or(false));
 }
 
+fn merge_bounds(
+    start: Option<usize>,
+    span: (usize, usize),
+    subgraphs: &[Subgraph],
+    bounds: &mut [Option<(usize, usize)>],
+) {
+    let mut cur = start;
+    let mut steps = 0;
+    while let Some(c) = cur {
+        bounds[c] = Some(match bounds[c] {
+            Some((first, last)) => (first.min(span.0), last.max(span.1)),
+            None => span,
+        });
+        cur = subgraphs[c].parent;
+        steps += 1;
+        if steps > subgraphs.len() {
+            break;
+        }
+    }
+}
+
 fn in_cluster(node_idx: usize, target: usize, nodes: &[Node], subgraphs: &[Subgraph]) -> bool {
     let mut cur = nodes[node_idx].cluster;
     let mut steps = 0;
@@ -200,9 +259,13 @@ struct Parser {
     f: Flowchart,
     ids: HashMap<String, usize>,
     stack: Vec<usize>,
+    ref_items: Vec<NodeRef>,
+    group_nodes: Vec<usize>,
+    group_offs: Vec<usize>,
+    chain_links: Vec<Link>,
     styles: StyleSheet,
     default_edge_style: EdgeStyle,
-    edge_styles: HashMap<usize, EdgeStyle>,
+    edge_styles: IndexMap<EdgeStyle>,
     edge_ids: HashSet<String>,
     max_items: usize,
     /// Set once the source goes past `max_items` or [`MAX_DEPTH`].
@@ -282,9 +345,13 @@ impl Parser {
                     for tok in targets.split(',').map(str::trim) {
                         if tok == "default" {
                             self.default_edge_style = self.default_edge_style.merge(st);
-                        } else if let Ok(idx) = tok.parse::<usize>() {
-                            let cur = self.edge_styles.get(&idx).copied().unwrap_or_default();
-                            self.edge_styles.insert(idx, cur.merge(st));
+                        } else if let Ok(idx) = tok.parse::<usize>()
+                            && idx < self.max_items
+                        {
+                            self.edge_styles
+                                .entry(idx)
+                                .and_modify(|cur| *cur = cur.merge(st))
+                                .or_insert(st);
                         }
                     }
                 }
@@ -305,26 +372,49 @@ impl Parser {
         {
             return Some(());
         }
-        let mut groups = vec![group(&mut c)?];
-        let mut links = Vec::new();
+        let first = group(&mut c)?;
+        c.skip_ws();
+        if c.done() {
+            for n in first {
+                self.node(n)?;
+            }
+            return Some(());
+        }
+        let first_link = link(&mut c)?;
+        self.ref_items.clear();
+        self.group_nodes.clear();
+        self.group_offs.clear();
+        self.chain_links.clear();
+        self.group_offs.push(0);
+        self.ref_items.extend(first);
+        self.group_offs.push(self.ref_items.len());
+        self.chain_links.push(first_link);
         loop {
+            c.skip_ws();
+            self.ref_items.extend(group(&mut c)?);
+            self.group_offs.push(self.ref_items.len());
             c.skip_ws();
             if c.done() {
                 break;
             }
-            links.push(link(&mut c)?);
-            c.skip_ws();
-            groups.push(group(&mut c)?);
+            self.chain_links.push(link(&mut c)?);
         }
-        let groups: Vec<Vec<usize>> = groups.into_iter().map(|g| g.into_iter().map(|n| self.node(n)).collect()).collect::<Option<_>>()?;
-        self.edge_ids.extend(links.iter().filter_map(|l| l.id.clone()));
-        for (link, pair) in links.iter().zip(groups.windows(2)) {
-            for &from in &pair[0] {
-                for &to in &pair[1] {
+        let mut ref_items = std::mem::take(&mut self.ref_items);
+        for n in ref_items.drain(..) {
+            let id = self.node(n)?;
+            self.group_nodes.push(id);
+        }
+        self.ref_items = ref_items;
+        self.edge_ids.extend(self.chain_links.iter_mut().filter_map(|l| l.id.take()));
+        for i in 0..self.chain_links.len() {
+            let (from_start, mid, to_end) = (self.group_offs[i], self.group_offs[i + 1], self.group_offs[i + 2]);
+            for fi in from_start..mid {
+                for ti in mid..to_end {
                     self.budget()?;
+                    let link = &self.chain_links[i];
                     self.f.edges.push(Edge {
-                        from,
-                        to,
+                        from: self.group_nodes[fi],
+                        to: self.group_nodes[ti],
                         label: link.label.clone(),
                         line: link.line,
                         start: link.start,

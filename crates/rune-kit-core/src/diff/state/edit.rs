@@ -5,7 +5,7 @@ use rune::{KeyEvent, TextEdit, Tx};
 
 use std::rc::Rc;
 
-use super::{DiffState, FileUi, GapFold, LineRef, digits, gaps_with_len, hunks_ordered, is_file_monotonic, side_lines};
+use super::{DiffState, FileUi, GapFold, LineRef, digits, hunks_ordered, is_file_monotonic};
 use crate::diff::edit::{Editing, Keyed};
 use crate::diff::{DiffOptions, FileDiff, Side};
 
@@ -201,10 +201,10 @@ impl DiffState {
     }
 
     fn replace_file_diff(&mut self, f: usize, file: FileDiff, keep_expanded: bool) {
-        self.side_lines[f] = side_lines(&file);
-        self.hunks_ordered[f] = hunks_ordered(&file, &self.side_lines[f]);
-        self.gaps[f] = gaps_with_len(&file, None);
-        self.monotonic[f] = is_file_monotonic(&file, &self.side_lines[f], &self.gaps[f]);
+        self.side_lines.replace_file(f, &file);
+        self.hunks_ordered[f] = hunks_ordered(&file, &self.side_lines, f);
+        self.gaps.replace_file(f, &file, None);
+        self.monotonic[f] = is_file_monotonic(&file, &self.side_lines, f, &self.gaps[f]);
         self.digits[f] = digits(&file, None);
         self.sole_sides[f] = file.sole_side();
         self.ui[f] =

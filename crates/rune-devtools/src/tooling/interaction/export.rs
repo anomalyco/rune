@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;
-use std::sync::mpsc::{Sender, SyncSender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, channel};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rune_json::{Value, json};
@@ -49,18 +49,33 @@ fn sender() -> Option<&'static Sender<Message>> {
         let resource = resource();
         std::thread::Builder::new().name("rune-interactions".into()).spawn(move || {
             while let Ok(first) = messages.recv() {
-                // A short wait gathers a burst into one request.
-                if !matches!(first, Message::Flush(_)) { std::thread::sleep(Duration::from_millis(100)); }
                 let mut spans = Vec::new();
                 let mut flushed = Vec::new();
-                for m in std::iter::once(first).chain(messages.try_iter()) {
-                    match m {
-                        Message::Slow(slow) => spans.extend(slow_spans(&slow)),
-                        Message::Frame(frame) => spans.push(frame_span(&frame)),
-                        Message::Rollup { rolls, from, to } => spans.extend(rolls.iter().map(|r| roll_span(r, from, to))),
-                        Message::Flush(done) => flushed.push(done),
+                let mut push = |m: Message| match m {
+                    Message::Slow(slow) => spans.extend(slow_spans(&slow)),
+                    Message::Frame(frame) => spans.push(frame_span(&frame)),
+                    Message::Rollup { rolls, from, to } => spans.extend(rolls.iter().map(|r| roll_span(r, from, to))),
+                    Message::Flush(done) => flushed.push(done),
+                };
+                // Gather a burst into one request, stopping immediately on `Flush` or disconnect.
+                let wait = !matches!(first, Message::Flush(_));
+                push(first);
+                if wait {
+                    let deadline = crate::time::now() + Duration::from_millis(100);
+                    loop {
+                        let rem = deadline.saturating_duration_since(crate::time::now());
+                        if rem.is_zero() { break; }
+                        match messages.recv_timeout(rem) {
+                            Ok(m) => {
+                                let is_flush = matches!(m, Message::Flush(_));
+                                push(m);
+                                if is_flush { break; }
+                            }
+                            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                 }
+                for m in messages.try_iter() { push(m); }
                 if !spans.is_empty() { post(to, &body(&resource, spans)); }
                 for done in flushed { done.send(()).ok(); }
             }

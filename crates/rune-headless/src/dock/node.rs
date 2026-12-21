@@ -28,6 +28,43 @@ pub(super) fn drop_node_iter<Id>(root: DockNode<Id>) {
     stack.drain_all();
 }
 
+#[inline(never)]
+fn sanitize_rect([x, y, raw_w, raw_h]: [f32; 4]) -> [f32; 4] {
+    let w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
+    let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
+    [x, y, w, h]
+}
+
+#[inline(never)]
+fn split_rect([x, y, w, h]: [f32; 4], axis: DockAxis, ratio: f32) -> ([f32; 4], [f32; 4]) {
+    let r = clamp_dock_ratio(ratio, 0.0, 1.0);
+    match axis {
+        DockAxis::Horizontal => ([x, y, w * r, h], [x + w * r, y, (w - w * r).max(0.0), h]),
+        DockAxis::Vertical => ([x, y, w, h * r], [x, y + h * r, w, (h - h * r).max(0.0)]),
+    }
+}
+
+#[inline(never)]
+fn diverging_branch_index(path_a: &[DockBranch], path_b: &[DockBranch]) -> Option<usize> {
+    let mut lca = 0usize;
+    while lca < path_a.len() && lca < path_b.len() && path_a[lca] == path_b[lca] {
+        lca += 1;
+    }
+    (lca < path_a.len() && lca < path_b.len()).then_some(lca)
+}
+
+#[inline(never)]
+fn walk_preorder<'a, Id>(root: &'a DockNode<Id>, on_leaf: &mut dyn FnMut(&'a Id) -> bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            DockNode::Leaf(id) => if !on_leaf(id) { return false; }
+            DockNode::Split { first, second, .. } => { stack.push(second); stack.push(first); }
+        }
+    }
+    true
+}
+
 enum CloneStep<'a, Id> {
     Visit(&'a DockNode<Id>),
     Combine { axis: DockAxis, ratio: f32 },
@@ -113,47 +150,24 @@ impl<Id> DockNode<Id> {
     /// Returns the total number of leaves in this subtree.
     pub fn pane_count(&self) -> usize {
         let mut count = 0usize;
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Self::Leaf(_) => count += 1,
-                Self::Split { first, second, .. } => {
-                    stack.push(second);
-                    stack.push(first);
-                }
-            }
-        }
+        walk_preorder(self, &mut |_| { count += 1; true });
         count
     }
 
     /// Appends references to all leaves in left-to-right / top-to-bottom order.
     pub fn visit_panes<'a>(&'a self, out: &mut Vec<&'a Id>) {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Self::Leaf(id) => out.push(id),
-                Self::Split { first, second, .. } => {
-                    stack.push(second);
-                    stack.push(first);
-                }
-            }
-        }
+        walk_preorder(self, &mut |id| { out.push(id); true });
     }
 
     /// Appends `(leaf_id, [x, y, w, h])` for each leaf subdivided inside `bounds`.
     pub fn leaf_rects<'a>(&'a self, bounds: [f32; 4], out: &mut Vec<(&'a Id, [f32; 4])>) {
         let mut stack = vec![(self, bounds)];
-        while let Some((node, [x, y, raw_w, raw_h])) = stack.pop() {
-            let w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
-            let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
+        while let Some((node, raw)) = stack.pop() {
+            let rect = sanitize_rect(raw);
             match node {
-                Self::Leaf(id) => out.push((id, [x, y, w, h])),
+                Self::Leaf(id) => out.push((id, rect)),
                 Self::Split { axis, ratio, first, second } => {
-                    let r = clamp_dock_ratio(*ratio, 0.0, 1.0);
-                    let (a, b) = match axis {
-                        DockAxis::Horizontal => ([x, y, w * r, h], [x + w * r, y, (w - w * r).max(0.0), h]),
-                        DockAxis::Vertical => ([x, y, w, h * r], [x, y + h * r, w, (h - h * r).max(0.0)]),
-                    };
+                    let (a, b) = split_rect(rect, *axis, *ratio);
                     stack.push((second.as_ref(), b));
                     stack.push((first.as_ref(), a));
                 }
@@ -163,17 +177,7 @@ impl<Id> DockNode<Id> {
 
     /// Returns `true` when `id` appears as a leaf in this subtree.
     pub fn contains(&self, id: &Id) -> bool where Id: PartialEq {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Self::Leaf(leaf) => if leaf == id { return true; },
-                Self::Split { first, second, .. } => {
-                    stack.push(second);
-                    stack.push(first);
-                }
-            }
-        }
-        false
+        !walk_preorder(self, &mut |leaf| leaf != id)
     }
 
     pub(super) fn clamp_ratios(&mut self, min: f32, max: f32) {
@@ -250,11 +254,7 @@ impl<Id> DockNode<Id> {
         if !self.find_path(a, &mut path_a) { return false; }
         let mut path_b = Vec::new();
         if !self.find_path(b, &mut path_b) { return false; }
-        let mut lca = 0usize;
-        while lca < path_a.len() && lca < path_b.len() && path_a[lca] == path_b[lca] {
-            lca += 1;
-        }
-        if lca == path_a.len() || lca == path_b.len() { return false; }
+        let Some(lca) = diverging_branch_index(&path_a, &path_b) else { return false; };
         let Some(Self::Split { first, second, .. }) = self.at_path_mut(&path_a[..lca]) else {
             return false;
         };
@@ -271,34 +271,38 @@ impl<Id> DockNode<Id> {
         }
     }
 
+    #[inline(never)]
+    fn take_path(self, path: &[DockBranch]) -> Result<(Self, Vec<ParentSplit<Id>>), Self> {
+        let mut parents = Vec::with_capacity(path.len());
+        let mut cur = self;
+        for &branch in path {
+            let Self::Split { axis, ratio, first, second } = cur else {
+                return Err(rebuild_path(Some(cur), parents).expect("non-empty path"));
+            };
+            let (next, sibling) = match branch {
+                DockBranch::First => (*first, second),
+                DockBranch::Second => (*second, first),
+            };
+            parents.push(ParentSplit { axis, ratio, branch, sibling });
+            cur = next;
+        }
+        Ok((cur, parents))
+    }
+
     pub(super) fn split_leaf(self, target: &Id, incoming: Id, edge: DockEdge, ratio_in: f32) -> Result<Self, (Self, Id)>
     where
         Id: PartialEq,
     {
+        // Search via `&self` before moving `self` so `incoming` drops before `self` if `Id::eq` panics.
         let mut path = Vec::new();
         if !self.find_path(target, &mut path) {
             return Err((self, incoming));
         }
-        let mut parents = Vec::with_capacity(path.len());
-        let mut cur = self;
-        for branch in path {
-            match cur {
-                Self::Split { axis, ratio, first, second } => {
-                    let (next, sibling) = match branch {
-                        DockBranch::First => (*first, second),
-                        DockBranch::Second => (*second, first),
-                    };
-                    parents.push(ParentSplit { axis, ratio, branch, sibling });
-                    cur = next;
-                }
-                leaf @ Self::Leaf(_) => {
-                    let restored = rebuild_path(Some(leaf), parents).expect("non-empty path");
-                    return Err((restored, incoming));
-                }
-            }
-        }
-        let wrapped = wrap_split(cur, incoming, edge, ratio_in);
-        Ok(rebuild_path(Some(wrapped), parents).expect("non-empty path"))
+        let (cur, parents) = match self.take_path(&path) {
+            Ok(found) => found,
+            Err(restored) => return Err((restored, incoming)),
+        };
+        Ok(rebuild_path(Some(wrap_split(cur, incoming, edge, ratio_in)), parents).expect("non-empty path"))
     }
 
     pub(super) fn remove_leaf(self, id: &Id) -> (Option<Self>, bool) where Id: PartialEq {
@@ -306,28 +310,21 @@ impl<Id> DockNode<Id> {
         if !self.find_path(id, &mut path) {
             return (Some(self), false);
         }
-        let mut parents = Vec::with_capacity(path.len());
-        let mut cur = self;
-        for branch in path {
-            match cur {
-                Self::Split { axis, ratio, first, second } => {
-                    let (next, sibling) = match branch {
-                        DockBranch::First => (*first, second),
-                        DockBranch::Second => (*second, first),
-                    };
-                    parents.push(ParentSplit { axis, ratio, branch, sibling });
-                    cur = next;
-                }
-                leaf @ Self::Leaf(_) => {
-                    return (rebuild_path(Some(leaf), parents), false);
-                }
-            }
-        }
+        let (cur, parents) = match self.take_path(&path) {
+            Ok(found) => found,
+            Err(restored) => return (Some(restored), false),
+        };
         drop(cur);
         (rebuild_path(None, parents), true)
     }
 
+    #[inline]
     pub(super) fn retain_leaves<F: FnMut(&Id) -> bool>(self, keep: &mut F) -> (Option<Self>, usize) {
+        self.retain_leaves_dyn(keep)
+    }
+
+    #[inline(never)]
+    fn retain_leaves_dyn(self, keep: &mut dyn FnMut(&Id) -> bool) -> (Option<Self>, usize) {
         enum Step<Id> {
             Visit(DockNode<Id>),
             Combine { axis: DockAxis, ratio: f32 },

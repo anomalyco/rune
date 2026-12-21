@@ -461,12 +461,12 @@ impl TextSystem {
             (k.spans.is_none(), nf)
         };
         let fixed_wrap = (meta.allow_fixed_wrap && has_no_spans)
-            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere))
+            .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, laid.max_width, meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
             .flatten();
         let floor_fw = fixed_wrap.or_else(|| {
             let nw = narrow_floor?;
             (meta.allow_fixed_wrap && has_no_spans)
-                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere))
+                .then(|| FixedWrapCfg::from_ascii(&ascii, meta.style.family, laid.scale, Some(nw), meta.mono_tab_columns, meta.wrap_anywhere).and_then(|c| c.with_hanging(laid.hanging_indent)))
                 .flatten()
         });
         let mut stats = {

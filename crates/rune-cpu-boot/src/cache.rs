@@ -47,14 +47,40 @@ pub(super) const MAX_LAYER_COORD: f32 = 1e8;
 pub type CacheKey = (u64, u64);
 
 /// Reference to a cached layer entry guaranteed resident for the current frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub struct CacheRef {
     pub key: CacheKey,
     pub generation: u64,
     pub width: u32,
     pub height: u32,
+    slot: u32,
 }
+
+impl CacheRef {
+    #[inline]
+    fn from_entry(entry: &CacheEntry, slot: u32) -> Self {
+        Self {
+            key: entry.key,
+            generation: entry.generation,
+            width: entry.width,
+            height: entry.height,
+            slot,
+        }
+    }
+}
+
+impl PartialEq for CacheRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.generation == other.generation
+            && self.width == other.width
+            && self.height == other.height
+    }
+}
+
+impl Eq for CacheRef {}
 
 /// Snapshot of CPU layer-cache activity for deterministic tests.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -118,10 +144,11 @@ impl CacheEntry {
 
 /// LRU-bounded offscreen raster cache owned by [`CpuPainter`](super::CpuPainter).
 ///
-/// Holds an empty `Vec` until a frame actually contains an eligible cached layer, performing zero
-/// heap allocations on non-cached scenes.
+/// Holds an empty `Vec` and empty key index until a frame actually contains an eligible cached
+/// layer, performing zero heap allocations on non-cached scenes.
 pub(super) struct LayerCache {
     entries: Vec<CacheEntry>,
+    by_key: HashMap<CacheKey, u32>,
     bytes: u64,
     budget: u64,
     frame_stamp: u64,
@@ -140,6 +167,7 @@ impl Default for LayerCache {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            by_key: HashMap::default(),
             bytes: 0,
             budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
@@ -157,12 +185,26 @@ impl Default for LayerCache {
 }
 
 impl LayerCache {
+    /// Resolves `r` to its current slot in `self.entries`, probing `r.slot` first and falling back
+    /// to `self.by_key` when a later `swap_remove` relocated the entry.
+    #[inline]
+    fn slot_of(&self, r: CacheRef) -> Option<usize> {
+        let slot = r.slot as usize;
+        if let Some(e) = self.entries.get(slot)
+            && e.key == r.key
+        {
+            return (e.generation == r.generation).then_some(slot);
+        }
+        let &mapped = self.by_key.get(&r.key)?;
+        let idx = mapped as usize;
+        let e = &self.entries[idx];
+        (e.key == r.key && e.generation == r.generation).then_some(idx)
+    }
+
     /// Looks up the resident entry for `cache_ref`.
     #[inline]
     pub(super) fn get(&self, r: CacheRef) -> Option<&CacheEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.key == r.key && e.generation == r.generation)
+        self.slot_of(r).map(|idx| &self.entries[idx])
     }
 
     /// Whether `cache_ref` is still resident (guards `CpuPainter::localized_patch` after trimming).
@@ -183,12 +225,8 @@ impl LayerCache {
         let stamp = self.frame_stamp;
         for l in layers {
             let Some(r) = l.cache_ref else { continue };
-            if let Some(e) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.key == r.key && e.generation == r.generation)
-            {
-                e.last_used = stamp;
+            if let Some(idx) = self.slot_of(r) {
+                self.entries[idx].last_used = stamp;
             }
         }
     }
@@ -225,8 +263,8 @@ impl LayerCache {
                 resident.remove(&evicted.key.0);
             }
         }
-        if self.entries.is_empty() && self.entries.capacity() > 0 {
-            self.entries.shrink_to_fit();
+        if self.entries.is_empty() {
+            self.release_empty_storage();
         }
     }
 
@@ -244,7 +282,8 @@ impl LayerCache {
             for e in self.entries.drain(..) {
                 resident.remove(&e.key.0);
             }
-            self.entries.shrink_to_fit();
+            self.by_key.clear();
+            self.release_empty_storage();
             self.bytes = 0;
             return had_active;
         }
@@ -257,8 +296,8 @@ impl LayerCache {
                 resident.remove(&evicted.key.0);
             }
         }
-        if self.entries.is_empty() && self.entries.capacity() > 0 {
-            self.entries.shrink_to_fit();
+        if self.entries.is_empty() {
+            self.release_empty_storage();
         }
         false
     }
@@ -331,22 +370,18 @@ impl LayerCache {
             let Some(key) = eligible_key(scene, l) else { continue };
             let has_children = (l.begin as usize) + 1 < (l.end as usize);
             let begin = &scene.instances[l.begin as usize];
-            if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
+            if let Some(&slot) = self.by_key.get(&key) {
+                let idx = slot as usize;
                 if is_valid(&self.entries[idx], scene, l, begin, flags, has_children, stamps) {
                     let e = &mut self.entries[idx];
                     e.last_used = stamp;
-                    l.cache_ref = Some(CacheRef {
-                        key,
-                        generation: e.generation,
-                        width: e.width,
-                        height: e.height,
-                    });
+                    l.cache_ref = Some(CacheRef::from_entry(e, slot));
                     #[cfg(any(test, feature = "test-hooks"))]
                     {
                         self.hits += 1;
                     }
                     skip_until = l.end;
-                } else {
+                } else if self.entries[idx].last_used != stamp {
                     let _stale = self.remove_at(idx);
                 }
             }
@@ -369,22 +404,20 @@ impl LayerCache {
             }
             // A duplicate key earlier in the same frame may have just populated `key`.
             let begin = &scene.instances[l.begin as usize];
-            if let Some(idx) = self.entries.iter().position(|e| e.key == key)
-                && is_valid(&self.entries[idx], scene, l, begin, flags, has_children, stamps)
-            {
-                let e = &mut self.entries[idx];
-                e.last_used = stamp;
-                l.cache_ref = Some(CacheRef {
-                    key,
-                    generation: e.generation,
-                    width: e.width,
-                    height: e.height,
-                });
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    self.hits += 1;
+            if let Some(&slot) = self.by_key.get(&key) {
+                let idx = slot as usize;
+                if is_valid(&self.entries[idx], scene, l, begin, flags, has_children, stamps) {
+                    let e = &mut self.entries[idx];
+                    e.last_used = stamp;
+                    l.cache_ref = Some(CacheRef::from_entry(e, slot));
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.hits += 1;
+                    }
+                    skip_until = l.end;
                 }
-                skip_until = l.end;
+                // Keep the existing same-frame entry when a duplicate key has incompatible bounds;
+                // this layer falls back to per-tile scratch rendering so `by_key` stays 1:1.
                 continue;
             }
             let inner = &scene.instances[l.begin as usize + 1..l.end as usize];
@@ -405,6 +438,9 @@ impl LayerCache {
             if !self.evict_lru_for(needed, stamp) {
                 continue;
             }
+            let Ok(slot) = u32::try_from(self.entries.len()) else {
+                continue;
+            };
             let has_glyphs = inner.iter().any(|i| i.kind() == Some(Kind::Glyph));
             let image_hash = inner_image_hash(scene, inner, stamps);
             let d = [-l.edges[0] as f32, -l.edges[1] as f32];
@@ -424,34 +460,63 @@ impl LayerCache {
             let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
             self.next_gen = self.next_gen.wrapping_add(1);
             let generation = self.next_gen;
-            self.entries.push(CacheEntry {
-                key,
-                generation,
-                width: w,
-                height: h,
-                px,
-                opaque,
-                has_glyphs,
-                atlas_resets: scene.atlas_resets,
-                image_hash,
-                flags,
-                last_used: stamp,
-            });
-            self.bytes += needed;
+            let cache_ref = self.push_entry(
+                CacheEntry {
+                    key,
+                    generation,
+                    width: w,
+                    height: h,
+                    px,
+                    opaque,
+                    has_glyphs,
+                    atlas_resets: scene.atlas_resets,
+                    image_hash,
+                    flags,
+                    last_used: stamp,
+                },
+                slot,
+            );
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 self.misses += 1;
                 self.rasterized_primitives += inner.len() as u64;
             }
-            l.cache_ref = Some(CacheRef { key, generation, width: w, height: h });
+            l.cache_ref = Some(cache_ref);
             skip_until = l.end;
         }
         debug_assert_eq!(self.bytes, self.entries.iter().map(CacheEntry::bytes).sum::<u64>());
+        debug_assert_eq!(self.by_key.len(), self.entries.len());
         debug_assert!(self.bytes <= self.budget);
+    }
+
+    fn push_entry(&mut self, entry: CacheEntry, slot: u32) -> CacheRef {
+        debug_assert_eq!(self.entries.len(), slot as usize);
+        let cache_ref = CacheRef::from_entry(&entry, slot);
+        let key = entry.key;
+        self.bytes += entry.bytes();
+        self.entries.push(entry);
+        let replaced = self.by_key.insert(key, slot);
+        debug_assert_eq!(replaced, None);
+        cache_ref
+    }
+
+    fn release_empty_storage(&mut self) {
+        if self.entries.capacity() > 0 {
+            self.entries.shrink_to_fit();
+        }
+        if self.by_key.capacity() > 0 {
+            self.by_key.shrink_to_fit();
+        }
     }
 
     fn remove_at(&mut self, idx: usize) -> CacheEntry {
         let evicted = self.entries.swap_remove(idx);
+        let removed = self.by_key.remove(&evicted.key);
+        debug_assert_eq!(removed, Some(idx as u32));
+        if let Some(moved) = self.entries.get(idx) {
+            let prev = self.by_key.insert(moved.key, idx as u32);
+            debug_assert_eq!(prev, Some(self.entries.len() as u32));
+        }
         self.bytes -= evicted.bytes();
         #[cfg(any(test, feature = "test-hooks"))]
         {
@@ -667,5 +732,223 @@ pub(super) fn put_bilinear_opaque_or_over(dst: &mut [u8], bgra: [f32; 4], all_op
         dst[..4].copy_from_slice(&[q(bgra[0]), q(bgra[1]), q(bgra[2]), 255]);
     } else {
         blend::over_bgra8_px(dst, [q(bgra[0]), q(bgra[1]), q(bgra[2]), q(bgra[3])]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CacheEntry, CacheFlags, CacheKey, CacheRef, HashMap, LayerCache,
+        RETAINED_TRIM_GRACE_FRAMES,
+    };
+    use crate::Scene;
+    use crate::bin::{Layer, Show};
+    use crate::image_stamps::ImageStamps;
+    use crate::raster::Spawn;
+    use rune_core::BlendMode;
+    use rune_image::pixels::ImageAtlas;
+    use rune_paint::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+    use rune_text::Atlas;
+
+    fn test_entry(key: CacheKey, generation: u64, last_used: u64) -> CacheEntry {
+        CacheEntry {
+            key,
+            generation,
+            width: 4,
+            height: 4,
+            px: vec![255; 64],
+            opaque: true,
+            has_glyphs: false,
+            atlas_resets: 0,
+            image_hash: None,
+            flags: CacheFlags {
+                srgb_blend: true,
+                smoothing: None,
+                fade_stops: [0, 0],
+                dither: false,
+                spatial_hash: 0,
+            },
+            last_used,
+        }
+    }
+
+    fn push(cache: &mut LayerCache, key: CacheKey, last_used: u64) -> CacheRef {
+        cache.next_gen = cache.next_gen.wrapping_add(1);
+        let slot = u32::try_from(cache.entries.len()).expect("test slot fits in u32");
+        cache.push_entry(test_entry(key, cache.next_gen, last_used), slot)
+    }
+
+    fn cached_layer(begin: u32, key: CacheKey, size: i32) -> Layer {
+        let rect = [0, 0, size, size];
+        Layer {
+            begin,
+            end: begin + 2,
+            show: Show::Render,
+            bounds: rect,
+            vis: rect,
+            edges: rect,
+            additive: false,
+            blend_mode: BlendMode::Normal,
+            hole: [0.0; 4],
+            turn: None,
+            cache: Some(key),
+            cache_ref: None,
+            cpu_effect: false,
+        }
+    }
+
+    fn layer_with_ref(r: CacheRef) -> Layer {
+        Layer { cache_ref: Some(r), ..cached_layer(0, r.key, 4) }
+    }
+
+    fn push_cached_scope(out: &mut Vec<Instance>, size: f32) {
+        let rect = [0.0, 0.0, size, size];
+        let mut begin = Instance::begin_layer(rect, NO_CLIP, LayerSpec::default());
+        begin.params[3] = 1.0;
+        out.push(begin);
+        out.push(Instance {
+            rect,
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+        out.push(Instance::end_layer());
+    }
+
+    fn assert_index_synced(cache: &LayerCache) {
+        assert_eq!(cache.by_key.len(), cache.entries.len());
+        for (idx, entry) in cache.entries.iter().enumerate() {
+            assert_eq!(cache.by_key.get(&entry.key), Some(&(idx as u32)));
+        }
+    }
+
+    #[test]
+    fn default_has_zero_capacity_and_empty_shrink_releases_index() {
+        let mut cache = LayerCache::default();
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.by_key.capacity(), 0);
+
+        let mut resident = HashMap::default();
+        let r0 = push(&mut cache, (1, 10), 1);
+        let r1 = push(&mut cache, (2, 20), 1);
+        cache.sync_resident(&mut resident);
+        assert!(cache.by_key.capacity() > 0);
+        assert!(cache.contains(r0) && cache.contains(r1));
+
+        cache.frame_stamp = 1 + RETAINED_TRIM_GRACE_FRAMES;
+        cache.trim_unused(&mut resident);
+        assert!(cache.entries.is_empty());
+        assert!(cache.by_key.is_empty());
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.by_key.capacity(), 0);
+        assert!(resident.is_empty());
+
+        let _r2 = push(&mut cache, (3, 30), 2);
+        cache.frame_stamp = 2;
+        assert!(cache.give_back(true, &mut resident));
+        assert!(cache.by_key.is_empty());
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.by_key.capacity(), 0);
+        assert_eq!(cache.bytes, 0);
+
+        let _r3 = push(&mut cache, (4, 40), 2);
+        cache.frame_stamp = 3;
+        assert!(!cache.give_back(false, &mut resident));
+        assert!(cache.by_key.is_empty());
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.by_key.capacity(), 0);
+    }
+
+    #[test]
+    fn slot_lookup_tracks_swap_remove_touch_and_stale_generations() {
+        let mut cache = LayerCache::default();
+        let r0 = push(&mut cache, (10, 1), 1);
+        let r1 = push(&mut cache, (20, 2), 1);
+        let r2 = push(&mut cache, (30, 3), 1);
+        assert_eq!((r0.slot, r1.slot, r2.slot), (0, 1, 2));
+        assert_index_synced(&cache);
+
+        // Removing slot 0 swaps `r2` into slot 0; `r2` still resolves via `by_key`.
+        let evicted = cache.remove_at(0);
+        assert_eq!(evicted.key, (10, 1));
+        assert_index_synced(&cache);
+        assert!(cache.get(r0).is_none());
+        assert_eq!(cache.get(r2).map(|e| e.generation), Some(r2.generation));
+        assert_eq!(cache.get(r1).map(|e| e.generation), Some(r1.generation));
+
+        // Equality ignores the private `slot` hint when identity fields match.
+        let moved_r2 = CacheRef::from_entry(&cache.entries[0], 0);
+        assert_ne!(r2.slot, moved_r2.slot);
+        assert_eq!(r2, moved_r2);
+
+        // `touch_active` refreshes `r2` even with its pre-swap slot hint.
+        cache.frame_stamp = 5;
+        let layers = [layer_with_ref(r2)];
+        cache.touch_active(&layers);
+        assert_eq!(cache.get(r2).map(|e| e.last_used), Some(6));
+        assert_eq!(cache.get(r1).map(|e| e.last_used), Some(1));
+
+        // `give_back(false, ..)` drops untouched `r1` and keeps moved, touched `r2`.
+        let mut resident = HashMap::default();
+        cache.sync_resident(&mut resident);
+        assert!(!cache.give_back(false, &mut resident));
+        assert!(cache.contains(r2));
+        assert!(!cache.contains(r1));
+        assert_index_synced(&cache);
+
+        // Re-inserting evicted key `(10, 1)` bumps generation; stale refs miss on both paths.
+        let r0_new = push(&mut cache, (10, 1), 6);
+        assert_ne!(r0, r0_new);
+        assert_ne!(r0.slot, r0_new.slot);
+        assert!(cache.get(r0).is_none());
+        let r0_same_slot = CacheRef { slot: r0_new.slot, ..r0 };
+        assert!(cache.get(r0_same_slot).is_none());
+        assert_eq!(cache.get(r0_new).map(|e| e.generation), Some(r0_new.generation));
+        assert_index_synced(&cache);
+    }
+
+    #[test]
+    fn warm_duplicate_key_keeps_claimed_entry_and_falls_back_for_incompatible_sibling() {
+        let key: CacheKey = (7, 99);
+        let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+        let exec = Spawn(1);
+        let mut cache = LayerCache::default();
+        let mut stamps = ImageStamps::default();
+
+        // Frame 1: warm `key` at 16x16.
+        let mut frame1_instances = Vec::new();
+        push_cached_scope(&mut frame1_instances, 16.0);
+        let frame1 = Scene::new(&frame1_instances, &atlas, &images, (160, 160), [0.0; 4])
+            .srgb_blend(true);
+        let mut frame1_layers = [cached_layer(0, key, 16)];
+        cache.plan_and_rasterize(&frame1, &mut frame1_layers, &mut stamps, &exec);
+        let warm_ref = frame1_layers[0].cache_ref.expect("frame 1 caches 16x16 layer");
+        assert!(cache.contains(warm_ref));
+
+        // Frame 2: 16x16 claims `warm_ref` in Pass 1; 128x128 shares `key` (ratio 8.0 > 4.0) and
+        // must keep the claimed entry intact, returning `None` for per-tile fallback.
+        let mut frame2_instances = Vec::new();
+        push_cached_scope(&mut frame2_instances, 16.0);
+        push_cached_scope(&mut frame2_instances, 128.0);
+        let frame2 = Scene::new(&frame2_instances, &atlas, &images, (160, 160), [0.0; 4])
+            .srgb_blend(true);
+        let mut frame2_layers = [cached_layer(0, key, 16), cached_layer(3, key, 128)];
+        cache.plan_and_rasterize(&frame2, &mut frame2_layers, &mut stamps, &exec);
+
+        let ref_a = frame2_layers[0].cache_ref.expect("first layer keeps cached entry");
+        assert_eq!(ref_a, warm_ref);
+        assert_eq!(frame2_layers[1].cache_ref, None);
+        for l in &frame2_layers {
+            if let Some(r) = l.cache_ref {
+                assert!(cache.contains(r));
+                assert_eq!(cache.get(r).map(|e| (e.width, e.height)), Some((16, 16)));
+            }
+        }
+        assert_eq!(cache.entries.len(), 1);
+        assert_index_synced(&cache);
     }
 }

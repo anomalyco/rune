@@ -419,12 +419,7 @@ pub(super) fn item_set_size(
         return None;
     }
     let n = view.node(i);
-    let explicit = n
-        .a11y
-        .more
-        .as_ref()
-        .and_then(|m| m.set)
-        .map(|(_, size)| size);
+    let explicit = n.a11y.set().map(|(_, size)| size);
     let (virtual_len, from_callback) = virtual_size.unwrap_or((None, false));
     if n.a11y.level.is_some() {
         return explicit.or_else(|| from_callback.then_some(virtual_len).flatten());

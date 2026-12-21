@@ -16,7 +16,7 @@ use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::{CjkJob, CjkResult, FallbackJob, FallbackResult, MissingCharsJob, MissingCharsResult};
-use super::async_load::{FallbackSlot, PreloadedFont};
+use super::async_load::{FallbackSlot, PendingJobKey, PreloadedFont};
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -181,12 +181,12 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { So
 impl FontState {
     pub fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
-        if pending { self.has_unresolved_fallback = true; }
+        if pending { self.mark_unresolved_fallback(); }
         pending
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn ensure_async_enabled(&mut self) -> bool {
+    pub fn ensure_async_enabled(&mut self) -> bool {
         if !self.fallbacks.async_load.is_enabled() {
             let Some(waker) = crate::fonts::face_weights::boot_async_fallback_waker() else {
                 return false;
@@ -201,7 +201,7 @@ impl FontState {
         if !self.ensure_async_enabled() {
             return None;
         }
-        self.has_unresolved_fallback = true;
+        self.mark_unresolved_fallback();
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }
 
@@ -212,6 +212,22 @@ impl FontState {
         slot: Option<FallbackSlot>,
         arg: A,
         cached: Option<T>,
+        #[cfg(not(target_arch = "wasm32"))] make_job: impl FnOnce(&mut Self, A) -> FallbackJob,
+        sync_load: impl FnOnce(A) -> T,
+        apply: impl FnOnce(&mut Self, T) -> bool,
+    ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.resolve_three_tier_with_unresolved(slot, arg, cached, true, make_job, sync_load, apply) }
+        #[cfg(target_arch = "wasm32")]
+        { self.resolve_three_tier_with_unresolved(slot, arg, cached, true, sync_load, apply) }
+    }
+
+    fn resolve_three_tier_with_unresolved<A, T>(
+        &mut self,
+        slot: Option<FallbackSlot>,
+        arg: A,
+        cached: Option<T>,
+        unresolved: bool,
         #[cfg(not(target_arch = "wasm32"))] make_job: impl FnOnce(&mut Self, A) -> FallbackJob,
         sync_load: impl FnOnce(A) -> T,
         apply: impl FnOnce(&mut Self, T) -> bool,
@@ -228,22 +244,18 @@ impl FontState {
                     FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
                     _ => None,
                 };
-                if !self.fallbacks.async_load.enqueue(job) {
-                    if let Some(s) = slot {
-                        self.fallbacks.async_load.clear_pending(s);
-                    }
+                if !self.fallbacks.async_load.enqueue_with_unresolved(job, unresolved) {
+                    if let Some(s) = slot { self.fallbacks.async_load.clear_pending(s); }
                     if let Some((index, also_mono)) = script_rollback {
                         self.fallbacks.async_load.clear_script_pending(index);
-                        if also_mono {
-                            self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts);
-                        }
+                        if also_mono { self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts); }
                     }
                 }
             }
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = slot;
+        let _ = (slot, unresolved);
         self.with_shape_invalidation(|ts| {
             let data = sync_load(arg);
             apply(ts, data)
@@ -337,6 +349,7 @@ impl FontState {
         names.retain(|name| self.family_aliases.resolve_id(&self.fonts, name).is_some());
         let changed = !names.is_empty();
         self.system_mono = Some(names);
+        self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
         self.fallbacks.async_load.mark_loaded(FallbackSlot::SystemMono);
         changed
     }
@@ -374,7 +387,10 @@ impl FontState {
 
     pub fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
         if self.fallbacks.async_load.is_script_pending(index) {
-            self.has_unresolved_fallback = true;
+            self.mark_unresolved_fallback();
+            if index < 64 && !self.script_fallback_covers(index, ch, crate::fonts::locale::Attributes::default()) {
+                self.fallbacks.async_load.promote_unresolved(PendingJobKey::Script(index as u8));
+            }
             return;
         }
         let needs_mono = self.mono_scripts.is_none() && matches!(fallback::SCRIPT_FONTS[index].script, b"Arab" | b"Hebr");
@@ -382,10 +398,15 @@ impl FontState {
             let mono = if needs_mono { Some(FontSource::Preloaded(try_cached_family_entries(fallback::MONO_SCRIPT_FAMILIES)?)) } else { None };
             Some((FontSource::Preloaded(entries), mono))
         });
-        self.resolve_three_tier(
+        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+        let primary_covered = cached.is_none() && self.ensure_async_enabled() && self.try_sync_windows_script_primary(index, ch);
+        #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+        let primary_covered = false;
+        self.resolve_three_tier_with_unresolved(
             None,
             (),
             cached,
+            !primary_covered,
             #[cfg(not(target_arch = "wasm32"))]
             |ts, ()| {
                 ts.fallbacks.async_load.mark_script_pending(index);
@@ -416,40 +437,33 @@ impl FontState {
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))] attributes: Attributes,
     ) {
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        let win_fast = self.windows_fast_path_dir().filter(|_| windows_fast_path::is_simplified_chinese_locale(locale));
+        let win_fast_dir = self.windows_fast_path_dir();
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        let msyh_effect = win_fast.as_ref().map(|_| step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Request(cjk_weights)));
+        let msyh_effect = win_fast_dir.as_ref().filter(|_| windows_fast_path::is_simplified_chinese_locale(locale))
+            .map(|_| step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Request(cjk_weights)));
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) { return; }
+        if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) {
+            self.filter_covered_system_cjk(&mut cjk, attributes);
+            if !cjk.is_empty() {
+                self.mark_unresolved_fallback();
+                self.fallbacks.async_load.promote_unresolved(PendingJobKey::Msyh);
+            }
+            return;
+        }
         self.fallbacks.asked.extend(cjk.iter().copied());
         if !cjk_done { self.fallbacks.cjk.push(locale.map(str::to_owned)); }
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        if let Some(fonts_dir) = win_fast {
+        if let Some(fonts_dir) = win_fast_dir {
             match msyh_effect {
-                Some(MsyhEffect::Load(needed_msyh)) => {
-                    let entries = if let Some(cached) = windows_fast_path::try_cached_msyh_entries_in(&fonts_dir, needed_msyh) {
-                        cached
-                    } else if self.fallbacks.async_load.is_enabled() {
-                        step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(needed_msyh));
-                        self.fallbacks.async_load.enqueue(FallbackJob::Cjk(Box::new(CjkJob {
-                            chars: cjk,
-                            locale: locale.map(str::to_owned),
-                            msyh_weights: needed_msyh,
-                            windows_fonts_dir: Some(fonts_dir),
-                        })));
-                        return;
-                    } else {
-                        windows_fast_path::load_msyh_entries_in(&fonts_dir, needed_msyh)
-                    };
-                    self.apply_msyh_entries_and_filter(entries, needed_msyh, &mut cjk, attributes);
-                    if cjk.is_empty() { return; }
+                Some(MsyhEffect::Load(needed)) => {
+                    if self.resolve_msyh_load(fonts_dir, needed, &mut cjk, locale, attributes) { return; }
                 }
                 Some(MsyhEffect::AlreadyLoaded) if self.fallbacks.windows_fast.msyh.used() => {
-                    // Another Simplified Chinese locale key (e.g. `zh-SG` after `zh-CN`) can
-                    // arrive while YaHei is already loaded: filter covered characters before
-                    // falling through to DirectWrite.
                     self.filter_covered_system_cjk(&mut cjk, attributes);
                     if cjk.is_empty() { return; }
+                }
+                None => {
+                    if self.try_sync_windows_cjk_primary(&fonts_dir, &mut cjk, locale, attributes) { return; }
                 }
                 _ => {}
             }
@@ -570,26 +584,17 @@ impl FontState {
                 &mut self.fallbacks.windows_fast.segoe,
                 SegoeEvent::Request { styles: segoe_styles, needs_text_symbols, text_symbols_loaded: self.fallbacks.text_symbols },
             ) {
-                SegoeEffect::HoldBack => return,
-                SegoeEffect::Load { styles: needed_segoe, allow_text_symbols } => {
-                    let entries = if let Some(cached) = windows_fast_path::try_cached_segoe_entries_in(fonts_dir, needed_segoe) {
-                        cached
-                    } else if self.fallbacks.async_load.is_enabled() {
-                        self.fallbacks.asked.extend(missing.iter().copied());
-                        step_segoe(&mut self.fallbacks.windows_fast.segoe, SegoeEvent::Enqueue { styles: needed_segoe, with_text_symbols: allow_text_symbols });
-                        self.fallbacks.async_load.enqueue(FallbackJob::MissingChars(Box::new(MissingCharsJob {
-                            chars: missing,
-                            locale: locale.map(str::to_owned),
-                            windows_text_symbols: allow_text_symbols,
-                            windows_segoe_styles: needed_segoe,
-                            windows_fonts_dir: Some(fonts_dir.clone()),
-                        })));
+                SegoeEffect::HoldBack => {
+                    if !missing.is_empty() {
+                        self.mark_unresolved_fallback();
+                        self.fallbacks.async_load.promote_unresolved(PendingJobKey::Segoe);
+                    }
+                    return;
+                }
+                SegoeEffect::Load { styles: needed, allow_text_symbols } => {
+                    if self.resolve_segoe_load(fonts_dir, needed, allow_text_symbols, &mut missing, locale, attributes) {
                         return;
-                    } else {
-                        windows_fast_path::load_segoe_entries_in(fonts_dir, needed_segoe)
-                    };
-                    self.apply_segoe_entries_and_filter(entries, needed_segoe, &mut missing, attributes);
-                    if missing.is_empty() { return; }
+                    }
                 }
                 SegoeEffect::AlreadyLoaded | SegoeEffect::Settled { .. } => {}
             }
@@ -656,12 +661,14 @@ impl FontState {
         if self.system_mono.is_some() { return self.system_mono.as_deref().unwrap_or_default(); }
         if !self.allows_system_fonts() {
             self.system_mono = Some(Vec::new());
+            self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
             return self.system_mono.as_deref().unwrap_or_default();
         }
-        if !self.resolve_three_tier(
+        if !self.resolve_three_tier_with_unresolved(
             Some(FallbackSlot::SystemMono),
             (),
             try_cached_system_mono().map(Ok),
+            false,
             #[cfg(not(target_arch = "wasm32"))]
             |_, ()| FallbackJob::SystemMono,
             |()| Err(()),
@@ -705,6 +712,7 @@ impl FontState {
                 }
                 if !names.is_empty() {
                     self.system_mono = Some(names);
+                    self.system_mono_epoch = self.system_mono_epoch.wrapping_add(1);
                     return self.system_mono.as_deref().unwrap_or_default();
                 }
             }
@@ -754,6 +762,10 @@ impl FontState {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if self.ensure_async_enabled() {
+                #[cfg(any(windows, test, feature = "test-hooks"))]
+                if !skip_cache && !emoji_mode {
+                    changed |= self.try_sync_windows_installed_primary(&name);
+                }
                 let lower = crate::fonts::aliases::to_lowercase_owned(&name);
                 if self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name }) {
                     self.pending_installed.insert(lower);

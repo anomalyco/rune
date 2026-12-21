@@ -394,10 +394,8 @@ impl FrameHost for WindowFrame<'_> {
             all(target_os = "windows", feature = "windows-system-material")
         )))]
         let native_blocking = false;
-        let window_frame_pending =
-            super::super::opacity::motion_pending(self.host.app.rt(), &self.host.opacity);
-        let frame_moving =
-            super::super::opacity::motion_moving(&self.host.frame_move, &self.host.opacity);
+        let window_frame_pending = self.host.frame_move_pending();
+        let frame_moving = self.host.frame_move_moving();
         let loop_gate = crate::window::surface::LoopGate {
             untouched,
             app_wake_pending,
@@ -427,6 +425,7 @@ impl FrameHost for WindowFrame<'_> {
         if resolved.pre_polled {
             self.host.clipboard.flush_core(self.host.app.rt_mut());
         }
+        let (window_frame_pending, frame_moving) = (self.host.frame_move_pending(), self.host.frame_move_moving());
         let app_wake_pending = resolved.app_wake_pending;
         self.state.frame_decision = resolved.decision;
         if resolved.has_active_retained
@@ -438,7 +437,7 @@ impl FrameHost for WindowFrame<'_> {
                 wheel_only,
                 other_input,
                 resolved.runtime_pose,
-                loop_gate.live_resize || loop_gate.frame_moving,
+                loop_gate.live_resize || frame_moving,
                 compositor_draws_own || !srgb_matches,
             );
         }
@@ -617,7 +616,7 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.state.frame_time = Some(frame_time);
         }
-        let resting = !self.state.live_resize && !self.host.window_motion_moving() && !self.host.window_motion_pending();
+        let resting = !self.state.live_resize && !self.host.frame_move_moving() && !self.host.frame_move_pending();
         self.host.app.rt_mut().host.window_resting = resting;
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden

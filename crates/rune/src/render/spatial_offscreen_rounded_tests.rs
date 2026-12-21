@@ -16,7 +16,7 @@ use rune_runtime_paint::runtime::paint::keep::shift::HAS_OWN_INH_HANDLE;
 
 use super::cpu_boot::{self, Scene, Target};
 use crate::runtime::paint::PaintSlotExt as _;
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
+use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
 
 const CLEAR: [f32; 4] = [0.05, 0.06, 0.08, 1.0];
 
@@ -381,4 +381,525 @@ fn cull_shift_reuse_rejects_intersecting_and_unbounded_cull() {
     sp.entries[1].cull_local_rect = prev;
     assert!(sp.can_reuse_keep_node(2, 2));
     assert_eq!(sp.keep_cull_shifted_rects(2, 2), None);
+}
+
+fn assert_skip_rec_and_inh_parity<S: 'static>(
+    copy: &Runtime<S>,
+    fresh: &Runtime<S>,
+    ranges: &[(usize, usize)],
+    label: &str,
+) {
+    let (cp, fp) = (&copy.core().paint, &fresh.core().paint);
+    let (ck, fk) = (cp.keep.or_init(), fp.keep.or_init());
+    assert_eq!(cp.drawn.len(), fp.drawn.len(), "{label}: drawn len");
+    for (idx, (&d1, &d2)) in cp.drawn.iter().zip(&fp.drawn).enumerate() {
+        assert_eq!(d1.map(f32::to_bits), d2.map(f32::to_bits), "{label}: drawn[{idx}]");
+    }
+    for &(start, end) in ranges {
+        for j in start..end {
+            assert!(!cp.seen[j], "{label}: skipped node {j} marked seen");
+            let (r1, r2) = (ck.recs[j], fk.recs[j]);
+            assert_eq!(r1.inst_len, 0, "{label}: skipped PaintRec[{j}] must be empty");
+            assert_eq!(r1.epoch, copy.core().tree.nodes[j].epoch, "{label}: copy PaintRec[{j}].epoch");
+            assert_eq!(r2.epoch, fresh.core().tree.nodes[j].epoch, "{label}: fresh PaintRec[{j}].epoch");
+            assert_eq!(
+                (
+                    r1.id, r1.own, r1.inh, r1.up, r1.end, r1.inst_start,
+                    r1.extra_base_and_slot, r1.inst_len, r1.range_mask, r1.flags,
+                ),
+                (
+                    r2.id, r2.own, r2.inh, r2.up, r2.end, r2.inst_start,
+                    r2.extra_base_and_slot, r2.inst_len, r2.range_mask, r2.flags,
+                ),
+                "{label}: PaintRec[{j}] mismatch",
+            );
+            let (s1, s2) = (ck.shift[j], fk.shift[j]);
+            assert_eq!(
+                (
+                    s1.inh_base,
+                    s1.bounds.map(f32::to_bits),
+                    s1.cull.map(f32::to_bits),
+                    s1.flags,
+                    s1.contain,
+                    s1.extra_flags,
+                ),
+                (
+                    s2.inh_base,
+                    s2.bounds.map(f32::to_bits),
+                    s2.cull.map(f32::to_bits),
+                    s2.flags,
+                    s2.contain,
+                    s2.extra_flags,
+                ),
+                "{label}: ShiftRec[{j}] mismatch",
+            );
+            let (h1, h2) = (cp.inh_scratch[j], fp.inh_scratch[j]);
+            assert_eq!(
+                (
+                    h1.opacity.to_bits(),
+                    h1.dx.to_bits(),
+                    h1.dy.to_bits(),
+                    h1.rigid.map(f32::to_bits),
+                    h1.flags,
+                ),
+                (
+                    h2.opacity.to_bits(),
+                    h2.dx.to_bits(),
+                    h2.dy.to_bits(),
+                    h2.rigid.map(f32::to_bits),
+                    h2.flags,
+                ),
+                "{label}: Inh[{j}] scalar mismatch",
+            );
+            assert!(h1.scale_motion == h2.scale_motion, "{label}: Inh[{j}] scale_motion");
+            assert!(cp.inh_mod_of(&h1).eq_bits(fp.inh_mod_of(&h2)), "{label}: InhMod[{j}]");
+            let (c1, c2) = (cp.inh_clips_of(&h1), fp.inh_clips_of(&h2));
+            assert_eq!(
+                (c1.0.map(f32::to_bits), c1.1.map(f32::to_bits)),
+                (c2.0.map(f32::to_bits), c2.1.map(f32::to_bits)),
+                "{label}: InhClips[{j}]",
+            );
+            assert!(cp.inh_cold_of(&h1) == fp.inh_cold_of(&h2), "{label}: InhCold[{j}]");
+        }
+    }
+}
+
+fn spans_cover(ranges: &[(usize, usize)], idx: usize) -> bool {
+    ranges.iter().any(|&(s, e)| idx >= s && idx < e)
+}
+
+#[test]
+fn cross_fade_and_non_spatial_scroll_offscreen_skip_parity() {
+    const DT: f64 = 1.0 / 60.0;
+    #[derive(Clone)]
+    struct State {
+        open: bool,
+        delay: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        if !s.open {
+            return col()
+                .key("start-page")
+                .size(400.0, 200.0)
+                .fill(rgb(0.06, 0.07, 0.09))
+                .child(el().key("start-box").size(80.0, 24.0).fill(rgb(0.2, 0.3, 0.4)));
+        }
+        let mut list = col()
+            .key("list")
+            .w_full()
+            .child(el().key("spacer").w_full().h(800.0).shrink_by(0.0).fill(rgb(0.08, 0.09, 0.11)))
+            .child(
+                col()
+                    .key("off-plain")
+                    .w_full()
+                    .h(30.0)
+                    .shrink_by(0.0)
+                    .fill(rgb(0.12, 0.16, 0.22))
+                    .child(el().key("off-plain-leaf").size(60.0, 12.0).fill(rgb(0.3, 0.5, 0.7))),
+            )
+            .child(
+                col()
+                    .key("off-txt-wrap")
+                    .w_full()
+                    .h(20.0)
+                    .shrink_by(0.0)
+                    .child(text("Offscreen heading").key("off-txt")),
+            )
+            .child(
+                col()
+                    .key("off-code")
+                    .size(360.0, 60.0)
+                    .shrink_by(0.0)
+                    .border(0.5, rgb(0.3, 0.35, 0.4))
+                    .border_layout()
+                    .radius(6.0)
+                    .clip_rounded(6.0)
+                    .fill(rgb(0.14, 0.16, 0.20))
+                    .child(
+                        col()
+                            .key("off-code-hdr")
+                            .size(350.0, 20.0)
+                            .shrink_by(0.0)
+                            .clip_corners([5.0, 5.0, 0.0, 0.0])
+                            .child(el().key("off-code-leaf").size(100.0, 12.0).fill(palette(1))),
+                    ),
+            )
+            .child(
+                col()
+                    .key("off-table")
+                    .size(360.0, 60.0)
+                    .shrink_by(0.0)
+                    .clip_rounded(6.0)
+                    .fill(rgb(0.11, 0.13, 0.17))
+                    .child(el().key("off-table-cell").size(120.0, 20.0).fill(palette(2))),
+            );
+        // Push node count past MIN_BANK_NODES (64) to exercise BankStamp capture parity in debug.
+        for k in 0..20 {
+            list = list.child(
+                col()
+                    .key(format!("tail-{k}"))
+                    .w_full()
+                    .h(40.0)
+                    .shrink_by(0.0)
+                    .child(el().key(format!("tail-a-{k}")).size(10.0, 10.0))
+                    .child(el().key(format!("tail-b-{k}")).size(10.0, 10.0)),
+            );
+        }
+        let viewer = col()
+            .key("viewer")
+            .size(400.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .child(list);
+        if s.delay > 0.0 { viewer.enter_delay(s.delay) } else { viewer }
+    }
+
+    for (spatial, delay) in [(true, 0.0_f32), (false, 0.0), (false, 0.1)] {
+        let mk = || {
+            with_spatial_nodes_enabled(spatial, || {
+                let mut rt = Runtime::new(
+                    State { open: false, delay },
+                    view,
+                    (400.0, 200.0),
+                    Env::new(true, 1.0),
+                );
+                rt.set_system_reduced_motion(false);
+                rt.frame(0.0);
+                rt.frame(DT);
+                rt
+            })
+        };
+        let (mut strict, mut copy, mut fresh) = (mk(), mk(), mk());
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+
+        let tag = format!("spatial={spatial} delay={delay}");
+        let skips = with_spatial_nodes_enabled(spatial, || {
+            for rt in [&mut strict, &mut copy, &mut fresh] {
+                rt.update(|s, _| s.open = true);
+            }
+            strict.frame(DT);
+            let _ = take_offscreen_subtree_skip_ranges();
+            copy.frame(DT);
+            let skips = take_offscreen_subtree_skip_ranges();
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
+            fresh.frame(DT);
+            skips
+        });
+        assert_eq!(strict.paint_keep_mismatches(), 0, "{tag}: f1 strict mismatch");
+        assert!(!copy.core().scene.exiting().is_empty(), "{tag}: expected exiting start-page");
+        let list_i = key_idx(&copy, "list");
+        let pinh = copy.core().paint.inh_scratch[list_i];
+        assert!(copy.core().paint.inh_cold_of(&pinh).in_scroll, "{tag}: expected in_scroll");
+        if delay > 0.0 {
+            assert_eq!(pinh.opacity.to_bits(), 0.0_f32.to_bits(), "{tag}: expected opacity 0");
+            assert_ne!(pinh.mod_id, 0, "{tag}: expected opacity-only InhMod at opacity 0");
+        } else {
+            assert!(pinh.opacity > 0.001 && pinh.opacity < 1.0, "{tag}: opacity={}", pinh.opacity);
+        }
+        let plain_i = key_idx(&copy, "off-plain");
+        let txt_i = key_idx(&copy, "off-txt-wrap");
+        let code_i = key_idx(&copy, "off-code");
+        let table_i = key_idx(&copy, "off-table");
+        for (name, idx) in [
+            ("off-plain", plain_i),
+            ("off-txt-wrap", txt_i),
+            ("off-code", code_i),
+            ("off-table", table_i),
+        ] {
+            assert!(spans_cover(&skips, idx), "{tag}: {name} did not skip; got {skips:?}");
+        }
+        assert_instances_byte_eq(&copy, &fresh, &tag);
+        assert_skip_rec_and_inh_parity(&copy, &fresh, &skips, &tag);
+        assert_own_inh_flag_invariant(&copy, &tag);
+        assert_eq!(max_channel_diff(&render_cpu(&copy, 400, 200), &render_cpu(&fresh, 400, 200)), 0);
+
+        // Step fade frames and confirm skipped subtrees reuse cleanly without mismatches.
+        let mut saw_fade_reuse = false;
+        for step in 2..=12 {
+            with_spatial_nodes_enabled(spatial, || {
+                strict.frame(DT);
+                copy.frame(DT);
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
+                fresh.frame(DT);
+            });
+            let st_tag = format!("{tag} step={step}");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "{st_tag}: strict mismatch");
+            assert_instances_byte_eq(&copy, &fresh, &st_tag);
+            assert_own_inh_flag_invariant(&copy, &st_tag);
+            if copy.core().paint.keep.or_init().last_kept > 0 {
+                saw_fade_reuse = true;
+            }
+        }
+        if delay == 0.0 {
+            assert!(saw_fade_reuse, "{tag}: expected reuse across subsequent fade frames");
+        }
+
+        // Complete the fade, scroll to reveal the previously skipped cards, and check pixels.
+        with_spatial_nodes_enabled(spatial, || {
+            for _ in 0..180 {
+                strict.frame(DT);
+                let moving = copy.frame(DT);
+                fresh.frame(DT);
+                if !moving {
+                    break;
+                }
+            }
+            for rt in [&mut strict, &mut copy, &mut fresh] {
+                rt.update_if(|_, tx| {
+                    tx.scroll_to_instant("viewer", 0.0, 800.0);
+                    false
+                });
+            }
+            strict.frame(DT);
+            copy.frame(DT);
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
+            fresh.frame(DT);
+        });
+        assert_eq!(strict.paint_keep_mismatches(), 0, "{tag}: post-scroll strict mismatch");
+        assert!(copy.core().paint.seen[plain_i], "{tag}: off-plain must paint after scroll");
+        assert!(copy.core().paint.seen[code_i], "{tag}: off-code must paint after scroll");
+        assert!(copy.core().paint.seen[table_i], "{tag}: off-table must paint after scroll");
+        assert_instances_byte_eq(&copy, &fresh, &format!("{tag} post-scroll"));
+        assert_eq!(max_channel_diff(&render_cpu(&copy, 400, 200), &render_cpu(&fresh, 400, 200)), 0);
+    }
+}
+
+#[test]
+fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
+    const DT: f64 = 1.0 / 60.0;
+    #[derive(Clone)]
+    struct State {
+        exits: usize,
+        show_kid: bool,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut ex_row = row().key("ex-row").size(400.0, 10.0).shrink_by(0.0);
+        for k in 0..s.exits {
+            ex_row = ex_row.child(
+                el().key(format!("ex-{k}")).size(4.0, 4.0).shrink_by(0.0).fill(Color::WHITE),
+            );
+        }
+        let dirty = if s.tick % 2 == 0 { rgb(0.2, 0.3, 0.4) } else { rgb(0.4, 0.3, 0.2) };
+        let mut wrap = col()
+            .key("off-wrap")
+            .size(360.0, 80.0)
+            .shrink_by(0.0)
+            .fill(dirty)
+            .child(el().key("keep-kid").size(40.0, 20.0).shrink_by(0.0).fill(dirty));
+        if s.show_kid {
+            wrap = wrap.child(el().key("exit-kid").size(40.0, 20.0).shrink_by(0.0).fill(palette(3)));
+        }
+        col()
+            .size(400.0, 200.0)
+            .child(ex_row)
+            .child(
+                col()
+                    .key("vp")
+                    .size(400.0, 190.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col()
+                            .key("list")
+                            .w_full()
+                            .child(el().key("spacer").w_full().h(800.0).shrink_by(0.0))
+                            .child(wrap)
+                            .child(
+                                col()
+                                    .key("off-clip")
+                                    .size(360.0, 50.0)
+                                    .shrink_by(0.0)
+                                    .border(0.5, rgb(0.3, 0.3, 0.3))
+                                    .border_layout()
+                                    .clip_rounded(6.0)
+                                    .fill(dirty),
+                            )
+                            .child(
+                                col()
+                                    .key("off-shadow")
+                                    .size(360.0, 50.0)
+                                    .shrink_by(0.0)
+                                    .clip_rounded(6.0)
+                                    .shadow(1.0, 2.0, Color::WHITE)
+                                    .fill(dirty),
+                            ),
+                    ),
+            )
+    }
+
+    // 1. Exiting child whose parent is inside off-wrap blocks off-wrap while off-clip still skips.
+    with_spatial_nodes_enabled(false, || {
+        let mk = || {
+            let mut rt = Runtime::new(
+                State { exits: 0, show_kid: true, tick: 0 },
+                view,
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.frame(0.0);
+            rt.update_if(|_, tx| {
+                tx.scroll_to_instant("vp", 0.0, 800.0);
+                false
+            });
+            rt.frame(DT);
+            rt.frame(DT);
+            rt
+        };
+        let (mut strict, mut copy, mut fresh) = (mk(), mk(), mk());
+        strict.set_paint_keep_strict(true);
+        copy.set_paint_keep_strict(true);
+        copy.set_paint_keep_copies(true);
+        // Remove exit-kid while it was visible on the prior frame (avoiding unseen_cut),
+        // then jump scroll back to 0.0 so off-wrap is off-screen on the same paint pass.
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                s.show_kid = false;
+                s.tick = 1;
+                tx.scroll_to_instant("vp", 0.0, 0.0);
+            });
+        }
+        strict.frame(DT);
+        let _ = take_offscreen_subtree_skip_ranges();
+        copy.frame(DT);
+        let skips = take_offscreen_subtree_skip_ranges();
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+        fresh.frame(DT);
+        let wrap_i = key_idx(&copy, "off-wrap");
+        let clip_i = key_idx(&copy, "off-clip");
+        let shadow_i = key_idx(&copy, "off-shadow");
+        assert_eq!(copy.core().scene.exiting().len(), 1);
+        let ex_id = copy.core().scene.exiting()[0];
+        let ex_i = *copy.core().tree.node_index.get(&ex_id).expect("exiting root in node_index");
+        assert_eq!(copy.core().tree.node(ex_i).parent(), Some(wrap_i));
+        assert!(!spans_cover(&skips, wrap_i), "off-wrap with exiting child must not skip: {skips:?}");
+        assert!(spans_cover(&skips, clip_i), "off-clip sibling should skip: {skips:?}");
+        assert!(!spans_cover(&skips, shadow_i), "off-shadow must not skip: {skips:?}");
+        assert_eq!(strict.paint_keep_mismatches(), 0);
+        assert_instances_byte_eq(&copy, &fresh, "exiting-child-parent");
+    });
+
+    // 2. 64 unrelated exiting roots skip; 65 fail closed; non-zero scroll blocks is_clip_only.
+    for count in [64usize, 65] {
+        with_spatial_nodes_enabled(false, || {
+            let mut rt = Runtime::new(
+                State { exits: count, show_kid: false, tick: 0 },
+                view,
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.set_system_reduced_motion(false);
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(DT);
+            rt.update(|s, _| {
+                s.exits = 0;
+                s.tick = 1;
+            });
+            let _ = take_offscreen_subtree_skip_ranges();
+            rt.frame(DT);
+            let skips = take_offscreen_subtree_skip_ranges();
+            assert_eq!(rt.core().scene.exiting().len(), count);
+            let clip_i = key_idx(&rt, "off-clip");
+            assert_eq!(
+                spans_cover(&skips, clip_i),
+                count <= 64,
+                "count={count}: skips={skips:?}",
+            );
+        });
+    }
+
+    with_spatial_nodes_enabled(false, || {
+        let mut rt = Runtime::new(
+            State { exits: 0, show_kid: false, tick: 0 },
+            view,
+            (400.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.set_paint_keep_copies(true);
+        rt.frame(0.0);
+        rt.frame(DT);
+        rt.update(|s, tx| {
+            tx.instant();
+            tx.scroll_to_instant("vp", 0.0, 10.0);
+            s.tick = 1;
+        });
+        let _ = take_offscreen_subtree_skip_ranges();
+        rt.frame(DT);
+        let skips = take_offscreen_subtree_skip_ranges();
+        let clip_i = key_idx(&rt, "off-clip");
+        assert!(!spans_cover(&skips, clip_i), "non-zero scroll must block clip-only skip: {skips:?}");
+
+        // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting root in 0..present_len.
+        use rune_motion::snap::SnapScale;
+        use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
+        use rune_runtime_paint::runtime::paint::keep::SCAN_KEEP;
+        use rune_runtime_paint::runtime::paint::keep::layout_shift::offscreen::PaintKeepLayoutShiftOffscreenCoreExt as _;
+        let list_i = key_idx(&rt, "list");
+        let core = rt.core_mut();
+        let clip_id = core.tree.node(clip_i).id;
+        let p0 = core.scene.presented(clip_id).expect("presented");
+        {
+            let k = core.paint.keep.or_insert();
+            (k.recording, k.on, k.in_lifted) = (true, true, false);
+            k.recs[clip_i].set_keep(true);
+            let n = core.tree.nodes.len();
+            if k.scan_flags.len() < n {
+                k.scan_flags.resize(n, SCAN_KEEP);
+            }
+            k.scan_flags[clip_i] |= SCAN_KEEP;
+        }
+        let base_pinh = inh::Inh::default();
+        let clips = core.paint.inh_clips_of(&base_pinh);
+        let snap = SnapScale::new(1.0);
+        let vp = [0.0, 0.0, 400.0, 200.0];
+        let mut origins = PresentedOriginStack::new();
+        for bad_op in [-0.0_f32, -0.1, 1.1, f32::NAN] {
+            let mut pinh = base_pinh;
+            pinh.opacity = bad_op;
+            assert!(
+                core.try_skip_offscreen_subtree(
+                    clip_i, &p0, 0.0, &mut origins, &pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                )
+                .is_none(),
+                "bad_op={bad_op:?}",
+            );
+        }
+        let bad_mod_id = core.paint.store_inh_mod(
+            0,
+            inh::InhMod { scale: 2.0, ..inh::InhMod::DEFAULT },
+        );
+        let mut mod_pinh = core.paint.inh_scratch[list_i];
+        mod_pinh.mod_id = bad_mod_id;
+        let mod_clips = core.paint.inh_clips_of(&mod_pinh);
+        assert!(
+            core.try_skip_offscreen_subtree(
+                clip_i, &p0, 0.0, &mut origins, &mod_pinh, mod_clips, None, mod_pinh.cold,
+                mod_pinh.clip_id, vp, 1.0, snap, false,
+            )
+            .is_none(),
+            "non-opacity InhMod must fail closed",
+        );
+        // Simulate an exiting root recorded inside 0..present_len (or stale present_len).
+        core.commit.memo.present_len = core.tree.nodes.len().saturating_sub(1);
+        let ok_pinh = inh::Inh::default();
+        assert!(
+            core.try_skip_offscreen_subtree(
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+            )
+            .is_none(),
+            "present_len < n_nodes with empty scene.exiting must fail closed",
+        );
+        core.commit.memo.present_len = core.tree.nodes.len();
+        core.scene.remove(clip_id);
+        assert!(
+            core.try_skip_offscreen_subtree(
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+            )
+            .is_none(),
+            "exiting root inside 0..present_len must fail closed",
+        );
+    });
 }

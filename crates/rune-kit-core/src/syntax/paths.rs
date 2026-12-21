@@ -90,7 +90,7 @@ fn is_code_extension(ext: &str) -> bool {
 
 /// File names and extensions Desktop's diffs and file views name a language by (Pierre's
 /// `getFiletypeFromFileName`, `@pierre/diffs` 1.6.1), sorted; an empty name where Highlights has no lexer, so the file draws plain.
-const PATHS: [(&str, &str); 357] = [
+static PATHS: [(&str, &str); 357] = [
     ("1c", "bsl"), ("Appraisals", "ruby"), ("BUCK", "python"), ("BUILD", "python"), ("Berksfile", "ruby"),
     ("Brewfile", "ruby"), ("CMakeLists.txt", "cmake"), ("CODEOWNERS", ""), ("COMMIT_EDITMSG", "git-commit"), ("Capfile", "ruby"),
     ("Dangerfile", "ruby"), ("Dockerfile", "dockerfile"), ("Gemfile", "ruby"), ("Guardfile", "ruby"), ("Makefile", "makefile"),
@@ -170,7 +170,7 @@ pub(super) fn non_code_extensions() -> &'static [&'static str] {
     &NON_CODE_EXTENSIONS
 }
 
-const NON_CODE_EXTENSIONS: [&str; 187] = [
+static NON_CODE_EXTENSIONS: [&str; 187] = [
     "7z", "a", "aac", "adoc", "ai", "apk", "arrow", "asc", "asciidoc", "avi", "avif", "avro",
     "bak", "bib", "bin", "bmp", "bz2", "cer", "cfg", "changelog", "citation", "class", "conf",
     "config", "copying", "crt", "csv", "dat", "db", "deb", "der", "desktop", "device", "dist",

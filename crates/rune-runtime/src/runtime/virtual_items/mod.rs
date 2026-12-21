@@ -1,6 +1,7 @@
 //! Runtime state for [`El::virtual_items`](crate::El::virtual_items): owned in a single
 //! `virtual_items` field on [`crate::runtime::commit::CommitState`].
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -51,14 +52,25 @@ impl AsRef<str> for ItemKey {
     }
 }
 
+/// Pending mounted-set update carried by [`StagedWindow`].
+#[derive(Clone)]
+enum StagedMounted {
+    /// Full mounted snapshot paired with a refreshed key list, refreshing `Arc<str>` handles.
+    Replace(Vec<ItemKey>),
+    /// Incremental delta against committed `mounted_set` when `desired` is unchanged.
+    Delta {
+        entering: Vec<ItemKey>,
+        culled: Vec<ItemKey>,
+    },
+}
+
 /// Pending window commit computed during `measure` or `remount`, finalized into the
 /// container's committed state only when `RuntimeCore::apply` commits the pass.
 #[derive(Clone)]
 #[doc(hidden)] pub struct StagedWindow {
     seen_version: u64,
-    desired_keys: Vec<ItemKey>,
-    desired_set: HashSet<ItemKey>,
-    next_mounted: Vec<ItemKey>,
+    desired: Option<(Vec<ItemKey>, HashSet<ItemKey>)>,
+    mounted: StagedMounted,
     next_pending: Vec<ItemKey>,
     pinned_unlisted: Option<ItemKey>,
 }
@@ -234,10 +246,10 @@ impl ItemContainer {
         focused_path: Option<&str>,
         key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
         virtual_culled: &mut HashSet<String>,
-    ) -> &StagedWindow {
+    ) -> Cow<'_, [ItemKey]> {
         let ver = self.source.version();
         let need_keys = force_refresh || self.seen_version != Some(ver);
-        let (desired_keys, desired_set, mut pending) = if need_keys {
+        let (staged_desired, mut pending) = if need_keys {
             let (keys, set) = dedupe_keys(self.source.keys(), path, key_diagnostics);
             let mut entering: Vec<ItemKey> = keys
                 .iter()
@@ -252,7 +264,7 @@ impl ItemContainer {
                 rune_core::sort::sort_by_u64_key_stable(&mut scored, |s| s.0);
                 entering = scored.into_iter().map(|(_, k)| k).collect();
             }
-            (keys, set, entering)
+            (Some((keys, set)), entering)
         } else {
             let pending = self
                 .pending
@@ -262,17 +274,25 @@ impl ItemContainer {
                 })
                 .cloned()
                 .collect();
-            (self.desired_keys.clone(), self.desired_set.clone(), pending)
+            (None, pending)
         };
 
         let pinned_focus = self.focused_mounted_key(path, focused_path);
+        let (desired_keys, desired_set) = match &staged_desired {
+            Some((keys, set)) => (keys.as_slice(), set),
+            None => (self.desired_keys.as_slice(), &self.desired_set),
+        };
         let pinned_unlisted = pinned_focus.filter(|fk| !desired_set.contains(fk.as_str()));
 
+        let mut culled = Vec::new();
         for mounted_key in &self.mounted_set {
             if !desired_set.contains(mounted_key.as_str())
                 && pinned_unlisted.as_deref() != Some(mounted_key.as_str())
             {
                 virtual_culled.insert(node_path(path, Some(mounted_key.as_str()), 0));
+                if !need_keys {
+                    culled.push(mounted_key.clone());
+                }
             }
         }
 
@@ -291,7 +311,7 @@ impl ItemContainer {
                 + self.entering_scratch.len()
                 + usize::from(pinned_unlisted.is_some()),
         );
-        for key in &desired_keys {
+        for key in desired_keys {
             if self.mounted_set.contains(key.as_str())
                 || self.entering_scratch.contains(key.as_str())
             {
@@ -301,16 +321,31 @@ impl ItemContainer {
         if let Some(fk) = &pinned_unlisted {
             next_mounted.push(fk.clone());
         }
-        self.entering_scratch.clear();
 
-        self.staged.insert(StagedWindow {
-            seen_version: ver,
-            desired_keys,
-            desired_set,
-            next_mounted,
-            next_pending,
-            pinned_unlisted,
-        })
+        if let Some(desired) = staged_desired {
+            self.entering_scratch.clear();
+            let staged = self.staged.insert(StagedWindow {
+                seen_version: ver,
+                desired: Some(desired),
+                mounted: StagedMounted::Replace(next_mounted),
+                next_pending,
+                pinned_unlisted,
+            });
+            match &staged.mounted {
+                StagedMounted::Replace(keys) => Cow::Borrowed(keys.as_slice()),
+                StagedMounted::Delta { .. } => unreachable!(),
+            }
+        } else {
+            let entering: Vec<ItemKey> = self.entering_scratch.drain().collect();
+            self.staged = Some(StagedWindow {
+                seen_version: ver,
+                desired: None,
+                mounted: StagedMounted::Delta { entering, culled },
+                next_pending,
+                pinned_unlisted,
+            });
+            Cow::Owned(next_mounted)
+        }
     }
 
     fn commit_staged(&mut self) -> bool {
@@ -318,10 +353,22 @@ impl ItemContainer {
             return false;
         };
         self.seen_version = Some(s.seen_version);
-        self.desired_keys = s.desired_keys;
-        self.desired_set = s.desired_set;
-        self.mounted_set.clear();
-        self.mounted_set.extend(s.next_mounted);
+        if let Some((keys, set)) = s.desired {
+            self.desired_keys = keys;
+            self.desired_set = set;
+        }
+        match s.mounted {
+            StagedMounted::Replace(next_mounted) => {
+                self.mounted_set.clear();
+                self.mounted_set.extend(next_mounted);
+            }
+            StagedMounted::Delta { entering, culled } => {
+                for key in culled {
+                    self.mounted_set.remove(key.as_str());
+                }
+                self.mounted_set.extend(entering);
+            }
+        }
         self.pending = s.next_pending;
         self.pinned_unlisted = s.pinned_unlisted;
         true
@@ -381,9 +428,8 @@ impl VirtualItemsState {
             }
         };
         let source = entry.source.clone();
-        let staged = entry.stage_window(path, force_refresh, force_all, focused_path, key_diagnostics, virtual_culled);
-        staged
-            .next_mounted
+        let next_mounted = entry.stage_window(path, force_refresh, force_all, focused_path, key_diagnostics, virtual_culled);
+        next_mounted
             .iter()
             .map(|key| build_item_el(&*source, path, key, key_diagnostics))
             .collect()
@@ -444,13 +490,15 @@ impl VirtualItemsState {
             }
 
             let source = entry.source.clone();
-            let staged = entry.stage_window(path, false, false, focused_path, key_diagnostics, virtual_culled);
+            let next_mounted = entry
+                .stage_window(path, false, false, focused_path, key_diagnostics, virtual_culled)
+                .into_owned();
             plans.push(ItemsPlan {
                 path: path.clone(),
                 old_idx,
                 subtree_end,
                 mounted_items,
-                next_mounted: staged.next_mounted.clone(),
+                next_mounted,
                 source,
                 built_items: Vec::new(),
             });

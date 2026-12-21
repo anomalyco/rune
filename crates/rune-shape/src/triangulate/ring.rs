@@ -2,15 +2,15 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::VecDeque;
 
 use rune_core::fx::FxHashSet;
 
-use super::bvh::{FULL_AABB, FlatBvh};
-use super::{cross2, dist2};
+use super::bvh::{EarRingScratch, FULL_AABB, with_ear_ring_scratch};
+use super::{FlatLoops, cross2, dist2};
 
 const BVH_MIN_RING: usize = 32;
 const MAX_BVH_RING: usize = 1 << 30;
+const NO_WATCHER: u32 = u32::MAX;
 
 #[cfg(test)]
 thread_local! {
@@ -29,25 +29,36 @@ pub(super) fn ring_stats() -> (usize, usize) {
     (RING_EAR_TESTS.with(Cell::get), RING_BVH_PROBES.with(Cell::get))
 }
 
-/// Splices every hole into `ring` via mutually-visible Eberly bridge edges, sorted rightmost first.
-pub(super) fn stitch_holes(verts: &[[f64; 2]], ring: &mut Vec<usize>, holes: Vec<Vec<usize>>, eps: f64) {
-    let mut keyed: Vec<(f64, f64, usize, usize, Vec<usize>)> = holes
-        .into_iter()
-        .enumerate()
-        .map(|(orig_idx, h)| {
-            let (mi, mp) = rightmost_vertex(verts, &h);
-            (mp[0], mp[1], orig_idx, mi, h)
-        })
-        .collect();
+/// Sort key `(max_x, min_y, original_order, rightmost_idx, hole_range_idx)` pooled in
+/// `TriangulateScratch` for [`stitch_holes`].
+pub(super) type HoleKey = (f64, f64, usize, usize, u32);
+
+/// Splices every hole listed in `hole_indices` (indexing `loops.hole_ranges`) into `ring` in place
+/// via mutually-visible Eberly bridge edges, sorted rightmost first, reusing `keyed` as scratch.
+pub(super) fn stitch_holes(
+    loops: &FlatLoops,
+    ring: &mut Vec<usize>,
+    hole_indices: &[u32],
+    keyed: &mut Vec<HoleKey>,
+    eps: f64,
+) {
+    let verts = &loops.vertices;
+    keyed.clear();
+    keyed.extend(hole_indices.iter().enumerate().map(|(orig_idx, &hi)| {
+        let hole = &loops.indices[loops.hole_ranges[hi as usize].clone()];
+        let (mi, mp) = rightmost_vertex(verts, hole);
+        (mp[0], mp[1], orig_idx, mi, hi)
+    }));
     // Rightmost hole first (largest x; tie-break smallest y, then original hole order).
-    rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| {
+    rune_core::sort::small_sort_unstable_by(keyed, |a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .is_lt()
     });
 
-    for (_, _, _, m_idx, hole) in keyed {
+    for &(_, _, _, m_idx, hi) in keyed.iter() {
+        let hole = &loops.indices[loops.hole_ranges[hi as usize].clone()];
         let m_vert = hole[m_idx];
         let h_len = hole.len();
         let h_next = verts[hole[(m_idx + 1) % h_len]];
@@ -58,12 +69,18 @@ pub(super) fn stitch_holes(verts: &[[f64; 2]], ring: &mut Vec<usize>, holes: Vec
         // A touching hole splices directly at the shared vertex without a zero-length bridge;
         // otherwise bridge P -> M, walk around the hole back to M, and bridge M -> P.
         let touching = p_vert == m_vert || dist2(verts[p_vert], verts[m_vert]) <= eps * eps;
-        let mut splice = Vec::with_capacity(h_len + 2);
-        splice.extend((usize::from(touching)..=h_len).map(|step| hole[(m_idx + step) % h_len]));
+        let (pos, old_len) = (r_idx + 1, ring.len());
+        let start = m_idx + usize::from(touching);
+        let tail = h_len - start;
+        let insert_len = if touching { h_len } else { h_len + 2 };
+        ring.resize(old_len + insert_len, 0);
+        ring.copy_within(pos..old_len, pos + insert_len);
+        ring[pos..pos + tail].copy_from_slice(&hole[start..]);
+        ring[pos + tail..pos + h_len].copy_from_slice(&hole[..start]);
         if !touching {
-            splice.push(p_vert);
+            ring[pos + h_len] = m_vert;
+            ring[pos + h_len + 1] = p_vert;
         }
-        ring.splice(r_idx + 1..r_idx + 1, splice);
     }
 }
 
@@ -239,11 +256,11 @@ fn point_in_triangle_any_winding(
 ///
 /// Small rings (`m < 32`) or rings with non-finite coordinates/bounds run the direct linear scan;
 /// larger rings use an intrusive doubly-linked ring (indexed by ring position so repeated bridge
-/// vertex IDs stay distinct), Morton-ordered [`FlatBvh`] vertex/edge indices with sound IEEE-754
+/// vertex IDs stay distinct), Morton-ordered [`FlatBvh`](super::bvh::FlatBvh) vertex/edge indices with sound IEEE-754
 /// `f64` query padding, and epoch-stamped blocker watch lists.
 pub(super) fn ear_clip_ring(
     verts: &[[f64; 2]],
-    ring: Vec<usize>,
+    ring: &mut Vec<usize>,
     boundary_edges: &mut FxHashSet<(usize, usize)>,
     has_bridges: bool,
     eps: f64,
@@ -258,7 +275,7 @@ pub(super) fn ear_clip_ring(
 
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &vi in &ring {
+    for &vi in ring.iter() {
         let p = verts[vi];
         if !p[0].is_finite() || !p[1].is_finite() {
             ear_clip_ring_direct(verts, ring, boundary_edges, has_bridges, eps, out);
@@ -275,75 +292,77 @@ pub(super) fn ear_clip_ring(
         return;
     }
 
-    let mut state = EarRingState::new(verts, ring, has_bridges, dx, dy, eps, eps2);
     out.reserve(m.saturating_sub(2));
-
-    while state.remaining > 3 {
+    with_ear_ring_scratch(|scratch| {
+        let mut state =
+            EarRingState::new(verts, ring.as_slice(), scratch, has_bridges, [dx, dy], eps);
         while state.remaining > 3 {
-            let Some(pos_u32) = state.ear_queue.pop_front() else {
-                break;
-            };
-            let pos = pos_u32 as usize;
-            state.in_queue[pos] = false;
-            if !state.alive[pos] {
-                continue;
-            }
-            match state.check_ear(pos, true) {
-                EarCheck::Collapsed => state.unlink(pos),
-                EarCheck::Ear => state.emit_and_unlink(pos, boundary_edges, out),
-                EarCheck::NonConvex => {}
-                EarCheck::Blocked1(blocker) => state.watch(pos, blocker),
-                EarCheck::Blocked2(u_pos, v_pos) => {
-                    state.watch(pos, u_pos);
-                    state.watch(pos, v_pos);
+            while state.remaining > 3 {
+                let Some(pos_u32) = state.scratch.ear_queue.pop_front() else {
+                    break;
+                };
+                let pos = pos_u32 as usize;
+                state.scratch.in_queue[pos] = false;
+                if !state.scratch.alive[pos] {
+                    continue;
+                }
+                match state.check_ear(pos, true) {
+                    EarCheck::Collapsed => state.unlink(pos),
+                    EarCheck::Ear => state.emit_and_unlink(pos, boundary_edges, out),
+                    EarCheck::NonConvex => {}
+                    EarCheck::Blocked1(blocker) => state.watch(pos, blocker),
+                    EarCheck::Blocked2(u_pos, v_pos) => {
+                        state.watch(pos, u_pos);
+                        state.watch(pos, v_pos);
+                    }
                 }
             }
-        }
-        if state.remaining <= 3 {
-            break;
+            if state.remaining <= 3 {
+                break;
+            }
+
+            // Stage 1: drop a collinear vertex, preserving boundary AA across both adjacent edges.
+            if let Some(pos) = state.find_collinear() {
+                let ia = state.vert_of[state.scratch.prev[pos] as usize];
+                let ib = state.vert_of[pos];
+                let ic = state.vert_of[state.scratch.next[pos] as usize];
+                if boundary_edges.contains(&canon(ia, ib)) && boundary_edges.contains(&canon(ib, ic)) {
+                    boundary_edges.insert(canon(ia, ic));
+                }
+                state.head = pos;
+                state.unlink(pos);
+                continue;
+            }
+            // Stage 2: clip a relaxed ear (`strict_inside = false`, `cross2 > eps2`).
+            if let Some(pos) = state.find_relaxed_ear() {
+                state.head = pos;
+                state.emit_and_unlink(pos, boundary_edges, out);
+                continue;
+            }
+            // Stage 3: emit remaining non-degenerate fan from `head`.
+            let x = state.vert_of[state.head];
+            let mut y_pos = state.scratch.next[state.head] as usize;
+            let mut z_pos = state.scratch.next[y_pos] as usize;
+            while z_pos != state.head {
+                let (y, z) = (state.vert_of[y_pos], state.vert_of[z_pos]);
+                if x != y && y != z && x != z && cross2(verts[x], verts[y], verts[z]).abs() > eps2 {
+                    out.push(([x, y, z], edge_mask(boundary_edges, x, y, z)));
+                }
+                (y_pos, z_pos) = (z_pos, state.scratch.next[z_pos] as usize);
+            }
+            return;
         }
 
-        // Stage 1: drop a collinear vertex, preserving boundary AA across both adjacent edges.
-        if let Some(pos) = state.find_collinear() {
-            let ia = state.vert_of[state.prev[pos] as usize];
-            let ib = state.vert_of[pos];
-            let ic = state.vert_of[state.next[pos] as usize];
-            if boundary_edges.contains(&canon(ia, ib)) && boundary_edges.contains(&canon(ib, ic)) {
-                boundary_edges.insert(canon(ia, ic));
+        if state.remaining == 3 {
+            let p0 = state.head;
+            let p1 = state.scratch.next[p0] as usize;
+            let p2 = state.scratch.next[p1] as usize;
+            let (a, b, c) = (state.vert_of[p0], state.vert_of[p1], state.vert_of[p2]);
+            if a != b && b != c && a != c && cross2(verts[a], verts[b], verts[c]).abs() > eps2 {
+                out.push(([a, b, c], edge_mask(boundary_edges, a, b, c)));
             }
-            state.head = pos;
-            state.unlink(pos);
-            continue;
         }
-        // Stage 2: clip a relaxed ear (`strict_inside = false`, `cross2 > eps2`).
-        if let Some(pos) = state.find_relaxed_ear() {
-            state.head = pos;
-            state.emit_and_unlink(pos, boundary_edges, out);
-            continue;
-        }
-        // Stage 3: emit remaining non-degenerate fan from `head`.
-        let x = state.vert_of[state.head];
-        let mut y_pos = state.next[state.head] as usize;
-        let mut z_pos = state.next[y_pos] as usize;
-        while z_pos != state.head {
-            let (y, z) = (state.vert_of[y_pos], state.vert_of[z_pos]);
-            if x != y && y != z && x != z && cross2(verts[x], verts[y], verts[z]).abs() > eps2 {
-                out.push(([x, y, z], edge_mask(boundary_edges, x, y, z)));
-            }
-            (y_pos, z_pos) = (z_pos, state.next[z_pos] as usize);
-        }
-        return;
-    }
-
-    if state.remaining == 3 {
-        let p0 = state.head;
-        let p1 = state.next[p0] as usize;
-        let p2 = state.next[p1] as usize;
-        let (a, b, c) = (state.vert_of[p0], state.vert_of[p1], state.vert_of[p2]);
-        if a != b && b != c && a != c && cross2(verts[a], verts[b], verts[c]).abs() > eps2 {
-            out.push(([a, b, c], edge_mask(boundary_edges, a, b, c)));
-        }
-    }
+    });
 }
 
 enum EarCheck {
@@ -356,16 +375,9 @@ enum EarCheck {
 
 struct EarRingState<'a> {
     verts: &'a [[f64; 2]],
-    vert_of: Vec<usize>,
-    prev: Vec<u32>,
-    next: Vec<u32>,
-    alive: Vec<bool>,
-    in_queue: Vec<bool>,
-    watch_epoch: Vec<u32>,
-    watchers: Vec<Vec<(u32, u32)>>,
-    ear_queue: VecDeque<u32>,
-    vert_bvh: FlatBvh,
-    edge_bvh: Option<FlatBvh>,
+    vert_of: &'a [usize],
+    scratch: &'a mut EarRingScratch,
+    has_bridges: bool,
     head: usize,
     remaining: usize,
     dx: f64,
@@ -377,61 +389,69 @@ struct EarRingState<'a> {
 impl<'a> EarRingState<'a> {
     fn new(
         verts: &'a [[f64; 2]],
-        vert_of: Vec<usize>,
+        vert_of: &'a [usize],
+        scratch: &'a mut EarRingScratch,
         has_bridges: bool,
-        dx: f64,
-        dy: f64,
+        span: [f64; 2],
         eps: f64,
-        eps2: f64,
     ) -> Self {
         let m = vert_of.len();
-        let prev: Vec<u32> = (0..m).map(|i| (if i == 0 { m - 1 } else { i - 1 }) as u32).collect();
-        let next: Vec<u32> = (0..m).map(|i| (if i + 1 == m { 0 } else { i + 1 }) as u32).collect();
-        let vert_boxes: Vec<[f64; 4]> =
-            vert_of.iter().map(|&vi| point_aabb(verts[vi])).collect();
-        let vert_bvh = FlatBvh::new(&vert_boxes);
-        let edge_bvh = has_bridges.then(|| {
-            let edge_boxes: Vec<[f64; 4]> = (0..m)
-                .map(|i| seg_aabb(verts[vert_of[i]], verts[vert_of[if i + 1 == m { 0 } else { i + 1 }]]))
-                .collect();
-            FlatBvh::new(&edge_boxes)
-        });
+        scratch.clear();
+        scratch.prev.extend((0..m).map(|i| (if i == 0 { m - 1 } else { i - 1 }) as u32));
+        scratch.next.extend((0..m).map(|i| (if i + 1 == m { 0 } else { i + 1 }) as u32));
+        scratch.vert_boxes.extend(vert_of.iter().map(|&vi| point_aabb(verts[vi])));
+        scratch.vert_bvh.rebuild_into(&scratch.vert_boxes);
+        if has_bridges {
+            scratch.edge_boxes.extend((0..m).map(|i| {
+                seg_aabb(verts[vert_of[i]], verts[vert_of[if i + 1 == m { 0 } else { i + 1 }]])
+            }));
+            scratch.edge_bvh.rebuild_into(&scratch.edge_boxes);
+        }
+        scratch.alive.resize(m, true);
+        scratch.in_queue.resize(m, true);
+        scratch.watch_epoch.resize(m, 0);
+        scratch.watcher_head.resize(m, NO_WATCHER);
+        scratch.watcher_tail.resize(m, NO_WATCHER);
+        scratch.ear_queue.extend(0..m as u32);
         Self {
             verts,
             vert_of,
-            prev,
-            next,
-            alive: vec![true; m],
-            in_queue: vec![true; m],
-            watch_epoch: vec![0; m],
-            watchers: vec![Vec::new(); m],
-            ear_queue: (0..m as u32).collect(),
-            vert_bvh,
-            edge_bvh,
+            scratch,
+            has_bridges,
             head: 0,
             remaining: m,
-            dx,
-            dy,
+            dx: span[0],
+            dy: span[1],
             eps,
-            eps2,
+            eps2: eps * eps,
         }
     }
 
     #[inline]
     fn wake(&mut self, pos: usize) {
-        if self.alive[pos] {
-            self.watch_epoch[pos] = self.watch_epoch[pos].wrapping_add(1);
-            if !self.in_queue[pos] {
-                self.in_queue[pos] = true;
-                self.ear_queue.push_back(pos as u32);
+        if self.scratch.alive[pos] {
+            self.scratch.watch_epoch[pos] = self.scratch.watch_epoch[pos].wrapping_add(1);
+            if !self.scratch.in_queue[pos] {
+                self.scratch.in_queue[pos] = true;
+                self.scratch.ear_queue.push_back(pos as u32);
             }
         }
     }
 
     #[inline]
     fn watch(&mut self, pos: usize, blocker: usize) {
-        let epoch = self.watch_epoch[pos];
-        self.watchers[blocker].push((pos as u32, epoch));
+        let epoch = self.scratch.watch_epoch[pos];
+        let node = u32::try_from(self.scratch.watcher_nodes.len())
+            .expect("watcher node count exceeds u32 index capacity");
+        assert_ne!(node, NO_WATCHER, "watcher node count exceeds u32 index capacity");
+        self.scratch.watcher_nodes.push((pos as u32, epoch, NO_WATCHER));
+        let tail = self.scratch.watcher_tail[blocker];
+        if tail == NO_WATCHER {
+            self.scratch.watcher_head[blocker] = node;
+        } else {
+            self.scratch.watcher_nodes[tail as usize].2 = node;
+        }
+        self.scratch.watcher_tail[blocker] = node;
     }
 
     #[inline]
@@ -441,36 +461,40 @@ impl<'a> EarRingState<'a> {
         boundary_edges: &FxHashSet<(usize, usize)>,
         out: &mut Vec<([usize; 3], u32)>,
     ) {
-        let ia = self.vert_of[self.prev[pos] as usize];
+        let ia = self.vert_of[self.scratch.prev[pos] as usize];
         let ib = self.vert_of[pos];
-        let ic = self.vert_of[self.next[pos] as usize];
+        let ic = self.vert_of[self.scratch.next[pos] as usize];
         out.push(([ia, ib, ic], edge_mask(boundary_edges, ia, ib, ic)));
         self.unlink(pos);
     }
 
     fn unlink(&mut self, b_pos: usize) {
-        let a_pos = self.prev[b_pos] as usize;
-        let c_pos = self.next[b_pos] as usize;
-        self.alive[b_pos] = false;
-        self.next[a_pos] = c_pos as u32;
-        self.prev[c_pos] = a_pos as u32;
+        let a_pos = self.scratch.prev[b_pos] as usize;
+        let c_pos = self.scratch.next[b_pos] as usize;
+        self.scratch.alive[b_pos] = false;
+        self.scratch.next[a_pos] = c_pos as u32;
+        self.scratch.prev[c_pos] = a_pos as u32;
         if self.head == b_pos {
             self.head = c_pos;
         }
         self.remaining -= 1;
-        self.vert_bvh.remove(b_pos);
-        if let Some(edge_bvh) = self.edge_bvh.as_mut() {
-            edge_bvh.remove(b_pos);
+        self.scratch.vert_bvh.remove(b_pos);
+        if self.has_bridges {
+            self.scratch.edge_bvh.remove(b_pos);
             let (pa, pc) = (self.verts[self.vert_of[a_pos]], self.verts[self.vert_of[c_pos]]);
-            edge_bvh.set_box(a_pos, seg_aabb(pa, pc));
+            self.scratch.edge_bvh.set_box(a_pos, seg_aabb(pa, pc));
         }
         self.wake(a_pos);
         self.wake(c_pos);
-        for (w_pos, w_epoch) in std::mem::take(&mut self.watchers[b_pos]) {
+        let mut node = std::mem::replace(&mut self.scratch.watcher_head[b_pos], NO_WATCHER);
+        self.scratch.watcher_tail[b_pos] = NO_WATCHER;
+        while node != NO_WATCHER {
+            let (w_pos, w_epoch, next) = self.scratch.watcher_nodes[node as usize];
             let wp = w_pos as usize;
-            if self.alive[wp] && self.watch_epoch[wp] == w_epoch {
+            if self.scratch.alive[wp] && self.scratch.watch_epoch[wp] == w_epoch {
                 self.wake(wp);
             }
+            node = next;
         }
     }
 
@@ -478,8 +502,8 @@ impl<'a> EarRingState<'a> {
         #[cfg(test)]
         RING_EAR_TESTS.with(|c| c.set(c.get() + 1));
 
-        let a_pos = self.prev[pos] as usize;
-        let c_pos = self.next[pos] as usize;
+        let a_pos = self.scratch.prev[pos] as usize;
+        let c_pos = self.scratch.next[pos] as usize;
         let (ia, ib, ic) = (self.vert_of[a_pos], self.vert_of[pos], self.vert_of[c_pos]);
         if ia == ib || ib == ic || ia == ic {
             return EarCheck::Collapsed;
@@ -490,12 +514,12 @@ impl<'a> EarRingState<'a> {
             return EarCheck::NonConvex;
         }
 
-        if self.edge_bvh.is_some() {
-            let a_prev_pos = self.prev[a_pos] as usize;
+        if self.has_bridges {
+            let a_prev_pos = self.scratch.prev[a_pos] as usize;
             if !in_cone(self.verts[self.vert_of[a_prev_pos]], a, b, c) {
                 return EarCheck::Blocked1(a_prev_pos);
             }
-            let c_next_pos = self.next[c_pos] as usize;
+            let c_next_pos = self.scratch.next[c_pos] as usize;
             if !in_cone(b, c, self.verts[self.vert_of[c_next_pos]], a) {
                 return EarCheck::Blocked1(c_next_pos);
             }
@@ -503,7 +527,7 @@ impl<'a> EarRingState<'a> {
 
         let eps2 = self.eps2;
         let tri_bb = tri_query_box(a, b, c, area2, self.dx, self.dy);
-        if let Some(blocker) = self.vert_bvh.find_first(tri_bb, |k_pos| {
+        if let Some(blocker) = self.scratch.vert_bvh.find_first(tri_bb, |k_pos| {
             #[cfg(test)]
             RING_BVH_PROBES.with(|cnt| cnt.set(cnt.get() + 1));
             if k_pos == a_pos || k_pos == pos || k_pos == c_pos {
@@ -526,12 +550,12 @@ impl<'a> EarRingState<'a> {
             return EarCheck::Blocked1(blocker);
         }
 
-        if let Some(edge_bvh) = &self.edge_bvh {
+        if self.has_bridges {
             let chord_bb = chord_query_box(a, c, self.dx, self.dy, self.eps, eps2);
-            if let Some(u_pos) = edge_bvh.find_first(chord_bb, |u_pos| {
+            if let Some(u_pos) = self.scratch.edge_bvh.find_first(chord_bb, |u_pos| {
                 #[cfg(test)]
                 RING_BVH_PROBES.with(|cnt| cnt.set(cnt.get() + 1));
-                let v_pos = self.next[u_pos] as usize;
+                let v_pos = self.scratch.next[u_pos] as usize;
                 let (u, v) = (self.vert_of[u_pos], self.vert_of[v_pos]);
                 if u == ia || u == ic || v == ia || v == ic {
                     return false;
@@ -549,7 +573,7 @@ impl<'a> EarRingState<'a> {
                 ((d1 > eps2 && d2 < -eps2) || (d1 < -eps2 && d2 > eps2))
                     && ((d3 > eps2 && d4 < -eps2) || (d3 < -eps2 && d4 > eps2))
             }) {
-                return EarCheck::Blocked2(u_pos, self.next[u_pos] as usize);
+                return EarCheck::Blocked2(u_pos, self.scratch.next[u_pos] as usize);
             }
         }
 
@@ -559,13 +583,13 @@ impl<'a> EarRingState<'a> {
     fn find_collinear(&self) -> Option<usize> {
         let mut cur = self.head;
         for _ in 0..self.remaining {
-            let a = self.verts[self.vert_of[self.prev[cur] as usize]];
+            let a = self.verts[self.vert_of[self.scratch.prev[cur] as usize]];
             let b = self.verts[self.vert_of[cur]];
-            let c = self.verts[self.vert_of[self.next[cur] as usize]];
+            let c = self.verts[self.vert_of[self.scratch.next[cur] as usize]];
             if cross2(a, b, c).abs() <= self.eps2 {
                 return Some(cur);
             }
-            cur = self.next[cur] as usize;
+            cur = self.scratch.next[cur] as usize;
         }
         None
     }
@@ -576,7 +600,7 @@ impl<'a> EarRingState<'a> {
             if matches!(self.check_ear(cur, false), EarCheck::Ear) {
                 return Some(cur);
             }
-            cur = self.next[cur] as usize;
+            cur = self.scratch.next[cur] as usize;
         }
         None
     }
@@ -638,7 +662,7 @@ fn chord_query_box(a: [f64; 2], c: [f64; 2], dx: f64, dy: f64, eps: f64, eps2: f
 /// Direct linear-scan ear clipper used for small rings (`m < 32`) or non-finite coordinates.
 fn ear_clip_ring_direct(
     verts: &[[f64; 2]],
-    mut ring: Vec<usize>,
+    ring: &mut Vec<usize>,
     boundary_edges: &mut FxHashSet<(usize, usize)>,
     has_bridges: bool,
     eps: f64,
@@ -678,7 +702,7 @@ fn ear_clip_ring_direct(
                     !(cross2(a, b, p) > eps2 && cross2(b, c, p) > eps2 && cross2(c, a, p) > eps2)
                 }
             });
-            no_point_inside && (!has_bridges || !diagonal_crosses_ring(verts, &ring, idx_prev, idx_next, eps2))
+            no_point_inside && (!has_bridges || !diagonal_crosses_ring(verts, ring, idx_prev, idx_next, eps2))
         };
 
         if is_ear {

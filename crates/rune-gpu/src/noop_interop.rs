@@ -124,10 +124,18 @@ mod dx12_stubs {
         #[must_use] pub const fn is_current(&self) -> bool { true }
         #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
         #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<NoopAdapter> { None }
+        #[allow(dead_code)]
+        pub(crate) fn try_expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Result<NoopAdapter, crate::dx12::Dx12Error> {
+            Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop instance"))
+        }
     }
 
     impl NoopAdapter {
         #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
+        #[allow(dead_code)]
+        pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> {
+            Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop adapter"))
+        }
     }
 
     impl NoopDevice {
@@ -183,6 +191,7 @@ mod dx12_stubs {
         pub fn set_present_rects(&self, _rects: &[RECT]) {}
         pub fn set_prefer_flip_discard(&self, _prefer: bool) {}
         #[must_use] pub const fn take_present_count_untracked(&self) -> bool { false }
+        #[must_use] pub const fn uses_composition_swapchain(&self) -> bool { false }
     }
 
     impl NoopTexture {

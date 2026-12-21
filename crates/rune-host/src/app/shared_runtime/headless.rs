@@ -41,10 +41,8 @@ impl<S: 'static> HeadlessSharedState<S> {
         env: Env,
         startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
     ) -> Self {
-        let primary_key = rt.core().window_key().unwrap_or("main").to_owned();
-        let primary_open = !rt.window_closed();
-        let initial_network = rt.network_status();
-        let initial_virtual_wall = rt.core().virtual_wall_now();
+        let (primary_key, primary_open, initial_network, initial_virtual_wall) =
+            primary_window_snapshot(rt.core(), rt.window_closed());
         let mut host = HeadlessSharedWindows::new(shared, woken, defaults, rt.hooks.turn_scope);
         for (spec, handle) in startup {
             host.push_spec(
@@ -305,28 +303,19 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         }
     }
 
-    fn reset_mutated(&mut self) {
-        if let Some(HeadlessSharedState::Secondary { mutated }) = self
-            .hooks
-            .shared_windows
-            .as_deref_mut()
-            .and_then(|d| d.as_any_mut().downcast_mut::<HeadlessSharedState<S>>())
-        {
-            *mutated = false;
+    fn secondary_mutated_mut(&mut self) -> Option<&mut bool> {
+        match self.hooks.shared_windows.as_deref_mut().and_then(|d| d.as_any_mut().downcast_mut::<HeadlessSharedState<S>>()) {
+            Some(HeadlessSharedState::Secondary { mutated }) => Some(mutated),
+            _ => None,
         }
     }
 
+    fn reset_mutated(&mut self) {
+        if let Some(mutated) = self.secondary_mutated_mut() { *mutated = false; }
+    }
+
     fn take_mutated(&mut self) -> bool {
-        if let Some(HeadlessSharedState::Secondary { mutated }) = self
-            .hooks
-            .shared_windows
-            .as_deref_mut()
-            .and_then(|d| d.as_any_mut().downcast_mut::<HeadlessSharedState<S>>())
-        {
-            std::mem::replace(mutated, false)
-        } else {
-            false
-        }
+        self.secondary_mutated_mut().is_some_and(|mutated| std::mem::replace(mutated, false))
     }
 }
 
@@ -340,42 +329,33 @@ struct WindowSwapGuard<'a, S: 'static> {
 
 impl<'a, S: 'static> WindowSwapGuard<'a, S> {
     #[doc(hidden)] pub fn enter(rt: &'a mut Runtime<S>, idx: usize, sync_revision: bool) -> Self {
-        let Some(mut boxed) = rt.hooks.shared_windows.take() else {
-            unreachable!("headless shared window host missing");
-        };
-        if let Some(HeadlessSharedState::Host(host)) =
+        let Some(mut boxed) = rt.hooks.shared_windows.take() else { missing_headless_host() };
+        let Some(HeadlessSharedState::Host(host)) =
             boxed.as_any_mut().downcast_mut::<HeadlessSharedState<S>>()
-        {
-            let win = &mut host.windows[idx];
-            if sync_revision && win.seen_revision != host.revision {
-                win.seen_revision = host.revision;
-                win.core.commit.dirty = true;
-            }
-            win.reset_mutated();
-            rt.swap_parts(&mut win.core, &mut win.poll, &mut win.on_key, &mut win.hooks);
-        } else {
-            unreachable!("WindowSwapGuard::enter requires HeadlessSharedState::Host");
-        }
+        else {
+            unexpected_headless_state();
+        };
+        let win = &mut host.windows[idx];
+        sync_swap_enter_core(&mut win.core, &mut win.seen_revision, host.revision, sync_revision);
+        win.reset_mutated();
+        rt.swap_parts(&mut win.core, &mut win.poll, &mut win.on_key, &mut win.hooks);
         Self { rt, host: Some(boxed), idx }
     }
 }
 
 impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
     fn drop(&mut self) {
-        if let Some(mut boxed) = self.host.take() {
-            if let Some(HeadlessSharedState::Host(host)) =
-                boxed.as_any_mut().downcast_mut::<HeadlessSharedState<S>>()
-            {
-                let win = &mut host.windows[self.idx];
-                self.rt.swap_parts(&mut win.core, &mut win.poll, &mut win.on_key, &mut win.hooks);
-                if win.take_mutated() {
-                    host.revision = host.revision.wrapping_add(1);
-                    win.seen_revision = host.revision;
-                    self.rt.core_mut().commit.dirty = true;
-                }
+        let Some(mut boxed) = self.host.take() else { return };
+        if let Some(HeadlessSharedState::Host(host)) =
+            boxed.as_any_mut().downcast_mut::<HeadlessSharedState<S>>()
+        {
+            let win = &mut host.windows[self.idx];
+            self.rt.swap_parts(&mut win.core, &mut win.poll, &mut win.on_key, &mut win.hooks);
+            if win.take_mutated() {
+                sync_swap_drop_core(self.rt.core_mut(), &mut win.seen_revision, &mut host.revision);
             }
-            self.rt.hooks.shared_windows = Some(boxed);
         }
+        self.rt.hooks.shared_windows = Some(boxed);
     }
 }
 
@@ -404,6 +384,37 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
     fn drain_pending_app_hide(&mut self);
     fn drain_pending_focus_window(&mut self) -> bool;
     fn focus_headless_window(&mut self, key: &str) -> bool;
+}
+
+#[inline(never)]
+fn primary_window_snapshot(
+    core: &RuntimeCore,
+    window_closed: bool,
+) -> (String, bool, crate::NetworkStatus, Option<crate::time::SystemTime>) {
+    (core.window_key().unwrap_or("main").to_owned(), !window_closed, core.network_status(), core.virtual_wall_now())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_headless_host() -> ! { unreachable!("headless shared window host missing") }
+
+#[cold]
+#[inline(never)]
+fn unexpected_headless_state() -> ! { unreachable!("WindowSwapGuard::enter requires HeadlessSharedState::Host") }
+
+#[inline(never)]
+fn sync_swap_enter_core(core: &mut RuntimeCore, seen_revision: &mut u64, host_revision: u64, sync_revision: bool) {
+    if sync_revision && *seen_revision != host_revision {
+        *seen_revision = host_revision;
+        core.commit.dirty = true;
+    }
+}
+
+#[inline(never)]
+fn sync_swap_drop_core(core: &mut RuntimeCore, seen_revision: &mut u64, host_revision: &mut u64) {
+    *host_revision = host_revision.wrapping_add(1);
+    *seen_revision = *host_revision;
+    core.commit.dirty = true;
 }
 
 #[cold]
@@ -456,6 +467,7 @@ fn finish_headless_handle_updates(core: &mut RuntimeCore, shared_core: &crate::a
 trait HeadlessHostOps {
     fn drain_shared_windows(&mut self);
     fn has_host(&self) -> bool;
+    fn focused_window(&self) -> Option<&str>;
     fn open_index(&self, key: &str) -> Option<usize>;
     fn primary_core(&self) -> &RuntimeCore;
     fn primary_core_mut(&mut self) -> &mut RuntimeCore;
@@ -482,6 +494,7 @@ const _: Option<&dyn HeadlessHostOps> = None;
 impl<S: 'static> HeadlessHostOps for Runtime<S> {
     fn drain_shared_windows(&mut self) { self.drain_headless_shared_windows(); }
     fn has_host(&self) -> bool { self.headless_host().is_some() }
+    fn focused_window(&self) -> Option<&str> { self.headless_host().and_then(|h| h.focused_window.as_deref()) }
     fn open_index(&self, key: &str) -> Option<usize> { self.headless_host().and_then(|h| h.open_index(key)) }
     fn primary_core(&self) -> &RuntimeCore { self.core() }
     fn primary_core_mut(&mut self) -> &mut RuntimeCore { self.core_mut() }
@@ -501,6 +514,27 @@ impl<S: 'static> HeadlessHostOps for Runtime<S> {
     fn drain_secondary_handles_step(&mut self) -> bool { self.drain_secondary_handles() }
     fn drain_secondary_shell_step(&mut self) -> bool { self.drain_secondary_shell_requests() }
     fn request_close_by_index_step(&mut self, idx: usize) -> bool { self.request_close_by_index(idx) }
+}
+
+enum FocusedWindow { None, Standalone, Primary, Secondary(usize) }
+
+#[inline(never)]
+fn focused_window_target_dyn(ops: &dyn HeadlessHostOps) -> FocusedWindow {
+    if !ops.has_host() {
+        return if ops.is_primary_focused() { FocusedWindow::Standalone } else { FocusedWindow::None };
+    }
+    let primary_key = ops.primary_core().window_key().unwrap_or("main");
+    let primary_ok = !ops.is_window_closed() && !ops.is_quitted() && ops.primary_core().live_visible() && ops.is_primary_focused();
+    if let Some(key) = ops.focused_window() {
+        if key == primary_key && primary_ok { return FocusedWindow::Primary; }
+        if let Some(idx) = ops.open_index(key) && ops.secondary_open_focused(idx) == Some(true) {
+            return FocusedWindow::Secondary(idx);
+        }
+    }
+    for i in 0..ops.secondary_len() {
+        if ops.secondary_open_focused(i) == Some(true) { return FocusedWindow::Secondary(i); }
+    }
+    if primary_ok { FocusedWindow::Primary } else { FocusedWindow::None }
 }
 
 #[inline(never)]
@@ -621,14 +655,12 @@ impl<S: 'static> HeadlessSharedExt<S> for Runtime<S> {
     /// [`Runtime::new`] without shared windows, returns [`Self::window_key`] while
     /// [`Self::window_focused`] is `true`.
     fn focused_window_key(&self) -> Option<&str> {
-        let Some(host) = self.headless_host() else { return self.window_focused().then(|| self.window_key()).flatten() };
-        let primary_key = self.core().window_key().unwrap_or("main");
-        let primary_ok = !self.window_closed() && !self.quitted() && self.core().live_visible() && self.window_focused();
-        if let Some(key) = host.focused_window.as_deref() {
-            if key == primary_key && primary_ok { return Some(primary_key); }
-            if let Some(w) = host.windows.iter().find(|w| !w.hidden && w.key == key && w.core.is_window_focused()) { return Some(w.key.as_str()); }
+        match focused_window_target_dyn(self) {
+            FocusedWindow::None => None,
+            FocusedWindow::Standalone => self.window_key(),
+            FocusedWindow::Primary => Some(self.core().window_key().unwrap_or("main")),
+            FocusedWindow::Secondary(idx) => self.headless_host().and_then(|h| h.windows.get(idx)).map(|w| w.key.as_str()),
         }
-        host.windows.iter().find(|w| !w.hidden && w.core.is_window_focused()).map(|w| w.key.as_str()).or_else(|| primary_ok.then_some(primary_key))
     }
 
     /// Drives the open secondary shared window keyed `key` as a plain `&mut Runtime<S>` borrowing

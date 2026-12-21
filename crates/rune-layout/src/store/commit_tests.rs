@@ -434,6 +434,9 @@ fn absolute_child_update_preserves_parent_measure_cache_and_updates_layout() {
     root_s.set_size(Size::new(length(400.0), length(400.0)));
     let mut panel_s = LayoutStyle::rune_base(FlexDirection::Column);
     panel_s.set_size(Size::new(length(200.0), auto()));
+    // Force two-pass `enter_flex` so `root` populates `panel`'s `ComputeSize` entry instead of
+    // laying it out in a single definite-height `fast_col` `PerformLayout` pass.
+    panel_s.set_order(1);
 
     let sync_tree = |store: &mut LayoutStore, flow_h: f32, abs_s: LayoutStyle| {
         store.begin_commit();

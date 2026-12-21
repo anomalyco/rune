@@ -9,6 +9,7 @@ impl El {
     pub fn link(mut self, link: Link) -> Self {
         crate::el::used::mark_selection();
         if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
             t.cold.links.push(link);
             if !self.cold.focus.opt_out && !self.cold.focus.disabled {
                 self.cold_mut().focus.enabled = true;

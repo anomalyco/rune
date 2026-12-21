@@ -399,3 +399,147 @@ fn settle_unchanged_core_preserves_valid_on_resting_hold_and_promotes_shown_on_s
     Presented::mark_valid(&mut presented);
     assert!(!Presented::is_valid(&presented) && !Presented::has_shown(&presented));
 }
+
+#[test]
+fn quiet_tick_wake_admitted_and_idle_tick_skip_fail_closed_for_opacity() {
+    use super::settle_pace::idle_gesture_tick_allows_skip;
+    use super::quiet_tick_wake_admitted;
+    use crate::window::surface::FrameDecision;
+    use crate::{Color, Env, Runtime, col, el};
+
+    // No wake source admits `quiet_tick` on its own.
+    assert!(!quiet_tick_wake_admitted(false, false, false, false, false, true, false));
+
+    // Active/pending opacity admits `quiet_tick` even off `DisplayTick` and off desktop-quiet
+    // platforms (e.g. macOS first fade tick), failing closed on async pipelines, expose, or X11.
+    assert!(quiet_tick_wake_admitted(false, false, false, true, false, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, true, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, false, false, false));
+    assert!(!quiet_tick_wake_admitted(false, false, false, true, false, true, true));
+
+    // Existing display-tick, desktop-quiet, and sole virtual-fill clauses stay unchanged.
+    assert!(quiet_tick_wake_admitted(true, false, false, false, true, true, true));
+    assert!(!quiet_tick_wake_admitted(true, false, false, false, false, false, false));
+    assert!(quiet_tick_wake_admitted(false, true, false, false, false, false, true));
+    assert!(!quiet_tick_wake_admitted(false, true, false, false, true, true, false));
+    assert!(quiet_tick_wake_admitted(false, false, true, false, true, true, false));
+    assert!(!quiet_tick_wake_admitted(false, false, true, false, false, false, false));
+    assert!(!quiet_tick_wake_admitted(false, false, true, false, false, true, true));
+
+    // Armed-pose / compositor idle `DisplayTick` must not skip while opacity is moving or pending.
+    assert!(idle_gesture_tick_allows_skip(true, false, false));
+    assert!(!idle_gesture_tick_allows_skip(true, true, false));
+    assert!(!idle_gesture_tick_allows_skip(true, false, true));
+    assert!(!idle_gesture_tick_allows_skip(true, true, true));
+    assert!(!idle_gesture_tick_allows_skip(false, false, false));
+
+    // `PoseOnly` and `host_ready = false` (e.g. `!Presented::has_shown`) stay off `quiet_tick`.
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| col().size(80.0, 40.0).child(el().size(20.0, 20.0).fill(Color::WHITE)),
+        (80.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    let srgb = rt.core().srgb_blend();
+    assert!(!quiet_tick_eligible(rt.core(), FrameDecision::PoseOnly, true, srgb));
+    assert!(!quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, false, srgb));
+    assert!(quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb));
+}
+
+#[test]
+fn pose_prepoll_queuing_paired_frame_and_opacity_forces_full_and_blocks_quiet_tick() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+    use crate::window::WakeGate;
+    use crate::window::host::app::{TypedWindowApp, WindowApp};
+    use crate::window::host::opacity::{frame_move_pending_core, opacity_pending_core};
+    use crate::window::opacity::WindowOpacity;
+    use crate::window::surface::{FrameDecision, LoopGate, TouchKind};
+    use crate::{App, AppSpec, Color, Cx, El, GesturePhase, ScrollSpec, Tx, WheelEvent, col, el};
+
+    struct PairState {
+        queue_pair: bool,
+    }
+
+    fn pair_view(_: &PairState, _: &mut Cx<PairState>) -> El {
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("r-{i}")).size(180.0, 28.0).fill(if i % 2 == 0 {
+                Color { r: 0.16, g: 0.21, b: 0.29, a: 1.0 }
+            } else {
+                Color { r: 0.20, g: 0.27, b: 0.36, a: 1.0 }
+            })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(89))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(Color::BLACK).child(
+            col()
+                .key("scroll-list")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec::default())
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    fn pair_poll(s: &mut PairState, _: f64, tx: &mut Tx) -> bool {
+        tx.wake_after(Duration::from_millis(50));
+        if s.queue_pair {
+            s.queue_pair = false;
+            tx.resize_window((320.0, 220.0));
+            tx.set_window_opacity(0.3);
+        }
+        false
+    }
+
+    let spec = AppSpec::new("PosePrepollPair", (240.0, 190.0), || PairState { queue_pair: false }, pair_view);
+    let mut app = TypedWindowApp::from_app(App::new(spec), Arc::new(|| {}));
+    app.rt.set_system_reduced_motion(false);
+    app.rt.set_live_visible(true);
+    app.rt.poll = Some(pair_poll);
+    let _ = app.rt.frame(0.0);
+    for _ in 0..8 {
+        if !app.rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let _ = app.rt.present_arm_pose_headless([240, 190]).expect("retained scrollport must arm PoseOnly");
+
+    let opacity = WindowOpacity::new();
+    assert!(!frame_move_pending_core(app.rt()));
+    assert!(!opacity_pending_core(app.rt(), &opacity));
+
+    app.rt.state.queue_pair = true;
+    app.rt.core_mut().clock += 0.06;
+    app.rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    let app_woken = WakeGate::new();
+    let res = super::resolve_pose_frame_decision(
+        &mut app,
+        &app_woken,
+        LoopGate { untouched: true, ..LoopGate::default() },
+        TouchKind::WheelOnly,
+        false,
+        true,
+        false,
+    );
+    assert!(res.pre_polled);
+    assert_eq!(res.decision, FrameDecision::Full);
+    let refreshed_window_frame_pending = frame_move_pending_core(app.rt());
+    assert!(refreshed_window_frame_pending);
+    assert!(opacity_pending_core(app.rt(), &opacity));
+    assert!(!quiet_tick_eligible(
+        app.rt(),
+        res.decision,
+        !refreshed_window_frame_pending,
+        app.rt().srgb_blend(),
+    ));
+}

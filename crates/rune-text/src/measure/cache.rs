@@ -48,7 +48,7 @@ pub(super) enum MeasureKind {
 }
 
 #[inline]
-fn canon_f32_bits(x: f32) -> u32 {
+pub(crate) fn canon_f32_bits(x: f32) -> u32 {
     if x == 0.0 { 0 } else if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }
 }
 
@@ -60,7 +60,7 @@ enum OpticalSizeKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct StyleKey {
+pub(crate) struct StyleKey {
     size_bits: u32,
     weight_bits: u32,
     family: Family,
@@ -114,7 +114,7 @@ struct MeasureKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MeasureScope {
+pub(crate) enum MeasureScope {
     Shared {
         shared_ptr: usize,
         mutation_epoch: u64,
@@ -283,7 +283,7 @@ impl TextSystem {
 }
 
 #[inline]
-pub(super) fn scope_of(t: &TextSystem) -> MeasureScope {
+pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
     let pretty_wrap = crate::pretty_wrap();
     if !t.is_isolated()
         && !t.has_measurer()
@@ -351,12 +351,75 @@ struct LastMeasure {
     out: (f32, f32),
 }
 
+const MAX_PADDED_CODE: usize = 32;
+const MAX_PADDED_CODE_BYTES: usize = 8 << 10;
+const PADDED_SLOT_BYTES: usize = size_of::<(PaddedCodeKey, Option<PaddedCodeMetrics>)>();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaddedCodeMeta {
+    style: StyleKey,
+    pad_size_bits: Option<u32>,
+    pad_ls_bits: Option<u32>,
+    code_weight_bits: Option<u32>,
+    code_size_bits: Option<u32>,
+    options_bits: u32,
+    language: Option<crate::Language>,
+}
+
+/// Borrowed lookup key for sentinel-verified padded inline-code width metrics.
+pub(crate) struct PaddedCodeKeyRef<'a> { meta: PaddedCodeMeta, code_features: &'a [([u8; 4], u16)] }
+
+impl<'a> PaddedCodeKeyRef<'a> {
+    #[inline]
+    pub(crate) fn new(
+        style: TextStyle, pad_size_bits: Option<u32>, pad_ls_bits: Option<u32>,
+        code_weight_bits: Option<u32>, code_size_bits: Option<u32>,
+        code_features: &'a [([u8; 4], u16)], options: RichLayoutOptions,
+    ) -> Self {
+        Self {
+            meta: PaddedCodeMeta {
+                style: StyleKey::from(style), pad_size_bits, pad_ls_bits, code_weight_bits,
+                code_size_bits, options_bits: encode_options(options), language: options.language_value(),
+            },
+            code_features,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_owned(&self) -> PaddedCodeKey {
+        PaddedCodeKey { meta: self.meta, code_features: Box::from(self.code_features) }
+    }
+}
+
+/// Owned cache key for sentinel-verified padded inline-code width metrics.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PaddedCodeKey { meta: PaddedCodeMeta, code_features: Box<[([u8; 4], u16)]> }
+
+impl PaddedCodeKey {
+    #[inline]
+    pub(crate) fn matches(&self, other: &PaddedCodeKeyRef<'_>) -> bool {
+        self.meta == other.meta && self.code_features.as_ref() == other.code_features
+    }
+}
+/// Sentinel-verified 0-ULP advances for a single `OPEN + ascii + CLOSE` inline-code span.
+#[derive(Clone)]
+pub(crate) struct PaddedCodeMetrics {
+    pub(crate) open_advs: [f32; 3],
+    pub(crate) close_advs: [f32; 3],
+    pub(crate) close_hang: f32,
+    pub(crate) table: Arc<crate::engine::ascii_table::AsciiShapeTable>,
+    pub(crate) px_scale: f32,
+    pub(crate) letter_spacing: f32,
+    pub(crate) has_kern: bool,
+}
+
 #[derive(Default)]
 struct MeasureCache {
     scope: Option<MeasureScope>,
     last: Option<LastMeasure>,
     entries: FxHashMap<u64, MeasureEntry>,
     order: VecDeque<u64>,
+    padded_code: Vec<(PaddedCodeKey, Option<PaddedCodeMetrics>)>,
     /// Heap bytes of `Box<str>` payloads stored in `entries` (inline `MeasureEntry` storage is
     /// already accounted in `entries.capacity() * SLOT_BYTES`).
     text_bytes: usize,
@@ -372,6 +435,23 @@ impl MeasureCache {
     }
 
     #[inline]
+    fn padded_code_bytes(&self) -> usize {
+        let feats: usize = self.padded_code.iter().map(|(k, _)| k.code_features.len() * size_of::<([u8; 4], u16)>()).sum();
+        self.padded_code.capacity().saturating_mul(PADDED_SLOT_BYTES).saturating_add(feats)
+    }
+
+    fn trim_padded_code(&mut self, max_bytes: usize) {
+        if self.padded_code.capacity() > self.padded_code.len() && self.padded_code_bytes() > max_bytes {
+            self.padded_code.shrink_to_fit();
+        }
+        while self.padded_code.len() > MAX_PADDED_CODE || self.padded_code_bytes() > max_bytes {
+            if self.padded_code.is_empty() { break; }
+            self.padded_code.remove(0);
+            self.padded_code.shrink_to_fit();
+        }
+        if self.padded_code.is_empty() && self.padded_code.capacity() > 0 { self.padded_code = Vec::new(); }
+    }
+    #[inline]
     fn heap_bytes(&self) -> usize {
         let front = self.last.as_ref().map_or(0, |l| l.text.capacity());
         let map_bytes = hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES);
@@ -380,8 +460,8 @@ impl MeasureCache {
             .saturating_add(front)
             .saturating_add(map_bytes)
             .saturating_add(order_bytes)
+            .saturating_add(self.padded_code_bytes())
     }
-
     #[inline]
     fn sync_gauge(&mut self) {
         self.lease.set(self.heap_bytes());
@@ -392,6 +472,7 @@ impl MeasureCache {
         self.last = None;
         self.entries = FxHashMap::default();
         self.order = VecDeque::new();
+        self.padded_code = Vec::new();
         self.text_bytes = 0;
         self.lease.set(0);
     }
@@ -457,6 +538,9 @@ impl MeasureCache {
 
     fn enforce_budget(&mut self, keep_hash: u64) -> bool {
         let mut evicted_self = false;
+        if self.padded_code.len() > MAX_PADDED_CODE || self.padded_code_bytes() > MAX_PADDED_CODE_BYTES {
+            self.trim_padded_code(MAX_PADDED_CODE_BYTES);
+        }
         let max_cap = max_map_cap();
         // Prior removals leave `hashbrown` tombstones that can exhaust `growth_left` and double
         // the table even while `len < capacity`. Compact back inside `MAX_MAP_BYTES` before
@@ -495,6 +579,9 @@ impl MeasureCache {
                 if self.heap_bytes() > MAX_BYTES {
                     self.last = None;
                 }
+                if self.heap_bytes() > MAX_BYTES {
+                    self.padded_code = Vec::new();
+                }
                 if self.heap_bytes() < before {
                     continue;
                 }
@@ -512,6 +599,9 @@ impl MeasureCache {
         }
         if self.heap_bytes() > MAX_BYTES {
             self.last = None;
+        }
+        if self.heap_bytes() > MAX_BYTES && self.padded_code.capacity() > 0 {
+            self.padded_code = Vec::new();
         }
         if evicted_self && self.last.as_ref().is_some_and(|l| l.hash == keep_hash) {
             self.last = None;
@@ -592,6 +682,50 @@ pub(crate) fn cache_gauge_bytes_for_test() -> usize {
     CACHE.with_borrow(|c| c.lease.bytes())
 }
 
+pub(crate) fn padded_code_get(
+    scope: MeasureScope,
+    key: &PaddedCodeKeyRef<'_>,
+) -> Option<Option<PaddedCodeMetrics>> {
+    CACHE.with_borrow(|c| {
+        (c.scope == Some(scope))
+            .then(|| c.padded_code.iter().find(|(k, _)| k.matches(key)).map(|(_, v)| v.clone()))
+            .flatten()
+    })
+}
+
+pub(crate) fn padded_code_insert(
+    scope: MeasureScope,
+    key: PaddedCodeKey,
+    val: Option<PaddedCodeMetrics>,
+) {
+    let entry_bytes =
+        PADDED_SLOT_BYTES.saturating_add(key.code_features.len().saturating_mul(size_of::<([u8; 4], u16)>()));
+    CACHE.with_borrow_mut(|c| {
+        if c.scope != Some(scope) {
+            c.reset(Some(scope));
+        }
+        if entry_bytes > MAX_PADDED_CODE_BYTES {
+            return;
+        }
+        if let Some(slot) = c.padded_code.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = val;
+        } else {
+            if c.padded_code.len() >= MAX_PADDED_CODE {
+                c.padded_code.remove(0);
+            }
+            if c.padded_code.len() == c.padded_code.capacity() {
+                c.padded_code.reserve_exact(1);
+            }
+            c.padded_code.push((key, val));
+        }
+        c.trim_padded_code(MAX_PADDED_CODE_BYTES);
+        if c.heap_bytes() > MAX_BYTES {
+            let keep = c.last.as_ref().map_or(0, |l| l.hash);
+            c.enforce_budget(keep);
+        }
+        c.sync_gauge();
+    });
+}
 pub(super) fn get_or_measure(
     t: &mut TextSystem,
     kind: MeasureKind,
@@ -603,6 +737,22 @@ pub(super) fn get_or_measure(
 ) -> (f32, f32) {
     t.follow_full_faces();
     t.follow_global_epochs();
+    let mut scope = scope_of(t);
+    get_or_measure_with_scope(t, &mut scope, kind, text, style, max_width, options, |t| (compute(t), true))
+}
+
+/// Like [`get_or_measure`], reusing an already-synced `scope` across a batch and skipping the
+/// post-compute `scope_of` check when `compute` returns `may_have_mutated_scope == false`.
+pub(super) fn get_or_measure_with_scope(
+    t: &mut TextSystem,
+    scope: &mut MeasureScope,
+    kind: MeasureKind,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    compute: impl FnOnce(&mut TextSystem) -> ((f32, f32), bool),
+) -> (f32, f32) {
     let max_width_bits = normalize_max_width(max_width);
     let meta = MeasureKey {
         kind,
@@ -612,7 +762,7 @@ pub(super) fn get_or_measure(
         style: StyleKey::from(style),
     };
     let hash = MeasureCache::hash_key(text, meta);
-    let scope_before = scope_of(t);
+    let scope_before = *scope;
     let hit = CACHE.with_borrow_mut(|c| {
         if c.scope != Some(scope_before) {
             c.reset(Some(scope_before));
@@ -624,12 +774,18 @@ pub(super) fn get_or_measure(
         return out;
     }
     let unresolved_before = t.font_state.has_unresolved_or_pending_fallback();
-    let out = compute(t);
-    let scope_after = scope_of(t);
-    if t.font_state.has_unresolved_or_pending_fallback() != unresolved_before || scope_after != scope_before {
-        CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
-        return out;
+    let (out, may_mutate) = compute(t);
+    if may_mutate {
+        let scope_after = scope_of(t);
+        *scope = scope_after;
+        if t.font_state.has_unresolved_or_pending_fallback() != unresolved_before
+            || scope_after != scope_before
+        {
+            CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
+            return out;
+        }
     }
+    let scope_after = *scope;
     CACHE.with_borrow_mut(|c| {
         if c.scope != Some(scope_after) {
             c.reset(Some(scope_after));

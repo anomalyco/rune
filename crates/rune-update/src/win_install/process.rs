@@ -5,14 +5,18 @@ use std::path::Path;
 use std::ptr;
 use std::time::Duration;
 
-use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use rune_win32::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use rune_win32::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use rune_win32::Win32::System::Environment::GetCommandLineW;
 use rune_win32::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForMultipleObjects,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
@@ -263,17 +267,109 @@ pub fn close_for_install(
     wait_for_exit(&running, Duration::from_millis(500))
 }
 
+const MAXIMUM_WAIT_OBJECTS: usize = 64;
+
+struct ProcessHandles(Vec<HANDLE>);
+
+impl ProcessHandles {
+    #[allow(unsafe_code)]
+    fn remove(&mut self, index: usize) {
+        let handle = self.0.swap_remove(index);
+        // SAFETY: `handle` is an owned non-null handle returned by `OpenProcess`, closed once here.
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+impl Drop for ProcessHandles {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        for handle in self.0.drain(..) {
+            // SAFETY: each handle is an owned non-null handle from `OpenProcess`, closed once here.
+            unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn open_wait_handles(pids: &[u32]) -> Option<ProcessHandles> {
+    let mut handles = ProcessHandles(Vec::with_capacity(pids.len()));
+    for &pid in pids {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: opens a synchronize-only handle to `pid`; owned and closed by `ProcessHandles`.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if !handle.is_null() {
+            handles.0.push(handle);
+            continue;
+        }
+        // SAFETY: reads this thread's last Win32 error set by the failed `OpenProcess` call above.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INVALID_PARAMETER {
+            return None;
+        }
+    }
+    Some(handles)
+}
+
+#[allow(unsafe_code)]
+fn wait_handles_until(mut handles: ProcessHandles, start: u64, budget: u64) -> bool {
+    while !handles.0.is_empty() {
+        let remaining = budget.saturating_sub(tick_ms().saturating_sub(start));
+        if remaining == 0 {
+            return false;
+        }
+        // Clamp below `u32::MAX` (`INFINITE`) so we never wait unboundedly.
+        let wait_ms = remaining.min(u64::from(u32::MAX - 1)) as u32;
+        let count = handles.0.len() as u32;
+        // SAFETY: `count` is in `1..=64` and `handles.0` holds `count` live owned handles.
+        let res = unsafe { WaitForMultipleObjects(count, handles.0.as_ptr(), 0, wait_ms) };
+        if let Some(offset) = res.checked_sub(WAIT_OBJECT_0)
+            && (offset as usize) < handles.0.len()
+        {
+            handles.remove(offset as usize);
+            continue;
+        }
+        if res == WAIT_TIMEOUT {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 fn wait_for_exit(running: &dyn Fn() -> Vec<u32>, grace: Duration) -> bool {
     let start = tick_ms();
     let budget = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+    let mut prev_pids = Vec::new();
     loop {
-        if running().is_empty() {
+        let pids = running();
+        if pids.is_empty() {
             return true;
         }
-        let elapsed = tick_ms().saturating_sub(start);
-        let remaining = budget.saturating_sub(elapsed);
+        let remaining = budget.saturating_sub(tick_ms().saturating_sub(start));
         if remaining == 0 {
             return false;
+        }
+        if pids.len() <= MAXIMUM_WAIT_OBJECTS
+            && pids != prev_pids
+            && let Some(handles) = open_wait_handles(&pids)
+        {
+            let had_handles = !handles.0.is_empty();
+            prev_pids = pids;
+            if wait_handles_until(handles, start, budget) {
+                if had_handles {
+                    continue;
+                }
+                if running().is_empty() {
+                    return true;
+                }
+            }
+        }
+        prev_pids.clear();
+        let remaining = budget.saturating_sub(tick_ms().saturating_sub(start));
+        if remaining == 0 {
+            return running().is_empty();
         }
         std::thread::sleep(Duration::from_millis(remaining.min(50)));
     }

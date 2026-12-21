@@ -3,7 +3,8 @@
 //! revalidation without unconditional device recreation.
 
 #[cfg(target_os = "windows")]
-use super::{BackoffEvent, Host};
+use super::BackoffEvent;
+use super::Host;
 
 /// Pre-recovery gate separating close cancellation and `0x0`/minimized suspension from active
 /// surface recovery so neither burns bounded `SurfaceRetries`.
@@ -471,4 +472,198 @@ impl Host {
         window,
         reason,
     );
+}
+
+/// Inputs for [`can_demote_surface_to_cpu`].
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct DemoteCpuInput {
+    pub cpu_boot_enabled: bool,
+    pub finished: bool,
+    pub has_window: bool,
+    pub cpu_draws: bool,
+    pub launcher: bool,
+    pub terminal_policy: bool,
+    pub transparent: bool,
+    pub hwnd_flip_presented: bool,
+    pub policy: crate::gpu::fallback::Policy,
+    pub cpu_first: crate::CpuFirst,
+}
+
+/// Pure eligibility predicate for demoting a Windows window in place onto `CpuPainter` inside
+/// `Host::give_up_surface` instead of tearing the window down.
+///
+/// Reuses `CpuFirst::opens_on_cpu` for transparency and `CpuFirst::Off` while also excluding
+/// builds without `cpu-boot`, finished/torn-down hosts, windows already drawing on CPU (avoiding
+/// loops when CPU frame 1 hits a `NeedsGpu` blocker), launchers (`WS_EX_NOREDIRECTIONBITMAP`),
+/// `HWND`s that have already presented a plain DXGI flip-model swap chain (where GDI rendering
+/// remains forbidden even after swap-chain destruction), `GpuLossPolicy::Terminal`, and pinned
+/// adapters (`Policy::Pinned`).
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[doc(hidden)] pub const fn can_demote_surface_to_cpu(input: DemoteCpuInput) -> bool {
+    input.cpu_boot_enabled
+        && !input.finished
+        && input.has_window
+        && !input.cpu_draws
+        && !input.launcher
+        && !input.terminal_policy
+        && !input.hwnd_flip_presented
+        && matches!(input.policy, crate::gpu::fallback::Policy::Automatic)
+        && input.cpu_first.opens_on_cpu(input.transparent, false, false)
+}
+
+/// Lifecycle outcome when `Host::give_up_surface` tears down a window after GPU recovery (and any
+/// eligible in-place CPU fallback) cannot keep it alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum GiveUpOutcome {
+    /// Stay alive in `Life::Hidden` so a later `open()` / `show()` can recreate the window
+    /// (startup `keep_running` hosts, including `App::windowless()`), or no-op if already finished.
+    KeepHidden,
+    /// Permanently finish the host so a non-`keep_running` app does not linger as a 0-window
+    /// headless process.
+    Finish { decrement_main_hosts: bool },
+}
+
+/// Decides whether `Host::give_up_surface` keeps the host hidden or finishes it once the window
+/// and GPU are torn down. Matches `finish_create_core`: only non-dynamic `keep_running` hosts
+/// (which includes `App::windowless()`, since `windowless()` sets `keep_running = true`) stay
+/// alive without a window.
+#[doc(hidden)] pub const fn decide_give_up_outcome(
+    already_finished: bool,
+    keep_running: bool,
+    dynamic: bool,
+    keeps_loop: bool,
+) -> GiveUpOutcome {
+    if already_finished || (keep_running && !dynamic) {
+        GiveUpOutcome::KeepHidden
+    } else {
+        GiveUpOutcome::Finish { decrement_main_hosts: keeps_loop }
+    }
+}
+
+impl Host {
+    pub(super) fn give_up_surface_impl(&mut self, reason: String) -> bool {
+        self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        if can_demote_surface_to_cpu(DemoteCpuInput {
+            cpu_boot_enabled: cfg!(feature = "cpu-boot"),
+            finished: self.life.finished(),
+            has_window: self.win.is_some(),
+            cpu_draws: self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()),
+            launcher: self.launcher(),
+            terminal_policy: self.is_terminal_gpu_policy(),
+            transparent: self.options.transparent,
+            hwnd_flip_presented: self.win.as_ref().is_some_and(|w| w.native.hwnd_flip_presented),
+            policy: crate::render::Gpu::env_fallback_policy(),
+            cpu_first: self.effective_cpu_first(),
+        }) {
+            match self.demote_to_cpu() {
+                Ok(()) => {
+                    let msg = format!("{reason}; falling back to the CPU renderer");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                        self.app.rt().window_key(),
+                        &msg,
+                    );
+                    return false;
+                }
+                Err(err) => {
+                    eprintln!("rune: could not fall back to the CPU renderer: {err}");
+                }
+            }
+        }
+        report_surface_give_up(self.app.rt().window_key(), &reason);
+        let was_finished = self.life.finished();
+        self.record_live_window_state();
+        self.stop_showing();
+        self.wind_down();
+        self.release_dropping_gpu();
+        self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
+        self.idle = true;
+        // Publish `window_error` before `close_hook` so `App::on_close` can inspect it.
+        self.shared.set_window_error(Some(reason));
+        if let GiveUpOutcome::Finish { decrement_main_hosts } = decide_give_up_outcome(
+            was_finished,
+            self.keep_running,
+            self.dynamic,
+            self.keeps_loop,
+        ) {
+            if !self.closed_for_quit_cleanup {
+                self.closed_for_quit_cleanup = true;
+                self.close_hook();
+            }
+            self.finish_host();
+            if decrement_main_hosts {
+                crate::quit::cleanup::on_main_host_finished();
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DemoteCpuInput, GiveUpOutcome, can_demote_surface_to_cpu, decide_give_up_outcome,
+    };
+    use crate::CpuFirst;
+    use crate::gpu::fallback::Policy;
+
+    #[test]
+    fn give_up_outcome_finishes_non_keep_running_and_dynamic_hosts() {
+        assert_eq!(
+            decide_give_up_outcome(false, false, false, true),
+            GiveUpOutcome::Finish { decrement_main_hosts: true }
+        );
+        assert_eq!(
+            decide_give_up_outcome(false, false, false, false),
+            GiveUpOutcome::Finish { decrement_main_hosts: false }
+        );
+        assert_eq!(
+            decide_give_up_outcome(false, true, true, false),
+            GiveUpOutcome::Finish { decrement_main_hosts: false }
+        );
+        assert_eq!(
+            decide_give_up_outcome(false, true, true, true),
+            GiveUpOutcome::Finish { decrement_main_hosts: true }
+        );
+        // Startup `keep_running` and `App::windowless()` (which sets `keep_running = true`) stay alive.
+        assert_eq!(decide_give_up_outcome(false, true, false, true), GiveUpOutcome::KeepHidden);
+        assert_eq!(decide_give_up_outcome(false, true, false, false), GiveUpOutcome::KeepHidden);
+        // Already-finished hosts are never finished or decremented twice.
+        assert_eq!(decide_give_up_outcome(true, false, false, true), GiveUpOutcome::KeepHidden);
+    }
+
+    #[test]
+    fn give_up_cpu_demotion_respects_policy_transparency_and_state() {
+        let base = DemoteCpuInput {
+            cpu_boot_enabled: true,
+            finished: false,
+            has_window: true,
+            cpu_draws: false,
+            launcher: false,
+            terminal_policy: false,
+            transparent: false,
+            hwnd_flip_presented: false,
+            policy: Policy::Automatic,
+            cpu_first: CpuFirst::Auto,
+        };
+        assert!(can_demote_surface_to_cpu(base));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { hwnd_flip_presented: true, ..base }));
+        assert!(can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Gpu, ..base }));
+        assert!(can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Only, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Off, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { policy: Policy::Pinned, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { transparent: true, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { terminal_policy: true, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { launcher: true, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { cpu_draws: true, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { has_window: false, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { finished: true, ..base }));
+        assert!(!can_demote_surface_to_cpu(DemoteCpuInput { cpu_boot_enabled: false, ..base }));
+    }
 }

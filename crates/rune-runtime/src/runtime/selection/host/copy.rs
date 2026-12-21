@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use crate::runtime::selectable::virtual_selection::{
     MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, offscreen_piece,
 };
-use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection, VirtualDocumentCopyRange};
+use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection, VirtualDocumentCopyRange, copy_slice_aligned};
 use crate::runtime::{RuntimeCore, ViewDriver};
 
 use super::types::VirtualSelectionEndpoint;
@@ -79,7 +79,7 @@ impl RuntimeCore {
         if let Some(text) = self.try_host_doc_copy_pair(list_node, anchor, focus, ra, rb, Some(state)) {
             return Some(text);
         }
-        let sel = self.collect_host_pair_selection(app, anchor, focus, None)?;
+        let sel = self.collect_host_pair_selection(app, anchor, focus, None, false)?;
         Some(sel.text)
     }
 
@@ -135,8 +135,18 @@ impl RuntimeCore {
         base: Option<usize>,
     ) -> Option<TextSelection> {
         let (anchor, focus) = self.active_host_endpoints()?;
-        let sel = self.collect_host_pair_selection(app, &anchor, &focus, base)?;
+        let sel = self.collect_host_pair_selection(app, &anchor, &focus, base, true)?;
         (!sel.text.is_empty() || sel.truncated()).then_some(sel)
+    }
+
+    /// Collects only the joined plain text for the active `host_owned` selection, skipping
+    /// per-piece [`SelectedText`] allocations and strictly interior unmounted row builds when a
+    /// plain-text reader is attached. Returns `None` when empty and untruncated, or when an
+    /// endpoint's `child_path` is missing.
+    #[doc(hidden)] pub fn collect_host_selection_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        let (anchor, focus) = self.active_host_endpoints()?;
+        let sel = self.collect_host_pair_selection(app, &anchor, &focus, None, false)?;
+        (!sel.text.is_empty() || sel.truncated()).then_some(sel.text)
     }
 
     /// Collects `(text, html)` for the active `host_owned` selection, running any enclosing
@@ -148,7 +158,7 @@ impl RuntimeCore {
         let (anchor, focus) = self.active_host_endpoints()?;
         let list_node = self.selection_live(anchor.list_path())?;
         if let Some(p) = self.host_selection_copy_provider(list_node, &anchor, &focus) {
-            let sel = self.collect_host_pair_selection(app, &anchor, &focus, Some(p))?;
+            let sel = self.collect_host_pair_selection(app, &anchor, &focus, Some(p), true)?;
             if sel.text.is_empty() && !sel.truncated() {
                 return None;
             }
@@ -157,7 +167,7 @@ impl RuntimeCore {
                     .unwrap_or_else(|| (sel.text, self.copy_html())),
             );
         }
-        let sel = self.collect_host_pair_selection(app, &anchor, &focus, None)?;
+        let sel = self.collect_host_pair_selection(app, &anchor, &focus, None, false)?;
         (!sel.text.is_empty() || sel.truncated()).then(|| (sel.text, self.copy_html()))
     }
 
@@ -169,6 +179,7 @@ impl RuntimeCore {
         anchor: &VirtualSelectionEndpoint,
         focus: &VirtualSelectionEndpoint,
         base: Option<usize>,
+        need_pieces: bool,
     ) -> Option<TextSelection> {
         let list_path = anchor.list_path();
         let list_node = self.selection_live(list_path)?;
@@ -183,7 +194,7 @@ impl RuntimeCore {
         }
         let (r0, r1) = (ra.min(rb), ra.max(rb));
         let mut backward = rb < ra;
-        let mut texts = Vec::new();
+        let mut texts = need_pieces.then(Vec::new);
         let mut out = CopyJoin::default();
         let mut unbuilt_rows = 0usize;
         let mut truncated = false;
@@ -207,7 +218,7 @@ impl RuntimeCore {
                 base,
                 base_str,
                 &mut out,
-                &mut texts,
+                texts.as_mut(),
             );
             match outcome {
                 Ok(RowStepOutcome::Continue) => {}
@@ -222,7 +233,7 @@ impl RuntimeCore {
                 }
             }
         }
-        Some(TextSelection { texts, text: out.finish(), backward, truncated })
+        Some(TextSelection { texts: texts.unwrap_or_default(), text: out.finish(), backward, truncated })
     }
 
     fn host_selection_copy_provider(
@@ -257,7 +268,7 @@ impl RuntimeCore {
         base: Option<usize>,
         base_str: Option<&str>,
         out: &mut CopyJoin,
-        texts: &mut Vec<SelectedText>,
+        mut texts: Option<&mut Vec<SelectedText>>,
     ) -> Result<RowStepOutcome, ()> {
         let Some(v) = self.commit.virtuals.get(list_path) else {
             return Ok(RowStepOutcome::MissingChild);
@@ -339,10 +350,16 @@ impl RuntimeCore {
                     continue;
                 }
                 let Some(spec) = self.tree.node(j).text() else { continue };
-                let piece = self.selected_piece(j, a..b, base);
                 let beside = prev.is_some_and(|p| self.beside(p, j));
-                let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);
-                texts.push(piece);
+                let capped = if let Some(dst) = texts.as_deref_mut() {
+                    let piece = self.selected_piece(j, a..b, base);
+                    let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);
+                    dst.push(piece);
+                    capped
+                } else {
+                    let slice = copy_slice_aligned(spec, a, b).unwrap_or_default();
+                    out.push(spec, a..b, &slice, beside, max_bytes)
+                };
                 prev = Some(j);
                 if capped {
                     return Ok(RowStepOutcome::ByteCapped);
@@ -358,6 +375,27 @@ impl RuntimeCore {
             return Ok(RowStepOutcome::ByteCapped);
         }
         *unbuilt_rows += 1;
+        if !is_start_row
+            && !is_end_row
+            && let Some(gp) = group_path
+            && let Some(capped) = self.try_append_plain_unmounted_row(
+                v,
+                app.states_ref(),
+                list_path,
+                gp,
+                r,
+                base,
+                max_bytes,
+                out,
+                texts.as_deref_mut(),
+            )
+        {
+            return Ok(if capped {
+                RowStepOutcome::ByteCapped
+            } else {
+                RowStepOutcome::Continue
+            });
+        }
         let mut built = Vec::new();
         let mut ignored = Vec::new();
         self.build_unmounted_row(app, list_path, r, &mut built, &mut ignored);
@@ -423,10 +461,16 @@ impl RuntimeCore {
                 }
                 continue;
             }
-            let piece = offscreen_piece(t, a..b, base_str);
             let beside = !first_in_row && t.tab_before;
-            let capped = out.push(&t.spec, a..b, piece.text(), beside, max_bytes);
-            texts.push(piece);
+            let capped = if let Some(dst) = texts.as_deref_mut() {
+                let piece = offscreen_piece(t, a..b, base_str);
+                let capped = out.push(&t.spec, a..b, piece.text(), beside, max_bytes);
+                dst.push(piece);
+                capped
+            } else {
+                let slice = t.spec.copy_slice(a as u32, b as u32).unwrap_or_default();
+                out.push(&t.spec, a..b, &slice, beside, max_bytes)
+            };
             first_in_row = false;
             if capped {
                 return Ok(RowStepOutcome::ByteCapped);

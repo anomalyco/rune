@@ -379,3 +379,33 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_ne!(op, OP_CONVERT_S_TO_F, "unexpected OpConvertSToF for typed f32 local");
     });
 }
+
+#[test]
+fn loop_continuing_sees_post_break_half_var_in_logical_half_env() {
+    let src = r#"
+enable f16;
+const x = vec2<f32>(1.0, 2.0);
+@group(0) @binding(0) var<storage, read_write> out: u32;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    loop {
+        break;
+        var x: vec2h;
+        continuing {
+            let bits = bitcast<u32>(x);
+            out = bits;
+        }
+    }
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("continuing block must match AST-scoped vec2h var over module f32 const");
+    let mut pack_half = 0usize;
+    for_each_spv_inst(&spv, |op, inst| {
+        if op == OP_EXT_INST && inst.len() >= 5 && inst[3] == 1 && inst[4] == 58 {
+            pack_half += 1;
+        }
+    });
+    assert_eq!(pack_half, 1, "expected PackHalf2x16 for bitcast<u32>(x) of shadowed vec2h");
+}

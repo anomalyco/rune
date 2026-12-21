@@ -43,7 +43,7 @@ impl BreakGroupPlan {
     /// emergency-break measurement) and folds the widest non-space group width into `w_lo`.
     #[inline]
     pub(in crate::paragraphs) fn from_ascii_cfg(ascii: &AsciiLine, fw: FixedWrapCfg) -> Option<Self> {
-        if !ascii.all_positive { return None; }
+        if !ascii.all_positive || fw.hang.is_some() { return None; }
         if fw.proportional {
             let plan = ascii.shape_plan.as_ref()?;
             if plan.letter_spacing != 0.0 || plan.word_spacing != 0.0 { return None; }

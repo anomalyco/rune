@@ -343,6 +343,31 @@ impl WaylandResize {
     )
 }
 
+/// Masks compositor `configure` axes superseded by an unflushed client-requested staged size
+/// (nonzero `geom.size` while not awaiting a `request_size_configure` `Fit*` roundtrip) to `0`
+/// so [`apply_wayland_configure_with_scale`] preserves `current_size` on those axes while still
+/// adopting compositor-controlled `0` stretched axes and pending `Fit*` responses.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
+))]
+#[doc(hidden)] pub const fn filter_stale_configure_size(
+    configured: (u32, u32),
+    staged_size: Option<(u32, u32)>,
+    pending_fit_resize: bool,
+) -> (u32, u32) {
+    if pending_fit_resize {
+        return configured;
+    }
+    match staged_size {
+        Some((sw, sh)) => (
+            if sw != 0 { 0 } else { configured.0 },
+            if sh != 0 { 0 } else { configured.1 },
+        ),
+        None => configured,
+    }
+}
+
 /// Like [`apply_wayland_configure`], computing expected swapchain dimensions from an exact
 /// Wayland [`SurfaceScale`] so fractional 120ths match `wp_viewport` buffers without `f32` drift.
 #[cfg(all(

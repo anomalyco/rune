@@ -156,13 +156,6 @@ pub(super) fn decode_fetched_font_keep_wire(
     }
 }
 
-/// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
-/// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
-/// inputs.
-pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
-    decode_fetched_font_keep_wire(url, bytes, window).map(DecodedFetchedFont::into_sfnt)
-}
-
 /// Guard keeping a `document.fonts` watcher active while a web app is running so browser/system
 /// fallback runs pick up host-page CSS `@font-face` fonts as soon as they finish loading.
 pub(super) struct FontWatch {

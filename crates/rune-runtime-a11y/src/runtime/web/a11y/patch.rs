@@ -10,7 +10,9 @@ use std::borrow::Cow;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use std::rc::Rc;
 
-use rune_json::{Value, json};
+#[cfg(any(test, feature = "test-helpers"))]
+use rune_json::json;
+use rune_json::{JsonError, JsonWriter, Value};
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod cached;
@@ -53,6 +55,16 @@ fn json_f32_1(v: f32) -> f64 {
     if !v.is_finite() { return 0.0; }
     let r = (f64::from(clean_zero(v)) * 10.0).round() / 10.0;
     if r == 0.0 { 0.0 } else { r }
+}
+
+/// Writes `v` matching `Value::Display` (non-finite floats serialize as `null`).
+#[inline] fn write_f64(w: &mut JsonWriter<'_, String>, v: f64) -> Result<(), JsonError> {
+    if v.is_finite() { w.f64(v) } else { w.null() }
+}
+#[inline] fn write_rect(w: &mut JsonWriter<'_, String>, key: &str, rect: [f32; 4]) -> Result<(), JsonError> {
+    w.key(key)?; w.begin_array()?;
+    for v in rect { w.f64(json_f32_1(v))?; }
+    w.end_array()
 }
 
 /// HTML tag `bridge.js` creates for `item`.
@@ -143,6 +155,8 @@ impl SentItem {
         &self.0.path
     }
 
+    #[inline] pub(super) fn as_item(&self) -> &A11yItem { &self.0 }
+
     /// Zero-clone equality against an unnormalized `raw` item shifted by `parent_origin` and
     /// `scroll_base`.
     #[doc(hidden)] pub fn matches_ref(
@@ -163,7 +177,7 @@ impl SentItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
             live, range, value_text, disabled, disabled_pressable, busy, scroll, aria, dir, lang,
-            custom_action, test_id, secure,
+            custom_action, test_id, secure, label_only, shaped_width, clip_box,
         } = &self.0;
         *kind == raw.kind
             && *path == raw.path
@@ -198,6 +212,7 @@ impl SentItem {
             && *custom_action == raw.custom_action
             && *test_id == raw.test_id
             && *secure == raw.secure
+            && *label_only == raw.label_only && *shaped_width == raw.shaped_width && *clip_box == raw.clip_box
     }
 
     #[doc(hidden)] pub fn to_patch_json(&self) -> Value {
@@ -205,104 +220,105 @@ impl SentItem {
     }
 }
 
-/// The JSON fields `bridge.js` reads for one item; `parent` overrides the item's own `parent` for
-/// the full-tree dump (a patch upsert clears it, since it stands in its parent's child order).
-#[doc(hidden)] pub fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> Vec<(String, Value)> {
-    let mut obj = Vec::new();
+/// Streams the JSON object `bridge.js` reads for one item without intermediate [`Value`] trees;
+/// `parent` overrides the item's own `parent` for full-tree dumps (a patch upsert passes `None`,
+/// since the item stands in its parent's child order).
+pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, parent: Option<usize>) -> Result<(), JsonError> {
     let aria = &it.aria;
-    obj.push(("k".into(), json!(it.kind)));
-    obj.push(("p".into(), json!(&it.path)));
-    obj.push(("r".into(), json!(it.rect.map(json_f32_1))));
-    if it.font_size != 0.0 { obj.push(("s".into(), json!(json_f32_1(it.font_size)))); }
-    if let Some(l) = it.level { obj.push(("l".into(), json!(l))); }
-    if let Some(x) = it.expanded { obj.push(("x".into(), json!(x))); }
-    if !it.text.is_empty() { obj.push(("t".into(), json!(&it.text))); }
-    if !it.description.is_empty() { obj.push(("d".into(), json!(&it.description))); }
-    if !it.value.is_empty() { obj.push(("v".into(), json!(&it.value))); }
-    if let Some(pr) = it.pressed { obj.push(("pr".into(), json!(pr))); }
-    if let Some(s) = it.selected { obj.push(("se".into(), json!(s))); }
-    if let Some(c) = it.checked { obj.push(("c".into(), json!(c))); }
+    w.begin_object()?; w.field_str("k", it.kind)?; w.field_str("p", &it.path)?; write_rect(w, "r", it.rect)?;
+    if it.font_size != 0.0 { w.field_f64("s", json_f32_1(it.font_size))?; }
+    if let Some(l) = it.level { w.field_u64("l", u64::from(l))?; }
+    if let Some(x) = it.expanded { w.field_bool("x", x)?; }
+    if !it.text.is_empty() { w.field_str("t", &it.text)?; }
+    if !it.description.is_empty() { w.field_str("d", &it.description)?; }
+    if !it.value.is_empty() { w.field_str("v", &it.value)?; }
+    if let Some(pr) = it.pressed { w.field_str("pr", pr)?; }
+    if let Some(s) = it.selected { w.field_bool("se", s)?; }
+    if let Some(c) = it.checked { w.field_str("c", c)?; }
     if let Some((pos, size)) = it.set {
-        obj.push(("n".into(), match size {
-            Some(n) => json!([pos, n]),
-            None => json!([pos, -1]),
-        }));
+        w.key("n")?; w.begin_array()?; w.u64(pos as u64)?;
+        match size { Some(n) => w.u64(n as u64)?, None => w.i64(-1)? }
+        w.end_array()?;
     }
-    if let Some(lv) = it.live { obj.push(("lv".into(), json!(lv))); }
-    if let Some([min, max, val]) = it.range { obj.push(("rg".into(), json!([min, max, val]))); }
-    if !it.value_text.is_empty() { obj.push(("vt".into(), json!(&it.value_text))); }
-    if it.disabled { obj.push(("dis".into(), json!(true))); }
-    if it.disabled_pressable { obj.push(("dp".into(), json!(true))); }
-    if it.busy { obj.push(("b".into(), json!(true))); }
-    if let Some(g) = it.tag { obj.push(("g".into(), json!(g))); }
-    if let Some(o) = it.role { obj.push(("o".into(), json!(o))); }
-    if let Some(a) = parent { obj.push(("a".into(), json!(a))); }
-    if let Some(id) = it.id.as_deref() { obj.push(("i".into(), json!(id))); }
-    if let Some(h) = it.href.as_deref() { obj.push(("h".into(), json!(h))); }
+    if let Some(lv) = it.live { w.field_str("lv", lv)?; }
+    if let Some([min, max, val]) = it.range { w.key("rg")?; w.begin_array()?; write_f64(w, min)?; write_f64(w, max)?; write_f64(w, val)?; w.end_array()?; }
+    if !it.value_text.is_empty() { w.field_str("vt", &it.value_text)?; }
+    if it.disabled { w.field_bool("dis", true)?; }
+    if it.disabled_pressable { w.field_bool("dp", true)?; }
+    if it.busy { w.field_bool("b", true)?; }
+    if let Some(g) = it.tag { w.field_str("g", g)?; }
+    if let Some(o) = it.role { w.field_str("o", o)?; }
+    if let Some(a) = parent { w.field_u64("a", a as u64)?; }
+    if let Some(id) = it.id.as_deref() { w.field_str("i", id)?; }
+    if let Some(h) = it.href.as_deref() { w.field_str("h", h)?; }
     if let Some(f) = it.font.as_ref() {
-        let arr = match f.text_transform {
-            Some(tt) => json!([&f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
-            None => json!([&f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
-        };
-        obj.push(("f".into(), arr));
+        w.key("f")?; w.begin_array()?; w.str(&f.family)?;
+        write_f64(w, f64::from(f.weight))?; write_f64(w, f64::from(f.line_height))?; write_f64(w, f64::from(f.tracking))?;
+        w.bool(f.italic)?; w.str(f.align)?;
+        if let Some(tt) = f.text_transform { w.str(tt)?; }
+        w.end_array()?;
     }
-    if it.selectable { obj.push(("e".into(), json!(true))); }
-    if let Some([sx, sy]) = it.scroll {
-        obj.push(("sc".into(), json!([json_f32_1(sx), json_f32_1(sy)])));
-    }
-    if aria.multiselectable() { obj.push(("ms".into(), json!(true))); }
-    if aria.required() { obj.push(("rq".into(), json!(true))); }
-    if aria.multiline() { obj.push(("ml".into(), json!(true))); }
-    if aria.read_only() { obj.push(("ro".into(), json!(true))); }
-    if aria.invalid() { obj.push(("inv".into(), json!(true))); }
-    if aria.modal() { obj.push(("mo".into(), json!(true))); }
-    if let Some(so) = aria.sorted_aria() { obj.push(("so".into(), json!(so))); }
-    if let Some(rd) = aria.role_description.as_deref() { obj.push(("rd".into(), json!(rd))); }
-    if let Some(ph) = aria.placeholder.as_deref() { obj.push(("ph".into(), json!(ph))); }
-    if let Some(ks) = aria.shortcut.as_deref() { obj.push(("ks".into(), json!(ks))); }
-    if let Some(hp) = aria.has_popup { obj.push(("hp".into(), json!(hp.as_aria()))); }
-    if let Some(or) = aria.orientation { obj.push(("or".into(), json!(or.as_aria()))); }
-    if let Some(ac) = aria.auto_complete { obj.push(("ac".into(), json!(ac.as_aria()))); }
-    if let Some(cu) = aria.current { obj.push(("cu".into(), json!(cu.as_aria()))); }
-    if let Some(ct) = aria.controls.as_deref() { obj.push(("ct".into(), json!(ct))); }
-    if let Some(ow) = aria.owns.as_deref() { obj.push(("ow".into(), json!(ow))); }
-    if let Some(rc) = aria.row_count { obj.push(("rc".into(), json!(rc))); }
-    if let Some(cc) = aria.column_count { obj.push(("cc".into(), json!(cc))); }
-    if let Some(ri) = aria.row_index { obj.push(("ri".into(), json!(ri))); }
-    if let Some(ci) = aria.column_index { obj.push(("ci".into(), json!(ci))); }
-    if let Some(rs) = aria.row_span { obj.push(("rs".into(), json!(rs.get()))); }
-    if let Some(cs) = aria.column_span { obj.push(("cs".into(), json!(cs.get()))); }
-    if let Some(st) = aria.list_start { obj.push(("st".into(), json!(st))); }
-    if let Some(dir) = it.dir {
-        obj.push(("dir".into(), json!(dir)));
-    }
-    if let Some(lg) = it.lang {
-        obj.push(("lg".into(), json!(lg.as_ref().map_or("", crate::text::Language::as_str))));
-    }
-    if let Some(ca) = it.custom_action.as_deref() {
-        obj.push(("ca".into(), json!(ca)));
-    }
-    if let Some(ti) = it.test_id.as_deref() {
-        obj.push(("ti".into(), json!(ti)));
-    }
-    if it.secure {
-        obj.push(("sec".into(), json!(true)));
-    }
+    if it.selectable { w.field_bool("e", true)?; }
+    if let Some([sx, sy]) = it.scroll { w.key("sc")?; w.begin_array()?; w.f64(json_f32_1(sx))?; w.f64(json_f32_1(sy))?; w.end_array()?; }
+    if aria.multiselectable() { w.field_bool("ms", true)?; }
+    if aria.required() { w.field_bool("rq", true)?; }
+    if aria.multiline() { w.field_bool("ml", true)?; }
+    if aria.read_only() { w.field_bool("ro", true)?; }
+    if aria.invalid() { w.field_bool("inv", true)?; }
+    if aria.modal() { w.field_bool("mo", true)?; }
+    if let Some(so) = aria.sorted_aria() { w.field_str("so", so)?; }
+    if let Some(rd) = aria.role_description.as_deref() { w.field_str("rd", rd)?; }
+    if let Some(ph) = aria.placeholder.as_deref() { w.field_str("ph", ph)?; }
+    if let Some(ks) = aria.shortcut.as_deref() { w.field_str("ks", ks)?; }
+    if let Some(hp) = aria.has_popup { w.field_str("hp", hp.as_aria())?; }
+    if let Some(or) = aria.orientation { w.field_str("or", or.as_aria())?; }
+    if let Some(ac) = aria.auto_complete { w.field_str("ac", ac.as_aria())?; }
+    if let Some(cu) = aria.current { w.field_str("cu", cu.as_aria())?; }
+    if let Some(ct) = aria.controls.as_deref() { w.field_str("ct", ct)?; }
+    if let Some(ow) = aria.owns.as_deref() { w.field_str("ow", ow)?; }
+    if let Some(rc) = aria.row_count { w.field_u64("rc", u64::from(rc))?; }
+    if let Some(cc) = aria.column_count { w.field_u64("cc", u64::from(cc))?; }
+    if let Some(ri) = aria.row_index { w.field_u64("ri", u64::from(ri))?; }
+    if let Some(ci) = aria.column_index { w.field_u64("ci", u64::from(ci))?; }
+    if let Some(rs) = aria.row_span { w.field_u64("rs", u64::from(rs.get()))?; }
+    if let Some(cs) = aria.column_span { w.field_u64("cs", u64::from(cs.get()))?; }
+    if let Some(st) = aria.list_start { w.field_u64("st", st)?; }
+    if let Some(dir) = it.dir { w.field_str("dir", dir)?; }
+    if let Some(lg) = it.lang { w.field_str("lg", lg.as_ref().map_or("", crate::text::Language::as_str))?; }
+    if let Some(ca) = it.custom_action.as_deref() { w.field_str("ca", ca)?; }
+    if let Some(ti) = it.test_id.as_deref() { w.field_str("ti", ti)?; }
+    if it.secure { w.field_bool("sec", true)?; }
+    if it.label_only { w.field_bool("lo", true)?; }
+    if let Some(tw) = it.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
+    if let Some(cb) = it.clip_box { write_rect(w, "cb", cb)?; }
     if !it.runs.is_empty() {
-        let out: Vec<Value> = it.runs.iter().map(|r| {
-            let mut ro = Vec::new();
-            ro.push(("t".into(), json!(&r.text)));
-            if let Some(h) = &r.href { ro.push(("h".into(), json!(h))); }
-            if let Some(p) = &r.path { ro.push(("p".into(), json!(p))); }
-            if let Some(i) = r.link { ro.push(("i".into(), json!(i))); }
-            if let Some(d) = &r.description { ro.push(("d".into(), json!(d))); }
-            if let Some(rect) = r.rect { ro.push(("r".into(), json!(rect.map(json_f32_1)))); }
-            if let Some(lg) = r.lang { ro.push(("lg".into(), json!(lg.as_str()))); }
-            Value::Object(ro)
-        }).collect();
-        obj.push(("u".into(), Value::Array(out)));
+        w.key("u")?; w.begin_array()?;
+        for r in &it.runs {
+            w.begin_object()?;
+            w.field_str("t", &r.text)?;
+            if let Some(h) = r.href.as_deref() { w.field_str("h", h)?; }
+            if let Some(p) = r.path.as_deref() { w.field_str("p", p)?; }
+            if let Some(i) = r.link { w.field_u64("i", i as u64)?; }
+            if let Some(d) = r.description.as_deref() { w.field_str("d", d)?; }
+            if let Some(rect) = r.rect { write_rect(w, "r", rect)?; }
+            if let Some(lg) = r.lang { w.field_str("lg", lg.as_str())?; }
+            if let Some(tw) = r.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
+            if let Some(sw) = r.soft_wrap_slack { w.field_f64("sw", json_f32_1(sw))?; }
+            if r.sep_before { w.field_u64("sb", 1)?; }
+            w.end_object()?;
+        }
+        w.end_array()?;
     }
-    obj
+    w.end_object()
+}
+
+/// The JSON fields `bridge.js` reads for one item, materialized as [`Value`] entries.
+#[doc(hidden)] pub fn item_json_fields(it: &A11yItem, parent: Option<usize>) -> Vec<(String, Value)> {
+    let mut buf = String::new();
+    let mut w = JsonWriter::compact(&mut buf);
+    write_item_json(&mut w, it, parent).expect("valid a11y item json");
+    w.finish().expect("valid a11y item json");
+    rune_json::parse_owned(&buf).expect("valid a11y item json").into_object().expect("a11y item object")
 }
 
 /// Deterministic diff counters for unit tests verifying tier selection and `O(changed)` work.
@@ -355,6 +371,8 @@ struct DiffScratch {
     order_lists: Vec<Vec<usize>>,
     /// First-seen item indices whose keys may need an upsert check.
     upsert_order: Vec<usize>,
+    /// Slots into `order_parents_rc` whose child order changed in the cached diff path.
+    changed_orders: Vec<usize>,
     /// Reusable parent-key to `order_lists` slot map (`usize::MAX` marks dirty-not-yet-slotted).
     parent_slot: HashMap<Rc<str>, usize>,
     /// Reusable key to `(last_item_idx, last_parent_slot)` map for deduplication and removal checks.
@@ -363,6 +381,8 @@ struct DiffScratch {
     old_spans: Vec<(usize, usize)>,
     /// Cached empty root parent key (`""`).
     empty_key: Option<Rc<str>>,
+    /// Reusable compact JSON buffer for full-snapshot `web_a11y` change detection.
+    json_scratch: String,
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -444,6 +464,8 @@ impl PatchState {
     #[doc(hidden)] pub fn synced_build_id(&self) -> Option<u64> {
         self.synced_build_id
     }
+
+    #[inline] pub(super) fn json_scratch_mut(&mut self) -> &mut String { &mut self.scratch.json_scratch }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn last_stats(&self) -> PatchDiffStats {
@@ -725,7 +747,7 @@ impl PatchState {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+#[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
 fn build_patch_value(
     removed: Vec<String>,

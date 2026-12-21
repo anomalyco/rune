@@ -3,25 +3,93 @@
 mod align;
 mod basis;
 pub(crate) mod cull;
+mod cull_cache;
 mod fast_col;
 mod fast_row;
 mod flexible;
 mod setup;
 
-use setup::{compute_constants, determine_available_space, generate_anonymous_flex_items};
-use setup::item_known_dimension_definiteness;
+pub(crate) use cull::step_culled_column;
+pub(crate) use fast_col::{FastColResumeState, step_fast_col};
+pub(crate) use fast_row::{FastChild, FastRowResumeState, step_fast_row};
+use setup::{
+    compute_constants, determine_available_space, generate_anonymous_flex_items,
+    item_known_dimension_definiteness,
+};
 
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
-use crate::scratch::{FlexItem, RectAxisExt, RectAxisSumExt, SizeAxisExt};
+use crate::length::Dimension;
+use crate::scratch::{FlexItem, FrameStacks, RectAxisExt, RectAxisSumExt, SizeAxisExt};
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::root::clear_hidden_subtree;
-use crate::solver::{LayoutSolver, StepOutcome};
+use crate::solver::{FramePhase, LayoutSolver, StepOutcome};
+use crate::style::LayoutStyle;
 use crate::types::{
-    AlignContent, AlignItems, AlignItemsKeyword, Baselines,
-    BoxGenerationMode, BoxSizing, Direction, FlexDirection, JustifyContent, LayoutInput,
-    LayoutOutput, OofCandidates, OofPositioningArea, Overflow, RequestedAxis, RunMode,
-    SizingMode,
+    AlignContent, AlignItems, AlignItemsKeyword, Baselines, BoxGenerationMode, BoxSizing,
+    Direction, FlexDirection, JustifyContent, LayoutInput, LayoutOutput, OofCandidates,
+    OofPositioningArea, Overflow, RequestedAxis, RunMode, SizingMode,
 };
+
+/// Container box metrics resolved once in `enter_flex` and reused by `fast_col`, `fast_row`, and
+/// `compute_constants` to avoid decoding padding, border, and min/max styles twice.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FlexBoxMetrics {
+    pub(super) padding: Rect<f32>,
+    pub(super) border: Rect<f32>,
+    pub(super) pb_sum: Size<f32>,
+    pub(super) adj: Size<f32>,
+    pub(super) min_size: Size<Option<f32>>,
+    pub(super) max_size: Size<Option<f32>>,
+    pub(super) overflow: Point<Overflow>,
+    pub(super) scrollbar_width: f32,
+    pub(super) box_sizing: BoxSizing,
+    pub(super) direction: Direction,
+    pub(super) has_aspect_ratio: bool,
+    pub(super) aspect_ratio: Option<f32>,
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+fn resolve_flex_box_metrics(
+    st: &LayoutStyle,
+    ctx: ContainerCtx,
+    parent_size: Size<Option<f32>>,
+) -> (FlexBoxMetrics, Size<Dimension>) {
+    let padding = st.padding().resolve_or_zero(parent_size.width);
+    let overflow = st.overflow();
+    if st.is_inline_only() {
+        let eff_size = if ctx.sizing_mode == SizingMode::InherentSize {
+            st.size()
+        } else {
+            Size::new(Dimension::AUTO, Dimension::AUTO)
+        };
+        return (
+            FlexBoxMetrics {
+                padding, border: Rect::ZERO, pb_sum: padding.sum_axes() + Size::ZERO,
+                adj: Size::ZERO,
+                min_size: st.min_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
+                max_size: st.max_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
+                overflow, scrollbar_width: 0.0, box_sizing: BoxSizing::BorderBox,
+                direction: Direction::Ltr, has_aspect_ratio: false, aspect_ratio: None,
+            },
+            eff_size,
+        );
+    }
+    let (eff_size, aspect_ratio) = resolve_container_size_and_ratio(st, ctx);
+    let border = st.border().resolve_or_zero(parent_size.width);
+    let pb_sum = padding.sum_axes() + border.sum_axes();
+    let box_sizing = st.box_sizing();
+    let adj = if box_sizing == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+    (
+        FlexBoxMetrics {
+            padding, border, pb_sum, adj,
+            min_size: st.min_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj),
+            max_size: st.max_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj),
+            overflow, scrollbar_width: st.scrollbar_width(), box_sizing, direction: st.direction(),
+            has_aspect_ratio: st.aspect_ratio().is_some(), aspect_ratio,
+        },
+        eff_size,
+    )
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AlgoConstants {
@@ -68,9 +136,6 @@ pub(super) enum HypCrossWait {
 
 #[derive(Debug, Clone)]
 enum FlexStep {
-    Cull(cull::CullResumeState),
-    FastRow(fast_row::FastRowResumeState),
-    FastCol(fast_col::FastColResumeState),
     Base {
         i: u32,
         wait: BaseWait,
@@ -140,35 +205,6 @@ pub(crate) struct FlexResumeState {
     step: FlexStep,
 }
 
-#[inline]
-fn wrap_resume_step(
-    solver: &LayoutSolver<'_, '_>,
-    node: crate::store::SlotId,
-    ctx: ContainerCtx,
-    input: LayoutInput,
-    constants: AlgoConstants,
-    available_space: Size<AvailableSpace>,
-    in_whole_rows_col: bool,
-    step: FlexStep,
-) -> FlexResumeState {
-    let item_len = solver.store.scratch.flex_items.len() as u32;
-    let line_len = solver.store.scratch.flex_lines.len() as u32;
-    FlexResumeState {
-        node,
-        ctx,
-        input,
-        constants,
-        available_space,
-        in_whole_rows_col,
-        cross_remeasured: false,
-        item_base: item_len,
-        item_end: item_len,
-        line_base: line_len,
-        line_end: line_len,
-        step,
-    }
-}
-
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn resolve_normal_alignment(alignment: AlignItems) -> AlignItems {
     match alignment.keyword {
@@ -199,33 +235,32 @@ pub(super) fn measure_input(
 
 pub(crate) fn enter_flex(
     solver: &mut LayoutSolver<'_, '_>,
+    frames: &mut FrameStacks,
     node: crate::store::SlotId,
     inputs: LayoutInput,
     ctx: ContainerCtx,
-) -> (Option<FlexResumeState>, StepOutcome) {
+) -> (Option<FramePhase>, StepOutcome) {
     let idx = node.0 as usize;
     let st = &solver.store.styles[idx];
-    let (eff_size, aspect_ratio) = resolve_container_size_and_ratio(st, ctx);
+    let (metrics, eff_size) = resolve_flex_box_metrics(st, ctx, inputs.parent_size);
     let whole_col = st.whole_rows_column();
-    let padding = st.padding().resolve_or_zero(inputs.parent_size.width);
-    let border = st.border().resolve_or_zero(inputs.parent_size.width);
-    let pb_sum = padding.sum_axes() + border.sum_axes();
-    let adj = if st.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
-
-    let min_size = st.min_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj);
-    let max_size = st.max_size().maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj);
     let clamped_style = if inputs.sizing_mode == SizingMode::InherentSize {
-        eff_size.maybe_resolve(inputs.parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj).maybe_clamp(min_size, max_size)
+        eff_size
+            .maybe_resolve(inputs.parent_size)
+            .maybe_apply_aspect_ratio(metrics.aspect_ratio)
+            .maybe_add(metrics.adj)
+            .maybe_clamp(metrics.min_size, metrics.max_size)
     } else {
         Size::NONE
     };
-    let mm_def = min_size.zip_map(max_size, |a, b| match (a, b) {
+    let mm_def = metrics.min_size.zip_map(metrics.max_size, |a, b| match (a, b) {
         (Some(a), Some(b)) if b <= a => Some(a),
         _ => None,
     });
-    let mut styled_known = inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
+    let mut styled_known =
+        inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(metrics.pb_sum));
     if inputs.run_mode == RunMode::ComputeSize {
-        let overflow = st.overflow();
+        let overflow = metrics.overflow;
         // Only `Overflow::Scroll` axes collapse on `MinContent` probes (`Overflow` has no `Auto`
         // variant here); `Overflow::Hidden` and `Clip` keep their intrinsic `min-content` size,
         // while zero automatic minimum size stays handled by `overflow_auto_min`.
@@ -236,22 +271,25 @@ pub(crate) fn enter_flex(
             && inputs.available_space.height == AvailableSpace::MinContent
             && overflow.y == Overflow::Scroll;
         if scroll_min_x || scroll_min_y {
-            let raw_sw = st.scrollbar_width();
-            let sw = if raw_sw.is_finite() { raw_sw.max(0.0) } else { 0.0 };
+            let sw = if metrics.scrollbar_width.is_finite() {
+                metrics.scrollbar_width.max(0.0)
+            } else {
+                0.0
+            };
             if scroll_min_x {
                 let gutter_x = if overflow.y == Overflow::Scroll { sw } else { 0.0 };
                 styled_known.width = Some(
-                    (pb_sum.width + gutter_x)
-                        .maybe_clamp(min_size.width, max_size.width)
-                        .max(pb_sum.width),
+                    (metrics.pb_sum.width + gutter_x)
+                        .maybe_clamp(metrics.min_size.width, metrics.max_size.width)
+                        .max(metrics.pb_sum.width),
                 );
             }
             if scroll_min_y {
                 let gutter_y = if overflow.x == Overflow::Scroll { sw } else { 0.0 };
                 styled_known.height = Some(
-                    (pb_sum.height + gutter_y)
-                        .maybe_clamp(min_size.height, max_size.height)
-                        .max(pb_sum.height),
+                    (metrics.pb_sum.height + gutter_y)
+                        .maybe_clamp(metrics.min_size.height, metrics.max_size.height)
+                        .max(metrics.pb_sum.height),
                 );
             }
         }
@@ -279,51 +317,46 @@ pub(crate) fn enter_flex(
                 &mut solver.store.scroll_cull_targets,
                 node,
                 vp_h,
-                padding.top + border.top,
+                metrics.padding.top + metrics.border.top,
             );
         }
         if let Some(tidx) = solver.store.scroll_cull_targets.iter().position(|t| t.list_slot == node) {
             is_cull_target = true;
             if let Some((cull_st, oc)) = cull::try_enter_culled_column(solver, node, eff_inputs, tidx, whole_col) {
-                match (cull_st, oc) {
-                    (None, done @ StepOutcome::Done(_)) => return (None, done),
-                    (Some(cs), push @ StepOutcome::PushChild { .. }) => {
-                        let constants = compute_constants(&solver.store.styles[idx], ctx, styled_known, kd_def, inputs.parent_size, inputs.available_space);
-                        return (
-                            Some(wrap_resume_step(solver, node, ctx, eff_inputs, constants, inputs.available_space, whole_col, FlexStep::Cull(cs))),
-                            push,
-                        );
-                    }
+                return match (cull_st, oc) {
+                    (None, done @ StepOutcome::Done(_)) => (None, done),
+                    (Some(cs), push @ StepOutcome::PushChild { .. }) => (Some(frames.push_cull(cs)), push),
                     _ => unreachable!(),
-                }
+                };
             }
         }
     }
 
     if !is_cull_target {
-        let fast = match solver.store.styles[idx].flex_direction() {
-            FlexDirection::Row => fast_row::try_enter_fast_row(solver, node, eff_inputs, ctx)
-                .map(|(st, oc)| (st.map(FlexStep::FastRow), oc)),
-            FlexDirection::Column => fast_col::try_enter_fast_col(solver, node, eff_inputs, ctx, whole_col)
-                .map(|(st, oc)| (st.map(FlexStep::FastCol), oc)),
-            _ => None,
-        };
-        if let Some((fast_step, oc)) = fast {
-            match (fast_step, oc) {
-                (None, done @ StepOutcome::Done(_)) => return (None, done),
-                (Some(step), push @ StepOutcome::PushChild { .. }) => {
-                    let constants = compute_constants(&solver.store.styles[idx], ctx, styled_known, kd_def, inputs.parent_size, inputs.available_space);
-                    return (
-                        Some(wrap_resume_step(solver, node, ctx, eff_inputs, constants, inputs.available_space, whole_col, step)),
-                        push,
-                    );
+        match solver.store.styles[idx].flex_direction() {
+            FlexDirection::Row => {
+                if let Some((st, oc)) = fast_row::try_enter_fast_row(solver, node, eff_inputs, &metrics) {
+                    return match (st, oc) {
+                        (None, done @ StepOutcome::Done(_)) => (None, done),
+                        (Some(rs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_row(rs)), push),
+                        _ => unreachable!(),
+                    };
                 }
-                _ => unreachable!(),
             }
+            FlexDirection::Column => {
+                if let Some((st, oc)) = fast_col::try_enter_fast_col(solver, node, eff_inputs, &metrics, whole_col) {
+                    return match (st, oc) {
+                        (None, done @ StepOutcome::Done(_)) => (None, done),
+                        (Some(cs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_col(cs)), push),
+                        _ => unreachable!(),
+                    };
+                }
+            }
+            _ => {}
         }
     }
 
-    let constants = compute_constants(&solver.store.styles[idx], ctx, styled_known, kd_def, inputs.parent_size, inputs.available_space);
+    let constants = compute_constants(&solver.store.styles[idx], &metrics, styled_known, kd_def, inputs.available_space);
     let item_base = solver.store.scratch.flex_items.len() as u32;
     let line_base = solver.store.scratch.flex_lines.len() as u32;
     generate_anonymous_flex_items(solver, node, ctx, &constants, whole_col);
@@ -353,7 +386,7 @@ pub(crate) fn enter_flex(
     };
     match step_flex(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(frames.push_flex(state)), push),
     }
 }
 
@@ -364,9 +397,6 @@ pub(crate) fn step_flex(
 ) -> StepOutcome {
     loop {
         match &mut s.step {
-            FlexStep::Cull(cs) => return cull::step_culled_column(solver, cs, child_out.take()),
-            FlexStep::FastRow(fs) => return fast_row::step_fast_row(solver, fs, child_out.take()),
-            FlexStep::FastCol(fs) => return fast_col::step_fast_col(solver, fs, child_out.take()),
             FlexStep::Base { .. } => {
                 if let Some(push) = basis::step_flex_base_size(solver, s, &mut child_out) {
                     return push;

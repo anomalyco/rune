@@ -3,10 +3,3 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_shell::power::*;
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::time::Duration;
-#[cfg(test)]
-#[path = "power/tests.rs"]
-#[allow(unsafe_code)]
-mod tests;

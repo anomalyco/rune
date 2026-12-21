@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast::*;
 use super::check::{Scalar, Type, ValidatedModule, round_up};
@@ -30,6 +30,8 @@ pub(crate) use matrix::{
 };
 #[cfg(test)]
 mod builtins_tests;
+#[cfg(test)]
+mod entry_point_tests;
 #[cfg(test)]
 mod f16_tests;
 #[cfg(test)]
@@ -294,9 +296,18 @@ pub(crate) struct IoField {
     pub(crate) sample_mask: bool,
 }
 
+/// Pre-indexed module-scope symbols with logical `f16` type (empty when `!has_f16`).
+#[derive(Default)]
+pub(crate) struct HalfSymbols<'a> {
+    pub(crate) values: HashSet<&'a str>,
+    pub(crate) funcs: HashSet<&'a str>,
+}
+
 pub(crate) struct SpvBuilder<'a> {
     pub(crate) module: &'a ValidatedModule,
     pub(crate) opts: &'a SpvOptions,
+    pub(crate) has_f16: bool,
+    pub(crate) half_syms: HalfSymbols<'a>,
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
@@ -319,6 +330,7 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) const_bool: HashMap<bool, u32>,
     pub(crate) globals: HashMap<String, GlobalHandle>,
     pub(crate) helper_fns: HashMap<String, (u32, Type, Vec<Type>)>,
+    pub(crate) reachable_globals: Option<HashSet<&'a str>>,
 }
 
 pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
@@ -339,9 +351,10 @@ pub(crate) fn encode_str(s: &str) -> Vec<u32> {
 
 impl<'a> SpvBuilder<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a SpvOptions) -> Self {
+        let has_f16 = f16::module_has_f16(module);
+        let half_syms = if has_f16 { HalfSymbols::new(module) } else { HalfSymbols::default() };
         Self {
-            module,
-            opts,
+            module, opts, has_f16, half_syms,
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
@@ -364,6 +377,7 @@ impl<'a> SpvBuilder<'a> {
             const_bool: HashMap::new(),
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
+            reachable_globals: None,
         }
     }
 
@@ -611,13 +625,14 @@ impl<'a> SpvBuilder<'a> {
     }
 
     fn build(&mut self) -> Result<(), WgslError> {
-        // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
+        // 1. Emit reachable global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private, Workgroup).
         let module = self.module;
-        let reachable = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep));
-        let globals = module.globals().to_vec();
+        let (rf, rg) = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep)).unzip();
+        self.reachable_globals = rg;
         let mut priv_consts = PrivConstCtx::default();
-        for g in &globals {
-            let mut decorate_non_writable = false;
+        for g in module.globals() {
+            if self.reachable_globals.as_ref().is_some_and(|rg| !rg.contains(g.name.as_str())) { continue; }
+            let (mut decorate_non_writable, mut arrayed, mut ms) = (false, false, false);
             let mut init_id = None;
             let (sc, block_ty, wrapped) = match g.space {
                 AddressSpace::Uniform => {
@@ -677,7 +692,8 @@ impl<'a> SpvBuilder<'a> {
                             }
                         }
                     }
-                    let inner = self.handle_spv_type(&g.ty, self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name))?;
+                    (arrayed, ms) = (self.global_is_depth_array_2d(&g.name), self.global_is_ms_2d(&g.name));
+                    let inner = self.handle_spv_type(&g.ty, arrayed, ms)?;
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
@@ -695,7 +711,6 @@ impl<'a> SpvBuilder<'a> {
                     (SC_PRIVATE, inner, false)
                 }
                 AddressSpace::Workgroup => {
-                    if reachable.as_ref().is_some_and(|(_, rg)| !rg.contains(g.name.as_str())) { continue; }
                     reject_runtime_array(module, &g.ty)?;
                     (SC_WORKGROUP, self.spv_type_for(&g.ty, false)?, false)
                 }
@@ -728,8 +743,6 @@ impl<'a> SpvBuilder<'a> {
                     AccessMode::ReadWrite => {}
                 }
             }
-            let arrayed = sc == SC_UNIFORM_CONSTANT && self.global_is_depth_array_2d(&g.name);
-            let ms = sc == SC_UNIFORM_CONSTANT && self.global_is_ms_2d(&g.name);
             self.globals.insert(
                 g.name.clone(),
                 GlobalHandle { var_id, storage_class: sc, ty: g.ty.clone(), wrapped_block: wrapped, arrayed, ms },
@@ -737,20 +750,20 @@ impl<'a> SpvBuilder<'a> {
         }
 
         // 2. Emit helper functions first so entry points can call them.
-        let funcs = self.module.ast.functions.clone();
-        for f in topo_sorted_helpers(&funcs) {
-            if reachable.as_ref().is_some_and(|(rf, _)| !rf.contains(f.name.as_str())) { continue; }
+        for f in topo_sorted_helpers(&module.ast.functions) {
+            if rf.as_ref().is_some_and(|fns| !fns.contains(f.name.as_str())) { continue; }
             expr::emit_helper_fn(self, f)?;
         }
 
         // 3. Emit entry points.
-        for f in &funcs {
+        for f in &module.ast.functions {
             if let Some(stage) = entry_stage(&f.attrs) {
-                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) {
-                    continue;
-                }
+                if self.opts.entry_point.as_deref().is_some_and(|n| n != f.name) { continue; }
                 expr::emit_entry_point(self, f, stage)?;
             }
+        }
+        if self.entry_points.is_empty() && let Some(ep) = self.opts.entry_point.as_deref() {
+            return Err(WgslError::msg(format!("SPIR-V: entry point '{ep}' not found")));
         }
         Ok(())
     }
@@ -768,21 +781,11 @@ impl<'a> SpvBuilder<'a> {
         // Capabilities
         push_inst(&mut out, OP_CAPABILITY, &[1]); // Shader
         if self.need_sample_rate_shading { push_inst(&mut out, OP_CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]); }
-        if self.need_storage_ext_formats {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]);
-        }
-        if self.need_image_query {
-            push_inst(&mut out, OP_CAPABILITY, &[50]); // ImageQuery
-        }
-        if self.need_derivative_control {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]);
-        }
-        if self.need_storage_read_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);
-        }
-        if self.need_storage_write_without_fmt {
-            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
-        }
+        if self.need_storage_ext_formats { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]); }
+        if self.need_image_query { push_inst(&mut out, OP_CAPABILITY, &[50]); } // ImageQuery
+        if self.need_derivative_control { push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]); }
+        if self.need_storage_read_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]); }
+        if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
         self.emit_f16_capabilities(&mut out);
         // GLSL.std.450 import
         let mut ext_words = vec![self.glsl_ext_id];

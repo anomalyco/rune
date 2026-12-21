@@ -2,7 +2,6 @@
 //! siblings are checked too; a `virtualize` list's own rows are checked as it windows them.
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::hash::{Hash, Hasher};
 
 use crate::El;
 use crate::runtime::{HashMap, HashSet};
@@ -132,7 +131,7 @@ fn panic_on_duplicates(duplicates: &[DuplicateKey]) -> ! {
 /// Per-runtime sibling key diagnostic state: records duplicate sibling keys for every commit,
 /// collects opt-in `--tree` key warnings, and enforces opt-in strict panic mode
 /// (`Runtime::strict_keys`, `App::strict_keys`, or `RUNE_STRICT_KEYS=1`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 #[doc(hidden)] pub struct KeyDiagnostics {
     /// Opt-in tooling checks (`--tree` / `Runtime::enable_key_warnings`). `None` keeps commits
     /// free of unkeyed-shift warning collection outside debug builds.
@@ -267,147 +266,251 @@ impl KeyDiagnostics {
 }
 
 /// Generation-stamped open-addressed hash table for single-pass sibling key uniqueness checks.
-/// Clearing between sibling lists costs O(1) (incrementing `stamp`), and allocations stop once
-/// `slots` has grown past `2 * widest_parent`.
+/// Each 8-byte slot packs a 16-bit generation stamp (`48..64`) and a 48-bit key fingerprint
+/// (`0..48`). Clearing between sibling lists costs O(1) (clearing slots only on `u16` wraparound),
+/// and allocations stop once `slots` has grown past `2 * widest_parent`.
 #[derive(Default)]
 #[doc(hidden)] pub struct SeenHashes {
-    #[doc(hidden)] pub slots: Vec<(u32, u64)>,
-    #[doc(hidden)] pub stamp: u32,
+    #[doc(hidden)] pub slots: Vec<u64>,
+    #[doc(hidden)] pub stamp: u16,
 }
 
 impl SeenHashes {
-    #[inline]
-    fn hash_key(key: &str) -> u64 {
-        let mut h = rune_core::fx::FxHasher::default();
-        key.hash(&mut h);
-        h.finish()
+    #[doc(hidden)] pub const HASH_MASK: u64 = (1u64 << 48) - 1;
+    const STAMP_SHIFT: u32 = 48;
+    const STAMP_MASK: u64 = !Self::HASH_MASK;
+
+    #[inline(always)]
+    fn stamp_tag(stamp: u16) -> u64 { u64::from(stamp) << Self::STAMP_SHIFT }
+
+    #[inline(always)]
+    fn slot_index(fp: u64, mask: usize) -> usize { ((fp ^ (fp >> 32)) as usize) & mask }
+
+    #[inline(always)]
+    fn has_hoisted_cap(cap: usize, used: usize, add: usize) -> bool {
+        cap >= used.saturating_add(add).saturating_mul(2) && cap.is_power_of_two()
     }
 
     #[inline]
-    fn slot_index(h: u64, mask: usize) -> usize {
-        ((h ^ (h >> 32)) as usize) & mask
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn begin(&mut self) -> u32 {
+    #[doc(hidden)] pub fn begin(&mut self) -> u16 {
         let next = self.stamp.wrapping_add(1);
-        if next == 0 {
-            self.slots.fill((0, 0));
-            self.stamp = 1;
-            1
-        } else {
-            self.stamp = next;
-            next
-        }
+        if next == 0 { self.slots.fill(0); self.stamp = 1; 1 } else { self.stamp = next; next }
     }
 
     #[cold]
     #[inline(never)]
-    fn grow(&mut self, stamp: u32) {
+    fn grow(&mut self, stamp: u16) {
         let new_len = (self.slots.len() * 2).max(32);
-        let mask = new_len - 1;
-        let mut next = vec![(0u32, 0u64); new_len];
-        for &(s, h) in &self.slots {
-            if s != stamp {
-                continue;
-            }
-            let mut idx = Self::slot_index(h, mask);
-            while next[idx].0 == stamp {
-                idx = (idx + 1) & mask;
-            }
-            next[idx] = (stamp, h);
+        let (mask, tag) = (new_len - 1, Self::stamp_tag(stamp));
+        let mut next = vec![0u64; new_len];
+        for &entry in &self.slots {
+            if (entry & Self::STAMP_MASK) != tag { continue; }
+            let mut idx = Self::slot_index(entry & Self::HASH_MASK, mask);
+            while (next[idx] & Self::STAMP_MASK) == tag { idx = (idx + 1) & mask; }
+            next[idx] = entry;
         }
         self.slots = next;
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn insert(&mut self, stamp: u32, h: u64, count: &mut usize) -> bool {
-        if self.slots.is_empty() || (*count + 1) * 2 > self.slots.len() {
-            self.grow(stamp);
-        }
-        let mask = self.slots.len() - 1;
-        let mut idx = Self::slot_index(h, mask);
+    /// Inserts the lower-48-bit fingerprint of `h` into `slots` assuming `slots.len()` is a
+    /// power of two exceeding the total entries inserted under `tag`. Returns `false` on a
+    /// fingerprint match; callers must confirm exact key bytes to rule out a 48-bit collision.
+    #[inline(always)]
+    fn insert_no_grow(slots: &mut [u64], mask: usize, tag: u64, h: u64) -> bool {
+        let fp = h & Self::HASH_MASK;
+        let (entry, mut idx) = (tag | fp, Self::slot_index(fp, mask));
         loop {
-            let slot = &mut self.slots[idx];
-            if slot.0 != stamp {
-                *slot = (stamp, h);
-                *count += 1;
-                return true;
-            }
-            if slot.1 == h {
-                return false;
-            }
+            let cur = slots[idx];
+            if (cur & Self::STAMP_MASK) != tag { slots[idx] = entry; return true; }
+            if cur == entry { return false; }
             idx = (idx + 1) & mask;
         }
     }
 
-    fn unique_spilled<'a>(
-        &mut self,
-        prefix: &[&str; 8],
-        ninth: &str,
-        rest: impl Iterator<Item = &'a str>,
-    ) -> bool {
-        let stamp = self.begin();
-        let mut count = 0usize;
-        for &k in prefix {
-            if !self.insert(stamp, Self::hash_key(k), &mut count) {
-                return false;
+    #[inline]
+    #[doc(hidden)] pub fn insert(&mut self, stamp: u16, h: u64, count: &mut usize) -> bool {
+        if self.slots.is_empty() || (*count + 1) * 2 > self.slots.len() { self.grow(stamp); }
+        let mask = self.slots.len() - 1;
+        let inserted = Self::insert_no_grow(&mut self.slots, mask, Self::stamp_tag(stamp), h);
+        if inserted { *count += 1; }
+        inserted
+    }
+
+    fn unique_slice_stamped(&mut self, stamp: u16, start: usize, kids: &[El], used: usize) -> bool {
+        #[inline(always)]
+        fn scan(kids: &[El], start: usize, mut ins: impl FnMut(u64) -> bool) -> bool {
+            kids[start..].iter().enumerate().all(|(o, c)| {
+                c.key.key_hash().is_none_or(|h| ins(h) || !key_seen_before(&kids[..start + o], c))
+            })
+        }
+        let cap = self.slots.len();
+        if Self::has_hoisted_cap(cap, used, kids.len() - start) {
+            let (slots, mask, tag) = (self.slots.as_mut_slice(), cap - 1, Self::stamp_tag(stamp));
+            scan(kids, start, |h| Self::insert_no_grow(slots, mask, tag, h))
+        } else {
+            let mut count = used;
+            scan(kids, start, |h| self.insert(stamp, h, &mut count))
+        }
+    }
+
+    fn unique_slice_spilled(&mut self, own: &[El], small_idx: &[usize; 8], ninth_idx: usize) -> bool {
+        let (stamp, mut count) = (self.begin(), 0usize);
+        // The first 9 keyed siblings were already confirmed pairwise byte-distinct in `small`;
+        // subsequent siblings still verify against all of `own[..i]` on a fingerprint hit.
+        for &idx in small_idx {
+            if let Some(h) = own[idx].key.key_hash() { let _ = self.insert(stamp, h, &mut count); }
+        }
+        if let Some(h) = own[ninth_idx].key.key_hash() { let _ = self.insert(stamp, h, &mut count); }
+        self.unique_slice_stamped(stamp, ninth_idx + 1, own, count)
+    }
+
+    fn check_slice_fused_stamped(&mut self, stamp: u16, used: usize, kids: &[El]) -> Option<usize> {
+        #[inline(always)]
+        fn scan(kids: &[El], mut ins: impl FnMut(u64) -> bool) -> Option<usize> {
+            let mut first_deep = kids.len();
+            for (i, c) in kids.iter().enumerate() {
+                if let Some(h) = c.key.key_hash() && !ins(h) && key_seen_before(&kids[..i], c) {
+                    return None;
+                }
+                match check_shallow(c) {
+                    Shallow::Clean => {}
+                    Shallow::Dup => return None,
+                    Shallow::Deep => if first_deep == kids.len() { first_deep = i; },
+                }
             }
+            Some(first_deep)
         }
-        if !self.insert(stamp, Self::hash_key(ninth), &mut count) {
-            return false;
+        let cap = self.slots.len();
+        if Self::has_hoisted_cap(cap, used, kids.len()) {
+            let (slots, mask, tag) = (self.slots.as_mut_slice(), cap - 1, Self::stamp_tag(stamp));
+            scan(kids, |h| Self::insert_no_grow(slots, mask, tag, h))
+        } else {
+            let mut count = used;
+            scan(kids, |h| self.insert(stamp, h, &mut count))
         }
-        for k in rest {
-            if !self.insert(stamp, Self::hash_key(k), &mut count) {
-                return false;
-            }
-        }
-        true
     }
 }
 
 rune_core::tls::thread_local! {
-    static SEEN_HASHES: RefCell<SeenHashes> = const {
-        RefCell::new(SeenHashes {
-            slots: Vec::new(),
-            stamp: 0,
-        })
-    };
+    static SEEN_HASHES: RefCell<SeenHashes> = const { RefCell::new(SeenHashes { slots: Vec::new(), stamp: 0 }) };
 }
 
-fn unique_with(shared: &[El], own: &[El], seen: Option<&mut SeenHashes>) -> bool {
-    let mut small: [&str; 8] = [""; 8];
-    let mut iter = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
-    let mut spilled = None;
-    for (n, k) in iter.by_ref().enumerate() {
-        if small[..n].contains(&k) {
-            return false;
+#[inline(always)]
+fn keys_equal(a: &El, b: &El) -> bool {
+    matches!((a.key.as_bytes(), b.key.as_bytes()), (Some(ka), Some(kb)) if ka == kb)
+}
+
+/// Cold exact-byte confirmation run only on a 48-bit fingerprint hit (a real duplicate or a
+/// `~2^-48` hash collision), keeping `SeenHashes` at 8 bytes/slot with zero false positives.
+#[cold]
+#[inline(never)]
+fn key_seen_before(prev: &[El], needle: &El) -> bool {
+    let Some(target) = needle.key.as_bytes() else { return false };
+    prev.iter().any(|c| c.key.as_bytes() == Some(target))
+}
+
+enum Shallow { Clean, Dup, Deep }
+
+#[inline(always)]
+fn check_shallow(c: &El) -> Shallow {
+    if !c.cold.is_none() { return Shallow::Deep; }
+    match c.children.as_slice() {
+        [] => Shallow::Clean,
+        [only] if only.cold.is_none() && only.children.is_empty() => Shallow::Clean,
+        [a, b] if a.cold.is_none() && b.cold.is_none() && a.children.is_empty() && b.children.is_empty() => {
+            if keys_equal(a, b) { Shallow::Dup } else { Shallow::Clean }
         }
-        if n == 8 {
-            spilled = Some(k);
-            break;
-        }
-        small[n] = k;
+        _ => Shallow::Deep,
     }
-    let Some(ninth) = spilled else {
-        return true;
-    };
+}
+
+#[inline(always)]
+fn with_seen_hashes(seen: Option<&mut SeenHashes>, f: impl FnOnce(&mut SeenHashes) -> bool) -> bool {
     match seen {
-        Some(table) => table.unique_spilled(&small, ninth, iter),
+        Some(table) => f(table),
         None => SEEN_HASHES.with(|cell| {
-            if let Ok(mut table) = cell.try_borrow_mut() {
-                table.unique_spilled(&small, ninth, iter)
-            } else {
-                SeenHashes::default().unique_spilled(&small, ninth, iter)
-            }
+            if let Ok(mut table) = cell.try_borrow_mut() { f(&mut table) } else { f(&mut SeenHashes::default()) }
         }),
     }
 }
 
-/// Whether no two of these siblings share a key. A hash collision can say false for unique
-/// keys, which only sends the caller to the exact check. Runs in a single pass and allocates
-/// nothing once the thread-local table has grown to the widest parent.
+fn unique_slice(own: &[El], seen: Option<&mut SeenHashes>) -> bool {
+    if own.len() <= 1 { return true; }
+    if own.len() == 2 { return !keys_equal(&own[0], &own[1]); }
+    if own.len() > 8 && own[0].key.is_some() && own[1].key.is_some() {
+        return with_seen_hashes(seen, |table| {
+            let stamp = table.begin();
+            table.unique_slice_stamped(stamp, 0, own, 0)
+        });
+    }
+    let mut small: [&[u8]; 8] = [&[]; 8];
+    let mut small_idx: [usize; 8] = [0; 8];
+    let mut n = 0usize;
+    for (i, c) in own.iter().enumerate() {
+        let Some(k) = c.key.as_bytes() else { continue };
+        if small[..n].contains(&k) { return false; }
+        if n == 8 { return with_seen_hashes(seen, |table| table.unique_slice_spilled(own, &small_idx, i)); }
+        small[n] = k;
+        small_idx[n] = i;
+        n += 1;
+    }
+    true
+}
+
+#[inline(never)]
+fn unique_pair(shared: &[El], own: &[El], seen: Option<&mut SeenHashes>) -> bool {
+    if shared.len() == 1 && own.len() == 1 { return !keys_equal(&shared[0], &own[0]); }
+    let mut small: [&[u8]; 8] = [&[]; 8];
+    let mut small_pos: [usize; 8] = [0; 8];
+    let (s_len, mut n, mut spill) = (shared.len(), 0usize, None);
+    for (i, c) in shared.iter().enumerate() {
+        let Some(k) = c.key.as_bytes() else { continue };
+        if small[..n].contains(&k) { return false; }
+        if n == 8 { spill = Some((c.key.key_hash(), i + 1, 0)); break; }
+        small[n] = k; small_pos[n] = i; n += 1;
+    }
+    if spill.is_none() {
+        for (i, c) in own.iter().enumerate() {
+            let Some(k) = c.key.as_bytes() else { continue };
+            if small[..n].contains(&k) { return false; }
+            if n == 8 { spill = Some((c.key.key_hash(), s_len, i + 1)); break; }
+            small[n] = k; small_pos[n] = s_len + i; n += 1;
+        }
+    }
+    let Some((ninth_hash, shared_resume, own_resume)) = spill else { return true };
+    with_seen_hashes(seen, |table| {
+        let (stamp, mut count) = (table.begin(), 0usize);
+        for &pos in &small_pos {
+            let item = if pos < s_len { &shared[pos] } else { &own[pos - s_len] };
+            if let Some(h) = item.key.key_hash() { let _ = table.insert(stamp, h, &mut count); }
+        }
+        if let Some(h) = ninth_hash { let _ = table.insert(stamp, h, &mut count); }
+        let s_ok = shared[shared_resume..].iter().enumerate().all(|(o, c)| {
+            c.key.key_hash().is_none_or(|h| table.insert(stamp, h, &mut count) || !key_seen_before(&shared[..shared_resume + o], c))
+        });
+        s_ok && own[own_resume..].iter().enumerate().all(|(o, c)| {
+            c.key.key_hash().is_none_or(|h| table.insert(stamp, h, &mut count) || !(key_seen_before(shared, c) || key_seen_before(&own[..own_resume + o], c)))
+        })
+    })
+}
+
+#[inline]
+fn unique_with(shared: &[El], own: &[El], seen: Option<&mut SeenHashes>) -> bool {
+    if shared.is_empty() {
+        unique_slice(own, seen)
+    } else if own.is_empty() {
+        unique_slice(shared, seen)
+    } else {
+        unique_pair(shared, own, seen)
+    }
+}
+
+/// Whether no two of these siblings share a key. 48-bit fingerprint hits in [`SeenHashes`] are
+/// re-checked against earlier siblings' raw UTF-8 bytes so hash collisions cannot produce false
+/// positives. Runs in a single pass and allocates nothing once the thread-local table has grown
+/// to the widest parent.
 #[doc(hidden)] pub fn unique(shared: &[El], own: &[El], _hashes: &mut Vec<u64>) -> bool {
+    if shared.len() + own.len() <= 1 { return true; }
     unique_with(shared, own, None)
 }
 
@@ -421,38 +524,77 @@ fn shared_children(el: &El) -> &[El] {
     el.memo_children().map_or(&[], |m| &m.children)
 }
 
-fn clean_with(el: &El, seen: &mut SeenHashes) -> bool {
-    if el.memo_children().is_some_and(|m| m.duplicate_keys) {
+#[inline(always)]
+fn clean_one(c: &El, seen: &mut SeenHashes) -> bool {
+    match check_shallow(c) {
+        Shallow::Clean => true,
+        Shallow::Dup => false,
+        Shallow::Deep => clean_with(c, seen),
+    }
+}
+
+#[inline(always)]
+fn clean_children(kids: &[El], seen: &mut SeenHashes) -> bool {
+    kids.iter().all(|c| clean_one(c, seen))
+}
+
+fn check_slice_fused(kids: &[El], seen: &mut SeenHashes) -> bool {
+    let stamp = seen.begin();
+    let Some(first_deep) = seen.check_slice_fused_stamped(stamp, 0, kids) else { return false };
+    first_deep == kids.len() || clean_children(&kids[first_deep..], seen)
+}
+
+#[cold]
+#[inline(never)]
+fn clean_with_cold(el: &El, seen: &mut SeenHashes) -> bool {
+    let memo = el.memo_children();
+    if memo.is_some_and(|m| m.duplicate_keys) {
         return false;
     }
-    if checks_siblings(el) {
-        let shared = shared_children(el);
+    if el.cold.virtual_estimate.is_none() && (memo.is_none() || !el.children.is_empty()) {
+        let shared: &[El] = memo.map_or(&[], |m| &m.children);
         if shared.len() + el.children.len() >= 2 && !unique_with(shared, &el.children, Some(seen)) {
             return false;
         }
     }
-    el.children.iter().all(|c| {
-        if c.children.is_empty() {
-            !c.memo_children().is_some_and(|m| m.duplicate_keys)
-        } else {
-            clean_with(c, seen)
+    clean_children(&el.children, seen)
+}
+
+fn clean_with(el: &El, seen: &mut SeenHashes) -> bool {
+    if !el.cold.is_none() {
+        return clean_with_cold(el, seen);
+    }
+    match el.children.as_slice() {
+        [] => true,
+        [only] => clean_one(only, seen),
+        [a, b] => !keys_equal(a, b) && clean_one(a, seen) && clean_one(b, seen),
+        kids => {
+            if kids.len() > 8 && kids[0].key.is_some() && kids[1].key.is_some() {
+                return check_slice_fused(kids, seen);
+            }
+            unique_slice(kids, Some(seen)) && clean_children(kids, seen)
         }
-    })
+    }
 }
 
 /// Whether no parent in `root` has two children with one key: the per-commit check, which
 /// allocates nothing and skips the subtrees of memos (checked once, when they build).
 #[doc(hidden)] pub fn clean(root: &El) -> bool {
-    if root.memo_children().is_some_and(|m| m.duplicate_keys) {
-        return false;
+    match check_shallow(root) {
+        Shallow::Clean => return true,
+        Shallow::Dup => return false,
+        Shallow::Deep => {}
     }
-    if root.children.is_empty() {
-        return true;
-    }
-    if root.children.len() == 1 && root.memo_children().is_none() {
-        let only = &root.children[0];
-        if only.children.is_empty() {
-            return !only.memo_children().is_some_and(|m| m.duplicate_keys);
+    if !root.cold.is_none() {
+        let memo = root.memo_children();
+        if memo.is_some_and(|m| m.duplicate_keys) { return false; }
+        if root.children.is_empty() { return true; }
+        if memo.is_none() && let [only] = root.children.as_slice() {
+            match check_shallow(only) {
+                Shallow::Clean => return true,
+                Shallow::Dup => return false,
+                Shallow::Deep => {}
+            }
         }
     }
     SEEN_HASHES.with_borrow_mut(|seen| clean_with(root, seen))
@@ -634,4 +776,92 @@ fn root_path(root: &El) -> &str {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod collision_tests {
+    use std::rc::Rc;
+
+    use super::{SeenHashes, key_seen_before};
+    use crate::el::{col, el};
+
+    #[test]
+    fn u48_fingerprint_collision_never_causes_false_positive_in_fast_or_lazy_paths() {
+        let target = el().key("target-key");
+        let target_shared = el().key(Rc::<str>::from("target-key"));
+        assert!(key_seen_before(&[el().key("other"), target_shared], &target));
+        assert!(!key_seen_before(&[el().key("other"), el()], &target));
+
+        let colliding_hash = target.key.key_hash().unwrap() ^ 0xbeef_0000_0000_0000;
+
+        // Hoisted steady-state (`insert_no_grow`) path: (1 + 10) * 2 <= 32.
+        let mut fast_kids: Vec<_> = (0..9).map(|i| el().key(format!("k{i}"))).collect();
+        fast_kids.push(el().key("target-key"));
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(table.unique_slice_stamped(s, 0, &fast_kids, c));
+
+        // After the pre-seeded collision, a real later duplicate of `target-key` is still caught.
+        let mut fast_dup = fast_kids.clone();
+        fast_dup.push(el().key("target-key"));
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(!table.unique_slice_stamped(s, 0, &fast_dup, c));
+
+        // Post-spill (`start = 9`) path catches duplicates of elements before `start` and skips collisions.
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(table.unique_slice_stamped(s, 9, &fast_kids, c));
+
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(!table.unique_slice_stamped(s, 9, &fast_dup, c));
+
+        // Lazy-grow path across a 32 -> 64 resize: (1 + 20) * 2 > 32.
+        let mut lazy_kids: Vec<_> = (0..19).map(|i| el().key(format!("row-{i}"))).collect();
+        lazy_kids.push(el().key("target-key"));
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(table.unique_slice_stamped(s, 0, &lazy_kids, c));
+        assert!(table.slots.len() >= 64);
+
+        let mut lazy_dup = lazy_kids.clone();
+        lazy_dup.push(el().key(Rc::<str>::from("target-key")));
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert!(!table.unique_slice_stamped(s, 0, &lazy_dup, c));
+
+        // Fused pass (`check_slice_fused_stamped`) in both fast and lazy modes.
+        let mut table = SeenHashes { slots: vec![0u64; 64], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert_eq!(table.check_slice_fused_stamped(s, c, &fast_kids), Some(fast_kids.len()));
+
+        let mut table = SeenHashes { slots: vec![0u64; 64], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert_eq!(table.check_slice_fused_stamped(s, c, &fast_dup), None);
+
+        let mut with_deep = lazy_kids;
+        with_deep[12] = col().key("row-12").children([el(), el(), el()]);
+        let mut table = SeenHashes { slots: vec![0u64; 32], stamp: 0 };
+        let s = table.begin();
+        let mut c = 0usize;
+        assert!(table.insert(s, colliding_hash, &mut c));
+        assert_eq!(table.check_slice_fused_stamped(s, c, &with_deep), Some(12));
+    }
 }

@@ -630,7 +630,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
         vec![(10, 1), (20, 2)],
     );
     assert_eq!(
-        fi_shaped.logical_items.as_slice(),
+        fi_shaped.logical_items(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -673,7 +673,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
         vec![(0, 1), (1, 3), (2, 3), (3, 5)],
     );
     assert_eq!(
-        utf8_shaped.logical_items.as_slice(),
+        utf8_shaped.logical_items(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -711,7 +711,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
     assert_eq!(ov_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(), vec![0..5]);
     assert_eq!(ov_shaped.inline_boxes.len(), 1);
     assert_eq!((ov_shaped.inline_boxes[0].inline_box.id, ov_shaped.inline_boxes[0].inline_box.index), (42, 3));
-    assert_eq!(ov_shaped.logical_items.as_slice(), &[LogicalItem::TextRun(0)]);
+    assert_eq!(ov_shaped.logical_items(), &[LogicalItem::TextRun(0)]);
 }
 
 #[test]
@@ -879,9 +879,8 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     let mut dead_mid = default.clone();
     dead_mid.range = 3..4;
     let mut dead_scratch = SpanScratch::default();
-    let dead_flat = flatten_spans(
-        "café", &default, &[dead_empty, dead_oob, dead_inv, dead_mid], &mut dead_scratch,
-    );
+    let dead_overrides = [dead_empty, dead_oob, dead_inv, dead_mid];
+    let dead_flat = flatten_spans("café", &default, &dead_overrides, &mut dead_scratch);
     assert!(matches!(dead_flat.styles, FlattenedStyles::Single(_)));
     assert!(!dead_flat.has_multiple_styles);
     assert!(dead_flat.char_style_indices.is_empty());

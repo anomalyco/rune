@@ -132,6 +132,13 @@ impl SpatialNode {
         fade: [0; 4],
     };
 
+    /// Returns `true` when every byte of `self` equals [`Self::IDENTITY`] (conservatively
+    /// treating `-0.0` as non-identity, matching GPU spatial upload dirty tracking).
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        bytemuck::bytes_of(self) == bytemuck::bytes_of(&Self::IDENTITY)
+    }
+
     /// Returns [`Self::meta`] with bits `0..=4` (`HAS_FADE`, `HAS_ROUND_CLIP`, `HAS_OPACITY`,
     /// `FRAC_OFFSET`, `FRAC_CLIP`) ORed with the flags derived directly from `self`'s fields,
     /// preserving `SPATIAL_FLAG_EXEMPT_FADE` (bit 5) and `fade_parent` (bits `8..=15`).
@@ -352,5 +359,17 @@ mod tests {
             ..SpatialNode::IDENTITY
         };
         assert_ne!(nan_clip.effective_meta() & SPATIAL_FLAG_FRAC_CLIP, 0);
+    }
+
+    #[test]
+    fn is_identity_matches_exact_identity_bytes() {
+        assert!(SpatialNode::IDENTITY.is_identity());
+        assert!(!SpatialNode { offset: [-0.0, 0.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { offset: [1.0, 0.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { opacity: 0.5, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { opacity: f32::NAN, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { meta: 1, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { clip: [0.0, 0.0, 10.0, 10.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { fade: [0, 0, 0, 1], ..SpatialNode::IDENTITY }.is_identity());
     }
 }

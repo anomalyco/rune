@@ -691,6 +691,79 @@ pub(super) fn shape_with(
     }
 }
 
+/// Shapes `run` across pre-split `(grapheme_range, css_family)` chunks from
+/// [`crate::fonts::web_fallback::PlatformFamilyScope::split_grapheme_families`], falling back to a
+/// single [`shape_with`] call using `default_family` when `chunks` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shape_with_families(
+    run: &PlatformText<'_>,
+    default_family: &str,
+    chunks: Option<&[(std::ops::Range<usize>, String)]>,
+    current_gen: u32,
+    scratch: &mut ShapeScratch,
+    store: &mut impl ShapeStore,
+    mut measure: impl FnMut(&str, &str, &[u32], &[u32]) -> Vec<f64>,
+    out: &mut Vec<PlatformGlyph>,
+) {
+    let Some(chunks) = chunks else {
+        shape_with(
+            run,
+            default_family,
+            current_gen,
+            scratch,
+            store,
+            |font, spans, ends| measure(font, run.text, spans, ends),
+            out,
+        );
+        return;
+    };
+    let mut sub_graphemes: Vec<u32> = Vec::new();
+    let mut sub_units: Vec<u32> = Vec::new();
+    for (g_range, family) in chunks {
+        if g_range.is_empty() || g_range.start >= run.graphemes.len() {
+            continue;
+        }
+        let g_end = g_range.end.min(run.graphemes.len());
+        let b_start = run.graphemes[g_range.start] as usize;
+        let b_end = run.graphemes.get(g_end).map_or(run.text.len(), |&b| b as usize);
+        if b_start >= b_end || b_end > run.text.len() {
+            continue;
+        }
+        let sub_text = &run.text[b_start..b_end];
+        let base = b_start as u32;
+        sub_graphemes.clear();
+        sub_graphemes.extend(run.graphemes[g_range.start..g_end].iter().map(|&g| g - base));
+        sub_units.clear();
+        sub_units.push(0);
+        let u_lo = run.units.partition_point(|&u| (u as usize) <= b_start);
+        for &u in &run.units[u_lo..] {
+            if (u as usize) >= b_end {
+                break;
+            }
+            sub_units.push(u - base);
+        }
+        let sub_run = PlatformText {
+            text: sub_text,
+            size: run.size,
+            weight: run.weight,
+            italic: run.italic,
+            rtl: run.rtl,
+            language: run.language,
+            units: &sub_units,
+            graphemes: &sub_graphemes,
+        };
+        shape_with(
+            &sub_run,
+            family,
+            current_gen,
+            scratch,
+            store,
+            |font, spans, ends| measure(font, sub_text, spans, ends),
+            out,
+        );
+    }
+}
+
 /// Whether `c` is in a script whose letters join, or stack and reorder across graphemes: Arabic,
 /// Syriac, N'Ko, Mandaic, Mongolian, Adlam, Hanifi Rohingya, the Indic scripts and Tibetan,
 /// Myanmar, Khmer and the other Brahmic scripts of Southeast Asia.

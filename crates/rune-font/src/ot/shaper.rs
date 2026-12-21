@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, Tag, round_f32_to_i32, slice_at, tags, try_reserve};
+use crate::be::{F2Dot14, GlyphId, Tag, round_f32_to_i32, slice_at, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::hvar::Hvar;
@@ -14,7 +14,7 @@ use crate::ot::aat::{
     Ankr, Feat, Kerx, Morx, TAG_ANKR, TAG_FEAT, TAG_KERX, TAG_MORX, TAG_TRAK, Trak,
 };
 use crate::ot::buffer::{GlyphBuffer, GlyphInfo, GlyphPosition, UnicodeBuffer, Variation};
-use crate::ot::digest::{GsubSig, hash_gsub};
+use crate::ot::digest::{TableSig, hash_table};
 use crate::ot::features::Feature;
 use crate::ot::gdef::Gdef;
 use crate::ot::gpos::Gpos;
@@ -24,14 +24,15 @@ use crate::ot::shape::ShapePlan;
 use crate::sfnt::FontRef;
 
 /// Owned, pre-validated SFNT table byte ranges cached across shaping calls for a single face.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShaperData {
     pub(crate) cmap: Option<(u32, u32)>,
     pub(crate) hmtx: Option<(u32, u32)>,
     pub(crate) gdef: Option<(u32, u32)>,
     pub(crate) gsub: Option<(u32, u32)>,
-    pub(crate) gsub_sig: Option<GsubSig>,
+    pub(crate) gsub_sig: Option<TableSig>,
     pub(crate) gpos: Option<(u32, u32)>,
+    pub(crate) gpos_sig: Option<TableSig>,
     pub(crate) hvar: Option<(u32, u32)>,
     pub(crate) kern: Option<(u32, u32)>,
     #[cfg(feature = "aat")]
@@ -44,11 +45,46 @@ pub struct ShaperData {
     pub(crate) ankr: Option<(u32, u32)>,
     #[cfg(feature = "aat")]
     pub(crate) trak: Option<(u32, u32)>,
+    pub(crate) ascii_cmap: [u16; 128],
+    pub(crate) ascii_gdef: [u8; 128],
     pub(crate) num_h_metrics: u16,
     pub(crate) num_glyphs: u16,
     pub(crate) units_per_em: u16,
     pub(crate) has_gvar_outlines: bool,
     pub(crate) has_stat: bool,
+}
+
+impl Default for ShaperData {
+    fn default() -> Self {
+        Self {
+            cmap: None,
+            hmtx: None,
+            gdef: None,
+            gsub: None,
+            gsub_sig: None,
+            gpos: None,
+            gpos_sig: None,
+            hvar: None,
+            kern: None,
+            #[cfg(feature = "aat")]
+            morx: None,
+            #[cfg(feature = "aat")]
+            feat: None,
+            #[cfg(feature = "aat")]
+            kerx: None,
+            #[cfg(feature = "aat")]
+            ankr: None,
+            #[cfg(feature = "aat")]
+            trak: None,
+            ascii_cmap: [0; 128],
+            ascii_gdef: [0; 128],
+            num_h_metrics: 0,
+            num_glyphs: 0,
+            units_per_em: 0,
+            has_gvar_outlines: false,
+            has_stat: false,
+        }
+    }
 }
 
 impl ShaperData {
@@ -60,13 +96,34 @@ impl ShaperData {
             Some((rec.offset, rec.length))
         };
         let valid = |tag: Tag, ok: bool| if ok { range_of(tag) } else { None };
-        let cmap = valid(tags::CMAP, font.cmap().is_ok());
-        let gdef = valid(tags::GDEF, font.gdef().is_ok_and(|t| t.is_some()));
+        let parsed_cmap = font.cmap().ok();
+        let cmap = valid(tags::CMAP, parsed_cmap.is_some());
+        let parsed_gdef = font.gdef().ok().flatten();
+        let gdef = valid(tags::GDEF, parsed_gdef.is_some());
         let gsub = valid(tags::GSUB, font.gsub().is_ok_and(|t| t.is_some()));
         let gsub_sig = gsub
             .and_then(|(off, len)| slice_at(font.data(), off as usize, len as usize))
-            .and_then(hash_gsub);
+            .and_then(hash_table);
         let gpos = valid(tags::GPOS, font.gpos().is_ok_and(|t| t.is_some()));
+        let gpos_sig = gpos
+            .and_then(|(off, len)| slice_at(font.data(), off as usize, len as usize))
+            .and_then(hash_table);
+        let mut ascii_cmap = [0u16; 128];
+        let mut ascii_gdef = [0u8; 128];
+        if cmap.is_some()
+            && let Some(cm) = parsed_cmap.as_ref()
+        {
+            for (cp, slot) in ascii_cmap.iter_mut().enumerate() {
+                *slot = cm.map_codepoint(cp as u32).unwrap_or(GlyphId::NOTDEF).0;
+            }
+            if gdef.is_some()
+                && let Some(gd) = parsed_gdef.as_ref()
+            {
+                for (cp, slot) in ascii_gdef.iter_mut().enumerate() {
+                    *slot = gd.glyph_class(GlyphId(ascii_cmap[cp])) as u8;
+                }
+            }
+        }
         let hvar = valid(tags::HVAR, font.hvar().is_ok_and(|t| t.is_some()));
         let kern = valid(tags::KERN, font.kern().is_ok_and(|t| t.is_some()));
         #[cfg(feature = "aat")]
@@ -118,6 +175,7 @@ impl ShaperData {
             gsub,
             gsub_sig,
             gpos,
+            gpos_sig,
             hvar,
             kern,
             #[cfg(feature = "aat")]
@@ -130,6 +188,8 @@ impl ShaperData {
             ankr,
             #[cfg(feature = "aat")]
             trak,
+            ascii_cmap,
+            ascii_gdef,
             num_h_metrics,
             num_glyphs,
             units_per_em,
@@ -563,6 +623,18 @@ impl<'a> TableView<'a> {
     pub fn cmap(self) -> Result<Cmap<'a>, FontError> {
         self.data
             .map_or_else(|| self.font.cmap(), |d| d.cmap(&self.font))
+    }
+    #[inline]
+    pub fn ascii_cmap_lut(self) -> Option<&'a [u16; 128]> {
+        let data = self.data?;
+        data.slice(&self.font, data.cmap).map(|_| &data.ascii_cmap)
+    }
+    #[inline]
+    pub fn ascii_luts(self) -> Option<(&'a [u16; 128], &'a [u8; 128])> {
+        let data = self.data?;
+        (data.slice(&self.font, data.cmap).is_some()
+            && data.slice(&self.font, data.gdef).is_some())
+        .then_some((&data.ascii_cmap, &data.ascii_gdef))
     }
     #[inline]
     pub fn hmtx(self) -> Result<Hmtx<'a>, FontError> {

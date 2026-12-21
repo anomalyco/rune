@@ -2,7 +2,13 @@
 //! enclosing text field's resolved content width so paragraph gaps, caret/selection geometry,
 //! hit-testing, and scroll bounds all settle on the same frame.
 
+use std::cell::RefCell;
 use std::ops::Range;
+
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, rest_slot, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 use super::{AvailableSpace, HashMap, LayoutEngine, MRect, Node, NodeId, Size, SlotId, TextSpec, TextSystem, types};
 use crate::runtime::commit::text_layout;
@@ -214,7 +220,8 @@ fn measure_auto_line_widgets_in_range(
     if range.is_empty() {
         return false;
     }
-    let mut parents: Vec<usize> = Vec::new();
+    let mut scratch = take_line_widget_scratch();
+    let LineWidgetScratch { parents, direct, auto_runs, updates } = &mut *scratch;
     for i in range.clone() {
         if nodes[i].text_spec().is_some_and(has_auto_line_widgets)
             && !has_detached_ancestor(nodes, i, range.start)
@@ -227,14 +234,11 @@ fn measure_auto_line_widgets_in_range(
     }
 
     let mut any_dirty = false;
-    let mut direct: Vec<(usize, usize)> = Vec::new();
-    let mut auto_runs: Vec<(usize, usize, f32)> = Vec::new();
-    let mut updates: Vec<(usize, f32)> = Vec::new();
 
     for &parent_idx in parents.iter().rev() {
         let bl = taffy.box_layout(nodes[parent_idx].taffy);
         let content_w = (bl.w - bl.inset[0] - bl.inset[2]).max(0.0);
-        collect_direct_children(nodes, parent_idx, &mut direct);
+        collect_direct_children(nodes, parent_idx, direct);
         auto_runs.clear();
         if let Some(spec) = nodes[parent_idx].text_spec() {
             for (k, w) in spec.cold.line_widgets.iter().enumerate() {
@@ -244,7 +248,7 @@ fn measure_auto_line_widgets_in_range(
             }
         }
         updates.clear();
-        for &(run_idx, child_ord, old_h) in &auto_runs {
+        for &(run_idx, child_ord, old_h) in auto_runs.iter() {
             let measured_h = if let Some(&(child_idx, sub_end)) = direct.get(child_ord) {
                 let child_taffy = nodes[child_idx].taffy;
                 let room = Size {
@@ -293,7 +297,7 @@ fn measure_auto_line_widgets_in_range(
             && let Some(nt) = ex.text.as_mut()
         {
             let input = ex.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref());
-            for &(run_idx, new_h) in &updates {
+            for &(run_idx, new_h) in updates.iter() {
                 if let Some(run) = nt.spec.cold.line_widgets.get_mut(run_idx) {
                     run.height = new_h;
                 }
@@ -312,4 +316,54 @@ fn measure_auto_line_widgets_in_range(
     }
 
     any_dirty
+}
+
+#[derive(Default)]
+struct LineWidgetScratch {
+    parents: Vec<usize>,
+    direct: Vec<(usize, usize)>,
+    auto_runs: Vec<(usize, usize, f32)>,
+    updates: Vec<(usize, f32)>,
+}
+
+impl ScratchBuf for LineWidgetScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.parents.clear();
+        self.direct.clear();
+        self.auto_runs.clear();
+        self.updates.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.parents, 128);
+        shrink_clear(&mut self.direct, 128);
+        shrink_clear(&mut self.auto_runs, 128);
+        shrink_clear(&mut self.updates, 128);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.parents, 16);
+        shrink_clear(&mut self.direct, 16);
+        shrink_clear(&mut self.auto_runs, 16);
+        shrink_clear(&mut self.updates, 16);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.parents)
+            .saturating_add(vec_cap_bytes(&self.direct))
+            .saturating_add(vec_cap_bytes(&self.auto_runs))
+            .saturating_add(vec_cap_bytes(&self.updates))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static LINE_WIDGET_SCRATCH: RefCell<ScratchSlot<LineWidgetScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_line_widget_scratch() { rest_slot(&LINE_WIDGET_SCRATCH); }
+fn trim_line_widget_scratch() { trim_slot(&LINE_WIDGET_SCRATCH); }
+
+#[inline]
+fn take_line_widget_scratch() -> ScratchGuard<LineWidgetScratch> {
+    take_slot(&LINE_WIDGET_SCRATCH, rest_line_widget_scratch, trim_line_widget_scratch)
 }

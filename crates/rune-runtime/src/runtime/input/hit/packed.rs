@@ -1,9 +1,13 @@
 //! Packed 24-byte hit entries for L1-resident branchless upright hit testing, plus the lazy
 //! screen-space [`PickGrid`] accelerating [`RuntimeCore::element_at`] / `elements_at`.
+use std::cell::Ref;
 use std::ops::ControlFlow;
+
+use rune_paint::SpatialNode;
 
 use super::grid::{GRID_THRESHOLD, SpatialGrid, find_rev_query};
 use super::*;
+use crate::runtime::paint::spatial::SpatialTree;
 
 /// `!node.inert()` at bake time (combined with dynamic `exiting` / `modal_scope` fast checks).
 #[doc(hidden)] pub const HIT_LIVE_ALLOWED: u16 = 1 << 0;
@@ -197,6 +201,14 @@ impl PackedHits {
 
 const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
 
+/// Bit-exact `(offset, clip, exact_offset_pt, fade_parent)` snapshot for one active `SpatialNode`.
+type SpatialNodeBits = ([u32; 2], [u32; 4], [u32; 2], u32);
+
+#[inline(always)]
+fn spatial_node_bits(spatial: &SpatialTree, sid: usize, sn: &SpatialNode) -> SpatialNodeBits {
+    (sn.offset.map(f32::to_bits), sn.clip.map(f32::to_bits), spatial.exact_offset_pt(sid as u16).map(f32::to_bits), sn.meta & 0xFF00)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)] pub struct PickGridStamp {
     nodes_gen: u64,
@@ -211,6 +223,9 @@ const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
     order_ptr: *const (),
     has_hover_scale: bool,
     has_group_scale: bool,
+    spatial_nodes_len: usize,
+    spatial_sid_len: usize,
+    spatial_nodes_ptr: *const (),
 }
 
 /// Lazy screen-space spatial index over drawn nodes with pre-clipped bounding rects, avoiding
@@ -222,6 +237,9 @@ const _: () = assert!(std::mem::size_of::<PickEntry>() == 24);
     /// Live `(node_idx, P_HOVER_SCALE bits, P_GROUP_SCALE bits)` snapshot for nodes carrying
     /// hover/group scale so live scale changes between paint and query always refresh `PickGrid`.
     scale_snapshot: Vec<(u32, u32, u32)>,
+    /// Active `SpatialTree` transform/clip snapshot (`0 B` heap when inactive) so scroll or
+    /// clip-chain changes between paint and query always refresh `PickGrid`.
+    spatial_snapshot: Vec<SpatialNodeBits>,
     grid: SpatialGrid,
     has_any_data: bool,
     data_nodes_gen: u64,
@@ -237,33 +255,28 @@ impl PickGrid {
     }
 
     #[inline]
-    fn is_fresh(&self, stamp: PickGridStamp, nodes: &[Node], scene: &Scene) -> bool {
-        if self.stamp != Some(stamp) {
+    fn is_fresh(&self, stamp: PickGridStamp, nodes: &[Node], scene: &Scene, spatial: &SpatialTree) -> bool {
+        if self.stamp != Some(stamp) { return false; }
+        let sp_nodes = spatial.nodes();
+        if self.spatial_snapshot.len() != sp_nodes.len()
+            || !self.spatial_snapshot.iter().zip(sp_nodes).enumerate().all(|(sid, (&snap, sn))| snap == spatial_node_bits(spatial, sid, sn))
+        {
             return false;
         }
         self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
-            let Some(n) = nodes.get(idx as usize) else {
-                return false;
-            };
-            let h = scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
-            let g = scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
-            h == hb && g == gb
+            let Some(n) = nodes.get(idx as usize) else { return false; };
+            scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
+                && scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
         })
     }
 
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
         std::mem::size_of::<Self>()
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PickEntry>()),
-            )
-            .saturating_add(
-                self.scale_snapshot
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, u32, u32)>()),
-            )
+            .saturating_add(vb(&self.entries))
+            .saturating_add(vb(&self.scale_snapshot))
+            .saturating_add(vb(&self.spatial_snapshot))
             .saturating_add(self.grid.retained_bytes())
     }
 }
@@ -540,6 +553,7 @@ impl RuntimeCore {
     #[inline]
     fn pick_grid_stamp(&self, order: &[u32]) -> Option<PickGridStamp> {
         let n = self.tree.nodes.len();
+        let sp_nodes = self.paint.spatial.nodes();
         (self.tree.built
             && !self.paint.has_active_retained_layers()
             && self.paint.drawn.len() == n
@@ -558,6 +572,9 @@ impl RuntimeCore {
                 order_ptr: order.as_ptr().cast(),
                 has_hover_scale: self.tree.has_hover_scale,
                 has_group_scale: self.tree.has_group_scale,
+                spatial_nodes_len: sp_nodes.len(),
+                spatial_sid_len: if sp_nodes.is_empty() { 0 } else { self.paint.spatial.cur_node_sid.len() },
+                spatial_nodes_ptr: sp_nodes.as_ptr().cast(),
             })
     }
 
@@ -590,6 +607,14 @@ impl RuntimeCore {
                 }
             }
         }
+        let sp_nodes = self.paint.spatial.nodes();
+        let spatial_active = !sp_nodes.is_empty();
+        pg.spatial_snapshot.clear();
+        if spatial_active {
+            pg.spatial_snapshot.extend(
+                sp_nodes.iter().enumerate().map(|(sid, sn)| spatial_node_bits(&self.paint.spatial, sid, sn)),
+            );
+        }
         pg.entries.clear();
         pg.entries.reserve(count.min(256));
         let mut push_entry = |i: usize| {
@@ -604,7 +629,9 @@ impl RuntimeCore {
                 && self.paint.drawn_scale.get(i).copied().unwrap_or(1.0) == 1.0;
             if unit_aligned {
                 flags |= PICK_UNIT_AXIS_ALIGNED;
-                if self.paint.drawn.get(i).is_some_and(|&d| rect_matches_drawn_bits(rect, d)) {
+                // Keep `drawn_rect` unset under active `SpatialTree` so `picked_fast` reads
+                // content-local `paint.drawn[i]` and applies `spatial_offset_xywh` once.
+                if !spatial_active && self.paint.drawn.get(i).is_some_and(|&d| rect_matches_drawn_bits(rect, d)) {
                     flags |= PICK_RECT_IS_DRAWN;
                 }
             }
@@ -635,6 +662,17 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
+    fn ensure_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) -> Ref<'_, Option<Box<PickGrid>>> {
+        let b = self.hit.pick_grid.borrow();
+        if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene, &self.paint.spatial)) {
+            return b;
+        }
+        drop(b);
+        self.rebuild_pick_grid(stamp, order);
+        self.hit.pick_grid.borrow()
+    }
+
     /// Queries the lazy screen-space [`PickGrid`] for `element_at` (`!interactive && !drop_targets`).
     /// Returns `Some(result)` when handled by the grid, or `None` when falling back to linear scan.
     #[doc(hidden)] pub fn pick_top_in_grid(
@@ -645,25 +683,11 @@ impl RuntimeCore {
         scope: Option<usize>,
     ) -> Option<Option<PackedPick>> {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() {
-            self.tree.nodes.len()
-        } else {
-            order.len()
-        };
-        if self.paint.spatial.is_active() || !self.should_use_grid(count, x, y) {
+        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return None;
         }
-        let stamp = self.pick_grid_stamp(order)?;
-        let borrow = {
-            let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
-                b
-            } else {
-                drop(b);
-                self.rebuild_pick_grid(stamp, order);
-                self.hit.pick_grid.borrow()
-            }
-        };
+        let borrow = self.ensure_pick_grid(self.pick_grid_stamp(order)?, order);
         let pg = borrow.as_deref()?;
         let check_exit = !self.scene.exiting().is_empty();
         let check = |e: PickEntry| -> Option<PackedPick> {
@@ -718,27 +742,12 @@ impl RuntimeCore {
         out: &mut Vec<usize>,
     ) -> bool {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() {
-            self.tree.nodes.len()
-        } else {
-            order.len()
-        };
-        if self.paint.spatial.is_active() || !self.should_use_grid(count, x, y) {
+        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return false;
         }
-        let Some(stamp) = self.pick_grid_stamp(order) else {
-            return false;
-        };
-        let borrow = {
-            let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
-                b
-            } else {
-                drop(b);
-                self.rebuild_pick_grid(stamp, order);
-                self.hit.pick_grid.borrow()
-            }
-        };
+        let Some(stamp) = self.pick_grid_stamp(order) else { return false; };
+        let borrow = self.ensure_pick_grid(stamp, order);
         let Some(pg) = borrow.as_deref() else {
             return false;
         };

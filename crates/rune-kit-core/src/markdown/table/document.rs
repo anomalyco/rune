@@ -17,6 +17,7 @@ impl Markdown {
         &self,
         src_ref: &str,
         need_copy_backing: bool,
+        need_meta: bool,
     ) -> (cache::Doc, cache::Meta, Option<cache::Chunks>, Option<CopySourceOwner>, Vec<String>) {
         let transform = self.input_transform.as_ref();
         let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks, copy_snap) =
@@ -36,7 +37,7 @@ impl Markdown {
                     (doc, meta, Some(chunks), None)
                 }
                 (false, None) => {
-                    let (doc, meta) = doc_cached_with_transform(src_ref, self.dialect, transform);
+                    let (doc, meta) = doc_cached_for_render(src_ref, self.dialect, transform, need_meta);
                     (doc, meta, None, None)
                 }
             };
@@ -92,6 +93,9 @@ impl Markdown {
             code_frame,
             flow: Cell::default(),
             settled_greedy_tail: false,
+            allow_inner_memo: true,
+            pad_cache: Default::default(),
+            code_cell_tpl: Default::default(),
         }
     }
 }

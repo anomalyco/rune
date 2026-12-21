@@ -76,35 +76,43 @@ pub fn short_hash(hash: &rune_core::blake3::Hash) -> String {
     hash.to_hex()[..32].to_owned()
 }
 
+/// Sorts pipeline override `constants` lexicographically by name, deduplicates duplicate keys
+/// keeping the last value (matching `BTreeMap::insert`), and normalizes `-0.0` to `0.0`.
+pub(crate) fn canonicalize_constants<'a>(constants: &[(&'a str, f64)]) -> Vec<(&'a str, f64)> {
+    if constants.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(usize, &'a str, f64)> = constants
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, &(k, v))| (orig_idx, k, if v == 0.0 { 0.0 } else { v }))
+        .collect();
+    rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| (a.1, a.0) < (b.1, b.0));
+    let mut out: Vec<(&'a str, f64)> = Vec::with_capacity(sorted.len());
+    for (_, name, val) in sorted {
+        if let Some(last) = out.last_mut() && last.0 == name {
+            last.1 = val;
+        } else {
+            out.push((name, val));
+        }
+    }
+    out
+}
+
 /// Canonical lookup key for `(hash, constants)`: `short_hash(hash)` when `constants` is empty,
 /// or `"<32-hex>|k1=v1,k2=v2"` with constant names sorted lexicographically, duplicate keys
 /// deduplicated keeping the last value, and `-0.0` normalized to `0.0`.
 pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) -> String {
     let hex = hash.to_hex();
     let short = &hex[..32];
-    if constants.is_empty() {
+    let canonical = canonicalize_constants(constants);
+    if canonical.is_empty() {
         return short.to_owned();
     }
-    let mut sorted: Vec<(usize, &str, f64)> = constants
-        .iter()
-        .enumerate()
-        .map(|(orig_idx, &(k, v))| (orig_idx, k, if v == 0.0 { 0.0 } else { v }))
-        .collect();
-    rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| (a.1, a.0) < (b.1, b.0));
-    let mut write_idx = 0usize;
-    for read_idx in 0..sorted.len() {
-        if write_idx > 0 && sorted[write_idx - 1].1 == sorted[read_idx].1 {
-            sorted[write_idx - 1] = sorted[read_idx];
-        } else {
-            sorted[write_idx] = sorted[read_idx];
-            write_idx += 1;
-        }
-    }
-    sorted.truncate(write_idx);
-    let mut key = String::with_capacity(short.len() + 1 + sorted.len() * 12);
+    let mut key = String::with_capacity(short.len() + 1 + canonical.len() * 12);
     key.push_str(short);
     key.push('|');
-    for (idx, &(_, name, val)) in sorted.iter().enumerate() {
+    for (idx, &(name, val)) in canonical.iter().enumerate() {
         if idx > 0 {
             key.push(',');
         }

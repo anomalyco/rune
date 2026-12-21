@@ -6,6 +6,8 @@ use rune_core::machine::{Attempt, Seq};
 use rune_core::time::{Instant, now};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Transport health and recovery state of a remote media stream.
@@ -215,6 +217,131 @@ pub enum ReconnectDecision {
     },
 }
 
+/// Event-driven cancellation signal with a lock-free fast path.
+///
+/// [`Self::cancel`] locks its mutex, increments a wrapping cancellation epoch, sets the flag, and
+/// calls [`std::sync::Condvar::notify_all`] so a concurrent waiter in [`Self::wait_timeout`]
+/// cannot miss the wakeup even if [`Self::reset`] clears the flag before it reacquires the mutex.
+pub(super) struct CancelSignal {
+    cancelled: AtomicBool,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    gate: Mutex<u64>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    cv: Condvar,
+}
+
+impl CancelSignal {
+    /// Creates an uncancelled signal.
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            gate: Mutex::new(0),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Marks the signal cancelled, increments the cancellation epoch, and wakes every thread
+    /// waiting in [`Self::wait_timeout`].
+    pub(super) fn cancel(&self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let mut guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = guard.wrapping_add(1);
+            self.cancelled.store(true, Ordering::Release);
+            self.cv.notify_all();
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Clears the cancellation flag so subsequent waits proceed normally.
+    pub(super) fn reset(&self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cancelled.store(false, Ordering::Release);
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        self.cancelled.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` when [`Self::cancel`] is active (lock-free `Acquire` load).
+    #[must_use]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Borrows the underlying flag for custom/mock [`RemoteClock`] implementations.
+    #[must_use]
+    pub(super) fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    /// Sleeps up to `duration` without polling, returning `false` if cancelled before or during
+    /// the wait (including when [`Self::reset`] runs before this waiter reacquires the mutex), and
+    /// `true` once `duration` elapses while uncancelled.
+    #[must_use]
+    pub(super) fn wait_timeout(&self, duration: Duration) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            if duration.is_zero() {
+                return !self.is_cancelled();
+            }
+            let deadline = now().checked_add(duration);
+            let mut guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let start_epoch = *guard;
+            loop {
+                if self.is_cancelled() || *guard != start_epoch {
+                    return false;
+                }
+                guard = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(now());
+                        if remaining.is_zero() {
+                            return true;
+                        }
+                        self.cv
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => self
+                        .cv
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner),
+                };
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let _unused_duration = duration;
+            !self.is_cancelled()
+        }
+    }
+}
+
+/// Sleeps up to `duration`, using `signal`'s event-driven [`std::sync::Condvar`] wait on
+/// [`SystemClock`] and delegating to [`RemoteClock::sleep_cancellable`] for custom/virtual test
+/// clocks.
+#[must_use]
+pub(super) fn sleep_with_cancel(
+    clock: &dyn RemoteClock,
+    duration: Duration,
+    signal: &CancelSignal,
+) -> bool {
+    if clock.is_wall_clock() {
+        signal.wait_timeout(duration)
+    } else {
+        clock.sleep_cancellable(duration, signal.flag())
+    }
+}
+
 /// Monotonic clock and cancellable sleeper abstraction for [`super::HttpRangeStream`].
 ///
 /// Defaults to [`SystemClock`] (backed by `rune_core::time::now()`). Tests inject a deterministic
@@ -225,6 +352,13 @@ pub trait RemoteClock: Send + Sync {
 
     /// Sleeps up to `duration`, returning `false` early if `cancelled` becomes `true`.
     fn sleep_cancellable(&self, duration: Duration, cancelled: &AtomicBool) -> bool;
+
+    /// Returns `true` for real wall/monotonic clocks so internal callers wait on a
+    /// [`std::sync::Condvar`] via `CancelSignal` instead of polling a bare [`AtomicBool`].
+    #[doc(hidden)]
+    fn is_wall_clock(&self) -> bool {
+        false
+    }
 }
 
 /// Default monotonic clock backed by `rune_core::time::now()` (safe on native and `wasm32`).
@@ -259,6 +393,9 @@ impl RemoteClock for SystemClock {
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
+            // Retained only for direct callers of the public `&AtomicBool` trait method without a
+            // `Condvar`; `HttpRangeStream` and probe retries wait on `CancelSignal` with zero
+            // polling.
             const SLICE: Duration = Duration::from_millis(25);
             let mut remaining = duration;
             while !remaining.is_zero() {
@@ -276,6 +413,10 @@ impl RemoteClock for SystemClock {
             let _unused_duration = duration;
             !cancelled.load(Ordering::Acquire)
         }
+    }
+
+    fn is_wall_clock(&self) -> bool {
+        true
     }
 }
 

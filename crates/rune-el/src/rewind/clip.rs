@@ -107,9 +107,22 @@ pub struct Clip {
     times: Vec<f64>,
     starts: Vec<usize>,
     words: Vec<u32>,
-    checkpoints: Vec<Vec<(u32, Q)>>,
+    checkpoint_data: Vec<(u32, Q)>,
+    checkpoint_offs: Vec<usize>,
     activity: Vec<f32>,
-    jumps: Vec<Vec<u32>>,
+    jump_data: Vec<u32>,
+    jump_offs: Vec<usize>,
+}
+
+/// One element that moved during a frame, tagged with its within-frame decode index so in-place
+/// sorting preserves first-entry order if a frame ever contains duplicate ids.
+#[derive(Clone, Copy)]
+struct Moved {
+    id: u32,
+    seq: usize,
+    dist: f32,
+    before: Shot,
+    after: Shot,
 }
 
 impl Clip {
@@ -121,10 +134,12 @@ impl Clip {
         let times = tape.clock.reconstruct_times(&tape.frames);
         let mut starts = Vec::with_capacity(n + 1);
         let mut words = Vec::new();
-        let mut checkpoints = Vec::with_capacity(n.div_ceil(STRIDE));
+        let mut checkpoint_data = Vec::new();
+        let mut checkpoint_offs = Vec::with_capacity(n.div_ceil(STRIDE) + 1);
         let mut activity = Vec::with_capacity(n);
-        // Per frame: each element that moved, how far, and where it was before and after.
-        let mut moved: Vec<Vec<(u32, f32, Shot, Shot)>> = Vec::with_capacity(n);
+        // Per frame (sorted by element id): each element that moved, how far, and before/after.
+        let mut moved_data: Vec<Moved> = Vec::new();
+        let mut moved_offs = Vec::with_capacity(n + 1);
 
         let mut state: Vec<Option<Q>> = tape.base.clone();
         state.resize(tape.names.len(), None);
@@ -135,16 +150,19 @@ impl Clip {
             starts.push(words.len());
 
             if k % STRIDE == 0 {
-                checkpoints.push(
+                checkpoint_offs.push(checkpoint_data.len());
+                checkpoint_data.extend(
                     state
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, q)| q.map(|q| (i as u32, q)))
-                        .collect(),
+                        .filter_map(|(i, q)| q.map(|q| (i as u32, q))),
                 );
             }
 
-            let mut frame = Vec::new();
+            let moved_start = moved_data.len();
+            moved_offs.push(moved_start);
+            let mut moved_sorted = true;
+            let mut prev_moved_id = 0u32;
             let mut most = 0.0f32;
             let mut faded = false;
 
@@ -171,50 +189,75 @@ impl Clip {
                     let after_shot = Shot::of(&q);
                     let d = before_shot.distance(&after_shot);
                     if d > 0.0 {
-                        frame.push((id, d, before_shot, after_shot));
+                        let seq = moved_data.len() - moved_start;
+                        if seq > 0 && id < prev_moved_id {
+                            moved_sorted = false;
+                        }
+                        prev_moved_id = id;
+                        moved_data.push(Moved {
+                            id,
+                            seq,
+                            dist: d,
+                            before: before_shot,
+                            after: after_shot,
+                        });
                         most = most.max(d);
                     }
                     faded |= b[4] != q[4];
                 }
             });
 
+            if !moved_sorted {
+                rune_core::sort::small_sort_unstable_by(&mut moved_data[moved_start..], |a, b| {
+                    (a.id, a.seq) < (b.id, b.seq)
+                });
+            }
             // An opacity change alone still shows on the track, faintly.
             activity.push(if most == 0.0 && faded { 0.25 } else { most });
-            moved.push(frame);
         }
         starts.push(words.len());
         words.shrink_to_fit();
+        checkpoint_offs.push(checkpoint_data.len());
+        checkpoint_data.shrink_to_fit();
+        moved_offs.push(moved_data.len());
 
-        let find = |k: usize, id: u32| moved.get(k).and_then(|f| f.iter().find(|m| m.0 == id));
-        let jumps = (0..n)
-            .map(|k| {
-                // Without a recorded following frame (`k + 1 < n`), the final frame's move cannot
-                // be distinguished from the start or turnaround continuation of smooth motion, nor
-                // checked for a one-frame blip back.
-                if k + 1 >= n {
-                    return Vec::new();
+        let find = |k: usize, id: u32| {
+            let frame: &[Moved] = csr_slice(&moved_data, &moved_offs, k);
+            let idx = frame.partition_point(|m| m.id < id);
+            frame.get(idx).filter(|m| m.id == id)
+        };
+        let mut jump_data = Vec::new();
+        let mut jump_offs = Vec::with_capacity(n + 1);
+        for k in 0..n {
+            jump_offs.push(jump_data.len());
+            // Without a recorded following frame (`k + 1 < n`), the final frame's move cannot
+            // be distinguished from the start or turnaround continuation of smooth motion, nor
+            // checked for a one-frame blip back.
+            if k + 1 >= n {
+                continue;
+            }
+            for &m in &moved_data[moved_offs[k]..moved_offs[k + 1]] {
+                if m.dist >= 4.0 {
+                    let next = find(k + 1, m.id);
+                    // Comparing against either side also needs a recorded prior frame: at
+                    // `k == 0` after eviction or a backwards clock fold, `base` stores the
+                    // prior position without its preceding displacement.
+                    let spike = k.checked_sub(1).is_some_and(|p| {
+                        let near = find(p, m.id)
+                            .map_or(0.0, |e| e.dist)
+                            .max(next.map_or(0.0, |e| e.dist));
+                        m.dist > 2.5 * near
+                    });
+                    // A blip: out in this frame and straight back in the next.
+                    let back = next.is_some_and(|e| e.after.distance(&m.before) < 0.5);
+                    if spike || back {
+                        jump_data.push(m.id);
+                    }
                 }
-                moved[k]
-                    .iter()
-                    .filter(|&&(id, d, was, _)| {
-                        let next = find(k + 1, id);
-                        // Comparing against either side also needs a recorded prior frame: at
-                        // `k == 0` after eviction or a backwards clock fold, `base` stores the
-                        // prior position without its preceding displacement.
-                        let spike = k.checked_sub(1).is_some_and(|p| {
-                            let near = find(p, id)
-                                .map_or(0.0, |m| m.1)
-                                .max(next.map_or(0.0, |m| m.1));
-                            d > 2.5 * near
-                        });
-                        // A blip: out in this frame and straight back in the next.
-                        let back = next.is_some_and(|m| m.3.distance(&was) < 0.5);
-                        d >= 4.0 && (spike || back)
-                    })
-                    .map(|m| m.0)
-                    .collect()
-            })
-            .collect();
+            }
+        }
+        jump_offs.push(jump_data.len());
+        jump_data.shrink_to_fit();
 
         Clip {
             element_keys: tape.element_keys.clone(),
@@ -226,9 +269,11 @@ impl Clip {
             times,
             starts,
             words,
-            checkpoints,
+            checkpoint_data,
+            checkpoint_offs,
             activity,
-            jumps,
+            jump_data,
+            jump_offs,
         }
     }
 
@@ -258,7 +303,7 @@ impl Clip {
     pub fn activity(&self, k: usize) -> f32 { self.activity.get(k).copied().unwrap_or(0.0) }
 
     /// Frame `k` has an element that jumped (see [`Change::jump`]).
-    pub fn has_jump(&self, k: usize) -> bool { self.jumps.get(k).is_some_and(|j| !j.is_empty()) }
+    pub fn has_jump(&self, k: usize) -> bool { !self.frame_jumps(k).is_empty() }
 
     /// An element's name: its trace name, key or path.
     pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", TapeName::as_str) }
@@ -284,15 +329,12 @@ impl Clip {
 
     /// Quantized state just before frame 0.
     #[doc(hidden)] pub fn initial_quantized(&self) -> &[(u32, Q)] {
-        self.checkpoints.first().map_or(&[], Vec::as_slice)
+        csr_slice(&self.checkpoint_data, &self.checkpoint_offs, 0)
     }
 
     /// Encoded delta words for frame `k`.
     #[doc(hidden)] pub fn frame_words(&self, k: usize) -> &[u32] {
-        match (self.starts.get(k), self.starts.get(k + 1)) {
-            (Some(&s), Some(&e)) => &self.words[s..e],
-            _ => &[],
-        }
+        csr_slice(&self.words, &self.starts, k)
     }
 
     /// Raw window-clock timestamps (seconds) for each retained frame.
@@ -300,9 +342,9 @@ impl Clip {
         &self.times
     }
 
-    /// Element ids flagged as single-frame jumps in frame `k`.
+    /// Element ids flagged as single-frame jumps in frame `k`, in ascending id order.
     #[doc(hidden)] pub fn frame_jumps(&self, k: usize) -> &[u32] {
-        self.jumps.get(k).map_or(&[], Vec::as_slice)
+        csr_slice(&self.jump_data, &self.jump_offs, k)
     }
 
     /// Every element on screen after frame `k`.
@@ -318,23 +360,30 @@ impl Clip {
 
     /// The elements whose rect or opacity changed in frame `k`, furthest moved first.
     pub fn changes(&self, k: usize) -> Vec<Change> {
-        if k >= self.len() { return Vec::new(); }
-        let before = if k == 0 { self.checkpoint_state(0) } else { self.state(k - 1) };
         let mut out = Vec::new();
-        Tape::decode(&self.words[self.starts[k]..self.starts[k + 1]], |id, mask, values| {
+        self.push_changes_into(k, &mut out);
+        out
+    }
+
+    pub(super) fn push_changes_into(&self, k: usize, out: &mut Vec<Change>) {
+        let words = self.frame_words(k);
+        if words.is_empty() { return; }
+        let before = if k == 0 { self.checkpoint_state(0) } else { self.state(k - 1) };
+        let jumps = self.frame_jumps(k);
+        let start = out.len();
+        Tape::decode(words, |id, mask, values| {
             let b = before.get(id as usize).copied().flatten();
             let after = (mask != 0).then(|| {
                 let mut q = b.unwrap_or([0; FIELDS]);
                 for f in 0..FIELDS { if mask & (1 << f) != 0 { q[f] = values[f]; } }
                 Shot::of(&q)
             });
-            let jump = self.jumps[k].contains(&id);
+            let jump = jumps.binary_search(&id).is_ok();
             out.push(Change { id, name: self.name(id).to_owned(), before: b.map(|q| Shot::of(&q)), after, jump });
         });
-        rune_core::sort::sort_by_u64_key_stable(&mut out, |c| {
+        rune_core::sort::sort_by_u64_key_stable(&mut out[start..], |c| {
             (u64::from(!c.jump) << 32) | u64::from(!rune_core::sort::f32_sort_key(c.distance()))
         });
-        out
     }
 
     /// Where element `id` was in each frame of `range` it was on screen.
@@ -373,7 +422,9 @@ impl Clip {
 
     fn checkpoint_state(&self, c: usize) -> Vec<Option<Q>> {
         let mut state = vec![None; self.names.len()];
-        for &(id, q) in self.checkpoints.get(c).map_or(&[][..], Vec::as_slice) { state[id as usize] = Some(q); }
+        for &(id, q) in csr_slice(&self.checkpoint_data, &self.checkpoint_offs, c) {
+            state[id as usize] = Some(q);
+        }
         state
     }
 
@@ -410,6 +461,15 @@ impl Clip {
         let mid = dts.len() / 2;
         rune_core::sort::small_sort_unstable_by(&mut dts, |a, b| a.total_cmp(b).is_lt());
         dts[mid]
+    }
+}
+
+#[inline]
+fn csr_slice<'a, T>(data: &'a [T], offs: &[usize], idx: usize) -> &'a [T] {
+    let Some(next) = idx.checked_add(1) else { return &[]; };
+    match (offs.get(idx), offs.get(next)) {
+        (Some(&s), Some(&e)) => &data[s..e],
+        _ => &[],
     }
 }
 

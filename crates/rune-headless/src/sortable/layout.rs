@@ -1,5 +1,7 @@
 //! Pure hit-testing and reorder index math for [`crate::sortable`].
 
+use std::collections::{HashMap, HashSet};
+
 /// Primary reorder axis for a sortable list or strip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -186,6 +188,89 @@ pub(super) fn is_group_locked(groups: &[SortableGroupBounds], group: Option<&str
     group.is_some_and(|gid| groups.iter().any(|g| g.id == gid && g.locked))
 }
 
+const LINEAR_ID_LIMIT: usize = 8;
+
+struct IdSet<'a> {
+    ids: &'a [String],
+    set: Option<HashSet<&'a str>>,
+}
+
+impl<'a> IdSet<'a> {
+    #[inline]
+    fn new(ids: &'a [String]) -> Self {
+        let set = (ids.len() > LINEAR_ID_LIMIT).then(|| ids.iter().map(String::as_str).collect());
+        Self { ids, set }
+    }
+
+    #[inline]
+    fn contains(&self, id: &str) -> bool {
+        match &self.set {
+            Some(set) => set.contains(id),
+            None => self.ids.iter().any(|d| d == id),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GroupStats {
+    canon: usize,
+    any_locked: bool,
+    any_expanded: bool,
+    any_unlocked_expanded: bool,
+    has_items: bool,
+    item_hit: bool,
+    dragged_count: usize,
+    min_item_dist: f32,
+}
+
+impl GroupStats {
+    const EMPTY: Self = Self {
+        canon: 0, any_locked: false, any_expanded: false, any_unlocked_expanded: false,
+        has_items: false, item_hit: false, dragged_count: 0, min_item_dist: f32::INFINITY,
+    };
+}
+
+#[inline]
+fn record_group(stats: &mut [GroupStats], idx: usize, canon: usize, g: &SortableGroupBounds) {
+    stats[idx].canon = canon;
+    let s = &mut stats[canon];
+    s.any_locked |= g.locked;
+    s.any_expanded |= !g.collapsed;
+    s.any_unlocked_expanded |= !g.locked && !g.collapsed;
+}
+
+enum GroupLookup<'a> {
+    Linear(&'a [SortableGroupBounds]),
+    Map(HashMap<&'a str, usize>),
+}
+
+impl<'a> GroupLookup<'a> {
+    fn build(groups: &'a [SortableGroupBounds], stats: &mut [GroupStats]) -> Self {
+        if groups.len() > LINEAR_ID_LIMIT {
+            let mut map = HashMap::with_capacity(groups.len());
+            for (i, g) in groups.iter().enumerate() {
+                let c = *map.entry(g.id.as_str()).or_insert(i);
+                record_group(stats, i, c, g);
+            }
+            Self::Map(map)
+        } else {
+            for (i, g) in groups.iter().enumerate() {
+                let c = groups[..i].iter().position(|prev| prev.id == g.id).unwrap_or(i);
+                record_group(stats, i, c, g);
+            }
+            Self::Linear(groups)
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: &str) -> Option<usize> {
+        match self {
+            Self::Linear(groups) => groups.iter().position(|g| g.id == id),
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
+}
+
 pub(super) fn any_dragged_in_locked_group(
     items: &[SortableItemBounds],
     groups: &[SortableGroupBounds],
@@ -195,8 +280,19 @@ pub(super) fn any_dragged_in_locked_group(
     if is_group_locked(groups, anchor_group) {
         return true;
     }
+    if dragged_ids.is_empty() || !groups.iter().any(|g| g.locked) {
+        return false;
+    }
+    let dragged = IdSet::new(dragged_ids);
+    let locked = (groups.len() > LINEAR_ID_LIMIT).then(|| {
+        groups.iter().filter(|g| g.locked).map(|g| g.id.as_str()).collect::<HashSet<&str>>()
+    });
     items.iter().any(|it| {
-        dragged_ids.iter().any(|d| d == &it.id) && is_group_locked(groups, it.group.as_deref())
+        dragged.contains(&it.id)
+            && it.group.as_deref().is_some_and(|gid| match &locked {
+                Some(set) => set.contains(gid),
+                None => groups.iter().any(|g| g.id == gid && g.locked),
+            })
     })
 }
 
@@ -247,7 +343,7 @@ fn rect_distance_sq(rect: [f32; 4], pt: [f32; 2]) -> f32 {
 fn resolve_items_in_group(
     all_items: &[SortableItemBounds],
     target_group: &Option<String>,
-    dragged_ids: &[String],
+    dragged: &IdSet<'_>,
     pointer: [f32; 2],
     axis: SortableAxis,
     onto_frac: f32,
@@ -255,16 +351,9 @@ fn resolve_items_in_group(
 ) -> SortableTarget {
     let p = axis.along(pointer);
     let edge_frac = (1.0 - onto_frac) * 0.5;
-    let is_dragged = |id: &str| dragged_ids.iter().any(|d| d == id);
     let allow_onto = |target_id: &str| match can_drop_onto {
         None => true,
-        Some(pred) => !dragged_ids.is_empty() && dragged_ids.iter().all(|d| pred(d, target_id)),
-    };
-    let post_removal_before = |group: &Option<String>, raw_index: usize| -> usize {
-        all_items
-            .iter()
-            .filter(|it| &it.group == group && !is_dragged(&it.id) && it.index < raw_index)
-            .count()
+        Some(pred) => !dragged.ids.is_empty() && dragged.ids.iter().all(|d| pred(d, target_id)),
     };
 
     let mut group_items: Vec<&SortableItemBounds> =
@@ -279,22 +368,28 @@ fn resolve_items_in_group(
     });
 
     let mut remaining_seen = 0usize;
+    let mut remaining_strict = 0usize;
+    let mut prev_index: Option<usize> = None;
     for it in &group_items {
-        let dragged = is_dragged(&it.id);
+        if prev_index != Some(it.index) {
+            prev_index = Some(it.index);
+            remaining_strict = remaining_seen;
+        }
+        let is_dragged = dragged.contains(&it.id);
         if !rect_is_finite(it.rect) {
-            if !dragged { remaining_seen += 1; }
+            if !is_dragged { remaining_seen += 1; }
             continue;
         }
         let (start, len) = axis.rect_span(it.rect);
         let end = start + len;
 
-        if !dragged && it.accepts_drop_onto && onto_frac > 0.0 && len > 0.0 && allow_onto(&it.id) {
+        if !is_dragged && it.accepts_drop_onto && onto_frac > 0.0 && len > 0.0 && allow_onto(&it.id) {
             let band_lo = start + len * edge_frac;
             let band_hi = end - len * edge_frac;
             if p >= band_lo && p <= band_hi {
                 return SortableTarget::onto(
                     target_group.clone(),
-                    post_removal_before(&it.group, it.index),
+                    remaining_strict,
                     it.id.clone(),
                 );
             }
@@ -304,7 +399,7 @@ fn resolve_items_in_group(
         if p < mid {
             return SortableTarget::gap(target_group.clone(), remaining_seen);
         }
-        if !dragged {
+        if !is_dragged {
             remaining_seen += 1;
         }
     }
@@ -375,122 +470,114 @@ pub fn resolve_sortable_target_in_groups(
         }
 
         let target_group = best_group?;
+        let dragged = IdSet::new(dragged_ids);
         return Some(resolve_items_in_group(
-            items,
-            target_group,
-            dragged_ids,
-            pointer,
-            axis,
-            onto_frac,
-            can_drop_onto,
+            items, target_group, &dragged, pointer, axis, onto_frac, can_drop_onto,
         ));
     }
 
-    if any_dragged_in_locked_group(items, groups, dragged_ids, None) {
-        return None;
+    let mut stack_stats = [GroupStats::EMPTY; LINEAR_ID_LIMIT];
+    let mut heap_stats = Vec::new();
+    let stats: &mut [GroupStats] = if groups.len() <= LINEAR_ID_LIMIT {
+        &mut stack_stats[..groups.len()]
+    } else {
+        heap_stats.resize(groups.len(), GroupStats::EMPTY);
+        &mut heap_stats
+    };
+    let lookup = GroupLookup::build(groups, stats);
+    let dragged = IdSet::new(dragged_ids);
+
+    // Single pass over items keyed by each group id's first occurrence (handles duplicate ids).
+    for it in items {
+        let Some(c) = it.group.as_deref().and_then(|gid| lookup.get(gid)) else {
+            continue;
+        };
+        let s = &mut stats[c];
+        s.has_items = true;
+        if dragged.contains(&it.id) {
+            if s.any_locked {
+                return None;
+            }
+            s.dragged_count += 1;
+        }
+        if s.any_expanded && !s.item_hit {
+            if rect_contains(it.rect, pointer) {
+                s.item_hit = true;
+                s.min_item_dist = 0.0;
+            } else if s.any_unlocked_expanded && s.min_item_dist > 0.0 {
+                s.min_item_dist = s.min_item_dist.min(rect_distance_sq(it.rect, pointer));
+            }
+        }
     }
 
-    let is_dragged = |id: &str| dragged_ids.iter().any(|d| d == id);
-    let remaining_for_group = |g: &SortableGroupBounds| -> usize {
-        let dragged_in = items
-            .iter()
-            .filter(|it| it.group.as_deref() == Some(g.id.as_str()) && is_dragged(&it.id))
-            .count();
-        g.item_count.saturating_sub(dragged_in)
-    };
-    let resolve_for_group = |g: &SortableGroupBounds, direct_header_hit: bool| -> SortableTarget {
+    let stats: &[GroupStats] = stats;
+    let resolve_for_group = |idx: usize, direct_header_hit: bool| -> SortableTarget {
+        let g = &groups[idx];
+        let s = &stats[stats[idx].canon];
         if g.collapsed {
-            return SortableTarget::header(g.id.clone(), remaining_for_group(g));
+            return SortableTarget::header(g.id.clone(), g.item_count.saturating_sub(s.dragged_count));
         }
         if direct_header_hit {
             return SortableTarget::header(g.id.clone(), 0);
         }
         let target_group = Some(g.id.clone());
-        let has_items = items.iter().any(|it| it.group.as_deref() == Some(g.id.as_str()));
-        if !has_items {
+        if !s.has_items {
             return SortableTarget::gap(target_group, 0);
         }
-        resolve_items_in_group(
-            items,
-            &target_group,
-            dragged_ids,
-            pointer,
-            axis,
-            onto_frac,
-            can_drop_onto,
-        )
+        resolve_items_in_group(items, &target_group, &dragged, pointer, axis, onto_frac, can_drop_onto)
     };
 
-    // 1. Direct hit on an unlocked group header.
-    for g in groups {
+    // Precedence: (1) unlocked header, (2) unlocked expanded body/item, (3) locked group blocks,
+    // (4) nearest unlocked group by 2D distance (falling back to the first unlocked group).
+    let mut hit_unlocked: Option<usize> = None;
+    let mut hit_locked = false;
+    let mut best: Option<(f32, usize)> = None;
+    let mut first_unlocked: Option<usize> = None;
+    for (i, g) in groups.iter().enumerate() {
+        let s = &stats[stats[i].canon];
         if g.locked {
+            if hit_unlocked.is_none() && !hit_locked {
+                let in_header = g.header_rect.is_some_and(|r| rect_contains(r, pointer));
+                let in_body = !g.collapsed && (s.item_hit || g.body_rect.is_some_and(|r| rect_contains(r, pointer)));
+                if in_header || in_body {
+                    hit_locked = true;
+                }
+            }
             continue;
         }
         if g.header_rect.is_some_and(|r| rect_contains(r, pointer)) {
-            return Some(resolve_for_group(g, true));
+            return Some(resolve_for_group(i, true));
         }
-    }
-
-    // 2. Direct hit inside an unlocked, expanded group's item or body rect.
-    for g in groups {
-        if g.locked || g.collapsed {
-            continue;
-        }
-        let in_items = items
-            .iter()
-            .any(|it| it.group.as_deref() == Some(g.id.as_str()) && rect_contains(it.rect, pointer));
-        let in_body = g.body_rect.is_some_and(|r| rect_contains(r, pointer));
-        if in_items || in_body {
-            return Some(resolve_for_group(g, false));
-        }
-    }
-
-    // 3. Direct hit inside a locked group blocks dropping instead of snapping elsewhere.
-    for g in groups {
-        if !g.locked {
-            continue;
-        }
-        let in_header = g.header_rect.is_some_and(|r| rect_contains(r, pointer));
-        let in_body = !g.collapsed && g.body_rect.is_some_and(|r| rect_contains(r, pointer));
-        let in_items = !g.collapsed
-            && items
-                .iter()
-                .any(|it| it.group.as_deref() == Some(g.id.as_str()) && rect_contains(it.rect, pointer));
-        if in_header || in_body || in_items {
-            return None;
-        }
-    }
-
-    // 4. Outside all groups: clamp to the nearest unlocked group by 2D distance.
-    let mut best: Option<(f32, &SortableGroupBounds)> = None;
-    let mut first_unlocked: Option<&SortableGroupBounds> = None;
-    for g in groups {
-        if g.locked {
-            continue;
-        }
-        if first_unlocked.is_none() {
-            first_unlocked = Some(g);
-        }
-        let mut min_dist = f32::INFINITY;
-        if let Some(hr) = g.header_rect {
-            min_dist = min_dist.min(rect_distance_sq(hr, pointer));
-        }
-        if !g.collapsed {
-            if let Some(br) = g.body_rect {
-                min_dist = min_dist.min(rect_distance_sq(br, pointer));
+        if hit_unlocked.is_none() {
+            if !g.collapsed && (s.item_hit || g.body_rect.is_some_and(|r| rect_contains(r, pointer))) {
+                hit_unlocked = Some(i);
+                continue;
             }
-            for it in items {
-                if it.group.as_deref() == Some(g.id.as_str()) {
-                    min_dist = min_dist.min(rect_distance_sq(it.rect, pointer));
+            if !hit_locked {
+                if first_unlocked.is_none() {
+                    first_unlocked = Some(i);
+                }
+                let mut min_dist = g.header_rect.map_or(f32::INFINITY, |r| rect_distance_sq(r, pointer));
+                if !g.collapsed {
+                    if let Some(br) = g.body_rect {
+                        min_dist = min_dist.min(rect_distance_sq(br, pointer));
+                    }
+                    min_dist = min_dist.min(s.min_item_dist);
+                }
+                if min_dist.is_finite() && best.is_none_or(|(d, _)| min_dist < d) {
+                    best = Some((min_dist, i));
                 }
             }
         }
-        if min_dist.is_finite() && best.is_none_or(|(d, _)| min_dist < d) {
-            best = Some((min_dist, g));
-        }
     }
 
-    let chosen = best.map(|(_, g)| g).or(first_unlocked)?;
+    if let Some(i) = hit_unlocked {
+        return Some(resolve_for_group(i, false));
+    }
+    if hit_locked {
+        return None;
+    }
+    let chosen = best.map(|(_, i)| i).or(first_unlocked)?;
     Some(resolve_for_group(chosen, false))
 }
 
@@ -636,12 +723,13 @@ where
     if moved_ids.is_empty() || items.len() <= 1 {
         return false;
     }
+    let moved_set = IdSet::new(moved_ids);
     let mut first = None;
     let mut prev = 0;
     let mut moved_count = 0;
     let mut contiguous = true;
     for (i, it) in items.iter().enumerate() {
-        if moved_ids.iter().any(|m| m == id_of(it)) {
+        if moved_set.contains(id_of(it)) {
             if first.is_none() {
                 first = Some(i);
             } else if i != prev + 1 {
@@ -665,7 +753,7 @@ where
     let mut moved = Vec::with_capacity(moved_count);
     let mut kept = Vec::with_capacity(remaining_len);
     for item in items.drain(..) {
-        if moved_ids.iter().any(|m| m == id_of(&item)) {
+        if moved_set.contains(id_of(&item)) {
             moved.push(item);
         } else {
             kept.push(item);
@@ -684,12 +772,13 @@ pub fn is_multi_move_noop(all_ids: &[&str], moved_ids: &[String], to_index: usiz
     if moved_ids.is_empty() || all_ids.is_empty() {
         return true;
     }
+    let moved_set = IdSet::new(moved_ids);
     let mut first = None;
     let mut prev = 0;
     let mut count = 0;
     let mut contiguous = true;
     for (i, id) in all_ids.iter().enumerate() {
-        if moved_ids.iter().any(|m| m == id) {
+        if moved_set.contains(*id) {
             if first.is_none() {
                 first = Some(i);
             } else if i != prev + 1 {

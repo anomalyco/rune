@@ -103,12 +103,16 @@ impl Trak {
     }
 }
 
-/// Fonts' `trak` tables (None for an untracked font), by blob and index, fronted by a 1-slot
-/// cache for consecutive runs from the same face.
+/// Fonts' `trak` tables (`None` for an untracked font), by `(blob_id, face_index)`, fronted by a
+/// 4-slot inline MRU cache so alternating faces avoid repeated map lookups.
 #[derive(Default)]
 pub struct Traks {
-    last: Option<((u64, u32), Option<Rc<Trak>>)>,
+    mru: [Option<((u64, u32), Option<Rc<Trak>>)>; 4],
     map: rune_core::HashMap<(u64, u32), Option<Rc<Trak>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    mru_hits: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
+    mru_misses: u32,
 }
 
 impl Traks {
@@ -116,24 +120,55 @@ impl Traks {
         Self::default()
     }
 
+    pub fn clear(&mut self) {
+        self.mru = Default::default();
+        self.map = rune_core::HashMap::default();
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        traks_heap_bytes(self)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn mru_hits(&self) -> u32 {
+        self.mru_hits
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn mru_misses(&self) -> u32 {
+        self.mru_misses
+    }
+
     #[inline]
     fn resolve(&mut self, data: &(impl BlobBytes + ?Sized), index: u32) -> &Option<Rc<Trak>> {
         let key = (data.blob_id(), index);
-        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
-            return &self.last.as_ref().unwrap().1;
+        if let Some(pos) = self.mru.iter().position(|e| e.as_ref().is_some_and(|(k, _)| *k == key)) {
+            if pos != 0 {
+                self.mru[..=pos].rotate_right(1);
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                self.mru_hits = self.mru_hits.saturating_add(1);
+            }
+            return &self.mru[0].as_ref().unwrap().1;
         }
-        let resolved = self
-            .map
-            .entry(key)
-            .or_insert_with(|| {
-                FontRef::from_index(data.blob_bytes(), index)
-                    .ok()
-                    .and_then(|f| Trak::of(&f))
-                    .map(Rc::new)
-            })
-            .clone();
-        self.last = Some((key, resolved));
-        &self.last.as_ref().unwrap().1
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.mru_misses = self.mru_misses.saturating_add(1);
+        }
+        let resolved = if let Some(cached) = self.map.get(&key) {
+            cached.clone()
+        } else {
+            let parsed = FontRef::from_index(data.blob_bytes(), index)
+                .ok()
+                .and_then(|f| Trak::of(&f))
+                .map(Rc::new);
+            self.map.insert(key, parsed.clone());
+            parsed
+        };
+        self.mru.rotate_right(1);
+        self.mru[0] = Some((key, resolved));
+        &self.mru[0].as_ref().unwrap().1
     }
 
     /// Returns whether `(data, index)` has an AAT `trak` table without cloning `Rc<Trak>`.

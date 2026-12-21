@@ -2,14 +2,64 @@
 
 mod marks;
 
-use super::{HtmlPill, ListKind, decode_entities, extract_attr};
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
+
+use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, TextEdit};
 use marks::{InlineMarks, TagMarks};
 
 const MAX_DEPTH: usize = 512;
 
+/// Lowercased HTML tag name with inline storage for ASCII names up to 16 bytes.
+///
+/// `PartialEq` and `Hash` delegate to [`Self::as_str`] so `Borrow<str>` lookups on
+/// `HashMap<TagName, usize>` stay consistent with `str`.
+#[derive(Clone, Eq)]
+enum TagName {
+    Inline([u8; 16], u8),
+    Heap(String),
+}
+
+impl TagName {
+    fn new(tag: &str) -> Self {
+        if tag.len() <= 16 && tag.is_ascii() {
+            let mut buf = [0u8; 16];
+            buf[..tag.len()].copy_from_slice(tag.as_bytes());
+            Self::Inline(buf, tag.len() as u8)
+        } else {
+            Self::Heap(tag.to_owned())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq for TagName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Hash for TagName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for TagName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 struct TagFrame {
-    tag: String,
+    tag: TagName,
     marks: TagMarks,
 }
 
@@ -59,7 +109,7 @@ pub(crate) fn parse_html_with(
 
     let mut stack: Vec<TagFrame> = Vec::new();
     // Open frames per tag name, so a stray closing tag never scans the whole stack.
-    let mut open_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut open_tags: std::collections::HashMap<TagName, usize> = std::collections::HashMap::new();
     let mut list_stack: Vec<ListKind> = Vec::new();
     let mut in_pre: usize = 0;
     let mut in_quote: usize = 0;
@@ -153,7 +203,7 @@ pub(crate) fn parse_html_with(
             }
             let Some(close_angle) = find_tag_end(&html[i + 1..]) else {
                 // Unclosed `<`, treat as literal text
-                let decoded = decode_entities(&html[i..]);
+                let decoded = decode_entities_cow(&html[i..]);
                 text.push_str(&decoded);
                 break;
             };
@@ -373,20 +423,21 @@ pub(crate) fn parse_html_with(
                 }
 
                 let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
+                let tag_name = TagName::new(tag);
                 if let Some(count) = open_tags.get_mut(tag) {
                     *count += 1;
                 } else {
-                    open_tags.insert(tag.to_owned(), 1);
+                    open_tags.insert(tag_name.clone(), 1);
                 }
                 stack.push(TagFrame {
-                    tag: tag.to_owned(),
+                    tag: tag_name,
                     marks: tag_marks,
                 });
             } else {
                 // Closing tag
                 let pos = text.len();
                 let open = open_tags.get(tag).is_some_and(|&n| n > 0);
-                if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag == tag)).flatten() {
+                if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag.as_str() == tag)).flatten() {
                     while stack.len() > frame_idx {
                         let frame = stack.pop().unwrap();
                         if let Some(n) = open_tags.get_mut(&frame.tag) {
@@ -423,7 +474,7 @@ pub(crate) fn parse_html_with(
             let next_lt = html[i..].find('<').map_or(bytes.len(), |off| i + off);
             let raw_slice = &html[i..next_lt];
             i = next_lt;
-            let decoded = decode_entities(raw_slice);
+            let decoded = decode_entities_cow(raw_slice);
             if in_pre > 0 {
                 // Inside `<pre>`, preserve whitespace and split newlines into `Block::Code` paragraphs.
                 let mut chars = decoded.chars().peekable();

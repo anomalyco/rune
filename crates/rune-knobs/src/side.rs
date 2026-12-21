@@ -7,15 +7,16 @@
 use std::collections::BTreeSet;
 
 use rune::{
-    Cursor, Curve, Drag, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col,
-    edit_access, el, row, spacer, text, text_input,
+    Cursor, Curve, El, Phase, ScrollSpec, Spring, SpringPair, TextStyle, Transition, Tx, col, el,
+    row, spacer, text, text_input,
 };
 
+use crate::lens::KnobsLens;
 use crate::menu::{Host, overlays};
 use crate::rows::{Ctx, LABEL, PAD, VALUE, presets};
 use crate::side_list::{list, tabs};
 use crate::tree::{Did, Node, Plan, plan};
-use crate::view::{head, overlay};
+use crate::view::{closed_overlay, head, overlay};
 use crate::{Group, Knob, Knobs, SIDE_MAX, SIDE_MIN, Style};
 
 /// The panel's inset from its edges.
@@ -40,6 +41,35 @@ fn node_key(n: Node, groups: &[Group]) -> String {
 /// `page` with the knobs beside it: put it where the page would go, filling the window. Read
 /// [`Knobs::side_room`] for the width the page loses while it's open.
 pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs) -> El {
+    if !k.open {
+        return side_closed(page, k);
+    }
+    side_inner(page, k, groups, st, &KnobsLens::new(lens))
+}
+
+#[inline(never)]
+fn side_closed(page: El, k: &Knobs) -> El {
+    let host = col()
+        .key("knobs-page")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(page)
+        .child(closed_overlay("knobs-over"));
+    let bx = el()
+        .key("knobs-side")
+        .w(0.0)
+        .h_full()
+        .clip_soft(0.0)
+        .hover_motion_within(Curve::Instant, Curve::Instant)
+        .motion(k.slide());
+    row().key("knobs-frame").w_full().h_full().min_h(0.0).child(host).child(bx)
+}
+
+#[inline(never)]
+fn side_inner(page: El, k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens) -> El {
     let w = k.side_w();
     let host = col().key("knobs-page").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).child(page).child(overlay(k, groups, st, lens, "knobs-over"));
     // The panel keeps its width and is anchored to the box's left edge, so as the box opens the
@@ -63,9 +93,8 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
         .h_full()
         .cursor(Cursor::ResizeColumn)
         .help("Drag to resize; double-click for the default width")
-        .on_drag(move |s: &mut S, g: &mut Drag, tx: &mut Tx| {
+        .on_drag_handler(lens.drag(|k, g, tx| {
             tx.instant();
-            let k = lens(s);
             match g.phase {
                 // The gesture keeps the width it started from; the view reads nothing new.
                 Phase::Down => {
@@ -76,8 +105,8 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
                 Phase::Up if g.cancelled() => k.width = g.data,
                 Phase::Up => tx.live_only(),
             }
-        })
-        .on_double_press(move |s: &mut S| lens(s).width = 0.0);
+        }))
+        .on_double_press(lens.press(|k, _| k.width = 0.0));
     let mut bx = el()
         .key("knobs-side")
         .w(if k.open { w } else { 0.0 })
@@ -111,7 +140,7 @@ fn seen(k: &Knobs, groups: &[Group]) -> BTreeSet<usize> {
     (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout_with(groups[g].region, overlaps) == Some(true)).collect()
 }
 
-fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32, plan: Plan) -> El {
+fn panel(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens, w: f32, plan: Plan) -> El {
     let g = k.current(groups);
     let title = match g {
         Some(g) => g.name,
@@ -138,8 +167,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
         .fill(st.bg)
         .focusable(true)
         .no_focus_ring()
-        .on_key(move |s: &mut S, ev, tx: &mut Tx| {
-            let k = lens(s);
+        .on_key_handler(lens.key(move |k, ev, tx| {
             if !k.open {
                 return false;
             }
@@ -149,17 +177,16 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
             }
             let did = k.tree_key(groups, &keys, ev);
             took(k, did, groups, tx)
-        })
+        }))
         // The pointer moving takes the highlight from the keyboard's row, so only one row is lit.
-        .on_pointer_move_local(move |s: &mut S, _, tx: &mut Tx| {
-            let k = lens(s);
+        .on_pointer_move_local_handler(lens.pointer(|k, _, tx| {
             if k.kbd && k.drag.is_none() {
                 k.kbd = false;
                 tx.instant();
             } else {
                 tx.live_only();
             }
-        })
+        }))
         .child(el().key("knobs-rim").absolute(0.0, 0.0).w(0.5).h_full().fill(st.border))
         .child(top)
         .child(scroll)
@@ -184,7 +211,7 @@ fn took(k: &mut Knobs, did: Did, groups: &[Group], tx: &mut Tx) -> bool {
 /// How to start typing, or the field: a single-line text field while it edits, with the
 /// keys the panel keeps (↑ ↓ Tab, Return, Esc) handled before it, and the matches counted on
 /// the right.
-fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, plan: &Plan) -> El {
+fn filter(k: &Knobs, groups: &'static [Group], st: Style, lens: &KnobsLens, plan: &Plan) -> El {
     let typed = !k.query.is_empty();
     let mut r = row().key("knobs-filter").w_full().h(28.0).px(PAD).gap(8.0).center_y().radius(7.0).fill(st.inset);
     if k.filtering {
@@ -200,31 +227,28 @@ fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&
             .caret(st.fg2, st.fg.alpha(0.22))
             .grow(1.0)
             .min_w(0.0)
-            .on_edit(edit_access(move |s: &mut S| lens(s).edit_mut()))
-            .on_input_key(move |s: &mut S, ev, tx: &mut Tx| {
-                let k = lens(s);
+            .on_edit_handler(lens.edit(Knobs::edit_mut))
+            .on_input_key_handler(lens.key(move |k, ev, tx| {
                 k.sync_edit();
                 let did = k.filter_key(groups, &keys, ev);
                 took(k, did, groups, tx)
-            });
+            }));
         let keys = plan.clone();
-        let field = field.on_input_change(move |s: &mut S, tx: &mut Tx| {
+        let field = field.on_input_change_handler(lens.press(move |k, tx| {
             tx.instant();
-            let k = lens(s);
             k.edited();
             k.kbd = true;
             k.refilter(groups, &keys);
-        });
+        }));
         // Taking the field out gives focus back to the panel.
         r = r.child(el().key("knobs-filter-field").grow(1.0).min_w(0.0).h_full().center_y().focus_return("knobs-panel").child(field));
     } else {
         r = r
-            .on_press(move |s: &mut S, tx: &mut Tx| {
+            .on_press(lens.press(|k, tx| {
                 tx.instant();
-                let k = lens(s);
                 k.kbd = true;
                 k.start_filter();
-            })
+            }))
             .child(text(if typed { k.query.as_str() } else { "Press / to filter" }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
     }
     if typed {

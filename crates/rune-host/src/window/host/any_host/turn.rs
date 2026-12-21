@@ -405,6 +405,13 @@ impl Host {
                     }
                 }
             } else {
+                // Match `Host::covered_frame`: clear `loop_wake` and caret blink only when covered
+                // or minimized, not when entering solely due to recoverable `backing_off`.
+                if (!launcher && self.life.covered())
+                    || self.win.as_ref().is_some_and(Win::minimized)
+                {
+                    self.app.set_live_visible(false);
+                }
                 self.app.covered_wake();
                 self.clipboard.flush_core(self.app.rt_mut());
                 self.shell(event_loop);
@@ -433,7 +440,14 @@ impl Host {
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
-        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+        let fonts_changed = self.app.rt_mut().follow_font_families();
+        if (fonts_changed || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+            #[cfg(target_os = "windows")]
+            crate::window::win32::handover::waiting::note_turn_fonts_changed(
+                &mut w.native.font_redraw_pending,
+                fonts_changed,
+                matches!(w.native.mode, crate::window::win32::handover::SurfaceMode::HandingOver { .. }),
+            );
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();
@@ -531,7 +545,7 @@ impl Host {
 /// When a covered window looks again whether it's still covered (`look`).
 #[doc(hidden)] pub fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
     #[cfg(target_os = "windows")]
-    return win.and_then(|w| w.native.look.deadline(life));
+    return win.and_then(|w| w.native.look.deadline(life).filter(|_| !w.minimized()));
     #[cfg(not(target_os = "windows"))]
     { let _ = (win, life); None }
 }

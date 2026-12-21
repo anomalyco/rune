@@ -12,14 +12,14 @@ use crate::el::{El, Tx};
 use crate::states::{downcast, downcast_ref};
 use crate::{PopupMenu, SelectionMenuContext};
 
-use super::handles::{define_erased_handler, define_erased_ref_handler};
+use super::{handles::{define_erased_cached_handler, define_erased_cached_ref_handler}, zst_cache::CachedHandler};
 
 #[doc(hidden)] pub type SelectionMenuBuildFn =
     Rc<dyn Fn(crate::states::StatesRef<'_>, &SelectionMenuContext, PopupMenu) -> PopupMenu>;
 #[doc(hidden)] pub type SelectionMenuPickFn =
     Rc<dyn Fn(crate::states::States<'_>, &str, &SelectionMenuContext, &mut Tx)>;
 
-define_erased_ref_handler! {
+define_erased_cached_ref_handler! {
     /// Opaque, cheaply cloneable single-`Rc` builder with signature
     /// `(&S, &SelectionMenuContext, PopupMenu) -> PopupMenu`.
     ///
@@ -27,7 +27,7 @@ define_erased_ref_handler! {
     "a" SelectionMenuBuildHandler(SelectionMenuBuildFn): fn(ctx: &SelectionMenuContext, menu: PopupMenu) -> PopupMenu;
 }
 
-define_erased_handler! {
+define_erased_cached_handler! {
     /// Opaque, cheaply cloneable single-`Rc` pick handler with signature
     /// `(&mut S, &str, &SelectionMenuContext, &mut Tx)`.
     ///
@@ -54,23 +54,23 @@ impl El {
     /// Never fires on [`El::secure`] or [`El::redacted`] nodes, even when attached to an enclosing
     /// container. An [`El::on_secondary_press`] on the same or a nearer node still wins, while a
     /// nearer `selection_menu` wins over an outer `on_secondary_press`.
-    pub fn selection_menu<S: 'static>(
-        mut self,
+    #[inline] pub fn selection_menu<S: 'static>(
+        self,
         build: impl Fn(&S, &SelectionMenuContext, PopupMenu) -> PopupMenu + 'static,
         on_pick: impl Fn(&mut S, &str, &SelectionMenuContext, &mut Tx) + 'static,
     ) -> Self {
-        crate::el::used::mark_selection();
-        let build: SelectionMenuBuildFn =
-            Rc::new(move |s, ctx, menu| build(downcast_ref::<S>(s), ctx, menu));
-        let on_pick: SelectionMenuPickFn =
-            Rc::new(move |s, id, ctx, tx| on_pick(downcast::<S>(s), id, ctx, tx));
-        self.handlers.selection_menu = Some(Box::new(SelectionMenuSpec { build, on_pick }));
-        self
+        let build = <SelectionMenuBuildFn as CachedHandler>::get_or_init::<OnSelectionMenuBuild, S, _>(build, |f| -> SelectionMenuBuildFn {
+            Rc::new(move |s, ctx, menu| f(downcast_ref::<S>(s), ctx, menu))
+        });
+        let on_pick = <SelectionMenuPickFn as CachedHandler>::get_or_init::<OnSelectionMenuPick, S, _>(on_pick, |f| -> SelectionMenuPickFn {
+            Rc::new(move |s, id, ctx, tx| f(downcast::<S>(s), id, ctx, tx))
+        });
+        self.selection_menu_handler(SelectionMenuBuildHandler(build), SelectionMenuPickHandler(on_pick))
     }
 
     /// [`El::selection_menu`] accepting pre-erased [`SelectionMenuBuildHandler`] and
     /// [`SelectionMenuPickHandler`] handles without extra `Rc` allocation.
-    #[inline]
+    #[inline(never)]
     pub fn selection_menu_handler(
         mut self,
         build: SelectionMenuBuildHandler,
@@ -84,3 +84,6 @@ impl El {
         self
     }
 }
+
+struct OnSelectionMenuBuild;
+struct OnSelectionMenuPick;

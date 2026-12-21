@@ -47,7 +47,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
         cfg, tail_para_closed: _, s, sources: _, source_base: _, next_source: _, next_diff: _, tasks: _, task_base: _, next_task: _,
         current_block_key: _, current_top_block: _, doc_id, fence_doc: _, verified_stream: _, code_frame: _, trailing_last_line: _, flow: _,
-        settled_greedy_tail: _,
+        settled_greedy_tail: _, allow_inner_memo: _, pad_cache: _, code_cell_tpl: _,
     } = r;
     let Markdown {
         // Stable block paths change only the outer groups, never a cached block.

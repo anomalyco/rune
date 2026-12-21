@@ -4,12 +4,15 @@
 
 use std::io::Read as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
 use std::{fs, io};
 
 use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use rune_win32::Win32::{
-    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
@@ -453,6 +456,38 @@ pub fn read_bundle_version(
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Waits up to `timeout` for `child` to exit via `WaitForSingleObject` on its process handle,
+/// falling back to bounded polling only if the wait call fails or returns signaled before
+/// `try_wait` observes completion.
+#[allow(unsafe_code)]
+fn wait_child_timeout(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    const MAX_WAIT_MS: u128 = (u32::MAX - 1) as u128;
+
+    if let Some(status) = child.try_wait()? {
+        return Ok(Some(status));
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let began = rune_core::time::now();
+    loop {
+        let rem = timeout.saturating_sub(rune_core::time::now().saturating_duration_since(began));
+        if rem.is_zero() {
+            return child.try_wait();
+        }
+        // Clamp below `u32::MAX` (`INFINITE`) so we never wait unboundedly.
+        let rem_ms = rem.as_millis().clamp(1, MAX_WAIT_MS) as u32;
+        // SAFETY: `child` owns its live process handle for the entire synchronous wait.
+        let res = unsafe { WaitForSingleObject(child.as_raw_handle(), rem_ms) };
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if res != WAIT_TIMEOUT {
+            std::thread::sleep(rem.min(Duration::from_millis(10)));
+        }
+    }
+}
+
 /// Runs `<exe> --version` and verifies its stdout banner against `expected_version` and
 /// `build_channel` (`R-04` / `R-17`).
 pub fn verify_version_banner(
@@ -494,51 +529,45 @@ pub fn verify_version_banner_with_options(
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("could not run {} --version: {e}", exe.display()))?;
-    let began = rune_core::time::now();
-    let budget = std::time::Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(format!("{} --version exited with {status}", exe.display()));
-                }
-                let mut raw = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    stdout.read_to_string(&mut raw).ok();
-                }
-                let reported = raw.trim();
-                let ch = build_channel.as_str();
-                let expected_slug = format!("{app_slug} {expected_version} ({ch})");
-                let expected_name = format!("{app_name} {expected_version} ({ch})");
-                if reported == expected_slug || reported == expected_name {
-                    return Ok(());
-                }
-                if allow_any_channel {
-                    let any_ch = |prefix: &str| {
-                        reported
-                            .strip_prefix(prefix)
-                            .and_then(|rest| rest.strip_suffix(')'))
-                            .is_some_and(|c| !c.is_empty() && !c.contains(['(', ')']))
-                    };
-                    if any_ch(&format!("{app_slug} {expected_version} ("))
-                        || any_ch(&format!("{app_name} {expected_version} ("))
-                    {
-                        return Ok(());
-                    }
-                }
-                return Err(format!(
-                    "reconstructed binary reported '{reported}', expected '{expected_slug}'"
-                ));
-            }
-            Ok(None) if rune_core::time::now().saturating_duration_since(began) >= budget => {
-                child.kill().ok();
-                child.wait().ok();
-                return Err(format!("{} --version timed out", exe.display()));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(e) => return Err(format!("waiting on {} --version: {e}", exe.display())),
+    let status = match wait_child_timeout(&mut child, Duration::from_secs(10)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(format!("{} --version timed out", exe.display()));
+        }
+        Err(e) => return Err(format!("waiting on {} --version: {e}", exe.display())),
+    };
+    if !status.success() {
+        return Err(format!("{} --version exited with {status}", exe.display()));
+    }
+    let mut raw = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_string(&mut raw).ok();
+    }
+    let reported = raw.trim();
+    let ch = build_channel.as_str();
+    let expected_slug = format!("{app_slug} {expected_version} ({ch})");
+    let expected_name = format!("{app_name} {expected_version} ({ch})");
+    if reported == expected_slug || reported == expected_name {
+        return Ok(());
+    }
+    if allow_any_channel {
+        let any_ch = |prefix: &str| {
+            reported
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|c| !c.is_empty() && !c.contains(['(', ')']))
+        };
+        if any_ch(&format!("{app_slug} {expected_version} ("))
+            || any_ch(&format!("{app_name} {expected_version} ("))
+        {
+            return Ok(());
         }
     }
+    Err(format!(
+        "reconstructed binary reported '{reported}', expected '{expected_slug}'"
+    ))
 }
 
 /// Flushes every `.exe` and `.dll` under `dir` to disk so subsequent image loads avoid stalls.
@@ -569,18 +598,12 @@ pub fn first_start(exe: &Path) {
     else {
         return;
     };
-    let began = rune_core::time::now();
-    let budget = std::time::Duration::from_secs(10);
-    loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if rune_core::time::now().saturating_duration_since(began) >= budget {
-            child.kill().ok();
-            child.wait().ok();
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    if !matches!(
+        wait_child_timeout(&mut child, Duration::from_secs(10)),
+        Ok(Some(_))
+    ) {
+        child.kill().ok();
+        child.wait().ok();
     }
 }
 

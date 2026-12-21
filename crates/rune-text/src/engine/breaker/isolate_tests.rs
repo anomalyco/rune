@@ -14,11 +14,13 @@ use super::super::super::shaped::{
     L1Class, LogicalItem, RUN_FLAG_HAS_MULTI_SPAN, ShapedCluster, ShapedFace, ShapedInlineBox,
     ShapedParagraph, ShapedRare, ShapedRun,
 };
-use super::super::super::spans::{SPAN_FLAG_TEXT_WRAP, SpanInput, SpanStyleMetrics};
+use super::super::super::spans::{
+    SPAN_FLAG_OVERFLOW_WRAP, SPAN_FLAG_TEXT_WRAP, SpanInput, SpanStyleMetrics,
+};
 use super::super::super::unicode::Whitespace;
 use super::super::super::{
-    AnalysisMode, BaseDirection, BidiLevel, BreakReason, EngineScratch, FamilyStack, FontMetrics,
-    InlineBox, InlineBoxKind,
+    Alignment, AlignmentOptions, AnalysisMode, BaseDirection, BidiLevel, BreakReason,
+    EngineScratch, FamilyStack, FontMetrics, InlineBox, InlineBoxKind,
 };
 use super::super::{
     BreakParams, BreakerScratch, BrokenParagraph, LineConstraint, PendingItem,
@@ -186,10 +188,8 @@ fn reconstruct_pre_l1_items(broken: &BrokenParagraph, line_idx: usize) -> Vec<Pe
         if vi.is_inline_box() {
             let box_idx = vi.index;
             let sb = shaped.inline_boxes[box_idx as usize];
-            let pos = shaped
-                .logical_items
-                .iter()
-                .position(|&li| matches!(li, LogicalItem::InlineBox(bi) if bi == box_idx))
+            let pos = (0..shaped.logical_item_count())
+                .position(|i| matches!(shaped.logical_item(i), LogicalItem::InlineBox(bi) if bi == box_idx))
                 .expect("inline box present in logical_items");
             tagged.push((
                 pos,
@@ -204,10 +204,8 @@ fn reconstruct_pre_l1_items(broken: &BrokenParagraph, line_idx: usize) -> Vec<Pe
         } else {
             let sl = broken.glyph_slices[vi.index as usize];
             let run = &shaped.runs[sl.run_index as usize];
-            let pos = shaped
-                .logical_items
-                .iter()
-                .position(|&li| matches!(li, LogicalItem::TextRun(ri) if ri == sl.run_index))
+            let pos = (0..shaped.logical_item_count())
+                .position(|i| matches!(shaped.logical_item(i), LogicalItem::TextRun(ri) if ri == sl.run_index))
                 .expect("text run present in logical_items");
             tagged.push((
                 pos,
@@ -251,7 +249,7 @@ fn assert_broken_matches_oracle(case: &str, broken: &BrokenParagraph) {
     let mut cursor = IsolateCursor::default();
     for li in 0..broken.line_count() {
         let pre = reconstruct_pre_l1_items(broken, li);
-        let para_level = shaped.paragraph_level_at_byte(broken.line_byte_ranges[li].0);
+        let para_level = shaped.paragraph_level_at_byte(broken.lines[li].byte_start);
         let is_wrapped =
             matches!(broken.lines[li].break_reason(), BreakReason::Regular | BreakReason::Emergency);
 
@@ -529,10 +527,11 @@ fn synthetic_shaped(
         letter_spacing: 0.0,
         word_spacing: 0.0,
     };
-    Arc::new(ShapedParagraph {
+    let mut shaped = ShapedParagraph {
         text_len,
         base_level,
         quantize: true,
+        has_notdef: false,
         runs,
         clusters,
         glyphs: Vec::new(),
@@ -551,10 +550,24 @@ fn synthetic_shaped(
         para_base_levels: Vec::new(),
         isolate_events: Vec::new(),
         inline_boxes,
-        logical_items,
-        rare: ShapedRare { cluster_style_indices, ligature_advances, ..ShapedRare::default() }
-            .into_non_empty_box(),
-    })
+        l1_resettable_clusters: Vec::new(),
+        rare: ShapedRare {
+            cluster_style_indices,
+            ligature_advances,
+            logical_items,
+            ..ShapedRare::default()
+        }
+        .into_non_empty_box(),
+    };
+    let advs: Vec<f32> = shaped
+        .runs
+        .iter()
+        .map(|r| slice_advance(&shaped, r.cluster_start as usize, r.cluster_end as usize))
+        .collect();
+    for (r, adv) in shaped.runs.iter_mut().zip(advs) {
+        r.advance = adv;
+    }
+    Arc::new(shaped)
 }
 
 #[test]
@@ -828,4 +841,120 @@ fn single_run_advance_parity_l1_bidi_inline_boxes_and_multi_span() {
         assert_eq!(broken.line_item_range(0).len(), 2);
         assert_text_advances_match_slice(&format!("multi-span-multi-style-{dir_name}"), &broken);
     }
+}
+#[test]
+fn uniform_multi_span_explicit_reuse_and_ltr_l1_isolate_cursor_parity() {
+    let mut h = Harness::new();
+    let mut scratch = BreakerScratch::default();
+    let mut fast_bp = BrokenParagraph::empty();
+    let mut slow_bp = BrokenParagraph::empty();
+
+    // 1. Uniform multi-span run takes the fast loop and matches forced slow-loop output bit-for-bit.
+    let mk_uniform = || {
+        synthetic_shaped(
+            14,
+            BidiLevel::new(0),
+            vec![mk_run(0, 10, 0, 14, BidiLevel::new(0), RUN_FLAG_HAS_MULTI_SPAN)],
+            vec![
+                mk_cluster(0, 1, 5.0, Whitespace::None, false, false),
+                mk_cluster(1, 1, 5.0, Whitespace::None, false, false),
+                mk_cluster(2, 1, 3.0, Whitespace::Space, false, false),
+                mk_cluster(3, 3, 2.0, Whitespace::OtherSpaceSeparator, true, false), // U+202F
+                mk_cluster(6, 3, 0.0, Whitespace::None, true, false),                // U+200B
+                mk_cluster(9, 1, 6.0, Whitespace::None, false, false),
+                mk_cluster(10, 1, 6.0, Whitespace::None, false, false),
+                mk_cluster(11, 1, 0.0, Whitespace::Newline, false, false),
+                mk_cluster(12, 1, 4.5, Whitespace::None, false, false),
+                mk_cluster(13, 1, 4.5, Whitespace::None, false, false),
+            ],
+            vec![0, 0, 0, 1, 1, 1, 1, 1, 0, 1],
+            vec![],
+            vec![],
+            vec![LogicalItem::TextRun(0)],
+            2,
+        )
+    };
+    let uniform = mk_uniform();
+    let mut forced_slow = mk_uniform();
+    {
+        let s = Arc::get_mut(&mut forced_slow).unwrap();
+        s.span_flags.push(0); // disables `uniform_span_props` without altering spans 0..=1
+        s.span_metrics.push(s.span_metrics[0]);
+    }
+    for max_width in [None, Some(10.0), Some(15.0), Some(30.0)] {
+        let params = BreakParams { max_width, ..BreakParams::default() };
+        fast_bp.rebreak_into(Arc::clone(&uniform), &params, &mut scratch);
+        slow_bp.rebreak_into(Arc::clone(&forced_slow), &params, &mut scratch);
+        assert_eq!(fast_bp.lines, slow_bp.lines, "max_width={max_width:?}: lines");
+        assert_eq!(fast_bp.items, slow_bp.items, "max_width={max_width:?}: items");
+        assert_eq!(fast_bp.glyph_slices, slow_bp.glyph_slices, "max_width={max_width:?}: slices");
+        assert_eq!(fast_bp.line_extras, slow_bp.line_extras, "max_width={max_width:?}: extras");
+        assert_text_advances_match_slice("uniform-multi-span", &fast_bp);
+    }
+
+    // Non-uniform `span_flags` stays on the slow loop and keeps `overflow_wrap` effective.
+    let mut diff_wrap = mk_uniform();
+    Arc::get_mut(&mut diff_wrap).unwrap().span_flags[1] = SPAN_FLAG_TEXT_WRAP | SPAN_FLAG_OVERFLOW_WRAP;
+    fast_bp.rebreak_into(diff_wrap, &BreakParams { max_width: Some(10.0), ..BreakParams::default() }, &mut scratch);
+    assert!(fast_bp.lines.iter().any(|l| l.break_reason() == BreakReason::Emergency));
+    assert_text_advances_match_slice("non-uniform-multi-span", &fast_bp);
+
+    // 2. Explicit newline `can_reuse_line_x` (zero-advance newlines) + `align_line_range` guards.
+    let multiline = h.shape("alpha beta\ngamma\r\ndelta\n", &[], BaseDirection::Ltr);
+    h.rebreak(&mut fast_bp, multiline, 400.0);
+    assert_eq!(fast_bp.lines[0].break_reason(), BreakReason::Explicit);
+    assert_eq!(fast_bp.lines[1].break_reason(), BreakReason::Explicit);
+    assert_eq!(fast_bp.lines[2].break_reason(), BreakReason::Explicit);
+    assert_text_advances_match_slice("explicit-zero-adv", &fast_bp);
+
+    let last_right = BreakParams {
+        max_width: Some(400.0),
+        alignment: Alignment::Start,
+        alignment_options: AlignmentOptions { align_when_overflowing: false, last_line_alignment: Some(Alignment::Right) },
+        ..BreakParams::default()
+    };
+    let mut int_single = synthetic_shaped(
+        2, BidiLevel::new(0), vec![mk_run(0, 2, 0, 2, BidiLevel::new(0), 0)],
+        vec![mk_cluster(0, 1, 5.0, Whitespace::None, false, false), mk_cluster(1, 1, 5.0, Whitespace::None, false, false)],
+        vec![], vec![], vec![], vec![LogicalItem::TextRun(0)], 1,
+    );
+    Arc::get_mut(&mut int_single).unwrap().span_metrics[0] = SpanStyleMetrics { ascent: 10.0, descent: 2.0, over: 10.0, under: 2.0, ..SpanStyleMetrics::default() };
+    fast_bp.rebreak_into(Arc::clone(&int_single), &last_right, &mut scratch);
+    assert!(fast_bp.line_extras.first().is_some_and(|e| e.offset > 0.0));
+    fast_bp.rebreak_into(int_single, &BreakParams { max_width: Some(400.0), alignment: Alignment::Left, ..BreakParams::default() }, &mut scratch);
+    assert!(fast_bp.line_extras.is_empty());
+
+    // 3. All-LTR `apply_line_l1` short-circuit still advances `isolate_cursor` across U+2066..=U+2069.
+    let mut iso_shaped = synthetic_shaped(
+        8, BidiLevel::new(0), vec![mk_run(0, 8, 0, 8, BidiLevel::new(0), 0)],
+        vec![
+            mk_cluster(0, 1, 5.0, Whitespace::None, false, false),
+            mk_cluster(1, 1, 3.0, Whitespace::Space, false, false),
+            mk_cluster(2, 1, 0.0, Whitespace::None, false, false),                // U+2066 LRI
+            mk_cluster(3, 1, 2.0, Whitespace::OtherSpaceSeparator, false, false), // U+202F
+            mk_cluster(4, 1, 3.0, Whitespace::Space, true, false),
+            mk_cluster(5, 1, 0.0, Whitespace::None, false, false),                // U+200B
+            mk_cluster(6, 1, 0.0, Whitespace::None, false, false),                // U+2069 PDI
+            mk_cluster(7, 1, 5.0, Whitespace::None, false, false),
+        ],
+        vec![], vec![], vec![], vec![LogicalItem::TextRun(0)], 1,
+    );
+    Arc::get_mut(&mut iso_shaped).unwrap().isolate_events = vec![(2, 1), (6, -1)];
+    let mut cursor = IsolateCursor::default();
+    let lines = [
+        vec![PendingItem::Text { run_idx: 0, cluster_start: 0, cluster_end: 4, bidi_level: BidiLevel::new(0) }],
+        vec![PendingItem::Text { run_idx: 0, cluster_start: 4, cluster_end: 5, bidi_level: BidiLevel::new(2) }],
+        vec![PendingItem::Text { run_idx: 0, cluster_start: 5, cluster_end: 8, bidi_level: BidiLevel::new(0) }],
+    ];
+    for (idx, line) in lines.iter().enumerate() {
+        let (mut got, mut want) = (line.clone(), line.clone());
+        assert_eq!(apply_line_l1(&iso_shaped, &mut got, BidiLevel::new(0), true, &mut cursor), reference_apply_line_l1(&iso_shaped, &mut want, BidiLevel::new(0), true), "l1 line {idx}");
+        assert_eq!(got.iter().copied().map(pending_key).collect::<Vec<_>>(), want.iter().copied().map(pending_key).collect::<Vec<_>>(), "l1 line {idx} items");
+    }
+    assert_eq!(cursor.visits, 2);
+
+    let real_iso = h.shape("prefix \u{2066}\u{202F}beta\u{200B}gamma\u{202F}\u{2069} tail", &[], BaseDirection::Ltr);
+    h.rebreak(&mut fast_bp, real_iso, 48.0);
+    assert!(last_isolate_visits() <= 2);
+    assert_text_advances_match_slice("real-ltr-iso-nnbsp-zwsp", &fast_bp);
 }

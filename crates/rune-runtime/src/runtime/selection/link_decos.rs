@@ -15,6 +15,89 @@ use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baselin
     crate::text::range_boxes(layout, a, b, false)
 }
 
+const INLINE_LINK_FX: usize = 8;
+const INLINE_UL_LINES: usize = 8;
+const INLINE_REGULAR_SPANS: usize = 16;
+const INLINE_PILL_SPANS: usize = 8;
+const INLINE_ORIG_PILLS: usize = 16;
+// Matches `rune_core::SmallBuf::with_slice`'s zero-allocation inline dispatch ceiling.
+const INLINE_DRAWN_PILLS: usize = 12;
+const PILL_LOOKUP_LINEAR_MAX: usize = 8;
+
+type LinkFxItem = (u32, u32, LinkPaint, f32, bool);
+type LinkBoxRow = (u32, u32, LinkPaint, f32, bool, Vec<(crate::text::BoundingBox, usize)>);
+
+struct UnderlineLineEntry {
+    line: usize,
+    end: f32,
+    shifted: Vec<(f32, f32, f32)>,
+}
+
+/// Per-line underline cache combining `line_end` and shifted-baseline runs: stores up to
+/// `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a single `HashMap`.
+enum UnderlineLineCache {
+    Inline { buf: [Option<UnderlineLineEntry>; INLINE_UL_LINES], len: usize },
+    Heap(HashMap<usize, (f32, Vec<(f32, f32, f32)>)>),
+}
+
+impl UnderlineLineCache {
+    const fn new() -> Self {
+        Self::Inline { buf: [const { None }; INLINE_UL_LINES], len: 0 }
+    }
+
+    fn line_underline_geom(
+        &mut self,
+        line: usize,
+        l: &crate::text::LineView<'_>,
+        line_base: f32,
+        bx: (f32, f32),
+    ) -> (f32, f32) {
+        match self {
+            Self::Inline { buf, len } => {
+                for entry in buf[..*len].iter().flatten() {
+                    if entry.line == line {
+                        return (dominant_baseline(&entry.shifted, line_base, bx.0, bx.1), entry.end);
+                    }
+                }
+                let (end, shifted) = compute_underline_line(l, line_base);
+                let run_base = dominant_baseline(&shifted, line_base, bx.0, bx.1);
+                if *len < INLINE_UL_LINES {
+                    buf[*len] = Some(UnderlineLineEntry { line, end, shifted });
+                    *len += 1;
+                } else {
+                    self.spill_insert(line, end, shifted);
+                }
+                (run_base, end)
+            }
+            Self::Heap(map) => {
+                let (end, shifted) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
+                (dominant_baseline(shifted, line_base, bx.0, bx.1), *end)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_insert(&mut self, line: usize, end: f32, shifted: Vec<(f32, f32, f32)>) {
+        let mut map = HashMap::default();
+        if let Self::Inline { buf, len } = self {
+            map.reserve(INLINE_UL_LINES * 2);
+            for entry in buf[..*len].iter_mut().filter_map(Option::take) {
+                map.insert(entry.line, (entry.end, entry.shifted));
+            }
+        }
+        map.insert(line, (end, shifted));
+        *self = Self::Heap(map);
+    }
+}
+
+fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> (f32, Vec<(f32, f32, f32)>) {
+    let shifted = collect_shifted_baselines(l, line_base);
+    #[cfg(any(test, feature = "test-helpers"))]
+    count_link_line_end_visits(l);
+    (crate::text::line_end(l), shifted)
+}
+
 /// The link paints to draw this frame, by byte range, with the resting span's `bg_pad`.
 #[doc(hidden)] pub struct LinkFx(#[doc(hidden)] pub Vec<(u32, u32, LinkPaint, f32, bool)>);
 
@@ -33,41 +116,53 @@ impl LinkFx {
     #[doc(hidden)] pub fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if self.is_empty() { return; }
         let lines = piece.line_range();
-        if piece.is_whole() { return self.decos_in_lines(piece.layout, lines, len, s, origin, out); }
-        let clipped: Vec<_> = self.0.iter().filter_map(|&(a, b, p, pad, rings)| {
-            let (sa, sb) = piece.clip((a as usize).min(len), (b as usize).min(len))?;
-            Some((sa as u32, sb as u32, p, pad, rings))
-        }).collect();
-        if !clipped.is_empty() { LinkFx(clipped).decos_in_lines(piece.layout, lines, piece.shaped(piece.end), s, origin, out); }
+        if piece.is_whole() { return Self::decos_in_lines(&self.0, piece.layout, lines, len, s, origin, out); }
+        let mut clipped: rune_core::SmallVec<LinkFxItem, INLINE_LINK_FX> = rune_core::SmallVec::new();
+        for &(a, b, p, pad, rings) in &self.0 {
+            if let Some((sa, sb)) = piece.clip((a as usize).min(len), (b as usize).min(len)) {
+                clipped.push((sa as u32, sb as u32, p, pad, rings));
+            }
+        }
+        if !clipped.is_empty() {
+            Self::decos_in_lines(&clipped, piece.layout, lines, piece.shaped(piece.end), s, origin, out);
+        }
     }
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
     #[allow(dead_code)]
     #[doc(hidden)] pub fn decos(&self, layout: &BrokenParagraph, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
-        self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
+        Self::decos_in_lines(&self.0, layout, 0..layout.len(), len, s, origin, out);
     }
 
-    fn decos_in_lines(&self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
-        if lines.is_empty() {
+    #[inline(never)]
+    fn decos_in_lines(items: &[LinkFxItem], layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+        if lines.is_empty() || items.is_empty() {
             return;
         }
         let mut total_bg = 0usize;
         let mut total_ul = 0usize;
-        let link_boxes: Vec<_> = self.0.iter().filter_map(|&(a, b, p, bg_pad, has_rings)| {
+        let filter_lines = lines.start > 0 || lines.end < layout.len();
+        let mut link_boxes: rune_core::SmallBuf<LinkBoxRow, INLINE_LINK_FX> = rune_core::SmallBuf::new();
+        for &(a, b, p, bg_pad, has_rings) in items {
             let has_bg = p.bg.is_some() || p.ring.is_some();
             if !has_bg && p.underline.is_none() {
-                return None;
+                continue;
             }
-            let bs: Vec<_> = boxes(layout, len, a, b).into_iter().filter(|&(_, li)| lines.contains(&li)).collect();
+            let mut bs = boxes(layout, len, a, b);
+            if filter_lines {
+                bs.retain(|&(_, li)| lines.contains(&li));
+            }
+            if bs.is_empty() {
+                continue;
+            }
             if has_bg { total_bg += bs.len(); }
             if p.underline.is_some() { total_ul += bs.len(); }
-            Some((a, b, p, bg_pad, has_rings, bs))
-        }).collect();
+            link_boxes.push((a, b, p, bg_pad, has_rings, bs));
+        }
         if total_bg == 0 && total_ul == 0 {
             return;
         }
-        let mut line_ends: HashMap<usize, f32> = HashMap::default();
-        let mut shifted_baselines: HashMap<usize, Vec<(f32, f32, f32)>> = HashMap::default();
+        let mut ul_lines: Option<UnderlineLineCache> = None;
         let mut line_metrics = (total_bg > 1).then(LineMetricsCache::default);
         let mut bg_index: Option<BgIndex> = None;
         let mut ul_index = (total_ul > 1).then(|| UnderlineIndex::build(out));
@@ -140,14 +235,10 @@ impl LinkFx {
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let shifted = shifted_baselines.entry(line).or_insert_with(|| collect_shifted_baselines(l, line_base));
-                    let run_base = dominant_baseline(shifted, line_base, bx0, bx1);
+                    let (run_base, end) = ul_lines
+                        .get_or_insert_with(UnderlineLineCache::new)
+                        .line_underline_geom(line, l, line_base, (bx0, bx1));
                     let y = (origin[1] + run_base + 2.0 * s).round();
-                    let end = *line_ends.entry(line).or_insert_with(|| {
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        count_link_line_end_visits(l);
-                        crate::text::line_end(l)
-                    });
                     let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
                     let w = x1 - x0;
                     let found = match ul_index.as_ref() {
@@ -176,11 +267,119 @@ impl LinkFx {
     }
 }
 
+/// First non-bare pill index matching `(start, end)`, preserving `.position(...)` ordering when
+/// multiple pills share the same `start` offset.
+#[inline]
+fn find_non_bare_pill(pills: &[crate::text::PillChip], sorted: bool, start: u32, end: u32) -> Option<usize> {
+    if !sorted {
+        return pills.iter().position(|p| p.bare.is_none() && p.start == start && p.end == end);
+    }
+    let first = pills.partition_point(|p| p.start < start);
+    for (offset, p) in pills[first..].iter().enumerate() {
+        if p.start != start {
+            break;
+        }
+        if p.bare.is_none() && p.end == end {
+            return Some(first + offset);
+        }
+    }
+    None
+}
+
+/// Subslice index range of `pills` that can contain a non-empty pill wholly inside `start..end`.
+#[inline]
+fn piece_pill_range(pills: &[crate::text::PillChip], sorted: bool, start: usize, end: usize) -> std::ops::Range<usize> {
+    if !sorted {
+        return 0..pills.len();
+    }
+    let lo = pills.partition_point(|p| (p.start as usize) < start);
+    let hi = pills[lo..].partition_point(|p| (p.start as usize) < end);
+    lo..lo + hi
+}
+
+/// Remaps `pills_here` through `e` onto the drawn string using an inline `SmallBuf` (zero heap
+/// allocation for `pills_here.len() <= INLINE_DRAWN_PILLS`) and yields a contiguous slice to `f`.
+#[inline(never)]
+fn with_elided_pills_inline(
+    e: crate::runtime::Elision,
+    pills_here: &[crate::text::PillChip],
+    f: impl FnOnce(&[crate::text::PillChip]),
+) {
+    let mut inline: rune_core::SmallBuf<crate::text::PillChip, INLINE_DRAWN_PILLS> = rune_core::SmallBuf::new();
+    for p in pills_here {
+        if let Some((start, end)) = e.pill_range(p.start as usize, p.end as usize) {
+            let mut mapped = p.clone();
+            mapped.start = start as u32;
+            mapped.end = end as u32;
+            inline.push(mapped);
+        }
+    }
+    inline.with_slice(f);
+}
+
+/// Lookup strategy over `pill_spans` (`(span_key, orig_pill_idx)`), preserving original
+/// `pill_spans` order when multiple spans match the same `orig_pill_idx`.
+enum PillSpanLookup {
+    Linear,
+    Sorted,
+    Indexed(rune_core::SmallVec<(usize, usize), INLINE_ORIG_PILLS>),
+}
+
+impl PillSpanLookup {
+    fn new(pill_spans: &[(usize, usize)]) -> Self {
+        if pill_spans.len() <= PILL_LOOKUP_LINEAR_MAX {
+            return Self::Linear;
+        }
+        if pill_spans.is_sorted_by_key(|&(_, want_pi)| want_pi) {
+            return Self::Sorted;
+        }
+        let mut order: rune_core::SmallVec<(usize, usize), INLINE_ORIG_PILLS> =
+            rune_core::SmallVec::with_capacity(pill_spans.len());
+        for (pos, &(_, want_pi)) in pill_spans.iter().enumerate() {
+            order.push((want_pi, pos));
+        }
+        rune_core::sort::small_sort_unstable_by(order.as_mut_slice(), |&a, &b| a < b);
+        Self::Indexed(order)
+    }
+
+    #[inline]
+    fn for_each_match(&self, pill_spans: &[(usize, usize)], orig_pi: usize, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Linear => {
+                for &(k, want_pi) in pill_spans {
+                    if want_pi == orig_pi {
+                        f(k);
+                    }
+                }
+            }
+            Self::Sorted => {
+                let first = pill_spans.partition_point(|&(_, want_pi)| want_pi < orig_pi);
+                for &(k, want_pi) in &pill_spans[first..] {
+                    if want_pi != orig_pi {
+                        break;
+                    }
+                    f(k);
+                }
+            }
+            Self::Indexed(order) => {
+                let slice = order.as_slice();
+                let first = slice.partition_point(|&(want_pi, _)| want_pi < orig_pi);
+                for &(want_pi, pos) in &slice[first..] {
+                    if want_pi != orig_pi {
+                        break;
+                    }
+                    f(pill_spans[pos].0);
+                }
+            }
+        }
+    }
+}
 
 impl RuntimeCore {
     /// Like [`Self::span_boxes_indexed`], substituting the drawn pill chip rect(s) (including
     /// leading image/icon and horizontal padding, excluding outer margin) for any span whose
     /// `(start, end)` matches a non-bare [`PillChip`](crate::text::PillChip) on `n`.
+    #[inline]
     #[doc(hidden)] pub fn link_boxes_with_pills(
         &self,
         n: &Node,
@@ -188,61 +387,125 @@ impl RuntimeCore {
         z: f32,
         spans: impl IntoIterator<Item = (usize, u32, u32)>,
     ) -> Vec<(usize, [f32; 4])> {
+        self.link_boxes_with_pills_dyn(n, rect, z, &mut spans.into_iter())
+    }
+
+    #[inline(never)]
+    pub(super) fn link_boxes_with_pills_dyn(
+        &self,
+        n: &Node,
+        rect: [f32; 4],
+        z: f32,
+        spans: &mut dyn Iterator<Item = (usize, u32, u32)>,
+    ) -> Vec<(usize, [f32; 4])> {
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.positioned().is_some() {
-            return self.span_boxes_indexed(n, rect, z, spans);
+            return self.span_boxes_indexed_dyn(n, rect, z, false, spans);
         }
         let Some(laid) = n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = super::links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
-        let mut out = Vec::new();
-        let mut regular = Vec::new();
-        let mut pill_spans = Vec::new();
+        let spec_pills = spec.cold.pills.as_slice();
+        let pills_sorted = spec_pills.len() > PILL_LOOKUP_LINEAR_MAX
+            && spec_pills.is_sorted_by_key(|p| p.start);
+        let mut regular: rune_core::SmallVec<(usize, u32, u32), INLINE_REGULAR_SPANS> = rune_core::SmallVec::new();
+        let mut pill_spans: rune_core::SmallVec<(usize, usize), INLINE_PILL_SPANS> = rune_core::SmallVec::new();
         for (k, start, end) in spans {
-            if let Some(orig_pi) = spec.cold.pills.iter().position(|p| p.bare.is_none() && p.start == start && p.end == end) {
+            if let Some(orig_pi) = find_non_bare_pill(spec_pills, pills_sorted, start, end) {
                 pill_spans.push((k, orig_pi));
             } else {
                 regular.push((k, start, end));
             }
         }
         let had_regular = !regular.is_empty();
-        if had_regular {
-            out.extend(self.span_boxes_indexed(n, rect, z, regular));
-        }
+        let mut out = if had_regular {
+            self.span_boxes_indexed_dyn(n, rect, z, false, &mut regular.iter().copied())
+        } else {
+            Vec::new()
+        };
         if !pill_spans.is_empty() {
+            // `pill_chip_boxes` and `Piece::pills_into` take `&mut Vec<...>` in `rune-text` (and
+            // `PillChip` is neither `Copy` nor `Default`), so `found` and `piece_pills` remain
+            // loop-reused `Vec`s (`piece_pills` stays unallocated on whole pieces and `lite-api`).
+            // `drawn_pills` uses `SmallBuf::with_slice` inline up to `INLINE_DRAWN_PILLS` and
+            // falls back to this loop-reused `Vec` above that threshold.
             let mut found = Vec::new();
+            let mut piece_pills = Vec::new();
+            let mut drawn_pills = Vec::new();
+            let mut orig_pill_indices: rune_core::SmallVec<usize, INLINE_ORIG_PILLS> = rune_core::SmallVec::new();
+            let mut elided_orig_ready = false;
+            let mut pill_lookup: Option<PillSpanLookup> = None;
             for piece in flow.pieces() {
-                let pills_here = piece.pills(&spec.cold.pills);
-                let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-                let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
-                if pills.iter().all(|p| p.bare.is_some()) {
+                let whole = piece.is_whole();
+                let (piece_offset, candidates) = if whole {
+                    (0, spec_pills)
+                } else {
+                    let range = piece_pill_range(spec_pills, pills_sorted, piece.start, piece.end);
+                    let start = range.start;
+                    (start, &spec_pills[range])
+                };
+                if candidates.iter().all(|p| p.bare.is_some()) {
                     continue;
                 }
-                found.clear();
-                crate::text::pill_chip_boxes(piece.layout, piece.line_range(), pills, spec.style.size, s, [piece.x, piece.y], &mut found);
-                for &(local_pi, r) in &found {
-                    let orig_pi = if let Some(e) = n.elided {
-                        let Some((idx, _)) = spec.cold.pills.iter().enumerate()
-                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
-                            .nth(local_pi)
-                        else { continue };
-                        idx
-                    } else if piece.is_whole() {
-                        local_pi
-                    } else {
-                        let Some((idx, _)) = spec.cold.pills.iter().enumerate()
-                            .filter(|(_, p)| piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end)
-                            .nth(local_pi)
-                        else { continue };
-                        idx
-                    };
-                    for &(k, want_pi) in &pill_spans {
-                        if want_pi == orig_pi {
-                            out.push((k, [ox + r[0] / px, oy + r[1] / px, ox + r[2] / px, oy + r[3] / px]));
-                        }
+                let pills_here = piece.pills_into(candidates, &mut piece_pills);
+                if !whole && pills_here.iter().all(|p| p.bare.is_some()) {
+                    continue;
+                }
+                let mut emit = |pills: &[crate::text::PillChip]| {
+                    found.clear();
+                    crate::text::pill_chip_boxes(piece.layout, piece.line_range(), pills, spec.style.size, s, [piece.x, piece.y], &mut found);
+                    if found.is_empty() {
+                        return;
                     }
+                    let use_orig_map = if let Some(e) = n.elided {
+                        if !elided_orig_ready {
+                            orig_pill_indices.clear();
+                            for (idx, p) in spec_pills.iter().enumerate() {
+                                if e.pill_range(p.start as usize, p.end as usize).is_some() {
+                                    orig_pill_indices.push(idx);
+                                }
+                            }
+                            elided_orig_ready = true;
+                        }
+                        true
+                    } else if whole {
+                        false
+                    } else {
+                        orig_pill_indices.clear();
+                        for (offset, p) in candidates.iter().enumerate() {
+                            if piece.start <= p.start as usize && p.end as usize <= piece.end && p.start < p.end {
+                                orig_pill_indices.push(piece_offset + offset);
+                            }
+                        }
+                        true
+                    };
+                    let lookup = pill_lookup.get_or_insert_with(|| PillSpanLookup::new(&pill_spans));
+                    for &(local_pi, r) in &found {
+                        let orig_pi = if use_orig_map {
+                            let Some(&idx) = orig_pill_indices.get(local_pi) else { continue };
+                            idx
+                        } else {
+                            local_pi
+                        };
+                        lookup.for_each_match(&pill_spans, orig_pi, |k| {
+                            out.push((k, [ox + r[0] / px, oy + r[1] / px, ox + r[2] / px, oy + r[3] / px]));
+                        });
+                    }
+                };
+                if let Some(e) = n.elided {
+                    if !pills_here.iter().any(|p| p.bare.is_none() && e.pill_range(p.start as usize, p.end as usize).is_some()) {
+                        continue;
+                    }
+                    if pills_here.len() <= INLINE_DRAWN_PILLS {
+                        with_elided_pills_inline(e, pills_here, emit);
+                    } else {
+                        e.pills_into(pills_here, &mut drawn_pills);
+                        emit(drawn_pills.as_slice());
+                    }
+                } else {
+                    emit(pills_here);
                 }
             }
         }
@@ -276,11 +539,17 @@ impl RuntimeCore {
             (x0, (rect[2] - ins[2] * z).max(x0))
         });
         let px = s / z.max(1e-4);
-        let (mut out, mut found) = (Vec::new(), Vec::new());
+        let (mut out, mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for piece in flow.pieces() {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
+            if !pills_here.iter().any(said) { continue; }
+            let pills = if let Some(e) = n.elided {
+                e.pills_into(pills_here, &mut drawn_pills);
+                if !drawn_pills.iter().any(said) { continue; }
+                drawn_pills.as_slice()
+            } else {
+                pills_here
+            };
             found.clear();
             crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
@@ -333,11 +602,17 @@ impl RuntimeCore {
         if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
         let py = (uy - oy) * px;
         let margin = (spec.style.line_px() * s * 4.0).max(128.0);
-        let mut found = Vec::new();
+        let (mut found, mut piece_pills, mut drawn_pills) = (Vec::new(), Vec::new(), Vec::new());
         for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills_here = piece.pills(&spec.cold.pills);
-            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
-            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
+            let pills_here = piece.pills_into(&spec.cold.pills, &mut piece_pills);
+            if !pills_here.iter().any(is_replaced) { continue; }
+            let pills = if let Some(e) = n.elided {
+                e.pills_into(pills_here, &mut drawn_pills);
+                if !drawn_pills.iter().any(is_replaced) { continue; }
+                drawn_pills.as_slice()
+            } else {
+                pills_here
+            };
             found.clear();
             crate::text::bare_icons_in_lines(piece.layout, piece.line_range(), pills, s, [piece.x, piece.y], &mut found);
             for &(k, at, size) in &found {
@@ -401,4 +676,181 @@ fn count_link_ul_out_visit() {
         LINK_BG_OUT_VISITS.with(|c| c.replace(0)),
         LINK_UL_OUT_VISITS.with(|c| c.replace(0)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        INLINE_DRAWN_PILLS, PillSpanLookup, find_non_bare_pill, piece_pill_range,
+        with_elided_pills_inline,
+    };
+    use crate::runtime::Elision;
+
+    fn chip(start: u32, end: u32, bare: bool) -> crate::text::PillChip {
+        crate::text::PillChip {
+            start,
+            end,
+            icon: None,
+            icon_anim_rate: None,
+            icon_playback: None,
+            image: None,
+            bg: None,
+            fg: None,
+            ring: None,
+            radius: None,
+            pad_x: None,
+            margin_x: None,
+            bare: bare.then(|| {
+                Box::new(crate::text::BareIcon {
+                    size: 12.0,
+                    gap: 2.0,
+                    radius: 0.0,
+                    image: None,
+                    replace: None,
+                    label: None,
+                    help: None,
+                })
+            }),
+        }
+    }
+
+    #[test]
+    fn find_non_bare_pill_matches_position_for_sorted_and_unsorted() {
+        let sorted_pills = [
+            chip(2, 4, true),
+            chip(4, 6, true),
+            chip(4, 7, false),
+            chip(4, 6, false),
+            chip(4, 6, false),
+            chip(8, 10, false),
+            chip(10, 10, false),
+            chip(12, 15, true),
+            chip(12, 15, false),
+            chip(18, 20, false),
+        ];
+        assert!(sorted_pills.is_sorted_by_key(|p| p.start));
+        for start in 0..=22 {
+            for end in 0..=22 {
+                let want = sorted_pills
+                    .iter()
+                    .position(|p| p.bare.is_none() && p.start == start && p.end == end);
+                assert_eq!(find_non_bare_pill(&sorted_pills, true, start, end), want);
+                assert_eq!(find_non_bare_pill(&sorted_pills, false, start, end), want);
+            }
+        }
+        assert_eq!(find_non_bare_pill(&[], true, 0, 1), None);
+
+        let mut unsorted = sorted_pills.to_vec();
+        unsorted.reverse();
+        assert!(!unsorted.is_sorted_by_key(|p| p.start));
+        for start in 0..=22 {
+            for end in 0..=22 {
+                let want = unsorted
+                    .iter()
+                    .position(|p| p.bare.is_none() && p.start == start && p.end == end);
+                assert_eq!(find_non_bare_pill(&unsorted, false, start, end), want);
+            }
+        }
+    }
+
+    #[test]
+    fn piece_pill_range_matches_full_slice_filter() {
+        let pills = [
+            chip(0, 3, false),
+            chip(5, 5, false),
+            chip(5, 8, false),
+            chip(5, 12, false),
+            chip(8, 10, true),
+            chip(10, 14, false),
+            chip(12, 10, false),
+            chip(14, 18, false),
+            chip(18, 20, false),
+        ];
+        for ps in 0..=22 {
+            for pe in 0..=22 {
+                let range = piece_pill_range(&pills, true, ps, pe);
+                let base = range.start;
+                let got: Vec<usize> = pills[range]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(off, p)| {
+                        (ps <= p.start as usize && p.end as usize <= pe && p.start < p.end)
+                            .then_some(base + off)
+                    })
+                    .collect();
+                let want: Vec<usize> = pills
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, p)| {
+                        (ps <= p.start as usize && p.end as usize <= pe && p.start < p.end)
+                            .then_some(idx)
+                    })
+                    .collect();
+                assert_eq!(got, want, "piece {ps}..{pe}");
+            }
+        }
+    }
+
+    #[test]
+    fn pill_span_lookup_preserves_order_across_modes() {
+        let cases: &[&[(usize, usize)]] = &[
+            &[(9, 3), (2, 1), (4, 3)],
+            &[
+                (10, 0), (1, 2), (99, 2), (3, 2), (4, 5), (5, 7),
+                (6, 7), (7, 9), (8, 11), (9, 12),
+            ],
+            &[
+                (50, 5), (10, 2), (40, 5), (20, 1), (30, 5), (60, 2),
+                (70, 9), (80, 0), (90, 4), (100, 2),
+            ],
+            &[
+                (0, 7), (1, 2), (2, 7), (3, 0), (4, 15), (5, 2),
+                (6, 7), (7, 11), (8, 4), (9, 2), (10, 9), (11, 1),
+                (12, 15), (13, 3), (14, 7), (15, 6), (16, 12), (17, 2),
+                (18, 14), (19, 8), (20, 5), (21, 10), (22, 13), (23, 0),
+            ],
+        ];
+        for (ci, spans) in cases.iter().enumerate() {
+            let lookup = PillSpanLookup::new(spans);
+            match ci {
+                0 => assert!(matches!(lookup, PillSpanLookup::Linear)),
+                1 => assert!(matches!(lookup, PillSpanLookup::Sorted)),
+                _ => assert!(matches!(lookup, PillSpanLookup::Indexed(_))),
+            }
+            for orig_pi in 0..=18 {
+                let mut got = Vec::new();
+                lookup.for_each_match(spans, orig_pi, |k| got.push(k));
+                let want: Vec<usize> = spans
+                    .iter()
+                    .filter_map(|&(k, w)| (w == orig_pi).then_some(k))
+                    .collect();
+                assert_eq!(got, want, "case {ci} orig_pi {orig_pi}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_elided_pills_inline_matches_elision_pills_into() {
+        let e = Elision::new(10, 20, 3);
+        let all: Vec<_> = (0..INLINE_DRAWN_PILLS)
+            .map(|i| {
+                let s = (i as u32) * 3;
+                chip(s, s + 2, i % 3 == 0)
+            })
+            .collect();
+        for count in [0, 1, 6, INLINE_DRAWN_PILLS] {
+            let slice = &all[..count];
+            let mut expected = Vec::new();
+            e.pills_into(slice, &mut expected);
+            let want: Vec<_> = expected
+                .iter()
+                .map(|p| (p.start, p.end, p.bare.is_some()))
+                .collect();
+            let mut got = Vec::new();
+            with_elided_pills_inline(e, slice, |drawn| {
+                got.extend(drawn.iter().map(|p| (p.start, p.end, p.bare.is_some())));
+            });
+            assert_eq!(got, want, "count {count}");
+        }
+    }
 }

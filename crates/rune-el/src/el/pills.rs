@@ -262,6 +262,7 @@ impl El {
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
         let Some(t) = self.text.as_mut() else { return self };
+        crate::el::TextSpec::ensure_unsealed_isolates(t);
         if at > t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }

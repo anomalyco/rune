@@ -53,10 +53,22 @@ impl Browser {
     /// text/image atlases via `window::cpu_takes_atlases_back` and switching `RuntimeCore` back to
     /// `RendererKind::Cpu`. Releases the `self.running` borrow before returning so callers can
     /// safely emit fallback notifications or end the event loop.
+    #[inline]
     pub(super) fn fall_back_to_cpu_canvas(
         &mut self,
         window: Option<&Arc<Window>>,
         make_event: impl Fn(bool) -> web_math::draw_mode::WebDrawEvent,
+        warn: Option<&str>,
+        mark: Option<&'static str>,
+    ) -> CpuCanvasFallback {
+        self.fall_back_to_cpu_canvas_dyn(window, &make_event, warn, mark)
+    }
+
+    #[inline(never)]
+    fn fall_back_to_cpu_canvas_dyn(
+        &mut self,
+        window: Option<&Arc<Window>>,
+        make_event: &dyn Fn(bool) -> web_math::draw_mode::WebDrawEvent,
         warn: Option<&str>,
         mark: Option<&'static str>,
     ) -> CpuCanvasFallback {

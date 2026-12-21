@@ -2,6 +2,7 @@
 //! `GrowTrack`s, closing/reopening folds, reorder jumps and live-growth row tracking.
 use super::*;
 
+mod cold;
 #[doc(hidden)] pub mod helpers;
 #[doc(hidden)] pub mod nested;
 
@@ -80,18 +81,8 @@ impl RuntimeCore {
         // anchored first row and revealed at once land whole instead of growing from zero.
         let revealing = self.commit.virtuals.get(nodes[c].path.as_str())
             .is_some_and(|v| self.scroll.requests.reveals().any(|r| r.viewport == v.scroll_path));
-        let revealed_now = self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| {
-            tx.reveals_asked().iter().any(|r| {
-                in_scope(&v.scroll_path, r.scope.as_deref())
-                    && nodes.iter().enumerate().find(|(_, n)| n.named(&r.key)
-                    && n.parent().is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
-                    .is_some_and(|(i, _)| {
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-                            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
-                            .is_some_and(|p| nodes[p].path == v.scroll_path)
-                    })
-            })
-        });
+        let revealed_now = !tx.reveals_asked().is_empty()
+            && self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| cold::is_revealed_now_cold(nodes, tx, &v.scroll_path));
         let (reader, viewport_pinned, returning) = self.commit.virtuals.get(nodes[c].path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
             .and_then(|v| {
@@ -125,7 +116,7 @@ impl RuntimeCore {
         let list = self.commit.virtuals.get(nodes[c].path.as_str());
         let is_virtual = list.is_some();
         let mut out_of_flow_single: Option<NodeId> = None;
-        let mut out_of_flow_extra: Vec<NodeId> = Vec::new();
+        let mut local_scratch = helpers::take_growth_local_scratch(); let helpers::GrowthLocalScratch { out_of_flow_extra, causal_deltas } = &mut *local_scratch;
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
             if node.parent().is_none_or(|p| p < c) { break; }
@@ -147,15 +138,8 @@ impl RuntimeCore {
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
         let scale_changed = stack.pinned_scale != scale;
-        if first || !existed || concealing {
-            stack.nested_deficits.clear();
-        }
         if first || !existed || concealing || scale_changed {
-            stack.pinned_lead = 0.0;
-            stack.pinned_after.clear();
-            stack.layout_slots.clear();
-            stack.prev_gap = 0.0;
-            stack.pinned_scale = scale;
+            cold::reset_stack_state_cold(&mut stack, first || !existed || concealing, scale);
         }
         let sticky_viewport = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
@@ -173,7 +157,6 @@ impl RuntimeCore {
         };
         let prev_gap = stack.prev_gap;
         let mut live_slot_count = stack.layout_slots.len();
-        let mut causal_deltas: Vec<(NodeId, f64)> = Vec::new();
         scratch.new_ids.clear();
         scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
         let new_ids = &scratch.new_ids;
@@ -255,50 +238,13 @@ impl RuntimeCore {
                 if has_glide && newly_closing { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
                 if newly_closing {
-                    if !stack.nested_deficits.is_empty()
-                        && let Some(d) = stack.nested_deficits.remove(&old)
-                        && d.abs() > 1e-6
-                        && let Some(gm) = self.motion.grows.get_mut(&old)
-                    {
-                        let presented = (gm.exact_h() - d).max(0.0);
-                        gm.set_exact_h(presented);
-                        gm.target = presented as f32;
-                        gm.v = 0.0;
-                    }
-                    if let Some(prev_slot) = stack.layout_slots.remove(&old) {
-                        let gap_term = if live_slot_count > 1 { f64::from(prev_gap) } else { 0.0 };
-                        live_slot_count = live_slot_count.saturating_sub(1);
-                        if track_pinned_causal {
-                            causal_deltas.push((old, -(prev_slot + gap_term)));
-                        }
-                    }
-                    if !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
-                        let (eff_top, eff_bottom) = prev.effective(eff_h);
-                        if eff_top != 0.0 || eff_bottom != 0.0 {
-                            stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, eff_h));
-                        } else {
-                            stack.margins.remove(&old);
-                        }
-                    }
+                    let fields = cold::ClosingFields { nested_deficits: &mut stack.nested_deficits, layout_slots: &mut stack.layout_slots, margins: &mut stack.margins };
+                    cold::begin_closing_row_cold(fields, &mut self.motion.grows, old, eff_h, track_pinned_causal.then_some(prev_gap), &mut live_slot_count, causal_deltas);
                 }
                 true
             } else {
-                if self.motion.grows.remove(&old).is_some_and(|g| f64::from(g.h) - prev_d <= 0.01)
-                    && !stack.shut_exits.contains(&old)
-                {
-                    stack.shut_exits.push(old);
-                }
-                stack.closing.remove(&old);
-                if !stack.nested_deficits.is_empty() {
-                    stack.nested_deficits.remove(&old);
-                }
-                if stack.layout_slots.remove(&old).is_some() {
-                    live_slot_count = live_slot_count.saturating_sub(1);
-                }
-                if !stack.margins.is_empty() {
-                    stack.margins.remove(&old);
-                }
-                Stack::fold_retired_pinned_after(&mut stack.pinned_after, &mut stack.pinned_lead, old, prev_surviving);
+                let fields = cold::RetireFields { closing: &mut stack.closing, nested_deficits: &mut stack.nested_deficits, layout_slots: &mut stack.layout_slots, margins: &mut stack.margins, shut_exits: &mut stack.shut_exits, pinned_after: &mut stack.pinned_after, pinned_lead: &mut stack.pinned_lead };
+                cold::retire_growth_row_cold(fields, &mut self.motion.grows, old, prev_d, prev_surviving, &mut live_slot_count);
                 false
             }
         });
@@ -324,11 +270,7 @@ impl RuntimeCore {
         stack.pad_bottom = pad_bottom;
         let geom_changed = stack.gap != prev_stack_gap || pad_top != prev_pad_top || pad_bottom != prev_pad_bottom;
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
-        let prev_margins = if animates && stack.order != order && !stack.margins.is_empty() {
-            stack.margins.clone()
-        } else {
-            HashMap::default()
-        };
+        let prev_margins = if animates && stack.order != order && !stack.margins.is_empty() { cold::clone_margins_cold(&stack.margins) } else { HashMap::default() };
         let in_active_fold = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .take_while(|&p| nodes[p].scroll.is_none())
             .any(|p| self.motion.grows.get(&nodes[p].id).is_some_and(|g| g.glide().is_some() && g.moving()));
@@ -518,14 +460,8 @@ impl RuntimeCore {
                     let before = g.h;
                     let prev_delegated = (-prev_d).max(0.0) as f32;
                     let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 } + prev_delegated;
-                    if (t - g.target).abs() > 1e-4
-                        && !g.moving()
-                        && g.paced()
-                        && let Some(prev) = g.rested_at.take()
-                    {
-                        let post_commit = (loop_lead * node_k).min(eff_k / 30.0);
-                        let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
-                        g.advance_rest(idle_dt);
+                    if retarget && !g.moving() && g.paced() && let Some(prev) = g.rested_at.take() {
+                        cold::advance_paced_rest_cold(g, self.clock - prev, node_k, eff_k, loop_lead);
                     }
                     if g.paced() {
                         let clearance = nodes[j].vis.adaptive_stream.filter(|_| {
@@ -536,26 +472,13 @@ impl RuntimeCore {
                         g.observe_text(clock, t, clearance);
                     }
                     g.retarget(t);
-                    if retarget && !is_new && g.glide().is_some() && hidden.is_none()
-                        && let Some(st) = sticky_viewport.and_then(|vp| self.scroll.scrolls.get_mut(&vp))
-                    {
-                        st.retarget_fold_range(id, g);
-                    }
-                    let shutting_fold = shutting && g.shutting_fold();
-                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
-                        held_folds.push((id, before - g.h));
-                        hidden_cut += g.hide_above(above);
-                        Some(header)
-                    } else {
-                        None
-                    };
-                    g.was_moving |= g.moving();
-                    if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5) {
-                        self.scroll.capture_fold_sections(nodes, new_geom, j, prev_remaining, &self.scene);
-                    }
-                    if let Some(header) = fold_hdr {
-                        self.motion.insert_fold_header(id, header);
-                    }
+                    if nodes[j].glide.is_some() || g.glide().is_some() || g.shutting_fold() || hidden.is_some() {
+                        let ctx = cold::FoldRetarget {
+                            nodes, geom: new_geom, scene: &self.scene, id, j, sticky_viewport,
+                            before, prev_remaining, cur_d, retarget, is_new, shutting, has_glide: nodes[j].glide.is_some(), hidden,
+                        };
+                        cold::finish_fold_retarget_cold(ctx, g, &mut self.scroll, &mut self.motion.fold_headers, &mut held_folds, &mut hidden_cut);
+                    } else { g.was_moving |= g.moving(); }
                 }
             }
             if cur_d.abs() > 1e-6 {
@@ -585,63 +508,11 @@ impl RuntimeCore {
                 }
             }
             if resolved_mt == 0.0 && resolved_mb == 0.0 {
-                if !stack.margins.is_empty() {
-                    stack.margins.remove(&id);
-                }
+                if !stack.margins.is_empty() { stack.margins.remove(&id); }
+            } else if snapped || (!is_new && !was_closing && prev_margin.is_none_or(|p| p.scale_ref_h <= 1e-4)) {
+                stack.margins.insert(id, RowMargin::settled(resolved_mt, resolved_mb));
             } else {
-                let (g_h, g_target, g_now_moving) = self
-                    .motion
-                    .grows
-                    .get(&id)
-                    .map_or((layout_h, layout_h, false), |g| (g.h, g.target, g.moving()));
-                let row_margin = if snapped {
-                    RowMargin::settled(resolved_mt, resolved_mb)
-                } else if is_new || was_closing {
-                    let raw_aim = stack.pending_heights.get(&id).copied().unwrap_or(g_target);
-                    let aim_h = if raw_aim > 1e-4 {
-                        raw_aim
-                    } else if streaming && g_h <= 1e-4 && layout_h > 1e-4 {
-                        layout_h
-                    } else {
-                        raw_aim
-                    };
-                    if g_h < aim_h - 1e-4 {
-                        if was_closing {
-                            let (start_top, start_bottom) =
-                                prev_margin.map_or((0.0, 0.0), |m| m.effective(g_h));
-                            RowMargin::scaling(
-                                resolved_mt,
-                                resolved_mb,
-                                start_top,
-                                start_bottom,
-                                g_h,
-                                aim_h,
-                            )
-                        } else {
-                            RowMargin::scaling(resolved_mt, resolved_mb, 0.0, 0.0, 0.0, aim_h)
-                        }
-                    } else {
-                        RowMargin::settled(resolved_mt, resolved_mb)
-                    }
-                } else if let Some(prev) = prev_margin
-                    && prev.scale_ref_h > 1e-4
-                    && g_h < prev.scale_ref_h - 1e-4
-                    && (g_now_moving
-                        || stack.pending_heights.contains_key(&id)
-                        || (streaming && g_h <= 1e-4 && layout_h > 1e-4))
-                {
-                    RowMargin::scaling(
-                        resolved_mt,
-                        resolved_mb,
-                        prev.start_top,
-                        prev.start_bottom,
-                        prev.start_h,
-                        prev.scale_ref_h,
-                    )
-                } else {
-                    RowMargin::settled(resolved_mt, resolved_mb)
-                };
-                stack.margins.insert(id, row_margin);
+                cold::update_scaling_row_margin_cold(id, (resolved_mt, resolved_mb), prev_margin, (layout_h, is_new, was_closing, streaming), &self.motion.grows, &mut stack);
             }
             if track_prefix {
                 let cur_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
@@ -687,21 +558,9 @@ impl RuntimeCore {
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         // Below the viewport only extent changes. Above it both extent and offset
         // change. Propagate both to containing folds before computing the end slack.
-        let below: f32 = held_folds.iter().map(|&(_, cut)| cut).sum();
-        self.cut_enclosing_shutting_folds(nodes, new_geom, c, hidden_cut + below);
-        if hidden_cut > 0.0 {
-            self.scroll_by_cut(nodes, c, hidden_cut);
-        }
-        if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         let had_reopened = !reopened.is_empty();
-        if had_reopened {
-            let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
-            let ng = new_geom;
-            let mut remaining_spare = self.viewport_spare(nodes, ng, c, stack_h);
-            for (j, giving, lifted) in reopened.drain(..) {
-                let consumed = self.ride_from_end(nodes, ng, c, j, giving, lifted, remaining_spare);
-                remaining_spare = (remaining_spare - consumed).max(0.0);
-            }
+        if hidden_cut > 0.0 || !held_folds.is_empty() || had_reopened {
+            self.finish_fold_cuts_cold(&stack, &order, nodes, new_geom, c, (hidden_cut, &held_folds, &mut reopened));
         }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
@@ -725,66 +584,23 @@ impl RuntimeCore {
             stack.nested_deficits.retain(|id, _| new_set.contains(id));
         }
         if !causal_deltas.is_empty() {
-            apply_causal_pinned_deltas(&order, &causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+            apply_causal_pinned_deltas(&order, causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
         }
         stack.layout_slots.retain(|id, _| new_set.contains(id));
         stack.prev_gap = stack.gap;
         if !stack.margins.is_empty() {
             stack.margins.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         }
-        let new_margins = &stack.margins;
-        let nested_deficits = &stack.nested_deficits;
-        let old_order = &stack.order;
-        let gap = stack.gap;
-        stack.reorder.measure(
-            animates,
-            old_order,
-            &order,
-            gap,
-            |id| {
-                self.motion.grows.get(&id).map(|g| {
-                    let nested_d = nested_deficits.get(&id).copied().unwrap_or(0.0);
-                    (f64::from(g.h) - nested_d).max(0.0) as f32
-                })
-            },
-            |id| {
-                if prev_margins.is_empty() {
-                    return (0.0, 0.0);
-                }
-                let h = self.motion.grows.get(&id).map_or(0.0, |g| g.h);
-                prev_margins.get(&id).map_or((0.0, 0.0), |m| m.effective(h))
-            },
-            |id| {
-                if new_margins.is_empty() {
-                    return (0.0, 0.0);
-                }
-                let h = self.motion.grows.get(&id).map_or(0.0, |g| g.h);
-                new_margins.get(&id).map_or((0.0, 0.0), |m| m.effective(h))
-            },
-        );
+        if animates && stack.order != order {
+            cold::measure_reorder_cold(&mut stack, &order, &self.motion.grows, &prev_margins);
+        } else if !stack.reorder.jumps.is_empty() {
+            stack.reorder.jumps.clear();
+        }
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes() || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
         if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(nodes[c].path.as_str()) && (stack.order != order || stack.moving || ink) {
-            self.join_live_rows(&mut stack, nodes, new_geom, rows, v, &range);
-            live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
-                let id = nodes[j].id;
-                let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
-                let neighbor_changed = stack.order.iter().position(|&old_id| old_id == id).is_some_and(|ok| {
-                    let prev_old = ok.checked_sub(1).and_then(|p| stack.order.get(p)).copied();
-                    let next_old = stack.order.get(ok + 1).copied();
-                    let prev_new = k.checked_sub(1).and_then(|p| rows.get(p)).map(|&n| nodes[n].id);
-                    let next_new = rows.get(k + 1).map(|&n| nodes[n].id);
-                    prev_old != prev_new || next_old != next_new
-                });
-                let joins = ink && (
-                    rows.get(k.wrapping_sub(1)).is_some_and(moves)
-                    || rows.get(k + 1).is_some_and(moves)
-                    || neighbor_changed
-                    || nodes[j].vis.row_face.is_some()
-                );
-                self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
-            }));
+            self.collect_live_rows_cold(&mut stack, nodes, rows, v, (new_geom, range, ink), live_by_id);
         }
         if !stack.runs.is_empty()
             || !stack.nested_deficits.is_empty()

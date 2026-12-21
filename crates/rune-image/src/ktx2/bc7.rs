@@ -5,7 +5,7 @@ const WEIGHTS_3: [u16; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
 const WEIGHTS_4: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 /// 2-subset partition bitmasks (1 bit per texel `i in 0..16`: `(mask >> i) & 1`).
-const PARTITION_2: [u16; 64] = [
+static PARTITION_2: [u16; 64] = [
     0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80,
     0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
     0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE,
@@ -17,7 +17,7 @@ const PARTITION_2: [u16; 64] = [
 ];
 
 /// 3-subset partition tables (2 bits per texel `i in 0..16`: `(word >> (2 * i)) & 3`).
-const PARTITION_3: [u32; 64] = [
+static PARTITION_3: [u32; 64] = [
     0xAA68_5050, 0x6A5A_5040, 0x5A5A_4200, 0x5450_A0A8,
     0xA5A5_0000, 0xA0A0_5050, 0x5555_A0A0, 0x5A5A_5050,
     0xAA55_0000, 0xAA55_5500, 0xAAAA_5500, 0x9090_9090,
@@ -111,7 +111,7 @@ struct ModeInfo {
     ib2: u32,
 }
 
-const MODES: [ModeInfo; 8] = [
+static MODES: [ModeInfo; 8] = [
     ModeInfo { ns: 3, pb: 4, rb: 0, isb: 0, cb: 4, ab: 0, epb: true,  spb: false, ib: 3, ib2: 0 },
     ModeInfo { ns: 2, pb: 6, rb: 0, isb: 0, cb: 6, ab: 0, epb: false, spb: true,  ib: 3, ib2: 0 },
     ModeInfo { ns: 3, pb: 6, rb: 0, isb: 0, cb: 5, ab: 0, epb: false, spb: false, ib: 2, ib2: 0 },

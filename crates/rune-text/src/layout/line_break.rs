@@ -54,9 +54,9 @@ impl CapsMap {
         }
     }
 
-    fn from_pretty(pretty: Vec<((usize, usize), f32)>) -> Self {
+    fn from_pretty(pretty: &[((usize, usize), f32)]) -> Self {
         let mut map = Self::default();
-        for (k, w) in pretty {
+        for &(k, w) in pretty {
             let cap = LineCap::Width(w);
             map.base.insert(k, cap);
             map.active.insert(k, ActiveCap { cap, anchor: None });
@@ -65,12 +65,15 @@ impl CapsMap {
     }
 
     fn from_fit(plan: FxHashMap<(usize, usize), crate::engine::breaker::align::FitLine>) -> Self {
-        let mut map = Self::from_pretty(plan.iter().map(|(&k, l)| (k, l.cap)).collect());
-        map.set = plan.into_iter().map(|(k, l)| (k, l.width)).collect();
+        let mut map = Self::default();
+        for (k, l) in plan {
+            let cap = LineCap::Width(l.cap);
+            map.base.insert(k, cap);
+            map.active.insert(k, ActiveCap { cap, anchor: None });
+            map.set.insert(k, l.width);
+        }
         map
     }
-
-    #[inline] fn is_empty(&self) -> bool { self.active.is_empty() }
     #[inline] pub(super) fn get(&self, key: (usize, usize)) -> Option<LineCap> { self.active.get(&key).map(|a| a.cap) }
 
     #[inline]
@@ -359,9 +362,14 @@ pub(crate) fn break_new(
     }
     if indented || !spec.line_layouts.is_empty() || spec.has_manual_hanging() {
         spec.break_with_blocks(scratch, target, Arc::clone(&shaped), CapsMap::default(), 0.0, &[]);
-        if let (true, Some(width)) = (pretty && spec.line_layouts.is_empty() && blocks.iter().all(|&b| b == crate::Block::Paragraph), max_width) {
-            let caps = CapsMap::from_pretty(super::pretty::caps(target, text, no_wrap_ranges, font_size, scale, width));
-            if !caps.is_empty() {
+        if let (true, Some(width)) = (
+            pretty
+                && target.len() >= 2
+                && spec.line_layouts.is_empty()
+                && blocks.iter().all(|&b| b == crate::Block::Paragraph),
+            max_width,
+        ) {
+            if let Some(caps) = pretty_caps(target, text, no_wrap_ranges, font_size, scale, width) {
                 spec.break_with_blocks(scratch, target, shaped, caps, 0.0, &[]);
             }
         }
@@ -377,19 +385,30 @@ pub(crate) fn break_new(
         ..EngineBreakParams::default()
     };
     scratch.rebreak_into(target, Arc::clone(&shaped), &params);
-    if let (true, Some(width)) = (pretty, max_width) {
-        let caps = CapsMap::from_pretty(super::pretty::caps(target, text, no_wrap_ranges, font_size, scale, width));
-        if !caps.is_empty() {
+    if let (true, Some(width)) = (pretty && target.len() >= 2, max_width) {
+        if let Some(caps) = pretty_caps(target, text, no_wrap_ranges, font_size, scale, width) {
             BreakSpec { blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT, line_layouts: &[], ..spec }
                 .break_capped(scratch, target, shaped, &caps, &mut Vec::new(), 0.0, &[]);
         }
     }
 }
 
+fn pretty_caps(
+    target: &BrokenParagraph,
+    text: &str,
+    no_wrap_ranges: &[(usize, usize)],
+    font_size: f32,
+    scale: f32,
+    width: f32,
+) -> Option<CapsMap> {
+    super::pretty::with_caps(target, text, no_wrap_ranges, font_size, scale, width, |raw| {
+        (!raw.is_empty()).then(|| CapsMap::from_pretty(raw))
+    })
+}
 
 /// Applies `text-wrap-style: pretty` line caps to an already-greedily-broken plain (unindented,
-/// non-justified, single-paragraph) `target` when it spans at least two lines and `pretty::caps`
-/// requests a rebreak.
+/// non-justified, single-paragraph) `target` when it spans at least two lines and
+/// `pretty::with_caps` requests a rebreak.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_plain_pretty(
     scratch: &mut EngineScratch,
@@ -404,11 +423,9 @@ pub(crate) fn apply_plain_pretty(
     if target.len() < 2 {
         return;
     }
-    let raw = super::pretty::caps(target, text, &[], font_size, scale, max_width);
-    if raw.is_empty() {
+    let Some(caps) = pretty_caps(target, text, &[], font_size, scale, max_width) else {
         return;
-    }
-    let caps = CapsMap::from_pretty(raw);
+    };
     let shaped = Arc::clone(&target.shaped);
     let spec = BreakSpec {
         blocks: &[],

@@ -396,14 +396,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// To capture the previous handler so it can be restored later, prefer
     /// [`Self::claim_url_scheme`].
+    #[inline]
     pub fn register_url_scheme(&self, scheme: &str) -> RegisterUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Register { scheme, reply }),
-        }
-        RegisterUrlScheme { slot }
+        register_url_scheme_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Queries the system's current default handler for `scheme` (`"myapp"`, without `:` or `//`)
@@ -411,14 +406,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// Callable from any thread; headless runs and tests answer from the runtime's in-memory
     /// handler map without touching the host OS.
+    #[inline]
     pub fn url_scheme_status(&self, scheme: &str) -> UrlSchemeStatusFuture {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Status { scheme, reply }),
-        }
-        UrlSchemeStatusFuture { slot }
+        url_scheme_status_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Snapshots the prior default handler for `scheme` and makes this app the system's default
@@ -429,14 +419,9 @@ impl<S: 'static> AppHandle<S> {
     /// Headless runs and tests record the scheme for
     /// [`Runtime::take_url_scheme_requests`](crate::Runtime::take_url_scheme_requests) and update
     /// the in-memory handler map without touching the host OS.
+    #[inline]
     pub fn claim_url_scheme(&self, scheme: &str) -> ClaimUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Claim { scheme, reply }),
-        }
-        ClaimUrlScheme { slot }
+        claim_url_scheme_core(scheme, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Restores the previous default handler captured by [`Self::claim_url_scheme`], or removes
@@ -445,25 +430,13 @@ impl<S: 'static> AppHandle<S> {
     /// Always checks whether this app is currently the default handler first: if another
     /// application has taken over `scheme`, returns
     /// `Ok(UrlSchemeRestore::NotCurrentDefault)` without modifying system registrations.
+    #[inline]
     pub fn restore_url_scheme(
         &self,
         scheme: &str,
         previous: Option<&UrlSchemeRestoreToken>,
     ) -> RestoreUrlScheme {
-        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
-        let reply = UrlSchemeReply(slot.clone());
-        match check_url_scheme(scheme) {
-            Err(e) => reply.send(Err(e)),
-            Ok(scheme) => enqueue_url_scheme(
-                self,
-                UrlSchemeRequest::Restore {
-                    scheme,
-                    previous: previous.cloned(),
-                    reply,
-                },
-            ),
-        }
-        RestoreUrlScheme { slot }
+        restore_url_scheme_core(scheme, previous, &mut |req| enqueue_url_scheme(self, req))
     }
 
     /// Removes this app's per-user default registration for `scheme` if this app is still the
@@ -623,6 +596,70 @@ impl Drop for PendingUrlScheme {
     }
 }
 
+fn prepare_url_scheme<T>(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+    build: impl FnOnce(String, UrlSchemeReply<T>) -> UrlSchemeRequest,
+) -> Arc<Mutex<UrlSchemeSlot<T>>> {
+    let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+    let reply = UrlSchemeReply(slot.clone());
+    match check_url_scheme(scheme) {
+        Err(e) => reply.send(Err(e)),
+        Ok(scheme) => enqueue(build(scheme, reply)),
+    }
+    slot
+}
+
+#[inline(never)]
+fn register_url_scheme_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> RegisterUrlScheme {
+    RegisterUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Register { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn url_scheme_status_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> UrlSchemeStatusFuture {
+    UrlSchemeStatusFuture {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Status { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn claim_url_scheme_core(
+    scheme: &str,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> ClaimUrlScheme {
+    ClaimUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Claim { scheme, reply }
+        }),
+    }
+}
+
+#[inline(never)]
+fn restore_url_scheme_core(
+    scheme: &str,
+    previous: Option<&UrlSchemeRestoreToken>,
+    enqueue: &mut dyn FnMut(UrlSchemeRequest),
+) -> RestoreUrlScheme {
+    RestoreUrlScheme {
+        slot: prepare_url_scheme(scheme, enqueue, |scheme, reply| {
+            UrlSchemeRequest::Restore { scheme, previous: previous.cloned(), reply }
+        }),
+    }
+}
+
+#[inline(never)]
 fn enqueue_url_scheme<S: 'static>(handle: &AppHandle<S>, request: UrlSchemeRequest) {
     let mut pending = PendingUrlScheme(Some(request));
     handle.update_if(move |_, tx| {

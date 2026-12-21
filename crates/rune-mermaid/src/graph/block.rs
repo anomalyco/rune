@@ -10,7 +10,7 @@ use super::flowchart::{ident, link, shape};
 use crate::canvas::shape as shapes;
 use crate::canvas::{Canvas, Measured, Scene, measure_wrap, rounded_rect, unit};
 use crate::error::{ParseFail, Skipped, SourceLine};
-use crate::layout::connector::{connector, inset, label_box};
+use crate::layout::connector::{connector_run, inset, label_box};
 use crate::layout::draw::{Edge, NodeShape, boundary, node_size};
 use crate::{Cur, DiagramStyle, EdgeStyle, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, statements, word};
 
@@ -259,24 +259,53 @@ const PAD: f32 = 10.0;
 /// The gap between rows when edges run between blocks, so an arrow and its label show.
 const EDGE_GAP: f32 = 40.0;
 
-/// Each group's rows: the children in it with the column each starts at.
-fn rows(d: &BlockDiagram, g: usize) -> (usize, Vec<Vec<(usize, usize)>>) {
-    let Kind::Group { columns, children } = &d.blocks[g].kind else { return (1, Vec::new()) };
-    let cols = columns.unwrap_or_else(|| children.iter().map(|&k| d.blocks[k].span).sum::<usize>()).max(1);
-    let mut out: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
-    let mut at = 0;
-    for &k in children {
-        let span = d.blocks[k].span.min(cols);
-        if at > 0 && at + span > cols {
-            out.push(Vec::new());
-            at = 0;
-        }
-        if let Some(row) = out.last_mut() {
-            row.push((k, at));
-        }
-        at += span;
+/// Precomputed flat CSR rows for every [`Kind::Group`] in a [`BlockDiagram`], shared across
+/// [`Layout::measure`] and [`Layout::place`].
+struct GroupRows {
+    items: Vec<(usize, usize)>,
+    ends: Vec<usize>,
+    ranges: Vec<(usize, usize)>,
+    cols: Vec<usize>,
+}
+
+impl GroupRows {
+    fn row_span(&self, row: usize) -> (usize, usize) {
+        let start = row.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        (start, self.ends[row])
     }
-    (cols, out)
+}
+
+/// Packs each group's wrapped rows (`(child, start_col)`) once into a flat CSR table.
+fn build_rows(d: &BlockDiagram) -> GroupRows {
+    let n = d.blocks.len();
+    let mut items = Vec::with_capacity(n.saturating_sub(1));
+    let mut ends = Vec::new();
+    let mut ranges = Vec::with_capacity(n);
+    let mut cols = Vec::with_capacity(n);
+    for b in &d.blocks {
+        let Kind::Group { columns, children } = &b.kind else {
+            ranges.push((ends.len(), ends.len()));
+            cols.push(1);
+            continue;
+        };
+        let g_cols = columns.unwrap_or_else(|| children.iter().map(|&k| d.blocks[k].span).sum::<usize>()).max(1);
+        let row_start = ends.len();
+        let mut at = 0;
+        for &k in children {
+            let span = d.blocks[k].span.min(g_cols);
+            if at > 0 && at + span > g_cols {
+                ends.push(items.len());
+                at = 0;
+            }
+            items.push((k, at));
+            at += span;
+        }
+        // Every group keeps at least one row (empty when it has no children).
+        ends.push(items.len());
+        ranges.push((row_start, ends.len()));
+        cols.push(g_cols);
+    }
+    GroupRows { items, ends, ranges, cols }
 }
 
 struct Layout<'a> {
@@ -284,6 +313,7 @@ struct Layout<'a> {
     labels: Vec<Measured>,
     natural: Vec<[f32; 2]>,
     rects: Vec<[f32; 4]>,
+    rows: GroupRows,
     /// The gap between rows.
     row_gap: f32,
 }
@@ -301,12 +331,15 @@ impl Layout<'_> {
             Kind::Arrow(Point::Up | Point::Down | Point::Y) => [m.size[0] + 40.0, m.size[1] + 56.0],
             Kind::Arrow(_) => [m.size[0] + 64.0, m.size[1] + 36.0],
             Kind::Group { .. } => {
-                let (cols, rows) = rows(self.d, i);
+                let cols = self.rows.cols[i];
+                let (row_start, row_end) = self.rows.ranges[i];
                 let mut cell: f32 = 0.0;
                 let mut height = 0.0;
-                for row in &rows {
+                for row in row_start..row_end {
+                    let (item_start, item_end) = self.rows.row_span(row);
                     let mut tall: f32 = 0.0;
-                    for &(k, _) in row {
+                    for idx in item_start..item_end {
+                        let k = self.rows.items[idx].0;
                         let s = self.measure(k);
                         let span = self.d.blocks[k].span.min(cols) as f32;
                         cell = cell.max((s[0] - (span - 1.0) * GAP) / span);
@@ -315,7 +348,7 @@ impl Layout<'_> {
                     height += tall;
                 }
                 let pad = Self::pad(i);
-                [cols as f32 * cell + (cols as f32 - 1.0) * GAP + 2.0 * pad, height + (rows.len() as f32 - 1.0).max(0.0) * self.row_gap + 2.0 * pad]
+                [cols as f32 * cell + (cols as f32 - 1.0) * GAP + 2.0 * pad, height + ((row_end - row_start) as f32 - 1.0).max(0.0) * self.row_gap + 2.0 * pad]
             }
         };
         self.natural[i] = size;
@@ -327,13 +360,16 @@ impl Layout<'_> {
         if !matches!(self.d.blocks[i].kind, Kind::Group { .. }) {
             return;
         }
-        let (cols, rows) = rows(self.d, i);
+        let cols = self.rows.cols[i];
+        let (row_start, row_end) = self.rows.ranges[i];
         let pad = Self::pad(i);
         let cell = (r[2] - 2.0 * pad - (cols as f32 - 1.0) * GAP) / cols as f32;
         let mut y = r[1] + pad + (r[3] - self.natural[i][1]).max(0.0) / 2.0;
-        for row in rows {
-            let tall = row.iter().map(|&(k, _)| self.natural[k][1]).fold(0.0, f32::max);
-            for (k, at) in row {
+        for row in row_start..row_end {
+            let (item_start, item_end) = self.rows.row_span(row);
+            let tall = self.rows.items[item_start..item_end].iter().map(|&(k, _)| self.natural[k][1]).fold(0.0, f32::max);
+            for idx in item_start..item_end {
+                let (k, at) = self.rows.items[idx];
                 let span = self.d.blocks[k].span.min(cols) as f32;
                 let x = r[0] + pad + at as f32 * (cell + GAP);
                 self.place(k, [x, y, span * cell + (span - 1.0) * GAP, tall]);
@@ -358,7 +394,7 @@ impl Layout<'_> {
 
 pub(crate) fn draw(d: &BlockDiagram, paint: &DiagramStyle) -> Option<Scene> {
     let n = d.blocks.len();
-    let mut l = Layout { d, labels: d.blocks.iter().map(|b| measure_wrap(&b.label, paint.font, 180.0)).collect(), natural: vec![[0.0; 2]; n], rects: vec![[0.0; 4]; n], row_gap: if d.edges.is_empty() { GAP } else { EDGE_GAP } };
+    let mut l = Layout { d, labels: d.blocks.iter().map(|b| measure_wrap(&b.label, paint.font, 180.0)).collect(), natural: vec![[0.0; 2]; n], rects: vec![[0.0; 4]; n], rows: build_rows(d), row_gap: if d.edges.is_empty() { GAP } else { EDGE_GAP } };
     let [w, h] = l.measure(0);
     l.place(0, [0.0, 0.0, w, h]);
     let mut c = Canvas::default();
@@ -377,7 +413,7 @@ pub(crate) fn draw(d: &BlockDiagram, paint: &DiagramStyle) -> Option<Scene> {
         let (pa, pb) = (boundary(outline(e.from), ca, sa, cb), boundary(outline(e.to), cb, sb, ca));
         let u = unit(pa, pb);
         let (a, b) = ([pa[0] + u[0] * inset(e.start), pa[1] + u[1] * inset(e.start)], [pb[0] - u[0] * inset(e.end), pb[1] - u[1] * inset(e.end)]);
-        connector(&mut c, &[vec![a, b]], [(pa, [-u[0], -u[1]]), (pb, u)], e, paint);
+        connector_run(&mut c, &[a, b], [(pa, [-u[0], -u[1]]), (pb, u)], e, paint);
         if let Some(text) = &e.label {
             let m = measure_wrap(text, edge_font, 160.0);
             let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0];
@@ -417,12 +453,12 @@ fn arrow(p: Point, ctr: [f32; 2], size: [f32; 2]) -> Vec<[f32; 2]> {
         pts.extend_from_slice(&[[back, ht], [-hl, 0.0], [back, -ht]]);
     }
     let flip = matches!(p, Point::Left | Point::Up);
-    pts.into_iter()
-        .map(|[u, v]| {
-            let u = if flip { -u } else { u };
-            if upright { [ctr[0] + v, ctr[1] + u] } else { [ctr[0] + u, ctr[1] + v] }
-        })
-        .collect()
+    for pt in &mut pts {
+        let u = if flip { -pt[0] } else { pt[0] };
+        let v = pt[1];
+        *pt = if upright { [ctr[0] + v, ctr[1] + u] } else { [ctr[0] + u, ctr[1] + v] };
+    }
+    pts
 }
 
 #[cfg(test)]

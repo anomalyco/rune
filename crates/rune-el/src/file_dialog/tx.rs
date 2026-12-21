@@ -31,7 +31,7 @@ impl Tx {
     /// })
     /// # ;
     /// ```
-    pub fn open_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn open_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog(FileDialogKind::Open, options, on_answer);
     }
 
@@ -40,7 +40,7 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn open_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn open_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog_erased(FileDialogKind::Open, options, on_answer);
     }
 
@@ -55,19 +55,19 @@ impl Tx {
     /// `Err(`[`FileDialogError`]`)`, matching [`Tx::open_file`] and [`Tx::save_file`]; hosts that
     /// present a path picker without custom checkbox UI (such as iOS or a portal omitting
     /// `choices`) report each checkbox's initial `checked` default.
-    pub fn show_file_dialog<S: 'static>(
+    #[inline] pub fn show_file_dialog<S: 'static>(
         &mut self,
         request: FileDialogRequest,
         on_answer: impl FnOnce(&mut S, FileDialogChoiceResult, &mut Tx) + 'static,
     ) {
-        let multiple = request.multiple && request.kind != FileDialogKind::Save;
-        let defaults = default_checked_ids(&request.options.checkboxes);
-        self.push_file_dialog(request.kind, multiple, false, request.options, Box::new(move |s, result, tx| {
+        let (kind, multiple, options, defaults) = prepare_choice_dialog(request);
+        let answer: AnswerFn = Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() {
-                on_answer(s, result.map(|ans| ans.into_choice(multiple, &defaults)), tx);
+                on_answer(s, map_choice_outcome(result, multiple, &defaults), tx);
             }
-        }));
+        });
+        self.push_file_dialog(kind, multiple, false, options, answer);
     }
 
     /// [`Self::show_file_dialog`] delivering the active state via [`StateAccess`] so non-generic
@@ -75,16 +75,16 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn show_file_dialog_erased(
+    #[inline] pub fn show_file_dialog_erased(
         &mut self,
         request: FileDialogRequest,
         on_answer: impl FnOnce(StateAccess<'_>, FileDialogChoiceResult, &mut Tx) + 'static,
     ) {
-        let multiple = request.multiple && request.kind != FileDialogKind::Save;
-        let defaults = default_checked_ids(&request.options.checkboxes);
-        self.push_file_dialog(request.kind, multiple, false, request.options, Box::new(move |s, result, tx| {
-            on_answer(StateAccess::new(s), result.map(|ans| ans.into_choice(multiple, &defaults)), tx);
-        }));
+        let (kind, multiple, options, defaults) = prepare_choice_dialog(request);
+        let answer: AnswerFn = Box::new(move |s, result, tx| {
+            on_answer(StateAccess::new(s), map_choice_outcome(result, multiple, &defaults), tx);
+        });
+        self.push_file_dialog(kind, multiple, false, options, answer);
     }
 
     #[inline(never)]
@@ -129,11 +129,11 @@ impl Tx {
     /// })
     /// # ;
     /// ```
-    pub fn open_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
-        self.push_file_dialog(FileDialogKind::Open, true, false, options, Box::new(move |s, result, tx| {
-            // None once the playground has dropped the stage that asked.
-            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
-        }));
+    #[inline] pub fn open_files<S: 'static>(
+        &mut self, options: FileDialogOptions,
+        on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static,
+    ) {
+        self.file_files_dialog(FileDialogKind::Open, options, on_answer);
     }
 
     /// [`Self::open_files`] delivering the active state via [`StateAccess`] so non-generic
@@ -141,14 +141,14 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn open_files_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogFilesResult, &mut Tx) + 'static) {
-        self.push_file_dialog(FileDialogKind::Open, true, false, options, Box::new(move |s, result, tx| {
-            on_answer(StateAccess::new(s), result.map(DialogAnswer::into_many), tx);
-        }));
-    }
+    #[inline] pub fn open_files_erased(
+        &mut self,
+        options: FileDialogOptions,
+        on_answer: impl FnOnce(StateAccess<'_>, FileDialogFilesResult, &mut Tx) + 'static,
+    ) { self.file_files_dialog_erased(FileDialogKind::Open, options, on_answer); }
 
     /// [`Tx::open_file`] for a Save dialog: the path to write, which may not exist yet.
-    pub fn save_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn save_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog(FileDialogKind::Save, options, on_answer);
     }
 
@@ -157,14 +157,14 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn save_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn save_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog_erased(FileDialogKind::Save, options, on_answer);
     }
 
     /// [`Tx::save_file`] variant that also delivers the zero-based index of the filter the user
     /// selected from [`FileDialogOptions::filters`] via [`SaveFileChoice`], when reported by the
     /// platform or headless resolver ([`crate::Runtime::resolve_save_file_dialog`]).
-    pub fn save_file_with_filter<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, SaveFileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn save_file_with_filter<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, SaveFileDialogResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Save, false, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_save_choice), tx); }
@@ -176,7 +176,7 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn save_file_with_filter_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, SaveFileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn save_file_with_filter_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, SaveFileDialogResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Save, false, false, options, Box::new(move |s, result, tx| {
             on_answer(StateAccess::new(s), result.map(DialogAnswer::into_save_choice), tx);
         }));
@@ -184,7 +184,7 @@ impl Tx {
 
     /// State-independent Save dialog for Rune's built-in image context menu.
     #[cfg(not(target_arch = "wasm32"))]
-    #[doc(hidden)] pub fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
+    #[inline] #[doc(hidden)] pub fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Save, false, false, options, Box::new(move |_, result, tx| {
             on_answer(result.map(DialogAnswer::into_single), tx);
         }));
@@ -193,7 +193,7 @@ impl Tx {
     /// [`Tx::open_file`] for a folder: an Open dialog that picks an existing folder, as an app
     /// opening a project or choosing where exports go. `options`' title and directory apply;
     /// its filters and file name don't. A script answers it as it does a file dialog.
-    pub fn open_folder<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn open_folder<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog(FileDialogKind::Folder, options, on_answer);
     }
 
@@ -202,7 +202,7 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn open_folder_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] pub fn open_folder_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
         self.file_dialog_erased(FileDialogKind::Folder, options, on_answer);
     }
 
@@ -230,11 +230,11 @@ impl Tx {
     /// })
     /// # ;
     /// ```
-    pub fn open_folders<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
-        self.push_file_dialog(FileDialogKind::Folder, true, false, options, Box::new(move |s, result, tx| {
-            // None once the playground has dropped the stage that asked.
-            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
-        }));
+    #[inline] pub fn open_folders<S: 'static>(
+        &mut self, options: FileDialogOptions,
+        on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static,
+    ) {
+        self.file_files_dialog(FileDialogKind::Folder, options, on_answer);
     }
 
     /// [`Self::open_folders`] delivering the active state via [`StateAccess`] so non-generic
@@ -242,16 +242,16 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn open_folders_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogFilesResult, &mut Tx) + 'static) {
-        self.push_file_dialog(FileDialogKind::Folder, true, false, options, Box::new(move |s, result, tx| {
-            on_answer(StateAccess::new(s), result.map(DialogAnswer::into_many), tx);
-        }));
-    }
+    #[inline] pub fn open_folders_erased(
+        &mut self,
+        options: FileDialogOptions,
+        on_answer: impl FnOnce(StateAccess<'_>, FileDialogFilesResult, &mut Tx) + 'static,
+    ) { self.file_files_dialog_erased(FileDialogKind::Folder, options, on_answer); }
 
     /// Show an Open dialog that delivers a platform-neutral [`FileHandle`] instead of a
     /// `PathBuf`, so the same code works on desktop hosts, web (`<input type="file">`), and
     /// document-provider platforms such as Android SAF without copying into app cache.
-    pub fn pick_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
         self.file_handle_dialog(FileDialogKind::Open, options, on_answer);
     }
 
@@ -260,13 +260,13 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn pick_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
         self.file_handle_dialog_erased(FileDialogKind::Open, options, on_answer);
     }
 
     /// [`Tx::pick_file`] with multiple selection enabled: `on_answer` receives
     /// `Ok(Some(handles))` with every chosen file, `Ok(None)` on cancellation, or an error.
-    pub fn pick_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandlesResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_files<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandlesResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Open, true, true, options, Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handles), tx); }
         }));
@@ -277,7 +277,7 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn pick_files_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandlesResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_files_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandlesResult, &mut Tx) + 'static) {
         self.push_file_dialog(FileDialogKind::Open, true, true, options, Box::new(move |s, result, tx| {
             on_answer(StateAccess::new(s), result.map(DialogAnswer::into_handles), tx);
         }));
@@ -285,7 +285,7 @@ impl Tx {
 
     /// [`Tx::pick_file`] for a Save dialog: delivers a writable [`FileHandle`] whose writer
     /// replaces the file's contents.
-    pub fn pick_save_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_save_file<S: 'static>(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
         self.file_handle_dialog(FileDialogKind::Save, options, on_answer);
     }
 
@@ -294,32 +294,57 @@ impl Tx {
     ///
     /// Call [`StateAccess::cast`] inside `on_answer` to skip cleanly if a playground stage was
     /// dropped.
-    pub fn pick_save_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] pub fn pick_save_file_erased(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
         self.file_handle_dialog_erased(FileDialogKind::Save, options, on_answer);
     }
 
-    fn file_handle_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] fn file_handle_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileHandleResult, &mut Tx) + 'static) {
         self.push_file_dialog(kind, false, true, options, Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handle), tx); }
         }));
     }
 
-    fn file_handle_dialog_erased(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
+    #[inline] fn file_handle_dialog_erased(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileHandleResult, &mut Tx) + 'static) {
         self.push_file_dialog(kind, false, true, options, Box::new(move |s, result, tx| {
             on_answer(StateAccess::new(s), result.map(DialogAnswer::into_handle), tx);
         }));
     }
 
-    fn file_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] fn file_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogResult, &mut Tx) + 'static) {
         self.push_file_dialog(kind, false, false, options, Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_single), tx); }
         }));
     }
 
-    fn file_dialog_erased(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
+    #[inline] fn file_dialog_erased(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogResult, &mut Tx) + 'static) {
         self.push_file_dialog(kind, false, false, options, Box::new(move |s, result, tx| {
             on_answer(StateAccess::new(s), result.map(DialogAnswer::into_single), tx);
         }));
     }
+
+    #[inline] fn file_files_dialog<S: 'static>(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(&mut S, FileDialogFilesResult, &mut Tx) + 'static) {
+        self.push_file_dialog(kind, true, false, options, Box::new(move |s, result, tx| {
+            // None once the playground has dropped the stage that asked.
+            if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
+        }));
+    }
+
+    #[inline] fn file_files_dialog_erased(&mut self, kind: FileDialogKind, options: FileDialogOptions, on_answer: impl FnOnce(StateAccess<'_>, FileDialogFilesResult, &mut Tx) + 'static) {
+        self.push_file_dialog(kind, true, false, options, Box::new(move |s, result, tx| {
+            on_answer(StateAccess::new(s), result.map(DialogAnswer::into_many), tx);
+        }));
+    }
+}
+
+#[inline(never)]
+fn prepare_choice_dialog(request: FileDialogRequest) -> (FileDialogKind, bool, FileDialogOptions, Vec<String>) {
+    let multiple = request.multiple && request.kind != FileDialogKind::Save;
+    let defaults = default_checked_ids(&request.options.checkboxes);
+    (request.kind, multiple, request.options, defaults)
+}
+
+#[inline(never)]
+fn map_choice_outcome(result: DialogOutcome, multiple: bool, defaults: &[String]) -> FileDialogChoiceResult {
+    result.map(|ans| ans.into_choice(multiple, defaults))
 }

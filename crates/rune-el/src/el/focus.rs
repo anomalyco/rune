@@ -11,9 +11,9 @@ use std::rc::Rc;
 
 use crate::color::Color;
 use crate::el::layout::el_cold_setters;
-use crate::el::{
-    El, InputKeyFn, Outline, PressFn, RoleTag, SetValueFn, StepFn, StepLimitFn, Tx, WindowFocusFn,
-};
+use crate::el::handlers::zst_cache::CachedHandler;
+use crate::el::{BoolHandler, El, InputKeyFn, KeyHandler, Outline, PressFn,
+    SetValueFn, StepFn, StepHandler, StepLimitFn, Tx, ValueHandler, WindowFocusFn};
 use crate::states::downcast;
 
 /// Per-element pointer-press focus policy (overrides [`crate::Cx::keyboard_focus_only`]).
@@ -195,11 +195,11 @@ impl crate::cold::Empty for FocusSpec {
         caret_row_stops: false,
     };
 
-    #[cold]
+    const RECYCLES: bool = true;
+    #[inline] fn alloc_cold_rc() -> Rc<Self> { alloc_focus_spec_rc() }
+    #[inline] fn recycle_cold_rc(rc: Rc<Self>) { recycle_focus_spec_rc(rc); }
     #[inline(never)]
-    fn drop_cold_rc(rc: Rc<Self>) {
-        drop(rc);
-    }
+    fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
 
     #[cold]
     #[inline(never)]
@@ -217,35 +217,35 @@ impl crate::cold::Empty for FocusSpec {
     pub scope: Option<String>,
 }
 
-fn chain_key_bubble<S: 'static>(
-    slot: &mut Option<InputKeyFn>,
-    f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
-) {
-    rune_core::render_used::mark_layer_isolation(); *slot = Some(match slot.take() {
-        Some(prev) => Rc::new(move |mut s, key, tx| {
-            Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
-        }),
-        None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
-    });
+struct OnKey;
+struct OnKeyAny;
+struct OnKeyPreview;
+struct OnFocusChange;
+struct OnFocusChangeAny;
+struct OnFocusWithinChange;
+struct OnFocusWithinChangeAny;
+struct OnStepLimit;
+struct OnSetValue;
+
+#[inline] fn cached_key<Tag: 'static, S: 'static, F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn {
+    <InputKeyFn as CachedHandler>::get_or_init::<Tag, S, F>(f, |f| -> InputKeyFn { Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)) })
 }
 
-fn chain_bool_handler<S: 'static>(
-    slot: &mut Option<WindowFocusFn>,
-    f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-) {
-    rune_core::render_used::mark_layer_isolation(); *slot = Some(match slot.take() {
-        Some(prev) => Rc::new(move |mut s, v, tx| {
-            prev(s.reborrow(), v, tx);
-            let flags = super::handlers::take_chain_flags(tx);
-            f(downcast::<S>(s), v, tx);
-            super::handlers::merge_chain_flags(tx, flags);
-        }),
-        None => Rc::new(move |s, v, tx| f(downcast::<S>(s), v, tx)),
-    });
+#[inline] fn cached_key_any<Tag: 'static, F: Fn(&crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn {
+    <InputKeyFn as CachedHandler>::get_or_init::<Tag, (), F>(f, |f| -> InputKeyFn { Rc::new(move |_, key, tx| f(key, tx)) })
+}
+#[inline] fn cached_bool<Tag: 'static, S: 'static, F: Fn(&mut S, bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
+    <WindowFocusFn as CachedHandler>::get_or_init::<Tag, S, F>(f, |f| -> WindowFocusFn { Rc::new(move |s, v, tx| f(downcast::<S>(s), v, tx)) })
+}
+#[inline] fn cached_bool_any<Tag: 'static, F: Fn(bool, &mut Tx) + 'static>(f: F) -> WindowFocusFn {
+    <WindowFocusFn as CachedHandler>::get_or_init::<Tag, (), F>(f, |f| -> WindowFocusFn { Rc::new(move |_, v, tx| f(v, tx)) })
+}
+#[inline] fn cached_set_value<Tag: 'static, S: 'static, F: Fn(&mut S, f64, &mut Tx) + 'static>(f: F) -> SetValueFn {
+    <SetValueFn as CachedHandler>::get_or_init::<Tag, S, F>(f, |f| -> SetValueFn { Rc::new(move |s, v, tx| f(downcast::<S>(s), v, tx)) })
 }
 
 impl El {
-    el_cold_setters! {
+    // Generic key, focus, and value setters delegate through inline-never sinks.
         /// Keys while this element, or a control inside it, has focus: `f` sees each key before
         /// focus navigation (arrows in a group, Return and Space presses), the default button and
         /// the window's `on_key`, and returns true to consume it. Keys typed into a focused text
@@ -254,7 +254,7 @@ impl El {
         /// With `focusable(true)`, this is a control that owns its keyboard, like a virtualised
         /// list whose rows aren't all built: it keeps focus while its rows scroll in and out, and a
         /// click anywhere inside it focuses it (an NSTableView).
-        [focus_cb1(key)] on_key<S>(f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static);
+    #[inline] pub fn on_key<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self { self.on_key_handler(KeyHandler(cached_key::<OnKey, S, _>(f))) }
         /// [`El::on_key`] for a component that doesn't read the app's state, so it works in any app.
         ///
         /// Runs while this element or a descendant has focus (skipped while a text field has focus),
@@ -276,8 +276,8 @@ impl El {
         ///         _ => false,
         ///     });
         /// ```
-        [focus(key)] on_key_any(f: impl Fn(&crate::KeyEvent, &mut Tx) -> bool + 'static) =>
-            Some(Rc::new(move |_, key, tx| f(key, tx)));
+    #[inline] pub fn on_key_any(self, f: impl Fn(&crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.set_on_key_any_inner(cached_key_any::<OnKeyAny, _>(f)) }
         /// Preview key-down events while this element, or a control inside it (including a focused
         /// text field), has focus: `f` runs outermost first from the root down to the focused element
         /// (DOM capture-phase `keydown` / WPF `PreviewKeyDown`), after the IME composition guard
@@ -302,7 +302,7 @@ impl El {
         ///     })
         ///     .child(el().focusable(true));
         /// ```
-        [focus_cb1(key_preview)] on_key_preview<S>(f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static);
+    #[inline] pub fn on_key_preview<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self { self.on_key_preview_handler(KeyHandler(cached_key::<OnKeyPreview, S, _>(f))) } el_cold_setters! {
         /// Reachable via Tab, modal initial focus, [`Tx::focus`](crate::Tx::focus) and assistive
         /// technology (`Focus`), while pointer clicks run `on_press` without focusing this element
         /// (as AppKit's `NSButton` and Safari's buttons do).
@@ -526,7 +526,7 @@ impl El {
         ///     .focusable(true)
         ///     .focus_border(Color { r: 0.0, g: 0.62, b: 1.0, a: 1.0 });
         /// ```
-        [focus(border)] focus_border(color: Color) => Some(color);
+        [focus(border)] focus_border(color: Color) => Some(color); }
         /// Called with `true` when this element gains actual focus and `false` when it loses focus,
         /// across keyboard navigation, pointer clicks, assistive technology, programmatic
         /// [`Tx::focus`](crate::Tx::focus)/[`Tx::blur`](crate::Tx::blur), text-field blur, modal
@@ -550,7 +550,7 @@ impl El {
         ///         s.keyboard = focused && tx.focus_visible();
         ///     });
         /// ```
-        [handlers_cb1(on_focus_change)] on_focus_change<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
+    #[inline] pub fn on_focus_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self { self.on_focus_change_handler(BoolHandler(cached_bool::<OnFocusChange, S, _>(f))) }
         /// [`El::on_focus_change`] for a component that doesn't read the app's state.
         ///
         /// ```
@@ -562,7 +562,7 @@ impl El {
         ///         if focused { tx.live_only(); }
         ///     });
         /// ```
-        [handlers_any1(on_focus_change)] on_focus_change_any(f: impl Fn(bool, &mut Tx) + 'static);
+    #[inline] pub fn on_focus_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self { self.on_focus_change_handler(BoolHandler(cached_bool_any::<OnFocusChangeAny, _>(f))) }
         /// Called with `true` when focus enters this element or any descendant and `false` when focus
         /// leaves the subtree (DOM `focusin`/`focusout` / CSS `:focus-within`), across keyboard,
         /// pointer, assistive technology, programmatic moves, text-field blur, modal autofocus/return,
@@ -579,7 +579,7 @@ impl El {
         ///     .on_focus_within_change(|s: &mut App, within, _tx: &mut Tx| s.active = within)
         ///     .child(el().focusable(true));
         /// ```
-        [handlers_cb1(on_focus_within_change)] on_focus_within_change<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
+    #[inline] pub fn on_focus_within_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self { self.on_focus_within_change_handler(BoolHandler(cached_bool::<OnFocusWithinChange, S, _>(f))) }
         /// [`El::on_focus_within_change`] for a component that doesn't read the app's state.
         ///
         /// ```
@@ -591,7 +591,7 @@ impl El {
         ///     })
         ///     .child(el().focusable(true));
         /// ```
-        [handlers_any1(on_focus_within_change)] on_focus_within_change_any(f: impl Fn(bool, &mut Tx) + 'static);
+    #[inline] pub fn on_focus_within_change_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self { self.on_focus_within_change_handler(BoolHandler(cached_bool_any::<OnFocusWithinChangeAny, _>(f))) } el_cold_setters! {
         /// The window's default button, which Return presses (AppKit's `keyEquivalent = "\r"`).
         /// Return goes to it from anywhere in the window, or the open modal, unless the focused
         /// element takes Return itself: a text field with `on_submit`, a link, or a row of a
@@ -637,10 +637,10 @@ impl El {
         /// Per-element override for [`El::press_on_space_release`] and
         /// [`Cx::press_on_space_release`](crate::Cx::press_on_space_release): `true` activates on
         /// Space key-up, `false` keeps Space-down activation even when enabled window-wide.
-        [el(e)] space_activates_on_release(on: bool) => if e.cold.focus.press_on_space_release != Some(on) { e.cold_mut().focus.press_on_space_release = Some(on); };
+        [el(e)] space_activates_on_release(on: bool) => if e.cold.focus.press_on_space_release != Some(on) { e.cold_mut().focus.press_on_space_release = Some(on); }; }
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
-        [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
+    #[inline] pub fn on_step_limit<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self { self.on_step_limit_handler(BoolHandler(cached_bool::<OnStepLimit, S, _>(f))) }
         /// Sets a range control's numeric value when assistive technology invokes the numeric
         /// `SetValue` action, as a browser sets `<input type="range">` directly to the requested
         /// number.
@@ -651,12 +651,12 @@ impl El {
         /// without [`El::range_step`]. When both `on_set_value` and [`El::on_step`] are set,
         /// `SetValue` calls `on_set_value` while `Increment`, `Decrement` and keyboard stepping still
         /// call `on_step`.
-        [focus_cb1(set_value)] on_set_value<S>(f: impl Fn(&mut S, f64, &mut Tx) + 'static);
+    #[inline] pub fn on_set_value<S: 'static>(self, f: impl Fn(&mut S, f64, &mut Tx) + 'static) -> Self { self.on_set_value_handler(ValueHandler(cached_set_value::<OnSetValue, S, _>(f))) }
         /// Return focus to this keyed trigger (or its first focusable child) when removed. With
         /// [`Cx::focus_into_popovers`](crate::Cx::focus_into_popovers) set, a non-modal dialog (role
         /// `"dialog"`, a popover's content) with it that mounts while the keyboard has focus on the
         /// trigger takes focus: its [`El::autofocus`] control, else its first focusable one.
-        [focus(return_to)] focus_return(trigger: impl Into<String>) => Some(trigger.into());
+    #[inline] pub fn focus_return(self, trigger: impl Into<String>) -> Self { self.set_focus_return_inner(trigger.into()) } el_cold_setters! {
         /// A press on this layer (the scrim under a context menu) focuses what a press there would
         /// focus without it: the focusable scroll region under the pointer, as a web page's press
         /// outside a menu focuses the `tabIndex` scroller it lands on, else nothing.
@@ -713,12 +713,12 @@ impl El {
     /// the key and `f` does not run; if it returns `false`, any [`Tx::live_only`] or
     /// [`Tx::local_only`] set by the declined handler is cleared before `f` runs. When no handler
     /// is installed yet, behaves identically to [`El::on_key`] with zero extra `Rc` indirection.
-    pub fn chain_on_key<S: 'static>(
-        mut self,
+    #[inline] pub fn chain_on_key<S: 'static>(
+        self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        chain_key_bubble(&mut self.cold_mut().focus.key, f);
-        self
+        let handler = KeyHandler::new(f);
+        self.chain_on_key_handler(handler)
     }
 
     /// Like [`El::on_key_preview`], but preserves any previously installed preview handler on
@@ -730,18 +730,18 @@ impl El {
     /// [`Tx::live_only`] or [`Tx::local_only`] set by `f` is cleared before the earlier handler
     /// runs. When no preview handler is installed yet, behaves identically to
     /// [`El::on_key_preview`] with zero extra `Rc` indirection.
-    pub fn chain_on_key_preview<S: 'static>(
-        mut self,
+    #[inline] pub fn chain_on_key_preview<S: 'static>(
+        self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        rune_core::render_used::mark_layer_isolation(); let focus = &mut *self.cold_mut().focus;
-        focus.key_preview = Some(match focus.key_preview.take() {
-            Some(prev) => Rc::new(move |mut s, key, tx| {
-                Tx::took(f(downcast::<S>(s.reborrow()), key, tx), tx) || prev(s, key, tx)
-            }),
-            None => Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)),
-        });
-        self
+        self.chain_on_key_preview_handler(KeyHandler::new(f))
+    }
+
+    #[inline(never)] fn set_on_key_any_inner(mut self, f: InputKeyFn) -> Self {
+        self.cold_mut().focus.key = Some(f); self
+    }
+    #[inline(never)] fn set_focus_return_inner(mut self, trigger: String) -> Self {
+        self.cold_mut().focus.return_to = Some(trigger); self
     }
 
     /// Like [`El::on_key_up`], but preserves any previously installed key-up handler on this
@@ -752,12 +752,12 @@ impl El {
     /// the release and `f` does not run; if it returns `false`, any [`Tx::live_only`] or
     /// [`Tx::local_only`] set by the declined handler is cleared before `f` runs. When no handler
     /// is installed yet, behaves identically to [`El::on_key_up`] with zero extra `Rc` indirection.
-    pub fn chain_on_key_up<S: 'static>(
-        mut self,
+    #[inline] pub fn chain_on_key_up<S: 'static>(
+        self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        chain_key_bubble(&mut self.cold_mut().focus.key_up, f);
-        self
+        let handler = KeyHandler::new(f);
+        self.chain_on_key_up_handler(handler)
     }
 
     /// Opt into keyboard and pointer focus. Disabled controls must set this false, which also
@@ -782,12 +782,12 @@ impl El {
     /// When no handler is installed yet, behaves identically to [`El::on_focus_change`] with zero
     /// extra `Rc` indirection. When a handler is already installed, runs the previously installed
     /// handler first and `f` second, reborrowing state across both layers.
-    pub fn chain_on_focus_change<S: 'static>(
-        mut self,
+    #[inline] pub fn chain_on_focus_change<S: 'static>(
+        self,
         f: impl Fn(&mut S, bool, &mut Tx) + 'static,
     ) -> Self {
-        chain_bool_handler(&mut self.handlers.on_focus_change, f);
-        self
+        let handler = BoolHandler::new(f);
+        self.chain_on_focus_change_handler(handler)
     }
 
     /// Like [`El::on_focus_within_change`], but preserves any previously installed
@@ -796,12 +796,12 @@ impl El {
     /// When no handler is installed yet, behaves identically to [`El::on_focus_within_change`]
     /// with zero extra `Rc` indirection. When a handler is already installed, runs the previously
     /// installed handler first and `f` second, reborrowing state across both layers.
-    pub fn chain_on_focus_within_change<S: 'static>(
-        mut self,
+    #[inline] pub fn chain_on_focus_within_change<S: 'static>(
+        self,
         f: impl Fn(&mut S, bool, &mut Tx) + 'static,
     ) -> Self {
-        chain_bool_handler(&mut self.handlers.on_focus_within_change, f);
-        self
+        let handler = BoolHandler::new(f);
+        self.chain_on_focus_within_change_handler(handler)
     }
 
     /// A slider's or spin button's keyboard, as NSSlider's: while this element is focused, Left
@@ -810,15 +810,169 @@ impl El {
     /// Page Up and Page Down step. `f` moves the value by that many of its steps and clamps it.
     /// The element becomes focusable, and its role `slider` unless it has another. Home and End
     /// go to the ends with [`El::on_step_limit`].
-    pub fn on_step<S: 'static>(mut self, f: impl Fn(&mut S, i32, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_isolation(); let focus = &mut self.cold_mut().focus;
-        focus.step = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
-        if !focus.opt_out && !focus.disabled {
-            focus.enabled = true;
+    #[inline] pub fn on_step<S: 'static>(self, f: impl Fn(&mut S, i32, &mut Tx) + 'static) -> Self {
+        self.on_step_handler(StepHandler::new(f))
+    }
+}
+
+/// Maximum recycled `Rc<FocusSpec>` allocations retained in TLS (`~368 B` payload + `16 B` `Rc`
+/// header + `8 B` `Vec` slot, `<= 784 KiB` on 64-bit; drained to `0 B` on idle `rest()`).
+const MAX_FOCUS_SPEC_POOL_LEN: usize = 2_048;
+
+rune_core::tls::thread_local! {
+    static FOCUS_SPEC_POOL: std::cell::RefCell<crate::el::visuals::slot::ColdRcPool<FocusSpec>> =
+        const { std::cell::RefCell::new(crate::el::visuals::slot::ColdRcPool::new(&crate::el::visuals::slot::COLD_POOL_GAUGE)) };
+}
+
+fn clear_focus_spec_pool() {
+    crate::el::visuals::slot::clear_cold_rc_pool(&FOCUS_SPEC_POOL);
+}
+
+fn trim_focus_spec_pool() {
+    crate::el::visuals::slot::trim_cold_rc_pool(&FOCUS_SPEC_POOL);
+}
+
+#[inline]
+fn alloc_focus_spec_rc() -> Rc<FocusSpec> {
+    use crate::cold::Empty;
+    crate::el::visuals::slot::pop_cold_rc(&FOCUS_SPEC_POOL)
+        .unwrap_or_else(|| Rc::new(FocusSpec::EMPTY.clone()))
+}
+
+fn recycle_focus_spec_rc(mut rc: Rc<FocusSpec>) {
+    use crate::cold::Empty;
+    let Some(slot) = Rc::get_mut(&mut rc) else { return };
+    // Reset strictly outside any TLS borrow so dropped handler closures/strings never re-enter.
+    *slot = FocusSpec::EMPTY.clone();
+    crate::el::visuals::slot::park_cold_rc(
+        &FOCUS_SPEC_POOL,
+        rc,
+        MAX_FOCUS_SPEC_POOL_LEN,
+        clear_focus_spec_pool,
+        trim_focus_spec_pool,
+    );
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::cold::Cold;
+    use crate::el::visuals::slot::{COLD_POOL_TRIM_KEEP, cold_rc_pool_stats};
+
+    struct OnDrop(Option<Box<dyn FnOnce()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
         }
-        if self.role.is_group() {
-            self.role = RoleTag::SLIDER;
+    }
+
+    #[test]
+    fn focus_spec_recycles_pointer_resets_fields_and_drains_on_hooks() {
+        clear_focus_spec_pool();
+
+        let addr = {
+            let mut f: Cold<FocusSpec> = Cold::NONE;
+            f.enabled = true;
+            f.opt_out = true;
+            f.disabled = true;
+            f.press_focus = PressFocus::OnPress;
+            f.order = 3;
+            f.selected = true;
+            f.selected_row = Some(Some(Rc::from("row-1")));
+            f.ring_radius = Some(6.0);
+            f.within = true;
+            f.ring_for = Some(Rc::from("target"));
+            f.ring_except.push(Rc::from("skip"));
+            f.default = true;
+            f.highlight = Some(Color::WHITE);
+            f.fill = Some(Color::BLACK);
+            f.border = Some(Color::WHITE);
+            f.follows = FocusFollows::Always;
+            f.return_to = Some(String::from("back"));
+            f.caret_browsing = true;
+            let noop: StepFn = Rc::new(|_: crate::states::States<'_>, _: i32, _: &mut Tx| {});
+            f.step = Some(noop);
+            std::ptr::from_ref(f.get().unwrap()).addr()
+        };
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 1);
+
+        let mut reused: Cold<FocusSpec> = Cold::NONE;
+        let r = &mut *reused;
+        assert_eq!(std::ptr::from_ref(r).addr(), addr);
+        assert!(!r.enabled);
+        assert!(!r.opt_out);
+        assert!(!r.disabled);
+        assert!(matches!(r.press_focus, PressFocus::Default));
+        assert!(matches!(r.group_axis, FocusGroupAxis::Auto));
+        assert_eq!(r.order, 0);
+        assert!(!r.selected);
+        assert_eq!(r.selected_row, None);
+        assert_eq!(r.ring_radius, None);
+        assert!(!r.within);
+        assert_eq!(r.ring_for, None);
+        assert!(r.ring_except.is_empty());
+        assert!(!r.default);
+        assert_eq!(r.highlight, None);
+        assert_eq!(r.fill, None);
+        assert_eq!(r.border, None);
+        assert_eq!(r.follows, FocusFollows::Default);
+        assert_eq!(r.return_to, None);
+        assert!(!r.caret_browsing);
+        assert!(r.step.is_none());
+        drop(reused);
+        clear_focus_spec_pool();
+
+        // Shared `Cold<FocusSpec>` stays out of the pool until uniquely owned.
+        let mut shared: Cold<FocusSpec> = Cold::NONE;
+        shared.enabled = true;
+        let clone = shared.clone();
+        drop(shared);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 0);
+        assert!(clone.enabled);
+        drop(clone);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 1);
+        clear_focus_spec_pool();
+
+        // Re-entrant drop from a captured closure runs strictly outside the TLS borrow.
+        let guard = OnDrop(Some(Box::new(|| {
+            let mut inner: Cold<FocusSpec> = Cold::NONE;
+            inner.enabled = true;
+            drop(inner);
+        })));
+        let mut outer: Cold<FocusSpec> = Cold::NONE;
+        let reenter: StepFn = Rc::new(move |_: crate::states::States<'_>, _: i32, _: &mut Tx| {
+            let _ = &guard;
+        });
+        outer.step = Some(reenter);
+        drop(outer);
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL).0, 2);
+        clear_focus_spec_pool();
+
+        let mut burst: Vec<Cold<FocusSpec>> = Vec::with_capacity(MAX_FOCUS_SPEC_POOL_LEN + 8);
+        for _ in 0..(MAX_FOCUS_SPEC_POOL_LEN + 8) {
+            let mut f: Cold<FocusSpec> = Cold::NONE;
+            f.enabled = true;
+            burst.push(f);
         }
-        self
+        drop(burst);
+        let (len, retained, lease) = cold_rc_pool_stats(&FOCUS_SPEC_POOL);
+        assert_eq!(len, MAX_FOCUS_SPEC_POOL_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert!(retained <= 1024 * 1024);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_trim_hooks();
+        let (len, retained, lease) = cold_rc_pool_stats(&FOCUS_SPEC_POOL);
+        assert_eq!(len, COLD_POOL_TRIM_KEEP);
+        if procwatch::gauges_enabled() {
+            assert_eq!(lease, retained);
+        }
+
+        rune_core::rest_hooks::run_thread_rest_hooks();
+        assert_eq!(cold_rc_pool_stats(&FOCUS_SPEC_POOL), (0, 0, 0));
     }
 }

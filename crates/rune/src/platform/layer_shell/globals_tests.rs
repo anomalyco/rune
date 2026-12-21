@@ -301,6 +301,7 @@ fn showing_and_hiding_binds_no_global_again_with_or_without_wl_fixes() -> std::i
         assert_eq!(c.get_registry, 1, "expected exactly 1 wl_registry (wl_fixes={with_wl_fixes})");
         for iface in [
             "wl_compositor",
+            "wl_seat",
             "zwlr_layer_shell_v1",
             "wp_cursor_shape_manager_v1",
             "wl_output",

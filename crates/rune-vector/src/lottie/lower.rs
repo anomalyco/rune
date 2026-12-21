@@ -24,17 +24,18 @@ pub(super) fn parse_lottie_slice(
     limits: &LottieLimits,
 ) -> Result<LottieAnimation, LottieError> {
     let defaults = DotLottieLimits::default();
-    parse_lottie_slice_with_resolver(
+    parse_lottie_slice_inner(
         bytes,
         limits,
         defaults.max_image_assets,
         defaults.max_image_bytes,
         defaults.max_total_decompressed_bytes,
-        |_| None,
+        &mut |_| None,
     )
 }
 
 /// Entry point for parsing and lowering Bodymovin JSON bytes while resolving image assets.
+#[inline]
 pub(super) fn parse_lottie_slice_with_resolver<F>(
     bytes: &[u8],
     limits: &LottieLimits,
@@ -46,6 +47,24 @@ pub(super) fn parse_lottie_slice_with_resolver<F>(
 where
     F: FnMut(&LottieImageAsset) -> Option<Arc<[u8]>>,
 {
+    parse_lottie_slice_inner(
+        bytes,
+        limits,
+        max_image_assets,
+        max_image_bytes,
+        max_total_image_bytes,
+        &mut resolver,
+    )
+}
+
+fn parse_lottie_slice_inner(
+    bytes: &[u8],
+    limits: &LottieLimits,
+    max_image_assets: usize,
+    max_image_bytes: usize,
+    max_total_image_bytes: usize,
+    resolver: &mut dyn FnMut(&LottieImageAsset) -> Option<Arc<[u8]>>,
+) -> Result<LottieAnimation, LottieError> {
     let clean_bytes = strip_utf8_bom(bytes);
     let root_val = parse_bounded_json(clean_bytes, limits)?;
     let root = root_val

@@ -300,6 +300,7 @@ impl TextSystem {
     pub fn set_async_fallback_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
+    pub fn async_fallbacks_unresolved(&self) -> bool { false }
     pub fn follow_async_fallbacks(&mut self) -> bool { false }
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
@@ -431,6 +432,16 @@ impl TextSystem {
         self.atlas.copy_glyph_mask(quad, out)
     }
     pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) { (Vec::new(), 0) }
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn materialize_cpu_glyphs(
+        &mut self,
+        _instances: &mut [rune_paint::Instance],
+        _scratch_outlines: &mut super::outline::OutlineStore,
+    ) -> bool {
+        true
+    }
 
     pub fn supersede(&mut self, _shape: u64) {}
     pub fn forget_diff(&mut self) {}
@@ -450,6 +461,8 @@ impl TextSystem {
     pub fn cached_layout_bytes(&self) -> u64 { 0 }
     pub fn cached_elision_count(&self) -> usize { 0 }
     pub fn layout_id(&self, _layout: &Rc<BrokenParagraph>) -> Option<LayoutId> { None }
+    #[doc(hidden)]
+    pub fn ensure_layout_id(&self, _layout: &Rc<BrokenParagraph>) {}
     pub fn restamp_for_test(&mut self, _layout: &Rc<BrokenParagraph>) {}
     pub fn forget_stamp_for_test(&mut self, _layout: &Rc<BrokenParagraph>) {}
     pub fn tabular_template_count(&self) -> usize { 0 }

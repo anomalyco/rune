@@ -258,6 +258,7 @@ impl TextSystem {
         }
 
         let engine: &mut crate::engine::EngineScratch = &mut *self.engine_scratch;
+        engine.analysis.ensure_info(text);
         let mut out = engine.shaper.take_pre_trak_scratch();
         {
             let override_spans = arena.compose(text, &default_span);
@@ -369,14 +370,22 @@ impl TextSystem {
             }
             note_fallback();
         } else {
-            let can_skip = span_ls.is_empty()
-                && given_map.is_empty()
+            let can_skip = given_map.is_empty()
                 && base_trak == 0.0
-                && zero_spacing.is_empty()
-                && style.size > 0.0;
-            if can_skip && !self.runs_need_exact_spacing(layout, base_spacing) {
+                && style.size > 0.0
+                && scale.is_finite()
+                && scale > 0.0;
+            if can_skip && !self.runs_need_exact_spacing(layout, base_spacing, scale) {
+                #[cfg(test)]
+                {
+                    self.family_stacks.exact_skips += 1;
+                }
                 return (Vec::new(), false);
             }
+        }
+        #[cfg(test)]
+        {
+            self.family_stacks.exact_runs += 1;
         }
         let exact = span_ls.exact_spacings(
             layout,

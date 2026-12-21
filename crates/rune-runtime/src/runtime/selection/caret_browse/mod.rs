@@ -15,6 +15,7 @@
 
 use super::*;
 use crate::edit::CaretMove;
+use crate::runtime::input::focus::set::fallback::find_node_at_path;
 use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
 
@@ -164,6 +165,11 @@ impl RuntimeCore {
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
         };
+        if self.tree.has_released_text_layouts {
+            for idx in ai.min(fi)..=ai.max(fi) {
+                self.ensure_text_layout(idx);
+            }
+        }
         let a_content = self.content_of(ai).to_owned();
         let a = a_content.floor_char_boundary(anchor.min(a_content.len()));
         let f_content = self.content_of(fi).to_owned();
@@ -192,6 +198,7 @@ impl RuntimeCore {
         }
         let texts = self.caret_browsing_texts(host);
         let Some(&first) = texts.first() else { return };
+        self.ensure_text_layout(first);
         let path = self.tree.node(first).path.clone();
         let content = self.content_of(first).to_owned();
         self.select_step(phase::Event::Select(phase::Selection::new(path.to_string(), content, (0, 0), (0, 0))));
@@ -202,11 +209,11 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, crate::text::Affinity)> {
         let focus_path = self.kbd.focus.path()?;
         let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        // Only the committed tree's ids index `nodes`; a fresh slice is scanned.
+        // Reuse the committed index when `nodes` is `tree.nodes`; separate slices fall back to scanning.
         let host = if committed {
             self.tree.find_path(focus_path, |_| true)?
         } else {
-            nodes.iter().position(|n| n.path == focus_path)?
+            find_node_at_path(&self.tree, nodes, focus_path)?
         };
         if !self.is_caret_browsing_node(&nodes[host])
             || !self.takes_focus(&nodes[host])
@@ -228,7 +235,7 @@ impl RuntimeCore {
             fi
         } else {
             let target_path = sel.far.as_ref().map_or(sel.path.as_str(), |f| f.path.as_str());
-            let fi = nodes.iter().position(|n| n.path == target_path)?;
+            let fi = find_node_at_path(&self.tree, nodes, target_path)?;
             let fn_node = &nodes[fi];
             if fn_node.input.is_some() || !fn_node.text().is_some_and(|t| t.selectable && !t.redacted) {
                 return None;
@@ -632,6 +639,7 @@ impl RuntimeCore {
             _ => return false,
         };
         let affinity = self.edit.selectable.affinity;
+        self.ensure_text_layout(focus_node);
 
         let (dest_node, dest_byte, dest_aff, next_goal_x) = match mov {
             CaretMove::Left | CaretMove::Right if !shift && has_selection => {
@@ -740,6 +748,7 @@ impl RuntimeCore {
     /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
     /// replacing the selection otherwise; then it follows the caret.
     #[doc(hidden)] pub fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: crate::text::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
+        self.ensure_text_layout(dest_node);
         let dest_path = self.tree.node(dest_node).path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));

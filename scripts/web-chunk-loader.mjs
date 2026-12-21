@@ -7,8 +7,8 @@ export const SPLIT_LOAD_GLOBAL = '__runeSplitLoad';
 export const SPLIT_PREFETCH_GLOBAL = '__runeSplitPrefetch';
 export const SPLIT_CHUNKS_GLOBAL = '__runeSplitChunks';
 export const BUILD_ID_GLOBAL = '__runeBuildId';
-export const MAIN_IMPORT_MODULE = '__rune_main';
-export const SHARED_IMPORT_MODULE = '__rune_shared';
+export const MAIN_IMPORT_MODULE = 'm';
+export const SHARED_IMPORT_MODULE = 'h';
 export const BUILD_ID_SECTION = 'rune_build_id';
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -120,7 +120,7 @@ export function readBuildIdFromBytes(raw) {
 }
 
 /**
- * Builds the `__rune_main` import namespace from `main`'s WebAssembly exports,
+ * Builds the `m` (`main`) import namespace from `main`'s WebAssembly exports,
  * forwarding `memory`, `__indirect_function_table`, `__stack_pointer`, and all
  * exported cross-module functions, globals, and shims.
  */

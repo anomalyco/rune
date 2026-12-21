@@ -146,29 +146,60 @@ impl SharedStateCore {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn update_app_unscoped_dyn<S: 'static>(
+trait UpdateTarget {
+    fn view(&self) -> &dyn super::ViewDriver;
+    fn driver_mut(&mut self) -> &mut dyn AppDriver;
+    fn run(&mut self, tx: &mut Tx) -> bool;
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct AppUpdateAdapter<'a, 'b, 'f, S: 'static> {
+    app: &'a mut AppRefMut<'b, S>,
+    f: &'a mut (dyn FnMut(&mut S, &mut Tx) -> bool + 'f),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl<S: 'static> UpdateTarget for AppUpdateAdapter<'_, '_, '_, S> {
+    fn view(&self) -> &dyn super::ViewDriver { self.app }
+    fn driver_mut(&mut self) -> &mut dyn AppDriver { self.app }
+    fn run(&mut self, tx: &mut Tx) -> bool { (self.f)(self.app.state, tx) }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(never)]
+fn run_update_unscoped(
     core: &mut RuntimeCore,
-    app: &mut AppRefMut<'_, S>,
-    f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    target: &mut dyn UpdateTarget,
     ordered: bool,
 ) -> (bool, Option<NonZeroU64>) {
     let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Update);
-    let (mut one, stall) = core.begin_update(app);
+    let (mut one, stall) = core.begin_update(target.view());
     if core.panic_recovery_enabled() {
         let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
             core.panic_location_capture_enabled(),
         );
         let mut changed = false;
         match catch_unwind_erased(&mut || {
-            changed = f(app.state, &mut one);
+            changed = target.run(&mut one);
         }) {
-            None => core.finish_update(app, stall, one, changed, ordered),
-            Some(payload) => finish_shared_update_panic(core, app, one, stall, payload),
+            None => core.finish_update(target.driver_mut(), stall, one, changed, ordered),
+            Some(payload) => finish_shared_update_panic(core, target.driver_mut(), one, stall, payload),
         }
     } else {
-        let changed = f(app.state, &mut one);
-        core.finish_update(app, stall, one, changed, ordered)
+        let changed = target.run(&mut one);
+        core.finish_update(target.driver_mut(), stall, one, changed, ordered)
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn update_app_unscoped_dyn<S: 'static>(
+    core: &mut RuntimeCore,
+    app: &mut AppRefMut<'_, S>,
+    f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    ordered: bool,
+) -> (bool, Option<NonZeroU64>) {
+    run_update_unscoped(core, &mut AppUpdateAdapter { app, f }, ordered)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -536,50 +567,26 @@ impl<S: 'static> SharedRuntime<S> {
             f(self);
             return;
         };
-        let key = self.core.window_key_rc();
-        self.run_turn_scope_hook(scope, key.as_deref(), true);
-        struct Guard<'a, S: 'static> {
-            rt: &'a mut SharedRuntime<S>,
-            scope: TurnScope<S>,
-            key: Option<Rc<str>>,
-        }
-        impl<S: 'static> Drop for Guard<'_, S> {
-            fn drop(&mut self) {
-                if let Some(h) = self.rt.hooks.as_mut() {
-                    h.turn_scope_open = false;
-                }
-                self.rt.run_turn_scope_hook(self.scope, self.key.as_deref(), false);
-            }
-        }
-        if let Some(h) = self.hooks.as_mut() {
-            h.turn_scope_open = true;
-        }
-        let guard = Guard { rt: self, scope, key };
-        f(guard.rt);
+        run_in_turn_scope_cold(&mut SharedTurnScopeHost { rt: self, scope, f });
     }
 
     #[inline(never)]
-    fn run_turn_scope_hook(&mut self, scope: TurnScope<S>, key: Option<&str>, enter: bool) {
-        let invoke = |state: &mut S| {
-            if enter {
-                scope.enter(state, key);
-            } else {
-                scope.leave(state, key);
-            }
-        };
-        if self.core.panic_recovery_enabled() {
-            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                self.core.panic_location_capture_enabled(),
-            );
-            let mut payload = catch_unwind_erased(&mut || invoke(&mut self.shared.borrow_mut()));
-            if payload.is_some() {
-                self.with_driver_unscoped(&mut |core, driver| {
-                    report_caught_update_panic(core, driver, &mut payload);
-                });
-            }
-        } else {
-            invoke(&mut self.shared.borrow_mut());
+    fn with_app_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut AppRefMut<'_, S>)) {
+        self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
+        let mut mutated = false;
+        {
+            let (core, mut state, hooks) = self.parts_mut();
+            let mut app = AppRefMut {
+                state: &mut *state,
+                poll,
+                on_key,
+                hooks,
+                state_mutated: Some(&mut mutated),
+            };
+            f(core, &mut app);
         }
+        self.note_mutated(mutated);
     }
 
     #[inline(never)]
@@ -589,21 +596,7 @@ impl<S: 'static> SharedRuntime<S> {
 
     #[inline(never)]
     fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        self.sync_shared_revision();
-        let (poll, on_key) = (self.poll, self.on_key);
-        let mut mutated = false;
-        {
-            let (core, mut state, hooks) = self.parts_mut();
-            let mut driver = AppRefMut {
-                state: &mut *state,
-                poll,
-                on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            f(core, &mut driver);
-        }
-        self.note_mutated(mutated);
+        self.with_app_unscoped(&mut |core, app| f(core, app));
     }
 
     #[inline(never)]
@@ -621,21 +614,10 @@ impl<S: 'static> SharedRuntime<S> {
         f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
         ordered: bool,
     ) -> (bool, Option<NonZeroU64>) {
-        self.sync_shared_revision();
-        let (poll, on_key) = (self.poll, self.on_key);
-        let mut mutated = false;
-        let out = {
-            let (core, mut state, hooks) = self.parts_mut();
-            let mut app = AppRefMut {
-                state: &mut *state,
-                poll,
-                on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            update_app_unscoped_dyn(core, &mut app, f, ordered)
-        };
-        self.note_mutated(mutated);
+        let mut out = (false, None);
+        self.with_app_unscoped(&mut |core, app| {
+            out = update_app_unscoped_dyn(core, app, f, ordered);
+        });
         out
     }
 
@@ -683,4 +665,80 @@ impl<S: 'static> SharedRuntime<S> {
         let mut guard = Guard { slot: self, rt: Some(rt) };
         guard.rt.as_mut().expect("temporary runtime present").in_turn_scope(f);
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+trait TurnScopeHost {
+    fn panic_capture_location(&self) -> Option<bool>;
+    fn window_key_rc(&self) -> Option<Rc<str>>;
+    fn set_open(&mut self, open: bool);
+    fn invoke(&mut self, key: Option<&str>, enter: bool);
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+    fn run_body(&mut self);
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct SharedTurnScopeHost<'a, 'f, S: 'static> {
+    rt: &'a mut SharedRuntime<S>,
+    scope: TurnScope<S>,
+    f: &'a mut (dyn FnMut(&mut SharedRuntime<S>) + 'f),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl<S: 'static> TurnScopeHost for SharedTurnScopeHost<'_, '_, S> {
+    fn panic_capture_location(&self) -> Option<bool> {
+        self.rt.core.panic_recovery_enabled().then(|| self.rt.core.panic_location_capture_enabled())
+    }
+    fn window_key_rc(&self) -> Option<Rc<str>> { self.rt.core.window_key_rc() }
+    fn set_open(&mut self, open: bool) {
+        if let Some(h) = self.rt.hooks.as_mut() { h.turn_scope_open = open; }
+    }
+    fn invoke(&mut self, key: Option<&str>, enter: bool) {
+        let mut state = self.rt.shared.borrow_mut();
+        if enter { self.scope.enter(&mut state, key); } else { self.scope.leave(&mut state, key); }
+    }
+    fn with_driver_unscoped(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.rt.with_driver_unscoped(f);
+    }
+    fn run_body(&mut self) { (self.f)(self.rt); }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl dyn TurnScopeHost + '_ {
+    #[cold]
+    #[inline(never)]
+    fn run_hook(&mut self, key: Option<&str>, enter: bool) {
+        if let Some(capture_loc) = self.panic_capture_location() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
+            let mut payload = catch_unwind_erased(&mut || self.invoke(key, enter));
+            if payload.is_some() {
+                self.with_driver_unscoped(&mut |core, driver| {
+                    report_caught_update_panic(core, driver, &mut payload);
+                });
+            }
+        } else {
+            self.invoke(key, enter);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn run_in_turn_scope_cold(host: &mut dyn TurnScopeHost) {
+    let key = host.window_key_rc();
+    host.run_hook(key.as_deref(), true);
+    struct Guard<'a> {
+        host: &'a mut dyn TurnScopeHost,
+        key: Option<Rc<str>>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.host.set_open(false);
+            self.host.run_hook(self.key.as_deref(), false);
+        }
+    }
+    host.set_open(true);
+    let guard = Guard { host, key };
+    guard.host.run_body();
 }

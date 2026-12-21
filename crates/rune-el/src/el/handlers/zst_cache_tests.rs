@@ -332,17 +332,19 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
         LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
         PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerLockHandler,
         PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler,
-        SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, TouchHandler, ValueHandler,
+        SelectionMenuBuildHandler, SelectionMenuPickHandler, SmartMagnifyHandler,
+        SpellcheckLanguagesHandler, StepHandler, SystemContextMenuActionHandler,
+        SystemContextMenuBuildHandler, TouchHandler, ValueHandler,
         VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
     };
     use crate::edit::TextEdit;
     use crate::el::{Drag, InputPress, VisibleRows, text_input};
-    use crate::states::StateAccess;
+    use crate::states::{StateAccess, StateRef, StatesRef};
     use crate::tok::TextStyle;
     use crate::{
-        ArenaOutput, BackGestureEvent, ClipboardContent, DragOutcome, FieldMenuContext,
+        ArenaOutput, BackGestureEvent, ClipboardContent, DragItem, DragOutcome, FieldMenuContext,
         GestureArena, Key, KeyEvent, MagnifyEvent, PhysicalInput, PointerButton, PopupMenu,
-        RotateEvent, SelectionChange, TouchEvent, WheelEvent, a11y,
+        RotateEvent, SelectionChange, SelectionMenuContext, TouchEvent, WheelEvent, a11y,
     };
 
     fn assert_distinct<T: ?Sized>(items: &[&Rc<T>]) {
@@ -403,9 +405,25 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     fn a_touch(_: TouchEvent, _: &mut Tx) -> bool { false }
     fn a_action(_: &mut Tx) -> bool { true }
     fn e_action(_: StateAccess<'_>, _: &mut Tx) -> bool { true }
+    fn s_drag(_: &mut App, _: &mut Drag, _: &mut Tx) {}
+    fn s_sec_press(_: &mut App, _: PointerPress, _: &mut Tx) {}
+    fn s_drag_out(_: &App) -> Option<DragItem> { None }
+    fn e_drag_out(_: StateRef<'_>) -> Option<DragItem> { None }
+    fn a_drag_out() -> Option<DragItem> { None }
+    fn s_anim(s: &mut App, token: u64, finished: bool, _: &mut Tx) {
+        if finished { s.hits += token as usize; }
+    }
+    fn e_anim(_: StateAccess<'_>, _: u64, _: bool, _: &mut Tx) {}
+    fn a_anim(_: u64, _: bool, _: &mut Tx) {}
+    fn s_sm_build(_: &App, _: &SelectionMenuContext, m: PopupMenu) -> PopupMenu { m }
+    fn a_sm_build(_: &SelectionMenuContext, m: PopupMenu) -> PopupMenu { m }
+    fn e_sm_build(_: StateRef<'_>, _: &SelectionMenuContext, m: PopupMenu) -> PopupMenu { m }
+    fn s_sm_pick(_: &mut App, _: &str, _: &SelectionMenuContext, _: &mut Tx) {}
+    fn s_scm_build(_: &App) -> PopupMenu { PopupMenu::new() }
+    fn g_allow(_: (f32, f32), _: bool) -> bool { true }
 
     clear_caches();
-    assert_eq!(all_slot_stats().len(), 40);
+    assert_eq!(all_slot_stats().len(), 45);
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
 
     // Populate the remaining 8 handles from handles.rs
@@ -474,7 +492,8 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
 
     // text.rs handles (including LinkHover/LinkFocus alias split and PasteHandler/PasteContentHandler)
     assert!(InputPressHandler::new(s_ipress).ptr_eq(&InputPressHandler::new(s_ipress)));
-    assert!(LinkHandler::new(s_link).ptr_eq(&LinkHandler::new(s_link)));
+    let lk_h = LinkHandler::new(s_link);
+    assert!(lk_h.ptr_eq(&LinkHandler::new(s_link)));
     assert!(LinkSecondaryHandler::new(s_link_sec).ptr_eq(&LinkSecondaryHandler::new(s_link_sec)));
     let lh = LinkHoverHandler::new(s_link_hf);
     let lf = LinkFocusHandler::new(s_link_hf);
@@ -636,6 +655,84 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
         is1.change.as_ref().unwrap(), is1.selection_change.as_ref().unwrap(),
     ]);
 
+    // selection_menu.rs & system_context_menu.rs handles + setters (action shares LINK_CACHE)
+    let sm_b = SelectionMenuBuildHandler::new(s_sm_build);
+    let sm_ba = SelectionMenuBuildHandler::any(a_sm_build);
+    let sm_be = SelectionMenuBuildHandler::from_erased(e_sm_build);
+    let sm_p = SelectionMenuPickHandler::new(s_sm_pick);
+    assert!(sm_b.ptr_eq(&SelectionMenuBuildHandler::new(s_sm_build)));
+    assert!(sm_ba.ptr_eq(&SelectionMenuBuildHandler::any(a_sm_build)));
+    assert!(sm_be.ptr_eq(&SelectionMenuBuildHandler::from_erased(e_sm_build)));
+    assert!(sm_p.ptr_eq(&SelectionMenuPickHandler::new(s_sm_pick)));
+    let sm1 = el().selection_menu(s_sm_build, s_sm_pick);
+    let sm2 = el().selection_menu(s_sm_build, s_sm_pick);
+    let sms1 = sm1.handlers.selection_menu.as_deref().unwrap();
+    let sms2 = sm2.handlers.selection_menu.as_deref().unwrap();
+    assert!(Rc::ptr_eq(&sms1.build, &sms2.build) && Rc::ptr_eq(&sms1.on_pick, &sms2.on_pick));
+    assert_distinct(&[&sms1.build, &sm_b.0, &sm_ba.0, &sm_be.0]);
+    assert!(!Rc::ptr_eq(&sms1.on_pick, &sm_p.0));
+    let scm_b = SystemContextMenuBuildHandler::new(s_scm_build);
+    let scm_a = SystemContextMenuActionHandler::new(s_link);
+    assert!(scm_b.ptr_eq(&SystemContextMenuBuildHandler::new(s_scm_build)));
+    assert!(scm_a.ptr_eq(&SystemContextMenuActionHandler::new(s_link)));
+    let scm1 = el().system_context_menu(s_scm_build, s_link);
+    let scm2 = el().system_context_menu(s_scm_build, s_link);
+    let scms1 = scm1.handlers.system_context_menu.as_deref().unwrap();
+    let scms2 = scm2.handlers.system_context_menu.as_deref().unwrap();
+    assert!(Rc::ptr_eq(&scms1.build, &scms2.build) && Rc::ptr_eq(&scms1.on_action, &scms2.on_action));
+    assert!(!Rc::ptr_eq(&scms1.build, &scm_b.0));
+    assert_distinct(&[&lk_h.0, &scm_a.0, &scms1.on_action]);
+
+    // long_press.rs, press_drag.rs, setters.rs, observers.rs, and empty-slot chain_on_* setters
+    let lp1 = el().on_long_press(s_ptr).on_long_press_drag(s_drag);
+    let lp2 = el().on_long_press(s_ptr).on_long_press_drag(s_drag);
+    let lps1 = lp1.handlers.long_press.as_deref().unwrap();
+    let lps2 = lp2.handlers.long_press.as_deref().unwrap();
+    assert!(Rc::ptr_eq(lps1.on_press.as_ref().unwrap(), lps2.on_press.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(lps1.on_press.as_ref().unwrap(), &PointerHandler::new(s_ptr).0));
+    assert!(Rc::ptr_eq(lps1.on_drag.as_ref().unwrap(), lps2.on_drag.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(lps1.on_drag.as_ref().unwrap(), &DragHandler::new(s_drag).0));
+    let sp1 = el().on_secondary_press(s_sec_press);
+    let sp2 = el().on_secondary_press(s_sec_press);
+    let r_sp = sp1.handlers.on_secondary_press.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_sp, sp2.handlers.on_secondary_press.as_ref().unwrap()));
+    assert_distinct(&[r_sp, r_pm, &PointerHandler::new(s_ptr).0]);
+    let (do_n1, do_n2) = (el().drag_out(s_drag_out), el().drag_out(s_drag_out));
+    let (do_e1, do_e2) = (el().drag_out_handler(e_drag_out), el().drag_out_handler(e_drag_out));
+    let (do_a1, do_a2) = (el().drag_out_any(a_drag_out), el().drag_out_any(a_drag_out));
+    let r_don = do_n1.handlers.drag_out.as_ref().unwrap();
+    let r_doe = do_e1.handlers.drag_out.as_ref().unwrap();
+    let r_doa = do_a1.handlers.drag_out.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_don, do_n2.handlers.drag_out.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_doe, do_e2.handlers.drag_out.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_doa, do_a2.handlers.drag_out.as_ref().unwrap()));
+    assert_distinct(&[r_don, r_doe, r_doa]);
+    let (an_n1, an_n2) = (el().on_anim_complete(s_anim), el().on_anim_complete(s_anim));
+    let (an_e1, an_e2) = (el().on_anim_complete_handler(e_anim), el().on_anim_complete_handler(e_anim));
+    let (an_a1, an_a2) = (el().on_anim_complete_any(a_anim), el().on_anim_complete_any(a_anim));
+    let r_ann = an_n1.handlers.on_anim_complete.as_ref().unwrap();
+    let r_ane = an_e1.handlers.on_anim_complete.as_ref().unwrap();
+    let r_ana = an_a1.handlers.on_anim_complete.as_ref().unwrap();
+    assert!(Rc::ptr_eq(r_ann, an_n2.handlers.on_anim_complete.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_ane, an_e2.handlers.on_anim_complete.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(r_ana, an_a2.handlers.on_anim_complete.as_ref().unwrap()));
+    assert_distinct(&[r_ann, r_ane, r_ana]);
+    let gaw1 = el().on_gesture_arena_handler_when(g_allow, g_setup, GestureArenaHandler::new(s_arena));
+    let gaw2 = el().on_gesture_arena_handler_when(g_allow, g_setup, GestureArenaHandler::new(s_arena));
+    let r_gaw = &gaw1.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup;
+    assert!(Rc::ptr_eq(r_gaw, &gaw2.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup));
+    assert!(!Rc::ptr_eq(r_gaw, r_gah_s));
+    let cp_s1 = el().chain_on_press(shared_state_only_item);
+    let cp_s2 = el().on_press(shared_state_only_item);
+    let cp_t1 = el().chain_on_press(shared_tx_item);
+    let cp_bg = el().chain_on_background_press(shared_tx_item);
+    let cp_md = el().chain_on_middle_press(shared_tx_item);
+    let tx_shared = TxHandler::new(shared_tx_item);
+    assert!(Rc::ptr_eq(cp_s1.handlers.on_press.as_ref().unwrap(), cp_s2.handlers.on_press.as_ref().unwrap()));
+    assert!(Rc::ptr_eq(cp_t1.handlers.on_press.as_ref().unwrap(), &tx_shared.0));
+    assert!(Rc::ptr_eq(cp_bg.handlers.on_press.as_ref().unwrap(), &tx_shared.0));
+    assert!(Rc::ptr_eq(cp_md.handlers.on_middle_press.as_ref().unwrap(), &tx_shared.0));
+
     // Sanity-invoke cached handlers
     let mut app = App::default();
     let mut tx = Tx::default();
@@ -645,35 +742,49 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     pc_h.call(StateAccess::new(States::one(&mut app)), &ClipboardContent::new("cde"), &mut tx);
     (r_hv)(States::one(&mut app), &mut tx);
     assert!((r_ku)(States::one(&mut app), &KeyEvent::from(Key::Enter), &mut tx));
-    assert_eq!(app.hits, 3 + 1 + 2 + 3 + 1 + 1);
+    (r_ann)(States::one(&mut app), 5, true, &mut tx);
+    assert!((r_don)(StatesRef::one(&app)).is_none());
+    drop(scm_b.call(StateRef::new(StatesRef::one(&app))));
+    assert_eq!(app.hits, 3 + 1 + 2 + 3 + 1 + 1 + 5);
 
-    // Capturing closures bypass caches
+    // Capturing closures bypass caches (including partial capture in on_gesture_arena_handler_when)
     let cap_hover = |d: usize| el().on_hover(move |s: &mut App| s.hits += d);
     let cap_action = |d: usize| ActionHandler::new(move |s: &mut App, _| { s.hits += d; true });
     let cap_step = |d: usize| StepHandler::new(move |s: &mut App, _, _| s.hits += d);
+    let cap_anim = |d: usize| el().on_anim_complete(move |s: &mut App, _, _, _| s.hits += d);
+    let cap_gaw = |ok: bool| el().on_gesture_arena_handler_when(move |_, _| ok, g_setup, GestureArenaHandler::new(s_arena));
     assert!(!Rc::ptr_eq(cap_hover(1).handlers.on_hover.as_ref().unwrap(), cap_hover(1).handlers.on_hover.as_ref().unwrap()));
     assert!(!cap_action(1).ptr_eq(&cap_action(1)));
     assert!(!cap_step(1).ptr_eq(&cap_step(1)));
+    assert!(!Rc::ptr_eq(cap_anim(1).handlers.on_anim_complete.as_ref().unwrap(), cap_anim(1).handlers.on_anim_complete.as_ref().unwrap()));
+    assert!(!Rc::ptr_eq(&cap_gaw(true).handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup, &cap_gaw(true).handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup));
 
     // Drop ZSTs bypass caches and drop immediately
     let drop_hover = || { let g = DropZst; el().on_hover(move |_: &mut App| { let _ = &g; }) };
     let drop_action = || { let g = DropZst; ActionHandler::new(move |_: &mut App, _| { let _ = &g; false }) };
     let drop_paste = || { let g = DropZst; PasteHandler::new(move |_: &mut App, _, _| { let _ = &g; }) };
+    let drop_smb = || { let g = DropZst; SelectionMenuBuildHandler::new(move |_: &App, _, m| { let _ = &g; m }) };
+    let drop_cp = || { let g = DropZst; el().chain_on_press(move |_: &mut App| { let _ = &g; }) };
+    let drop_gaw = || { let g = DropZst; el().on_gesture_arena_handler_when(move |_, _| { let _ = &g; true }, g_setup, GestureArenaHandler::new(s_arena)) };
     ZST_DROPS.with(|c| c.set(0));
     {
         let (a, b) = (drop_hover(), drop_hover());
         assert!(!Rc::ptr_eq(a.handlers.on_hover.as_ref().unwrap(), b.handlers.on_hover.as_ref().unwrap()));
         assert!(!drop_action().ptr_eq(&drop_action()));
         assert!(!drop_paste().ptr_eq(&drop_paste()));
+        assert!(!drop_smb().ptr_eq(&drop_smb()));
+        let (ca, cb) = (drop_cp(), drop_cp());
+        assert!(!Rc::ptr_eq(ca.handlers.on_press.as_ref().unwrap(), cb.handlers.on_press.as_ref().unwrap()));
+        let (ga, gb) = (drop_gaw(), drop_gaw());
+        assert!(!Rc::ptr_eq(&ga.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup, &gb.handlers.gestures.as_ref().unwrap().gesture_arena.as_ref().unwrap().setup));
     }
-    assert_eq!(ZST_DROPS.with(Cell::get), 6);
+    assert_eq!(ZST_DROPS.with(Cell::get), 12);
 
-    // Populate the remaining 3 original slots so rest() is verified against all 40/40 caches
+    // Populate the remaining original slots so rest() is verified against all 45/45 caches
     fn a_edit(_: StateAccess<'_>) -> Option<&mut TextEdit> { None }
-    fn a_drag(_: &mut Drag, _: &mut Tx) {}
-    let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit), DragHandler::any(a_drag));
+    let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit));
 
-    // rest() drains all 40 caches (including overflow capacity) back to (0, 0)
+    // rest() drains all 45 caches (including overflow capacity) back to (0, 0)
     assert!(all_slot_stats().iter().all(|&(len, _)| len > 0));
     run_thread_rest_hooks();
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));

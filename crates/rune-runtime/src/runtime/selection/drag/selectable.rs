@@ -241,7 +241,11 @@ impl RuntimeCore {
         on_link: bool,
         wait_slop: bool,
     ) {
-        if let Some(i) = self.live(source_path).filter(|&i| self.is_selectable(i))
+        let target = self.live(source_path).filter(|&i| self.is_selectable(i));
+        if let Some(i) = target {
+            self.ensure_text_layout(i);
+        }
+        if let Some(i) = target
             && let Some(at) = self
                 .text_index_at(i, release.0, release.1)
                 .or_else(|| self.text_index_at(i, down.0, down.1))

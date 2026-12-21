@@ -118,11 +118,8 @@ fn auto_width_block_updates_direct_oof_static_area_end_with_scratch() {
         let out = loop {
             match outcome {
                 StepOutcome::Done(out) => break out,
-                StepOutcome::PushChild {
-                    slot,
-                    input: child_input,
-                    ..
-                } => {
+                StepOutcome::PushChild { slot, input: child_input, .. }
+                | StepOutcome::PushUncachedChild { slot, input: child_input, .. } => {
                     let (child_state, child_outcome) = enter_block(
                         &mut solver,
                         slot,

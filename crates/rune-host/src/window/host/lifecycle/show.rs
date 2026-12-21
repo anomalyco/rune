@@ -91,7 +91,7 @@ impl Host {
     /// The window as a reveal finds it.
     fn found(&self) -> Found {
         let Some(w) = &self.win else { return Found::Missing };
-        found_for_window(self.life, w.is_minimized_native(), self.wayland)
+        found_for_window(self.life, w.is_minimized_native(), w.is_visible_native(), self.wayland)
     }
 
     /// Brings the window on screen (`Reveal`); a window closed for good stays closed.

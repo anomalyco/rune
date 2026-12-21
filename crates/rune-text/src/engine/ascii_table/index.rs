@@ -6,8 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+use rune_core::SmallVec;
 use rune_font::GlyphId;
 use rune_font::audit::{ClassDef, Coverage};
+
+/// Per-slot reachable `GlyphId` set stored inline for up to 4 glyphs before spilling to the heap.
+pub(super) type SlotReach = SmallVec<GlyphId, 4>;
 
 const INLINE_CLASSES: usize = 64;
 
@@ -442,5 +446,32 @@ mod tests {
         for v in [5_u16, 7, 2, 20, 25, 70] { f2.extend_from_slice(&v.to_be_bytes()); }
         f2.extend_from_slice(&[0xAA; 12]);
         check(&ClassDef::parse(&f2).unwrap(), 0b1_0111_1101);
+    }
+
+    #[test]
+    fn slot_reach_stays_inline_through_four_and_spills_cleanly() {
+        let mut r = SlotReach::new();
+        assert!(r.is_empty() && !r.spilled());
+        for g in 1..=4_u16 {
+            r.push(GlyphId::new(g));
+            assert_eq!(r.len(), usize::from(g));
+            assert!(!r.spilled());
+        }
+        assert!(r.contains(&GlyphId::new(3)));
+        let inline_clone = r.clone();
+        assert_eq!(inline_clone, r);
+        assert!(!inline_clone.spilled());
+        r.push(GlyphId::new(5));
+        assert!(r.spilled());
+        assert_eq!(r.as_slice(), [1, 2, 3, 4, 5].map(GlyphId::new).as_slice());
+        assert_eq!(r.clone(), r);
+        r.clear();
+        assert!(r.is_empty());
+        r.extend_from_slice(&[GlyphId::new(10), GlyphId::new(20)]);
+        assert_eq!(r, SlotReach::from([GlyphId::new(10), GlyphId::new(20)].as_slice()));
+        let sets = [r, inline_clone];
+        let idx = GlyphIndex::from_sets(&sets, id_tok);
+        assert_eq!(idx.glyph_mask(GlyphId::new(10), 0b11), 0b01);
+        assert_eq!(idx.glyph_mask(GlyphId::new(4), 0b11), 0b10);
     }
 }

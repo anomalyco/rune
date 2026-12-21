@@ -1037,14 +1037,179 @@ validate_dual_gpu_features() {
 # and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
 # once `wasm` is cleared.
 patch_wasm_bindgen_release() {
-    local js_path=$1 dts_path=$2
+    local js_path=$1 dts_path=$2 bg_dts_path=${3:-} pre_split_wasm=${4:-} main_split_wasm=${5:-}
     [[ -f $js_path ]] || return 0
-    python3 - "$js_path" "$dts_path" <<'PY'
+    python3 - "$js_path" "$dts_path" "$bg_dts_path" "$pre_split_wasm" "$main_split_wasm" <<'PY'
 import pathlib, re, sys
 
 js_path = pathlib.Path(sys.argv[1])
-dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+bg_dts_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+pre_split_wasm = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+main_split_wasm = pathlib.Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
+strip_split = pre_split_wasm is not None or main_split_wasm is not None
 src = js_path.read_text(encoding="utf-8")
+
+KEEP_EXPORTS = frozenset({"memory", "default", "InitOutput", "releaseInstance"})
+INTERNAL_SPLIT_PREFIXES = (
+    "__rune_main_",
+    "__rune_shared_",
+    "__rune_host_",
+    "__rune_gen_",
+    "__rune_split_guard_",
+)
+INTERNAL_RUNTIME_EXPORTS = frozenset({"__indirect_function_table", "__stack_pointer"})
+INIT_OUTPUT_START_RE = re.compile(r"^\s*export\s+interface\s+InitOutput\s*\{")
+READONLY_DECL_RE = re.compile(
+    r"^\s*readonly\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s?:]+))\s*[?:]"
+)
+EXPORT_DECL_RE = re.compile(
+    r"^\s*export\s+(?:declare\s+)?(?:function|const|let|var)\s+([A-Za-z_$][\w$]*)\s*[(:<]"
+)
+
+
+def read_u32(buf: bytes, pos: int, end: int):
+    val = 0
+    shift = 0
+    for i in range(5):
+        if pos >= end:
+            return None, end
+        byte = buf[pos]
+        pos += 1
+        if i == 4 and (byte & 0xF0):
+            return None, end
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+    return None, end
+
+
+VALID_EXPORT_KINDS = frozenset((0, 1, 2, 3, 4))
+
+
+def read_wasm_exports(path):
+    if path is None or not path.is_file():
+        return None
+    data = path.read_bytes()
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        return None
+    exports = None
+    pos = 8
+    n = len(data)
+    while pos < n:
+        sec_id = data[pos]
+        pos += 1
+        sec_size, pos = read_u32(data, pos, n)
+        if sec_size is None:
+            return None
+        sec_end = pos + sec_size
+        if sec_end > n:
+            return None
+        if sec_id == 7:
+            if exports is not None:
+                return None
+            exports = set()
+            count, p = read_u32(data, pos, sec_end)
+            if count is None:
+                return None
+            for _ in range(count):
+                name_len, p = read_u32(data, p, sec_end)
+                if name_len is None or p + name_len >= sec_end:
+                    return None
+                try:
+                    name = data[p : p + name_len].decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    return None
+                p += name_len
+                if data[p] not in VALID_EXPORT_KINDS:
+                    return None
+                p += 1
+                idx, p = read_u32(data, p, sec_end)
+                if idx is None:
+                    return None
+                exports.add(name)
+            if p != sec_end:
+                return None
+        pos = sec_end
+    return exports if exports is not None else set()
+
+
+def is_internal_split_name(name: str, bridge_names: set) -> bool:
+    if name in KEEP_EXPORTS:
+        return False
+    return (
+        name in bridge_names
+        or name in INTERNAL_RUNTIME_EXPORTS
+        or name.startswith(INTERNAL_SPLIT_PREFIXES)
+    )
+
+
+def scan_dts_braces(line: str, in_block_comment: bool):
+    delta = 0
+    quote = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+        i += 1
+    return delta, in_block_comment
+
+
+def strip_internal_split_dts(text: str, bridge_names: set) -> str:
+    out = []
+    init_depth = 0
+    in_block_comment = False
+    for line in text.splitlines(keepends=True):
+        was_in_block = in_block_comment
+        delta, in_block_comment = scan_dts_braces(line, in_block_comment)
+        if init_depth == 0:
+            if not was_in_block and INIT_OUTPUT_START_RE.match(line):
+                init_depth = max(0, delta)
+                out.append(line)
+                continue
+            if not was_in_block:
+                m = EXPORT_DECL_RE.match(line)
+                if m and is_internal_split_name(m.group(1), bridge_names):
+                    continue
+            out.append(line)
+            continue
+        prev_depth = init_depth
+        init_depth = max(0, init_depth + delta)
+        if not was_in_block and prev_depth == 1:
+            m = READONLY_DECL_RE.match(line)
+            if m:
+                name = next(g for g in m.groups() if g is not None)
+                if is_internal_split_name(name, bridge_names):
+                    continue
+        out.append(line)
+    return "".join(out)
 
 RELEASE_VAR_RE = re.compile(
     r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
@@ -1172,13 +1337,28 @@ if "export function releaseInstance(" not in src:
     src += snippet
     js_path.write_text(src, encoding="utf-8")
 
+bridge_names = set()
+if strip_split:
+    pre_exports = read_wasm_exports(pre_split_wasm)
+    main_exports = read_wasm_exports(main_split_wasm)
+    if pre_exports is not None and main_exports is not None:
+        bridge_names = (main_exports - pre_exports) - KEEP_EXPORTS
+
 if dts_path is not None and dts_path.is_file():
-    dts = dts_path.read_text(encoding="utf-8")
+    orig_dts = dts_path.read_text(encoding="utf-8")
+    dts = strip_internal_split_dts(orig_dts, bridge_names) if strip_split else orig_dts
     if "export function releaseInstance(" not in dts:
         if dts and not dts.endswith("\n"):
             dts += "\n"
         dts += "export function releaseInstance(): void;\n"
+    if dts != orig_dts:
         dts_path.write_text(dts, encoding="utf-8")
+
+if strip_split and bg_dts_path is not None and bg_dts_path.is_file():
+    orig_bg = bg_dts_path.read_text(encoding="utf-8")
+    bg = strip_internal_split_dts(orig_bg, bridge_names)
+    if bg != orig_bg:
+        bg_dts_path.write_text(bg, encoding="utf-8")
 PY
 }
 
@@ -1913,6 +2093,134 @@ for chunk in manifest.get("chunks") or []:
 PY
 }
 
+optimize_split_chunk() {
+    local chunk_path=$1 keep_names=$2 run_wasm_opt=$3
+    if ! $keep_names; then
+        strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; return 1; }
+        mv "${chunk_path}.stripped" "$chunk_path" || { rm -f "${chunk_path}.stripped"; return 1; }
+    fi
+    if $run_wasm_opt; then
+        optimize_wasm_file "$chunk_path" "$keep_names" false true || return 1
+    fi
+}
+
+# Optimizes split chunks (shared + feature chunks) across a Bash 3.2-compatible bounded worker pool.
+# Strips each chunk's name section before transfer-size measurement when --names is off so
+# unoptimized and wasm-opt candidates are compared on exact delivered bytes. Each worker writes
+# only to per-chunk scratch paths (<chunk>.stripped, <chunk>.opt.wasm, <chunk>.trial-*.wasm),
+# buffers output for deterministic replay in chunk order, and sets BINARYEN_CORES=1 when running
+# concurrently to avoid N x N thread oversubscription while leaving main.wasm with full cores.
+optimize_split_chunks() {
+    local split_stage=$1 keep_names=$2 run_wasm_opt=$3
+    shift 3
+    local max_jobs=""
+    if [[ -n ${RUNE_WEB_OPT_JOBS+x} ]]; then
+        max_jobs=$RUNE_WEB_OPT_JOBS
+        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]] || (( ${#max_jobs} > 6 )); then
+            echo "invalid RUNE_WEB_OPT_JOBS: $max_jobs (expected positive integer <= 999999)" >&2
+            return 1
+        fi
+    else
+        local detected=""
+        if command -v nproc >/dev/null 2>&1; then
+            detected=$(nproc 2>/dev/null || true)
+        fi
+        if [[ -z $detected ]] && command -v sysctl >/dev/null 2>&1; then
+            detected=$(sysctl -n hw.ncpu 2>/dev/null || true)
+        fi
+        detected=${detected%$'\r'}
+        if [[ -z $detected ]]; then
+            detected=${NUMBER_OF_PROCESSORS:-}
+            detected=${detected%$'\r'}
+        fi
+        if [[ ! $detected =~ ^[1-9][0-9]*$ ]] || (( ${#detected} > 6 )); then
+            detected=4
+        fi
+        max_jobs=$detected
+    fi
+    local -a chunk_files=()
+    if (($#)); then
+        chunk_files=("$@")
+    fi
+    local chunk_count=${#chunk_files[@]}
+    if (( chunk_count == 0 )); then
+        return 0
+    fi
+    local cf chunk_path
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        chunk_path="$split_stage/$cf"
+        if [[ ! -f $chunk_path ]]; then
+            echo "split chunk missing from stage: $chunk_path" >&2
+            return 1
+        fi
+    done
+    if $keep_names && ! $run_wasm_opt; then
+        return 0
+    fi
+    if (( max_jobs < 1 )); then
+        max_jobs=1
+    elif (( max_jobs > chunk_count )); then
+        max_jobs=$chunk_count
+    fi
+    if (( max_jobs == 1 )); then
+        for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+            optimize_split_chunk "$split_stage/$cf" "$keep_names" "$run_wasm_opt" || return 1
+        done
+        return 0
+    fi
+    local log_dir
+    log_dir=$(mktemp -d "$split_stage/.opt-logs-XXXXXX") || return 1
+    local -a active_pids=() remaining_pids=()
+    local failed=0 idx=0 pid
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
+        while (( ${#active_pids[@]} >= max_jobs )); do
+            remaining_pids=()
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    remaining_pids+=("$pid")
+                elif ! wait "$pid"; then
+                    failed=1
+                fi
+            done
+            active_pids=(${remaining_pids[@]+"${remaining_pids[@]}"})
+            if (( ${#active_pids[@]} >= max_jobs )); then
+                sleep 0.05 2>/dev/null || sleep 1
+            fi
+        done
+        if (( failed )); then
+            break
+        fi
+        chunk_path="$split_stage/$cf"
+        (
+            export BINARYEN_CORES=1
+            optimize_split_chunk "$chunk_path" "$keep_names" "$run_wasm_opt"
+        ) >"$log_dir/$idx.out" 2>"$log_dir/$idx.err" &
+        active_pids+=("$!")
+        idx=$((idx + 1))
+    done
+    for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+        if ! wait "$pid"; then
+            failed=1
+        fi
+    done
+    local log_idx=0
+    while (( log_idx < idx )); do
+        if [[ -s "$log_dir/$log_idx.out" ]]; then
+            cat "$log_dir/$log_idx.out"
+        fi
+        if [[ -s "$log_dir/$log_idx.err" ]]; then
+            cat "$log_dir/$log_idx.err" >&2
+        fi
+        log_idx=$((log_idx + 1))
+    done
+    if ! rm -rf "$log_dir"; then
+        failed=1
+    fi
+    if (( failed )); then
+        return 1
+    fi
+}
+
 build_split_wasm() {
     local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4 run_esbuild=$5
     shift 5
@@ -2003,7 +2311,7 @@ PY
     local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
-    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" "$bindgen_dir/${out_name}_bg.wasm.d.ts" "$artifact" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if $run_esbuild; then
         minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     fi
@@ -2041,25 +2349,8 @@ PY
         strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
     fi
 
-    # Optimize every split chunk (shared + feature chunks) independently.
-    # Strip any name section before brotli measurement when --names is off so unoptimized
-    # and wasm-opt candidates are compared on exact delivered bytes.
-    local cf chunk_path
-    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
-        chunk_path="$split_stage/$cf"
-        if [[ ! -f $chunk_path ]]; then
-            echo "split chunk missing from stage: $chunk_path" >&2
-            rm -rf "$split_stage"
-            return 1
-        fi
-        if ! $keep_names; then
-            strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; rm -rf "$split_stage"; return 1; }
-            mv "${chunk_path}.stripped" "$chunk_path" || { rm -rf "$split_stage"; return 1; }
-        fi
-        if $run_wasm_opt; then
-            optimize_wasm_file "$chunk_path" "$keep_names" false true || { rm -rf "$split_stage"; return 1; }
-        fi
-    done
+    # Optimize every split chunk (shared + feature chunks) in parallel with bounded concurrency.
+    optimize_split_chunks "$split_stage" "$keep_names" "$run_wasm_opt" ${chunk_files[@]+"${chunk_files[@]}"} || { rm -rf "$split_stage"; return 1; }
 
     # Synchronize post-opt main wasm into $split_stage, finalize content hashes + build_id,
     # then pull the stamped main wasm and finalized chunks into $next_dir.
@@ -3092,22 +3383,27 @@ if ! $watch; then
     exit
 fi
 echo "Watching. Serve the folder with: python3 -m http.server 8000 -d $out (then open http://localhost:8000)"
-# Poll the workspace members' files, skipping build output, and return once one changed after
-# the build started (so an edit made during a build is not lost) or one appeared or went away.
+# Poll the workspace members' files, skipping build output and Cargo's target directory, and
+# return once one changed after the build started (so an edit made during a build is not lost)
+# or one appeared or went away.
 wait_for_change() {
     META=$meta python3 - "$out" "$1" <<'PY'
 import json, os, sys, time
-out, since = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+def canon(path):
+    return os.path.normcase(os.path.realpath(path))
+out, since = sys.argv[1], float(sys.argv[2])
 m = json.loads(os.environ["META"])
 root = m["workspace_root"]
+target = m.get("target_directory")
 dirs = {os.path.dirname(p["manifest_path"]) for p in m["packages"]}
 def scan():
+    excluded = {canon(p) for p in (out, target) if p}
     seen = {}
     paths = [os.path.join(root, "Cargo.toml"), os.path.join(root, "Cargo.lock")]
     for top in dirs:
         for here, subdirs, files in os.walk(top):
             subdirs[:] = [d for d in subdirs if d not in ("target", "node_modules") and not d.startswith(".")
-                          and os.path.realpath(os.path.join(here, d)) != out]
+                          and canon(os.path.join(here, d)) not in excluded]
             paths += [os.path.join(here, f) for f in files]
     for path in paths:
         try: seen[path] = os.stat(path).st_mtime

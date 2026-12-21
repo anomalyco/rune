@@ -256,6 +256,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         }
         let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
         if (scan_flags & SCAN_DYNAMIC_EXCL) != 0
+            || rt.subtree_exiting(i)
             || !static_ok_ignoring_live(n)
             || !dynamic_ok(rt, i, scan_flags)
             || !node_is_plain_fill_leaf(rt, n, node_id)

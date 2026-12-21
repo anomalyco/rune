@@ -3,6 +3,12 @@
 //! slot right after `lay_out_text`, without turning the text node into a Taffy container.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, rest_slot, take_slot, trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 use crate::text::PositionedItem;
 
@@ -157,7 +163,8 @@ fn place_inline_children_inner(
     };
 
     // Collect direct children of `parent_idx` in tree order and each child's subtree end.
-    let mut direct: Vec<(usize, usize)> = Vec::new();
+    let mut scratch = take_inline_scratch();
+    let InlineScratch { direct, placed, .. } = &mut *scratch;
     let mut scan = parent_idx + 1;
     while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
         if nodes[scan].parent() == Some(parent_idx) {
@@ -176,7 +183,8 @@ fn place_inline_children_inner(
     }
 
     // Map direct child ordinal -> placed `[x, y, w, h]` in parent-local points.
-    let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
+    placed.clear();
+    placed.resize(direct.len(), None);
     if has_inline {
         for piece in flow.pieces() {
             for li in piece.line_range() {
@@ -236,7 +244,7 @@ fn place_inline_children_inner(
 
     // Solve Taffy layout for each placed inline-box child at its fixed `(w, h)` before mutating `nodes`.
     // The trailing child was already solved at its intrinsic (or clamped) width above.
-    for (ord, (&(child_idx, sub_end), rect)) in direct.iter().zip(&placed).enumerate() {
+    for (ord, (&(child_idx, sub_end), rect)) in direct.iter().zip(placed.iter()).enumerate() {
         if trailing_ord == Some(ord) {
             continue;
         }
@@ -255,7 +263,7 @@ fn place_inline_children_inner(
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
-    for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
+    for (&(child_idx, sub_end), rect) in direct.iter().zip(placed.iter()) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let l = taffy.box_layout(nodes[child_idx].taffy);
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -314,7 +322,8 @@ fn place_line_widgets(
     let oy = text_y(spec, y0, y1, text_height(spec, TextFlow::Paragraphs(&pl), scale) / scale);
     let parent_target = origins[parent_idx];
 
-    let mut direct: Vec<(usize, usize)> = Vec::new();
+    let mut scratch = take_inline_scratch();
+    let InlineScratch { direct, placed, is_auto } = &mut *scratch;
     let mut scan = parent_idx + 1;
     while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
         if nodes[scan].parent() == Some(parent_idx) {
@@ -332,8 +341,10 @@ fn place_line_widgets(
         return;
     }
 
-    let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
-    let mut is_auto: Vec<bool> = vec![false; direct.len()];
+    placed.clear();
+    placed.resize(direct.len(), None);
+    is_auto.clear();
+    is_auto.resize(direct.len(), false);
     for w in &spec.cold.line_widgets {
         if let Some(flag) = is_auto.get_mut(w.child as usize) {
             *flag = w.auto;
@@ -345,7 +356,7 @@ fn place_line_widgets(
         }
     }
 
-    for ((&(child_idx, sub_end), rect), &auto) in direct.iter().zip(&placed).zip(&is_auto) {
+    for ((&(child_idx, sub_end), rect), &auto) in direct.iter().zip(placed.iter()).zip(is_auto.iter()) {
         let Some([_, _, w, h]) = *rect else { continue };
         let room = Size {
             width: AvailableSpace::Definite(w.max(0.0)),
@@ -364,7 +375,7 @@ fn place_line_widgets(
         line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut().map(|r| (r, &*overrides)), departing_glides.as_deref_mut(), child_idx, sub_end, room);
     }
 
-    for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
+    for (&(child_idx, sub_end), rect) in direct.iter().zip(placed.iter()) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let l = taffy.box_layout(nodes[child_idx].taffy);
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -433,6 +444,51 @@ fn place_line_widgets(
         }
         nodes[d].epoch = crate::runtime::paint::state::next_epoch();
     }
+}
+
+#[derive(Default)]
+struct InlineScratch {
+    direct: Vec<(usize, usize)>,
+    placed: Vec<Option<[f32; 4]>>,
+    is_auto: Vec<bool>,
+}
+
+impl ScratchBuf for InlineScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.direct.clear();
+        self.placed.clear();
+        self.is_auto.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.direct, 128);
+        shrink_clear(&mut self.placed, 128);
+        shrink_clear(&mut self.is_auto, 128);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.direct, 16);
+        shrink_clear(&mut self.placed, 16);
+        shrink_clear(&mut self.is_auto, 16);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.direct)
+            .saturating_add(vec_cap_bytes(&self.placed))
+            .saturating_add(vec_cap_bytes(&self.is_auto))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static INLINE_SCRATCH: RefCell<ScratchSlot<InlineScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_inline_scratch() { rest_slot(&INLINE_SCRATCH); }
+fn trim_inline_scratch() { trim_slot(&INLINE_SCRATCH); }
+
+#[inline]
+fn take_inline_scratch() -> ScratchGuard<InlineScratch> {
+    take_slot(&INLINE_SCRATCH, rest_inline_scratch, trim_inline_scratch)
 }
 
 /// Bumps `epoch` on every descendant in `parent_idx`'s subtree after a reused mid-reflow parent

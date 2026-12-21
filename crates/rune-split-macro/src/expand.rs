@@ -4,7 +4,9 @@ use crate::parse::{
     find_impl_trait, is_self_receiver, is_single_punct, parse_item_fn, parse_split_attr,
     skip_outer_attrs, split_top_level_commas, validate_signature,
 };
-use crate::tokens::{Delim, MacroError, SpanId, Tok, format_canonical_type, template};
+use crate::tokens::{
+    CachedTemplate, Delim, MacroError, SpanId, Tok, format_canonical_type, parse_str_lit,
+};
 
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -88,10 +90,8 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
             wrapper_params.push(Tok::Punct(':', false, SpanId::default()));
             wrapper_params.extend_from_slice(ty);
             if is_mut {
-                arg_rebinds.extend(template(
-                    "let mut $id = $id;",
-                    &[("id", core::slice::from_ref(&ident))],
-                ));
+                static REBIND_MUT: CachedTemplate = CachedTemplate::new("let mut $id = $id;");
+                arg_rebinds.extend(REBIND_MUT.expand(&[("id", core::slice::from_ref(&ident))]));
             }
             arg_idents.push(ident);
         } else {
@@ -99,10 +99,10 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
             wrapper_params.push(synth.clone());
             wrapper_params.push(Tok::Punct(':', false, SpanId::default()));
             wrapper_params.extend_from_slice(ty);
-            arg_rebinds.extend(template(
-                "let $pat = $synth;",
-                &[("pat", pat), ("synth", core::slice::from_ref(&synth))],
-            ));
+            static REBIND_PAT: CachedTemplate = CachedTemplate::new("let $pat = $synth;");
+            arg_rebinds.extend(
+                REBIND_PAT.expand(&[("pat", pat), ("synth", core::slice::from_ref(&synth))]),
+            );
             arg_idents.push(synth);
         }
     }
@@ -139,30 +139,34 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
         ty_tuple_items.push(Tok::Punct(',', false, SpanId::default()));
     }
 
-    let (wasm_param, wasm_pack, wasm_unpack) = if arg_idents.is_empty() {
-        (
-            template("_rune_split_args: *mut ::core::ffi::c_void", &[]),
-            template("::core::ptr::null_mut()", &[]),
-            Vec::new(),
-        )
+    let (wasm_param, wasm_pack_owned, wasm_unpack) = if arg_idents.is_empty() {
+        static WASM_EMPTY_PARAM: CachedTemplate =
+            CachedTemplate::new("_rune_split_args: *mut ::core::ffi::c_void");
+        (WASM_EMPTY_PARAM.tokens(), None, Vec::new())
     } else {
+        static WASM_ARGS_PARAM: CachedTemplate =
+            CachedTemplate::new("__rune_split_args: *mut ::core::ffi::c_void");
+        static WASM_PACK: CachedTemplate = CachedTemplate::new(
+            "::std::boxed::Box::into_raw(::std::boxed::Box::new(($args))) as *mut ::core::ffi::c_void",
+        );
+        static WASM_UNPACK: CachedTemplate = CachedTemplate::new(
+            "let ($args): ($tys) = *unsafe { ::std::boxed::Box::from_raw(__rune_split_args as *mut ($tys)) };",
+        );
         (
-            template("__rune_split_args: *mut ::core::ffi::c_void", &[]),
-            template(
-                "::std::boxed::Box::into_raw(::std::boxed::Box::new(($args))) as *mut ::core::ffi::c_void",
-                &[("args", &arg_tuple_items)],
-            ),
-            template(
-                "let ($args): ($tys) = *unsafe { ::std::boxed::Box::from_raw(__rune_split_args as *mut ($tys)) };",
-                &[("args", &arg_tuple_items), ("tys", &ty_tuple_items)],
-            ),
+            WASM_ARGS_PARAM.tokens(),
+            Some(WASM_PACK.expand(&[("args", &arg_tuple_items)])),
+            WASM_UNPACK.expand(&[("args", &arg_tuple_items), ("tys", &ty_tuple_items)]),
         )
     };
+    static WASM_NULL_PACK: CachedTemplate = CachedTemplate::new("::core::ptr::null_mut()");
+    let wasm_pack = wasm_pack_owned
+        .as_deref()
+        .unwrap_or_else(|| WASM_NULL_PACK.tokens());
 
     let fn_ident_tok = [Tok::Ident(func.ident.to_owned(), func.ident_span)];
-    let block_tok = core::slice::from_ref(func.block);
+    let async_body = [build_async_body(arg_rebinds, func.block)];
 
-    Ok(template(
+    static SPLIT_TEMPLATE: CachedTemplate = CachedTemplate::new(
         r#"
         #[allow(unexpected_cfgs)]
         const _: () = {
@@ -193,10 +197,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
                 $wasm_unpack
                 let __rune_split_fut: ::std::boxed::Box<
                     ::std::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = $ret_ty>>>,
-                > = ::std::boxed::Box::new(::std::boxed::Box::pin(async move {
-                    $arg_rebinds
-                    $block
-                }));
+                > = ::std::boxed::Box::new(::std::boxed::Box::pin(async move $async_body));
                 ::std::boxed::Box::into_raw(__rune_split_fut) as *mut ::core::ffi::c_void
             }
         };
@@ -208,11 +209,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
         ) -> ::core::result::Result<$ret_ty, ::rune::split::SplitError> {
             #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
             {
-                ::rune::split::hook::dispatch($logical_name, move || async move {
-                    $arg_rebinds
-                    $block
-                })
-                .await
+                ::rune::split::hook::dispatch($logical_name, move || async move $async_body).await
             }
             #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
             {
@@ -246,25 +243,162 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
             }
         }
         "#,
-        &[
-            ("section_len", &section_len_tok),
-            ("section_bytes", &section_bytes_tok),
-            ("guard_symbol_name", &guard_symbol_tok),
-            ("symbol_name", &symbol_tok),
-            ("impl_ident", &impl_ident),
-            ("wasm_param", &wasm_param),
-            ("wasm_unpack", &wasm_unpack),
-            ("wasm_pack", &wasm_pack),
-            ("ret_ty", ret_ty),
-            ("arg_rebinds", &arg_rebinds),
-            ("block", block_tok),
-            ("attrs", func.attrs),
-            ("vis", func.vis),
-            ("fn_ident", &fn_ident_tok),
-            ("wrapper_params", &wrapper_params),
-            ("logical_name", &logical_tok),
-        ],
-    ))
+    );
+
+    Ok(SPLIT_TEMPLATE.expand(&[
+        ("section_len", &section_len_tok),
+        ("section_bytes", &section_bytes_tok),
+        ("guard_symbol_name", &guard_symbol_tok),
+        ("symbol_name", &symbol_tok),
+        ("impl_ident", &impl_ident),
+        ("wasm_param", wasm_param),
+        ("wasm_unpack", &wasm_unpack),
+        ("wasm_pack", wasm_pack),
+        ("ret_ty", ret_ty),
+        ("async_body", &async_body),
+        ("attrs", func.attrs),
+        ("vis", func.vis),
+        ("fn_ident", &fn_ident_tok),
+        ("wrapper_params", &wrapper_params),
+        ("logical_name", &logical_tok),
+    ]))
+}
+
+/// Builds the `async move { ... }` body group, splicing `block`'s inner tokens directly when safe
+/// so single-expression bodies do not trigger `unused_braces` while preserving `body_span`.
+///
+/// When `arg_rebinds` precede the body, inner braces are retained if `block` starts with an inner
+/// attribute (`#![...]`, only legal before statements), contains a top-level item (including
+/// qualified `fn` items such as `async unsafe extern "C" fn`), or has a statement-position macro
+/// invocation that could expand to a hoisting item ahead of the parameter rebindings.
+fn build_async_body(mut arg_rebinds: Vec<Tok>, block: &Tok) -> Tok {
+    match block {
+        Tok::Group(Delim::Brace, inner, body_span)
+            if arg_rebinds.is_empty() || !needs_inner_block(inner) =>
+        {
+            arg_rebinds.extend_from_slice(inner);
+            Tok::Group(Delim::Brace, arg_rebinds, *body_span)
+        }
+        other => {
+            arg_rebinds.push(other.clone());
+            Tok::Group(Delim::Brace, arg_rebinds, SpanId::default())
+        }
+    }
+}
+
+fn starts_with_fn_item(tokens: &[Tok]) -> bool {
+    let mut i = 0;
+    if tokens.get(i).is_some_and(|t| t.is_ident("pub")) {
+        i += 1;
+        if matches!(tokens.get(i), Some(Tok::Group(Delim::Paren, _, _))) {
+            i += 1;
+        }
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("default")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("const")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("async")) {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("gen")) {
+        i += 1;
+    }
+    if tokens
+        .get(i)
+        .is_some_and(|t| t.is_ident("unsafe") || t.is_ident("safe"))
+    {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.is_ident("extern")) {
+        i += 1;
+        if matches!(tokens.get(i), Some(Tok::Str(_, _)))
+            || matches!(tokens.get(i), Some(Tok::Lit(raw, _)) if parse_str_lit(raw).is_some())
+        {
+            i += 1;
+        }
+    }
+    tokens.get(i).is_some_and(|t| t.is_ident("fn"))
+}
+
+fn starts_with_macro_call(tokens: &[Tok]) -> bool {
+    let mut i = 0;
+    if tokens.get(i).is_some_and(|t| t.is_punct(':'))
+        && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+    {
+        i += 2;
+    }
+    if !matches!(tokens.get(i), Some(Tok::Ident(_, _))) {
+        return false;
+    }
+    i += 1;
+    while tokens.get(i).is_some_and(|t| t.is_punct(':'))
+        && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+    {
+        if !matches!(tokens.get(i + 2), Some(Tok::Ident(_, _))) {
+            return false;
+        }
+        i += 3;
+    }
+    tokens.get(i).is_some_and(|t| t.is_punct('!'))
+        && matches!(
+            tokens.get(i + 1),
+            Some(Tok::Group(
+                Delim::Paren | Delim::Bracket | Delim::Brace,
+                _,
+                _
+            ))
+        )
+}
+
+fn needs_inner_block(inner: &[Tok]) -> bool {
+    if matches!(
+        inner,
+        [
+            Tok::Punct('#', _, _),
+            Tok::Punct('!', _, _),
+            Tok::Group(Delim::Bracket, _, _),
+            ..
+        ]
+    ) {
+        return true;
+    }
+    let mut i = 0;
+    let mut at_stmt_start = true;
+    while i < inner.len() {
+        if at_stmt_start {
+            if matches!(inner[i], Tok::Punct('#', _, _))
+                && matches!(inner.get(i + 1), Some(Tok::Group(Delim::Bracket, _, _)))
+            {
+                i += 2;
+                continue;
+            }
+            if starts_with_fn_item(&inner[i..]) || starts_with_macro_call(&inner[i..]) {
+                return true;
+            }
+            if let Tok::Ident(kw, _) = &inner[i] {
+                let is_item = match kw.as_str() {
+                    "use" | "static" | "struct" | "enum" | "trait" | "type" | "mod" | "extern"
+                    | "pub" => true,
+                    "const" | "unsafe" => matches!(inner.get(i + 1), Some(Tok::Ident(_, _))),
+                    "union" => matches!(inner.get(i + 1), Some(Tok::Ident(n, _)) if n != "as"),
+                    "macro_rules" => inner.get(i + 1).is_some_and(|t| t.is_punct('!')),
+                    _ => false,
+                };
+                if is_item {
+                    return true;
+                }
+            }
+        }
+        at_stmt_start = matches!(
+            inner[i],
+            Tok::Punct(';', _, _) | Tok::Group(Delim::Brace, _, _)
+        );
+        i += 1;
+    }
+    false
 }
 
 fn slugify(input: &str) -> String {

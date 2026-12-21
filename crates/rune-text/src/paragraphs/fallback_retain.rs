@@ -591,7 +591,7 @@ impl TextSystem {
             let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
             if multi && (want_frac - p.y_frac).abs() > 1e-5 {
                 let (old_id, (ps, pe)) = (crate::layout::id::of(&p.layout), p.apply_byte_shift_and_get(0));
-                let words = if matches!(hanging_indent, HangingIndent::Chars(_)) { slice(ps, pe) } else { Cow::Borrowed("") };
+                let words = if hanging_indent.reads_text() { slice(ps, pe) } else { Cow::Borrowed("") };
                 line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, hanging_indent, &[], style.size, scale, max_width, wrap_anywhere, align, f64::from(want_frac), &[]);
                 let new_id = crate::layout::id::stamp(&p.layout);
                 if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }

@@ -115,6 +115,7 @@ pub(crate) struct WaylandState {
     pub(crate) outputs_generation: Arc<AtomicU64>,
     pub(crate) serial_tracker: Arc<Mutex<WaylandSerialTracker>>,
     pub(crate) seats: FxHashMap<ObjectId, SeatState>,
+    pub(crate) seats_activated: bool,
     pub(crate) windows: FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     pub(crate) closed_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
     pub(crate) redraw_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
@@ -156,6 +157,7 @@ impl WaylandState {
             outputs_generation: Arc::new(AtomicU64::new(1)),
             serial_tracker: Arc::new(Mutex::new(WaylandSerialTracker::default())),
             seats: FxHashMap::default(),
+            seats_activated: false,
             windows: FxHashMap::default(),
             closed_flags: FxHashMap::default(),
             redraw_flags: FxHashMap::default(),
@@ -508,8 +510,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 #[cfg(feature = "wayland-full")]
                 "zwp_text_input_manager_v3" => {
                     let mgr: ZwpTextInputManagerV3 = registry.bind(name, version.min(1), qh, ());
-                    for seat in state.seats.values_mut() {
-                        seat.ensure_text_input(Some(&mgr), qh);
+                    if state.seats_activated {
+                        for seat in state.seats.values_mut() {
+                            seat.ensure_text_input(Some(&mgr), qh);
+                        }
                     }
                     state.text_input_manager = Some(mgr);
                 }
@@ -555,7 +559,9 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     #[cfg(not(feature = "wayland-full"))]
                     let seat_state = SeatState::new(name, seat);
                     #[cfg(feature = "wayland-full")]
-                    seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    if state.seats_activated {
+                        seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    }
                     state.serial_tracker.lock().unwrap().on_seat_added(name);
                     state.seats.insert(seat_id, seat_state);
                 }

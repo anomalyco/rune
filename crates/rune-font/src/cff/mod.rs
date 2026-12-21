@@ -8,13 +8,13 @@ use alloc::vec::Vec;
 use rune_alloc::hash_bytes_with_seed;
 
 use crate::be::{F2Dot14, GlyphId, slice_at, tags, tail_at, u8_at, u16_at, vec_bytes};
-use crate::cff::charstring::{CharStringCtx, evaluate};
+use crate::cff::charstring::{CharStringCtx, evaluate_dyn};
 use crate::cff::charset::{Charset, CharsetSpan};
 use crate::cff::dict::{PrivateDict, TopDict, parse_private_dict, parse_top_dict};
 use crate::cff::index::{FdSelect, FdSelectSpan, Index, IndexSpan};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
-use crate::outline::{BboxSink, GlyphMetrics, OutlineSink};
+use crate::outline::{BboxSink, DynSink, GlyphMetrics, OutlineSink};
 use crate::sfnt::{FontRef, TableRecord};
 use crate::var::has_non_zero_coords;
 
@@ -115,20 +115,22 @@ impl<'a> Cff<'a> {
     }
 
     /// Emits the cubic outline of `gid` in CFF glyph-space units into `sink`.
+    #[inline]
     pub fn outline_glyph<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
         sink: &mut S,
     ) -> Result<(), FontError> {
         let mut scratch = CffScratch::new();
-        self.outline_with_scratch(gid, &mut scratch, sink)
+        self.outline_with_scratch(gid, &mut scratch, &mut DynSink(sink))
     }
 
-    pub(crate) fn outline_with_scratch<S: OutlineSink + ?Sized>(
+    #[inline(never)]
+    pub(crate) fn outline_with_scratch(
         &self,
         gid: GlyphId,
         scratch: &mut CffScratch,
-        sink: &mut S,
+        sink: &mut dyn OutlineSink,
     ) -> Result<(), FontError> {
         let program = self
             .charstrings
@@ -138,12 +140,12 @@ impl<'a> Cff<'a> {
         self.outline_program(program, local_subrs, scratch, sink)
     }
 
-    fn outline_with_local_subrs<S: OutlineSink + ?Sized>(
+    fn outline_with_local_subrs(
         &self,
         gid: GlyphId,
         local_subrs: Index<'a>,
         scratch: &mut CffScratch,
-        sink: &mut S,
+        sink: &mut dyn OutlineSink,
     ) -> Result<(), FontError> {
         let program = self
             .charstrings
@@ -152,12 +154,13 @@ impl<'a> Cff<'a> {
         self.outline_program(program, local_subrs, scratch, sink)
     }
 
-    fn outline_program<S: OutlineSink + ?Sized>(
+    #[inline(never)]
+    fn outline_program(
         &self,
         program: &'a [u8],
         local_subrs: Index<'a>,
         scratch: &mut CffScratch,
-        sink: &mut S,
+        sink: &mut dyn OutlineSink,
     ) -> Result<(), FontError> {
         let ctx = CharStringCtx {
             is_cff2: false,
@@ -168,7 +171,7 @@ impl<'a> Cff<'a> {
             vsindex: 0,
         };
         let mut ops = 0usize;
-        if let Some(seac) = evaluate(program, &ctx, 0, &mut ops, false, scratch, sink)? {
+        if let Some(seac) = evaluate_dyn(program, &ctx, 0, &mut ops, false, scratch, sink)? {
             if seac.depth >= MAX_SUBR_DEPTH {
                 return Err(FontError::SubroutineDepthExceeded);
             }
@@ -191,9 +194,9 @@ impl<'a> Cff<'a> {
                 .charstrings
                 .get(accent_gid.0 as u32)
                 .ok_or(FontError::InvalidCharString)?;
-            let _ = evaluate(base_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, sink)?;
+            let _ = evaluate_dyn(base_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, sink)?;
             let mut shifted = OffsetSink { inner: sink, dx: seac.adx, dy: seac.ady };
-            let _ = evaluate(accent_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, &mut shifted)?;
+            let _ = evaluate_dyn(accent_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, &mut shifted)?;
         }
         Ok(())
     }
@@ -307,6 +310,7 @@ impl<'a> Cff2<'a> {
     }
 
     /// Emits the varied cubic outline of `gid` at normalized `coords` into `sink`.
+    #[inline]
     pub fn outline_glyph<S: OutlineSink + ?Sized>(
         &self,
         gid: GlyphId,
@@ -314,15 +318,16 @@ impl<'a> Cff2<'a> {
         sink: &mut S,
     ) -> Result<(), FontError> {
         let mut scratch = CffScratch::new();
-        self.outline_with_scratch(gid, coords, &mut scratch, sink)
+        self.outline_with_scratch(gid, coords, &mut scratch, &mut DynSink(sink))
     }
 
-    pub(crate) fn outline_with_scratch<S: OutlineSink + ?Sized>(
+    #[inline(never)]
+    pub(crate) fn outline_with_scratch(
         &self,
         gid: GlyphId,
         coords: &[F2Dot14],
         scratch: &mut CffScratch,
-        sink: &mut S,
+        sink: &mut dyn OutlineSink,
     ) -> Result<(), FontError> {
         let err = FontError::InvalidTable(tags::CFF2);
         let program = self
@@ -349,7 +354,7 @@ impl<'a> Cff2<'a> {
             vsindex: priv_dict.vsindex,
         };
         let mut ops = 0usize;
-        let _ = evaluate(program, &ctx, 0, &mut ops, false, scratch, sink)?;
+        let _ = evaluate_dyn(program, &ctx, 0, &mut ops, false, scratch, sink)?;
         Ok(())
     }
 }
@@ -626,12 +631,13 @@ fn insert_cached_cff<'a>(
     local_subrs
 }
 
-pub(crate) fn outline_cff_from_font<S: OutlineSink + ?Sized>(
+#[inline(never)]
+pub(crate) fn outline_cff_from_font(
     font: &FontRef<'_>,
     gid: GlyphId,
     coords: &[F2Dot14],
     scratch: &mut CffScratch,
-    sink: &mut S,
+    sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, FontError> {
     let record = font
         .table_record(tags::CFF)
@@ -666,12 +672,13 @@ pub(crate) fn outline_cff_from_font<S: OutlineSink + ?Sized>(
     })
 }
 
-pub(crate) fn outline_cff2_from_font<S: OutlineSink + ?Sized>(
+#[inline(never)]
+pub(crate) fn outline_cff2_from_font(
     font: &FontRef<'_>,
     gid: GlyphId,
     coords: &[F2Dot14],
     scratch: &mut CffScratch,
-    sink: &mut S,
+    sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, FontError> {
     let cff2 = Cff2::parse(font.expect_table(tags::CFF2)?)?;
     let (advance_width, lsb) = resolve_h_metrics(font, gid, coords)?;
