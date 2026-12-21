@@ -689,9 +689,12 @@ fn lt_slash_prefix(s: &[u8], prefix: &[u8]) -> bool {
     }
 }
 
+fn strict_frames(fs: &[(usize, Snap)]) -> bool { fs.windows(2).all(|w| w[0].0 < w[1].0) }
+
 /// Indexes `(track_idx, [oa_y, oa_h, ob_y, ob_h])` per post-start frame `k` adjacent to an input
 /// where `|ob_h - oa_h| > min_dh` (or `NaN`, which survives `pushed`'s `> 0.25` rejection).
-/// Expects `input_frames` to be strictly ascending and `Track::frames` sorted with unique keys.
+/// Expects `input_frames` strictly ascending; non-strict `Track::frames` (offline JSON replays
+/// with duplicate or unsorted frame keys) fall back to `Track::at` verbatim.
 fn build_height_changed(
     tr: &[Track],
     input_frames: &[usize],
@@ -701,41 +704,45 @@ fn build_height_changed(
     let mut by_frame: HashMap<usize, Vec<(usize, [f32; 4])>> = HashMap::new();
     let mut active_k: Vec<usize> = Vec::with_capacity(input_frames.len().saturating_mul(2));
     for &kf in input_frames {
-        if kf > start_frame {
-            active_k.push(kf);
-        }
-        if let Some(next) = kf.checked_add(1)
-            && next > start_frame
-        {
-            active_k.push(next);
-        }
+        if kf > start_frame { active_k.push(kf); }
+        if let Some(next) = kf.checked_add(1) && next > start_frame { active_k.push(next); }
     }
     active_k.dedup();
-    if active_k.is_empty() {
-        return by_frame;
-    }
+    if active_k.is_empty() { return by_frame; }
+    let mut dup_ks: Vec<usize> = Vec::new();
     for (j, o) in tr.iter().enumerate() {
         let fs = &o.frames;
-        if fs.len() < 2 {
-            continue;
-        }
-        let first_k = fs[0].0;
-        let last_k = fs[fs.len() - 1].0;
-        let lo = active_k.partition_point(|&k| k <= first_k);
-        let hi = lo + active_k[lo..].partition_point(|&k| k <= last_k);
-        if lo == hi {
-            continue;
-        }
-        let candidates = &active_k[lo..hi];
+        if fs.len() < 2 { continue; }
         let mut record = |k: usize, oa: &Snap, ob: &Snap| {
             let dh = ob.rect[3] - oa.rect[3];
             if dh.abs() > min_dh || dh.is_nan() {
-                by_frame
-                    .entry(k)
-                    .or_default()
-                    .push((j, [oa.rect[1], oa.rect[3], ob.rect[1], ob.rect[3]]));
+                by_frame.entry(k).or_default().push((j, [oa.rect[1], oa.rect[3], ob.rect[1], ob.rect[3]]));
             }
         };
+        if !strict_frames(fs) {
+            if active_k.len() <= fs.len() {
+                for &k in &active_k {
+                    if let (Some(oa), Some(ob)) = (o.at(k - 1), o.at(k)) { record(k, oa, ob); }
+                }
+            } else {
+                dup_ks.clear();
+                dup_ks.extend(fs.iter().map(|f| f.0).filter(|&k| k > start_frame));
+                rune_core::sort::sort_usize(&mut dup_ks);
+                dup_ks.dedup();
+                for &k in &dup_ks {
+                    if active_k.binary_search(&k).is_ok()
+                        && let (Some(oa), Some(ob)) = (o.at(k - 1), o.at(k))
+                    {
+                        record(k, oa, ob);
+                    }
+                }
+            }
+            continue;
+        }
+        let lo = active_k.partition_point(|&k| k <= fs[0].0);
+        let hi = lo + active_k[lo..].partition_point(|&k| k <= fs[fs.len() - 1].0);
+        if lo == hi { continue; }
+        let candidates = &active_k[lo..hi];
         if candidates.len() <= fs.len() / 8 {
             for &k in candidates {
                 if let Ok(pos) = fs.binary_search_by_key(&k, |f| f.0)
@@ -749,15 +756,9 @@ fn build_height_changed(
             let mut ci = 0;
             for w in fs.windows(2) {
                 let k = w[1].0;
-                if w[0].0.checked_add(1) != Some(k) {
-                    continue;
-                }
-                while ci < candidates.len() && candidates[ci] < k {
-                    ci += 1;
-                }
-                if ci == candidates.len() {
-                    break;
-                }
+                if w[0].0.checked_add(1) != Some(k) { continue; }
+                while ci < candidates.len() && candidates[ci] < k { ci += 1; }
+                if ci == candidates.len() { break; }
                 if candidates[ci] == k {
                     record(k, &w[0].1, &w[1].1);
                     ci += 1;

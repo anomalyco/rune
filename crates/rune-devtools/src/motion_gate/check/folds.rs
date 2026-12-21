@@ -10,7 +10,7 @@ use super::recording::seen_eff;
 use super::witness::{in_frame_range, matches_selector};
 use super::{
     AXES, EXITING, Finding, GROWING, LIVE, Recording, Snap, Track, VIRTUAL, on_window, own_edge,
-    rule, short,
+    rule, short, strict_frames,
 };
 
 fn has_input_in(sorted_inputs: &[usize], a: usize, b: usize) -> bool {
@@ -245,6 +245,7 @@ fn check_fold_sweeps<'a>(
 
         for &ci in &containers {
             let ct = &rec.tracks[ci];
+            let strict = strict_frames(&ct.frames);
             let mut cached_cohort_k: Option<usize> = None;
 
             for (fi, (prev_k, c_prev)) in ct.frames.iter().enumerate() {
@@ -259,15 +260,24 @@ fn check_fold_sweeps<'a>(
                 {
                     continue;
                 }
-                let Some(c_cur) = ct.frames.get(fi + 1).filter(|f| f.0 == k).map(|f| &f.1) else {
+                let c_cur = if strict {
+                    ct.frames.get(fi + 1).filter(|f| f.0 == k).map(|f| &f.1)
+                } else {
+                    ct.at(k)
+                };
+                let Some(c_cur) = c_cur else {
                     continue;
                 };
-                let (s_prev, _, vis_h_prev, _) = slice_at(rec, c_prev, prev_k, &headers);
+                let cs_prev = if strict { Some(c_prev) } else { ct.at(prev_k) };
+                let Some(cs_prev) = cs_prev else {
+                    continue;
+                };
+                let (s_prev, _, vis_h_prev, _) = slice_at(rec, cs_prev, prev_k, &headers);
                 let (s_cur, hid_above, vis_h_cur, hid_below) = slice_at(rec, c_cur, k, &headers);
                 if vis_h_prev < fold.min_body_pt || vis_h_cur < fold.min_body_pt {
                     continue;
                 }
-                if cached_cohort_k == Some(prev_k) {
+                if strict && cached_cohort_k == Some(prev_k) {
                     std::mem::swap(&mut cohort_prev, &mut cohort_cur);
                     cached_cohort_k = None;
                 } else {
@@ -277,7 +287,9 @@ fn check_fold_sweeps<'a>(
                     continue;
                 }
                 fill_cohort(rec, &fold_rows, ci, k, &s_cur, &mut cohort_cur);
-                cached_cohort_k = Some(k);
+                if strict {
+                    cached_cohort_k = Some(k);
+                }
 
                 let clip_top_step = (s_cur[1] - s_prev[1]).abs();
                 let clip_bot_step = ((s_cur[1] + s_cur[3]) - (s_prev[1] + s_prev[3])).abs();
