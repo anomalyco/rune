@@ -97,7 +97,7 @@ pub use timings::{PassTimings, RenderPassTiming};
 
 // Keeps lean-build `crate::tooling::headless::*`, `HeadlessWake`, and `crate::desktop` stub
 // items marked used without touching `lib.rs`.
-#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
 const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
     (crate::tooling::HeadlessWake, None);
 
