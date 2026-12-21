@@ -55,6 +55,69 @@ fn ordered_u64_to_f64(u: u64) -> f64 {
     ordered_u64_to_f64(hi)
 }
 
+#[inline]
+fn visit_preorder_sticky_descendants<E>(
+    indices: &[usize],
+    viewport_idx: usize,
+    is_descendant: impl Fn(usize) -> bool,
+    mut visit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    // `InputIndices::preorder` (`F_NON_PREORDER` clear) guarantees topological order
+    // (`parent < node_idx`), so all descendants have `j > viewport_idx`, but subtrees are not
+    // guaranteed contiguous because exiting nodes append to the tail. Filter instead of breaking.
+    let start = indices.partition_point(|&j| j <= viewport_idx);
+    for &j in &indices[start..] {
+        if is_descendant(j) {
+            visit(j)?;
+        }
+    }
+    Ok(())
+}
+
+/// Visits sticky descendant node indices (`n.sticky.is_some()`) strictly below `viewport_idx`.
+///
+/// Uses `StickyIndex` when the cached index matches `(nodes_gen, len, ptr)`: when `preorder` is
+/// set (`F_NON_PREORDER` clear, meaning `parent < node_idx` topological order), binary-searches
+/// past `viewport_idx` and filters the remaining indexed slots with
+/// `rt.is_descendant_of(j, viewport_idx)` without breaking so exiting tail descendants are kept;
+/// otherwise scans all indexed sticky slots and filters with
+/// `j != viewport_idx && rt.tree.contains_descendant(viewport_idx, j)`. Falls back to the
+/// `(viewport_idx + 1)..nodes.len()` prefix scan when `indices_for` returns `None`.
+#[inline]
+pub(super) fn for_each_sticky_descendant<E>(
+    rt: &RuntimeCore,
+    viewport_idx: usize,
+    mut visit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let nodes = &rt.tree.nodes;
+    if let Some(indices) = rt.scroll.sticky_nodes.indices_for(rt.tree.nodes_gen(), nodes) {
+        if rt.tree.fresh_input_indices().is_some_and(|idx| idx.preorder) {
+            return visit_preorder_sticky_descendants(
+                indices,
+                viewport_idx,
+                |j| rt.is_descendant_of(j, viewport_idx),
+                visit,
+            );
+        }
+        for &j in indices {
+            if j != viewport_idx && rt.tree.contains_descendant(viewport_idx, j) {
+                visit(j)?;
+            }
+        }
+        return Ok(());
+    }
+    for j in (viewport_idx + 1)..nodes.len() {
+        if !rt.is_descendant_of(j, viewport_idx) {
+            break;
+        }
+        if nodes[j].sticky.is_none() {
+            continue;
+        }
+        visit(j)?;
+    }
+    Ok(())
+}
+
 impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
     /// real scroll viewport, aligns each axis with the actual scroll pose baked into child
@@ -356,13 +419,10 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                 _ => Some(st.drawn.y()),
             });
             let mut clamped_count = 0usize;
-            for j in (viewport_idx + 1)..self.tree.nodes.len() {
-                if !self.is_descendant_of(j, viewport_idx) {
-                    break;
-                }
+            for_each_sticky_descendant(self, viewport_idx, |j| {
                 let dn = &self.tree.nodes[j];
                 if dn.sticky.is_none() || dn.hidden() {
-                    continue;
+                    return Ok(());
                 }
                 match self.sticky_top_phase_for_node(viewport_idx, j, ref_y, drawn_y) {
                     Ok(crate::runtime::scroll::sticky::StickyTopPhase::Unstuck { y_stick }) => {
@@ -390,7 +450,8 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                         return Err(());
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
 
         if lo > hi || (lo == hi && !(lo_inc && hi_inc)) {
@@ -582,4 +643,62 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     fn wants_pending_pose_arm(&self) -> bool;
     fn invalidate_armed_pose_from_host_impl(&mut self, reason: PoseRejectReason);
     fn sync_viewport_scroll_offsets_after_commit(&self, bridge: &mut PresentBridge, frame: &mut std::sync::Arc<crate::present::PresentedFrame>, now_s: f64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visit_preorder_sticky_descendants;
+
+    #[test]
+    fn preorder_sticky_scan_visits_exiting_tail_descendant_past_unrelated_sticky() {
+        // Topological (`parent < node_idx`) but non-contiguous due to an exiting tail node:
+        // 0: root, 1: viewport (p=0), 2: unrelated sticky (p=0), 3: exiting sticky (p=1).
+        let parents = [None, Some(0), Some(0), Some(1)];
+        let is_descendant = |mut idx: usize| {
+            assert!(idx > 1, "partition_point must skip indices <= viewport_idx");
+            while let Some(p) = parents[idx] {
+                if p == 1 {
+                    return true;
+                }
+                if p < 1 {
+                    return false;
+                }
+                idx = p;
+            }
+            false
+        };
+
+        let mut visited = Vec::new();
+        let res: Result<(), ()> =
+            visit_preorder_sticky_descendants(&[2, 3], 1, is_descendant, |j| {
+                visited.push(j);
+                Ok(())
+            });
+        assert!(res.is_ok());
+        assert_eq!(visited, [3]);
+
+        // Leading indices `<= viewport_idx` are skipped without calling `is_descendant`.
+        visited.clear();
+        let res: Result<(), ()> =
+            visit_preorder_sticky_descendants(&[0, 1, 2, 3], 1, is_descendant, |j| {
+                visited.push(j);
+                Ok(())
+            });
+        assert!(res.is_ok());
+        assert_eq!(visited, [3]);
+
+        // Visitor errors stop iteration immediately and propagate.
+        let mut seen = Vec::new();
+        let err = visit_preorder_sticky_descendants(
+            &[2, 3, 4],
+            1,
+            |j| j == 2 || j == 4,
+            |j| {
+                seen.push(j);
+                Err(j)
+            },
+        );
+        assert_eq!(err, Err(2));
+        assert_eq!(seen, [2]);
+    }
 }
