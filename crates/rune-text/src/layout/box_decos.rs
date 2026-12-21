@@ -1,7 +1,7 @@
 //! Backgrounds, borders and per-corner radii for padded [`SpanBox`] ranges.
 use crate::*;
 
-use super::cursor::RangeBoxCache;
+use super::cursor::{RangeBoxCache, range_boxes_into};
 use super::decorations::{IntervalIndex, Visit, count_visit};
 
 #[cfg(test)]
@@ -355,6 +355,22 @@ fn scan_span_box_line(
     s
 }
 
+#[inline]
+fn visible_byte_span(layout: &BrokenParagraph, lo: usize, hi: usize) -> Option<(usize, usize)> {
+    let byte_lo = (lo..hi).find_map(|i| {
+        let lr = layout.get(i)?.text_range();
+        if lr.start <= lr.end { Some(lr.start) } else { None }
+    })?;
+    let byte_hi = (lo..hi)
+        .rev()
+        .find_map(|i| {
+            let lr = layout.get(i)?.text_range();
+            if lr.start <= lr.end { Some(lr.end) } else { None }
+        })
+        .unwrap_or(byte_lo);
+    Some((byte_lo, byte_hi))
+}
+
 /// Emits one [`PaintedDeco`] per line fragment of each painted [`SpanBoxRun`] in `layout`
 /// (device px, layout top-left at `origin`). Distinct boxes are never merged across adjacent
 /// ranges, and horizontal edges snap cleanly so adjacent chips (such as `from:` + `ada`) meet
@@ -383,11 +399,22 @@ pub fn span_box_decorations_in_lines(
     origin: [f32; 2],
     out: &mut Vec<PaintedDeco>,
 ) {
-    if span_boxes.is_empty() || lines.is_empty() {
+    let line_count = layout.len();
+    let vis = lines.start.min(line_count)..lines.end.min(line_count);
+    if span_boxes.is_empty() || vis.is_empty() {
         return;
     }
+    let vis_bytes = if vis.start > 0 || vis.end < line_count {
+        let Some(span) = visible_byte_span(layout, vis.start, vis.end) else {
+            return;
+        };
+        Some(span)
+    } else {
+        None
+    };
     let multi = span_boxes.len() > 1;
-    let mut box_cache = multi.then(RangeBoxCache::default);
+    let mut box_cache: Option<RangeBoxCache> = None;
+    let mut rects: Vec<(BoundingBox, usize)> = Vec::new();
     let mut line_cache: FxHashMap<usize, SpanBoxLine> = FxHashMap::default();
     for (i, sb) in span_boxes.iter().enumerate() {
         if !sb.style.is_painted() {
@@ -397,21 +424,28 @@ pub fn span_box_decorations_in_lines(
         if a >= b {
             continue;
         }
-        let boxes = match box_cache.as_mut() {
-            Some(bc) => bc.range_boxes(layout, 0, a, b),
-            None => range_boxes(layout, a, b, false),
-        };
-        if boxes.is_empty() {
+        if let Some((vis_lo, vis_hi)) = vis_bytes
+            && (b <= vis_lo || a >= vis_hi)
+        {
             continue;
         }
-        let use_cache = multi || boxes.len() > 1;
+        if multi {
+            box_cache.get_or_insert_default().range_boxes_into(layout, 0, a, b, &mut rects);
+        } else {
+            let mut intervals = Vec::new();
+            range_boxes_into(layout, a, b, false, &mut rects, &mut intervals);
+        }
+        if rects.is_empty() {
+            continue;
+        }
+        let use_cache = multi || rects.len() > 1;
         let lead_id = SPAN_BOX | (i as u64) << 1;
         let trail_id = lead_id | 1;
         let fill = sb.style.bg_color().unwrap_or(Color::TRANSPARENT);
         let ring = sb.style.border_ring().map(|(c, w)| (c, w * scale));
         let raw_corners = sb.style.corner_radii().map(|r| r * scale);
-        for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
-            if !lines.contains(&line_idx) {
+        for (bi, &(bb, line_idx)) in rects.iter().enumerate() {
+            if !vis.contains(&line_idx) {
                 continue;
             }
             let Some(line) = layout.get(line_idx) else { continue };
@@ -419,8 +453,8 @@ pub fn span_box_decorations_in_lines(
             if gx1 <= gx0 {
                 continue;
             }
-            let multi_frag_on_line = (bi > 0 && boxes[bi - 1].1 == line_idx)
-                || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
+            let multi_frag_on_line = (bi > 0 && rects[bi - 1].1 == line_idx)
+                || (bi + 1 < rects.len() && rects[bi + 1].1 == line_idx);
             let (mut x0, mut x1) = (gx0, gx1);
             let scan = if use_cache {
                 line_cache
@@ -518,3 +552,181 @@ pub fn span_box_decorations_in_lines(
 #[cfg(test)]
 #[path = "box_decos_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cull_tests {
+    use super::*;
+    use crate::Alignment;
+    use crate::layout::cursor::{take_range_box_cluster_visits, take_range_box_line_visits};
+    use crate::layout::rich::TextInput;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecoBits {
+        rect: [u32; 4],
+        color: [u32; 4],
+        radius: u32,
+        ring: Option<([u32; 4], u32)>,
+        ring_sides: Option<[u32; 4]>,
+        corners: Option<[u32; 4]>,
+        pattern: Option<[u32; 5]>,
+        byte: u32,
+        start_byte: u32,
+        end_byte: u32,
+        line_index: u32,
+        kind: PaintedDecoKind,
+    }
+
+    fn color_bits(c: Color) -> [u32; 4] {
+        [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+    }
+
+    fn deco_bits(d: &PaintedDeco) -> DecoBits {
+        DecoBits {
+            rect: d.rect.map(f32::to_bits),
+            color: color_bits(d.color),
+            radius: d.radius.to_bits(),
+            ring: d.ring.map(|(c, w)| (color_bits(c), w.to_bits())),
+            ring_sides: d.ring_sides.map(|s| s.map(f32::to_bits)),
+            corners: d.corners.map(|c| c.map(f32::to_bits)),
+            pattern: d.pattern.map(|p| {
+                [p.mode.to_bits(), p.thickness.to_bits(), p.period.to_bits(), p.aux.to_bits(), p.phase.to_bits()]
+            }),
+            byte: d.byte,
+            start_byte: d.start_byte,
+            end_byte: d.end_byte,
+            line_index: d.line_index,
+            kind: d.kind,
+        }
+    }
+
+    fn layout_boxes(
+        ts: &mut TextSystem,
+        content: &str,
+        span_boxes: &[SpanBoxRun],
+        style: TextStyle,
+        scale: f32,
+        dir: TextDir,
+    ) -> Rc<BrokenParagraph> {
+        let input = TextInput {
+            content,
+            spans: &[],
+            blocks: &[],
+            code_block: crate::CodeBlockLayout::DEFAULT,
+            pills: &[],
+            span_boxes,
+            inline_boxes: &[],
+            line_widgets: &[],
+            no_wrap_ranges: &[],
+            span_styles: &[],
+            element_features: &[],
+            mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+            line_height_mode: crate::LineHeightMode::Relative,
+            text_indent: 0.0,
+            hanging_indent: crate::HangingIndent::None,
+            line_layouts: &[],
+            style,
+            shape_key: None,
+            wrap_anywhere: false,
+            pretty: false,
+            total_fit: false,
+            redacted: false,
+            masked_display: false,
+            by_line: false,
+            by_paragraph: false,
+            dir,
+            language: None,
+        };
+        ts.layout_for_spec(&input, scale, None, Alignment::Start)
+    }
+
+    #[test]
+    fn span_box_in_lines_matches_full_and_culls_offscreen() {
+        let mut ts = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let scale = 2.0;
+        let origin = [4.0, 8.0];
+        let bg = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
+        let ring = Color { r: 0.5, g: 0.7, b: 1.0, a: 1.0 };
+        let chip = SpanBox::new().bg(bg).border(ring, 1.0).corners([4.0; 4]).pad_x(6.0, 6.0);
+        let wrap = SpanBox::new().bg(bg).border(ring, 1.0).corners([2.0, 5.0, 6.0, 3.0]);
+        let src = "first chip0 alpha\nsecond chip1 beta\nthird e\u{0301} مرحبا بالعالم gamma\nfourth chip3 delta\nfifth chip4 omega";
+        let find = |needle: &str| {
+            let a = src.find(needle).unwrap() as u32;
+            (a, a + needle.len() as u32)
+        };
+        let (c0, c1, c3, c4) = (find("chip0"), find("chip1"), find("chip3"), find("chip4"));
+        let e_at = src.find("e\u{0301}").unwrap() as u32;
+        let l1 = src.find("second").unwrap() as u32;
+        let l2 = src.find("third").unwrap() as u32;
+        let bidi_end = (src.find("مرحبا").unwrap() + "مرحبا".len()) as u32;
+        let l3_end = (src.find("delta").unwrap() + "delta".len()) as u32;
+        // Unsorted, overlapping, straddling, and BiDi-splitting runs; padded `c1` stays at index 2.
+        let runs = [
+            SpanBoxRun { start: c4.0, end: c4.1, style: chip },
+            SpanBoxRun { start: c0.0, end: c0.1, style: chip },
+            SpanBoxRun { start: c1.0, end: c1.1, style: chip },
+            SpanBoxRun { start: c0.0, end: c4.1, style: wrap },
+            SpanBoxRun { start: l1, end: l3_end, style: wrap },
+            SpanBoxRun { start: l2, end: bidi_end, style: wrap },
+            SpanBoxRun { start: e_at, end: e_at + 1, style: wrap },
+            SpanBoxRun { start: c3.0, end: c3.1, style: chip },
+            SpanBoxRun { start: c1.0, end: c1.0, style: chip },
+            SpanBoxRun { start: c1.0, end: c1.1, style: SpanBox::new() },
+            SpanBoxRun { start: c1.1, end: c1.0, style: chip },
+        ];
+        for dir in [TextDir::Fixed(Flow::Ltr), TextDir::Fixed(Flow::Rtl)] {
+            let layout = layout_boxes(&mut ts, src, &runs, style, scale, dir);
+            let n = layout.len();
+            assert_eq!(n, 5);
+            let mut full = Vec::new();
+            span_box_decorations(&layout, &runs, style.size, scale, origin, &mut full);
+            assert!(!full.is_empty());
+            for lo in 0..=n {
+                for hi in lo..=(n + 2) {
+                    let mut got = Vec::new();
+                    span_box_decorations_in_lines(&layout, lo..hi, &runs, style.size, scale, origin, &mut got);
+                    let got_bits: Vec<DecoBits> = got.iter().map(deco_bits).collect();
+                    let want_bits: Vec<DecoBits> = full
+                        .iter()
+                        .filter(|d| (d.line_index as usize) >= lo && (d.line_index as usize) < hi)
+                        .map(deco_bits)
+                        .collect();
+                    assert_eq!(got_bits, want_bits, "{dir:?} lines {lo}..{hi}");
+                }
+            }
+            // Empty, reversed, out-of-bounds, and all-offscreen queries touch zero range-box lines.
+            let offscreen = [
+                SpanBoxRun { start: c0.0, end: c0.1, style: chip },
+                SpanBoxRun { start: c4.0, end: c4.1, style: chip },
+            ];
+            let rev_hi = n - 1;
+            for (slice, range) in [
+                (&runs[..], 2..2),
+                (&runs[..], rev_hi..1),
+                (&runs[..], n..(n + 3)),
+                (&offscreen[..], 2..3),
+                (&offscreen[..1], 4..5),
+                (&offscreen[1..], 0..1),
+            ] {
+                take_range_box_line_visits();
+                take_range_box_cluster_visits();
+                take_span_box_cluster_visits();
+                let mut out = Vec::new();
+                span_box_decorations_in_lines(&layout, range.clone(), slice, style.size, scale, origin, &mut out);
+                assert!(out.is_empty(), "{dir:?} expected empty for {range:?}");
+                assert_eq!(take_range_box_line_visits(), 0, "{dir:?} {range:?}");
+                assert_eq!(take_range_box_cluster_visits(), 0, "{dir:?} {range:?}");
+                assert_eq!(take_span_box_cluster_visits(), 0, "{dir:?} {range:?}");
+            }
+            // Single visible run exercises the uncached `range_boxes_into` path.
+            let mut single_full = Vec::new();
+            span_box_decorations(&layout, std::slice::from_ref(&runs[2]), style.size, scale, origin, &mut single_full);
+            let mut single_sub = Vec::new();
+            span_box_decorations_in_lines(&layout, 1..2, std::slice::from_ref(&runs[2]), style.size, scale, origin, &mut single_sub);
+            assert!(!single_sub.is_empty());
+            let sf: Vec<DecoBits> = single_full.iter().map(deco_bits).collect();
+            let ss: Vec<DecoBits> = single_sub.iter().map(deco_bits).collect();
+            assert_eq!(ss, sf);
+        }
+    }
+}
