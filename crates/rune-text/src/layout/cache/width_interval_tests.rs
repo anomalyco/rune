@@ -598,6 +598,10 @@ fn hints_clear_rest_and_font_epoch_invalidation_drain_to_zero() {
     ts.rest();
     assert!(!ts.layouts.has_hints(), "rest() must drain LayoutHints to 0 B");
     assert!(!ts.fits_cached_width(&rebroken, w1));
+    drop(base);
+    drop(rebroken);
+    ts.end_commit();
+    ts.rest();
 
     // `drop_shaped()` / `Cache::clear()` (font-epoch bump) invalidates all recorded intervals.
     let fresh = ts.layout_rich(text, &[], style, 1.0, Some(w0));
@@ -615,4 +619,24 @@ fn hints_clear_rest_and_font_epoch_invalidation_drain_to_zero() {
 
     // Confirm margin constant stays aligned with `SINGLE_LINE_MARGIN`.
     assert_eq!(BREAK_INTERVAL_MARGIN, 1.0 / 64.0);
+}
+
+#[test]
+fn all_ltr_bidi_isolate_spans_admit_interval_and_match_cold() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Use \u{2066}compute_break_interval\u{2069} with \u{2066}LayoutHints\u{2069} to avoid re-breaking \u{2066}inline_code\u{2069} prose across repeated single-point width changes during live pane resizing.";
+    let (w0, lo, hi) = find_interval_width(text, style, 220.0, 0.25);
+    let first = ts.layout_rich(text, &[], style, 1.0, Some(w0));
+    assert!(!first.shaped.isolate_events.is_empty(), "expected isolate events from U+2066/U+2069");
+    assert!(ts.fits_cached_width(&first, w0), "all-LTR isolate paragraph must record an interval");
+    assert!(lo <= w0 && w0 <= hi);
+    let mut cold = TextSystem::default();
+    for w in [lo, w0, hi] {
+        let got = ts.layout_rich(text, &[], style, 1.0, Some(w));
+        assert!(std::rc::Rc::ptr_eq(&got, &first), "expected interval reuse at w={w}");
+        let exp = cold.layout_rich(text, &[], style, 1.0, Some(w));
+        assert_eq!(got.len(), exp.len(), "w={w}");
+        assert_eq!(got.width().to_bits(), exp.width().to_bits(), "w={w}");
+    }
 }

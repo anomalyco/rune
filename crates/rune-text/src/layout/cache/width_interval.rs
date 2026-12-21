@@ -346,7 +346,9 @@ pub(crate) fn compute_break_interval(
         || bp.alignment != Alignment::Start
         || shaped.base_level.to_u8() != 0
         || !shaped.para_base_levels.is_empty()
-        || !shaped.isolate_events.is_empty()
+        // `isolate_events` (e.g. Markdown inline-code U+2066/U+2069 isolates) is a no-op in
+        // `breaker/align.rs:334-338` once `base_level == 0`, `inline_boxes` is empty, and every
+        // run below has `bidi_level == 0`.
         || !shaped.inline_boxes.is_empty()
         || !shaped.logical_items().is_empty()
         || !bp.large_line_item_lens.is_empty()
