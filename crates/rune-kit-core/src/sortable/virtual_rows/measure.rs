@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
 use rune::{El, Live, StateRef};
@@ -55,7 +54,7 @@ pub(crate) struct VirtualMeasure {
     body_rect: Live<[f32; 4]>,
     visible_range: RefCell<Option<Range<usize>>>,
     rows: RefCell<Vec<(usize, VirtualRowEntry)>>,
-    seed_rects: RefCell<HashMap<String, [f32; 4], BuildHasherDefault<rune_motion::Fx>>>,
+    seed_rects: RefCell<HashMap<String, [f32; 4]>>,
     /// Sorted ascending original indices of `dragged_ids` captured on `Phase::Down` for O(log K)
     /// multi-item target resolution on `Phase::Move`.
     drag_indices: RefCell<Vec<usize>>,
@@ -275,7 +274,7 @@ impl VirtualMeasure {
         let rows = self.rows.borrow();
         let mut indices = Vec::new();
         let mut id_refs: Vec<&str> = Vec::new();
-        let mut seen: Option<HashSet<&str, BuildHasherDefault<rune_motion::Fx>>> = None;
+        let mut seen: Option<HashSet<&str>> = None;
         for (idx, entry) in rows.iter() {
             let idx = *idx;
             if !entry.selected || !entry.item_draggable || !is_draggable(idx) {
@@ -288,7 +287,7 @@ impl VirtualMeasure {
                 false
             } else {
                 if id_refs.len() >= 15 {
-                    let mut set: HashSet<&str, BuildHasherDefault<rune_motion::Fx>> = id_refs.iter().copied().collect();
+                    let mut set: HashSet<&str> = id_refs.iter().copied().collect();
                     set.insert(id);
                     seen = Some(set);
                 }

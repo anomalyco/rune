@@ -77,3 +77,49 @@ fn open_evicts_at_kept_cap_and_prunes_stale_tab_ids() {
     assert_eq!(pruned.get("t-0"), None);
     assert_eq!(pruned.get("t-299"), None);
 }
+
+#[test]
+fn warm_open_shares_slot_and_rest_eviction_round_trips() {
+    natural_cache().borrow_mut().0.clear();
+    let probe = NaturalCacheProbe::current();
+    let epoch = CacheEpoch::new(1.0, false, true);
+    let epoch2 = CacheEpoch::new(1.5, false, true);
+    let slots = [TabSlot::new("a")];
+
+    let first = StripNaturalCache::open("strip-shared", epoch, &slots);
+    first.record("a", 72.0);
+    let second = StripNaturalCache::open("strip-shared", epoch, &slots);
+    assert!(Rc::ptr_eq(&first.key, &second.key));
+    let e1 = first.upgrade_entry().expect("first handle live");
+    let e2 = second.upgrade_entry().expect("second handle live");
+    assert!(Rc::ptr_eq(&e1, &e2));
+    drop((e1, e2));
+    assert_eq!(second.get("a"), Some(72.0));
+    second.record("a", 88.0);
+    assert_eq!(first.get("a"), Some(88.0));
+
+    // Rest at commit_gen 0 drops the entry and releases the weak handle target immediately.
+    rest_natural_cache(&mut natural_cache().borrow_mut(), 0);
+    assert!(!probe.contains("strip-shared"));
+    assert!(first.upgrade_entry().is_none());
+    assert_eq!(first.get("a"), None);
+    assert_eq!(second.get("a"), None);
+
+    // Recording after eviction re-inserts the strip; peer handles reconnect on read.
+    second.record("a", 95.0);
+    assert!(probe.contains("strip-shared"));
+    assert_eq!(second.get("a"), Some(95.0));
+    assert_eq!(first.get("a"), Some(95.0));
+
+    // Rest keeps the entry on a matching non-zero commit generation and evicts once stale.
+    first.upgrade_entry().expect("reconnected").borrow_mut().last_commit = 7;
+    rest_natural_cache(&mut natural_cache().borrow_mut(), 7);
+    assert!(probe.contains("strip-shared"));
+    let reset = StripNaturalCache::open("strip-shared", epoch2, &slots);
+    assert_eq!(reset.get("a"), None);
+    assert_eq!(first.get("a"), None);
+    let evict_gen = reset.upgrade_entry().expect("reset live").borrow().last_commit.wrapping_add(1).max(1);
+    rest_natural_cache(&mut natural_cache().borrow_mut(), evict_gen);
+    assert!(!probe.contains("strip-shared"));
+    assert_eq!(reset.get("a"), None);
+}

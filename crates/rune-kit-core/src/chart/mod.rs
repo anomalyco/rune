@@ -8,11 +8,11 @@
 //! it from `.on_hover(|s, i| ..)`; the chart then draws a guide and a readout of that index.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
 use rune::{Color, El, Shape, TextStyle, canvas, col, el, row, text};
-use rune_core::FxHashMap;
 
 use crate::Kit;
 
@@ -167,10 +167,10 @@ const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct PlotWidths(
-    FxHashMap<Box<str>, Rc<Cell<Option<f32>>>>,
+    HashMap<Box<str>, Rc<Cell<Option<f32>>>>,
     u64,
-    FxHashMap<Box<str>, Vec<Weak<()>>>,
-    FxHashMap<(Box<str>, usize), Rc<Cell<Option<f32>>>>,
+    HashMap<Box<str>, Vec<Weak<()>>>,
+    HashMap<(Box<str>, usize), Rc<Cell<Option<f32>>>>,
 );
 
 fn trim_trailing_dead(pins: &mut Vec<Weak<()>>) {
@@ -179,10 +179,10 @@ fn trim_trailing_dead(pins: &mut Vec<Weak<()>>) {
     }
 }
 
-fn prune_width_map<K: Eq + Hash>(map: &mut FxHashMap<K, Rc<Cell<Option<f32>>>>) {
+fn prune_width_map<K: Eq + Hash>(map: &mut HashMap<K, Rc<Cell<Option<f32>>>>) {
     map.retain(|_, cell| Rc::strong_count(cell) > 1);
     if map.is_empty() {
-        *map = FxHashMap::default();
+        *map = HashMap::default();
     } else {
         let cap = map.len().saturating_mul(2).max(8);
         if map.capacity() > cap.saturating_mul(2) {
@@ -204,7 +204,7 @@ impl PlotWidths {
         prune_width_map(&mut self.0);
         prune_width_map(&mut self.3);
         self.1 = 0;
-        self.2 = FxHashMap::default();
+        self.2 = HashMap::default();
     }
 
     fn reserve_width_slot(&mut self) -> bool {

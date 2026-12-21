@@ -7,7 +7,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rune::{El, LayoutHandler, Live, ScrollPos};
@@ -161,7 +160,7 @@ pub(crate) struct SortableMeasure {
 }
 
 struct MeasureMap {
-    entries: HashMap<String, Rc<SortableMeasure>, BuildHasherDefault<rune_motion::Fx>>,
+    entries: HashMap<String, Rc<SortableMeasure>>,
     next_prune_at: usize,
 }
 
@@ -621,11 +620,14 @@ impl SortableMeasure {
         // with no allocation; a lookup built on the first positional miss keeps reorders and
         // insertions O(N) rather than O(N²).
         {
-            let mut item_rects: Option<HashMap<&str, [f32; 4], BuildHasherDefault<rune_motion::Fx>>> = None;
+            let (gs, mut gmap) = (cache.layout.groups.as_slice(), None::<HashMap<Option<&str>, usize>>);
+            let mut item_rects: Option<HashMap<&str, [f32; 4]>> = None;
             for (g_idx, g) in next.iter().enumerate() {
-                let positional = cache.layout.groups.get(g_idx).filter(|old| old.id == g.id);
-                let old =
-                    positional.or_else(|| cache.layout.groups.iter().find(|old| old.id == g.id));
+                let positional = gs.get(g_idx).filter(|old| old.id == g.id);
+                let old = positional.or_else(|| if gs.len() <= 8 { gs.iter().find(|old| old.id == g.id) } else {
+                    gmap.get_or_insert_with(|| gs.iter().enumerate().rev().map(|(i, o)| (o.id.as_deref(), i)).collect())
+                        .get(&g.id.as_deref()).map(|&i| &gs[i])
+                });
                 if let Some(old) = old {
                     if let (Some(hr), Some(r)) = (&g.header_rect, old.header_rect) {
                         hr.set(r);
