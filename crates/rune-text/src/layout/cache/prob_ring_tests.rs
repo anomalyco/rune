@@ -476,25 +476,67 @@ fn evict_scratch_slru_scratch_and_prob_ring_reuse_and_drain_on_idle_rest() {
     let style = TextStyle::new(14.0, 400.0);
     let count = 160usize;
     let texts: Vec<String> = (0..count)
-        .map(|i| format!("P{i}: resize scratch reuse test text across lines."))
+        .map(|i| {
+            format!("P{i}: Stage one width resize sharing check across multiple wrapped lines.")
+        })
         .collect();
-    let widths = [120.0f32, 155.0, 190.0, 225.0];
 
-    let mut held: Vec<Rc<BrokenParagraph>> = Vec::with_capacity(count);
+    // Commit 0: break two widths in the same commit while `width_a` stays pinned so both are
+    // probationary (`entry.used == g`), `width_a` owns Stage-1, and `held` shares the same
+    // `Arc<ShapedParagraph>`. Dropping `width_a` and advancing past `PROB_MAX_AGE_COMMITS` forces
+    // `end_commit()` -> `evict_shared_slru` -> `evict_with_ghost_dyn` to populate `shared_evicted`.
+    let width_a: Vec<Rc<BrokenParagraph>> = texts
+        .iter()
+        .map(|t| ts.layout_rich(t, &[], style, 1.0, Some(180.0)))
+        .collect();
+    let mut held: Vec<Rc<BrokenParagraph>> = texts
+        .iter()
+        .map(|t| ts.layout_rich(t, &[], style, 1.0, Some(100.0)))
+        .collect();
+    assert!(Arc::ptr_eq(&width_a[0].shaped, &held[0].shaped));
+    drop(width_a);
+    for _ in 0..=(PROB_MAX_AGE_COMMITS + 1) {
+        ts.end_commit();
+    }
+    assert_eq!(ts.layouts.len(), count);
+    assert!(ts.layouts.evict_scratch_bytes() > 0, "expected shared_evicted scratch to be populated");
+    assert_eq!(ts.layouts.evict_scratch_len(), 0);
+    for h in &held {
+        assert_eq!(
+            Arc::strong_count(&h.shaped),
+            1,
+            "evict_scratch must not retain Arc<ShapedParagraph> past end_commit()",
+        );
+    }
+
+    // Run 20 alternating-width cycles, clearing `hints` so `spare_width` does not steal the prior
+    // width in place and evicting with `budget = 0` so promoted re-breaks flow through both
+    // `EvictScratch::shared_evicted` and `SlruScratch` every frame without steady-state growth.
+    let widths = [100.0f32, 130.0, 160.0, 190.0];
     let mut peak_scratch_bytes = 0usize;
+    let mut peak_slru_bytes = 0usize;
     for cycle in 0..20usize {
         let width = widths[cycle % widths.len()];
-        // Clear ghost promotions so repeated cycles keep inserting probationary widths that age out
-        // and exercise `ProbRing` draining plus `EvictScratch::shared_evicted`.
-        ts.layouts.clear_ghost();
+        ts.layouts.clear_hints();
         let next: Vec<Rc<BrokenParagraph>> = texts
             .iter()
             .map(|t| ts.layout_rich(t, &[], style, 1.0, Some(width)))
             .collect();
-        // Replace `held` after re-breaking while pinned so widths share `Arc<ShapedParagraph>`.
         held = next;
+        let g = ts.generation;
+        evict_shared_slru(
+            &mut ts.layouts,
+            &mut ts.paragraphs,
+            &mut ts.shape_index,
+            g,
+            0,
+            None,
+            true,
+            &mut ts.slru_scratch,
+        );
         ts.end_commit();
 
+        assert_eq!(ts.layouts.len(), count);
         assert_eq!(ts.layouts.evict_scratch_len(), 0);
         assert_eq!(ts.paragraphs.evict_scratch_len(), 0);
         assert_eq!(ts.slru_scratch.len(), 0);
@@ -507,29 +549,30 @@ fn evict_scratch_slru_scratch_and_prob_ring_reuse_and_drain_on_idle_rest() {
             assert_eq!(ts.slru_scratch.gauge_bytes(), ts.slru_scratch.heap_bytes());
             assert_eq!(ts.layouts.prob_ring_gauge_bytes(), ts.layouts.prob_ring_bytes());
         }
-        if cycle == 8 {
+        if cycle == 2 {
             peak_scratch_bytes = ts.layouts.evict_scratch_bytes();
-        } else if cycle > 8 {
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            peak_slru_bytes = ts.slru_scratch.heap_bytes();
+        } else if cycle > 2 {
             assert_eq!(
                 ts.layouts.evict_scratch_bytes(),
                 peak_scratch_bytes,
                 "cycle {cycle}: evict_scratch drifted past steady state",
             );
-            assert!(ts.layouts.evict_scratch_max_cap() <= 512);
+            assert_eq!(
+                ts.slru_scratch.heap_bytes(),
+                peak_slru_bytes,
+                "cycle {cycle}: slru_scratch drifted past steady state",
+            );
         }
     }
-    assert!(peak_scratch_bytes > 0, "expected shared_evicted scratch to be populated");
-    assert!(ts.layouts.evict_scratch_max_cap() <= 512);
+    assert!(peak_scratch_bytes > 0);
+    assert!(peak_slru_bytes > 0);
+    assert!(ts.layouts.evict_scratch_max_cap() >= count && ts.layouts.evict_scratch_max_cap() <= 512);
+    assert!(ts.slru_scratch.max_cap() >= count && ts.slru_scratch.max_cap() <= 512);
     for h in &held {
-        let live_cached = ts
-            .layouts
-            .values()
-            .filter(|e| Arc::ptr_eq(&e.value.shaped, &h.shaped))
-            .count();
         assert_eq!(
             Arc::strong_count(&h.shaped),
-            live_cached,
+            1,
             "evict_scratch must not retain Arc<ShapedParagraph> past end_commit()",
         );
     }
@@ -592,6 +635,7 @@ fn evict_scratch_slru_scratch_and_prob_ring_reuse_and_drain_on_idle_rest() {
 
     // ColdTrim also drains `SlruScratch` and a parked `ProbRing` to 0 B.
     ts.layouts.clear();
+    ts.shape_index.clear();
     let pinned_cold = ts.layout_rich("Pinned cold trim ring", &[], style, 1.0, Some(240.0));
     for _ in 0..=(PROB_MAX_AGE_COMMITS + 1) {
         ts.end_commit();

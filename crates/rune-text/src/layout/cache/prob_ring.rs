@@ -351,11 +351,14 @@ impl<T> Cache<T> {
     }
 }
 
-impl<T: CachePinned> Cache<T> {
+impl<T> Cache<T> {
     /// Promotes pinned probationary entries tracked by `prob_ring` whose `used` generation is
     /// strictly older than `g`, matching `touch_where` for `CachePinned::is_pinned` entries in
     /// `O(|prob_ring|)` so deferred `touch_kept_layouts` can stay active.
-    pub(super) fn touch_pinned_prob(&mut self, g: u32) {
+    pub(super) fn touch_pinned_prob(&mut self, g: u32)
+    where
+        T: CachePinned,
+    {
         debug_assert_eq!(self.prob_ring_state, ProbRingState::Active);
         if self.map.is_empty() {
             self.clear_prob_if_empty();
