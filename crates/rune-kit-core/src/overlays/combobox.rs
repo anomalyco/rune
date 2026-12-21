@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::{Color, Direction, El, HasPopup, Icon, Tx, col, el, icon, row};
@@ -39,16 +40,33 @@ type RowTrailingFn = Rc<dyn Fn(&ComboboxOption, bool) -> Option<El>>;
 pub(super) type ChipContentFn = Rc<dyn Fn(ComboboxChipState<'_>) -> El>;
 pub(super) type ChipWithFn = Rc<dyn Fn(ComboboxChipState<'_>, ComboboxChipRemove) -> El>;
 
+const LINEAR_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ComboSelection {
     Single(Option<String>),
-    Multiple(Rc<[String]>),
+    Multiple {
+        selected: Rc<[String]>,
+        index: Option<Rc<HashSet<String>>>,
+    },
 }
 
 impl ComboSelection {
+    fn multiple(selected: Rc<[String]>) -> Self {
+        let index = if selected.len() > LINEAR_LIMIT {
+            let set: HashSet<String> = selected.iter().cloned().collect();
+            Some(Rc::new(set))
+        } else {
+            None
+        };
+        Self::Multiple { selected, index }
+    }
+
     fn contains(&self, id: &str) -> bool {
         match self {
             Self::Single(current) => current.as_deref() == Some(id),
-            Self::Multiple(selected) => selected.iter().any(|s| s == id),
+            Self::Multiple { index: Some(index), .. } => index.contains(id),
+            Self::Multiple { selected, index: None } => selected.iter().any(|s| s == id),
         }
     }
 }
@@ -192,13 +210,23 @@ impl ComboboxCore {
         self.close_on_choose.unwrap_or(!self.multiple)
     }
 
-    fn set_selected(&mut self, ids: Vec<String>) {
-        self.selected.clear();
-        for id in ids {
-            if !self.selected.contains(&id) {
-                self.selected.push(id);
+    fn set_selected(&mut self, mut ids: Vec<String>) {
+        if ids.len() <= LINEAR_LIMIT {
+            self.selected.clear();
+            for id in ids {
+                if !self.selected.contains(&id) {
+                    self.selected.push(id);
+                }
             }
+            return;
         }
+        let keep: Vec<bool> = {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+            ids.iter().map(|id| seen.insert(id.as_str())).collect()
+        };
+        let mut keep_iter = keep.into_iter();
+        ids.retain(|_| keep_iter.next() == Some(true));
+        self.selected = ids;
     }
 
     fn fills_trigger(&self, k: &Kit) -> bool {
@@ -362,14 +390,14 @@ impl ComboboxCore {
             .last()
             .and_then(|&(_, label)| self.labels.removed_announcement(label))
         });
-        let preview_selected: Option<Rc<[String]>> =
-            has_chips.then(|| Rc::from(self.selected.as_slice()));
         let dir_probe =
             (multiple && !has_custom_trigger).then(|| Rc::new(Cell::new(Direction::Ltr)));
-        let selection = if multiple {
-            ComboSelection::Multiple(Rc::from(self.selected))
+        let (preview_selected, selection) = if multiple {
+            let selected: Rc<[String]> = Rc::from(self.selected);
+            let preview = if has_chips { Some(Rc::clone(&selected)) } else { None };
+            (preview, ComboSelection::multiple(selected))
         } else {
-            ComboSelection::Single(self.current)
+            (None, ComboSelection::Single(self.current))
         };
         if self.animate_filtering { field = field.animate_edit_layout(); }
         let mut field = bind
@@ -701,3 +729,91 @@ mod chips_tests;
 #[cfg(test)]
 #[path = "combobox_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod selection_index_tests {
+    use std::ops::Range;
+    use std::rc::Rc;
+
+    use super::{ComboSelection, ComboboxCore, ComboboxOption, ComboboxState, LINEAR_LIMIT};
+
+    fn ids(range: Range<usize>) -> Vec<String> {
+        range.map(|i| format!("id-{i}")).collect()
+    }
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().copied().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn set_selected_and_contains_across_linear_limit() {
+        assert_eq!(LINEAR_LIMIT, 8);
+        let state = ComboboxState::default();
+        let options: [ComboboxOption; 0] = [];
+        for k in [0, 1, 8, 9, 25] {
+            let mut core = ComboboxCore::new("k".into(), &state, &options);
+            let expected = ids(0..k);
+            let mut with_dups = expected.clone();
+            for id in expected.iter().rev() {
+                with_dups.push(id.clone());
+            }
+            if let Some(first) = expected.first() {
+                with_dups.push(first.clone());
+            }
+            core.set_selected(with_dups);
+            assert_eq!(core.selected, expected, "k={k}");
+
+            let selected: Rc<[String]> = Rc::from(core.selected);
+            let sel = ComboSelection::multiple(Rc::clone(&selected));
+            let sel_same = ComboSelection::multiple(selected);
+            assert_eq!(sel, sel_same, "k={k}");
+            match &sel {
+                ComboSelection::Multiple { index, .. } => {
+                    assert_eq!(index.is_some(), k > LINEAR_LIMIT, "k={k}");
+                }
+                ComboSelection::Single(_) => panic!("expected Multiple for k={k}"),
+            }
+            for id in &expected {
+                assert!(sel.contains(id), "k={k} missing {id}");
+            }
+            assert!(!sel.contains("missing"), "k={k}");
+            assert!(!sel.contains(""), "k={k}");
+        }
+    }
+
+    #[test]
+    fn set_selected_preserves_order_and_collapses_below_threshold() {
+        let state = ComboboxState::default();
+        let mut core = ComboboxCore::new("k".into(), &state, &[]);
+        // 12 inputs (> LINEAR_LIMIT) collapsing to 3 unique IDs (<= LINEAR_LIMIT).
+        core.set_selected(owned(&["c", "a", "b", "a", "c", "b", "c", "a", "b", "c", "a", "b"]));
+        assert_eq!(core.selected, owned(&["c", "a", "b"]));
+        let sel = ComboSelection::multiple(Rc::from(core.selected.as_slice()));
+        assert_eq!(sel, ComboSelection::multiple(Rc::from(owned(&["c", "a", "b"]))));
+        assert!(matches!(sel, ComboSelection::Multiple { index: None, .. }));
+
+        let twenty_five = ids(0..25);
+        core.set_selected(twenty_five.clone());
+        assert_eq!(core.selected, twenty_five);
+        let sel_big = ComboSelection::multiple(Rc::from(core.selected.as_slice()));
+        let mut reordered = twenty_five;
+        reordered.swap(0, 24);
+        assert_ne!(sel_big, ComboSelection::multiple(Rc::from(reordered)));
+        core.set_selected(owned(&["only"]));
+        assert_eq!(core.selected, owned(&["only"]));
+        core.set_selected(Vec::new());
+        assert!(core.selected.is_empty());
+    }
+
+    #[test]
+    fn single_selection_contains_and_eq() {
+        let none = ComboSelection::Single(None);
+        let some = ComboSelection::Single(Some("a".into()));
+        assert!(!none.contains("a"));
+        assert!(!none.contains(""));
+        assert!(some.contains("a"));
+        assert!(!some.contains("b"));
+        assert_ne!(none, some);
+        assert_ne!(some, ComboSelection::multiple(Rc::from(owned(&["a"]))));
+    }
+}
