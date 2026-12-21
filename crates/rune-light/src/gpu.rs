@@ -5,13 +5,17 @@
 #[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
 pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 
+/// Minimal no-op compute shader for GPU timestamp markers (matched in [`module`] to select the
+/// assembled `wgsl::NOOP` sentinel on lean native builds).
+pub(crate) const NOOP: &str = "@compute @workgroup_size(1) fn noop() {}";
+
 pub(crate) fn module(device: &rune_gpu::Device, label: &str, src: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
     crate::dxbc::register_builtin_library();
     crate::spv::register_builtin_library();
     #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
     let source = std::borrow::Cow::Borrowed(
-        if src == "@compute @workgroup_size(1) fn noop() {}" { crate::wgsl::NOOP } else { src },
+        if src == NOOP { crate::wgsl::NOOP } else { src },
     );
     #[cfg(not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test))))]
     // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
